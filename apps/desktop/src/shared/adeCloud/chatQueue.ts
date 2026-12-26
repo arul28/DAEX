@@ -34,7 +34,7 @@ export type AdeCloudBridge = {
   cancelChatMessage: (address: AdeCloudChatAddress & { messageId: string }) => Promise<AdeCloudQueueSendAnswer<CloudChatQueuedMessage>>;
   /** Null from an older server, or while signed out. */
   projectOverview: (args: { origin: string }) => Promise<CloudProjectOverview | null>;
-  savedSessions: (args: { machineKey?: string | null; projectKey?: string | null; cursor?: string | null }) =>
+  savedSessions: (args: { machineKey?: string | null; projectKey?: string | null; laneId?: string | null; cursor?: string | null }) =>
     Promise<{ sessions: CloudSessionRow[]; nextCursor: string | null } | null>;
   /** Account data with no computer (`shared/adeCloud/accountCalls.ts`). Optional: an older ADE has none. */
   accountCall?: AdeCloudAccountCallFn;
@@ -54,6 +54,31 @@ export type AdeCloudRestingTarget = { targetId: string; machineKey: string; orig
 /** A message the chat still shows as its own row: not delivered, not taken back. */
 export function queuedMessageOpen(message: Pick<CloudChatQueuedMessage, "state">): boolean {
   return message.state === "queued" || message.state === "sending" || message.state === "waiting_for_sign_in";
+}
+
+/**
+ * A refusal that no later try of a kept message changes until the person does
+ * something (the server's codes: `CLOUD_REFUSAL_CODES` in the account server's
+ * `cloud/contract.ts`). Any other answer (a chat with no saved copy yet, a
+ * computer that moves, too many computers awake, "wait a moment") is tried again.
+ */
+export const FINAL_QUEUE_REFUSAL_CODES: ReadonlySet<string | null> = new Set([
+  "out_of_hours",
+  "over_plan_disk",
+  "computer_unavailable",
+  "plan_past_due",
+  "account_blocked",
+  "over_plan_limits",
+  "bad_request",
+]);
+
+/** Pattern an account chat-queue message id must match (1 to 64 of `A-Za-z0-9_-`). */
+export const CLOUD_QUEUE_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Files, context or thread comments ride this send: the account's queue takes text only. */
+export function sendCarriesFiles(args: { attachments?: unknown; contextAttachments?: unknown; includeThreadComments?: unknown }): boolean {
+  const some = (value: unknown): boolean => Array.isArray(value) && value.length > 0;
+  return some(args.attachments) || some(args.contextAttachments) || args.includeThreadComments === true;
 }
 
 /** A send id the server takes (1 to 64 of `A-Za-z0-9_-`). */

@@ -72,7 +72,9 @@ struct WorkContextUsageMeter: View {
     case .unknown:
       return "Context usage unavailable"
     case .measured:
-      return percent.map { "Context usage: \($0)% full" } ?? "Context usage"
+      if let percent { return "Context usage: \(percent)% full" }
+      if let usedTokens = usage.usedTokens { return "Context usage: \(workAbbreviateCount(usedTokens)) tokens" }
+      return "Context usage"
     }
   }
 
@@ -111,17 +113,24 @@ struct WorkContextUsageMeter: View {
             Text("\(percent)")
               .font(.system(size: percent >= 100 ? 7 : 8, weight: .semibold, design: .rounded))
               .monospacedDigit()
+              .lineLimit(1)
               .foregroundStyle(ADEColor.textPrimary.opacity(0.78))
               .minimumScaleFactor(0.65)
           } else if let usedTokens = usage.usedTokens {
             Text(workAbbreviateCount(usedTokens))
-              .font(.system(size: 10, weight: .semibold, design: .rounded))
+              .font(.system(size: 11, weight: .semibold, design: .rounded))
               .monospacedDigit()
+              .lineLimit(1)
+              .fixedSize(horizontal: true, vertical: false)
               .foregroundStyle(ADEColor.textSecondary)
-              .minimumScaleFactor(0.7)
+              .padding(.horizontal, 7)
+              .frame(height: 22)
+              .background(Capsule().fill(Color.white.opacity(0.08)))
+              .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5))
           }
         }
-        .frame(width: 28, height: 28)
+        .frame(minWidth: 28, minHeight: 28)
+        .fixedSize(horizontal: true, vertical: false)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -365,7 +374,7 @@ struct WorkContextUsagePopover: View {
 }
 
 
-struct WorkCompactFirstOffer: Equatable {
+struct WorkCompactFirstOffer: Equatable, Hashable {
   let endedAt: Date
   let contextTokens: Int
   let estimatedPostTokens: Int

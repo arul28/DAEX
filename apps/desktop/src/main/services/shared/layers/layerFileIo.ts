@@ -4,7 +4,7 @@ import path from "node:path";
 
 /**
  * Low-level, Windows-lock-resilient synchronous file I/O primitives shared by
- * `layerStore`, `layerVerifier`, `zstdPatch`, and `layerApplier`.
+ * `layerStore`, `layerVerifier`, `zstdPatch`, `layerApplier`, and `lockFile`.
  *
  * Pure Node built-ins only (`node:crypto`, `node:fs`, `node:path`).
  */
@@ -16,6 +16,11 @@ const WINDOWS_TRANSIENT_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const WINDOWS_LOCK_RETRY_WAITS_MS = [0, 2, 5, 10, 20, 40, 80, 150, 250] as const;
 const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS", "EBADF", "EPERM", "EISDIR"]);
 const SYNC_SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+
+/** Lets a flush that the file system does not support pass, and throws a real failure (EIO, ENOSPC). */
+export function throwUnlessFsyncUnsupported(error: unknown): void {
+  if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) throw error;
+}
 
 export function syncSleepMs(ms: number): void {
   if (ms <= 0) return;
@@ -96,10 +101,7 @@ export function writeFileFsyncSync(
       try {
         fs.fsyncSync(fd);
       } catch (error) {
-        // Ignore only unsupported-fsync errors; propagate genuine I/O failures (EIO/ENOSPC).
-        if (!FSYNC_UNSUPPORTED_CODES.has(errorCodeOf(error))) {
-          throw error;
-        }
+        throwUnlessFsyncUnsupported(error);
       }
     }
   } finally {

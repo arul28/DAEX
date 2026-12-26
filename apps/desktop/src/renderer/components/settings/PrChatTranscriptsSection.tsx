@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { GithubLogo } from "@phosphor-icons/react";
 import { Banner } from "../ui/notice";
-import { ModernRow, ModernRows, ModernSection, SettingsSelect, SettingsToggle } from "./primitives";
+import { ModernRow, SettingsSelect, SettingsToggle } from "./primitives";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import { captureError } from "../../../shared/sentry/capture";
 import { saveProjectLocalConfig } from "../../lib/projectLocalConfig";
@@ -9,6 +9,8 @@ import { requirePin } from "../../state/repositoryScope";
 import { AccountSettingNotices } from "./AccountSettingNotices";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import type { AccountProjectSettingValues } from "../../../shared/adeCloud/projectSettings";
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { fetchAccountStatus } from "../../lib/account";
 import { WhereButton, useWhereComputers } from "./where/WhereButton";
@@ -26,10 +28,17 @@ const CHECK_INTERVALS = [
 /** What `prPollingService` uses when nothing is set. */
 const DEFAULT_CHECK_SECONDS = 60;
 
-export function PrChatTranscriptsSection() {
-  // Follows the ADE account for this repository; read and saved through the
-  // machine the page shows.
+/**
+ * What pull requests carry and how often they are checked: read once here,
+ * drawn by `PullRequestRows` and `PullRequestCheckRow`.
+ *
+ * They follow the ADE account for this repository, read and saved through the
+ * machine the page shows. With no computer on, the page is the account's own
+ * (a DAEX Cloud pin) and they are read and saved there directly.
+ */
+export function usePullRequestSettings() {
   const { pin } = useSettingsMachineScope();
+  const accountPin = isAdeCloudBinding(pin) ? pin : null;
   const { computers } = useWhereComputers();
   const [configBusy, setConfigBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -41,6 +50,7 @@ export function PrChatTranscriptsSection() {
   const [deeplinkFooterDefaultSaved, setDeeplinkFooterDefaultSaved] = useState(false);
   const [deeplinkFooterByComputer, setDeeplinkFooterByComputer] = useState<Record<string, boolean>>({});
   const [checkSeconds, setCheckSeconds] = useState(DEFAULT_CHECK_SECONDS);
+  const [checkSecondsRead, setCheckSecondsRead] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const pinKey = pin?.key ?? null;
@@ -50,15 +60,25 @@ export function PrChatTranscriptsSection() {
     let cancelled = false;
     setTranscriptGistsEnabled(null);
     setDeeplinkFooterEnabled(null);
+    setCheckSecondsRead(false);
     setLoadFailed(false);
-    Promise.resolve()
-      .then(() => window.ade.projectConfig.get(requirePin(pin)))
-      .then((snapshot) => {
+    const read = accountPin
+      ? () => window.ade.projectConfig.getAccountValues(accountPin).then((values) => {
+        if (!cancelled) showAccountValues(values);
+      })
+      : () => window.ade.projectConfig.get(requirePin(pin)).then((snapshot) => {
         if (cancelled) return;
         setTranscriptGistsEnabled(snapshot.effective.github?.prTranscriptGists?.enabled === true);
         setDeeplinkFooterEnabled(snapshot.effective.github?.prDeeplinkFooter !== false);
         setCheckSeconds(snapshot.effective.github?.prPollingIntervalSeconds ?? DEFAULT_CHECK_SECONDS);
-      })
+        setCheckSecondsRead(true);
+      });
+    // Another computer can change the account's rows while this page shows them.
+    const stopRows = accountPin
+      ? window.ade.accountSettings?.onChanged?.(() => { void read().catch(() => undefined); })
+      : undefined;
+    Promise.resolve()
+      .then(read)
       .catch((error: unknown) => {
         captureError(error, {
           tags: { feature: "pr_transcripts", action: "load" },
@@ -69,10 +89,17 @@ export function PrChatTranscriptsSection() {
       });
     return () => {
       cancelled = true;
+      stopRows?.();
     };
     // Keyed on the pin's key: a rebuilt pin for the same machine is no reason to reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinKey, attempt]);
+
+  const showAccountValues = (values: AccountProjectSettingValues) => {
+    setTranscriptGistsEnabled(values["prs.transcriptGists"] === true);
+    setCheckSeconds(values["prs.pollIntervalSeconds"] ?? DEFAULT_CHECK_SECONDS);
+    setCheckSecondsRead(true);
+  };
 
   const loadComputerOverrides = useCallback(async () => {
     try {
@@ -115,15 +142,19 @@ export function PrChatTranscriptsSection() {
     return () => { stopRows?.(); };
   }, [loadComputerOverrides, attempt]);
 
+  /** The switch as it shows: this copy's value, or the account's default on the account's own page. */
+  const footerShown = accountPin ? (accountUserId ? deeplinkFooterDefault : null) : deeplinkFooterEnabled;
   const handleToggleDeeplinkFooter = async (enabled: boolean) => {
     setConfigBusy(true);
     setActionError(null);
     try {
-      const hasPerComputerDiff = computers.some((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== (deeplinkFooterEnabled ?? true));
+      const hasPerComputerDiff = computers.some((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== (footerShown ?? true));
       // A refused removal leaves that computer on its old value, so report the
       // partial save instead of showing the cleanup as complete.
       let clearFailure: string | null = null;
-      if (accountUserId && !hasPerComputerDiff && window.ade.accountSettings?.set) {
+      if (accountPin && !accountUserId) throw new Error(`Sign in to your ${BRAND.NAME} account to change this.`);
+      // The account's page is no computer's: it saves the default, and a computer with its own value keeps it.
+      if (accountUserId && (accountPin || !hasPerComputerDiff) && window.ade.accountSettings?.set) {
         const res = await window.ade.accountSettings.set({
           scope: ACCOUNT_SCOPE_ALL,
           key: PR_DEEPLINK_FOOTER_KEY,
@@ -132,7 +163,7 @@ export function PrChatTranscriptsSection() {
         });
         if (!res?.ok) throw new Error(res?.message || `${BRAND.NAME} couldn't save the setting.`);
         // Clear any stale explicit per-computer rows so every computer follows the new account default.
-        if (window.ade.accountSettings.remove) {
+        if (!hasPerComputerDiff && window.ade.accountSettings.remove) {
           const removed = await Promise.all(
             Object.keys(deeplinkFooterByComputer).map(async (computerId) => {
               const key = accountDeviceSettingKey(computerId, PR_DEEPLINK_FOOTER_KEY);
@@ -152,16 +183,18 @@ export function PrChatTranscriptsSection() {
         }
         setDeeplinkFooterDefault(enabled);
         setDeeplinkFooterDefaultSaved(true);
-        if (!clearFailure) setDeeplinkFooterByComputer({});
+        if (!clearFailure && !hasPerComputerDiff) setDeeplinkFooterByComputer({});
       }
-      const next = await saveProjectLocalConfig((snapshot) => ({
-        ...snapshot.local,
-        github: {
-          ...(snapshot.local.github ?? {}),
-          prDeeplinkFooter: enabled,
-        },
-      }), pin);
-      setDeeplinkFooterEnabled(next.effective.github?.prDeeplinkFooter !== false);
+      if (!accountPin) {
+        const next = await saveProjectLocalConfig((snapshot) => ({
+          ...snapshot.local,
+          github: {
+            ...(snapshot.local.github ?? {}),
+            prDeeplinkFooter: enabled,
+          },
+        }), pin);
+        setDeeplinkFooterEnabled(next.effective.github?.prDeeplinkFooter !== false);
+      }
       await loadComputerOverrides();
       if (clearFailure) setActionError(clearFailure);
     } catch (error) {
@@ -217,6 +250,10 @@ export function PrChatTranscriptsSection() {
     setConfigBusy(true);
     setActionError(null);
     try {
+      if (accountPin) {
+        showAccountValues(await window.ade.projectConfig.setAccountValue({ key: "prs.transcriptGists", value: enabled }, accountPin));
+        return;
+      }
       const next = await saveProjectLocalConfig((snapshot) => ({
         ...snapshot.local,
         github: {
@@ -236,6 +273,10 @@ export function PrChatTranscriptsSection() {
     setConfigBusy(true);
     setActionError(null);
     try {
+      if (accountPin) {
+        showAccountValues(await window.ade.projectConfig.setAccountValue({ key: "prs.pollIntervalSeconds", value: seconds }, accountPin));
+        return;
+      }
       const next = await saveProjectLocalConfig((snapshot) => ({
         ...snapshot.local,
         github: { ...(snapshot.local.github ?? {}), prPollingIntervalSeconds: seconds },
@@ -252,98 +293,113 @@ export function PrChatTranscriptsSection() {
     ? CHECK_INTERVALS
     : [{ value: String(checkSeconds), label: `${checkSeconds} seconds` }, ...CHECK_INTERVALS];
 
+  const reload = () => setAttempt((value) => value + 1);
+  return {
+    /** The computer that can have a notice about its own old value; null on the account's page. */
+    noticePin: accountPin ? null : pin,
+    reload,
+    loadFailed,
+    actionError,
+    busy: configBusy,
+    computers,
+    accountUserId,
+    deeplinkFooterEnabled: footerShown,
+    footerOn: (computerId: string) => deeplinkFooterByComputer[computerId] ?? deeplinkFooterDefault,
+    setDeeplinkFooter: handleToggleDeeplinkFooter,
+    setDeeplinkFooterOn: handleToggleDeeplinkFooterComputer,
+    transcriptGistsEnabled,
+    setTranscriptGists: handleToggleTranscriptGists,
+    checkSeconds: checkSecondsRead ? checkSeconds : null,
+    checkOptions,
+    setCheckSeconds: handleCheckSeconds,
+  };
+}
+
+export type PullRequestSettings = ReturnType<typeof usePullRequestSettings>;
+
+/** What a pull request carries: the link back to DAEX, and the chats behind it. */
+export function PullRequestRows({ settings }: { settings: PullRequestSettings }) {
+  const { noticePin, busy, computers, accountUserId, deeplinkFooterEnabled, footerOn, transcriptGistsEnabled } = settings;
   return (
-    <ModernSection
-      group="Pull requests"
-      title="Pull requests"
-      hint={`Chat links on pull requests, and how often ${BRAND.NAME} checks them.`}
-    >
-      <AccountSettingNotices pin={pin} keys={PR_ACCOUNT_KEYS} onResolved={() => setAttempt((value) => value + 1)} />
-      {actionError ? (
-        <Banner layout="inline" model={{ id: "pr-settings-error", tone: "error", title: actionError }} />
+    <>
+      <AccountSettingNotices pin={noticePin} keys={PR_ACCOUNT_KEYS} onResolved={settings.reload} />
+      {settings.actionError ? (
+        <Banner layout="inline" model={{ id: "pr-settings-error", tone: "error", title: settings.actionError }} />
       ) : null}
-      <ModernRows>
-        {loadFailed ? (
+      {settings.loadFailed ? (
+        <ModernRow
+          title="Couldn't read the pull request settings"
+          control={<button type="button" className="ade-modern-btn" data-size="sm" onClick={settings.reload}>Try again</button>}
+        />
+      ) : (
+        <>
           <ModernRow
-            title="Couldn't load this setting"
+            anchor="pr-deeplink-footer"
+            title={`${BRAND.NAME} link on pull requests`}
+            hint={`Adds "Open in ${BRAND.NAME}" to pull requests that ${BRAND.NAME} makes or links.`}
             control={(
-              <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => setAttempt((value) => value + 1)}>
-                Try again
-              </button>
+              <>
+                {accountUserId && computers.length > 1 ? (
+                  <WhereButton
+                    setting={`${BRAND.NAME} link on pull requests`}
+                    computers={computers}
+                    on={computers.filter((c) => footerOn(c.id)).map((c) => c.id)}
+                    notes={Object.fromEntries(computers.filter((c) => !footerOn(c.id)).map((c) => [c.id, "Off"]))}
+                    onToggle={(id, on) => { void settings.setDeeplinkFooterOn(id, on); }}
+                    disabled={busy || deeplinkFooterEnabled === null}
+                  />
+                ) : null}
+                <SettingsToggle
+                  label={`${BRAND.NAME} link on pull requests`}
+                  checked={deeplinkFooterEnabled !== false}
+                  disabled={busy || deeplinkFooterEnabled === null}
+                  onChange={(enabled) => { void settings.setDeeplinkFooter(enabled); }}
+                />
+              </>
             )}
           />
-        ) : (
-          <>
-            <ModernRow
-              anchor="pr-deeplink-footer"
-              title={`Open in ${BRAND.NAME} links on PRs`}
-              hint={`Adds an "Open in ${BRAND.NAME}" footer to pull requests created or linked from ${BRAND.NAME}.`}
-              control={(
-                <div className="flex items-center gap-2">
-                  {accountUserId && computers.length > 1 ? (
-                    <WhereButton
-                      setting={`Open in ${BRAND.NAME} links on PRs`}
-                      computers={computers}
-                      on={computers.filter((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== false).map((c) => c.id)}
-                      notes={Object.fromEntries(
-                        computers
-                          .filter((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) === false)
-                          .map((c) => [c.id, "Off"]),
-                      )}
-                      onToggle={(id, on) => { void handleToggleDeeplinkFooterComputer(id, on); }}
-                      disabled={configBusy || deeplinkFooterEnabled === null}
-                    />
-                  ) : null}
-                  <SettingsToggle
-                    label={`Include "Open in ${BRAND.NAME}" footer links when creating or linking PRs.`}
-                    checked={deeplinkFooterEnabled !== false}
-                    disabled={configBusy || deeplinkFooterEnabled === null}
-                    onChange={(enabled) => { void handleToggleDeeplinkFooter(enabled); }}
-                  />
-                </div>
-              )}
-            />
-            <ModernRow
-              anchor="pr-chat-transcripts"
-              title="Transcript links on PRs"
-              hint="Published as secret gists: anyone with the link can read them. Chat turns only, never terminal logs."
-              control={
-                <SettingsToggle
-                  label={`Attach ${BRAND.NAME} chat transcript links when creating or linking PRs.`}
-                  checked={transcriptGistsEnabled === true}
-                  disabled={configBusy || transcriptGistsEnabled === null}
-                  onChange={(enabled) => { void handleToggleTranscriptGists(enabled); }}
-                />
-              }
-            >
-              {/* Only mount the detail block when it has something to say, so the
-                  row doesn't grow an empty band under it. */}
-              {transcriptGistsEnabled ? (
-                <div className="ade-modern-note">
-                  <GithubLogo size={14} weight="fill" />
-                  <span>Needs the gist scope on your GitHub sign-in (Gists read and write for fine-grained tokens).</span>
-                </div>
-              ) : null}
-            </ModernRow>
-          </>
-        )}
-        {loadFailed ? null : (
           <ModernRow
-            anchor="pr-check-interval"
-            title="Check pull requests every"
-            hint="Used while GitHub isn't sending live updates."
+            anchor="pr-chat-transcripts"
+            title="Attach the chat to pull requests"
+            hint="A link to a secret gist: anyone with the link can read the chat. Terminal output is never in it."
             control={(
-              <SettingsSelect
-                ariaLabel="Check pull requests every"
-                value={String(checkSeconds)}
-                options={checkOptions}
-                disabled={configBusy || transcriptGistsEnabled === null}
-                onChange={(value) => void handleCheckSeconds(Number(value))}
+              <SettingsToggle
+                label="Attach the chat to pull requests"
+                checked={transcriptGistsEnabled === true}
+                disabled={busy || transcriptGistsEnabled === null}
+                onChange={(enabled) => { void settings.setTranscriptGists(enabled); }}
               />
             )}
-          />
-        )}
-      </ModernRows>
-    </ModernSection>
+          >
+            {transcriptGistsEnabled ? (
+              <div className="ade-modern-note">
+                <GithubLogo size={14} weight="fill" />
+                <span>Your GitHub sign-in needs the gist scope (Gists: read and write, on a fine-grained token).</span>
+              </div>
+            ) : null}
+          </ModernRow>
+        </>
+      )}
+    </>
+  );
+}
+
+export function PullRequestCheckRow({ settings }: { settings: PullRequestSettings }) {
+  if (settings.loadFailed) return null;
+  return (
+    <ModernRow
+      anchor="pr-check-interval"
+      title="Check pull requests every"
+      hint="Used while GitHub isn't sending live updates."
+      control={(
+        <SettingsSelect
+          ariaLabel="Check pull requests every"
+          value={String(settings.checkSeconds ?? DEFAULT_CHECK_SECONDS)}
+          options={settings.checkOptions}
+          disabled={settings.busy || settings.checkSeconds === null}
+          onChange={(value) => void settings.setCheckSeconds(Number(value))}
+        />
+      )}
+    />
   );
 }

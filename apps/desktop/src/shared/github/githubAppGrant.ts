@@ -1,4 +1,5 @@
 import type { AccountAppState } from "./accountAppTokenClient";
+import { GITHUB_APP_INSTALL_URL } from "./githubAppIdentity";
 import type {
   GitHubAppIssuePermission,
   GitHubCredentialSource,
@@ -40,6 +41,12 @@ export const APP_REQUIRED_PERMISSIONS = {
   issues: "write",
 } as const satisfies Record<string, "read" | "write">;
 
+/**
+ * Optional permissions that enable 1-click repository creation on the GitHub App
+ * without nagging existing installations during routine PR/push work.
+ */
+export const APP_REPO_CREATE_PERMISSIONS = ["administration", "repository_creation"] as const;
+
 export type AppPermissionLevel = "read" | "write";
 
 export type AppInstallationGrant = {
@@ -55,8 +62,8 @@ export type AppInstallationGrant = {
   manageUrl: string | null;
 };
 
-/** What a request needs from the installation. `git` is git push, pull and fetch over https. */
-export type AppGrantCapability = "read" | "write" | "issue-write" | "git";
+/** What a request needs from the installation. `git` is git push, pull and fetch over https; `repo-create` creates a new repo. */
+export type AppGrantCapability = "read" | "write" | "issue-write" | "git" | "repo-create";
 
 const NOT_INSTALLED: AppInstallationGrant = {
   installed: false,
@@ -150,7 +157,33 @@ export function appGrantAllowsCapability(
       return appGrantAllows(grant, "contents", "write") && appGrantAllows(grant, "pull_requests", "write");
     case "git":
       return appGrantAllows(grant, "contents", "write");
+    case "repo-create":
+      return APP_REPO_CREATE_PERMISSIONS.some((name) => appGrantAllows(grant, name, "write"));
   }
+}
+
+export type RepoCreateAccessDiagnosis =
+  | { status: "allowed" }
+  | { status: "needs_approval"; manageUrl: string | null }
+  | { status: "not_installed"; installUrl: string }
+  | { status: "unknown" };
+
+/** Diagnose whether the account's GitHub App installation on `owner` can create repositories. */
+export function diagnoseRepoCreateAccess(args: {
+  owner: string | null | undefined;
+  accountAppGrant: AppInstallationGrant | null | undefined;
+}): RepoCreateAccessDiagnosis {
+  const grant = args.accountAppGrant;
+  if (!grant) return { status: "unknown" };
+  if (appGrantAllowsCapability(grant, "repo-create")) return { status: "allowed" };
+  if (!grant.installed) {
+    return {
+      status: "not_installed",
+      installUrl: GITHUB_APP_INSTALL_URL,
+    };
+  }
+  if (grant.suspended) return { status: "unknown" };
+  return { status: "needs_approval", manageUrl: grant.manageUrl };
 }
 
 export type AppGrantReader = ((
@@ -243,6 +276,7 @@ export async function gateAppCandidates<T extends { source: GitHubCredentialSour
   let accountAppWithoutOwner: T | null = null;
   for (const candidate of candidates) {
     if (candidate.source === "app") {
+      if (args.capability === "repo-create") continue;
       if (args.capability === "issue-write") {
         if (!args.owner) continue;
         const grant = await args.readGrant(args.owner, candidate.token, { identity: "app" });

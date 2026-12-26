@@ -34,7 +34,8 @@ export function createLaneSetupTranscriptCard(deps: {
   const sync = async (record: { snapshot: ChatLaunchSnapshot }): Promise<void> => {
     const snapshot = record.snapshot;
     if (snapshot.kind !== "chat" || !snapshot.sessionCreated || !snapshot.sessionId) return;
-    if (snapshot.phase === "cancelled") return;
+    // Until its cleanup ends: a chat that is still there then stays, and its card must not say "Setting up" for good.
+    if (snapshot.phase === "cancelled" && !snapshot.endedAt) return;
     if (!deps.stateFor(snapshot.launchId).cardEmitted) return;
     try {
       await deps.agentChatService.emitAdeCard({ sessionId: snapshot.sessionId, card: buildLaneSetupCard(snapshot, deps.now().getTime()) });

@@ -104,7 +104,7 @@ export const PROJECT_AI_CONFIG_ACTION = { domain: "ai", action: "updateConfig" }
 type MachineScopeRule = { all: true; except: readonly string[] } | { only: readonly string[] };
 
 /**
- * The `android_emulator` actions of Settings › Android devices that belong to
+ * The `android_emulator` actions of Settings › Simulators › Android emulators that belong to
  * the machine: the SDK, its install and the machine preferences. Lanes and
  * devices need a project. The brain answers them with no project
  * (`androidMachineSettingsService.ts`).
@@ -143,6 +143,25 @@ const PASSWORDS_PAGE_ACTIONS = [
 ] as const;
 
 /**
+ * How a computer signs in to GitHub: the token it keeps, its `gh` login and
+ * its app sign-in. They are the computer's own, for every project on it.
+ * `getAppInstallationStatus` is about a repository, so a caller names one.
+ * Issues, pull requests and labels stay with a project.
+ */
+const GITHUB_SIGN_IN_ACTIONS = [
+  "getStatus",
+  "setToken",
+  "clearToken",
+  "setGhAccountSharing",
+  "setAccountCredentialOnComputer",
+  "getAppUserAuthStatus",
+  "startAppUserDeviceAuth",
+  "pollAppUserDeviceAuth",
+  "clearAppUserAuth",
+  "getAppInstallationStatus",
+] as const;
+
+/**
  * The Mac native app settings actions reachable over a remote Mac's machine
  * route so Windows, Linux, web, and other Macs can view and manage a paired
  * Mac's 7 native apps without needing a shared repository copy.
@@ -156,7 +175,8 @@ export const MAC_APPS_MACHINE_ACTIONS = [
 /**
  * What a machine scope answers: a computer's own settings (Providers, the
  * Machines page's Restarts, Update track, Shell, load and Keep awake,
- * Behaviour's Terminal shell, Android devices, Passwords, Mac apps). The brain
+ * Behaviour's Terminal shell, Android devices, Passwords, Mac apps, the
+ * GitHub sign-in). The brain
  * lends the machine-owned runtime what these need (`withLentMachineServices`):
  * keep-awake, the Android settings and, with sync on, the account stores.
  */
@@ -168,23 +188,26 @@ const MACHINE_SCOPE_ACTIONS: Readonly<Record<string, MachineScopeRule>> = {
   // A provider's sign-in terminal, in the machine scope's own workspace.
   pty: { all: true, except: [] },
   lane: { only: ["list"] },
-  usage: { only: ["getAdeUsageStats", "getUsageSnapshot"] },
+  // `getTurnUsageSummary` reads this computer's whole turn ledger, and `consumeResetCredit`
+  // spends against this machine's usage tracking service — neither needs a project.
+  usage: { only: ["getAdeUsageStats", "getUsageSnapshot", "getTurnUsageSummary", "consumeResetCredit"] },
   chat: { only: ["listCodexPlugins", "listCodexHooks"] },
   machine_stats: { only: ["get", "getMemoryPressure", "listMemoryHogs", "stopProcessGroup"] },
   keep_awake: { only: ["getSnapshot", "setLevel", "migrateLegacyPreference", "fixSystemSleep"] },
   android_emulator: { only: ANDROID_MACHINE_ACTIONS },
   passwords: { only: PASSWORDS_PAGE_ACTIONS },
   mac_apps: { only: MAC_APPS_MACHINE_ACTIONS },
+  github: { only: GITHUB_SIGN_IN_ACTIONS },
 };
 
 /**
  * The domains of the machine route that came after its first version, by the
  * name a brain lists them under (`machineScopeDomains` in its capabilities).
  * A brain that answers the machine route but lists none of them answers only
- * the first version's: its Keep awake, Android devices, Passwords and Mac apps
- * still say to update ADE there.
+ * the first version's: its Keep awake, Android devices, Passwords, Mac apps and
+ * GitHub sign-in still say to update ADE there.
  */
-export const MACHINE_SCOPE_LATER_DOMAINS = ["keep_awake", "android_emulator", "passwords", "mac_apps"] as const;
+export const MACHINE_SCOPE_LATER_DOMAINS = ["keep_awake", "android_emulator", "passwords", "mac_apps", "github"] as const;
 export type MachineScopeLaterDomain = (typeof MACHINE_SCOPE_LATER_DOMAINS)[number];
 
 /**

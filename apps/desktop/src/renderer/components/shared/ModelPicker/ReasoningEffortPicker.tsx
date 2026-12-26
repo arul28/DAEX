@@ -60,6 +60,8 @@ export type ReasoningEffortPickerProps = {
    * the bound machine's. Omitted means the bound machine.
    */
   catalogScopeKey?: string;
+  /** Prefer saved account descriptors over cached pre-sleep runtime descriptors. */
+  preferAccount?: boolean;
   /**
    * Bumped by the owner when that catalog arrives. The picker is memoized and
    * resolves its model once, so without this a model the catalog alone
@@ -313,6 +315,7 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   className,
   triggerClassName,
   catalogScopeKey,
+  preferAccount = false,
   catalogRevision = 0,
   messageActions,
   daybreak,
@@ -344,9 +347,9 @@ export const ReasoningEffortPicker = memo(function ReasoningEffortPicker({
   }, []);
 
   const descriptor = useMemo<ModelDescriptor | undefined>(
-    () => resolveModelDescriptorWithRuntimeCatalog(modelId, catalogScopeKey),
+    () => resolveModelDescriptorWithRuntimeCatalog(modelId, catalogScopeKey, preferAccount),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- the revision is the catalog's arrival
-    [catalogScopeKey, catalogRevision, modelId],
+    [catalogScopeKey, catalogRevision, modelId, preferAccount],
   );
 
   const tiers = useMemo(() => {

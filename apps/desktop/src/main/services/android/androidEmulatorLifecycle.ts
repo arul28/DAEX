@@ -6,7 +6,6 @@ import type {
   AndroidEmulatorEvent,
   AndroidLaneDevice,
   AndroidLaneDeviceStatus,
-  AndroidSdkStatus,
 } from "../../../shared/types/androidEmulator";
 import { androidAvdDisplayName } from "../../../shared/androidDevicePresentation";
 import { androidLowDiskSentence } from "../../../shared/androidDisk";
@@ -118,7 +117,7 @@ export type AndroidEmulatorLifecycleContext = {
   runningFor: (avdName: string) => AndroidDiscoveredEmulator | null;
   ownsEmulator: (emulator: AndroidDiscoveredEmulator) => boolean;
   requireSdk: (needs: { emulator: boolean }) => Promise<ReadyAndroidSdk>;
-  laneStatus: (laneId: string, sdk?: AndroidSdkStatus | null) => Promise<AndroidLaneDeviceStatus>;
+  laneStatus: (laneId: string) => Promise<AndroidLaneDeviceStatus>;
   emitDeviceState: (laneId: string) => Promise<AndroidLaneDeviceStatus>;
   stopLaneStream: (state: LaneState) => Promise<void>;
   isDisposed: () => boolean;
@@ -600,7 +599,7 @@ export function createAndroidEmulatorLifecycle(ctx: AndroidEmulatorLifecycleCont
     const avd = requireBootableAvd(ready, device.avdName, `The lane's AVD ${device.avdName} is no longer on this machine.`);
     // Already running (a start from before a brain restart, or the user's own
     // emulator for an attached AVD): use it as it is.
-    if (runningFor(device.avdName)) return ctx.laneStatus(laneId, ready.sdk);
+    if (runningFor(device.avdName)) return ctx.laneStatus(laneId);
     const { launch } = await reserveAndBoot(state, laneHooks(state, device), ready, avd, options);
     ctx.onBooted(laneId, { serial: launch.serial, adbPath: ready.adbPath });
     crashWatch.ensure(laneId, { serial: launch.serial, adbPath: ready.adbPath });

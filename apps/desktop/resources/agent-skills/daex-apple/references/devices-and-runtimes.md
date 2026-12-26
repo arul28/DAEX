@@ -1,5 +1,7 @@
 # Devices and runtimes
 
+For a foldable, pass `--device-type "iPhone Duo"` when creating the device. A lane name never selects the model.
+
 ## Extra devices
 
 - Need a second model too (an iPad beside an iPhone Duo)? Give the lane an
@@ -17,9 +19,9 @@
   The lane's own device, its stream and its session are not touched. To make
   an extra the lane's own device (say it already has the build and the
   sign-in), run `device-promote --device <udid|name>`. The old lane device becomes an extra,
-  so nothing installed on it is lost. It is refused while the lane device is
-  streaming, recording, running tests or held by another chat: stop that
-  first.
+  so nothing installed on it is lost. It ends the live view and this chat's
+  automatic recording itself. It is refused while tests, a build, another
+  recording or another chat use the lane device: the error says what ends each.
 
 ## The lane's device: runtimes
 

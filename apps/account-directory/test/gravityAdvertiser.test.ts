@@ -156,6 +156,14 @@ describe("Gravity advertiser conversions", () => {
     expect(d1.rows("select user_id, organic from ad_attributions")).toEqual([{ user_id: USER, organic: 1 }]);
   });
 
+  it("reports a one-step sign-up without an address, since the one Clerk saw is this Worker's", async () => {
+    const body = signup(kept());
+    expect((await handleSignupAnalyticsRequest(delivery({ ...body, data: { ...body.data, external_accounts: [], private_metadata: { daex_signup_method: "github" } } }), env)).status).toBe(200);
+    const [event] = (sent[0] as { data: Array<Record<string, unknown>> }).data;
+    expect(event?.user_data).toMatchObject(CLICK);
+    expect(Object.keys(event?.user_data as object).filter((key) => key.startsWith("client_"))).toEqual([]);
+  });
+
   it("reports only the first paid plan, never after ads are turned off, and retries inside the dedupe window with the same event", async () => {
     gateway = () => new Response("busy", { status: 429, headers: { "retry-after": "120" } });
     await handleSignupAnalyticsRequest(delivery(signup(kept())), env);

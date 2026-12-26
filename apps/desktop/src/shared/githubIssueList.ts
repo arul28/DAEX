@@ -9,8 +9,8 @@ import type { GitHubIssueLike } from "./laneGitHubIssue";
  * issues at all. One page of up to 100 costs one GraphQL point. Single issues
  * and their comments stay on REST, where ETags make repeat reads free.
  *
- * Both GitHub services (desktop and the headless runtime) share this query and
- * the mapping back to the REST shape the renderer already reads.
+ * This file has the query and the mapping back to the REST shape the renderer
+ * already reads.
  */
 
 export type GitHubIssueListState = "open" | "closed" | "all";

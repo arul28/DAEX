@@ -214,7 +214,8 @@ extension AccessibilityBridge {
 
     /// One hit-test at a screen point, as `WindowPlacement` reads it: the
     /// element's own (window-relative) frame and its window context.
-    private func placementHitTest(token: String, displayId: UInt32) -> (CGPoint) -> WindowPlacement.Hit? {
+    private func placementHitTest(token: String, displayId: UInt32, toProbe: @escaping (CGPoint) -> CGPoint,
+                                  systemFrame: @escaping (CGRect) -> CGRect) -> (CGPoint) -> WindowPlacement.Hit? {
         guard let translator,
               let pointIMP = translator.method(for: NSSelectorFromString("objectAtPoint:displayId:bridgeDelegateToken:")),
               let macIMP = translator.method(for: NSSelectorFromString("macPlatformElementFromTranslation:")) else {
@@ -228,7 +229,7 @@ extension AccessibilityBridge {
         let toMacElement = unsafeBitCast(macIMP, to: MacFunc.self)
         let turn = currentTurn
         return { [weak self] point in
-            let probe = turn?.toFrame(point) ?? point
+            let probe = turn?.toFrame(point) ?? toProbe(point)
             guard let self,
                   let translation = objectAtPoint(translator, pointSel, probe, displayId, token as NSString) as? NSObject else {
                 return nil
@@ -244,7 +245,7 @@ extension AccessibilityBridge {
             }
             // SpringBoard's chrome is told by its identifier, label and value.
             return WindowPlacement.Hit(
-                frame: turn?.toScreen(frame) ?? frame,
+                frame: systemFrame(frame),
                 context: Self.contextId(of: element),
                 system: true,
                 identifier: self.stringValue(element, key: "accessibilityIdentifier"),
@@ -264,22 +265,22 @@ extension AccessibilityBridge {
         allowSearch: Bool
     ) -> WindowPlacement {
         let rootFrame = (rootElement as? NSAccessibilityElement)?.accessibilityFrame() ?? .zero
-        // A foldable's turned panel keeps its own probe space and is never
-        // placed; a rigid device's turn is handled by `currentTurn`.
-        let foldableTurn = displayOrientation?.replacingOccurrences(of: "_", with: "-")
-        let turned = currentTurn == nil && foldableTurn != nil && foldableTurn != "portrait"
-        let screen = currentTurn?.screen ?? displaySize.map { display -> CGSize in
-            let landscape = rootFrame.width > display.width + 1 || rootFrame.height > display.height + 1
-            return landscape ? CGSize(width: display.height, height: display.width) : display
-        }
+        let foldable = displayId != 0 || displayOrientation != nil
+        let screen = currentTurn?.screen ?? displaySize
+        let toProbe = Self.panelProbe(orientation: displayOrientation, screen: screen, fallback: rootFrame)
+        let turn = currentTurn
+        let panelFrame = Self.panelSystemFrame(orientation: displayOrientation, screen: screen, fallback: rootFrame)
+        let systemFrame: (CGRect) -> CGRect = { turn?.toScreen($0) ?? panelFrame($0) }
         return WindowPlacement(
             udid: udid,
-            enabled: WindowPlacement.needed(rootFrame: rootFrame, screen: screen, turned: turned),
+            enabled: WindowPlacement.needed(rootFrame: rootFrame, screen: screen),
             rootFrame: rootFrame,
             screen: screen,
             appLabel: stringValue(rootElement, key: "accessibilityLabel"),
             allowSearch: allowSearch,
-            hitTest: placementHitTest(token: token, displayId: displayId)
+            foldable: foldable,
+            systemFrame: systemFrame,
+            hitTest: placementHitTest(token: token, displayId: displayId, toProbe: toProbe, systemFrame: systemFrame)
         )
     }
 
@@ -347,7 +348,7 @@ extension AccessibilityBridge {
         let rootElement = try frontmostRoot(device: device, token: token, displayId: displayId)
         let bounds = (rootElement as? NSAccessibilityElement)?.accessibilityFrame() ?? .zero
         let point = CGPoint(x: x, y: y)
-        let probe = screenTurn?.toFrame(point) ?? Self.frameToProbe(orientation: displayOrientation, bounds: bounds)(point)
+        let probe = screenTurn?.toFrame(point) ?? Self.panelProbe(orientation: displayOrientation, screen: displaySize, fallback: bounds)(point)
 
         let pointSel = NSSelectorFromString("objectAtPoint:displayId:bridgeDelegateToken:")
         typealias PointFunc = @convention(c) (AnyObject, Selector, CGPoint, UInt32, NSString) -> AnyObject?
@@ -388,7 +389,7 @@ extension AccessibilityBridge {
             truncatedBy: &truncatedBy,
             depth: 0,
             placement: placement,
-            seed: screenTurn == nil ? probe : point
+            seed: screenTurn == nil && !placement.enabled ? probe : point
         ) else { return nil }
         return try JSONSerialization.data(withJSONObject: [Self.placeLater(serialized, placement: placement)])
     }
@@ -400,6 +401,7 @@ extension AccessibilityBridge {
     func focusedElement(
         udid: String,
         displayId: UInt32 = 0,
+        displayOrientation: String? = nil,
         displaySize: CGSize? = nil,
         screenTurn: ScreenTurn? = nil
     ) throws -> (supported: Bool, element: [String: Any]?) {
@@ -434,7 +436,7 @@ extension AccessibilityBridge {
             token: token,
             displayId: displayId,
             rootElement: rootElement,
-            displayOrientation: nil,
+            displayOrientation: displayOrientation,
             displaySize: displaySize,
             allowSearch: false
         )
@@ -449,6 +451,26 @@ extension AccessibilityBridge {
             placement: placement
         )
         return (true, serialized)
+    }
+
+    /// frameToProbe takes unturned bounds. A letterboxed app's own
+    /// dimensions cannot supply the origin for a turn of the entire panel.
+    private static func panelBounds(orientation: String?, screen: CGSize?, fallback: CGRect) -> CGRect {
+        guard let screen else { return fallback }
+        let size = orientation?.hasPrefix("landscape") == true
+            ? CGSize(width: screen.height, height: screen.width) : screen
+        return CGRect(origin: .zero, size: size)
+    }
+
+    static func panelProbe(orientation: String?, screen: CGSize?, fallback: CGRect) -> (CGPoint) -> CGPoint {
+        frameToProbe(orientation: orientation, bounds: panelBounds(orientation: orientation, screen: screen, fallback: fallback))
+    }
+
+    /// SpringBoard returns unturned panel coordinates. Only its frames need
+    /// this transform, since app elements report window-relative frames.
+    static func panelSystemFrame(orientation: String?, screen: CGSize?, fallback: CGRect) -> (CGRect) -> CGRect {
+        let bounds = panelBounds(orientation: orientation, screen: screen, fallback: fallback)
+        return ScreenTurn(orientation: orientation, frame: bounds.size).toScreen
     }
 
     /// The inverse of `probeToFrame` (ADE patch): a point in the tree's own

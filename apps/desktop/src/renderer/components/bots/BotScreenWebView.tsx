@@ -8,11 +8,9 @@ import { macDesktopWebApi } from "../chat/macDesktopWebStream";
 import { useMacDesktopWebLiveView } from "../chat/useMacDesktopWebLiveView";
 
 /**
- * A scout's own screen, live, on the hosted web client.
- *
- * The Work tab's desktop pane polls the lane's status and window list and
- * offers Start and takeover, none of which a home serves for a scout's screen
- * over sync. This is the watch half only: the web live view (one subscription
+ * A scout's own screen, live, on the hosted web client, for a home whose DAEX
+ * is too old for `bots.toolCall`. A newer home gets the chat's own pane
+ * (`BotComputerTools`). This is the watch half only: the web live view (one subscription
  * per visible tab and socket, keyed on the pin's key, dropped when the tab
  * hides or this unmounts) and the H.264 player. The pin names the home's bots
  * scope, and the web `macDesktop` namespace sends that to the home as

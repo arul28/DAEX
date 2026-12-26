@@ -70,6 +70,58 @@ const TRANSPORT_FAILURE_CODES = new Set([
 ]);
 
 const READ_CACHE_TTL_MS = 3_000;
+const MAX_LAST_SUCCESSFUL_READ_ENTRIES = 500;
+const MAX_LAST_SUCCESSFUL_READ_BYTES = 4 * 1024 * 1024;
+const ESTIMATE_MAX_DEPTH = 24;
+
+type RetainedReadEntry = {
+  value: unknown;
+  bytes: number;
+};
+
+/**
+ * Fast bounded memory estimator for retained reconnect-fallback payloads.
+ * Short-circuits as soon as `limit` is exceeded so huge responses cost O(1)
+ * work to reject from `lastSuccessfulReads`.
+ */
+function estimateRetainedBytes(value: unknown, limit: number, depth = 0): number {
+  if (value === null || value === undefined) return 4;
+  switch (typeof value) {
+    case "boolean":
+    case "number":
+      return 8;
+    case "string":
+      return 32 + value.length * 2;
+    case "bigint":
+      return 32;
+    case "object": {
+      if (depth >= ESTIMATE_MAX_DEPTH) return 64;
+      if (ArrayBuffer.isView(value)) return 32 + value.byteLength;
+      if (value instanceof ArrayBuffer) return 32 + value.byteLength;
+      if (Array.isArray(value)) {
+        let total = 32 + value.length * 8;
+        if (total > limit) return total;
+        for (let i = 0; i < value.length; i += 1) {
+          total += estimateRetainedBytes(value[i], limit - total, depth + 1);
+          if (total > limit) return total;
+        }
+        return total;
+      }
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record);
+      let total = 48 + keys.length * 16;
+      if (total > limit) return total;
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i]!;
+        total += k.length * 2 + estimateRetainedBytes(record[k], limit - total, depth + 1);
+        if (total > limit) return total;
+      }
+      return total;
+    }
+    default:
+      return 16;
+  }
+}
 
 /**
  * Raised when a mutation names an action the connected ADE runtime does not
@@ -87,9 +139,25 @@ export class UnsupportedRemoteCommandError extends Error {
   }
 }
 
+export function isUnsupportedRemoteCommandError(error: unknown): error is UnsupportedRemoteCommandError {
+  if (error instanceof UnsupportedRemoteCommandError) return true;
+  if (!error || typeof error !== "object") return false;
+  const record = error as { name?: unknown; code?: unknown };
+  return record.name === "UnsupportedRemoteCommandError" || record.code === "unsupported_action";
+}
+
+/** User-facing version-skew copy that never leaks raw internal RPC action names. */
+export function formatUnsupportedRemoteCommandMessage(machineName?: string | null): string {
+  const trimmed = machineName?.trim();
+  return trimmed
+    ? `Update ${BRAND.NAME} on ${trimmed} to use this.`
+    : `Update ${BRAND.NAME} on that machine to use this.`;
+}
+
 export class CommandCaller {
   private readonly readCache = createCoalescingReadCache(READ_CACHE_TTL_MS);
-  private readonly lastSuccessfulReads = new Map<string, unknown>();
+  private readonly lastSuccessfulReads = new Map<string, RetainedReadEntry>();
+  private lastSuccessfulReadBytes = 0;
   // Bumped by every invalidation (a write invalidates its namespace), so a read
   // already in flight then does not store its older answer as the reconnect
   // fallback.
@@ -107,16 +175,18 @@ export class CommandCaller {
     if (!actionPrefixes?.length) {
       this.readCache.clear();
       this.lastSuccessfulReads.clear();
+      this.lastSuccessfulReadBytes = 0;
       return;
     }
     this.readCache.invalidate((key) => {
       const actionStart = key.indexOf("\u0000") + 1;
       return actionPrefixes.some((prefix) => key.startsWith(prefix, actionStart));
     });
-    for (const key of this.lastSuccessfulReads.keys()) {
+    for (const [key, entry] of this.lastSuccessfulReads) {
       const actionStart = key.indexOf("\u0000") + 1;
       if (actionPrefixes.some((prefix) => key.startsWith(prefix, actionStart))) {
         this.lastSuccessfulReads.delete(key);
+        this.lastSuccessfulReadBytes -= entry.bytes;
       }
     }
   }
@@ -250,8 +320,9 @@ export class CommandCaller {
       // An authoritative read rejects too: neither the last read nor the fallback is the host's answer.
       if (options.authoritative) throw error;
       if (isTransportFailure(error)) {
-        if (this.lastSuccessfulReads.has(readKey)) {
-          return this.lastSuccessfulReads.get(readKey) as T;
+        const retained = this.lastSuccessfulReads.get(readKey);
+        if (retained) {
+          return retained.value as T;
         }
         // Without prior data, an empty fallback would turn a transient
         // reconnect into a false empty state. Let the mounted surface retain
@@ -272,12 +343,24 @@ export class CommandCaller {
   }
 
   private rememberSuccessfulRead(key: string, value: unknown): void {
-    this.lastSuccessfulReads.delete(key);
-    this.lastSuccessfulReads.set(key, value);
-    while (this.lastSuccessfulReads.size > 500) {
-      const oldest = this.lastSuccessfulReads.keys().next().value as string | undefined;
+    const existing = this.lastSuccessfulReads.get(key);
+    if (existing) {
+      this.lastSuccessfulReads.delete(key);
+      this.lastSuccessfulReadBytes -= existing.bytes;
+    }
+    const bytes = key.length * 2 + estimateRetainedBytes(value, MAX_LAST_SUCCESSFUL_READ_BYTES);
+    // Never evict the entire fallback cache for a single oversized payload.
+    if (bytes > MAX_LAST_SUCCESSFUL_READ_BYTES) return;
+    this.lastSuccessfulReads.set(key, { value, bytes });
+    this.lastSuccessfulReadBytes += bytes;
+    while (
+      this.lastSuccessfulReads.size > MAX_LAST_SUCCESSFUL_READ_ENTRIES
+      || this.lastSuccessfulReadBytes > MAX_LAST_SUCCESSFUL_READ_BYTES
+    ) {
+      const oldest = this.lastSuccessfulReads.entries().next().value as [string, RetainedReadEntry] | undefined;
       if (!oldest) break;
-      this.lastSuccessfulReads.delete(oldest);
+      this.lastSuccessfulReads.delete(oldest[0]);
+      this.lastSuccessfulReadBytes -= oldest[1].bytes;
     }
   }
 }

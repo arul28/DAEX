@@ -23,6 +23,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { slimDevNodeModules } from "./slim-dev-node-modules.mjs";
+
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const APPS = ["ade-cli", "desktop", "web"];
@@ -65,6 +67,18 @@ for (const target of targets) {
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`[install:apps] ${target.label} install failed with exit code ${result.status}`);
+  }
+}
+
+// Drops the agent CLI builds this computer cannot use (Linux x64 dev installs
+// only). The next `npm install` puts them back, so this runs each time. Never a
+// reason to fail an install, and never after one that installed nothing here or
+// installed for another platform.
+if (!passthrough.some((arg) => /^--(?:os|cpu|libc|dry-run|package-lock-only)(?:=|$)/.test(arg))) {
+  try {
+    slimDevNodeModules({ repoRoot });
+  } catch (error) {
+    console.warn(`[install:apps] warning: could not slim node_modules: ${error instanceof Error ? error.message : String(error)}`);
   }
 }
 

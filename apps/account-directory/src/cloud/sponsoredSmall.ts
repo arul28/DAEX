@@ -121,12 +121,15 @@ export async function smallUsesNoHoursToday(env: GravityEnv, account: AccountRow
 type SmallWhy = "not_free" | "unreached" | "look" | "lapsed" | "no_yes" | "pricing_v3";
 const SMALL_FREE_WHYS: ReadonlySet<SmallWhy> = new Set(["not_free", "unreached", "look"]);
 
+/** What `freeRuleCharges` reads of an account. */
+export type FreeRuleAccount = Pick<AccountRow, "plan" | "paid_plan" | "comp_plan" | "test_plan">;
+
 /**
  * Whether the Free rule may charge Small: the account is on Free and shows
  * it. A paid account acting as Free shows the rule (`smallStateOf`) but is
  * never charged for it; a Free account acting as a paid plan isn't either.
  */
-export const freeRuleCharges = (account: AccountRow): boolean => shownPlanIdOf(account) === "free" && boughtPlanIdOf(account) === "free";
+export const freeRuleCharges = (account: FreeRuleAccount): boolean => shownPlanIdOf(account) === "free" && boughtPlanIdOf(account) === "free";
 
 async function smallRule(env: GravityEnv, account: AccountRow, settings: CloudSettings | undefined, now: number, { beforeV3 = false }: { beforeV3?: boolean } = {}): Promise<SmallWhy> {
   const read = settings ?? (await readCloudSettings(env));
@@ -141,7 +144,7 @@ async function smallRule(env: GravityEnv, account: AccountRow, settings: CloudSe
 }
 
 /** SQL over `cloud_accounts a`: `freeRuleCharges`. */
-const FREE_RULE_SQL = "(a.plan != 'paid' and coalesce(a.test_plan, 'free') not in ('plus', 'pro', 'max'))";
+const FREE_RULE_SQL = "(a.plan != 'paid' and coalesce(a.comp_plan, '') not in ('plus', 'pro', 'max') and coalesce(a.test_plan, 'free') not in ('plus', 'pro', 'max'))";
 /** SQL over `cloud_accounts a`, binding the ad switch's mode twice: the switch reaches the account (`switchReaches`). */
 const SWITCH_REACHES_SQL = "(? = 'all' or (? = 'testers' and exists (select 1 from cloud_sponsored_testers t where t.user_id = a.user_id)))";
 /** SQL over a `cloud_computers` alias, binding `SMALL_SHAPE`'s cpu and memory: a Small computer. */

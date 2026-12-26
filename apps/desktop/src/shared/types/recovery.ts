@@ -15,7 +15,7 @@ export const ADE_RECOVERY_ERROR_CODES = [
   "project_data_missing",
   /** The open database was moved or replaced while ADE was using it. */
   "db_path_changed",
-  /** The project's folder holds ADE's data, but its `.git` folder is gone, so it is no longer a Git repository. */
+  /** The project's folder holds ADE's data, but it has no `.git` folder (moved, deleted, or never there). */
   "project_not_git_repository",
   /**
    * The project's database would not open for a reason no bucket above names;
@@ -269,8 +269,8 @@ export const RECOVERY_COPY: Record<RecoveryState, {
     canAutoRepair: false,
   },
   not_git_repository: {
-    headline: "This project's folder is no longer a Git repository",
-    body: `${BRAND.NAME} can't find the .git folder in it, so it can't show lanes or changes. ${BRAND.NAME} didn't change your files.`,
+    headline: "This project's folder has no Git repository",
+    body: `${BRAND.NAME} can't find a .git folder in it, so it can't show lanes or changes. ${BRAND.NAME} didn't change your files.`,
     canAutoRepair: false,
     steps: [
       `If you moved or deleted the .git folder, put it back. ${BRAND.NAME} opens the project when it's back.`,

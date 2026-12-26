@@ -95,7 +95,7 @@ describe("runtime pidfile", () => {
       pid: 1,
       socketPath: "/tmp/x.sock",
       parentPid: 2,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     await removeRuntimePidfile(home);
     expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
@@ -122,7 +122,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -145,7 +145,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     let alive = true;
     const kill = vi.fn((_pid: number, signal: NodeJS.Signals) => {
@@ -174,7 +174,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -197,7 +197,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/other.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -222,7 +222,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn(() => {
       throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
@@ -244,13 +244,13 @@ describe("reclaimStaleRuntime", () => {
     expect(kill).not.toHaveBeenCalledWith(4242, "SIGKILL");
   });
 
-  it("refuses to act on a pidfile naming this very process", async () => {
+  it("clears a pidfile naming this very process: its runtime was a child, so it is gone", async () => {
     const home = makeHome();
     await writeRuntimePidfile(home, {
       pid: process.pid,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -261,8 +261,11 @@ describe("reclaimStaleRuntime", () => {
       sleep: noSleep,
       processStartedAt: recentStart,
     });
-    expect(outcome).toMatchObject({ action: "left", pid: process.pid });
+    // A container starts the same processes each time, so it can hand the dead
+    // runtime's pid to the next host on every start.
+    expect(outcome).toMatchObject({ action: "none" });
     expect(kill).not.toHaveBeenCalled();
+    expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
   });
 
   it("clears a pidfile whose process is already gone", async () => {
@@ -271,7 +274,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -287,7 +290,10 @@ describe("reclaimStaleRuntime", () => {
     expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
   });
 
-  it("never kills a recycled pid that predates the pidfile", async () => {
+  it.each([
+    ["a day before", "2026-08-29T12:00:00.000Z"],
+    ["a day after", "2026-08-31T12:00:00.000Z"],
+  ])("never kills a recycled pid whose process started %s the pidfile", async (_when, startedAt) => {
     // THE case this corroboration exists for. Host is SIGKILLed so the pidfile
     // survives; the orphan is reaped; days later the OS hands that pid to the
     // user's editor. Endpoint matches (it is our own home), the process is
@@ -307,8 +313,7 @@ describe("reclaimStaleRuntime", () => {
       kill,
       probeEndpoint: async () => false,
       sleep: noSleep,
-      // Started a day BEFORE the pidfile was written: cannot be our runtime.
-      processStartedAt: async () => new Date("2026-08-29T12:00:00.000Z"),
+      processStartedAt: async () => new Date(startedAt),
     });
     expect(outcome).toMatchObject({ action: "left" });
     expect((outcome as { reason: string }).reason).toMatch(/recycled/);
@@ -317,7 +322,10 @@ describe("reclaimStaleRuntime", () => {
     expect(fs.existsSync(runtimePidfilePath(home))).toBe(false);
   });
 
-  it("declines to kill when the start time cannot be read at all", async () => {
+  it.each([
+    { missing: "the process start", recorded: new Date().toISOString(), started: null },
+    { missing: "the recorded start", recorded: "", started: new Date() },
+  ])("declines to kill when $missing cannot be read at all", async ({ recorded, started }) => {
     // Unverifiable is not the same as safe. A leaked runtime is recoverable;
     // killing the wrong process is not.
     const home = makeHome();
@@ -325,7 +333,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "/tmp/x.sock",
       parentPid: 7,
-      startedAt: new Date().toISOString(),
+      startedAt: recorded,
     });
     const kill = vi.fn();
     const outcome = await reclaimStaleRuntime({
@@ -335,7 +343,7 @@ describe("reclaimStaleRuntime", () => {
       kill,
       probeEndpoint: async () => false,
       sleep: noSleep,
-      processStartedAt: async () => null,
+      processStartedAt: async () => started,
     });
     expect(outcome).toMatchObject({ action: "left" });
     expect(kill).not.toHaveBeenCalled();
@@ -376,7 +384,7 @@ describe("reclaimStaleRuntime", () => {
       pid: 4242,
       socketPath: "\\\\.\\pipe\\ade-sdk-ABC",
       parentPid: 7,
-      startedAt: "",
+      startedAt: new Date().toISOString(),
     });
     const kill = vi.fn((_pid: number, _signal: NodeJS.Signals) => {});
     let alive = true;

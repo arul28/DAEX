@@ -1,4 +1,4 @@
-import { EnvelopeSink, isRecord, maybeParseJson, str, textOf, type JsonlConverter } from "./common";
+import { EnvelopeSink, isRecord, maybeParseJson, str, textOf, toIso, type JsonRecord, type JsonlConverter } from "./common";
 
 /**
  * Grok opens every conversation with a `<user_info>` workspace-context block
@@ -16,6 +16,10 @@ export function isGrokContextBlock(text: string): boolean {
  * `assistant` (`content` string + `tool_calls [{ id, name, arguments }]`),
  * `tool_result` (`tool_call_id`, `content`), `reasoning` (`summary` texts)
  * and `system`. Rows carry no timestamps.
+ *
+ * A compaction rewrites that file, so of a compacted session this reads
+ * `updates.jsonl` instead (see `jsonlSourceFor`): the agent protocol's own log,
+ * which keeps every turn.
  */
 export const grokRecordsToEvents: JsonlConverter = (records, ctx) => {
   const sink = new EnvelopeSink(ctx.options);
@@ -23,12 +27,22 @@ export const grokRecordsToEvents: JsonlConverter = (records, ctx) => {
   records.forEach((record, index) => {
     if (!isRecord(record)) return;
     const key = `grok:${ctx.lineKeys[index] ?? index}`;
+    if (isRecord(record.params)) {
+      if (isRecord(record.params.update)) {
+        grokUpdateToEvents(record.params.update, sink, toolNames, key, toIso(record.timestamp, ctx.fallbackMs(index)));
+      }
+      return;
+    }
     const timestamp = new Date(ctx.fallbackMs(index)).toISOString();
     switch (str(record.type)) {
       case "user": {
-        if (record.synthetic_reason != null) return;
         const text = textOf(record.content);
         if (isGrokContextBlock(text)) return;
+        if (record.synthetic_reason === "compaction_meta") {
+          sink.compaction(timestamp, key, { id: key, summary: text });
+          return;
+        }
+        if (record.synthetic_reason != null) return;
         sink.user(text, timestamp, key);
         return;
       }
@@ -58,5 +72,59 @@ export const grokRecordsToEvents: JsonlConverter = (records, ctx) => {
       default:
     }
   });
-  return sink.out;
+  return sink.out.filter(({ event }) => (event.type !== "text" && event.type !== "reasoning") || event.text.trim());
 };
+
+/** One `session/update` row of `updates.jsonl`. Its text rows are pieces of one message. */
+function grokUpdateToEvents(
+  update: JsonRecord,
+  sink: EnvelopeSink,
+  toolNames: Map<string, string>,
+  key: string,
+  timestamp: string,
+): void {
+  const piece = (type: "text" | "reasoning"): void => {
+    const text = textOf(update.content);
+    const last = sink.out.at(-1)?.event;
+    if (last?.type === type) last.text += text;
+    // Past the sink's own check for blank text: the first piece can be the indent of what follows.
+    else if (text) sink.push({ type, text, itemId: `${key}:${type}` }, timestamp, `${key}:${type}`);
+  };
+  const itemId = str(update.toolCallId) ?? `${key}:tool`;
+  switch (str(update.sessionUpdate)) {
+    case "user_message_chunk": {
+      const text = textOf(update.content);
+      if (!isGrokContextBlock(text)) sink.user(text, timestamp, key);
+      return;
+    }
+    case "agent_message_chunk":
+      piece("text");
+      return;
+    case "agent_thought_chunk":
+      piece("reasoning");
+      return;
+    case "tool_call": {
+      const name = str(update.title) ?? "tool";
+      toolNames.set(itemId, name);
+      sink.toolCall(name, update.rawInput ?? {}, timestamp, itemId);
+      return;
+    }
+    case "tool_call_update": {
+      const failed = update.status === "failed";
+      if (!failed && update.status !== "completed") return;
+      const blocks = Array.isArray(update.content) ? update.content : [];
+      const text = textOf(blocks.map((block) => (isRecord(block) ? block.content : null)));
+      sink.toolResult(toolNames.get(itemId) ?? "tool", text || (update.rawOutput ?? ""), timestamp, itemId, failed);
+      return;
+    }
+    case "auto_compact_completed":
+      sink.compaction(timestamp, key, {
+        id: key,
+        preTokens: update.tokens_before,
+        postTokens: update.tokens_after,
+        summary: update.summary_preview,
+      });
+      return;
+    default:
+  }
+}

@@ -4,29 +4,29 @@
 import {
   type AccountMappingRow,
   awaitAllBackgroundTasks,
-  claimPeriodicRun,
-  constantTimeEqual,
   contentLengthExceedsLimit,
   type CursorRow,
-  DEFAULT_RETENTION_DAYS,
   encoder,
   isRecord,
   json,
+  pageStartSql,
   parseLimit,
   parseSequenceCursor,
   readBodyWithinLimit,
+  readPageAfter,
   readString,
   type RelayEnv,
   requireWebSocketUpgrade,
   runAfterResponse,
-  sha256Hex,
   text,
-  toHex,
 } from "./shared";
+import { constantTimeEqual, sha256Hex, toHex } from "../../worker-common/src/crypto";
 import { authenticateAccount, linearGraphqlUrl, readAuthorizationHeader, verifyLinearViewerOrganization } from "./auth";
 import { notifyLinearTopic, postLinearAgentAcknowledgement } from "./linearAgentCore";
 import { linearAgentMemberAccountMatches, routeLinearAgentSessionEvent, subscribeLinearTopic } from "./linearAgent";
 import { linearEventFacts, wakeCloudComputersForTopics } from "./cloudEventWakes";
+import { pruneEventsAfterDelivery } from "./eventRetention";
+import { linearWebReturnPage } from "../../desktop/src/shared/linearWebSignIn";
 
 type LinearEventRow = {
   event_seq: number;
@@ -209,7 +209,8 @@ export async function handleLinearOrganizationRegister(request: Request, env: Re
 
 /**
  * Bounces Linear's OAuth redirect (an https URL Linear accepts) to the ADE app's
- * custom scheme so `ASWebAuthenticationSession` can capture it. Stateless: the
+ * custom scheme so `ASWebAuthenticationSession` can capture it, or to DAEX Web's
+ * own page when the computer marked the `state` as a web sign-in. Stateless: the
  * PKCE `state` is validated on the desktop, never here. The authorization `code`
  * is PKCE-bound and useless in transit, but MUST NOT be logged regardless.
  */
@@ -225,28 +226,19 @@ export function handleLinearOAuthCallback(request: Request): Response {
   } else {
     callback.set("code", params.get("code") ?? "");
   }
-  callback.set("state", params.get("state") ?? "");
+  const state = params.get("state") ?? "";
+  callback.set("state", state);
   // URLSearchParams serializes spaces as "+", but the iOS callback parser reads
   // the custom-scheme URL with URLComponents, which does NOT turn "+" back into
   // a space — so an error like "User declined" would render as "User+declined".
   // Emit %20 for spaces to keep Linear's user-facing error text readable.
   const query = callback.toString().replace(/\+/g, "%20");
+  // In the fragment, the code reaches no server and no referrer.
+  const webPage = linearWebReturnPage(state);
   return new Response(null, {
     status: 302,
-    headers: { location: `ade://linear-oauth?${query}` },
+    headers: { location: webPage ? `${webPage}#${query}` : `ade://linear-oauth?${query}` },
   });
-}
-
-async function pruneOldLinearEvents(env: RelayEnv): Promise<void> {
-  // Retention is measured in days; sweeping on every webhook only adds reads.
-  if (!claimPeriodicRun(env.DB, "prune-linear-events", 10 * 60 * 1000)) return;
-  const days = Number(env.EVENT_RETENTION_DAYS ?? DEFAULT_RETENTION_DAYS);
-  const retentionDays = Number.isFinite(days) ? Math.max(1, Math.trunc(days)) : DEFAULT_RETENTION_DAYS;
-  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB
-    .prepare("delete from linear_events where received_at < ?")
-    .bind(cutoff)
-    .run();
 }
 
 export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?: ExecutionContext): Promise<Response> {
@@ -371,7 +363,7 @@ export async function handleLinearWebhook(request: Request, env: RelayEnv, ctx?:
   await runAfterResponse(ctx, async () => {
     const tasks: Promise<unknown>[] = [
       notifyLinearTopic(env, `linear-org:${organizationId}`, { t: "linear_delivery", orgId: organizationId }),
-      pruneOldLinearEvents(env),
+      pruneEventsAfterDelivery(env, "linear_events"),
     ];
     if (agentRoute?.routed) {
       tasks.push(notifyLinearTopic(env, `linear-account:${agentRoute.accountId}`, { t: "linear_delivery" }));
@@ -497,7 +489,7 @@ export async function handleListLinearEvents(
 
   const url = new URL(request.url);
   const limit = parseLimit(url);
-  const after = url.searchParams.get("after")?.trim() || "";
+  let after = url.searchParams.get("after")?.trim() || "";
   const accountPredicate = accountId
     ? (routedOnly ? " and routed_account_id = ?" : " and account_id = ?")
     : "";
@@ -512,16 +504,15 @@ export async function handleListLinearEvents(
       // than `limit` would advance the cursor past rows it never returned,
       // silently dropping them. Ascending pages + max-seq cursor drain the
       // backlog without gaps.
-      rows = (await env.DB
+      ({ rows, after } = await readPageAfter<LinearEventRow>(env.DB, "linear_events", sequenceCursor, env.DB
         .prepare(`
           select rowid as event_seq, event_id, event_type, action, received_at, body, routed_account_id
             from linear_events
-           where org_id = ?${accountPredicate} and rowid > ?
+           where org_id = ?${accountPredicate} and rowid > ${pageStartSql("linear_events")}
            order by rowid asc
            limit ?
         `)
-        .bind(organizationId, ...accountBinding, sequenceCursor, limit)
-        .all<LinearEventRow>()).results ?? [];
+        .bind(organizationId, ...accountBinding, sequenceCursor, sequenceCursor, limit)));
     } else {
       const cursor = await env.DB
         .prepare(`select rowid as event_seq, event_id from linear_events where org_id = ?${accountPredicate} and event_id = ? limit 1`)

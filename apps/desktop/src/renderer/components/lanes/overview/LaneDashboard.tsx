@@ -222,8 +222,8 @@ function LaneDashboardOnMachine({
     () => laneHistorySessionsFrom(laneId, laneSessions.chats, laneSessions.terminals),
     [laneId, laneSessions.chats, laneSessions.terminals],
   );
-  // A subagent's wake can turn overdue with no new rows, so the row labels
-  // follow a clock that ticks at stall and wake deadlines.
+  // Status deadlines (stall, wake, stale) can elapse with no new rows, so the
+  // row labels follow a clock that ticks at those deadlines.
   // Parked: no deadline timer; the clock starts again when the page shows.
   const chatClockMs = useTurnStallClock(active ? laneSessions.terminals : NO_TERMINALS);
   const chatRows = useMemo(

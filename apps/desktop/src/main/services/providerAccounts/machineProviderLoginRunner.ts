@@ -26,11 +26,12 @@ export function getMachineProviderLoginRunner(): ProviderLoginRunner {
       if (instance.provider === "codex" && exitCode === 0 && store.get(instance.id)?.loginBroken) {
         reportProviderAccountAuthRestored("codex", instance.id);
       }
-      const verified = store.get(instance.id);
-      // A new login may be another account: every cached answer about this
-      // provider's sign-in is stale now.
-      if (verified?.signedIn) noteProviderLoginChanged(instance.provider);
-      return verified;
+      return store.get(instance.id);
+    },
+    // A new login may be another account: drop cached answers and schedule idle
+    // runtime restarts only once the runner actually accepts the sign-in.
+    onSucceeded: (verified) => {
+      noteProviderLoginChanged(verified.provider, { restart: { instanceIds: [verified.id] } });
     },
   });
   // A sign-in still open when the process ends would leave its CLI running.

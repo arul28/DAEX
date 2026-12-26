@@ -52,9 +52,10 @@ enum BotsPreviewData {
     let studioHome: [String: Any] = ["kind": "machine", "deviceId": "dev-studio", "name": "Studio Mac", "chosenAt": iso(minutesAgo: 9_000)]
     let airHome: [String: Any] = ["kind": "machine", "deviceId": "dev-air", "name": "MacBook Air", "chosenAt": iso(minutesAgo: 9_000)]
     let cloudHome: [String: Any] = ["kind": "cloud", "instanceId": NSNull(), "deviceId": NSNull(), "machineKey": NSNull(), "chosenAt": iso(minutesAgo: 9_000)]
+    let madeHome: [String: Any] = ["kind": "cloud", "instanceId": "scout-box", "deviceId": "dev-scout", "machineKey": "mk-scout", "chosenAt": iso(minutesAgo: 9_000)]
     return [
       Spec(id: ctoId, kind: "cto", name: "Nova", animal: .owl, color: .indigo, home: studioHome, project: "ADE", seq: 12, read: 12, working: true, minutesAgo: 3, activity: "Started a lane for the login fix"),
-      Spec(id: releaseId, kind: "bot", name: "Release Scout", animal: .fox, color: .orange, skin: .hue180, home: cloudHome, project: "ADE", seq: 4, read: 3, needsYou: true, minutesAgo: 14),
+      Spec(id: releaseId, kind: "bot", name: "Release Scout", animal: .fox, color: .orange, skin: .hue180, home: computerMade ? madeHome : cloudHome, project: "ADE", seq: 4, read: 3, needsYou: true, minutesAgo: 14),
       Spec(id: docsId, kind: "bot", name: "Docs Scout", animal: .koala, color: .teal, home: airHome, project: "ADE", seq: 2, read: 2, minutesAgo: 180),
       Spec(id: triageId, kind: "bot", name: "Triage Scout", animal: .frog, color: .emerald, skin: .hue240, home: cloudHome, project: nil, seq: 9, read: 6, minutesAgo: 22),
       Spec(id: depsId, kind: "bot", name: "Deps Scout", animal: .bear, color: .amber, home: studioHome, project: "ADE", seq: 5, read: 2, muted: true, minutesAgo: 60),
@@ -108,7 +109,20 @@ enum BotsPreviewData {
   }
 
   static func loadStore() {
+    CloudPreviews.seedPaidAccount()
+    SyncMenuSafePublisher.shared.service.cloudComputersKnown = true
     BotsStore.shared.loadFixtureRows(rows, homes: homes)
+  }
+
+  /// `-scoutComputerMade`: Release Scout's cloud computer exists, so its page
+  /// reads the size instead of offering one.
+  static let computerMade = ProcessInfo.processInfo.arguments.contains("-scoutComputerMade")
+
+  static func seedComputer() {
+    guard computerMade else { return }
+    let instance = #"{"id":"scout-box","name":"Release Scout","status":"running","pastDue":false,"type":"standard","resources":{"cpu":2,"memory":4,"disk":6},"metadata":{"ade_machine_key":"mk-scout"}}"#
+    guard let box = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(instance.utf8)) else { return }
+    SyncMenuSafePublisher.shared.service.cloudServerInstances = [box]
   }
 
   static func bot(_ id: String) -> BotSummary {
@@ -192,9 +206,28 @@ enum BotsPreviewData {
     ]
   }
 
+  /// `-adePreviewScreen bot-settings-texting -scoutTexts <off|pending|problem|on|other>`; `scout-texting-card` and `bot-profile-activity` take the same
+  /// (`-scoutTextsHome` shows the settings home instead of the page).
+  static var texts: ScoutTexts { texts(UserDefaults.standard.string(forKey: "scoutTexts")) }
+
+  static func texts(_ kind: String?) -> ScoutTexts {
+    let line = ScoutTexts.Line(botId: releaseId, number: "+14155550142", phoneLast4: "0199", link: URL(string: "sms:+14155550142"))
+    switch kind {
+    case "problem":
+      var refused = line
+      refused.problem = .wrongSender
+      return .pending(refused)
+    case "pending": return .pending(line)
+    case "on": return .on(line)
+    case "other": return .on(.init(botId: docsId, number: line.number, phoneLast4: line.phoneLast4, link: line.link))
+    default: return .off(nil)
+    }
+  }
+
   static func model(_ id: String) -> BotPageModel {
     let model = BotPageModel(botId: id)
     model.isFixture = true
+    if UserDefaults.standard.string(forKey: "scoutTexts") != nil { model.texting.texts = texts }
     model.identity = CtoPreviewData.snapshot.identity
     model.memory = CtoPreviewData.memory
     model.routines = CtoPreviewData.routines
@@ -210,7 +243,7 @@ enum BotsPreviewData {
       screen: BotComputerScreen(
         ownerId: id,
         ownerKind: "bot",
-        projectId: "daex-bots-scope",
+        projectId: SyncService.botsScopeProjectId,
         product: "Linux Desktop",
         width: 1600,
         height: 1000,
@@ -221,7 +254,8 @@ enum BotsPreviewData {
         ],
         streaming: false,
         recording: false
-      )
+      ),
+      owner: BotToolSeat(ownerId: id, ownerKind: "bot", projectId: SyncService.botsScopeProjectId)
     )
     model.outputs = BotOutputs(
       prs: [
@@ -287,13 +321,15 @@ struct NewBotPreviewScreen: View {
   var lookOpen = false
 
   var body: some View {
-    NewBotSheet(store: BotsStore.shared, onMade: { _ in }, fixtureHomes: BotsPreviewData.homeChoices, fixtureProjects: BotsPreviewData.projectChoices, fixtureLookOpen: lookOpen)
+    NewBotSheet(store: BotsStore.shared, onMade: { _ in }, fixtureHomes: BotsPreviewData.homeChoices, fixtureProjects: BotsPreviewData.projectChoices, fixtureLookOpen: lookOpen,
+                // `-scoutHomeCloud`: opens with DAEX Cloud picked, so its size row shows.
+                fixtureWhereId: ProcessInfo.processInfo.arguments.contains("-scoutHomeCloud") ? "cloud" : nil)
       .onAppear { BotsPreviewData.loadStore() }
   }
 }
 
 struct BotScreenPreviewScreen: View {
-  enum Variant { case chat, ask, offline, firstMessage, profileComputer, profileComputerResting, profileApps, profileActivity }
+  enum Variant { case chat, ask, offline, firstMessage, starting, startFailed, profileComputer, profileComputerResting, profileApps, profileActivity }
   let variant: Variant
   @StateObject private var live: CtoLiveModel
 
@@ -313,19 +349,26 @@ struct BotScreenPreviewScreen: View {
 
   static func chatFixture(_ id: String, live: CtoLiveModel, asks: Bool = false) -> BotScreenFixture {
     let bot = BotsPreviewData.bot(id)
+    // `-adePreviewScreen bot-screen -scoutTextWake`: a text wakes its resting computer.
+    let waking = ProcessInfo.processInfo.arguments.contains("-scoutTextWake")
     var view = workPreviewChatSessionView(
       transcript: asks ? BotsPreviewData.askTranscript : BotsPreviewData.transcript,
       isStreaming: false,
       ctoLive: live,
       artifacts: WorkProofPreviewData.artifacts,
-      artifactContent: WorkProofPreviewData.content
+      artifactContent: WorkProofPreviewData.content,
+      isLive: !waking
     )
     view.compactComposer = true
     view.liveRedirectOnlySends = true
+    if waking {
+      view.scoutTextedAt = .now.addingTimeInterval(-3)
+      view.cloudLaneState = .waking
+    }
     return BotScreenFixture(
       bot: bot,
       phase: .chat(botRegistrySummary(bot, sessionId: "fixture-scout")),
-      home: BotsPreviewData.cloudLive,
+      home: waking ? BotsPreviewData.cloudResting : BotsPreviewData.cloudLive,
       thread: AnyView(view),
       model: BotsPreviewData.model(bot.id)
     )
@@ -344,6 +387,8 @@ struct BotScreenPreviewScreen: View {
       return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.docsId), phase: .loading, home: BotsPreviewData.laptopOffline)
     case .firstMessage:
       return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.triageId), phase: .firstMessage, home: BotsPreviewData.cloudResting)
+    case .starting, .startFailed:
+      return BotScreenFixture(bot: BotsPreviewData.bot(BotsPreviewData.triageId), phase: variant == .starting ? .starting : .firstMessage, home: BotsPreviewData.cloudResting)
     }
   }
 
@@ -351,13 +396,24 @@ struct BotScreenPreviewScreen: View {
     NavigationStack {
       BotScreen(botId: fixture.bot.id, fixture: fixture)
     }
-    .onAppear { BotsPreviewData.loadStore() }
+    .onAppear {
+      BotsPreviewData.loadStore()
+      guard variant == .starting || variant == .startFailed else { return }
+      let store = BotsStore.shared
+      for (id, text) in [("first", "Look at the open issues and tell me which ones to fix first."), ("second", "Start with the ones about sign-in.")] {
+        store.holdFirstMessage(text, for: fixture.bot.id, launchId: "fixture-launch", clientSendId: id)
+      }
+      if variant == .startFailed {
+        store.noteFirstMessageFailure("\(Brand.cloudName) couldn't start the computer.", for: fixture.bot.id)
+      }
+    }
   }
 }
 
 struct BotSettingsPreviewScreen: View {
   var route: BotSettingsRoute? = nil
   var offline = false
+  var texts: ScoutTexts? = nil
   @StateObject private var model = BotsPreviewData.model(BotsPreviewData.releaseId)
 
   var body: some View {
@@ -368,12 +424,51 @@ struct BotSettingsPreviewScreen: View {
       fixture: BotScreenFixture(
         bot: BotsPreviewData.bot(id),
         phase: .loading,
-        home: offline ? BotsPreviewData.laptopOffline : BotsPreviewData.cloudLive
+        home: offline ? BotsPreviewData.laptopOffline : route == .home && !BotsPreviewData.computerMade ? BotsPreviewData.cloudResting : BotsPreviewData.cloudLive
       ),
       initialRoute: route,
       onDeleted: {}
     )
-    .onAppear { BotsPreviewData.loadStore() }
+    .onAppear {
+      BotsPreviewData.loadStore()
+      BotsPreviewData.seedComputer()
+      model.texting.texts = texts
+    }
   }
 }
+/// `-adePreviewScreen scout-texting-card -scoutTexts <off|pending|problem|on|other|flow>`:
+/// the texting setup card as the chat shows it. `flow` plays the whole setup.
+struct ScoutTextingCardPreview: View {
+  @StateObject private var texting: ScoutTextsModel = {
+    let model = ScoutTextsModel()
+    model.isFixture = true
+    model.texts = BotsPreviewData.texts
+    return model
+  }()
+
+  var body: some View {
+    let bot = BotsPreviewData.bot(BotsPreviewData.releaseId)
+    VStack {
+      Spacer()
+      WorkScoutTextingCard(
+        card: WorkScoutTextingCardModel(botId: bot.id, name: bot.name),
+        busy: false,
+        onDecline: {},
+        texting: texting,
+        fixtureLook: bot.look
+      )
+      .padding(.horizontal, 14)
+      .padding(.bottom, 24)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .task {
+      guard UserDefaults.standard.string(forKey: "scoutTexts") == "flow" else { return }
+      for (wait, kind) in [(16.0, "pending"), (5.0, "on")] {
+        try? await Task.sleep(for: .seconds(wait))
+        texting.texts = BotsPreviewData.texts(kind)
+      }
+    }
+  }
+}
+
 #endif

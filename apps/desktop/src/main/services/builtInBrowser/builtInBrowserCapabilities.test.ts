@@ -13,17 +13,15 @@ import {
   BUILT_IN_BROWSER_REDACTED_HEADER_VALUE,
   buildBuiltInBrowserHar,
   builtInBrowserUploadRoots,
-  clampBuiltInBrowserZoomFactor,
   createBuiltInBrowserNetworkLog,
   filterBuiltInBrowserConsoleLog,
   filterBuiltInBrowserNetworkLog,
-  normalizeBuiltInBrowserRecordingFps,
   normalizeBuiltInBrowserHeaders,
   normalizeConsoleLogLimit,
-  normalizeNetworkLogLimit,
   redactBuiltInBrowserConsoleMessage,
   redactBuiltInBrowserUrl,
   resolveBuiltInBrowserUploadPaths,
+  snapshotBuiltInBrowserDownloadFileIdentity,
 } from "./builtInBrowserCapabilities";
 
 function networkEntry(
@@ -106,20 +104,6 @@ describe("built-in browser emulation presets", () => {
     expect(() => resolveBuiltInBrowserEmulation({ width: 900 }))
       .toThrow(/both width and height/);
   });
-
-});
-
-describe("built-in browser zoom clamping", () => {
-  it("clamps to the supported range and keeps in-range values", () => {
-    expect(clampBuiltInBrowserZoomFactor(0.01)).toBe(0.25);
-    expect(clampBuiltInBrowserZoomFactor(99)).toBe(5);
-    expect(clampBuiltInBrowserZoomFactor(1.25)).toBe(1.25);
-  });
-
-  it("rejects non-finite factors", () => {
-    expect(() => clampBuiltInBrowserZoomFactor(Number.NaN)).toThrow(/finite number/);
-    expect(() => clampBuiltInBrowserZoomFactor("2" as unknown as number)).toThrow(/finite number/);
-  });
 });
 
 describe("built-in browser network log", () => {
@@ -171,13 +155,6 @@ describe("built-in browser network log", () => {
     expect(filterBuiltInBrowserNetworkLog(entries, { filter: "other.test" }).map((e) => e.id))
       .toEqual(["err"]);
     expect(filterBuiltInBrowserNetworkLog(entries, {})).toHaveLength(3);
-  });
-
-  it("normalizes the read limit", () => {
-    expect(normalizeNetworkLogLimit(undefined)).toBe(50);
-    expect(normalizeNetworkLogLimit(0)).toBe(50);
-    expect(normalizeNetworkLogLimit(5_000)).toBe(500);
-    expect(normalizeNetworkLogLimit(12)).toBe(12);
   });
 });
 
@@ -324,6 +301,31 @@ describe("built-in browser upload roots", () => {
     expect(() => resolveBuiltInBrowserUploadPaths([path.join(projectRoot, "a.png")], []))
       .toThrow(/no allowed file root/);
   });
+
+  it("allows an exact completed download outside roots only while its file identity matches", () => {
+    const dlDir = path.join(sandbox, "downloads");
+    fs.mkdirSync(dlDir, { recursive: true });
+    const downloaded = path.join(dlDir, "export.csv");
+    fs.writeFileSync(downloaded, "id,name\n1,ada\n");
+    const identity = snapshotBuiltInBrowserDownloadFileIdentity(downloaded);
+    expect(identity).not.toBeNull();
+    const allow = identity ? [identity] : [];
+
+    expect(resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+      .toEqual([fs.realpathSync(downloaded)]);
+
+    // Replacing the file contents invalidates completion-time identity.
+    fs.writeFileSync(downloaded, "id,name\n1,tampered-longer-payload\n");
+    expect(() => resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+      .toThrow(/outside the allowed roots/);
+
+    if (symlinksSupported) {
+      fs.rmSync(downloaded, { force: true });
+      fs.symlinkSync(path.join(sandbox, "secrets", "id_ed25519"), downloaded);
+      expect(() => resolveBuiltInBrowserUploadPaths([downloaded], roots(), allow))
+        .toThrow(/outside the allowed roots/);
+    }
+  });
 });
 
 describe("built-in browser url redaction", () => {
@@ -354,20 +356,6 @@ describe("built-in browser HAR query redaction", () => {
       { name: "code", value: BUILT_IN_BROWSER_REDACTED_HEADER_VALUE },
       { name: "page", value: "2" },
     ]);
-  });
-});
-
-describe("built-in browser recording fps", () => {
-  it("accepts 30 and 60 and defaults to 30", () => {
-    expect(normalizeBuiltInBrowserRecordingFps(undefined)).toBe(30);
-    expect(normalizeBuiltInBrowserRecordingFps(null)).toBe(30);
-    expect(normalizeBuiltInBrowserRecordingFps(60)).toBe(60);
-  });
-
-  it("rejects any other frame rate", () => {
-    expect(() => normalizeBuiltInBrowserRecordingFps(24)).toThrow(/must be 30 or 60/);
-    expect(() => normalizeBuiltInBrowserRecordingFps("60" as unknown as number))
-      .toThrow(/must be 30 or 60/);
   });
 });
 

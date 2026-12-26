@@ -36,6 +36,7 @@ const TEST_POLICY = {
   autoReview: true,
 } as const;
 const tempDirs: string[] = [];
+const systemTempDir = os.tmpdir();
 
 // Partial: modules this one loads bind other exports at import time (git.ts
 // wraps `execFile`), which Windows' import graph reaches. The worker fork and
@@ -60,7 +61,8 @@ type WorkerReply = Record<string, unknown> | null;
 class FakeSdkChild extends EventEmitter {
   stdout = new EventEmitter();
   stderr = new EventEmitter();
-  pid = 4242;
+  // A live IPC worker needs a non-null pid, but tree cleanup must never signal a real process.
+  readonly pid = Number.NaN;
   exitCode: number | null = null;
   killed = false;
   connected = true;
@@ -365,19 +367,28 @@ function poolArgs(tag: string, extra: { activityRuntimeSocketPath?: string } = {
 }
 
 beforeEach(() => {
-  vi.stubEnv("ADE_HOME", makeTempDir("ade-cursor-test-home-"));
+  const home = makeTempDir("ade-cursor-test-home-");
+  vi.stubEnv("ADE_HOME", home);
+  // Keep worker sockets and project caches inside a private fixture. If a
+  // long temp path would put sockets in the shared fallback, isolate that too.
+  const { socketPath } = buildCursorSdkPaths({ projectRoot: home, poolKey: "probe", instanceId: "probe", tempDir: home });
+  const root = process.platform !== "win32" && !socketPath.startsWith(home + path.sep)
+    ? makeTempDir("ade-sdk-", "/tmp")
+    : home;
+  const tempDir = vi.spyOn(os, "tmpdir").mockReturnValue(root);
+  return () => tempDir.mockRestore();
 });
 
 afterEach(() => {
   forkMock.mockReset();
   vi.unstubAllEnvs();
-  for (const dir of tempDirs.splice(0)) {
+  for (const dir of tempDirs.splice(0).reverse()) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 
-function makeTempDir(prefix: string): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+function makeTempDir(prefix: string, parent = os.tmpdir()): string {
+  const dir = fs.mkdtempSync(path.join(parent, prefix));
   tempDirs.push(dir);
   return dir;
 }
@@ -459,6 +470,7 @@ describe("Cursor SDK pool paths", () => {
     // tmpdir (`/var/folders/<2>/<30>/T`) already spends 48 of them. Real keys:
     // the pool key carries a lane path and the instance id is a UUID.
     const paths = buildCursorSdkPaths({
+      tempDir: systemTempDir,
       projectRoot: path.join(os.homedir(), "Projects", "ADE", ".ade", "worktrees", "some-long-lane-name-41540d5a"),
       poolKey: "session-1e3fdc51-a1f9-4eda-9045-62646f3f4fb9:composer-grok-4.6:full-auto",
       instanceId: "a4f1c0de-7b52-4a1e-9c33-8d2b6e5f0a17",
@@ -508,7 +520,6 @@ describe("Cursor SDK pool paths", () => {
       expect(fs.statSync(path.dirname(paths.socketPath)).mode & 0o077).toBe(0);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      fs.rmSync(path.dirname(paths.socketPath), { recursive: true, force: true });
     }
   });
 
@@ -540,8 +551,7 @@ describe("Cursor SDK pool paths", () => {
     forkMock.mockReturnValueOnce(failingChild);
     const args = { ...poolArgs("test-init-failure-cleanup"), projectRoot: makeTempDir("ade-cursor-init-fail-") };
     const { poolKey } = args;
-    // The per-user root is shared with every other worker on this machine, so
-    // compare against a snapshot rather than asserting it is empty.
+    // Check that the failed worker left no instance directory behind.
     const instanceRoot = path.dirname(path.dirname(
       buildCursorSdkPaths({ projectRoot: args.projectRoot, poolKey, instanceId: "probe" }).socketPath,
     ));
@@ -1034,6 +1044,17 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, second.generation);
   });
 
+  it("tells a worker when the host decides the chat's MCP calls", async () => {
+    const children = [new FakeSdkChild(), new FakeSdkChild()];
+    forkMock.mockReturnValueOnce(children[0]).mockReturnValueOnce(children[1]);
+    for (const hasHostPermissionPolicy of [true, false]) {
+      const args = { ...poolArgs(`host-policy-${hasHostPermissionPolicy}`), hasHostPermissionPolicy };
+      const { generation } = await acquireCursorSdkConnection(args);
+      releaseCursorSdkConnection(args.poolKey, generation);
+    }
+    expect(children.map((child) => sentMessagesOfType(child, "init")[0]?.payload?.hasHostPermissionPolicy)).toEqual([true, undefined]);
+  });
+
   it("reuses a oneshot worker during idle instead of colliding on cleanup", async () => {
     const firstChild = new FakeSdkChild();
     const secondChild = new FakeSdkChild();
@@ -1265,7 +1286,7 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });
 
-  it("answers MCP link requests over worker IPC and closes the open ones when the worker dies", async () => {
+  it("answers MCP links and Cursor's tool approvals over worker IPC, and closes the open ones when the worker dies", async () => {
     const child = new FakeSdkChild();
     forkMock.mockReturnValue(child);
     const args = poolArgs("test-mcp-elicitation-exit");
@@ -1289,9 +1310,19 @@ describe("Cursor SDK pool paths", () => {
       expect(child.sent).toContainEqual({ type: "mcp_elicitation_response", requestId: "answered", payload: { action: "accept" } });
     });
 
-    // A dead worker can no longer say the run ended: the pool closes the card.
+    // Cursor's own tool approvals: with nobody to ask, the answer is no.
+    const approval = (id: string) => ({ type: "tool_approval_request", requestId: id, request: { id, kind: "delete", path: "/lane/a.txt" } });
+    child.emit("message", approval("unasked"));
+    await vi.waitFor(() => {
+      expect(child.sent).toContainEqual({ type: "tool_approval_response", requestId: "unasked", payload: expect.objectContaining({ kind: "rejected" }) });
+    });
+    acquired.pooled.bridge.onToolApproval = () => new Promise(() => {});
+    acquired.pooled.bridge.onToolApprovalAbandoned = (requestId) => abandoned.push(requestId);
+    child.emit("message", approval("open-approval"));
+
+    // A dead worker can no longer say the run ended: the pool closes the cards.
     child.finishExit(1, null);
-    expect(abandoned).toEqual(["open"]);
+    expect(abandoned).toEqual(["open", "open-approval"]);
 
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });

@@ -4,7 +4,10 @@ import type { AndroidAvd, AndroidRunningEmulator, AndroidSystemImage } from "../
 import { androidAvdDisplayName } from "../../../shared/androidDevicePresentation";
 import { AndroidEmulatorFailure } from "./androidEmulatorErrors";
 import { androidHardwareConfig, type AndroidDeviceDefinition } from "./androidHardwareProfiles";
-import { readAndroidIniFile } from "./androidSdk";
+import { loadAndroidIniFile, readAndroidIniFile } from "./androidSdk";
+import type { Logger } from "../logging/logger";
+import { DELETING_TRASH_NAME, DELETING_TRASH_SUFFIX, deletingTrashName, removeTrashInBackground, sweepDeletingTrash } from "../shared/deletingTrash";
+import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
 import { REMOTE_WORK_LANE_PREFIX } from "../remoteWork/remoteWorkCopyService";
 import { BRAND } from "../../../shared/brand";
 
@@ -37,11 +40,8 @@ const AVD_NAME_PATTERN = /^[A-Za-z0-9._-]+$/u;
 /** AVD names compare without case: the AVD folders live on case-insensitive disks (Windows, macOS). */
 export const sameAvdName = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
-function avdFolder(avdHome: string, name: string, ini: Map<string, string> | null): string {
-  const declared = ini?.get("path");
-  if (declared && fs.existsSync(declared)) return path.resolve(declared);
-  return path.join(avdHome, `${name}.avd`);
-}
+const avdFolder = (avdHome: string, name: string, declared: string | undefined, exists: boolean): string =>
+  declared && exists ? path.resolve(declared) : path.join(avdHome, `${name}.avd`);
 
 function apiLevelOf(ini: Map<string, string> | null, config: Map<string, string>): number | null {
   const target = ini?.get("target") ?? config.get("target") ?? config.get("image.sysdir.1") ?? "";
@@ -106,9 +106,29 @@ export function readAndroidAvd(
 ): AndroidAvd | null {
   const ini = readAndroidIniFile(path.join(avdHome, `${name}.ini`));
   if (!ini) return null;
-  const folder = avdFolder(avdHome, name, ini);
+  const declared = ini.get("path");
+  const folder = avdFolder(avdHome, name, declared, Boolean(declared) && fs.existsSync(declared!));
   const config = readAndroidIniFile(path.join(folder, "config.ini"));
-  if (!config) return null;
+  return config ? avdOf(name, folder, ini, config, options.running) : null;
+}
+
+/** `readAndroidAvd` without blocking, for a status read. */
+export async function loadAndroidAvd(avdHome: string, name: string): Promise<AndroidAvd | null> {
+  const ini = await loadAndroidIniFile(path.join(avdHome, `${name}.ini`));
+  if (!ini) return null;
+  const declared = ini.get("path");
+  const folder = avdFolder(avdHome, name, declared, Boolean(declared) && await fs.promises.access(declared!).then(() => true, () => false));
+  const config = await loadAndroidIniFile(path.join(folder, "config.ini"));
+  return config ? avdOf(name, folder, ini, config) : null;
+}
+
+function avdOf(
+  name: string,
+  folder: string,
+  ini: Map<string, string>,
+  config: Map<string, string>,
+  running?: readonly AndroidRunningEmulator[],
+): AndroidAvd {
   return {
     name,
     displayName: shownAvdName(name, config.get("avd.ini.displayname")),
@@ -125,7 +145,7 @@ export function readAndroidAvd(
     adeCreated: config.get(ADE_AVD_CREATED_KEY) === "true",
     catalogId: config.get(ADE_AVD_CATALOG_KEY) || null,
     colorId: config.get(ADE_AVD_COLOR_KEY) || null,
-    running: options.running?.find((emulator) => emulator.avdName === name) ?? null,
+    running: running?.find((emulator) => emulator.avdName === name) ?? null,
   };
 }
 
@@ -321,8 +341,50 @@ function listAvdNames(avdHome: string): string[] {
   }
 }
 
+type AvdTrashLogger = Pick<Logger, "info" | "warn">;
+
+/** The name an older ADE gave an AVD folder it was deleting: `<name>.avd.deleting-<pid>-<ms>`. */
+const LEGACY_AVD_TRASH_NAME = /^[A-Za-z0-9._-]+\.avd\.deleting-\d+-\d{13}$/u;
+
+const isAvdTrashName = (name: string): boolean =>
+  LEGACY_AVD_TRASH_NAME.test(name)
+  || (DELETING_TRASH_NAME.test(name) && name.includes(`.avd${DELETING_TRASH_SUFFIX}`));
+
+function removeAvdTrash(trashPath: string, logger: AvdTrashLogger | null | undefined): void {
+  removeTrashInBackground(trashPath, {
+    remove: removeTreeOffProcess,
+    logger: logger ?? { info: () => undefined, warn: () => undefined },
+    events: { done: "android.avd_trash_removed", failed: "android.avd_trash_remove_failed" },
+  });
+}
+
+/** Whether a deleted AVD's folder is still on disk, for the pass that finishes it. */
+export function hasAndroidAvdTrash(avdHome: string): boolean {
+  try {
+    return fs.readdirSync(avdHome, { withFileTypes: true }).some((entry) => entry.isDirectory() && isAvdTrashName(entry.name));
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Deletes an AVD ADE made: its folder (with the disks) and its `.ini`.
+ * Finishes deletes that could not remove every file: on Windows a virus scan
+ * or a closing emulator can hold a disk image longer than the delete retries,
+ * and a brain can stop half-way. Each leftover is gigabytes.
+ */
+export function sweepAndroidAvdTrash(avdHome: string, logger: AvdTrashLogger | null): Promise<void> {
+  return sweepDeletingTrash(avdHome, {
+    accept: isAvdTrashName,
+    legacyName: LEGACY_AVD_TRASH_NAME,
+    keep: async () => false,
+    removeInBackground: (trashPath) => removeAvdTrash(trashPath, logger),
+  });
+}
+
+/**
+ * Deletes an AVD ADE made: its folder (with the disks) and its `.ini`. The
+ * AVD is gone when this returns; its disks go in the background, and
+ * `sweepAndroidAvdTrash` finishes what that could not remove.
  *
  * Refuses an AVD without ADE's marker, one that is running, and one whose
  * folder is outside `avdHome` (an `.ini` pointing elsewhere is not ADE's
@@ -332,6 +394,7 @@ export function deleteAdeAndroidAvd(
   avdHome: string,
   name: string,
   running: readonly AndroidRunningEmulator[],
+  logger?: AvdTrashLogger | null,
 ): void {
   const avd = readAndroidAvd(avdHome, name);
   if (!avd) throw new AndroidEmulatorFailure("ANDROID_AVD_NOT_FOUND", `No AVD named ${name} is on this machine.`);
@@ -350,14 +413,17 @@ export function deleteAdeAndroidAvd(
   // Rename the folder first. On Windows a running emulator holds it open, so
   // the rename fails and nothing has changed yet. Then the `.ini` (the
   // emulator stops listing the AVD), then the disks.
-  const doomed = path.join(home, `${name}.avd.deleting-${process.pid}-${Date.now()}`);
+  const doomed = path.join(home, deletingTrashName(`${name}.avd`));
   try {
     fs.renameSync(folder, doomed);
   } catch (error) {
     throw new Error(`${name} is in use and was not deleted: ${(error as Error).message}`);
   }
-  fs.rmSync(path.join(home, `${name}.ini`), { force: true });
-  fs.rmSync(doomed, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  try {
+    fs.rmSync(path.join(home, `${name}.ini`), { force: true });
+  } finally {
+    removeAvdTrash(doomed, logger);
+  }
 }
 
 /**

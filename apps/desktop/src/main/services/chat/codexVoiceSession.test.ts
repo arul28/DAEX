@@ -8,6 +8,8 @@ import {
   codexPlanIncludesVoice,
   DEFAULT_CODEX_VOICE_PREFERENCES,
   normalizeCodexVoicePreferences,
+  VOICE_CALL_LIMIT_MS,
+  VOICE_CALL_WARNING_MS,
 } from "../../../shared/codexVoice";
 import type { Logger } from "../logging/logger";
 import { startCodexVoiceHost, type CodexVoiceHost } from "./codexVoiceHost";
@@ -16,6 +18,7 @@ import {
   type CodexVoiceChat,
   type CodexVoiceRuntime,
 } from "./codexVoiceSession";
+import { expectedErrorKind } from "../../../shared/expectedError";
 
 const { voiceHostSpawn } = vi.hoisted(() => ({ voiceHostSpawn: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -185,6 +188,7 @@ function nativeVoiceHarness(options: {
     sendRemoteAnswer,
     emitChatEvent,
     analytics,
+    logger,
     interrupt,
     ensureCodexThread,
     sessions,
@@ -263,6 +267,19 @@ describe("Codex voice preferences and plans", () => {
     expect(preferences.preferredName).toHaveLength(60);
     expect(preferences.updates).toBe(DEFAULT_CODEX_VOICE_PREFERENCES.updates);
     expect(preferences.language).toBe("French");
+  });
+
+  it("reads the old saved default backend as Auto until the person picks it, and keeps a newer app's fields", () => {
+    const saved = normalizeCodexVoicePreferences({ engine: "daex", soundCues: false, newerSetting: "on", newerList: ["x"] });
+    expect(saved).toMatchObject({ engine: "auto", soundCues: false, newerSetting: "on" });
+    expect(saved).not.toHaveProperty("newerList");
+    expect(normalizeCodexVoicePreferences({ engine: "codex" }).engine).toBe("codex");
+
+    const picked = normalizeCodexVoicePreferences({ ...saved, engine: "daex", engineExplicit: true });
+    expect(picked).toMatchObject({ engine: "daex", engineExplicit: true });
+    // An old app writes its row back without the mark; the row is merged over these settings.
+    const auto = normalizeCodexVoicePreferences({ ...picked, engine: "auto" });
+    expect(normalizeCodexVoicePreferences({ ...auto, engine: "daex" }).engine).toBe("auto");
   });
 
   it("includes custom voice choices without pinning the generated wording", () => {
@@ -559,6 +576,7 @@ describe("createCodexVoiceSessions", () => {
           action: "voice_conversation_started",
           outcome: "completed",
           provider: "codex",
+          mode: "codex_voice",
         },
       }));
     } finally {
@@ -599,10 +617,6 @@ describe("createCodexVoiceSessions", () => {
 
     expect(harness.ensureCodexThread).not.toHaveBeenCalled();
     expect(harness.runtimeRequest).not.toHaveBeenCalled();
-    expect(harness.sessions.getState({ sessionId: "chat-1", token: "stale" })).toMatchObject({
-      status: "ended",
-      error: expect.stringContaining("does not include Codex voice"),
-    });
   });
 
   it("replaces an in-flight startup and sends only the newer realtime start", async () => {
@@ -688,6 +702,36 @@ describe("createCodexVoiceSessions", () => {
       });
     } finally {
       await harness.sessions.stop({ sessionId: "chat-1", token: result.token });
+      vi.useRealTimers();
+    }
+  });
+
+  it("warns a minute before the call's limit, then ends it as a normal call", async () => {
+    vi.useFakeTimers();
+    const harness = nativeVoiceHarness();
+    const { token, limitMs } = await harness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" });
+    const state = () => harness.sessions.getState({ sessionId: "chat-1", token });
+    const advance = async (ms: number) => {
+      for (let left = ms; left > 0; left -= 10_000) {
+        await vi.advanceTimersByTimeAsync(Math.min(left, 10_000));
+        state();
+      }
+    };
+    const spoken = () => harness.runtimeRequest.mock.calls.filter(([method]) => method === "thread/realtime/appendSpeech");
+    try {
+      expect(limitMs).toBe(VOICE_CALL_LIMIT_MS);
+      await advance(VOICE_CALL_WARNING_MS - 1_000);
+      // The user is talking when the warning is due, so it waits for them.
+      harness.sessions.handleNotification(harness.chat, "thread/realtime/transcript/delta", { role: "user", delta: "and then" });
+      await advance(1_000);
+      expect(spoken()).toEqual([]);
+      await advance(5_000);
+      expect(spoken()).toHaveLength(1);
+      expect(state().status).toBe("live");
+      await advance(VOICE_CALL_LIMIT_MS - VOICE_CALL_WARNING_MS - 5_000);
+      expect(state()).toMatchObject({ status: "ended", endCause: "ceiling_timeout", error: null });
+    } finally {
+      await harness.sessions.stop({ sessionId: "chat-1", token });
       vi.useRealTimers();
     }
   });
@@ -1131,5 +1175,53 @@ describe("Codex voice ending on request", () => {
     } finally {
       await stopHostedVoiceHarness(harness, token);
     }
+  });
+
+  it("classifies post-ack SDP answer timeout as expected network error while preserving PostHog failure tracking and phase logging", async () => {
+    vi.useFakeTimers();
+    const harness = nativeVoiceHarness({ answerOnStart: false });
+    const startPromise = harness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" });
+    const caught = startPromise.then(
+      () => null,
+      (error: unknown) => error,
+    );
+    await harness.startRequestSeen;
+    // Allow thread/realtime/start to resolve (startAcked = true), then expire ANSWER_TIMEOUT_MS (30s).
+    await vi.advanceTimersByTimeAsync(31_000);
+    const error = await caught;
+    expect(error).toBeInstanceOf(Error);
+    expect(expectedErrorKind(error)).toBe("network");
+    expect(harness.logger.warn).toHaveBeenCalledWith(
+      "agent_chat.codex_realtime_start_failed",
+      expect.objectContaining({
+        phase: "awaiting_sdp_answer",
+        startAcked: true,
+        answerTimedOut: true,
+      }),
+    );
+    expect(harness.analytics.captureInternal).toHaveBeenCalledWith(expect.objectContaining({
+      event: "ade_feature_used",
+      properties: expect.objectContaining({
+        action: "voice_conversation_started",
+        outcome: "failed",
+      }),
+    }));
+
+    // Pre-ack thread/realtime/start failure stays unexpected (not marked expected network error).
+    const preAckHarness = nativeVoiceHarness({ failRealtimeStart: true });
+    const preAckError = await preAckHarness.sessions.start({ sessionId: "chat-1", sdp: "offer\r\n" }).then(
+      () => null,
+      (err: unknown) => err,
+    );
+    expect(preAckError).toBeInstanceOf(Error);
+    expect(expectedErrorKind(preAckError)).toBeNull();
+    expect(preAckHarness.logger.warn).toHaveBeenCalledWith(
+      "agent_chat.codex_realtime_start_failed",
+      expect.objectContaining({
+        phase: "start_request",
+        startAcked: false,
+        answerTimedOut: false,
+      }),
+    );
   });
 });

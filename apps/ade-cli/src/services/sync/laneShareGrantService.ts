@@ -2,7 +2,7 @@ import { LANE_SHARE_GRANT_ID_PATTERN as GRANT_ID, LANE_SHARE_TICKET_PATTERN as T
 import {
   createAccountDirectoryCorrelationId,
   readBoundedAccountDirectoryJson,
-  resolveTrustedAccountDirectoryBaseUrl,
+  parseTrustedAccountDirectoryBaseUrl,
 } from "../../../../desktop/src/shared/accountDirectory";
 import { laneShareDisplayName } from "../../../../desktop/src/shared/laneShareRights";
 import type { LaneShareGuestGrant } from "./laneShareGuestPolicy";
@@ -255,7 +255,7 @@ export type LaneShareDirectoryAccess = {
 export function resolveLaneShareDirectoryBase(access: Pick<LaneShareDirectoryAccess, "getDirectoryBaseUrl">): string {
   let baseUrl: string | null = null;
   try {
-    baseUrl = resolveTrustedAccountDirectoryBaseUrl(access.getDirectoryBaseUrl());
+    baseUrl = parseTrustedAccountDirectoryBaseUrl(access.getDirectoryBaseUrl());
   } catch {
     baseUrl = null;
   }

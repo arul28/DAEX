@@ -1,0 +1,52 @@
+name: Runtime binaries label
+
+# Runs the full five-target runtime binary matrix (runtime-binaries.yml) when
+# the `runtime-binaries` label is added to an open pull request targeting `main`.
+# ci.yml reads labels only from the event that started its run, and
+# `daex prs create --label runtime-binaries` adds the label after the PR opens,
+# so without this the label waited for the next push. This run is not part of
+# ci-pass; see the windows-foundation comment in ci.yml for why ci.yml does not
+# trigger on `labeled`.
+
+on:
+  pull_request:
+    types: [labeled]
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Only a repeat request for this label and head can replace this run.
+# A delayed push can name a SHA that became current again after a reset.
+concurrency:
+  group: runtime-binaries-label-${{ github.event.pull_request.number }}-${{ github.event.label.name }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: github.event.action == 'labeled' && github.event.label.name == 'runtime-binaries' && github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      matrix: ${{ steps.gate.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check whether ci.yml already builds all five targets
+        id: gate
+        run: bash scripts/ci/runtime-binaries-matrix.sh --label-run
+
+  runtime-binaries-label:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # The called workflow asks for actions: write (its cache prune, which runs
+    # only on main); a caller must grant at least that or the call fails.
+    permissions:
+      contents: read
+      actions: write
+    uses: ./.github/workflows/runtime-binaries.yml
+    with:
+      matrix: ${{ needs.gate.outputs.matrix }}

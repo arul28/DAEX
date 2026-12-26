@@ -165,15 +165,14 @@ export function forgetRemoteProjectIcon(keys: IconKeys): void {
 }
 
 registerAccountOwnedCache("remoteProjectIcons", () => {
+  projectIconCache.clear();
   remoteIcons?.clear();
   remoteIconCopy?.clear();
 });
 
 /**
- * The icon a remote or DAEX Cloud tab shows: the connected host's live icon,
- * then the tab's own, then the account's shared custom icon, then the last
- * one seen. A connected host that reports no icon, or an account record
- * cleared to none, never brings a stale cached icon back.
+ * The account row takes precedence over live and saved machine icons.
+ * An explicit removal suppresses stale artwork even on disconnected tabs.
  */
 export function resolveRemoteTabIconDataUrl(args: {
   liveHostIcon: string | null | undefined;
@@ -183,9 +182,10 @@ export function resolveRemoteTabIconDataUrl(args: {
   recordCleared: boolean;
   cacheKeys: IconKeys;
 }): string | null {
+  if (args.recordCleared) return null;
+  if (args.recordIcon) return args.recordIcon;
   if (args.liveHostIcon) return args.liveHostIcon;
   if (args.tabIcon) return args.tabIcon;
-  if (args.recordIcon) return args.recordIcon;
-  if (args.hostConnected || args.recordCleared) return null;
+  if (args.hostConnected) return null;
   return getLastKnownRemoteIcon(args.cacheKeys);
 }

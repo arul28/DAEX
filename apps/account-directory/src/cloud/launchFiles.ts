@@ -7,7 +7,7 @@ import {
   type CloudServerLaunchRequest,
 } from "./contract";
 import { UUID_PATTERN, fail, json, shortString } from "./http";
-import type { LaunchRow } from "./launches";
+import { launchAttachmentsOf, type LaunchRow } from "./launches";
 import { logCloud, parseJsonColumn, type CloudEnv } from "./store";
 import { readBoundedBytes } from "../sinkUtils";
 
@@ -106,9 +106,9 @@ export async function handlePutFile(request: Request, env: CloudEnv, userId: str
 export async function handleGetFile(env: CloudEnv, row: LaunchRow, fileId: string): Promise<Response> {
   if (!FILE_ID.test(fileId)) return notFound();
   const request = parseJsonColumn<CloudServerLaunchRequest | null>(row.request_json, null, { launchId: row.launch_id, column: "request_json" });
-  // A started launch serves the files its first message names. A draft serves
-  // any of its files to its owner: a queued chat message names its files there.
-  const named = row.state === "draft" || request?.chat?.attachments?.some((file) => file.fileId === fileId);
+  // A started launch serves the files its first message (or CLI launch) names.
+  // A draft serves any of its files to its owner: a queued chat message names its files there.
+  const named = row.state === "draft" || launchAttachmentsOf(request).some((file) => file.fileId === fileId);
   const object = named && env.CLOUD_CHATS ? await env.CLOUD_CHATS.get(r2KeyOf(row.user_id, row.launch_id, fileId)) : null;
   if (!object) return notFound();
   return new Response(object.body, {

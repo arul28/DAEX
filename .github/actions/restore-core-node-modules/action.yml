@@ -48,7 +48,7 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         lookup-only: ${{ inputs.lookup-only }}
         path: ${{ steps.entry.outputs.paths }}

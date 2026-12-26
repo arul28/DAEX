@@ -11,8 +11,6 @@ import { parseCodesigningIdentities, resolveChannelSignIdentity } from "./channe
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const currentRepoRoot = path.resolve(scriptDir, "..");
-const APPLE_EVENTS_USAGE_DESCRIPTION =
-  "DAEX launches agent terminals that can use local app automation through Codex Computer Use.";
 const ADHOC_SIGN_WARNING =
   '[ade] Ad-hoc signing: macOS forgets Screen Recording/Accessibility grants for this app on every rebuild. Create a self-signed code-signing certificate named "ADE Local" in Keychain Access to keep them. See docs/development/local-development.md.';
 const SIGNING_KEYCHAIN_HINT =
@@ -536,7 +534,6 @@ function buildChannel(repoRoot, channel, options) {
     `-c.mac.extendInfo.LSEnvironment.ADE_PACKAGE_CHANNEL=${channel}`,
     `-c.mac.extendInfo.LSEnvironment.ADE_DESKTOP_APP_NAME=${config.productName}`,
     `-c.mac.extendInfo.LSEnvironment.ADE_HOME=${config.adeHome}`,
-    `-c.mac.extendInfo.NSAppleEventsUsageDescription=${APPLE_EVENTS_USAGE_DESCRIPTION}`,
   ], { cwd: desktopRoot, env, dryRun: options.dryRun });
 
   if (options.dryRun) return;

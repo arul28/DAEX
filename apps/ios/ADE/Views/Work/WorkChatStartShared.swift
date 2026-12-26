@@ -28,6 +28,7 @@ extension WorkChatStartRequest {
     rawText: String,
     opener: String,
     cli: Bool,
+    lead: Bool,
     namingSurface: WorkAutoLaneNamingSurface
   ) throws -> WorkChatStartRequest {
     let cliProvider: String? = try cli ? workCliProviderForStart(modelId: modelId, provider: provider) : nil
@@ -56,7 +57,8 @@ extension WorkChatStartRequest {
       rawText: rawText,
       opener: opener,
       cliProvider: cliProvider,
-      namingSurface: namingSurface
+      namingSurface: namingSurface,
+      lead: lead && !cli ? newLeadStartConfig() : nil
     )
   }
 }
@@ -138,9 +140,15 @@ struct WorkChatStartCalls {
       pendingDisplayName: request.opener,
       presetId: request.presetId,
       instanceId: request.accountId,
+      lead: request.lead,
       commandId: commandId
     )
     noteChat(summary.sessionId, target: target)
+    // A host may take `work.setLead` but not `lead` on a create. Setting it
+    // again changes nothing on one that took both, and a miss never costs the chat.
+    if let lead = request.lead, sync.currentLead(sessionId: summary.sessionId) == nil {
+      try? await sync.setSessionLead(sessionId: summary.sessionId, lead: lead, projectKey: scope.projectId)
+    }
     return summary
   }
 
@@ -160,12 +168,12 @@ struct WorkChatStartCalls {
 
   /// Whether the start's machine lists `action` (`ctoHomeSupportsAction`'s
   /// rule): another machine's own commands, else the focused one's. Nil while
-  /// that machine is not live: unknown, not "no", so the read still runs.
+  /// that machine is offline: unknown, not "no", so the read still runs.
   func machineSupports(_ action: String, target: WorkChatStartTarget) -> Bool? {
     guard let machineKey = target.machineKey, machineKey != sync.focusedMachineKey else {
       return sync.supportsRemoteAction(action)
     }
-    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.phase == .live else { return nil }
+    guard let connection = sync.machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive else { return nil }
     return connection.supportsAction(action)
   }
 
@@ -411,7 +419,7 @@ extension WorkChatStartCalls {
 // MARK: - DAEX Cloud
 
 /// One file a start through the DAEX Cloud account uploads.
-typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data)
+typealias CloudLaunchUploadFile = (name: String, contentType: String, data: Data, intent: String?)
 
 extension NewChatCloudPick {
   /// Why a start through the account can't begin, before anything runs: no
@@ -435,7 +443,8 @@ extension NewChatCloudPick {
       files.append((
         name: attachment.filename,
         contentType: attachment.uploadData == nil ? "image/jpeg" : attachment.mimeType,
-        data: data
+        data: data,
+        intent: workChatAttachmentIntent(attachment)
       ))
     }
     return .success(files)

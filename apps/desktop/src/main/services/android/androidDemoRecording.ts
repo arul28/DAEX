@@ -6,7 +6,7 @@ import { DemoRecordingUnusableError, demoLengths, produceDemoVideo } from "../de
 import { isStuckMediaProcessError } from "../demoVideo/demoChildStop";
 import { ensureFfmpegTools, ffmpegDownloadable, resolveFfmpegTools, runFfmpeg } from "../demoVideo/ffmpegDemoEngine";
 import { planPlainDemo } from "../../../shared/demoVideo/demoPlanner";
-import { resolveExecutableFromKnownLocations } from "../ai/cliExecutableResolver";
+import { resolveExecutableFromKnownLocationsAsync } from "../ai/cliExecutableResolver";
 import { ffmpegHasEncoder } from "../computerUse/proofPlayableVideo";
 import type { Logger } from "../logging/logger";
 import { getErrorMessage } from "../shared/utils";
@@ -104,7 +104,7 @@ export function remapAndroidTrackToCanvas(track: DemoTrack | null, segments: rea
 async function localJoinFfmpeg(): Promise<string | null> {
   const demo = resolveFfmpegTools();
   if (demo) return demo.ffmpegPath;
-  const found = resolveExecutableFromKnownLocations("ffmpeg");
+  const found = await resolveExecutableFromKnownLocationsAsync("ffmpeg");
   if (!found) return null;
   return (await ffmpegHasEncoder(found.path, "libx264")) ? found.path : null;
 }

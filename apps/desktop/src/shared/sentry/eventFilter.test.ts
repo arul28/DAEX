@@ -69,6 +69,10 @@ describe("createSentryEventHooks", () => {
     expect(scrubRelayPath(`/${"a".repeat(40)}/x`)).toBe(`/${"a".repeat(40)}/x`);
     // File paths are not URLs and stay whole.
     expect(scrubString("src/host/tunnel.ts")).toBe("src/host/tunnel.ts");
+    // Auth callback ticket query parameters are redacted.
+    expect(scrubString("http://127.0.0.1:63287/auth/callback?status=success&ticket=tF7kluHGptk1acMv.SecretPayload")).toBe(
+      "http://127.0.0.1:63287/auth/callback?status=success&ticket=[redacted]",
+    );
   });
 
   it("scrubs spans and breadcrumbs, which never pass beforeSend", () => {
@@ -261,6 +265,9 @@ describe("createSentryEventHooks", () => {
       const long = `${"x".repeat(prefix)} https://ade:hunter2secret@host.example/status`;
       expect(scrubFreeTextThenCut(long, 64_000)).not.toMatch(/hunter|ade:/);
     }
+    // Text scrubString already cut inside an address: what is left of it goes too.
+    const words = "x ".repeat(1_995);
+    expect(scrubFreeTextThenCut(scrubString(`${words}alice@example.com failed`), 4_100)).toBe(`${words.trimEnd()}…`);
     // A short path grows into `[path]`; the newest line of a tail still comes whole.
     expect(scrubOutputTail("/a/b\nfatal: final error", { maxLines: 5, lineChars: 200 }))
       .toEqual(["[path]", "fatal: final error"]);

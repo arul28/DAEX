@@ -259,8 +259,8 @@ export function useFreeModelsDraft(args: {
     && status?.everSignedIn === false
     && freeDefaultModelId != null;
 
-  const sendInputsRef = useRef({ cloudModelIds, catalogScopeKey });
-  sendInputsRef.current = { cloudModelIds, catalogScopeKey };
+  const sendInputsRef = useRef({ cloudModelIds, availableModelIds, catalogScopeKey });
+  sendInputsRef.current = { cloudModelIds, availableModelIds, catalogScopeKey };
   const askingAtSendRef = useRef(false);
   const confirmCloudFreeModelSend = useCallback(async (
     snapshot: DraftLaunchSnapshot,
@@ -280,8 +280,8 @@ export function useFreeModelsDraft(args: {
     }
     if (!answer || !options.stillWanted()) return null;
     if (answer === "granted") return snapshot;
-    const { cloudModelIds: listed, catalogScopeKey: scopeKey } = sendInputsRef.current;
-    const zenModelId = zenFreeDefaultModelId(listed ?? []);
+    const { cloudModelIds: listedCloud, availableModelIds: listedLocal, catalogScopeKey: scopeKey } = sendInputsRef.current;
+    const zenModelId = zenFreeDefaultModelId(listedCloud ?? listedLocal ?? []);
     if (!zenModelId || !personModelChangeRef.current?.(zenModelId)) {
       options.onNoFreeModel();
       return null;

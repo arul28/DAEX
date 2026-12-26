@@ -15,6 +15,7 @@
 
 import {
   agentEffectElementKey,
+  canIgnoreEditorText,
   compareAgentEffectFingerprints,
   formatObservationElementHandle,
   notCheckedEffect,
@@ -115,8 +116,19 @@ export function normalizeAgentElementSnapshot(value: unknown): AgentElementSnaps
     selector: stringOrNull(value.selector),
     testId: stringOrNull(value.testId),
     href: stringOrNull(value.href),
+    ...(value.editable === true ? { editable: true } : {}),
     ...(value.mixed === true ? { mixed: true } : {}),
     ...(typeof value.checked === "boolean" ? { checked: value.checked } : {}),
+    ...(value.covered === true ? { covered: true, ...(stringOrNull(value.coveredBy) ? { coveredBy: stringOrNull(value.coveredBy) } : {}) } : {}),
+    ...(value.fadingOut === true ? { fadingOut: true } : {}),
+    ...(typeof value.offscreen === "boolean" ? { offscreen: value.offscreen } : {}),
+    ...(stringOrNull(value.cdpFrameId) ? { cdpFrameId: stringOrNull(value.cdpFrameId) } : {}),
+    ...(isRecord(value.cdpFrameOrigin)
+      ? { cdpFrameOrigin: { x: finiteNumber(value.cdpFrameOrigin.x, 0), y: finiteNumber(value.cdpFrameOrigin.y, 0) } }
+      : {}),
+    ...(typeof value.cdpBackendNodeId === "number" && Number.isInteger(value.cdpBackendNodeId) && value.cdpBackendNodeId > 0
+      ? { cdpBackendNodeId: value.cdpBackendNodeId }
+      : {}),
     disabled: typeof value.disabled === "boolean" ? value.disabled : null,
     frame,
     center: {
@@ -401,9 +413,10 @@ export async function resolveAgentElementLocator(
   const context = {
     ...(element.framePath ? { framePath: element.framePath } : {}),
     ...(element.shadowPath ? { shadowPath: element.shadowPath } : {}),
+    ...(element.offscreen === undefined ? {} : { wholePage: true }),
   };
-  const locator = element.selector ? { selector: element.selector }
-    : element.testId ? { testId: element.testId }
+  const locator = element.selector ? { selector: element.selector, matchIndex: element.index }
+    : element.testId ? { testId: element.testId, matchIndex: element.index }
     : text ? { text }
     : { elementIndex: element.index };
   return { locate: { ...context, ...locator }, observed: element };
@@ -421,7 +434,7 @@ export function checkObservedPointerTarget(
     throw new Error("The observed control is covered or out of view. Observe again before clicking.");
   }
   const keys = ["tagName", "role", "testId", "href", "label", "text"] as const;
-  if (keys.some((key) => observed[key] !== current[key])
+  if (keys.some((key) => !(key === "text" && canIgnoreEditorText(observed) && current.editable) && observed[key] !== current[key])
     || JSON.stringify(observed.framePath ?? []) !== JSON.stringify(current.framePath ?? [])
     || JSON.stringify(observed.shadowPath ?? []) !== JSON.stringify(current.shadowPath ?? [])) {
     throw new Error("The observed control changed. Observe again before clicking.");

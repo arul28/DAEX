@@ -1,0 +1,82 @@
+---
+title: "Cloud Mac and iPhone"
+description: "Build and test iPhone apps from Windows, Linux or the web, using an iPhone or a Mac that runs in DAEX Cloud."
+icon: "apple"
+---
+
+Apple apps need a Mac or an iPhone simulator to run. If you don't have a Mac, DAEX Cloud gives you two ways to get one. Both use your monthly credits, and neither needs any setup.
+
+| | Cloud iPhone | Cloud Mac |
+|---|---|---|
+| **What it is** | A virtual iPhone you can tap and type on | A full Mac with Xcode, as a computer for a lane |
+| **Good for** | Running and testing your app | Apple builds, Xcode, and the Simulator on a Mac |
+| **Cost** | 5 credits a minute (4 with ads on) | 5 credits a minute (4 with ads on) |
+| **Starts in** | 1 to 2 minutes | 1 to 2 minutes |
+
+Most people only need the Cloud iPhone. For the full walkthrough from first app to the App Store, see [iOS apps](/build/ios-apps).
+
+## Run your app on a Cloud iPhone
+
+<Steps>
+  <Step title="Ask an agent to run your app">
+    In any chat, write "run my app". With no Mac connected to DAEX, the Cloud iPhone is the way to run it.
+  </Step>
+  <Step title="Pick DAEX Cloud iPhone on the card">
+    A card asks **Where should I open your app?** The Cloud iPhone row shows its price in credits a minute. Pick it and confirm **Spend credits for this run**.
+  </Step>
+  <Step title="Watch and use it">
+    The phone opens in the **Apple Development** tool beside your chat. Tap and type on it yourself, or let the agent drive it. A small phone button also lights up in the top bar while it runs.
+  </Step>
+  <Step title="Stop it when you're done">
+    Click **Stop** in the phone's pane (or **Stop phone** from the phone button in the top bar). Credits count from start to stop.
+  </Step>
+</Steps>
+
+![A chat on the left and the Apple Development tool on the right showing the DAEX Cloud iPhone running the Acme Shop demo app, with the iPhone button lit in the top bar](/media/current/cloud-iphone-running.jpg)
+
+### What to know
+
+- **One phone per account.** Every chat that uses the Cloud iPhone shares it.
+- **It stops on its own.** After about 2 minutes with no commands or taps, and after 2 hours at most. In the last 90 seconds the pane offers **Keep on**.
+- **Models.** iPhone 17 Pro by default. The agent can also start an iPhone 17 Pro Max, the foldable iPhone Duo, or an iPad.
+- **Free plan.** Covers ordinary SwiftUI builds, tests, and Expo Go with Fast Refresh. Native Expo builds (custom native code) and signing a release need a paid plan.
+- **A stopped phone forgets its apps.** Run your app again after a stop.
+
+<Tip>
+Save credits by asking the agent to build first, check every screen in one visit, then stop the phone while you edit.
+</Tip>
+
+## Start a lane on a Cloud Mac
+
+Use a Cloud Mac when you want Xcode itself, not only a simulator.
+
+<Steps>
+  <Step title="Open the Run on menu">
+    In a new chat, pick **DAEX Cloud** as the computer.
+  </Step>
+  <Step title="Switch from Linux to Mac">
+    Open the size menu and pick **Mac**. It is one fixed size: macOS with Xcode, 6 CPUs, 8 GB of memory and a 20 GB drive.
+  </Step>
+  <Step title="Send your message">
+    The Mac starts in 1 to 2 minutes. Watch its screen in the **Mac Desktop** tool.
+  </Step>
+</Steps>
+
+A Cloud Mac stops after 5 minutes with no work and keeps its drive: the lane, its chats, your project and build caches. Simulator devices and running servers don't survive a stop. Credits are charged by the whole minute while it runs.
+
+<Note>
+If you don't see **Mac** in the size menu, your account doesn't have Cloud Macs yet. The Cloud iPhone still works.
+</Note>
+
+## Check your credits
+
+Open **Settings > DAEX Cloud** to see **Credits left** and what you've used. In a terminal, run `daex cloud status` for live rates. Rates and plans are on [Plans and credits](/cloud/plans-and-credits).
+
+<CardGroup cols={2}>
+  <Card title="iOS apps" icon="mobile" href="/build/ios-apps">
+    Build, test and ship an iPhone app step by step.
+  </Card>
+  <Card title="Plans and credits" icon="credit-card" href="/cloud/plans-and-credits">
+    What a credit buys on each machine.
+  </Card>
+</CardGroup>

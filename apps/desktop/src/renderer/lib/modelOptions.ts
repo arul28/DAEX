@@ -1,70 +1,13 @@
-import type { AiModelDescriptor, AiRuntimeConnectionStatus, AiSettingsStatus, ModelId } from "../../shared/types";
+import type { AiRuntimeConnectionStatus, AiSettingsStatus, ModelId } from "../../shared/types";
 import {
-  LOCAL_PROVIDER_LABELS,
   MODEL_REGISTRY,
   decodeOpenCodeRegistryId,
-  getLocalModelIdTail,
   getModelById,
   isLocalProviderFamily,
-  parseLocalProviderFromModelId,
-  type ModelDescriptor,
 } from "../../shared/modelRegistry";
-import { providerLabel } from "../components/shared/providerModelSelectorGrouping";
 
 function normalizeAuthProvider(provider: string | undefined): string {
   return String(provider ?? "").trim().toLowerCase();
-}
-
-function getLocalModelLabel(modelId: string): string {
-  const provider = parseLocalProviderFromModelId(modelId);
-  if (!provider) return modelId;
-  const tail = getLocalModelIdTail(modelId, provider);
-  return tail.length ? tail : modelId;
-}
-
-function buildFallbackModelOption(modelId: string): AiModelDescriptor {
-  const provider = parseLocalProviderFromModelId(modelId);
-  if (provider) {
-    const pLabel = LOCAL_PROVIDER_LABELS[provider];
-    return {
-      id: modelId,
-      label: getLocalModelLabel(modelId),
-      description: `${pLabel} local model`,
-    };
-  }
-  return {
-    id: modelId,
-    label: modelId,
-    description: "Unknown model",
-  };
-}
-
-export function describeModelSource(descriptor: ModelDescriptor): string {
-  if (descriptor.authTypes.includes("local")) {
-    return "local";
-  }
-  if (descriptor.isCliWrapped) {
-    return "CLI subscription";
-  }
-  if (descriptor.authTypes.includes("api-key")) {
-    return "API only";
-  }
-  if (descriptor.authTypes.includes("oauth")) {
-    return "OAuth";
-  }
-  if (descriptor.authTypes.includes("openrouter")) {
-    return "OpenRouter";
-  }
-  return "model source";
-}
-
-function descriptorToModelOption(descriptor: ModelDescriptor): AiModelDescriptor {
-  return {
-    id: descriptor.id,
-    label: descriptor.displayName,
-    description: `${descriptor.family} (${describeModelSource(descriptor)})`,
-    ...(descriptor.aliases?.length ? { aliases: descriptor.aliases } : {}),
-  };
 }
 
 function addKnownModelIds(ids: Set<ModelId>, family: string, includeCliWrapped: boolean) {
@@ -261,48 +204,3 @@ export function deriveConfiguredModelIds(
 
 /** Same ordering as `localeCompare(b, undefined, { sensitivity: "base" })`, built once. */
 const MODEL_LABEL_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
-
-export function deriveConfiguredModelOptions(
-  status: AiSettingsStatus | null | undefined,
-  options?: DeriveModelOptions,
-): AiModelDescriptor[] {
-  return deriveConfiguredModelIds(status, options).flatMap((modelId) => {
-    const descriptor = getModelById(modelId);
-    if (descriptor) return [descriptorToModelOption(descriptor)];
-    if (parseLocalProviderFromModelId(modelId)) return [buildFallbackModelOption(modelId)];
-    const oc = decodeOpenCodeRegistryId(modelId);
-    if (oc) {
-      return [
-        {
-          id: modelId,
-          label: oc.openCodeModelId,
-          description: `${providerLabel(oc.openCodeProviderId)} · OpenCode`,
-        },
-      ];
-    }
-    return [];
-  });
-}
-
-export function includeSelectedModelOption(
-  options: AiModelDescriptor[],
-  selectedModelId: string | null | undefined,
-): AiModelDescriptor[] {
-  const modelId = String(selectedModelId ?? "").trim();
-  if (!modelId.length || options.some((option) => option.id === modelId)) return options;
-  const descriptor = getModelById(modelId);
-  if (descriptor) return [descriptorToModelOption(descriptor), ...options];
-  if (parseLocalProviderFromModelId(modelId)) return [buildFallbackModelOption(modelId), ...options];
-  const oc = decodeOpenCodeRegistryId(modelId);
-  if (oc) {
-    return [
-      {
-        id: modelId,
-        label: oc.openCodeModelId,
-        description: `${providerLabel(oc.openCodeProviderId)} · OpenCode`,
-      },
-      ...options,
-    ];
-  }
-  return options;
-}

@@ -44,7 +44,7 @@ import {
   type GitHubReadNotice,
 } from "./githubTabModel";
 import type { GitHubTabSort } from "./prBlockedSort";
-import { prRouteCoordinatesMatch } from "../prsRouteState";
+import { prRouteCoordinatesMatch, type PrRouteSelectionTarget } from "../prsRouteState";
 import { PRS_LIST_ROOT_CLASS, PrsListPortal, usePrsListHost } from "../shared/PrsListHost";
 import { BRAND } from "../../../../shared/brand";
 import { useAppStore } from "../../../state/appStore";
@@ -104,6 +104,7 @@ export type GitHubTabViewChrome = {
   searchQuery: string;
   onSearchQueryChange: (value: string) => void;
   onSearchSubmit?: () => void;
+  onOpenPr?: (target: PrRouteSelectionTarget) => void;
   listFilters?: GitHubPrListFilters;
   onListFiltersChange?: (next: GitHubPrListFilters) => void;
   filterFacets?: GitHubPrFilterFacets;
@@ -302,6 +303,7 @@ function GitHubTabListColumn({
             value={chrome.searchQuery}
             onChange={chrome.onSearchQueryChange}
             onSubmit={chrome.onSearchSubmit}
+            onOpenPr={chrome.onOpenPr}
             placeholder={chrome.listFilters ? "Search, or label:x author:y assignee:z" : undefined}
           />
         </div>

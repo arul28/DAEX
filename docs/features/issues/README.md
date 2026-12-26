@@ -77,8 +77,8 @@ Renderer (`apps/desktop/src/renderer/components/issues/`):
 
 ## Gotchas
 
-- **The in-place host is registered by `TerminalsPage` only while it is the
-  active page** (pages stay warm behind others).
+- **The in-place host is registered by `useWorkToolsPane` (`WorkToolsPane.tsx`)
+  only while its page is the active one** (pages stay warm behind others).
 - **The Work page reveals, the panel drains**: the page only switches the pane;
   `IssuesToolPanel` takes the held request. The page must not clear the hold.
 - **One launch dialog**: every launch goes to `IssueLaunchHost`. A cancel returns
@@ -156,10 +156,17 @@ an Atlassian API token (`jira.siteUrl`, `jira.email`, `jira.apiToken` in
 `<project>/.ade/secrets`). The connection follows the project to every computer
 through the account vault (scope `repo:<host>/<owner>/<repo>`, kind
 `integration`, key `jira`), DAEX Cloud included; a project with no remote keeps
-it on that computer. The token is never logged or returned. The site must be
+it on that computer. The newest change wins as for
+[Linear](../linear-integration/README.md#it-follows-the-project), and a
+disconnect stays owed (`account/owedRemoval.ts`) until a sync saw that the account
+has it. The token is never logged or returned. The site must be
 `https://` (plain `http://` only for loopback). The project binding is
-`issueTrackers.jira.projectKeys` in `.ade/local.yaml`. `window.ade.jira` is
-runtime-only; connecting and disconnecting are CTO-only.
+`issueTrackers.jira.projectKeys` in `local.yaml`. `window.ade.jira` is
+runtime-only; connecting and disconnecting are CTO-only, and over sync only the
+person's own phone or browser may do it
+([connection writes](../sync-and-multi-device/remote-commands.md)). Of two changes
+on one computer the one asked for last wins, also when the check of an earlier
+connect answers after it.
 
 The viewer edits title and Markdown description, transitions status through
 Jira's workflow, and edits assignee, priority, labels and due date (issue type is
@@ -189,7 +196,9 @@ logged or returned):
   Linear and Jira together allow 30 requests a minute per account. An older
   server's 404 keeps the computer path.
 - `integrationReads.ts` answers status, lists, one issue and comments; writes
-  need a computer and are refused with a sentence. `LinearQuickViewButton.tsx`
+  need a computer and are refused with a sentence. The desktop app can still
+  connect, disconnect and choose the repository's Jira projects
+  ([Linear › Connect and disconnect](../linear-integration/README.md#connect-and-disconnect)). `LinearQuickViewButton.tsx`
   runs no retry poll on a DAEX Cloud tab. Linear details:
   [Linear › With no computer](../linear-integration/README.md#with-no-computer).
 

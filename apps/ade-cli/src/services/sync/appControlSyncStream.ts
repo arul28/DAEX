@@ -154,7 +154,10 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
   let nextAckId = 1;
   let lastDemandedLanesKey: string | null = null;
   const reportFrameDemand = (): void => {
-    const laneIds = [...subscriptionsByLane.keys()].sort();
+    const laneIds = [...subscriptionsByLane]
+      .filter(([, laneSubs]) => [...laneSubs].some((subscription) => subscription.pictures))
+      .map(([laneId]) => laneId)
+      .sort();
     const key = laneIds.join("\u0000");
     if (key === lastDemandedLanesKey) return;
     lastDemandedLanesKey = key;
@@ -265,7 +268,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         const laneSubs = subscriptionsByLane.get(laneId);
         if (!laneSubs || laneSubs.size === 0) return;
         for (const subscription of [...laneSubs]) {
-          if (subscription.ended) continue;
+          if (subscription.ended || !subscription.pictures) continue;
           if (subscription.pending !== null) subscription.droppedFrames += 1;
           subscription.pending = frameEvent.frame;
           // If a rate, byte-budget, or backpressure retry timer is already
@@ -752,10 +755,14 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
       const height = finiteNumber(args.height);
       if (!restore && (width == null || height == null)) throw invalidInput("resize needs a width and a height, or restore.");
       const { subscription, session } = await controlTarget(args);
-      // The size goes to the window in the caller's picture, never to one the
-      // app was switched to since.
-      const targetId = subscription.view?.cdpTargetId ?? null;
-      if (subscription.view?.sessionId !== session.id || targetId !== (session.cdpTargetId ?? null)) {
+      // The size goes to the window the person saw, never to one the app was
+      // switched to since. A viewer of live video names it: its subscription
+      // brings no pictures to compare. `controlTarget` checked its app session.
+      const seen = subscription.pictures
+        ? subscription.view
+        : { sessionId: session.id, cdpTargetId: cleanId(args.targetId) };
+      const targetId = seen?.cdpTargetId ?? null;
+      if (seen?.sessionId !== session.id || targetId !== (session.cdpTargetId ?? null)) {
         throw new AppControlSyncStreamError(APP_CONTROL_INPUT_STALE_VIEW_CODE, "The app changed since that picture.");
       }
       const result = await run({
@@ -849,6 +856,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         laneId,
         connectionId: args.connectionId,
         viewerLabel: cleanId(args.viewerLabel),
+        pictures: args.pictures !== false,
         sink,
         result,
         minIntervalMs: 1_000 / maxFps,
@@ -889,6 +897,7 @@ export function createAppControlSyncStream(deps: AppControlSyncStreamDeps) {
         viewerLabel: subscription.viewerLabel,
         maxFps,
       });
+      if (!subscription.pictures) return result;
       // The newest frame goes out on the next tick, after the command reply,
       // so the client has registered its handler for this subscription id.
       // A lane nobody was watching streamed nothing, so its cached frame can be

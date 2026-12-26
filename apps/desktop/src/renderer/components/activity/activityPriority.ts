@@ -126,16 +126,25 @@ export function activitySections(
 
 /** The Activity badge is the Needs you column, failures included, and nothing else. */
 export function activityBadgeCount(input: ActivityItemsInput, now = Date.now()): number {
-  return activitySectionCounts(activitySections(input, now)).needs_you;
+  let count = 0;
+  for (const item of activityInputItems(input)) {
+    if (item.kind !== "agent") continue;
+    if (item.dismissedAt || activityItemIsExpired(item, now)) continue;
+    if (activityBoardColumn(item) === "needs_you") count += 1;
+  }
+  return count;
 }
 
 export type ActivitySectionCounts = Record<ActivitySectionId, number>;
 
 /** One count per column, built once from the sections. */
 export function activitySectionCounts(sections: ActivitySection[]): ActivitySectionCounts {
-  const counts = Object.fromEntries(
-    ACTIVITY_COLUMNS.map((id) => [id, 0]),
-  ) as ActivitySectionCounts;
+  const counts: ActivitySectionCounts = {
+    needs_you: 0,
+    working: 0,
+    waiting: 0,
+    done: 0,
+  };
   for (const section of sections) counts[section.id] = section.items.length;
   return counts;
 }
@@ -166,8 +175,54 @@ function activityHeadlineFromCounts(counts: ActivitySectionCounts): string {
   return leading ? activityCountPhrase(leading, counts[leading]) : "All clear";
 }
 
-export function activityHeadline(input: ActivityItemsInput, now = Date.now()): string {
-  return activityHeadlineFromCounts(activitySectionCounts(activitySections(input, now)));
+export type ActivityHeaderMeta = {
+  counts: ActivitySectionCounts;
+  needsYouCount: number;
+  workingCount: number;
+  waitingCount: number;
+  doneCount: number;
+  trackedCount: number;
+  tone: AttentionTone;
+  headline: string;
+};
+
+/**
+ * Zero-sort O(N) summary for the closed top-bar Activity trigger: computes the
+ * exact badge count, column counts, tone, and headline without allocating or
+ * sorting section lists.
+ */
+export function summarizeActivityHeaderMeta(
+  input: ActivityItemsInput,
+  now = Date.now(),
+): ActivityHeaderMeta {
+  const counts: ActivitySectionCounts = {
+    needs_you: 0,
+    working: 0,
+    waiting: 0,
+    done: 0,
+  };
+  let trackedCount = 0;
+
+  for (const item of activityInputItems(input)) {
+    if (item.kind !== "agent") continue;
+    if (item.dismissedAt || activityItemIsExpired(item, now)) continue;
+    trackedCount += 1;
+    const column = activityBoardColumn(item);
+    if (column) counts[column] += 1;
+  }
+
+  const leading = activityLeadingGroup(counts);
+  const tone: AttentionTone = leading ? ACTIVITY_SECTION_TONE[leading] : "neutral";
+  return {
+    counts,
+    needsYouCount: counts.needs_you,
+    workingCount: counts.working,
+    waitingCount: counts.waiting,
+    doneCount: counts.done,
+    trackedCount,
+    tone,
+    headline: activityHeadlineFromCounts(counts),
+  };
 }
 
 /**
@@ -187,35 +242,6 @@ export type ActivityOfflineMachine = {
   lastSeenAt: string | null;
   itemCount: number;
 };
-
-/**
- * Which machines the last-known-state note is actually about. Presence is
- * folded onto every item by the store, so the roster is derived from the rows
- * on screen rather than plumbed separately — a machine with nothing filed is
- * not something the note needs to explain.
- */
-export function activityOfflineMachines(
-  input: ActivityItemsInput,
-  now = Date.now(),
-): ActivityOfflineMachine[] {
-  const byKey = new Map<string, ActivityOfflineMachine>();
-  for (const item of activityLiveItems(input, now)) {
-    if (item.machine.online) continue;
-    const existing = byKey.get(item.machine.machineKey);
-    if (existing) {
-      existing.itemCount += 1;
-      continue;
-    }
-    byKey.set(item.machine.machineKey, {
-      machineKey: item.machine.machineKey,
-      accountMachineKey: item.machine.accountMachineKey ?? null,
-      name: item.machine.name,
-      lastSeenAt: item.machine.lastSeenAt,
-      itemCount: 1,
-    });
-  }
-  return [...byKey.values()].sort((left, right) => left.name.localeCompare(right.name));
-}
 
 export type ActivitySummary = {
   /** Every section, always, in board order. Agent items only. */
@@ -250,28 +276,71 @@ export function summarizeActivity(
   input: ActivityItemsInput,
   now = Date.now(),
 ): ActivitySummary {
-  const sections = activitySections(input, now);
+  const grouped: Record<ActivitySectionId, AttentionItem[]> = {
+    needs_you: [],
+    working: [],
+    waiting: [],
+    done: [],
+  };
   const machinesOnline = new Set<string>();
   const machinesTotal = new Set<string>();
+  const offlineByKey = new Map<string, ActivityOfflineMachine>();
   let trackedCount = 0;
+  let failedCount = 0;
+  let notificationCount = 0;
+  let staleMachineCount = 0;
 
-  // Only live rows count towards the machine roster: a machine whose every row
-  // the user has dismissed is not a machine Activity is still reporting, and
-  // counting it made "3 machines" outlive the work that named them.
-  for (const item of activityLiveItems(input, now)) {
-    machinesTotal.add(item.machine.machineKey);
-    if (item.machine.online) machinesOnline.add(item.machine.machineKey);
-    if (item.kind === "agent") trackedCount += 1;
+  // Single classification pass over live rows: groups agent rows into the four
+  // board columns, counts inbox-eligible notifications without sorting them,
+  // and derives the online/offline machine roster in one sweep.
+  for (const item of activityInputItems(input)) {
+    if (item.dismissedAt || activityItemIsExpired(item, now)) continue;
+    const machineKey = item.machine.machineKey;
+    machinesTotal.add(machineKey);
+    if (item.machine.online) {
+      machinesOnline.add(machineKey);
+    } else {
+      staleMachineCount += 1;
+      const existing = offlineByKey.get(machineKey);
+      if (existing) {
+        existing.itemCount += 1;
+      } else {
+        offlineByKey.set(machineKey, {
+          machineKey,
+          accountMachineKey: item.machine.accountMachineKey ?? null,
+          name: item.machine.name,
+          lastSeenAt: item.machine.lastSeenAt,
+          itemCount: 1,
+        });
+      }
+    }
+
+    if (item.kind === "agent") {
+      trackedCount += 1;
+      const column = activityBoardColumn(item);
+      if (column) {
+        grouped[column].push(item);
+        if (column === "needs_you" && activityItemFailed(item)) {
+          failedCount += 1;
+        }
+      }
+    } else if (attentionItemNeedsInbox(item)) {
+      notificationCount += 1;
+    }
   }
 
-  const counts = activitySectionCounts(sections);
-  // "Working" rows on an offline machine are the normal shape of a machine that
-  // went away mid-turn, so they count too: the whole point of the note is that
-  // the state on screen is remembered rather than observed.
-  const offlineMachines = activityOfflineMachines(input, now);
-  const staleMachineCount = offlineMachines.reduce(
-    (total, machine) => total + machine.itemCount,
-    0,
+  const sections: ActivitySection[] = ACTIVITY_SECTION_DESCRIPTORS.map((descriptor) => ({
+    ...descriptor,
+    items: sortAttentionItems(grouped[descriptor.id]),
+  }));
+  const counts: ActivitySectionCounts = {
+    needs_you: grouped.needs_you.length,
+    working: grouped.working.length,
+    waiting: grouped.waiting.length,
+    done: grouped.done.length,
+  };
+  const offlineMachines = [...offlineByKey.values()].sort((left, right) =>
+    left.name.localeCompare(right.name),
   );
 
   // One hue per column, read off the same table the headings use.
@@ -282,14 +351,12 @@ export function summarizeActivity(
     sections,
     counts,
     needsYouCount: counts.needs_you,
-    failedCount: sections
-      .find((section) => section.id === "needs_you")
-      ?.items.filter(activityItemFailed).length ?? 0,
+    failedCount,
     workingCount: counts.working,
     waitingCount: counts.waiting,
     doneCount: counts.done,
     trackedCount,
-    notificationCount: activityNotificationItems(input, now).length,
+    notificationCount,
     staleMachineCount,
     offlineMachines,
     machinesOnline: machinesOnline.size,
@@ -311,7 +378,7 @@ export function activityCountPhrases(counts: ActivitySectionCounts): string[] {
 }
 
 /** Tooltip and accessible name for the Activity header trigger. */
-export function activityTriggerLabel(summary: ActivitySummary): string {
+export function activityTriggerLabel(summary: Pick<ActivitySummary, "counts">): string {
   const parts = activityCountPhrases(summary.counts);
   if (parts.length === 0) return "Activity · nothing running";
   return `Activity · ${parts.join(" · ")}`;

@@ -6,7 +6,9 @@ import type { DetectedAuth } from "./authDetector";
 import { resolveClaudeCodeExecutable } from "./claudeCodeExecutable";
 import { claudeFallForwardNotice, handleClaudeVersionRejection } from "./claudeFallForward";
 import { resolveClaudeCliModel } from "./claudeModelUtils";
+import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import { resolveCodexExecutable } from "./codexExecutable";
+import { codexPersonReviewerArgs } from "./codexPersonReviewer";
 import { codexFallForwardNotice, handleCodexVersionRejection } from "./codexFallForward";
 import {
   detectClaudeVersionRejectionInMessage,
@@ -20,6 +22,7 @@ import { resolveCopilotSdkRuntime } from "./acpExecutables";
 import { getApiKey } from "./apiKeyStore";
 import { parseStructuredOutput } from "./utils";
 import { runOpenCodeTextPrompt } from "../opencode/openCodeSession";
+import { HELPER_RUN_FOLDERS } from "../shared/helperRunFolders";
 import { userProcessEnv } from "../shared/hostRuntimeEnv";
 import { withClaudePassEnv } from "../claudePass/claudePassLaunch";
 import { assertCursorSdkSupportedOnThisPlatform } from "./cursorSdkLoader";
@@ -82,6 +85,27 @@ function extractCodexExecFinalMessage(jsonl: string): string | null {
   return text;
 }
 
+
+/**
+ * What failed a `codex exec --json` run: its last top-level `turn.failed` or
+ * `error` event. stderr can hold only Codex's own warnings then. A warning in
+ * the events is an `error` item, so it never counts, and neither does the
+ * "Reconnecting..." Codex reports before each retry.
+ */
+function extractCodexExecError(jsonl: string): string | null {
+  let message: string | null = null;
+  for (const line of jsonl.split(/\r?\n/)) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const event = JSON.parse(line) as { type?: unknown; message?: unknown; error?: { message?: unknown } | null };
+      const text = event.type === "error" ? event.message : event.type === "turn.failed" ? event.error?.message : null;
+      if (typeof text === "string" && text.trim() && !text.startsWith("Reconnecting...")) message = text.trim();
+    } catch {
+      continue;
+    }
+  }
+  return message;
+}
 
 function isSchemaRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -228,9 +252,13 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
   const prompt = appendStructuredOutputInstruction(args.prompt, args.jsonSchema);
   const sessionId = args.sessionId?.trim() || null;
   const backgroundUtility = args.backgroundUtility === true;
+  const cliModel = resolveClaudeCliModel(args.descriptor.providerModelId);
+  // As in chats: an account that can't run a 5.6 model gets the 5.5 it replaced.
+  const fallbackModel = claudeReplacedModelFallback(cliModel);
   const cliArgs = [
     "--model",
-    resolveClaudeCliModel(args.descriptor.providerModelId),
+    cliModel,
+    ...(fallbackModel ? ["--fallback-model", fallbackModel] : []),
     "--output-format",
     // Always JSON: the result's `usage` is the only place the CLI reports
     // what the call spent, and `extractClaudeText` reads its `result`.
@@ -310,7 +338,7 @@ async function runClaudeTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
 let backgroundUtilityDirPath: string | null = null;
 function backgroundUtilityDir(): string {
   if (backgroundUtilityDirPath && fs.existsSync(backgroundUtilityDirPath)) return backgroundUtilityDirPath;
-  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-helper-"));
+  backgroundUtilityDirPath = fs.mkdtempSync(path.join(os.tmpdir(), HELPER_RUN_FOLDERS.codexHelper));
   return backgroundUtilityDirPath;
 }
 
@@ -326,6 +354,7 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
     "--color",
     "never",
     ...codexSandboxCliArgs(buildCodexSandbox(args.permissionMode)),
+    ...codexPersonReviewerArgs({ ...userProcessEnv(), ...args.accountEnv }),
     "--cd",
     // A background helper (a title, a status line) gets every word it needs in
     // its prompt; in the lane, Codex would also send the lane's AGENTS.md.
@@ -403,7 +432,8 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
       ? fs.readFileSync(outPath, "utf8").trim()
       : (extractCodexExecFinalMessage(result.stdout) ?? result.stdout).trim();
     if (result.exitCode !== 0) {
-      throw new Error(describeCliFailure("Codex", result));
+      const reportedError = extractCodexExecError(result.stdout);
+      throw new Error(reportedError ? `Codex failed: ${reportedError}` : describeCliFailure("Codex", result));
     }
     const usage = extractCodexExecUsage(result.stdout);
     return {
@@ -444,7 +474,7 @@ async function runCursorTask(args: ProviderTaskRunnerArgs): Promise<ProviderTask
       entry.type === "api-key" && entry.provider === "cursor",
   )?.key?.trim() || getApiKey("cursor")?.trim();
   if (!apiKey) {
-    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > AI Providers.");
+    throw new Error("Cursor tasks require a Cursor API key. Add one in Settings > Providers.");
   }
   // The pool forks a worker before it can report an unsupported platform, so
   // keep the win32-arm64 blocker on the near side of the fork.

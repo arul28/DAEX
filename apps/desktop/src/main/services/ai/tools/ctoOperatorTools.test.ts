@@ -1,7 +1,10 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { createCtoOperatorTools, type CtoOperatorToolDeps } from "./ctoOperatorTools";
 import { AGENT_CHAT_PERMISSION_MODE_VALUES } from "../../../../shared/types/chat";
 import { createCtoSpawnGuard, MAX_CONCURRENT_CTO_SPAWNS } from "../../cto/ctoSpawnGuard";
+import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 
 // Mock async execFile on node:child_process (and keep off-thread spawn disabled
 // in this unit suite so Windows and POSIX exercise the same deterministic path).
@@ -335,6 +338,74 @@ describe("createCtoOperatorTools", () => {
       }]);
       const duplicate = await (tools.spawnChat as any).execute({ title: "Story 99", modelId: "openai/gpt-5.6-sol" });
       expect(duplicate).toMatchObject({ success: false, blockedByGuard: true, guardReason: "duplicate" });
+    });
+
+    it("knows the account of a chat stopped at its limit by any name the new chat would run on it with", async () => {
+      const accounts = getMachineProviderInstanceStore();
+      const [limited, other, copy] = ["Limited", "Other", "Copy"].map((label) => accounts.create({ provider: "claude", label }).instance);
+      for (const [account, email] of [
+        [limited, "limited@example.com"],
+        [other, "other@example.com"],
+        [copy, "limited@example.com"],
+      ] as const) {
+        fs.mkdirSync(account!.configHome, { recursive: true });
+        fs.writeFileSync(path.join(account!.configHome, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: email } }));
+      }
+      await accounts.refreshAccounts("claude");
+      const previousDefault = accounts.getDefault("claude").id;
+      accounts.setDefault(limited!.id);
+      try {
+        const nowIso = new Date().toISOString();
+        const child = {
+          sessionId: "child-limited",
+          laneId: "lane-limited",
+          provider: "claude",
+          instanceId: limited!.id,
+          title: "Fix the bug",
+          status: "idle",
+          startedAt: nowIso,
+          endedAt: null,
+          lastActivityAt: nowIso,
+          orchestrationParentSessionId: "cto-current",
+          usageLimitParkedUntil: nowIso,
+        };
+        const deps = buildDeps({
+          crossMachine: {
+            homeMachine: () => ({ machineId: "home-id", name: "Home", isThisMachine: true }),
+            resolveMachine: vi.fn(async () => ({ machineId: "studio-id", name: "Studio", isThisMachine: false })),
+          } as any,
+          listChats: vi.fn().mockResolvedValue([child]),
+        });
+        // A guard of its own each time: one that let a chat start refuses the next one for that alone.
+        const spawn = (instanceId: string, machine?: string) => (createCtoOperatorTools({
+          ...deps,
+          spawnGuard: createCtoSpawnGuard({ db: null }),
+        }).spawnChat as any).execute({ title: "Fix the bug", modelId: "anthropic/claude-sonnet-5", instanceId, machine });
+
+        // The account itself, its email, a copy of its login, and an account that is gone (the default takes its place).
+        for (const instanceId of [limited!.id, "limited@example.com", copy!.id, "removed-account"]) {
+          expect(await spawn(instanceId), instanceId).toMatchObject({ success: false, guardReason: "duplicate" });
+        }
+        // The email is the same login on another machine.
+        expect(await spawn("limited@example.com", "Studio")).toMatchObject({ success: false, guardReason: "duplicate" });
+        expect(deps.resolveExecutionLane).not.toHaveBeenCalled();
+        expect(deps.createChat).not.toHaveBeenCalled();
+
+        // Another account takes the work over, also by its email. An email nobody holds here is for the chat's start to refuse.
+        for (const instanceId of ["other@example.com", "nobody@example.com"]) {
+          expect(await spawn(instanceId), instanceId).toMatchObject({ success: true });
+        }
+
+        // Stopped on the copy: the login itself is at that limit too.
+        child.instanceId = copy!.id;
+        expect(await spawn(limited!.id)).toMatchObject({ success: false, guardReason: "duplicate" });
+        // Stopped on an account that is gone: the limit was that one's, so the default takes over.
+        child.instanceId = "removed-account";
+        expect(await spawn(limited!.id)).toMatchObject({ success: true });
+      } finally {
+        accounts.setDefault(previousDefault);
+        for (const account of [copy, other, limited]) accounts.remove(account!.id);
+      }
     });
 
     it("lets only a read-only helper run on the main checkout", async () => {

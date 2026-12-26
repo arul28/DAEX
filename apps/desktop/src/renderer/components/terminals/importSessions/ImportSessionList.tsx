@@ -12,7 +12,8 @@ export type SessionGroup = { label: string; rows: ExternalSessionSummary[] };
 
 /**
  * Provider filter over the session list: one segmented control, each option a
- * logo, a name and its count, so it reads as a summary and filters the list.
+ * logo and its count, so it reads as a summary and filters the list. Only the
+ * chosen one spells its name; with every name the row ran past the column.
  */
 export function ImportProviderFilter({
   providerChips,
@@ -36,18 +37,24 @@ export function ImportProviderFilter({
           All
           <span className="kit-num">{totalCount}</span>
         </button>
-        {providerChips.map((chip) => (
-          <button
-            key={chip.provider}
-            type="button"
-            aria-pressed={providerFilter === chip.provider}
-            onClick={() => onProviderFilterChange(chip.provider)}
-          >
-            <ToolLogo toolType={PROVIDER_TOOL_TYPE[chip.provider]} size={13} />
-            {importProviderLabel(chip.provider)}
-            <span className="kit-num">{chip.count}</span>
-          </button>
-        ))}
+        {providerChips.map((chip) => {
+          const name = importProviderLabel(chip.provider);
+          const chosen = providerFilter === chip.provider;
+          return (
+            <button
+              key={chip.provider}
+              type="button"
+              aria-pressed={chosen}
+              aria-label={`${name}, ${chip.count}`}
+              title={name}
+              onClick={() => onProviderFilterChange(chip.provider)}
+            >
+              <ToolLogo toolType={PROVIDER_TOOL_TYPE[chip.provider]} size={13} />
+              {chosen ? name : null}
+              <span className="kit-num">{chip.count}</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -121,6 +128,12 @@ export function SkeletonRows({ count }: { count: number }) {
   );
 }
 
+/** Names the last providers of a scan; a long list of names says nothing. */
+function scanningLabel(providers: ExternalSessionProvider[]): string {
+  if (!providers.length || providers.length > 3) return "Scanning for sessions…";
+  return `Scanning ${providers.map(importProviderLabel).join(", ")}…`;
+}
+
 export function ImportSessionList({
   groups,
   activeKey,
@@ -128,8 +141,10 @@ export function ImportSessionList({
   hidePlace = false,
   onSelect,
   loading,
+  scanning,
   empty,
   notice,
+  onRetry,
 }: {
   groups: SessionGroup[];
   activeKey: string | null;
@@ -138,10 +153,13 @@ export function ImportSessionList({
   hidePlace?: boolean;
   onSelect: (key: string) => void;
   loading: boolean;
+  /** Providers the scan still waits for, named under the rows it already has. */
+  scanning: ExternalSessionProvider[];
   /** Shown when nothing matches the filters. */
   empty: ReactNode;
-  /** One muted line for providers that failed to scan. */
+  /** Names the providers that failed to scan: the list is not complete. */
   notice: string | null;
+  onRetry: () => void;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const hasRows = groups.length > 0;
@@ -167,6 +185,18 @@ export function ImportSessionList({
       data-scroll-lock-scrollable=""
       onWheel={(event) => event.stopPropagation()}
     >
+      {notice ? (
+        <Banner
+          layout="inline"
+          style={{ margin: "10px 12px 4px" }}
+          model={{
+            id: "external-session-scan-warning",
+            tone: "warning",
+            title: notice,
+            actions: [{ label: "Scan again", onClick: onRetry }],
+          }}
+        />
+      ) : null}
       {hasRows ? (
         <div role="listbox" aria-label="Sessions">
           {groups.map((group) => (
@@ -195,18 +225,11 @@ export function ImportSessionList({
       ) : null}
       {loading ? (
         <>
-          <span role="status" className="sr-only">Scanning for sessions…</span>
+          <p role="status" className="import-scanning">{scanningLabel(scanning)}</p>
           <SkeletonRows count={hasRows ? 2 : 6} />
         </>
       ) : null}
       {!hasRows && !loading ? empty : null}
-      {notice ? (
-        <Banner
-          layout="inline"
-          style={{ margin: "10px 12px 0" }}
-          model={{ id: "external-session-scan-warning", tone: "warning", title: notice }}
-        />
-      ) : null}
     </div>
   );
 }

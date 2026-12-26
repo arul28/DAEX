@@ -141,29 +141,6 @@
 .ade-music-account-sub { overflow: hidden; color: var(--kit-text-3); font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap; }
 .ade-music-account-caret { flex: none; color: var(--kit-text-3); }
 
-/* Apple Music attribution lockup. */
-.ade-music-mark {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--color-fg);
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-}
-.ade-music-mark-glyph {
-  display: inline-flex;
-  width: 24px;
-  height: 24px;
-  align-items: center;
-  justify-content: center;
-  border: 1px solid var(--kit-card-edge);
-  border-radius: 7px;
-  background: var(--kit-active);
-  color: var(--color-fg);
-}
-.ade-music-mark.is-compact { gap: 6px; color: var(--kit-text-3); font-size: 10.5px; font-weight: 560; }
-.ade-music-mark.is-compact .ade-music-mark-glyph { width: 15px; height: 15px; border-radius: 4px; }
 .ade-music-badge { display: block; flex: none; user-select: none; }
 
 /* ---------- Main pane ---------- */
@@ -213,8 +190,35 @@
 .ade-music-view-head > :first-child { flex: 1; }
 .ade-music-count { color: var(--kit-text-3); font-size: 11px; padding-bottom: 7px; }
 
+/* ---------- Filter and sort, above a list ---------- */
+
+.ade-music-tools { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 6px; }
+.ade-music-scroll > .ade-music-tools { margin: -8px 0 10px; }
+.ade-music-filter {
+  display: flex;
+  width: 170px;
+  height: 28px;
+  align-items: center;
+  gap: 7px;
+  border: 1px solid var(--kit-card-edge);
+  border-radius: 999px;
+  background: var(--music-soft);
+  padding: 0 4px 0 10px;
+  color: var(--kit-text-3);
+}
+.ade-music-filter:focus-within { border-color: color-mix(in srgb, var(--color-accent) 55%, transparent); color: var(--color-fg); }
+.ade-music-filter .kit-icon-btn { width: 20px; height: 20px; }
+
 
 .ade-music-section { margin-top: 26px; }
+/* A row out of view is not laid out or drawn, and its covers do not load. What
+   is drawn past the row's box (its covers go to the edge, their shadows below)
+   needs the clip margin. */
+.ade-music-section.is-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 256px;
+  overflow-clip-margin: 32px;
+}
 .ade-music-section-title {
   display: flex;
   align-items: center;
@@ -225,4 +229,6 @@
   font-weight: 650;
   letter-spacing: -0.01em;
 }
+.ade-music-section-more { margin-left: auto; color: var(--kit-text-3); font-size: 12px; font-weight: 500; letter-spacing: 0; }
+.ade-music-section-more:hover { color: var(--color-fg); }
 .ade-music-section > h3.kit-eyebrow { margin: 0 0 10px; display: flex; gap: 6px; align-items: center; }

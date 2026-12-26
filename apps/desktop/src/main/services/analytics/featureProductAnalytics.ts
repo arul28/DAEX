@@ -31,7 +31,8 @@ export type FeatureAnalyticsName =
   | "mcp_servers"
   | "ade_mcp"
   | "connections"
-  | "passwords";
+  | "passwords"
+  | "projects";
 
 export type FeatureAnalyticsAction =
   | "account_created"
@@ -59,11 +60,14 @@ export type FeatureAnalyticsAction =
   | "account_switched"
   | "fallback_chain_set"
   | "fallback_chain_moved"
+  | "lead_mode_set"
+  | "model_fallback"
   | "turn_resumed"
   | "turn_restarted"
   | "turn_kept_waiting"
   | "turn_nudged"
   | "turn_retried"
+  | "copilot_session_recovery"
   | "new_lane_launch"
   | "voice_conversation_started"
   | "voice_conversation_ended"
@@ -83,7 +87,7 @@ export type FeatureAnalyticsAction =
   | "notification_sent"
   | "settled_lane_released"
   | "music_connected"
-  | "spotify_connected"
+  | "music_player_chosen"
   | "server_toggled"
   | "app_connected"
   | "token_created"
@@ -100,7 +104,12 @@ export type FeatureAnalyticsAction =
   | "agent_signed_in"
   | "agent_signed_up"
   | "secrets_exec"
-  | "card_filled_from_saved";
+  | "card_filled_from_saved"
+  | "device_pick_ios"
+  | "device_pick_android"
+  | "device_pick_mac"
+  | "device_pick_changed"
+  | "t3_import";
 
 export type FeatureAnalyticsOutcome =
   | "completed"
@@ -111,10 +120,18 @@ export type FeatureAnalyticsOutcome =
   | "no_credit"
   | "already_redeemed"
   | "cancelled"
+  | "started"
+  | "denied"
+  | "dismissed"
+  | "blocked"
   | "failed"
   | "kept"
   | "re_asked"
-  | "skipped_budget";
+  | "skipped_budget"
+  | "continued"
+  | "refreshed"
+  | "player_apple"
+  | "player_spotify";
 
 /**
  * Convert provider-shaped input to the existing closed provider-family set.
@@ -400,6 +417,25 @@ export function captureWebhookUrlCreatedAnalytics(args: {
 }
 
 /**
+ * A T3 Code import on this computer ended. Whether chats came along is a coarse
+ * bucket. Never a project, folder, chat, model or preference.
+ */
+export function captureT3ImportAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "cancelled" | "failed">;
+  copied: number;
+}): void {
+  const { analytics, outcome, copied } = args;
+  const countBucket = copied <= 1 ? String(copied) : copied <= 5 ? "2_5" : "6_plus";
+  captureFeatureUsedAnalytics({
+    analytics, outcome, surface: "desktop", feature: "projects", action: "t3_import",
+    extraProperties: { count_bucket: countBucket },
+    // Projects first and their chats later in the hour are two facts.
+    dedupeSuffix: countBucket,
+  });
+}
+
+/**
  * A person chose another computer to run an automation that follows their
  * account ("Runs on"). Never the rule, either computer, or the repository.
  */
@@ -483,6 +519,21 @@ export function captureChatAccountSwitchedAnalytics(args: {
 }
 
 /**
+ * Claude Code answered on its fallback model because the one asked for failed
+ * (Opus 5.6 with data retention off): the chat moved to it (`completed`) or
+ * kept its model (`kept`). Automatic. Never the models or the chat; the
+ * hourly dedupe per outcome and provider allows one of each an hour.
+ */
+export function captureModelFallbackAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "completed" | "kept">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "model_fallback", automatic: true });
+}
+
+/**
  * A chat's fallback chain was saved (`enabled`) or cleared (`disabled`), or a
  * usage limit moved a chat down its chain (`completed`) or the move failed
  * (`failed`); a move is automatic. Never the models, accounts, steps or chat.
@@ -499,6 +550,19 @@ export function captureFallbackChainAnalytics(args: {
     feature: "chat",
     ...(args.action === "fallback_chain_moved" ? { automatic: true } : {}),
   });
+}
+
+/**
+ * A chat became a DAEX Lead (`enabled`: promoted, or started as one) or went
+ * back to a normal chat (`disabled`). Never its avatar, prompt, title or crew.
+ */
+export function captureLeadModeAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: Extract<FeatureAnalyticsOutcome, "enabled" | "disabled">;
+  provider: unknown;
+}): void {
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "lead_mode_set" });
 }
 
 /**
@@ -551,6 +615,25 @@ export function captureTurnRecoveryAnalytics(args: {
     // One event per click: how often Restart is needed, and whether it works.
     dedupeSuffix: randomUUID(),
   });
+}
+
+/** What a person chose when Copilot lost a chat's conversation. */
+export type CopilotSessionRecoveryOutcome = Extract<FeatureAnalyticsOutcome, "continued" | "refreshed" | "cancelled">;
+
+/**
+ * Copilot lost a chat's conversation and the person chose how to go on: a new
+ * one with the recap (`continued`) or without (`refreshed`), both counted once
+ * it opened, or nothing sent (`cancelled`). Never the chat, the recap, its
+ * size, or the message. No provider: the action names it.
+ */
+export function captureCopilotSessionRecoveryAnalytics(args: {
+  analytics: FeatureAnalytics | null | undefined;
+  surface: ProductAnalyticsSurface;
+  outcome: CopilotSessionRecoveryOutcome;
+}): void {
+  // One event per answered card: the product question is the share of each
+  // choice, which an hourly dedupe would flatten. The suffix is local only.
+  captureFeatureUsedAnalytics({ ...args, feature: "chat", action: "copilot_session_recovery", dedupeSuffix: randomUUID() });
 }
 
 /**

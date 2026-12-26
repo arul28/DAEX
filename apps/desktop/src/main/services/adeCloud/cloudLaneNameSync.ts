@@ -18,9 +18,9 @@
  * rename before then retries the machine's part the same way.
  */
 
+import { normalizeCloudMachineName } from "../../../shared/adeCloud";
 import { CLOUD_LANE_ID_METADATA, CLOUD_LANE_NAME_METADATA } from "../../../shared/cloudLaneLaunch";
 import { getErrorMessage } from "../shared/utils";
-import { normalizeCloudMachineName } from "./cloudMachineCreator";
 import { CLOUD_MACHINE_KEY_METADATA } from "./cloudMachines";
 import { CloudProviderError, type CloudProvider } from "./cloudProvider";
 

@@ -7,11 +7,12 @@ import { SettingsToggle } from "../../settings/settingsSectionUi";
 import { SmartTooltip, type SmartTooltipContent } from "../../ui/SmartTooltip";
 import { formatDate } from "../../../lib/format";
 import { buildRuleSentence } from "../automationCopy";
+import { compactRelativeTime } from "../shared";
 import { sourceAccent, sourceDef, sourceForTriggerType } from "../triggerCatalog";
 import { RuleSentence } from "./RuleSentence";
 import { MachineChip } from "../../shared/MachineChip";
 import type { MachineChipModel } from "../../../state/laneMachineRouting";
-import { followsAccount, ruleSyncLine } from "../ruleSync";
+import { followsAccount, needsNewerAdeDetail, ruleSyncLine } from "../ruleSync";
 import { BRAND } from "../../../../shared/brand";
 
 /** Rules written before `origin` existed read as the user's own. */
@@ -53,25 +54,6 @@ function statusDotColor(status: string | null, running: boolean): string {
   return "bg-muted-fg/30";
 }
 
-/**
- * A compact relative time for the narrow list ("in 7h", "3d ago"); the full
- * date goes in the tooltip. Null for a missing or unreadable timestamp.
- */
-export function compactRelativeTime(iso: string | null | undefined, now = Date.now()): string | null {
-  if (!iso) return null;
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return null;
-  const delta = ts - now;
-  const future = delta > 0;
-  const mins = Math.floor(Math.abs(delta) / 60_000);
-  let span: string;
-  if (mins < 1) return future ? "now" : "just now";
-  if (mins < 60) span = `${mins}m`;
-  else if (mins < 60 * 24) span = `${Math.floor(mins / 60)}h`;
-  else span = `${Math.floor(mins / (60 * 24))}d`;
-  return future ? `in ${span}` : `${span} ago`;
-}
-
 function scheduleHint(rule: AutomationRuleSummary): { label: string; title: string } {
   const trigger = rule.triggers[0] ?? rule.trigger;
   if (trigger?.type === "schedule") {
@@ -106,6 +88,7 @@ export function RuleRow({
   onOpenHistory,
   onDelete,
   machineChip = null,
+  readFrom = null,
   offlineMessage = null,
   elsewhereReason = null,
 }: {
@@ -114,6 +97,8 @@ export function RuleRow({
   selected: boolean;
   /** The machine the rule runs on; set on every row once the project spans machines. */
   machineChip?: MachineChipModel | null;
+  /** The computer the row was read from; null when it is this one. */
+  readFrom?: string | null;
   /** Set while the rule's machine is unreachable: the row dims and its actions stop. */
   offlineMessage?: string | null;
   /** Set when Run now and History live on a computer this window can't reach; editing still works. */
@@ -138,7 +123,7 @@ export function RuleRow({
   const scopeTitle = rule.scope ? rule.scope.sessionTitle?.trim() || "Untitled chat" : null;
   const retirement = oneShotNote(rule);
   const schedule = scheduleHint(rule);
-  const sync = ruleSyncLine(rule);
+  const sync = ruleSyncLine(rule, readFrom);
   const SyncIcon = sync?.icon ?? null;
   // Shown on the row only when it says where the rule runs or that it is not
   // syncing; the ordinary local cases stay off the row.
@@ -183,7 +168,7 @@ export function RuleRow({
         ) : null}
         {rule.needsNewerAde ? (
           <SmartTooltip
-            content={{ label: `Made with a newer ${BRAND.NAME}`, description: `This ${BRAND.NAME} can't read all of it, so it's view-only here. Update ${BRAND.NAME} to edit or run it.` }}
+            content={{ label: `Made with a newer ${BRAND.NAME}`, description: needsNewerAdeDetail(readFrom) }}
             wrapperClassName="shrink-0"
           >
             <span

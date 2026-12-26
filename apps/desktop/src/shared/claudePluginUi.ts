@@ -12,6 +12,7 @@
  */
 
 import { isSessionMetaOnly } from "./sessionMetaEvents";
+import { isRecord } from "./guards";
 
 /** The mod UI actions, in every list that must name them (policy, RPC guard). `adeActionAccess.ts` declares each one too. */
 export const CLAUDE_PLUGIN_UI_ACTION_NAMES = [
@@ -126,10 +127,6 @@ export function claudePluginUiHasContent(
  */
 export function isClaudePluginUiOnlyMetaEvent(event: { type: string }): boolean {
   return isSessionMetaOnly(event, "claudePluginUi");
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Text without control characters and direction overrides (tabs and newlines stay), cut to `max`. */

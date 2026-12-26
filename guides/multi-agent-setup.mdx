@@ -5,110 +5,92 @@ canonical: "https://daex.dev/docs/guides/multi-agent-setup"
 icon: "users"
 ---
 
-To run several coding agents at once without them overwriting each other, give each task its own lane. A lane is its own git worktree with its own branch, files, chats and terminals, so two agents in two lanes can't touch each other's working tree. In DAEX you can run lanes on this computer, on another computer you own, or on **DAEX Cloud**, where each lane gets its own cloud computer and keeps going with your laptop closed. Mix any of the 13 agents DAEX runs, and review each lane's diff and pull request on its own.
+To run several coding agents at once without them overwriting each other, give each task its own lane. A lane is its own branch and folder, with its own chats and terminals. Two agents in two lanes cannot touch each other's files.
 
-<Frame caption="Three lanes in Work, each with its own branch, agent and pull request, and the next task set to start on DAEX Cloud.">
-  <img src="/media/current/work-tab.jpg" alt="DAEX's Work tab with three lanes and the composer set to run on DAEX Cloud, size Small" />
-</Frame>
+Lanes can run on your computer, on another computer you own, or on **DAEX Cloud**, where each lane gets its own computer and keeps going with your laptop closed. Each lane can use a different agent.
 
 ## One lane per task
 
 <Steps>
   <Step title="Split the work">
-    Turn a large goal into small, independent tasks that touch different files and can be reviewed on their own.
+    Turn a big goal into small tasks that touch different files and can be reviewed alone.
   </Step>
   <Step title="Start one chat per task">
-    Start a new chat with **Auto-create** lane, or create the lane first. Name lanes after the outcome, not the agent. Each chat gets its own lane and branch.
+    Start a new chat for each task. With the lane set to **New lane**, each chat gets its own lane and branch. Name tasks after the outcome, not the agent.
   </Step>
-  <Step title="Choose where each lane runs">
-    Under **Run on**, pick this computer, another computer you've signed in, or **DAEX Cloud**. Cloud lanes each get their own computer, so heavy builds and dev servers never compete with each other or with your laptop.
+  <Step title="Choose where each one runs">
+    In the **Run on** menu, pick this computer, another computer or **DAEX Cloud**. Cloud lanes each get their own computer, so heavy builds never compete.
   </Step>
-  <Step title="Pick the agent for each task">
-    Claude, Codex, Cursor, Droid, OpenCode, Pi, Muse, Qwen, Kimi, Grok, Copilot, Devin or Antigravity: each lane can use a different one.
+  <Step title="Pick an agent for each task">
+    Use any of the 13 agents per lane. See [Pick an agent](/agents/pick-an-agent).
   </Step>
   <Step title="Watch from Work">
-    The Work tab lists every chat, CLI and shell from every connected machine at once. Group by lane or status, or tile several sessions in a grid.
+    The Work tab lists every chat and terminal from every computer. Group by lane or status.
   </Step>
-  <Step title="Review independently">
-    Inspect each lane's diff, run its tests, and open a pull request per lane.
+  <Step title="Review each lane alone">
+    Read each lane's diff and open a pull request per lane. See [Review and ship](/basics/review-and-ship).
   </Step>
 </Steps>
 
+![Three lanes, each with its own chat, and the message box set to run on DAEX Cloud with Small selected](/media/current/work-three-lanes.jpg)
+
 ## Good task splits
 
-| Goal | Better split |
-|------|--------------|
-| "Improve onboarding" | Copy fixes, provider validation, first-run UI, tests. |
-| "Fix checkout bugs" | Reproduce the failing case, patch the backend, patch the UI, add a test for the bug. |
-| "Ship mobile sync polish" | Desktop status, iOS display, reconnect behavior, docs. |
+| Goal | Split into |
+|---|---|
+| Improve onboarding | Copy fixes, sign-in checks, first-run screen, tests. |
+| Fix checkout bugs | Reproduce the failing case, patch the backend, patch the UI, add a test. |
+| Polish mobile sync | Desktop status, iPhone display, reconnect behavior, docs. |
 
-## Local lanes or cloud lanes
+## Your computer or the cloud
 
-Both are ordinary lanes; they differ in where the work runs.
+| | On your computer | On DAEX Cloud |
+|---|---|---|
+| Cost | Free | Small is free on paid plans, or on Free with ads on. Bigger sizes use credits |
+| Resources | Shares your CPU, memory and ports | Its own computer per lane |
+| When you close the laptop | Stops | Keeps going |
 
-<CardGroup cols={2}>
-  <Card title="Lanes on your computer" icon="laptop" href="/lanes/overview">
-    Fast to start and free of any plan. They share your computer's CPU, memory and ports (DAEX gives each lane its own port range and preview URL), and they stop when the computer sleeps.
-  </Card>
-  <Card title="Lanes on DAEX Cloud" icon="cloud" href="/cloud/overview">
-    Each lane gets its own Linux computer. Agents keep working with your laptop closed, and you follow along from the web or the iPhone app. A cloud lane starts from the pushed copy of its branch.
-  </Card>
-</CardGroup>
-
-As of December 2026, Small cloud computers have no time limit. On a paid plan they never use credits; on the Free plan they use no credits while sponsored cards show in your DAEX Cloud chats (offered in the US, Canada, the UK and Australia), otherwise 5 credits an hour. The Free plan has up to 2 cloud computers, one per cloud lane, so for more parallel cloud lanes pick a bigger plan or free a lane's computer when it's done. See [Pricing](/cloud/pricing).
+A cloud lane starts from the pushed copy of its branch, so push first. On the Free plan you can have 2 cloud computers. Each cloud lane uses one, and so does each computer a chat borrows. Paid plans have 3, 10 or 20. See [Plans and credits](/cloud/plans-and-credits).
 
 <Tip>
-From an agent or a terminal, `daex chat create --machine cloud --prompt "..."` starts a cloud lane. An agent asks you in its chat first, unless you let agents start cloud lanes alone in **Settings › DAEX Cloud › What agents may do**.
+From a terminal, `daex new chat --lane <lane> --provider codex --model openai/gpt-5.6-sol --prompt "..."` starts a chat. Run `daex chat models --text` to list model IDs. An agent that wants to start a cloud lane asks you first, unless you allow it in **Settings > DAEX Cloud**.
 </Tip>
 
-## Watch for collisions
+## Avoid collisions
 
-Parallel agents stay safe as long as their work doesn't overlap. Most collisions come from scope creep, not from the tool.
-
-- Don't send two agents into the same lane for unrelated work.
-- Keep each prompt narrow; broad prompts invite repo-wide edits.
-- When a task depends on another lane's unpushed commits, start its lane from that branch with **On: Local**, or bring the uncommitted changes along. See [Creating lanes](/lanes/creating).
-- Use [Conflicts](/tools/conflicts) to see which lanes will collide before you merge, and merge parent work before rebasing the lanes that build on it.
-- Use [History](/tools/history) to see exactly what each session changed.
+- Do not send two agents into one lane for unrelated work.
+- Keep prompts narrow. Broad prompts lead to edits all over the repository.
+- If a task needs another lane's unpushed commits, start its lane from that branch.
+- Merge parent work before you rebase lanes that build on it.
 
 ## Compare models on one task
 
-When you want several attempts at the same narrow task, use **Parallel models**. In an empty chat draft, open the composer's **⋯** menu, pick **Parallel models**, and add two or more slots, each with its own model, effort and permission mode. One Send creates one lane per slot from the current branch and starts the same prompt in each. Compare the diffs, keep the best one, and archive the rest. Parallel models runs on this computer.
+For several attempts at the same small task, use **Parallel models**.
 
-<CardGroup cols={2}>
-  <Card title="Parallel models" icon="layer-group">
-    Same task, several models. Good for a narrow, well-specified change where comparing a few attempts is cheap.
-  </Card>
-  <Card title="Separate lanes" icon="code-branch" href="/lanes/overview">
-    Different tasks. Give each its own lane (and on DAEX Cloud its own computer) so broad, multi-step work never competes for the same files.
-  </Card>
-</CardGroup>
+1. Open a new, empty chat.
+2. Click the **⋯** menu in the message box and choose **Parallel models**.
+3. Add two or more slots. Give each its own model and permission level.
+4. Send once. DAEX makes one lane per slot and runs the same prompt in each.
+5. Compare the diffs, keep the best and archive the rest.
+
+Parallel models run on this computer.
 
 ## Let one agent split the work
 
-An agent can also hand pieces of a task to helpers. Inside one chat, providers that support subagents run them under the parent; DAEX can also hand a piece to a different provider, or start a new lane (on this computer or DAEX Cloud) for it, with the parent staying in charge. See [Subagents](/concepts/subagents).
-
-<Frame caption="One chat hands three parts of a task to GPT-6 Luna, Claude Haiku 5.5 and DeepSeek V4.1 Flash; each reports back.">
-  <img src="/media/current/work-chat.jpg" alt="A DAEX chat whose prompt mentions three models, with three subagent cards that reported back" />
-</Frame>
-
-## Next
+An agent can also hand pieces of a task to helpers inside one chat. DAEX can hand a piece to a different agent, or start a new lane for it. The parent chat stays in charge. See [Chats](/basics/chats).
 
 <CardGroup cols={2}>
-  <Card title="Lanes overview" icon="code-branch" href="/lanes/overview">
-    Isolate each task in its own worktree.
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    One folder and branch per task.
   </Card>
-  <Card title="DAEX Cloud" icon="cloud" href="/cloud/overview">
-    A cloud computer for every lane.
+  <Card title="Cloud computers" icon="cloud" href="/cloud/computers">
+    A computer for every lane.
   </Card>
-  <Card title="Run agents with your laptop closed" icon="laptop" href="/guides/run-coding-agents-with-laptop-closed">
-    What keeps running and how to follow along.
-  </Card>
-  <Card title="Agent chat" icon="comments" href="/chat/overview">
-    How a single lane-scoped chat works.
+  <Card title="Laptop closed" icon="laptop" href="/guides/run-coding-agents-with-laptop-closed">
+    What keeps running while you are away.
   </Card>
 </CardGroup>
 
-<Card title="Sign in to DAEX and start a cloud lane" icon="arrow-right-to-bracket" href="https://app.ade-app.dev" horizontal>
-  Free, no install. Run your next batch of agent tasks side by side on DAEX Cloud.
+<Card title="Sign in and start a cloud lane" icon="arrow-right-to-bracket" href="https://app.ade-app.dev" horizontal>
+  Free, no install. Run your next batch of tasks side by side.
 </Card>

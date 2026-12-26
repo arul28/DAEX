@@ -60,9 +60,7 @@ private struct DuoLanesFixtureScreen: View {
                 isPinned: snapshot.lane.id == "s-sync",
                 isOpen: true,
                 transitionNamespace: nil,
-                isSelectedTransitionSource: selection == snapshot.lane.id,
                 onContextMenu: { _ in AnyView(EmptyView()) },
-                onSelectLane: { _ in },
                 onOpen: { selection = snapshot.lane.id }
               )
               .background {
@@ -371,7 +369,7 @@ private struct DuoPrsFixtureScreen: View {
 
 // MARK: Fixture data
 
-private enum DuoSplitFixtureData {
+enum DuoSplitFixtureData {
   static func iso(_ secondsAgo: TimeInterval) -> String {
     ISO8601DateFormatter().string(from: Date().addingTimeInterval(-secondsAgo))
   }

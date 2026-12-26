@@ -10,6 +10,16 @@ import {
   isMacDesktopDriverStillRunning,
 } from "./macDesktopDriverClient";
 
+// The module chooses its copy root on import and sweeps stale helper
+// binaries there. Give it a private root before either operation can run.
+vi.mock("node:os", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:os")>();
+  const { mkdtempSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const root = mkdtempSync(join(actual.tmpdir(), "ade-driver-test-"));
+  return { ...actual, default: { ...actual, tmpdir: () => root } };
+});
+
 const logger = {
   debug: () => {},
   info: () => {},

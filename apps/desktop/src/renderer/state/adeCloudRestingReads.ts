@@ -1,4 +1,5 @@
 import type { AdeCloudRestingTarget } from "../../shared/adeCloud/chatQueue";
+import { isAdeAvailable } from "../lib/adeAvailability";
 import { rootAppStoreApi } from "./appStore";
 import { adeCloudLaneComputerForMachine, adeCloudLaneComputersNow, subscribeAdeCloudLaneComputers } from "./adeCloudLaneIndex";
 import { cloudConnectionMachineKey, isSavedChatsMachineId, subscribeCloudConnectionTargets } from "./cloudSavedChats";
@@ -39,7 +40,7 @@ function restingTargets(): AdeCloudRestingTarget[] {
 /** Sends the list again when it changed. Cheap: a walk of the machine entries. */
 export function publishAdeCloudRestingTargets(): void {
   const set = window.ade?.adeCloud?.setRestingTargets;
-  if (typeof set !== "function") return;
+  if (!isAdeAvailable(set)) return;
   const targets = restingTargets();
   const next = JSON.stringify(targets);
   if (next === lastSent) return;
@@ -49,7 +50,7 @@ export function publishAdeCloudRestingTargets(): void {
 
 /** Starts the follow once per window (idempotent). */
 export function startAdeCloudRestingReads(): void {
-  if (started || typeof window === "undefined" || typeof window.ade?.adeCloud?.setRestingTargets !== "function") return;
+  if (started || typeof window === "undefined" || !isAdeAvailable(window.ade?.adeCloud?.setRestingTargets)) return;
   started = true;
   let entries = rootAppStoreApi.getState().crossMachineLanesByMachineId;
   rootAppStoreApi.subscribe((state) => {

@@ -5,12 +5,12 @@ import UIKit
 // one `daex apple plan <intent> --ask` posts. The desktop twin is
 // `ApplePlanCard.tsx` + `applePlanCard.css`: the question, one grouped list of
 // places to run, real app-style tiles, cost and time on the right, and one
-// violet button that names what it does. On a phone, cost and time sit on
+// main button that names what it does. On a phone, cost and time sit on
 // one quiet line under each row's words instead of a right-hand column. User-only on every surface: the
 // answer this card sends is the person's own pick. The model, parser and
 // words live in `WorkApplePlanModel.swift`.
 
-// MARK: - Palette (desktop `--ap-*`)
+// MARK: - Palette (desktop `--ap-*`): the app's own colours
 
 private func planDynamic(light: Color, dark: Color) -> Color {
   Color(UIColor { $0.userInterfaceStyle == .dark ? UIColor(dark) : UIColor(light) })
@@ -19,25 +19,24 @@ private func planDynamic(light: Color, dark: Color) -> Color {
 private func planHex(_ hex: UInt32, _ alpha: Double = 1) -> Color { settingsProviderHexColor(hex, alpha) }
 
 enum WorkApplePlanInk {
-  static let ink = planDynamic(light: planHex(0x14111F), dark: planHex(0xF4F2FB))
-  static let ink2 = planDynamic(light: planHex(0x3C3850), dark: planHex(0xECE8FA, 0.72))
-  static let ink3 = planDynamic(light: planHex(0x6A6680), dark: planHex(0xECE8FA, 0.5))
+  static let ink = ADEColor.textPrimary
+  static let ink2 = ADEColor.textSecondary
+  static let ink3 = ADEColor.textMuted
   static let hair = planDynamic(light: planHex(0x14111F, 0.08), dark: Color.white.opacity(0.08))
   static let hair2 = planDynamic(light: planHex(0x14111F, 0.13), dark: Color.white.opacity(0.14))
-  static let surface = planDynamic(light: .white, dark: planHex(0x18151F))
-  static let group = planDynamic(light: planHex(0xF7F6F2), dark: Color.white.opacity(0.035))
-  static let violet = planDynamic(light: planHex(0x6D4AFF), dark: planHex(0x7C5CFF))
-  static let violetInk = planDynamic(light: planHex(0x4B2FD6), dark: planHex(0x6D4AFF))
-  static let lilac = planDynamic(light: planHex(0x4B2FD6), dark: planHex(0xC9B8FF))
-  static let pick = planDynamic(light: planHex(0xECE6FF), dark: planHex(0x7C5CFF, 0.14))
-  static let violetWash = planHex(0x7C5CFF, 0.16)
-  static let live = planDynamic(light: planHex(0x0F8A4F), dark: planHex(0x5EE39B))
-  static let warn = planDynamic(light: planHex(0xB85F00), dark: planHex(0xFFB15C))
+  static let surface = ADEColor.cardBackground
+  static let group = WorkPromptCard.field
+  static let accent = ADEColor.accent
+  static let accentInk = ADEColor.accentText
+  static let pick = ADEColor.accent.opacity(0.14)
+  static let accentWash = ADEColor.accent.opacity(0.16)
+  static let live = ADEColor.successText
+  static let warn = ADEColor.warningText
   static let checkGreen = planHex(0x19B46A)
   static let popover = planDynamic(light: .white, dark: planHex(0x221E2C))
   /// A main button that can't be pressed yet: still readable, clearly off.
-  static let offFill = planDynamic(light: planHex(0xE4DEFB), dark: planHex(0x6D4AFF, 0.3))
-  static let offInk = planDynamic(light: planHex(0x4E3F9E), dark: Color.white.opacity(0.62))
+  static let offFill = ADEColor.accent.opacity(0.28)
+  static let offInk = ADEColor.textSecondary
 }
 
 // MARK: - Tiles
@@ -97,7 +96,7 @@ struct WorkApplePlanTile: View {
     case .mac:
       let name = WorkApplePlanWords.place(WorkApplePlanWords.cleanTitle(option.label))
       let key = option.machineKey ?? option.id.split(separator: ":", maxSplits: 1).dropFirst().first.map(String.init) ?? option.id
-      SettingsMachineIdentityTile(colorKey: key, symbol: WorkApplePlanWords.macSymbol(name), size: size)
+      SettingsMachineIdentityTile(colorKey: key, symbol: WorkApplePlanWords.computerSymbol(name, platform: option.platform), size: size)
     case .flight:
       WorkTestFlightIcon(size: size)
     case .cloud:
@@ -128,6 +127,8 @@ struct WorkApplePlanTile: View {
       glyph("camera.fill", top: 0xFF8FB1, bottom: 0xE5487A, shape: shape)
     case .setup:
       glyph("powerplug.fill", top: 0xFFC46B, bottom: 0xF08A12, shape: shape)
+    case .watch:
+      glyph("rectangle.inset.filled.on.rectangle", top: 0xA78BFA, bottom: 0x6D3FF0, shape: shape)
     }
   }
 
@@ -154,17 +155,19 @@ struct WorkApplePlanCard: View {
   /// Sends the answers (`chat.respondToInput`). Returns whether it was taken.
   let onAnswer: @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool
   let onDecline: @MainActor () async -> Bool
+  /// Closes a card that asks where work runs without an answer, which is not a
+  /// No. Nil when this screen cannot send that.
+  var onClose: (@MainActor () async -> Bool)? = nil
   /// The chat's last error. An expired-options refusal swaps the choices for
   /// Dismiss and Refresh options, as desktop's `RefreshPlan` does.
   var answerError: String? = nil
   /// Closes this card, then asks the chat for fresh options. Nil when this
   /// screen cannot send.
-  var onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil
+  var onRefresh: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil
   /// Where this card's pick is kept: the request and its plan.
   private let pickKey: String
 
   @Environment(\.ctoBotAvatar) private var scoutAvatar
-  @Environment(\.ctoLiveModel) private var scoutLive
   @Environment(\.horizontalSizeClass) private var sizeClass
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -172,8 +175,12 @@ struct WorkApplePlanCard: View {
   @State private var selectedId: String?
   /// Ship with several Apple teams: the team whose rows show.
   @State private var teamId: String?
+  /// The simulator model the person picked; nil keeps the brain's `current`.
+  @State private var simModelId: String?
   /// Nil until the person touches the box: then the pick's own default holds.
   @State private var rememberChoice: Bool?
+  /// How far the pick reaches, on a card that asks where work runs; nil keeps the brain's default.
+  @State private var scopeChoice: WorkDevicePickScope?
   @State private var refreshState: RefreshState = .ready
   @State private var setupOpen: String?
   @State private var tipOpen: String?
@@ -192,8 +199,9 @@ struct WorkApplePlanCard: View {
     maxCardHeight: CGFloat = 0,
     onAnswer: @escaping @MainActor ([String: AgentChatInputAnswerValue]) async -> Bool,
     onDecline: @escaping @MainActor () async -> Bool,
+    onClose: (@MainActor () async -> Bool)? = nil,
     answerError: String? = nil,
-    onRefresh: (@MainActor (_ intent: String) async -> Bool)? = nil,
+    onRefresh: (@MainActor (WorkApplePlanCardModel) async -> Bool)? = nil,
     requestId: String? = nil,
     macName: String? = nil
   ) {
@@ -203,6 +211,7 @@ struct WorkApplePlanCard: View {
     self.maxCardHeight = maxCardHeight
     self.onAnswer = onAnswer
     self.onDecline = onDecline
+    self.onClose = onClose
     self.answerError = answerError
     self.onRefresh = onRefresh
     self.pickKey = WorkApplePlanPicks.key(requestId: requestId, planId: card.planId)
@@ -211,9 +220,11 @@ struct WorkApplePlanCard: View {
     _selectedId = State(initialValue: kept?.optionId)
     _rememberChoice = State(initialValue: kept?.remember)
     _teamId = State(initialValue: kept?.teamId)
+    _simModelId = State(initialValue: kept?.simModelId)
+    _scopeChoice = State(initialValue: kept?.scope)
   }
 
-  private static let padding: CGFloat = 16
+  private static let padding = WorkPromptCard.padding
   private static let footerGap: CGFloat = 14
 
   // Checklist fixes are that line's button, never a build place.
@@ -241,9 +252,20 @@ struct WorkApplePlanCard: View {
     pickable.first { $0.id == selectedId } ?? pickable.first { $0.recommended } ?? pickable.first
   }
   private var remember: Bool {
-    rememberChoice ?? (card.canRemember && !WorkApplePlanWords.publishes(selected, intent: card.intent))
+    rememberChoice ?? (card.canRemember && !WorkApplePlanWords.startsUnticked(selected, intent: card.intent))
   }
   private var blocked: Bool { card.checklist.contains { !$0.ok } }
+  /// The simulator line, while the picked option would make a new simulator.
+  private var simLine: WorkApplePlanSimulatorModel? {
+    guard let model = card.simulatorModel, let selected, model.optionIds.contains(selected.id) else { return nil }
+    return model
+  }
+  /// The model a new simulator will be: the person's pick, else the brain's current.
+  private func simChoice(_ model: WorkApplePlanSimulatorModel) -> WorkApplePlanSimulatorChoice? {
+    model.choices.first { $0.id == simModelId } ?? model.current
+  }
+  /// No model chosen for this project yet: the main button waits for one.
+  private var needsSimModel: Bool { simLine.map { simChoice($0) == nil } ?? false }
   /// Nothing can run yet (desktop's rule): the brain sent Check again and every
   /// row, on every team, needs setting up. The main button checks again.
   private var setupOnly: Bool {
@@ -252,10 +274,39 @@ struct WorkApplePlanCard: View {
   private var locked: Bool { busy || sending != nil }
   private var regular: Bool { sizeClass == .regular }
   private var question: String { WorkApplePlanWords.question(card) }
+  private var mainInk: (fill: Color, label: Color) { WorkPromptCard.mainInk(colorScheme) }
+  /// A scout asks by name; any other agent's card says what it asks.
+  private var askerLine: String? {
+    if let info = card.asksWhere, info.helper {
+      return info.askerName.map { "\($0), a helper" } ?? "A helper asks"
+    }
+    guard let name = scoutAvatar?.name, !name.isEmpty else { return card.asksWhere == nil ? nil : "Your agent asks" }
+    return "\(name) asks"
+  }
+  /// A helper is not the scout this chat belongs to: no face for it.
+  private var asker: CtoBotAvatarContext? { card.asksWhere?.helper == true ? nil : scoutAvatar }
+  /// The row that says who asks, when the picture isn't there to say it.
+  private var askerHeight: CGFloat { card.asksWhere == nil ? 22 : 30 }
+  private var close: (() -> Void)? {
+    guard card.asksWhere != nil, let onClose else { return nil }
+    return {
+      ADEHaptics.light()
+      guard !locked else { return }
+      sending = "close"
+      Task { if !(await onClose()) { sending = nil } }
+    }
+  }
+  /// The picture never costs a choice its place: it shows only when the whole
+  /// card fits with it. The list's own height is the same either way.
+  private var showsScene: Bool {
+    guard maxCardHeight > 0, let measuredBody, !dynamicTypeSize.isAccessibilitySize else { return false }
+    return measuredBody + footerHeight + Self.footerGap * 2 + Self.padding * 2 + WorkPromptCard.sceneHeight <= maxCardHeight
+  }
 
   private var bodyHeight: CGFloat {
     let budget = maxCardHeight > 0 ? maxCardHeight : 520
-    let cap = max(64, budget - footerHeight - Self.footerGap - Self.padding * 2)
+    let top = showsScene ? WorkPromptCard.sceneHeight + Self.footerGap : askerLine == nil ? 0 : askerHeight + Self.footerGap
+    let cap = max(64, budget - top - footerHeight - Self.footerGap - Self.padding * 2)
     guard let measuredBody else { return cap }
     return max(1, min(measuredBody, cap))
   }
@@ -270,6 +321,24 @@ struct WorkApplePlanCard: View {
 
   private var choices: some View {
     VStack(alignment: .leading, spacing: Self.footerGap) {
+      if showsScene {
+        WorkPromptScene(asker: askerLine ?? "Your agent asks", provider: nil, closeLabel: "Close without answering", busy: locked, onClose: close) {
+          if card.asksWhere?.kind == .mac {
+            WorkMacArt()
+          } else {
+            WorkIphoneArt(testFlight: card.intent == "ship", android: card.asksWhere?.kind == .android)
+          }
+        }
+        .environment(\.ctoBotAvatar, asker)
+      } else if let askerLine {
+        HStack(spacing: 8) {
+          WorkPromptAsker(line: askerLine, provider: nil).environment(\.ctoBotAvatar, asker)
+          Spacer(minLength: 0)
+          if let close { closeButton(close) }
+        }
+        .frame(height: askerHeight)
+      }
+
       ScrollView {
         content
           .background(GeometryReader { geo in
@@ -304,13 +373,27 @@ struct WorkApplePlanCard: View {
     .onPreferenceChange(WorkApplePlanFooterHeightKey.self) { height in
       if height > 0, abs(footerHeight - height) > 0.5 { footerHeight = height }
     }
-    .padding(Self.padding)
-    .background(cardBackground)
-    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
-    .shadow(color: colorScheme == .dark ? Color.black.opacity(0.4) : planHex(0x14111F, 0.12), radius: 18, y: 12)
+    .workPromptCard(padding: Self.padding)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(question)
     .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+  }
+
+  /// The picture's X, where there is no picture.
+  private func closeButton(_ action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Image(systemName: "xmark")
+        .font(.system(size: 12, weight: .bold))
+        .foregroundStyle(WorkApplePlanInk.ink2)
+        .frame(width: 28, height: 28)
+        .background(WorkApplePlanInk.hair2, in: Circle())
+        .padding(8)
+        .contentShape(Rectangle())
+        .padding(-8)
+    }
+    .buttonStyle(.plain)
+    .disabled(locked)
+    .accessibilityLabel("Close without answering")
   }
 
   /// The person's text size, for sizes the card sets by hand.
@@ -351,15 +434,15 @@ struct WorkApplePlanCard: View {
           Button {
             ADEHaptics.light()
             refreshState = .asking
-            Task { refreshState = await onRefresh(card.intent) ? .sent : .failed }
+            Task { refreshState = await onRefresh(card) ? .sent : .failed }
           } label: {
             Text(refreshState == .sent ? "Refresh requested" : refreshState == .asking ? "Requesting…" : "Refresh options")
               .lineLimit(1)
               .font(font(15, .semibold))
-              .foregroundStyle(Color.white)
+              .foregroundStyle(mainInk.label)
               .padding(.horizontal, 18)
               .frame(maxWidth: .infinity, minHeight: 44)
-              .background(WorkApplePlanInk.violetInk, in: Capsule())
+              .background(mainInk.fill, in: Capsule())
               .contentShape(Capsule())
           }
           .buttonStyle(.plain)
@@ -373,24 +456,7 @@ struct WorkApplePlanCard: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(Self.padding)
-    .background(cardBackground)
-    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(WorkApplePlanInk.hair2, lineWidth: 1))
-  }
-
-  private var cardBackground: some View {
-    let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
-    return ZStack {
-      shape.fill(WorkApplePlanInk.surface)
-      if colorScheme == .dark {
-        shape.fill(RadialGradient(
-          colors: [planHex(0x7C5CFF, 0.10), .clear],
-          center: .topLeading,
-          startRadius: 0,
-          endRadius: 340
-        ))
-      }
-    }
+    .workPromptCard(padding: Self.padding)
   }
 
   private var content: some View {
@@ -401,6 +467,10 @@ struct WorkApplePlanCard: View {
         if let team { teamLine(team) }
         if !card.checklist.isEmpty { sectionTitle("Where should I build it?") }
         optionList
+        if let simLine {
+          simulatorLine(simLine)
+            .padding(.leading, 4)
+        }
         // A card whose rows are all ready still offers the rescan it was sent with.
         if checkAgain != nil, !rows.contains(where: { $0.unavailable != nil }) {
           checkAgainTextButton
@@ -415,23 +485,18 @@ struct WorkApplePlanCard: View {
 
   private var head: some View {
     VStack(alignment: .leading, spacing: 6) {
-      if scoutAvatar != nil, let name = scoutLive?.name, !name.isEmpty {
-        Text("\(name) is asking")
-          .font(font(12.5))
-          .foregroundStyle(WorkApplePlanInk.ink3)
-          .oneLine()
-      }
       // One line at the heading's size; a long question has shorter words for a
-      // narrow phone, and the heading never shrinks below the captions.
+      // narrow phone. Only a long app name takes a second line.
       ViewThatFits(in: .horizontal) {
         heading(question).fixedSize()
         if let short = narrowQuestion { heading(short).fixedSize() }
-        heading(narrowQuestion ?? question).lineLimit(1).minimumScaleFactor(0.8)
+        heading(narrowQuestion ?? question).lineLimit(card.appName == nil ? 1 : 2).minimumScaleFactor(0.8)
       }
       .accessibilityElement(children: .ignore)
       .accessibilityLabel(question)
       .accessibilityAddTraits(.isHeader)
       // The ship card keeps one line on what TestFlight is; the others are just the question.
+      if let info = card.asksWhere { whereLines(info) }
       if card.intent == "ship", let explainer = card.explainer {
         Text(explainer)
           .font(font(13.5))
@@ -441,31 +506,59 @@ struct WorkApplePlanCard: View {
     }
   }
 
+  /// Why it asks again, and what the agent wants it for.
+  @ViewBuilder
+  private func whereLines(_ info: WorkDevicePickCardInfo) -> some View {
+    if let notice = info.notice {
+      Label(notice, systemImage: "exclamationmark.triangle.fill")
+        .font(font(13.5, .medium))
+        .foregroundStyle(WorkApplePlanInk.warn)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    if let reason = info.reason {
+      (Text("What for: ").fontWeight(.semibold).foregroundStyle(WorkApplePlanInk.ink) + Text(reason).foregroundStyle(WorkApplePlanInk.ink2))
+        .font(font(13.5))
+        .lineLimit(3)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
   /// "Apple team: Acme · Change": one team's rows at a time, as on desktop.
   private func teamLine(_ team: WorkApplePlanTeam) -> some View {
-    HStack(spacing: 6) {
-      (Text("Apple team: ").foregroundStyle(WorkApplePlanInk.ink2) + Text(team.label).foregroundStyle(WorkApplePlanInk.ink).bold())
-        .font(font(13))
-        .oneLine()
-      Text("·").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3).accessibilityHidden(true)
-      ADEMenu {
-        ForEach(teams, id: \.id) { option in
-          Button {
-            chooseTeam(option.id)
-          } label: {
-            if option.id == team.id { Label(option.label, systemImage: "checkmark") } else { Text(option.label) }
-          }
-        }
-      } label: {
-        Text("Change")
-          .font(font(13, .semibold))
-          .underline(true, color: WorkApplePlanInk.live)
-          .foregroundStyle(WorkApplePlanInk.live)
-          .fixedSize()
-      }
-      .disabled(locked)
-      .accessibilityLabel("Change Apple team")
-    }
+    WorkApplePlanPickLine(
+      title: "Apple team",
+      chosen: team,
+      choices: teams,
+      subject: "Apple team",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseTeam
+    )
+  }
+
+  /// "Simulator: iPhone 18 Pro · Change", the team line's twin: the model a new
+  /// simulator will be. "Simulator: Choose a model" until the project has one.
+  private func simulatorLine(_ model: WorkApplePlanSimulatorModel) -> some View {
+    let chosen = simChoice(model)
+    return WorkApplePlanPickLine(
+      title: "Simulator",
+      chosen: chosen,
+      choices: model.choices,
+      placeholder: "Choose a model",
+      subject: "simulator model",
+      spoken: chosen.map { "Simulator, \($0.label)" } ?? "Simulator, not chosen yet",
+      font: font(13),
+      linkFont: font(13, .semibold),
+      disabled: locked,
+      onPick: chooseSimModel
+    )
+  }
+
+  private func chooseSimModel(_ id: String) {
+    ADEHaptics.light()
+    simModelId = id
+    keep()
   }
 
   /// The same place on the new team stays picked when it can; else that team's first.
@@ -485,7 +578,7 @@ struct WorkApplePlanCard: View {
 
   /// The brain's narrow question, else the phone's own shorter words.
   private var narrowQuestion: String? {
-    card.questionNarrow.map { WorkApplePlanWords.friendly($0) }.flatMap { $0.isEmpty ? nil : $0 }
+    card.questionNarrow.map { card.appName == nil ? WorkApplePlanWords.friendly($0) : $0 }.flatMap { $0.isEmpty ? nil : $0 }
       ?? WorkApplePlanWords.shortQuestion(question)
   }
 
@@ -625,10 +718,10 @@ struct WorkApplePlanCard: View {
     if recommended {
       let pill = Text("Recommended")
         .font(font(11.5, .semibold))
-        .foregroundStyle(WorkApplePlanInk.lilac)
+        .foregroundStyle(WorkApplePlanInk.accentInk)
         .padding(.horizontal, 8)
         .padding(.vertical, 1.5)
-        .background(WorkApplePlanInk.violetWash, in: Capsule())
+        .background(WorkApplePlanInk.accentWash, in: Capsule())
         .fixedSize()
       // No text wraps: a title too long for the pill beside it puts the pill under it.
       ViewThatFits(in: .horizontal) {
@@ -664,9 +757,9 @@ struct WorkApplePlanCard: View {
     } label: {
       Image(systemName: "questionmark")
         .font(.system(size: 9.5, weight: .heavy))
-        .foregroundStyle(open ? Color.white : WorkApplePlanInk.ink2)
+        .foregroundStyle(open ? mainInk.label : WorkApplePlanInk.ink2)
         .frame(width: 18, height: 18)
-        .background(open ? WorkApplePlanInk.violet : WorkApplePlanInk.hair2, in: Circle())
+        .background(open ? mainInk.fill : WorkApplePlanInk.hair2, in: Circle())
         .padding(4)
         .contentShape(Rectangle())
         .padding(-4)
@@ -724,7 +817,7 @@ struct WorkApplePlanCard: View {
       } else {
         Text(WorkApplePlanWords.costText(option))
           .font(font(13.5, .semibold))
-          .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.lilac : WorkApplePlanInk.live)
+          .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.accentInk : WorkApplePlanInk.live)
           .lineLimit(1)
           .minimumScaleFactor(0.85)
       }
@@ -764,7 +857,7 @@ struct WorkApplePlanCard: View {
         }
         return Text(WorkApplePlanWords.costText(option))
           .font(font(13, .semibold))
-          .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.lilac : WorkApplePlanInk.live)
+          .foregroundStyle(WorkApplePlanWords.isPaid(option) ? WorkApplePlanInk.accentInk : WorkApplePlanInk.live)
       }()
       let eta = option.eta.map { Text("  ·  \($0)").font(font(13)).foregroundStyle(WorkApplePlanInk.ink3) } ?? Text("")
       // The time drops before anything wraps.
@@ -852,8 +945,8 @@ struct WorkApplePlanCard: View {
 
   private func radio(active: Bool) -> some View {
     ZStack {
-      Circle().strokeBorder(active ? WorkApplePlanInk.violet : WorkApplePlanInk.hair2, lineWidth: 1.5)
-      if active { Circle().fill(WorkApplePlanInk.violet).padding(5) }
+      Circle().strokeBorder(active ? WorkApplePlanInk.accent : WorkApplePlanInk.hair2, lineWidth: 1.5)
+      if active { Circle().fill(WorkApplePlanInk.accent).padding(5) }
     }
     .frame(width: 20, height: 20)
     .accessibilityHidden(true)
@@ -863,17 +956,17 @@ struct WorkApplePlanCard: View {
     Button(action: action) {
       HStack(spacing: 5) {
         if spinning {
-          ProgressView().controlSize(.mini).tint(WorkApplePlanInk.lilac)
+          ProgressView().controlSize(.mini).tint(WorkApplePlanInk.accentInk)
         } else if let symbol {
           Image(systemName: symbol).font(font(11, .bold))
         }
         Text(title).lineLimit(1)
       }
       .font(font(12.5, .semibold))
-      .foregroundStyle(WorkApplePlanInk.lilac)
+      .foregroundStyle(WorkApplePlanInk.accentInk)
       .padding(.horizontal, 12)
       .frame(minHeight: 30)
-      .background(WorkApplePlanInk.violetWash, in: Capsule())
+      .background(WorkApplePlanInk.accentWash, in: Capsule())
       .fixedSize()
     }
     .buttonStyle(.plain)
@@ -898,7 +991,15 @@ struct WorkApplePlanCard: View {
 
   @ViewBuilder
   private var rememberBox: some View {
-    if card.canRemember && !setupOnly {
+    if let info = card.asksWhere {
+      if !setupOnly {
+        WorkDevicePickScopeMenu(scopes: info.scopes, value: scopeChoice ?? info.defaultScope, font: font(13.5), linkFont: font(13.5, .semibold)) {
+          scopeChoice = $0
+          keep()
+        }
+        .disabled(locked)
+      }
+    } else if card.canRemember && !setupOnly {
       Button {
         ADEHaptics.light()
         rememberChoice = !remember
@@ -907,7 +1008,7 @@ struct WorkApplePlanCard: View {
         HStack(spacing: 8) {
           Image(systemName: remember ? "checkmark.square.fill" : "square")
             .font(font(18))
-            .foregroundStyle(remember ? WorkApplePlanInk.violet : WorkApplePlanInk.ink3)
+            .foregroundStyle(remember ? WorkApplePlanInk.accent : WorkApplePlanInk.ink3)
           Text("Use this next time")
             .font(font(13.5))
             .foregroundStyle(WorkApplePlanInk.ink2)
@@ -932,7 +1033,7 @@ struct WorkApplePlanCard: View {
           if !(await onDecline()) { sending = nil }
         }
       } label: {
-        Text("Not now")
+        Text(card.asksWhere == nil ? "Not now" : "No")
           .font(font(15, .semibold))
           .foregroundStyle(WorkApplePlanInk.ink)
           .padding(.horizontal, 16)
@@ -944,7 +1045,7 @@ struct WorkApplePlanCard: View {
       .buttonStyle(.plain)
       .disabled(locked)
 
-      let enabled = !locked && (setupOnly || (selected != nil && !blocked))
+      let enabled = !locked && (setupOnly || (selected != nil && !blocked && !needsSimModel))
       Button {
         guard enabled else { return }
         ADEHaptics.light()
@@ -956,24 +1057,22 @@ struct WorkApplePlanCard: View {
       } label: {
         HStack(spacing: 6) {
           if let id = setupOnly ? checkAgain?.id : selected?.id, sending == id {
-            ProgressView().controlSize(.small).tint(Color.white)
+            ProgressView().controlSize(.small).tint(mainInk.label)
           } else if setupOnly {
             Image(systemName: "arrow.clockwise").font(font(13, .bold))
           }
           if setupOnly { Text("Check again").lineLimit(1) } else { primaryLabel }
         }
         .font(font(15, .semibold))
-        .foregroundStyle(enabled ? Color.white : WorkApplePlanInk.offInk)
+        .foregroundStyle(enabled ? mainInk.label : WorkApplePlanInk.offInk)
         .padding(.horizontal, 18)
         .frame(maxWidth: fill ? .infinity : nil, minHeight: 44)
-        .background(enabled ? WorkApplePlanInk.violetInk : WorkApplePlanInk.offFill, in: Capsule())
-        .overlay(Capsule().strokeBorder(Color.white.opacity(enabled ? 0.14 : 0), lineWidth: 0.5))
-        .shadow(color: enabled ? planHex(0x6D4AFF, 0.45) : .clear, radius: 10, y: 6)
+        .background(enabled ? mainInk.fill : WorkApplePlanInk.offFill, in: Capsule())
         .contentShape(Capsule())
       }
       .buttonStyle(.plain)
       .disabled(!enabled)
-      .accessibilityHint(blocked && !setupOnly ? "Finish the steps above first" : "")
+      .accessibilityHint(setupOnly ? "" : blocked ? "Finish the steps above first" : needsSimModel ? "Choose a simulator model first" : "")
     }
   }
 
@@ -986,7 +1085,7 @@ struct WorkApplePlanCard: View {
   }
 
   private func keep() {
-    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId)
+    WorkApplePlanPicks.kept[pickKey] = .init(optionId: selectedId, remember: rememberChoice, teamId: teamId, simModelId: simModelId, scope: scopeChoice)
   }
 
   /// The button's words on one line; on a narrow phone a price that does not
@@ -994,10 +1093,10 @@ struct WorkApplePlanCard: View {
   @ViewBuilder
   private var primaryLabel: some View {
     if let selected {
-      let verb = WorkApplePlanWords.actionVerb(selected, intent: card.intent)
+      let verb = card.asksWhere == nil ? WorkApplePlanWords.actionVerb(selected, intent: card.intent) : WorkApplePlanWords.pickVerb(selected)
       if WorkApplePlanWords.isPaid(selected) {
         ViewThatFits(in: .horizontal) {
-          Text(WorkApplePlanWords.actionLabel(selected, intent: card.intent)).lineLimit(1)
+          Text("\(verb) · \(WorkApplePlanWords.costText(selected))").lineLimit(1)
           VStack(spacing: 0) {
             Text(verb).lineLimit(1).minimumScaleFactor(0.8)
             Text(WorkApplePlanWords.costText(selected))
@@ -1020,12 +1119,20 @@ struct WorkApplePlanCard: View {
     guard !locked else { return }
     sending = optionId
     var answers: [String: AgentChatInputAnswerValue] = [WorkApplePlanAnswerKey.option: .string(optionId)]
-    if card.canRemember {
+    if let info = card.asksWhere {
+      answers[WorkApplePlanAnswerKey.remember] = .string((scopeChoice ?? info.defaultScope).rawValue)
+    } else if card.canRemember {
       let scope = card.rememberScopeLabel.range(of: "project", options: .caseInsensitive) != nil ? "project" : "lane"
       answers[WorkApplePlanAnswerKey.remember] = .string(remember ? scope : "once")
     }
     // The button names the price, so pressing it is the spend consent.
     if spend { answers[WorkApplePlanAnswerKey.spendConfirm] = .string(WorkApplePlanAnswerKey.spendConfirmValue) }
+    // Only send the simulator model when the person picked or changed it on this card,
+    // so confirming an untouched card never overwrites a newer Settings choice.
+    if let model = card.simulatorModel, model.optionIds.contains(optionId),
+       let pickedId = simModelId, let choice = model.choices.first(where: { $0.id == pickedId }) {
+      answers[WorkApplePlanAnswerKey.simModel] = .string(choice.id)
+    }
     Task {
       // A refused answer keeps the card: give the buttons back.
       if await onAnswer(answers) {

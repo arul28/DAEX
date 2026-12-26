@@ -1,15 +1,10 @@
 /**
  * The account's project list at service level: the store in
- * `src/accountProjects/store.ts` runs against a real SQLite engine (node:sqlite)
- * behind a D1-shaped adapter. The adapter keeps D1's rules the store depends on:
- * `batch` is one transaction that rolls back whole when a statement fails, and
- * a constraint failure surfaces as the same "UNIQUE constraint failed" error.
- * The fake D1 in `./fakeD1` does not model these tables, so it cannot run the
- * race and merge logic under test here.
+ * `src/accountProjects/store.ts` runs against the real schema on a real SQLite
+ * engine. The store depends on D1's own rules: `batch` is one transaction that
+ * rolls back whole when a statement fails, and a constraint failure is the same
+ * "UNIQUE constraint failed" error.
  */
-import fs from "node:fs";
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   addProject,
@@ -19,100 +14,29 @@ import {
   type CopyPlanInput,
   type IdentityInput,
 } from "../src/accountProjects/store";
-
-/** The part of node:sqlite's `DatabaseSync` this test uses. The package's @types/node predates the module. */
-type SqliteEngine = {
-  exec(sql: string): void;
-  prepare(sql: string): { all(...params: unknown[]): unknown[]; run(...params: unknown[]): unknown };
-};
-
-// Loaded through require: this Vitest version does not resolve the `node:sqlite` import itself.
-const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite") as {
-  DatabaseSync: new (path: string) => SqliteEngine;
-};
+import { sqliteD1 } from "./sqliteD1";
 
 const USER = "user-a";
-const MIGRATION = fileURLToPath(new URL("../migrations/0028_account_projects.sql", import.meta.url));
-
-class SqliteStatement {
-  private params: unknown[] = [];
-
-  constructor(
-    private readonly engine: SqliteEngine,
-    private readonly sql: string,
-  ) {}
-
-  bind(...values: unknown[]): SqliteStatement {
-    this.params = values.map((value) => value ?? null);
-    return this;
-  }
-
-  private rows(): Record<string, unknown>[] {
-    return this.engine.prepare(this.sql).all(...(this.params as never[])) as Record<string, unknown>[];
-  }
-
-  private execute(): { results: Record<string, unknown>[]; success: true; meta: Record<string, never> } {
-    if (/^\s*select\b/i.test(this.sql)) return { results: this.rows(), success: true, meta: {} };
-    this.engine.prepare(this.sql).run(...(this.params as never[]));
-    return { results: [], success: true, meta: {} };
-  }
-
-  async first<T>(): Promise<T | null> {
-    return (this.rows()[0] ?? null) as T | null;
-  }
-
-  async all(): Promise<{ results: Record<string, unknown>[] }> {
-    return { results: this.rows() };
-  }
-
-  /** @internal Used by batch: runs inside the batch's transaction. */
-  _execute(): unknown {
-    return this.execute();
-  }
-}
-
-/** D1's `batch`: one transaction. A failing statement rolls the whole batch back and throws. */
-class SqliteD1 {
-  readonly engine = new DatabaseSync(":memory:");
-
-  constructor() {
-    this.engine.exec(MIGRATION_SQL);
-    // Stands in for the `machines` table of the earlier migrations: the columns the copy reads join on.
-    this.engine.exec("create table machines (user_id text not null, machine_key text not null, primary key (user_id, machine_key))");
-  }
-
-  prepare(sql: string): SqliteStatement {
-    return new SqliteStatement(this.engine, sql);
-  }
-
-  async batch(statements: SqliteStatement[]): Promise<unknown[]> {
-    const hook = this.beforeNextBatch;
-    this.beforeNextBatch = null;
-    hook?.();
-    this.engine.exec("begin");
-    try {
-      const results = statements.map((statement) => statement._execute());
-      this.engine.exec("commit");
-      return results;
-    } catch (error) {
-      this.engine.exec("rollback");
-      throw error;
-    }
-  }
-
-  /** One-shot: runs just before the next batch, as a purge from another request would. */
-  beforeNextBatch: (() => void) | null = null;
-
-  addMachine(userId: string, machineKey: string): void {
-    this.engine.prepare("insert into machines (user_id, machine_key) values (?, ?)").run(userId, machineKey);
-  }
-}
-
-const MIGRATION_SQL = fs.readFileSync(MIGRATION, "utf8");
 
 /** The D1 binding the store receives. */
-function openDb(): SqliteD1 {
-  return new SqliteD1();
+function openDb() {
+  const { DB, native, insert } = sqliteD1();
+  const db = {
+    ...DB,
+    engine: native,
+    /** One-shot: runs just before the next batch, as a purge from another request would. */
+    beforeNextBatch: null as (() => void) | null,
+    batch: (statements: D1PreparedStatement[]) => {
+      const hook = db.beforeNextBatch;
+      db.beforeNextBatch = null;
+      hook?.();
+      return DB.batch(statements);
+    },
+    addMachine: (userId: string, machineKey: string) => {
+      insert("machines", { user_id: userId, machine_key: machineKey, name: "test", created_at: 0, last_seen_at: 0 });
+    },
+  };
+  return db;
 }
 
 function repo(owner: string, name: string, repoId: number | null = null): IdentityInput {
@@ -132,6 +56,22 @@ function copy(machineRepo: IdentityInput, checkoutId: string): CopyPlanInput {
 }
 
 describe("account project store (service level, real SQLite behind the D1 adapter)", () => {
+  it("evicts physically deleted hosted tombstones while protecting live repos and published backups", async () => {
+    const db = openDb();
+    db.engine.exec(`
+      with recursive ids(i) as (values(1) union all select i + 1 from ids where i < 1000)
+      insert into account_projects(id,user_id,host,repo_key,owner,name,added_at,removed_at,change_seq,updated_at)
+        select 'p' || i, 'user-a', 'github.com', 'repo:github.com/a/' || i, 'a', i, 0, i, 0, 0 from ids;
+      insert into daex_hosted_repos(project_id,user_id,slug,namespace,state,created_at,updated_at)
+        values('p1','user-a','backup','test','published_locked',0,0),
+              ('p2','user-a','pending','test','pending_delete',0,0),
+              ('p3','user-a','gone','test','deleted',0,0);
+      update account_projects set host = 'daex', storage_kind = 'daex' where id <> 'p1';
+    `);
+    await addProject(db as unknown as D1Database, USER, repo("octo", "new"), 2000);
+    expect(db.engine.prepare("select id from account_projects where id in ('p1','p2','p3') order by id").all()).toEqual([{ id: "p1" }, { id: "p2" }]);
+  });
+
   it("answers two address-only adds of one repository at once with one project and one address", async () => {
     const db = openDb();
     const input = repo("octo", "widget");

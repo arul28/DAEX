@@ -8,10 +8,7 @@ import type { SettingsProviderId } from "./types";
  * runtime and sign-in, everyone else by their connection row's
  * `runtimeAvailable`.
  *
- * The provider descriptors (`descriptors.tsx`, `acpProviders.tsx`) and the
- * first-run "Connect your agents" card (`firstRunAgentModel.ts`) both read it,
- * so the two never disagree. Type-only imports: the launch path reads it
- * without loading the Settings page.
+ * The provider descriptors (`descriptors.tsx`, `acpProviders.tsx`) read it.
  *
  * A connection whose `signInState` says "signed-out" is never connected,
  * whatever else it says: `daex providers status` reads that word, and the
@@ -60,13 +57,4 @@ export function providerSignedIn(id: SettingsProviderId, status: AiSettingsStatu
   if (connection?.signInState) return { signedIn: connection.signInState === "signed-in", account };
   // An older host, or a status with no project: it says only when it works.
   return providerStatusConnected(id, status) ? { signedIn: true, account } : null;
-}
-
-/**
- * The model picker's own "can run here" flag. Claude reports an availability
- * record instead, and OpenCode and Pi have no flag at all.
- */
-export function providerOffersModels(id: SettingsProviderId, status: AiSettingsStatus | null | undefined): boolean {
-  if (!status || id === "claude" || id === "opencode" || id === "pi") return false;
-  return status.availableProviders?.[id] === true;
 }

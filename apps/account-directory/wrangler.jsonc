@@ -2,7 +2,9 @@
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "ade-account-directory",
   "main": "src/index.ts",
-  "compatibility_date": "2026-06-30",
+  "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectChanges"] }],
+  "compatibility_date": "2026-12-16",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
   "preview_urls": false,
@@ -233,7 +235,8 @@
   // Held strictly on this Worker — never shipped to clients. Set out of band:
   //   wrangler secret put GEMINI_API_KEY
   //   wrangler secret put GEMINI_API_KEY --env production
-  // Apply migrations/0125_daex_voice_usage.sql first. Unset, `/voice/status`
+  // Apply migrations/0125_daex_voice_usage.sql and
+  // 0151_voice_unreported_calls.sql first. Unset, `/voice/status`
   // returns `configured: false` and `/voice/session` answers 503 `voice_not_configured`.
   // Optional silent safety-cap overrides (vars, never surfaced in UI):
   //   DAEX_VOICE_DAILY_USER_CAP_USD, DAEX_VOICE_DAILY_FLEET_CAP_USD,
@@ -249,7 +252,12 @@
   // kept; without the application id kept grants wait in the queue. Rotating
   // the seal key makes the kept grants unreadable (each is reported once and
   // no longer retried).
+  "routes": [{ "pattern": "git-dev.ade-app.dev", "custom_domain": true }],
+  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "daex-projects-dev" }],
   "vars": {
+    "ARTIFACTS_GIT_HOST": "git-dev.ade-app.dev",
+    "ARTIFACTS_NAMESPACE": "daex-projects-dev",
+    "ARTIFACTS_ACCOUNT_ID": "a608fa81ac144c473ec55c5935937614",
     // Which ADE Cloud server this is. Every computer it makes is tagged
     // `ade_env` with it, and it adopts only computers tagged as its own, so
     // this Worker never takes production's computers even if it ever holds
@@ -361,6 +369,9 @@
     // and the two GitHub bases the sign-in calls. The bases are settings so a
     // local run can point at a fake GitHub; leave them at GitHub's own.
     "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+    // The "DAEX Upstream" GitHub OAuth app (src/cloud/upstreamGithub.ts). Its secret is
+    // UPSTREAM_GITHUB_CLIENT_SECRET; without it GitHub answers only 60 reads an hour.
+    "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
     "GITHUB_WEB_BASE_URL": "https://github.com",
     "GITHUB_API_BASE_URL": "https://api.github.com",
     // DAEX Voice (`src/daexVoice.ts`) silent daily safety caps. Setting any cap
@@ -375,7 +386,12 @@
   // edge answers 404 and the relay never sees the request. Without this
   // binding, every re-pair answered 503 and every machine removal failed
   // (2026-09-23). Environments do not inherit it, so production repeats it.
-  "services": [{ "binding": "ACTIVITY_RELAY", "service": "ade-push-relay" }],
+  // WEBHOOK_RELAY carries a person's texts to their scout's home (`scoutTexts.ts`); a binding, because Cloudflare
+  // refuses a plain fetch between Workers of one account.
+  "services": [
+    { "binding": "ACTIVITY_RELAY", "service": "ade-push-relay" },
+    { "binding": "WEBHOOK_RELAY", "service": "ade-github-webhook-relay" }
+  ],
   "d1_databases": [
     {
       "binding": "DB",
@@ -404,13 +420,18 @@
   "env": {
     "production": {
       "name": "ade-account-directory-production",
+      "durable_objects": { "bindings": [{ "name": "PROJECT_CHANGES", "class_name": "ProjectChanges" }] },
       // Billing pages (Checkout/portal return) live on a clean ADE address.
       // ade-app.dev is a Cloudflare zone, so the deploy makes the DNS record
       // and certificate. The workers.dev URL keeps working.
-      "routes": [{ "pattern": "account.ade-app.dev", "custom_domain": true }],
+      "routes": [{ "pattern": "account.ade-app.dev", "custom_domain": true }, { "pattern": "git.ade-app.dev", "custom_domain": true }],
       // DIRECTORY_AUTH_SECRET is required here too and is set as a secret:
       //   wrangler secret put DIRECTORY_AUTH_SECRET --env production
+      "artifacts": [{ "binding": "ARTIFACTS", "namespace": "daex-projects" }],
       "vars": {
+        "ARTIFACTS_GIT_HOST": "git.ade-app.dev",
+        "ARTIFACTS_NAMESPACE": "daex-projects",
+        "ARTIFACTS_ACCOUNT_ID": "a608fa81ac144c473ec55c5935937614",
         // The page a person opens to confirm a sign-in. `ade-app.dev/device`
         // opens the ADE phone app as a universal link, and redirects a browser
         // to this worker's `/device`. Production only: that page redirects to
@@ -507,6 +528,9 @@
         // GitHub App sign-in, restated for the same reason. The two secrets
         // are set with `wrangler secret put … --env production`.
         "GITHUB_APP_CLIENT_ID": "Iv23liy35Ed4L0oQODtl",
+        "UPSTREAM_GITHUB_CLIENT_ID": "Ov23liyPffe3USKWL8SS",
+        // The only address GitHub sends that app's sign-ins back to is on this host (UPSTREAM_GITHUB_CALLBACK_ORIGIN, src/cloud/upstreamGithubAccount.ts).
+        "UPSTREAM_GITHUB_CALLBACK_ORIGIN": "https://account.ade-app.dev",
         // The App's first callback URL's origin: GitHub's install page returns only there (GITHUB_APP_INSTALL_CALLBACK_ORIGIN,
         // src/githubApp/routes.ts). The workers.dev hostname every client calls, so the sign-in's own callback (already registered) is it.
         "GITHUB_APP_INSTALL_CALLBACK_ORIGIN": "https://ade-account-directory-production.arulsharma1028.workers.dev",
@@ -518,7 +542,10 @@
         "DAEX_VOICE_DAILY_USER_CALL_CAP": "120",
         "DAEX_VOICE_DAILY_FLEET_CALL_CAP": "2000"
       },
-      "services": [{ "binding": "ACTIVITY_RELAY", "service": "ade-push-relay" }],
+      "services": [
+        { "binding": "ACTIVITY_RELAY", "service": "ade-push-relay" },
+        { "binding": "WEBHOOK_RELAY", "service": "ade-github-webhook-relay" }
+      ],
       "d1_databases": [
         {
           "binding": "DB",

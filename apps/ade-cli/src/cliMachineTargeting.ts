@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { CLOUD_COMPUTER_SLEEPING_CODE } from "../../account-directory/src/cloud/contract";
 import { CLOUD_COMPUTER_SLEEPING_SENTENCE } from "./services/power/cloudDeleteFreeze";
@@ -7,10 +8,14 @@ import path from "node:path";
 import { chatLaunchStatusLine } from "../../desktop/src/shared/chatLaunch";
 import { SHARE_SUBCOMMANDS } from "./cliAppleShare";
 import { CLOUD_LANE_MACHINE, followCloudLaneLaunch } from "../../desktop/src/shared/cloudLaneLaunch";
-import { CLOUD_TIER_IDS, isCloudTierId } from "../../desktop/src/shared/cloudTiers";
+import { CLOUD_TIER_IDS, cloudSizeWordOf, isCloudSizeKindWord, isCloudTierId, type CloudSizeAsk } from "../../desktop/src/shared/cloudTiers";
+import { cloudRunnerSpecFor, type DeviceKind } from "../../desktop/src/shared/types/deviceSources";
+import { cloudRunnerSameOsRefusal } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { CLOUD_RUNNER_ENSURE_TIMEOUT_MS } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { buildDeeplink, isAccountProjectId } from "../../desktop/src/shared/deeplinks";
 import { parseLaneLinearIssueValue } from "../../desktop/src/shared/laneLinearIssue";
 import { quoteShellArg } from "../../desktop/src/shared/shell";
+import { isProjectUrl, projectCloneUrl } from "./services/projects/accountProjectSelector";
 import { isProjectNotRegisteredError } from "./services/projects/projectRegistrationRefusal";
 import {
   asIsCodeReport,
@@ -44,6 +49,7 @@ import {
   stopFolderFollower,
   syncFolderToMachine,
 } from "./cliRemoteFolder";
+import { MACHINE_PROJECT_ALIAS_PRIMARIES } from "./lib/cliRequest";
 import { JsonRpcError } from "./jsonrpc";
 import { commandAsPlanned } from "./cliFlagValueVerbs";
 import { THIS_MACHINE_NAME } from "../../desktop/src/shared/machineIdentity";
@@ -54,16 +60,17 @@ import { BRAND } from "../../desktop/src/shared/brand";
 import { AmbiguousAccountMachineError, selectAccountMachine } from "../../desktop/src/shared/accountDirectory";
 import type { AdeAccountMachine } from "../../desktop/src/shared/types/account";
 import { displayLegacyDefaultName } from "../../desktop/src/shared/legacyDefaultNames";
-import { pickLiveCheckout } from "../../desktop/src/shared/crossMachineHandoff";
 import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
 import { pathIsWithinRoot, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { normalizeWorkGroupId, normalizeWorkGroupName } from "../../desktop/src/shared/workGroups";
 import { PROOF_DUPLICATE_CODE } from "../../desktop/src/shared/proofProvenance";
+import { remoteWorkCopyDeleteRequest } from "./services/account/remoteWorkCopyDelete";
 import { MAC_DESKTOP_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/macDesktop";
 import { APP_CONTROL_PROOF_BACKEND_NAME } from "../../desktop/src/shared/types/appControl";
 import { remoteMachineLongCallBudgetMs } from "../../desktop/src/main/services/localRuntime/localRuntimeTimeoutPolicy";
 import { withTimeout } from "../../desktop/src/main/services/ai/utils";
 import { androidStoreShotCaption } from "../../desktop/src/shared/androidDevicePresentation";
+import { executePlanOnAllMachines } from "./cliAllMachines";
 import {
   CLI_COMMAND_ALIASES,
   CliExecutionError,
@@ -232,14 +239,23 @@ function assertMachineOnlyVerb(primary: string, typed: string, command: readonly
  * `ade machines` acts on). They keep the flag.
  */
 const OWN_MACHINE_FLAG_PRIMARIES: ReadonlySet<string> = new Set(["machines", "help", "doctor"]);
+/** Project-scoped calls can ask the target to set up a GitHub or DAEX checkout. */
+const MACHINE_CLONE_PRIMARIES = new Set([...MACHINE_TARGETABLE_PRIMARIES].filter((name) =>
+  !["projects", "usage", "providers"].includes(name)));
 /**
- * Where `--clone` sets this repository up on that machine first (GitHub only,
- * `machines.cloneForAgent` there): a chat there, or a command, device or file
- * copy in this chat's work copy there.
+ * The size typed as `--size`, `--shape`, or `--type` with `--memory`, as the
+ * one word the brain reads against the account's sizes; null for none. Two
+ * ways at once is a usage error.
  */
-const MACHINE_CLONE_PRIMARIES: ReadonlySet<string> = new Set(["chat", "shell", "apple", "android", "files"]);
-/** Where `--project` means "the project on that machine" (apple uses it for an Xcode project). */
-const MACHINE_PROJECT_ALIAS_PRIMARIES: ReadonlySet<string> = new Set(["chat", "lanes", "lane", "link"]);
+export function cloudSizeWordArg(ask: CloudSizeAsk): string | null {
+  try {
+    return cloudSizeWordOf(ask);
+  } catch (error) {
+    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+const CLOUD_LANE_PRIMARIES: ReadonlySet<string> = new Set(["new", "chat", "lanes", "lane", "link"]);
 /** Flags whose value is free text that may itself look like a flag. */
 export const FREE_TEXT_VALUE_FLAGS: ReadonlySet<string> = new Set(["--text", "--prompt", "--message", "--note", "--title", "--reason"]);
 
@@ -368,6 +384,18 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       if (typed.startsWith("-")) {
         throw new CliUsageError("Put --machine or --all-machines after the command: daex chat list --machine <name>.");
       }
+      if (primary === "browser") {
+        throw new CliUsageError("Browser commands route automatically to the chat's remote machine. Omit --machine and --all-machines, or pass --here to use this machine.");
+      }
+      if (primary === "git") {
+        throw new CliUsageError("git does not accept --machine or --all-machines. Use: daex shell start --machine <name> --wait -- git ...");
+      }
+      if (primary === "actions") {
+        throw new CliUsageError(
+          `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
+          + `For read-only inspection or running commands on another machine, use \`${BRAND.CLI} shell start --machine <name> --no-code --wait -- <cmd>\`.`,
+        );
+      }
       throw new CliUsageError(
         `${BRAND.CLI} ${typed} runs on this machine only; --machine and --all-machines don't apply to it. `
         + "Commands that run on another machine: chat, lanes, groups, shell, terminal, projects, usage, drafts, apple, expo, android, asc, link, screen (mac-desktop, windows-desktop), app-control, files push|pull, providers status, secrets list|copy; daex doctor --machine reads another machine's health.",
@@ -407,8 +435,9 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   let machineProject: string | null = null;
   let projectAlias: string | null = null;
   let machineClone = false;
+  let cloneDir: string | undefined;
   let machineNoWake = false;
-  let cloudSize: string | null = null;
+  const cloudSize: CloudSizeAsk = {};
   let cloudOs: string | null = null;
   let workCopySync: "none" | "discard" | null = null;
   let scratch = false;
@@ -448,6 +477,10 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   const workCopyVerb = runsCode && commandFlags.has("--machine");
   // This shell's lane (a lane on THIS machine), for the source-lane check below.
   const ownLaneId = process.env.ADE_LANE_ID?.trim() || null;
+  // Known before the flags are read: `--no-wait` belongs to a cloud launch only, and other verbs keep their own.
+  const startsCloudLane = CLOUD_LANE_PRIMARIES.has(primary) && command.some((token, index) =>
+    isCloudLaneMachineSelector(token.startsWith("--machine=") ? token.slice("--machine=".length) : token === "--machine" ? command[index + 1] : null));
+  let cloudNoWait = false;
   let codeChosen: string | null = null;
   for (let index = 0; index < command.length; index += 1) {
     const token = command[index]!;
@@ -477,14 +510,27 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (flag === "--machine-project") { machineProject = takeValue(); continue; }
     if (flag === "--all-machines" && inline == null) { allMachines = true; continue; }
     if (flag === "--clone" && inline == null && MACHINE_CLONE_PRIMARIES.has(primary)) { machineClone = true; continue; }
+    if ((flag === "--clone-dir" || flag === "--clone-path") && primary !== "projects") {
+      if (cloneDir) throw new CliUsageError("Choose one --clone-dir.");
+      cloneDir = takeValue();
+      continue;
+    }
     // A sleeping cloud computer stays asleep: the command fails instead of starting it.
     if (flag === "--no-wake" && inline == null) { machineNoWake = true; continue; }
     // A one-off command that needs no code: no copy of it, no repository there.
     if (flag === "--no-code" && inline == null && workCopyVerb && primary === "shell") { scratch = true; continue; }
-    // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size of its own.
-    if (flag === "--size" && MACHINE_PROJECT_ALIAS_PRIMARIES.has(primary)) { cloudSize = takeValue(); continue; }
+    // The size of a new ADE Cloud computer (`--machine cloud`); no chat or lane verb has a --size, --shape or --memory of its own.
+    if (CLOUD_LANE_PRIMARIES.has(primary)) {
+      if (flag === "--size") { cloudSize.size = takeValue(); continue; }
+      if (flag === "--shape") { cloudSize.shape = takeValue(); continue; }
+      if (flag === "--memory") { cloudSize.memoryGb = takeValue(); continue; }
+      // `--type peer|subagent` is the chat's own (`SPAWN_TYPE_FLAGS`): only a computer's kind is read here, so both go together.
+      if (flag === "--type" && startsCloudLane && isCloudSizeKindWord(inline ?? command[index + 1])) { cloudSize.type = takeValue(); continue; }
+    }
     // Linux or a DAEX Cloud Mac for the new computer; without it, Linux (a saved Mac default is the app's, for a person's own picks).
-    if (flag === "--os" && MACHINE_PROJECT_ALIAS_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    if (flag === "--os" && CLOUD_LANE_PRIMARIES.has(primary)) { cloudOs = takeValue().toLowerCase(); continue; }
+    // The launch is the brain's: answer once it started, for several at once.
+    if ((flag === "--no-wait" || flag === "--async") && inline == null && startsCloudLane) { cloudNoWait = true; continue; }
     if (flag === "--code" && workCopyVerb) {
       const value = takeValue();
       const sync = workCopySyncFromCode(value);
@@ -555,6 +601,7 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       throw new CliUsageError(`${BRAND.CLI} asc runs on one machine: use --machine <name>.`);
     }
   }
+  if (cloneDir && !machineClone) throw new CliUsageError("--clone-dir requires --clone and --machine <name>.");
   if (machineClone && !machine) throw new CliUsageError("--clone sets the repository up on another machine; add --machine <name>.");
   if (machineNoWake && !machine) throw new CliUsageError("--no-wake keeps a sleeping cloud computer asleep for a --machine command; add --machine <name>.");
   const keptFlags = flagNamesOutsideFreeText(kept);
@@ -577,22 +624,25 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
     if (!usesWorkCopy) throw new CliUsageError("--no-code runs in an empty folder there, not a lane: leave out --lane.");
     if (codeChosen) throw new CliUsageError(`--no-code has no code to ready: leave out ${codeChosen}.`);
     if (machineClone) throw new CliUsageError("--no-code needs no repository there: leave out --clone.");
-    if (!terminatorArgs?.length) throw new CliUsageError("--no-code runs one command: daex shell start --machine <name> --no-code [--wait] -- <command>.");
+    if (!terminatorArgs?.length && !["-c", "--command", "--script-file", "--stdin"].some((flag) => commandFlags.has(flag))) {
+      throw new CliUsageError(
+        "--no-code runs one command: daex shell start --machine <name> --no-code [--wait] -- <command>. "
+          + 'For a line with shell syntax use -c "<line>" in place of --: that machine\'s own shell runs it (PowerShell on Windows).',
+      );
+    }
   }
   if (machineProject && !machine && !allMachines) throw new CliUsageError("--machine-project needs --machine <name>.");
   const cloudLane = isCloudLaneMachineSelector(machine);
-  if (cloudSize !== null && !cloudLane) {
-    throw new CliUsageError(`--size picks the size of a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
+  const cloudSizeWord = cloudSizeWordArg(cloudSize);
+  if (cloudSizeWord !== null && !cloudLane) {
+    const flag = cloudSize.size != null ? "--size" : cloudSize.shape != null ? "--shape" : "--memory";
+    throw new CliUsageError(`${flag} picks the size of a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
   }
   if (cloudOs !== null && !cloudLane) {
     throw new CliUsageError(`--os picks Linux or a Mac for a new ${BRAND.CLOUD_NAME} computer: add --machine cloud.`);
   }
   if (cloudOs !== null && cloudOs !== "linux" && cloudOs !== "mac") throw new CliUsageError("--os must be linux or mac.");
-  if (cloudOs === "mac" && cloudSize !== null) throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.`);
-  const sizeId = cloudSize === null ? null : cloudSize.toLowerCase().replace(/[\s-]+/g, "");
-  if (sizeId !== null && !isCloudTierId(sizeId)) {
-    throw new CliUsageError(`--size must be one of: ${CLOUD_TIER_IDS.join(", ")}.`);
-  }
+  if (cloudOs === "mac" && cloudSizeWord !== null) throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size, --type and --memory.`);
   if (cloudLane && (machineProject || projectAlias)) {
     throw new CliUsageError("--machine cloud makes a new lane for this project on its own computer: leave out --project and --machine-project.");
   }
@@ -602,15 +652,16 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
   if (machine && !cloudLane && machine.split(",").some((entry) => isCloudLaneMachineSelector(entry))) {
     throw new CliUsageError("--machine cloud makes one new computer for one lane: don't list other machines with it.");
   }
-  if (!machine && primary === "shell") {
-    if (subcommand === "clean") {
-      throw new CliUsageError("daex shell clean deletes your code on another machine: add --machine <name>.");
-    }
-    if (commandFlags.has("--wait")) {
-      throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
-    }
+  if (!machine && primary === "shell" && commandFlags.has("--wait")) {
+    throw new CliUsageError("--wait is for a command on another machine: add --machine <name>. Here, run the command in your own shell.");
   }
   if (!machine && !allMachines) return parsed;
+  let projectSelector = machineProject ?? projectAlias;
+  if (projectSelector && isProjectUrl(projectSelector)) {
+    // Never repeat the typed address in a message: it can hold a password.
+    projectSelector = projectCloneUrl(projectSelector);
+    if (!projectSelector) throw new CliUsageError(`--project takes the address of a GitHub or ${BRAND.NAME} project, a name, a path or an id.`);
+  }
   return {
     command: kept,
     options: {
@@ -619,11 +670,13 @@ function targetAsTyped(parsed: ParsedCli): ParsedCli {
       ...(leadingAppFolder ? { workspaceRoot: path.resolve(leadingRoot), projectRoot: null } : {}),
       machine,
       allMachines,
-      machineProject: machineProject ?? projectAlias,
+      machineProject: projectSelector,
       machineClone,
+      ...(machineClone ? { cloneDir, cloneDestinations: new Map<string, string>() } : {}),
       ...(machineNoWake ? { machineNoWake: true } : {}),
-      // No --size stays null: the brain picks the person's saved size for new lanes.
-      ...(cloudLane ? { cloudSize: sizeId, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}) } : {}),
+      // No size stays null: the brain picks the person's saved size for new lanes.
+      ...(cloudLane ? { cloudSize: cloudSizeWord, ...(cloudOs === "mac" ? { cloudOs: "mac" as const } : {}), ...(cloudNoWait ? { cloudNoWait: true } : {}) } : {}),
+      ...(primary === "shell" && !usesWorkCopy && terminatorArgs?.length ? { machineShellArgv: terminatorArgs } : {}),
       ...(usesWorkCopy
         ? {
             machineWorkCopy: {
@@ -654,9 +707,17 @@ function machineCallScopeFor(
   if (method.startsWith("personalChats.")) return { kind: "personal" };
   if (method.startsWith("projects.")) return { kind: "machine" };
   const selector = options.machineProject?.trim();
-  if (selector) return { kind: "project", selector };
-  if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)) {
+  if (selector) {
+    const cloneUrl = projectCloneUrl(selector);
+    return cloneUrl ? { kind: "repo", originUrl: cloneUrl } : { kind: "project", selector };
+  }
+  if (options.machineWorkCopy?.scratchProject && isScratchShellFollow(method, params, options)) {
+    return { kind: "project", selector: options.machineWorkCopy.scratchProject };
+  }
+  if (isMachineWideAction(method, params) || isScratchShell(method, params) || isScratchShellFollow(method, params, options)
+    || isTerminalByIdCall(method, params) || remoteWorkCopyDeleteRequest(method, params ?? {})) {
     // A scratch command needs no code, so any project there can run it.
+    // Code named by its id is deleted in whichever project there holds it.
     // The machine's quota is the same from every project there, so a machine
     // without this repository can still answer. Sent as a `repo` scope that
     // allows any project: a brain older than `anyProject` still reads the repo
@@ -764,6 +825,22 @@ function isScratchShellFollow(method: string, params: JsonObject | undefined, op
   return call?.name === "run_ade_action" && call.domain === "terminal";
 }
 
+/**
+ * A call on a terminal, or a watch on one, named by its id (`shell close`,
+ * `terminal read`). A `--no-code` shell runs in any project there, so a machine
+ * without this repository can hold it; that machine still decides whose
+ * terminal it is. `terminal close` looks the id up with `session.get` first.
+ */
+function isTerminalByIdCall(method: string, params: JsonObject | undefined): boolean {
+  const call = actionCallParts(method, params);
+  if (call?.name !== "run_ade_action" || call.action === "create") return false;
+  const { ptyId, terminalId, sessionId, watchId } = call.args ?? {};
+  if (call.domain === "session") return call.action === "get" && Boolean(asString(sessionId));
+  if (call.domain === "terminal" && (call.action === "unwatch" || call.action === "listWatches")) return true;
+  return (call.domain === "pty" || call.domain === "terminal")
+    && [ptyId, terminalId, sessionId, watchId].some((id) => Boolean(asString(id)));
+}
+
 function isMachineWideAction(method: string, params: JsonObject | undefined): boolean {
   const call = actionCallParts(method, params);
   return call?.name === "run_ade_action" && call.domain != null && call.action != null
@@ -807,10 +884,14 @@ export function wakeProgressLine(progress: unknown): string | null {
   if (progress.state === "starting") {
     return `· ${name} is asleep: starting it${progress.mac === true ? " (a Mac takes a few minutes)" : ""}…`;
   }
+  if (progress.state === "settling") return `· ${name} doesn't take work right now. Trying again${typeof progress.budgetMs === "number" ? ` for up to ${Math.round(progress.budgetMs / 1000)} seconds` : ""}…`;
   if (progress.state === "waiting") return `· still starting ${name}… ${elapsed}`;
   if (progress.state === "online") return `· ${name} is up (${elapsed}).`;
   return null;
 }
+
+/** A cloud runner that isn't ready this soon is started or woken: the command says what it waits for. */
+const CLOUD_RUNNER_SAY_WAIT_AFTER_MS = 2_000;
 
 /** How often a long call to another machine says it is still waiting. */
 const REMOTE_WAIT_PROGRESS_EVERY_MS = 30_000;
@@ -868,16 +949,22 @@ export async function commandStartsComputer(steps: ReadonlyArray<{
     try {
       return machineCallStartsComputer(step.method, step.params({}));
     } catch {
-      return false;
+      return true;
     }
   });
 }
 
-/** `terminal read` / `terminal list`: reading a shell already running there. */
+/** `terminal read` / `terminal list` / remote `terminal watch` (existing shell) / `unwatch` / `listWatches`: never wake a sleeping computer. */
 function isTerminalPollCall(method: string, params: JsonObject | undefined): boolean {
   if (method !== "ade/actions/call" || !isRecord(params) || params.name !== "run_ade_action") return false;
   const call = isRecord(params.arguments) ? params.arguments : {};
-  return call.domain === "terminal" && (call.action === "read" || call.action === "list");
+  if (call.domain !== "terminal") return false;
+  if (call.action === "read" || call.action === "list" || call.action === "unwatch" || call.action === "listWatches") return true;
+  if (call.action === "watch") {
+    const args = isRecord(call.args) ? call.args : {};
+    return !(typeof args.command === "string" && args.command.trim().length > 0);
+  }
+  return false;
 }
 
 export async function createMachineRemoteConnection(
@@ -904,7 +991,8 @@ export async function createMachineRemoteConnection(
   // A person's own app folder (`--project-root` outside this checkout, or a
   // folder with no git origin): Apple calls carry it to the other Mac as a
   // folder copy (cliRemoteFolder.ts), never as this checkout's work copy.
-  const folderRoot = remoteFolderRootFor(options, machine, roots, localOriginUrl);
+  // A list carries none, and the look for one reads the shell's folder.
+  const folderRoot = options.listsOnly ? null : remoteFolderRootFor(options, machine, roots, localOriginUrl);
   const folderId = folderRoot ? remoteFolderId(folderRoot) : null;
   // Set by the first Apple or follow call of the folder: until then this connection is an ordinary one
   // (a non-Apple command run from the same folder keeps its own project scope and proof place).
@@ -943,6 +1031,59 @@ export async function createMachineRemoteConnection(
   };
 
   /**
+   * Refuse borrowing another DAEX Cloud lane's computer for remote work
+   * (shells, screens, App Control, simulators, emulators, file sync). Each
+   * cloud lane's computer is private to that lane; reading or messaging a chat
+   * on a cloud lane does not pass through this guard. Fails closed when the
+   * cloud computer list cannot be verified (except when the account has no
+   * DAEX Cloud access at all). The same read says which system runs there
+   * (`targetSystem`; null when the list does not say).
+   */
+  let targetSystem: NeededSystem | null = null;
+  let remoteWorkCloudCheck: Promise<void> | null = null;
+  const assertNotCloudLaneForRemoteWork = (): Promise<void> => {
+    if (!remoteWorkCloudCheck) {
+      remoteWorkCloudCheck = (async () => {
+        const [roster, cloudCheck] = await Promise.all([
+          socketClient.request("machines.list", { includeProjects: false }).catch(() => null),
+          readCloudComputerKeysChecked(socketClient),
+        ]);
+        const listed = isRecord(roster) && roster.state === "ok" && Array.isArray(roster.machines)
+          ? roster.machines.filter(isRecord) as unknown as AdeAccountMachine[]
+          : null;
+        if (!listed) return;
+        let selected: AdeAccountMachine;
+        try {
+          selected = selectAccountMachine(listed, machine);
+        } catch {
+          return;
+        }
+        targetSystem = neededSystemOfPlatform(selected.platform);
+        if (cloudCheck.state === "no_cloud") return;
+        if ((selected as unknown as Record<string, unknown>).isThisMachine === true) return;
+        const key = selected.machineKey.toLowerCase();
+        // A borrowed DAEX Cloud runner explicitly ensured for THIS chat is allowed;
+        // every cloud lane's computer and every other chat's runner stays strictly refused.
+        if (options.cloudRunner?.machineKey && options.cloudRunner.machineKey.toLowerCase() === key) return;
+        if (cloudCheck.state === "unknown") {
+          const label = selected.name?.trim() || machine;
+          throw new CliToolError(
+            `Couldn't verify whether ${label} is a private ${BRAND.CLOUD_NAME} lane computer right now, so the command did not run. Try again in a moment.`,
+            { machine: selected.machineKey },
+          );
+        }
+        if ([...cloudCheck.keys].some((cloudKey) => cloudKey.toLowerCase() === key)) {
+          const label = selected.name?.trim() || machine;
+          throw new CliUsageError(
+            `${label} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
+          );
+        }
+      })();
+    }
+    return remoteWorkCloudCheck;
+  };
+
+  /**
    * Whether this call may start a sleeping cloud computer: never under
    * `--no-wake`; every call of a command that does work there (its lookups
    * too, such as the lane a chat create starts in: `machineCommandWakes`);
@@ -952,15 +1093,36 @@ export async function createMachineRemoteConnection(
    * only stretched a lost link into minutes of waiting.
    */
   const wakeFor = (method: string, params: JsonObject | undefined, rules: MachineCallRules): { wake?: boolean; mayWake: boolean } => {
-    if (options.machineNoWake) return { wake: false, mayWake: false };
+    // Borrowed DAEX Cloud runners are started/woken exclusively through the
+    // approval-gated `cloud.runner_ensure` path — never let `machines.call`
+    // silently wake one behind the spend gate if it slept in between.
+    if (options.machineNoWake || options.cloudRunner) return { wake: false, mayWake: false };
     // No `wake` sent: the brain answers a sleeping computer as it does any read.
     if (isTerminalPollCall(method, params)) return { mayWake: false };
-    if (options.machineCommandWakes) return { wake: true, mayWake: true };
+    if (options.machineCommandWakes || options.machineClone) return { wake: true, mayWake: true };
     return { mayWake: rules.machineCallStartsComputer(method, params) };
   };
 
   /** The other machine's answer, and its display name when the brain says it. */
+  let targetName = options.cloudRunner?.label ?? machine;
+  /**
+   * A computer's first command makes this chat's copy of its code there, which
+   * can take minutes. The command itself hasn't run then, so it is sent again
+   * until the copy is ready.
+   */
   const callRemoteAnswer = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
+    const giveUpAt = Date.now() + WORK_COPY_READY_WAIT_MS;
+    for (let told = false; ; told = true) {
+      try {
+        return await callRemoteAnswerOnce(method, params);
+      } catch (error) {
+        if (!isWorkCopyPreparing(error) || Date.now() >= giveUpAt) throw error;
+        if (!told) process.stderr.write(`· Copying this chat's code to ${targetName} for the first time. The command runs when it's there.\n`);
+        await new Promise((resolve) => setTimeout(resolve, WORK_COPY_READY_POLL_MS));
+      }
+    }
+  };
+  const callRemoteAnswerOnce = async (method: string, params?: JsonObject): Promise<{ result: unknown; machineName: string | null }> => {
     // A verb that runs long there too (an iOS build, a Gradle install, a test
     // run): this brain waits that verb's own budget for it, so this end
     // waits longer still, and says on stderr that it is waiting.
@@ -970,21 +1132,37 @@ export async function createMachineRemoteConnection(
     // Loaded only on a --machine call, as the brain's own copy is (`cli.ts`).
     const rules = await import("./services/account/agentMachineBridge");
     const { wake, mayWake } = wakeFor(method, params, rules);
-    // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
-    const outerMs = rules.machineCallOuterBudgetMs({ timeoutMs: options.timeoutMs, label, mayWake, clone: options.machineClone === true });
     const asFolder = folderInUse && isFolderCall(method, params);
     const scope = asFolder ? await folderScope() : machineCallScopeFor(method, params, options, localOriginUrl);
+    // Every budget the brain spends on the call (a start, the connects, a clone, the command), and a margin.
+    // A borrowed DAEX Cloud runner auto-clones missing repos on repo-scoped calls, so include the clone budget.
+    const mayAutoClone = scope.kind === "repo" && Boolean(options.cloudRunner);
+    const outerMs = rules.machineCallOuterBudgetMs({
+      timeoutMs: options.timeoutMs,
+      label,
+      mayWake,
+      clone: options.machineClone === true || method === "projects.clone" || mayAutoClone,
+    });
     try {
       const answer = await socketClient.request("machines.call", {
         machine,
         scope,
         request: { method, params: withoutLocalPaths(params) },
         timeoutMs: options.timeoutMs,
-        ...(options.machineClone ? { clone: true } : {}),
+        ...(options.machineClone ? { clone: true, cloneDir: options.cloneDir } : {}),
         ...(wake !== undefined ? { wake } : {}),
       }, { timeoutMs: Math.max(options.timeoutMs, outerMs) });
       const machineName = isRecord(answer) && isRecord(answer.machine) ? asString(answer.machine.name) : null;
+      if (machineName) targetName = machineName;
       const projectThere = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.projectId) : null;
+      const rootPath = isRecord(answer) && isRecord(answer.project) ? asString(answer.project.rootPath) : null;
+      if (rootPath && options.cloneDestinations && (scope.kind === "repo" || scope.kind === "project")) {
+        if (!options.json && options.cloneDestinations.get(targetName) !== rootPath) {
+          process.stderr.write("daex: " + targetName + " project folder: " + rootPath + "\n");
+        }
+        options.cloneDestinations.set(targetName, rootPath);
+      }
+      if (projectThere && options.machineWorkCopy && isScratchShell(method, params)) options.machineWorkCopy.scratchProject = projectThere;
       if (asFolder && scope.kind === "anyProject" && projectThere) {
         folderRoute = projectThere;
         rememberFolderRouteProject(await folderMachine(), folderId!, projectThere);
@@ -1084,9 +1262,15 @@ export async function createMachineRemoteConnection(
     return withAppleActionResult(result, { ...record, workCopy: { ...record.workCopy, asIs } });
   };
 
-  /** The primary lane of the project there (cloned first under --clone, like any call). */
-  const remotePrimaryLaneId = async (): Promise<string> => {
+  /**
+   * The lane a chat with none named starts in there: a cloud computer's own
+   * lane, which it names itself (`defaultLaneId`), else the project's main
+   * checkout (cloned first under --clone, like any call).
+   */
+  const remoteDefaultLaneId = async (): Promise<string> => {
     const listed = unwrapToolResult(await callRemote("ade/actions/call", { name: "list_lanes", arguments: {} }));
+    const named = isRecord(listed) ? asString(listed.defaultLaneId) : null;
+    if (named) return named;
     const lanes = isRecord(listed) && Array.isArray(listed.lanes) ? listed.lanes : listed;
     const primary = Array.isArray(lanes) ? lanes.find((lane) => isRecord(lane) && lane.laneType === "primary") : null;
     const laneId = isRecord(primary) ? asString(primary.id) : null;
@@ -1706,6 +1890,7 @@ export async function createMachineRemoteConnection(
 
   return {
     mode: "runtime-socket",
+    get targetMachineName() { return targetName; },
     projectRoot: roots.projectRoot,
     workspaceRoot: roots.workspaceRoot,
     socketPath,
@@ -1798,10 +1983,12 @@ export async function createMachineRemoteConnection(
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && folderRoot && folderId
         && isRecord(params.arguments) && params.arguments.domain === "ios_simulator"
         && !(isRecord(params.arguments.args) && asString(params.arguments.args.laneId))) {
+        await assertNotCloudLaneForRemoteWork();
         return await callAppleInFolder(params);
       }
       if (method === "ade/actions/call" && params?.name === "work_copy_file" && isRecord(params.arguments)
         && (params.arguments.op === "push" || params.arguments.op === "pull")) {
+        await assertNotCloudLaneForRemoteWork();
         // `ade files push|pull`: run here as a series of chunk steps there.
         const transfer = params.arguments;
         let machineName: string | null = null;
@@ -1829,9 +2016,11 @@ export async function createMachineRemoteConnection(
         }
       }
       if (method === "ade/actions/call" && params && isShellOrTerminalAction(params)) {
+        await assertNotCloudLaneForRemoteWork();
         // The checkout the command runs from: the lane worktree, or the project
         // --project-root names (whose remote picked the project there).
-        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
+        const windowsArgv = targetSystem === "windows" ? options.machineShellArgv ?? null : null;
+        const shellParams = await remoteWorkArgs(() => withRemoteShellArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null, windowsArgv));
         try {
           return await callRemoteCheckingAsIs(method, shellParams);
         } catch (error) {
@@ -1841,6 +2030,7 @@ export async function createMachineRemoteConnection(
         }
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "ios_simulator") {
+        await assertNotCloudLaneForRemoteWork();
         const { params: appleCall, copyTo } = takeScreenshotCopyTarget(params);
         const appleParams = await remoteWorkArgs(() => withRemoteAppleArgs(appleCall, roots.workspaceRoot, options.machineWorkCopy ?? null));
         const proofAction = appleActionFiledAsProof(appleParams);
@@ -1850,6 +2040,7 @@ export async function createMachineRemoteConnection(
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "android_emulator") {
+        await assertNotCloudLaneForRemoteWork();
         const androidParams = await remoteWorkArgs(() => withRemoteAndroidArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null));
         const proofAction = androidActionFiledAsProof(androidParams);
         return await callRemoteCheckingAsIs(method, androidParams, proofAction
@@ -1857,6 +2048,7 @@ export async function createMachineRemoteConnection(
           : undefined);
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "mac_desktop") {
+        await assertNotCloudLaneForRemoteWork();
         // The screen there is this chat's work copy's (Mac, Windows or Linux Desktop).
         const { params: screenCall, copyTo } = takeScreenScreenshotOut(params);
         const screenParams = withRemoteScreenArgs(screenCall, roots.workspaceRoot);
@@ -1867,6 +2059,7 @@ export async function createMachineRemoteConnection(
         return copyTo ? await bringRemoteScreenshotHere(answer, copyTo) : answer;
       }
       if (method === "ade/actions/call" && params?.name === "run_ade_action" && isRecord(params.arguments) && params.arguments.domain === "app_control") {
+        await assertNotCloudLaneForRemoteWork();
         const appControlParams = withRemoteAppControlArgs(params, roots.workspaceRoot, options.machineWorkCopy ?? null);
         if (recordingStopFiledAsProof(method, appControlParams)) {
           return await fileRemoteRecordingHere(appControlParams, { backendName: APP_CONTROL_PROOF_BACKEND_NAME, toolName: "app-control record", label: "App Control" });
@@ -1881,9 +2074,8 @@ export async function createMachineRemoteConnection(
       const groupCall = method === "ade/actions/call" && params ? nameOnlyWorkGroupCall(params) : null;
       if (groupCall) return await callRemote(method, await withSharedWorkGroupId(groupCall));
       if (method === "ade/actions/call" && params && chatCreateCallWithoutLane(params)) {
-        // Lane ids are per machine, so a chat create that names none starts
-        // in the primary lane there: the project's main checkout.
-        return await callRemote(method, withChatCreateLane(params, await remotePrimaryLaneId()));
+        // Lane ids are per machine, so a chat create that names none starts in the lane that machine gives.
+        return await callRemote(method, withChatCreateLane(params, await remoteDefaultLaneId()));
       }
       return await callRemote(method, params);
     },
@@ -1936,6 +2128,18 @@ function machineRefusal(error: unknown, machine: string): unknown {
     return new CliToolError(CLOUD_COMPUTER_SLEEPING_SENTENCE, { machine, code: CLOUD_COMPUTER_SLEEPING_CODE });
   }
   return new CliToolError(error.message, { machine, ...(error.data !== undefined ? { data: error.data as JsonObject } : {}) });
+}
+
+/** How long the first command on a computer waits for the copy of the chat's code there. */
+const WORK_COPY_READY_WAIT_MS = 15 * 60_000;
+const WORK_COPY_READY_POLL_MS = 5_000;
+
+/** `work_copy_preparing` (`adeRpcServer.ts`): nothing ran, and the copy goes on being made there. An older brain between them drops the code. */
+function isWorkCopyPreparing(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;
+  const data = details && isRecord(details.data) ? details.data : null;
+  return data?.code === "work_copy_preparing" || /^The copy of this chat's code on .+ is still being made/.test(error.message);
 }
 
 function isShellOrTerminalAction(params: JsonObject): boolean {
@@ -2041,22 +2245,8 @@ function isAppControlCaptureProof(params: JsonObject | undefined): boolean {
     && toolArgs.action === "captureProof";
 }
 
-/** Rows from another machine carry where they came from, for the merged table. */
-export const MACHINE_ROW_KEY = "machine";
-const MACHINE_PROJECT_ROW_KEY = "machineProject";
-
-export type MachineListKind = "chats" | "inbox" | "projects" | "lanes" | "usageLimits";
-
-function rowsOfListValue(kind: MachineListKind, value: unknown): JsonObject[] {
-  if (kind === "chats") return firstArray(value, ["sessions", "chats", "items"]);
-  if (kind === "inbox") return firstArray(value, ["items"]);
-  if (kind === "usageLimits") return firstArray(value, ["accounts"]);
-  if (kind === "projects") return firstArray(value, ["projects", "items"]);
-  return firstArray(value, ["lanes", "items", "result"]);
-}
-
 /** What went wrong, in the words of whatever actually failed. */
-function failureCause(error: unknown): string {
+export function failureCause(error: unknown): string {
   if (error instanceof CliExecutionError && typeof error.details.cause === "string") return error.details.cause;
   return error instanceof Error ? error.message : String(error);
 }
@@ -2102,13 +2292,53 @@ export function cloudCanRunNote(canRun: unknown): string[] {
   return [`None of these fits? ${ADE_CLOUD_NAME} can run: ${canRun.join(", ")}. Agents: read the daex-cloud skill, then ask the person before you start one.`];
 }
 
+type CloudComputerKeysCheck =
+  | { state: "ok"; keys: ReadonlySet<string> }
+  | { state: "no_cloud" }
+  | { state: "unknown" };
+
+/**
+ * Reads cloud computer keys from this machine's brain, distinguishing an
+ * account without DAEX Cloud (`no_cloud`) from a transient read/timeout failure
+ * (`unknown`) so safety checks fail closed.
+ */
+async function readCloudComputerKeysChecked(client: SocketJsonRpcClient): Promise<CloudComputerKeysCheck> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const raced = await Promise.race([
+      client.request("cloud.call", CLOUD_COMPUTER_LIST_REQUEST)
+        .then((answer) => ({ kind: "answer" as const, answer }))
+        .catch((error: unknown) => ({ kind: "error" as const, error })),
+      new Promise<{ kind: "timeout" }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: "timeout" }), CLOUD_COMPUTER_LIST_BUDGET_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (raced.kind === "timeout") return { state: "unknown" };
+    if (raced.kind === "error") {
+      const msg = raced.error instanceof Error ? raced.error.message : String(raced.error ?? "");
+      if (/isn't available on this account|not signed in|not_connected|unknown domain/i.test(msg)) {
+        return { state: "no_cloud" };
+      }
+      return { state: "unknown" };
+    }
+    const body = isRecord(raced.answer) && isRecord(raced.answer.result) ? raced.answer.result : raced.answer;
+    if (isRecord(body) && Array.isArray(body.machines)) {
+      return { state: "ok", keys: cloudComputerKeysOf(raced.answer) };
+    }
+    if (isRecord(body) && body.state === "not_connected") {
+      return { state: "no_cloud" };
+    }
+    return { state: "unknown" };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /** `cloudComputerKeysOf` read from this machine's brain, inside a budget. Empty on any failure. */
-async function readCloudComputerKeys(client: SocketJsonRpcClient): Promise<ReadonlySet<string>> {
-  const answer = await Promise.race([
-    client.request("cloud.call", CLOUD_COMPUTER_LIST_REQUEST).catch(() => null),
-    new Promise<null>((resolve) => { setTimeout(() => resolve(null), CLOUD_COMPUTER_LIST_BUDGET_MS).unref?.(); }),
-  ]);
-  return cloudComputerKeysOf(answer);
+export async function readCloudComputerKeys(client: SocketJsonRpcClient): Promise<ReadonlySet<string>> {
+  const checked = await readCloudComputerKeysChecked(client);
+  return checked.state === "ok" ? checked.keys : new Set();
 }
 
 /**
@@ -2146,11 +2376,293 @@ export function machineListLabel(name: string, cloud: boolean): string {
 export function cloudComputersListNote(anyCloud: boolean): string[] {
   if (!anyCloud) return [];
   return [
-    `Each "${ADE_CLOUD_NAME}" row is one cloud lane's own computer. People see all of them as one machine, "${ADE_CLOUD_NAME}": call it that when you talk to them, and pass the row's key to --machine to reach one.`,
+    `Each "${ADE_CLOUD_NAME}" row is one cloud lane's own computer (private to that lane — never a target for remote shells, screens, App Control, simulators, emulators or file sync; use --machine cloud to run tools on a borrowed ${ADE_CLOUD_NAME} runner for this chat). People see all of them as one machine, "${ADE_CLOUD_NAME}": call it that when you talk to them.`,
   ];
 }
 
-async function withMachineBrain<T>(
+const CLOUD_RUNNER_SELECTORS = new Set(["cloud", "daex cloud", "ade cloud", "daex-cloud", "ade-cloud"]);
+const CLOUD_RUNNER_REMOTE_WORK_PRIMARIES = new Set([
+  "app-control", "screen", "mac-desktop", "windows-desktop", "desktop",
+  "shell", "terminal", "terminals", "android", "emulator", "files", "apple", "simulator", "expo",
+]);
+const PIXEL_SIZE_RE = /^\d+x\d+$/i;
+const SUBCOMMANDS_OWNING_SIZE = new Set(["window", "resize"]);
+
+/** Whether `--machine <value>` names DAEX Cloud itself (not a specific machine). */
+export function isCloudRunnerSelector(value: string | null | undefined): boolean {
+  return Boolean(value && CLOUD_RUNNER_SELECTORS.has(value.trim().toLowerCase()));
+}
+
+/** Whether a primary CLI command supports borrowing a DAEX Cloud runner via `--machine cloud`. */
+export function isCloudRunnerRemoteWorkPrimary(primary: string): boolean {
+  const canonical = CLI_COMMAND_ALIASES[primary.toLowerCase()] ?? primary.toLowerCase();
+  return CLOUD_RUNNER_REMOTE_WORK_PRIMARIES.has(canonical);
+}
+
+/**
+ * Non-throwing peek for `--os linux|mac` before `--`. Never touches `--size`,
+ * so subcommand flags like `daex apple window --size 600x800` are untouched.
+ */
+export function peekCloudRunnerOs(command: readonly string[]): "linux" | "mac" | null {
+  for (let i = 0; i < command.length; i += 1) {
+    const token = command[i]!;
+    if (token === "--") break;
+    const flagName = token.split("=")[0]!;
+    if (flagName !== "--os" && flagName !== "--size" && !token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(flagName) || VALUE_CARRIER_FLAGS.has(flagName))) {
+      i += 1;
+      continue;
+    }
+    if (token === "--os") {
+      const next = command[i + 1]?.trim().toLowerCase();
+      if (next === "linux" || next === "mac") return next;
+      i += 1;
+    } else if (token.startsWith("--os=")) {
+      const val = token.slice("--os=".length).trim().toLowerCase();
+      if (val === "linux" || val === "mac") return val;
+    }
+  }
+  return null;
+}
+
+/**
+ * Pulls `--os <linux|mac>` and `--size <auto|small|medium|large|xlarge>` before `--`
+ * for `--machine cloud` runner calls. Leaves subcommand-owned pixel geometry
+ * (`--size 600x800` or `window`/`resize` subcommands) and operands owned by
+ * value-carrying flags untouched in `command`.
+ */
+export function extractCloudRunnerFlags(command: readonly string[]): {
+  command: string[];
+  os: "linux" | "mac" | null;
+  size: "small" | "medium" | "large" | "xlarge" | "auto" | null;
+} {
+  const kept: string[] = [];
+  let os: "linux" | "mac" | null = null;
+  let size: "small" | "medium" | "large" | "xlarge" | "auto" | null = null;
+  let pastDashes = false;
+  const sub = (command[1] ?? "").toLowerCase();
+  const subOwnsSize = SUBCOMMANDS_OWNING_SIZE.has(sub);
+  for (let i = 0; i < command.length; i += 1) {
+    const token = command[i]!;
+    if (pastDashes) {
+      kept.push(token);
+      continue;
+    }
+    if (token === "--") {
+      pastDashes = true;
+      kept.push(token);
+      continue;
+    }
+    const flagName = token.split("=")[0]!;
+    if (flagName !== "--os" && flagName !== "--size" && !token.includes("=") && (FREE_TEXT_VALUE_FLAGS.has(flagName) || VALUE_CARRIER_FLAGS.has(flagName))) {
+      kept.push(token);
+      if (i + 1 < command.length) kept.push(command[++i]!);
+      continue;
+    }
+    if (token === "--os" || token.startsWith("--os=")) {
+      const raw = (token === "--os" ? command[++i] : token.slice("--os=".length))?.trim().toLowerCase() ?? "";
+      if (raw !== "linux" && raw !== "mac") throw new CliUsageError("--os takes linux or mac.");
+      os = raw;
+      continue;
+    }
+    if (token === "--size" || token.startsWith("--size=")) {
+      const rawValue = (token === "--size" ? command[i + 1] : token.slice("--size=".length))?.trim() ?? "";
+      if (subOwnsSize || PIXEL_SIZE_RE.test(rawValue)) {
+        kept.push(token);
+        if (token === "--size" && i + 1 < command.length) {
+          kept.push(command[++i]!);
+        }
+        continue;
+      }
+      if (token === "--size") i += 1;
+      const compact = rawValue.toLowerCase().replace(/[\s-]+/g, "");
+      if (compact !== "auto" && !isCloudTierId(compact)) {
+        throw new CliUsageError(`--size takes auto, ${CLOUD_TIER_IDS.join(", ")}.`);
+      }
+      size = compact === "auto" ? "auto" : compact;
+      continue;
+    }
+    kept.push(token);
+  }
+  return { command: kept, os, size };
+}
+
+function deviceKindForCloudRunnerPrimary(primary: string): DeviceKind | null {
+  if (primary === "app-control") return "app";
+  if (primary === "screen" || primary === "mac-desktop" || primary === "windows-desktop" || primary === "desktop") return "screen";
+  if (primary === "android" || primary === "emulator") return "android";
+  if (primary === "apple" || primary === "simulator" || primary === "expo") return "ios";
+  return null;
+}
+
+/**
+ * Pure flag extraction for `--machine cloud` runner commands: pulls `--os` and
+ * `--size` into `options.cloudRunner` BEFORE command planning so `--help`,
+ * typos, reads, stops, and `--no-wake` can be checked before touching the cloud.
+ */
+export function stripCloudRunnerFlags(parsed: ParsedCli): ParsedCli {
+  const extracted = extractCloudRunnerFlags(parsed.command);
+  const os = extracted.os ?? parsed.options.cloudRunner?.os;
+  const size = extracted.size !== null ? extracted.size : (parsed.options.cloudRunner?.size ?? null);
+  return {
+    ...parsed,
+    command: extracted.command,
+    options: {
+      ...parsed.options,
+      cloudRunner: {
+        ...(parsed.options.cloudRunner ?? {}),
+        ...(os ? { os } : {}),
+        ...(size !== null ? { size } : {}),
+      },
+    },
+  };
+}
+
+/**
+ * Resolves this chat's borrowed DAEX Cloud runner on this machine's brain and
+ * rewrites `parsed.options.machine` to the runner's verified `machineKey`.
+ *
+ * When `mayStart` is false (reads, stops, `--no-wake`), calls read-only
+ * `cloud.runner_status` and NEVER boots or wakes a paid computer.
+ */
+export async function ensureCloudRunnerTarget(
+  parsed: ParsedCli,
+  opts: { mayStart?: boolean } = {},
+): Promise<ParsedCli> {
+  const mayStart = opts.mayStart !== false;
+  const primary = CLI_COMMAND_ALIASES[(parsed.command[0] ?? "").toLowerCase()] ?? (parsed.command[0] ?? "").toLowerCase();
+  const extracted = extractCloudRunnerFlags(parsed.command);
+  const rawOs = extracted.os ?? parsed.options.cloudRunner?.os ?? (primary === "apple" || primary === "expo" ? "mac" : null);
+  const rawSize = extracted.size !== null ? extracted.size : (parsed.options.cloudRunner?.size ?? null);
+
+  const deviceKind = deviceKindForCloudRunnerPrimary(primary);
+  let os: "linux" | "mac";
+  let size: "small" | "medium" | "large" | "xlarge" | null;
+  if (deviceKind) {
+    const spec = cloudRunnerSpecFor(deviceKind, rawOs ?? (deviceKind === "ios" ? "mac" : "linux"), rawSize);
+    if (!spec.ok) throw new CliUsageError(spec.error);
+    if (spec.kind === "iphone") {
+      os = "mac";
+      size = null;
+    } else {
+      os = spec.os;
+      size = spec.size;
+    }
+  } else {
+    os = rawOs ?? "linux";
+    if (os === "mac" && rawSize && rawSize !== "auto") {
+      throw new CliUsageError(`A ${BRAND.CLOUD_NAME} Mac has one size: leave out --size.`);
+    }
+    size = os === "mac" || rawSize === "auto" ? null : rawSize;
+  }
+
+  const refusal = cloudRunnerSameOsRefusal(os);
+  if (refusal) {
+    const orBorrow = deviceKind === "android" || deviceKind === "ios" ? "" : `, or add ${refusal.borrowOther}`;
+    throw new CliUsageError(`${refusal.sentence} Run the command directly here (leave out --machine cloud)${orBorrow}.`);
+  }
+
+  let projectOrigin: string | null = null;
+  try {
+    projectOrigin = getGitRemote(resolveRoots(parsed.options).projectRoot) ?? null;
+  } catch {
+    projectOrigin = null;
+  }
+
+  const client = await connectMachineRuntimeDaemon(
+    {
+      ...parsed.options,
+      timeoutMs: mayStart ? Math.max(parsed.options.timeoutMs, CLOUD_RUNNER_ENSURE_TIMEOUT_MS) : Math.max(parsed.options.timeoutMs, 30_000),
+    },
+    parsed.options.socketPath?.trim() || null,
+  );
+  try {
+    if (!mayStart) {
+      const statusAnswer = await client.request("cloud.call", { action: "runner_status", args: {} });
+      const statusBody = isRecord(statusAnswer) && isRecord(statusAnswer.result) ? statusAnswer.result : statusAnswer;
+      const runners = isRecord(statusBody) && Array.isArray(statusBody.runners) ? statusBody.runners.filter(isRecord) : [];
+      const matching = runners.filter((entry) => (asString(entry.os) === "mac" ? "mac" : "linux") === os);
+      const running = matching.find((entry) => asString(entry.state) === "running" && asString(entry.machineKey));
+      if (!running) {
+        if (matching.length > 0) {
+          const reason = parsed.options.machineNoWake
+            ? `This chat's ${BRAND.CLOUD_NAME} runner is asleep, and --no-wake leaves it asleep.`
+            : `This chat's ${BRAND.CLOUD_NAME} runner is asleep. Reads and stops never wake a runner.`;
+          throw new CliToolError(reason, { action: "cloud.runner_status" });
+        }
+        throw new CliToolError(
+          `This chat has no running ${BRAND.CLOUD_NAME} ${os === "mac" ? "Mac" : "Linux"} runner. Reads, stops, and --no-wake never start a new runner.`,
+          { action: "cloud.runner_status" },
+        );
+      }
+      const machineKey = asString(running.machineKey)!;
+      const instanceId = asString(running.instanceId) ?? "";
+      const runnerSize = asString(running.size) as "small" | "medium" | "large" | "xlarge" | null;
+      const label = os === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
+      return {
+        ...parsed,
+        command: extracted.command,
+        options: {
+          ...parsed.options,
+          machine: machineKey,
+          cloudRunner: { instanceId, machineKey, os, size: runnerSize, label },
+        },
+      };
+    }
+
+    // A runner that is awake answers at once. A start or a wake can ask the person first, on a card in the chat.
+    const slow = setTimeout(() => {
+      process.stderr.write(
+        `· Getting this chat's ${BRAND.CLOUD_NAME} runner ready. If a card in the chat asks for approval, this command waits for the answer (up to 5 minutes).\n`,
+      );
+    }, CLOUD_RUNNER_SAY_WAIT_AFTER_MS);
+    const answer = await client.request("cloud.call", {
+      action: "runner_ensure",
+      args: {
+        os,
+        ...(size ? { size } : {}),
+        ...(projectOrigin ? { projectOrigin } : {}),
+        // Whose pick covers the start: "Where should iPhone work run?" and its siblings.
+        ...(deviceKind === "ios" || deviceKind === "android" ? { deviceKind } : os === "mac" && deviceKind ? { deviceKind: "mac" } : {}),
+      },
+    }).finally(() => clearTimeout(slow));
+    const payload = isRecord(answer) && isRecord(answer.result) ? answer.result : answer;
+    const runner = isRecord(payload) ? payload : null;
+    const machineKey = runner ? asString(runner.machineKey) : null;
+    const instanceId = runner ? asString(runner.instanceId) : null;
+    if (!machineKey || !instanceId) {
+      throw new CliToolError(`${BRAND.CLOUD_NAME} runner did not return a reachable machine key.`, { action: "cloud.runner_ensure" });
+    }
+    const runnerOs = asString(runner?.os) === "mac" ? "mac" : "linux";
+    const runnerSize = asString(runner?.size) as "small" | "medium" | "large" | "xlarge" | null;
+    const label = runnerOs === "mac" ? `${BRAND.CLOUD_NAME} Mac` : BRAND.CLOUD_NAME;
+    if (runner?.created === true || runner?.woke === true) {
+      const verb = runner.created === true ? "started" : "woke";
+      const spec = runnerOs === "mac" ? "Mac" : (runnerSize ? `Linux ${runnerSize}` : "Linux");
+      process.stderr.write(`· ${BRAND.CLOUD_NAME} runner ${verb} (${spec}) — streaming to this chat\n`);
+    }
+    return {
+      ...parsed,
+      command: extracted.command,
+      options: {
+        ...parsed.options,
+        machine: machineKey,
+        // Borrowed runners auto-clone when the boot warm-clone skipped (e.g. non-GitHub repo).
+        ...(parsed.options.machineWorkCopy?.scratch ? {} : { machineClone: true }),
+        cloudRunner: {
+          instanceId,
+          machineKey,
+          os: runnerOs,
+          size: runnerSize,
+          label,
+        },
+      },
+    };
+  } finally {
+    client.close();
+  }
+}
+
+export async function withMachineBrain<T>(
   options: GlobalOptions,
   run: (client: SocketJsonRpcClient) => Promise<T>,
 ): Promise<T> {
@@ -2160,155 +2672,6 @@ async function withMachineBrain<T>(
   } finally {
     client.close();
   }
-}
-
-/**
- * `--all-machines`: run one list command on this machine and on every online
- * machine on the account, and merge the rows into one list with machine and
- * project columns. An offline or failing machine is one row saying so, never a
- * failed command: the point is a picture of everything, and one dark laptop
- * must not blank it.
- */
-async function executePlanOnAllMachines(
-  plan: CliPlan & { kind: "execute" },
-  options: GlobalOptions,
-): Promise<unknown> {
-  const kind = plan.machineList ?? null;
-  if (!kind) {
-    throw new CliUsageError(
-      "--all-machines works with `chat list`, `chat inbox`, `lanes list`, `projects list` and `usage limits`. Use --machine <name> for one machine.",
-    );
-  }
-  const single: GlobalOptions = { ...options, allMachines: false, machine: null };
-  const perProject = kind === "chats" || kind === "inbox" || kind === "lanes";
-  const [roster, localProjects, cloudKeys] = await withMachineBrain(options, async (client) => await Promise.all([
-    client.request("machines.list", { includeProjects: perProject }),
-    perProject ? client.request("projects.list", {}).catch(() => []) : Promise.resolve([]),
-    readCloudComputerKeys(client),
-  ]));
-  const machines = isRecord(roster) && Array.isArray(roster.machines) ? roster.machines.filter(isRecord) : [];
-  if (isRecord(roster) && roster.state !== "ok") {
-    process.stderr.write(`daex: ${String(roster.message ?? "Other machines are unavailable.")} Showing this machine only.\n`);
-  }
-  const roots = resolveRoots(options);
-  const localOrigin = getGitRemote(roots.projectRoot);
-  // A call there is routed by the origin as written (`peerGitRemoteIdentity`);
-  // this machine's canonical form (an ssh alias resolved) names it as well.
-  const localIdentities = new Set([gitRemoteIdentity(localOrigin), peerGitRemoteIdentity(localOrigin)]
-    .filter((identity): identity is string => identity !== null));
-  // The project a row came from, as that machine names it. A projects list is
-  // its own project column.
-  const projectNameOn = (machine: JsonObject | null): string | null => {
-    if (kind === "projects" || kind === "usageLimits") return null;
-    if (options.machineProject) return options.machineProject;
-    if (!machine) {
-      // This machine's row names its project the way every other row does:
-      // by the registry's display name.
-      const local = Array.isArray(localProjects)
-        ? localProjects.filter(isRecord).find((project) =>
-          typeof project.rootPath === "string" && samePathOnPlatform(project.rootPath, roots.projectRoot))
-        : undefined;
-      return asString(local?.displayName) ?? path.basename(roots.projectRoot);
-    }
-    const projects = Array.isArray(machine.projects) ? machine.projects.filter(isRecord) : [];
-    // The checkout the call itself is routed to (see `pickLiveCheckout`), not
-    // the first registry entry with this origin.
-    const match = pickLiveCheckout(projects
-      .filter((project) => localIdentities.has(asString(project.origin) ?? ""))
-      .map((project) => ({
-        name: asString(project.name),
-        lastOpenedAt: typeof project.lastOpenedAt === "number" ? project.lastOpenedAt : 0,
-        catalogVisibility: project.catalogVisibility === "system" ? "system" as const : null,
-        ...(typeof project.exists === "boolean" ? { exists: project.exists } : {}),
-      })));
-    return match?.name ?? null;
-  };
-  // `machineSelector` is what `--machine` gets: the key, which two computers
-  // with one display name cannot share. The name stays the label.
-  const tag = (rows: JsonObject[], machineName: string, project: string | null, remote = false, machineSelector = machineName): JsonObject[] =>
-    rows.map((row) => ({
-      [MACHINE_ROW_KEY]: machineName,
-      [MACHINE_PROJECT_ROW_KEY]: project,
-      ...row,
-      // An inbox row's answer commands must reach the machine the chat is on.
-      ...(remote && kind === "inbox" && Array.isArray(row.respond)
-        ? { respond: row.respond.map((command) => `${String(command)} --machine ${JSON.stringify(machineSelector)}`) }
-        : {}),
-    }));
-  // A usage report's provider-wide notes and the asking chat's account ride
-  // beside its rows; keep them, naming the machine a note came from.
-  const notes: string[] = [];
-  let chat: unknown = null;
-  const keepReportExtras = (value: unknown, machineName: string, local: boolean): void => {
-    if (kind !== "usageLimits" || !isRecord(value)) return;
-    if (local && isRecord(value.chat)) chat = value.chat;
-    for (const note of Array.isArray(value.notes) ? value.notes : []) {
-      if (typeof note === "string" && note.trim()) notes.push(`${machineName}: ${note.trim()}`);
-    }
-  };
-  const localMachine = machines.find((machine) => machine.isThisMachine === true);
-  const localKey = asString(localMachine?.machineKey);
-  const localName = machineListLabel(asString(localMachine?.name) ?? THIS_MACHINE_NAME, localKey != null && cloudKeys.has(localKey));
-  const results = await Promise.all([
-    executePlan(plan, single).then(
-      (value) => {
-        keepReportExtras(value, localName, true);
-        return tag(rowsOfListValue(kind, value), localName, projectNameOn(null));
-      },
-      (error) => [{ [MACHINE_ROW_KEY]: localName, unavailable: failureCause(error) }],
-    ),
-    ...machines
-      .filter((machine) => machine.isThisMachine !== true)
-      .map(async (machine): Promise<JsonObject[]> => {
-        const key = asString(machine.machineKey);
-        const name = machineListLabel(asString(machine.name) ?? key ?? "machine", key != null && cloudKeys.has(key));
-        if (machine.online !== true) {
-          const lastSeen = asString(machine.lastSeenAt);
-          return [{
-            [MACHINE_ROW_KEY]: name,
-            unavailable: `offline${lastSeen ? ` (last seen ${new Date(lastSeen).toLocaleString()})` : ""}`,
-          }];
-        }
-        try {
-          const value = await executePlan(plan, { ...single, machine: asString(machine.machineKey) ?? name });
-          keepReportExtras(value, name, false);
-          return tag(rowsOfListValue(kind, value), name, projectNameOn(machine), true, asString(machine.machineKey) ?? name);
-        } catch (error) {
-          return [{ [MACHINE_ROW_KEY]: name, unavailable: failureCause(error) }];
-        }
-      }),
-  ]);
-  const rows = results.flat();
-  if (kind === "usageLimits") return { readAt: null, chat, accounts: rows, notes };
-  if (kind === "inbox") return { items: rows };
-  return kind === "chats" ? { sessions: rows } : kind === "projects" ? { projects: rows } : { lanes: rows };
-}
-
-/**
- * A merged list's machine (and, unless `projectColumn: false`, project)
- * columns, ahead of the command's own. A row that only says a machine is
- * offline fills the first content column.
- */
-export function withMachineColumns(
-  headers: string[],
-  records: JsonObject[],
-  cells: (record: JsonObject) => unknown[],
-  layout: { projectColumn?: boolean } = {},
-): { headers: string[]; rows: unknown[][] } {
-  const merged = records.some((record) => MACHINE_ROW_KEY in record);
-  if (!merged) return { headers, rows: records.map(cells) };
-  const projectColumn = layout.projectColumn !== false;
-  const lead = projectColumn ? ["machine", "project"] : ["machine"];
-  return {
-    headers: [...lead, ...headers],
-    rows: records.map((record) => {
-      const unavailable = asString(record.unavailable);
-      const machineCell = record[MACHINE_ROW_KEY];
-      const projectCells = projectColumn ? [unavailable ? "-" : record[MACHINE_PROJECT_ROW_KEY] ?? ""] : [];
-      if (unavailable) return [machineCell, ...projectCells, unavailable, ...headers.slice(1).map(() => "")];
-      return [machineCell, ...projectCells, ...cells(record)];
-    }),
-  };
 }
 
 type MachineFanOutResult = {
@@ -2346,7 +2709,9 @@ async function executePlanOnMachines(
       const result = await executePlan(plan, { ...options, machine });
       return { machine, sessionId: sessionIdFromCreateChatValue(result) ?? null, result };
     } catch (error) {
-      return { machine, sessionId: null, error: failureCause(error) };
+      const details = error instanceof CliExecutionError ? error.details : null;
+      const next = details && asString(details.nextAction);
+      return { machine, sessionId: details ? asString(details.sessionId) : null, error: [failureCause(error), next].filter(Boolean).join(" ") };
     }
   }));
   return { machineFanOut: rows };
@@ -2366,7 +2731,7 @@ function withChatCreateLane(params: JsonObject, laneId: string): JsonObject {
 }
 
 /* ──────────────────────────────────────────────────────────────────────────
-   ADE CLOUD LANES: `--machine cloud [--size <size> | --os mac]`.
+   ADE CLOUD LANES: `--machine cloud [--size <size> | --type <kind> --memory <GB> | --os mac]`.
 
    One new ADE Cloud computer for one new lane, the repository there, and the
    chat started there. This machine's brain owns the launch (`cloud.lane_launch`
@@ -2402,17 +2767,13 @@ function cloudLaunchArgsFromChatCreate(draft: CloudLaneLaunchDraft): JsonObject 
   // prompt and every choice, so the id alone is enough.
   if (!prompt && draft.launchId) return { kind: "chat", mode: "background", launchId: draft.launchId };
   if (!prompt) throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} starts with its first message: pass --prompt or --prompt-file.`);
-  // The lane is the launch's; a parent on this machine can't follow a chat on another computer.
-  const {
-    laneId: _laneId,
-    sessionId: _sessionId,
-    orchestrationParentSessionId: parent,
-    spawnKind,
-    ...create
-  } = draft.create;
+  // The lane is the launch's. The parent goes along: this machine's brain makes
+  // the new chat report back to it, as `--machine <name>` does.
+  const { laneId: _laneId, sessionId: _sessionId, ...create } = draft.create;
   const provider = asString(create.provider) ?? "codex";
-  if (process.env.ADE_CHAT_SESSION_ID?.trim() && (parent || spawnKind)) {
-    process.stderr.write(`note: a chat on ${BRAND.CLOUD_NAME} starts as its own chat, so it doesn't report back to you. Read it with daex chat read --machine <its computer>.\n`);
+  const parent = asString(create.orchestrationParentSessionId);
+  if (parent && parent !== process.env.ADE_CHAT_SESSION_ID?.trim()) {
+    throw new CliUsageError(`A chat on ${BRAND.CLOUD_NAME} reports back only to the chat that starts it: leave out --parent, or run this from that chat.`);
   }
   const modelId = asString(create.modelId) ?? asString(create.model);
   // A name given here is the lane's one name: the lane, its computer and the
@@ -2455,6 +2816,36 @@ function cloudLaneResult(status: JsonObject): JsonObject {
     approvalUrl: asString(status.approvalUrl),
     launch,
   };
+}
+
+/**
+ * What the person has only on this computer, in one sentence, or null: a new
+ * cloud lane is a clone of the pushed repository, so none of it goes along.
+ * Best effort, and quick: a slow or odd checkout says nothing.
+ */
+async function localWorkLeftBehind(folder: string): Promise<string | null> {
+  const git = (...args: string[]) => new Promise<string | null>((resolve) => {
+    execFile("git", ["--no-optional-locks", ...args], { cwd: folder, timeout: 2_500, maxBuffer: 4 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : stdout.trim());
+    });
+  });
+  const [status, ahead, branch] = await Promise.all([
+    git("status", "--porcelain"),
+    // What no branch of origin has: the cloud lane clones origin, so a commit
+    // on a fork stays behind too. Not `@{u}..HEAD`: a branch moved up to the
+    // newest main counts main's own pushed commits there.
+    git("rev-list", "--count", "HEAD", "--not", "--remotes=origin"),
+    git("rev-parse", "--abbrev-ref", "HEAD"),
+  ]);
+  const files = status ? status.split("\n").length : 0;
+  const commits = Number.parseInt(ahead ?? "", 10) || 0;
+  if (!files && !commits) return null;
+  const parts = [
+    ...(commits ? [`${commits} unpushed commit${commits === 1 ? "" : "s"}`] : []),
+    ...(files ? [`${files} uncommitted file${files === 1 ? "" : "s"}`] : []),
+  ];
+  const where = branch && branch !== "HEAD" ? ` on ${branch}` : "";
+  return `${BRAND.CLOUD_NAME} clones the pushed repository, so the new lane does NOT have your ${parts.join(" and ")}${where}. If the work needs them, commit and push first, and name the branch in the prompt.`;
 }
 
 /** One connection to this machine's brain for a run of `cloud` actions, in the project the CLI runs in. */
@@ -2539,10 +2930,10 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
   const roots = resolveRoots(options);
   const originUrl = getGitRemote(roots.projectRoot);
   if (!originUrl) {
-    throw new CliUsageError(`--machine cloud needs a project with a GitHub origin: ${BRAND.CLOUD_NAME} gets the repository from there.`);
+    throw new CliUsageError(`--machine cloud needs a GitHub or DAEX private repository.`);
   }
   const launchId = asString(launchArgs.launchId) ?? randomUUID();
-  // No --size: the brain uses the size the person saved for new lanes (Small when none).
+  // A size as one word (`cloudSizeWordOf`): the brain reads it against the account's sizes. None: the size the person saved for new lanes (Small when none).
   const sizeId = options.cloudSize ?? null;
   // A Mac only with --os mac on this command.
   const mac = options.cloudOs === "mac";
@@ -2580,6 +2971,13 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         }, 3_000);
         approvalHintTimer.unref?.();
       }
+      // Always, --json too: work that isn't there is found out late and at a cost.
+      const leftBehind = held ? null : await localWorkLeftBehind(roots.workspaceRoot);
+      if (leftBehind) process.stderr.write(`\nWARNING: ${leftBehind}\n\n`);
+      const resultOf = async (answer: unknown): Promise<JsonObject> => {
+        const result = cloudLaneResult(answer as JsonObject);
+        return { ...result, ...(leftBehind ? { warning: leftBehind } : {}), link: cloudLaneLaunchLink(result, await accountProjectId()) };
+      };
       let lastLine = "";
       const { outcome, status, answer } = await followCloudLaneLaunch({
         start: () => call("lane_launch", { launch, originUrl }).finally(() => {
@@ -2596,16 +2994,15 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         },
         onApprovalLink: (link) => say(`Approve the new computer joining your ${BRAND.NAME} account: open ${link} on your phone or in a browser signed in to ${BRAND.NAME}.`),
         pollMs: CLOUD_LANE_POLL_MS,
-        waitMs: CLOUD_LANE_WAIT_MS,
+        // The brain answers once the person said yes and the launch is on its way: with --no-wait that is enough.
+        waitMs: options.cloudNoWait ? -1 : CLOUD_LANE_WAIT_MS,
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       });
       switch (outcome) {
         case "missing":
           throw new CliExecutionError(`This computer's ${BRAND.NAME} no longer has the ${BRAND.CLOUD_NAME} lane launch.`, { launchId });
-        case "succeeded": {
-          const result = cloudLaneResult(answer as JsonObject);
-          return { ...result, link: cloudLaneLaunchLink(result, await accountProjectId()) };
-        }
+        case "succeeded":
+          return await resultOf(answer);
         case "failed":
           throw new CliExecutionError(status?.launch.error?.trim() || `The lane didn't start on ${BRAND.CLOUD_NAME}.`, {
             launchId,
@@ -2615,6 +3012,10 @@ export async function runCloudLaneLaunch(launchArgs: JsonObject, options: Global
         case "cancelled":
           throw new CliExecutionError("The lane launch was cancelled, and its computer deleted.", { launchId, phase: "cancelled" });
         case "timeout":
+          if (options.cloudNoWait) {
+            say(`the lane is starting. Check it: daex chat launch-status ${launchId} --machine cloud`);
+            return await resultOf(answer);
+          }
           throw new CliExecutionError(`The lane is still starting on ${BRAND.CLOUD_NAME} after ${CLOUD_LANE_WAIT_MS / 60_000} minutes.`, {
             launchId,
             nextAction: `daex chat launch-status ${launchId} --machine cloud`,
@@ -2664,7 +3065,7 @@ async function executePlanOnCloudLane(plan: CliPlan & { kind: "execute" }, optio
     return options.text ? formatChatLaunch(result) : result;
   }
   throw new CliUsageError(
-    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex chat create, daex chat launch, or daex lanes create (the lane alone). `
+    `--machine cloud starts a new lane on ${BRAND.CLOUD_NAME}: use it with daex new chat, daex chat create, daex chat launch, or daex lanes create (the lane alone). `
     + "To reach a lane already there, use --machine with its computer's name.",
   );
 }

@@ -290,16 +290,33 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
 
 async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
   if (!canExecuteTarget(target)) return;
-  const { stdout } = await execFileAsync(binaryPath, ["--version"], {
+  // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
+  const env = { ...process.env, NODE_OPTIONS: "" };
+  const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
-    env: {
-      ...process.env,
-      ADE_CLI_VERSION: "",
-    },
+    env: { ...env, ADE_CLI_VERSION: "" },
   });
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
     throw new Error(`Static ADE runtime version mismatch: expected ${expectedVersion}, got ${actual || "<empty>"}.`);
+  }
+  // Node says so when the blob's code cache does not fit this binary; every
+  // command would then start slowly and print the warning.
+  if (/code cache data rejected/i.test(stderr)) {
+    throw new Error(`Static ADE runtime for ${target} rejected its own code cache.`);
+  }
+  // The agent SDKs load through `import()`, which Node's docs say does not work
+  // next to the code cache. It does in the Node 24 we build with (tried on 24.22
+  // and 24.24). This command loads an SDK, then stops at the unknown name before
+  // any network call. import() searches from the build folder, so it finds the
+  // repository's SDK: this checks import(), not the packaged files.
+  const probe = await execFileAsync(binaryPath, ["cursor", "cloud", "agents", "import-probe"], {
+    cwd: packageRoot,
+    env: { ...env, CURSOR_API_KEY: "import-probe", ADE_SENTRY_DISABLED: "1" },
+  }).catch((error) => error);
+  const answer = `${probe.stdout}${probe.stderr}`;
+  if (!/subcommand 'import-probe'/.test(answer)) {
+    throw new Error(`Static ADE runtime for ${target} cannot load packages with import(): ${answer}`);
   }
 }
 
@@ -309,18 +326,23 @@ async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
  * is a last-resort runtime root: an old install can leave one there (with an
  * older Claude, Cursor, Droid or Codex SDK), and a root wins every bare
  * `require`, so a stale one would shadow the SDKs this build was made with.
- * Null when the lockfile does not name it (the check is then skipped).
+ * A lockfile that cannot be read or does not name it fails the build: the
+ * runtime would otherwise ship without the check.
  */
 const RUNTIME_SENTINEL_PACKAGE = "@anthropic-ai/claude-agent-sdk";
 
-async function readRuntimeSentinel() {
+export async function readRuntimeSentinel(lockPath = path.join(packageRoot, "package-lock.json")) {
+  let lock;
   try {
-    const lock = JSON.parse(await fs.readFile(path.join(packageRoot, "package-lock.json"), "utf8"));
-    const version = lock?.packages?.[`node_modules/${RUNTIME_SENTINEL_PACKAGE}`]?.version;
-    return typeof version === "string" && version ? { name: RUNTIME_SENTINEL_PACKAGE, version } : null;
-  } catch {
-    return null;
+    lock = JSON.parse(await fs.readFile(lockPath, "utf8"));
+  } catch (error) {
+    throw new Error(`Cannot read ${lockPath} for the runtime's stale-SDK check: ${error instanceof Error ? error.message : String(error)}`);
   }
+  const version = lock?.packages?.[`node_modules/${RUNTIME_SENTINEL_PACKAGE}`]?.version;
+  if (typeof version !== "string" || !version) {
+    throw new Error(`${lockPath} has no version for ${RUNTIME_SENTINEL_PACKAGE}, which the runtime's stale-SDK check needs.`);
+  }
+  return { name: RUNTIME_SENTINEL_PACKAGE, version };
 }
 
 async function writeSeaEntry(workDir, sentryDir) {
@@ -390,7 +412,6 @@ function __adeSeaCandidateRuntimeRoots() {
 function __adeSeaHomeRuntimeRoot() {
   var root = __adeSeaPath.join(__adeSeaOs.homedir(), ".ade", "runtime", __adeSeaTargetLabel());
   if (!__adeSeaDirectoryExists(__adeSeaPath.join(root, "node_modules"))) return null;
-  if (!__adeSeaRuntimeSentinel) return root;
   try {
     var manifest = JSON.parse(__adeSeaFs.readFileSync(
       __adeSeaPath.join(root, "node_modules", __adeSeaRuntimeSentinel.name, "package.json"),
@@ -652,9 +673,8 @@ async function main() {
   const seaEntryPath = await writeSeaEntry(workDir, sentryDir);
   const sourceNodeBinary = process.env.ADE_STATIC_NODE_BINARY || process.execPath;
   await assertSeaCapableNodeBinary(sourceNodeBinary);
-  // The SEA Node writes its own blob below. The blob is portable across
-  // architectures (no code cache, no snapshot), but this step still has to run
-  // that Node here.
+  // The SEA Node writes its own blob below, so this step has to run that Node
+  // here. The code cache in it only fits the V8 build that wrote it.
   if (sourceNodeBinary !== process.execPath && !canExecuteTarget(args.target)) {
     throw new Error(
       `Cannot run the ${args.target} Node (${sourceNodeBinary}) on ${currentTarget()} to write the SEA blob.`
@@ -668,9 +688,11 @@ async function main() {
     main: seaEntryPath,
     output: blobPath,
     disableExperimentalSEAWarning: true,
-    // Both stay off: either one makes the blob specific to the architecture
-    // that wrote it, and the darwin-x64 runtime is built on Apple Silicon.
-    useCodeCache: false,
+    // The compiled code of the CLI, saved in the blob: a command starts in
+    // about a quarter of the time, with nothing written on the person's disk.
+    // Node checks it at start and compiles as before when it does not fit.
+    // Off for darwin-x64, which is built on Apple Silicon through Rosetta.
+    useCodeCache: args.target !== "darwin-x64",
     useSnapshot: false,
     // Node 24's V8 sizes the young generation by the machine's memory, which
     // left an idle brain ~55 MB larger than on Node 22. 16 MB is Node 22's
@@ -690,7 +712,8 @@ async function main() {
     },
   };
   await fs.writeFile(seaConfigPath, `${JSON.stringify(seaConfig, null, 2)}\n`, "utf8");
-  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath]);
+  // A V8 flag in NODE_OPTIONS here would make a code cache that no person's `daex` accepts.
+  await run(sourceNodeBinary, ["--experimental-sea-config", seaConfigPath], { env: { ...process.env, NODE_OPTIONS: "" } });
 
   const binaryName = `ade-${args.target}${args.target.startsWith("win32-") ? ".exe" : ""}`;
   let nativeArchivePath = null;

@@ -17,21 +17,26 @@ final class LaneAppsTests: XCTestCase {
         XCTAssertEqual(arguments.last, "/tmp/a.txt")
     }
 
-    func testChromiumElectronAndGeckoAppsGetOnlyTheCallersArguments() {
+    func testChromiumAppsAreAskedForTheirPageAndGeckoAppsGetOnlyTheCallersArguments() {
         // They read a loose "YES" as a URL or a file to open.
         XCTAssertEqual(
             BlankLaunch.engine(frameworkNames: ["Electron Framework.framework", "Squirrel.framework"], executableNames: ["Cursor"]),
-            .ownCommandLine
+            .chromium
         )
         XCTAssertEqual(
             BlankLaunch.engine(frameworkNames: ["Google Chrome Framework.framework"], executableNames: ["Google Chrome"]),
-            .ownCommandLine
+            .chromium
         )
         XCTAssertEqual(
             BlankLaunch.engine(frameworkNames: [], executableNames: ["firefox", "XUL"]),
-            .ownCommandLine
+            .gecko
         )
-        XCTAssertEqual(BlankLaunch.arguments(engine: .ownCommandLine, userArguments: ["--x"]), ["--x"])
+        XCTAssertEqual(BlankLaunch.arguments(engine: .gecko, userArguments: ["--x"]), ["--x"])
+        // Without it, an observation lists the window frame and no page.
+        XCTAssertEqual(
+            BlankLaunch.arguments(engine: .chromium, userArguments: ["https://a.test"]),
+            ["--force-renderer-accessibility", "https://a.test"]
+        )
     }
 
     func testAPlainAppIsAppKit() {

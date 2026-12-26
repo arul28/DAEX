@@ -177,26 +177,30 @@ async function runTurn(thread: DaexThread, prompt: string, timeoutMs: number): P
       if (error) reject(error);
       else resolve(output);
     };
-    stop = thread.on("event", (envelope: AgentChatEventEnvelope) => {
-      const event = envelope.event;
-      if (WAITS_FOR_AN_ANSWER.has(event.type)) {
-        abandon(new DaexError(
-          "unsupported",
-          "client.run() cannot answer approvals or questions. Give it permissions that need none " +
-            "(for example permissions: \"always-allow\" with a sandboxed cwd), or use a thread.",
-        ));
-        return;
-      }
-      if (event.type === "text" && typeof event.text === "string") output += event.text;
-      if (event.type === "error" && typeof event.message === "string") errorMessage = event.message;
-      if (event.type === "done") {
-        if (errorMessage) finish(new DaexError("rpc_error", errorMessage));
-        else finish();
-      } else if (event.type === "status" && event.synthetic === true && event.turnStatus === "failed") {
-        finish(new DaexError("runtime_unavailable", typeof event.message === "string" ? event.message : "The runtime stopped during client.run()."));
-      }
-    });
-    void thread.send(prompt).catch((error: unknown) => finish(error instanceof Error ? error : new Error(String(error))));
+    try {
+      stop = thread.on("event", (envelope: AgentChatEventEnvelope) => {
+        const event = envelope.event;
+        if (WAITS_FOR_AN_ANSWER.has(event.type)) {
+          abandon(new DaexError(
+            "unsupported",
+            "client.run() cannot answer approvals or questions. Give it permissions that need none " +
+              "(for example permissions: \"always-allow\" with a sandboxed cwd), or use a thread.",
+          ));
+          return;
+        }
+        if (event.type === "text" && typeof event.text === "string") output += event.text;
+        if (event.type === "error" && typeof event.message === "string") errorMessage = event.message;
+        if (event.type === "done") {
+          if (errorMessage) finish(new DaexError("rpc_error", errorMessage));
+          else finish();
+        } else if (event.type === "status" && event.synthetic === true && event.turnStatus === "failed") {
+          finish(new DaexError("runtime_unavailable", typeof event.message === "string" ? event.message : "The runtime stopped during client.run()."));
+        }
+      });
+      void thread.send(prompt).catch((error: unknown) => finish(error instanceof Error ? error : new Error(String(error))));
+    } catch (error) {
+      finish(error instanceof Error ? error : new Error(String(error)));
+    }
   });
 }
 

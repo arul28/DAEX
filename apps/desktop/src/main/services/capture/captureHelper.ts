@@ -243,7 +243,7 @@ export class CaptureHelper {
       this.options.onFailure({
         reason: "helper-unavailable",
         source: "command",
-        message: "Turn the capture gesture on in Settings › General to capture a window.",
+        message: "Turn screen capture on in Settings › Keyboard to capture a window.",
       });
       return false;
     }

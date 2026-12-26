@@ -60,6 +60,8 @@ export function AndroidInstrumentationTestsRow({ ctx }: { ctx: AndroidDrawerCont
     const pin = pinRef.current;
     const filter = className.trim();
     setRun(key, { running: true, result: runs.get(key)?.result ?? null, error: null });
+    // It installs the app and its tests on the emulator and runs them there.
+    ctx.onDeviceInput?.();
     void window.ade.androidEmulator
       .runInstrumentationTests({ laneId, gradle: {}, ...(filter ? { className: filter } : {}) }, pin)
       .then((result) => {

@@ -2,7 +2,7 @@ import path from "node:path";
 // The Pi lease child loads this file through `pathCompare.ts` with Node's
 // strip-types loader, which needs the source extension.
 // @ts-expect-error TS5097: the strip-types child loader requires the source extension.
-import { foldsCase, type ContainmentPlatform } from "./pathCase.ts";
+import { foldsCase, withoutExtendedLengthPrefix, type ContainmentPlatform } from "./pathCase.ts";
 
 /**
  * The LEXICAL answer to "is this path inside that directory", and to "are these
@@ -31,6 +31,19 @@ import { foldsCase, type ContainmentPlatform } from "./pathCase.ts";
  * package need it; the CLI already imports across that boundary.
  */
 
+/**
+ * The path rules of another computer: its folders compare by its own rules,
+ * whatever this machine is. The account directory reports either a Node
+ * platform or the sync spelling. An unknown one never folds case.
+ */
+export function containmentPlatformOf(platform: string | null | undefined): ContainmentPlatform {
+  const value = platform?.trim().toLowerCase() ?? "";
+  if (value === "win32" || value === "windows") return "win32";
+  if (value === "darwin" || value === "macos" || value === "mac") return "darwin";
+  if (value === "linux") return "linux";
+  return "posix";
+}
+
 /** Windows path grammar for win32, POSIX grammar everywhere else. */
 export function pathApiFor(platform: ContainmentPlatform): path.PlatformPath {
   return platform === "win32" ? path.win32 : path.posix;
@@ -55,10 +68,7 @@ export function stripExtendedLengthPrefix(
   platform: ContainmentPlatform = process.platform,
 ): string {
   if (!input) return input ?? "";
-  if (platform !== "win32") return input;
-  if (input.startsWith("\\\\?\\UNC\\")) return `\\\\${input.slice(8)}`;
-  if (input.startsWith("\\\\?\\")) return input.slice(4);
-  return input;
+  return platform === "win32" ? withoutExtendedLengthPrefix(input) : input;
 }
 
 /** Trailing separators removed, so `C:\` and `C:` name the same place. */

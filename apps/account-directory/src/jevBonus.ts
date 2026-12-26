@@ -2,7 +2,7 @@ import * as Sentry from "@sentry/cloudflare";
 import { authenticate, type CallerTokenEnv, type CallerTokenFailureReason } from "./callerToken";
 import { captureJevBonus, type CloudWaitUntil } from "./cloud/analytics";
 import type { CloudPlanId } from "./cloud/contract";
-import { limitsPlanIdOf, type AccountRow } from "./cloud/store";
+import { isCompAccount, limitsPlanIdOf, type AccountRow } from "./cloud/store";
 import { JEV_IMAGES_HEADER, readJevBonusRequest } from "./jevBonusRequest";
 import { logJevBonusRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
@@ -95,11 +95,11 @@ function dailyLimitOf(env: JevBonusEnv, plan: CloudPlanId): number {
 }
 
 /** The account's plan for limits. Reads only: an account that never used DAEX Cloud has no row and is Free. */
-async function planOf(env: JevBonusEnv, userId: string): Promise<CloudPlanId> {
+async function planOf(env: JevBonusEnv, userId: string): Promise<{ plan: CloudPlanId; comp: boolean }> {
   const account = await env.DB.prepare(
-    "select plan, paid_plan, stripe_status, test_plan, test_computers, test_hours_milli from cloud_accounts where user_id = ?",
-  ).bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "test_plan" | "test_computers" | "test_hours_milli">>();
-  return account ? limitsPlanIdOf(account) : "free";
+    "select plan, paid_plan, stripe_status, comp_plan, test_plan, test_computers, test_hours_milli from cloud_accounts where user_id = ?",
+  ).bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status" | "comp_plan" | "test_plan" | "test_computers" | "test_hours_milli">>();
+  return account ? { plan: limitsPlanIdOf(account), comp: isCompAccount(account) } : { plan: "free", comp: false };
 }
 
 async function storedCount(env: JevBonusEnv, day: string, row: string): Promise<number> {
@@ -225,12 +225,14 @@ export async function handleJevBonusRequest(
   let usage: { inputTokens?: number; outputTokens?: number } = {};
   let caller: string | null = null;
   let plan: CloudPlanId | undefined;
+  let comp = false;
   let mode: "text" | "vision" | undefined;
   const finish = (response: Response, reason?: JevBonusReason): Response => {
     const call = {
       status: response.status,
       reason,
       plan,
+      ...(comp ? { comp: true } : {}),
       mode,
       inputTokens: usage.inputTokens,
       durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
@@ -278,7 +280,7 @@ export async function handleJevBonusRequest(
   };
   let dailyLimit = 0;
   try {
-    plan = await planOf(env, userId);
+    ({ plan, comp } = await planOf(env, userId));
     dailyLimit = dailyLimitOf(env, plan);
     const cap = !(await take(userId, dailyLimit)) ? "account_cap"
       : !(await take(GLOBAL_ROW, dailyLimitVar(env.JEV_BONUS_DAILY_GLOBAL_LIMIT, DEFAULT_GLOBAL_DAILY_LIMIT))) ? "global_cap"

@@ -57,7 +57,10 @@ type OpenCodePermissionAction =
   | "skill"
   | "opencode_worktree_create"
   | "opencode_worktree_list"
-  | "opencode_session_move";
+  | "opencode_session_move"
+  | "opencode_session_create"
+  | "opencode_session_prompt"
+  | "opencode_session_interrupt";
 
 export type OpenCodePermissionRule = {
   action: OpenCodePermissionAction;
@@ -112,8 +115,28 @@ const rule = (action: OpenCodePermissionAction, effect: PermissionEffect, resour
 });
 
 /**
+ * OpenCode's own tools that start, message, stop or move other chats, off in
+ * every mode, Full access too (owner's rule: an agent makes chats the DAEX way,
+ * `daex new chat`). DAEX cannot show, name or stop a session they start.
+ *
+ * `create` and `prompt` (2.6.0) and `interrupt` reach any session on the
+ * server and ask no permission. Lane chats share one server, so a Plan or Edit
+ * chat could have a Full access chat act for it. `move` takes a chat out of its
+ * lane. None of them checks a permission when it runs: a denied one is left out
+ * of the tool list, and a call answers `Unknown tool` with no text of DAEX's
+ * (2.6.7 binary). So the OpenCode prompt names the `daex` commands instead
+ * (`systemPrompt.ts`). The `subagent` tool is separate and stays.
+ */
+export const OPENCODE_SESSION_TOOL_RULES: readonly OpenCodePermissionRule[] = [
+  rule("opencode_session_move", "deny"),
+  rule("opencode_session_create", "deny"),
+  rule("opencode_session_prompt", "deny"),
+  rule("opencode_session_interrupt", "deny"),
+];
+
+/**
  * Rules that keep a chat inside the lane ADE gave it, in every mode but Full
- * access (owner's rule: Full access has no DAEX limits).
+ * access, which keeps only the session tool rules above.
  *
  * OpenCode 2.0.27 added Code Mode tools that create, list and remove git
  * worktrees and move a session to another directory. ADE owns worktrees (they
@@ -130,10 +153,10 @@ const rule = (action: OpenCodePermissionAction, effect: PermissionEffect, resour
  * whose resources are file paths.
  */
 export const OPENCODE_LANE_GUARD_RULES: readonly OpenCodePermissionRule[] = [
-  { action: "opencode_worktree_create", resource: "*", effect: "deny" },
-  { action: "opencode_worktree_list", resource: "*", effect: "deny" },
-  { action: "opencode_session_move", resource: "*", effect: "deny" },
-  { action: "edit", resource: ".", effect: "deny" },
+  rule("opencode_worktree_create", "deny"),
+  rule("opencode_worktree_list", "deny"),
+  ...OPENCODE_SESSION_TOOL_RULES,
+  rule("edit", "deny", "."),
 ];
 
 /**
@@ -141,11 +164,11 @@ export const OPENCODE_LANE_GUARD_RULES: readonly OpenCodePermissionRule[] = [
  * `* allow` cannot re-open it). OpenCode evaluates the last match, after its own
  * base policy (`* allow`, then asks for external directories and `.env` reads)
  * and its managed-directory allows, so these rules only state what ADE changes.
- * Full access is `* allow` alone: no lane guard, so worktree and session-move
- * tools work there as they do in the user's own OpenCode.
+ * Full access is `* allow` and the session tool rules: no lane guard, so
+ * worktree tools work there as they do in the user's own OpenCode.
  */
 export function buildOpenCodePermissions(mode: PermissionMode | "helper"): OpenCodePermissionRule[] {
-  if (mode === "full-auto") return buildOpenCodeModeRules(mode);
+  if (mode === "full-auto") return [...buildOpenCodeModeRules(mode), ...OPENCODE_SESSION_TOOL_RULES];
   return [...buildOpenCodeModeRules(mode), ...OPENCODE_LANE_GUARD_RULES];
 }
 

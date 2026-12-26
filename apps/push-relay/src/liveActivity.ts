@@ -18,6 +18,7 @@
  * predate the four-column Live Activity. `activityStateGroup` below is the old
  * six-group rule those builds read, pinned to `activityStateGroup.cases.json`.
  */
+import { sha256Hex } from "../../worker-common/src/crypto";
 import {
   sendApnsPush,
   type ApnsEnvironment,
@@ -235,12 +236,6 @@ function activityPullRequest(item: ParsedAttentionItem): Record<string, unknown>
     repoName: requiredString(item.destination.repoName),
     updatedAt: Date.parse(item.updatedAt) / 1_000,
   };
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const buffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(buffer), (byte) =>
-    byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function accountActivityContentState(

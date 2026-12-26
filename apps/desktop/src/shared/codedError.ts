@@ -29,6 +29,12 @@ export const GIT_UNTRUSTED_FOLDER_CODE = "git_untrusted_folder";
  */
 export const PROJECT_FOLDER_TOO_SLOW_CODE = "project_folder_too_slow";
 
+/** A DAEX project's copy that did not start: this computer got no Git sign-in for it. The message says why. */
+export const DAEX_CREDENTIAL_REFUSED_CODE = "daex_credential_refused";
+
+/** {@link DAEX_CREDENTIAL_REFUSED_CODE}, because this computer is not on the account yet: a new one registers a moment after its sign-in. */
+export const DAEX_COMPUTER_NOT_REGISTERED_CODE = "daex_computer_not_registered";
+
 export function codedError<TCode extends string>(message: string, code: TCode): Error & { code: TCode } {
   return Object.assign(new Error(message), { code });
 }
@@ -36,6 +42,11 @@ export function codedError<TCode extends string>(message: string, code: TCode): 
 /** Whether `error` carries `code`, as a `codedError` with that code does. */
 export function isCodedError(error: unknown, code: string): boolean {
   return (error as { code?: unknown })?.code === code;
+}
+
+/** A DAEX project's copy with no Git sign-in, whatever the reason: its message is one sentence for the person. */
+export function isDaexCredentialRefusal(error: unknown): error is Error {
+  return isCodedError(error, DAEX_CREDENTIAL_REFUSED_CODE) || isCodedError(error, DAEX_COMPUTER_NOT_REGISTERED_CODE);
 }
 
 /**
@@ -46,6 +57,23 @@ export function isCodedError(error: unknown, code: string): boolean {
  * platform failure, never a verdict a service authored.
  */
 export const UNKNOWN_SYSTEM_ERRNO_PATTERN = /unknown system error\s+-?\d+/i;
+
+/**
+ * Errnos that mean the filesystem refused to hand over the bytes: macOS's
+ * EDEADLK for a File-Provider read it cannot satisfy, the failing-device and
+ * dead-mount shapes, and the dropped-network-mount ones. libuv maps the Win32
+ * equivalents onto the same names. The socket layer raises several of them
+ * too, so none counts without something that says a file was involved.
+ */
+export const STORAGE_FAULT_ERRNO_CODES: ReadonlySet<string> = new Set([
+  "EDEADLK",
+  "EIO",
+  "ENXIO",
+  "ENODEV",
+  "ESTALE",
+  "EHOSTDOWN",
+  "EREMOTEIO",
+]);
 
 /** libuv/POSIX errno codes: `ENOENT`, `EDEADLK`, `ECONNRESET`, … */
 const ERRNO_CODE_PATTERN = /^E[A-Z0-9]+$/;
@@ -83,7 +111,8 @@ export function encodeCodedErrorMessage(code: string, message: string, meta?: { 
 
 const REMOTE_SERVICE_METHOD_WRAPPER = new RegExp(String.raw`^${REMOTE_SERVICE_PATTERN} method \S+ failed(?:\s*\(code -?\d+\))?:\s*`, "i");
 
-export function stripElectronErrorWrapper(message: string): string {
+/** Error text without the wrappers IPC and the runtime client put around it. A code the brain put in front stays, for code that throws the text on. */
+export function stripErrorTransportWrapper(message: string): string {
   return message
     .replace(/^Error invoking remote method '[^']+':\s*/i, "")
     // Electron puts the error's class name before its message:
@@ -99,6 +128,11 @@ export function stripElectronErrorWrapper(message: string): string {
     .trim();
 }
 
+/** `stripErrorTransportWrapper` for text a person reads: a refusal's code goes too (`withoutRefusalCode`). */
+export function stripElectronErrorWrapper(message: string): string {
+  return withoutRefusalCode(stripErrorTransportWrapper(message));
+}
+
 export function parseCodedErrorMessage(error: unknown): ParsedCodedError {
   const directCode = (error as { code?: unknown } | null)?.code;
   const rawMessage = error instanceof Error ? error.message : String(error ?? "");
@@ -107,7 +141,7 @@ export function parseCodedErrorMessage(error: unknown): ParsedCodedError {
   // an opaque filesystem path and is preserved byte-for-byte.
   const delimiterIndex = rawMessage.indexOf(ROOT_PATH_DELIMITER);
   const rootPath = delimiterIndex >= 0 ? rawMessage.slice(delimiterIndex + 1) : "";
-  const raw = stripElectronErrorWrapper(delimiterIndex >= 0 ? rawMessage.slice(0, delimiterIndex) : rawMessage);
+  const raw = stripErrorTransportWrapper(delimiterIndex >= 0 ? rawMessage.slice(0, delimiterIndex) : rawMessage);
   const match = raw.match(/^([a-z][a-z0-9_]*)\s*:\s*/i);
   const code = typeof directCode === "string" && directCode.length > 0
     ? directCode
@@ -129,20 +163,43 @@ export function parseCodedErrorMessage(error: unknown): ParsedCodedError {
 export const MACHINE_NEEDS_UPDATE_CODE = "machine_needs_update";
 
 /**
- * Refusals whose message is written for the person: their code crosses the
- * wire as a `code: message` prefix (`encodeCodedErrorMessage`) so the sender
- * can act on it, and is not for reading.
+ * Refusals whose message is written for the person, and the brain's verdicts
+ * on a project's storage: their code crosses the wire as a `code: message`
+ * prefix (`encodeCodedErrorMessage`) so the sender can act on it, and is not
+ * for reading.
  */
-const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE, MACHINE_NEEDS_UPDATE_CODE]);
+const SENTENCE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  CLOUD_COMPUTER_MOVING_CODE,
+  CLOUD_COMPUTER_SLEEPING_CODE,
+  MACHINE_NEEDS_UPDATE_CODE,
+  "storage_read_failed",
+  "storage_io_failed",
+  "project_data_missing",
+  "db_busy",
+  "db_integrity",
+]);
+
+/**
+ * `message` as it must be thrown to keep `code` across Electron IPC, which
+ * drops `error.code`. Only for a code `withoutRefusalCode` takes out again:
+ * any other would reach the person as part of the text.
+ */
+export function withRefusalCode(code: string, message: string): string {
+  return SENTENCE_REFUSAL_CODES.has(code) && !message.startsWith(`${code}:`)
+    ? encodeCodedErrorMessage(code, message)
+    : message;
+}
 
 /**
  * Error text as a person reads it: a refusal written for the person
  * ("computer_moving: This ADE Cloud computer is moving…") reads as its
  * sentence; any other text exactly as it is. The one place that code is taken
- * out of the text (`personErrorText`, `ipcErrorMessage`,
+ * out of the text (`personErrorText`, `stripElectronErrorWrapper`,
  * `chatLaunchErrorMessage`); the code stays on the error itself.
  */
-export function withoutRefusalCode(text: string): string {
+export function withoutRefusalCode(raw: string): string {
+  // The runtime client puts a refusal's code behind its sentence, for logs.
+  const text = raw.replace(/ Details: \{"code":"[\w.-]+"\}$/, "");
   const parsed = parseCodedErrorMessage(text);
   return parsed.code && SENTENCE_REFUSAL_CODES.has(parsed.code) ? parsed.message : text;
 }

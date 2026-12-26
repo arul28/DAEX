@@ -18,16 +18,28 @@ import {
   type MachinePowerMonitor,
   type MachinePowerSource,
 } from "./machinePowerMonitor";
-import { createSuspendGapDetector } from "./suspendGapDetector";
+import {
+  CLOUD_SUSPEND_GAP_THRESHOLD_MS,
+  CLOUD_SUSPEND_GAP_TICK_MS,
+  createSuspendGapDetector,
+} from "./suspendGapDetector";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 
 /**
  * How often the wake check runs, from `ADE_SUSPEND_GAP_TICK_MS`. Cloud machines
- * that are slept and woken on demand (the provider) set 1000 so a wake is noticed in
- * a second, not fifteen; a laptop keeps the default and its idle wake-ups.
+ * that are slept and woken on demand (the provider) use 1000 ms so a wake is
+ * noticed in a second, not fifteen; a laptop keeps the default and its idle wake-ups.
  */
 function suspendGapTickMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | null {
   const raw = Number(env.ADE_SUSPEND_GAP_TICK_MS);
-  return Number.isFinite(raw) && raw >= 1_000 ? Math.floor(raw) : null;
+  if (Number.isFinite(raw) && raw >= 1_000) return Math.floor(raw);
+  return isAdeCloudComputer(env) ? CLOUD_SUSPEND_GAP_TICK_MS : null;
+}
+
+function suspendGapThresholdMsFromEnv(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = Number(env.ADE_SUSPEND_GAP_THRESHOLD_MS);
+  if (Number.isFinite(raw) && raw >= 1_000) return Math.floor(raw);
+  return isAdeCloudComputer(env) ? CLOUD_SUSPEND_GAP_THRESHOLD_MS : null;
 }
 
 let shared: MachinePowerMonitor | null = null;
@@ -59,9 +71,14 @@ function shouldPollPower(): boolean {
 export function getSharedMachinePowerMonitor(): MachinePowerMonitor {
   if (!shared) {
     const tickMs = suspendGapTickMsFromEnv();
+    const thresholdMs = suspendGapThresholdMsFromEnv();
     shared = createMachinePowerMonitor({
       shouldPollPower,
-      createGapDetector: (onGap) => createSuspendGapDetector({ onGap, tickMs: tickMs ?? undefined }),
+      createGapDetector: (onGap) => createSuspendGapDetector({
+        onGap,
+        tickMs: tickMs ?? undefined,
+        thresholdMs: thresholdMs ?? undefined,
+      }),
     });
     shared.start();
   }
@@ -91,6 +108,11 @@ export function borrowSharedMachinePowerSource(needsPower?: () => boolean): Mach
       };
     },
   };
+}
+
+/** Trigger an immediate battery/AC refresh on the shared monitor (best-effort). */
+export function refreshSharedMachinePower(): ReturnType<MachinePowerMonitor["refreshPower"]> {
+  return getSharedMachinePowerMonitor().refreshPower();
 }
 
 /** Test seam: drop the shared instance so a suite can build its own. */

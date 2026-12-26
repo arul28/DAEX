@@ -3,9 +3,12 @@ import {
   ACCOUNT_PROJECT_PATHS,
   accountProjectAddRequestForOrigin,
   coerceAccountProjectView,
+  daexRepoIdentityFromOrigin,
+  type AccountProjectAddRequest,
   type AccountProjectView,
 } from "../../../../desktop/src/shared/accountProject";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { parseCodeHostRemote } from "../../../../desktop/src/shared/codeHost";
 import {
   LaneShareGrantError,
   resolveLaneShareDirectoryBase,
@@ -14,6 +17,7 @@ import {
 } from "../sync/laneShareGrantService";
 import { isAccountProjectCopyFolder } from "./accountProjectSync";
 import type { ProjectRecord } from "./projectRegistry";
+import { linkedWorktreeParentRoot } from "./projectRoots";
 
 /**
  * Puts one of this computer's projects on the signed-in account
@@ -40,7 +44,7 @@ export type AccountProjectAddAnswer =
     /**
      * `linked`: the account lists this folder as a copy now. `pending`: the
      * next heartbeat links it. `not_a_copy`: the folder is one the copy sync
-     * leaves out (a lane worktree, a tool's or temp folder), so the project
+     * leaves out (a Git worktree, a tool's or temp folder), so the project
      * is on the account without this folder as its copy.
      */
     copy: "linked" | "pending" | "not_a_copy";
@@ -55,13 +59,30 @@ export async function addProjectToAccount(args: {
   warn: (event: string, data?: Record<string, unknown>) => void;
 }): Promise<AccountProjectAddAnswer> {
   const { record } = args;
-  const request = accountProjectAddRequestForOrigin(record.gitOriginUrl);
+  let request: AccountProjectAddRequest | null = accountProjectAddRequestForOrigin(record.gitOriginUrl);
   if (!request) {
-    return {
-      ok: false,
-      code: "not_github",
-      message: `${record.displayName} has no GitHub origin, and a ${BRAND.NAME} account lists GitHub repositories only.`,
-    };
+    const daex = daexRepoIdentityFromOrigin(record.gitOriginUrl);
+    if (daex) {
+      request = {
+        host: "daex",
+        owner: "p",
+        name: record.displayName?.trim() || daex.slug,
+        repoKey: daex.repoKey,
+      };
+    }
+  }
+  if (!request) {
+    // A project is on the account by the address of its repository, the same on
+    // every computer. A folder without one has nothing that another computer
+    // could open, so it never gets a row that names this computer.
+    const remote = parseCodeHostRemote(record.gitOriginUrl);
+    return remote
+      ? { ok: false, code: "not_github", message: `${BRAND.NAME} can't add ${remote.host} projects to your account yet.` }
+      : {
+        ok: false,
+        code: "no_remote",
+        message: `${record.displayName} is only on this computer. Publish it to GitHub to use it on your other computers.`,
+      };
   }
   let answer: { status: number; body: unknown };
   try {
@@ -97,7 +118,7 @@ export async function addProjectToAccount(args: {
   if (!project) return { ok: false, code: "bad_answer", message: `Your account sent an answer ${BRAND.NAME} can't read.` };
 
   const linked = (): boolean => args.reread(record.projectId)?.accountProjectId === project.id;
-  let copy: "linked" | "pending" | "not_a_copy" = !isAccountProjectCopyFolder(record)
+  let copy: "linked" | "pending" | "not_a_copy" = !isAccountProjectCopyFolder(record) || linkedWorktreeParentRoot(record.rootPath) !== null
     ? "not_a_copy"
     : linked() ? "linked" : "pending";
   if (copy === "pending") {

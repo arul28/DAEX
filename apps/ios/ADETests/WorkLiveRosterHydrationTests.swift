@@ -3,6 +3,125 @@ import XCTest
 @testable import ADE
 
 final class WorkLiveRosterHydrationTests: XCTestCase {
+  /// A machine's second clone is listed too, the account's main copy first, and
+  /// the machine stays one choice of the Machine filter.
+  func testEveryCheckoutOfAMachineIsListedUnderOneMachine() {
+    func project(_ id: String, origin: String?) -> RemoteRosterProject {
+      RemoteRosterProject(
+        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
+        booted: false, runningCount: 0, attentionCount: 0, lanes: [], chats: [], repoOriginUrl: origin
+      )
+    }
+    let origin = "https://github.com/owner/repo.git"
+    let checkouts = workMatchedCheckouts(
+      [project("clone", origin: origin), project("main", origin: origin), project("name-only", origin: nil)],
+      identity: "owner/repo",
+      folderKey: "repo",
+      account: nil,
+      copies: (ids: ["clone", "main"], main: "main")
+    )
+    XCTAssertEqual(checkouts.map(\.projectId), ["main", "clone"], "A folder that only shares the name is no second checkout.")
+
+    let filters = workMachineFilterOptions(
+      primaryName: "MacBook",
+      primaryIsLive: true,
+      remote: [("studio", "main"), ("studio", "clone"), ("macbook", "clone")].map { key, id in
+        WorkRemoteMachineRepo(machineKey: key, machineName: key, projectId: id, rootPath: nil, lanes: [], chats: [])
+      },
+      isLive: { _ in true },
+      primaryMachineKey: "macbook"
+    )
+    XCTAssertEqual(
+      workExpandMachineFilter([workPrimaryMachineFilterId], options: filters),
+      [workPrimaryMachineFilterId, "macbook"]
+    )
+  }
+
+  /// A machine with two clones of the repository: a command for a lane goes to
+  /// the clone that holds it, never to the main one because it is first.
+  func testLaneCommandGoesToTheCheckoutThatHoldsTheLane() throws {
+    func lane(_ id: String) throws -> RemoteRosterLane {
+      try JSONDecoder().decode(RemoteRosterLane.self, from: Data(#"{"id":"\#(id)","name":"\#(id)"}"#.utf8))
+    }
+    func checkout(_ projectId: String, lanes: [String]) throws -> WorkRemoteMachineRepo {
+      WorkRemoteMachineRepo(
+        machineKey: "mac-b", machineName: "Mac", projectId: projectId, rootPath: "/\(projectId)",
+        lanes: try lanes.map(lane), chats: []
+      )
+    }
+    var checkouts = [try checkout("main", lanes: ["lane-main"]), try checkout("clone", lanes: ["lane-clone"])]
+    // "lane@clone" is a lane id that names its copy.
+    func owner(
+      _ laneIds: [String],
+      named: String? = nil,
+      answeredBy: [String: Set<String>] = [:],
+      openProject: Set<String>? = nil
+    ) throws -> String? {
+      let ids = laneIds.map { id in
+        let parts = id.split(separator: "@").map(String.init)
+        return workRemoteLaneId(machineKey: "mac-b", laneId: parts[0], checkoutProjectId: parts.count > 1 ? parts[1] : nil)
+      }
+      // Read first: `XCTUnwrap` records a throw as a failure, also an expected one.
+      let parsed = try syncRemoteLaneTarget(args: ["laneIds": ids])
+      let target = try XCTUnwrap(parsed)
+      return try syncLaneCheckout(
+        for: target,
+        in: checkouts,
+        namedProjectId: named,
+        answeredBy: { answeredBy[$0] ?? [] },
+        openProject: openProject.map { held in (ids: ["open"], holds: { held.contains($0) }) }
+      )?.projectId
+    }
+
+    XCTAssertEqual(try owner(["lane-clone"]), "clone")
+    XCTAssertEqual(try owner(["lane-clone"], named: "main"), "main", "The caller knows of an archived lane no roster lists.")
+    let archived = workRemoteLaneId(machineKey: "mac-b", laneId: "lane-archived")
+    XCTAssertEqual(try owner(["lane-archived"], answeredBy: [archived: ["clone"]]), "clone")
+    XCTAssertThrowsError(try owner(["lane-archived"], answeredBy: [archived: ["clone", "main"]]))
+    let listed = workRemoteLaneId(machineKey: "mac-b", laneId: "lane-main")
+    XCTAssertThrowsError(try owner(["lane-main"], answeredBy: [listed: ["clone"]]), "Listed in one copy, archived in the other.")
+    XCTAssertThrowsError(try owner(["lane-new"], named: "gone"), "Another copy never stands in for the named one.")
+    XCTAssertEqual(try owner(["lane-new"], named: "clone"), "clone")
+    XCTAssertEqual(try owner(["lane-new"]), "main")
+    XCTAssertThrowsError(try owner(["lane-main", "lane-clone"]), "No one project can serve both.")
+
+    // Two clones with a lane of the same id: the one the caller named, never a guess.
+    checkouts = [try checkout("main", lanes: ["lane-both"]), try checkout("clone", lanes: ["lane-both", "lane-clone"])]
+    XCTAssertEqual(try owner(["lane-both"], named: "clone"), "clone")
+    XCTAssertThrowsError(try owner(["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-clone"], openProject: ["lane-clone"]))
+
+    // On the open computer the open project keeps its own and unknown lanes.
+    XCTAssertEqual(try owner(["lane-clone"], openProject: ["lane-open"]), "clone")
+    XCTAssertNil(try owner(["lane-open"], openProject: ["lane-open"]))
+    XCTAssertNil(try owner(["lane-new"], openProject: ["lane-open"]))
+    XCTAssertThrowsError(try owner(["lane-open", "lane-clone"], openProject: ["lane-open"]))
+    XCTAssertNil(try owner(["lane-both"], named: "open", openProject: ["lane-both"]))
+
+    // A lane id that names its copy goes there or nowhere, on either computer.
+    XCTAssertEqual(try owner(["lane-both@clone"]), "clone")
+    XCTAssertEqual(try owner(["lane-both@clone"], named: "main", openProject: ["lane-both"]), "clone")
+    XCTAssertNil(try owner(["lane-both@open"], openProject: ["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-both@gone"]), "Another copy never stands in for one that is gone.")
+    XCTAssertThrowsError(try owner(["lane-both@gone"], openProject: ["lane-both"]))
+
+    // With a lane whose id names none: that lane has to be in the same copy.
+    XCTAssertEqual(try owner(["lane-both@clone", "lane-clone"]), "clone")
+    XCTAssertThrowsError(try owner(["lane-both@main", "lane-clone"]))
+    XCTAssertThrowsError(try owner(["lane-both@open", "lane-clone"], openProject: ["lane-both"]))
+    XCTAssertThrowsError(try owner(["lane-both@clone", "lane-open"], openProject: ["lane-both", "lane-open"]))
+    XCTAssertThrowsError(try owner(["lane-both@main", "lane-both@clone"]))
+
+    // The reply names the copy that was asked, so the next command goes there too.
+    let reply = syncTagRemoteLaneIds(
+      in: ["laneId": "lane-both", "baseLaneId": "lane-clone"], machineKey: "mac-b", projectId: "clone", namedLaneIds: ["lane-both"]
+    ) as? [String: String]
+    XCTAssertEqual(reply, [
+      "laneId": workRemoteLaneId(machineKey: "mac-b", laneId: "lane-both", checkoutProjectId: "clone"),
+      "baseLaneId": workRemoteLaneId(machineKey: "mac-b", laneId: "lane-clone"),
+    ])
+  }
+
   func testNewerLocalActivityDoesNotReplaceNewerRemoteAwaitingLifecycle() {
     var remote = makeRosterChat(id: "chat-1", laneId: "lane-1")
     remote.title = "Remote title"
@@ -693,10 +812,11 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     XCTAssertEqual(service.rosterRevision, revision + 1)
   }
 
-  /// A streaming chat's roster deltas change only its preview and activity
-  /// time. They reach the rows through `RosterChatLiveMetaStore` and must not
-  /// publish or move `rosterRevision`: either one redraws every screen and
-  /// rebuilds Work and the Hub several times a second while a chat streams.
+  /// Each message of a working chat moves its preview, activity time and
+  /// lifecycle time together (`rosterBuilder.ts`), and puts the chat first in
+  /// its project. That reaches the rows through `RosterChatLiveMetaStore` and
+  /// must not publish or move `rosterRevision`: either one redraws every
+  /// screen and rebuilds Work and the Hub several times a second.
   @MainActor
   func testStreamingPreviewOnlyRosterDeltaUpdatesLiveMetaWithoutRosterRevision() {
     let database = DatabaseService(baseURL: makeTemporaryDirectory())
@@ -710,6 +830,10 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     chat.lifecycleUpdatedAt = "2026-12-14T10:00:00.000Z"
     chat.lastActivityAt = "2026-12-14T10:00:01.000Z"
     chat.preview = "Reading the"
+    var second = makeRosterChat(id: "chat-second", laneId: "lane-a")
+    second.status = .running
+    second.lifecycleUpdatedAt = "2026-12-14T10:00:00.500Z"
+    second.lastActivityAt = "2026-12-14T10:00:00.500Z"
     var quiet = makeRosterChat(id: "chat-quiet", laneId: "lane-a")
     quiet.lifecycleUpdatedAt = "2026-12-14T09:00:00.000Z"
     quiet.lastActivityAt = "2026-12-14T09:00:00.000Z"
@@ -717,7 +841,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
       projectId: "p",
       name: "P",
       lanes: [makeRosterLane(id: "lane-a", name: "A", branch: "main")],
-      chats: [chat, quiet]
+      chats: [chat, second, quiet]
     )
     service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: [roster]))
     let revision = service.rosterRevision
@@ -730,6 +854,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     var streamed = roster
     streamed.chats[0].preview = "Reading the sync service"
     streamed.chats[0].lastActivityAt = "2026-12-14T10:00:02.000Z"
+    streamed.chats[0].lifecycleUpdatedAt = "2026-12-14T10:00:02.000Z"
     service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 2, changed: [streamed], removed: nil))
     XCTAssertEqual(publishes, 0)
     XCTAssertEqual(service.rosterRevision, revision)
@@ -738,17 +863,30 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     // The rows are kept, so the next structural publish carries them.
     XCTAssertEqual(service.rosterProjects.first?.chats.first?.preview, "Reading the sync service")
 
+    // The other working chat answers and passes the first one.
+    var passed = streamed
+    passed.chats[1].preview = "Running the tests"
+    passed.chats[1].lastActivityAt = "2026-12-14T10:00:03.000Z"
+    passed.chats[1].lifecycleUpdatedAt = "2026-12-14T10:00:03.000Z"
+    passed.chats.swapAt(0, 1)
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 3, changed: [passed], removed: nil))
+    XCTAssertEqual(publishes, 0)
+    XCTAssertEqual(service.rosterProjects.first?.chats.map(\.id), ["chat-second", "chat-streaming", "chat-quiet"])
+
     // A structural change (the turn ends) still publishes and moves the revision.
-    var ended = streamed
+    var ended = passed
     ended.chats[0].status = .idle
-    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 3, changed: [ended], removed: nil))
+    service.applyRosterDelta(RemoteRosterDeltaPayload(seq: 4, changed: [ended], removed: nil))
     XCTAssertGreaterThan(publishes, 0)
     XCTAssertEqual(service.rosterRevision, revision + 1)
 
-    // A time that reorders the project's chats is structural: the Hub sorts by it.
-    var reordered = ended
-    reordered.chats[1].lastActivityAt = "2026-12-14T11:00:00.000Z"
-    XCTAssertFalse(rosterChangeIsLiveMetaOnly(previous: [ended], next: [reordered]))
+    // A time that moves a chat past a resting one is structural: the lists
+    // sort by it.
+    for time in [\RemoteRosterChat.lastActivityAt, \RemoteRosterChat.lifecycleUpdatedAt] {
+      var reordered = ended
+      reordered.chats[2][keyPath: time] = "2026-12-14T11:00:00.000Z"
+      XCTAssertFalse(rosterChangeIsLiveMetaOnly(previous: [ended], next: [reordered]))
+    }
   }
 
   @MainActor
@@ -770,7 +908,7 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     )
     var cacheKeys: [String] = []
     defer {
-      cacheKeys.forEach(UserDefaults.standard.removeObject(forKey:))
+      cacheKeys.forEach(RosterCacheStore.shared.remove(_:))
       service.clearSavedProfilesForTesting()
       database.close()
     }
@@ -956,8 +1094,8 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
   }
 
   // After the app comes back, computers reconnecting one by one would each
-  // re-sort the Hub's chat rows. The settle window holds those reorders, but a
-  // chat that newly needs the person must never wait behind it.
+  // re-sort the Hub. The cards wait until every computer has answered or
+  // failed, but a chat that newly needs the person must never wait.
   func testResumeSettleHoldsReordersButNeverANewApproval() {
     let project = makeProject(id: "project-1", name: "App")
     let lane = makeRosterLane(id: "lane-1", name: "Main", branch: "main")
@@ -981,18 +1119,17 @@ final class WorkLiveRosterHydrationTests: XCTestCase {
     asking.status = .awaiting
     asking.awaitingInput = true
 
-    let now = Date()
     var settle = HubResumeSettle()
-    settle.begin(now: now)
-    let during = now.addingTimeInterval(1)
-    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered]), now: during))
-    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, asking]), now: during))
-    XCTAssertFalse(settle.holds(shown: [], next: cards([older, reordered]), now: during))
-    XCTAssertFalse(settle.holds(
-      shown: shown,
-      next: cards([older, reordered]),
-      now: now.addingTimeInterval(HubResumeSettle.window + 0.1)
-    ))
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, reordered])))
+    settle.begin(waitingFor: ["machine:one", "machine:two"])
+    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered])))
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, asking])))
+    XCTAssertFalse(settle.holds(shown: [], next: cards([older, reordered])))
+    settle.settle { $0 == "machine:one" }
+    XCTAssertTrue(settle.holds(shown: shown, next: cards([older, reordered])))
+    // One that answered and dropped again is not waited for twice.
+    settle.settle { $0 == "machine:two" }
+    XCTAssertFalse(settle.holds(shown: shown, next: cards([older, reordered])))
   }
 
   private func makeProject(id: String, name: String, owner: String? = nil, repoName: String? = nil) -> MobileProjectSummary {

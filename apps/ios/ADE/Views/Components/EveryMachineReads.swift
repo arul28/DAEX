@@ -7,45 +7,82 @@ import SwiftUI
 
 // MARK: - Machines
 
-/// One machine's copy of the open project, for a list read from every machine.
-/// `projectId`/`rootPath` are nil for the focused machine (the default route).
-/// For another machine they are its machine-marked project, so every call for
-/// one of its rows goes over that machine's own link.
+/// One copy of the open project, for a list read from every machine: a machine
+/// with several checkouts of it has one entry each.
+/// `projectId`/`rootPath` are nil for the open project (the default route).
+/// For another copy they are its machine-marked project, so every call for
+/// one of its rows goes over that machine's own link, to that checkout.
 struct ProjectCopyMachine: Equatable, Identifiable, Hashable {
   let id: String
-  let name: String
+  private(set) var name: String
   let projectId: String?
   let rootPath: String?
+  /// The machine it is on. Nil for the open project.
+  var machineKey: String? = nil
 
+  /// The open project, not another copy of it.
   var isFocused: Bool { id.isEmpty }
 
-  /// The focused machine while the phone is connected to it, then every live
-  /// machine with a copy of the open repository, from the same source as the
-  /// Lanes tab's other-machine rows. A machine that is not live (reconnecting,
-  /// or an ADE Cloud computer that is asleep) is left out, so reading the list
-  /// never wakes it.
+  /// The open project and the focused machine's other checkouts while the phone
+  /// is connected to it, then every checkout on each live machine with a copy of the open repository, from the same source as the
+  /// Lanes tab's other-machine rows. A machine that is not live (offline, or an
+  /// ADE Cloud computer that is asleep) is left out, so reading the list never
+  /// wakes it. One whose link is only dialed again after a return to the app
+  /// stays, and its rows with it.
   @MainActor
   static func everyLiveCopy(sync: SyncService) -> [ProjectCopyMachine] {
     var machines: [ProjectCopyMachine] = []
-    if sync.connectionState == .connected {
+    if sync.presentedLink.showsLive {
       machines.append(ProjectCopyMachine(id: "", name: sync.focusedMachineDisplayName, projectId: nil, rootPath: nil))
     }
-    for repo in sync.listedRemoteReposForActiveProject() where sync.machineFleet?.isLive(repo.machineKey) == true {
-      machines.append(ProjectCopyMachine(
-        id: repo.machineKey,
-        name: repo.machineName,
-        projectId: repo.markedProjectId,
-        rootPath: repo.rootPath
-      ))
+    let others = sync.presentedLink.showsLive ? sync.focusedMachineOtherCheckouts() : []
+    let remote = sync.listedRemoteReposForActiveProject().filter { sync.machineFleet?.isLive($0.machineKey) == true }
+    let folders = secondCopyFolders(of: others + remote, focusedMachineKey: sync.focusedMachineKey)
+    for repo in others + remote {
+      var copy = ProjectCopyMachine(repo: repo)
+      if let folder = folders[repo.id] { copy.name += " (\(folder))" }
+      machines.append(copy)
     }
     return machines
   }
 
-  /// A lane id the phone can navigate to and route by: another machine's
-  /// lanes carry their machine (`workRemoteLaneId`).
+  /// The folder a list that shows every copy of the project says for a
+  /// machine's second one ("dev/ade-2"), by `WorkRemoteMachineRepo.id`. The
+  /// first copy goes by the machine's name alone; on the focused machine that
+  /// is the open project.
+  static func secondCopyFolders(of repos: [WorkRemoteMachineRepo], focusedMachineKey: String?) -> [String: String] {
+    var named = Set([focusedMachineKey].compactMap { $0 })
+    var folders: [String: String] = [:]
+    for repo in repos where !named.insert(repo.machineKey).inserted {
+      folders[repo.id] = repo.rootPath.map { $0.split(whereSeparator: { $0 == "/" || $0 == "\\" }).suffix(2).joined(separator: "/") }
+    }
+    return folders
+  }
+
+  init(id: String, name: String, projectId: String?, rootPath: String?, machineKey: String? = nil) {
+    self.id = id
+    self.name = name
+    self.projectId = projectId
+    self.rootPath = rootPath
+    self.machineKey = machineKey
+  }
+
+  /// One checkout other than the open project.
+  init(repo: WorkRemoteMachineRepo) {
+    self.init(
+      id: repo.id, name: repo.machineName, projectId: repo.markedProjectId, rootPath: repo.rootPath,
+      machineKey: repo.machineKey
+    )
+  }
+
+  /// A lane id the phone can navigate to and route by: another copy's lanes
+  /// carry their machine and their copy (`workRemoteLaneId`), because another
+  /// copy there can have a lane with the same id.
   func navigationLaneId(_ laneId: String) -> String {
-    guard !isFocused, !isWorkRemoteLaneId(laneId) else { return laneId }
-    return workRemoteLaneId(machineKey: id, laneId: laneId)
+    let named = workParseRemoteLaneId(laneId)
+    guard let machineKey = named?.machineKey ?? machineKey, named?.checkoutProjectId == nil else { return laneId }
+    let copy = machineKey == self.machineKey ? projectId.map { syncFleetParseMarkedProjectId($0)?.projectId ?? $0 } : nil
+    return workRemoteLaneId(machineKey: machineKey, laneId: named?.laneId ?? laneId, checkoutProjectId: copy)
   }
 }
 
@@ -131,6 +168,9 @@ final class EveryMachineReads<Value: Equatable> {
     for machine in machines { read(machine, sync: sync) }
   }
 
+  /// The link dropped: the next load reads again, even under the same key.
+  func expire() { loadedKey = nil }
+
   /// Reads one machine again: its Retry, or after an action on one of its rows.
   func reload(_ machineId: String, sync: SyncService) {
     guard !frozen, let machine = machines.first(where: { $0.id == machineId }) else { return }
@@ -188,8 +228,11 @@ struct EveryMachineStatusRows<Value: Equatable, Content: View>: View {
   var loadingMessage = ""
   @ViewBuilder let content: () -> Content
 
+  private var isConnected: Bool { syncService.connectionState == .connected }
+
+  /// The link is in it, so the lists are read again when it comes back.
   private var loadKey: String {
-    everyMachineLoadKey(machines, projectId: syncService.activeProjectId, reloadToken: reloadToken)
+    everyMachineLoadKey(machines, projectId: syncService.activeProjectId, reloadToken: "\(reloadToken)|\(isConnected)")
   }
 
   var body: some View {
@@ -234,6 +277,12 @@ struct EveryMachineStatusRows<Value: Equatable, Content: View>: View {
   }
 
   private func load() {
+    // While the link dials again the key is about to change once more, back to
+    // the one these lists were read under.
+    guard isConnected || syncService.presentedLink != .resuming else {
+      reads.expire()
+      return
+    }
     reads.load(machines: machines, key: loadKey, sync: syncService)
   }
 

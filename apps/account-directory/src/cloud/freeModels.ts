@@ -1,3 +1,4 @@
+import { unverifiedLimit } from "./unverifiedBackstop";
 import {
   ADE_FREE_MODELS,
   ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL,
@@ -5,8 +6,9 @@ import {
   adeFreeModelById,
   type AdeFreeModel,
 } from "../../../desktop/src/shared/adeFreeModels";
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
-import { captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent, type FreeModelsRefusalScope } from "./analytics";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
+import { captureFreeModelsRefusal, type CloudWaitUntil, type FreeModelsRefusalCode, type FreeModelsRefusalEvent } from "./analytics";
 import {
   CLOUD_FREE_MODELS_CHAT_HEADER,
   CLOUD_FREE_MODELS_TERMS_VERSION,
@@ -18,6 +20,7 @@ import {
 import {
   ALL,
   accountEmailHash,
+  adsCountryHas,
   clientIp,
   clientUa,
   countStatement,
@@ -33,6 +36,7 @@ import {
 import {
   clearFreeViewers,
   FREE_MODELS_OLDEST_ANSWER_VERSION,
+  FREE_MODELS_OTHER_PROVIDERS_VERSION,
   freeYesHolds,
   honorFreeGpc,
   outsideInferenceCountries,
@@ -44,15 +48,51 @@ import {
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, json, readJson, shortString } from "./http";
 import { utcDay } from "./plans";
 import { readCloudSettings, type CloudSettings } from "./settings";
-import { gpcOptsOut, sponsoredRequester, type SponsoredRequester } from "./sponsoredConsent";
+import { cloudNetworkOf } from "./adPrice";
+import { noteFreeNetwork } from "./freeNetworks";
+import { cardRequestOut } from "./sponsoredTurns";
+import { gpcOptsOut, requestNetwork, sponsoredRequester, type SponsoredRequester } from "./sponsoredConsent";
 import { inferenceReaches, inferenceSwitch, isTester, type InferenceSwitch } from "./sponsoredSwitch";
-import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, type FreeModelsLockFields } from "./freePlanGithub";
-import { markThrottle, meterCallStatement, meterTokensStatement, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
-import { barEmpty, chargeGravityCall, readFreeModelsBar, usageOfBar } from "./freeModelsBar";
-import { FALLBACK_STICKY_MS, callFallback, fallbackLimits, fallbackMode, servedOnOwnKey, type FallbackCall, type FallbackLimits } from "./freeModelsFallback";
+import { freeModelsHoldOf, freeModelsLockOf, settleForFreeModels, isUnverifiedFreeAccount } from "./freePlanGithub";
+import { markThrottle, meterCallStatement, meterTokensStatement, noAdsHere, readFreeModelMeter, throttleOf } from "./freeModelsMeter";
+import { barEmpty, chargeGravityCall, readFreeModelsBar, usageOfBar, type HoldRefusal } from "./freeModelsBar";
+import {
+  FALLBACK_STICKY_MS,
+  callFallback,
+  fallbackMode,
+  gravityPaused,
+  noteGravityAnswered,
+  noteGravityFailure,
+  ownKeyTakesCalls,
+  servedOnOwnKey,
+  type FallbackCall,
+} from "./freeModelsFallback";
+import {
+  ACCOUNT_MINUTE_MESSAGE,
+  AD_CHECK_MESSAGE,
+  AD_CHECK_WAIT_SECONDS,
+  BUSY_MESSAGE,
+  CONNECT_GITHUB_ALL_MODELS_MESSAGE,
+  DAY_USED_MESSAGE,
+  FLEET_DAY_USED_ALL_MODELS_MESSAGE,
+  FLEET_DAY_USED_MESSAGE,
+  GRAVITY_DAY_USED_MESSAGE,
+  NETWORK_LIMIT_MESSAGE,
+  OWN_COMPUTER_CONSENT_MESSAGE,
+  SLOWED_MESSAGE,
+  STATUS,
+  countryRefusalMessage,
+  defaultScope,
+  openAiError,
+  refusal,
+  retryAfter,
+  untilNextMinute,
+  type RefusalDetail,
+  type Refuse,
+} from "./freeModelsRefusals";
 import { estimatedInputTokens, fitAttachments, lastUserText, textOnly } from "./freeModelsContent";
 import { readRefusal, relayHeaders, relayPlain, startedStream, tokenCount, usageReader, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
+import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type AccountRow } from "./store";
 
 /**
  * ADE Free Models: Gravity's hosted models (inference.trygravity.ai) and a
@@ -76,15 +116,23 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
  *   record no older than 10 minutes, or a turn still running (a call in the
  *   last 5 minutes) with a record no older than an hour. Automations,
  *   scheduled wakes and chats nobody watches get nothing;
- * - the watcher is in Gravity's countries (`GRAVITY_INFERENCE_COUNTRIES`);
+ * - the watcher is in Gravity's inference countries (`GRAVITY_INFERENCE_COUNTRIES`,
+ *   default US/CA), OR in a Gravity ad country (`GRAVITY_COUNTRIES`, default
+ *   US/CA/GB/AU) while DAEX's own-key fallback is on (those calls route
+ *   strictly to DAEX's own key and never hit Gravity Inference);
  * - cards (`freeModelsMeter.ts`): an account that keeps calling with no card
- *   asked for in these chats is slowed to 2 calls a minute (a 429 with
- *   `retry-after`, which OpenCode waits out), then paused
+ *   asked for in these chats is slowed to 2 calls a minute, then paused
  *   (`free_models_no_cards`) until its next card request;
- * - the account's minute (a 429 with `retry-after`, which OpenCode waits out);
+ * - the account's minute;
+ * - for a call that only DAEX's own key can take: ads (`noAdsHere`: Gravity had
+ *   none for ten of this account's card requests in a row, `free_models_no_ads`
+ *   until a real one), and the network's limits for accounts with neither GitHub nor a card
+ *   (`unverifiedLimit`, `free_models_connect_github`). Gravity's models go on;
  * - the account's daily bar (`freeModelsBar.ts`), one for every model: a
- *   refusal once it is used up;
- * - for a call that goes to Gravity, ADE's minute there (a 429 as above) and
+ *   refusal once it is used up. DAEX's own key has two smaller limits: an
+ *   account with neither GitHub nor a card (`free_models_connect_github`), and
+ *   every account's day together;
+ * - for a call that goes to Gravity, ADE's minute there (a 429) and
  *   the account's day there, under Gravity's own limit for one person. Past
  *   either, the call goes to DAEX's own key where it may.
  *
@@ -100,10 +148,11 @@ import { loadAccount, logCloud, planIdOf, reportCloudFailure, takeRequest, type 
  * served stays there for a few minutes. With no room there, the call gets
  * the same answer it gets without it.
  *
- * Refusals are OpenAI-shaped errors with ADE's words and a
- * `CloudFreeModelsErrorCode`. Only Gravity's own retry-safe 429, a slowed
- * account's 429 and the two minute limits' 429s are 429s: OpenCode's client
- * retries 429 and 5xx answers, so everything else is a 4xx it shows at once.
+ * OpenCode's client retries 429 and 5xx answers, so a refusal is a 429 (with
+ * `retry-after`) only where a short wait helps: an upstream busy for seconds, a
+ * slowed account, the minute's limits, a limit that running calls hold until
+ * they end, and a turn whose own ad request is still out. Everything else is a
+ * 4xx it shows at once (`freeModelsRefusals.ts`).
  */
 
 /**
@@ -126,14 +175,16 @@ const atCapacity = (refusal: UpstreamRefusal): boolean => refusal.status === 429
 /** A model Gravity no longer serves: a 400 with no code ("Unsupported model.", seen live 2026-12-15). */
 const modelGone = ({ status, code, message }: UpstreamRefusal): boolean =>
   status === 404 || (status === 400 && (code === "model_not_found" || /\b(unsupported|unknown) model\b/i.test(message)));
+/** Gravity's failures that end by themselves: down (a 5xx), or a limit of its own (a 429 but the capacity one). Sentry hears of them by rate (`noteGravityFailure`). */
+const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 500 || (refusal.status === 429 && !atCapacity(refusal));
 /**
- * Gravity can't serve the call, and no model ran: its failure (a 5xx), DAEX's key or account refused there
- * (401, 402, 403, 423), a limit of its own (a 429 but the capacity one), a model it dropped, or a call still
- * uncovered. Never the person's country, a request that is itself wrong, or a 424 (the model answered).
+ * Gravity can't serve the call, and no model ran. Some of these end by themselves (`clearsByItself`). The rest last
+ * until the owner acts, so each is reported at once: DAEX's key or account refused there (401, 402, 403, 423), or a
+ * model it dropped. A call still uncovered counts too. Never the person's country, a request that is itself wrong, or
+ * a 424 (the model answered).
  */
 const gravityFailed = (refusal: UpstreamRefusal): boolean =>
-  refusal.status >= 500 || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY)
-  || (refusal.status === 429 && !atCapacity(refusal)) || modelGone(refusal);
+  clearsByItself(refusal) || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY) || modelGone(refusal);
 /** A stream Gravity hasn't started to answer in this long has failed: the call goes to the fallback. */
 const GRAVITY_STREAM_START_MS = 60_000;
 /** Gravity's request size limit. */
@@ -152,64 +203,6 @@ const VIEWER_FRESH_MS = 10 * 60_000;
 /** A turn still running: its last call this recently, with the person's record no older than `RUNNING_VIEWER_MS`. */
 const RUNNING_TURN_MS = 5 * 60_000;
 const RUNNING_VIEWER_MS = 60 * 60_000;
-
-/** An answer as an OpenAI error, which OpenCode shows as it is. */
-const openAiError = (code: string, message: string, status: number, type = "invalid_request_error"): Response =>
-  json({ error: { message, type, code } }, status);
-
-const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
-  free_models_off: "DAEX Free Models aren't available right now.",
-  free_models_consent: "Turn on DAEX Free Models in DAEX first.",
-  free_models_country: "DAEX Free Models are available only in the US and Canada for now.",
-  free_models_not_watched: "DAEX Free Models run only while you have this chat open in DAEX. Open the chat to continue.",
-  free_models_limit: "You've used DAEX Free Models a lot in a short time. Try again in a minute.",
-  free_models_unknown_model: "That isn't one of the DAEX Free Models.",
-  free_models_too_large: "This request is too large for DAEX Free Models (8 MB of text at most).",
-  free_models_unavailable: "DAEX Free Models couldn't answer just now. Try again soon.",
-  free_models_locked: "Add a card (no charge) in DAEX to unlock DAEX Free Models.",
-  // Its opening words are how older apps know this refusal (`adeFreeModelsRefusal.ts`, the iPhone's `CloudSponsored.swift`): keep them.
-  free_models_no_cards: "DAEX Free Models are paid for by the ads in your chats. They are paused because no ad was asked for during a long stretch of work. Send a message with this chat on screen in DAEX: the ad it asks for brings them back.",
-};
-const STATUS: Record<CloudFreeModelsErrorCode, number> = {
-  free_models_off: 403,
-  free_models_consent: 403,
-  free_models_country: 403,
-  free_models_not_watched: 403,
-  free_models_limit: 403,
-  free_models_unknown_model: 400,
-  free_models_too_large: 413,
-  // 424, never a 5xx: OpenCode would send the same call again.
-  free_models_unavailable: 424,
-  free_models_locked: 403,
-  free_models_no_cards: 403,
-};
-
-/** Which rule refused, where the code alone doesn't say (`captureFreeModelsRefusal`). */
-type RefusalDetail = { scope: FreeModelsRefusalScope; upstream?: "gravity" | "fallback" };
-type Refuse = (code: CloudFreeModelsErrorCode, message?: string, status?: number, detail?: RefusalDetail) => Response;
-
-/** The scope of a refusal no call site named: the rules before any limit, the pause, the day, or an upstream's failure. */
-function defaultScope(code: FreeModelsRefusalCode, status: number): FreeModelsRefusalScope {
-  if (code === "free_models_no_cards") return status === 429 ? "slowed" : "paused";
-  if (code === "free_models_limit") return "daily";
-  if (code === "free_models_unavailable" || code === "provider_rate_limited") return "upstream";
-  return "gate";
-}
-
-/**
- * The 429s OpenCode waits out. Short sentences: the desktop's retry row shows
- * them with the wait after them ("… Next try in 37 s.").
- */
-/** A slowed account's (`free_models_no_cards`). */
-const SLOWED_MESSAGE = "DAEX Free Models are slowed because no ad was asked for during a long stretch of work. Keep this chat on screen in DAEX; after this reply, your next message there brings back full speed.";
-/** The account's minute (`free_models`). */
-const ACCOUNT_MINUTE_MESSAGE = "DAEX Free Models are at this account's limit for the minute.";
-/** The account's daily bar is used up. Apps show the reset in the person's own time beside it. */
-const DAY_USED_MESSAGE = "You've used today's DAEX Free Models. They come back at midnight UTC.";
-/** The account's day at Gravity is used, and its calls there may not run on DAEX's key. Its bar may have room for the other models. */
-const GRAVITY_DAY_USED_MESSAGE = "You've reached today's limit for DeepSeek and GLM in DAEX Free Models. It resets at midnight UTC.";
-/** Every account's minute together (`free_models_all`). */
-const BUSY_MESSAGE = "DAEX Free Models are busy.";
 
 /** `/cloud/free-models/*`, or null for any other path. */
 export async function routeFreeModels(request: Request, path: string, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
@@ -252,8 +245,14 @@ async function ownKeyReaches(env: GravityEnv, userId: string, settings: CloudSet
 }
 
 /** The DAEX Free Models this account is offered: each one has a host it may use now, and that answers (not a refused key). */
-export async function offeredFreeModels(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<AdeFreeModel[]> {
-  const ownKey = (await ownKeyReaches(env, userId, settings)) && (await fallbackLimits(env, now, settings)) !== null;
+export async function offeredFreeModels(
+  env: GravityEnv,
+  userId: string,
+  settings: CloudSettings,
+  now: number,
+  ownKeyOpen?: boolean,
+): Promise<AdeFreeModel[]> {
+  const ownKey = (await ownKeyReaches(env, userId, settings)) && (ownKeyOpen ?? await ownKeyTakesCalls(env, now, settings));
   return ADE_FREE_MODELS.filter((model) => GRAVITY_MODELS[model.alias] || (ownKey && servedOnOwnKey(model.alias)));
 }
 
@@ -266,18 +265,31 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
   const userId = account.user_id;
   // A browser's Global Privacy Control from the US opts the whole account out.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  const outside = outsideInferenceCountries(env, who.country);
-  const [locked, meter, offered, bar] = await Promise.all([
-    freeModelsLockOf(env, account), readFreeModelMeter(env, userId), offeredFreeModels(env, userId, settings, now), readFreeModelsBar(env, userId, settings, now),
+  const outsideInference = outsideInferenceCountries(env, who.country);
+  const [locked, meter, bar, ownKeyOpen] = await Promise.all([
+    freeModelsLockOf(env, account),
+    readFreeModelMeter(env, userId),
+    readFreeModelsBar(env, userId, settings, now),
+    ownKeyTakesCalls(env, now, settings),
   ]);
+  const offered = await offeredFreeModels(env, userId, settings, now, ownKeyOpen);
+  const fallbackEnabled = fallbackMode(env, settings) !== "off";
+  const outside = outsideInference && !(adsCountryHas(env, who.country) && fallbackEnabled);
+  const fallbackPaused = outsideInference && !outside && !ownKeyOpen;
+  const available = !outside && !fallbackPaused;
+  const visibleModels = outsideInference ? offered.filter((model) => servedOnOwnKey(model.alias)) : offered;
   const throttle = throttleOf(meter, now);
+  // UK/AU calls run exclusively on DAEX's own key, which requires terms naming other providers (v2+).
+  const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
+    ? null
+    : shownFreeConsent(consent, who);
   return {
-    modelIds: offered.map((model) => model.id),
-    available: !outside,
-    ...(outside ? { reason: "country" as const } : {}),
-    consent: shownFreeConsent(consent, who),
+    modelIds: visibleModels.map((model) => model.id),
+    available,
+    ...(outside ? { reason: "country" as const } : fallbackPaused ? { reason: "unavailable" as const } : {}),
+    consent: shownConsent,
     // The cards in these chats show where the account's sponsored cards do: its A/B arm, the same on every machine.
-    format: await sponsoredFormatOf(env, userId, settings, now, !outside),
+    format: await sponsoredFormatOf(env, userId, settings, now, available),
     test: !inference.live,
     ...(locked ? { locked } : {}),
     ...(throttle ? { throttle } : {}),
@@ -301,9 +313,24 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
   const settings = await readCloudSettings(env);
   const inference = await inferenceSwitch(env, settings);
   const reaches = await inferenceReaches(env, userId, inference);
-  if (!reaches && consent === "granted") return refusal("free_models_off", 404);
+  if (!reaches && consent === "granted") return refusal("free_models_off", undefined, 404);
   const who = sponsoredRequester(request);
-  if (consent === "granted" && outsideInferenceCountries(env, who.country)) return refusal("free_models_country");
+  if (consent === "granted") {
+    if (await fromOwnComputer(env, userId, request, now)) return refusal("free_models_consent", OWN_COMPUTER_CONSENT_MESSAGE);
+    const outsideInference = outsideInferenceCountries(env, who.country);
+    if (outsideInference) {
+      const fallbackEnabled = fallbackMode(env, settings) !== "off";
+      if (!adsCountryHas(env, who.country) || !fallbackEnabled) {
+        return refusal("free_models_country", countryRefusalMessage(fallbackEnabled));
+      }
+      if (statedTermsVersion(body.termsVersion) < FREE_MODELS_OTHER_PROVIDERS_VERSION) {
+        return refusal("free_models_consent", "Update DAEX to turn on DAEX Free Models.");
+      }
+      if (!(await ownKeyTakesCalls(env, now, settings))) {
+        return refusal("free_models_unavailable");
+      }
+    }
+  }
   const before = await readFreeConsent(env, userId);
   const emailHash = consent === "granted" ? await accountEmailHash(env, userId) : null;
   const guard = consent === "declined" ? "" : before ? " where cloud_free_model_consent.decided_at = ?" : " where 0";
@@ -335,6 +362,18 @@ async function handleConsent(request: Request, env: GravityEnv, userId: string, 
 const waitUntilOr = (waitUntil?: CloudWaitUntil): CloudWaitUntil => waitUntil ?? ((work) => { void work; });
 
 /**
+ * Whether the request comes from the network of one of the account's own DAEX
+ * Cloud computers: a script there, never a person at a screen. Its US address
+ * would stand in for a person anywhere (`cloudNetworkOf`, as the ad proofs
+ * read it). A decline is taken from anywhere.
+ */
+async function fromOwnComputer(env: GravityEnv, userId: string, request: Request, now: number): Promise<boolean> {
+  if (await cloudNetworkOf(env, userId, requestNetwork(request), now) !== "own") return false;
+  logCloud("cloud.free_models.own_network_refused", { userId });
+  return true;
+}
+
+/**
  * A person has this ADE Free Models chat open, on this device, from here.
  * Kept only while the account's yes holds: it is the address Gravity gets
  * with the chat's calls (the person's, never the chat machine's) and the
@@ -349,9 +388,9 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
   const ip = clientIp(request);
   if (!ip || !(await inferenceReaches(env, userId, await inferenceSwitch(env)))) return json({ ok: false });
   const who = sponsoredRequester(request);
-  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record).
+  // A browser's Global Privacy Control from the US opts the whole account out (and clears every record), from any network: an opt-out is taken from anywhere.
   const consent = await honorFreeGpc(env, userId, await readFreeConsent(env, userId), who, now);
-  if (!freeYesHolds(consent, who)) return json({ ok: false });
+  if (!freeYesHolds(consent, who) || await fromOwnComputer(env, userId, request, now)) return json({ ok: false });
   // Written only while the answer is still yes, in the same statement: a no that lands meanwhile wins.
   await env.DB.prepare(`
     insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, os_version, tracking, country, region, seen_at)
@@ -365,7 +404,9 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
     userId, FREE_MODELS_OLDEST_ANSWER_VERSION,
   ).run();
   // The GitHub rule is settled here too, so an account that never read its state is held before its first call.
-  await settleForFreeModels(env, await loadAccount(env, userId, now), { now, waitUntil: waitUntilOr(waitUntil) });
+  const account = await loadAccount(env, userId, now);
+  await settleForFreeModels(env, account, { now, waitUntil: waitUntilOr(waitUntil) });
+  await noteFreeNetwork(env, request, account, now);
   return json({ ok: true });
 }
 
@@ -378,8 +419,6 @@ async function handleModels(env: GravityEnv, userId: string, now: number): Promi
     data: (await offeredFreeModels(env, userId, settings, now)).map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
   });
 }
-
-const refusal = (code: CloudFreeModelsErrorCode, status = STATUS[code], message = MESSAGES[code]): Response => openAiError(code, message, status);
 
 type ViewerRow = { ip: string | null; ua: string | null; os: string | null; tracking: string | null; country: string | null; seen_at: number };
 /** No request's Global Privacy Control is read here: the call comes from the chat's machine, and a record exists only after a yes that held on the person's device. */
@@ -396,28 +435,36 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   };
   // The plan, once the account row is read: the refusal event carries it.
   let plan: FreeModelsRefusalEvent["plan"];
+  let comp = false;
   /** `ade_free_models_refused` for a 403, 424 or 429 (`captureFreeModelsRefusal`), after the answer. */
   const note = (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail): void => {
     if (status !== 403 && status !== 424 && status !== 429) return;
     captureFreeModelsRefusal(env, waitUntil, userId, {
-      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan,
+      code, httpStatus: status, scope: detail?.scope ?? defaultScope(code, status), upstream: detail?.upstream, plan, ...(comp ? { comp: true } : {}),
     }, now);
   };
   const refuse: Refuse = (code, message, status = STATUS[code], detail) => {
     void keep(countStatement(env, utcDay(now), ALL, `fm_refused:${code}`).run());
     note(code, status, detail);
-    return refusal(code, status, message);
+    return refusal(code, message, status);
   };
 
   // One read of the switches for the call: DAEX Free Models' and their fallback's.
   const settings = await readCloudSettings(env);
   const inference = await inferenceSwitch(env, settings);
   if (!(await inferenceReaches(env, userId, inference))) return refuse("free_models_off");
-  // The stored hold (settled at the account read and each `/seen`): no GitHub call here. No row yet: nothing settled.
-  const lockFields = await env.DB.prepare("select plan, stripe_status, paid_plan, free_github_hold, free_card_unlocked_at, stripe_subscription_id from cloud_accounts where user_id = ?")
-    .bind(userId).first<FreeModelsLockFields & Pick<AccountRow, "paid_plan">>();
-  if (lockFields) plan = planIdOf(lockFields);
-  if (!lockFields || freeModelsHoldOf(lockFields)) return refuse("free_models_locked");
+  // Honor an opening immediately, including a chat already on the sign-in screen.
+  const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+  if (!account) return refuse("free_models_locked");
+  plan = planIdOf(account);
+  comp = isCompAccount(account);
+  if (account.free_github_hold === "no_github" && settings.free_github_gate === "open") {
+    await settleForFreeModels(env, account, { now, waitUntil });
+  }
+  if (freeModelsHoldOf(account) || (await isUnverifiedFreeAccount(env, account) &&
+      (account.free_refused_at != null || (isProduction(env) && settings.free_github_gate !== "open" && account.unverified_admitted_at == null)))) {
+    return refuse("free_models_locked");
+  }
   const consent = await readFreeConsent(env, userId);
   if (!freeYesHolds(consent, MACHINE)) return refuse("free_models_consent");
   const chatId = shortString(request.headers.get(CLOUD_FREE_MODELS_CHAT_HEADER), 160);
@@ -437,8 +484,28 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     viewer = await readViewer();
   }
   if (!viewer?.ip || !watched(viewer, chat, now)) return refuse("free_models_not_watched");
+  // The inference caller may share a VM egress IP with unrelated accounts.
+  // Only the trusted viewer record identifies the network that opened the chat.
+  const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
+  // Every call counts there, and past the limit none goes on DAEX's own key: Gravity's models still answer.
+  const networkFull = (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil)).refusal != null;
   // The person's country, from their device: the chat's machine may be anywhere.
-  if (outsideInferenceCountries(env, viewer.country)) return refuse("free_models_country");
+  // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (UK, AU)
+  // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.
+  const fallbackOnlyCountry = outsideInferenceCountries(env, viewer.country);
+  const fallbackEnabled = fallbackMode(env, settings) !== "off";
+  // Read once, and only for a call that asks.
+  let ownKeyOpen: Promise<boolean> | undefined;
+  const ownKeyAnswers = (): Promise<boolean> => (ownKeyOpen ??= ownKeyTakesCalls(env, now, settings));
+  if (fallbackOnlyCountry) {
+    if (!adsCountryHas(env, viewer.country) || !fallbackEnabled) {
+      return refuse("free_models_country", countryRefusalMessage(fallbackEnabled));
+    }
+    if (!yesNamesOtherProviders(consent)) return refuse("free_models_consent");
+    if (!(await ownKeyAnswers())) {
+      return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
+    }
+  }
   // Gravity needs the hashed email on every call. An iPhone without tracking allowed sends none (`hashedEmailFor`).
   const emailHash = hashedEmailFor(viewer, consent.email_hash);
   if (!emailHash) {
@@ -446,18 +513,19 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       ? ADE_FREE_MODELS_IPHONE_TRACKING_REFUSAL
       : "DAEX couldn't read your account's email when you turned on DAEX Free Models. Turn them off and on again in DAEX.");
   }
+  // The refused reply still asks for its ad, and that request is what lifts the pause: the chat must
+  // read as one these models serve today (`freeModelAdGate`), a new chat's first reply included, and
+  // an old one whose last call was more than a day ago too.
+  const serveCards = () => env.DB.prepare(`
+    insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at, requests) values (?, ?, ?, ?, 0)
+    on conflict (user_id, chat_id) do update set last_at = max(last_at, excluded.last_at)
+  `).bind(userId, chatId, now, now).run();
   // No card asked for in too long: paused, or slowed to a few calls a minute across every chat.
   const throttle = throttleOf(meter, now);
   if (throttle) {
     void keep(markThrottle(env, userId, throttle, now).then((first) => (first ? countStatement(env, utcDay(now), ALL, `fm_${throttle}`).run() : null)));
     if (throttle === "paused") {
-      // The refused reply still asks for its ad, and that request is what lifts the pause: the chat must
-      // read as one these models serve today (`freeModelAdGate`), a new chat's first reply included, and
-      // an old one whose last call was more than a day ago too.
-      await env.DB.prepare(`
-        insert into cloud_free_model_chats (user_id, chat_id, first_at, last_at, requests) values (?, ?, ?, ?, 0)
-        on conflict (user_id, chat_id) do update set last_at = max(last_at, excluded.last_at)
-      `).bind(userId, chatId, now, now).run();
+      await serveCards();
       return refuse("free_models_no_cards");
     }
     if (!(await takeRequest(env, userId, "free_models_slowed", now))) return untilNextMinute(refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
@@ -478,29 +546,52 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   const model = typeof body.model === "string" ? adeFreeModelByAlias(body.model) ?? adeFreeModelById(body.model) : null;
   const gravityModel = model ? GRAVITY_MODELS[model.alias] : undefined;
+  const allowedOnOwnKey = model != null && servedOnOwnKey(model.alias) && (await ownKeyReaches(env, userId, settings));
   // Not on Gravity: only DAEX's own key runs it, where that reaches the account.
-  if (!model || (!gravityModel && !(servedOnOwnKey(model.alias) && (await ownKeyReaches(env, userId, settings))))) return refuse("free_models_unknown_model");
+  // Outside Gravity Inference countries (UK/AU): only models served on DAEX's own key run.
+  if (!model || (!gravityModel && !allowedOnOwnKey) || (fallbackOnlyCountry && !servedOnOwnKey(model.alias))) {
+    return refuse("free_models_unknown_model");
+  }
+  // A call that never uses Gravity: a model only DAEX's own key runs, or a viewer outside Gravity's countries.
+  const fallbackOnly = !gravityModel || fallbackOnlyCountry;
+  // DAEX pays for it, and no ad has come for ten of this account's card requests in a row: it waits for a real one.
+  if (fallbackOnly && noAdsHere(meter)) {
+    // The turn's own ad request may be the one that ends it: the call comes again in a moment.
+    if (await cardRequestOut(env, userId, chatId, now)) return retryAfter(refuse("free_models_no_ads", AD_CHECK_MESSAGE, 429), AD_CHECK_WAIT_SECONDS * 1000);
+    await serveCards();
+    return refuse("free_models_no_ads");
+  }
+  // A 403 in OpenAI's shape: OpenCode would send a bare 429 again and again.
+  if (fallbackOnly && networkFull) return refuse("free_models_connect_github", NETWORK_LIMIT_MESSAGE, undefined, { scope: "network" });
   // The day's bar is a refusal: waiting would hold the turn until midnight.
   if (barEmpty(await readFreeModelsBar(env, userId, settings, now))) return refuse("free_models_limit", DAY_USED_MESSAGE);
 
-  // DAEX's own key for this call (`freeModelsFallback.ts`), read only for a call that may use it: null while it is
-  // off. For a model Gravity hosts, also null for an account the meter slowed, and for a yes to terms that name
-  // only Gravity. A model Gravity doesn't host is the person's own pick, and its row names who runs it.
-  let limits: FallbackLimits | null | undefined;
-  const fallbackLimitsForCall = async (): Promise<FallbackLimits | null> =>
-    (limits !== undefined ? limits : (limits = gravityModel && (throttle || !yesNamesOtherProviders(consent)) ? null : await fallbackLimits(env, now, settings)));
+  // Whether DAEX's own key may take this call (`freeModelsFallback.ts`). One that Gravity can serve stays there for an account the meter slowed or that gets no ads, on a network past
+  // its limit without GitHub, and under a yes to terms that name only Gravity.
+  const staysOnGravity = !fallbackOnly && (throttle != null || noAdsHere(meter) || networkFull || !yesNamesOtherProviders(consent));
+  const mayUseOwnKey = async (): Promise<boolean> => !staysOnGravity && await ownKeyAnswers();
   // Which upstream the call tries first, decided once. DAEX's key first, while it can take calls: at `only`, every
   // call; otherwise a chat whose present stretch there started in the last few minutes (a change of upstream loses
-  // the prompt cache). Past that, its next call tries Gravity first.
+  // the prompt cache), or every chat while Gravity is paused after failures in a row (`noteGravityFailure`). Past
+  // that, its next call tries Gravity first.
   const inStretch = chat?.fallback_since != null && now - chat.fallback_since <= FALLBACK_STICKY_MS;
+  const ownKeyFirst = fallbackMode(env, settings) === "only" || inStretch;
   const route: "fallback-first" | "gravity-first" =
-    (fallbackMode(env, settings) === "only" || inStretch) && (await fallbackLimitsForCall()) ? "fallback-first" : "gravity-first";
+    !fallbackOnly && (ownKeyFirst || await gravityPaused(env, now)) && (await mayUseOwnKey()) ? "fallback-first" : "gravity-first";
   const busy = () => untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "global_minute" }), now);
-  // No room on the bar for one more call now: used up meanwhile, or held by the account's other running calls, which
+  // No room on DAEX's own key for one more call now: a limit is used up, or running calls hold the rest of it, which
   // settle within the wait.
-  const noRoom = async (): Promise<Response> => (barEmpty(await readFreeModelsBar(env, userId, settings, Date.now()))
-    ? refuse("free_models_limit", DAY_USED_MESSAGE)
-    : untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now));
+  const noRoom = ({ limit, spent }: HoldRefusal): Response => {
+    if (limit === "fleet") {
+      return spent
+        ? refuse("free_models_limit", fallbackOnlyCountry ? FLEET_DAY_USED_ALL_MODELS_MESSAGE : FLEET_DAY_USED_MESSAGE, undefined, { scope: "fleet_daily" })
+        : untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "fleet_daily" }), now);
+    }
+    if (!spent) return untilNextMinute(refuse("free_models_limit", ACCOUNT_MINUTE_MESSAGE, 429, { scope: "account_minute" }), now);
+    return limit === "unverified"
+      ? refuse("free_models_connect_github", fallbackOnlyCountry ? CONNECT_GITHUB_ALL_MODELS_MESSAGE : undefined)
+      : refuse("free_models_limit", DAY_USED_MESSAGE);
+  };
   /** Takes the call's place at Gravity: every account's minute there, and the account's own day there. A used-up day takes none of the minute. */
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
     if ((await countOf(env, day, userId, "fm_gravity")) >= GRAVITY_DAILY_REQUESTS) return "day";
@@ -523,31 +614,30 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       meterCallStatement(env, userId, now),
     ]);
   };
-  /** DAEX's key refused this call for room on the account's bar alone. */
-  let ownKeyFull = false;
+  /** Why DAEX's key had no room for this call. */
+  const ownKey: { full: HoldRefusal | null } = { full: null };
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
-    const callLimits = await fallbackLimitsForCall();
-    if (!callLimits) return null;
+    if (!(await mayUseOwnKey())) return null;
     const result = await callFallback({
-      env, userId, chatId, body, model, limits: callLimits, now, signal: request.signal, gravity, count, keep,
+      env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
     });
     if (!result) return null;
     // Gravity may still take the call; a model with no other upstream says why.
     if (result.kind === "no_room") {
-      ownKeyFull = true;
-      return gravity === "never" ? noRoom() : null;
+      ownKey.full = result.refusal;
+      return gravity === "never" ? noRoom(result.refusal) : null;
     }
     if (result.kind === "answer") return result.response;
     if (result.kind === "cancelled") return openAiError("cancelled", "The request was cancelled.", 499);
     if (result.kind === "unavailable") return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
     // Its host's own limit, for seconds: OpenCode waits it out.
     if (gravity === "never" && result.refusal.status === 429) return untilNextMinute(refuse("free_models_limit", BUSY_MESSAGE, 429, { scope: "upstream", upstream: "fallback" }), now);
-    return upstreamRefusal(result.refusal, model, refuse, note, "fallback");
+    return upstreamRefusal(result.refusal, model, refuse, note, "fallback", fallbackEnabled);
   };
 
-  if (!gravityModel) {
+  if (fallbackOnly) {
     return (await viaFallback("never", countCall)) ?? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
   }
   const outgoing = gravityBody(body, gravityModel, {
@@ -574,8 +664,10 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (place === "day") {
     const answer = await fallbackAfterGravity("failed", countCall);
     if (answer) return answer;
-    if (ownKeyFull) return noRoom();
-    return (await fallbackLimitsForCall())
+    const { full } = ownKey;
+    // The bar, or a short wait, is the answer. The key's other limits are not this model's: its day at Gravity is what ran out.
+    if (full) return full.limit === "bar" || !full.spent ? noRoom(full) : refuse("free_models_limit", GRAVITY_DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" });
+    return (await mayUseOwnKey())
       ? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" })
       : refuse("free_models_limit", GRAVITY_DAY_USED_MESSAGE, undefined, { scope: "gravity_daily" });
   }
@@ -625,7 +717,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     }
   } catch (error) {
     if (request.signal?.aborted) return openAiError("cancelled", "The request was cancelled.", 499);
-    reportCloudFailure("cloud.free_models.gravity_unreachable", { message: error instanceof Error ? error.message : "unknown" });
+    await keep(noteGravityFailure(env, "cloud.free_models.gravity_unreachable", { message: error instanceof Error ? error.message : "unknown" }, true, Date.now()));
     return (await fallbackAfterGravity("failed")) ?? refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "gravity" });
   }
   if (refused || !upstream.ok) {
@@ -633,17 +725,19 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // Counted, as a call Gravity's capacity refused is: the 429 OpenCode waits out, as that one's.
     if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busy();
     const failed = gravityFailed(refused);
-    if (failed || atCapacity(refused)) {
-      const answer = await fallbackAfterGravity(failed ? "failed" : "busy");
-      if (answer) {
-        // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
-        if (failed && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { status: refused.status, code: refused.code || `http_${refused.status}`, fallback: answer.ok });
-        return answer;
-      }
-    }
-    return upstreamRefusal(refused, model, refuse, note, "gravity");
+    const passes = clearsByItself(refused);
+    const reported = { status: refused.status, code: refused.code || `http_${refused.status}` };
+    // Before the fallback's own wait: an answer Gravity gives another chat meanwhile must end the streak.
+    if (passes) await keep(noteGravityFailure(env, "cloud.free_models.gravity_refused", reported, refused.status >= 500, Date.now()));
+    const answer = failed || atCapacity(refused) ? await fallbackAfterGravity(failed ? "failed" : "busy") : null;
+    // The fallback took the call, and DAEX pays for it: the owner still hears what is wrong at Gravity.
+    if (failed && !passes && answer && !isUncovered(refused)) reportCloudFailure("cloud.free_models.gravity_refused", { ...reported, fallback: answer.ok });
+    if (answer) return answer;
+    return upstreamRefusal(refused, model, refuse, note, "gravity", fallbackEnabled);
   }
 
+  // Every answer: a failure another chat's call met meanwhile isn't known here.
+  await keep(noteGravityAnswered(env));
   const charge = (usage: Record<string, unknown>) =>
     keep(chargeGravityCall(env, userId, model.alias, usage, settings, Date.now(), (work) => { void keep(work); }));
   const record = (usage: Record<string, unknown>, answeredModel: unknown) => Promise.all([
@@ -679,20 +773,6 @@ async function coverCall(env: GravityEnv, input: Parameters<typeof askFreeModelC
   }
 }
 
-/**
- * A refusal as a 429 OpenCode waits out: `retry-after` is the seconds until
- * the next minute, when the minute's windows (`takeRequest`) start over, so
- * the turn goes on, slowly, while the person watches. For a slowed account
- * and the two minute limits.
- */
-function untilNextMinute(refusal: Response, now: number): Response {
-  const waitMs = Math.max(1_000, Math.floor(now / 60_000) * 60_000 + 60_000 - now);
-  const headers = new Headers(refusal.headers);
-  headers.set("retry-after", String(Math.ceil(waitMs / 1000)));
-  headers.set("retry-after-ms", String(waitMs));
-  return new Response(refusal.body, { status: 429, headers });
-}
-
 /** The chat's id as OpenRouter gets it: scrambled, and not the one Gravity gets, so the two can't be matched. */
 const ownKeySessionId = async (userId: string, chatId: string): Promise<string> => (await sha256Hex(`daex.free_models.session\0${userId}\0${chatId}`)).slice(0, 32);
 
@@ -720,6 +800,8 @@ const LAUNCH_CLAIM_MS = 30 * 60_000;
 export async function noteFreeModelLaunch(env: GravityEnv, userId: string, request: Request, launchId: string, now: number): Promise<void> {
   const ip = clientIp(request);
   if (!ip || !(await inferenceReaches(env, userId, await inferenceSwitch(env)))) return;
+  // The launch says a person watches only where one sent it: their phone, laptop or browser, never a computer of theirs here.
+  if (await fromOwnComputer(env, userId, request, now)) return;
   const who = sponsoredRequester(request);
   const ua = request.headers.get("user-agent")?.trim().slice(0, 512) || null;
   // The iPhone app (a native Apple client) says nothing of its tracking answer here: the
@@ -834,6 +916,7 @@ function upstreamRefusal(
   refuseAny: Refuse,
   note: (code: FreeModelsRefusalCode, status: number, detail?: RefusalDetail) => void,
   upstream: "gravity" | "fallback",
+  fallbackEnabled: boolean,
 ): Response {
   const { status, code, message } = refusal;
   const detail: RefusalDetail = { scope: "upstream", upstream };
@@ -843,7 +926,7 @@ function upstreamRefusal(
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
   if (status === 429) return refuse("free_models_limit", "You've reached DAEX Free Models' limit for now. Try again later.");
-  if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country");
+  if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country", countryRefusalMessage(fallbackEnabled));
   if (status === 413) return refuse("free_models_too_large");
   if ((status === 400 || status === 422) && CONTEXT_ERROR.test(`${code} ${message}`)) {
     return openAiError(
@@ -856,11 +939,12 @@ function upstreamRefusal(
   // (a key refused, the account suspended, 424's do-not-retry, Gravity down).
   const ours = /^(session_id|email_hash|user_ip)_required$/.test(code);
   if (ours || modelGone(refusal) || (status !== 400 && status !== 422)) {
-    reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
+    // Gravity down is reported by rate, where it was found (`noteGravityFailure`).
+    if (upstream === "fallback" || !clearsByItself(refusal)) reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
     return refuse("free_models_unavailable");
   }
   if (upstream === "fallback") return refuse("free_models_unavailable", undefined, 400);
   // A request Gravity found wrong (a tool's schema, a parameter): its words help, with anything key-like cut out.
   const words = message.replace(/gr_inf_[A-Za-z0-9_-]+/g, "[key]").replace(/\s+/g, " ").trim().slice(0, 300);
-  return refuse("free_models_unavailable", words ? `DAEX Free Models couldn't run this request: ${words}` : MESSAGES.free_models_unavailable, 400);
+  return refuse("free_models_unavailable", words ? `DAEX Free Models couldn't run this request: ${words}` : undefined, 400);
 }

@@ -14,9 +14,8 @@ import { classifyGitHubAuthFailure, isDefinitiveGitHubOAuthError } from "./githu
  * Why ADE cannot hand out a GitHub App user token, and what every caller does
  * with that answer.
  *
- * Split out of the service because the two consumers — the desktop GitHub
- * service and its headless CLI twin — need the classification without needing
- * the service that produced it.
+ * Split out of the service because the GitHub service needs the classification
+ * without the service that produced it.
  */
 
 /**
@@ -84,9 +83,8 @@ export function classifyRefreshFailure(error: unknown): RefreshFailure {
  * The parts of a failed token lookup a caller needs to classify it, whether the
  * failure came from the auth service or straight from the OAuth transport.
  *
- * Duck-typed for the same reason `githubAuthFailureKindOf` is: the desktop
- * service and the headless twin both call this, and an `instanceof` check
- * answers wrong across module instances.
+ * Duck-typed for the same reason `githubAuthFailureKindOf` is: an
+ * `instanceof` check answers wrong across module instances.
  */
 export function describeGitHubAppUserAuthFailure(error: unknown): {
   message: string;
@@ -292,8 +290,7 @@ export async function resolveAppUserTokenForRelay(args: {
  *
  * Building a credential inventory is the hot path — every status read, PR call
  * and relay poll builds one — and asking for a token that was never stored
- * costs a store read and a classified failure per call. The guard is spelled
- * here so both twins gate the same way.
+ * costs a store read and a classified failure per call.
  */
 export async function resolveStoredAppUserTokenForRelay(args: {
   status: Pick<GitHubAppUserAuthStatus, "tokenStored">;

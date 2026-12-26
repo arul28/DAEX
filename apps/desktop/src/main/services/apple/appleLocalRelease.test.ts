@@ -267,6 +267,30 @@ describe("runAppleLocalRelease", () => {
     expect(prebuildCall?.args).toEqual(expect.arrayContaining(["prebuild", "--platform", "ios", "--no-install"]));
   });
 
+  it("surfaces the first archive or export diagnostic without exposing signing material", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"));
+    for (const stage of ["archive", "export"] as const) {
+      const deps = makeBaseDeps(root, {
+        run: async (_command, args, options) => {
+          if (args.includes(stage === "archive" ? "archive" : "-exportArchive")) {
+            fs.writeFileSync(options!.logPath!, `CodeSign /tmp/error-demo/Demo.app\nDemo: error: broken resource myacinfo=private\n${"other output\n".repeat(100)}`);
+            throw Object.assign(new Error("xcodebuild failed"), {
+              stdout: `resource fork, Finder information, or similar detritus not allowed\n${FAKE_PEM}`,
+            });
+          }
+          return { stdout: "", stderr: "" };
+        },
+      });
+      const failure = await runAppleLocalRelease({ scheme: "Demo", teamId: "ABCDE12345" }, deps).then(() => null, (error: Error) => error);
+      expect(failure).toMatchObject({ code: `${stage}_failed` });
+      expect(failure?.message).toMatch(/CodeSign.*Finder information[\s\S]*broken resource[\s\S]*Full log:/);
+      expect(failure?.message).toContain(`-${stage}.log`);
+      expect(failure?.message).not.toContain("myacinfo=private");
+      expect(failure?.message).not.toContain(FAKE_PEM_BODY_SNIPPET);
+    }
+  });
+
   it("redacts raw private key PEM in fallback diagnostics, strips ambient ASC env, and inherits lane owner project keys", async () => {
     // Fallback diagnostic path (no fixed keyword match) must still redact raw PEM material
     const fallback = diagnoseAppleReleaseError(`Unexpected compiler error:\n${FAKE_PEM}`, "archive");
@@ -295,6 +319,68 @@ describe("runAppleLocalRelease", () => {
   });
 });
 
+describe("apple release on an app with an extension", () => {
+  // What Xcode 27 prints for one scheme: a block per target, the widget's first, a quoted name with a space.
+  const settingsFor = (team: string | null) => [
+    "Build settings for action archive and target DemoWidget:",
+    "    PRODUCT_TYPE = com.apple.product-type.app-extension",
+    "    TARGET_NAME = DemoWidget",
+    "    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo.widget",
+    ...(team ? [`    DEVELOPMENT_TEAM = ${team}`] : []),
+    "",
+    'Build settings for action archive and target "Demo App":',
+    "    PRODUCT_TYPE = com.apple.product-type.application",
+    "    PLATFORM_NAME = iphoneos",
+    "    TARGET_NAME = Demo App",
+    "    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo",
+    "    MARKETING_VERSION = 1.2",
+    ...(team ? [`    DEVELOPMENT_TEAM = ${team}`] : []),
+    "    INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO",
+    "",
+  ].join("\n");
+  const setup = (team: string | null) => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"));
+    const calls: string[][] = [];
+    const deps = makeBaseDeps(root, {
+      run: async (_command, args) => {
+        calls.push(args);
+        if (args.includes("-version")) return { stdout: "Xcode 27.0\nBuild version 27A1", stderr: "" };
+        if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+        if (args.includes("-showBuildSettings")) return { stdout: settingsFor(team), stderr: "" };
+        if (args.includes("archive")) throw new Error("stop at the archive");
+        return { stdout: "", stderr: "" };
+      },
+    });
+    return { deps, archives: () => calls.filter((args) => args.includes("archive") && !args.includes("-showBuildSettings")) };
+  };
+
+  it("reads the app's own block, so a declared export compliance is not reported missing", async () => {
+    const { deps } = setup("TEAM123456");
+    const result = await runAppleLocalRelease({ dryRun: true }, deps);
+    const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry]));
+    expect(byId.exportCompliance?.status).toBe("pass");
+    expect(byId.version?.detail).toContain("1.2");
+  });
+
+  it("gives --bundle-id to the app target only: the widget keeps its own ID", async () => {
+    const { deps, archives } = setup("TEAM123456");
+    await runAppleLocalRelease({ bundleId: "dev.daex.other" }, deps).catch(() => undefined);
+    const [archive] = archives();
+    expect(archive).toContain("DAEX_BUNDLE_ID_Demo App=dev.daex.other");
+    expect(archive?.filter((arg) => arg.startsWith("PRODUCT_BUNDLE_IDENTIFIER=")))
+      .toEqual(["PRODUCT_BUNDLE_IDENTIFIER=$(DAEX_BUNDLE_ID_$(TARGET_NAME):default=$(inherited))"]);
+  });
+
+  it("stops a real release before the archive when no Apple team is known, and goes on with --team-id", async () => {
+    const { deps, archives } = setup(null);
+    await expect(runAppleLocalRelease({}, deps)).rejects.toMatchObject({ code: "no_signing_team" });
+    expect(archives()).toEqual([]);
+    await runAppleLocalRelease({ teamId: "ABCDE12345" }, deps).catch(() => undefined);
+    expect(archives()[0]).toContain("DEVELOPMENT_TEAM=ABCDE12345");
+  });
+});
+
 describe("apple release --dry-run preflight", () => {
   it("checks the whole project even when App Store Connect is not connected, and never archives", async () => {
     const root = makeTempDir();
@@ -317,7 +403,7 @@ describe("apple release --dry-run preflight", () => {
     const byId = Object.fromEntries((result.checks ?? []).map((entry) => [entry.id, entry.status]));
     expect(byId).toMatchObject({ xcode: "pass", appStoreConnect: "fail", project: "pass", scheme: "pass", bundleId: "warn", appRecord: "skip", version: "pass", developmentTeam: "fail" });
     expect(result.checks?.map((entry) => entry.id)).toEqual([
-      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "appRecord", "version", "developmentTeam", "infoPlist", "appIcon", "exportCompliance",
+      "xcode", "appStoreConnect", "project", "scheme", "bundleId", "appRecord", "version", "developmentTeam", "signingKeychain", "infoPlist", "appIcon", "exportCompliance",
     ]);
     expect(calls.some((argv) => argv.includes("archive") || argv.includes("-exportArchive"))).toBe(false);
   });
@@ -344,6 +430,36 @@ describe("apple release --dry-run preflight", () => {
     expect([unasked.byId.appStoreConnect, unasked.byId.bundleId, unasked.byId.appRecord]).not.toContain("pass");
     const found = await statuses(async () => ({ state: "found", bundleIdRegistered: true, appName: "Demo", appId: "1" }));
     expect(found.byId).toMatchObject({ appStoreConnect: "pass", bundleId: "pass", appRecord: "pass" });
+  });
+
+  it("names a CI job's keychain that Xcode could sign from, before the release and when codesign fails on it", async () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, "Demo.xcodeproj"), { recursive: true });
+    const login = "/Users/me/Library/Keychains/login.keychain-db";
+    const [ci, plain] = ["ci-signing.keychain-db", "notes.keychain-db"].map((name) => path.join(root, name));
+    for (const file of [ci!, plain!]) fs.writeFileSync(file, "");
+    // On a drive that is not mounted now.
+    const away = path.join(root, "my $keys.keychain-db");
+    const run: AppleLocalReleaseDeps["run"] = async (command, args) => {
+      if (command === "security") {
+        if (args[0] === "list-keychains") return { stdout: [ci, away, login, plain].map((file) => `    "${file}"\n`).join(""), stderr: "" };
+        return { stdout: args.includes(ci!) ? `  1) ${"A".repeat(40)} "Apple Distribution: Demo (TEAM123456)"\n     1 valid identities found\n` : "     0 valid identities found\n", stderr: "" };
+      }
+      if (args.includes("-list")) return { stdout: JSON.stringify({ project: { schemes: ["Demo"] } }), stderr: "" };
+      if (args.includes("-showBuildSettings")) {
+        return { stdout: "Build settings for action build and target Demo:\n    WRAPPER_EXTENSION = app\n    PRODUCT_BUNDLE_IDENTIFIER = dev.daex.demo\n    DEVELOPMENT_TEAM = TEAM123456\n", stderr: "" };
+      }
+      if (args.includes("archive")) throw Object.assign(new Error("Command failed: xcodebuild"), { stderr: "Demo.app: errSecInternalComponent\nCommand CodeSign failed with a nonzero exit code" });
+      return { stdout: "Xcode 27.0\n", stderr: "" };
+    };
+    // The list is replaced whole: the command keeps every keychain but the CI one.
+    const advice = `security list-keychains -d user -s "${root}/my \\$keys.keychain-db" "${login}" "${plain}"`;
+    const dry = await runAppleLocalRelease({ dryRun: true }, makeBaseDeps(root, { run }));
+    const line = dry.checks?.find((entry) => entry.id === "signingKeychain");
+    expect(line?.status).toBe("warn");
+    expect(line?.detail).toContain(ci);
+    expect(line?.detail).toContain(advice);
+    await expect(runAppleLocalRelease({}, makeBaseDeps(root, { run }))).rejects.toThrow(advice);
   });
 
   it("carries the project's bound App Store Connect team (and --team) into credential resolution", async () => {

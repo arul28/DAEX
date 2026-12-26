@@ -978,6 +978,27 @@ describe("createAgentChatService", () => {
         && event.event.message.includes("cancelled"))).toBe(false);
     });
 
+    it("starts no turn for a redirect when a Stop comes while the old turn is still ending", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service, session } = await startBusyCursorSession(events);
+      const endOldTurn = mockState.onCursorCancel;
+      let stop: Promise<unknown> | null = null;
+      // The redirect's own cancel is out, and its old turn has not ended: the person presses Stop here.
+      mockState.onCursorCancel = () => {
+        mockState.onCursorCancel = endOldTurn;
+        stop = service.interrupt({ sessionId: session.id });
+      };
+
+      await expect(service.steer({
+        sessionId: session.id,
+        text: "Actually, do the migration first.",
+        dispatchMode: "interrupt",
+      })).rejects.toThrow(/stopped before it got this message/);
+      await stop;
+
+      expect(mockState.cursorSdkSendCalls).toHaveLength(1);
+    });
+
     it("routes messageSession kind interrupt-replace on Cursor through interrupt-and-continue", async () => {
       const events: AgentChatEventEnvelope[] = [];
       const { service, session } = await startBusyCursorSession(events);
@@ -2165,7 +2186,7 @@ describe("createAgentChatService", () => {
       }
     });
 
-    it("does not resend after the user interrupts during a Cursor thread recycle", async () => {
+    it.each(["while the old worker closes", "while the new worker opens"])("does not resend after the user interrupts during a Cursor thread recycle, %s", async (moment) => {
       process.env.CURSOR_API_KEY = "cursor-test-key";
       const events: AgentChatEventEnvelope[] = [];
       const { service } = createService({
@@ -2183,7 +2204,13 @@ describe("createAgentChatService", () => {
       mockState.cursorSendPromptError = new Error("Cursor SDK send failed: [internal] write ECANCELED");
       mockState.onCursorCancel = () => {
         mockState.onCursorCancel = null;
-        void service.interrupt({ sessionId: session.id });
+        if (moment === "while the old worker closes") void service.interrupt({ sessionId: session.id });
+        else {
+          vi.mocked(acquireCursorSdkConnection).mockImplementationOnce(async (args) => {
+            await service.interrupt({ sessionId: session.id });
+            return await acquireCursorSdkConnection(args);
+          });
+        }
       };
 
       void service.sendMessage({
@@ -2199,11 +2226,11 @@ describe("createAgentChatService", () => {
       // The recycle happened, but the re-send did not.
       expect(mockState.cursorSdkPoisonCalls).toHaveLength(1);
       expect(mockState.cursorSdkSendCalls).toHaveLength(1);
-      const done = events.filter((event) =>
-        event.sessionId === session.id && event.event.type === "done",
-      );
-      expect(done).toHaveLength(1);
-      expect(done[0]?.event).toMatchObject({ type: "done", status: "interrupted" });
+      mockState.cursorSendPromptError = null;
+      await service.sendMessage({ sessionId: session.id, text: "The next message." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.flatMap(({ event }) => event.type === "done" ? [event.status] : []))
+        .toEqual(["interrupted", "completed"]));
+      expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
     });
 
     it.each([

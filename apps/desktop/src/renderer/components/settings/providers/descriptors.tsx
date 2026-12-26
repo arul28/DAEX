@@ -178,6 +178,7 @@ export const PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     // See shared/providerPlatformSupport.ts.
     isAvailable: () => cursorProviderAvailable(),
     permissions: { family: "cursor", isCliWrapped: true, key: "cursor" },
+    signOut: (ctx) => ctx.actions.logoutCursor(),
     status: (ctx) => {
       if (statusProbeFailed(ctx)) return probeFailedView(ctx, "Cursor");
       const verification = ctx.verificationByProvider.cursor;

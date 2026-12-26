@@ -68,6 +68,15 @@ export function targetToWebPath(target: DeeplinkTarget): string {
     case "bot":
       // The Scouts page's route for one scout (account data: no machine needed).
       return botRoutePath(target.botId);
+    case "call":
+      if (target.targetKind === "bot") {
+        params.set("call", "1");
+        return withQuery(botRoutePath(target.botId), params);
+      }
+      params.set("sessionId", target.sessionId);
+      if (target.laneId) params.set("laneId", target.laneId);
+      params.set("call", "1");
+      return withQuery("/work", params);
     case "automation-run":
       // The web client has no run history (its Automations page shows only
       // webhooks), so a run with a chat opens that chat, as the phone does.

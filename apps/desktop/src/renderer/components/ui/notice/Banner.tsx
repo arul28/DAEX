@@ -104,6 +104,8 @@ export function Banner({
   model,
   layout = "inline",
   onDurableDismiss,
+  onActionClick,
+  onDismissed,
   style,
   testId,
   announce = true,
@@ -113,6 +115,10 @@ export function Banner({
   layout?: BannerLayout;
   /** Called for a durable dismiss; the host records it. */
   onDurableDismiss?: (dismiss: { key: string; fingerprint: string }) => void;
+  /** Called when any banner action button (onClick or href) is activated. */
+  onActionClick?: () => void;
+  /** Called when the banner is dismissed via its close button. */
+  onDismissed?: () => void;
   /** Outer spacing only (margins, width). Never colours or type. */
   style?: CSSProperties;
   /** `data-testid` on the banner's root. */
@@ -131,13 +137,27 @@ export function Banner({
   surface?: BannerSurface;
 }): JSX.Element {
   if (layout === "suggestion") return <SuggestionCard model={model} style={style} testId={testId} />;
-  return <NoticeBanner model={model} layout={layout} onDurableDismiss={onDurableDismiss} style={style} testId={testId} announce={announce} surface={surface} />;
+  return (
+    <NoticeBanner
+      model={model}
+      layout={layout}
+      onDurableDismiss={onDurableDismiss}
+      onActionClick={onActionClick}
+      onDismissed={onDismissed}
+      style={style}
+      testId={testId}
+      announce={announce}
+      surface={surface}
+    />
+  );
 }
 
 function NoticeBanner({
   model,
   layout,
   onDurableDismiss,
+  onActionClick,
+  onDismissed,
   style,
   testId,
   announce,
@@ -146,6 +166,8 @@ function NoticeBanner({
   model: BannerModel;
   layout: Exclude<BannerLayout, "suggestion">;
   onDurableDismiss?: (dismiss: { key: string; fingerprint: string }) => void;
+  onActionClick?: () => void;
+  onDismissed?: () => void;
   style?: CSSProperties;
   testId?: string;
   announce: boolean;
@@ -180,6 +202,7 @@ function NoticeBanner({
     || (ownFingerprint ? { onDismiss: () => setHiddenFingerprint(ownFingerprint) } : null);
   const handleDismiss = dismiss
     ? () => {
+        onDismissed?.();
         if ("onDismiss" in dismiss) dismiss.onDismiss();
         else onDurableDismiss?.(dismiss);
       }
@@ -279,7 +302,13 @@ function NoticeBanner({
         >
           {text}
           {/* Held to the row's width: in a narrow column the buttons wrap instead of running off the edge. */}
-          <NoticeActions actions={actions} tone={model.tone} size="sm" style={{ flexShrink: 0, maxWidth: "100%" }} />
+          <NoticeActions
+            actions={actions}
+            tone={model.tone}
+            size="sm"
+            onAfterClick={onActionClick ? () => onActionClick() : undefined}
+            style={{ flexShrink: 0, maxWidth: "100%" }}
+          />
         </div>
       ) : (
         <>
@@ -288,6 +317,7 @@ function NoticeBanner({
             actions={actions}
             tone={model.tone}
             size="sm"
+            onAfterClick={onActionClick ? () => onActionClick() : undefined}
             style={{ flexShrink: 0, flexWrap: "nowrap", alignSelf: "center" }}
           />
         </>

@@ -3,6 +3,7 @@ import path from "node:path";
 import { stripExtendedLengthPrefix } from "../../../shared/pathContainment";
 import { resolvePathWithinRoot } from "../shared/utils";
 import type { AgentChatSession } from "../../../shared/types/chat";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * Which Codex approvals ADE answers itself, and what directory it checks them
@@ -22,12 +23,6 @@ import type { AgentChatSession } from "../../../shared/types/chat";
  * own directory — a host policy can name another one — so the caller decides
  * which root applies and the predicate only answers about it.
  */
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 /** The session fields the two policy questions read. */
 export type CodexApprovalSession = Pick<AgentChatSession, "permissionPolicy">;
@@ -191,10 +186,10 @@ export function codexFileSystemPermissionsStayWithinRoot(
   if (entries == null) return true;
   if (!Array.isArray(entries)) return false;
   for (const entryValue of entries) {
-    const entry = asRecord(entryValue);
+    const entry = readRecord(entryValue);
     if (!entry) return false;
     if (entry.access === "deny") continue;
-    const entryPath = asRecord(entry.path);
+    const entryPath = readRecord(entry.path);
     if (!entryPath) return false;
     if (entryPath.type === "path") {
       if (!codexPermissionPathStaysWithinRoot(root, cwd, typeof entryPath.path === "string" ? entryPath.path : null)) {
@@ -203,7 +198,7 @@ export function codexFileSystemPermissionsStayWithinRoot(
       continue;
     }
     if (entryPath.type === "special") {
-      const value = asRecord(entryPath.value);
+      const value = readRecord(entryPath.value);
       if (value?.kind !== "project_roots") return false;
       const subpath = value.subpath;
       if (subpath == null) return false;
@@ -226,7 +221,7 @@ export function codexPermissionsStayWithinRoot(
 ): boolean {
   const permissionCwd = typeof cwd === "string" && cwd.trim().length ? cwd.trim() : root;
   if (!codexApprovalPathStaysWithinRoot(root, permissionCwd)) return false;
-  const permissionRecord = asRecord(permissions);
+  const permissionRecord = readRecord(permissions);
   if (!permissionRecord) return permissions == null;
   // Fail closed on any non-filesystem escalation key (e.g. `network`, macOS
   // entitlements) when enforcing a host `permissionPolicy.sandboxRoot`. Legacy
@@ -237,7 +232,7 @@ export function codexPermissionsStayWithinRoot(
     }
   }
   if (permissionRecord.fileSystem == null) return true;
-  const fileSystemPermissions = asRecord(permissionRecord.fileSystem);
+  const fileSystemPermissions = readRecord(permissionRecord.fileSystem);
   return fileSystemPermissions
     ? codexFileSystemPermissionsStayWithinRoot(root, permissionCwd, fileSystemPermissions)
     : false;

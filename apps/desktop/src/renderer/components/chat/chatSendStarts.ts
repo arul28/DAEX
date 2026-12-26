@@ -51,7 +51,15 @@ const chatSendStarts = new Map<string, ChatSendStart>();
 const chatSendStartListeners = new Set<() => void>();
 let chatSendStartTimer: ReturnType<typeof setTimeout> | null = null;
 
+let startsSnapshot: readonly ChatSendStart[] = [];
+
+/** Stable across reads until a send starts, changes or expires. */
+export function getChatSendStarts(): readonly ChatSendStart[] {
+  return startsSnapshot;
+}
+
 function publishChatSendStarts(): void {
+  startsSnapshot = [...chatSendStarts.values()];
   scheduleChatSendStartExpiry();
   for (const listener of chatSendStartListeners) listener();
 }

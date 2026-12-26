@@ -323,6 +323,8 @@ export type ProviderDescriptor = {
   SignIn?: React.ComponentType<{ ctx: ProvidersViewContext }>;
   /** The sign-in section's title when it is not "Sign in to {label}". */
   signInTitle?: string;
+  /** Signs out here when the account sync can't (Cursor keeps its own key); else the account's "Sign out here". */
+  signOut?: (ctx: ProvidersViewContext) => Promise<void>;
   /** The provider's own settings — Muse's, Codex's, OpenCode's local servers. */
   Body?: React.ComponentType<{ ctx: ProvidersViewContext }>;
 };

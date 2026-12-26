@@ -533,7 +533,7 @@ final class WorkComposerAttachmentUploads {
 /// better trade than putting megabytes in the App Group `UserDefaults` blob the
 /// draft store rewrites whole on every keystroke.
 enum WorkComposerDraftAttachmentCache {
-  /// Matches the draft store's per-entry attachment cap.
+  /// The files one chat's draft keeps here beside its host refs.
   static let maxFilesPerKey = 5
   static let maxBytesPerKey = 10 * 1024 * 1024
 
@@ -633,8 +633,15 @@ enum WorkComposerDraftAttachmentCache {
   /// revert under the same id gets a new file that no stale one can share. This runs on the main
   /// actor on every tray change, so it must never read or digest the bytes it
   /// already holds: up to 50 MB per tile.
+  ///
+  /// `keepsAll` is for a composer whose only copy is these bytes (the Hub, New
+  /// Chat, a message being sent): the caps would drop its files.
   @discardableResult
-  static func stageFiles(_ attachments: [WorkChatInputAttachment], for draftKey: String) -> [StoredFile] {
+  static func stageFiles(
+    _ attachments: [WorkChatInputAttachment],
+    for draftKey: String,
+    keepsAll: Bool = false
+  ) -> [StoredFile] {
     guard let directory = directory(for: draftKey), !attachments.isEmpty else { return [] }
     var stored: [StoredFile] = []
     var totalBytes = 0
@@ -643,13 +650,13 @@ enum WorkComposerDraftAttachmentCache {
     } catch {
       return []
     }
-    for attachment in attachments where stored.count < maxFilesPerKey {
+    for attachment in attachments where keepsAll || stored.count < maxFilesPerKey {
       guard let data = attachment.uploadData else { continue }
       // `continue`, not `break`: one oversized attachment must not also strand
       // every smaller one behind it. The bytes that do not fit are still lost
       // on leave — this tier is a best-effort cache the OS may reclaim — but
       // the ones that fit are kept.
-      guard totalBytes + data.count <= maxBytesPerKey else { continue }
+      guard keepsAll || totalBytes + data.count <= maxBytesPerKey else { continue }
       let name = workDraftCacheFileName(attachment)
       let url = directory.appendingPathComponent(name)
       if !FileManager.default.fileExists(atPath: url.path) {
@@ -706,11 +713,11 @@ enum WorkComposerDraftAttachmentCache {
     return UUID(uuidString: String(name[name.index(after: separator)...]))
   }
 
-  static func read(_ files: [StoredFile], for draftKey: String) -> [WorkChatInputAttachment] {
+  static func read(_ files: [StoredFile], for draftKey: String, keepsAll: Bool = false) -> [WorkChatInputAttachment] {
     guard let directory = directory(for: draftKey) else { return [] }
     return files.compactMap { file in
       guard let data = try? Data(contentsOf: directory.appendingPathComponent(file.name)),
-            data.count <= maxBytesPerKey else { return nil }
+            keepsAll || data.count <= maxBytesPerKey else { return nil }
       let kind = WorkChatInputAttachmentKind(rawValue: file.kind) ?? .file
       return WorkChatInputAttachment(
         id: file.id ?? UUID(),
@@ -995,9 +1002,9 @@ private struct WorkPersistedDraftAttachmentsModifier: ViewModifier {
         guard !restored, !key.isEmpty, attachments.isEmpty else { return }
         restored = true
         guard let entry = WorkComposerDraftStore.loadEntry(key), !entry.localFiles.isEmpty else { return }
-        let recovered = WorkComposerDraftAttachmentCache.read(entry.localFiles, for: key)
+        let recovered = WorkComposerDraftAttachmentCache.read(entry.localFiles, for: key, keepsAll: true)
         guard !recovered.isEmpty, attachments.isEmpty else { return }
-        attachments = Array(recovered.prefix(workChatInputAttachmentLimit))
+        attachments = workChatInputMarkingLimit(recovered)
       }
       .task(id: signature) {
         // Match the text autosave debounce: staging three files in a row should
@@ -1013,7 +1020,7 @@ private struct WorkPersistedDraftAttachmentsModifier: ViewModifier {
   private func persist() {
     guard !key.isEmpty else { return }
     let ready = attachments.filter(\.isReady)
-    let files = WorkComposerDraftAttachmentCache.stageFiles(ready, for: key)
+    let files = WorkComposerDraftAttachmentCache.stageFiles(ready, for: key, keepsAll: true)
     WorkComposerDraftStore.saveAttachments([], owner: nil, localFiles: files, for: key)
     WorkComposerDraftAttachmentCache.pruneUnusedFiles(keeping: files, for: key)
   }

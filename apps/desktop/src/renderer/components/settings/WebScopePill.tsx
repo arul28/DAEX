@@ -34,7 +34,7 @@ const SCOPE_COPY: Record<Exclude<SettingWebScope, "hidden">, ScopeCopy> = {
   },
   account: {
     icon: Cloud,
-    text: () => <>Saved to your {BRAND.NAME} account — applies on every machine</>,
+    text: () => <>Saved to your {BRAND.NAME} account, for all your computers</>,
   },
   browser: {
     icon: Browser,
@@ -64,7 +64,7 @@ function SettingsScopePill({ scope }: { scope: Exclude<SettingWebScope, "hidden"
       }}
     >
       <Icon size={13} weight="regular" style={{ flexShrink: 0, color: COLORS.textDim }} />
-      <span>{copy.text(runtimeName ?? "the connected machine")}</span>
+      <span>{copy.text(runtimeName ?? "the connected computer")}</span>
     </div>
   );
 }

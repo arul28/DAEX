@@ -105,6 +105,27 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     XCTAssertFalse(sink.events.contains { $0.name == "ade_mobile_error" })
   }
 
+  /// Who a beta install belongs to. Testers' phones have TestFlight's receipt
+  /// name but no receipt file; requiring the file hid every tester from the
+  /// dashboards, and nothing failed.
+  func testBetaTestersAreNotCountedAsAppleReview() {
+    typealias Case = (hardware: String, receipt: String, file: Bool, knownPerson: Bool, isReview: Bool)
+    let cases: [Case] = [
+      ("iPhone17,1", "sandboxReceipt", false, false, false),  // a tester, signed out
+      ("iPhone17,1", "receipt", false, false, true),          // Apple's farm with a real model
+      ("iPhone17,1", "receipt", true, false, true),
+      ("iPhone17,1", "receipt", false, true, false),          // someone signed in: a person
+      ("iPhone99,10", "sandboxReceipt", true, true, true),    // not a model Apple sells
+    ]
+    for (index, item) in cases.enumerated() {
+      let distribution = ADEAnalyticsDistribution.from(receiptName: item.receipt, fileExists: item.file)
+      let review = ADEAnalyticsReviewContext.from(
+        hardwareMachine: item.hardware, isBetaApp: true, distribution: distribution, hasKnownPerson: item.knownPerson
+      )
+      XCTAssertEqual(review == .appReview, item.isReview, "case \(index)")
+    }
+  }
+
   func testFirstOpenRidesOnTheFirstAppOpenOfANewInstallOnly() throws {
     let (analytics, sink, _) = makeAnalytics()
 
@@ -778,6 +799,109 @@ final class ProductAnalyticsPolicyTests: XCTestCase {
     XCTAssertTrue(detail.contains("machineName"))
     XCTAssertFalse(detail.contains("Ana"))
     XCTAssertFalse(detail.contains("192.168"))
+  }
+
+  func testAppHangFingerprintSiteSeparatesEarlyLaunchHangsWithoutAppFrame() {
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: 0
+      ),
+      "launch_no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: CrashReporting.launchHangWindowSeconds
+      ),
+      "launch_no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: CrashReporting.launchHangWindowSeconds + 1
+      ),
+      "no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: nil
+      ),
+      "no_app_frame"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: "work",
+        isMetricKitHang: false,
+        secondsSinceLaunch: 2
+      ),
+      "screen:work"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: "AccountService.resetMemory",
+        shownScreen: "work",
+        isMetricKitHang: false,
+        secondsSinceLaunch: 2
+      ),
+      "AccountService.resetMemory"
+    )
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: "work",
+        isMetricKitHang: true,
+        secondsSinceLaunch: 2
+      ),
+      "no_app_frame"
+    )
+
+    // Fatal cold-launch hangs arrive on the next launch (nil `hangSnapshotSeconds`):
+    // fall back to Sentry's per-event `context.app.app_start_time` vs `eventTimestamp`.
+    let launchAt = Date(timeIntervalSince1970: 1_798_200_000)
+    let fatalAt4s = launchAt.addingTimeInterval(4.4)
+    let fatalAt25s = launchAt.addingTimeInterval(25.0)
+    let fatalSecondsFromDate = CrashReporting.appHangSecondsSinceLaunch(
+      hangSnapshotSeconds: nil,
+      appContext: ["app_start_time": launchAt],
+      eventTimestamp: fatalAt4s
+    )
+    XCTAssertEqual(fatalSecondsFromDate, 4)
+    XCTAssertEqual(
+      CrashReporting.appHangFingerprintSite(
+        innermostAppFunction: nil,
+        shownScreen: nil,
+        isMetricKitHang: false,
+        secondsSinceLaunch: fatalSecondsFromDate
+      ),
+      "launch_no_app_frame"
+    )
+    let isoString = ISO8601DateFormatter().string(from: launchAt)
+    XCTAssertEqual(
+      CrashReporting.appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: nil,
+        appContext: ["app_start_time": isoString],
+        eventTimestamp: fatalAt25s
+      ),
+      25
+    )
+    XCTAssertNil(
+      CrashReporting.appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: nil,
+        appContext: ["app_start_time": launchAt],
+        eventTimestamp: launchAt.addingTimeInterval(-1)
+      )
+    )
   }
 }
 

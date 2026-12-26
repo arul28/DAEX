@@ -10,7 +10,9 @@ import type { CallerAuthenticationResult } from "./callerToken";
 import { refuseSignedOutMachine } from "./machineGrants";
 import {
   DEVICE_RATE_LIMIT_WINDOW_MS,
+  OTHER_ACCOUNTS_COMPUTER,
   admitApprovalAttempt,
+  approvalOfAccount,
   claimForClerkSignIn,
   clerkOAuthConfig,
   findByUserCode,
@@ -80,6 +82,15 @@ function appLookupRefusal(state: "not_found" | "expired"): Response {
     : json({ error: "not_found" }, { status: 404 });
 }
 
+/** The answer for an account that can't approve this code (`approvalOfAccount`), or null when it can. */
+async function refuseOtherAccount(env: DeviceAuthorizationEnv, userCode: string, callerUserId: string): Promise<Response | null> {
+  const approval = await approvalOfAccount(env, userCode, callerUserId);
+  if (approval === "allowed") return null;
+  return approval === "other_account"
+    ? json({ error: "other_account", error_description: OTHER_ACCOUNTS_COMPUTER }, { status: 403 })
+    : json({ error: "unavailable" }, { status: 503 });
+}
+
 function userCodeRequired(): Response {
   return json({ error: "invalid_request", error_description: "user_code is required" }, { status: 400 });
 }
@@ -111,7 +122,7 @@ export async function handleDeviceAppApprovalRequest(
   if (signedOut) return signedOut;
   const resolved = resolveDeviceRequestOptions(options);
   return request.method === "GET"
-    ? readAppApproval(request, env, resolved)
+    ? readAppApproval(request, caller.userId, env, resolved)
     : approveFromApp(request, caller.userId, env, resolved);
 }
 
@@ -123,6 +134,7 @@ export async function handleDeviceAppApprovalRequest(
  */
 async function readAppApproval(
   request: Request,
+  callerUserId: string,
   env: DeviceAuthorizationEnv,
   options: ResolvedOptions,
 ): Promise<Response> {
@@ -130,6 +142,8 @@ async function readAppApproval(
   if (!userCode) return userCodeRequired();
   const found = await lookUpForApp(env, userCode, options.now());
   if (!found.row) return appLookupRefusal(found.state);
+  const refusal = await refuseOtherAccount(env, userCode, callerUserId);
+  if (refusal) return refusal;
   return json({
     status: found.state,
     // The client-chosen name is shown only while the code can be confirmed.
@@ -161,6 +175,8 @@ async function approveFromApp(
       { status: 429, headers: { "retry-after": String(DEVICE_RATE_LIMIT_WINDOW_MS / 1000) } },
     );
   }
+  const refusal = await refuseOtherAccount(env, userCode, callerUserId);
+  if (refusal) return refusal;
   const link = await mintDeviceApprovalLink(env, {
     userId: callerUserId,
     userCode,

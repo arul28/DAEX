@@ -287,10 +287,14 @@ bash scripts/release-tools/verify-desktop-draft.sh <V>                 # must pr
 gh release edit v<V> --repo arul28/DAEX --draft=false --latest
 ```
 
-Undraft also starts `cloud-template.yml`, which builds the DAEX Cloud computer template from this tag; it changes nothing else and a failure there blocks nothing. Undraft starts `publish-runtime-packages.yml` and `update-brew-tap.yml`. Both
+Undraft also starts `cloud-template.yml`, which builds the DAEX Cloud computer template from this tag; it changes nothing else and a failure there blocks nothing. Undraft also starts `release-sync-rings.yml`, which runs `rollout-rings.mjs sync-auto-ring stable default <V>` (moves Stable's `default` only if a pin is marked auto; who gets fast layers is `policy --track stable --layer-percent N`, 0 by default) and never fails the release. Undraft starts `publish-runtime-packages.yml` and `update-brew-tap.yml`. Both
 must succeed. npm can take ~10 minutes to show new versions after a successful
 publish; the run log's `+ @daex-dev/runtime@<V>` lines are the proof. Done when
 `npm view @daex-dev/runtime@<V> version` answers `<V>`.
+
+A web or server feature that needs a newer cloud computer stays off until this
+release's template is live for Stable: a merge puts the web app and the server
+live at once, a new cloud computer still runs the last release.
 
 DAEX Cloud Macs update themselves at each start from their channel's feed (stable
 for a stable release, the Beta feed for a beta). Rebuilding the channel's Mac
@@ -352,6 +356,7 @@ One short block:
 | `verify-desktop-draft.sh` fails | Keep the draft private. reference.md → "Draft release verification". |
 | npm publish run fails | Rerun `publish-runtime-packages.yml` for the same tag; it skips what already landed. |
 | `ios-testflight.sh` fails or is killed | Rerun the same command. It reuses the IPA and skips the upload if App Store Connect has the build. |
+| "needs too much main-thread stack" | `scripts/ci/ios-main-stack.sh` stops both TestFlight scripts before the archive: its log names each screen. "uses N KB": that screen would crash phones; split its largest view (docs/features/sync-and-multi-device/ios-companion.md, "Main-thread stack") and never raise the limit to get a build out. "gave no steady reading": the app crashed, froze or did not start on the simulator; run the check for that screen on a Mac, and rerun the job when it passes there. |
 | "iOS TestFlight failed" issue open | Read the run's step log; it names the stage. Signing errors: "reached the maximum number of certificates" means `IOS_SIGNING_P12_BASE64` is missing, so runners made "Created via API" development certificates until the team's limit filled; revoke those and restore the secret. "has no Apple Development identity" or a p12 import error means the stored p12 or `IOS_SIGNING_P12_PASSWORD` is wrong or the CI certificate expired: renew it and set both secrets. The export's cloud-managed distribution certificate needs an Admin-role API key. See docs/plans/beta-track.md, "iOS TestFlight from CI". Rerun with `gh workflow run ios-testflight.yml -f git_ref=<beta sha> -f force=true`. It never blocks a desktop release. |
 | Signing fails with "Authentication failed" and no profiles for a new bundle ID, while the normal app signs | Cloud signing cannot register a new App Group. The owner creates it on developer.apple.com (Identifiers → App Groups) and ticks it on every app ID that uses it, then rerun. DAEX Beta needed this for `group.com.ade.ios.beta`. |
 | App Clip / signing error in the archive | Fix the signing; never drop a target. reference.md → Phase 5. |

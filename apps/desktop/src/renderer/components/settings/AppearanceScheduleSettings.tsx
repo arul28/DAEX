@@ -33,7 +33,7 @@ import {
 } from "../../theme/appearanceSchedule";
 import { BUNDLED_SCENES, findBundledScene } from "../../scene/sceneLibrary";
 import { useUserScenes } from "../../scene/useScene";
-import { SettingsToggle } from "./primitives";
+import { ModernRow, ModernRows, SettingsToggle } from "./primitives";
 import { Banner } from "../ui/notice";
 import { MiniChrome, SANS_FONT_LABELS, UserSceneThumb, gradientSceneBackground } from "./appearanceArt";
 import { BRAND } from "../../../shared/brand";
@@ -49,13 +49,30 @@ import { BRAND } from "../../../shared/brand";
 const DAY_PART_ICON = { Morning: SunHorizon, Day: Sun, Evening: MoonStars, Night: Moon } as const;
 
 /** The time, ticking at each new minute: slot starts fall on whole minutes. */
-function useNow(): number {
+function useNow(enabled = true): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setTimeout(() => setNow(Date.now()), 60_000 - (now % 60_000) + 50);
+    if (!enabled) return undefined;
+    const current = Date.now();
+    if (Math.floor(current / 60_000) !== Math.floor(now / 60_000)) {
+      setNow(current);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setNow(Date.now()), 60_000 - (current % 60_000) + 50);
     return () => window.clearTimeout(timer);
-  }, [now]);
+  }, [enabled, now]);
   return now;
+}
+
+/** Closed-line value for Appearance › More › Schedule. */
+export function useAppearanceScheduleSummary(): string {
+  const schedule = useSyncExternalStore(subscribeAppearanceSchedule, readAppearanceSchedule);
+  const now = useNow(schedule.enabled);
+  if (!schedule.enabled) return "Off";
+  const active = activeSlotAt(schedule.slots, now);
+  if (!active) return "No times yet";
+  if (schedule.slots.length === 1) return `${slotLabel(active.slot)}, all day`;
+  return `${slotLabel(active.slot)} until ${formatSlotClock(active.next.start)}`;
 }
 
 function minutesOfDay(at: number): number {
@@ -162,17 +179,17 @@ export function AppearanceScheduleSettings() {
 
   return (
     <div className="ade-ap-sched">
-      <div className="ade-ap-rowcard">
-        <div>
-          <div className="ade-ap-rowtitle">Switch looks by time of day</div>
-          <div className="ade-ap-rowhint">
-            {enabled
+      <ModernRows>
+        <ModernRow
+          title="Switch looks by time of day"
+          hint={
+            enabled
               ? "A change you make by hand holds until the next time below."
-              : "Starts with light from 08:00 and dark from 20:00. Change both after."}
-          </div>
-        </div>
-        <SettingsToggle label="Switch looks by time of day" checked={enabled} onChange={setEnabled} />
-      </div>
+              : "Starts with light from 08:00 and dark from 20:00. Change both after."
+          }
+          control={<SettingsToggle label="Switch looks by time of day" checked={enabled} onChange={setEnabled} />}
+        />
+      </ModernRows>
 
       {enabled ? (
         <>
@@ -249,7 +266,8 @@ export function AppearanceScheduleSettings() {
           <div className="ade-ap-sched-foot">
             <button
               type="button"
-              className="ade-ap-chipbtn"
+              className="ade-modern-btn"
+              data-size="sm"
               onClick={addSlot}
               disabled={slots.length >= MAX_SCHEDULE_SLOTS}
               title={slots.length >= MAX_SCHEDULE_SLOTS ? `Up to ${MAX_SCHEDULE_SLOTS} times` : "Add a time that switches to the look on screen now"}
@@ -471,7 +489,7 @@ function SlotCard({
         </div>
         <div className="ade-ap-sched-time">
           <label className="ade-ap-sched-time-field" data-clash={clash || undefined}>
-            <span className="kit-eyebrow">From</span>
+            <span className="ade-ap-field-label">From</span>
             <input
               type="time"
               value={draft}
@@ -506,7 +524,8 @@ function SlotCard({
       <div className="ade-ap-sched-actions">
         <button
           type="button"
-          className="ade-ap-chipbtn" data-size="sm"
+          className="ade-modern-btn"
+          data-size="sm"
           onClick={(event) => {
             event.stopPropagation();
             onSave();
@@ -518,7 +537,8 @@ function SlotCard({
         </button>
         <button
           type="button"
-          className="ade-ap-chipbtn" data-size="sm"
+          className="ade-modern-btn"
+          data-size="sm"
           onClick={(event) => {
             event.stopPropagation();
             onShow();

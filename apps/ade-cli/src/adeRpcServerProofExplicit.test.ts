@@ -1167,4 +1167,73 @@ describe("proof dedupe, scratch separation, and unfiled Apple recordings", () =>
     await expect(desktopRec.stopRecording({ laneId: "lane-1", chatSessionId: "chat-1" })).rejects.toThrow("not recording");
     desktopRec.clear();
   });
+
+  it("enforces preview_scene --out containment (UNC, symlink, secrets, other lane) and --no-cache", async () => {
+    const fixture = createRuntime();
+    const { runtime } = fixture;
+    const laneA = path.join(projectRoot, ".ade", "worktrees", "lane-1");
+    const laneB = path.join(projectRoot, ".ade", "worktrees", "lane-2");
+    const outsideDir = path.dirname(fs.realpathSync(os.tmpdir()));
+    fs.mkdirSync(laneA, { recursive: true });
+    fs.mkdirSync(laneB, { recursive: true });
+    fs.mkdirSync(path.join(projectRoot, ".ade", "secrets"), { recursive: true });
+    fs.writeFileSync(path.join(laneA, "real.png"), "old");
+    let hasSymlinks = false;
+    try {
+      fs.symlinkSync(outsideDir, path.join(laneA, "escape-link"), "dir");
+      fs.symlinkSync(path.join(laneA, "real.png"), path.join(laneA, "leaf-link.png"));
+      hasSymlinks = true;
+    } catch {
+      // Symlinks may require elevated privileges on some Windows setups.
+    }
+    const render = vi.fn(async () => ({
+      screenshotBase64: Buffer.from("fake-png-bytes").toString("base64"),
+      problems: [],
+      width: 720,
+      height: 400,
+    }));
+    runtime.paths.worktreesDir = path.join(projectRoot, ".ade", "worktrees");
+    runtime.getScenePreviewer = () => ({ render });
+    runtime.laneService.list = vi.fn(async () => [
+      { id: "lane-1", laneType: "worktree", worktreePath: laneA, attachedRootPath: null },
+      { id: "lane-2", laneType: "worktree", worktreePath: laneB, attachedRootPath: null },
+    ]);
+    runtime.laneService.getLaneWorktreePath = (id: string) => (
+      id === "lane-1" ? laneA : id === "lane-2" ? laneB : null
+    );
+    const handler = createAdeRpcRequestHandler({ runtime, serverVersion: "test" });
+    await handler({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "ade/initialize",
+      params: { identity: { callerId: "chat-1", role: "agent", chatSessionId: "chat-1" } },
+    });
+
+    const refusedPaths = [
+      "\\\\attacker.invalid\\share\\scene.png",
+      "//attacker.invalid/share/scene.png",
+      path.join(laneB, "stolen.png"),
+      path.join(projectRoot, ".ade", "secrets", "scene.png"),
+      path.join(laneA, ".git", "scene.png"),
+      path.join(outsideDir, "ade-scene-escape.png"),
+      ...(hasSymlinks
+        ? [path.join(laneA, "escape-link", "out.png"), path.join(laneA, "leaf-link.png")]
+        : []),
+    ];
+    for (const outPath of refusedPaths) {
+      const res = await callTool(handler, "preview_scene", { source: "<div>hi</div>", outPath });
+      expect(res.isError, `expected refusal for ${outPath}`).toBe(true);
+    }
+    expect(render).not.toHaveBeenCalled();
+
+    const validOut = path.join(laneA, "previews", "chart.png");
+    const okOut = await callTool(handler, "preview_scene", { source: "<div>hi</div>", outPath: validOut });
+    expect(okOut.isError).toBeUndefined();
+    expect(okOut.structuredContent?.ok).toBe(true);
+    expect(fs.readFileSync(validOut, "utf8")).toBe("fake-png-bytes");
+
+    const okNoCache = await callTool(handler, "preview_scene", { source: "<div>hi</div>", noCache: true });
+    expect(okNoCache.isError).toBeUndefined();
+    expect(okNoCache.structuredContent).toMatchObject({ ok: true, screenshotPath: null });
+  });
 });

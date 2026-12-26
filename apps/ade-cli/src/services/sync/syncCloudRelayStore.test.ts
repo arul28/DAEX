@@ -25,6 +25,9 @@ async function storeInNewProcess(
   return fresh.createSyncCloudRelayStore(args);
 }
 
+/** A process that runs and is not this one: a lock under this process's own id is one it does not hold. */
+const livePeerPid = process.ppid;
+
 describe("syncCloudRelayStore", () => {
   let dir: string;
   let filePath: string;
@@ -425,17 +428,20 @@ describe("syncCloudRelayStore", () => {
     const lockPath = `${filePath}.rotate.lock`;
     const liveOwner = {
       version: 1,
-      pid: process.pid,
+      pid: livePeerPid,
       token: "live-owner-token".padEnd(32, "0"),
-      createdAt: "2020-01-01T00:00:00.000Z",
+      createdAt: new Date(Date.now() - 1_000).toISOString(),
     };
-    fs.writeFileSync(lockPath, `${JSON.stringify(liveOwner)}\n`, { flag: "wx", mode: 0o600 });
+    // A holder keeps its lock open, which is what tells on Windows.
+    const fd = fs.openSync(lockPath, "wx", 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(liveOwner)}\n`);
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(lockPath, old, old);
 
     expect(store.rotateMachineIdentity(first.machineKey).config).toEqual(first);
     expect(JSON.parse(fs.readFileSync(lockPath, "utf8"))).toEqual(liveOwner);
     expect(createSyncCloudRelayStore({ filePath }).getConfig()).toEqual(first);
+    fs.closeSync(fd);
   });
 
   it("serves a .bak-recovered identity while another process owns the lock", async () => {
@@ -445,7 +451,7 @@ describe("syncCloudRelayStore", () => {
     const lockPath = `${filePath}.rotate.lock`;
     fs.writeFileSync(lockPath, `${JSON.stringify({
       version: 1,
-      pid: process.pid,
+      pid: livePeerPid,
       token: "live-recovery-owner".padEnd(32, "0"),
       createdAt: new Date().toISOString(),
     })}\n`, { flag: "wx", mode: 0o600 });
@@ -472,7 +478,7 @@ describe("syncCloudRelayStore", () => {
     const lockPath = `${filePath}.rotate.lock`;
     fs.writeFileSync(lockPath, `${JSON.stringify({
       version: 1,
-      pid: process.pid,
+      pid: livePeerPid,
       token: "live-mint-owner".padEnd(32, "0"),
       createdAt: new Date().toISOString(),
     })}\n`, { flag: "wx", mode: 0o600 });
@@ -488,7 +494,7 @@ describe("syncCloudRelayStore", () => {
     const lockPath = `${filePath}.rotate.lock`;
     fs.writeFileSync(lockPath, `${JSON.stringify({
       version: 1,
-      pid: process.pid,
+      pid: livePeerPid,
       token: "live-config-owner".padEnd(32, "0"),
       createdAt: new Date().toISOString(),
     })}\n`, { flag: "wx", mode: 0o600 });

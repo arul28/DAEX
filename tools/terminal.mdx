@@ -1,0 +1,68 @@
+---
+title: "Terminal"
+description: "Run commands in your lane, run what an agent suggests, and let an agent watch a command for you."
+icon: "terminal"
+---
+
+A terminal is a window where you type commands, like `npm test` or `git status`. In DAEX every terminal belongs to a lane, so it starts in that lane's folder. DAEX keeps each one in your Work list, so you can come back to its output later.
+
+## Open a terminal
+
+![The Terminal tool in the Tools pane running a git log command](/media/current/terminal-tool.jpg)
+
+<Steps>
+  <Step title="Open a chat">
+    Go to **Work** and open a chat in the lane you want.
+  </Step>
+  <Step title="Open the Tools pane">
+    Click **Open Tools pane** at the top right, then choose **Terminal**.
+  </Step>
+  <Step title="Type a command">
+    Click in the terminal and type. Click **New shell** (the **+**) for another one beside it.
+  </Step>
+</Steps>
+
+To change which shell new terminals use (for example PowerShell or Git Bash on Windows), go to **Settings > Advanced > Default terminal shell**.
+
+## Run a command an agent wrote
+
+Shell code blocks in a reply have a **Run** button next to **Copy**.
+
+<Steps>
+  <Step title="Click Run">
+    DAEX asks **Run this command?** and shows the command, the computer, the folder and the shell.
+  </Step>
+  <Step title="Read it, then click Run">
+    The agent wrote it. Read it first. It runs in a new terminal in the chat's lane.
+  </Step>
+  <Step title="Send the result back">
+    When it finishes, click **Send output to the agent**. Nothing goes back to the agent until you click.
+  </Step>
+</Steps>
+
+## Let an agent watch a command
+
+Agents can watch a terminal. When it prints something new and goes quiet for a few seconds, DAEX wakes the agent.
+
+```text
+Start the dev server and tell me if it prints an error.
+```
+
+To see what is being watched, click **Open chat progress** (the tree icon at the top right of the chat) and look under **Watching**. Click **Stop** next to a watch to end it.
+
+## Use a coding CLI in a terminal
+
+On the new-chat screen, click **CLI** instead of **Chat**. The agent's own command-line app opens in a terminal that DAEX tracks. When it ends, you can resume it or send a follow-up.
+
+## Terminals on other computers
+
+If a chat runs on another computer or on DAEX Cloud, its commands run there. The **Run this command?** box names that computer. See [Other computers](/devices/other-computers).
+
+<CardGroup cols={2}>
+  <Card title="Chats" icon="comments" href="/basics/chats">
+    How chats, CLI sessions and subagents fit together.
+  </Card>
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    Why every terminal starts in a lane.
+  </Card>
+</CardGroup>

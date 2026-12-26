@@ -104,6 +104,30 @@ async function keepFinderStore(mount) {
   verifyDmgDSStore(await fs.readFile(storePath));
 }
 
+async function isMounted(mount) {
+  const [root, parent] = await Promise.all([
+    fs.stat(mount).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    }),
+    fs.stat(path.dirname(mount)),
+  ]);
+  return root !== null && root.dev !== parent.dev;
+}
+
+/**
+ * An eject that answers "Resource busy" can still finish a moment later. The
+ * next try then fails with "No such file or directory", so a failed eject
+ * counts only while the volume is still there.
+ */
+async function detach(mount, ...flags) {
+  try {
+    await run("hdiutil", ["detach", ...flags, mount]);
+  } catch (error) {
+    if (await isMounted(mount)) throw error;
+  }
+}
+
 async function markVolumeIcon(image) {
   // -srcfolder drops the staging directory's custom-icon bit. Set it on the
   // actual volume without showing it to Finder. Never recursively remove a
@@ -120,11 +144,10 @@ async function markVolumeIcon(image) {
     await keepFinderStore(mount);
   } finally {
     // An attach can fail after mounting. Only eject our own private path.
-    const [root, parent] = await Promise.all([fs.stat(mount), fs.stat(path.dirname(mount))]);
-    if (root.dev !== parent.dev) {
-      await retryTransient("detach DMG", () => run("hdiutil", ["detach", mount]), {
+    if (await isMounted(mount)) {
+      await retryTransient("detach DMG", () => detach(mount), {
         attempts: 4, delayMs: 1_000, isTransient: /busy|in use|couldn't be unmounted/i,
-      }).catch(() => run("hdiutil", ["detach", "-force", mount]));
+      }).catch(() => detach(mount, "-force"));
     }
     await fs.rmdir(mount).catch((error) => {
       if (error.code !== "ENOENT") throw error;

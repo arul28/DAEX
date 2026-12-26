@@ -426,9 +426,10 @@ describe("cloneRepository", () => {
     expect(cloneCall).toBeDefined();
     const args = cloneCall?.[0] as string[];
     const expectedBasic = Buffer.from("x-access-token:ghp_secret_token", "utf8").toString("base64");
+    const winLongPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
     // The header reaches git for this one command through its config environment,
     // never as `clone -c`, which would save the token in the new .git/config.
-    expect(args).toEqual(["clone", "--", "https://github.com/octocat/Hello-World", path.join(parentDir, "Hello-World")]);
+    expect(args).toEqual(["clone", ...winLongPaths, "--", "https://github.com/octocat/Hello-World", path.join(parentDir, "Hello-World")]);
     expect(cloneCall?.[1]?.env).toMatchObject({
       GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
@@ -457,7 +458,8 @@ describe("cloneRepository", () => {
     });
 
     const cloneCall = runGitMock.mock.calls.find((c) => (c[0] as string[])[0] === "clone");
-    expect(cloneCall?.[0]).toEqual(["clone", "--", "https://github.com/octocat/Hello-World", path.join(parentDir, "Hello-World")]);
+    const winLongPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+    expect(cloneCall?.[0]).toEqual(["clone", ...winLongPaths, "--", "https://github.com/octocat/Hello-World", path.join(parentDir, "Hello-World")]);
     expect(cloneCall?.[1]?.env).toMatchObject({
       GIT_CONFIG_COUNT: "2",
       GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
@@ -486,8 +488,10 @@ describe("cloneRepository", () => {
 
     const cloneCall = runGitMock.mock.calls.find((c) => (c[0] as string[])[0] === "clone");
     const args = cloneCall?.[0] as string[];
+    const winLongPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
     expect(args).toEqual([
       "clone",
+      ...winLongPaths,
       "--",
       "https://github.com/octocat/Hello-World",
       path.join(parentDir, "Hello-World"),
@@ -526,9 +530,10 @@ describe("cloneArgsFor", () => {
     ["a cloud computer that did not ask", false, "/opt/ade/bin/ade", false],
     ["a cloud computer's first setup", true, "/opt/ade/bin/ade", true],
   ])("%s: partial=%s", (_label, partialClone, credentialLauncher, partial) => {
+    const winLongPaths = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
     const args = cloneArgsFor({ url: "https://github.com/o/r.git", rootPath: "/p/r", partialClone, credentialLauncher });
     // The cloud clone is the default branch alone with no checkout: the lane's worktree is its one checkout.
-    expect(args).toEqual(["clone", ...(partial ? ["--filter=blob:none", "--single-branch", "--no-tags", "--no-checkout"] : []), "--", "https://github.com/o/r.git", "/p/r"]);
+    expect(args).toEqual(["clone", ...winLongPaths, ...(partial ? ["--filter=blob:none", "--single-branch", "--no-tags", "--no-checkout"] : []), "--", "https://github.com/o/r.git", "/p/r"]);
   });
 });
 

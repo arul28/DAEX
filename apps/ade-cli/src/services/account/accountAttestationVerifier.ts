@@ -1,32 +1,38 @@
-import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import type { createRemoteJWKSet as CreateRemoteJWKSetFn, JWTPayload } from "jose";
 import type { AccountAttestationConfig } from "./sharedAccountAuthService";
 
 type JoseModule = typeof import("jose");
 
+/**
+ * Keep Clerk's JWKS cached across long idle/sleep periods (6 hours instead of
+ * `jose`'s 10-minute default). Unknown `kid` headers still trigger an on-demand
+ * reload past `JWKS_COOLDOWN_MS`, so key rotations are picked up promptly.
+ */
+const JWKS_CACHE_MAX_AGE_MS = 6 * 60 * 60_000;
+const JWKS_COOLDOWN_MS = 30_000;
+
+/**
+ * Bounded LRU of already-verified `relayAccountToken` proofs keyed by a SHA-256
+ * digest of `(token, issuer, jwksUrl, oauthClientId)`. Avoids repeating RSA
+ * verification (and any JWKS check) across rapid reconnects / re-auths while
+ * never retaining raw JWT strings in memory.
+ */
+const MAX_VERIFIED_TOKEN_CACHE = 64;
+type CachedVerifiedToken = { userId: string; expiresAtMs: number };
+const verifiedTokenCache = new Map<string, CachedVerifiedToken>();
+
 let joseModulePromise: Promise<JoseModule> | null = null;
-function isModuleNotFoundError(error: unknown): boolean {
-  const code = (error as { code?: unknown } | null)?.code;
-  return code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND";
-}
 
 function loadJose(): Promise<JoseModule> {
   if (!joseModulePromise) {
-    joseModulePromise = import("jose")
-      .catch((error) => {
-        // Packaged Electron (`app.asar/node_modules`) and standalone Node SEA
-        // resolve external dependencies through `NODE_PATH` and CJS `require`,
-        // which ESM `import()` ignores. Fall back to `createRequire` so
-        // `NODE_PATH`, `app.asar`, and SEA patches all apply.
-        if (!isModuleNotFoundError(error)) throw error;
-        const req = createRequire(typeof __filename === "string" ? __filename : fileURLToPath(import.meta.url));
-        return req("jose") as JoseModule;
-      })
-      .catch((error) => {
-        joseModulePromise = null;
-        throw error;
-      });
+    // `jose` is bundled via tsup `noExternal` so this dynamic import resolves
+    // in-memory without touching `node_modules` (avoiding ADE-BRAIN-9J cold
+    // ESM-resolution freezes) while keeping initialization lazy.
+    joseModulePromise = import("jose").catch((error) => {
+      joseModulePromise = null;
+      throw error;
+    });
   }
   return joseModulePromise;
 }
@@ -94,9 +100,68 @@ function getRemoteJwks(
   const cacheKey = url.toString();
   const cached = remoteJwksByUrl.get(cacheKey);
   if (cached) return cached;
-  const jwks = createRemoteJWKSet(url);
+  const jwks = createRemoteJWKSet(url, {
+    cacheMaxAge: JWKS_CACHE_MAX_AGE_MS,
+    cooldownDuration: JWKS_COOLDOWN_MS,
+  });
   remoteJwksByUrl.set(cacheKey, jwks);
   return jwks;
+}
+
+function tokenCacheKey(token: string, issuer: string, jwksUrl: string, oauthClientId: string): string {
+  return createHash("sha256")
+    .update(token)
+    .update("\0")
+    .update(issuer)
+    .update("\0")
+    .update(jwksUrl)
+    .update("\0")
+    .update(oauthClientId)
+    .digest("base64url");
+}
+
+function readCachedVerifiedToken(key: string): CachedVerifiedToken | null {
+  const cached = verifiedTokenCache.get(key);
+  if (!cached) return null;
+  if (Date.now() >= cached.expiresAtMs) {
+    verifiedTokenCache.delete(key);
+    return null;
+  }
+  // Refresh LRU order.
+  verifiedTokenCache.delete(key);
+  verifiedTokenCache.set(key, cached);
+  return cached;
+}
+
+function writeCachedVerifiedToken(key: string, entry: CachedVerifiedToken): void {
+  if (Date.now() >= entry.expiresAtMs) return;
+  verifiedTokenCache.delete(key);
+  if (verifiedTokenCache.size >= MAX_VERIFIED_TOKEN_CACHE) {
+    const oldest = verifiedTokenCache.keys().next().value;
+    if (oldest !== undefined) verifiedTokenCache.delete(oldest);
+  }
+  verifiedTokenCache.set(key, entry);
+}
+
+/**
+ * Eagerly loads `jose` and warms the Clerk JWKS cache so the first incoming
+ * `hello` after brain startup or cloud container wake does not pay a
+ * synchronous HTTPS fetch to Clerk on the connect critical path. Never throws.
+ */
+export async function prewarmClerkAccountAttestationJwks(
+  config: Pick<AccountAttestationConfig, "jwksUrl"> | null | undefined,
+): Promise<void> {
+  const jwksUrl = config?.jwksUrl?.trim() ?? "";
+  if (!jwksUrl) return;
+  try {
+    const { createRemoteJWKSet } = await loadJose();
+    const jwks = getRemoteJwks(jwksUrl, createRemoteJWKSet);
+    if (!jwks.fresh && !jwks.reloading) {
+      await jwks.reload();
+    }
+  } catch {
+    // Best-effort warmup; `verifyClerkAccountAttestation` retries on demand.
+  }
 }
 
 function audienceIncludes(audience: JWTPayload["aud"], expected: string): boolean {
@@ -132,6 +197,22 @@ export async function verifyClerkAccountAttestation(args: {
     throw new AccountAttestationError("configuration_error", "Clerk account attestation is not configured");
   }
 
+  const cacheKey = tokenCacheKey(token, issuer, jwksUrl, oauthClientId);
+  const cached = readCachedVerifiedToken(cacheKey);
+  if (cached) {
+    if (cached.userId !== expectedUserId) {
+      throw new AccountAttestationError(
+        "account_mismatch",
+        "Account attestation subject does not match this machine owner",
+      );
+    }
+    return Object.freeze({
+      userId: cached.userId,
+      expiresAtMs: cached.expiresAtMs,
+      [VERIFIED_ACCOUNT_ATTESTATION]: true as const,
+    });
+  }
+
   let jose: JoseModule;
   try {
     jose = await loadJose();
@@ -156,18 +237,20 @@ export async function verifyClerkAccountAttestation(args: {
   }
   const subject = typeof payload.sub === "string" ? payload.sub.trim() : "";
   if (!subject) throw new AccountAttestationError("invalid_token", "Account attestation subject is required");
+  if (!isAllowedCallerToken(payload, oauthClientId)) {
+    throw new AccountAttestationError("invalid_token", "Account attestation audience is not allowed");
+  }
+  const expiresAtMs = payload.exp! * 1_000;
+  writeCachedVerifiedToken(cacheKey, { userId: subject, expiresAtMs });
   if (subject !== expectedUserId) {
     throw new AccountAttestationError(
       "account_mismatch",
       "Account attestation subject does not match this machine owner",
     );
   }
-  if (!isAllowedCallerToken(payload, oauthClientId)) {
-    throw new AccountAttestationError("invalid_token", "Account attestation audience is not allowed");
-  }
   return Object.freeze({
     userId: subject,
-    expiresAtMs: payload.exp! * 1_000,
+    expiresAtMs,
     [VERIFIED_ACCOUNT_ATTESTATION]: true as const,
   });
 }

@@ -40,8 +40,14 @@ struct AppControlCard: View {
     // publisher a drop and reconnect under an open menu could coalesce
     // into no change, and the stream would not restart.
     .onReceive(syncService.$connectionState.removeDuplicates().receive(on: DispatchQueue.main)) { _ in updateLiveLifecycle() }
+    .onChange(of: syncService.isLaneMachineConnected(laneId: laneId)) { _, _ in updateLiveLifecycle() }
     .onChange(of: isLiveCapable) { _, _ in updateLiveLifecycle() }
     .onChange(of: viewerPresented) { _, _ in updateLiveLifecycle() }
+    .dropsHeldPicture(using: syncService) {
+      guard liveSession?.phase == .paused else { return }
+      stopLiveSession()
+      updateLiveLifecycle()
+    }
     .onChange(of: refreshTick) { _, _ in retryEndedSessionIfNeeded() }
     .fullScreenCover(isPresented: $viewerPresented) {
       AppControlViewer(laneId: laneId, initialState: appControl)
@@ -76,8 +82,12 @@ struct AppControlCard: View {
 
   @ViewBuilder
   private var stage: some View {
-    if !viewerPresented, let liveSession {
-      AppControlLivePicture(session: liveSession, live: appControlIsLive(appControl))
+    if let liveSession {
+      AppControlLivePicture(
+        session: liveSession,
+        live: appControlIsLive(appControl),
+        offline: !syncService.laneMachineShowsLive(laneId: laneId)
+      )
         .onTapGesture {
           ADEHaptics.light()
           viewerPresented = true
@@ -89,7 +99,7 @@ struct AppControlCard: View {
 
   /// Same dark slot the macOS card draws when it has no picture.
   private var placeholder: some View {
-    let canWatch = syncService.supportsAppControlStream
+    let canWatch = syncService.supportsAppControlStream(laneId: laneId)
     let caption = viewerPresented
       ? "Watching full screen"
       : canWatch ? "Tap to watch" : "Live view isn't available from this machine."
@@ -131,7 +141,7 @@ struct AppControlCard: View {
 
   @ViewBuilder
   private var watchButton: some View {
-    if syncService.supportsAppControlStream {
+    if syncService.supportsAppControlStream(laneId: laneId) {
       Button {
         ADEHaptics.light()
         viewerPresented = true
@@ -152,28 +162,36 @@ struct AppControlCard: View {
   // MARK: Live lifecycle
 
   private var isLiveCapable: Bool {
-    syncService.supportsAppControlStream && appControl != nil
+    syncService.supportsAppControlStream(laneId: laneId) && appControl != nil
   }
 
+  /// Control Center only covers the app, so the picture keeps running under it.
+  private var canStream: Bool {
+    scenePhase != .background && syncService.isLaneMachineConnected(laneId: laneId)
+  }
+
+  /// A trip to the background, a dropped connection and the open viewer pause
+  /// the card: its last picture stays, marked as not live.
   private func updateLiveLifecycle() {
-    let shouldRun = isLiveCapable
-      && !viewerPresented
-      && scenePhase == .active
-      && syncService.connectionState == .connected
-    if shouldRun {
-      startLiveSessionIfNeeded()
-    } else {
+    // What the computer can do is known only while it is connected.
+    guard appControl != nil, !canStream || syncService.supportsAppControlStream(laneId: laneId) else {
       stopLiveSession()
+      return
     }
+    guard canStream, !viewerPresented else {
+      if let session = liveSession, session.hasFrame { session.pause(using: syncService) } else { stopLiveSession() }
+      return
+    }
+    startLiveSessionIfNeeded()
   }
 
   private func startLiveSessionIfNeeded() {
-    guard liveSession == nil else { return }
-    let session = mountAppControlLiveSession(
-      laneId: laneId,
-      subscriptionId: workLiveStreamSubscriptionId(deviceId: syncService.deviceId, kind: "app-control", laneId: laneId),
-      using: syncService
-    )
+    if let session = liveSession {
+      guard session.phase == .paused else { return }
+      Task { await session.start(using: syncService) }
+      return
+    }
+    let session = AppControlLiveSession(laneId: laneId)
     liveSession = session
     Task { await session.start(using: syncService) }
   }
@@ -192,8 +210,7 @@ struct AppControlCard: View {
     case .ended, .failed: break
     default: return
     }
-    guard isLiveCapable, !viewerPresented, scenePhase == .active,
-          syncService.connectionState == .connected else { return }
+    guard isLiveCapable, !viewerPresented, canStream else { return }
     Task { await session.start(using: syncService) }
   }
 }

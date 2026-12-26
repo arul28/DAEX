@@ -1,6 +1,7 @@
 import { connectGithubForCloud } from "../../lib/githubConnect";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MutableRefObject } from "react";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { captureError } from "../../../shared/sentry/capture";
 import {
   CLOUD_CONNECT_GITHUB_TITLE,
@@ -14,7 +15,7 @@ import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, githubRepoOf } from "
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import type { AgentChatFileRef, AgentChatProvider, ChatLaunchChatArgs, ChatLaunchLaneConfig, OpenProjectBinding } from "../../../shared/types";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
-import { cloudTierHoursAt, cloudTiers, cloudTierUsesHours, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudOfferedSize, cloudSizeShortLabel, cloudTierHoursAt, cloudTiers, cloudTierUsesHours, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudTierRateNowMilli } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { openCloudComputerLimitCard } from "../cloudLane/CloudComputerLimitCard";
@@ -71,6 +72,8 @@ export type AdeCloudTrayNotice = {
   /** One short line for a narrow prompt box, so the label never wraps there. */
   short: string;
   actions: AdeCloudTrayAction[];
+  /** The read this answer waits for is still running: a prompt handed over from Home waits for it too. */
+  checking?: boolean;
   /**
    * The free plan's GitHub rule is why the hours are 0 (not hours spent):
    * the tray shows the hold, with "Add a card (no charge)" or "Connect
@@ -173,7 +176,7 @@ export function cloudGithubAccessNotice(block: CloudGithubAccessBlock): AdeCloud
  */
 export function adeCloudAccountBlock(
   account: CloudAccountState | null,
-  options: { newLane: boolean; sizeId?: string | null; personMessage?: boolean; os?: CloudComputerOs | null },
+  options: { newLane: boolean; sizeId?: string | null; personMessage?: boolean; os?: CloudComputerOs | null; upstream?: boolean },
 ): AdeCloudTrayNotice | null {
   // One wording with `cloud.status` and the launch's early refusal.
   const block = cloudLaneStartBlock(account, options);
@@ -307,23 +310,22 @@ export function useAdeCloudDraft({
     [accountProjects, computers, origin],
   );
 
-  const tiers = useMemo<CloudTier[]>(() => cloudTiers(cloudCatalogOf(account)), [account]);
+  const catalog = useMemo(() => cloudCatalogOf(account), [account]);
+  const tiers = useMemo<CloudTier[]>(() => cloudTiers(catalog), [catalog]);
   const defaultTier = useRootAppStore((state) => state.cloudDefaultTier);
   // The person's size pick in this draft, or null while nobody picked one here.
-  const [pickedTier, setPickedTier] = useState<CloudTierId | null>(null);
-  const savedTierId: CloudTierId = (tiers.some((tier) => tier.id === defaultTier) ? defaultTier : null)
-    ?? tiers[0]?.id
-    ?? defaultTier;
+  const [pickedTier, setPickedTier] = useState<CloudSizeId | null>(null);
+  const savedTierId: CloudSizeId = cloudOfferedSize(catalog, defaultTier)?.id ?? tiers[0]?.id ?? defaultTier;
   // The draft's own pick wins (a person's, or a saved draft's coming back); else the saved size.
   // Outside batch work a person's pick is also the saved size, like Linux or Mac (a synced
   // account setting), so a draft with no pick of its own starts on the size picked last.
-  const tierId: CloudTierId = pickedTier && tiers.some((tier) => tier.id === pickedTier) ? pickedTier : savedTierId;
-  const chooseTier = useCallback((next: CloudTierId) => {
+  const tierId: CloudSizeId = pickedTier && tiers.some((tier) => tier.id === pickedTier) ? pickedTier : savedTierId;
+  const chooseTier = useCallback((next: CloudSizeId) => {
     setPickedTier(next);
     if (savedOs) pickCloudDefaultTier(next);
   }, [savedOs]);
   // A saved draft's pick coming back: marks the size as picked, never writes the saved size.
-  const restoreTier = useCallback((next: CloudTierId) => setPickedTier(next), []);
+  const restoreTier = useCallback((next: CloudSizeId) => setPickedTier(next), []);
   const resetTier = useCallback(() => setPickedTier(null), []);
   // Linux or a DAEX Cloud Mac: offered only while the catalog has `mac`.
   const macOffer = useMemo(() => cloudMacOfferOf(account), [account]);
@@ -356,13 +358,14 @@ export function useAdeCloudDraft({
     }
     const tier = tiers.find((entry) => entry.id === tierId) ?? null;
     if (!account || !tier) return null;
+    const label = cloudSizeShortLabel(tier);
     // Small never uses hours: it stays unlimited, also at 0 hours left (`cloudTierHoursAt` says so).
-    if (!cloudTierUsesHours(tier)) return `${tier.label} · ${cloudTierHoursAt(tier, 0).toLowerCase()}`;
+    if (!cloudTierUsesHours(tier)) return `${label} · ${cloudTierHoursAt(tier, 0).toLowerCase()}`;
     // Pricing v3: free with ads on here (Free's Small), whatever credits are left.
-    if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${tier.label} · free with ads`;
-    if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${tier.label} · no ${words.noun} left`;
+    if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${label} · free with ads`;
+    if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${label} · no ${words.noun} left`;
     // Time at the price this start pays now, from the credits it can spend (Settings' "Left at this size" also counts free credits that wait on GitHub).
-    return `${tier.label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
+    return `${label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
   }, [account, hoursLeftMilli, macOffer, os, startView, tierId, tiers, words]);
 
   return {
@@ -420,7 +423,7 @@ export type AdeCloudDraft = ReturnType<typeof useAdeCloudDraft>;
 
 /** What a send to ADE Cloud needs, written each render by `useAdeCloudComposer` (the pane's send callback is defined earlier). */
 export type AdeCloudSend = {
-  tierId: string;
+  tierId: CloudSizeId;
   /** `default` while the size follows the default (nobody picked one): a Small may move to Medium when its setup needs more memory. */
   sizeChoice: "default" | "picked";
   /** `mac` only while the catalog offers a Mac and this draft shows it picked. */
@@ -466,7 +469,12 @@ export const ANTIGRAVITY_NOT_CARRIED_SENTENCE =
  * again. Never stored; a failed read is "not known" (null), which keeps
  * today's default.
  */
-function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): { carried: boolean | null; nothingSignedIn: boolean | null } {
+function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | null): {
+  carried: boolean | null;
+  /** The first read hasn't answered or failed yet. */
+  checking: boolean;
+  nothingSignedIn: boolean | null;
+} {
   const [answer, setAnswer] = useState<{ key: string; carried: boolean | null; nothingSignedIn: boolean | null } | null>(null);
   const scope = useAccountScope();
   // A fresh web draft keys the read on the draft, so Antigravity coming and
@@ -496,6 +504,7 @@ function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | nu
       },
       // Unknown stays unknown; the next focus reads again (Antigravity only).
       (error: unknown) => {
+        if (!isCancelled()) setAnswer((last) => last?.key === key ? last : { key, carried: null, nothingSignedIn: null });
         captureError(error, { level: "warning", handled: true, fingerprint: ["ade-cloud", "carried-sign-ins-read"] });
       },
     );
@@ -522,7 +531,7 @@ function useAntigravityCarried(wanted: boolean, freeDefaultDraftKey: string | nu
     };
   }, [read, readKey, wanted]);
   const current = answer && answer.key === readKey ? answer : null;
-  return { carried: wanted ? current?.carried ?? null : null, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
+  return { carried: wanted ? current?.carried ?? null : null, checking: wanted && !current, nothingSignedIn: freeDefaultDraftKey != null ? current?.nothingSignedIn ?? null : null };
 }
 
 export function useAdeCloudComposer(input: {
@@ -583,6 +592,7 @@ export function useAdeCloudComposer(input: {
   // when that memory changes, or "no GitHub origin" stays on Send.
   useSyncExternalStore(subscribeProjectOriginMemory, projectOriginMemoryVersion, projectOriginMemoryVersion);
   const originUrl = originUrlForBinding(input.tabBinding);
+  const isDaexOrigin = isDaexHostedRemote(originUrl);
   // Can a new computer clone this repository with the account's credentials?
   // Asked before Send (account-level, no pin), once per repository, so a
   // private repository with no git credential that follows the account is a
@@ -594,7 +604,7 @@ export function useAdeCloudComposer(input: {
   // stays mounted while the person connects GitHub in Settings.
   const [gitPreflight, setGitPreflight] = useState<{ originUrl: string; result: CloudGitPreflight | null } | null>(null);
   const [gitPreflightRead, setGitPreflightRead] = useState(0);
-  const preflightWanted = mode && newLane && input.showControls && Boolean(originUrl);
+  const preflightWanted = mode && newLane && input.showControls && Boolean(originUrl) && !isDaexOrigin;
   useEffect(() => {
     if (!preflightWanted || !originUrl) return undefined;
     const read = window.ade?.cloud?.gitPreflight;
@@ -653,7 +663,7 @@ export function useAdeCloudComposer(input: {
    * on the new computer.
    * The same sentences main would refuse with, so none appears after Send.
    */
-  const { carried: antigravityCarried, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
+  const { carried: antigravityCarried, checking: antigravityChecking, nothingSignedIn: accountNothingSignedIn } = useAntigravityCarried(
     Boolean(mode && input.showControls && !input.isCliDraft && input.provider === "antigravity"),
     mode && input.showControls && !input.isCliDraft ? input.freeDefaultDraftKey ?? null : null,
   );
@@ -691,12 +701,13 @@ export function useAdeCloudComposer(input: {
         message: ANTIGRAVITY_NOT_CARRIED_SENTENCE,
         short: "Sign in to Antigravity on your computer first.",
         actions: [],
+        checking: antigravityChecking,
       };
     }
     if (!newLane) return null;
     // ADE Web starts a new lane through the account server, which takes a
-    // chat and its message. A CLI session needs a terminal on the new
-    // computer, and files go up with the desktop's launch.
+    // chat, its message, and its uploaded files. A CLI session needs a terminal
+    // on the new computer.
     if (isWebClientMode() && input.isCliDraft) {
       return {
         tone: "notice",
@@ -717,15 +728,7 @@ export function useAdeCloudComposer(input: {
         actions: [],
       };
     }
-    if (isWebClientMode() && input.attachments.length > 0) {
-      return {
-        tone: "notice",
-        message: `Files go to a new ${BRAND.CLOUD_NAME} lane from the ${BRAND.NAME} desktop app. Remove them to send this chat from here.`,
-        short: "Remove the files to send here.",
-        actions: [],
-      };
-    }
-    const problem = cloudLaneLaunchStartRefusal({
+    const rawProblem = cloudLaneLaunchStartRefusal({
       args: {
         kind: input.isCliDraft ? "cli" : "chat",
         mode: "foreground",
@@ -738,9 +741,13 @@ export function useAdeCloudComposer(input: {
       },
       originUrl,
     });
+    // Validated DAEX-hosted origins (`git.ade-app.dev/p/<slug>`) boot Cloud directly without GitHub.
+    const problem = rawProblem && isDaexOrigin && (rawProblem.code === "no_github" || rawProblem.short === "Needs GitHub.")
+      ? null
+      : rawProblem;
     // Not on GitHub: Publish is the way through, right where Send stopped (the desktop's header owns it).
     if (problem) return { tone: "notice", message: problem.message, short: problem.short, actions: problem.code === "no_github" && !isWebClientMode() ? ["publish"] : [] };
-    if (gitRefusal) {
+    if (!isDaexOrigin && gitRefusal) {
       return {
         tone: "blocked",
         message: gitRefusal.message,
@@ -748,14 +755,16 @@ export function useAdeCloudComposer(input: {
         actions: ["github"],
       };
     }
-    if (githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
+    if (!isDaexOrigin && githubAccessBlock) return cloudGithubAccessNotice(githubAccessBlock);
     return null;
   }, [
     antigravityCarried,
+    antigravityChecking,
     draft.account,
     draft.doBlock,
     gitRefusal,
     githubAccessBlock,
+    isDaexOrigin,
     draft.tierId,
     draft.os,
     draft.macOffer,

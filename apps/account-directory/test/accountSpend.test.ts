@@ -90,8 +90,8 @@ it("counts each turn once, replaces a corrected cost, and sums per project, per 
 it("keeps a renamed repository's turns under one project", async () => {
   const { sql, call, totals } = setup();
   const alice = await mintFreshAuthToken("user_alice");
-  sql.exec("insert into account_project_aliases values ('user_alice', 'repo:github.com/acme/app', 'ap_1', 0)");
-  sql.exec("insert into account_project_aliases values ('user_alice', 'repo:github.com/acme/app-renamed', 'ap_1', 0)");
+  sql.exec("insert into account_project_aliases (user_id, repo_key, project_id, created_at) values ('user_alice', 'repo:github.com/acme/app', 'ap_1', 0)");
+  sql.exec("insert into account_project_aliases (user_id, repo_key, project_id, created_at) values ('user_alice', 'repo:github.com/acme/app-renamed', 'ap_1', 0)");
   await call(alice, "POST", "/account/spend", {
     turns: [turn("a:1", 1), turn("a:2", 2, { repoKey: "repo:github.com/acme/app-renamed" }), turn("a:3", 5, { repoKey: "repo:github.com/acme/unrelated" })],
   });

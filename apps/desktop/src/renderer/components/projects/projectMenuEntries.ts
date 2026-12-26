@@ -1,13 +1,21 @@
 import { Copy, DownloadSimple, FolderSimpleDashed, ImageSquare, PencilSimple, PushPin, PushPinSlash, Textbox } from "@phosphor-icons/react";
 
+import { readAccountProjectList, thisMachineKeyNow } from "../../state/accountProjectListStore";
+import { remoteTargetMachineKeyNow } from "../../state/projectMachines";
+import type { AccountProjectView } from "../../../shared/accountProject";
+import { sameMachineKey } from "../../../shared/machineAddress";
+import { projectRecordScope } from "../../../shared/projectRecord";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import type { OpenProjectBinding } from "../../../shared/types";
 import type { ContextMenuEntry } from "../ui/ContextMenu";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import { isMacPlatform } from "../../lib/platform";
+import { arePathsEqual } from "../../lib/pathUtils";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { ACCOUNT_NO_COPY_TARGET_ID } from "../app/projectTabGrouping";
 
 /** A project as both right-click menus (the tab and the start page) see it. */
 export type ProjectMenuProject = {
@@ -26,7 +34,34 @@ export type ProjectMenuProject = {
   shownName?: string | null;
   /** The copy's git origin: a project with one has an account-wide name. */
   gitOriginUrl?: string | null;
+  /** The account project this is, when the surface knows it; null when it is none. Left out, it is looked up. */
+  accountProjectId?: string | null;
 };
+
+/**
+ * The account project a menu is about. A surface that knows its id decides.
+ * Else the repository's address, under any name it had, decides before a
+ * folder does: a folder can hold another repository now than the account
+ * lists there. Only a project with no address is found by computer and path.
+ */
+function menuAccountProject(project: ProjectMenuProject): AccountProjectView | undefined {
+  const { projects } = readAccountProjectList();
+  if (project.accountProjectId !== undefined) return projects.find((row) => row.id === project.accountProjectId);
+  const remote = project.binding?.kind === "remote" ? project.binding : null;
+  const byId = remote ? projects.find((row) => row.id === remote.projectId) : undefined;
+  if (byId) return byId;
+  const scope = projectRecordScope(project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null);
+  if (scope) return projects.find((row) => row.repoKey === scope) ?? projects.find((row) => row.aliases.includes(scope));
+  const machineKey = remote ? remoteTargetMachineKeyNow(remote.targetId) : thisMachineKeyNow();
+  if (!machineKey) return undefined;
+  return projects.find((row) => row.copies.some((copy) =>
+    sameMachineKey(copy.machineKey, machineKey) && arePathsEqual(copy.rootPath, project.rootPath)));
+}
+
+/** True for a project that this row or tab shows with no folder: on DAEX Cloud, or on no computer at all. */
+function hasNoFolder(binding: OpenProjectBinding | null): boolean {
+  return binding?.kind === "remote" && (isAdeCloudBinding(binding) || binding.targetId === ACCOUNT_NO_COPY_TARGET_ID);
+}
 
 function folderNameOf(rootPath: string): string {
   return rootPath.split(/[\\/]/u).filter(Boolean).pop() ?? rootPath;
@@ -41,6 +76,7 @@ function folderNameOf(rootPath: string): string {
  */
 export function projectFolderActionBlock(project: Pick<ProjectMenuProject, "binding" | "available">): string | null {
   const remote = project.binding?.kind === "remote" ? project.binding : null;
+  if (hasNoFolder(remote)) return "This project has no folder on this computer. Add a copy here first.";
   if (remote) return `This copy is on ${remote.runtimeName || "another computer"}. Rename or move its folder from ${BRAND.NAME} there.`;
   if (!isMacPlatform()) return "Renaming or moving a project folder is only available on macOS for now.";
   if (!project.available) return "The folder isn't there right now.";
@@ -91,7 +127,8 @@ export function projectMenuSections(
     : [];
 
   const projectRows: ContextMenuEntry[] = [];
-  if (!webMode && project.available) {
+  const account = menuAccountProject(project);
+  if (account || (!webMode && project.available)) {
     projectRows.push({
       kind: "item",
       key: "icon",
@@ -99,6 +136,7 @@ export function projectMenuSections(
       icon: ImageSquare,
       onSelect: () =>
         actions.onChangeIcon({
+          accountProjectId: account?.id,
           rootPath: project.rootPath,
           displayName: project.displayName,
           hostTargetId: remote?.targetId ?? null,
@@ -107,10 +145,10 @@ export function projectMenuSections(
         }),
     });
   }
-  if (!webMode) {
+  if (!webMode || account) {
     const shownName = project.shownName || project.displayName;
     const gitOriginUrl = project.gitOriginUrl ?? project.binding?.gitOriginUrl ?? null;
-    const unnamedRemote = remote && !gitOriginUrl;
+    const unnamedRemote = remote && !gitOriginUrl && !account;
     projectRows.push({
       kind: "item",
       key: "rename",
@@ -121,7 +159,8 @@ export function projectMenuSections(
       onSelect: () => {
         void import("./ProjectNameDialog").then((m) =>
           m.openProjectNameDialog({
-            currentName: shownName,
+            accountProjectId: account?.id,
+            currentName: account?.displayName ?? shownName,
             folderName: folderNameOf(project.rootPath),
             rootPath: remote ? null : project.rootPath,
             gitOriginUrl,
@@ -129,8 +168,11 @@ export function projectMenuSections(
         );
       },
     });
+  }
+  if (!webMode) {
+    const shownName = project.shownName || project.displayName;
     const folderBlock = projectFolderActionBlock(project);
-    const folderHint = folderBlock ? (remote ? `On ${remote.runtimeName || "another computer"}` : !isMacPlatform() ? "macOS only" : undefined) : undefined;
+    const folderHint = folderBlock ? (hasNoFolder(remote) ? "No copy here" : remote ? `On ${remote.runtimeName || "another computer"}` : !isMacPlatform() ? "macOS only" : undefined) : undefined;
     const folderTarget = { projectRoot: project.rootPath, projectName: shownName };
     projectRows.push(
       {
@@ -181,7 +223,7 @@ export function projectMenuSections(
     });
   }
 
-  const copy: ContextMenuEntry[] = [
+  const copy: ContextMenuEntry[] = hasNoFolder(remote) ? [] : [
     {
       kind: "item",
       key: "copy-path",

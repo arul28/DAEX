@@ -49,24 +49,28 @@ import {
   detachRemotePtyDataFilter,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
+import {
+  attachRemoteChatEventFilter,
+  detachRemoteChatEventFilter,
+  type RemoteChatEventFilter,
+} from "../ipc/chatEventSubscriptions";
 import { bootstrapRemoteRuntime, ensureRemoteProject } from "./remoteBootstrap";
 import type { RemoteTargetRegistry } from "./remoteTargetRegistry";
 import { actionWaitsWhileRunning, adeActionAccess, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import { checkLinkAlive, SharedLinkChecks, type LinkCheck } from "./remoteLinkLiveness";
 import { REMOTE_PENDING_SILENCE_CHECK_MS } from "../../../shared/remoteConnectionPhase";
 import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequests";
-import { FILE_DELETE_TIMEOUT_MS } from "../../../shared/removeTreeTimeouts";
 import {
+  LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS,
   IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS,
+  IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS,
+  PI_LOGIN_IPC_TIMEOUT_MS,
+  CURSOR_LOGIN_IPC_TIMEOUT_MS,
   LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS,
-  ARCHIVE_DELETE_TIMEOUT_MS,
-  ARCHIVE_RESTORE_TIMEOUT_MS,
-  CHAT_CANCEL_LAUNCH_TIMEOUT_MS,
   IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS,
   IOS_SIMULATOR_RUN_TESTS_REMOTE_TRANSPORT_TIMEOUT_MS,
   USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS,
-  AI_STATUS_TIMEOUT_MS,
   WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS,
   WINDOWS_DESKTOP_TYPE_REMOTE_TRANSPORT_TIMEOUT_MS,
   ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS,
@@ -75,7 +79,6 @@ import {
   ANDROID_EMULATOR_LEASE_REMOTE_TRANSPORT_TIMEOUT_MS,
   ANDROID_EMULATOR_RECORD_STOP_REMOTE_TRANSPORT_TIMEOUT_MS,
 } from "../localRuntime/localRuntimeTimeoutPolicy";
-import { GIT_PULL_ACTION_TIMEOUT_MS, LANE_GIT_WRITE_ACTION_TIMEOUT_MS } from "../git/gitTimeouts";
 import { bootstrapPairedRuntime } from "./pairedRuntimeBootstrap";
 import { ConditionalActionCache } from "./conditionalActionCache";
 import {
@@ -111,13 +114,14 @@ import {
 } from "./pairedRuntimeRoutes";
 import { withDeadline } from "../shared/withTimeout";
 import { getSshHostKeyTrustForTarget } from "./sshTransport";
-import { callerReportsFailureParam } from "../../sentry/ipcCallScope";
+import { callerReportsFailureParam, isInCapturedIpcCall } from "../../sentry/ipcCallScope";
+import { registerRuntimeEventDemuxSubscription } from "./runtimeEventDemuxer";
 import { expectedErrorKind, markExpected } from "../../../shared/expectedError";
 import { runtimeActionReplyError } from "../../../shared/runtimeActionReplyError";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { isPeerVersionGapMessage } from "../../../shared/sentry/expectedFailure";
 import type { RemoteEventSetupPhase } from "./remoteEventSetup";
-import { isBrainStartableByUserError, type RemoteConnectInitiator, type RemoteConnectIntent } from "./remoteBrainStart";
+import type { RemoteConnectInitiator, RemoteConnectIntent } from "./remoteBrainStart";
 import { BRAND } from "../../../shared/brand";
 import { appControlFrameDemandParams } from "../../../shared/appControlFrameDemand";
 
@@ -282,19 +286,15 @@ const APP_CONTROL_FRAME_DEMAND_TIMEOUT_MS = 5_000;
  * check: the client default it always had, so it is not cut short.
  */
 const REMOTE_ACTION_WITHOUT_CHECK_RPC_TIMEOUT_MS = 10 * 60_000;
-const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
-  ["file.deletePath", FILE_DELETE_TIMEOUT_MS],
-  // A forced refresh waits on the other machine's ACP auth probes; see
-  // AI_STATUS_TIMEOUT_MS. The renderer's budget for it sits above this.
-  ["ai.getStatus", AI_STATUS_TIMEOUT_MS],
-  ["chat.suggestLaneNameFromPrompt", 120_000],
-  ["chat.generateAutoLaneIdentity", 120_000],
-  ["chat.resolveBranchVars", 200_000],
-  ["chat.prepareCrossMachineHandoff", 120_000],
-  // A provider fork, then the side chat's first send.
-  ["chat.startSideChat", 120_000],
-  // A GitHub Stack merge polls GitHub, then cleans up each merged PR.
-  ["pr.land", 120_000],
+/**
+ * Remote transport overrides on top of `LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS`.
+ * Inheriting the canonical local table guarantees new long-running actions
+ * (`app_store_connect.*`, `cloud_phone.*`, `provider_logins.*`, `lane.archive`,
+ * `chat.handoffSession`, `ios_simulator.device*`, etc.) cannot drift out of
+ * remote transport budgets, while entries below preserve remote-only actions
+ * and explicit transport-vs-IPC monotonic margins.
+ */
+const REMOTE_RUNTIME_TRANSPORT_TIMEOUT_OVERRIDES: ReadonlyArray<readonly [string, number]> = [
   // Replay-safe, but two forced GitHub snapshots and up to 25 PR refreshes do
   // not fit the 25s replay-safe budget.
   ["pr.reconcileOnFocus", 60_000],
@@ -305,36 +305,13 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   // ceiling — and stay under the renderer's IPC budget for this action.
   ["usage.refreshHistory", USAGE_REFRESH_HISTORY_REMOTE_TRANSPORT_TIMEOUT_MS],
   // A remote Mac runtime builds with the same xcodebuild a local one does, so
-  // the transport has to outlive a cold build. Without these the launch and
-  // the three compiling Preview Lab actions fell back to RuntimeRpcClient's
-  // 600s default — for a launch that is under xcodebuild's own 600s allowance,
-  // so it failed with "Remote ADE service timed out" while the remote build
-  // was still running.
+  // the transport has to outlive a cold build while staying under the renderer IPC budget.
   ["ios_simulator.launch", IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.installApp", IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.expoPreview", IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.release", IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS],
   // A lane template's installs on the other machine; see LANE_ENV_SETUP_TIMEOUT_MS.
   ["lane.initEnv", LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // Checkout, `worktree add` and `worktree remove` on the other machine; see
-  // LANE_GIT_WRITE_ACTION_TIMEOUT_MS. The renderer's budget for these sits
-  // above it (localRuntimeActionIpcTimeoutMs).
-  ["lane.create", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["lane.importBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  // "Push this branch?" before an ADE Cloud launch: one push of the start branch.
-  ["lane.pushCloudStartBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["lane.restoreDeletedLane", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["lane.switchBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["git.checkoutBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  // A pull fetches and then writes the tree; see GIT_PULL_TIMEOUT_MS.
-  ["git.pull", GIT_PULL_ACTION_TIMEOUT_MS],
-  ["lane.unarchive", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["lane.archiveAndReclaim", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["lane.delete", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["pr.createLaneFromPrBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
-  ["chat.cancelLaunch", CHAT_CANCEL_LAUNCH_TIMEOUT_MS],
-  ["archive.restore", ARCHIVE_RESTORE_TIMEOUT_MS],
-  ["archive.delete", ARCHIVE_DELETE_TIMEOUT_MS],
   ["lane.applyTemplate", LANE_ENV_SETUP_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.renderPreview", IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.renderCurrentPreview", IOS_SIMULATOR_PREVIEW_REMOTE_TRANSPORT_TIMEOUT_MS],
@@ -347,24 +324,32 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["ios_simulator.derivedDataList", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.derivedDataDelete", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["ios_simulator.xcodeRunFirstLaunch", IOS_SIMULATOR_DEVICE_CLEANUP_REMOTE_TRANSPORT_TIMEOUT_MS],
+  // Keep transport expiry strictly below the matching IPC cap on actions whose
+  // remote IPC budget equals the local action timeout.
+  ["ios_simulator.deviceStart", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceStop", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceCreate", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceDelete", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.deviceDetach", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.duoAppStoreScreenshots", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.addDuoSkill", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ios_simulator.attachRenderProof", IOS_SIMULATOR_DEVICE_LIFECYCLE_TIMEOUT_MS - 30_000],
+  ["ai.piLoginStart", PI_LOGIN_IPC_TIMEOUT_MS - 30_000],
+  ["ai.cursorAuthLogin", CURSOR_LOGIN_IPC_TIMEOUT_MS - 30_000],
   // `foreground --wait` asks for up to 30s; the replay-safe 25s default ended it early.
   ["ios_simulator.getForegroundApp", 60_000],
   // A lease waits in line for up to nine minutes.
   ["ios_simulator.deviceLease", IOS_SIMULATOR_LAUNCH_REMOTE_TRANSPORT_TIMEOUT_MS],
   // Windows Desktop actions that wait on a person at the Windows PC (UAC,
-  // the password dialog, Windows' sign-in window). From another machine the
-  // 30s default reported a timeout while Windows was still waiting.
+  // the password dialog, Windows' sign-in window).
   ["mac_desktop.start", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["mac_desktop.setupWindows", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["mac_desktop.takeoverWindows", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["mac_desktop.useSharedDesktop", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // Waits on the user's answer to the shared-seat card, then the start.
   ["mac_desktop.requestSharedDesktop", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["mac_desktop.requestInputLease", WINDOWS_DESKTOP_INTERACTIVE_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // A long Windows `type` is typed one character at a time.
   ["mac_desktop.type", WINDOWS_DESKTOP_TYPE_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // An Android boot on the other machine (a Windows or Linux brain hosting
-  // the lane's emulator); see ANDROID_EMULATOR_LIFECYCLE_TIMEOUT_MS.
+  // Android emulator actions on another machine: transport outlives the remote brain's own budget.
   ["android_emulator.createDevice", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.attachDevice", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.start", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
@@ -375,13 +360,9 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["android_emulator.getSdkSetupPlan", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.requestRender", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.attachRenderProof", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // P1 agent suite: a Gradle build, the UI tree verbs and a lease wait on
-  // the emulator's machine; see ANDROID_EMULATOR_BUILD_TIMEOUT_MS.
   ["android_emulator.installApp", ANDROID_EMULATOR_BUILD_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.launchApp", ANDROID_EMULATOR_BUILD_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // P3: see the same rows in localRuntimeTimeoutPolicy.ts.
   ["android_emulator.runInstrumentationTests", ANDROID_EMULATOR_BUILD_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // P3: a Compose preview builds the module (the first one also downloads the preview pack).
   ["android_emulator.listComposePreviews", ANDROID_EMULATOR_BUILD_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.renderComposePreviews", ANDROID_EMULATOR_BUILD_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.listSystemImages", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
@@ -397,7 +378,6 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["android_emulator.deviceLease", ANDROID_EMULATOR_LEASE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.recordStart", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.readLog", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
-  // Parity: see the local table (localRuntimeTimeoutPolicy.ts).
   ["android_emulator.deviceCleanup", ANDROID_EMULATOR_LIFECYCLE_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.relaunchApp", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.getForegroundApp", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
@@ -406,6 +386,10 @@ const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> =
   ["android_emulator.storeScreenshots", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.windowLayout", ANDROID_EMULATOR_UI_REMOTE_TRANSPORT_TIMEOUT_MS],
   ["android_emulator.recordStop", ANDROID_EMULATOR_RECORD_STOP_REMOTE_TRANSPORT_TIMEOUT_MS],
+];
+const LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, number> = new Map([
+  ...LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS,
+  ...REMOTE_RUNTIME_TRANSPORT_TIMEOUT_OVERRIDES,
 ]);
 const CONNECT_FAILURE_BASE_BACKOFF_MS = 3_000;
 const CONNECT_FAILURE_MAX_BACKOFF_MS = 15_000;
@@ -430,6 +414,7 @@ const MACHINE_PROJECT_METHOD_CAPABILITY = new Map<string, RemoteRuntimeMachinePr
   ["projects.getWorkSummary", "getWorkSummary"],
   ["projects.getDefaultParentDir", "getDefaultParentDir"],
   ["projects.getHandoffStoragePreflight", "handoffStoragePreflight"],
+  ["projects.validateDestination", "create"],
   ["projects.create", "create"],
   ["projects.clone", "clone"],
   ["projects.listMyGitHubRepos", "listMyGitHubRepos"],
@@ -567,7 +552,11 @@ function remoteRuntimeActionCallOptions(
     };
   }
   return budgetMs !== undefined
-    ? { timeoutMs: budgetMs, waitWhileRunning: true }
+    ? {
+        timeoutMs: budgetMs,
+        waitWhileRunning: true,
+        timeoutWithoutCheckMs: Math.max(budgetMs, REMOTE_ACTION_WITHOUT_CHECK_RPC_TIMEOUT_MS),
+      }
     : {
         timeoutMs: REMOTE_ACTION_RPC_TIMEOUT_MS,
         waitWhileRunning: true,
@@ -718,6 +707,55 @@ function unsupportedOptionalActionKey(
   return `${targetId}\0${projectId}\0${request.domain}.${request.action}`;
 }
 
+function stableRemoteActionValue(value: unknown): unknown {
+  if (!value || typeof value !== "object") return value;
+  const toJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJson === "function") {
+    const serialized = (toJson as () => unknown).call(value);
+    if (serialized !== value) return stableRemoteActionValue(serialized);
+  }
+  if (Array.isArray(value)) return value.map(stableRemoteActionValue);
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  const next: Record<string, unknown> = {};
+  for (const key of keys) {
+    const item = record[key];
+    if (item !== undefined) next[key] = stableRemoteActionValue(item);
+  }
+  return next;
+}
+
+function coalescedRemoteActionKey(
+  projectId: string,
+  writeGeneration: number,
+  request: RemoteRuntimeActionRequest,
+  follow?: { jobId: string },
+): string | null {
+  if (follow) return null;
+  if (
+    adeActionAccess(request.domain, request.action) !== "read"
+    || !isReplaySafeAdeAction(request.domain, request.action)
+  ) {
+    return null;
+  }
+  try {
+    return JSON.stringify({
+      projectId,
+      writeGeneration,
+      domain: request.domain,
+      action: request.action,
+      hasArg: Object.prototype.hasOwnProperty.call(request, "arg"),
+      arg: stableRemoteActionValue(request.arg),
+      args: stableRemoteActionValue(request.args),
+      argsList: stableRemoteActionValue(request.argsList),
+      // A call the desktop reports must not share a promise with one it does not.
+      callerReportsFailure: isInCapturedIpcCall(),
+    });
+  } catch {
+    return null;
+  }
+}
+
 export class RemoteConnectionPool {
   private readonly entries = new Map<string, Promise<PoolEntry>>();
   private readonly localPortForwards = new Map<
@@ -726,6 +764,14 @@ export class RemoteConnectionPool {
   >();
   private readonly unsupportedOptionalActionKeys = new Set<string>();
   private readonly conditionalResults = new ConditionalActionCache();
+  private readonly coalescedActionCalls = new WeakMap<
+    PoolEntry,
+    Map<string, Promise<RemoteRuntimeActionResult>>
+  >();
+  private readonly writeGenerationByEntry = new WeakMap<
+    PoolEntry,
+    Map<string, number>
+  >();
   private readonly pendingDisconnects = new Set<string>();
   private readonly resolvedEntryPromises = new Set<Promise<PoolEntry>>();
   /** Who started each dial, so a person who joins a background one can be served as theirs. */
@@ -784,6 +830,8 @@ export class RemoteConnectionPool {
         userId: string;
         token: string;
       } | null>;
+      /** Synchronous cached owner lookup to avoid a second `getAccessToken()` call after `bootstrapPairedRuntime`. */
+      getCurrentAccountOwnerId?: () => string | null;
     } = {},
   ) {}
 
@@ -917,13 +965,15 @@ export class RemoteConnectionPool {
       if (options.initiatedBy !== "user" || this.entryInitiators.get(existing) !== "background") {
         return await existing;
       }
-      // A person's connect that joined a background dial: that dial could not
-      // start the brain. If that is why it failed, dial once more as theirs.
+      // A person's connect that joined a background dial: that dial went out
+      // before the click, maybe on a network that is gone, and could not start
+      // the brain. When it fails, dial once more as theirs. A refused key or
+      // host key only gets refused again.
       const joinedAbandoned = this.dialAbandonedCheck(target.id);
       try {
         return await existing;
       } catch (error) {
-        if (joinedAbandoned() || !isBrainStartableByUserError(error)) throw error;
+        if (joinedAbandoned() || isUserActionConnectFailure(target, error)) throw error;
         // Another person's connect may already have started that dial: join it.
         return await this.connectEntry(this.registry.get(target.id) ?? target, {
           ...options,
@@ -1060,9 +1110,10 @@ export class RemoteConnectionPool {
           },
         });
         if (paired.relayAccountOwnerUserId) {
-          const refreshedProof = await this.options.getAccountRelayProof?.()
-            .catch(() => null) ?? null;
-          if (refreshedProof?.userId.trim() !== paired.relayAccountOwnerUserId) {
+          const currentOwnerUserId = this.options.getCurrentAccountOwnerId
+            ? this.options.getCurrentAccountOwnerId()?.trim() ?? null
+            : (await this.options.getAccountRelayProof?.().catch(() => null))?.userId.trim() ?? null;
+          if (currentOwnerUserId !== paired.relayAccountOwnerUserId) {
             paired.portForwardClient.dispose(false);
             paired.client.close();
             throw new PairedRuntimeRelayAuthRequiredError(
@@ -1178,6 +1229,26 @@ export class RemoteConnectionPool {
     );
   }
 
+  /**
+   * Sends a machine-scoped RPC ONLY over an already-open connection. Returns
+   * `{ connected: false }` when no live connection is open — never dials,
+   * never reconnects, and never wakes a sleeping DAEX Cloud computer.
+   */
+  async callConnectedMachine(
+    targetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    options: { timeoutMs?: number } = {},
+  ): Promise<{ connected: true; value: unknown } | { connected: false }> {
+    if (!this.entries.has(targetId)) return { connected: false };
+    const client = this.clientByTargetId.get(targetId);
+    if (!client) return { connected: false };
+    const value = options.timeoutMs
+      ? await client.call(method, params, { timeoutMs: options.timeoutMs })
+      : await client.call(method, params);
+    return { connected: true, value };
+  }
+
   async addProject(
     targetId: string,
     rootPath: string,
@@ -1268,7 +1339,10 @@ export class RemoteConnectionPool {
     // How long a link that is down is waited out. A machine that keeps
     // answering "still running" is followed past it, to the same bound a
     // call that waits while it runs has (`shared/runningRequests.ts`).
-    const deadline = Date.now() + (LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS.get(key) ?? FOLLOW_DEFAULT_BUDGET_MS);
+    const deadline = Date.now() + Math.max(
+      LONG_RUNNING_REMOTE_RUNTIME_ACTION_TIMEOUTS.get(key) ?? 0,
+      FOLLOW_DEFAULT_BUDGET_MS,
+    );
     const runningDeadline = deadline + RUNNING_REQUEST_MAX_EXTENSION_MS;
     // A person's Disconnect (or a removed machine) ends the follow: it must
     // not dial again behind their back. The connection's own redial after a
@@ -1561,6 +1635,29 @@ export class RemoteConnectionPool {
     }
   }
 
+  /**
+   * Stops one forward's listener on this computer. A connection still open on
+   * it ends on its own. A machine that is not connected has no forward left,
+   * and is not dialed for this.
+   */
+  async closeLocalPortForward(
+    targetId: string,
+    request: Pick<RemoteRuntimePortForwardRequest, "remoteHost" | "remotePort">,
+  ): Promise<void> {
+    const remoteHost = normalizeForwardRemoteHost(request.remoteHost);
+    const remotePort = normalizeForwardPort(request.remotePort);
+    const entry = await this.entries.get(targetId)?.catch(() => null);
+    if (entry?.transport === "paired") {
+      await entry.pairedPortForwardClient.closeForward(remoteHost, remotePort);
+      return;
+    }
+    const key = portForwardKey(targetId, remoteHost, remotePort);
+    const pending = this.localPortForwards.get(key);
+    if (!pending) return;
+    this.localPortForwards.delete(key);
+    (await pending.catch(() => null))?.server.close();
+  }
+
   async callSyncForTarget(
     target: RemoteRuntimeTarget,
     projectId: string,
@@ -1636,7 +1733,56 @@ export class RemoteConnectionPool {
     return project;
   }
 
+  private projectWriteGeneration(entry: PoolEntry, projectId: string): number {
+    return this.writeGenerationByEntry.get(entry)?.get(projectId) ?? 0;
+  }
+
+  private bumpProjectWriteGeneration(entry: PoolEntry, projectId: string): void {
+    let byProject = this.writeGenerationByEntry.get(entry);
+    if (!byProject) {
+      byProject = new Map();
+      this.writeGenerationByEntry.set(entry, byProject);
+    }
+    byProject.set(projectId, (byProject.get(projectId) ?? 0) + 1);
+  }
+
   private async callActionWithEntry(
+    entry: PoolEntry,
+    projectId: string,
+    request: RemoteRuntimeActionRequest,
+    follow?: { jobId: string },
+  ): Promise<RemoteRuntimeActionResult> {
+    const isRead = adeActionAccess(request.domain, request.action) === "read";
+    const writeGen = this.projectWriteGeneration(entry, projectId);
+    const coalescedKey = coalescedRemoteActionKey(projectId, writeGen, request, follow);
+    if (!coalescedKey) {
+      // Fence non-read actions at both start and completion so reads issued
+      // during or after a write can never join a pre-write in-flight read.
+      if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      try {
+        return await this.callActionWithEntryUncoalesced(entry, projectId, request, follow);
+      } finally {
+        if (!isRead) this.bumpProjectWriteGeneration(entry, projectId);
+      }
+    }
+    let entryCalls = this.coalescedActionCalls.get(entry);
+    if (!entryCalls) {
+      entryCalls = new Map();
+      this.coalescedActionCalls.set(entry, entryCalls);
+    }
+    const existing = entryCalls.get(coalescedKey);
+    if (existing) return await existing;
+    const inFlightMap = entryCalls;
+    const pending = this.callActionWithEntryUncoalesced(entry, projectId, request, follow).finally(() => {
+      if (inFlightMap.get(coalescedKey) === pending) {
+        inFlightMap.delete(coalescedKey);
+      }
+    });
+    inFlightMap.set(coalescedKey, pending);
+    return await pending;
+  }
+
+  private async callActionWithEntryUncoalesced(
     entry: PoolEntry,
     projectId: string,
     request: RemoteRuntimeActionRequest,
@@ -1884,6 +2030,7 @@ export class RemoteConnectionPool {
     options: {
       onPhase?: (phase: RemoteEventSetupPhase) => void;
       ptyDataFilter?: RemotePtyDataFilter;
+      chatEventFilter?: RemoteChatEventFilter;
     } = {},
   ): Promise<() => void> {
     return await this.withEntryForTarget(
@@ -1897,6 +2044,7 @@ export class RemoteConnectionPool {
           onEnded,
           onSubscribed,
           options.ptyDataFilter,
+          options.chatEventFilter,
         ),
       {
         retryOnConnectionError: true,
@@ -2142,9 +2290,14 @@ export class RemoteConnectionPool {
    * The 30 s maintenance's check of a machine's link joins one already out
    * (a call waiting on it, a call that timed out) instead of pinging again.
    * `started`: the maintenance's own check runs, and it acts on the verdict.
+   * `current`: the link it checks is still the machine's link, not a newer one.
    */
-  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean } {
-    return this.linkChecks.run(targetId, this.clientByTargetId.get(targetId) ?? null, start);
+  shareLinkCheck(targetId: string, start: () => Promise<LinkCheck>): { check: Promise<LinkCheck>; started: boolean; current: () => boolean } {
+    const link = this.clientByTargetId.get(targetId) ?? null;
+    return {
+      ...this.linkChecks.run(targetId, link, start),
+      current: () => (this.clientByTargetId.get(targetId) ?? null) === link,
+    };
   }
 
   /**
@@ -2530,6 +2683,7 @@ async function subscribeToRuntimeEvents(
   onEnded?: () => void,
   onSubscribed?: (result: RemoteRuntimeStreamEventsResult) => void,
   ptyDataFilter?: RemotePtyDataFilter,
+  chatEventFilter?: RemoteChatEventFilter,
 ): Promise<() => void> {
   const client = entry.client;
   // Only a brain that takes a list gets one; an older one sends everything.
@@ -2538,29 +2692,32 @@ async function subscribeToRuntimeEvents(
   // no list to send, nothing has to wait.
   if (ptyDataFilter && !filter) ptyDataFilter.markReady();
   const initialPtyDataIds = filter?.current() ?? null;
+  const chatFilter = entry.result.capabilities?.chatEventFilter === true ? chatEventFilter : undefined;
+  if (chatEventFilter && !chatFilter) chatEventFilter.markReady();
+  const initialChatSessionIds = chatFilter?.current() ?? null;
   const pendingNotifications: RuntimeEventNotification[] = [];
   let closed = false;
   let subscriptionId: string | null = null;
 
-  const removeNotificationListener = client.onNotification(
-    "runtime/event",
-    (params) => {
+  const demuxSubscription = registerRuntimeEventDemuxSubscription(
+    client,
+    projectId,
+    normalizeRuntimeEventNotification,
+    (notification) => {
       if (closed) return;
-      const notification = normalizeRuntimeEventNotification(params);
-      if (!notification || notification.projectId !== projectId) return;
-      if (subscriptionId == null) {
-        pendingNotifications.push(notification);
-        return;
-      }
-      if (notification.subscriptionId === subscriptionId) {
-        onEvent(notification.event, notification.eventEpoch);
-      }
+      pendingNotifications.push(notification);
+    },
+    (notification) => {
+      if (closed || notification.projectId !== projectId) return;
+      onEvent(notification.event, notification.eventEpoch);
     },
   );
+  const removeNotificationListener = demuxSubscription.remove;
   const removeDisconnectListener = client.onDisconnect(() => {
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     onEnded?.();
   });
@@ -2583,10 +2740,14 @@ async function subscribeToRuntimeEvents(
         : {}),
       ...(typeof request.replay === "boolean" ? { replay: request.replay } : {}),
       ...(initialPtyDataIds ? { ptyDataIds: initialPtyDataIds } : {}),
+      ...(initialChatSessionIds ? { chatSessionIds: initialChatSessionIds } : {}),
     }, {
       timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS,
     });
     subscriptionId = readSubscriptionId(value);
+    if (!closed) {
+      demuxSubscription.activate(subscriptionId);
+    }
     if (filter && !closed) {
       const id = subscriptionId;
       attachRemotePtyDataFilter(filter, {
@@ -2596,6 +2757,19 @@ async function subscribeToRuntimeEvents(
           await client.call("runtimeEvents.setPtyDataFilter", {
             subscriptionId: id,
             ptyDataIds: ptyIds,
+          }, { timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS });
+        },
+      });
+    }
+    if (chatFilter && !closed) {
+      const id = subscriptionId;
+      attachRemoteChatEventFilter(chatFilter, {
+        initialChatSessionIds,
+        isClosed: () => closed,
+        apply: async (chatSessionIds) => {
+          await client.call("runtimeEvents.setChatEventFilter", {
+            subscriptionId: id,
+            chatSessionIds,
           }, { timeoutMs: REMOTE_RUNTIME_STREAM_EVENTS_TIMEOUT_MS });
         },
       });
@@ -2610,6 +2784,7 @@ async function subscribeToRuntimeEvents(
   } catch (error) {
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     throw error;
@@ -2619,6 +2794,7 @@ async function subscribeToRuntimeEvents(
     if (closed) return;
     closed = true;
     detachRemotePtyDataFilter(filter);
+    detachRemoteChatEventFilter(chatFilter);
     removeNotificationListener();
     removeDisconnectListener();
     const id = subscriptionId;

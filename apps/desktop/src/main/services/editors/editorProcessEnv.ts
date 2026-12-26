@@ -11,6 +11,6 @@ import { userProcessEnv } from "../shared/hostRuntimeEnv";
  */
 export function editorProcessEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const next = userProcessEnv(env);
-  setPathEnvValue(next, augmentProcessPathWithShellAndKnownCliDirs({ env }));
+  setPathEnvValue(next, augmentProcessPathWithShellAndKnownCliDirs({ env, nonBlocking: true }));
   return next;
 }

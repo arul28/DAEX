@@ -6,10 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AdeStartedEmulators, androidDiscoveryDirs, readAndroidDiscoveryFiles, waitForAndroidBoot, type AndroidEmulatorLaunch } from "./androidEmulatorProcess";
 import type { AndroidEmulatorFailure } from "./androidEmulatorErrors";
+import { hasAndroidAvdTrash, sweepAndroidAvdTrash } from "./androidAvds";
 import { assertAndroidDiskForStart } from "./androidDiskGuard";
 import { parseAndroidLowDisk } from "../../../shared/androidDisk";
 import { AndroidEmulatorOwnersStore, type AndroidEmulatorOwnerRecord } from "./androidEmulatorOwners";
 import { createAndroidEmulatorLifecycle } from "./androidEmulatorSweep";
+import { createAndroidEmulatorService } from "./androidEmulatorService";
+import type { AndroidLaneDeviceRepo } from "./androidLaneRelease";
+import type { AndroidLaneDevice } from "../../../shared/types/androidEmulator";
 
 // ADE's console ports are the emulator's defaults, so a user's own emulator can
 // come up on the very AVD name and port an old ADE start used. Claiming it
@@ -109,6 +113,89 @@ describe("Linux emulator discovery", () => {
     expect(found[0]?.avdName).toBe(AVD);
     expect(found[0]?.serial).toBe("emulator-5560");
     expect(found[0]?.pid).toBe(LIVE);
+  });
+});
+
+/**
+ * Every chat on screen asks for `known`. A look at the SDK there froze a cloud
+ * computer for 20 s right after it woke (its SDK sits on a slow image disk).
+ */
+describe("the status a chat on screen reads", () => {
+  let root = "";
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-android-known-"));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  function writeAt(file: string, text: string, mode?: number): void {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, mode === undefined ? undefined : { mode });
+  }
+
+  it.skipIf(process.platform === "win32")("a chat on screen never looks at the Android SDK, and still sees an emulator that runs", async () => {
+    const sdk = path.join(root, "sdk");
+    const running = path.join(root, "running");
+    const avdHome = path.join(root, "avd");
+    writeAt(path.join(sdk, "platform-tools", "adb"), "#!/bin/sh\necho 1\n", 0o755);
+    writeAt(path.join(sdk, "system-images", "android-34", "google_apis", "x86_64", "source.properties"), "AndroidVersion.ApiLevel=34\n");
+    writeAt(path.join(avdHome, "Pixel_9.ini"), "target=android-34\n");
+    writeAt(path.join(avdHome, "Pixel_9.avd", "config.ini"), "hw.lcd.width=1080\n");
+    fs.mkdirSync(running);
+    const devices = new Map<string, AndroidLaneDevice>();
+    devices.set("lane-android", {
+      laneId: "lane-android", avdName: "Pixel_9", profileId: null, systemImage: null, origin: "attached", createdAt: "2026-12-01T00:00:00.000Z",
+    } as AndroidLaneDevice);
+    const service = createAndroidEmulatorService({
+      laneDevices: {
+        get: (laneId: string) => devices.get(laneId) ?? null,
+        extras: () => [],
+        holder: () => "lane-android",
+      } as unknown as AndroidLaneDeviceRepo,
+      dataDir: path.join(root, "data"),
+      serverJarPath: path.join(root, "server.jar"),
+      env: { ANDROID_HOME: sdk, ANDROID_AVD_HOME: avdHome },
+      platform: "linux",
+      home: root,
+      discoveryDirs: [running],
+      handOffOnDispose: true,
+    });
+    const looks: string[] = [];
+    const watch = (target: object, names: string[]) => {
+      for (const name of names) {
+        const real = (target as Record<string, (...args: unknown[]) => unknown>)[name]!;
+        vi.spyOn(target as Record<string, (...args: unknown[]) => unknown>, name).mockImplementation((...args: unknown[]) => {
+          if (String(args[0]).startsWith(sdk)) looks.push(`${name} ${path.relative(sdk, String(args[0]))}`);
+          return real.apply(target, args);
+        });
+      }
+    };
+    watch(fs, ["statSync", "existsSync", "readFileSync", "readdirSync"]);
+    watch(fs.promises, ["stat", "access", "readFile", "readdir"]);
+    try {
+      // No device, and a device that is off: nothing to ask the SDK.
+      expect((await service.getStatus({ laneId: "lane-chat", known: true })).lane?.state).toBe("none");
+      expect((await service.getStatus({ laneId: "lane-android", known: true })).lane?.state).toBe("off");
+      expect(looks).toEqual([]);
+
+      writeAt(path.join(running, `pid_${process.pid}.ini`), "avd.id=Pixel_9\nport.serial=5554\nport.adb=5555\n");
+      expect((await service.getStatus({ laneId: "lane-android", known: true })).lane).toMatchObject({
+        state: "booted",
+        avd: { lcdWidth: 1080, running: { serial: "emulator-5554" } },
+      });
+      // Its adb was looked for; the images were not listed.
+      expect(looks.filter((look) => look.startsWith("readdir") || look.includes("source.properties"))).toEqual([]);
+
+      // The open tool still gets the full answer, from reads that do not block.
+      looks.length = 0;
+      expect((await service.getStatus({ laneId: "lane-android" })).sdk).toMatchObject({ found: true, root: sdk });
+      expect(looks.some((look) => look.startsWith("readdir "))).toBe(true);
+      expect(looks.filter((look) => look.includes("Sync"))).toEqual([]);
+    } finally {
+      await service.dispose();
+    }
   });
 });
 
@@ -444,5 +531,34 @@ describe("the disk check before a device's first start", () => {
     // A partition that fits starts; so does a device whose partition exists (a cold boot reuses it).
     expect(refusalOf(device("fits", "1M", false))).toBeNull();
     expect(refusalOf(device("already_made", "100T", true))).toBeNull();
+  });
+});
+
+describe("the sweep of deleted AVD folders", () => {
+  it("removes what a held file kept, and never a person's AVD or a link", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-avd-trash-"));
+    try {
+      const avdHome = path.join(root, "avd");
+      const folder = (name: string) => {
+        fs.mkdirSync(path.join(avdHome, name), { recursive: true });
+        fs.writeFileSync(path.join(avdHome, name, "userdata-qemu.img.qcow2"), "disk");
+      };
+      const trash = ["ade_lane_pixel.avd.deleting-4242-1766600000000", ".ade_lane_pixel.avd.ade-deleting-0a1b2c3d"];
+      const kept = ["ade_lane_pixel.avd", "Pixel_8.avd", "Pixel_8.avd.deleting-notes", ".backup.ade-deleting-0a1b2c3d"];
+      for (const name of [...trash, ...kept]) folder(name);
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(outside);
+      fs.writeFileSync(path.join(outside, "keep.txt"), "keep");
+      const link = "linked.avd.deleting-4242-1766600000001";
+      fs.symlinkSync(outside, path.join(avdHome, link), "junction");
+
+      expect(hasAndroidAvdTrash(avdHome)).toBe(true);
+      await sweepAndroidAvdTrash(avdHome, null);
+      await vi.waitFor(() => expect(fs.readdirSync(avdHome).sort()).toEqual([...kept, link].sort()), { timeout: 10_000 });
+      expect(hasAndroidAvdTrash(avdHome)).toBe(false);
+      expect(fs.readdirSync(outside)).toEqual(["keep.txt"]);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

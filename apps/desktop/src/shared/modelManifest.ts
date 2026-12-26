@@ -15,6 +15,7 @@
 
 import type { ModelDescriptor, ModelProviderGroup } from "./modelRegistry";
 import { THINKING_LEVELS } from "./types/models";
+import { isRecord } from "./guards";
 
 export const MODEL_MANIFEST_SCHEMA_VERSION = 1;
 
@@ -152,10 +153,6 @@ export function modelManifestGateAllows(
 // ---------------------------------------------------------------------------
 
 type UnknownRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is UnknownRecord {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;

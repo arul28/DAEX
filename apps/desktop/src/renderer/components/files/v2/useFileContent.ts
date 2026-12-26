@@ -82,9 +82,20 @@ export function getCachedFileContent(
 }
 
 /**
- * Whether a re-read produced the same bytes as a payload already held.
- * Compares the fields a viewer renders; `FileContent` carries no timestamp, so
- * a field-wise check is exact rather than heuristic.
+ * The payload is the whole file, byte for byte, so comparing it compares the
+ * file. A partial payload is not, nor is text decoded from another encoding:
+ * a lossy decode can map different bytes to the same characters.
+ */
+function comparesExactly(content: FileContent): boolean {
+  return !content.contentOmitted && !content.isPartial && !content.textDecoding;
+}
+
+/**
+ * Whether a re-read produced the same payload as one already held: the
+ * fields a viewer renders and, for a payload that does not compare exactly
+ * (partial or decoded), when the file was last written. (An exact payload
+ * needs no time, so a save that left the cache with an older time still
+ * matches.)
  */
 export function sameFileContent(a: FileContent, b: FileContent): boolean {
   return a.content === b.content
@@ -92,7 +103,18 @@ export function sameFileContent(a: FileContent, b: FileContent): boolean {
     && a.totalSize === b.totalSize
     && a.encoding === b.encoding
     && a.isBinary === b.isBinary
-    && a.isPartial === b.isPartial;
+    && a.isPartial === b.isPartial
+    && a.textDecoding === b.textDecoding
+    && ((comparesExactly(a) && comparesExactly(b)) || a.modifiedAtMs === b.modifiedAtMs);
+}
+
+/**
+ * Whether `sameFileContent` on this payload means the file is unchanged: it
+ * compares exactly, or carries the time it was written. A host too old to
+ * send that time, with a partial or decoded payload, cannot tell.
+ */
+function provesUnchanged(content: FileContent): boolean {
+  return content.modifiedAtMs != null || comparesExactly(content);
 }
 
 export function primeFileContent(
@@ -137,6 +159,17 @@ function contentAcceptsTextUpdate(content: FileContent): boolean {
 }
 
 /**
+ * The payload after the editor wrote `text` (UTF-8) to disk, sizes included,
+ * so the watcher's re-read of that write compares equal and re-reads nothing.
+ * The file is UTF-8 now, so a decoding mark from an older read goes.
+ */
+function withSavedText(content: FileContent, text: string): FileContent {
+  const size = new TextEncoder().encode(text).length;
+  const { textDecoding: _written, ...rest } = content;
+  return { ...rest, content: text, size, totalSize: size };
+}
+
+/**
  * Sync the cached payload (and every mounted `useFileContent` state for the
  * same file) with text the editor just wrote to disk. Keeps clean-model reads
  * (markdown preview, CSV table, fallback saves) consistent with the last save
@@ -160,16 +193,27 @@ export function updateCachedFileContentText(
   }
   const existing = cache.get(key);
   if (existing && contentAcceptsTextUpdate(existing.content)) {
-    const updatedContent = { ...existing.content, content: text };
-    primeFileContent(scope, workspaceId, path, updatedContent);
+    primeFileContent(scope, workspaceId, path, withSavedText(existing.content, text));
   }
   for (const listener of savedTextListeners) listener(key, text);
 }
 
 export type FileContentState =
   | { status: "loading" }
-  | { status: "ready"; content: FileContent }
+  /**
+   * `revision` is the reload it was read under. It moves when a reload lands
+   * with a changed file (or one it cannot prove unchanged), so a viewer that
+   * reads the file itself knows to read it again.
+   */
+  | { status: "ready"; content: FileContent; revision: number }
   | { status: "error"; error: string };
+
+/**
+ * The hook's state, tagged with the file it belongs to: its cache key and the
+ * account-drop epoch it was read under, so another account's bytes are never
+ * kept on screen across a drop.
+ */
+type KeyedFileContentState = FileContentState & { key: string | null; epoch: number };
 
 /**
  * Load (and cache) the initial `readFile` payload for a path. Viewers that need
@@ -181,7 +225,7 @@ export function useFileContent(
   path: string | null,
   reloadToken = 0,
 ): FileContentState {
-  const [state, setState] = useState<FileContentState>({ status: "loading" });
+  const [state, setState] = useState<KeyedFileContentState>({ status: "loading", key: null, epoch: 0 });
   const scopeKey = resolveScopeKey(files);
   const accountReadEpoch = useAccountOwnedReadEpoch(scopeKey);
 
@@ -190,13 +234,20 @@ export function useFileContent(
     let cancelled = false;
     const stamp = accountReadStamp();
     const key = cacheKey(scopeKey, workspaceId, path);
+    const tag = { key, epoch: accountReadEpoch };
+    const isThisFile = (prev: KeyedFileContentState) => prev.key === key && prev.epoch === accountReadEpoch;
     const cached = reloadToken === 0 ? cache.get(key)?.content : undefined;
     if (cached) {
-      setState({ status: "ready", content: cached });
+      setState({ status: "ready", content: cached, revision: 0, ...tag });
       return;
     }
     const savedVersionAtStart = lastSavedByKey.get(key)?.version ?? 0;
-    setState({ status: "loading" });
+    // A reload of the file already on screen (it changed on disk) keeps it
+    // there until the new bytes land, so a file that keeps being written is
+    // never stuck behind a loading screen that restarts on every change. The
+    // new `revision` then tells viewers that read the file themselves to
+    // read it again (see ViewerHost).
+    setState((prev) => (isThisFile(prev) && prev.status === "ready" ? prev : { status: "loading", ...tag }));
     files
       .readFile({ workspaceId, path })
       .then((content) => {
@@ -205,14 +256,21 @@ export function useFileContent(
         // saved text with pre-save bytes returned by the earlier read.
         const latestSaved = lastSavedByKey.get(key);
         const resolved = latestSaved && latestSaved.version !== savedVersionAtStart && contentAcceptsTextUpdate(content)
-          ? { ...content, content: latestSaved.text }
+          ? withSavedText(content, latestSaved.text)
           : content;
         primeFileContent(scopeKey, workspaceId, path, resolved);
-        setState({ status: "ready", content: resolved });
+        setState((prev) => {
+          if (!isThisFile(prev) || prev.status !== "ready" || !sameFileContent(prev.content, resolved)) {
+            return { status: "ready", content: resolved, revision: reloadToken, ...tag };
+          }
+          // Unchanged: nothing redraws. When the payload cannot show that, a
+          // new revision has viewers that read the file themselves read it again.
+          return provesUnchanged(resolved) ? prev : { ...prev, revision: reloadToken };
+        });
       })
       .catch((err: unknown) => {
         if (cancelled || !isReadStillOwned(scopeKey, stamp)) return;
-        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`) });
+        setState({ status: "error", error: plainErrorText(err, `${BRAND.NAME} couldn't open the file.`), ...tag });
       });
     return () => {
       cancelled = true;
@@ -228,8 +286,8 @@ export function useFileContent(
     const onSavedText = (updatedKey: string, text: string) => {
       if (updatedKey !== key) return;
       setState((prev) => (
-        prev.status === "ready" && contentAcceptsTextUpdate(prev.content)
-          ? { status: "ready", content: { ...prev.content, content: text } }
+        prev.status === "ready" && prev.key === key && contentAcceptsTextUpdate(prev.content)
+          ? { ...prev, content: withSavedText(prev.content, text) }
           : prev
       ));
     };
@@ -244,9 +302,14 @@ export function useFileContent(
   // cached (the common case — openFile primes it before opening the tab), return
   // it on this render so a persistent viewer never renders the previous file's
   // content for a frame. Uncached/forced-reload paths fall through to `state`.
-  if (path && reloadToken === 0) {
-    const cached = cache.get(cacheKey(scopeKey, workspaceId, path))?.content;
-    if (cached) return { status: "ready", content: cached };
+  if (!path) return state;
+  const currentKey = cacheKey(scopeKey, workspaceId, path);
+  if (reloadToken === 0) {
+    const cached = cache.get(currentKey)?.content;
+    if (cached) return { status: "ready", content: cached, revision: 0 };
   }
+  // State left from another file (the effect for this one has not run yet)
+  // is never shown as this file's.
+  if (state.key !== currentKey || state.epoch !== accountReadEpoch) return { status: "loading" };
   return state;
 }

@@ -32,10 +32,7 @@ import {
 } from "../../../../../ade-cli/src/services/projects/projectMove/projectMovePreflight";
 import { listMoveVolumes } from "../../../../../ade-cli/src/services/projects/projectMove/moveVolumes";
 import { BRAND } from "../../../shared/brand";
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Sorts a project's live sessions into what blocks a move (an agent at work,
@@ -163,7 +160,7 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
 
     async preflight(args: { projectRoot: string; destinationRoot: string }): Promise<ProjectMovePreflight> {
       const activity = await deps.getActivity(args.projectRoot).catch((error): ProjectActivity => {
-        deps.logger.warn("project_move.activity_failed", { error: errorText(error) });
+        deps.logger.warn("project_move.activity_failed", { error: errorMessage(error) });
         return { runningChats: [], openTerminals: [], unknownReason: `${BRAND.NAME}'s background service didn't answer.` };
       });
       return preflightProjectMove({
@@ -184,7 +181,7 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
         if (blocked) return { ok: false, record: null, error: `${blocked.title}. ${blocked.detail ?? ""}`.trim() };
         deps.logger.info("project_move.started", { projectRoot: args.projectRoot, destinationRoot: args.destinationRoot });
         const reopenOriginal = () => deps.afterFailedMove(args.projectRoot, windowId).catch((error) => {
-          deps.logger.warn("project_move.reopen_original_failed", { error: errorText(error) });
+          deps.logger.warn("project_move.reopen_original_failed", { error: errorMessage(error) });
         });
         let record: ProjectMoveRecord;
         try {
@@ -203,9 +200,9 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
         } catch (error) {
           // Only the journal itself failing reaches here; the project was
           // closed, so open it again wherever it is.
-          deps.logger.warn("project_move.crashed", { error: errorText(error) });
+          deps.logger.warn("project_move.crashed", { error: errorMessage(error) });
           await reopenOriginal();
-          return { ok: false, record: null, error: `The move stopped: ${errorText(error)}` };
+          return { ok: false, record: null, error: `The move stopped: ${errorMessage(error)}` };
         }
         if (record.state !== "done") {
           deps.logger.warn("project_move.failed", { step: record.failedStep, error: record.error });
@@ -218,8 +215,8 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
         try {
           await deps.afterMove(record, windowId);
         } catch (error) {
-          deps.logger.warn("project_move.reopen_failed", { error: errorText(error) });
-          record.problems.push(`${BRAND.NAME} couldn't open the project at its new folder: ${errorText(error)}. Open it from the project list.`);
+          deps.logger.warn("project_move.reopen_failed", { error: errorMessage(error) });
+          record.problems.push(`${BRAND.NAME} couldn't open the project at its new folder: ${errorMessage(error)}. Open it from the project list.`);
           writeMoveRecord(record);
         }
         return { ok: true, record };
@@ -282,10 +279,10 @@ export function createProjectMoveController(deps: ProjectMoveControllerDeps) {
       try {
         const { settled, tidyUp } = await recoverInterruptedMoves();
         for (const record of settled) deps.logger.info("project_move.recovered", { moveId: record.moveId, state: record.state });
-        void tidyUp.catch((error) => deps.logger.warn("project_move.recover_tidy_up_failed", { error: errorText(error) }));
+        void tidyUp.catch((error) => deps.logger.warn("project_move.recover_tidy_up_failed", { error: errorMessage(error) }));
         return settled;
       } catch (error) {
-        deps.logger.warn("project_move.recover_failed", { error: errorText(error) });
+        deps.logger.warn("project_move.recover_failed", { error: errorMessage(error) });
         return [];
       }
     },

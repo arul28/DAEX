@@ -54,7 +54,7 @@ export function withCliProxyApiConfigLock<T>(configPath: string, fn: () => T): T
 }
 
 /** Async counterpart for proxy lifecycle work that must not stall the brain. */
-export function withCliProxyApiConfigLockAsync<T>(configPath: string, fn: () => T | Promise<T>): Promise<T> {
+export function withCliProxyApiConfigLockAsync<T>(configPath: string, fn: () => T): Promise<T> {
   return withCredentialFileLockAsync(`${configPath}.lock`, fn);
 }
 

@@ -1,8 +1,8 @@
 import { UNREADABLE_REQUEST_MESSAGE, fail, json } from "../cloud/http";
 import { logLaneShare } from "../logging";
-import { sha256Hex } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 import { personName } from "../cloud/email";
-import { sealGuestRelayToken } from "./guestRelayToken";
+import { sealGuestRelayToken } from "../../../worker-common/src/guestRelayToken";
 import {
   LANE_SHARE_HOST_CLOSED_WINDOW_MS,
   LANE_SHARE_TICKET_MINTS_PER_HOUR,

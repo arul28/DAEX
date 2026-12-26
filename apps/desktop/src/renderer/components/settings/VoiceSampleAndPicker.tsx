@@ -1,7 +1,10 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import { CaretDown, Check, MagnifyingGlass, Play, SpinnerGap } from "@phosphor-icons/react";
 import type { VoiceEngine } from "../../../shared/codexVoice";
+import { previewTtsVoiceFor } from "../../../shared/daexVoiceProtocol";
+import { plainErrorText } from "../../lib/plainError";
 import { usePortalContainer } from "../ui/portalContainer";
 import { Z_LAYERS } from "../ui/zLayers";
 
@@ -10,6 +13,11 @@ export type VoiceCatalogOption = {
   name: string;
   tone: string;
 };
+
+/** Google's preview model lacks some live voices, so their preview plays a similar one. */
+export function voicePreviewLabel(name: string): string {
+  return previewTtsVoiceFor(name) === name ? `Preview ${name}` : `Preview a voice similar to ${name}`;
+}
 
 /** Per-voice preview playback with generation guard so rapid clicks never race. */
 export function useVoiceSamplePreview({
@@ -50,7 +58,7 @@ export function useVoiceSamplePreview({
       setSampleError(
         engine === "codex"
           ? "Voice previews aren't available for Codex."
-          : "Sign in on a paid plan or add a Gemini key to preview voices.",
+          : isWebClientMode() ? "Sign in on a paid plan to preview voices." : "Sign in on a paid plan or add a Gemini key to preview voices.",
       );
       return;
     }
@@ -83,7 +91,7 @@ export function useVoiceSamplePreview({
       if (sampleReqSeqRef.current !== seq) return;
       setSampleVoiceKey(null);
       setSampleState("idle");
-      setSampleError(error instanceof Error ? error.message : "Voice preview unavailable.");
+      setSampleError(plainErrorText(error, "Voice preview unavailable."));
     }
   }, [canUseDaexSample, sampleState, sampleVoiceKey, stopSample]);
 
@@ -105,7 +113,7 @@ export function VoicePlayGlyph({
   state: "idle" | "loading" | "playing";
 }) {
   if (active && state === "loading") {
-    return <SpinnerGap size={11} className="animate-spin" />;
+    return <SpinnerGap size={11} className="animate-spin motion-reduce:animate-none" />;
   }
   if (active && state === "playing") {
     return (
@@ -120,11 +128,12 @@ export function VoicePlayGlyph({
 }
 
 /**
- * Portaled, viewport-clamped searchable voice picker used by BOTH DAEX Voice
- * (all 31 Gemini Live voices) and Codex (all 25+ Codex realtime voices).
+ * Portaled, viewport-clamped searchable voice picker used by both the DAEX voice
+ * (Gemini Live voices) and Codex (its realtime voices).
  */
 export function AllVoicesPopover({
   open,
+  disabled = false,
   onOpenChange,
   engine,
   options,
@@ -136,6 +145,7 @@ export function AllVoicesPopover({
   onPreview,
 }: {
   open: boolean;
+  disabled?: boolean;
   onOpenChange: (open: boolean) => void;
   engine: VoiceEngine;
   options: readonly VoiceCatalogOption[];
@@ -170,8 +180,8 @@ export function AllVoicesPopover({
       }}
     >
       <Popover.Trigger asChild>
-        <button type="button" className="ade-modern-btn" data-size="sm">
-          All {countLabel} voices
+        <button type="button" className="ade-modern-btn" data-size="sm" disabled={disabled}>
+          All voices
           <CaretDown size={10} weight="bold" className="ade-voice-caret" />
         </button>
       </Popover.Trigger>
@@ -224,7 +234,8 @@ export function AllVoicesPopover({
                       type="button"
                       className="ade-voice-tile-play"
                       data-playing={playing}
-                      aria-label={playing ? `Stop ${opt.name} sample` : `Preview ${opt.name}`}
+                      aria-label={playing ? `Stop ${opt.name} sample` : voicePreviewLabel(opt.name)}
+                      title={playing ? "Stop preview" : voicePreviewLabel(opt.name)}
                       onClick={() => onPreview(opt.id)}
                     >
                       <VoicePlayGlyph active={sampleVoiceKey === sampleKey} state={sampleState} />

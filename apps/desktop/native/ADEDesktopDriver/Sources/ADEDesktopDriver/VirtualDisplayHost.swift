@@ -49,6 +49,11 @@ enum VirtualDisplayIdentity {
         // Keep it out of the low numbers real hardware likes to use.
         return hash | 0x0100_0000
     }
+
+    /// For a lane whose own serial macOS still holds.
+    static func replacementSerial() -> UInt32 {
+        UInt32.random(in: 0x0100_0000...UInt32.max)
+    }
 }
 
 struct VirtualDisplayHandle {
@@ -72,7 +77,8 @@ struct VirtualDisplayHandle {
 }
 
 enum VirtualDisplayHostError: Error {
-    case unavailable(String)
+    /// macOS cannot give the lane a display now. A later try can succeed.
+    case refused(String)
 }
 
 final class VirtualDisplayHost {
@@ -99,8 +105,12 @@ final class VirtualDisplayHost {
     private var reconnectAttempts = 0
     private var reconnectFailureLogged = false
 
-    /// Why the private API could not be used, once something has tried.
+    /// Why this macOS build cannot make virtual displays at all. A refusal of
+    /// one display is not a reason: the next `create` tries again.
     private(set) var unavailableReason: String?
+    private var lastRefusal: String?
+    private var disconnectCheckPending = false
+    private let claims = LaneDisplayClaims()
 
     /// Called on the main queue when the window server ends a lane's current
     /// display on its own. The handle is already gone by then.
@@ -187,7 +197,8 @@ final class VirtualDisplayHost {
         // placement has to follow it the same way.
         for (laneId, handle) in handles where handle.mode == "virtual" || handle.isPrimaryDisplay {
             let bounds = CGDisplayBounds(handle.displayId)
-            guard bounds.width > 0, bounds.height > 0 else { continue }
+            // 1x1: macOS disconnected the display (`endDisconnectedDisplays`).
+            guard bounds.width > 1, bounds.height > 1 else { continue }
             let next = DisplayPlacement(
                 origin: bounds.origin,
                 width: bounds.width,
@@ -396,6 +407,10 @@ final class VirtualDisplayHost {
     /// `usePrimaryDisplay` binds the lane to the Mac's primary display instead
     /// of creating one (DAEX Cloud Mac). `width`/`height` are then only the
     /// fallback for a primary display whose bounds cannot be read.
+    ///
+    /// Throws while macOS allows one virtual display only (`OneScreenMode`) and
+    /// that one is in use, or macOS still removes the last one. The offscreen
+    /// region would be no help there: it has no picture.
     func create(
         laneId: String,
         name: String,
@@ -403,7 +418,7 @@ final class VirtualDisplayHost {
         height: Int,
         scale: Int,
         usePrimaryDisplay: Bool = false
-    ) -> VirtualDisplayHandle {
+    ) throws -> VirtualDisplayHandle {
         lock.lock()
         defer { lock.unlock() }
         if let existing = handles[laneId] {
@@ -421,17 +436,33 @@ final class VirtualDisplayHost {
             handles[laneId] = handle
             return handle
         }
-        if isVirtualDisplayAvailable,
-           let handle = makeVirtualDisplay(
-               laneId: laneId,
-               name: name,
-               width: width,
-               height: height,
-               scale: clampedScale
-           )
-        {
-            handles[laneId] = handle
-            return handle
+        if isVirtualDisplayAvailable {
+            let oneScreenOnly = OneScreenMode.isActive
+            if oneScreenOnly, OneScreenMode.onlineDisplays().contains(where: isInUse) {
+                log("lane \(laneId) got no display: macOS allows one virtual display now, and it is in use")
+                throw VirtualDisplayHostError.refused(OneScreenMode.screenInUseMessage)
+            }
+            // macOS refuses a display with the serial of one it did not finish
+            // removing. In one-screen mode it never finishes, so the lane's
+            // second start always failed. A new serial starts at once.
+            let make = { (serial: UInt32) in
+                self.makeVirtualDisplay(
+                    laneId: laneId,
+                    name: name,
+                    serial: serial,
+                    width: width,
+                    height: height,
+                    scale: clampedScale
+                )
+            }
+            if let handle = make(VirtualDisplayIdentity.serial(forLane: laneId))
+                ?? (isVirtualDisplayAvailable ? make(VirtualDisplayIdentity.replacementSerial()) : nil)
+            {
+                claims.claim(handle.displayId)
+                handles[laneId] = handle
+                return handle
+            }
+            if oneScreenOnly { throw VirtualDisplayHostError.refused(OneScreenMode.refusedMessage) }
         }
         let handle = makeOffscreenRegion(
             laneId: laneId,
@@ -449,6 +480,7 @@ final class VirtualDisplayHost {
         lock.lock()
         defer { lock.unlock() }
         guard let handle = handles.removeValue(forKey: laneId) else { return false }
+        claims.release(handle.displayId)
         // Releasing the last reference is what tears the display down; there is
         // no explicit `destroy` on the private class. Holding the object in a
         // local and letting it fall out of scope is the teardown.
@@ -482,7 +514,7 @@ final class VirtualDisplayHost {
         defer { lock.unlock() }
         let stale = handles.keys.filter { !liveLaneIds.contains($0) }
         for laneId in stale {
-            handles.removeValue(forKey: laneId)
+            if let handle = handles.removeValue(forKey: laneId) { claims.release(handle.displayId) }
         }
         if !stale.isEmpty {
             log("reconcile destroyed \(stale.count) display(s): \(stale.joined(separator: ", "))")
@@ -500,15 +532,51 @@ final class VirtualDisplayHost {
     private func displayTerminated(laneId: String, displayId: CGDirectDisplayID?) {
         lock.lock()
         let isCurrent = displayId != nil && handles[laneId]?.displayId == displayId
-        if isCurrent { handles.removeValue(forKey: laneId) }
+        if isCurrent, let handle = handles.removeValue(forKey: laneId) { claims.release(handle.displayId) }
         lock.unlock()
         log("window server terminated virtual display \(displayId.map(String.init) ?? "?") for lane \(laneId)")
         if isCurrent { onTerminated?(laneId) }
     }
 
+    /// Finds the lanes whose display macOS disconnected without a word
+    /// (`OneScreenMode`), and ends them as terminated.
+    ///
+    /// Without this the lane keeps a screen that takes no picture and no
+    /// input, and each `create` answers with it. The second look, after a
+    /// pause, keeps a display that is only slow to come back.
+    func endDisconnectedDisplays() {
+        guard !disconnectedDisplays().isEmpty, OneScreenMode.isActive, !disconnectCheckPending else { return }
+        disconnectCheckPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self else { return }
+            self.disconnectCheckPending = false
+            for handle in self.disconnectedDisplays() {
+                self.displayTerminated(laneId: handle.laneId, displayId: handle.displayId)
+            }
+        }
+    }
+
+    private func disconnectedDisplays() -> [VirtualDisplayHandle] {
+        lock.lock()
+        defer { lock.unlock() }
+        return handles.values.filter { $0.mode == "virtual" && Self.isDisconnected($0.displayId) }
+    }
+
+    /// A disconnected display answers with 1x1 bounds, not with none.
+    private static func isDisconnected(_ displayId: CGDirectDisplayID) -> Bool {
+        CGDisplayIsOnline(displayId) == 0 || CGDisplayBounds(displayId).width <= 1
+    }
+
+    private func isInUse(_ displayId: CGDirectDisplayID) -> Bool {
+        VirtualDisplayIdentity.isADEDisplay(displayId)
+            && !Self.isDisconnected(displayId)
+            && claims.isClaimed(displayId)
+    }
+
     func destroyAll() {
         lock.lock()
         defer { lock.unlock() }
+        for handle in handles.values { claims.release(handle.displayId) }
         handles.removeAll()
     }
 
@@ -519,6 +587,7 @@ final class VirtualDisplayHost {
     private func makeVirtualDisplay(
         laneId: String,
         name: String,
+        serial: UInt32,
         width: Int,
         height: Int,
         scale: Int
@@ -556,7 +625,7 @@ final class VirtualDisplayHost {
         ObjCDynamic.setProperty(
             descriptor,
             "serialNum",
-            NSNumber(value: VirtualDisplayIdentity.serial(forLane: laneId))
+            NSNumber(value: serial)
         )
         ObjCDynamic.setProperty(descriptor, "queue", DispatchQueue.main)
         // Filled in once the display has an id. The handler compares it with
@@ -573,7 +642,7 @@ final class VirtualDisplayHost {
             initSelector: "initWithDescriptor:",
             argument: descriptor
         ) else {
-            fail("\(className.display) refused initWithDescriptor:.")
+            refuse("\(className.display) refused initWithDescriptor:.")
             return nil
         }
 
@@ -598,12 +667,12 @@ final class VirtualDisplayHost {
             return nil
         }
         guard applied else {
-            fail("applySettings: refused \(pixelWidth)x\(pixelHeight)@60.")
+            refuse("applySettings: refused \(pixelWidth)x\(pixelHeight)@60.")
             return nil
         }
 
         guard let displayId = ObjCDynamic.sendUInt32(display, selector: "displayID"), displayId != 0 else {
-            fail("The virtual display came up without a display id.")
+            refuse("The virtual display came up without a display id.")
             return nil
         }
         createdDisplayId.set(displayId)
@@ -674,9 +743,16 @@ final class VirtualDisplayHost {
         return CGFloat(mode.pixelWidth) / CGFloat(mode.width)
     }
 
+    /// This macOS build cannot make a virtual display. Permanent.
     private func fail(_ reason: String) {
         unavailableReason = reason
         log("virtual display unavailable: \(reason)")
+    }
+
+    /// macOS did not make this one display. The next `create` tries again.
+    private func refuse(_ reason: String) {
+        lastRefusal = reason
+        log("virtual display refused: \(reason)")
     }
 
     // -----------------------------------------------------------------------
@@ -731,7 +807,7 @@ final class VirtualDisplayHost {
         )
         log(
             "lane \(laneId) is using the offscreen-region fallback at \(placement.origin): "
-                + (unavailableReason ?? "no reason recorded")
+                + (unavailableReason ?? lastRefusal ?? "no reason recorded")
         )
         return VirtualDisplayHandle(
             laneId: laneId,

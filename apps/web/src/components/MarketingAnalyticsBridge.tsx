@@ -6,8 +6,10 @@ import { useLocation } from "react-router-dom";
 
 import {
   isMarketingLinkScreen,
+  MARKETING_CTA_LABELS,
   normalizeMarketingScreen,
   routeMarketingAnalyticsClick,
+  type MarketingCtaLabel,
 } from "../lib/marketingAnalytics";
 import {
   captureMarketingAppOpened,
@@ -34,7 +36,19 @@ import {
   resumeGravityMeasurement,
   stopGravityMeasurement,
   syncGravityMeasurementChoice,
+  trackGravityDownload,
 } from "../lib/gravityPixel";
+import { X_DOWNLOAD_CTAS } from "../lib/xConversions";
+
+/** Download buttons Gravity hears about: X's set plus the install dialog's other installers (X's set stays X's). */
+const GRAVITY_DOWNLOAD_CTAS: ReadonlySet<MarketingCtaLabel> = new Set([
+  ...X_DOWNLOAD_CTAS,
+  MARKETING_CTA_LABELS.DOWNLOAD_MAC_X64,
+  MARKETING_CTA_LABELS.DOWNLOAD_LINUX_X64_DEB,
+  MARKETING_CTA_LABELS.DOWNLOAD_LINUX_ARM64_DEB,
+  MARKETING_CTA_LABELS.DOWNLOAD_LINUX_X64_APPIMAGE,
+  MARKETING_CTA_LABELS.DOWNLOAD_LINUX_ARM64_APPIMAGE,
+]);
 
 /** Session replay starts once the page is idle, so the SDK never competes with first paint. */
 function whenIdle(run: () => void, timeout = 5_000): () => void {
@@ -84,7 +98,10 @@ export function MarketingAnalyticsBridge() {
       // …and the Gravity ad click that brought this visitor, for that sign-up.
       decorateWebClientLinkWithGravity(event.target, LINKS.webClient);
       routeMarketingAnalyticsClick(event.target, window.location.pathname, {
-        captureCta: captureMarketingCta,
+        captureCta: (ctaLabel, screen, position) => {
+          captureMarketingCta(ctaLabel, screen, position);
+          if (GRAVITY_DOWNLOAD_CTAS.has(ctaLabel)) trackGravityDownload(ctaLabel);
+        },
         captureFeature: captureMarketingFeature,
       });
     };

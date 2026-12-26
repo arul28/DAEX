@@ -1,11 +1,12 @@
 import React, { useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { getModelById, resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
+import { resolveChatProviderForDescriptor, type ModelDescriptor, type ProviderFamily } from "../../../shared/modelRegistry";
 import { botMayRunOnProvider } from "../../../shared/botBrain";
 import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
 import { ReasoningEffortPicker } from "../shared/ModelPicker/ReasoningEffortPicker";
 import { resolveScopedModelDescriptor } from "../shared/ModelPicker/modelCatalog";
 import { isPiRoutedModel } from "../shared/ModelPicker/modelFacts";
+import { DEFAULT_RUNTIME_CATALOG_SCOPE } from "../shared/ModelPicker/runtimeCatalogCache";
 import { resolveAdeCloudDraftModelIds, useCloudModelCatalog } from "../../state/cloudModelCatalog";
 import { ctoUnsupportedProviderReason, useCtoModelOptions } from "../cto/useCtoModelOptions";
 
@@ -15,10 +16,14 @@ export function botRunsOnModel(descriptor: ModelDescriptor): boolean {
 }
 
 /** The families with a model in the list: the home's sign-ins, as the picker reads them. */
-function authStatusOf(ids: readonly string[], catalogScopeKey: string | undefined): Partial<Record<ProviderFamily, "ok">> {
+function authStatusOf(
+  ids: readonly string[],
+  catalogScopeKey: string = DEFAULT_RUNTIME_CATALOG_SCOPE,
+  preferAccount = false,
+): Partial<Record<ProviderFamily, "ok">> {
   const status: Partial<Record<ProviderFamily, "ok">> = {};
   for (const id of ids) {
-    const descriptor = catalogScopeKey ? resolveScopedModelDescriptor(id, catalogScopeKey) : getModelById(id);
+    const descriptor = resolveScopedModelDescriptor(id, catalogScopeKey, preferAccount);
     if (descriptor) status[isPiRoutedModel(descriptor) ? "pi" : descriptor.family] = "ok";
   }
   return status;
@@ -45,7 +50,7 @@ export function useBotHomeModelOptions(where: { kind: "cloud" } | { kind: "machi
   const cloudIds = useMemo(() => {
     const ids = resolveAdeCloudDraftModelIds(cloudCatalog.catalog);
     return ids.filter((id) => {
-      const descriptor = getModelById(id);
+      const descriptor = resolveScopedModelDescriptor(id, DEFAULT_RUNTIME_CATALOG_SCOPE, true);
       return descriptor ? botRunsOnModel(descriptor) : false;
     });
   }, [cloudCatalog.catalog]);
@@ -66,6 +71,7 @@ export function BotBrainPicker({
   modelId,
   reasoningEffort,
   availableModelIds,
+  modelsFromAccount = false,
   catalogScopeKey,
   disabled = false,
   emptyLabel = "Its home picks",
@@ -74,12 +80,17 @@ export function BotBrainPicker({
   modelId: string;
   reasoningEffort: string | null;
   availableModelIds: string[];
+  /** Its home is on DAEX Cloud: the list is the account's, and no computer is asked. */
+  modelsFromAccount?: boolean;
   catalogScopeKey?: string;
   disabled?: boolean;
   emptyLabel?: string;
   onChange: (modelId: string, reasoningEffort: string | null) => void;
 }) {
-  const providerAuthStatus = useMemo(() => authStatusOf(availableModelIds, catalogScopeKey), [availableModelIds, catalogScopeKey]);
+  const providerAuthStatus = useMemo(
+    () => authStatusOf(availableModelIds, catalogScopeKey, modelsFromAccount),
+    [availableModelIds, catalogScopeKey, modelsFromAccount],
+  );
   return (
     <span className="flex items-center gap-2">
       <ModelPicker
@@ -96,6 +107,7 @@ export function BotBrainPicker({
         {...(catalogScopeKey ? { catalogScopeKey } : {})}
         constrainToAvailableModelIds
         skipRuntimeCatalogFilter
+        modelsFromAccount={modelsFromAccount}
         onChange={(next) => onChange(next, reasoningEffort)}
       />
       {modelId ? (
@@ -103,6 +115,7 @@ export function BotBrainPicker({
           modelId={modelId}
           reasoningEffort={reasoningEffort}
           {...(catalogScopeKey ? { catalogScopeKey } : {})}
+          preferAccount={modelsFromAccount}
           disabled={disabled}
           onChange={(effort) => onChange(modelId, effort)}
         />

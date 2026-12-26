@@ -16,6 +16,12 @@ daex prs checks <pr-id-or-number-or-url> --text
 daex prs comments <pr-id-or-number-or-url> --text
 ```
 
+Leave the PR out of `show`, `checks`, `comments`, `reply` and `resolve-thread` and
+they use the PR of the lane you are in (or `--lane <lane>`), and print which PR
+that was. They refuse when the lane has no PR, or when the linked PR belongs to
+another branch: name the PR then. Commands that change the PR itself (`merge`,
+`close`, `comment`, `body`, `title`) always need it named.
+
 Use `daex help prs` and `daex help git rebase` before guessing PR or rebase flags.
 
 ## Open a PR with `daex prs create`
@@ -36,7 +42,10 @@ daex prs create --lane <lane> --base main \
   --title "fix(web): new chats no longer spike CPU" --body-file "$TMPDIR/pr.md" --text
 daex prs body <pr> --body-file "$TMPDIR/pr.md" --text     # replace the text later (--file works too)
 daex prs labels add <pr> ready-to-merge                   # add labels, keep the rest
+daex prs labels remove <pr> needs-review                 # remove only these labels (alias rm)
 ```
+
+`prs body` keeps the DAEX link and bot review blocks when it can read the current description. Use `--raw` to replace everything or `--allow-empty` to clear the description.
 
 `prs create --label <name>` (repeat it, or `a,b`) labels the new PR. Prefer
 `prs labels add` over `set`: `set` replaces every label, including ones another
@@ -158,10 +167,13 @@ it, unless the user asks:
 | The user says | Run |
 | --- | --- |
 | Nothing more | Nothing. Stop. |
+| Wake once both PRs merge into main | `daex prs watch 3608,3610 --on merge --base main` or MCP `waitForEvent` with `{"event":"github.pr_merged","numbers":[3608,3610],"targetBranch":"main"}`. Use `--any` for either or `--on close` for unmerged closure. End the turn. |
 | "Keep an eye on it", "fix CI when it fails" | `daex prs watch <pr>`: DAEX wakes you on a failed check, checks passing, new comments, a conflict, or merge/close |
 | "Land it", "ship it", "get it merged" | `daex prs ship <pr>`: a watch plus standing orders to fix what comes up and merge once CI and review bots pass |
 
-`daex prs unwatch <pr>` stops either; `daex prs watch-status` lists this chat's
+One-shot waits use the project's connected GitHub relay and check current PR state at setup. Inspect or cancel with `daex chat event-waits [--cancel <id>]`. Do not create a cron or saved automation for them.
+
+For ordinary watch and ship, `daex prs unwatch <pr>` stops either (no `<pr>`: all of this chat's); `daex prs watch-status` lists this chat's
 watches. Never sleep and re-check a PR.
 
 `<pr>` is a PR number, URL, or DAEX PR id; the watch is for your own chat. Each
@@ -183,7 +195,15 @@ a thread:
 daex prs comments <pr> --text                                  # the open threads and their ids
 daex prs reply <pr> --thread <id> --body "Fixed in <sha>. <what changed>"
 daex prs resolve-thread <pr> --thread <id>
+daex prs resolve-thread --thread <id>                          # the same, on your lane's PR
 ```
+
+Every `daex prs` command that posts text takes `--body "<text>"` or
+`--body-file <path>` (`-` reads stdin), never both: `create`, `body`,
+`update-description`, `comment`, `comment-edit`, `reply`, `review-comment` and
+`review`. Use the
+file for more than one line, and always on Windows, where `daex.cmd` cuts an
+argument at its first line break.
 
 `prs comments` lists outdated open threads too (state `open (outdated)`):
 GitHub still counts them against "all conversations resolved", so resolve

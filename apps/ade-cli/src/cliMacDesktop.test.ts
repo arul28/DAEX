@@ -21,6 +21,14 @@ describe("cliMacDesktop", () => {
   });
 
   it("parses negative positional x,y coordinate pairs without dropping them as flags (O-07)", () => {
+    for (const verb of ["move", "hover"]) {
+      const parsed = parseCliArgs(["screen", verb, "-120.5,+400.25", "--text"]);
+      expect(buildCliPlan(parsed.command, parsed.options)).toMatchObject({
+        steps: [{ params: { arguments: { args: { x: -120.5, y: 400.25 } } } }],
+      });
+      expect(() => buildMacDesktopPlan([verb, "1,2", "--x", "3", "--y", "4"])).toThrow();
+      expect(() => buildMacDesktopPlan([verb, "-1,"])).toThrow();
+    }
     const plan = buildMacDesktopPlan(["click", "-120,400"]);
     expect(plan).toMatchObject({ kind: "execute", steps: [{ params: { arguments: { args: { x: -120, y: 400 } } } }] });
   });

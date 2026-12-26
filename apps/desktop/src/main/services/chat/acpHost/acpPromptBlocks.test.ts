@@ -1,5 +1,8 @@
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
+import { createAcpEventTranslator } from "./acpEventTranslator";
+import type { AcpSessionUpdate } from "./acpProtocolTypes";
+import { isAntigravityChildToolCallUpdate } from "./antigravityChildToolFilter";
 import { acpInlineMedia, buildAcpPromptBlocks, type AcpResolvedAttachment } from "./acpPromptBlocks";
 
 const imagePrompt = ({
@@ -162,6 +165,59 @@ describe("buildAcpPromptBlocks", () => {
         type: "resource",
         resource: { uri: pathToFileURL("/lane/spec.pdf").href, mimeType: "application/pdf", blob: pdf.toString("base64") },
       });
+    });
+  });
+
+  describe("Antigravity swarm child-tool filtering and mid-word break guard", () => {
+    const say = (text: string, messageId?: string): AcpSessionUpdate =>
+      ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text }, ...(messageId ? { messageId } : {}) });
+    const run = (toolCallId: string): AcpSessionUpdate => ({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: "ls",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { command: "ls" },
+    });
+    const progress = (toolCallId: string, status: "in_progress" | "completed"): AcpSessionUpdate => ({
+      sessionUpdate: "tool_call_update",
+      toolCallId,
+      status,
+    });
+
+    it("identifies Antigravity leaked child <uuid>:<callId> tool updates while preserving parent calls", () => {
+      const parentId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+      const childId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+      expect(isAntigravityChildToolCallUpdate(run(`${childId}:call_1`), parentId)).toBe(true);
+      expect(isAntigravityChildToolCallUpdate(progress(`${childId}:call_1`, "completed"), parentId)).toBe(true);
+      expect(isAntigravityChildToolCallUpdate(run(`${parentId}:call_1`), parentId)).toBe(false);
+      expect(isAntigravityChildToolCallUpdate(run("call_plain"), parentId)).toBe(false);
+      expect(isAntigravityChildToolCallUpdate(say("child text"), parentId)).toBe(false);
+    });
+
+    it("does not splice paragraph breaks mid-word into explicit messageIds while keeping terminal, CJK, and closed-markdown breaks", () => {
+      const translateMessages = (updates: AcpSessionUpdate[]) => {
+        const translator = createAcpEventTranslator();
+        translator.beginTurn("turn-1");
+        const byId = new Map<string, string>();
+        for (const update of updates) {
+          for (const event of translator.translate(update)) {
+            if (event.type !== "text") continue;
+            byId.set(event.messageId!, `${byId.get(event.messageId!) ?? ""}${event.text}`);
+          }
+        }
+        return [...byId.values()];
+      };
+      expect(translateMessages([say("Swarm **ro", "step-1"), run("t1"), say("uted/delegated** cleanly.", "step-1")]))
+        .toEqual(["Swarm **routed/delegated** cleanly."]);
+      expect(translateMessages([say("I'll check that", "step-1b"), run("t1"), say("Here is the result.", "step-1b")]))
+        .toEqual(["I'll check that\n\nHere is the result."]);
+      expect(translateMessages([say("I'll check that", "step-1c"), run("t1"), say("**Result:** ok", "step-1c")]))
+        .toEqual(["I'll check that\n\n**Result:** ok"]);
+      expect(translateMessages([say("完了。", "step-2"), run("t1"), say("次へ。", "step-2")]))
+        .toEqual(["完了。\n\n次へ。"]);
+      expect(translateMessages([say("**Done.**", "step-3"), run("t1"), say("Next.", "step-3")]))
+        .toEqual(["**Done.**\n\nNext."]);
     });
   });
 });

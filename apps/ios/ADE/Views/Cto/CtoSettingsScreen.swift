@@ -326,6 +326,7 @@ struct CtoLookPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle, accent: ctoBot?.look.tintColor ?? accent)
     .ctoSettingsPage(title: "Look", store: store)
@@ -581,6 +582,7 @@ struct CtoMemoryPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Memory", store: store)
@@ -800,14 +802,6 @@ func ctoArchiveDate(_ iso: String?) -> String {
   return date.formatted(sameYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
 }
 
-extension ISO8601DateFormatter {
-  @MainActor static let ctoArchive: ISO8601DateFormatter = {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter
-  }()
-}
-
 /// Puts the edit made from `base` to `draft` onto `host`, the text the host
 /// kept of `base` (desktop `rebaseDraft` in `ctoSettingsUi.tsx`). The edited
 /// lines, with their line breaks, must still be whole at the end or the start
@@ -943,6 +937,7 @@ struct CtoRoutinesPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Routines", store: store)
     .refreshable { await store.loadRoutines(includeTerminal: true) }
@@ -984,6 +979,7 @@ struct CtoInstructionsPage: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .scrollDismissesKeyboard(.interactively)
     .adeAtmosphericBackground(.subtle)
     .ctoSettingsPage(title: "Instructions", store: store)
@@ -1018,6 +1014,8 @@ struct CtoInstructionsEditor: View {
         .font(.body)
         .foregroundStyle(ADEColor.textPrimary)
         .scrollContentBackground(.hidden)
+        // The page around it hides its own indicator; long text keeps one.
+        .scrollIndicators(.automatic)
         .padding(8)
         .frame(minHeight: minHeight)
         .accessibilityLabel("Standing instructions")

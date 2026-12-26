@@ -1,0 +1,110 @@
+---
+title: "Review and ship"
+description: "Commit a lane's work, open a pull request, fix failing checks and merge it, all without leaving DAEX."
+icon: "code-pull-request"
+---
+
+When an agent finishes, the work is waiting in its lane. You review it, commit it, open a pull request on GitHub, and merge it. DAEX shows every step in one place. Connect GitHub first: see [Projects](/basics/projects).
+
+## Review what changed
+
+1. Open the **Lanes** tab and click the lane.
+2. Read **Files changed** on the lane's page. Click a file to see its diff.
+3. Open the lane's **Chats** to see what the agent said it did.
+
+The Git pane on the right shows the same files as **Staged** and **Unstaged**.
+
+## Commit and push
+
+<Steps>
+  <Step title="Stage the files">
+    In the Git pane, stage the files you want, or click **Stage All**.
+  </Step>
+  <Step title="Write a message and commit">
+    Type a **Commit message**, then click **Commit** (Ctrl+Enter, or ⌘ Enter on a Mac).
+  </Step>
+  <Step title="Push">
+    Click **Publish lane** if the branch isn't on GitHub yet, or **Push** if it is. If the lane is behind, the button says **Pull**.
+  </Step>
+</Steps>
+
+You can also ask the agent: "commit this and push it".
+
+## Open a pull request
+
+<Steps>
+  <Step title="Click Create PR">
+    Open the **PRs** tab and click the **+** beside the search box. It is named **Create PR**.
+  </Step>
+  <Step title="Pick the branches">
+    Choose the **Source branch** (your lane) and the **Target branch** (usually `main`). Click **Next step**.
+  </Step>
+  <Step title="Write the details">
+    Fill in the title and description. Tick **Create as draft** if it isn't ready for review. Click **Create PR**, then **Done**.
+  </Step>
+</Steps>
+
+A chat in a lane also has a **Pull request** panel with a **Create pull request** button. To jump straight to an existing pull request, paste its full GitHub URL into the PR search box.
+
+<Frame caption="The PRs tab: every pull request in the repo, with its checks and review state.">
+  <img src="/media/current/pull-requests.jpg" alt="The PRs tab with a pull request selected, showing a merge card with a conflict with main and one failing check" />
+</Frame>
+
+## Fix failing checks
+
+Each pull request has three tabs: **Overview**, **Files** and **Checks**. Checks are the automatic tests on GitHub.
+
+1. Open the pull request and click **Checks**.
+2. Click a failed check to see the end of its log.
+3. Click **Fix in chat** to hand the failure to a chat in the lane. Or click **Re-run failed** to try again.
+
+<Frame caption="The Checks tab: every check on the pull request and how it did.">
+  <img src="/media/current/pull-request-checks.jpg" alt="The Checks tab with one failed check open, showing Copy excerpt, Full log on GitHub and Fix in chat" />
+</Frame>
+
+## Resolve conflicts
+
+A conflict means the base branch changed the same lines as your lane. DAEX checks for conflicts before you merge. The merge card shows **Conflicts with main** and the button **Resolve conflicts**. Click it and DAEX hands the conflict to a chat in the lane.
+
+If your branch is only behind, click **Update branch** instead.
+
+## Merge
+
+<Steps>
+  <Step title="Open the merge card">
+    Click the merge button at the bottom right of the pull request. The card lists what is left: checks, reviews and conflicts.
+  </Step>
+  <Step title="Click Merge…">
+    A **Merge pull request** window opens. Choose **Squash and merge** (one commit), **Create merge commit**, or **Rebase and merge**.
+  </Step>
+  <Step title="Confirm">
+    Click the button at the bottom. It repeats your choice, for example **Squash and merge**.
+  </Step>
+</Steps>
+
+<Note>
+Branch rules on GitHub can block a merge. If you are an admin, tick **Bypass branch rules (needs bypass permission)**. GitHub still decides whether you are allowed.
+</Note>
+
+To merge as soon as everything is green, click **Enable auto-merge** in the pull request's **...** menu. This needs auto-merge turned on for the repo in GitHub.
+
+After the merge, DAEX offers to delete the branch and archive the lane. Pull requests that build on each other show as **GitHub Stack 1 of 3**. Merging one merges it together with the open pull requests below it in the stack. The ones above it stay open.
+
+## Look back
+
+Open **History** at the bottom of the left sidebar. **Commits** draws the git graph for **This lane** or **All lanes**. **Activity** lists what you and your agents did, by time, lane and status. Right-click a commit for **Create lane here**, **Cherry-pick**, **Revert commit** or **Copy commit link**.
+
+![The History tab on the Commits view with All lanes selected, showing the commit graph and one commit's details](/media/current/history-commits.jpg)
+
+<Frame caption="History > Activity: what each chat did, by lane.">
+  <img src="/media/current/history.jpg" alt="History's Activity view with three chat events across three lanes" />
+</Frame>
+
+<CardGroup cols={2}>
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    Start, share and clean up lanes.
+  </Card>
+  <Card title="Automations" icon="clock" href="/automate/automations">
+    Run work on a schedule or when something happens.
+  </Card>
+</CardGroup>

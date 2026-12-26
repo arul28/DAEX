@@ -64,6 +64,12 @@ export function formatTime(iso: string): string {
   return cachedFormatter(timeFormatter).format(d);
 }
 
+/** When something was last known: "3:12 PM", or "Dec 23, 3:12 PM" on another day. */
+export function formatClockTime(ms: number): string {
+  const at = new Date(ms);
+  return cachedFormatter(at.toDateString() === new Date().toDateString() ? clockFormatter : dayClockFormatter).format(at);
+}
+
 // `toLocaleTimeString(locales, options)` is defined as formatting with a new
 // `Intl.DateTimeFormat(locales, options)`, and building one is the expensive
 // part. One cached formatter per option set gives the same strings, and every
@@ -76,6 +82,8 @@ type CachedFormatter = {
 };
 const FORMATTER_REBUILD_MS = 60_000;
 const timeFormatter: CachedFormatter = { options: { hour: "2-digit", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
+const clockFormatter: CachedFormatter = { options: { hour: "numeric", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
+const dayClockFormatter: CachedFormatter = { options: { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }, formatter: null, builtAtMs: 0 };
 const dayShortFormatter: CachedFormatter = { options: { month: "short", day: "numeric" }, formatter: null, builtAtMs: 0 };
 
 function cachedFormatter(cache: CachedFormatter): Intl.DateTimeFormat {
@@ -211,9 +219,9 @@ export function formatSpend(usd: number): string {
   return usd > 0 ? formatCost(usd) : "$0.00";
 }
 
-/** Extract a human-readable error message from an unknown thrown value. */
+/** What was thrown, as text for a person: a refusal's code is left out (`withoutRefusalCode`). */
 export function extractError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return withoutRefusalCode(err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -227,7 +235,7 @@ export function ipcErrorMessage(err: unknown): string {
   const text = err instanceof Error ? stripElectronErrorWrapper(err.message) : "";
   // The bridge's own timeout ("IPC handler for '…' timed out after 30000ms (callId=…)")
   // is for logs; a person reads what it means.
-  return IPC_TIMEOUT_TEXT.test(text) ? `${BRAND.NAME} didn't hear back in time. Try again in a moment.` : withoutRefusalCode(text);
+  return IPC_TIMEOUT_TEXT.test(text) ? `${BRAND.NAME} didn't hear back in time. Try again in a moment.` : text;
 }
 
 /**
@@ -239,7 +247,7 @@ export function ipcErrorMessage(err: unknown): string {
  */
 export function personErrorText(err: unknown): string {
   if (isUnsupportedAdeActionError(err)) return OLDER_COMPUTER_TEXT;
-  return withoutRefusalCode(extractError(err));
+  return extractError(err);
 }
 
 /**

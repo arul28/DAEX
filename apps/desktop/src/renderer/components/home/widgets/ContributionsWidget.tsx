@@ -1,16 +1,21 @@
 import { useEffect, useMemo, useState } from "react";
 import { SquaresFour } from "@phosphor-icons/react";
+import type { CloudAccountState } from "../../../../shared/adeCloud";
 import type { AdeUsageDailyPoint, GithubContributionCalendar } from "../../../../shared/types";
 import { WelcomeCardHead, openUsageDetails } from "../../projects/ProjectWelcomeSidePanels";
 import ContributionSkyline, { ContributionSkylineToggle, type ContributionDay } from "../../ui/ContributionSkyline";
 import { formatCompact } from "../../../lib/format";
 import { useHomeData } from "../homeData";
 import { useHomeLayoutStore } from "../homeLayout";
+import { useCloudAccount } from "../../../state/cloudAccountStore";
 import { useHasOwnComputer } from "../../../state/ownComputers";
 import { useWidgetPreview, useWidgetVisible } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
 import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
-import { GitHubAccessCard } from "../../projects/GitHubAccessCard";
+import { useGithubConnectMode } from "../../../lib/githubConnectMode";
+import { useLocalGithubReachable } from "../../../lib/useLocalGithubReachable";
+import { useGetStartedState } from "../../projects/GetStartedCard";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
 import "../homeWidgets.css";
 import { BRAND } from "../../../../shared/brand";
 
@@ -96,9 +101,10 @@ function useGithubCalendar(reloadKey: unknown): GithubContributionCalendar | nul
 }
 
 export default function ContributionsWidget({ item }: HomeWidgetProps) {
-  const { stats } = useHomeData();
+  const { stats, webMode } = useHomeData();
   const visible = useWidgetVisible();
   const preview = useWidgetPreview();
+  const homeMode = useHomeLayoutStore((s) => s.layout.mode);
   const updateSettings = useHomeLayoutStore((s) => s.updateSettings);
   // "grid" and "skyline" are what earlier builds stored.
   const view = !preview && (item.settings?.view === "grid" || item.settings?.view === "2d") ? "2d" : "3d";
@@ -114,7 +120,26 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
   // the card is the plain empty map, not "unavailable on this machine".
   const hasOwnComputer = useHasOwnComputer();
   const github = useGithubAccountApp();
-  const showGithubConnect = !calendar && github.loaded && github.supported && !github.connected;
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
+  const localGithub = useLocalGithubReachable();
+  const priorChats = stats == null ? null : stats === "unavailable" ? false : (stats.summary.chatSessions ?? 0) > 0;
+  const getStarted = useGetStartedState({
+    priorWork: webMode ? (hasOwnComputer && priorChats === true) : priorChats,
+  });
+  // Keep Contributions calm while Get Started owns the single GitHub CTA on
+  // empty Home, when local GitHub already works, when CLI-only mode is on, or
+  // when the free plan asks nobody for GitHub (its gate is open).
+  const cloudAccount = useCloudAccount(true) as (CloudAccountState & { freeGithubGate?: "on" | "open" }) | null;
+  const showGithubConnect =
+    !calendar
+    && !githubCliOnly
+    && cloudAccount != null
+    && cloudAccount.freeGithubGate !== "open"
+    && localGithub === false
+    && github.loaded
+    && github.supported
+    && !github.connected
+    && (homeMode !== "dashboard" || getStarted.finished);
 
   return (
     <section className="kit-card ade-home-card ade-contrib" aria-label="Contributions">
@@ -132,23 +157,21 @@ export default function ContributionsWidget({ item }: HomeWidgetProps) {
         ) : stats === "unavailable" && !calendar && hasOwnComputer ? (
           <div className="ade-home-empty"><span>Activity history is unavailable here.</span></div>
         ) : !any ? (
-          showGithubConnect ? (
-            <div className="flex flex-1 items-center justify-center px-6 py-4">
-              <GitHubAccessCard
-                state="not_connected"
-                entry="home_card"
-                title="Connect GitHub"
-                description={`Your chats start the map. Connect GitHub for your repos and free ${BRAND.CLOUD_NAME} computers.`}
-                className="w-full max-w-[290px]"
-                testId="contributions-github-card"
-              />
-            </div>
-          ) : (
-            <div className="ade-home-empty">
-              <SquaresFour size={18} aria-hidden />
-              <span>Your first chat starts the map.</span>
-            </div>
-          )
+          <div className="ade-home-empty">
+            <SquaresFour size={18} aria-hidden />
+            <span>Your chats start the map.</span>
+            {showGithubConnect ? (
+              <button
+                type="button"
+                className="kit-btn kit-btn-ghost"
+                data-size="sm"
+                data-testid="contributions-github-card"
+                onClick={() => connectGithubForCloud("home_card")}
+              >
+                Connect GitHub
+              </button>
+            ) : null}
+          </div>
         ) : (
           <ContributionSkyline
             data={data}

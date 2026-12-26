@@ -2,7 +2,9 @@ import React from "react";
 import { ArrowSquareOut, GitPullRequest } from "@phosphor-icons/react";
 
 import { APP_BANNER_PRIORITY, useAppBanner } from "../ui/notice";
+import { captureError } from "../../../shared/sentry/capture";
 import { useTabCopyPin } from "../../state/repositoryScope";
+import { findThisComputerProject } from "../../state/thisComputerCatalog";
 import type {
   AppNavigationRequest,
   RecentProjectSummary,
@@ -93,34 +95,32 @@ export function CrossRepoPrBanner(): null {
       return;
     }
     // Reset stale matching-project from a previous candidate while the new
-    // listRecent lookup is in flight — avoids briefly rendering
+    // project lookup is in flight — avoids briefly rendering
     // "Switch to <old project>" alongside the new repo label.
     setMatchingProject(null);
     let cancelled = false;
-    const listRecent = window.ade?.project?.listRecent;
-    if (typeof listRecent !== "function") return;
+    if (typeof window.ade?.project?.listRecent !== "function") return;
     const wantedOwner = candidate.repoOwner.toLowerCase();
     const wantedName = candidate.repoName.toLowerCase();
     const wanted = `${wantedOwner}/${wantedName}`;
-    void listRecent()
-      .then((recents) => {
-        if (cancelled) return;
-        const match = recents.find((entry) => {
-          if (!entry.exists) return false;
-          const root = entry.rootPath.toLowerCase();
-          const display = entry.displayName.toLowerCase();
-          return (
-            root.endsWith(`/${wanted}`) ||
-            root.endsWith(`\\${wanted}`) ||
-            root.endsWith(`/${wantedName}`) ||
-            root.endsWith(`\\${wantedName}`) ||
-            display === wantedName ||
-            display === wanted
-          );
-        }) ?? null;
-        setMatchingProject(match);
+    void findThisComputerProject((entry) => {
+      if (!entry.exists) return false;
+      const root = entry.rootPath.toLowerCase();
+      const display = entry.displayName.toLowerCase();
+      return (
+        root.endsWith(`/${wanted}`) ||
+        root.endsWith(`\\${wanted}`) ||
+        root.endsWith(`/${wantedName}`) ||
+        root.endsWith(`\\${wantedName}`) ||
+        display === wantedName ||
+        display === wanted
+      );
+    })
+      .then((match) => {
+        if (!cancelled) setMatchingProject(match);
       })
-      .catch(() => {
+      .catch((error: unknown) => {
+        captureError(error, { fingerprint: ["cross-repo-pr-banner", "projects-read"], level: "warning", handled: true });
         if (cancelled) return;
         setMatchingProject(null);
       });

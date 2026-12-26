@@ -62,37 +62,9 @@ export function observeCloudComputerLists<T extends CloudMachinesLike>(machines:
   };
 }
 
-type CloudMakerLike = {
-  make(input: never, onApproval: never): Promise<unknown>;
-  status(requestId: string): { done: boolean; stage: string } | null;
-};
-
-/** A path other than the maker made a cloud computer here (a brain's lane launch): "at least one". */
+/** A path made a cloud computer here (a brain's lane launch): "at least one". */
 export function noteCloudComputerMade(): void {
   noteCloudComputerCount(1);
-}
-
-/** The brain's maker, with each finished make sent to the checks as "at least one". */
-export function observeCloudComputerMakes<T extends CloudMakerLike | null>(maker: T): T {
-  if (!maker) return maker;
-  const noted = new Set<string>();
-  const wrapped: CloudMakerLike = {
-    ...maker,
-    make: async (input: never, onApproval: never) => {
-      const result = await maker.make(input, onApproval);
-      noteCloudComputerCount(1);
-      return result;
-    },
-    status: (requestId: string) => {
-      const job = maker.status(requestId);
-      if (job?.done && job.stage === "done" && !noted.has(requestId)) {
-        noted.add(requestId);
-        noteCloudComputerCount(1);
-      }
-      return job;
-    },
-  };
-  return wrapped as T;
 }
 
 export type CloudComputerCheck = {

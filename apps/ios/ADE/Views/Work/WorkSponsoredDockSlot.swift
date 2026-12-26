@@ -166,6 +166,7 @@ struct WorkSponsoredDockSlot: View {
           test: testFlag,
           whyContext: timedWhyContext,
           caption: nil,
+          feedback: CloudSponsoredFeedbackTarget(chatId: sessionId, turnId: timed.key),
           onHide: {
             timedCard = nil
             store.hide(chatId: sessionId, turnId: timed.key)
@@ -177,6 +178,7 @@ struct WorkSponsoredDockSlot: View {
           test: testFlag,
           whyContext: replyWhyContext,
           caption: nil,
+          feedback: CloudSponsoredFeedbackTarget(chatId: sessionId, turnId: reply.turnId),
           onHide: { store.hide(chatId: sessionId, turnId: reply.turnId) }
         )
       } else if let routed, store.placeFree(forChat: sessionId, yields: true), store.holder == routedPlaceId || store.holder == nil {
@@ -185,6 +187,7 @@ struct WorkSponsoredDockSlot: View {
           test: testFlag,
           whyContext: .routed(routed.routed, proved: routed.proved),
           caption: routedLabel,
+          feedback: CloudSponsoredFeedbackTarget(chatId: routed.routed.chatId.isEmpty ? sessionId : routed.routed.chatId, turnId: routed.key),
           onHide: {
             routedCard = nil
             store.hide(chatId: routed.routed.chatId.isEmpty ? sessionId : routed.routed.chatId, turnId: routed.key)
@@ -250,6 +253,7 @@ struct WorkSponsoredDockSlot: View {
     test: Bool,
     whyContext: WorkSponsoredWhyContext,
     caption: String?,
+    feedback: CloudSponsoredFeedbackTarget?,
     onHide: @escaping () -> Void
   ) -> some View {
     VStack(alignment: .leading, spacing: 4) {
@@ -260,7 +264,7 @@ struct WorkSponsoredDockSlot: View {
           .padding(.horizontal, 6)
       }
       if let gravity = ad.gravity {
-        WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, place: .dock, whyContext: whyContext, onHide: onHide)
+        WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, place: .dock, whyContext: whyContext, feedback: feedback, onHide: onHide)
       } else {
         WorkSponsoredDockCard(ad: ad, test: test, whyContext: whyContext, onHide: onHide)
       }

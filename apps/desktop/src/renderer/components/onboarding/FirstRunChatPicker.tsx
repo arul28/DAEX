@@ -36,7 +36,7 @@ function folderLabel(cwd: string | null, rootPath: string): string | null {
  * Its state is the project's import choice and nothing else: `importOn` with
  * `excluded` (the chats left out). Off, every box is empty, and ticking one
  * turns the import on with just that chat. Unticking the last one turns the
- * import off. "Select all" and the pill's own box both mean every chat.
+ * import off. "Select all" and the row's own toggle both mean every chat.
  *
  * Portalled (into the gate, see `FirstRunProjects`) so the card's scrolling
  * rows never clip it. Escape closes the picker only, never setup: setup's

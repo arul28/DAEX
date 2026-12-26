@@ -81,7 +81,7 @@ async function windowsExecutableExists(fsp: FsPromises, file: string): Promise<b
   }
 }
 
-function parseEtcShells(text: string): string[] {
+export function parseEtcShells(text: string): string[] {
   const out: string[] = [];
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.replace(/#.*$/, "").trim();

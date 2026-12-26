@@ -1,14 +1,14 @@
 {
   "tool": "grok",
-  "version": "1.0.112",
-  "source": "npm @xai-official/grok@1.0.112 platform packages",
+  "version": "1.0.116",
+  "source": "npm @xai-official/grok@1.0.116 platform packages",
   "targets": {
     "darwin-arm64": {
       "format": "npm-tarball",
       "package": "@xai-official/grok-darwin-arm64",
-      "version": "1.0.112",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.112.tgz",
-      "integrity": "sha512-puiw+zmtQmxPM22Rs/plpa+XsjnXaI3jOx78nn0YIl4TtrREpr83IyvsuKJ3YC6wnB3QkqTT42Z6X+W3LMTZTQ==",
+      "version": "1.0.116",
+      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-arm64/-/grok-darwin-arm64-1.0.116.tgz",
+      "integrity": "sha512-isDYq1P4d5a2CV6TDopOmMgZgdidFuiaXBDl3FReqamtb+hvuYUK+y6JM0bjT0oscCOdtajUhh9fFXYSTXcUcA==",
       "decompress": [
         {
           "algorithm": "brotli",
@@ -20,9 +20,9 @@
     "darwin-x64": {
       "format": "npm-tarball",
       "package": "@xai-official/grok-darwin-x64",
-      "version": "1.0.112",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.112.tgz",
-      "integrity": "sha512-SePaMRZDW05Kq109Nzl7gBT22cyVFMQSLjvOrT0aKqJEVQvrESEJxiaLiONc0Bjj/5cEFg4qDDZgCmxq4E6/Cg==",
+      "version": "1.0.116",
+      "tarball": "https://registry.npmjs.org/@xai-official/grok-darwin-x64/-/grok-darwin-x64-1.0.116.tgz",
+      "integrity": "sha512-dhLwzg3HOFYAHhjFL/9SuDGNCUifUOhQ0I9kCH7JC80b/53DAc/mbQg8HVr79724bgeFlG/eP01l6jkmi8oAPA==",
       "decompress": [
         {
           "algorithm": "brotli",
@@ -34,9 +34,9 @@
     "linux-arm64": {
       "format": "npm-tarball",
       "package": "@xai-official/grok-linux-arm64",
-      "version": "1.0.112",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.112.tgz",
-      "integrity": "sha512-lj3UxzzAGOtnpsr0s8ntjgmRzlJjyd5uTSUxQryQVc4YQorvGeAljDjZh68C5BcN6CY3GNDX6WdV5BLdh4ObaA==",
+      "version": "1.0.116",
+      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-arm64/-/grok-linux-arm64-1.0.116.tgz",
+      "integrity": "sha512-8cCntNoZHX5oiHnFOH8KkylyhGpKen5xsvfCsL0p4LJ88nvGjZrs0QmtSCrTJCvqlXFOt+w2jUiFfv6Qlb1Z4g==",
       "decompress": [
         {
           "algorithm": "brotli",
@@ -48,9 +48,9 @@
     "linux-x64": {
       "format": "npm-tarball",
       "package": "@xai-official/grok-linux-x64",
-      "version": "1.0.112",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.112.tgz",
-      "integrity": "sha512-9FQNq6CW/OLjnAho9XJ9ttJpCgkuGuI+1s4vL8topM1tZ9Q3HVnqrEqtGuB4GTeYJfqDoTwD8ZrLsYbUNQl9OQ==",
+      "version": "1.0.116",
+      "tarball": "https://registry.npmjs.org/@xai-official/grok-linux-x64/-/grok-linux-x64-1.0.116.tgz",
+      "integrity": "sha512-8paGAxVrCWlR55W7hWKl+uMabl7Bm2xYzYaXfhyF1+mP8voIyXHtFFA78tYCivpu78TBcPdb9H1Lr1BSCzFD2Q==",
       "decompress": [
         {
           "algorithm": "brotli",
@@ -62,9 +62,9 @@
     "win32-x64": {
       "format": "npm-tarball",
       "package": "@xai-official/grok-win32-x64",
-      "version": "1.0.112",
-      "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.112.tgz",
-      "integrity": "sha512-p4Osj3bBGpW5Pr9VQoyZamwcenXMlTQit4mN7szez1LauNRHO9MhiDvDl7e5RPCRVjssgAuxhPK/S5b0rcj65g==",
+      "version": "1.0.116",
+      "tarball": "https://registry.npmjs.org/@xai-official/grok-win32-x64/-/grok-win32-x64-1.0.116.tgz",
+      "integrity": "sha512-qZn3wngNubyUaeZa1+y1Bn/c3xCMEG/d38bCvhcp7l8jJwOAWLyUTj99Jv7LPBZ5k594ptCpjluh+1y7+ZkaDw==",
       "decompress": [
         {
           "algorithm": "brotli",

@@ -6,27 +6,6 @@ import SwiftUI
 /// six files and one copy had already lost its full stop.
 let noCIReasonText = "No CI has run on this commit."
 
-
-private let prIsoFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let prIsoFallbackFormatter: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
-
-private let prDateFormatterLock = NSLock()
-
-private let prParsedDateCache: NSCache<NSString, NSDate> = {
-  let cache = NSCache<NSString, NSDate>()
-  cache.countLimit = 512
-  return cache
-}()
-
 private let prRelativeFormatter = RelativeDateTimeFormatter()
 
 private let prAbsoluteFormatter: DateFormatter = {
@@ -344,6 +323,22 @@ func prGitHubCoordinates(fromRouteId routeId: String) -> (repoOwner: String, rep
 /// request URL (`https://github.com/<owner>/<repo>/pull/<number>`), using the
 /// same strict segment validation as `prGitHubCoordinates(fromRouteId:)`.
 func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  gitHubNumberCoordinates(fromUrl: urlString, section: "pull")
+}
+
+func prGitHubUrl(repoOwner: String, repoName: String, githubPrNumber: Int) -> URL? {
+  URL(string: "https://github.com/\(repoOwner)/\(repoName)/pull/\(githubPrNumber)")
+}
+
+/// The issue twin: `https://github.com/<owner>/<repo>/issues/<number>`.
+func gitHubIssueCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoName: String, number: Int)? {
+  gitHubNumberCoordinates(fromUrl: urlString, section: "issues").map { ($0.repoOwner, $0.repoName, $0.githubPrNumber) }
+}
+
+private func gitHubNumberCoordinates(
+  fromUrl urlString: String,
+  section: String
+) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
   guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
         let scheme = url.scheme?.lowercased(),
         scheme == "https" || scheme == "http",
@@ -351,8 +346,18 @@ func prGitHubCoordinates(fromUrl urlString: String) -> (repoOwner: String, repoN
         host == "github.com" || host == "www.github.com"
   else { return nil }
   let parts = url.pathComponents.filter { $0 != "/" }
-  guard parts.count >= 4, parts[2] == "pull" else { return nil }
+  guard parts.count >= 4, parts[2] == section else { return nil }
   return prValidatedGitHubCoordinates(owner: parts[0], repo: parts[1], numberText: Substring(parts[3]))
+}
+
+/// Pasting a complete link navigates. Mixed text and unrelated GitHub links still edit the filter.
+func prPastedGitHubCoordinates(_ value: String) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  guard value.utf16.count <= 8192 else { return nil }
+  let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard text.range(of: #"^(?i:https?://(?:www\.)?github\.com)/[a-zA-Z0-9-]+/[a-zA-Z0-9._-]+/pull/[0-9]+(?:/(?:files|changes|checks|commits(?:/[a-fA-F0-9]{7,40})?))?/?(?:[?#]\S*)?$"#, options: .regularExpression) != nil,
+        let target = prGitHubCoordinates(fromUrl: text), target.githubPrNumber <= 9_007_199_254_740_991
+  else { return nil }
+  return target
 }
 
 /// Title for the close-PR confirmation, matching the desktop dialog.
@@ -530,9 +535,9 @@ struct GitHubStackPositionBadge: View {
 // MARK: - GitHub PR list filter/sort/count (free functions)
 //
 // These mirror the predicates that used to live as private methods on
-// `PRsTabView`. Pulling them out lets the view precompute a memoized
-// `PrGitHubDerivedList` once per (snapshot + filter) change in `.onChange`,
-// instead of re-filtering / re-sorting / making 7 count passes on every render.
+// `PRsTabView`. Pulling them out lets `PrsListModel.derive` work out one
+// `PrGitHubDerivedList` per (snapshot + filter) change, instead of
+// re-filtering / re-sorting / making 7 count passes on every render.
 
 func prMatchesGitHubStatus(_ item: GitHubPrListItem, status: PrGitHubStatusFilter) -> Bool {
   switch status {
@@ -600,8 +605,8 @@ func prMatchesGitHubSearch(_ item: GitHubPrListItem, query: String) -> Bool {
 }
 
 /// Precompute the filtered/sorted GitHub PR list + filter counts + repo/external
-/// partition in a single pass set. Recomputed in `.onChange` of the snapshot or
-/// filter inputs — never inside a render. `prParsedDate` is cached, so sort
+/// partition in a single pass set. `PrsListModel.derive` runs it only when the
+/// snapshot or a filter changed. `prParsedDate` is cached, so sort
 /// comparisons reuse parsed dates instead of re-parsing strings each compare.
 func prComputeGitHubDerivedList(
   items: [GitHubPrListItem],
@@ -724,7 +729,11 @@ func prDetailRouteListItem(
     return items.first { $0.id == prId }
   }
 
-  let candidates = items.filter { $0.githubPrNumber == requestedPrNumber }
+  // A stale lane or row link must never outrank an explicit repository.
+  let scope = PrDetailRouteScope(repoOwner: requestedRepoOwner, repoName: requestedRepoName)
+  let candidates = items.filter {
+    $0.githubPrNumber == requestedPrNumber && (scope?.matches(owner: $0.repoOwner, name: $0.repoName) ?? true)
+  }
   guard !candidates.isEmpty else { return nil }
 
   if let linkedPrId = githubItem?.linkedPrId,
@@ -747,20 +756,6 @@ func prDetailRouteListItem(
     }
   }
 
-  if let requestedRepoOwner,
-     let requestedRepoName,
-     !requestedRepoOwner.isEmpty,
-     !requestedRepoName.isEmpty {
-    let repoMatches = candidates.filter {
-      $0.repoOwner.caseInsensitiveCompare(requestedRepoOwner) == .orderedSame
-        && $0.repoName.caseInsensitiveCompare(requestedRepoName) == .orderedSame
-    }
-    if repoMatches.count == 1 {
-      return repoMatches[0]
-    }
-    return nil
-  }
-
   return candidates.count == 1 ? candidates[0] : nil
 }
 
@@ -775,6 +770,10 @@ struct PrDetailRouteScope: Equatable {
     self.repoOwner = owner
     self.repoName = name
   }
+
+  func matches(owner: String, name: String) -> Bool {
+    repoOwner.caseInsensitiveCompare(owner) == .orderedSame && repoName.caseInsensitiveCompare(name) == .orderedSame
+  }
 }
 
 func prDetailWarmEntryMatchesRequestedScope(
@@ -785,8 +784,7 @@ func prDetailWarmEntryMatchesRequestedScope(
   let repoOwner = firstNonEmptyPrRepoValue(entry.pr?.repoOwner, entry.githubItem?.repoOwner)
   let repoName = firstNonEmptyPrRepoValue(entry.pr?.repoName, entry.githubItem?.repoName)
   guard let repoOwner, let repoName else { return false }
-  return repoOwner.caseInsensitiveCompare(requestedRepoScope.repoOwner) == .orderedSame
-    && repoName.caseInsensitiveCompare(requestedRepoScope.repoName) == .orderedSame
+  return requestedRepoScope.matches(owner: repoOwner, name: repoName)
 }
 
 private func firstNonEmptyPrRepoValue(_ values: String?...) -> String? {
@@ -860,8 +858,8 @@ func prNavigationTarget(
   }
 
   if let linkedPrId = githubItem?.linkedPrId?.trimmingCharacters(in: .whitespacesAndNewlines),
-     !linkedPrId.isEmpty {
-    let repoScope = requestedRepoScope ?? PrDetailRouteScope(repoOwner: githubItem?.repoOwner, repoName: githubItem?.repoName)
+     !linkedPrId.isEmpty, requestedRepoScope == nil {
+    let repoScope = PrDetailRouteScope(repoOwner: githubItem?.repoOwner, repoName: githubItem?.repoName)
     return .detail(prId: linkedPrId, laneId: requestLaneId ?? githubItem?.linkedLaneId, repoScope: repoScope)
   }
 
@@ -870,6 +868,32 @@ func prNavigationTarget(
   }
 
   return .unresolved
+}
+
+/// Whether a resolved request names a pull request this phone has. A `prId`
+/// alone proves nothing: it can be a row on another computer.
+func prNavigationRowIsLoaded(_ target: PrNavigationTarget, pullRequests: [PullRequestListItem]) -> Bool {
+  switch target {
+  case .detail(let prId, _, _): return pullRequests.contains { $0.id == prId }
+  case .github: return true
+  case .unresolved: return false
+  }
+}
+
+/// Where a request opens when this phone has no row for its pull request: the
+/// pull request's GitHub address. The detail page loads by it, so a pull
+/// request that never reached this phone's lists still opens. `projectRepo`
+/// completes a request that carries a number only. It never completes a `prId`:
+/// that row can belong to another project, and its number then names another
+/// pull request here.
+func prNavigationGitHubRoute(
+  for request: PrNavigationRequest,
+  projectRepo: PrDetailRouteScope?
+) -> (repoOwner: String, repoName: String, githubPrNumber: Int)? {
+  if let route = request.githubUrl.flatMap({ prGitHubCoordinates(fromUrl: $0) }) { return route }
+  guard case .githubNumber(let number, let owner, let name) = request.target,
+        let repo = PrDetailRouteScope(repoOwner: owner, repoName: name) ?? projectRepo else { return nil }
+  return prValidatedGitHubCoordinates(owner: repo.repoOwner, repo: repo.repoName, numberText: Substring(String(number)))
 }
 
 private func syntheticPrNumber(from prId: String) -> Int? {
@@ -949,20 +973,7 @@ func titleCase(_ raw: String) -> String {
 }
 
 func prParsedDate(_ iso: String?) -> Date? {
-  guard let iso, !iso.isEmpty else { return nil }
-  let key = iso as NSString
-  if let cached = prParsedDateCache.object(forKey: key) {
-    return cached as Date
-  }
-
-  prDateFormatterLock.lock()
-  let parsed = prIsoFormatter.date(from: iso) ?? prIsoFallbackFormatter.date(from: iso)
-  prDateFormatterLock.unlock()
-
-  if let parsed {
-    prParsedDateCache.setObject(parsed as NSDate, forKey: key)
-  }
-  return parsed
+  RemoteRosterTimestamp.parseDate(iso)
 }
 
 /// Compact "12m" / "2h" / "3d" style relative string for mono-typed trailing
@@ -1384,7 +1395,8 @@ func githubRateLimitNoticeText(_ budget: SettingsGitHubBudget?, now: Date = Date
 /// Reads the brain's request budget (no GitHub request: the brain answers from
 /// its own credential health) now and once a minute while the calling view's
 /// task lives, and hands the notice to `update`. An older brain without the
-/// read never shows one.
+/// read never shows one. A watch that starts again (the link dropped and came
+/// back) says nothing before its first read, so the notice on screen stays.
 @MainActor
 func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (String?) -> Void) async {
   // The last budget read: a failed read keeps it, and the notice is worked
@@ -1392,13 +1404,13 @@ func watchGitHubRateLimitNotice(_ syncService: SyncService, update: @MainActor (
   var budget: SettingsGitHubBudget?
   while !Task.isCancelled {
     if syncService.activeProjectId != nil,
-       !syncService.connectionState.isHostUnreachable,
+       !syncService.presentedConnectionState.isHostUnreachable,
        syncService.supportsRemoteAction("github.getRequestBudget"),
        let read = try? await syncService.fetchGitHubRequestBudget() {
       budget = read
     }
     guard !Task.isCancelled else { return }
-    update(githubRateLimitNoticeText(budget))
+    if let budget { update(githubRateLimitNoticeText(budget)) }
     try? await Task.sleep(for: .seconds(60))
   }
 }

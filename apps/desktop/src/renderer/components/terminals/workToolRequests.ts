@@ -1,7 +1,17 @@
 import { useLocation } from "react-router-dom";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import { upstreamChatOfRoute } from "../../../shared/upstreamRoutes";
 import { rootAppStoreApi, selectActiveProjectRoot, type WorkSidebarTab } from "../../state/appStore";
 import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
+
+function activeRootProjectScopeKey(): string | null {
+  try {
+    const state = rootAppStoreApi.getState();
+    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * "Open this tool in the Work tools pane" — a one-shot request channel.
@@ -17,27 +27,6 @@ import { createPendingRequestChannel } from "../../lib/pendingRequestChannel";
  * handler navigated to /work) drains the held request on mount. The mechanics
  * are `createPendingRequestChannel`; only the payload is this module's.
  */
-export type WorkToolRequest = {
-  /** The tool to open, or null to return the pane to its picker page. */
-  tool: WorkSidebarTab | null;
-  /** Originating project surface scope (`projectBinding.key ?? projectRoot`) for warm-surface isolation. */
-  projectScopeKey?: string | null;
-  /**
-   * Distinguishes two requests for the same tool, so asking twice re-opens it
-   * rather than being swallowed as a duplicate.
-   */
-  nonce: string;
-};
-
-function activeRootProjectScopeKey(): string | null {
-  try {
-    const state = rootAppStoreApi.getState();
-    return state.projectBinding?.key?.trim() || selectActiveProjectRoot(state)?.trim() || null;
-  } catch {
-    return null;
-  }
-}
-
 const channel = createPendingRequestChannel<{ tool: WorkSidebarTab | null; projectScopeKey?: string | null }>("work-tool");
 
 export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: string | null): void {
@@ -48,12 +37,13 @@ export function requestWorkTool(tool: WorkSidebarTab | null, projectScopeKey?: s
 }
 
 /**
- * Whether a request here opens a tool now: only the Work page answers. The
- * same chat header elsewhere (an automation run's) offers no viewer button.
+ * Whether a request here opens a tool now: only a page with the tools pane
+ * answers (Work, and a chat of a DAEX Upstream task). The same chat header
+ * elsewhere (an automation run's) offers no viewer button.
  */
 export function useWorkToolsReachable(): boolean {
   const { pathname } = useLocation();
-  return pathname === "/work" || pathname.startsWith("/work/");
+  return pathname === "/work" || pathname.startsWith("/work/") || upstreamChatOfRoute(pathname) != null;
 }
 
 /**
@@ -143,11 +133,3 @@ export function subscribeGitDiffOpenInTools(listener: (request: GitDiffOpenReque
     gitDiffListeners.delete(listener);
   };
 }
-
-/** Test seam: drops queued state so one test cannot leak into the next. */
-export const resetWorkToolRequestsForTests = () => {
-  channel.resetForTests();
-  gitDiffListeners.clear();
-  pendingGitDiff = null;
-  gitDiffNonce = 0;
-};

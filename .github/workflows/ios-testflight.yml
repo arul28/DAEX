@@ -16,8 +16,7 @@ name: iOS TestFlight
 # iOS changes from the next one. A weekly schedule also checks freshness so
 # TestFlight never silently expires even if desktop betas pause.
 #
-# TestFlight archives the iOS app itself on xcode-27, so it does not gate on
-# ios-main.yml (which is manual-dispatch only).
+# TestFlight archives the iOS app itself on xcode-27.
 #
 # It never fails or blocks the desktop beta. The feed does not wait for it,
 # the TestFlight step and its job continue on error, and a failure opens (or
@@ -85,7 +84,7 @@ jobs:
       label: ${{ steps.gate.outputs.label }}
     steps:
       # Full history and every tag: the base is the newest ios-beta-v*-build* tag.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           filter: blob:none
@@ -168,7 +167,7 @@ jobs:
       contents: write
       issues: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
@@ -198,11 +197,10 @@ jobs:
           chmod +x "$bin/asc"
           echo "$bin" >> "$GITHUB_PATH"
 
-      # Reuse main's SwiftPM package cache (same path and key as
-      # ios-build-test/action.yml) so TestFlight builds skip cloning ClerkKit,
-      # Sentry, PostHog, etc. from GitHub.
+      # Reuse SwiftPM package cache if present so TestFlight builds skip
+      # cloning ClerkKit, Sentry, PostHog, etc. from GitHub.
       - name: Restore SwiftPM package cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ~/spm-packages
           key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
@@ -285,7 +283,7 @@ jobs:
             exit 0
           fi
           echo "::warning::The TestFlight build for $LABEL did not finish ($OUTCOME). The desktop beta is not affected."
-          body="$(printf 'Run: %s\nFor: %s\nCommit: %s\nStep outcome: %s\n\nThe desktop beta is not affected. The step log names the failing stage (archive, export, upload, processing or groups).\n' \
+          body="$(printf 'Run: %s\nFor: %s\nCommit: %s\nStep outcome: %s\n\nThe desktop beta is not affected. The step log names the failing stage (main-thread stack, archive, export, upload, processing or groups).\n' \
             "$RUN_URL" "$LABEL" "$SHA" "$OUTCOME")"
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$body"

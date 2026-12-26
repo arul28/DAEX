@@ -329,7 +329,7 @@ struct ProjectHostRecoveryScreen: View {
       Button {
         syncService.showProjectHub()
       } label: {
-        Label("Machines", systemImage: "chevron.left")
+        Label("Projects", systemImage: "chevron.left")
           .font(.subheadline.weight(.semibold))
           .frame(minHeight: 44)
           .contentShape(Rectangle())
@@ -499,5 +499,109 @@ private struct ProjectHostRecoveryStepRowView: View {
     case .pending: return ADEColor.textMuted
     case .failed: return ADEColor.warning
     }
+  }
+}
+
+// MARK: - A project whose one computer is off
+
+/// Over the project tabs while the only computer that has the project is off
+/// (`MachineRowState.off`): no repository and no cloud copy can show it.
+struct FocusedProjectOfflineGate: View {
+  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
+  // Another computer or the account can turn out to have the project.
+  @EnvironmentObject private var machineFleet: MachineFleet
+  @ObservedObject private var accountProjects = AccountProjectStore.shared
+  private var syncService: SyncService { syncPublishes.service }
+
+  private var isShown: Bool {
+    let sync = syncService
+    // Checked first: this runs on every publish, and a computer is mostly on.
+    guard sync.focusedRowState == .off, let machineKey = sync.focusedMachineKey,
+          sync.activeProjectId != nil, let project = sync.activeProject,
+          !sync.isCloudFleetKey(machineKey), !sync.focusedIsDeletedCloudComputer else { return false }
+    // Work says what a refused pairing needs.
+    guard sync.lastPairingFailure == nil, sync.relayAuthorizationRequirement == nil else { return false }
+    guard workRepoIdentity(owner: project.repoOwner, name: project.repoName) == nil,
+          workRepoIdentity(originUrl: sync.rosterProject(for: project)?.repoOriginUrl) == nil else { return false }
+    // Until the account's list is read, its copy of the project is not known.
+    guard !AccountService.shared.showsSignedIn || accountProjects.hasList else { return false }
+    if let account = sync.accountProjectForActiveProject(), account.storageKind != "local" { return false }
+    return sync.remoteReposForActiveProject().isEmpty && sync.shownRemoteReposForActiveProject().isEmpty
+  }
+
+  var body: some View {
+    if isShown {
+      ProjectOfflineScreen(machineName: syncService.focusedMachineDisplayName, syncService: syncService)
+    }
+  }
+}
+
+extension SyncService {
+  /// Dials the focused computer for a tap. A tapped dial that fails ends the
+  /// automatic ones, so they start again after it.
+  func reconnectForTap() async -> Bool {
+    await reconnectIfPossible(userInitiated: true)
+    if connectionState == .connected { return true }
+    recoverConnectionsIfStale(reason: "tapped_dial_failed")
+    return false
+  }
+}
+
+private struct ProjectOfflineScreen: View {
+  let machineName: String
+  let syncService: SyncService
+  /// The tap's own dial: an automatic one must not take the button away.
+  @State private var isChecking = false
+
+  var body: some View {
+    HubCenteredPage(spacing: 18) {
+      VStack(alignment: .leading, spacing: 14) {
+        Button {
+          syncService.showProjectHub()
+        } label: {
+          Label("Projects", systemImage: "chevron.left")
+            .font(.subheadline.weight(.semibold))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(ADEColor.accentText)
+
+        Image(systemName: "desktopcomputer")
+          .font(.title.weight(.semibold))
+          .foregroundStyle(ADEColor.textSecondary)
+          .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 6) {
+          Text("\(machineName) is offline")
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+          Text("Only on \(machineName)")
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textMuted)
+          Text("Open \(Brand.name) on \(machineName) to continue, or publish to GitHub from there to use it here.")
+            .font(.subheadline)
+            .foregroundStyle(ADEColor.textSecondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    } actions: {
+      Button {
+        isChecking = true
+        Task {
+          _ = await syncService.reconnectForTap()
+          isChecking = false
+        }
+      } label: {
+        HStack(spacing: 6) {
+          if isChecking { ProgressView().controlSize(.mini).tint(.white) }
+          Text("Check again")
+        }
+      }
+      .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
+      .disabled(isChecking)
+    }
+    .adeAtmosphericBackground(.ambient)
+    .accessibilityElement(children: .contain)
   }
 }

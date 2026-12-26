@@ -15,8 +15,6 @@ enum WorkToolsBrowserPreviewProvider {
     case live
     /// Starts in Desktop layout (1280px multi-column desktop page).
     case desktop
-    /// Maximized full-screen browser panel (edge-to-edge, no sheet nav chrome).
-    case expanded
     /// Agent actively browsing the watched tab: Phone/Desktop switch is blocked
     /// until the person taps Take over.
     case agentBrowsing
@@ -32,13 +30,16 @@ enum WorkToolsBrowserPreviewProvider {
   static let laneId = "preview-browser-lane"
 
   /// Builds a ready-to-render `WorkToolsSheet` configured for `scenario`.
-  static func view(for scenario: Scenario = .live, embedded: Bool = false) -> WorkToolsSheet {
+  static func view(
+    for scenario: Scenario = .live,
+    stage: WorkToolsBrowserStageHost = WorkToolsBrowserStageHost()
+  ) -> WorkToolsSheet {
     let isAgent = scenario == .agentBrowsing
     let state = makeLaneState(agentBrowsing: isAgent)
     return WorkToolsSheet(
       laneId: laneId,
       tool: .browser,
-      embedded: embedded,
+      stage: stage,
       previewState: state,
       previewFrame: phonePageImage,
       previewDesktopFrame: desktopPageImage,
@@ -47,7 +48,6 @@ enum WorkToolsBrowserPreviewProvider {
       previewLiveBrowser: true,
       previewLiveLoadError: scenario == .loadError ? "ERR_CONNECTION_REFUSED" : nil,
       previewInitialPhoneSize: scenario == .desktop ? false : true,
-      previewBrowserExpanded: scenario == .expanded,
       previewViewportNote: scenario == .viewportBlocked
         ? "Someone is looking at this tab on the desktop, so it keeps the desktop's size."
         : nil,

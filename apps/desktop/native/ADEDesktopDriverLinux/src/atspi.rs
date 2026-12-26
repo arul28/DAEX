@@ -499,7 +499,8 @@ async fn fetch_details(conn: &Conn, fresh: &[Candidate], details: &mut HashMap<N
 async fn fetch_values(conn: &Conn, candidates: &[Candidate], details: &HashMap<NodeRef, (String, Frame)>) -> HashMap<NodeRef, String> {
     let wanted: Vec<&Candidate> = candidates
         .iter()
-        .filter(|c| has_state(&c.states, STATE_EDITABLE) || matches!(c.role, ROLE_ENTRY | ROLE_PASSWORD_TEXT | ROLE_COMBO_BOX | ROLE_SPIN_BUTTON))
+        .filter(|c| c.role != ROLE_PASSWORD_TEXT)
+        .filter(|c| has_state(&c.states, STATE_EDITABLE) || matches!(c.role, ROLE_ENTRY | ROLE_COMBO_BOX | ROLE_SPIN_BUTTON))
         .filter(|c| matches!(details.get(&c.node), Some((_, Some((_, _, w, h))))if *w > 0 && *h > 0))
         .collect();
     let mut out = HashMap::new();

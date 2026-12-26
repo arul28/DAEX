@@ -1,4 +1,4 @@
-import { boundedDisplayText } from "../displayText";
+import { boundedDisplayText } from "../../../worker-common/src/displayText";
 import {
   CLOUD_MACHINE_KEY_METADATA,
   cloudHoldCommand,
@@ -9,7 +9,11 @@ import {
 import { CLOUD_LAUNCH_METADATA, type CloudCopyList, type CloudCopyRecord, type CloudCopyState, type CloudTierId } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson, shortString } from "./http";
 import {
+  COMPUTER_RESIZING_MESSAGE,
   JOB_RECORD_TTL_MS,
+  deleteClaimCutoff,
+  jobMayStartSql,
+  jobStartRefusal,
   nudgeJob,
   readJob,
   registerJobKind,
@@ -22,7 +26,7 @@ import {
   tryExecIfRunning,
 } from "./jobs";
 import { bindCopyLaunchStatement, launchCodeStillJoins, machineLaunchMinVersion, openCopyLaunchJoin, prepareCopyLaunch, readLaunch } from "./launches";
-import { cloudSizeFor, cloudSizeForTier, type CloudSize } from "./plans";
+import { askedSize, cloudSizeFor, cloudSizeForTier, sizeFactsOf, type CloudSize } from "./plans";
 import { CloudProviderError } from "./provider";
 import { deleteComputer, isPendingId, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
@@ -151,7 +155,7 @@ export function copyRecordOf(job: JobRow, signedIn = false): CloudCopyRecord {
     sourceName: sourceNameOf(job),
     name: params.name,
     targetInstanceId: job.target_instance_id,
-    sizeId: cloudSizeFor(params.type, params.cpu, params.memoryGb)?.tier ?? null,
+    ...sizeFactsOf(cloudSizeFor(params.type, params.cpu, params.memoryGb)),
     state: job.state as CloudCopyState,
     message: job.message ?? "",
     approvalUrl: job.state === "needs_approval" ? job.approval_url : null,
@@ -213,7 +217,7 @@ async function fork(env: CloudEnv, job: JobRow, ctx: JobContext, params: CopyPar
   if (!launchId) return { kind: "fail", error: "DAEX Cloud lost track of this copy." };
   const size = cloudSizeFor(params.type, params.cpu, params.memoryGb);
   const ready = await prepareCopyLaunch(env, job.user_id, launchId, {
-    sizeId: size?.tier ?? null, type: params.type, name: params.name, copiedFrom: source.instance_id,
+    size, type: params.type, name: params.name, copiedFrom: source.instance_id,
   }, ctx.now);
   if (!ready) return { kind: "fail", error: "DAEX Cloud can't sign a copy in right now. Try again soon." };
   const instance = await ctx.provider.getInstance(source.instance_id);
@@ -492,11 +496,11 @@ export function adeVersionAtLeast(have: string, need: string): boolean {
 }
 
 /** The copy's size: the one asked for (of the original's kind), else the original's CPU and memory. */
-function copySizeOf(source: ComputerRow, sizeId: unknown, resources: unknown): CloudSize | string {
+function copySizeOf(source: ComputerRow, { shapeId, sizeId, resources }: Record<string, unknown>): CloudSize | string {
   const type = source.type === "vm" ? "vm" : "default";
   const kind = type === "vm" ? "full computer" : "standard computer";
-  if (sizeId != null) {
-    const asked = cloudSizeForTier(sizeId as CloudTierId);
+  if (shapeId != null || sizeId != null) {
+    const asked = shapeId != null ? askedSize({ shapeId }) : cloudSizeForTier(sizeId);
     if (!asked) return "That size isn't one DAEX Cloud offers.";
     if (asked.type !== type) return `A copy is a ${kind}, like the original. Use Move to change its kind.`;
     return asked;
@@ -536,7 +540,7 @@ export async function handleCopyStart(request: Request, env: CloudEnv, source: C
   if (source.ade_version && !adeVersionAtLeast(source.ade_version, minVersion)) {
     return fail(COPY_NEEDS_UPDATE, `${sourceName} runs an older DAEX than a copy from here needs. Update it, then copy it again.`, 409);
   }
-  const size = copySizeOf(source, body.sizeId, body.resources);
+  const size = copySizeOf(source, body);
   if (typeof size === "string") return badRequest(size);
   const madeByAgent: AgentMaker | null = origin === "person" ? null : origin === "agent" ? "chat" : origin as AgentMaker;
   const madeBy: Record<string, string> = {
@@ -560,22 +564,29 @@ export async function handleCopyStart(request: Request, env: CloudEnv, source: C
     madeByChat,
     madeByAgent,
   };
+  /** The same id got in first: its record. */
+  const winnerRecord = async (): Promise<Response | null> => {
+    const winner = await readJob(env, copyId);
+    return winner && winner.user_id === source.user_id ? json(copyRecordOf(winner), 200) : null;
+  };
   try {
-    await env.DB.prepare(`
+    const started = await env.DB.prepare(`
       insert into cloud_jobs (job_id, kind, user_id, source_instance_id, source_name, source_machine_key, target_launch_id, params_json, state, step, message,
         facts_json, next_at, created_at, updated_at, expires_at)
-      values (?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ?)
+      select ?, ?, ?, ?, ?, ?, ?, ?, 'copying', 'hold', ?, '{}', ?, ?, ?, ? where ${jobMayStartSql()}
     `).bind(
       copyId, COPY_JOB_KIND, source.user_id, source.instance_id, sourceName, source.machine_key, crypto.randomUUID(),
-      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS,
+      JSON.stringify(params), `Copying ${sourceName} on DAEX Cloud…`, now, now, now, now + JOB_RECORD_TTL_MS, source.instance_id, deleteClaimCutoff(now),
     ).run();
-  } catch (error) {
-    // The same id got in first, or another job holds this computer (one live job per computer).
-    const winner = await readJob(env, copyId);
-    if (winner && winner.user_id === source.user_id) return json(copyRecordOf(winner), 200);
-    if (/UNIQUE/i.test(error instanceof Error ? error.message : "")) {
-      return fail("computer_busy", "Something else is changing this computer. Wait for it to finish, then try again.", 409);
+    if (started.meta.changes !== 1) {
+      const winner = await winnerRecord();
+      if (winner) return winner;
+      const why = await jobStartRefusal(env, source.instance_id, now);
+      return fail(why?.code ?? "computer_busy", why?.message ?? COMPUTER_RESIZING_MESSAGE, 409);
     }
+  } catch (error) {
+    const winner = await winnerRecord();
+    if (winner) return winner;
     throw error;
   }
   logCloud("cloud.copy_started", { userId: source.user_id, jobId: copyId, sourceId: source.instance_id, origin });

@@ -32,6 +32,7 @@ import type { RequestChatInputArgs } from "./agentChatService";
 import type { McpAppGrantStore } from "./mcpAppGrants";
 import type { McpAppStore } from "./mcpAppStore";
 import { BRAND } from "../../../shared/brand";
+import { readRecord } from "../../../shared/guards";
 
 /**
  * The brain's half of MCP Apps: notice a tool call that has an app, read the
@@ -115,10 +116,6 @@ const MAX_OPEN_CALLS = 64;
  * list lets an app do nothing the server did not say itself a moment ago.
  */
 const CATALOG_MAX_AGE_MS = 5 * 60_000;
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
 
 function jsonBytes(value: unknown): number {
   try {
@@ -257,9 +254,9 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
       deps.log("warn", "agent_chat.mcp_app_read_failed", { sessionId, server, resourceUri, error: errorText(error) });
       return null;
     }
-    const rawContents = asRecord(read)?.contents;
+    const rawContents = readRecord(read)?.contents;
     const contents: unknown[] = Array.isArray(rawContents) ? rawContents : [];
-    const page = contents.map(asRecord).find((entry) => entry?.uri === resourceUri) ?? asRecord(contents[0]);
+    const page = contents.map(readRecord).find((entry) => entry?.uri === resourceUri) ?? readRecord(contents[0]);
     const mimeType = typeof page?.mimeType === "string" ? page.mimeType.replace(/\s+/g, "").toLowerCase() : "";
     if (!page || mimeType !== MCP_APP_RESOURCE_MIME_TYPE) {
       deps.log("warn", "agent_chat.mcp_app_not_html", { sessionId, server, resourceUri, mimeType });
@@ -272,7 +269,7 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
       deps.log("warn", "agent_chat.mcp_app_document_rejected", { sessionId, server, resourceUri, bytes: Buffer.byteLength(html, "utf8") });
       return null;
     }
-    return { html, ui: asRecord(asRecord(page._meta)?.ui) };
+    return { html, ui: readRecord(readRecord(page._meta)?.ui) };
   };
 
   const capture = async (sessionId: string, itemId: string, call: OpenCall, rawResult: unknown): Promise<void> => {
@@ -318,7 +315,7 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
       connectDomains: csp.connectDomains,
       resourceDomains: csp.resourceDomains,
     });
-    const declared = asRecord(ui?.csp);
+    const declared = readRecord(ui?.csp);
     const gaps = {
       droppedConnectDomains: droppedCount(declared?.connectDomains, csp.connectDomains),
       droppedResourceDomains: droppedCount(declared?.resourceDomains, csp.resourceDomains),
@@ -362,7 +359,7 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
     const state = stateFor(sessionId);
 
     if (event.type === "tool_call") {
-      const args = asRecord(event.args) ?? {};
+      const args = readRecord(event.args) ?? {};
       state.openCalls.delete(event.itemId);
       state.openCalls.set(event.itemId, namedMcp && provider !== "claude"
         ? { provider, ...namedMcp, args, turnId: event.turnId ?? null }
@@ -453,7 +450,7 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
   ): Promise<McpAppRequestResult> => {
     const name = typeof params.name === "string" ? params.name.trim() : "";
     if (!name.length || name.length > 200) return mcpAppRefusal("A tool call needs the tool's name.", MCP_APP_ERROR_INVALID_PARAMS);
-    const args = params.arguments === undefined || params.arguments === null ? {} : asRecord(params.arguments);
+    const args = params.arguments === undefined || params.arguments === null ? {} : readRecord(params.arguments);
     if (!args) return mcpAppRefusal("A tool call's arguments must be an object.", MCP_APP_ERROR_INVALID_PARAMS);
     if (jsonBytes(args) > MCP_APP_LIMITS.maxCallArgumentBytes) return mcpAppRefusal("These arguments are too large.", MCP_APP_ERROR_INVALID_PARAMS);
 
@@ -534,7 +531,7 @@ export function createMcpAppHost(deps: McpAppHostDeps) {
     const itemId = typeof args?.itemId === "string" ? args.itemId.trim() : "";
     const app = sessionId && itemId ? deps.store.readRecord(sessionId, itemId) : null;
     if (!app) return mcpAppRefusal(`${BRAND.NAME} does not know this app.`);
-    const params = asRecord(args.params) ?? {};
+    const params = readRecord(args.params) ?? {};
     if (args.method !== "tools/call" && args.method !== "resources/read") {
       return mcpAppRefusal(`${BRAND.NAME} does not pass this request on to the server.`, MCP_APP_ERROR_METHOD_NOT_FOUND);
     }

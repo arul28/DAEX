@@ -576,7 +576,7 @@ function cloudTarget(computer: (typeof CLOUD_COMPUTERS)[number]) {
     port: null,
     sshKeyPath: null,
     lastSeenArch: "linux-x64",
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: Date.now(),
   };
 }
@@ -586,7 +586,7 @@ function cloudConnection(computer: (typeof CLOUD_COMPUTERS)[number], awake: bool
     target: cloudTarget(computer),
     state: awake ? "connected" : "idle",
     arch: "linux-x64",
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: awake ? { kind: "relay", endpoint: "relay.ade-app.dev" } : null,
     capabilities: awake ? { projects: true } : null,
     projects: awake && !elsewhere
@@ -657,7 +657,9 @@ export function applyBrowserMockProviderLogins(ade: any): void {
       // macOS asks first; the preview waits as long as a person reading the prompt.
       await wait(2500);
       state.antigravityAllowedAt = iso(Date.now());
-      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true }));
+      // `mockAgy=named`: the copy is the account agy named on this computer.
+      const account = param("mockAgy") === "named" ? { account: { email: "ada@example.com", id: null } } : {};
+      state.signIns.push(signIn("antigravity", MAC_STUDIO, { slot: "personal", key: "antigravity/mac-studio.personal", inUseOnCloud: true, ...account }));
       changed();
       return accountStatus(state);
     },

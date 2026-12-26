@@ -92,6 +92,8 @@ export type CtoArchiveRecord = {
   sourceLabel?: string | null;
   /** When it was archived; now when not given. An import keeps the original time. */
   archivedAt?: string | null;
+  /** Same-home recovery only. Keep a local recall even if its note was edited since. Never stored. */
+  preservePinned?: boolean;
 };
 
 /** One entry as the account copy carries it (`ctoArchiveCopy.ts`). */
@@ -296,9 +298,9 @@ export function createCtoMemoryArchive(args: { dir: string; logger?: Logger | nu
     // unless this machine pinned that row: the other home archived it again,
     // so it is a new entry here too (the caller pins back the ones the notes
     // here still hold).
-    if (record.archivedAt?.trim()) {
+    if (!record.preservePinned && record.archivedAt?.trim()) {
       handle.prepare("DELETE FROM entries WHERE text_key = ? AND pinned_at IS NOT NULL").run(key);
-    } else if (record.kind === "note") {
+    } else if (!record.preservePinned && record.kind === "note") {
       handle.prepare("DELETE FROM entries WHERE text_key = ?").run(key);
     }
     // ON CONFLICT: another process may have added the same text since.

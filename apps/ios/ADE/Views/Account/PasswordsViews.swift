@@ -304,7 +304,7 @@ struct PasswordDetailPage: View {
     .sheet(item: $editingItem) { editing in
       PasswordEditorSheet(mode: .edit(editing))
     }
-    .confirmationDialog("Delete this saved item?", isPresented: $confirmDelete, titleVisibility: .visible) {
+    .alert("Delete this saved item?", isPresented: $confirmDelete) {
       Button("Delete", role: .destructive) { performDelete() }
       Button("Cancel", role: .cancel) {}
     } message: {

@@ -45,7 +45,7 @@ export type MacSession = {
   created_at?: string | null;
   failure_code?: string | null;
   end_reason?: string | null;
-  activity?: { hard_deadline_at?: string | null } | null;
+  activity?: { hard_deadline_at?: number | string | null } | null;
   cost?: { billed_seconds?: number; accrued_microunits?: string } | null;
   /**
    * `waiting_for_save`: a new session that waits for the drive's last save to
@@ -60,6 +60,12 @@ export const isoMs = (value: unknown): number | null => {
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
 };
+
+/** NoMac's activity deadlines are epoch milliseconds. Also accept ISO dates as on ready_at. */
+export function macDeadlineOf(session: MacSession | null): number | null {
+  const value = session?.activity?.hard_deadline_at;
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : isoMs(value);
+}
 
 export function macSessionOf(value: unknown): MacSession | null {
   const session = value as MacSession | null;

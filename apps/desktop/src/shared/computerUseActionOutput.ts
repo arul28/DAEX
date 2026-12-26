@@ -16,7 +16,7 @@ import {
   USER_BROWSER_TARGET_PREFIX,
 } from "./userBrowserLabels";
 import { androidAvdDisplayName } from "./androidDevicePresentation";
-import { readRecord } from "./readRecord";
+import { readRecord } from "./guards";
 import { cliErrorLineText } from "./cliCommandNames";
 
 /* ── Output parsing ──────────────────────────────────────────────────────── */

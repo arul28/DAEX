@@ -132,16 +132,17 @@ export function cliFreshReason(provider: string, conversationId: string | null):
  * when it can't travel (not found, compressed, too large). The finders are
  * the service's own: they know every account's config home on this machine.
  */
-export function packageCliConversation(args: {
+export async function packageCliConversation(args: {
   provider: string;
   conversationId: string;
   laneWorktreePath: string;
   /** The config home the CLI ran under (its account's), searched first. */
   configHome: string | null;
   findClaudeTranscript: (sessionId: string, cwd: string, preferredRoot: string | null) => { transcriptPath: string } | null;
-  collectClaudeSideFiles: (sessionId: string, transcriptPath: string) => AgentChatCrossMachineForkTransport["sideFiles"];
+  /** Reads them at the call, and packs them when its answer is called. */
+  collectClaudeSideFiles: (sessionId: string, transcriptPath: string) => () => Promise<AgentChatCrossMachineForkTransport["sideFiles"]>;
   findCodexRollout: (threadId: string, codexHome: string | null) => string | null;
-}): { conversation: AgentChatCrossMachineForkTransport; sourcePath: string } | { conversation: null; reason: string } {
+}): Promise<{ conversation: AgentChatCrossMachineForkTransport; sourcePath: string } | { conversation: null; reason: string }> {
   const name = cliProviderName(args.provider);
   const readMain = (filePath: string): Buffer => {
     const size = fs.statSync(filePath).size;
@@ -151,14 +152,17 @@ export function packageCliConversation(args: {
   if (args.provider === "claude") {
     const found = args.findClaudeTranscript(args.conversationId, args.laneWorktreePath, args.configHome);
     if (!found) return { conversation: null, reason: `${BRAND.NAME} couldn't find this ${name} conversation's file, so the CLI starts fresh there with a brief.` };
-    const sideFiles = args.collectClaudeSideFiles(args.conversationId, found.transcriptPath);
+    // Every file is read before the first wait, so they all show the same moment of the conversation.
+    const packSideFiles = args.collectClaudeSideFiles(args.conversationId, found.transcriptPath);
+    const mainFile = await gzipToBase64(readMain(found.transcriptPath));
+    const sideFiles = await packSideFiles();
     return {
       sourcePath: found.transcriptPath,
       conversation: {
         provider: "claude",
         nativeSessionId: args.conversationId,
         kind: "claude-jsonl",
-        mainFile: { name: `${args.conversationId}.jsonl`, ...gzipToBase64(readMain(found.transcriptPath)) },
+        mainFile: { name: `${args.conversationId}.jsonl`, ...mainFile },
         ...(sideFiles ? { sideFiles } : {}),
       },
     };
@@ -175,7 +179,7 @@ export function packageCliConversation(args: {
         provider: "codex",
         nativeSessionId: args.conversationId,
         kind: "codex-rollout",
-        mainFile: { name: path.basename(sourcePath), ...gzipToBase64(readMain(sourcePath)) },
+        mainFile: { name: path.basename(sourcePath), ...await gzipToBase64(readMain(sourcePath)) },
       },
     };
   }

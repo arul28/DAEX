@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { automationCloudProblem, isIanaTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
+import { AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
 import fs from "node:fs";
 import path from "node:path";
 import { loadNodeCron } from "../shared/lazyPackages";
@@ -47,6 +48,7 @@ import {
 import type { Logger } from "../logging/logger";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
+import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { requirePinnedProviderExecutable } from "../ai/pinnedProviderTools";
 import { CODEX_NO_UPDATE_CHECK_ARGS, codexLinuxShellArgs, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import type { createProjectConfigService } from "../config/projectConfigService";
@@ -480,6 +482,7 @@ async function runCodexExec(args: {
     // with "unexpected argument"); both are config keys.
     "-c",
     `approval_policy=${codexConfigApprovalPolicy(args.askForApproval)}`,
+    ...codexPersonReviewerArgs(userProcessEnv()),
     "--cd",
     args.cwd,
     "--skip-git-repo-check"
@@ -586,12 +589,13 @@ async function runCodexExec(args: {
       child.stdin?.end(args.prompt);
     });
 
-    const out = fs.readFileSync(outPath, "utf8");
-    const jsonText = extractFirstJsonObject(out) ?? out.trim();
-    if (!jsonText) throw new Error("Codex produced empty output");
+    // First: a run that failed may have written no file to read.
     if (exitCode !== 0) {
       throw new Error(`Codex exited with code ${exitCode}${stderr ? `\n\n${stderr}` : ""}`);
     }
+    const out = fs.readFileSync(outPath, "utf8");
+    const jsonText = extractFirstJsonObject(out) ?? out.trim();
+    if (!jsonText) throw new Error("Codex produced empty output");
     return { jsonText, commandPreview };
   } finally {
     try {
@@ -1545,6 +1549,17 @@ export function createAutomationPlannerService({
     },
 
     saveDraft(req: AutomationSaveDraftRequest): AutomationSaveDraftResult {
+      const draftHome = req?.draft?.home;
+      const draftId = safeTrim(req?.draft?.id);
+      const savedRule = draftId
+        ? projectConfigService.get().effective.automations.find((r) => r.id === draftId) ?? null
+        : null;
+      if (
+        req?.savedBy === "agent"
+        && (isAdeCloudHome(draftHome) || (!draftHome && isAdeCloudHome(savedRule?.home)))
+      ) {
+        throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+      }
       const validation = this.validateDraft({ draft: req?.draft, confirmations: req?.confirmations });
       if (!validation.ok || !validation.normalized) {
         const first = validation.issues.find((i) => i.level === "error");
@@ -1556,10 +1571,6 @@ export function createAutomationPlannerService({
       const normalized = validation.normalized;
       // Only the computer that runs the rule needs its events delivered: an
       // edit on another computer, or a move to one, is not checked here.
-      const draftHome = req.draft.home;
-      const savedRule = safeTrim(normalized.id)
-        ? projectConfigService.get().effective.automations.find((r) => r.id === safeTrim(normalized.id)) ?? null
-        : null;
       const runsHereAfterSave = draftHome === "this-computer"
         ? true
         : draftHome && typeof draftHome === "object"
@@ -1598,6 +1609,7 @@ export function createAutomationPlannerService({
         origin: normalized.origin,
         ...(normalized.scope ? { scope: normalized.scope } : {}),
         ...(safeTrim(normalized.originRequest) ? { originRequest: safeTrim(normalized.originRequest) } : {}),
+        ...(req.savedBy === "person" || req.savedBy === "agent" ? { savedBy: req.savedBy } : {}),
         ...(normalized.oneShot === true ? { oneShot: true } : {}),
         ...(normalized.maxRuns ? { maxRuns: normalized.maxRuns } : {}),
         mode: normalized.mode,
@@ -1620,7 +1632,7 @@ export function createAutomationPlannerService({
         ...(execution.kind === "built-in" && normalized.actions.length ? { actions: normalized.actions } : {}),
       };
       // Filed in the account when the rule can follow it (keeping its home
-      // unless the draft names one), else in `.ade/local.yaml`.
+      // unless the draft names one), else in `local.yaml`.
       const homeBefore = idRaw ? projectConfigService.get().effective.automations.find((r) => r.id === id)?.home?.deviceId ?? null : null;
       projectConfigService.saveAutomationRule(nextRule as ConfigAutomationRule, {
         home: req.draft.home,

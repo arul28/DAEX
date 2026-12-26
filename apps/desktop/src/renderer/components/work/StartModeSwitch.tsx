@@ -1,32 +1,33 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { Chats, Code } from "@phosphor-icons/react";
 import { BRAND } from "../../../shared/brand";
-import type { CtoAvatarState } from "../../../shared/types";
-import { botBadges } from "../../../shared/botRegistry";
+import { DEFAULT_LEAD_DRAFT_AVATAR } from "../../../shared/lead";
 import { selectActiveProjectStateKey, useAppStore, type WorkDraftKind, type WorkProjectViewState } from "../../state/appStore";
 import { noteNewDraftRequested } from "../../lib/draftLaunchJobs";
 import { SceneFrost } from "../../scene/SceneFrost";
-import { scoutRoute, useMainScout } from "../bots/useMainScout";
-import { CtoAvatar } from "../cto/avatar/CtoAvatar";
-import { useRememberedCtoLook } from "../cto/ctoLook";
+import { LeadAvatar } from "../leads/LeadAvatar";
+import { setLeadDraftMode, useLeadDraftAvatar } from "../leads/leadDraft";
 import { cn } from "../ui/cn";
 import { SmartTooltip } from "../ui/SmartTooltip";
 import { pressActivation } from "../../lib/pressActivation";
 import { slideStartModeThumb } from "./startModeThumb";
 
-export type StartMode = WorkDraftKind | "scout";
+/** What a new draft starts. A Lead is a chat draft with Lead mode on (`setLeadDraftMode`). */
+export type StartDraftMode = WorkDraftKind | "lead";
+export type StartMode = StartDraftMode | "scout";
 
-/** Switches from a scout or scout-setup view back to a clean Chat/CLI draft on `/work`. */
+/** Switches from a scout or scout-setup view back to a clean Chat, CLI or Lead draft on `/work`. */
 export function openWorkDraftFromScout(
   scopeKey: string,
-  kind: WorkDraftKind,
+  kind: StartDraftMode,
   setWorkViewState: (key: string, updater: (prev: WorkProjectViewState) => WorkProjectViewState) => void,
   navigate: (to: string) => void,
 ): void {
   noteNewDraftRequested(scopeKey);
+  setLeadDraftMode(scopeKey, kind === "lead");
   setWorkViewState(scopeKey, (prev) => ({
     ...prev,
-    draftKind: kind,
+    draftKind: kind === "lead" ? "chat" : kind,
     activeItemId: null,
     selectedItemId: null,
     workSidebarOpen: false,
@@ -36,44 +37,30 @@ export function openWorkDraftFromScout(
   navigate("/work");
 }
 
-function scoutStartDescription(args: {
-  hasScout: boolean;
-  waiting: boolean;
-  isStandaloneBot: boolean;
-  name: string;
-}): string {
-  if (!args.hasScout) return `Set up a ${BRAND.BOT_NOUN} for this project.`;
-  if (args.waiting) return `${args.name} is waiting on you.`;
-  if (args.isStandaloneBot) return `Open ${args.name}.`;
-  return `Talk to ${args.name}. What you typed comes along.`;
+/** The Lead pill's face: the avatar that fits what the person types. Only this renders as they type. */
+function LeadPillAvatar({ scopeKey }: { scopeKey: string | null }) {
+  const match = useLeadDraftAvatar(scopeKey);
+  const avatar = useMemo(
+    () => (match ? { ...match, material: "flat" as const } : DEFAULT_LEAD_DRAFT_AVATAR),
+    [match],
+  );
+  return <LeadAvatar avatar={avatar} size={20} />;
 }
 
 /**
- * What the new-chat page starts: a chat, a CLI, or a word with the project's
- * main scout. It sits at the same spot on the new-chat page and on the scout's.
+ * What the new-chat page starts: a chat, a CLI, or a Lead. The scout's pages
+ * show it too, with nothing picked: a pick there goes back to a new draft.
  */
 export function StartModeSwitch({
   mode,
   visible,
-  scoutState,
   onPickDraft,
-  onPickScout,
 }: {
   mode: StartMode;
   visible: boolean;
-  /** What the scout is doing, on its own page: the face shows it. */
-  scoutState?: CtoAvatarState;
-  onPickDraft: (kind: WorkDraftKind) => void;
-  /** `route` is the scout's page; `hasScout` is false when opening setup for a project with no scout yet. */
-  onPickScout: (route: string, hasScout: boolean) => void;
+  onPickDraft: (kind: StartDraftMode) => void;
 }) {
-  const { scout } = useMainScout();
-  const rememberedLook = useRememberedCtoLook(useAppStore(selectActiveProjectStateKey));
-  const ctoAwaitingInput = useAppStore((s) => s.ctoAttention.awaitingInput);
-  const other = scout?.kind === "bot" ? scout : null;
-  const waiting = other ? botBadges(other).needsYou : scout ? ctoAwaitingInput : false;
-  const fallbackLabel = BRAND.BOT_NOUN[0].toUpperCase() + BRAND.BOT_NOUN.slice(1);
-  const name = scout?.name ?? fallbackLabel;
+  const scopeKey = useAppStore(selectActiveProjectStateKey);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const thumbFromRef = useRef<DOMRect | null>(null);
   useLayoutEffect(() => {
@@ -81,15 +68,14 @@ export function StartModeSwitch({
     thumbFromRef.current = null;
   }, [mode]);
 
-  const option = (kind: StartMode, label: string, description: string, icon: ReactNode, onPick: () => void) => {
+  const option = (kind: StartDraftMode, label: string, description: string, icon: ReactNode) => {
     const active = mode === kind;
     return (
       <SmartTooltip
         key={kind}
         forceEnabled={visible ? undefined : false}
         content={{ label, description, effect: active ? "This start mode is selected." : undefined }}
-        // On a narrow page only the scout's name gives way.
-        wrapperClassName={kind === "scout" ? "min-w-0" : "shrink-0"}
+        wrapperClassName="shrink-0"
       >
         <button
           type="button"
@@ -101,12 +87,12 @@ export function StartModeSwitch({
           {...pressActivation(() => {
             if (active) return;
             thumbFromRef.current = pillRef.current?.querySelector("[data-start-thumb]")?.getBoundingClientRect() ?? null;
-            onPick();
+            onPickDraft(kind);
           })}
         >
           {active ? <span aria-hidden data-start-thumb="" className="ade-work-tab-active absolute inset-0 rounded-full" /> : null}
           <span className="relative inline-flex shrink-0">{icon}</span>
-          <span className="relative max-w-[13.5ch] truncate">{label}</span>
+          <span className="relative">{label}</span>
         </button>
       </SmartTooltip>
     );
@@ -116,18 +102,9 @@ export function StartModeSwitch({
     <div ref={pillRef} className="ade-liquid-glass-pill inline-flex min-w-0 max-w-full items-center gap-1 rounded-full p-1" data-onboarding-anchor="draft-mode-switch">
       {/* Over the scene picture: frosted without a live blur. The scout's page has no picture. */}
       {mode === "scout" ? null : <SceneFrost />}
-      {option("chat", "Chat", `Compose a new ${BRAND.NAME} chat in this lane.`, <Chats size={14} className="shrink-0 opacity-80" />, () => onPickDraft("chat"))}
-      {option("cli", "CLI", "Start a tracked agent CLI session.", <Code size={14} className="shrink-0 opacity-80" />, () => onPickDraft("cli"))}
-      {option(
-        "scout",
-        name,
-        scoutStartDescription({ hasScout: Boolean(scout), waiting, isStandaloneBot: Boolean(other), name }),
-        <span className="relative inline-flex shrink-0">
-          <CtoAvatar look={scout?.look ?? rememberedLook} state={scoutState ?? (waiting ? "waiting" : "idle")} size={18} motion={scoutState ? "lazy" : "static"} />
-          {waiting ? <span className="absolute -right-1 -top-1 ade-status-dot ade-status-dot-warning" /> : null}
-        </span>,
-        () => onPickScout(other ? scoutRoute(other.id) : "/cto", Boolean(scout)),
-      )}
+      {option("chat", "Chat", `Compose a new ${BRAND.NAME} chat in this lane.`, <Chats size={14} className="shrink-0 opacity-80" />)}
+      {option("cli", "CLI", "Start a tracked agent CLI session.", <Code size={14} className="shrink-0 opacity-80" />)}
+      {option("lead", "Lead", "Start a chat that plans the work and manages other chats for you.", <LeadPillAvatar scopeKey={scopeKey} />)}
     </div>
   );
 }

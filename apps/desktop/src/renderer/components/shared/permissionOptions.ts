@@ -204,7 +204,7 @@ export function getPermissionOptions(opts: {
         value: "config-toml",
         label: "Custom (config.toml)",
         shortDesc: "No flags passed - uses config.toml",
-        detail: "No --ask-for-approval or --sandbox flags are passed to the Codex runtime. Runtime behavior is controlled by Codex config files (for example, ~/.codex/config.toml).",
+        detail: "Uses your Codex config.toml. You approve, unless that file names another reviewer.",
         allows: ["Determined by config.toml"],
         gates: [],
         safety: "custom",

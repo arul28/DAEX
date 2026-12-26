@@ -12,7 +12,7 @@
  * ISO-BMFF `ftyp` brands of HEIF still images and sequences, as libheif reads
  * them. `mif1` / `msf1` are the generic HEIF brands; the rest are HEVC-coded.
  */
-const HEIC_FTYP_BRANDS = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
+export const HEIC_FTYP_BRANDS: ReadonlySet<string> = new Set(["heic", "heix", "heim", "heis", "hevc", "hevx", "hevm", "hevs"]);
 const HEIF_FTYP_BRANDS = new Set(["mif1", "msf1"]);
 
 /** How far into the file an SVG's root element is looked for. */
@@ -83,6 +83,12 @@ export function sniffImageMimeType(bytes: Uint8Array): string | null {
  * 4 MiB answer once base64 grows it by a third, with room for the text.
  */
 export const MAX_INLINE_PICTURE_BYTES = 2_500_000;
+
+/** A PNG larger than this goes to a connected app as a JPEG copy, when that is clearly smaller. */
+export const COMPRESS_PNG_OVER_BYTES = 200_000;
+
+/** The largest picture file read to make a copy that fits `MAX_INLINE_PICTURE_BYTES`. */
+export const MAX_PICTURE_COPY_SOURCE_BYTES = 16_000_000;
 
 /**
  * The picture types every model and web view shows (PNG, JPEG, WebP, GIF),

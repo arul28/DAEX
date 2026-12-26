@@ -27,7 +27,9 @@ import {
   defaultLaneOf,
   hasPrompts,
   homeLaneIdIn,
+  importRequest,
   laneFilterKey,
+  LIVE_CONFIRM_MS,
   matchesLaneFilter,
   matchesProviderFilter,
   matchesSearch,
@@ -52,13 +54,13 @@ import { captureProblem } from "../../../../shared/sentry/capture";
 import "./importSessions.css";
 import { sessionDateGroup } from "./sessionPresentation";
 import { isImeComposing } from "../../../lib/imeComposition";
+import { useStableBinding } from "../../../state/laneMachineRouting";
 import { BRAND } from "../../../../shared/brand";
 
 export { DEFAULT_FORK_MODEL } from "./importBrowserModel";
 
 const BROWSE_LIMIT = 200;
-/** How long "Continue anyway" stays armed after the first click on a live session. */
-const LIVE_CONFIRM_MS = 4000;
+const SCAN_ATTEMPTS = 2;
 const SCAN_RETRY_DELAY_MS = 2500;
 
 export type ImportSessionBrowserProps = {
@@ -68,7 +70,11 @@ export type ImportSessionBrowserProps = {
   laneId: string;
   laneName: string;
   lanes?: LaneComboboxLane[];
+  /** Start the list on `laneId`'s sessions. False when the prompt box makes a new lane: that opens on all lanes. */
+  filterToLane?: boolean;
   sources?: ExternalSessionSource[];
+  /** The computer the prompt box runs on; the dialog opens on it. Read once per open, like the lane. */
+  sourceId?: string | null;
   onImported: (
     summary: ExternalSessionSummary,
     result: ExternalSessionImportResult,
@@ -76,6 +82,8 @@ export type ImportSessionBrowserProps = {
   ) => void;
   onOpenExisting?: (ref: ImportedSessionRef, source?: ExternalSessionSource) => void;
 };
+
+const LIST_FORMAT = new Intl.ListFormat("en", { type: "conjunction" });
 
 function scanFailureMessage(machineName: string): string {
   return `${BRAND.NAME} couldn't scan sessions on ${machineName}. Check that this computer has the project open, then try again.`;
@@ -108,16 +116,20 @@ export function ImportSessionBrowser({
   laneId,
   laneName,
   lanes = [],
+  filterToLane = true,
   sources,
+  sourceId = null,
   onImported,
   onOpenExisting,
 }: ImportSessionBrowserProps) {
-  // The lane the dialog opened from, captured on open. The Work view's lane
-  // can change underneath an open dialog; nothing here may follow it.
-  const [openedLaneId, setOpenedLaneId] = useState<string | null>(open ? laneId : null);
-  if (open && openedLaneId === null) setOpenedLaneId(laneId);
-  if (!open && openedLaneId !== null) setOpenedLaneId(null);
-  const openLaneId = openedLaneId ?? laneId;
+  // Where the prompt box pointed when the dialog opened. The Work view's lane
+  // and computer can change underneath an open dialog; nothing here may follow
+  // them.
+  const promptTarget = { laneId, filterToLane, sourceId };
+  const [openedTarget, setOpenedTarget] = useState(open ? promptTarget : null);
+  if (open && openedTarget === null) setOpenedTarget(promptTarget);
+  if (!open && openedTarget !== null) setOpenedTarget(null);
+  const { laneId: openLaneId, filterToLane: openOnLane, sourceId: openSourceId } = openedTarget ?? promptTarget;
 
   const [sessions, setSessions] = useState<ExternalSessionSummary[]>([]);
   const [pendingProviders, setPendingProviders] = useState<ExternalSessionProvider[]>([]);
@@ -168,7 +180,8 @@ export function ImportSessionBrowser({
     }],
     [fallbackLanes, sources],
   );
-  const defaultSource = sourceOptions.find((source) => source.machineId === THIS_MACHINE_ID)
+  const defaultSource = sourceOptions.find((source) => source.machineId === openSourceId)
+    ?? sourceOptions.find((source) => source.machineId === THIS_MACHINE_ID)
     ?? sourceOptions[0]
     ?? null;
   const defaultSourceId = defaultSource?.machineId ?? null;
@@ -176,8 +189,12 @@ export function ImportSessionBrowser({
   const [sourceSelectionTouched, setSourceSelectionTouched] = useState(false);
   const selectedSource = sourceOptions.find((source) => source.machineId === selectedSourceId)
     ?? defaultSource;
-  const machineName = selectedSource?.machineName ?? THIS_MACHINE_NAME;
-  const runtimePin = selectedSource?.runtimePin ?? null;
+  const sourceName = selectedSource?.machineName ?? THIS_MACHINE_NAME;
+  /** Always used inside a sentence. */
+  const machineName = sourceName === THIS_MACHINE_NAME ? THIS_MACHINE_NAME.toLowerCase() : sourceName;
+  // Held by its key: a lane refresh rebuilds the pin, and each new object would
+  // restart the scan and drop the rows already on their way.
+  const stablePin = useStableBinding(selectedSource?.runtimePin ?? null);
   const availableLanes = useMemo<Array<LaneComboboxLane & { laneType?: string | null }>>(
     () => selectedSource?.lanes.length ? selectedSource.lanes : fallbackLanes,
     [fallbackLanes, selectedSource],
@@ -206,7 +223,7 @@ export function ImportSessionBrowser({
     setImportError(null);
   }, []);
 
-  // Closing always returns the next open to this computer with fresh state.
+  // Closing always returns the next open to the prompt box's computer with fresh state.
   useEffect(() => {
     if (open) return;
     requestSeq.current += 1;
@@ -236,7 +253,7 @@ export function ImportSessionBrowser({
   }, [resetBrowseState, sourceOptions]);
 
   // ── Scan ────────────────────────────────────────────────────────────────
-  const load = useCallback(async (attempt = 0) => {
+  const load = useCallback(async () => {
     const api = getExternalSessionsApi();
     if (!api) {
       setLoadError("Importing sessions isn't available in this window.");
@@ -245,48 +262,46 @@ export function ImportSessionBrowser({
       return;
     }
     const seq = ++requestSeq.current;
-    const providers = [...EXTERNAL_SESSION_PROVIDERS];
+    let left: ExternalSessionProvider[] = [...EXTERNAL_SESSION_PROVIDERS];
     setLoadError(null);
     setFailedProviders([]);
-    setPendingProviders(providers);
-    let failures = 0;
-    await Promise.all(providers.map(async (provider) => {
-      try {
-        const request = {
-          providers: [provider],
-          scope: "project" as const,
-          ...(scanLaneId ? { laneId: scanLaneId } : {}),
-          limit: BROWSE_LIMIT,
-        };
-        const result = runtimePin ? await api.list(request, runtimePin) : await api.list(request);
+    setPendingProviders(left);
+    // A provider that fails gets one more try before the dialog says so: a
+    // brain that is still starting, or a store read for the first time, answers
+    // the second scan.
+    for (let attempt = 0; attempt < SCAN_ATTEMPTS && left.length; attempt += 1) {
+      if (attempt > 0) {
+        await new Promise((resolve) => setTimeout(resolve, SCAN_RETRY_DELAY_MS));
         if (seq !== requestSeq.current) return;
-        const rows = normalizeListResult(result).filter(hasPrompts);
-        // A refresh swaps each provider's rows in place, so the list never
-        // blanks while the rest of the scan is still running.
-        setSessions((prev) => replaceProviderRows(prev, provider, rows));
-      } catch {
-        if (seq !== requestSeq.current) return;
-        failures += 1;
-        setFailedProviders((prev) => prev.includes(provider) ? prev : [...prev, provider]);
-      } finally {
-        if (seq === requestSeq.current) {
-          setPendingProviders((prev) => prev.filter((p) => p !== provider));
-        }
       }
-    }));
-    if (seq !== requestSeq.current) return;
-    // Every provider failing at once is a host that is not ready yet (a brain
-    // still starting), not ten broken providers: wait and scan once more
-    // before showing the error.
-    if (failures === providers.length && attempt === 0) {
-      await new Promise((resolve) => setTimeout(resolve, SCAN_RETRY_DELAY_MS));
+      const failed = new Set<ExternalSessionProvider>();
+      await Promise.all(left.map(async (provider) => {
+        try {
+          const request = {
+            providers: [provider],
+            scope: "project" as const,
+            ...(scanLaneId ? { laneId: scanLaneId } : {}),
+            limit: BROWSE_LIMIT,
+          };
+          const result = stablePin ? await api.list(request, stablePin) : await api.list(request);
+          if (seq !== requestSeq.current) return;
+          const rows = normalizeListResult(result).filter(hasPrompts);
+          // A refresh swaps each provider's rows in place, so the list never
+          // blanks while the rest of the scan is still running.
+          setSessions((prev) => replaceProviderRows(prev, provider, rows));
+          setPendingProviders((prev) => prev.filter((p) => p !== provider));
+        } catch {
+          failed.add(provider);
+        }
+      }));
       if (seq !== requestSeq.current) return;
-      await load(1);
-      return;
+      left = left.filter((provider) => failed.has(provider));
     }
+    setPendingProviders([]);
+    setFailedProviders(left);
     setScanDone(true);
-    if (failures === providers.length) setLoadError(scanFailureMessage(machineName));
-  }, [machineName, runtimePin, scanLaneId]);
+    if (left.length === EXTERNAL_SESSION_PROVIDERS.length) setLoadError(scanFailureMessage(machineName));
+  }, [machineName, stablePin, scanLaneId]);
 
   useEffect(() => {
     if (!open) return;
@@ -318,10 +333,10 @@ export function ImportSessionBrowser({
 
   const scanLaneKeys = useMemo(() => new Set(sessions.map(laneFilterKey).filter((key): key is string => key != null)), [sessions]);
   const openLaneHasSessions = scanLaneKeys.has(openLaneId);
-  // Default: the lane the dialog came from — kept while the scan may still
+  // Default: the lane the prompt box is set to — kept while the scan may still
   // find its sessions, dropped to All lanes once the scan shows it has none.
   const laneFilter = laneFilterChoice
-    ?? ((openLaneHasSessions || (loading && lanesById.has(openLaneId))) ? openLaneId : ALL_LANES_ID);
+    ?? (openOnLane && (openLaneHasSessions || (loading && lanesById.has(openLaneId))) ? openLaneId : ALL_LANES_ID);
 
   const providerCountsAll = useMemo(() => countBy(sessions, (s) => s.provider), [sessions]);
   const effectiveProviderFilter: ProviderFilter = providerFilter !== "all" && providerCountsAll.has(providerFilter)
@@ -436,15 +451,12 @@ export function ImportSessionBrowser({
   // pick, and the list belongs to the source machine, so it is read with that
   // machine's pin.
   const accountProvider = activeProvider === "claude" || activeProvider === "codex" ? activeProvider : null;
-  const sourcePinKey = runtimePin?.key ?? null;
-  const runtimePinRef = useRef(runtimePin);
-  runtimePinRef.current = runtimePin;
   useEffect(() => {
     if (!open || !accountProvider) {
       setAccountsState(null);
       return;
     }
-    const api = pinnedProviderInstances(runtimePinRef.current ?? null);
+    const api = pinnedProviderInstances(stablePin);
     if (!api) {
       setAccountsState(null);
       return;
@@ -470,7 +482,7 @@ export function ImportSessionBrowser({
     return () => {
       alive = false;
     };
-  }, [accountProvider, open, sourcePinKey]);
+  }, [accountProvider, open, stablePin]);
   // A list fetched for another provider (the user just moved between a Claude
   // and a Codex row) must never be offered for this session's provider.
   const accounts = accountsState && accountsState.provider === accountProvider
@@ -538,18 +550,10 @@ export function ImportSessionBrowser({
     setImporting({ key, mode: action.mode });
     setImportError(null);
     try {
-      const request = {
-        provider: summary.provider,
-        sessionId: summary.id,
-        laneId: laneForImport,
-        target: action.target,
-        mode: action.mode,
-        ...(action.needsModel && model ? { model } : {}),
-        // Only a provider with accounts can honor this; the host refuses it for
-        // the rest. The session's own account is the default and needs no copy.
-        ...(accountForActive ? { accountId: accountForActive } : {}),
-      };
-      const result = runtimePin ? await api.import(request, runtimePin) : await api.import(request);
+      // Only a provider with accounts can honor an account; the host refuses it
+      // for the rest. The session's own account is the default and needs no copy.
+      const request = importRequest(summary, action, laneForImport, { model, accountId: accountForActive });
+      const result = stablePin ? await api.import(request, stablePin) : await api.import(request);
       onImported(summary, result, selectedSource ?? undefined);
       onOpenChange(false);
     } catch {
@@ -558,7 +562,7 @@ export function ImportSessionBrowser({
     } finally {
       setImporting(null);
     }
-  }, [accountForActive, machineName, model, onImported, onOpenChange, runtimePin, selectedSource]);
+  }, [accountForActive, machineName, model, onImported, onOpenChange, stablePin, selectedSource]);
 
   const handleRun = useCallback((action: ImportPlanAction) => {
     if (!active || !plan || importing || !plan.targetLaneId) return;
@@ -631,7 +635,7 @@ export function ImportSessionBrowser({
 
   // ── Render ──────────────────────────────────────────────────────────────
   const failedNotice = failedProviders.length
-    ? `${failedProviders.map(importProviderLabel).join(", ")} couldn't be scanned.`
+    ? `${LIST_FORMAT.format(failedProviders.map(importProviderLabel))} couldn't be scanned`
     : null;
   const laneFilterName = laneFilter === OTHER_FOLDERS_ID
     ? "other folders"
@@ -700,15 +704,22 @@ export function ImportSessionBrowser({
                 disabled={loading}
                 className="kit-btn mt-3"
               >
-                <ArrowClockwise size={12} className={loading ? "animate-spin" : undefined} /> Retry scan
+                <ArrowClockwise size={12} className={loading ? "animate-spin" : undefined} /> Scan again
               </button>
             )}
           />
         ) : noSessionsAtAll ? (
           <CenterState
-            icon={<DownloadSimple size={18} />}
-            title="No sessions found"
-            detail={`Checked ${EXTERNAL_SESSION_PROVIDERS.map(importProviderLabel).join(", ")} on ${machineName}.`}
+            icon={failedNotice ? <Warning size={18} className="text-(--kit-warn)" /> : <DownloadSimple size={18} />}
+            title={failedNotice ?? `No sessions on ${machineName}`}
+            detail={failedNotice
+              ? `The other tools have no sessions for this project on ${machineName}.`
+              : `${BRAND.NAME} looked for sessions of this project in ${LIST_FORMAT.format(EXTERNAL_SESSION_PROVIDERS.map(importProviderLabel))}.`}
+            action={(
+              <button type="button" onClick={() => void load()} className="kit-btn mt-3">
+                <ArrowClockwise size={12} /> Scan again
+              </button>
+            )}
           />
         ) : (
           <div className="import-split">
@@ -727,7 +738,9 @@ export function ImportSessionBrowser({
                 onSelect={handleSelect}
                 loading={loading}
                 empty={listEmpty}
+                scanning={pendingProviders}
                 notice={failedNotice}
+                onRetry={() => void load()}
               />
             </aside>
             <section className="import-preview-col" aria-label="Session preview">
@@ -737,7 +750,7 @@ export function ImportSessionBrowser({
                     key={activeKey}
                     summary={active}
                     place={activePlace}
-                    runtimePin={runtimePin}
+                    runtimePin={stablePin}
                   />
                   <ImportActionBar
                     plan={plan}

@@ -35,9 +35,46 @@ import type { ChatScheduledWorkSnapshot, ChatSubagentSnapshot } from "./chatExec
 export type ChatPaneLivenessContext = {
   /** `false` = the host holds no runtime for this chat. `undefined` = unknown. */
   runtimeAlive?: boolean;
+  /** True when the chat's cloud computer is asleep/resting (no live processes are running). */
+  machineRests?: boolean;
+  /** True when the chat's cloud computer is gone/deleted. */
+  computerGone?: boolean;
   /** Session status by spawned-chat session id, for rows that map to ADE chats. */
   childChatStatuses?: ReadonlyMap<string, AgentChatSessionStatus>;
 };
+
+/**
+ * Display status shared by inline transcript cards, the Subagents rail, and the
+ * toolbar badge so all three agree on what is actually running vs standing by,
+ * paused on a sleeping computer, or settled.
+ */
+export type SubagentDisplayStatus = "running" | "standby" | "paused" | "completed" | "failed" | "stopped";
+
+export function resolveSubagentDisplayStatus(args: {
+  status: "running" | "completed" | "failed" | "stopped";
+  standby?: boolean;
+  childSessionId?: string | null;
+  childStatus?: "running" | "completed" | "failed" | "stopped" | null;
+  /** Set for a helper on another machine: what happens to this chat's machine does not touch it. */
+  childMachineName?: string | null;
+  runtimeAlive?: boolean;
+  machineRests?: boolean;
+  computerGone?: boolean;
+}): SubagentDisplayStatus {
+  const base = args.childStatus ?? args.status;
+  if (base !== "running") return base;
+  if (args.childMachineName) return "running";
+  const hasChildChat = Boolean(args.childSessionId?.trim());
+  if (
+    (!hasChildChat && args.runtimeAlive === false)
+    || (args.computerGone === true && (!hasChildChat || args.childStatus == null))
+  ) {
+    return args.standby ? "completed" : "stopped";
+  }
+  if (args.standby) return "standby";
+  if (args.machineRests) return "paused";
+  return "running";
+}
 
 /**
  * Nobody pressed Stop: the pane heals because a process is gone. Same shape the
@@ -90,7 +127,7 @@ export function selfHealSubagentSnapshots(
   snapshots: ChatSubagentSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatSubagentSnapshot[] {
-  const runtimeGone = context.runtimeAlive === false;
+  const runtimeGone = context.runtimeAlive === false || context.computerGone === true;
   const statuses = context.childChatStatuses;
   if (!runtimeGone && !statuses?.size) return snapshots;
 
@@ -118,11 +155,12 @@ export function selfHealSubagentSnapshots(
     const childSessionId = paneRowChildSessionId(snapshot);
     const childState = paneChildState(
       childSessionId ? statuses?.get(childSessionId) : undefined,
-      runtimeGone,
+      // A chat on another machine outlives this chat's runtime and computer.
+      runtimeGone && !snapshot.childMachineName,
     );
     if (childState === undefined) return snapshot;
     const terminal = decideOrphanSubagentTerminal({
-      row: { name: snapshot.description, summary: snapshot.summary },
+      row: { name: snapshot.description, summary: snapshot.summary, standby: snapshot.standby },
       childState,
       attribution: PANE_SELF_HEAL_ATTRIBUTION,
     });
@@ -133,6 +171,7 @@ export function selfHealSubagentSnapshots(
     return {
       ...snapshot,
       status: terminal.status,
+      standby: undefined,
       summary: terminal.summary,
       finalSummary: snapshot.finalSummary ?? terminal.finalSummary,
     };
@@ -148,7 +187,7 @@ export function selfHealBackgroundSnapshots(
   items: ChatScheduledWorkSnapshot[],
   context: ChatPaneLivenessContext,
 ): ChatScheduledWorkSnapshot[] {
-  if (context.runtimeAlive !== false) return items;
+  if (context.runtimeAlive !== false && context.computerGone !== true) return items;
   let changed = false;
   const healed = items.map((item) => {
     if (item.status !== "running" && item.status !== "fired" && item.status !== "scheduled") return item;

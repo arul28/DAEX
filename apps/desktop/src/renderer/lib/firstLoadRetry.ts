@@ -1,7 +1,9 @@
 import { captureProblem } from "../../shared/sentry/capture";
 import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
-import { parseCodedErrorMessage } from "../../shared/codedError";
-import type { RemoteRuntimeConnectionStatus } from "../../shared/types";
+import { BRAND } from "../../shared/brand";
+import { parseCodedErrorMessage, STORAGE_FAULT_ERRNO_CODES, UNKNOWN_SYSTEM_ERRNO_PATTERN } from "../../shared/codedError";
+import { isLocalRuntimeNotReady } from "../../shared/localRuntimeRootRefusal";
+import type { LocalRuntimeStatus, RemoteRuntimeConnectionStatus } from "../../shared/types";
 
 /**
  * Keeps trying a list's first load until it answers.
@@ -21,6 +23,8 @@ import type { RemoteRuntimeConnectionStatus } from "../../shared/types";
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000] as const;
 /** Long enough that a machine restarting for an update is not reported as a bug. */
 const REPORT_AFTER_FAILING_FOR_MS = 30_000;
+/** Hard ceiling on suppressing local first-load timeout reports while a local brain repair is active. */
+const MAX_LOCAL_REPAIR_SUPPRESSION_MS = 240_000;
 /** Deterministic backend/DB failures (schema/IO/logic) report after one retry confirms it isn't a transient glitch. */
 const REPORT_DETERMINISTIC_AFTER_ATTEMPTS = 2;
 const ANALYTICS_DEDUPE_MS = 60 * 60 * 1_000;
@@ -30,12 +34,14 @@ export type FirstLoadSurface = "sessions" | "lanes";
 export type FirstLoadErrorClass =
   | "update_in_progress"
   | "project_switching"
+  | "project_not_ready"
   | "connect_backoff"
   | "machine_unreachable"
   | "connection_lost"
   | "timeout"
   | "network"
   | "database_locked"
+  | "storage_unreadable"
   | "database_schema"
   | "database_io"
   | "other";
@@ -62,43 +68,120 @@ function captureFirstLoadOutcome(outcome: "completed" | "failed"): void {
   }).catch(() => undefined);
 }
 
-/** A code ADE authored. `macbook: refused` also parses as one, so it must be snake_case. */
-function firstLoadErrorCode(error: unknown): string | null {
-  const code = parseCodedErrorMessage(error).code ?? "";
-  return /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(code) ? code : null;
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+
+function directErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" ? code : "";
 }
 
 /**
- * What kind of failure it was, from ADE's own wordings. The message itself
- * stays off the report: an SSH failure names the address it dialed, and a
- * SQLite error names SQL fragments or paths.
+ * A code DAEX authored. `macbook: refused` also parses as one, so it must be
+ * snake_case. One in the message wins when it says more than the error's own:
+ * the web client puts `command_failed` on every failure an older brain sends.
+ */
+function firstLoadErrorCode(error: unknown): string | null {
+  const codes = [directErrorCode(error), parseCodedErrorMessage(errorText(error)).code ?? ""]
+    .filter((code) => /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(code));
+  return codes.find((code) => code in FIRST_LOAD_CLASS_BY_CODE)
+    ?? codes.find((code) => code !== "command_failed")
+    ?? null;
+}
+
+/** The brain's own verdicts (`KvDbOpenErrorCode`, `project_data_missing`): each is decided where the error's result code still exists. */
+const FIRST_LOAD_CLASS_BY_CODE: Readonly<Record<string, FirstLoadErrorClass>> = {
+  storage_read_failed: "storage_unreadable",
+  storage_io_failed: "storage_unreadable",
+  project_data_missing: "storage_unreadable",
+  db_busy: "database_locked",
+  db_integrity: "database_io",
+  disk_full: "database_io",
+};
+
+/** SQLite I/O codes that mean damaged data or no memory, not a drive that stopped answering (`isSqliteIoError`). */
+const SQLITE_IO_NOT_DRIVE_FAULT = /\bsqlite_ioerr_(?:short_read|nomem|data)\b/i;
+const SQLITE_UNREADABLE = /\bsqlite_(?:ioerr|cantopen)(?:_[a-z]+)*\b|\bdisk i\/o error\b|\bunable to open database file\b/i;
+const DRIVE_ERRNOS = [...STORAGE_FAULT_ERRNO_CODES].join("|");
+/**
+ * A file read the drive refused: as Node words it on every platform (`EIO: i/o
+ * error, read`), or as the brain sends an internal error, with only its shape
+ * (`internalErrorShape` in the brain's `jsonrpc.ts`). A socket fails with some
+ * of the same errnos, and its syscall tells the two apart.
+ */
+const DRIVE_ERRNO = new RegExp(
+  String.raw`\b(?:${DRIVE_ERRNOS}): |"errorCode":"(?:${DRIVE_ERRNOS})","syscall":"(?!connect|bind|listen|accept|getaddrinfo|send|recv|shutdown)`,
+);
+/** How Node words a socket's failure, behind any wrapper: `connect EHOSTDOWN 10.0.0.2:22`. A file's says `EIO: …, read`. */
+const SOCKET_FAILURE = new RegExp(String.raw`\b[a-z]+ (?:${DRIVE_ERRNOS})\b(?!:)`);
+/** `StorageNotAnsweringError` and `projectDataMissingMessage`, from a brain whose code did not cross. */
+const STORAGE_SENTENCE = /\bcan't read .+ right now: it is not answering\.|\bThe project folder .+ isn't there\. Plug its drive in\b|\bdata for this project is missing from\b/;
+
+function isDriveFailure(error: unknown, message: string): boolean {
+  return SQLITE_UNREADABLE.test(message)
+    || DRIVE_ERRNO.test(message)
+    || UNKNOWN_SYSTEM_ERRNO_PATTERN.test(message)
+    // The web client keeps the errno only as the error's code.
+    || (STORAGE_FAULT_ERRNO_CODES.has(directErrorCode(error)) && !SOCKET_FAILURE.test(message));
+}
+
+/**
+ * What kind of failure it was, from the brain's code, then ADE's own wordings.
+ * The message itself stays off the report: an SSH failure names the address it
+ * dialed, and a SQLite error names SQL fragments or paths.
  */
 export function classifyFirstLoadError(error: unknown): FirstLoadErrorClass {
-  const message = error instanceof Error ? error.message : String(error ?? "");
+  const code = firstLoadErrorCode(error) ?? "";
+  const byCode = FIRST_LOAD_CLASS_BY_CODE[code];
+  if (byCode) return byCode;
+  // Without the statement a failed query carries: its own words (`timeout_ms`) name no failure.
+  const message = errorText(error).replace(/\s*\[sql=[\s\S]*$/, "");
+  if (STORAGE_SENTENCE.test(message)) return "storage_unreadable";
   if (/applying an update/i.test(message)) return "update_in_progress";
   if (/project is switching/i.test(message)) return "project_switching";
+  if (isLocalRuntimeNotReady(message)) return "project_not_ready";
   if (/connection failed recently/i.test(message)) return "connect_backoff";
   if (/can't reach|transport unavailable/i.test(message)) return "machine_unreachable";
   if (/service connection (?:closed|failed)/i.test(message)) return "connection_lost";
   if (/timed? out|timeout/i.test(message)) return "timeout";
   // A browser fetch that got no answer (ADE Web offline or on a dropped network).
   if (/failed to fetch|networkerror|load failed|network request failed/i.test(message)) return "network";
-  if (/\b(?:database is locked|database is busy|sqlite_busy|sqlite_locked)\b/i.test(message)) return "database_locked";
+  if (/\bdatabase (?:table )?is (?:locked|busy)\b|\bsqlite_(?:busy|locked)(?:_[a-z]+)*\b/i.test(message)) return "database_locked";
   if (/\b(?:no such table|no such column|sqlite_schema)\b/i.test(message)) return "database_schema";
-  if (/\b(?:sqlite_ioerr|sqlite_full|sqlite_corrupt|disk i\/o error|database disk image is malformed|no space left)\b/i.test(message)) {
+  if (
+    SQLITE_IO_NOT_DRIVE_FAULT.test(message)
+    // An older brain opens a project with this bare name only for damaged data:
+    // its drive failures say `storage_io_failed`.
+    || (code === "db_open_failed" && /\bsqlite_ioerr\b/.test(message))
+    || /\b(?:sqlite_full|sqlite_corrupt|database disk image is malformed|no space left)\b/i.test(message)
+  ) {
     return "database_io";
   }
-  return "other";
+  return isDriveFailure(error, message) ? "storage_unreadable" : "other";
 }
 
 const TRANSIENT_FIRST_LOAD_CLASSES: ReadonlySet<FirstLoadErrorClass> = new Set([
   "update_in_progress",
   "project_switching",
+  "project_not_ready",
   "connect_backoff",
   "machine_unreachable",
   "connection_lost",
   "timeout",
   "network",
+  "database_locked",
+]);
+
+/**
+ * The computer's own state, however long it lasts: a drive that is unplugged,
+ * asleep or behind a permission prompt, or another process holding the
+ * database. Never an issue; the signal below and the main process's
+ * `ipc.expected.*` line keep the record. Damaged data is `database_io`, and is
+ * still reported.
+ */
+const ENVIRONMENT_FIRST_LOAD_CLASSES: ReadonlySet<FirstLoadErrorClass> = new Set([
+  "storage_unreadable",
   "database_locked",
 ]);
 
@@ -111,6 +194,13 @@ function describeFirstLoadFailure(error: unknown, targetId: string | null): Firs
       kind: "error",
       errorClass,
       detail: "This project's local database needs an update or restart before chats can load.",
+    };
+  }
+  if (errorClass === "storage_unreadable") {
+    return {
+      kind: "error",
+      errorClass,
+      detail: `${BRAND.NAME} can't read this project's data. Check that the project's drive is connected and that ${BRAND.NAME} is allowed to use its folder. Your chats show up once it can be read.`,
     };
   }
   if (errorClass === "database_io") {
@@ -146,6 +236,30 @@ async function readConnection(targetId: string | null): Promise<RemoteRuntimeCon
     // The report goes without the connection details; the state reads as unknown.
     return null;
   }
+}
+
+async function readLocalRuntimeStatus(): Promise<LocalRuntimeStatus | null> {
+  try {
+    const info = await window.ade?.app?.getInfo?.();
+    return info?.localRuntime ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function isLocalBrainRepairActive(
+  localRuntime: LocalRuntimeStatus | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  const repair = localRuntime?.repairing;
+  if (!repair) return false;
+  if (localRuntime.serviceInstall?.state === "failed") return false;
+  const startedAtMs = Date.parse(repair.startedAt);
+  const deadlineAtMs = Date.parse(repair.deadlineAt);
+  if (!Number.isFinite(startedAtMs) || !Number.isFinite(deadlineAtMs)) return false;
+  if (nowMs >= deadlineAtMs) return false;
+  if (nowMs - startedAtMs > MAX_LOCAL_REPAIR_SUPPRESSION_MS) return false;
+  return true;
 }
 
 export function runFirstLoadWithRetry(args: {
@@ -184,9 +298,15 @@ export function runFirstLoadWithRetry(args: {
   };
 
   const details = async () => {
-    const connection = await readConnection(targetId);
+    const [connection, localRuntime] = await Promise.all([
+      readConnection(targetId),
+      targetId ? Promise.resolve(null) : readLocalRuntimeStatus(),
+    ]);
+    const localRepairActive = !targetId && isLocalBrainRepairActive(localRuntime);
     return {
       connection,
+      localRuntime,
+      localRepairActive,
       fields: {
         surface,
         bindingKind,
@@ -195,30 +315,47 @@ export function runFirstLoadWithRetry(args: {
         windowUptimeMs: Math.round(performance.now()),
         errorCode: firstLoadErrorCode(lastError),
         errorClass: classifyFirstLoadError(lastError),
-        connectionState: connection?.state ?? null,
+        connectionState: connection?.state ?? localRuntime?.connectionState ?? null,
         // The same id as this machine's `remote.connect_failed` for that dial.
         correlationId: connection?.lastErrorInfo?.correlationId ?? connection?.route?.correlationId ?? null,
         failure: connection?.lastErrorInfo?.failure ?? null,
         routeKind: connection?.route?.kind ?? null,
         peerVersion: connection?.version ?? null,
+        ...(!targetId && localRuntime ? {
+          localRepairActive,
+          localRepairReason: localRuntime.repairing?.reason ?? null,
+          localServiceInstallState: localRuntime.serviceInstall?.state ?? null,
+          localServiceHealthState: localRuntime.serviceHealth?.state ?? null,
+        } : {}),
       },
     };
   };
 
   const reportStillFailing = async () => {
-    const { connection, fields } = await details();
+    const { connection, localRepairActive, fields } = await details();
+    // It loaded, or its window went away, while the details were read.
+    if (cancelled || loaded) return;
     if (!waitingReported) captureFirstLoadOutcome("failed");
-    // A machine that is really offline, or a brain mid-update, is not a bug.
-    // One that is connected, or this computer's own service, should have
-    // answered by now, so a machine that comes back and still fails gets its
-    // issue then.
+    // A machine that is really offline, a brain mid-update, a drive that does
+    // not answer, or a local brain actively inside its bounded repair window
+    // is not a bug. One that is connected, or whose repair failed/expired,
+    // should have answered by now, so a failure that persists past repair gets
+    // its issue then.
     const offline = fields.errorClass === "network" || (typeof navigator !== "undefined" && navigator.onLine === false);
     // `not_connected` is the web sync client saying it is reconnecting to that
     // machine. The connection snapshot can still read "connected" for that
     // moment (ADE-WEB-B: every fetch failing, snapshot "connected"), so the
     // error's own code counts as the machine being away.
     const reconnecting = Boolean(targetId) && fields.errorCode === "not_connected";
-    if (fields.errorClass === "update_in_progress" || offline || reconnecting || (targetId && connection?.state !== "connected")) {
+    const repairingLocal = localRepairActive && TRANSIENT_FIRST_LOAD_CLASSES.has(fields.errorClass);
+    if (
+      fields.errorClass === "update_in_progress"
+      || ENVIRONMENT_FIRST_LOAD_CLASSES.has(fields.errorClass)
+      || repairingLocal
+      || offline
+      || reconnecting
+      || (targetId && connection?.state !== "connected")
+    ) {
       if (!waitingReported) forwardSignalToSentry("work.first_load_waiting", fields, surface);
       waitingReported = true;
       return;
@@ -286,18 +423,31 @@ export function runFirstLoadWithRetry(args: {
         targetWasConnected = connected;
         if (justConnected) wake();
       })
-      : undefined;
+      : window.ade?.app?.onRuntimeStatusChanged?.((status) => {
+        const connected = status.connectionState === "connected";
+        const justConnected = connected && !targetWasConnected;
+        targetWasConnected = connected;
+        if (justConnected) wake();
+      });
     stopWatching = () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
       stopWatchingConnection?.();
     };
     // The attempt that just failed may have hung across the reconnect itself,
     // before anything was listening for it.
-    void readConnection(targetId).then((connection) => {
-      if (connection?.state !== "connected" || targetWasConnected) return;
-      targetWasConnected = true;
-      wake();
-    });
+    if (targetId) {
+      void readConnection(targetId).then((connection) => {
+        if (cancelled || loaded || connection?.state !== "connected" || targetWasConnected) return;
+        targetWasConnected = true;
+        wake();
+      });
+    } else {
+      void readLocalRuntimeStatus().then((localRuntime) => {
+        if (cancelled || loaded || localRuntime?.connectionState !== "connected" || targetWasConnected) return;
+        targetWasConnected = true;
+        wake();
+      });
+    }
   };
 
   const onLoaded = () => {

@@ -5,6 +5,8 @@ import {
   createService,
   mockState,
   path,
+  readPersistedChatState,
+  writePersistedChatState,
   tmpHomeRoot,
   tmpRoot,
   waitFor,
@@ -40,6 +42,38 @@ describe("createAgentChatService", () => {
           },
         },
       });
+    });
+
+    it("answers a side chat's requests itself: a read runs, everything else is refused, and no card shows", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await service.dispose({ sessionId });
+      // As an older DAEX saved it: `never` refused even the reads.
+      writePersistedChatState(sessionId, {
+        ...readPersistedChatState(sessionId), sideChatParentSessionId: "main-chat",
+        codexApprovalPolicy: "never", codexSandbox: "read-only", codexConfigSource: "flags",
+      });
+      await service.sendMessage({ sessionId, text: "Why?" }, { awaitDispatch: true });
+      const opened = mockState.codexRequestPayloads.find(({ method }) => method === "thread/start" || method === "thread/resume");
+      expect(opened?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "read-only" });
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/started", params: { turn: { id: "turn-1" } } });
+
+      const command = "item/commandExecution/requestApproval";
+      const inShell = (line: string) => process.platform === "win32"
+        ? `'C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe' -NoProfile -Command '${line}'`
+        : `/bin/zsh -lc '${line}'`;
+      for (const [id, method, params] of [
+        ["read", command, { command: inShell("ade linear issue ADE-296") }],
+        ["write", command, { command: inShell("ade lanes create x") }],
+        ["status", command, { command: inShell("ade chat note hi") }],
+        ["edit", "item/fileChange/requestApproval", { reason: "Edit a.ts" }],
+      ] as const) mockState.emitCodexPayload({ jsonrpc: "2.0", id, method, params: { itemId: id, turnId: "turn-1", ...params } });
+
+      const decision = (id: string) => (mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result as { decision?: string } | undefined)?.decision;
+      await vi.waitFor(() => expect(decision("edit")).toBeDefined());
+      expect(["read", "write", "status", "edit"].map(decision)).toEqual(["accept", "decline", "decline", "decline"]);
+      expect(events.some(({ event }) => event.type === "approval_request")).toBe(false);
     });
 
     it("answers the app-server external clock request with Unix seconds", async () => {
@@ -188,6 +222,69 @@ describe("createAgentChatService", () => {
       } => event.event.type === "pending_input_resolved"
         && event.event.itemId === "mcp-elicitation:computer_use:cu-approval-3");
       expect(resolved.event.resolution).toBe("cancelled");
+    });
+
+    it("allows an MCP call in plan mode once, also when the answer is for the whole chat", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "plan" });
+      await service.sendMessage({ sessionId, text: "Plan it." }, { awaitDispatch: true });
+      for (const persist of ["session", "always"]) {
+        mockState.emitCodexPayload({
+          jsonrpc: "2.0", id: `plan-${persist}`, method: "mcpServer/elicitation/request",
+          params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { persist: [persist] }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+        });
+        const itemId = `mcp-elicitation:github:plan-${persist}`;
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([itemId]));
+        await service.respondToInput({ sessionId, itemId, decision: "accept_for_session" });
+        expect(mockState.codexRequestPayloads.find(({ id }) => id === `plan-${persist}`)?.result).toEqual({ action: "accept", content: {}, _meta: null });
+      }
+    });
+
+    it("grants permissions for one turn when the chat enters plan mode while the card is open", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "full-auto", codexApprovalPolicy: "never", codexSandbox: "danger-full-access" });
+      await service.sendMessage({ sessionId, text: "Do it." }, { awaitDispatch: true });
+      // Outside the lane, so Full access asks too.
+      const permissions = { fileSystem: { write: [path.join(path.dirname(tmpRoot), "escape.txt")] } };
+      const ask = async (id: string) => {
+        mockState.emitCodexPayload({ jsonrpc: "2.0", id, method: "item/permissions/requestApproval", params: { itemId: id, turnId: "turn-1", permissions } });
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([id]));
+      };
+      const answer = async (id: string) => {
+        await service.respondToInput({ sessionId, itemId: id, decision: "accept_for_session" });
+        return mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result;
+      };
+      await ask("perm-before");
+      expect(await answer("perm-before")).toEqual({ permissions, scope: "session" });
+      await ask("perm-open");
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+      expect(await answer("perm-open")).toEqual({ permissions, scope: "turn" });
+    });
+
+    it("allows an MCP call once when the chat enters plan mode during the turn, and offers no more", async () => {
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4", permissionMode: "full-auto", codexApprovalPolicy: "never", codexSandbox: "danger-full-access" });
+      await service.sendMessage({ sessionId, text: "Do it." }, { awaitDispatch: true });
+      const ask = async (id: string) => {
+        mockState.emitCodexPayload({
+          jsonrpc: "2.0", id, method: "mcpServer/elicitation/request",
+          params: { threadId: "thread-1", turnId: "turn-1", serverName: "github", mode: "form", _meta: { persist: ["session"] }, message: "Allow?", requestedSchema: { type: "object", properties: {} } },
+        });
+        await vi.waitFor(() => expect(service.listPendingInputs({ sessionId }).requests.map((request) => request.itemId)).toEqual([`mcp-elicitation:github:${id}`]));
+        return service.listPendingInputs({ sessionId }).requests[0]?.providerMetadata;
+      };
+      const answer = async (id: string) => {
+        await service.respondToInput({ sessionId, itemId: `mcp-elicitation:github:${id}`, decision: "accept_for_session" });
+        return mockState.codexRequestPayloads.find((payload) => payload.id === id)?.result;
+      };
+      expect(await ask("before")).toMatchObject({ persistenceSupported: true });
+      expect(await answer("before")).toEqual({ action: "accept", content: {}, _meta: { persist: "session" } });
+      // The card is open when the plan starts.
+      await ask("open");
+      await service.updateSession({ sessionId, permissionMode: "plan" });
+      expect(await answer("open")).toEqual({ action: "accept", content: {}, _meta: null });
+      expect(await ask("after")).not.toMatchObject({ persistenceSupported: true });
+      expect(await answer("after")).toEqual({ action: "accept", content: {}, _meta: null });
     });
 
     it("routes Codex /inject to thread/inject_items and emits a notice", async () => {
@@ -755,6 +852,30 @@ describe("createAgentChatService", () => {
       expect(historyEvent.event.outputOriginalBytes).toBe(Buffer.byteLength(output, "utf8"));
       expect(historyEvent.event.outputOmittedBytes).toBeGreaterThan(0);
       expect(Buffer.byteLength(historyEvent.event.output, "utf8")).toBeLessThan(20 * 1024);
+    });
+
+    it("shows a running tool's progress live, last line only, never stored and never after its result", async () => {
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      await service.sendMessage({ sessionId: session.id, text: "Export the issues." }, { awaitDispatch: true });
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "status" && event.turnId === "turn-1")).toBe(true));
+
+      const item = { type: "mcpToolCall", id: "mcp-1", server: "linear", tool: "export_issues", arguments: {} };
+      const emit = (method: string, params: Record<string, unknown>) => mockState.emitCodexPayload({ jsonrpc: "2.0", method, params: { turnId: "turn-1", ...params } });
+      const say = (message: string) => emit("item/mcpToolCall/progress", { itemId: "mcp-1", message });
+      const results = (from: AgentChatEventEnvelope[]) => from.flatMap(({ event }) => event.type === "tool_result" ? [[event.tool, event.status, event.result]] : []);
+      emit("item/started", { item: { ...item, status: "inProgress" } });
+      say("Exported 10 of 400");
+      say("Exported 120 of 400");
+      await vi.waitFor(() => expect(results(events)).toEqual([["linear:export_issues", "running", "Exported 120 of 400"]]));
+      say("Exported 400 of 400");
+      emit("item/completed", { item: { ...item, status: "completed", result: "issues.csv" } });
+      say("Too late");
+      await vi.waitFor(() => expect(results(events).at(-1)).toEqual(["linear:export_issues", "completed", "issues.csv"]));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(results(events).slice(1)).toEqual([["linear:export_issues", "running", "Exported 400 of 400"], ["linear:export_issues", "completed", "issues.csv"]]);
+      expect(results((await service.getChatEventHistory(session.id)).events)).toEqual([["linear:export_issues", "completed", "issues.csv"]]);
     });
 
     it("joins Codex command output deltas in order and bounds the stored copy", async () => {

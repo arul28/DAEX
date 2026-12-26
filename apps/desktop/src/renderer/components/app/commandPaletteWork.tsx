@@ -1,8 +1,9 @@
 import React, { useCallback, useRef } from "react";
 import { Funnel, X } from "@phosphor-icons/react";
+import { Z_LAYERS } from "../ui/zLayers";
 import { AnchoredMenu } from "../ui/AnchoredMenu";
 import type { OpenProjectBinding } from "../../../shared/types";
-import type { SearchResultItem } from "../../../shared/types/search";
+import { belongsToCopy, searchHitKey, type UniversalSearchHit as SearchResultItem } from "./paletteSearchScope";
 import {
   WORK_SEARCH_FILTER_KEYS,
   type ParsedWorkSearch,
@@ -79,7 +80,12 @@ function workFilterValueLabel(key: WorkSearchFilterKey, value: string): string {
     };
     return labels[value] ?? value;
   }
-  if (key === "type") return value === "chat" ? "Chat" : "Terminal";
+  if (key === "type") {
+    if (value === "pr") return "Pull request";
+    if (value === "linear") return "Linear issue";
+    if (value === "artifact") return "Proof";
+    return value.slice(0, 1).toUpperCase() + value.slice(1);
+  }
   if (key === "provider") {
     return value.length > 0
       ? value.charAt(0).toUpperCase() + value.slice(1)
@@ -127,7 +133,7 @@ export function WorkFilterBar({
   const filterButtonRef = useRef<HTMLButtonElement | null>(null);
 
   return (
-    <div className="relative flex shrink-0 items-center gap-1.5">
+    <div className="relative flex min-w-0 max-w-[55%] items-center gap-1.5">
       {activeTokens.map((token) => (
         <button
           key={`${token.key}:${token.value}`}
@@ -153,7 +159,7 @@ export function WorkFilterBar({
             ? "inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-fg/[0.06] px-2 text-[11px] text-[var(--color-fg)] transition-colors"
             : "inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[11px] text-[var(--color-muted-fg)] transition-colors hover:bg-fg/[0.04] hover:text-[var(--color-fg)]"
         }
-        aria-label="Add Work filter"
+        aria-label="Add search filter"
         aria-expanded={filterMenuKey !== null}
         onClick={() => onMenuKeyChange(filterMenuKey ? null : "choose")}
       >
@@ -173,12 +179,12 @@ export function WorkFilterBar({
           anchorRef={filterButtonRef}
           onClose={() => onMenuKeyChange(null)}
           placement="bottom-end"
-          zIndex={130}
+          zIndex={Z_LAYERS.commandPaletteMenu}
           remeasureKey={filterMenuKey}
           role="menu"
           aria-label={
             filterMenuKey === "choose"
-              ? "Work filter facets"
+              ? "Search filters"
               : `${WORK_FILTER_LABELS[filterMenuKey]} filter values`
           }
           className="max-h-64 min-w-44 overflow-auto rounded-lg border border-[var(--color-border)] bg-[var(--color-popup-bg)] p-1 shadow-xl"
@@ -186,7 +192,7 @@ export function WorkFilterBar({
           {filterMenuKey === "choose" ? (
             <>
               <div className="flex items-center justify-between gap-2 px-2 py-1 text-[10px] uppercase tracking-wide text-[var(--color-muted-fg)]">
-                <span>Add Work filter</span>
+                <span>Add filter</span>
                 <span className="flex items-center gap-2 normal-case tracking-normal">
                   {hasFilters ? (
                     <button
@@ -276,26 +282,37 @@ export function WorkFilterBar({
 export function buildWorkResults({
   parsedWorkQuery,
   sessionResults,
+  projectBinding,
   threadIndex,
   threadMatches,
   effectiveFilingBuckets,
 }: {
   parsedWorkQuery: ParsedWorkSearch;
   sessionResults: readonly SearchResultItem[];
+  projectBinding: OpenProjectBinding | null;
   threadIndex: readonly ThreadIndexEntry[];
   threadMatches: readonly ThreadMatch[];
   effectiveFilingBuckets?: ReadonlyMap<string, SessionFilingBucket>;
 }): PaletteWorkResult[] {
+  // rankThreads already orders by score and recency. Until content arrives
+  // there's no need to index every session a second time or re-sort it.
+  if (!sessionResults.length) {
+    return threadMatches.map((match) => ({ type: "thread", match, contentHit: null }));
+  }
+  const localEntriesById = new Map(
+    threadIndex.map((entry) => [entry.session.id, entry] as const),
+  );
+  const matchingEntry = (item: SearchResultItem) => {
+    const entry = item.sessionId && localEntriesById.get(item.sessionId);
+    return entry && belongsToCopy(item, entry.binding ?? projectBinding) ? entry : null;
+  };
   const contentBySessionId = new Map<string, SearchResultItem>();
   for (const item of sessionResults) {
-    if (item.sessionId && !contentBySessionId.has(item.sessionId)) {
+    if (item.sessionId && matchingEntry(item) && !contentBySessionId.has(item.sessionId)) {
       contentBySessionId.set(item.sessionId, item);
     }
   }
 
-  const localEntriesById = new Map(
-    threadIndex.map((entry) => [entry.session.id, entry] as const),
-  );
   const filingBuckets = effectiveFilingBuckets
     ?? effectiveSessionFilingBuckets(threadIndex.map((entry) => entry.session));
   const matchedSessionIds = new Set<string>();
@@ -315,9 +332,9 @@ export function buildWorkResults({
 
   const contentIds = new Set<string>();
   for (const item of sessionResults) {
-    if (item.sessionId && matchedSessionIds.has(item.sessionId)) continue;
     if (item.sessionId) {
-      const localEntry = localEntriesById.get(item.sessionId);
+      const localEntry = matchingEntry(item);
+      if (localEntry && matchedSessionIds.has(item.sessionId)) continue;
       if (localEntry) {
         if (!matchesThreadWorkFacets(localEntry, parsedWorkQuery, filingBuckets)) continue;
         matchedSessionIds.add(item.sessionId);
@@ -334,7 +351,7 @@ export function buildWorkResults({
       }
       // Local-only facets cannot be evaluated safely for an unindexed session.
       if (
-        parsedWorkQuery.filterTokens.length > 0 ||
+        parsedWorkQuery.filterTokens.some((token) => token.key !== "lane" && !/^kind:/i.test(token.raw)) ||
         parsedWorkQuery.tracked !== null
       ) continue;
     }
@@ -343,11 +360,12 @@ export function buildWorkResults({
     // because the backend omitted sessionId.
     if (
       !item.sessionId &&
-      (parsedWorkQuery.filterTokens.length > 0 ||
+      (parsedWorkQuery.filterTokens.some((token) => token.key !== "lane" && !/^kind:/i.test(token.raw)) ||
         parsedWorkQuery.tracked !== null)
     ) continue;
-    if (contentIds.has(item.id)) continue;
-    contentIds.add(item.id);
+    const key = searchHitKey(item);
+    if (contentIds.has(key)) continue;
+    contentIds.add(key);
     merged.push({
       type: "content",
       item,
@@ -537,6 +555,7 @@ export function buildWorkToolCommands({
           "pane",
           "sidebar",
           definition.id,
+          ...(definition.id === "terminal" ? ["new terminal", "shell"] : []),
           cardLabel,
           ...(definition.tabLabel ? [definition.tabLabel] : []),
           ...(definition.tabTooltip ? [definition.tabTooltip] : []),

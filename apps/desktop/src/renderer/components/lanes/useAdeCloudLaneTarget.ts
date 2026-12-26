@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from "react";
 import { cloudLaneLaunchStartRefusal } from "../../../shared/cloudLaneLaunch";
+import { isDaexHostedRemote } from "../../../shared/codeHost";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { askToPublishToGitHub } from "../projects/accountProjectCopies";
 import { useAdeCloudDraft } from "../chat/useAdeCloudDraft";
@@ -21,14 +22,16 @@ export function useAdeCloudLaneTarget(open: boolean, originUrl: string | null, o
   useEffect(() => {
     if (!open) resetTier();
   }, [open, resetTier]);
-  // A lane on ADE Cloud clones the project from GitHub: without a GitHub
-  // origin the choice is shown, off, with the reason.
+  // DAEX-hosted private sync projects run on DAEX Cloud without GitHub.
+  const daexHosted = isDaexHostedRemote(originUrl);
   const originRefusal = useMemo(
-    () => cloudLaneLaunchStartRefusal({
-      args: { kind: "lane", mode: "background", launchId: "", prompt: "", cloud: { sizeId: "small" } },
-      originUrl,
-    }),
-    [originUrl],
+    () => (daexHosted
+      ? null
+      : cloudLaneLaunchStartRefusal({
+          args: { kind: "lane", mode: "background", launchId: "", prompt: "", cloud: { sizeId: "small" } },
+          originUrl,
+        })),
+    [daexHosted, originUrl],
   );
   const originProblem = originRefusal?.message ?? null;
   return {

@@ -26,11 +26,10 @@ import type { GitHubIssueLike } from "../../../shared/laneGitHubIssue";
 import { AdeExpectedError } from "../../../shared/expectedError";
 
 /**
- * GitHub issue operations, shared by the desktop GitHub service and its
- * headless twin (the runtime and the CLI): reads for the viewer and the pane,
- * edits, comments, and creating issues. Each service supplies its own
- * transport (`apiRequest`, `apiRequestAllPages`, its credential inventory and
- * how it runs `gh`); everything above that is here, once.
+ * GitHub issue operations: reads for the viewer and the pane, edits,
+ * comments, and creating issues. `githubService.ts` supplies the transport
+ * (`apiRequest`, `apiRequestAllPages`, its credential inventory and how it
+ * runs `gh`); everything above that is here.
  *
  * - A plain issue is one REST `POST /issues` under the `issue-write`
  *   capability, so it follows the same App → `gh` → PAT order as other issue
@@ -54,7 +53,7 @@ type ApiRequest = <T>(args: {
   token?: string;
 }) => Promise<{ data: T }>;
 
-/** One credential a service can try; the shape both services' inventories hold. */
+/** One credential the service can try. */
 type CredentialCandidate = {
   source: GithubOperationCredentialSource;
   token: string;

@@ -30,13 +30,35 @@ export const DEFAULT_APPLE_AUTO_RECORD_AGENT_INPUT = true;
 export const DEFAULT_APPLE_REALISTIC_BODY = true;
 export const DEFAULT_APPLE_TAP_RINGS = true;
 export const DEFAULT_APPLE_KEY_BADGES = true;
-export const DEFAULT_APPLE_REMOTE_BITRATE_KBPS = 2500;
+/**
+ * A scroll on a phone needs 5000 to 8000 kbit/s to hold 60 fps. At 2500 the
+ * encoder dropped to 34 fps, with gaps of 73 ms. Pacing lowers it on a slow link.
+ */
+export const DEFAULT_APPLE_REMOTE_BITRATE_KBPS = 8000;
 export const DEFAULT_APPLE_RECORDINGS_WARN_BYTES = 5 * GIB;
 
 export const APPLE_REMOTE_BITRATE_KBPS_MIN = 100;
 export const APPLE_REMOTE_BITRATE_KBPS_MAX = 20_000;
+export const APPLE_REMOTE_MAX_LONG_EDGE_MIN = 320;
+export const APPLE_REMOTE_MAX_LONG_EDGE_MAX = 4096;
 export const APPLE_RECORDINGS_WARN_GIB_MIN = 1;
 export const APPLE_RECORDINGS_WARN_GIB_MAX = 100;
+
+export type AppleStreamPreferredCodec = "h264" | "hevc";
+
+export function parseApplePreferredCodec(value: unknown): AppleStreamPreferredCodec | null {
+  if (typeof value !== "string") return null;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "hevc") return "hevc";
+  if (normalized === "h264") return "h264";
+  return null;
+}
+
+export function clampAppleMaxLongEdge(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value < APPLE_REMOTE_MAX_LONG_EDGE_MIN || value > APPLE_REMOTE_MAX_LONG_EDGE_MAX) return null;
+  return Math.round(value);
+}
 
 export type AppleDevicePreferences = {
   realisticBody: boolean;

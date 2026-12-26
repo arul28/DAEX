@@ -2,6 +2,7 @@ import React, { useRef, useState, useSyncExternalStore } from "react";
 import { Dialog as AppDialog } from "../ui/dialog/Dialog";
 import { Banner } from "../ui/notice/Banner";
 import { showToast } from "../app/toast/toastStore";
+import { noteAccountProjectChange } from "../../state/accountProjectListClient";
 import { announceProjectDisplayNameChanged } from "../../lib/useProjectRecords";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
@@ -15,6 +16,7 @@ import { BRAND } from "../../../shared/brand";
  * call takes no pin). Without one it is this computer's, for a folder here.
  */
 export type ProjectNameDialogTarget = {
+  accountProjectId?: string;
   /** The name shown now. */
   currentName: string;
   /** The folder's own name: what an empty name shows. */
@@ -68,7 +70,7 @@ export function ProjectNameDialog({ target, onClose }: { target: ProjectNameDial
     }
   }
 
-  const shared = Boolean(target?.gitOriginUrl);
+  const shared = Boolean(target?.accountProjectId || target?.gitOriginUrl);
   const unchanged = target ? (name.trim() || target.folderName) === target.currentName : true;
 
   const save = async () => {
@@ -76,11 +78,19 @@ export function ProjectNameDialog({ target, onClose }: { target: ProjectNameDial
     setSaving(true);
     setError(null);
     try {
+      if (target.accountProjectId && window.ade.project.accountMetadata) {
+        const project = await window.ade.project.accountMetadata(target.accountProjectId, { displayName: name.trim() || null });
+        noteAccountProjectChange({ added: project });
+        announceProjectDisplayNameChanged();
+        onClose();
+        return;
+      }
       const result = await window.ade.project.setDisplayName({
         name,
         rootPath: target.rootPath,
         gitOriginUrl: target.gitOriginUrl,
       });
+      if (result.project) noteAccountProjectChange({ added: result.project });
       announceProjectDisplayNameChanged();
       if (result.accountProblem) {
         showToast({

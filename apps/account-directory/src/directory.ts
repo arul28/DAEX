@@ -15,16 +15,18 @@ import {
   mintPairingGrant,
   type PairingProofBroker,
 } from "./pairingGrants";
-import { boundedDisplayText } from "./displayText";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { machineUpdateDisconnectMaskMs } from "../../desktop/src/shared/machineUpdating";
 import { readBoundedBody } from "./sinkUtils";
-import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "./cloudflareTransient";
+import { cloudflareTransientKind, logCloudflareTransient, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { logDirectoryLifecycle, logDirectoryRefusal } from "./logging";
-import { scrubString } from "./sentryScrub";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 import { matchTrustedWebClientOrigin, type WebClientOriginEnv } from "./trustedOrigin";
 import { ACCOUNT_PROJECTS_CURSOR_FIELD } from "./accountProjects/contract";
+import { notifyProjectChanges } from "./accountProjects/changes";
 import { deleteMachineCopies, readAccountProjectsCursor } from "./accountProjects/store";
 import { dropAccountLanes } from "./accountLanes/routes";
+import type { CloudWaitUntil } from "./cloud/analytics";
 import { logCloud, reportCloudFailure } from "./cloud/store";
 import { jsonWithEtag } from "./cloud/http";
 import { computerStateOf } from "./cloud/projectOverview";
@@ -54,12 +56,14 @@ export type { ActivityRelayOptions } from "./activityRelay";
 export type Env = CallerTokenEnv & ActivityRelayEnv & WebClientOriginEnv & Omit<MachineGrantEnv, keyof CallerTokenEnv> & {
   DB: D1Database;
   ONLINE_WINDOW_MS?: string;
+  PROJECT_CHANGES?: DurableObjectNamespace;
 };
 
 export type DirectoryRequestOptions = DeviceAuthorizationRequestOptions
   & Partial<Pick<DeviceAppApprovalOptions, "authenticateCaller">>
   & {
     activityRelay?: ActivityRelayOptions;
+    waitUntil?: CloudWaitUntil;
   };
 
 type MachineRow = {
@@ -1338,6 +1342,7 @@ async function handleRegister(
   relayOptions: ActivityRelayOptions,
   freshInteractiveAuthentication: boolean,
   authenticatedAtMs: number | null,
+  waitUntil: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method !== "POST") return text("method not allowed", 405);
   let raw: unknown;
@@ -1430,7 +1435,7 @@ async function handleRegister(
   // A replaced key's folders are not on the account any more; this machine
   // publishes them again under its new key. Before the cursor read, so the
   // answer already counts the change.
-  if (supersededMachineKeys.length > 0) await dropAccountProjectCopies(userId, supersededMachineKeys, env);
+  if (supersededMachineKeys.length > 0) await dropAccountProjectCopies(userId, supersededMachineKeys, env, waitUntil);
   // The account project list's change counter rides the heartbeat, so a
   // machine reads the list only when it changed and asks nothing new on a
   // timer. One indexed read, beside the row read so it adds no round trip.
@@ -1577,7 +1582,7 @@ export async function buildAccountMachineListPayload(
   const machines = rows.map((row) => withCloudTruth({
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs,
-  }, cloud)).sort((left, right) => {
+  }, cloud, now)).sort((left, right) => {
     if (left.online !== right.online) return left.online ? -1 : 1;
     return Number(right.lastSeenAt ?? 0) - Number(left.lastSeenAt ?? 0);
   });
@@ -1637,15 +1642,17 @@ async function forgottenMachines(
 }
 
 /**
- * Remove the account project copies of machines that left the account.
+ * Remove the account project copies of machines that left the account, and
+ * tell the clients that wait for a change.
  * Best effort: the machine change already happened, and a copy left behind
  * names a folder only to its own account; the next publish from a live
  * machine does not bring it back, so the failure goes to Sentry for a retry
  * by hand.
  */
-async function dropAccountProjectCopies(userId: string, machineKeys: string[], env: Env): Promise<void> {
+async function dropAccountProjectCopies(userId: string, machineKeys: string[], env: Env, waitUntil: CloudWaitUntil): Promise<void> {
   try {
-    await deleteMachineCopies(env.DB, userId, machineKeys, Date.now());
+    const cursor = await deleteMachineCopies(env.DB, userId, machineKeys, Date.now());
+    if (cursor != null) await notifyProjectChanges(env, userId, cursor, waitUntil);
   } catch (error) {
     reportCloudFailure("account_project.machine_copies_delete_failed", {
       userId,
@@ -1697,6 +1704,7 @@ async function handleDelete(
   machineKey: string,
   correlationId: string,
   relayOptions: ActivityRelayOptions,
+  waitUntil: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method !== "DELETE") return text("method not allowed", 405);
   // A DAEX Cloud computer that still exists is billed: removing its row would
@@ -1782,7 +1790,7 @@ async function handleDelete(
   }
   const grantFields = { grantsRevoked: grants.revoked, grantsUnknown: grants.unknown };
   // Its folders leave the account's project list with it (also on a retry).
-  await dropAccountProjectCopies(userId, [machineKey], env);
+  await dropAccountProjectCopies(userId, [machineKey], env, waitUntil);
 
   const purged = await callActivityRelay(request, env, {
     // `remove` tells the relay this key is signed out too, so its vault and
@@ -1892,6 +1900,7 @@ async function handleForget(
   machineKey: string,
   correlationId: string,
   relayOptions: ActivityRelayOptions,
+  waitUntil: CloudWaitUntil,
 ): Promise<Response> {
   if (request.method === "DELETE") {
     await env.DB.prepare("delete from forgotten_machines where user_id = ? and machine_key = ?")
@@ -1932,7 +1941,7 @@ async function handleForget(
       env.DB.prepare("delete from machines where user_id = ? and machine_key = ?").bind(userId, machineKey),
     ]);
   }
-  await dropAccountProjectCopies(userId, [machineKey], env);
+  await dropAccountProjectCopies(userId, [machineKey], env, waitUntil);
   const purged = await callActivityRelay(request, env, {
     operation: "forget",
     machineKey,
@@ -2068,7 +2077,7 @@ async function handleRename(
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number"
       && now - row.last_seen_at <= onlineWindowMs(env),
-  }, await cloudComputerTruth(env, userId)));
+  }, await cloudComputerTruth(env, userId), now));
 }
 
 export type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null };
@@ -2126,10 +2135,10 @@ async function cloudComputerTruth(env: Pick<Env, "DB">, userId: string): Promise
  * which every released client already reads as "asleep, wake to reach it".
  * `cloud.state` is additive, for clients that know it.
  */
-function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>): T & { cloud?: { state: CloudComputerState; stateAt: number } } {
+function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>, now: number): T & { cloud?: { state: CloudComputerState; stateAt: number } } {
   const row = cloud.get(machine.machineKey.toLowerCase());
   if (!row) return machine;
-  const state = computerStateOf(row);
+  const state = computerStateOf(row, now);
   const resting = state === "asleep" || state === "stopped" || state === "deleting";
   return {
     ...machine,
@@ -2344,11 +2353,12 @@ async function handleRequestCore(
       relayOptions,
       authentication.freshInteractiveAuthentication,
       authentication.authenticatedAtMs,
+      options.waitUntil,
     );
   }
   if (route.kind === "list") return await handleList(request, env, userId, authDurationMs);
   if (route.kind === "forget") {
-    return await handleForget(request, env, userId, route.machineKey, correlationId, relayOptions);
+    return await handleForget(request, env, userId, route.machineKey, correlationId, relayOptions, options.waitUntil);
   }
   if (route.kind === "signOut") return await handleSignOut(request, env, userId, route.machineKey);
   if (route.kind === "grant") return await handleGrantUpload(request, env, userId, route.machineKey);
@@ -2362,6 +2372,7 @@ async function handleRequestCore(
     route.machineKey,
     correlationId,
     relayOptions,
+    options.waitUntil,
   );
 }
 

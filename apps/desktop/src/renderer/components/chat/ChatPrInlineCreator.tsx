@@ -84,7 +84,7 @@ export const ChatPrInlineCreator = React.memo(function ChatPrInlineCreator({
   // creator for a chat on the tab's copy, and the derivation below (branch,
   // base, Linear link, primary lane) needs the whole lane list of the machine
   // that runs it.
-  // eslint-disable-next-line no-restricted-syntax
+  // eslint-disable-next-line chat-scope/no-tab-store-read
   const lanes = useAppStore((s) => s.lanes);
 
   const lane = useMemo(() => lanes.find((l) => l.id === laneId) ?? null, [lanes, laneId]);

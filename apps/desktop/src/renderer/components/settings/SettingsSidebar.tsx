@@ -23,7 +23,6 @@ import {
   PuzzlePiece,
   ShareNetwork,
   Sparkle,
-  UserCircle,
   UsersThree,
   Waveform,
   Wrench,
@@ -42,13 +41,17 @@ import {
   type SettingsTabId,
 } from "./settingsManifest";
 import { SettingsRowIcon, type SettingsTone } from "./primitives/SettingsRows";
+import { AccountAvatar } from "../account/AccountAvatar";
+import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { accountSessionShortLabel, accountSessionState, useAccountStatus } from "../../lib/account";
+import { useStreamerMode } from "../../lib/streamerMode";
+import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import "./settingsSidebar.css";
 
 const TAB_ICONS: Record<SettingsTabId, PhosphorIcon> = {
   general: GearSix,
   "ade-cloud": Cloud,
   "ade-mcp": ShareNetwork,
-  account: UserCircle,
   stats: ChartBar,
   notifications: Bell,
   appearance: Palette,
@@ -66,17 +69,17 @@ const TAB_ICONS: Record<SettingsTabId, PhosphorIcon> = {
   deleted: ClockCounterClockwise,
   machines: Desktop,
   storage: HardDrives,
+  simulators: DeviceMobile,
   apple: DeviceMobile,
   android: DeviceMobile,
   advanced: Wrench,
 };
 
 /** Each page's colour, from the tones settings rows already use, so a page is found by shape and colour. */
-const TAB_TONES: Record<SettingsTabId, SettingsTone> = {
+export const TAB_TONES: Record<SettingsTabId, SettingsTone> = {
   general: "slate",
   "ade-cloud": "blue",
   "ade-mcp": "violet",
-  account: "blue",
   stats: "orange",
   notifications: "red",
   appearance: "pink",
@@ -94,6 +97,7 @@ const TAB_TONES: Record<SettingsTabId, SettingsTone> = {
   deleted: "slate",
   machines: "blue",
   storage: "teal",
+  simulators: "pink",
   apple: "slate",
   android: "green",
   advanced: "slate",
@@ -136,7 +140,7 @@ export function SettingsSidebar({
   /** The project sidebar's footer already has Help. */
   hasProjectSidebar: boolean;
   /** `machineId: null` opens the page on every computer. */
-  onOpen: (tab: SettingsTabId, anchor?: string, machineId?: null) => void;
+  onOpen: (tab: SettingsTabId, anchor?: string, machineId?: string | null) => void;
 }) {
   const navigate = useNavigate();
   // The same key the project sidebar uses to remember where you were.
@@ -159,12 +163,17 @@ export function SettingsSidebar({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [search, tabs],
   );
-  // Both of these pages open on every computer, whichever machine's page is open.
-  const openEntry = (entry: SettingEntry) => onOpen(entry.tab, entry.anchor, entry.tab === "agents" || entry.tab === "machines" ? null : undefined);
+  // Providers and Your computers open on every computer, whichever machine's
+  // page is open. A card on a computer's own page opens this computer's.
+  const openEntry = (entry: SettingEntry) => onOpen(
+    entry.tab,
+    entry.anchor,
+    entry.onMachinePage ? THIS_MACHINE_ID : entry.tab === "agents" || entry.tab === "machines" ? null : undefined,
+  );
 
-  const activeFamily = tabs.find((tab) => tab.id === activeTab)?.family;
-  // Pages of one family share a row, named by the family.
-  const rows = tabs.filter((tab, index) => !tab.family || tabs.findIndex((other) => other.family === tab.family) === index);
+  // A page that opens from another one lights its parent's row.
+  const activeRow = tabs.find((tab) => tab.id === activeTab)?.parent ?? activeTab;
+  const rows = tabs.filter((tab) => !tab.parent);
 
   return (
     <div className="ade-settings-nav" onKeyDown={moveSettingsNavFocus}>
@@ -230,8 +239,9 @@ export function SettingsSidebar({
             <div key={group.id} className="ade-settings-nav-group" role="group" aria-label={group.label ?? undefined}>
               {group.label ? <h2>{group.label}</h2> : null}
               {groupRows.map((tab) => {
+                if (tab.id === "general") return <AccountRow key={tab.id} selected={activeRow === tab.id} label={tab.label} onOpen={() => onOpen(tab.id)} />;
                 const Icon = TAB_ICONS[tab.id];
-                const selected = tab.id === activeTab || (tab.family != null && tab.family === activeFamily);
+                const selected = tab.id === activeRow;
                 return (
                   <button
                     key={tab.id}
@@ -244,7 +254,7 @@ export function SettingsSidebar({
                     onClick={() => onOpen(tab.id, undefined, isMachineSettingsTab(tab.id) ? null : undefined)}
                   >
                     <SettingsRowIcon icon={<Icon size={14} weight="bold" />} tone={TAB_TONES[tab.id]} />
-                    <span>{tab.family ?? tab.label}</span>
+                    <span>{tab.label}</span>
                   </button>
                 );
               })}
@@ -253,5 +263,31 @@ export function SettingsSidebar({
         })}
       </nav>
     </div>
+  );
+}
+
+/** The top page's row: the person, by picture and name. */
+function AccountRow({ selected, label, onOpen }: { selected: boolean; label: string; onOpen: () => void }) {
+  const { status } = useAccountStatus();
+  const github = useGithubAccountApp();
+  const streamerMode = useStreamerMode();
+  const name = !status.signedIn
+    ? accountSessionShortLabel(accountSessionState(status))
+    : streamerMode ? "Your account" : status.name?.trim() || status.email?.trim() || "Your account";
+  return (
+    <button
+      type="button"
+      data-settings-nav-row=""
+      data-tour="settings.general"
+      aria-current={selected ? "page" : undefined}
+      className="ade-settings-nav-row ade-settings-nav-me"
+      onClick={onOpen}
+    >
+      <AccountAvatar status={status} githubLogin={github.status?.githubLogin ?? null} githubConnected={github.connected} size={28} />
+      <span className="ade-settings-nav-me-text">
+        <b data-ph-mask="">{name}</b>
+        <small>{label}</small>
+      </span>
+    </button>
   );
 }

@@ -6,12 +6,12 @@ import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowClea
 import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
-import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
-  compareSettledRecencyDesc,
   normalizeSettledCursor,
+  pageOfMergedSessions,
   resolveSessionPageLimits,
   settledRoomFor,
 } from "./sessionPagination";
@@ -38,6 +38,7 @@ import type {
   SessionActivityValue,
   LaneType,
 } from "../../../shared/types";
+import { isAgentChatDroidPermissionMode } from "../../../shared/types/chat";
 import { normalizeSessionStatusNote } from "../../../shared/sessionStatusNote";
 import {
   createSessionWorkGroupId,
@@ -50,6 +51,12 @@ import {
   type SessionWorkGroup,
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
+import {
+  normalizeSessionLeadConfig,
+  parseSessionLeadConfigJson,
+  serializeSessionLeadConfig,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
 import {
   isSessionActivityValue,
   nextAgentActivityReport,
@@ -97,6 +104,7 @@ type SessionRow = {
   settledAt: string | null;
   statusNote: string | null;
   workGroupJson: string | null;
+  leadJson: string | null;
   activityStatusJson: string | null;
   activityStatusChangedAt: string | null;
   attentionRequestedAt: string | null;
@@ -178,6 +186,7 @@ const SESSION_COLUMNS = `
   s.settled_at as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
+  s.lead_json as leadJson,
   s.activity_status_json as activityStatusJson,
   s.activity_status_changed_at as activityStatusChangedAt,
   s.attention_requested_at as attentionRequestedAt,
@@ -344,6 +353,9 @@ function normalizeResumeMetadata(raw: unknown): TerminalResumeMetadata | null {
       ...(codexApprovalPolicy ? { codexApprovalPolicy: codexApprovalPolicy as TerminalResumeMetadata["launch"]["codexApprovalPolicy"] } : {}),
       ...(codexSandbox ? { codexSandbox: codexSandbox as TerminalResumeMetadata["launch"]["codexSandbox"] } : {}),
       ...(codexConfigSource ? { codexConfigSource: codexConfigSource as TerminalResumeMetadata["launch"]["codexConfigSource"] } : {}),
+      ...(isAgentChatDroidPermissionMode(launchRecord.droidPermissionCeiling)
+        ? { droidPermissionCeiling: launchRecord.droidPermissionCeiling }
+        : {}),
       ...(instanceId ? { instanceId } : {}),
       ...(presetId ? { presetId } : {}),
       ...(credentialId ? { credentialId } : {}),
@@ -619,6 +631,41 @@ export function createSessionService({
     run(trimmed);
     emitChanged({ sessionId: trimmed, reason: "meta-updated" });
     return true;
+  };
+
+  /**
+   * Notify same-lane ancestor chats when a nested child's Lead or pinned-Lead
+   * state changes so cached `settledSubagentCount` badges refresh in place.
+   */
+  const emitAncestorSubagentCountChanges = (sessionId: string, laneId: string): void => {
+    const visited = new Set<string>([sessionId]);
+    let currentId = sessionId;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const link = db.get<{ parentId: string | null; parentLaneId: string | null }>(
+        `select sl.orchestration_parent_session_id as parentId, p.lane_id as parentLaneId
+           from session_spawn_lineage sl
+           join terminal_sessions p on p.id = sl.orchestration_parent_session_id
+          where sl.session_id = ?
+            and sl.spawn_kind = 'subagent'
+            and p.archived_at is null`,
+        [currentId],
+      );
+      const parentId = link?.parentId?.trim() ?? "";
+      if (!parentId || link?.parentLaneId !== laneId || visited.has(parentId)) break;
+      visited.add(parentId);
+      emitChanged({ sessionId: parentId, reason: "meta-updated" });
+      currentId = parentId;
+    }
+  };
+
+  const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
+    const serialized = serializeSessionLeadConfig(lead);
+    mutateSessionMeta(id, (targetId) => {
+      db.run(
+        "update terminal_sessions set lead_json = ? where id = ?",
+        [serialized, targetId],
+      );
+    });
   };
 
   type ParsedWorkGroupRow = {
@@ -922,6 +969,7 @@ export function createSessionService({
       "claude-orchestrated",
       "codex-orchestrated",
       "opencode-orchestrated",
+      "t3-chat",
       "codex-chat",
       "claude-chat",
       "opencode-chat",
@@ -1072,6 +1120,7 @@ export function createSessionService({
       settledAt: normalizeIsoTimestamp(row.settledAt),
       statusNote: normalizeSessionStatusNote(row.statusNote),
       workGroup: parseSessionWorkGroupJson(row.workGroupJson),
+      lead: parseSessionLeadConfigJson(row.leadJson),
       prFollowUpVerdict: prFollowUpVerdicts.get(row.id) ?? null,
       activityStatus,
       activityStatusChangedAt: normalizeIsoTimestamp(row.activityStatusChangedAt) ?? activityStatus?.updatedAt ?? null,
@@ -1251,6 +1300,18 @@ export function createSessionService({
     return missingChatIds;
   };
 
+  /** The sessions whose indexed spawn lineage says they are subagents of `parentSessionId`. */
+  const listIndexedSubagentIds = (parentSessionId: string): string[] =>
+    db.all<{ id: string }>(
+      `
+        select sl.session_id as id
+        from session_spawn_lineage sl
+        join terminal_sessions s on s.id = sl.session_id
+        where sl.orchestration_parent_session_id = ? and sl.spawn_kind = 'subagent'
+      `,
+      [parentSessionId],
+    ).map((row) => row.id);
+
   const countSettledNestedSubagents = (parentIds: readonly string[]): Map<string, number> => {
     const uniqueIds = [...new Set(parentIds.map((id) => id.trim()).filter(Boolean))];
     const counts = new Map<string, number>();
@@ -1259,18 +1320,31 @@ export function createSessionService({
     const placeholders = uniqueIds.map(() => "?").join(", ");
     const rows = db.all<{ parentId: string; settledCount: number }>(
       `
-        with recursive descendants(root_id, session_id, lane_id, is_chat, parent_quiet, is_settled_quiet, path, depth) as (
+        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, root_quiet, parent_quiet, is_settled_quiet, path, depth) as (
           select
             s.id,
             s.id,
             s.lane_id,
             1,
+            case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
             case
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
                 and s.attention_requested_at is null
                 and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
+              ) or (s.snoozed_until is not null and s.snoozed_until > ?)
+              then 1
+              else 0
+            end,
+            case
+              when (
+                s.settled_at is not null
+                and coalesce(s.settle_override, '') != 'active'
+                and s.attention_requested_at is null
+                and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
               ) or (s.snoozed_until is not null and s.snoozed_until > ?)
               then 1
               else 0
@@ -1294,12 +1368,15 @@ export function createSessionService({
               then 1
               else 0
             end,
+            case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            d.root_quiet,
             case
               when (
                 c.settled_at is not null
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
+                and coalesce(c.pinned, 0) = 0
               ) or (c.snoozed_until is not null and c.snoozed_until > ?)
               then 1
               else 0
@@ -1309,15 +1386,19 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
+                and not (coalesce(c.pinned, 0) = 1 and trim(coalesce(c.lead_json, '')) != '')
               then 1
               else 0
             end,
             d.path || c.id || ',',
             d.depth + 1
+          -- Keep the parent lookup ahead of the lane predicate. Otherwise
+          -- SQLite can scan an entire busy lane for every root on the page.
           from descendants d
-          join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
-          join terminal_sessions c on c.id = sl.session_id
+          cross join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
+          cross join terminal_sessions c on c.id = sl.session_id
           where d.is_chat = 1
+            and (d.depth = 0 or d.is_lead = 0)
             and sl.spawn_kind = 'subagent'
             and coalesce(sl.is_hidden, 0) = 0
             and c.archived_at is null
@@ -1325,7 +1406,7 @@ export function createSessionService({
             and instr(d.path, ',' || c.id || ',') = 0
             and d.depth < 8
             and not (
-              d.parent_quiet = 1
+              (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
                 or coalesce(c.settle_override, '') = 'active'
@@ -1339,7 +1420,7 @@ export function createSessionService({
         where depth > 0 and is_settled_quiet = 1
         group by root_id
       `,
-      [nowIsoStr, ...uniqueIds, nowIsoStr],
+      [nowIsoStr, nowIsoStr, ...uniqueIds, nowIsoStr],
     );
     for (const row of rows) {
       if (row.settledCount > 0) counts.set(row.parentId, row.settledCount);
@@ -1347,17 +1428,25 @@ export function createSessionService({
     return counts;
   };
 
+  // Also the terminals such a chat opened: with no chat row to sit under, each
+  // would stand alone in Work.
   const HIDDEN_CHAT_EXCLUSION_SQL = `not exists (
     select 1
     from session_spawn_lineage slh
-    where slh.session_id = s.id
+    where slh.session_id in (s.id, s.chat_session_id)
       and slh.is_hidden = 1
   )`;
+
+  /** Every chat that is never a Work row (`isHiddenFromWork`): the CTO's, each scout's, each side chat. */
+  const listHiddenChatIds = (): string[] =>
+    db.all<{ id: string }>("select session_id as id from session_spawn_lineage where is_hidden = 1")
+      .map((row) => row.id);
 
   const SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL = `not (
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
     and coalesce(s.attention_source, '') != 'provider_structured'
+    and not (coalesce(s.pinned, 0) = 1 and trim(coalesce(s.lead_json, '')) != '')
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -1385,6 +1474,7 @@ export function createSessionService({
     excludeSettledSubagents,
     settledOnly,
     settledBefore,
+    workPage,
   }: ListSessionsArgs = {}) => {
     const where: string[] = [];
     const params: (string | number | null)[] = [];
@@ -1494,8 +1584,8 @@ export function createSessionService({
       ...extraParams,
       ...settledCursorFilter.values,
     ];
-    const SETTLED_ORDER_BY_SQL =
-      "s.settled_at desc, coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
+    const ACTIVITY_ORDER_BY_SQL = "coalesce(s.last_output_at, s.started_at) desc, s.started_at desc, s.id desc";
+    const SETTLED_ORDER_BY_SQL = `s.settled_at desc, ${ACTIVITY_ORDER_BY_SQL}`;
 
     const settledOnlyLimit = effectiveLimit === null
       ? effectiveSettledLimit
@@ -1523,12 +1613,17 @@ export function createSessionService({
       if (effectiveSettledLimit === null && !rollUpSettledSubagents && !normalizedSettledBefore) {
         return queryRows(extraWhere, extraParams, effectiveLimit);
       }
-      const unsettled = queryRows([...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit);
+      // A batch of newer idle chats (e.g. imported subagents) can fill the
+      // entire Work page. Select by activity before LIMIT, then present the
+      // chosen rows in the usual newest-created order.
+      const unsettled = queryRows(
+        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit,
+        effectiveSettledLimit === null ? undefined : ACTIVITY_ORDER_BY_SQL,
+      );
       const settledRoom = effectiveSettledLimit === null
         ? (effectiveLimit === null ? null : Math.max(0, effectiveLimit - unsettled.length))
         : settledRoomFor(effectiveSettledLimit, effectiveLimit, unsettled.length);
-      if (settledRoom === 0) return unsettled;
-      const settled = queryRows(
+      const settled = settledRoom === 0 ? [] : queryRows(
         settledExtraWhere(extraWhere),
         settledExtraParams(extraParams),
         settledRoom,
@@ -1548,25 +1643,32 @@ export function createSessionService({
       });
     };
 
-    // The tool-type reads merge several pages, so the page rule applies again
-    // to the merged, newest-first rows.
-    const limitMergedRows = (rows: SessionRow[]): SessionRow[] => {
-      if (settledOnly) {
-        const sorted = [...rows].sort(compareSettledRecencyDesc);
-        return settledOnlyLimit === null ? sorted : sorted.slice(0, settledOnlyLimit);
+    if (workPage !== undefined) {
+      // The head can contain a mixture of active, settled and rescued parent
+      // rows in display order. It is not a contiguous prefix of history.
+      // Walk the creation index instead, so settling, typing or deleting the
+      // cursor row between requests cannot move the page boundary.
+      if (!workPage || typeof workPage !== "object" || Array.isArray(workPage)
+        || !rollUpSettledSubagents || includeArchived !== false || openOnly || status
+        || normalizedToolTypes.length || settledOnly || settledBefore || settledLimit != null) {
+        throw new Error("Work history requires an unfiltered, non-archived Work list.");
       }
-      if (effectiveSettledLimit === null) {
-        return effectiveLimit === null ? rows : rows.slice(0, effectiveLimit);
+      const before = workPage.before;
+      const clauses = [`(s.settled_at is null or ${SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL})`];
+      const values: string[] = [];
+      if (before !== undefined) {
+        if (!before || typeof before.startedAt !== "string" || !before.startedAt.trim()
+          || typeof before.id !== "string" || !before.id.trim()) {
+          throw new Error("Invalid Work history cursor.");
+        }
+        clauses.push("(s.started_at, s.id) < (?, ?)");
+        values.push(before.startedAt, before.id);
       }
-      const unsettled = rows.filter((row) => !row.settledAt);
-      const keptUnsettled = effectiveLimit === null ? unsettled : unsettled.slice(0, effectiveLimit);
-      const settled = rows
-        .filter((row) => row.settledAt)
-        .sort(compareSettledRecencyDesc)
-        .slice(0, settledRoomFor(effectiveSettledLimit, effectiveLimit, keptUnsettled.length));
-      const keptIds = new Set([...keptUnsettled, ...settled].map((row) => row.id));
-      return rows.filter((row) => keptIds.has(row.id));
-    };
+      const pageSize = effectiveLimit != null && Number.isFinite(effectiveLimit) && effectiveLimit > 0
+        ? Math.min(Math.trunc(effectiveLimit), 200) : 120;
+      const page = queryRows(clauses, values, pageSize, "s.started_at desc, s.id desc");
+      return attachSettledSubagentCounts(page.map(mapRow) as TerminalSessionSummary[]);
+    }
 
     if (normalizedToolTypes.length > 0) {
       const legacyChatClauses: string[] = [];
@@ -1648,7 +1750,7 @@ export function createSessionService({
       }
       const rows = Array.from(rowsById.values())
         .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
-      return attachSettledSubagentCounts(limitMergedRows(rows).map(mapRow) as TerminalSessionSummary[]);
+      return attachSettledSubagentCounts(pageOfMergedSessions(rows, { limit, settledLimit, settledOnly }).map(mapRow) as TerminalSessionSummary[]);
     }
 
     const rows = fetchRows();
@@ -2138,6 +2240,8 @@ export function createSessionService({
     list,
     upsertSpawnLineage,
     listMissingSpawnLineageSessionIds,
+    listHiddenChatIds,
+    listIndexedSubagentIds,
     countSettledNestedSubagents,
 
     upsertClaudeSessionPointer(args: {
@@ -2822,6 +2926,14 @@ export function createSessionService({
         params.push(sessionId);
         db.run(`update terminal_sessions set ${sets.join(", ")} where id = ?`, params);
         emitChanged({ sessionId, reason: "meta-updated" });
+        if (
+          typeof args.pinned === "boolean"
+          && currentSession
+          && currentSession.pinned !== args.pinned
+          && Boolean(currentSession.settledAt)
+        ) {
+          emitAncestorSubagentCountChanges(sessionId, currentSession.laneId);
+        }
       }
 
       const updated = this.get(sessionId);
@@ -2845,6 +2957,8 @@ export function createSessionService({
       ptyId,
       title,
       startedAt,
+      lastActivityAt,
+      importedHistory,
       transcriptPath,
       tracked,
       toolType,
@@ -2861,6 +2975,8 @@ export function createSessionService({
       tracked: boolean;
       title: string;
       startedAt: string;
+      lastActivityAt?: string | null;
+      importedHistory?: { preview: string; pinned: boolean; settledAt: string | null; snoozedUntil: string | null };
       transcriptPath: string;
       toolType?: TerminalToolType | null;
       resumeCommand?: string | null;
@@ -2887,8 +3003,9 @@ export function createSessionService({
         `
           insert into terminal_sessions(
             id, lane_id, pty_id, tracked, title, started_at, ended_at, exit_code, transcript_path,
-            head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal
-          ) values (?, ?, ?, ?, ?, ?, null, null, ?, null, null, 'running', null, null, null, ?, ?, ?, ?, ?, ?, ?)
+            head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal,
+            pinned, settled_at, settle_override, snoozed_until, snoozed_at
+          ) values (?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         [
           sessionId,
@@ -2897,7 +3014,11 @@ export function createSessionService({
           tracked ? 1 : 0,
           title,
           startedAt,
+          importedHistory ? lastActivityAt ?? startedAt : null,
           transcriptPath,
+          importedHistory ? "completed" : "running",
+          importedHistory?.preview ?? null,
+          normalizeIsoTimestamp(lastActivityAt),
           normalizedToolType,
           normalizedResumeCommand ?? null,
           // The launcher's lineage is stored even when the provider has no
@@ -2907,6 +3028,11 @@ export function createSessionService({
           normalizedOwnerPid,
           normalizedOwnerProcessStartedAt,
           normalizedGoal,
+          importedHistory?.pinned ? 1 : 0,
+          importedHistory?.settledAt ?? null,
+          importedHistory ? (importedHistory.settledAt ? "settled" : "active") : null,
+          importedHistory?.snoozedUntil ?? null,
+          importedHistory?.snoozedUntil ? lastActivityAt ?? startedAt : null,
         ]
       );
       const createdLineage = normalizeSpawnLineage(resumeMetadata);
@@ -2923,6 +3049,33 @@ export function createSessionService({
         spawnLineageBackfillComplete = false;
       }
       emitChanged({ sessionId, reason: "created" });
+    },
+
+    /** Initial import only. A historical preview is not new activity or a wake. */
+    setImportedTimestamps(sessionId: string, timestamps: {
+      startedAt?: string | null;
+      lastActivityAt?: string | null;
+      lastOutputPreview?: string | null;
+    }): void {
+      const startedAt = normalizeIsoTimestamp(timestamps.startedAt);
+      const activityAt = normalizeIsoTimestamp(timestamps.lastActivityAt);
+      const sets: string[] = [];
+      const values: (string | null)[] = [];
+      if (startedAt) {
+        sets.push("started_at = ?");
+        values.push(startedAt);
+      }
+      if (activityAt) {
+        sets.push("last_output_at = ?");
+        values.push(activityAt);
+      }
+      if (timestamps.lastOutputPreview !== undefined) {
+        sets.push("last_output_preview = ?");
+        values.push(timestamps.lastOutputPreview);
+      }
+      if (sets.length && db.runChanged(
+        `update terminal_sessions set ${sets.join(", ")} where id = ?`, [...values, sessionId],
+      )) emitChanged({ sessionId, reason: "meta-updated" });
     },
 
     setChatSessionId(sessionId: string, chatSessionId: string | null): void {
@@ -2958,7 +3111,7 @@ export function createSessionService({
       reopenRow(sessionId, "any-non-running");
     },
 
-    reattach(args: { sessionId: string; ptyId: string | null; startedAt: string; ownerPid?: number | null; ownerProcessStartedAt?: string | null }): TerminalSessionSummary | null {
+    reattach(args: { sessionId: string; ptyId: string | null; startedAt: string; ownerPid?: number | null; ownerProcessStartedAt?: string | null; transcriptPath?: string }): TerminalSessionSummary | null {
       const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim() : "";
       if (!sessionId) return null;
       const ownerPid = normalizeOwnerPid(args.ownerPid);
@@ -2966,6 +3119,9 @@ export function createSessionService({
       const ownerSql = args.ownerPid !== undefined || args.ownerProcessStartedAt !== undefined
         ? ",\n              owner_pid = ?,\n              owner_process_started_at = ?"
         : "";
+      if (args.transcriptPath) {
+        db.run("update terminal_sessions set transcript_path = ? where id = ?", [args.transcriptPath, sessionId]);
+      }
       db.run(
         `
           update terminal_sessions
@@ -3015,14 +3171,36 @@ export function createSessionService({
      */
     setLastOutputPreview(sessionId: string, preview: string, opts?: { clearSettled?: boolean }): void {
       const now = new Date().toISOString();
-      repairStaleDetachOnActivity(sessionId);
       if (!opts?.clearSettled) {
-        db.run(
-          "update terminal_sessions set last_output_preview = ?, last_output_at = ? where id = ?",
+        // Common path (~1 Hz per active session): update preview in one SQLite
+        // write without running a separate `repairStaleDetachOnActivity` UPDATE.
+        // Only when the row is actually `detached` (0 rows matched here) do we
+        // repair status/ended_at/exit_code and emit `meta-updated`.
+        const updated = db.runChanged(
+          `update terminal_sessions
+           set last_output_preview = ?, last_output_at = ?
+           where id = ? and (status is null or status != 'detached')`,
           [preview, now, sessionId],
         );
+        if (updated === 0) {
+          const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+          if (trimmed) {
+            const repaired = db.runChanged(
+              `update terminal_sessions
+               set last_output_preview = ?,
+                   last_output_at = ?,
+                   status = 'running',
+                   ended_at = null,
+                   exit_code = null
+               where id = ? and status = 'detached'`,
+              [preview, now, trimmed],
+            );
+            if (repaired > 0) emitChanged({ sessionId: trimmed, reason: "meta-updated" });
+          }
+        }
         return;
       }
+      repairStaleDetachOnActivity(sessionId);
       writeSettleLifecycle({
         intent: { kind: "clearOnActivity", cause: "mechanical" },
         extraSet: { last_output_preview: preview, last_output_at: now },
@@ -3483,14 +3661,57 @@ export function createSessionService({
       });
     },
 
-    setStatusNote(sessionId: string, note: string | null): boolean {
+    /**
+     * `recordUpdatedAt: false` is for a clear the host makes: it forgets when the
+     * note was written, so nothing reads the clear as the agent's own.
+     */
+    setStatusNote(sessionId: string, note: string | null, options?: { recordUpdatedAt?: boolean }): boolean {
       return mutateSessionMeta(sessionId, (id) => {
         db.run(
           "update terminal_sessions set status_note = ? where id = ?",
           [normalizeSessionStatusNote(note), id],
         );
-        statusNoteUpdatedAtById.set(id, new Date().toISOString());
+        if (options?.recordUpdatedAt === false) statusNoteUpdatedAtById.delete(id);
+        else statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
+    },
+
+    setLead(sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null {
+      const trimmed = sessionId.trim();
+      if (!trimmed) return null;
+      const normalized = lead ? normalizeSessionLeadConfig(lead) : null;
+      if (lead && !normalized) {
+        throw new Error("Invalid lead configuration.");
+      }
+      const existing = this.get(trimmed);
+      if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
+      writeLeadJson(existing.id, normalized);
+      if (Boolean(existing.lead) !== Boolean(normalized)) {
+        emitAncestorSubagentCountChanges(existing.id, existing.laneId);
+      }
+      return this.get(existing.id);
+    },
+
+    /**
+     * At startup: no avatar is being drawn yet, so a Lead still marked as
+     * drawing lost its drawing to a restart. Only chats `runsHere` accepts are
+     * touched: another machine's Lead may really be drawing, and this write
+     * would sync over its result.
+     */
+    clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+      );
+      let cleared = 0;
+      for (const row of rows) {
+        const lead = parseSessionLeadConfigJson(row.leadJson);
+        if (!lead?.avatar.generating || !runsHere(row.id)) continue;
+        const existing = this.get(row.id);
+        if (!existing || !isLiveChatToolType(existing.toolType)) continue;
+        writeLeadJson(existing.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        cleared += 1;
+      }
+      return cleared;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

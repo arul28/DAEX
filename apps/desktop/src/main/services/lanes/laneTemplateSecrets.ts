@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isCredentialKey } from "../../../shared/credentialKeys";
 import type { LaneTemplate } from "../../../shared/types";
+import { createFileVersionTracker, writeFileAtomic } from "../state/durableFile";
 
 /**
  * Keys and passwords inside lane templates (`API_TOKEN` in Env vars) stay on
@@ -18,7 +19,7 @@ import type { LaneTemplate } from "../../../shared/types";
 type SecretsByTemplate = Record<string, Record<string, string>>;
 
 export type LaneTemplateSecrets = {
-  /** The templates as the account may hold them; `account` is what it holds now. Call `keepSecrets` once the account took them. */
+  /** The templates as the store may hold them; `account` is what it holds now. Call `keepSecrets` once the account took them. */
   split(templates: LaneTemplate[], account: LaneTemplate[]): { clean: LaneTemplate[]; keepSecrets: () => void };
   /** The account's templates with this computer's secrets put back. */
   join(templates: LaneTemplate[]): LaneTemplate[];
@@ -70,22 +71,32 @@ export function restoreHiddenLaneTemplateSecrets(template: LaneTemplate, before:
 }
 
 export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets {
+  const version = createFileVersionTracker(filePath);
+  let cached: SecretsByTemplate | undefined;
+
   // A missing file holds nothing. Any other failure throws, so a save never
   // replaces a damaged file.
   const readAll = (): SecretsByTemplate => {
+    if (cached !== undefined && !version.changed()) return cached;
     try {
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
-      return parsed && typeof parsed === "object" ? parsed as SecretsByTemplate : {};
+      const parsed = JSON.parse(version.read()) as unknown;
+      cached = parsed && typeof parsed === "object" ? parsed as SecretsByTemplate : {};
+      return cached;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        cached = {};
+        return cached;
+      }
+      cached = undefined;
       throw error;
     }
   };
   const writeAll = (next: SecretsByTemplate): void => {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
+    const serialized = JSON.stringify(next, null, 2);
+    writeFileAtomic(filePath, serialized, { mode: 0o600, renameOnly: true });
+    version.wrote(serialized);
+    cached = next;
   };
 
   return {
@@ -104,10 +115,13 @@ export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets
       });
       // Read first: a damaged file stops the save before the account changes.
       const before = readAll();
+      // The secrets of a template in neither list stay: it waits for another account.
+      const listed = new Set([...templates, ...account].map((template) => template.id));
+      const next = { ...Object.fromEntries(Object.entries(before).filter(([id]) => !listed.has(id))), ...found };
       return {
         clean,
         keepSecrets: () => {
-          if (JSON.stringify(before) !== JSON.stringify(found)) writeAll(found);
+          if (JSON.stringify(before) !== JSON.stringify(next)) writeAll(next);
         },
       };
     },
@@ -120,8 +134,14 @@ export function createLaneTemplateSecrets(filePath: string): LaneTemplateSecrets
         const mine = here[template.id];
         if (mine?.[place] && mine[`replaced:${place}`] === value) return mine[place];
         // Saved by a version that still sent secrets to the account: keep it
-        // here, so it is not lost when a newer version saves the list.
+        // here, so it is not lost when a newer version saves the list. Clone
+        // before the first mutation so a failed write never poisons `cached`.
         if (mine?.[place] !== value) {
+          if (!learned) {
+            here = Object.fromEntries(
+              Object.entries(here).map(([id, entries]) => [id, { ...entries }]),
+            );
+          }
           (here[template.id] ??= {})[place] = value;
           delete here[template.id]![`replaced:${place}`];
           learned = true;

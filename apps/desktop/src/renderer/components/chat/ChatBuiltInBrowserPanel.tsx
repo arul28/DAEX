@@ -63,13 +63,15 @@ import { claimAppZoomCommands } from "../../lib/appZoomCommands";
 import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   getLinkOpenMode,
+  getLinkOpenModePin,
+  openExternalUrl,
   refreshLinkOpenMode,
+  remoteMachineForLoopbackLink,
   setLinkOpenMode,
   type OpenBuiltInBrowserDetail,
 } from "../../lib/openExternal";
-import { takeHeldBrowserLinkOpens } from "../../lib/pendingBrowserLinkOpens";
+import { takeHeldBrowserLinkOpens, type PendingBrowserLinkOpen } from "../../lib/pendingBrowserLinkOpens";
 import { useLaneDevServers } from "../../lib/laneDevServers";
-import { pinKey } from "../../state/pinKey";
 import { isAddressedToThisDesktop } from "../../lib/desktopClient";
 import { showToast } from "../app/toast/toastStore";
 import { useChatMachineLanes, useChatRuntimeScope, useChatRuntimeScopeForPin } from "./ChatRuntimeScope";
@@ -112,7 +114,7 @@ import { BrowserProfilePanel } from "./browser/BrowserProfilePanel";
 import { BrowserStage, type BrowserLaunchpadGroup } from "./browser/BrowserStage";
 import { BrowserTabStrip } from "./browser/BrowserTabStrip";
 import { orderBrowserTabsByLane } from "./browser/browserTabGroups";
-import { browserTabVisibleInLane } from "./browser/browserTabOwnership";
+import { browserTabChatId, browserTabVisibleInLane } from "./browser/browserTabOwnership";
 import { BrowserToolbarRow } from "./browser/BrowserToolbarRow";
 import { RemoteMachineTabsButton, RemoteBrowserTabViewer, useRemoteBrowserTabs } from "./browser/RemoteBrowserTabs";
 import { useBrowserTabTunnels } from "./browser/useBrowserTabTunnels";
@@ -154,12 +156,13 @@ import {
   cropBrowserScreenshot,
   pointerToCapturePoint,
 } from "./browser/browserCapture";
-import { isInParkedSurface } from "../../lib/parkedSurface";
+import { isInParkedSurface, observeSurfaceUnparked } from "../../lib/parkedSurface";
 import { useAgentChatApi, useChatPaneScope } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useTicker } from "../../lib/ticker";
 import { chatApiPin, requireChatPin, withChatPin } from "./chatMachinePin";
 import { BRAND } from "../../../shared/brand";
+import { isBotsScopePin } from "../../../shared/botScreen";
 
 /**
  * The preload's declared browser namespace, with presence relaxed.
@@ -249,6 +252,11 @@ type ChatBuiltInBrowserPanelProps = {
    * prop: the pane is not inside the chat's runtime scope.
    */
   groupLaneId?: string | null;
+  /**
+   * Show only this chat's tabs and nobody's, and start on one of its own. For
+   * a scout: this computer's scouts share one tab collection and no lane.
+   */
+  onlyChatSessionId?: string | null;
   /**
    * The host's own controls at the toolbar's far right, in place of the Work
    * pane's preview toggle and maximize. Those two only mean something inside
@@ -373,6 +381,7 @@ export function ChatBuiltInBrowserPanel({
   onAttachTab,
   runtimePin = null,
   groupLaneId = null,
+  onlyChatSessionId = null,
   toolbarEnd,
   toolbarEndControlCount = 1,
 }: ChatBuiltInBrowserPanelProps) {
@@ -418,7 +427,7 @@ export function ChatBuiltInBrowserPanel({
     tab's binding on purpose. An unpinned pane in a remote project tab has no
     chat scope to ask, and answering "this computer" is the bug being fixed.
   */
-  // eslint-disable-next-line no-restricted-syntax -- see the paragraph above: the project tab's machine IS this pane's machine when the pane has no pin.
+  // eslint-disable-next-line chat-scope/no-tab-store-read -- see the paragraph above: the project tab's machine IS this pane's machine when the pane has no pin.
   const activeProjectBinding = useAppStore((state) => state.projectBinding);
   const remotePin = runtimePin
     ? (runtimePin.kind === "remote" ? runtimePin : null)
@@ -691,7 +700,13 @@ export function ChatBuiltInBrowserPanel({
     return { ok: true, tunnel: localized.forward, reason: null };
   }, [ensureTunnelApproval]);
 
-  const browserTabs = useMemo(() => status?.tabs ?? [], [status?.tabs]);
+  const statusActiveTabId = status?.activeTabId ?? null;
+  const browserTabs = useMemo(() => {
+    const tabs = status?.tabs ?? [];
+    if (!onlyChatSessionId) return tabs;
+    // The tab on screen always has its chip, whoever opened it.
+    return tabs.filter((tab) => tab.id === statusActiveTabId || (browserTabChatId(tab) ?? onlyChatSessionId) === onlyChatSessionId);
+  }, [onlyChatSessionId, status?.tabs, statusActiveTabId]);
   /*
     The one lane toggle: in a lane, show that lane's tabs and your own, or
     every tab. Remembered on this computer, one answer for every lane.
@@ -714,7 +729,6 @@ export function ChatBuiltInBrowserPanel({
       return next;
     });
   }, []);
-  const statusActiveTabId = status?.activeTabId ?? null;
   const laneHiddenCount = useMemo(() => (
     activeGroupLaneId
       ? browserTabs.filter((tab) => tab.id !== statusActiveTabId && !browserTabVisibleInLane(tab, activeGroupLaneId)).length
@@ -1396,16 +1410,22 @@ export function ChatBuiltInBrowserPanel({
   }, [navigateToUrl]);
 
   /**
-   * A `localhost` link clicked in a chat or terminal on this pane's machine.
+   * A link clicked in a chat, a terminal or another page: a new tab here.
    *
-   * The plain browser call would tunnel it too, but only this pane can keep the
-   * clicked address in the URL bar and mark the tab as the other machine's. A
-   * click is a person asking, so it needs no approval bar.
+   * This pane opens it, because only the pane knows which tabs it shows, and
+   * only the pane can keep the clicked `localhost` address of another machine
+   * in the URL bar. A click is a person asking, so it needs no approval bar.
    */
-  const openLinkInNewTab = useCallback((url: string) => {
+  const openLinkInNewTab = useCallback((link: PendingBrowserLinkOpen) => {
+    const { url } = link;
     void runBusy("navigate", async () => {
       if (captureModeRef.current) restoreLiveBrowserView();
+      // The clicked page takes the place of the other machine's tab that this
+      // pane may be showing.
+      watchRemoteTab(null);
       const api = requireBrowserApi();
+      // The machine of the tunnel, also when the pane follows another one meanwhile.
+      const pin = runtimePinRef.current;
       const prepared = await prepareRemoteNavigation(url, { human: true });
       if (!prepared.ok) {
         setMessage({ tone: "error", text: prepared.reason ?? "Navigation was not allowed." });
@@ -1415,33 +1435,57 @@ export function ChatBuiltInBrowserPanel({
         url,
         newTab: true,
         ...(activeGroupLaneId ? { groupLaneId: activeGroupLaneId } : {}),
-      }), runtimePinRef.current);
+      }), pin).catch((error: unknown) => {
+        // The click still opens the page, except another machine's `localhost`,
+        // which only this browser can reach.
+        if (!remoteMachineForLoopbackLink(url, link)) openExternalUrl(url);
+        throw error;
+      });
       if (prepared.tunnel) {
         rememberTabTunnel(next?.activeTabId ?? statusRef.current?.activeTabId ?? null, prepared.tunnel);
       }
       showLocalPage();
       await refreshStatus();
     });
-  }, [activeGroupLaneId, prepareRemoteNavigation, refreshStatus, rememberTabTunnel, restoreLiveBrowserView, runBusy, showLocalPage, withBrowserScope]);
+  }, [activeGroupLaneId, prepareRemoteNavigation, refreshStatus, rememberTabTunnel, restoreLiveBrowserView, runBusy, showLocalPage, watchRemoteTab, withBrowserScope]);
 
+  // The pages with the personal browser (Chats, Browser) open links themselves;
+  // their pane only takes another machine's `localhost`.
+  const isWorkPane = projectRootOverride === undefined;
+  const paneMachineId = remotePin?.targetId ?? null;
+  const paneProjectKey = activeProjectBinding?.key ?? null;
   useEffect(() => {
-    if (!remotePin) return undefined;
-    const paneKey = pinKey(remotePin);
+    const panel = panelRef.current;
+    if (!panel) return undefined;
+    // `localhost` means the machine the link came from. Any other page opens in
+    // the Work pane on screen, whichever chat the pane follows.
+    const canOpen = (link: PendingBrowserLinkOpen) => {
+      if (!parseLoopbackUrl(link.url)) return isWorkPane;
+      const linkMachineId = remoteMachineForLoopbackLink(link.url, link)?.targetId ?? null;
+      return linkMachineId === paneMachineId && (isWorkPane || linkMachineId !== null);
+    };
+    const takeHeld = () => {
+      if (!isWorkPane || isInParkedSurface(panel)) return;
+      for (const link of takeHeldBrowserLinkOpens(paneProjectKey, canOpen)) openLinkInNewTab(link);
+    };
     const handleOpen = (rawEvent: Event) => {
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
-      const url = event.detail?.url;
-      if (event.defaultPrevented || !url || !parseLoopbackUrl(url)) return;
-      // A null pin is the window's machine. Only take links meant for this pane's machine.
-      const linkBinding = event.detail.runtimePin ?? activeProjectBinding ?? null;
-      if (!linkBinding || pinKey(linkBinding) !== paneKey) return;
+      if (event.defaultPrevented || !event.detail?.url || isInParkedSurface(panel)) return;
+      const link = { url: event.detail.url, runtimePin: event.detail.runtimePin ?? null };
+      if (!canOpen(link)) return;
       event.preventDefault();
-      openLinkInNewTab(url);
+      openLinkInNewTab(link);
     };
     window.addEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
-    // Links clicked while this pane was not mounted; the click is what revealed it.
-    for (const link of takeHeldBrowserLinkOpens(remotePin)) openLinkInNewTab(link.url);
-    return () => window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
-  }, [activeProjectBinding, openLinkInNewTab, remotePin]);
+    // Links clicked while this pane was not on screen; the click is what brought
+    // it here, by a mount or by a return from another page.
+    const stopObserving = observeSurfaceUnparked(panel, takeHeld);
+    takeHeld();
+    return () => {
+      window.removeEventListener(ADE_OPEN_BUILT_IN_BROWSER_EVENT, handleOpen);
+      stopObserving();
+    };
+  }, [isWorkPane, openLinkInNewTab, paneMachineId, paneProjectKey]);
 
   /**
    * `+` opens an empty tab, not a page.
@@ -1477,6 +1521,17 @@ export function ChatBuiltInBrowserPanel({
       await refreshStatus();
     });
   }, [refreshStatus, restoreLiveBrowserView, runBusy, showLocalPage, withBrowserScope]);
+
+  // Opened on another chat's tab: go to this chat's own, once, when it has one.
+  const ownTabShownForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!onlyChatSessionId || !status || ownTabShownForRef.current === onlyChatSessionId) return;
+    ownTabShownForRef.current = onlyChatSessionId;
+    const shown = browserTabs.find((tab) => tab.id === statusActiveTabId);
+    if (!shown || (browserTabChatId(shown) ?? onlyChatSessionId) === onlyChatSessionId) return;
+    const own = browserTabs.find((tab) => browserTabChatId(tab) === onlyChatSessionId);
+    if (own) handleSwitchTab(own.id);
+  }, [browserTabs, handleSwitchTab, onlyChatSessionId, status, statusActiveTabId]);
 
   const handleCloseTab = useCallback((tabId: string) => {
     void runBusy("close-tab", async () => {
@@ -2325,6 +2380,7 @@ export function ChatBuiltInBrowserPanel({
   /* ── Link routing ───────────────────────────────────────────────────────── */
 
   const handleLinkModeChange = useCallback((next: BrowserLinkOpenMode) => {
+    if (isBotsScopePin(runtimePinRef.current)) return;
     const previous = linkMode;
     setLinkModeState(next);
     // Push it into the router now: the next click has to obey the choice that
@@ -2333,8 +2389,9 @@ export function ChatBuiltInBrowserPanel({
     void (async () => {
       const config = window.ade?.projectConfig;
       if (!config) throw new Error(`This ${BRAND.NAME} build cannot save the link preference.`);
-      // The preference is the browser machine's local config.
-      const configPin = requireChatPin(runtimePinRef.current);
+      // Saved where the router reads it: this computer's copy, also while the
+      // browser is on another one. With no copy here, the browser's machine.
+      const configPin = getLinkOpenModePin() ?? requireChatPin(runtimePinRef.current);
       const snapshot = await config.get(configPin);
       await config.save({
         shared: snapshot.shared,
@@ -2513,13 +2570,19 @@ export function ChatBuiltInBrowserPanel({
 
   // Read once on mount and again whenever the device menu opens: a booted
   // simulator is a fact about right now, and polling for it would cost every
-  // panel that never opens the menu.
-  const hasSimulatorRuntime = browserRuntimePin != null || activeProjectBinding != null;
+  // panel that never opens the menu. Bots-scope pins do not expose project
+  // services (`ios_simulator`, `work_tools`), so never probe them there.
+  const isBotsPin = isBotsScopePin(browserRuntimePin);
+  const isRemoteBotsPin = isBotsPin && browserRuntimePin?.kind === "remote";
+  const hasSimulatorRuntime = !isBotsPin && (browserRuntimePin != null || activeProjectBinding != null);
   useEffect(() => {
     const simulator = window.ade?.iosSimulator;
     // The simulator service lives in a project runtime. With no project open
     // and no machine pinned there is none to ask, so no device row.
-    if (!simulator?.getStatus || !hasSimulatorRuntime) return undefined;
+    if (!simulator?.getStatus || !hasSimulatorRuntime || isBotsScopePin(runtimePinRef.current)) {
+      setBootedSimulatorName(null);
+      return undefined;
+    }
     let cancelled = false;
     void simulator.getStatus(runtimePinRef.current)
       .then((simulatorStatus) => {
@@ -2540,7 +2603,7 @@ export function ChatBuiltInBrowserPanel({
     started or stopped, which is the cue to re-read the full list below. For a
     lane on another machine that is the only way the chips can change.
   */
-  const laneDevServers = useLaneDevServers(contextLaneId, browserRuntimePin, Boolean(contextLaneId));
+  const laneDevServers = useLaneDevServers(contextLaneId, browserRuntimePin, Boolean(contextLaneId) && !isBotsPin);
 
   /**
    * The real dev servers, asked for rather than guessed at.
@@ -2551,6 +2614,14 @@ export function ChatBuiltInBrowserPanel({
    * build has no such list, so the port probe below stays as the fallback.
    */
   useEffect(() => {
+    // Remote bots-scope pins have neither a local Electron server registry nor
+    // project `work_tools.listDevServers`; local bots pins still list this
+    // computer's local dev servers while `preload.ts` skips the refused runtime RPC.
+    if (isRemoteBotsPin) {
+      setDevServers([]);
+      setDiscoveryEmpty(false);
+      return undefined;
+    }
     const api = getBrowserApi();
     if (!api?.getDevServers) return undefined;
     let cancelled = false;
@@ -2574,7 +2645,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [contextLaneId, laneDevServers, remotePin]);
+  }, [contextLaneId, isRemoteBotsPin, laneDevServers, remotePin]);
 
   /*
     The port probe, as a fallback rather than an alternative.
@@ -2588,6 +2659,7 @@ export function ChatBuiltInBrowserPanel({
     can name a command for.
   */
   useEffect(() => {
+    if (isRemoteBotsPin) return undefined;
     const api = getBrowserApi();
     if (api?.getDevServers && !discoveryEmpty) return undefined;
     const probePort = window.ade?.localhost?.probePort;
@@ -2595,6 +2667,7 @@ export function ChatBuiltInBrowserPanel({
     // On a remote lane the probe runs on that machine: its ports are the ones
     // this pane's `localhost` means.
     const pin = runtimePinRef.current;
+    if (pin?.kind === "remote" && isBotsScopePin(pin)) return undefined;
     let cancelled = false;
     void (async () => {
       for (const port of DEV_SERVER_PROBE_PORTS) {
@@ -2612,7 +2685,7 @@ export function ChatBuiltInBrowserPanel({
     return () => {
       cancelled = true;
     };
-  }, [discoveryEmpty, remotePin]);
+  }, [discoveryEmpty, isRemoteBotsPin, remotePin]);
 
   // Only offered when the booted device maps onto metrics ADE actually has.
   const simulatorPreset = useMemo(
@@ -2630,9 +2703,11 @@ export function ChatBuiltInBrowserPanel({
     ));
   }, []);
 
+  // The open tab is always in the row: an agent's page can open past its edge.
   useEffect(() => {
+    tabStripRef.current?.querySelector('[role="tab"][aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
     syncTabStripFades();
-  }, [syncTabStripFades, tabIdsSignature]);
+  }, [syncTabStripFades, tabIdsSignature, activeTabId]);
 
   /**
    * Where this pane's recents are filed.
@@ -3228,7 +3303,7 @@ export function ChatBuiltInBrowserPanel({
               recordingFps={recordingFps}
               setRecordingFps={setRecordingFps}
               linkMode={linkMode}
-              onLinkModeChange={handleLinkModeChange}
+              onLinkModeChange={isBotsPin ? undefined : handleLinkModeChange}
               onToggleProfile={handleToggleProfile}
               onOpenLoginImport={() => setImportOpen(true)}
               currentUrl={currentUrl}
@@ -3355,6 +3430,8 @@ export function ChatBuiltInBrowserPanel({
             pin={remotePin}
             machineName={remoteMachineName}
             tabId={remoteViewTabId}
+            laneId={remoteLaneId}
+            yours={remoteTabs.watchedIsYours}
             onClose={() => watchRemoteTab(null)}
             onOpenHere={(url) => {
               watchRemoteTab(null);

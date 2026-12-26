@@ -1,15 +1,25 @@
+import { execFile, type ExecFileException } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { app, BrowserWindow } from "electron";
+import { BRAND } from "../../../shared/brand";
 import { liveProjectWindows } from "../../projectWindows";
+import { pathsEqual } from "../shared/pathCompare";
+import { windowsRegCommand } from "../shared/processExecution";
 
 import {
+  ADE_BETA_DEEPLINK_SCHEMES,
   ADE_DEEPLINK_HTTPS_PATH,
   deeplinkToNavigationTarget,
+  hasAcceptedAdeDeeplinkScheme,
   isAdeDeeplinkHttpsHost,
   parseDeeplink,
 } from "../../../shared/deeplinks";
-import { ADE_DEEPLINK_SCHEME_SOURCE, ADE_DEEPLINK_SCHEMES, hasAdeDeeplinkScheme } from "../../../shared/deeplinkSchemes";
+import { ADE_DEEPLINK_SCHEME_SOURCE, ADE_DEEPLINK_SCHEMES } from "../../../shared/deeplinkSchemes";
 import { IPC } from "../../../shared/ipc";
 import type {
+  AppNavigationFailure,
   AppNavigationRequest,
   AppNavigationTarget,
 } from "../../../shared/types";
@@ -22,7 +32,7 @@ export type DeeplinkDispatcher = (
 
 export function isAdeDeeplinkArg(arg: unknown): arg is string {
   if (typeof arg !== "string") return false;
-  if (hasAdeDeeplinkScheme(arg)) return true;
+  if (hasAcceptedAdeDeeplinkScheme(arg)) return true;
   try {
     const url = new URL(arg);
     return url.protocol === "https:"
@@ -31,6 +41,246 @@ export function isAdeDeeplinkArg(arg: unknown): arg is string {
   } catch {
     return false;
   }
+}
+
+const WINDOWS_REG_QUERY_TIMEOUT_MS = 1_500;
+const WINDOWS_DAEX_HANDLER_KEYS = [
+  String.raw`HKCU\Software\Classes\daex\shell\open\command`,
+  String.raw`HKCR\daex\shell\open\command`,
+] as const;
+const LINUX_STABLE_DESKTOP_ENTRIES = [
+  "daex.desktop",
+  "ade.desktop",
+  "ade-desktop.desktop",
+  "com.ade.desktop.desktop",
+] as const;
+
+/** Parses the executable path out of `reg.exe query <key> /ve` output. */
+export function extractWindowsHandlerExecutable(regOutput: string): string | null {
+  const match = /REG_(?:EXPAND_)?SZ\s+(.+)$/im.exec(regOutput);
+  const command = match?.[1]?.trim() ?? "";
+  if (!command) return null;
+  if (command.startsWith("\"")) {
+    const endQuote = command.indexOf("\"", 1);
+    const quoted = endQuote > 1 ? command.slice(1, endQuote).trim() : "";
+    return quoted || null;
+  }
+  const exeMatch = /^(.+?\.exe)(?:\s|$)/i.exec(command);
+  if (exeMatch?.[1]) return exeMatch[1].trim();
+  const firstToken = command.split(/\s+/, 1)[0]?.trim() ?? "";
+  return firstToken || null;
+}
+
+function expandWindowsEnvVars(value: string, env: NodeJS.ProcessEnv): string {
+  if (!value.includes("%")) return value;
+  const envLookup = new Map<string, string>();
+  for (const [key, entry] of Object.entries(env)) {
+    if (typeof entry === "string") envLookup.set(key.toLowerCase(), entry);
+  }
+  return value.replace(/%([^%]+)%/g, (whole, name: string) => envLookup.get(name.toLowerCase()) ?? whole);
+}
+
+function isWindowsBetaOrSelfExecutable(candidate: string, currentExecPath: string): boolean {
+  if (currentExecPath && pathsEqual(candidate, currentExecPath, "win32")) return true;
+  const normalized = candidate.replace(/\\/g, "/").toLowerCase();
+  return /(?:^|\/)(?:ade|daex)[\s_-]*beta(?:\/|\.exe|$)/i.test(normalized);
+}
+
+export type WindowsRegistryQueryResult =
+  | { ok: true; value: string | null }
+  | { ok: false; error: string };
+
+async function queryWindowsRegistryDefaultValue(keyPath: string): Promise<WindowsRegistryQueryResult> {
+  let regExe: string;
+  try {
+    regExe = windowsRegCommand();
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        regExe,
+        ["query", keyPath, "/ve"],
+        { encoding: "utf8", windowsHide: true, timeout: WINDOWS_REG_QUERY_TIMEOUT_MS },
+        (error, stdout) => {
+          if (error) {
+            const execError: ExecFileException & { code?: number | string | null } = error;
+            // `reg.exe` exits with numeric status 1 (without being killed/signaled) when the key or value is absent.
+            if (execError.code === 1 && !execError.killed && !execError.signal) {
+              resolve({ ok: true, value: null });
+              return;
+            }
+            const reason = execError.killed || execError.signal
+              ? `reg_killed:${execError.signal ?? "timeout"}`
+              : `reg_failed:${String(execError.code ?? execError.message)}`;
+            resolve({ ok: false, error: reason });
+            return;
+          }
+          resolve({ ok: true, value: typeof stdout === "string" ? stdout : null });
+        },
+      );
+    } catch (error) {
+      resolve({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+}
+
+function macAppBundleFromExecPath(execPath: string): string | null {
+  const marker = ".app/";
+  const idx = execPath.toLowerCase().indexOf(marker);
+  return idx > 0 ? execPath.slice(0, idx + 4) : null;
+}
+
+function isMacBetaOrAlphaAppName(appName: string): boolean {
+  return /(?:^|[^a-z0-9])(?:beta|alpha)(?:[^a-z0-9]|$)/i.test(appName);
+}
+
+export type StableProtocolHandlerDeps = {
+  platform?: NodeJS.Platform;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+  currentExecPath?: string;
+  pathExists?: (filePath: string) => Promise<boolean> | boolean;
+  queryWindowsRegistry?: (
+    keyPath: string,
+  ) => Promise<string | null | WindowsRegistryQueryResult> | string | null | WindowsRegistryQueryResult;
+  getApplicationNameForProtocol?: (url: string) => string;
+  log?: (event: string, fields: Record<string, unknown>) => void;
+};
+
+/**
+ * Asynchronously checks whether a separate Stable DAEX install owns `daex://`
+ * on this machine. Used by packaged Beta installs after startup so Beta can
+ * also claim `daex://` and `ade://` when Stable is absent (or its handler is
+ * stale / already Beta) without blocking startup or fighting an active Stable
+ * install.
+ */
+export async function hasStableProtocolHandler(deps: StableProtocolHandlerDeps = {}): Promise<boolean> {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  const currentExecPath = deps.currentExecPath ?? process.execPath;
+  const log = deps.log ?? (() => {});
+  const pathExists = deps.pathExists ?? (async (filePath: string) => {
+    try {
+      await fs.promises.access(filePath);
+      return true;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        log("deeplink.stable_check_failed", {
+          platform,
+          path: filePath,
+          error: code ?? (error instanceof Error ? error.message : String(error)),
+        });
+      }
+      return false;
+    }
+  });
+
+  if (platform === "win32") {
+    const query = deps.queryWindowsRegistry ?? queryWindowsRegistryDefaultValue;
+    for (let index = 0; index < WINDOWS_DAEX_HANDLER_KEYS.length; index += 1) {
+      const keyPath = WINDOWS_DAEX_HANDLER_KEYS[index]!;
+      let rawResult: string | null | WindowsRegistryQueryResult;
+      try {
+        rawResult = await query(keyPath);
+      } catch (error) {
+        log("deeplink.stable_check_failed", {
+          platform: "win32",
+          key: keyPath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return true;
+      }
+      let output: string | null;
+      if (rawResult !== null && typeof rawResult === "object") {
+        if (!rawResult.ok) {
+          log("deeplink.stable_check_failed", {
+            platform: "win32",
+            key: keyPath,
+            error: rawResult.error,
+          });
+          // Fail safe: on transient reg.exe/resolution failures, assume Stable may be present.
+          return true;
+        }
+        output = rawResult.value;
+      } else {
+        output = rawResult;
+      }
+      if (!output) continue;
+      const rawExe = extractWindowsHandlerExecutable(output);
+      if (!rawExe) continue;
+      const exe = expandWindowsEnvVars(rawExe, env);
+      if (!(await pathExists(exe))) continue;
+      if (isWindowsBetaOrSelfExecutable(exe, currentExecPath)) {
+        // HKCU already points to Beta (or this executable), so Stable does not own it.
+        if (index === 0) return false;
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  const homeDir = deps.homeDir ?? os.homedir();
+  if (platform === "darwin") {
+    const runningBundle = currentExecPath ? macAppBundleFromExecPath(currentExecPath) : null;
+    const candidates = [
+      "/Applications/DAEX.app",
+      "/Applications/ADE.app",
+      path.join(homeDir, "Applications", "DAEX.app"),
+      path.join(homeDir, "Applications", "ADE.app"),
+    ];
+    for (const candidate of candidates) {
+      if (runningBundle && pathsEqual(candidate, runningBundle, "darwin")) continue;
+      if (await pathExists(candidate)) return true;
+    }
+    const getProtocolApp = deps.getApplicationNameForProtocol ?? ((url: string) => {
+      if (typeof app?.getApplicationNameForProtocol !== "function") return "";
+      return app.getApplicationNameForProtocol(url) ?? "";
+    });
+    try {
+      const registeredApp = getProtocolApp("daex://").trim();
+      if (registeredApp && !isMacBetaOrAlphaAppName(registeredApp)) {
+        return true;
+      }
+    } catch (error) {
+      log("deeplink.stable_check_failed", {
+        platform: "darwin",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return false;
+  }
+
+  if (platform === "linux") {
+    const dataHome = env.XDG_DATA_HOME?.trim() || path.join(homeDir, ".local", "share");
+    const currentDesktop = env.CHROME_DESKTOP?.trim() || "";
+    const appDirs = [
+      path.join(dataHome, "applications"),
+      "/usr/share/applications",
+      "/usr/local/share/applications",
+    ];
+    for (const dir of appDirs) {
+      for (const entry of LINUX_STABLE_DESKTOP_ENTRIES) {
+        if (entry === currentDesktop) continue;
+        const desktopPath = path.join(dir, entry);
+        try {
+          if (await pathExists(desktopPath)) return true;
+        } catch (error) {
+          log("deeplink.stable_check_failed", {
+            platform: "linux",
+            path: desktopPath,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+    return false;
+  }
+
+  return false;
 }
 
 /**
@@ -63,12 +313,23 @@ export function registerAdeProtocolHandler(options: {
    */
   claimAsDefault?: boolean;
   /**
+   * Packaged channel (`"beta"` | `"alpha"` | null). Packaged Beta always
+   * claims `daex-beta://` and `ade-beta://` immediately on startup, and checks
+   * asynchronously after `app.whenReady()` whether to also claim `daex://` and
+   * `ade://` when Stable does not own them on this machine.
+   */
+  channel?: "beta" | "alpha" | null;
+  /** Test seam for Stable handler detection when `channel === "beta"`. */
+  hasStableHandler?: () => Promise<boolean> | boolean;
+  /**
    * Called when this process lost the single-instance lock and has no deeplink
    * to forward, just before it exits. The dev app passes one that explains why:
    * a dev app that shares a user-data folder with another dev app would
    * otherwise exit without a word.
    */
   onLockLostWithoutForward?: () => void;
+  /** Shows a notice about a link from outside in a window. With none open yet, the caller holds it. */
+  showNotice?: (notice: AppNavigationFailure) => void;
   /**
    * True while an update install is pending (`pendingInstallUpdate` in the
    * global state, written just before the install quits the app). Read only
@@ -79,12 +340,9 @@ export function registerAdeProtocolHandler(options: {
   const { dispatch } = options;
   const log = options.log ?? (() => {});
   const claimAsDefault = options.claimAsDefault === true;
+  const isBetaChannel = options.channel === "beta";
 
-  // Register URL scheme. The argv variant is required on Windows/Linux so the
-  // OS spawn picks up the URL on cold-start. Beta/Alpha channels (and dev
-  // builds by default) skip this so they don't fight Stable for the binding
-  // on machines where multiple channels are installed.
-  if (claimAsDefault) {
+  const claimSchemes = (schemes: readonly string[], extraFields: Record<string, unknown> = {}) => {
     if (process.defaultApp) {
       // Dev mode: we're running as `electron <flags> <app-path> <more-flags>`.
       // To make `open ade://...` re-launch the SAME dev process we must pass
@@ -100,8 +358,7 @@ export function registerAdeProtocolHandler(options: {
       // app entry, so pass argv through unchanged — applying path.resolve to
       // non-flag args turns flag VALUES (e.g. `YES` after
       // `-ApplePersistenceIgnoreState`) into bogus paths.
-      // Every scheme (`ade://` and `daex://`) goes to the same process.
-      for (const scheme of ADE_DEEPLINK_SCHEMES) {
+      for (const scheme of schemes) {
         app.setAsDefaultProtocolClient(
           scheme,
           process.execPath,
@@ -111,14 +368,29 @@ export function registerAdeProtocolHandler(options: {
           scheme,
           mode: "dev",
           respawnArgs,
+          ...extraFields,
         });
       }
     } else {
-      for (const scheme of ADE_DEEPLINK_SCHEMES) {
+      for (const scheme of schemes) {
         app.setAsDefaultProtocolClient(scheme);
-        log("deeplink.scheme_claimed", { scheme, mode: "packaged" });
+        log("deeplink.scheme_claimed", { scheme, mode: "packaged", ...extraFields });
       }
     }
+  };
+
+  // Register URL schemes. The argv variant is required on Windows/Linux so the
+  // OS spawn picks up the URL on cold-start.
+  // - Stable claims `ade://` & `daex://` only (never `-beta`, even if tracking
+  //   the Beta update channel, so it never steals `daex-beta://` from Beta).
+  // - Side-by-side Beta always claims `ade-beta://` & `daex-beta://`
+  //   immediately, then checks asynchronously after `app.whenReady()` whether
+  //   Stable owns `daex://` and claims `ade://` & `daex://` if not.
+  // - Alpha and dev builds skip claiming by default.
+  if (claimAsDefault) {
+    claimSchemes(ADE_DEEPLINK_SCHEMES);
+  } else if (isBetaChannel) {
+    claimSchemes(ADE_BETA_DEEPLINK_SCHEMES, { channel: "beta" });
   } else {
     for (const scheme of ADE_DEEPLINK_SCHEMES) log("deeplink.scheme_skipped", { scheme });
   }
@@ -135,7 +407,7 @@ export function registerAdeProtocolHandler(options: {
   // separate change that needs a real Windows update test.
   const acquired = app.requestSingleInstanceLock();
   if (!acquired) {
-    const shouldForwardToLockHolder = claimAsDefault || coldStartDeeplinkArgs.length > 0;
+    const shouldForwardToLockHolder = claimAsDefault || isBetaChannel || coldStartDeeplinkArgs.length > 0;
     log("deeplink.single_instance.lock_lost", {
       claimAsDefault,
       deeplinkArgCount: coldStartDeeplinkArgs.length,
@@ -156,6 +428,10 @@ export function registerAdeProtocolHandler(options: {
   const pendingUrls: string[] = [];
   let ready = false;
 
+  const open = (url: string, source: string) => {
+    handleDeeplinkUrl(url, source, dispatch, log);
+    if (!parseDeeplink(url).ok && !BRING_FORWARD_LINK.test(url)) options.showNotice?.(UNREADABLE_LINK_NOTICE);
+  };
   const consume = (url: string, source: string) => {
     if (!url) return;
     if (!ready) {
@@ -163,7 +439,7 @@ export function registerAdeProtocolHandler(options: {
       log("deeplink.buffered", { url: deeplinkForLog(url), source });
       return;
     }
-    handleDeeplinkUrl(url, source, dispatch, log);
+    open(url, source);
   };
 
   // macOS: cold-start URL arrives via `open-url`. Hot-state URLs do too.
@@ -201,8 +477,25 @@ export function registerAdeProtocolHandler(options: {
   void app.whenReady().then(() => {
     ready = true;
     const buffered = pendingUrls.splice(0);
-    for (const url of buffered) {
-      handleDeeplinkUrl(url, "buffered", dispatch, log);
+    for (const url of buffered) open(url, "buffered");
+    if (isBetaChannel) {
+      void Promise.resolve()
+        .then(() => (options.hasStableHandler ?? (() => hasStableProtocolHandler({ log })))())
+        .then((stablePresent) => {
+          if (!stablePresent) {
+            claimSchemes(ADE_DEEPLINK_SCHEMES, { channel: "beta", fallback: true });
+          } else {
+            for (const scheme of ADE_DEEPLINK_SCHEMES) {
+              log("deeplink.scheme_skipped", { scheme, channel: "beta", reason: "stable_present" });
+            }
+          }
+        })
+        .catch((err: unknown) => {
+          log("deeplink.stable_check_failed", {
+            channel: "beta",
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
     }
   });
 }
@@ -211,11 +504,22 @@ export function registerAdeProtocolHandler(options: {
  * A deeplink as the log may keep it. An ADE Cloud invite's code is left out
  * (`ade://invite/<redacted>`), as everywhere else ADE logs an invite.
  */
-const INVITE_LINK_CODE = new RegExp(`^(\\s*${ADE_DEEPLINK_SCHEME_SOURCE}:\\/*invite\\/)[^?#]*`, "i");
+const INVITE_LINK_CODE = new RegExp(`^(\\s*${ADE_DEEPLINK_SCHEME_SOURCE}(?:-beta)?:\\/*invite\\/)[^?#]*`, "i");
 
 function deeplinkForLog(rawUrl: string): string {
   return rawUrl.replace(INVITE_LINK_CODE, "$1<redacted>");
 }
+
+/** A web page's "Open DAEX" button (`daex://github/installed`, or no path at all): it names nothing to open. */
+const BRING_FORWARD_LINK = new RegExp(`^\\s*${ADE_DEEPLINK_SCHEME_SOURCE}(?:-beta)?:\\/*(?:github\\/|$)`, "i");
+
+/** A link from outside that can't be read says so in a window, as one clicked inside DAEX does. */
+const UNREADABLE_LINK_NOTICE: AppNavigationFailure = {
+  title: `${BRAND.NAME} can't read this link`,
+  message: `Ask for a new link, or update ${BRAND.NAME}.`,
+  detail: "",
+  expected: true,
+};
 
 /**
  * Parse + dispatch a single URL. Exposed so callers (e.g., `ade open` CLI

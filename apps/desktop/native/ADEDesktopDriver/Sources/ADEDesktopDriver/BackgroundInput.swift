@@ -32,8 +32,8 @@
 /// Known limits: a hover (`mouseMoved`) is not delivered (AppKit routes moves
 /// by the real pointer), and Chromium reports no held button during a drag.
 /// Those stay on `RealInput` behind the lease. So does input to a window of
-/// the app the user is working in: the focus records would make that window
-/// key in the user's own app (`InputCommands` refuses it).
+/// the app in front while a person or another lane has its keyboard: the focus
+/// records would make that window key (`canMoveKeyboard` refuses it).
 
 import AppKit
 import CoreGraphics
@@ -44,7 +44,17 @@ final class BackgroundInput {
     struct Target {
         let pid: pid_t
         let windowId: UInt32
-        let frame: CGRect
+        /// Where the events go: to the window itself, or to a part of an Open or Save
+        /// panel (`WindowControl.panelService`). The reply names the window.
+        let receiver: WindowHitCandidate
+
+        init(pid: pid_t, windowId: UInt32, frame: CGRect, panelPart: WindowHitCandidate? = nil) {
+            self.pid = pid
+            self.windowId = windowId
+            receiver = panelPart ?? WindowHitCandidate(pid: pid, frame: frame, windowId: windowId)
+        }
+
+        func isOwned(by pid: pid_t) -> Bool { pid == self.pid || pid == receiver.pid }
     }
 
     /// What one delivery did, for the reply. The caller still observes the
@@ -95,6 +105,20 @@ final class BackgroundInput {
         }
     }
 
+    /// Makes the window its app's key window, for keys that follow, and nothing else.
+    ///
+    /// `current` is the key window the app has now. An app that is not in front
+    /// keeps that one until it hears that the window lost the focus: Safari
+    /// ignored the records for its second window, and keys went to the first.
+    func makeKeyWindow(_ target: Target, replacing current: UInt32? = nil) {
+        if let current, current != target.windowId, let psn = symbols.processSerialNumber(target.pid) {
+            _ = symbols.postRecord(psn, BackgroundEventRecord.focus(windowId: current, gained: false))
+            // The app reads the two records as one when they arrive together.
+            pause(0.01)
+        }
+        _ = deliver(target) { _ in pause(0.03) }
+    }
+
     func scroll(target: Target, at point: CGPoint, direction: String, amount: Int) throws -> Report {
         let (vertical, horizontal) = try ScrollDelta.lines(direction: direction, amount: amount)
         return deliver(target) { report in
@@ -113,7 +137,7 @@ final class BackgroundInput {
             }
             wheel.location = point
             route(wheel, at: point, buttonNumber: 0, pressed: nil, target: target, report: &report)
-            send(wheel, to: target.pid, report: &report)
+            send(wheel, to: target.receiver.pid, report: &report)
         }
     }
 
@@ -163,6 +187,8 @@ final class BackgroundInput {
                 }
                 reached = point
                 post(.leftMouseDragged, at: reached, button: .left, pressed: true, target: target, report: &report)
+                // A long drag must not keep the user's keys from their app.
+                if report.restoredFrontmost == 0 { _ = giveFrontBack(target: target, report: &report) }
             }
         }
     }
@@ -184,14 +210,14 @@ final class BackgroundInput {
     /// The two target-only records, then a beat for the app to process them
     /// before the input arrives.
     private func focus(_ target: Target, report: inout Report) {
-        guard let psn = symbols.processSerialNumber(target.pid) else {
+        guard let psn = symbols.processSerialNumber(target.receiver.pid) else {
             report.degraded.append("focus:process_unavailable")
             return
         }
         let records = [
-            BackgroundEventRecord.focus(windowId: target.windowId),
-            BackgroundEventRecord.makeKey(windowId: target.windowId, down: true),
-            BackgroundEventRecord.makeKey(windowId: target.windowId, down: false),
+            BackgroundEventRecord.focus(windowId: target.receiver.windowId),
+            BackgroundEventRecord.makeKey(windowId: target.receiver.windowId, down: true),
+            BackgroundEventRecord.makeKey(windowId: target.receiver.windowId, down: false),
         ]
         for record in records {
             guard let status = symbols.postRecord(psn, record) else {
@@ -210,7 +236,7 @@ final class BackgroundInput {
     /// the front counts: any other change is the user switching apps, which is
     /// theirs to do and is never undone.
     private func guardFrontmost(target: Target, report: inout Report) {
-        guard let user = report.frontmostBefore, user != target.pid else {
+        guard let user = report.frontmostBefore, !target.isOwned(by: user) else {
             pause(0.05)
             return
         }
@@ -224,19 +250,24 @@ final class BackgroundInput {
         }
         for _ in 0..<6 {
             pause(0.025)
-            guard let front = symbols.frontmostPid() else { continue }
-            if front == target.pid, report.restoredFrontmost < 3 {
-                if symbols.restoreFrontmost(user) {
-                    report.restoredFrontmost += 1
-                    log("background input: pid \(target.pid) took the front; gave it back to pid \(user)")
-                } else {
-                    report.degraded.append("guard:restore_unavailable")
-                    return
-                }
-            } else if front != target.pid && front != user {
-                return
-            }
+            guard giveFrontBack(target: target, report: &report) else { return }
         }
+    }
+
+    /// Gives the user's app the front back when the target took it. False when
+    /// there is nothing more to watch.
+    private func giveFrontBack(target: Target, report: inout Report) -> Bool {
+        guard symbols.readsFrontmostDirectly, let user = report.frontmostBefore, !target.isOwned(by: user) else { return false }
+        guard let front = symbols.frontmostPid(), front != user else { return true }
+        guard target.isOwned(by: front) else { return false }
+        guard report.restoredFrontmost < 3 else { return true }
+        guard symbols.restoreFrontmost(user) else {
+            report.degraded.append("guard:restore_unavailable")
+            return false
+        }
+        report.restoredFrontmost += 1
+        log("background input: pid \(front) took the front; gave it back to pid \(user)")
+        return true
     }
 
     private func post(
@@ -254,7 +285,7 @@ final class BackgroundInput {
         }
         if clickState > 0 { event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState)) }
         route(event, at: point, buttonNumber: button == .right ? 1 : 0, pressed: pressed, target: target, report: &report)
-        send(event, to: target.pid, report: &report)
+        send(event, to: target.receiver.pid, report: &report)
     }
 
     private func route(
@@ -265,16 +296,16 @@ final class BackgroundInput {
         target: Target,
         report: inout Report
     ) {
-        let windowId = Int64(target.windowId)
+        let windowId = Int64(target.receiver.windowId)
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: windowId)
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: windowId)
-        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.pid))
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(target.receiver.pid))
         if let windowNumber = CGEventField(rawValue: 51) { event.setIntegerValueField(windowNumber, value: windowId) }
         if let clickGroup = CGEventField(rawValue: 58) { event.setIntegerValueField(clickGroup, value: 1) }
         event.setIntegerValueField(.mouseEventButtonNumber, value: buttonNumber)
         event.setIntegerValueField(.mouseEventSubtype, value: 3)
         if let pressed { event.setDoubleValueField(.mouseEventPressure, value: pressed ? 1 : 0) }
-        let local = CGPoint(x: point.x - target.frame.minX, y: point.y - target.frame.minY)
+        let local = CGPoint(x: point.x - target.receiver.frame.minX, y: point.y - target.receiver.frame.minY)
         if !symbols.setWindowLocation(event, local), !report.degraded.contains("route:CGEventSetWindowLocation_unavailable") {
             report.degraded.append("route:CGEventSetWindowLocation_unavailable")
         }
@@ -290,6 +321,24 @@ final class BackgroundInput {
 
     /// The window server's frontmost process, for the caller's checks.
     func frontmostPid() -> pid_t? { symbols.frontmostPid() }
+
+    /// Watches an app that just started. Some (Chrome) put themselves in front
+    /// although the launch asked them not to, and the user's next keys would go
+    /// to a window they cannot see. As in `guardFrontmost`, any other change is
+    /// the user switching apps, and ends the watch.
+    func keepFront(_ user: pid_t, from launched: pid_t, seconds: TimeInterval = 5, while watched: @escaping () -> Bool) {
+        guard user != launched, symbols.readsFrontmostDirectly else { return }
+        let deadline = Date().addingTimeInterval(seconds)
+        var restored = 0
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [symbols, log] timer in
+            guard Date() < deadline, restored < 3, watched() else { return timer.invalidate() }
+            guard let front = symbols.frontmostPid(), front != user else { return }
+            guard front == launched, symbols.restoreFrontmost(user) else { return timer.invalidate() }
+            restored += 1
+            log("launch: pid \(launched) took the front; gave it back to pid \(user)")
+        }
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
     /// A click or scroll sleeps through its gaps (about a fifth of a second in
     /// all): pumping the run loop there would run another request — a lane's

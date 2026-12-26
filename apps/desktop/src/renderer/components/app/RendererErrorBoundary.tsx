@@ -8,14 +8,24 @@ import {
   ErrorSurfaceScreen,
   TechnicalDetailsFold,
 } from "./errorSurfaceKit";
+import {
+  CLEAR_CHUNK_ERROR_STATE,
+  deriveChunkErrorState,
+  handleChunkBoundaryCatch,
+  renderChunkErrorFallback,
+  type ChunkErrorState,
+} from "./chunkErrorSurface";
 import { ReportIssueFooter } from "./ReportIssueFooter";
 import { isAdeAvailable } from "../../lib/adeAvailability";
-import { reloadForStaleChunk } from "../../lib/staleChunkReload";
+import {
+  cancelPendingStaleChunkReload,
+  subscribeStaleChunkReloading,
+} from "../../lib/staleChunkReload";
 import { BRAND } from "../../../shared/brand";
 
 const RENDERER_CRASH_HEADLINE = `${BRAND.NAME} needs to reload this window`;
 
-type RendererErrorBoundaryState = {
+type RendererErrorBoundaryState = ChunkErrorState & {
   hasError: boolean;
   message: string;
   /** This crash's Sentry event, once captured. */
@@ -24,18 +34,24 @@ type RendererErrorBoundaryState = {
   errorReportReceived: boolean;
 };
 
+const CLEAR_STATE: RendererErrorBoundaryState = {
+  ...CLEAR_CHUNK_ERROR_STATE,
+  hasError: false,
+  message: "",
+  crashEventId: null,
+  errorReportReceived: false,
+};
+
 export class RendererErrorBoundary extends React.Component<{ children: React.ReactNode }, RendererErrorBoundaryState> {
-  state: RendererErrorBoundaryState = {
-    hasError: false,
-    message: "",
-    crashEventId: null,
-    errorReportReceived: false,
-  };
+  state: RendererErrorBoundaryState = CLEAR_STATE;
+
+  private unsubscribeReloading: (() => void) | null = null;
 
   static getDerivedStateFromError(error: unknown): Partial<RendererErrorBoundaryState> {
     return {
       hasError: true,
-      message: error instanceof Error ? error.message : String(error)
+      message: error instanceof Error ? error.message : String(error),
+      ...deriveChunkErrorState(error),
     };
   }
 
@@ -46,11 +62,40 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
    * covers a boundary that catches again after a failed recovery.
    */
   private crashHandled = false;
+  /** True once this boundary armed a stale-chunk reload (including its offline-recovery listener). */
+  private ownsChunkReload = false;
+
+  componentDidMount(): void {
+    this.unsubscribeReloading = subscribeStaleChunkReloading((active) => {
+      if (!this.state.hasError || !this.state.chunkFailure) return;
+      this.setState({
+        chunkReloading: active,
+        chunkOffline: !active && typeof navigator !== "undefined" && navigator.onLine === false,
+      });
+    });
+  }
+
+  componentWillUnmount(): void {
+    this.unsubscribeReloading?.();
+    this.unsubscribeReloading = null;
+    if (this.ownsChunkReload) {
+      this.ownsChunkReload = false;
+      cancelPendingStaleChunkReload();
+    }
+  }
 
   componentDidCatch(error: unknown, info: React.ErrorInfo): void {
-    // Web client after a deploy: a lazy screen's old chunk is gone. The page
-    // reloads into the new build; nothing here is broken.
-    if (reloadForStaleChunk(error)) return;
+    const chunkOutcome = handleChunkBoundaryCatch({
+      error,
+      boundary: "root",
+      alreadyCaptured: this.crashHandled,
+    });
+    if (chunkOutcome.handled) {
+      if (chunkOutcome.captured) this.crashHandled = true;
+      if (chunkOutcome.nextState.chunkReloading) this.ownsChunkReload = true;
+      this.setState(chunkOutcome.nextState);
+      return;
+    }
     if (!this.crashHandled) {
       this.crashHandled = true;
       const crashEventId = captureError(error, {
@@ -92,6 +137,14 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
 
   render() {
     if (this.state.hasError) {
+      const chunkFallback = renderChunkErrorFallback({
+        fill: "window",
+        state: this.state,
+        message: this.state.message,
+        offlineTarget: BRAND.NAME,
+      });
+      if (chunkFallback) return chunkFallback;
+      const { crashEventId, errorReportReceived, message } = this.state;
       return (
         <ErrorSurfaceScreen fill="window">
             <ErrorSurfaceCard
@@ -116,18 +169,18 @@ export class RendererErrorBoundary extends React.Component<{ children: React.Rea
               </div>
 
               <ReportIssueFooter
-                errorReportReceived={this.state.errorReportReceived}
+                errorReportReceived={errorReportReceived}
                 context={{
                   surface: "renderer_crash",
                   headline: RENDERER_CRASH_HEADLINE,
-                  technicalDetail: this.state.message || null,
-                  sentryEventId: this.state.crashEventId,
+                  technicalDetail: message || null,
+                  sentryEventId: crashEventId,
                 }}
               />
             </ErrorSurfaceCard>
 
             <TechnicalDetailsFold
-              text={this.state.message || "No error message was recorded."}
+              text={message || "No error message was recorded."}
               className="mt-4"
             />
         </ErrorSurfaceScreen>

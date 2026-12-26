@@ -50,6 +50,8 @@ final class DriverRuntime: NSObject {
     private lazy var capture = CaptureEngine(log: log, emit: emit)
     lazy var realInput = RealInput(leases: leases, log: log)
     lazy var backgroundInput = BackgroundInput(log: log)
+    /// The process of the app in front.
+    lazy var frontmostPid: () -> pid_t? = { [backgroundInput] in backgroundInput.frontmostPid() }
     lazy var pointerFence = PointerFence(
         shouldRedirect: { [weak self] laneId in
             guard let self else { return false }
@@ -138,6 +140,8 @@ final class DriverRuntime: NSObject {
     /// granularity on a 15-second deadline is noise, and the sweep is a lock
     /// and a dictionary walk over at most a handful of entries.
     private static let watchdogInterval: TimeInterval = 1
+    /// Before an observation that read no elements at all asks once more.
+    private static let emptyTreeRetryDelay: TimeInterval = 0.25
 
     // -----------------------------------------------------------------------
     // Lifecycle
@@ -531,7 +535,7 @@ final class DriverRuntime: NSObject {
         case .reconcileDisplays: return reconcileDisplays(request)
         case .watchPermissions: return setPermissionWatch(request.bool("watch") ?? false)
         case .requestPermission: return try requestPermission(request)
-        case .listWindows: return listWindows(request)
+        case .listWindows: return try listWindows(request)
         case .parkWindow: return try parkWindow(request)
         case .unparkWindow: return try unparkWindow(request)
         case .launch: return try launch(request)
@@ -688,14 +692,19 @@ final class DriverRuntime: NSObject {
         // DAEX Cloud Mac: the lane uses the Mac's own screen, the one its live
         // viewer streams. The service sends it with each `display.create`.
         let usePrimaryDisplay = request.bool("usePrimaryDisplay") ?? false
-        let created = displays.create(
-            laneId: laneId,
-            name: name,
-            width: width,
-            height: height,
-            scale: scale,
-            usePrimaryDisplay: usePrimaryDisplay
-        )
+        let created: VirtualDisplayHandle
+        do {
+            created = try displays.create(
+                laneId: laneId,
+                name: name,
+                width: width,
+                height: height,
+                scale: scale,
+                usePrimaryDisplay: usePrimaryDisplay
+            )
+        } catch VirtualDisplayHostError.refused(let message) {
+            throw DriverError(code: DriverErrorCode.displayUnavailable, message: message)
+        }
         windows.setPlacement(
             laneId: laneId,
             placement: created.placement,
@@ -725,6 +734,7 @@ final class DriverRuntime: NSObject {
     private func cleanupLaneState(laneId: String, reason: String) {
         _ = leases.clear(laneId: laneId)
         realInput.cleanupLane(laneId: laneId)
+        accessibility.forget(laneId: laneId)
         capture.forgetLane(laneId: laneId, displayId: displays.handle(forLane: laneId)?.displayId)
         recordingCaptions.removeValue(forKey: laneId)
         lastActivity.removeValue(forKey: laneId)
@@ -823,16 +833,16 @@ final class DriverRuntime: NSObject {
     // Windows
     // -----------------------------------------------------------------------
 
-    private func listWindows(_ request: DriverRequest) -> [String: JSONValue] {
+    private func listWindows(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = request.string("laneId")
-        let pid = request.int("pid").map { pid_t($0) }
+        let pid = try request.pid()
         let list = windows.listWindows(laneId: laneId, pid: pid)
         return ["windows": .array(list.map { .object($0.asJSON()) })]
     }
 
     private func parkWindow(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
-        let windowId = CGWindowID(try request.requireInt("windowId"))
+        let windowId = try request.requireWindowId()
         let parked = try windows.park(
             laneId: laneId,
             windowId: windowId,
@@ -847,7 +857,7 @@ final class DriverRuntime: NSObject {
     /// user; `releasedWindowIds` names every window that left the lane, and
     /// `handedOverPid` the instance the lane no longer watches or quits.
     private func unparkWindow(_ request: DriverRequest) throws -> [String: JSONValue] {
-        let windowId = CGWindowID(try request.requireInt("windowId"))
+        let windowId = try request.requireWindowId()
         // A client that names its lane can only release that lane's windows;
         // one lane's Release must never hand over another lane's app.
         if let refusal = ownership.releaseRefusal(windowId: Int(windowId), laneId: request.string("laneId")) {
@@ -866,11 +876,19 @@ final class DriverRuntime: NSObject {
     private func launch(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
         let target = try request.requireString("target")
+        // On a Mac whose main screen is the lane's, the app may take the front.
+        let user = windows.isPrimaryDisplayLane(laneId) ? nil : backgroundInput.frontmostPid()
         let result = try windows.launch(
             laneId: laneId,
             target: target,
             arguments: request.stringArray("args") ?? [],
-            newInstance: request.bool("newInstance") ?? false
+            newInstance: request.bool("newInstance") ?? false,
+            started: { [backgroundInput, windows] pid in
+                guard let user else { return }
+                backgroundInput.keepFront(user, from: pid) {
+                    windows.launchedApps.isLaunched(pid: pid, byLane: laneId)
+                }
+            }
         )
         touch(laneId)
         var reply: [String: JSONValue] = [
@@ -902,11 +920,14 @@ final class DriverRuntime: NSObject {
 
     private func adoptApp(_ request: DriverRequest) throws -> [String: JSONValue] {
         let laneId = try request.requireString("laneId")
-        let pid = pid_t(try request.requireInt("pid"))
+        guard let pid = try request.pid() else {
+            throw DriverError(code: DriverErrorCode.invalidArgument, message: "app.adopt needs a numeric \"pid\".")
+        }
         let recorded = (request.fields["windows"]?.arrayValue ?? []).compactMap { entry -> WindowControl.HandedOffWindow? in
-            guard let object = entry.objectValue, let id = object["id"]?.intValue else { return nil }
+            guard let object = entry.objectValue,
+                  let id = object["id"]?.intValue.flatMap(CGWindowID.init(exactly:)) else { return nil }
             return WindowControl.HandedOffWindow(
-                id: CGWindowID(id),
+                id: id,
                 frame: CGRect(
                     x: object["x"]?.doubleValue ?? 0,
                     y: object["y"]?.doubleValue ?? 0,
@@ -956,7 +977,7 @@ final class DriverRuntime: NSObject {
             )
         }
         let limit = max(1, min(2_000, request.int("limit") ?? 200))
-        let requestedWindowId = request.int("windowId").map { CGWindowID($0) }
+        let requestedWindowId = try request.windowId()
         let laneWindows = windows.listWindows(laneId: laneId)
         var parked = laneWindows
         if let requestedWindowId {
@@ -1007,18 +1028,35 @@ final class DriverRuntime: NSObject {
         // never cuts the alert off behind a long document window.
         // A sheet before the window it hangs from: it is what blocks that
         // window, and its buttons must not sit behind the window's own tree.
+        // The newest sheet first: "Replace?" hangs from the Save sheet.
         let walkOrder = parked.enumerated()
             .sorted {
-                ($0.element.layer, $0.element.sheetOf == nil ? 0 : 1, -$0.offset)
-                    > ($1.element.layer, $1.element.sheetOf == nil ? 0 : 1, -$1.offset)
+                ($0.element.layer, $0.element.sheetOf == nil ? -1 - $0.offset : $0.offset)
+                    > ($1.element.layer, $1.element.sheetOf == nil ? -1 - $1.offset : $1.offset)
             }
             .map(\.element)
-        let observation = accessibility.observe(
+        var observation = accessibility.observe(
+            laneId: laneId,
             windows: walkOrder,
             limit: limit,
             windowControl: windows,
             timeBudget: AXTimeouts.observeWalk
         )
+        // Windows on the display and not one element: an app that has just
+        // opened answers a moment later. Asked once more, never in a loop, and
+        // not when the walk already spent its time on an app that stalled.
+        if observation.elementCount == 0, observation.truncatedReason == nil, !walkOrder.isEmpty {
+            // Slept, not pumped: a queued request that ran here could stop the
+            // display this reply still describes.
+            Thread.sleep(forTimeInterval: Self.emptyTreeRetryDelay)
+            observation = accessibility.observe(
+                laneId: laneId,
+                windows: walkOrder,
+                limit: limit,
+                windowControl: windows,
+                timeBudget: AXTimeouts.observeWalk - Double(observation.walkMs) / 1000
+            )
+        }
         if let reason = observation.truncatedReason, reason == .timeout || reason == .stalled {
             let stalled = observation.stalledApps.isEmpty
                 ? ""
@@ -1137,7 +1175,8 @@ final class DriverRuntime: NSObject {
         if let captureFailure {
             result["captureError"] = .string(captureFailure)
         }
-        let warnings = windows.offLaneWarnings(laneId: laneId)
+        let warnings = [UnreadWindow.warning(observation.unreadWindows)].compactMap { $0 }
+            + windows.offLaneWarnings(laneId: laneId)
         if !warnings.isEmpty {
             result["warnings"] = .array(warnings.map(JSONValue.string))
         }
@@ -1235,7 +1274,7 @@ final class DriverRuntime: NSObject {
         }
         let path = request.string("path")
             ?? Self.scratchPath(laneId: laneId, suffix: "shot", extension: "png")
-        let windowId = request.int("windowId").map { CGWindowID($0) }
+        let windowId = try request.windowId()
             ?? (handle.displayId == 0 ? windows.listWindows(laneId: laneId).first?.id : nil)
         let size: (width: Int, height: Int)
         do {
@@ -1340,7 +1379,7 @@ final class DriverRuntime: NSObject {
         if let refusal = windows.stopGate.refusal(laneId: laneId, action: "start a recording") { throw refusal }
         // `windowId` records one window and needs no lane display: App Control
         // records the app it drives. `laneId` is then only the recording's key.
-        let windowId = request.int("windowId").flatMap { $0 > 0 ? CGWindowID($0) : nil }
+        let windowId = try request.windowId()
         let displayId: CGDirectDisplayID
         if windowId != nil {
             displayId = 0

@@ -201,21 +201,34 @@ struct WorkActivityIndicator: View {
   /// event. Command > running tool call > file change > named activity >
   /// subagent progress > fall back to "Working".
   static func derivePresentation(from transcript: [WorkChatEnvelope]) -> Presentation? {
-    let workingFallback = Presentation(label: "Working", detail: nil, tint: ADEColor.accent, kind: .working)
     let endedTurnIds = Set(transcript.compactMap(Self.endedTurnId(from:)))
     var hiddenLedgerItemIds: Set<String> = []
     for envelope in transcript {
-      switch envelope.event {
-      case .command(let command, _, _, _, let itemId, _, _, _):
-        if isQuietAgentLedgerCommand(command) { hiddenLedgerItemIds.insert(itemId) }
-      case .toolCall(let tool, let argsText, let itemId, _, _):
-        if isQuietAgentLedgerToolCall(tool: tool, argsText: argsText) { hiddenLedgerItemIds.insert(itemId) }
-      default:
-        break
+      if let itemId = Self.hiddenLedgerItemId(from: envelope) {
+        hiddenLedgerItemIds.insert(itemId)
       }
     }
+    return derivePresentation(
+      fromSortedTranscript: sortedWorkChatEnvelopes(transcript),
+      endedTurnIds: endedTurnIds,
+      hiddenLedgerItemIds: hiddenLedgerItemIds
+    )
+  }
 
-    for envelope in sortedWorkChatEnvelopes(transcript).reversed() {
+  /// Incremental-fold entry point: walks an already time-sorted transcript
+  /// backwards using incrementally maintained `endedTurnIds` and
+  /// `hiddenLedgerItemIds` sets. Terminates at the first active tail event
+  /// (typically O(1) during streaming) with exact parity to `derivePresentation(from:)`.
+  static func derivePresentation(
+    fromSortedTranscript sortedTranscript: [WorkChatEnvelope],
+    endedTurnIds: Set<String>,
+    hiddenLedgerItemIds: Set<String>
+  ) -> Presentation? {
+    let workingFallback = Presentation(label: "Working", detail: nil, tint: ADEColor.accent, kind: .working)
+    // Helpers that stand by now: what they did before is over too.
+    var parkedHelperIds: Set<String> = []
+
+    for envelope in sortedTranscript.reversed() {
       switch envelope.event {
       case .done:
         return nil
@@ -298,8 +311,9 @@ struct WorkActivityIndicator: View {
           )
         }
 
-      case .subagentStarted(_, _, _, _, let description, _, let label, _, _, let turnId):
+      case .subagentStarted(let taskId, let agentId, _, _, let description, _, let label, _, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if !parkedHelperIds.isDisjoint(with: [taskId, agentId ?? taskId]) { continue }
         return Presentation(
           label: "Agent",
           detail: label?.isEmpty == false ? label : description,
@@ -307,8 +321,14 @@ struct WorkActivityIndicator: View {
           kind: .subagent
         )
 
-      case .subagentProgress(_, _, _, _, _, let summary, let toolName, let label, _, _, let turnId):
+      case .subagentProgress(let taskId, let agentId, _, let parentToolUseId, _, let summary, let toolName, let label, _, _, let turnId):
         if let turnId, endedTurnIds.contains(turnId) { continue }
+        if !parkedHelperIds.isDisjoint(with: [taskId, agentId ?? taskId]) { continue }
+        if workSubagentProgressIsStandby(standby: envelope.subagentStandby, toolName: toolName, summary: summary) {
+          // Its start may carry only the id of the tool call that made it.
+          parkedHelperIds.formUnion([taskId, agentId, parentToolUseId].compactMap { $0 })
+          continue
+        }
         return Presentation(
           label: toolName.map { "Agent · \($0)" } ?? "Agent",
           detail: summary.isEmpty ? label : summary,
@@ -354,12 +374,23 @@ struct WorkActivityIndicator: View {
     return workingFallback
   }
 
-  private static func endedTurnId(from envelope: WorkChatEnvelope) -> String? {
+  static func endedTurnId(from envelope: WorkChatEnvelope) -> String? {
     switch envelope.event {
     case .done(_, _, _, let turnId, _, _, _):
       return normalizedActivityTurnId(turnId)
     case .status(let turnStatus, _, let turnId) where isTerminalStatus(turnStatus):
       return normalizedActivityTurnId(turnId)
+    default:
+      return nil
+    }
+  }
+
+  static func hiddenLedgerItemId(from envelope: WorkChatEnvelope) -> String? {
+    switch envelope.event {
+    case .command(let command, _, _, _, let itemId, _, _, _):
+      return isQuietAgentLedgerCommand(command) ? itemId : nil
+    case .toolCall(let tool, let argsText, let itemId, _, _):
+      return isQuietAgentLedgerToolCall(tool: tool, argsText: argsText) ? itemId : nil
     default:
       return nil
     }

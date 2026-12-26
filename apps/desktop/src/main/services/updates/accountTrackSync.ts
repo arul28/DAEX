@@ -1,5 +1,4 @@
 import { BRAND } from "../../../shared/brand";
-import { captureError } from "../../../shared/sentry/capture";
 import {
   setTrafficCopAccountTrack,
   type TrafficCopAuthContext,
@@ -9,6 +8,7 @@ import type { AutoUpdateSnapshot, UpdateTrackSwitchResult } from "../../../share
 import { updateTrackOfVersion, type UpdateTrack } from "../../../shared/updateTrack";
 import type { ProductAnalyticsService } from "../analytics/productAnalyticsService";
 import type { Logger } from "../logging/logger";
+import { reportAccountUpdateChoiceFailure } from "./accountInstallTiming";
 import { checkTrackSwitch } from "./trackSwitchGuard";
 
 type TrackSwitchService = {
@@ -142,11 +142,7 @@ export async function switchDesktopUpdateTrack(args: {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       args.logger.warn("autoUpdate.account_track_update_failed", { track: target, error: message });
-      captureError(error, {
-        level: "warning",
-        tags: { area: "auto_update", step: "account_track_switch" },
-        fingerprint: ["auto_update", "account_track_switch_failed"],
-      });
+      reportAccountUpdateChoiceFailure(error, { baseUrl: accountContext.baseUrl, step: "account_track_switch" });
       return {
         ok: false,
         target,

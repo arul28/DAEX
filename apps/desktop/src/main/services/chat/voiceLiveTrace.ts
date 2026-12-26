@@ -8,12 +8,14 @@
 // ---------------------------------------------------------------------------
 
 import type { AgentChatEvent } from "../../../shared/types";
-import { cutTextAtCodePoint } from "../../../shared/codePointText";
+import { cutTextAtCodePoint, tailTextAtCodePoint } from "../../../shared/codePointText";
 import { redactSecretTokens } from "../../../shared/secretTokenShapes";
+import { userMessageTextWithReview } from "../../../shared/threadComments";
 
 const MAX_TRACE_ENTRIES = 30;
 const MAX_EDITED_FILES = 24;
 const MAX_TEXT_CHARS = 240;
+const MAX_ASSISTANT_BUFFER_CHARS = 1_200;
 
 const SECRET_PATTERN = /\b(?:sk-[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|Bearer\s+[A-Za-z0-9._-]{12,})\b/gi;
 const ENV_ASSIGN_PATTERN = /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL|AUTH)[A-Z0-9_]*)\s*=\s*(?:"[^"\n]*"|'[^'\n]*'|`[^`\n]*`|[^\s"'`]+)/gi;
@@ -33,6 +35,19 @@ export function scrubVoiceFileContent(raw: string, maxChars = 4_000): string {
     .replace(SECRET_PATTERN, "[redacted]")
     .replace(ENV_ASSIGN_PATTERN, "$1=[redacted]");
   return cutTextAtCodePoint(cleaned, maxChars);
+}
+
+const REVIEW_TAGS = /(<\/?(?:ade-review|comment|quote|note)\b[^>]*>)/;
+
+/**
+ * A written message with its review comments. Scrubbed whole and then cut,
+ * since a cut secret no longer looks like one, and between the review tags, so
+ * a secret that ends a comment does not take the tag after it along.
+ */
+export function scrubVoiceUserMessage(message: { text?: string | null; displayText?: string | null }, maxChars: number): string {
+  const whole = (value: string | null | undefined): string | null =>
+    value == null ? null : value.split(REVIEW_TAGS).map((part) => scrubVoiceFileContent(part, Number.POSITIVE_INFINITY)).join("");
+  return userMessageTextWithReview({ text: whole(message.text), displayText: whole(message.displayText) }, maxChars);
 }
 
 export type VoiceLiveTraceEntry = {
@@ -132,7 +147,11 @@ export function createVoiceLiveTraceStore(): VoiceLiveTraceStore {
       }
       case "text": {
         if (event.text) {
-          state.assistantBuffer = (state.assistantBuffer + event.text).slice(-1_200);
+          const combined = state.assistantBuffer + event.text;
+          // A cut start goes up to the next space: half a secret no longer looks like one.
+          state.assistantBuffer = combined.length > MAX_ASSISTANT_BUFFER_CHARS
+            ? combined.slice(-MAX_ASSISTANT_BUFFER_CHARS).replace(/^\S*\s/, "")
+            : combined;
         }
         return;
       }
@@ -245,7 +264,7 @@ export function createVoiceLiveTraceStore(): VoiceLiveTraceStore {
     }
     const currentPlanStep = state.planSteps.find((s) => s.status === "in_progress")?.text ?? null;
     const snippet = state.assistantBuffer.trim()
-      ? scrubVoiceTraceText(state.assistantBuffer.slice(-500), 320)
+      ? tailTextAtCodePoint(scrubVoiceTraceText(state.assistantBuffer, Number.POSITIVE_INFINITY), 320)
       : null;
     return {
       turnStatus: state.turnStatus,

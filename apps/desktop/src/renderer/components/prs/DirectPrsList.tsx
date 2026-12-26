@@ -4,6 +4,7 @@ import type { GithubDirectError, GithubDirectIssue, GithubDirectPull } from "../
 import { githubDirectStateCopy, type GithubDirectStateAction } from "../../../shared/github/githubDirectStateCopy";
 import { useAccountGithubIssues, useAccountGithubPulls } from "../../lib/useAccountGithubReads";
 import { startGithubAccountAppSignIn, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { useGithubConnectMode } from "../../lib/githubConnectMode";
 import { relativeWhen } from "../../lib/format";
 import { Banner, noticeKindModel } from "../ui/notice";
 import { GitHubIssueStateIcon } from "../lanes/githubBrand";
@@ -37,12 +38,14 @@ function DirectGithubStateNotice({ error, repo, items, onRetry }: {
   onRetry: () => void;
 }) {
   const app = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const copy = githubDirectStateCopy(error, {
     owner: repo.owner,
     name: repo.name,
     githubLogin: app.status?.githubLogin ?? null,
     formatTime,
     items,
+    cliOnly: githubCliOnly,
   });
   // `not_found` and `invalid_request` need no notice: the list is empty.
   if (!copy) return null;

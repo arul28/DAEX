@@ -159,3 +159,43 @@ describe("mapMuseNotification session/tokenUsage refusal", () => {
     expect(notices(mapMuseNotification(event, context, state))).toEqual([]);
   });
 });
+
+describe("mapMuseNotification MCP tool calls", () => {
+  it("populates event.mcp for MCP tool calls and omits it for built-ins", () => {
+    const state = createMuseEventMapperState();
+    const context = { activeTurnId: "turn-1", cwd: "/workspace" };
+    const started = mapMuseNotification(itemNotification("item/started", {
+      itemId: "mcp-1",
+      kind: "toolCall",
+      tool: "mcp__daex-cto__noReply",
+      args: "{}",
+      status: "inProgress",
+    }), context, state);
+    const completed = mapMuseNotification(itemNotification("item/completed", {
+      itemId: "mcp-1",
+      kind: "toolCall",
+      tool: "mcp__daex-cto__noReply",
+      visibleOutput: "{\"quiet\":true}",
+      status: "completed",
+    }), context, state);
+    const builtin = mapMuseNotification(itemNotification("item/started", {
+      itemId: "read-1",
+      kind: "toolCall",
+      tool: "read_file",
+      args: "{\"path\":\"a.ts\"}",
+      status: "inProgress",
+    }), context, state);
+
+    expect(started.find((e) => e.type === "tool_call")).toMatchObject({
+      type: "tool_call",
+      tool: "mcp__daex-cto__noReply",
+      mcp: { server: "daex-cto", tool: "noReply" },
+    });
+    expect(completed.find((e) => e.type === "tool_result")).toMatchObject({
+      type: "tool_result",
+      tool: "mcp__daex-cto__noReply",
+      mcp: { server: "daex-cto", tool: "noReply" },
+    });
+    expect(builtin.find((e) => e.type === "tool_call")).not.toHaveProperty("mcp");
+  });
+});

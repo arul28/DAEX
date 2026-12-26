@@ -76,6 +76,7 @@
   font-size: 13.5px;
 }
 
+.ade-ca-attention { color: var(--kit-warn); }
 .ade-ca-tabs { display: flex; gap: 6px; min-width: 0; }
 .ade-ca-tabs-main {
   display: flex;

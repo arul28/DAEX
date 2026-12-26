@@ -21,6 +21,7 @@ import {
   leadingPromptCommandCharacter,
 } from "../../../../desktop/src/shared/messageAuthor";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
+import { normalizeThreadCommentClientId } from "../../../../desktop/src/shared/threadComments";
 import { toOptionalString } from "../../../../desktop/src/main/services/shared/utils";
 import type { LaneShareMessageClaim, LaneShareRightsStore } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
 import type { createAgentChatService } from "../../../../desktop/src/main/services/chat/agentChatService";
@@ -757,10 +758,25 @@ export function createLaneShareGuestCommandPrep(deps: LaneShareGuestCommandPrepD
         if (!laneShareRights || !sessionId) return laneShareRefuse("This computer cannot keep comments for a shared lane.", "lane_share_unavailable");
         const holdId = laneShareRights.holdItem(role.grantId, "comment", sessionId, LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION, true);
         if (!holdId) {
-          return laneShareRefuse(`You can keep ${LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION} comments on one chat.`, "lane_share_limit");
+          // At the cap: a retry of a comment this grant already has takes no new slot.
+          const clientId = normalizeThreadCommentClientId(gateArgs.clientId);
+          const listed = clientId
+            ? await run("chat.listThreadComments", { sessionId }).catch((error: unknown) => {
+              deps.logger.warn("sync_host.lane_share_comment_retry_check_failed", { sessionId, error: error instanceof Error ? error.message : String(error) });
+              return null;
+            })
+            : null;
+          const owned = Array.isArray(listed) && listed.some((entry: { id?: unknown; clientId?: unknown } | null) =>
+            entry?.clientId === clientId
+            && typeof entry?.id === "string"
+            && laneShareRights.hasItem(role.grantId, "comment", entry.id)
+          );
+          if (!owned) {
+            return laneShareRefuse(`You can keep ${LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION} comments on one chat.`, "lane_share_limit");
+          }
         }
         context.author = laneShareGuestAuthor(role);
-        return { ok: true, args: gateArgs, claim: null, hold: { kind: "comment", holdId } };
+        return { ok: true, args: gateArgs, claim: null, ...(holdId ? { hold: { kind: "comment" as const, holdId } } : {}) };
       }
       case "chat.updateThreadComment":
       case "chat.deleteThreadComment": {

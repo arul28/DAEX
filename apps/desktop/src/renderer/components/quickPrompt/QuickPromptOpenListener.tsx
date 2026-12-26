@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import type { OpenProjectBinding } from "../../../shared/types";
-import { navigateToAppTarget, openAdeDeeplink } from "../../lib/openExternal";
+import { navigateToAppTarget, openLinkFromUi } from "../../lib/openExternal";
 import { openChatInWork } from "../../lib/workSessionRequests";
 import { showWorkToolSurfaceLocally } from "../../lib/workToolShowRequests";
 import { useAppStore } from "../../state/appStore";
@@ -48,7 +48,7 @@ export function QuickPromptOpenListener(): null {
         } else if (open.kind === "target") {
           navigateToAppTarget(open.target);
         } else if (open.kind === "deeplink") {
-          openAdeDeeplink(open.url);
+          openLinkFromUi(open.url);
         } else {
           navigate(open.route);
         }

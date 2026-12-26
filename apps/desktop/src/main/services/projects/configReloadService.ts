@@ -5,7 +5,6 @@ import { nowIso } from "../shared/utils";
 
 type ConfigReloadServiceArgs = {
   paths: {
-    sharedPath: string;
     localPath: string;
     secretPath: string;
   };
@@ -108,7 +107,7 @@ export function createConfigReloadService(args: ConfigReloadServiceArgs) {
         // is missing or refused a watch (`fileSetWatcher.ts`). The debounce
         // below waits for a write to go quiet before the reload reads it.
         const next = await watchFileSet(
-          [args.paths.sharedPath, args.paths.localPath, args.paths.secretPath],
+          [args.paths.localPath, args.paths.secretPath],
           scheduleChange,
         );
         if (disposed) {

@@ -1,3 +1,4 @@
+import { pathToFileURL } from "node:url";
 import { clipboard, ClipboardItem, nativeImage, type NativeImage } from "electron";
 
 /**
@@ -78,5 +79,20 @@ export async function writeClipboardFlavors(flavors: { text?: string | null; htm
   if (flavors.text) item["text/plain"] = flavors.text;
   if (flavors.html) item["text/html"] = flavors.html;
   if (flavors.image) item["image/png"] = new Blob([new Uint8Array(flavors.image.toPNG())], { type: "image/png" });
+  await clipboard.write([new ClipboardItem(item)]);
+}
+
+/**
+ * Puts a file itself on the clipboard, so it pastes as a file. Electron turns
+ * `text/uri-list` into the system's own copied-files format (CF_HDROP on
+ * Windows, filenames on macOS). Several Linux file managers only paste from
+ * GNOME's format, so Linux carries both.
+ *
+ * The path must be one the main process chose, never one a renderer sent.
+ */
+export async function writeClipboardFile(filePath: string): Promise<void> {
+  const uri = pathToFileURL(filePath).href;
+  const item: Record<string, string> = { "text/uri-list": uri };
+  if (process.platform === "linux") item[osClipboardType("x-special/gnome-copied-files")] = `copy\n${uri}`;
   await clipboard.write([new ClipboardItem(item)]);
 }

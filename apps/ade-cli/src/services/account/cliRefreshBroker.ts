@@ -2,6 +2,7 @@ import net from "node:net";
 import path from "node:path";
 import { AccountRefreshUnavailableError, type AccountRefreshBroker } from "./accountAuthService";
 import { createAccountRefreshBroker } from "./accountRefreshBroker";
+import { restoreNamedPipePath } from "../../lib/cliGlobalArgs";
 import { setSharedAccountRefreshBroker } from "./sharedAccountAuthService";
 import { syntheticCallerId } from "../../../../desktop/src/shared/syntheticCallerId";
 import { BRAND } from "../../../../desktop/src/shared/brand";
@@ -228,10 +229,11 @@ export async function resolveMachineBrainSocketPath(
   override?: string | null,
 ): Promise<string> {
   const { resolveReachableMachineRuntimeSocketPath } = await import("../projects/machineLayout");
-  const raw =
+  const raw = restoreNamedPipePath(
     override?.trim() ||
     process.env.ADE_RUNTIME_SOCKET_PATH?.trim() ||
-    resolveReachableMachineRuntimeSocketPath();
+    resolveReachableMachineRuntimeSocketPath(),
+  );
   return raw.startsWith("tcp://") || raw.startsWith("\\\\")
     ? raw
     : path.resolve(raw);

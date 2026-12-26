@@ -36,9 +36,11 @@ private let workModelVersionRows: [WorkModelVersionRow] = [
   WorkModelVersionRow(id: "anthropic/claude-fable-5-1", wireId: "claude-fable-5-1", displayName: "Claude Fable 5.1", successorId: "anthropic/claude-fable-5-2"),
   WorkModelVersionRow(id: "anthropic/claude-fable-5-2", wireId: "claude-fable-5-2", displayName: "Claude Fable 5.2", successorId: nil),
   WorkModelVersionRow(id: "anthropic/claude-opus-5", wireId: "claude-opus-5", displayName: "Claude Opus 5", successorId: "anthropic/claude-opus-5-5"),
-  WorkModelVersionRow(id: "anthropic/claude-opus-5-5", wireId: "claude-opus-5-5", displayName: "Claude Opus 5.5", successorId: nil),
+  WorkModelVersionRow(id: "anthropic/claude-opus-5-5", wireId: "claude-opus-5-5", displayName: "Claude Opus 5.5", successorId: "anthropic/claude-opus-5-6"),
+  WorkModelVersionRow(id: "anthropic/claude-opus-5-6", wireId: "claude-opus-5-6", displayName: "Claude Opus 5.6", successorId: nil),
   WorkModelVersionRow(id: "anthropic/claude-sonnet-5", wireId: "claude-sonnet-5", displayName: "Claude Sonnet 5", successorId: "anthropic/claude-sonnet-5-5"),
-  WorkModelVersionRow(id: "anthropic/claude-sonnet-5-5", wireId: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", successorId: nil),
+  WorkModelVersionRow(id: "anthropic/claude-sonnet-5-5", wireId: "claude-sonnet-5-5", displayName: "Claude Sonnet 5.5", successorId: "anthropic/claude-sonnet-5-6"),
+  WorkModelVersionRow(id: "anthropic/claude-sonnet-5-6", wireId: "claude-sonnet-5-6", displayName: "Claude Sonnet 5.6", successorId: nil),
   WorkModelVersionRow(id: "openai/gpt-5.6-sol", wireId: "gpt-5.6-sol", displayName: "GPT-5.6 Sol", successorId: "openai/gpt-6-sol"),
   WorkModelVersionRow(id: "openai/gpt-6-sol", wireId: "gpt-6-sol", displayName: "GPT-6 Sol", successorId: "openai/gpt-6.1-sol"),
   WorkModelVersionRow(id: "openai/gpt-6.1-sol", wireId: "gpt-6.1-sol", displayName: "GPT-6.1 Sol", successorId: "openai/gpt-6.2-sol"),
@@ -372,11 +374,15 @@ extension WorkChatSessionView {
   }
 
   /// "A newer version is out", while the chat is still on the older one.
-  /// The sign-in card takes the composer's place, and this with it. Hidden
-  /// while a turn runs, as on desktop: a model change then restarts the
-  /// chat's runtime and would stop the answer being written.
+  /// Hidden while a turn runs (as on desktop) and while reconnecting or
+  /// offline. It is a pill in the pill row, so neither moves the thread.
   var shownModelUpgradeOffer: WorkModelUpgrade? {
-    guard inputLockMessage == nil, !isStreamingTurn, canSwitchChatModel, let modelUpgradeOffer,
+    guard inputLockMessage == nil,
+          !isStreamingTurn,
+          !isChatReconnectingOrOffline,
+          canSwitchChatModel,
+          !chatSummaryContext.modelFellBack,
+          let modelUpgradeOffer,
           modelUpgradeOffer.fromModelId == chatSummaryContext.currentModelId else { return nil }
     return modelUpgradeOffer
   }
@@ -391,10 +397,14 @@ extension WorkChatSessionView {
   /// list is read, so the strip never offers back what was just chosen.
   @MainActor
   func refreshModelUpgradeOffer() async {
-    modelUpgradeOffer = nil
     let modelId = chatSummaryContext.currentModelId
+    // The offer for this model stays while its list is read again.
+    if modelUpgradeOffer?.fromModelId != modelId { modelUpgradeOffer = nil }
     guard canSwitchChatModel, let load = loadModelUpgradeCandidates, !modelId.isEmpty,
-          workModelNewerVersionName(modelId) != nil else { return }
+          workModelNewerVersionName(modelId) != nil else {
+      modelUpgradeOffer = nil
+      return
+    }
     guard let available = await load(), !Task.isCancelled,
           chatSummaryContext.currentModelId == modelId else { return }
     modelUpgradeAvailable = available

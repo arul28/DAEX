@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseNameStatusRecords, runGit } from "../git/git";
-import { parseNumstatRecordsZ } from "../shared/utils";
+import { gitStatusRecordsZ, parseNumstatRecordsZ } from "../shared/utils";
 
 /**
  * What a turn changed, for the "Files changed" row at the end of it.
@@ -83,15 +83,9 @@ export function parseNameStatusZ(stdout: string): Map<string, string> {
  * renamed (destination), or untracked. The turn fingerprint is keyed by these.
  */
 export function parseDirtyPorcelainZ(stdout: string): string[] {
-  const tokens = stdout.split("\0");
   const paths: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token) continue;
-    const code = token.slice(0, 2);
-    const filePath = token.slice(3);
-    if (code.startsWith("R") || code.startsWith("C")) index += 1;
-    if (filePath && !filePath.endsWith("/")) paths.push(filePath);
+  for (const { path } of gitStatusRecordsZ(stdout)) {
+    if (!path.endsWith("/")) paths.push(path);
   }
   return paths;
 }
@@ -148,18 +142,9 @@ export function fingerprintChanges(
 }
 
 export function parseUntrackedPorcelainZ(stdout: string): string[] {
-  const tokens = stdout.split("\0");
   const untracked: string[] = [];
-  for (let index = 0; index < tokens.length; index += 1) {
-    const token = tokens[index];
-    if (!token) continue;
-    const code = token.slice(0, 2);
-    const filePath = token.slice(3);
-    // A rename record carries its source as the NEXT NUL-delimited token; skip
-    // it so a renamed file's old path is never mistaken for an untracked one.
-    if (code.startsWith("R") || code.startsWith("C")) index += 1;
-    if (code !== "??") continue;
-    if (filePath && !filePath.endsWith("/")) untracked.push(filePath);
+  for (const { code, path } of gitStatusRecordsZ(stdout)) {
+    if (code === "??" && !path.endsWith("/")) untracked.push(path);
   }
   return untracked;
 }

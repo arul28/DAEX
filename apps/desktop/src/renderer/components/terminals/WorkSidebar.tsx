@@ -8,7 +8,6 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
-  type SyntheticEvent,
 } from "react";
 import type { LaneDiffMode } from "../../../shared/types";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
@@ -26,6 +25,7 @@ import {
 } from "./workToolContextInsertion";
 import { useLanesForPin, usePinTargetsTab } from "../../state/crossMachineLanes";
 import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { useStableBinding } from "../../state/laneMachineRouting";
 import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
 import { isChatToolType, isPtyContextInsertableToolType, primarySessionLabel } from "../../lib/sessions";
 import { resolveLaneAccentColor } from "../../../shared/laneColorPalette";
@@ -64,6 +64,7 @@ import { agentActivityLine, useWorkToolCatalog } from "./useWorkToolCatalog";
 import { useWorkToolCatalogState } from "./useWorkToolCatalogState";
 import { useToolHandoff } from "./useToolHandoff";
 import { heldFrameStyle } from "./toolHoldUi";
+import { DEVICE_INPUT_EVENT } from "../device/deviceInputSignal";
 import {
   DEVICE_KIND_ORDER,
   DEVICE_KINDS,
@@ -255,6 +256,12 @@ export function WorkSidebar({
   // Where this chat's devices are now, and what it left elsewhere
   // (`useWorkToolCatalogState`), read on the chat's machine.
   const chatPin = useDeviceMachinePin(runtimePin);
+  // Keyed on the machine: a pin rebuilt for the same machine re-runs nothing
+  // below, a new machine does. A call reads the pin through the ref; a prop
+  // passes the pin held by its key (`useStableBinding`).
+  const runtimePinRef = useRef(runtimePin);
+  runtimePinRef.current = runtimePin;
+  const machinePin = useStableBinding(runtimePin);
   const toolMachines = useToolMachines(runtimePin, active, feedsToolContext.hostPlatform ?? null);
   const catalogState = useWorkToolCatalogState({
     sessionId: panelChatSessionId,
@@ -563,7 +570,7 @@ export function WorkSidebar({
     if (!session || resumingSession) return;
     setResumingSession(true);
     const args = { sessionId: session.id, cols: 100, rows: 30 };
-    const request = withChatPin(runtimePin, (chatPin) => window.ade.pty.resumeSession(args, chatPin));
+    const request = withChatPin(runtimePinRef.current, (chatPin) => window.ade.pty.resumeSession(args, chatPin));
     void request
       .catch((error: unknown) => {
         showToast({
@@ -573,7 +580,7 @@ export function WorkSidebar({
         });
       })
       .finally(() => setResumingSession(false));
-  }, [activeSession, resumingSession, runtimePin]);
+  }, [activeSession, resumingSession]);
 
   const selectFile = useCallback((path: string, mode: LaneDiffMode) => {
     setSelectedPath(path);
@@ -601,7 +608,7 @@ export function WorkSidebar({
     laneRoot,
     activeLane,
     activeSession: activeSession ?? null,
-    runtimePin,
+    runtimePin: machinePin,
     panelSessionId,
     terminalOwnerSessionId: paneOwnerSessionId,
     toolContext,
@@ -650,7 +657,7 @@ export function WorkSidebar({
     pinnedMachineOffline,
     resumeEndedSession,
     resumingSession,
-    runtimePin,
+    machinePin,
     selectCommit,
     selectFile,
     selectedCommit,
@@ -725,14 +732,38 @@ export function WorkSidebar({
   const barMode: PanelBarMode = !openHold && openTile?.agentNow ? "agent" : "free";
   const openHeld = openHold?.phase === "held";
   const { takeOver, touch } = handoff;
-  // A simulator answers the first tap, scroll or key, and from then on the agent waits.
-  const onDeviceTouch = (event: SyntheticEvent<HTMLElement>) => {
-    if (!openTile?.kind || !panelChatSessionId) return;
-    if (!(event.target as Element).closest?.("[data-device-picture]")) return;
-    // The agent works in short calls: between two of them the device is still its own.
-    const act = activityByTool[DEVICE_KINDS[openTile.kind].activity];
-    touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS));
-  };
+  // A device answers the first tap, scroll or key that reaches it, and from
+  // then on the agent waits. Only input the device views actually forward
+  // counts (`DEVICE_INPUT_EVENT`): turning or zooming the 3D body, or a
+  // picture with no live video, leaves the agent alone.
+  const [toolFrame, setToolFrame] = useState<HTMLDivElement | null>(null);
+  const toolFrameTokenRef = useRef<object | null>(null);
+  const attachToolFrame = useMemo(() => {
+    const token = {};
+    return (node: HTMLDivElement | null) => {
+      // AnimatePresence crossfades tabs so the exiting frame detaches after the
+      // incoming one mounts. Only the current token's frame may clear state.
+      if (node) {
+        toolFrameTokenRef.current = token;
+        setToolFrame(node);
+      } else if (toolFrameTokenRef.current === token) {
+        toolFrameTokenRef.current = null;
+        setToolFrame(null);
+      }
+    };
+  }, [effectiveTool]);
+  useEffect(() => {
+    const kind = openTile?.kind;
+    if (!toolFrame || !openTile || !kind || !panelChatSessionId) return;
+    const onDeviceInput = (event: Event) => {
+      const continuous = (event as CustomEvent<{ continuous?: boolean }>).detail?.continuous === true;
+      // The agent works in short calls: between two of them the device is still its own.
+      const act = activityByTool[DEVICE_KINDS[kind].activity];
+      touch(openTile, turnRunning && act != null && (act.running || Date.now() - act.at < AGENT_DEVICE_USE_MS), { continuous });
+    };
+    toolFrame.addEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
+    return () => toolFrame.removeEventListener(DEVICE_INPUT_EVENT, onDeviceInput);
+  }, [activityByTool, openTile, panelChatSessionId, toolFrame, touch, turnRunning]);
   const takeOverOpenTile = useCallback(() => { if (openTile) takeOver(openTile); }, [openTile, takeOver]);
   const panelBar = openTile ? (
     <WorkToolPanelBar
@@ -756,14 +787,11 @@ export function WorkSidebar({
     <div className="flex h-full min-h-0 flex-col">
       {panelBar}
       <div
+        ref={attachToolFrame}
         className="min-h-0 flex-1"
         // The person has it: the tool sits in a frame of its own colour.
         style={openHeld && openTile ? heldFrameStyle(openTile.color) : undefined}
         data-tool-held={openHeld ? "" : undefined}
-        onPointerDownCapture={onDeviceTouch}
-        onWheelCapture={onDeviceTouch}
-        // Tab only moves the focus past the picture.
-        onKeyDownCapture={(event) => { if (event.key !== "Tab") onDeviceTouch(event); }}
       >
         <CloudToolGate
           tool={effectiveTool}
@@ -803,7 +831,7 @@ export function WorkSidebar({
             device={menuDevice}
             laneId={laneId}
             chatSessionId={panelSessionId}
-            runtimePin={runtimePin}
+            runtimePin={machinePin}
             onOpenTool={() => selectTool("ios")}
             onMutated={() => setAppleDeviceRefreshKey((nonce) => nonce + 1)}
           />
@@ -815,14 +843,14 @@ export function WorkSidebar({
             device={androidMenuDevice}
             laneId={laneId}
             chatSessionId={panelSessionId}
-            runtimePin={runtimePin}
+            runtimePin={machinePin}
             onOpenTool={() => selectTool("android")}
             onMutated={() => setAndroidDeviceRefreshKey((nonce) => nonce + 1)}
           />
         ),
       } : {}),
     };
-  }, [androidDevice, appleDevice, laneId, panelSessionId, runtimePin, selectTool]);
+  }, [androidDevice, appleDevice, laneId, machinePin, panelSessionId, selectTool]);
 
   // Escape is scoped to the pane, not the window: a global binding would steal
   // Escape from the composer, from dialogs, and from the browser panel's own

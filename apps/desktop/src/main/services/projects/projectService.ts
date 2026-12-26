@@ -61,6 +61,10 @@ export async function detectDefaultBaseRef(repoRoot: string): Promise<string> {
     if (name && name !== "HEAD") return name;
   }
 
+  // A branch with no commit yet, whatever its name.
+  const unborn = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: repoRoot, timeoutMs: 6_000 });
+  if (unborn.exitCode === 0 && unborn.stdout.trim()) return unborn.stdout.trim();
+
   // A detached HEAD and no origin/HEAD (a clone made without it, a remote
   // added by hand): use whichever of the usual defaults the repository has,
   // so a `master` repository does not get a `main` base that is not there.

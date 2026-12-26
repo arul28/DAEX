@@ -18,7 +18,7 @@ enum WorkToolChipKind: Equatable {
   /// streams its frames, otherwise the App Control sheet. `live`: the app is
   /// attached over CDP, so frames flow. The chip reads "App": the host's
   /// `appName` is often the launch command ("npm start"), which is not a name.
-  case appControl(appName: String, live: Bool = false)
+  case appControl(live: Bool = false)
   /// The lane's private macOS screen, while it has one. Opens
   /// `MacDesktopViewer`. `streamLive`: frames flow at full rate.
   /// `agentDriving`: an agent holds the screen's input lease.
@@ -117,18 +117,18 @@ struct WorkRemoteWorkDevice: Equatable, Hashable {
   let simulator: Bool
   let android: Bool
   let desktop: Bool
+  let appControl: Bool
 }
 
 /// The chat's work copies elsewhere that drive a device the phone can show,
 /// newest use first. Only those whose machine named the copy's lane and its
-/// project (current ADE there). App Control is left out: its frames reach the
-/// phone only from the focused machine.
+/// project, so commands and pictures stay with the right work copy.
 func workRemoteWorkDevices(_ uses: [AgentChatRemoteWorkUse]?) -> [WorkRemoteWorkDevice] {
   var seen: Set<String> = []
   return (uses ?? [])
     .sorted { ($0.lastStartedAt ?? "") > ($1.lastStartedAt ?? "") }
     .compactMap { use -> WorkRemoteWorkDevice? in
-      guard use.usesSimulator || use.usesAndroidEmulator || use.usesDesktop,
+      guard use.usesSimulator || use.usesAndroidEmulator || use.usesDesktop || use.usesAppControl,
             !use.machineKey.isEmpty,
             let lane = nonEmptyTrimmed(use.workCopyLaneId),
             let projectId = nonEmptyTrimmed(use.projectId),
@@ -142,7 +142,8 @@ func workRemoteWorkDevices(_ uses: [AgentChatRemoteWorkUse]?) -> [WorkRemoteWork
         workCopyLaneId: lane,
         simulator: use.usesSimulator,
         android: use.usesAndroidEmulator,
-        desktop: use.usesDesktop
+        desktop: use.usesDesktop,
+        appControl: use.usesAppControl
       )
     }
 }
@@ -187,9 +188,8 @@ func workToolChips(
   if tabCount > 0 || agentUsingBrowser || hasDevServer {
     chips.append(WorkToolChip(kind: .browser(tabCount: tabCount, agentUsing: agentUsingBrowser)))
   }
-  if let appName = state?.appControl?.appName.trimmingCharacters(in: .whitespacesAndNewlines),
-     !appName.isEmpty {
-    chips.append(WorkToolChip(kind: .appControl(appName: appName, live: appControlIsLive(state?.appControl))))
+  if let app = state?.appControl {
+    chips.append(WorkToolChip(kind: .appControl(live: appControlIsLive(app))))
   }
   return chips
 }
@@ -212,6 +212,9 @@ func workRemoteToolChips(_ reads: [WorkLaneToolsModel.RemoteRead]) -> [WorkToolC
     if var chip = macDesktopToolChip(read.macDesktop) {
       chip.remote = read.remote
       chips.append(chip)
+    }
+    if let app = read.appControl {
+      chips.append(WorkToolChip(kind: .appControl(live: appControlIsLive(app)), remote: read.remote))
     }
   }
   return chips
@@ -375,6 +378,8 @@ final class WorkLaneToolsModel: ObservableObject {
     case toolSheet(WorkToolsSheet.Tool)
     /// Live App Control frames, when the host is streaming.
     case appControl
+    /// The browser's live picture, when the host serves one.
+    case browser
     /// A device the chat drives on another machine (`WorkToolChip.remote`).
     case remote(WorkToolChip)
   }
@@ -385,6 +390,7 @@ final class WorkLaneToolsModel: ObservableObject {
     var apple: AppleDeviceStatus?
     var android: AndroidDeviceStatus?
     var macDesktop: WorkToolsMacDesktopState?
+    var appControl: WorkToolsAppControlState?
   }
 
   @Published private(set) var chips: [WorkToolChip] = []
@@ -400,9 +406,10 @@ final class WorkLaneToolsModel: ObservableObject {
   /// The host streams App Control frames, read at the last refresh. `open`
   /// has no sync service, so the chip's target is decided from this.
   private(set) var appControlStream = false
+  private(set) var browserStream = false
   /// The last lane state the Mac answered with. A read that fails or times
   /// out keeps it, so one slow reply does not blank every chip.
-  private var lastTools: WorkToolsLaneState?
+  private(set) var lastTools: WorkToolsLaneState?
   /// The chat's work copies on other machines whose devices it drives.
   private var remoteDevices: [WorkRemoteWorkDevice] = []
   /// The last read of each of those, by namespaced lane id: the seed of a
@@ -434,7 +441,7 @@ final class WorkLaneToolsModel: ObservableObject {
     case .simulator: presented = .appleDevice
     case .android: presented = .androidDevice
     case .macDesktop: presented = macDesktopStream ? .macDesktop : .toolSheet(.macDesktop)
-    case .browser: presented = .toolSheet(.browser)
+    case .browser: presented = browserStream ? .browser : .toolSheet(.browser)
     case .appControl: presented = appControlStream ? .appControl : .toolSheet(.appControl)
     }
   }
@@ -455,7 +462,8 @@ final class WorkLaneToolsModel: ObservableObject {
     case .simulator: return .simulator(read?.apple)
     case .android: return .android(read?.android)
     case .macDesktop: return .macDesktop(read?.macDesktop)
-    case .browser, .appControl: return nil
+    case .appControl: return .appControl(read?.appControl)
+    case .browser: return nil
     }
   }
 
@@ -474,9 +482,14 @@ final class WorkLaneToolsModel: ObservableObject {
     guard !trimmed.isEmpty else { return }
     await refresh(laneId: trimmed, syncService: syncService)
     while !Task.isCancelled {
-      let interval: Duration = (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
-        ? .seconds(25)
-        : Self.refreshInterval
+      // Opened with the computer away: ask soon after it connects, not up to
+      // a whole interval later.
+      let awaitsLink = lastTools == nil && !syncService.canSendLiveRequests()
+      let interval: Duration = awaitsLink
+        ? .seconds(2)
+        : (syncService.isCellularOrExpensivePath || syncService.prefersReducedSyncLoad)
+          ? .seconds(25)
+          : Self.refreshInterval
       try? await Task.sleep(for: interval)
       guard !Task.isCancelled else { return }
       guard !paused else { continue }
@@ -509,15 +522,19 @@ final class WorkLaneToolsModel: ObservableObject {
     if !Task.isCancelled {
       let tools = workToolsStateAfterRead(fetched: fetched, previous: lastTools, supported: readTools)
       lastTools = tools
-      appleStatus = apple
-      androidStatus = android
+      // As with the lane's state: a read that failed keeps the last answer.
+      let shownApple = readApple ? apple ?? appleStatus : nil
+      let shownAndroid = readAndroid ? android ?? androidStatus : nil
+      appleStatus = shownApple
+      androidStatus = shownAndroid
       macDesktopState = tools?.macDesktop
       appControlState = tools?.appControl
-      appControlStream = syncService.supportsAppControlStream
+      appControlStream = syncService.supportsAppControlStream(laneId: laneId)
+      browserStream = syncService.supportsWorkToolsBrowserTabFrame(laneId: laneId)
       localChips = workToolChips(
         state: tools,
-        appleDevice: apple,
-        android: android,
+        appleDevice: shownApple,
+        android: shownAndroid,
         canOpenDevServers: syncService.canOpenWorkToolsBrowserTab(laneId: laneId)
       )
       publishChips()
@@ -578,20 +595,23 @@ final class WorkLaneToolsModel: ObservableObject {
     // The screen opens only on the live stage, so it needs the stream there.
     let readDesktop = device.desktop && syncService.supportsWorkToolsState(laneId: laneId)
       && syncService.supportsMacDesktopStream(laneId: laneId)
+    let readApp = device.appControl && syncService.supportsWorkToolsState(laneId: laneId)
+      && syncService.supportsAppControlStream(laneId: laneId)
     async let apple: AppleDeviceStatus? = readApple
       ? await boundedRemoteRead({ try? await syncService.fetchAppleDeviceStatus(laneId: laneId) })
       : nil
     async let android: AndroidDeviceStatus? = readAndroid
       ? await boundedRemoteRead({ try? await syncService.fetchAndroidDeviceStatus(laneId: laneId) })
       : nil
-    async let desktop: WorkToolsMacDesktopState? = readDesktop
-      ? await boundedRemoteRead({ (try? await syncService.fetchWorkToolsLaneState(laneId: laneId))?.macDesktop })
+    async let tools: WorkToolsLaneState? = (readDesktop || readApp)
+      ? await boundedRemoteRead({ try? await syncService.fetchWorkToolsLaneState(laneId: laneId) })
       : nil
     var read = RemoteRead(remote: WorkToolChipRemote(laneId: laneId, machineName: device.machineName))
-    let (appleRead, androidRead, desktopRead) = await (apple, android, desktop)
+    let (appleRead, androidRead, toolsRead) = await (apple, android, tools)
     if readApple { read.apple = appleRead ?? previous?.apple }
     if readAndroid { read.android = androidRead ?? previous?.android }
-    if readDesktop { read.macDesktop = desktopRead ?? previous?.macDesktop }
+    if readDesktop { read.macDesktop = toolsRead?.macDesktop ?? previous?.macDesktop }
+    if readApp { read.appControl = toolsRead == nil ? previous?.appControl : toolsRead?.appControl }
     return read
   }
 
@@ -614,6 +634,8 @@ final class WorkLaneToolsModel: ObservableObject {
     appControlState = state?.appControl
     // The fixture's app streams from a drawn stand-in, as a streaming host's would.
     appControlStream = state?.appControl != nil
+    lastTools = state
+    browserStream = state?.browser != nil
     localChips = workToolChips(state: state, appleDevice: appleStatus, android: androidStatus)
     publishChips()
   }
@@ -729,6 +751,8 @@ struct WorkLaneToolsPresenter: ViewModifier {
           appControl: model.appControlState,
           appControlStream: model.appControlStream,
           macDesktopStream: syncService.supportsMacDesktopStream(laneId: laneId),
+          laneState: model.lastTools,
+          browserStream: model.browserStream,
           androidStatus: model.androidStatus
         )
         #if DEBUG
@@ -737,6 +761,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
         if preview != nil {
           seed.macDesktopStream = true
           seed.appControlStream = true
+          seed.browserStream = true
         }
         #endif
         duoPane?.setToolSeed(seed, chipCount: allChips.count)
@@ -777,6 +802,7 @@ struct WorkLaneToolsPresenter: ViewModifier {
         case .androidDevice: seed = .android(model.androidStatus)
         case .macDesktop: seed = .macDesktop(model.macDesktopState)
         case .appControl: seed = .appControl(model.appControlState)
+        case .browser: seed = .browser(model.lastTools)
         case .toolSheet, .remote, nil: return
         }
         model.presented = nil
@@ -845,7 +871,7 @@ struct WorkLaneToolChipView: View {
     switch chip.kind {
     case .simulator: return true
     case .macDesktop(let streamLive, _): return streamLive
-    case .appControl(_, let live): return live
+    case .appControl(let live): return live
     case .android(_, let live): return live
     case .browser: return false
     }
@@ -883,7 +909,7 @@ func workToolChipAccessibilityText(_ chip: WorkToolChip) -> String {
     return agentUsing
       ? "\(base). An agent is using the browser. Tap for details."
       : "\(base). Tap for details."
-  case .appControl(_, let live):
+  case .appControl(let live):
     return live
       ? "\(chip.label) on your computer, live. Tap to watch."
       : "\(chip.label) on your computer. Tap for details."

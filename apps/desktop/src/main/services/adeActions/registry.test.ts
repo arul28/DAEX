@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import type { LaneSummary } from "../../../shared/types";
 import {
   ADE_ACTION_ALLOWLIST,
+  buildCloudChatApprovals,
   createAutomationAdeActionLookup,
   getAdeActionInputContract,
   getAdeActionDomainServices,
@@ -13,6 +14,7 @@ import {
   isAllowedAdeAction,
   listAllowedAdeActionNames,
   scopeAccountStatusForRole,
+  setCloudCardChatLocator,
 } from "./registry";
 import { runGit } from "../git/git";
 import { createAccountSettingsStore } from "../../../../../ade-cli/src/services/account/accountSettingsStore";
@@ -64,6 +66,15 @@ describe("the automation action lookup", () => {
  * up next to do not, and live in `actionPolicy.test.ts`.
  */
 describe("runtime domain services behind the allowlist", () => {
+  it("documents every public device action and checks install arguments before dispatch", () => {
+    for (const domain of ["ios_simulator", "android_emulator"] as const) {
+      for (const action of ADE_ACTION_ALLOWLIST[domain] ?? []) {
+        expect(getAdeActionInputContract(domain, action)?.input, `${domain}.${action}`).toBeTruthy();
+      }
+      expect(getAdeActionInputContract(domain, "installApp")?.publicKeys).toBeDefined();
+    }
+  });
+
 
   it("never lets an action read or write ADE MCP's own account rows", () => {
     // Its vault rows hold the connections' token hashes and the account
@@ -456,6 +467,41 @@ describe("runtime session actions", () => {
     expect(unsettleSession).toHaveBeenCalledWith("session-1");
   });
 
+  it("holds a chat's status reports to that chat, and lets it settle its own agent's question", () => {
+    const written: string[] = [];
+    const wrote = (value: string | { sessionId: string }) => {
+      written.push(typeof value === "string" ? value : value.sessionId);
+      return true;
+    };
+    const services = getAdeActionDomainServices({
+      sessionService: {
+        get: (id: string) => ({ id, laneId: "lane-1", toolType: "codex", ...(id === "my-terminal" ? { chatSessionId: "me" } : {}) }),
+        requestAttention: wrote, setStatusNote: wrote, setSessionActivity: wrote,
+      },
+      agentChatService: {
+        isSideChat: () => false,
+        getChatParentSessionId: (id: string) => (id === "my-agent" ? "me" : null),
+        clearAsk: wrote, postLeadUserUpdate: wrote, markLeadTurnSilent: wrote,
+      },
+    } as unknown as Parameters<typeof getAdeActionDomainServices>[0]);
+    const report = (action: string, sessionId: string) => {
+      const [domain, name] = action.split(".") as ["chat" | "session", string];
+      return (services[domain] as Record<string, (args: unknown) => unknown>)[name]!({
+        sessionId, callerSessionId: "me", note: "x", message: "x", text: "x", value: "testing", alertParent: action.endsWith("Note"),
+      });
+    };
+
+    for (const action of ["session.requestSessionAttention", "session.setSessionStatusNote", "session.setSessionActivity", "chat.leadUpdate", "chat.leadSilent", "chat.clearAsk"]) {
+      expect(() => report(action, "other"), action).toThrow(/only report on itself/);
+    }
+    expect(() => report("chat.leadUpdate", "my-agent")).toThrow(/only report on itself/);
+    expect(written).toEqual([]);
+    report("chat.clearAsk", "my-agent");
+    report("session.setSessionActivity", "my-terminal");
+    report("chat.leadSilent", "me");
+    expect(written).toEqual(["my-agent", "my-terminal", "me"]);
+  });
+
   it("does not pretend a native CLI prompt was dismissed while its process is still blocked", async () => {
     const settleSession = vi.fn(() => true);
     const setSessionRuntimeState = vi.fn(() => true);
@@ -704,12 +750,8 @@ function makeLane(overrides: Partial<LaneSummary> & Pick<LaneSummary, "id" | "na
 describe("runtime lane snapshot actions", () => {
   it("runs lane delete with env teardown and port release in the runtime action domain", async () => {
     const lane = makeLane({ id: "lane-delete", name: "Delete me" });
-    // `buildLaneEnvTeardown` builds a closure whenever the lane resolves an
-    // env-init config at all; this one has a compose stack to bring down.
-    const envInitConfig = {
-      dependencies: ["npm install"],
-      docker: { composePath: "docker-compose.yml" },
-    };
+    // Set up from a lane template alone: no env-init config names its steps, and
+    // the delete must still stop a setup that runs.
     const cleanupLaneEnvironment = vi.fn(async () => undefined);
     const release = vi.fn();
     const deleteLane = vi.fn(async (_args, opts?: { teardownEnv?: () => Promise<void> }) => {
@@ -727,7 +769,7 @@ describe("runtime lane snapshot actions", () => {
         })),
       },
       laneEnvironmentService: {
-        resolveEnvInitConfig: vi.fn(() => envInitConfig),
+        resolveEnvInitConfig: vi.fn(() => undefined),
         cleanupLaneEnvironment,
       },
       portAllocationService: {
@@ -755,7 +797,7 @@ describe("runtime lane snapshot actions", () => {
       { laneId: lane.id, force: true, deleteBranch: false },
       { teardownEnv: expect.any(Function) },
     );
-    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, envInitConfig);
+    expect(cleanupLaneEnvironment).toHaveBeenCalledWith(lane, undefined);
     expect(release).toHaveBeenCalledWith(lane.id);
   });
 
@@ -1093,5 +1135,100 @@ describe("getTurnFileDiffFromGit", () => {
     });
 
     expect(diff.modified.exists).toBe(false);
+  });
+});
+
+describe("buildCloudChatApprovals Workstream Group planning", () => {
+  const dirs: string[] = [];
+
+  const makeGitDir = async (originUrl: string | null): Promise<string> => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-wg-"));
+    dirs.push(cwd);
+    if (originUrl) {
+      await runGit(["init", "--initial-branch=main"], { cwd, timeoutMs: 20_000 });
+      await runGit(["remote", "add", "origin", originUrl], { cwd, timeoutMs: 20_000 });
+    }
+    return cwd;
+  };
+
+  afterAll(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("matches same-repo callers, rejects different-repo and non-git personal roots, and skips unknown chats", async () => {
+    const repoA = await makeGitDir("git@github.com:acme/widgets.git");
+    const repoB = await makeGitDir("https://github.com/acme/other.git");
+    const nonGitRoot = await makeGitDir(null);
+    const group = { id: "grp_widgets", name: "Widgets", icon: "layers" as const };
+    const rows = new Map<string, { id: string; workGroup?: typeof group | null }>([
+      ["chat_same", { id: "chat_same", workGroup: null }],
+    ]);
+    const setCalls: Array<{ id: string; group: unknown }> = [];
+    const makeApprovals = (holderRoot: string, runtimeRoot: string) =>
+      buildCloudChatApprovals({
+        logger: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+        projectRoot: runtimeRoot,
+        projectId: runtimeRoot === holderRoot ? "proj_same" : "proj_other",
+        agentChatService: {
+          requestChatInput: async () => ({ decision: "accept", answers: {} }),
+          permissionLevelOf: (id: string) => (id === "chat_same" ? "full-auto" : null),
+          planWorkGroupForRemoteChild: (id: string) => (rows.has(id) ? { group, createdForParent: true } : null),
+        },
+        sessionService: {
+          get: (id: string) => rows.get(id) ?? null,
+          setWorkGroup: (id: string, next: typeof group | null) => {
+            setCalls.push({ id, group: next });
+            const row = rows.get(id);
+            if (row) row.workGroup = next;
+          },
+          isManuallyUngrouped: () => false,
+        },
+      } as never)!;
+
+    // Same repo (SSH origin on disk vs HTTPS origin on launch) plans the group.
+    const sameRepo = makeApprovals(repoA, repoA);
+    expect(await sameRepo.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toEqual({ group, createdForParent: true });
+
+    // Different repo is refused.
+    const diffRepo = makeApprovals(repoB, repoB);
+    expect(await diffRepo.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toBeNull();
+
+    // A runtime with no repository of its own (personal chats, a plain folder) is refused too, also for its own chat.
+    const nonGitRuntime = makeApprovals(nonGitRoot, nonGitRoot);
+    expect(await nonGitRuntime.planWorkGroup!("chat_same", { originUrl: "https://github.com/acme/widgets.git" }))
+      .toBeNull();
+
+    // Non-git folder (e.g. personal chat state root located across scopes) is refused when launching a repo.
+    const clearLocator = setCloudCardChatLocator(async (id) => (id === "chat_personal"
+      ? {
+          chat: {
+            requestChatInput: async () => ({ decision: "accept", answers: {} }),
+            permissionLevelOf: () => "full-auto",
+            planWorkGroupForRemoteChild: () => ({ group, createdForParent: true }),
+          } as never,
+          sessions: { get: () => ({ workGroup: null }), setWorkGroup: () => {} },
+          projectRoot: nonGitRoot,
+          projectId: "proj_personal",
+        }
+      : null));
+    try {
+      expect(await sameRepo.planWorkGroup!("chat_personal", { originUrl: "https://github.com/acme/widgets.git" }))
+        .toBeNull();
+      expect(await sameRepo.planWorkGroup!("chat_unknown", { originUrl: "https://github.com/acme/widgets.git" }))
+        .toBeNull();
+    } finally {
+      clearLocator();
+    }
+    // Unknown chat never writes via setParentWorkGroup; real chat writes once and respects existing group.
+    await sameRepo.setParentWorkGroup!("chat_missing", group);
+    expect(setCalls).toEqual([]);
+    await sameRepo.setParentWorkGroup!("chat_same", group);
+    expect(setCalls).toEqual([{ id: "chat_same", group }]);
+    await sameRepo.setParentWorkGroup!("chat_same", { id: "grp_other", name: "Other" });
+    expect(setCalls).toHaveLength(1);
   });
 });

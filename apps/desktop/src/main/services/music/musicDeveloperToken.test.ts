@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createAppleMusicApi } from "./appleMusicApi";
 import { createDeveloperTokenProvider, MusicTokenUnavailableError } from "./musicDeveloperToken";
 
 /**
@@ -108,5 +109,56 @@ describe("music developer token provider", () => {
     expect(JSON.parse(Buffer.from(header!, "base64url").toString())).toEqual({ alg: "ES256", kid: "ABCDE12345" });
     expect(JSON.parse(Buffer.from(claims!, "base64url").toString())).toMatchObject({ iss: "VQ372F39G6", iat: NOW / 1000 });
     expect(crypto.verify("sha256", Buffer.from(`${header}.${claims}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signature!, "base64url"))).toBe(true);
+  });
+});
+
+/**
+ * A rejected call deletes the saved Apple Music sign-in, so it must happen only
+ * when that sign-in is what Apple refused, not DAEX's own developer token or a
+ * missing subscription.
+ */
+describe("when Apple refuses a library call", () => {
+  it.each([
+    { why: "DAEX's developer token is bad", library: 401, test: 401, storefront: 401, dropped: false },
+    { why: "the sign-in is gone and the developer token is fine", library: 401, test: 200, storefront: 401, dropped: true },
+    { why: "the sign-in expired", library: 403, test: 200, storefront: 403, dropped: true },
+    { why: "there is no subscription", library: 403, test: 200, storefront: 200, dropped: false },
+  ])("$why: sign-in dropped = $dropped", async ({ library, test, storefront, dropped }) => {
+    const onUserTokenRejected = vi.fn();
+    const api = createAppleMusicApi({
+      developerToken: async () => "developer",
+      userToken: () => "user",
+      onUserTokenRejected,
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = String(input);
+        const status = url.includes("/v1/test") ? test : url.includes("/v1/me/storefront") ? storefront : library;
+        return new Response("{}", { status });
+      }) as typeof fetch,
+    });
+    await expect(api.library({ kind: "songs" })).rejects.toThrow();
+    expect(onUserTokenRejected).toHaveBeenCalledTimes(dropped ? 1 : 0);
+  });
+
+  it("sends calls that were refused together again with the one new developer token", async () => {
+    const onUserTokenRejected = vi.fn();
+    let token = "old";
+    let firstIsDone = () => {};
+    const firstDone = new Promise<void>((resolve) => (firstIsDone = resolve));
+    const refresh = vi.fn(async () => (token = "new"));
+    const api = createAppleMusicApi({
+      developerToken: async (options) => (options?.forceRefresh ? refresh() : token),
+      userToken: () => "user",
+      onUserTokenRejected,
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const sentWith = new Headers(init?.headers).get("authorization");
+        // The second refusal lands after the first call already got its answer with the new token.
+        if (sentWith === "Bearer new") firstIsDone();
+        else if (String(input).includes("/tracks")) await firstDone;
+        return new Response(JSON.stringify({ data: [] }), { status: sentWith === "Bearer new" ? 200 : 401 });
+      }) as typeof fetch,
+    });
+    await expect(api.recent()).resolves.toEqual({ containers: [], tracks: [] });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(onUserTokenRejected).not.toHaveBeenCalled();
   });
 });

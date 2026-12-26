@@ -26,13 +26,19 @@ export function ensureLinearPrReference(
 ): string {
   const reference = buildLinearPrReference(issue, closeOnMerge);
   const identifier = escapeRegExp(issue.identifier);
-  const supportedLineRe = new RegExp(`^(?:Refs|Fixes)\\s+${identifier}\\s*$`, "im");
-  if (supportedLineRe.test(body)) {
-    return options.preserveExisting === false
-      ? body.replace(supportedLineRe, reference)
-      : body;
+  const closingLineRe = new RegExp(`^(?:Fixes|Closes)\\s+${identifier}[ \\t]*$`, "gim");
+  const refsLineRe = new RegExp(`^Refs\\s+${identifier}[ \\t]*$`, "gim");
+  const matchedClosing = closingLineRe.test(body);
+  closingLineRe.lastIndex = 0;
+  const matchedRefs = !matchedClosing && refsLineRe.test(body);
+  refsLineRe.lastIndex = 0;
+  if (matchedClosing || matchedRefs) {
+    if (options.preserveExisting !== false || matchedClosing === closeOnMerge) {
+      return body;
+    }
+    return body.replace(matchedClosing ? closingLineRe : refsLineRe, reference);
   }
-  const knownMagicRe = new RegExp(`\\b(?:Refs|Fixes)\\s+${identifier}\\b`, "i");
+  const knownMagicRe = new RegExp(`\\b(?:Refs|Fixes|Closes)\\s+${identifier}\\b`, "i");
   if (knownMagicRe.test(body)) return body;
   const trimmed = body.trimStart();
   return trimmed.length ? `${reference}\n\n${trimmed}` : `${reference}\n`;

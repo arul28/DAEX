@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { providerSupportsCrossMachineHandoffFork } from "../../../shared/types/chat";
 import type {
@@ -19,15 +20,24 @@ export const CROSS_MACHINE_FORK_TRANSCRIPT_MAX_BASE64 = 5 * 1024 * 1024;
 export const CROSS_MACHINE_FORK_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
 export const CROSS_MACHINE_FORK_BRIEF_STUB = "Fork handoff — full conversation history transported.";
 
-export function gzipToBase64(content: Buffer | string): {
+const gzip = promisify(zlib.gzip);
+const gunzip = promisify<zlib.InputType, zlib.ZlibOptions, Buffer>(zlib.gunzip);
+
+/** Packed on zlib's own threads: in one go, a 16 MiB chat held the event loop for about 200 ms. */
+export async function gzipToBase64(content: Buffer | string): Promise<{
   contentBase64Gzip: string;
   uncompressedBytes: number;
-} {
+}> {
   const buffer = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
   return {
-    contentBase64Gzip: zlib.gzipSync(buffer).toString("base64"),
+    contentBase64Gzip: (await gzip(buffer)).toString("base64"),
     uncompressedBytes: buffer.length,
   };
+}
+
+/** `gunzipFromBase64` on zlib's own threads. */
+export async function gunzipFromBase64Async(contentBase64Gzip: string, maxBytes: number): Promise<Buffer> {
+  return await gunzip(Buffer.from(contentBase64Gzip, "base64"), { maxOutputLength: maxBytes });
 }
 
 export function gunzipFromBase64(contentBase64Gzip: string, maxBytes?: number): Buffer {

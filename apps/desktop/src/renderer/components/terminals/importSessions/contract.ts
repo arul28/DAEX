@@ -71,6 +71,9 @@ export type ExternalSessionsApi = {
 };
 
 /** A connected computer that can own the external sessions being browsed. */
+/** Whose session an import made: all the Work view reads from its source. */
+export type ImportedSessionOwner = Pick<ExternalSessionSource, "binding">;
+
 export type ExternalSessionSource = {
   machineId: string;
   machineName: string;

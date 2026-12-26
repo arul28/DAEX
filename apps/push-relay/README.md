@@ -23,6 +23,9 @@ ingress). It uses one D1 database, one service binding
 - A machine claims an unguessable `machineKey` (32–64 hex characters) with
   `POST /machines/:machineKey/claim { secret }`. The first writer wins. A
   claim again with the same secret is idempotent.
+- `POST /machines/:machineKey/leave` has no signature. A phone unpaired from a
+  computer that is off has nobody to sign for it, so its APNs token is the
+  proof, and it can only delete that phone's own registration.
 - Every other machine call is HMAC-signed with that secret:
   - `x-ade-push-timestamp`: unix seconds (±5 min skew).
   - `x-ade-push-signature`:
@@ -76,10 +79,11 @@ None of these routes returns a secret value.
 | POST | `/machines/:key/claim` | Claim a machine key with a relay secret. |
 | PUT, DELETE | `/machines/:key/devices/:deviceId` | Upsert or remove a device registration (`apnsToken`, `pushToStartToken`, `bundleId`, `apsEnvironment`, `platform`, `deviceName`). An omitted `pushToStartToken` stays; `clearPushToStartToken: true` removes it. |
 | GET | `/machines/:key/devices` | List registrations (diagnostics). |
+| POST | `/machines/:key/leave` | A phone takes itself off this machine's alerts (`{ apnsToken }`, no signature). The answer is the same when nothing matched. |
 | POST | `/machines/:key/live-activity-tokens` | Upsert or remove one activity's update token (an empty token removes it). |
 | POST | `/machines/:key/publish` | Publish alert `notifications` and `liveActivity` events. |
 | POST | `/machines/:key/attention` | Publish the machine's Activity items (HMAC and Clerk bearer). |
-| GET | `/attention/account/snapshot?since=<revision>` | Read account Activity changes. |
+| GET | `/attention/account/snapshot?since=<revision>` | Read account Activity changes, in pages of 512, oldest first. Live items do not wait for old removal marks: `revision` stops at the last mark sent, and the next read repeats the newer items. |
 | POST | `/attention/account/ack` | Mark items seen or dismissed on every device. |
 | POST | `/attention/account/presence` | Report foreground presence, for desktop-first alerts. |
 | POST | `/attention/account/notify` | Send a custom push (`ade notify`): `title` (≤ 64), `body` (≤ 160), `deepLink` (`ade://` only), `machineKey`. 60 per account per hour, then `429` with `retryAfterSeconds`. |
@@ -267,7 +271,7 @@ Cloudflare has no hard billing cap, so the Worker keeps its own. Change these
 
 | Var | Default | Limit |
 |---|---|---|
-| `DAILY_REQUEST_BUDGET` | `750000` | Requests per UTC day. Over it, every request gets `429` until midnight UTC. An isolate reserves the budget in blocks of 50 with one D1 upsert. A month at the cap costs about $7. |
+| `DAILY_REQUEST_BUDGET` | `1500000` | Requests per UTC day. Over it, every request gets `429` until midnight UTC. An isolate reserves the budget in blocks of 50 with one D1 upsert. A whole month at the cap costs about $70: requests, CPU and D1 rows written. |
 | `IP_RATE_LIMIT_PER_MIN` | `120` | Requests per client IP per 60 s, per isolate, in memory. |
 | `CLAIM_RATE_LIMIT_PER_MIN` | `10` | Requests per IP to `/claim`, in D1 (`rate_counters`). |
 
@@ -286,7 +290,7 @@ Logs are single-line JSON in Workers Logs (**ade-push-relay** → Logs) and in
 - `cloudflare_transient` (the D1 outage kind).
 
 D1 has short outages. The relay retries every read statement through them
-(three tries, about 1 s, `src/cloudflareTransient.ts`), and the few writes
+(three tries, about 1 s, `apps/worker-common/src/cloudflareTransient.ts`), and the few writes
 that are safe twice. A request that still fails gets `503` with
 `Retry-After: 5`, not Sentry.
 
@@ -398,8 +402,9 @@ snapshot for each issuer.
 | `src/accountVault.ts` | The account vault, `vault/item`, `vault/keys` and the Linear lease publish. |
 | `src/passwords.ts` | Passwords items, the wrapped key and key releases. |
 | `src/apns.ts`, `liveActivity.ts` | APNs sends and the account Live Activity. |
-| `src/spendGuards.ts`, `cloudflareTransient.ts` | Spend limits and D1 retries. |
-| `src/sentry.ts`, `sentryScrub.ts`, `posthogLogs.ts` | Error reports and logs, scrubbed. |
+| `src/spendGuards.ts` | Spend limits. |
+| `src/sentry.ts` | This Worker's Sentry name and sampling. |
+| `apps/worker-common/src/` | Shared by the Workers: D1 retries, Sentry options and scrubbing, logs, hashing. |
 | `test/relay.test.ts` | The browser gate table, among others. |
 | `test/accountVault.test.ts` | Vault reads, revisions and the Linear lease publish. |
 

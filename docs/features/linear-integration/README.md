@@ -17,10 +17,21 @@ the CTO does not own):
   `LinearOAuthClientSource`.
 - `linearCredentialService.ts` — the project's encrypted connection,
   `ensureFreshToken()`.
-- `linearAccountSync.ts`, `../account/rotatingCredentialOwner.ts`
+- `linearAccountSync.ts`, `../account/owedRemoval.ts`, `linearHomeFile.ts`, `../account/rotatingCredentialOwner.ts`
   (`decideRotatingRenewal`) — the vault item and "one owner renews".
-- `linearOAuthService.ts` (loopback on port 19836, and worker bounce),
-  `linearOAuthRefreshLock.ts`, `linearTokenRefresh.ts`.
+- `linearOAuthService.ts` (loopback on port 19836 for the desktop app, worker
+  bounce for the phone and DAEX Web), `linearOAuthRefreshLock.ts`,
+  `linearTokenRefresh.ts`.
+- `shared/linearWebSignIn.ts`, `renderer/webclient/adapter/linearSignIn.ts`,
+  `renderer/webclient/linearReturn/` — DAEX Web's browser sign-in.
+- `../remoteRuntime/remoteSignIns.ts` — the desktop app's browser sign-in for a
+  project on another computer.
+- `../integrations/accountProjectConnections.ts` — Linear, the Linear agent, the
+  links on GitHub and Jira with no computer that has the project on.
+- `linearTokenRefresher.ts` — when to renew, and what a refusal means;
+  `linearUnsavedChange.ts` — the change that the store refused, which stays in
+  use and is saved again later. The desktop and the brain use both over their
+  own store.
 - `linearClient.ts`, `linearClientShared.ts`, `linearQuickView.ts`,
   `linearIssueSearch.ts`, `linearInbox.ts`, `linearIssueTracker.ts`,
   `issueTracker.ts`, `linearGraphQLInput.ts` — the GraphQL client.
@@ -49,8 +60,9 @@ Renderer and iOS: `renderer/components/app/LinearQuickViewButton.tsx`,
 toolbar, virtual rows, document reader, PR chips and the DAEX status column
 `adeStatus.tsx`/`adeStatusIndex.ts`), `LinearPaneHeader.tsx`,
 `LinearPaneModal.tsx`, `LinearIssueSelectModal.tsx`,
-`LinearIssueResolveModals.tsx`, `IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
-`launchedLanesHighlight.ts`; `settings/LinearSection.tsx`;
+`IssueLaunchHost.tsx`; `renderer/lib/linearBatchLaunch.ts`,
+`launchedLanesHighlight.ts`; `settings/LinearSection.tsx`,
+`settings/integrations/linearSignIn.ts` (`useLinearSignIn`);
 `lanes/LinearIssueBadge.tsx`; iOS `apps/ios/ADE/Views/Linear/`
 (`LinearPaneSheet`, list, `LinearIssueGrouping`, `LinearIssueListMenus`,
 detail, launch, `LinearConnectionScreen`,
@@ -62,7 +74,16 @@ Shared and CLI: `shared/linearMagicWords.ts` (`Refs`/`Fixes`),
 
 ## Gotchas
 
-- **Desktop OAuth needs port 19836**; the loopback flow does not pick another.
+- **Desktop OAuth needs port 19836** on the computer whose browser opens, and on
+  the project's computer; the loopback flow does not pick another. For a project
+  on another computer, the desktop app listens on this computer and forwards the
+  [one callback](../remote-runtime/README.md#provider-sign-ins-on-another-machine).
+  The verifier and the token stay on the project's computer. DAEX
+  Web has no listener and uses the worker bounce
+  ([Connecting from DAEX Web](#connecting-from-daex-web)).
+- **End a sign-in with `cto.cancelLinearOAuth`**, for the person's own sign-in
+  and for an agent install. Cancel, timeout and error all call it, so a late
+  approval saves nothing. A token that is already being saved is not cancelled.
 - **Never exchange a refresh token outside the owner rule.**
 - **`clientId` is written only when proven** (a sign-in or refresh with that
   client succeeded); never fill it from the configured client.
@@ -71,7 +92,8 @@ Shared and CLI: `shared/linearMagicWords.ts` (`Refs`/`Fixes`),
 - **Writes need a computer; reads may not.** With no computer answering, panes
   read through the fixed `CLOUD_LINEAR_OPS`; every write goes to a machine that
   holds the project, by its pin. A new write must not fall back to the account
-  route.
+  route. The connection itself is the one exception
+  ([Connect and disconnect](#connect-and-disconnect)).
 - **CRR strips non-PK uniqueness**: no `ON CONFLICT(<unique column>)` on Linear
   tables.
 
@@ -93,6 +115,13 @@ authMode, token, refreshToken, expiresAt, clientId?}`); every computer that open
 the project adopts it, DAEX Cloud included. A project with no remote keeps it on
 that computer. Environment tokens (`LINEAR_API_KEY`, …) are never published.
 
+The newest change wins, a disconnect included (`../account/sharedConnection.ts`,
+which Jira uses too). A connection made here is compared by the account's own
+time once a sync saw it there. DAEX runs that sync right after a sign-in and a
+disconnect, because this computer's clock can be hours wrong. A connection made
+for one DAEX account keeps working on that computer when another account signs in,
+and never goes to that other account.
+
 ### One owner renews
 
 A refresh token works once, so the vault item's `refreshOwner` names the one
@@ -100,18 +129,100 @@ machine that renews: the owner renews early and publishes; others only read; a
 token expired over 10 minutes with nothing new lets another computer claim the
 item, wait 30 s, then renew. On one machine the app and the brain share a device
 id and a file lock. `invalid_grant` clears the connection; other failures keep
-it.
+it. Only the computer that made the connection then also removes it from the
+account: a refused copy can be an old turn, so it goes from this computer alone,
+and the same turn is not adopted again.
+
+A connection that the account shares never renews while nobody can say who owns
+it: the DAEX session expired, or the vault does not answer or has an item that
+this computer can't read. It waits for the next sign-in to DAEX. When the vault's
+list has no item, a connection made here first asks for a sync: only after a
+`ready` answer that still shows none does it renew, and the account then gets the
+new turn. That is a copy from the account (credential provenance `account`), and
+also a connection made here from the moment the account took it (provenance entry
+`linear.sharedWith.v1`, an account id only). A connection that no account has
+renews on its own; so does one made here after a DAEX sign-out, or after the
+account gave it up, or with another account.
+
+### A disconnect stays done
+
+`linearAccountSync.disconnect` ends the connection here and removes it from the
+account at every proved address of the repository. Until a sync saw that the
+account has all of it (a DAEX sign-out deletes a removal that only waits for its
+upload), `account/owedRemoval.ts` keeps one `linear-owed-removal.<hash>.json` for each
+account (account id, addresses, time; never a token) in the project's folder in
+DAEX's own home, so it survives a restart while the project's drive is away. Each
+later try names the revision that it saw, and gives up when an item is newer than
+the disconnect. Nobody renews the connection meanwhile, because a new turn would
+look like a new sign-in. A sign-in to Linear made here before the account took the
+removal replaces the old connection. `linear-sign-in.<desktop|brain>.json`
+(account id and time) keeps it waiting over a restart until every address took it.
+`linear-done-removal.json` (account id only) says that the removal in the account is
+this computer's own, until the account has a connection again: the relay gives that
+removal its own time, which can be later than the sign-in after it. `linear-disconnect.<desktop|brain>.json` (time only) records a disconnect that
+the store itself did not take, so the connection ends when the drive is back,
+also when it was made on this computer. When another process completes that
+disconnect, the record is gone, and what the store has then stays. A renewed turn replaces only the turn
+before it (`writeRenewed`), so a sign-in or a disconnect that came during the
+exchange stays. While the account can't be read, the removal waits for that same
+account; after a DAEX sign-out, a disconnect stays on this computer.
+
+A DAEX sign-out ends a renewal that is still running when the connection, or its
+refresh token, came from the account, also while the project's drive is away. The
+renewal of a connection made here goes on, because Linear has already spent its
+old refresh token.
 
 ### Connecting and managing from mobile
 
 The phone works through its paired computer with the optional
 `cto.startLinearMobileOAuth`, `cto.completeLinearMobileOAuth`,
-`cto.setLinearToken` and `cto.clearLinearToken` (the last two are not
-viewer-allowed). Worker-bounce OAuth: the computer makes the PKCE session with the
+`cto.setLinearToken` and `cto.clearLinearToken`. No paired device may send a pasted
+token (`setLinearToken`); the person's own phone or browser may disconnect
+(`controllerAllowed`). Worker-bounce OAuth: the computer makes the PKCE session with the
 webhook relay's `/linear/oauth/callback` as redirect; the phone opens it in an
 `ASWebAuthenticationSession`, the relay forwards the code to
 `daex://linear-oauth`, and the computer exchanges and stores it. Verifier and
 token never leave the computer.
+
+### Connecting from DAEX Web
+
+"Sign in with Linear" in Settings and in a chat's connect card, while a computer
+with the project is online. It is the phone's worker bounce, with the same
+redirect address on file with Linear:
+
+1. The click opens an empty tab, then `cto.startLinearWebOAuth({ returnOrigin })`
+   makes the PKCE session on that computer. The computer puts a mark in front of
+   the `state` (`web-ade.<uuid>`, `web-daex.<uuid>`), only for an address that
+   `shared/linearWebSignIn.ts` lists.
+2. The relay reads the mark and redirects to that listed page, `/linear-return`,
+   with the code in the `#` part, which no server gets. A state without a listed
+   mark goes to the phone app as before. The relay never takes an address from the
+   request.
+3. The page removes the code from the address bar, then offers the answer to this
+   browser's DAEX Web tabs over a `BroadcastChannel`, once a second until one takes
+   it. Only the tab that holds the same `state` takes it, so another person's
+   approval link connects nothing.
+4. That tab sends `cto.completeLinearMobileOAuth` to the computer. The computer
+   checks its own session and `state`, exchanges the code once and saves the token.
+   A repeated completion with the same `state` gives the same answer, so a client
+   that lost the answer can ask again.
+
+- Cancel, a refusal in Linear and a blocked pop-up each say so. A tab closed
+  before Linear's page opens says so too. After that, Linear's page can hide its
+  tab from DAEX, so a closed tab waits until Cancel or the 5-minute limit. A
+  reload of the DAEX tab ends the sign-in: the return page then says to start
+  again.
+- A computer with an older DAEX has no `cto.startLinearWebOAuth`; the click says
+  to update it.
+- Disconnect sends `cto.clearLinearToken` to the same computer and answers with
+  the status as it is then (a token from the environment still connects). It ends
+  the sign-ins that wait: this browser drops its own, and the computer refuses each
+  one that started before the disconnect (`getDisconnects()`), from any window,
+  phone or browser. A sign-in that waits on another computer is not ended.
+- The API key form stays off, because `cto.setLinearToken` is for the computer
+  itself. Adding the agent to a workspace has no worker bounce, so it needs the
+  desktop app.
+- Another origin than the two listed ones (a local build) gets no browser sign-in.
 
 ## With no computer
 
@@ -136,6 +247,47 @@ POST /cloud/integrations/linear/query   { origin, op, vars? }
 | `linear_needs_renewal` | 409 | Expired and only a computer can renew. |
 | `rate_limited` | 429 | Over 30 a minute. |
 | `integration_failed` | 502 | Linear failed or timed out (15 s). |
+
+### Connect and disconnect
+
+The connection is a vault item, so the desktop app changes it with no copy of the
+project (`accountProjectConnections.ts`). For a DAEX Cloud pin, the preload sends
+the calls listed in `shared/adeCloud/projectConnections.ts` to main
+(`ade.adeCloud.projectConnection`), not to a computer: the Linear and Jira
+connection, the Linear agent (add, remove, rules), the repository's links on
+GitHub, the list of Jira projects, and the project settings that the account
+keeps ([Project pages](../onboarding-and-settings/README.md#project-pages-with-no-copy-online)).
+
+- Only the app's own window has it. It is no runtime action, so no agent and no CLI
+  reaches it, and no answer has a token.
+- The project must be on the signed-in account's list, on GitHub or hosted by DAEX.
+  Each write names the account, and goes to every proved address of the repository.
+- The browser is on this computer, so the app takes Linear's callback itself. The
+  grant names the DAEX app and has no `refreshOwner`: the server, or the first
+  computer that needs it, claims it.
+- A change is complete after the upload. An older copy at an address this computer
+  did not prove stays, and the disconnect then says so.
+- The agent install is an OAuth of the workspace. Its token goes to the DAEX
+  server, not to a computer, so this computer's browser and callback are enough.
+  The model that works the issues is a choice of a computer with a copy.
+- The links use this computer's GitHub sign-in and name the repository by the
+  account's address; GitHub shows and adds them only for an admin.
+- DAEX Web has no vault: with no computer online it shows the status, dims the
+  changes and names the project's computers.
+- With no copy online, the Linear and Jira settings pages use this pin
+  (`useAccountProjectPage`).
+
+### The settings page
+
+- The page belongs to the project (`useOpenProjectKey`), not to a copy: a copy
+  that comes online or goes offline, another picked copy, or leaving the page does
+  not stop a sign-in that waits. The store in `linearSignIn.ts` holds it, with the
+  pin it started on.
+- The line at the top and the Disconnect dialog say how far the connection
+  reaches (`integrations/connectionReach.tsx`): all computers and DAEX Cloud, or
+  one computer (no Git remote, signed out, or an account that can't take it).
+- A change reads the status again, also after an error. A typed key stays after a
+  refusal and goes after a success.
 
 ### The server renews a DAEX-app grant
 

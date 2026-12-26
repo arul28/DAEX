@@ -23,11 +23,13 @@ import {
   writePersistedChatState,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
+import http from "node:http";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createDraft } from "./draftService";
 import { noteProviderModelsChanged } from "../ai/providerLoginChanged";
+import { registerComposioAppsWarm, writeComposioActiveCache } from "../composio/composioAppsCache";
 
 
 // ---------------------------------------------------------------------------
@@ -1654,6 +1656,43 @@ describe("acp chat runtime", () => {
     expect(serversPerStart).toHaveLength(starts);
   });
 
+  it("opens no apps bridge, and shows no error, for a chat that closes while its start waits for the connected apps", async () => {
+    const machineAdeHome = path.join(tmpRoot, "apps-home");
+    let appsKnown = () => {};
+    let asked = false;
+    const warm = new Promise<void>((resolve) => { appsKnown = resolve; });
+    registerComposioAppsWarm(machineAdeHome, () => { asked = true; return warm; });
+    const agent = createMockAcpAgent();
+    agent.on("session/new", respondWithSession("acp-1"));
+    agent.on("session/close", () => ({ result: {} }));
+    const pool = createAcpSessionPool();
+    acpTeardown.push(() => pool.disposeAll("test teardown"));
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => agent.child,
+      acpSessionPool: pool,
+      machineAdeHome,
+      callAppsMcp: async () => ({}),
+    });
+    acpTeardown.push(() => { void service.disposeAll(); });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "grok", model: "grok-4.6", modelId: "xai/grok-4-6" });
+    const opened = vi.spyOn(http, "createServer");
+    acpTeardown.push(() => opened.mockRestore());
+
+    const sent = service.sendMessage({ sessionId, text: "hello" }).catch(() => undefined);
+    await vi.waitFor(() => expect(asked).toBe(true));
+    await service.dispose({ sessionId });
+    writeComposioActiveCache(machineAdeHome, [{ id: "c1", toolkitSlug: "gmail", status: "active" }] as never);
+    appsKnown();
+    await sent;
+    // The start goes on in microtasks only, so one turn of the event loop is past it.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(opened).not.toHaveBeenCalled();
+    expect(events.filter(({ event }) => event.type === "error")).toEqual([]);
+  });
+
   it("promotes a staged Antigravity steer inline via dispatchSteer and restores cleanly on refusal", async () => {
     const held: Array<() => void> = [];
     const receivedPrompts: string[] = [];
@@ -1856,5 +1895,90 @@ describe("acp chat runtime", () => {
     // Must not restage or replay into a new turn after clearing Stop.
     expect(turnsDone()).toBe(1);
     expect(receivedPrompts.filter((p) => p.includes("stopped-follow-up"))).toHaveLength(1);
+  });
+
+  it("auto-approves lazy call_mcp_tool requests for own daex-cto lease only and blocks non-CTO or guarded calls", async () => {
+    const allowDeny = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ];
+    let newSessionParams: Record<string, unknown> | null = null;
+    const answers: Record<string, unknown> = {};
+    const makeAgent = (sid: string, runPrompt: (a: MockAcpAgent, s: string) => Promise<void>) => {
+      const a = createMockAcpAgent({
+        agentCapabilities: { loadSession: true, mcpCapabilities: { http: true }, _meta: { antigravity: { systemPrompt: { append: true } } } },
+      });
+      a.on("session/new", (params) => {
+        if (sid === "acp-cto-1") newSessionParams = params as Record<string, unknown>;
+        return { result: { sessionId: sid } };
+      });
+      for (const m of ["session/close", "session/set_config_option", "session/set_mode", "session/cancel"]) a.on(m, () => ({ result: {} }));
+      a.on("session/prompt", async (params) => {
+        await runPrompt(a, (params as { sessionId: string }).sessionId);
+        return { result: { stopReason: "end_turn" } };
+      });
+      return a;
+    };
+    const ask = (a: MockAcpAgent, sessionId: string, toolCallId: string, kind: string, ServerName: string, extraInput: Record<string, unknown> = {}) =>
+      a.callClient("session/request_permission", {
+        sessionId,
+        toolCall: { toolCallId, title: "call_mcp_tool", kind, rawInput: { ServerName, ToolName: "spawnChat", Arguments: {}, ...extraInput } },
+        options: allowDeny,
+      });
+    const queue = [
+      makeAgent("acp-cto-1", async (a, sid) => {
+        answers.ownCtoLazy = await ask(a, sid, "tc-cto-lazy", "execute", "daex-cto");
+        answers.thirdPartyLazy = await ask(a, sid, "tc-other-mcp", "other", "HIGGSFIELD");
+        answers.spoofedShell = await ask(a, sid, "tc-spoof-shell", "execute", "daex-cto", { CommandLine: "echo hi" });
+      }),
+      makeAgent("acp-non-cto-1", async (a, sid) => {
+        answers.nonCto = await ask(a, sid, "tc-non-cto", "other", "daex-cto");
+      }),
+    ];
+    const pool = createAcpSessionPool();
+    acpTeardown.push(() => pool.disposeAll("test teardown"));
+    const events: AgentChatEventEnvelope[] = [];
+    const harness = createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      acpSpawnOverride: () => queue.shift()!.child,
+      acpSessionPool: pool,
+    });
+    acpTeardown.push(() => { void harness.service.disposeAll(); });
+
+    const { id: sessionId } = await harness.service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", identityKey: "cto",
+    });
+    // Pin persisted ACP permission mode to "default" so `fullAccessAutoAllow` is off, isolating `isOwnCtoMcpTool`.
+    writePersistedChatState(sessionId, { ...readPersistedChatState(sessionId), acpPermissionMode: "default" });
+    await harness.service.resumeSession({ sessionId });
+
+    const ctoSend = harness.service.sendMessage({ sessionId, text: "check status" });
+    await vi.waitFor(() => expect(eventsOfType({ events }, "approval_request")).toHaveLength(1));
+    expect(answers.ownCtoLazy).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(answers.thirdPartyLazy).toBeUndefined();
+    const eagerServers = ((newSessionParams as { _meta?: { antigravity?: { eagerMcpServers?: string[] } } } | null)
+      ?._meta?.antigravity?.eagerMcpServers) ?? [];
+    expect(eagerServers).not.toContain("daex-cto");
+
+    await harness.service.respondToInput({ sessionId, itemId: eventsOfType({ events }, "approval_request")[0]!.itemId, decision: "decline" });
+    await vi.waitFor(() => expect(eventsOfType({ events }, "approval_request")).toHaveLength(2));
+    expect(answers.thirdPartyLazy).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+
+    await harness.service.respondToInput({ sessionId, itemId: eventsOfType({ events }, "approval_request")[1]!.itemId, decision: "decline" });
+    await vi.waitFor(() => expect(eventsOfType({ events }, "done")).toHaveLength(1));
+    await ctoSend;
+    expect(answers.spoofedShell).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
+
+    // Non-CTO chat (no `daex-cto` lease) must still prompt even if rawInput names `daex-cto`.
+    const { id: nonCtoId } = await harness.service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon", acpPermissionMode: "default",
+    });
+    const nonCtoSend = harness.service.sendMessage({ sessionId: nonCtoId, text: "try spoofed cto" });
+    await vi.waitFor(() => expect(eventsOfType({ events }, "approval_request")).toHaveLength(3));
+    expect(answers.nonCto).toBeUndefined();
+    await harness.service.respondToInput({ sessionId: nonCtoId, itemId: eventsOfType({ events }, "approval_request")[2]!.itemId, decision: "decline" });
+    await vi.waitFor(() => expect(eventsOfType({ events }, "done")).toHaveLength(2));
+    await nonCtoSend;
+    expect(answers.nonCto).toEqual({ outcome: { outcome: "selected", optionId: "deny" } });
   });
 });

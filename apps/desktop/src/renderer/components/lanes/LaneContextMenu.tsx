@@ -1,16 +1,19 @@
 import React from "react";
 import { usePageKeydown } from "../app/usePageKeydown";
+import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneSummary } from "../../../shared/types";
 import { useClampedFixedPosition } from "../../hooks/useClampedFixedPosition";
 import { ContextMenuSurface } from "../ui/ContextMenu";
 import { useAppStore } from "../../state/appStore";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { MenuSubmenu } from "../ui/MenuSubmenu";
+import { isImeComposing } from "../../lib/imeComposition";
+import { MenuRowIcon, MenuSubmenu } from "../ui/MenuSubmenu";
 import { COLORS, SANS_FONT } from "./laneDesignTokens";
 import {
   buildLaneMenuGroups,
   LaneMenuGlyph,
   laneMenuHeaderStyle,
+  laneMenuLayoutKey,
   type LaneMenuArgs,
   type LaneMenuEntry,
   type LaneMenuGroup,
@@ -18,6 +21,7 @@ import {
 import { OpenInSubmenu } from "../ui/OpenInSubmenu";
 import { resolveOpenInTarget } from "../../../shared/editorTargets";
 import { useLaneShareMenu } from "../laneShare/useLaneShareMenu";
+import { useCloudLaneMenu } from "../cloudLane/useCloudLaneMenu";
 
 export const menuItemStyle: React.CSSProperties = {
   display: "flex",
@@ -83,7 +87,7 @@ export function HoverButton({
 
 /**
  * Renders one grouped block of the lane menu. Shared by the lane divider's menu
- * and by the "Lane ▸" submenu on a singleton lane's session card, so both read
+ * and by the "Lane ▸" submenu on each session card, so both read
  * the same groups out of `buildLaneMenuGroups`.
  */
 function LaneMenuEntryView({
@@ -110,13 +114,13 @@ function LaneMenuEntryView({
     case "action":
       return (
         <HoverButton
-          style={menuItemStyle}
+          style={entry.danger ? { ...menuItemStyle, color: "var(--menu-danger, var(--color-error))" } : menuItemStyle}
           dataTour={entry.dataTour}
           onClick={entry.onSelect}
           disabled={entry.disabledReason != null}
           title={entry.disabledReason?.detail}
         >
-          {entry.icon ? <LaneMenuGlyph icon={entry.icon} /> : null}
+          {entry.icon ? <MenuRowIcon icon={entry.icon} danger={entry.danger} /> : null}
           {entry.label}
           {entry.disabledReason ? <span style={{ marginLeft: "auto", paddingLeft: 12, fontSize: 11 }}>{entry.disabledReason.short}</span> : null}
         </HoverButton>
@@ -146,6 +150,7 @@ export function LaneMenuGroups({
             <MenuSubmenu
               role="menuitem"
               label={group.label ?? ""}
+              remeasureKey={String(group.entries.length)}
               icon={group.icon ? <LaneMenuGlyph icon={group.icon} /> : undefined}
               style={submenuTriggerStyle}
               hoverBackground={COLORS.hoverBg}
@@ -210,35 +215,24 @@ export function LaneContextMenu({
   const lanePin = useTabCopyPin();
   const ctxLane = lanesById.get(laneContextMenu.laneId) ?? null;
 
-  const { ref: menuRef, position: menuPosition } = useClampedFixedPosition(
-    { x: laneContextMenu.x, y: laneContextMenu.y },
-    `${laneContextMenu.laneId}:${ctxLane?.id ?? ""}`,
-  );
-
-  usePageKeydown((e) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    }
-  }, { target: "document" });
-
-  // Keyboard users start on the first item, once the panel is placed (a
-  // hidden panel cannot take focus).
-  const menuPlaced = menuPosition != null;
-  React.useEffect(() => {
-    if (!menuPlaced) return;
-    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]:not([disabled]), button:not([disabled])')?.focus();
-  }, [menuPlaced, menuRef]);
-
+  const share = useLaneShareMenu({
+    laneId: ctxLane?.id ?? null,
+    laneName: ctxLane?.name ?? null,
+    laneType: ctxLane?.laneType ?? null,
+    pin: lanePin,
+    disabled: !lanePin,
+  });
   const openInTarget = lanePin ? resolveOpenInTarget({ worktreePath: ctxLane?.worktreePath, binding: lanePin }) : null;
   const openIn = openInTarget ? { ...openInTarget, pin: lanePin } : null;
-  const share = useLaneShareMenu({ laneId: ctxLane?.id ?? null, laneName: ctxLane?.name ?? null, laneType: ctxLane?.laneType ?? null, pin: lanePin });
+  const cloud = useCloudLaneMenu({ laneId: laneContextMenu.laneId, laneName: ctxLane?.name ?? null, pin: lanePin, onClose });
   const args: LaneMenuArgs = {
     laneId: laneContextMenu.laneId,
     lane: ctxLane,
     lanesById,
     visibleLaneIds,
     isRemoteProject,
+    runtimePin: lanePin,
+    unavailable: !lanePin,
     onClose,
     onManage,
     selectLane,
@@ -253,20 +247,33 @@ export function LaneContextMenu({
     ...(workPinnedLaneIds ? { workPinnedLaneIds } : {}),
     ...(openIn ? { openIn } : {}),
     share,
+    cloud,
   };
+
+  const groups = buildLaneMenuGroups(args);
+  const { ref: menuRef, position: menuPosition } = useClampedFixedPosition(
+    { x: laneContextMenu.x, y: laneContextMenu.y },
+    `${laneContextMenu.laneId}:${laneMenuLayoutKey(groups)}`,
+  );
+
+  usePageKeydown((event) => {
+    if (event.key !== "Escape" || event.defaultPrevented || isImeComposing(event)) return;
+    event.preventDefault();
+    onClose();
+  }, { target: "document" });
 
   return (
     <ContextMenuSurface
       menuRef={menuRef}
       role="menu"
-      label={ctxLane ? `${ctxLane.name} actions` : "Lane actions"}
+      label={ctxLane ? `${laneDisplayName(ctxLane)} actions` : "Lane actions"}
       left={menuPosition?.left ?? laneContextMenu.x}
       top={menuPosition?.top ?? laneContextMenu.y}
       positioned={menuPosition != null}
       onClose={onClose}
-      className="min-w-[200px] max-h-[calc(100vh-20px)] overflow-y-auto"
+      className="min-w-[200px] max-h-[calc(100vh_/_var(--ade-web-zoom-factor,1)_-_20px)] overflow-y-auto"
     >
-      <LaneMenuGroups groups={buildLaneMenuGroups(args)} onClose={onClose} />
+      <LaneMenuGroups groups={groups} onClose={onClose} />
     </ContextMenuSurface>
   );
 }

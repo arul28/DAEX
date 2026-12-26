@@ -2,6 +2,8 @@ import type { ChatLaunchArgs, ChatLaunchLaneConfig, ChatLaunchSnapshot, CloudSta
 import type { CloudAccountState } from "../../../../shared/adeCloud";
 import { createChatLaunchSnapshot } from "../../../../shared/chatLaunch";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock } from "../../../../shared/cloudLaneLaunch";
+import { newCloudLaunchState } from "../../../../shared/cloudLaunchCard";
+import { cloudSizeFields, cloudSizeOfFields, type CloudSizeId } from "../../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../../shared/crossMachineHandoff";
 import {
   getChatLaunchOriginClientId,
@@ -31,7 +33,7 @@ import { captureCloudComputerCreate } from "../../../onboarding/onboardingAnalyt
  */
 export function adeCloudOptimisticSnapshot(
   args: ChatLaunchArgs & { laneId: string; laneName: string },
-  sizeId: string,
+  sizeId: CloudSizeId,
   projectOrigin = "",
 ): ChatLaunchSnapshot {
   return {
@@ -45,15 +47,7 @@ export function adeCloudOptimisticSnapshot(
       includeCloud: true,
       nowIso: new Date().toISOString(),
     }),
-    cloud: {
-      sizeId,
-      ...(args.cloud?.os === "mac" ? { os: "mac" as const } : {}),
-      projectOrigin,
-      instanceId: null,
-      machineKey: null,
-      binding: null,
-      handedOff: false,
-    },
+    cloud: newCloudLaunchState({ ...cloudSizeFields(sizeId), os: args.cloud?.os }, projectOrigin),
   };
 }
 
@@ -69,7 +63,7 @@ export function adeCloudLaunchProblem(input: {
   account: CloudAccountState | null;
 }): string | null {
   // A chat launch carries the person's first message (Pricing v3's proof); a CLI or an empty lane does not.
-  return cloudLaneStartBlock(input.account, { newLane: true, sizeId: input.args.cloud?.sizeId ?? null, personMessage: input.args.kind === "chat", os: input.args.cloud?.os ?? null })?.message
+  return cloudLaneStartBlock(input.account, { newLane: true, sizeId: cloudSizeOfFields(input.args.cloud), personMessage: input.args.kind === "chat", os: input.args.cloud?.os ?? null })?.message
     ?? cloudLaneLaunchStartRefusal({ args: input.args, originUrl: input.originUrl })?.message
     ?? null;
 }
@@ -141,11 +135,13 @@ export function adeCloudProjectOrigin(originUrl: string | null): string {
  */
 export function startAdeCloudLaunch(input: {
   args: Omit<ChatLaunchArgs, "cloud" | "originClientId"> & { laneId: string; laneName: string };
-  sizeId: string;
+  sizeId: CloudSizeId;
   /** `default` when nobody picked the size for this launch (`ChatLaunchCloudTarget.sizeChoice`); left out, it stays. */
   sizeChoice?: "default" | "picked";
   /** `mac` only when the person picked a Mac for this start (`cloudLaunchOs`). */
   os?: "linux" | "mac";
+  /** Checkout mode ("primary" for Main checkout or "new-lane"). */
+  checkoutMode?: "primary" | "new-lane";
   originUrl: string | null;
   binding: OpenProjectBinding;
   /** Machine that owns any attachments staged before DAEX Cloud was picked. */
@@ -155,13 +151,14 @@ export function startAdeCloudLaunch(input: {
   newDraftMarkAtSend?: ChatLaunchLocalRecord["newDraftMarkAtSend"];
   onUnsupported?: (() => void) | null;
 }): Promise<StartChatLaunchOutcome> {
-  const args: ChatLaunchArgs & { laneId: string; laneName: string } = {
+  const args: ChatLaunchArgs & { laneId: string; laneName: string; checkoutMode?: "primary" | "new-lane" } = {
     ...input.args,
+    ...(input.checkoutMode ? { checkoutMode: input.checkoutMode } : {}),
     originClientId: getChatLaunchOriginClientId(),
     // The origin the caller checked before Send goes with the launch: main
     // clones that repository, so the two never disagree about it.
     cloud: {
-      sizeId: input.sizeId,
+      ...cloudSizeFields(input.sizeId),
       ...(input.sizeChoice ? { sizeChoice: input.sizeChoice } : {}),
       ...(input.os === "mac" ? { os: "mac" as const } : {}),
       ...(input.originUrl?.trim() ? { originUrl: input.originUrl.trim() } : {}),

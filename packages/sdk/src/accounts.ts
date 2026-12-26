@@ -336,6 +336,7 @@ export function createAccountManagement(call: AccountActionCall, assertUsable: (
         try {
           assertUsable();
           const status = loginInfo(await callAccount("loginStatus", { loginId: current.loginId }), id, existing.provider);
+          if (finished) return;
           if (JSON.stringify(status) !== JSON.stringify(current)) publish(status);
           if (status.state === "succeeded" || status.state === "failed" || status.state === "cancelled" || status.state === "expired") {
             finish(status);
@@ -355,6 +356,7 @@ export function createAccountManagement(call: AccountActionCall, assertUsable: (
           }
           delay = Math.min(5_000, delay * 1.5);
         }
+        if (finished) return;
         timer = setTimeout(() => { void poll(); }, delay);
       };
       handles.add(handle);

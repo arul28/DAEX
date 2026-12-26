@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import type { AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
+  ANTIGRAVITY_PROMPT_MAX_BYTES,
   buildFittedTranscriptReplay,
   buildTranscriptReplayDocument,
   COMPACT_REPLAY_HEADER,
@@ -287,6 +288,47 @@ describe("buildFittedTranscriptReplay", () => {
     expect(fit.text).not.toContain("oldest");
     expect(fit.text.length).toBeLessThanOrEqual(CODEX_REPLAY_MAX_CHARS);
     expect(fit.text.length).toBeLessThanOrEqual(CODEX_APP_SERVER_INPUT_MAX_CHARS);
+  });
+
+  // agy drops everything past the limit with no error, the new message first.
+  it("keeps an Antigravity replay under its byte limit with the newest user turn whole", () => {
+    const limit = replayMaxCharsForProvider("antigravity");
+    const nextMessage = "次".repeat(20_000);
+    const promptBytes = (replay: string) => Buffer.byteLength(`${replay}\n\n${nextMessage}`, "utf8");
+    const options = { detail: "compact" as const, sourceSessionId: "chat-9" };
+    // 3 bytes a character: a character count would let 3 times the limit through.
+    const history = Array.from({ length: 40 }, (_, index) => [
+      envelope(index * 2 + 1, { type: "user_message", text: `question ${index} ${"漢".repeat(1_000)}` }),
+      envelope(index * 2 + 2, { type: "text", text: `answer ${index} ${"字".repeat(2_000)}` }),
+    ]).flat();
+    const long = buildFittedTranscriptReplay(history, 1_000_000, limit, options);
+    expect(promptBytes(long.text)).toBeLessThan(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(long.text.startsWith(COMPACT_REPLAY_HEADER)).toBe(true);
+    expect(long.text).toContain("question 0 ");
+    expect(long.text).not.toContain("question 1 ");
+    expect(long.text.endsWith(`[user]\nquestion 39 ${"漢".repeat(1_000)}\n[assistant]\nanswer 39 ${"字".repeat(2_000)}`)).toBe(true);
+    expect(long.keptTurnCount).toBeGreaterThan(5);
+
+    // One turn over the limit by itself keeps its message and its last lines.
+    const oneLongTurn = [
+      ...history.slice(0, 2),
+      envelope(3, { type: "user_message", text: "Fix the login bug" }),
+      envelope(4, { type: "text", text: Array.from({ length: 6_000 }, (_, index) => `step ${index} ${"字".repeat(10)}`).join("\n") }),
+    ];
+    const shortened = buildFittedTranscriptReplay(oneLongTurn, 1_000_000, limit, options);
+    expect(promptBytes(shortened.text)).toBeLessThan(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(shortened).toMatchObject({ keptTurnCount: 1, truncatedTurnCount: 1, truncated: true });
+    expect(shortened.text).toContain("\n\n[user]\nFix the login bug\n");
+    expect(shortened.text).toMatch(/\nstep 5999 字+$/u);
+    expect(shortened.text).not.toContain("step 0 ");
+    // A message over the limit by itself keeps its start and its end.
+    const pasted = buildFittedTranscriptReplay([
+      envelope(1, { type: "user_message", text: `Read this log\n${"漢".repeat(80_000)}\nWhy does it fail?` }),
+    ], 1_000_000, limit, options);
+    expect(promptBytes(pasted.text)).toBeLessThan(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(pasted.text).toMatch(/\n\n\[user\]\nRead this log\n漢+\n[^漢]+\nWhy does it fail\?$/u);
+    // Missed turns that do not fit must report it, so the chat starts a new thread instead.
+    expect(buildFittedTranscriptReplay(oneLongTurn, 1_000_000, limit, { ...options, missedTurns: true }).keptTurnCount).toBe(0);
   });
 });
 

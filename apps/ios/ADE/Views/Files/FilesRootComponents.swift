@@ -1,55 +1,5 @@
 import SwiftUI
 
-/// The tree's header row: the workspace (lane) picker as one compact control,
-/// then search where the screen has no other search button, and ⋯ (Activity,
-/// Settings) — Lanes' and Work's header grammar.
-struct FilesTreeHeaderRow: View {
-  @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
-  private var syncService: SyncService { syncPublishes.service }
-  let workspaces: [FilesWorkspace]
-  let lanes: [LaneSummary]
-  @Binding var selectedWorkspaceId: String
-  let isLive: Bool
-  /// False where the edge bar or the viewer's bar already carries search.
-  var showsSearch: Bool
-  let onSearch: () -> Void
-
-  var body: some View {
-    HStack(spacing: 8) {
-      FilesWorkspacePickerDropdown(
-        workspaces: workspaces,
-        lanes: lanes,
-        selectedWorkspaceId: $selectedWorkspaceId,
-        isLive: isLive
-      )
-      if showsSearch {
-        Button(action: onSearch) {
-          Image(systemName: "magnifyingglass")
-            .font(.system(size: 18, weight: .medium))
-            .foregroundStyle(isLive ? ADEColor.textPrimary : ADEColor.textMuted)
-            .frame(width: 32, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!isLive)
-        .accessibilityLabel("Search files")
-      }
-      WorkHeaderOverflowMenu(
-        showsLinear: false,
-        showsCursorCloud: false,
-        actions: WorkRootHeaderActions(
-          onOpenActivity: { syncService.attentionDrawerPresented = true },
-          onOpenSettings: { syncService.settingsPresented = true }
-        )
-      )
-    }
-    .padding(.horizontal, 16)
-    .padding(.bottom, 6)
-    // Solid, up under the bar: rows scrolling beneath must not show through.
-    .background(ADEColor.pageBackground.ignoresSafeArea(edges: .top))
-  }
-}
-
 /// The lane's proof (screenshots, recordings) under the tree, as a list
 /// section. Nothing at all when the lane has none.
 struct FilesProofListSection: View {

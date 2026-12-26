@@ -37,6 +37,21 @@ const child = spawn(invocation.command, invocation.args, {
   windowsHide: true,
   windowsVerbatimArguments: invocation.windowsVerbatimArguments,
 });
+// `reportPid`: tell the launcher which process the command is, then let go of it.
+// A launcher that has already gone, or let go itself, must not end the command.
+if (process.connected) {
+  try {
+    process.send({ pid: child.pid ?? null }, () => {
+      try {
+        if (process.connected) process.disconnect();
+      } catch {
+        // The launcher let go first.
+      }
+    });
+  } catch {
+    // Nobody is left to tell.
+  }
+}
 child.once("error", (error) => {
   if (out !== "ignore") fs.writeSync(out, `dev-console-host: could not start ${command}: ${error.message}\n`);
   process.exit(1);

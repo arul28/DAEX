@@ -40,6 +40,7 @@ import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import zlib from "node:zlib";
 import type {
   DemoAnalysis,
@@ -54,6 +55,8 @@ import {
   DEMO_ANALYSIS_PIXEL_DELTA,
   DEMO_ANALYSIS_THUMBNAIL_LONG_SIDE,
   DEMO_POINTER_POLYGON,
+  DEMO_RAW_FILE_EXTENSION,
+  DEMO_RAW_KIND_JPEG,
   RECORDING_MAX_MS,
 } from "../../../shared/demoVideo/demoContract";
 import type { Logger } from "../logging/logger";
@@ -65,9 +68,11 @@ import { getPinnedToolStatus, resolvePinnedTool } from "../../../../../ade-cli/s
 import { pinnedToolDownload } from "../../../../../ade-cli/src/services/tools/onDemand";
 import { ffmpegContactSheet } from "./ffmpegContactSheet";
 import { isStuckMediaProcessError, stopMediaChild } from "./demoChildStop";
+import { DEMO_RAW_MAGIC_BYTES, encodeDemoRawRecordHeader } from "./demoRawFormat";
+import { findDemoRawRecordIndexAtTime, inspectDemoRaw, readDemoRawPayload, type DemoRawInspection } from "./demoRawReader";
 import { BRAND } from "../../../shared/brand";
 
-const READABLE_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".webm"]);
+const READABLE_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".webm", DEMO_RAW_FILE_EXTENSION]);
 const ANALYZE_TIMEOUT_MS = Math.max(120_000, RECORDING_MAX_MS);
 const RENDER_MIN_TIMEOUT_MS = 60_000;
 const STDERR_TAIL_LINES = 20;
@@ -191,7 +196,11 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
 
     async analyze(inputPath, options) {
       const tools = await deps.resolveTools();
-      const probe = await probeVideo(tools.ffprobePath, inputPath, options?.signal);
+      const isRaw = path.extname(inputPath).toLowerCase() === DEMO_RAW_FILE_EXTENSION;
+      const raw = isRaw ? await inspectDemoRaw(inputPath) : null;
+      const probe = raw
+        ? { width: raw.width, height: raw.height, durationSeconds: raw.durationSeconds }
+        : await probeVideo(tools.ffprobePath, inputPath, options?.signal);
       const longSide = DEMO_ANALYSIS_THUMBNAIL_LONG_SIDE;
       const landscape = probe.width >= probe.height;
       const tw = landscape ? longSide : Math.max(1, Math.round((longSide * probe.width) / probe.height));
@@ -256,38 +265,76 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
         }
       };
 
-      await runFfmpeg({
-        binaryPath: tools.ffmpegPath,
-        args: [
-          "-hide_banner", "-nostdin", "-loglevel", "info",
-          "-i", inputPath,
-          "-an",
-          "-vf", `setpts=PTS-STARTPTS,scale=${tw}:${th}:flags=area,format=gray,showinfo`,
-          "-fps_mode", "passthrough",
-          "-f", "rawvideo", "pipe:1",
-        ],
-        timeoutMs: ANALYZE_TIMEOUT_MS,
-        signal: options?.signal,
-        logger,
-        label: "analyze",
-        onStdout: (chunk) => {
-          pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
-          while (pending.length >= frameBytes) {
-            pendingFrames.push(Buffer.from(pending.subarray(0, frameBytes)));
-            pending = pending.subarray(frameBytes);
-          }
-          drainPaired();
-        },
-        onStderrLine: (line) => {
-          if (!line.includes("showinfo")) return false;
-          const match = /pts_time:\s*(-?[0-9.]+(?:e[-+]?\d+)?)/u.exec(line);
-          if (match) {
-            pendingTimes.push(Math.max(0, Number(match[1])));
+      if (raw) {
+        let decodedIndex = 0;
+        const inputArgs = raw.kind === "jpeg"
+          ? ["-f", "image2pipe", "-vcodec", "mjpeg", "-i", "pipe:0"]
+          : ["-f", "h264", "-i", "pipe:0"];
+        await runFfmpeg({
+          binaryPath: tools.ffmpegPath,
+          args: [
+            "-hide_banner", "-loglevel", "error",
+            ...inputArgs,
+            "-an",
+            "-vf", `scale=${tw}:${th}:flags=area,format=gray`,
+            "-fps_mode", "passthrough",
+            "-f", "rawvideo", "pipe:1",
+          ],
+          timeoutMs: ANALYZE_TIMEOUT_MS,
+          signal: options?.signal,
+          logger,
+          label: "analyze",
+          onStdin: async (stdin) => {
+            await streamAllDemoRawRecords(inputPath, raw, stdin, options?.signal);
+          },
+          onStdout: (chunk) => {
+            pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+            while (pending.length >= frameBytes) {
+              pendingFrames.push(Buffer.from(pending.subarray(0, frameBytes)));
+              pending = pending.subarray(frameBytes);
+              const t = decodedIndex < raw.records.length
+                ? raw.records[decodedIndex]!.t
+                : raw.durationSeconds;
+              decodedIndex += 1;
+              pendingTimes.push(Math.max(0, t));
+            }
             drainPaired();
-          }
-          return true;
-        },
-      });
+          },
+        });
+      } else {
+        await runFfmpeg({
+          binaryPath: tools.ffmpegPath,
+          args: [
+            "-hide_banner", "-nostdin", "-loglevel", "info",
+            "-i", inputPath,
+            "-an",
+            "-vf", `setpts=PTS-STARTPTS,scale=${tw}:${th}:flags=area,format=gray,showinfo`,
+            "-fps_mode", "passthrough",
+            "-f", "rawvideo", "pipe:1",
+          ],
+          timeoutMs: ANALYZE_TIMEOUT_MS,
+          signal: options?.signal,
+          logger,
+          label: "analyze",
+          onStdout: (chunk) => {
+            pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+            while (pending.length >= frameBytes) {
+              pendingFrames.push(Buffer.from(pending.subarray(0, frameBytes)));
+              pending = pending.subarray(frameBytes);
+            }
+            drainPaired();
+          },
+          onStderrLine: (line) => {
+            if (!line.includes("showinfo")) return false;
+            const match = /pts_time:\s*(-?[0-9.]+(?:e[-+]?\d+)?)/u.exec(line);
+            if (match) {
+              pendingTimes.push(Math.max(0, Number(match[1])));
+              drainPaired();
+            }
+            return true;
+          },
+        });
+      }
 
       drainPaired();
       if (pendingFrames.length > 0 && frames.length === 0) {
@@ -309,17 +356,55 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
       let stuck = false;
       const partial = path.join(path.dirname(request.output), `.${path.basename(request.output)}.${process.pid}.partial.mp4`);
       try {
-        // drawtext's `text_align` (each wrapped line centered) arrived after ffmpeg 6.
-        const graph = await writeRenderGraph(request.plan, scratch, { centerLines: !olderThan7(tools.ffmpegPath) });
-        let frames = 0;
         const plan = request.plan;
         const fps = plan.output.fps;
+        const isRaw = path.extname(request.input).toLowerCase() === DEMO_RAW_FILE_EXTENSION;
+        let raw = isRaw ? await inspectDemoRaw(request.input) : null;
+        let rawFilePath = request.input;
+        if (raw?.kind === "h264") {
+          // Decode Annex-B access units to a scratch JPEG `.aderaw` carrying
+          // each access unit's exact `.aderaw` timestamp so VFR source timing
+          // is preserved identically to `analyze` and `plan.segments`.
+          const decodedPath = path.join(scratch, "decoded-h264.aderaw");
+          await transcodeH264DemoRawToTimedJpeg({
+            ffmpegPath: tools.ffmpegPath,
+            inputPath: request.input,
+            raw,
+            outputPath: decodedPath,
+            timeoutMs: renderTimeoutMs(plan),
+            signal: options?.signal,
+            logger,
+          });
+          rawFilePath = decodedPath;
+          raw = await inspectDemoRaw(decodedPath);
+        }
+        const isPreSegmentedJpeg = raw?.kind === "jpeg";
+
+        let inputArgs: string[];
+        let onStdin: ((stdin: Writable) => Promise<void>) | undefined;
+        if (isPreSegmentedJpeg && raw) {
+          const jpegRaw = raw;
+          const jpegPath = rawFilePath;
+          inputArgs = ["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", String(fps), "-i", "pipe:0"];
+          onStdin = async (stdin) => {
+            await streamSegmentedDemoRawJpeg(jpegPath, jpegRaw, plan, stdin, options?.signal);
+          };
+        } else {
+          inputArgs = ["-nostdin", "-i", request.input];
+        }
+
+        // drawtext's `text_align` (each wrapped line centered) arrived after ffmpeg 6.
+        const graph = await writeRenderGraph(plan, scratch, {
+          centerLines: !olderThan7(tools.ffmpegPath),
+          preSegmented: isPreSegmentedJpeg,
+        });
+        let frames = 0;
         const bitrate = Math.max(100_000, Math.round(plan.output.bitrate));
         await runFfmpeg({
           binaryPath: tools.ffmpegPath,
           args: [
-            "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
-            "-i", request.input,
+            "-hide_banner", "-loglevel", "error", "-y",
+            ...inputArgs,
             ...graph.inputArgs,
             ...filterScriptArgs(tools.ffmpegPath, graph.scriptPath),
             "-map", "[out]",
@@ -339,6 +424,7 @@ export function createFfmpegDemoEngine(deps: FfmpegDemoEngineDeps): DemoEngine {
           signal: options?.signal,
           logger,
           label: "render",
+          onStdin,
           onStdout: (chunk) => {
             for (const line of chunk.toString("utf8").split(/\r?\n/u)) {
               const frame = /^frame=(\d+)/u.exec(line);
@@ -502,7 +588,7 @@ function q(value: string): string {
 async function writeRenderGraph(
   plan: DemoPlan,
   scratch: string,
-  options: { centerLines: boolean },
+  options: { centerLines: boolean; preSegmented?: boolean },
 ): Promise<{ scriptPath: string; inputArgs: string[] }> {
   const W = plan.output.width;
   const H = plan.output.height;
@@ -514,7 +600,10 @@ async function writeRenderGraph(
   let nextInput = 1;
 
   // Segments: keep the covered source ranges, then lay them out in output time.
-  const segments = plan.segments.filter((segment) => segment.sourceEnd > segment.sourceStart && segment.outputEnd > segment.outputStart);
+  // Pre-segmented `.aderaw` JPEG streams already arrive in output time at `fps`.
+  const segments = options.preSegmented
+    ? []
+    : plan.segments.filter((segment) => segment.sourceEnd > segment.sourceStart && segment.outputEnd > segment.outputStart);
   const base: string[] = ["setpts=PTS-STARTPTS"];
   if (segments.length) {
     const inside = (segment: (typeof segments)[number], index: number, variable: string): string =>
@@ -911,6 +1000,218 @@ function abortError(label: string): Error {
   return error;
 }
 
+function isBrokenPipeError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+  return code === "EPIPE" || code === "ERR_STREAM_DESTROYED" || code === "ERR_STREAM_WRITE_AFTER_END";
+}
+
+async function writeChunkWithBackpressure(
+  stdin: Writable,
+  chunk: Buffer,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted || stdin.destroyed || stdin.writableEnded) return false;
+  let ok: boolean;
+  try {
+    ok = stdin.write(chunk);
+  } catch (error) {
+    if (isBrokenPipeError(error)) return false;
+    throw error;
+  }
+  if (ok) return true;
+  return await new Promise<boolean>((resolve, reject) => {
+    const cleanup = (): void => {
+      stdin.off("drain", onDrain);
+      stdin.off("close", onClosed);
+      stdin.off("error", onError);
+      signal?.removeEventListener("abort", onClosed);
+    };
+    const onDrain = (): void => { cleanup(); resolve(true); };
+    const onClosed = (): void => { cleanup(); resolve(false); };
+    const onError = (error: Error): void => {
+      cleanup();
+      if (isBrokenPipeError(error)) resolve(false);
+      else reject(error);
+    };
+    stdin.once("drain", onDrain);
+    stdin.once("close", onClosed);
+    stdin.once("error", onError);
+    signal?.addEventListener("abort", onClosed, { once: true });
+  });
+}
+
+async function streamAllDemoRawRecords(
+  filePath: string,
+  raw: DemoRawInspection,
+  stdin: Writable,
+  signal?: AbortSignal,
+): Promise<void> {
+  const handle = await fs.promises.open(filePath, "r");
+  try {
+    for (const record of raw.records) {
+      if (signal?.aborted || stdin.destroyed || stdin.writableEnded) break;
+      const payload = await readDemoRawPayload(handle, record);
+      const keepGoing = await writeChunkWithBackpressure(stdin, payload, signal);
+      if (!keepGoing) break;
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/**
+ * Decodes an H.264 Annex-B `.aderaw` into a scratch JPEG `.aderaw` pairing
+ * each decoded picture 1-to-1 with its original `.aderaw` timestamp so VFR
+ * timing is preserved exactly for segmented rendering.
+ */
+async function transcodeH264DemoRawToTimedJpeg(args: {
+  ffmpegPath: string;
+  inputPath: string;
+  raw: DemoRawInspection;
+  outputPath: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  logger: Logger | null;
+}): Promise<void> {
+  // Stream asynchronously with backpressure: `for await` pauses ffmpeg stdout
+  // while the disk write drains, keeping RAM O(1) without blocking the event loop
+  // and without the 2 GB live-recording byte cap.
+  const out = fs.createWriteStream(args.outputPath, { flags: "wx" });
+  let outError: Error | null = null;
+  out.on("error", (error) => {
+    outError ??= error instanceof Error ? error : new Error(String(error));
+  });
+  const closeOut = async (): Promise<void> => {
+    if (outError) throw outError;
+    if (out.destroyed) return;
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        outError ??= error;
+        reject(error);
+      };
+      out.once("error", onError);
+      out.end(() => {
+        out.off("error", onError);
+        if (outError) reject(outError);
+        else resolve();
+      });
+    });
+  };
+  let pending: Buffer = Buffer.alloc(0);
+  let frameIndex = 0;
+  let lastTime = 0;
+  const emitJpeg = async (jpeg: Buffer, streamSignal: AbortSignal): Promise<void> => {
+    if (outError) throw outError;
+    const rawT = frameIndex < args.raw.records.length
+      ? args.raw.records[frameIndex]!.t
+      : args.raw.durationSeconds;
+    const t = Math.max(lastTime, Number.isFinite(rawT) ? Math.max(0, rawT) : lastTime);
+    lastTime = t;
+    frameIndex += 1;
+    await writeChunkWithBackpressure(out, encodeDemoRawRecordHeader(DEMO_RAW_KIND_JPEG, 0, t, jpeg.byteLength), streamSignal);
+    if (outError) throw outError;
+    await writeChunkWithBackpressure(out, jpeg, streamSignal);
+    if (outError) throw outError;
+  };
+  try {
+    await writeChunkWithBackpressure(out, DEMO_RAW_MAGIC_BYTES, args.signal);
+    if (outError) throw outError;
+    await runFfmpeg({
+      binaryPath: args.ffmpegPath,
+      args: [
+        "-hide_banner", "-loglevel", "error",
+        "-f", "h264", "-i", "pipe:0",
+        "-an",
+        "-fps_mode", "passthrough",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "3", "pipe:1",
+      ],
+      timeoutMs: args.timeoutMs,
+      signal: args.signal,
+      logger: args.logger,
+      label: "decode-h264",
+      onStdin: async (stdin) => {
+        await streamAllDemoRawRecords(args.inputPath, args.raw, stdin, args.signal);
+      },
+      onStdoutStream: async (stdout, streamSignal) => {
+        for await (const rawChunk of stdout) {
+          if (streamSignal.aborted || outError) break;
+          const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+          pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+          // Split concatenated JPEG frames on SOI (FF D8) .. EOI (FF D9).
+          while (pending.length >= 4) {
+            const soi = pending.indexOf(Buffer.from([0xff, 0xd8]));
+            if (soi < 0) {
+              pending = Buffer.alloc(0);
+              break;
+            }
+            if (soi > 0) pending = pending.subarray(soi);
+            const eoi = pending.indexOf(Buffer.from([0xff, 0xd9]), 2);
+            if (eoi < 0) break;
+            const frame = Buffer.from(pending.subarray(0, eoi + 2));
+            pending = pending.subarray(eoi + 2);
+            await emitJpeg(frame, streamSignal);
+          }
+        }
+        if (outError) throw outError;
+      },
+    });
+    await closeOut();
+  } catch (error) {
+    out.destroy();
+    await fs.promises.rm(args.outputPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** Maps an output-timeline timestamp `outT` back to its source timestamp via `plan.segments`. */
+function sourceTimeForOutputTime(plan: DemoPlan, outT: number): number {
+  const segments = plan.segments.filter((segment) => segment.sourceEnd > segment.sourceStart && segment.outputEnd > segment.outputStart);
+  if (!segments.length) return Math.max(0, outT);
+  for (const segment of segments) {
+    if (outT < segment.outputStart) return segment.sourceStart;
+    if (outT <= segment.outputEnd) {
+      const speed = (segment.sourceEnd - segment.sourceStart) / (segment.outputEnd - segment.outputStart);
+      return segment.sourceStart + (outT - segment.outputStart) * speed;
+    }
+  }
+  return segments[segments.length - 1]!.sourceEnd;
+}
+
+/**
+ * Streams pre-sampled JPEG frames from `.aderaw` directly into ffmpeg's stdin
+ * in output time: skipped idle segments are never read from disk, and static
+ * holds reuse the cached JPEG buffer.
+ */
+async function streamSegmentedDemoRawJpeg(
+  filePath: string,
+  raw: DemoRawInspection,
+  plan: DemoPlan,
+  stdin: Writable,
+  signal?: AbortSignal,
+): Promise<void> {
+  const fps = Math.max(1, plan.output.fps);
+  const totalOutFrames = Math.max(1, Math.ceil(plan.durationSeconds * fps));
+  const handle = await fs.promises.open(filePath, "r");
+  let cachedIndex = -1;
+  let cachedPayload: Buffer | null = null;
+  try {
+    for (let k = 0; k < totalOutFrames; k += 1) {
+      if (signal?.aborted || stdin.destroyed || stdin.writableEnded) break;
+      const outT = k / fps;
+      const sourceT = sourceTimeForOutputTime(plan, outT);
+      const recordIndex = findDemoRawRecordIndexAtTime(raw.records, sourceT);
+      if (recordIndex !== cachedIndex || !cachedPayload) {
+        cachedPayload = await readDemoRawPayload(handle, raw.records[recordIndex]!);
+        cachedIndex = recordIndex;
+      }
+      const keepGoing = await writeChunkWithBackpressure(stdin, cachedPayload, signal);
+      if (!keepGoing) break;
+    }
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
 /** Runs ffmpeg or ffprobe once without a shell; SIGKILL follows SIGTERM after a grace period. */
 export function runFfmpeg(args: {
   binaryPath: string;
@@ -919,7 +1220,9 @@ export function runFfmpeg(args: {
   signal?: AbortSignal;
   logger: Logger | null;
   label: string;
+  onStdin?: (stdin: Writable) => Promise<void>;
   onStdout?: (chunk: Buffer) => void;
+  onStdoutStream?: (stdout: Readable, stopSignal: AbortSignal) => Promise<void>;
   /** True when the line was consumed and is not an error line. */
   onStderrLine?: (line: string) => boolean;
 }): Promise<void> {
@@ -931,7 +1234,10 @@ export function runFfmpeg(args: {
     let killTimer: NodeJS.Timeout | null = null;
     let stderrBuffer = "";
     const stderrTail: string[] = [];
-    const child = spawn(args.binaryPath, args.args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(args.binaryPath, args.args, {
+      stdio: [args.onStdin ? "pipe" : "ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
 
     const finish = (error: Error | null): void => {
       if (settled) return;
@@ -941,9 +1247,11 @@ export function runFfmpeg(args: {
       if (error) reject(error);
       else resolve();
     };
+    const stopController = new AbortController();
     const stop = (reason: Error): void => {
       if (stopReason || settled) return;
       stopReason = reason;
+      stopController.abort();
       stopMediaChild({
         child,
         reason,
@@ -962,6 +1270,23 @@ export function runFfmpeg(args: {
     }, args.timeoutMs);
     timeout.unref?.();
 
+    if (args.onStdin && child.stdin) {
+      const stdin = child.stdin;
+      stdin.on("error", (error: NodeJS.ErrnoException) => {
+        if (isBrokenPipeError(error)) return;
+        stop(error);
+      });
+      void Promise.resolve(args.onStdin(stdin))
+        .then(() => {
+          if (!stdin.destroyed && !stdin.writableEnded) stdin.end();
+        })
+        .catch((error: unknown) => {
+          if (!stdin.destroyed && !stdin.writableEnded) stdin.end();
+          if (isBrokenPipeError(error) || signal?.aborted || settled || stopReason) return;
+          stop(error instanceof Error ? error : new Error(String(error)));
+        });
+    }
+
     const consumeStderrLine = (line: string): void => {
       const trimmed = line.trim();
       if (!trimmed || args.onStderrLine?.(trimmed)) return;
@@ -969,15 +1294,22 @@ export function runFfmpeg(args: {
       if (stderrTail.length > STDERR_TAIL_LINES) stderrTail.shift();
     };
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      try {
-        args.onStdout?.(chunk);
-      } catch (error) {
+    let stdoutStreamPromise: Promise<void> | null = null;
+    if (args.onStdoutStream && child.stdout) {
+      stdoutStreamPromise = Promise.resolve(args.onStdoutStream(child.stdout, stopController.signal)).catch((error: unknown) => {
         stop(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
+      });
+    } else {
+      child.stdout?.on("data", (chunk: Buffer) => {
+        try {
+          args.onStdout?.(chunk);
+        } catch (error) {
+          stop(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
+    }
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
       stderrBuffer += chunk;
       let newline = stderrBuffer.indexOf("\n");
       while (newline >= 0) {
@@ -993,17 +1325,24 @@ export function runFfmpeg(args: {
     child.once("close", (code: number | null, exitSignal: NodeJS.Signals | null) => {
       if (killTimer) clearTimeout(killTimer);
       if (stderrBuffer) consumeStderrLine(stderrBuffer);
-      if (stopReason) {
-        finish(stopReason);
-        return;
+      const finalize = (): void => {
+        if (stopReason) {
+          finish(stopReason);
+          return;
+        }
+        if (code === 0) {
+          finish(null);
+          return;
+        }
+        const detail = stderrTail[stderrTail.length - 1] ?? (exitSignal ? `killed by ${exitSignal}` : `exit code ${code}`);
+        logger?.warn("demo_video.ffmpeg_failed", { label, code, signal: exitSignal, stderr: stderrTail.join("\n") });
+        finish(new Error(`ffmpeg ${label} failed: ${detail}`));
+      };
+      if (stdoutStreamPromise && !stopReason) {
+        void stdoutStreamPromise.finally(finalize);
+      } else {
+        finalize();
       }
-      if (code === 0) {
-        finish(null);
-        return;
-      }
-      const detail = stderrTail[stderrTail.length - 1] ?? (exitSignal ? `killed by ${exitSignal}` : `exit code ${code}`);
-      logger?.warn("demo_video.ffmpeg_failed", { label, code, signal: exitSignal, stderr: stderrTail.join("\n") });
-      finish(new Error(`ffmpeg ${label} failed: ${detail}`));
     });
   });
 }

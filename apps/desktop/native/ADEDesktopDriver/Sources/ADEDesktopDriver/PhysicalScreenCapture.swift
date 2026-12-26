@@ -17,7 +17,7 @@ final class PhysicalRecordPipe {
     /// Past this, deltas are dropped until the next keyframe.
     private static let maxPendingBytes = 4 * 1024 * 1024
     private let handle: FileHandle
-    private let queue = DispatchQueue(label: "com.ade.desktop-driver.physical-pipe")
+    private let queue = DispatchQueue(label: "com.ade.desktop-driver.physical-pipe", qos: .userInitiated)
     private let lock = NSLock()
     private var pendingBytes = 0
     private var awaitingKeyframe = false
@@ -28,9 +28,12 @@ final class PhysicalRecordPipe {
         self.onBroken = onBroken
     }
 
-    func send(_ record: Data, keyframe: Bool = false, config: Bool = false) {
+    func send(_ record: Data, keyframe: Bool = false, config: Bool = false, audio: Bool = false) {
         lock.lock()
-        if !config {
+        if audio {
+            // Audio must never put video into keyframe recovery.
+            if pendingBytes > 64 * 1024 { lock.unlock(); return }
+        } else if !config {
             if awaitingKeyframe && !keyframe { lock.unlock(); return }
             if pendingBytes + record.count > Self.maxPendingBytes {
                 awaitingKeyframe = true
@@ -68,9 +71,10 @@ struct PhysicalCaptureRegion: Equatable {
     let window: (id: UInt32, shown: Set<UInt32>)?
     /// The target's global frame (the display's bounds for a display).
     let frame: CGRect
+    var fit: PhysicalScreenFit.Route? = nil
 
     static func == (lhs: PhysicalCaptureRegion, rhs: PhysicalCaptureRegion) -> Bool {
-        lhs.displayId == rhs.displayId && lhs.frame == rhs.frame
+        lhs.fit == rhs.fit && lhs.displayId == rhs.displayId && lhs.frame == rhs.frame
             && lhs.window?.id == rhs.window?.id && lhs.window?.shown == rhs.window?.shown
     }
 }
@@ -90,7 +94,18 @@ final class PhysicalScreenCapture {
     private let lock = NSLock()
     /// One encoder call at a time, so a stop never races a frame.
     private let encodeLock = NSLock()
+    private let samples = DispatchQueue(label: "com.ade.desktop-driver.physical-samples", qos: .userInitiated)
+    private let encoding = DispatchQueue(label: "com.ade.desktop-driver.physical-encode", qos: .userInitiated)
+    private var encodeScheduled = false
+    private var encodeInFlight = false
+    private var hasPendingEncode = false
+    private var needsKeyframe = false
     private var stream: SCStream?
+    private let audioQueue = DispatchQueue(label: "com.ade.desktop-driver.system-audio", qos: .userInitiated)
+    private var audioSink: PhysicalScreenAudio?
+    // Configuration changes run on the session's main thread.
+    private(set) var audioEnabled = false
+    private var acceptAudio = false
     private var sink: CaptureFrameSink?
     private var encoder: H264Encoder?
     private var keepAlive: DispatchSourceTimer?
@@ -103,6 +118,15 @@ final class PhysicalScreenCapture {
     /// The newest window set asked for, so an older filter answer never wins.
     private var filterRequest = 0
     private var fps = 30
+    private var showsCursor = true
+    private var sampleArrived: UInt64?
+    private var captureCount = 0
+    private var droppedCount = 0
+    private var replayCount = 0
+    private var encodeCount = 0
+    private var encodeTotalMs = 0.0
+    private var queueTotalMs = 0.0
+    private var lastReport = DispatchTime.now().uptimeNanoseconds
     private var bitrateKbps: Int?
 
     init(pipe: PhysicalRecordPipe, log: @escaping (String) -> Void, onStopped: @escaping (String) -> Void) {
@@ -118,7 +142,7 @@ final class PhysicalScreenCapture {
     }
 
     /// Starts the one target's capture. Main thread; pumps the run loop.
-    func start(region: PhysicalCaptureRegion, scale: Double) throws {
+    func start(region: PhysicalCaptureRegion, scale: Double, audio: Bool, consentPath: String) throws {
         stop()
         let filter = try contentFilter(for: region, content: try shareableContent(onScreenOnly: false))
         let frame = region.frame
@@ -141,7 +165,7 @@ final class PhysicalScreenCapture {
         let sink = CaptureFrameSink(
             onFrame: { [weak self] sample in
                 guard let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
-                self?.encode(buffer, forceKeyframe: false, generation: mine)
+                self?.submit(buffer, generation: mine)
             },
             onError: { [weak self] error in
                 guard let self else { return }
@@ -151,13 +175,33 @@ final class PhysicalScreenCapture {
                 if current { self.onStopped(error.localizedDescription) }
             }
         )
+        audioEnabled = audio && region.window == nil
         let stream = SCStream(filter: filter, configuration: configuration(size: size, fps: rate.fps, region: region), delegate: sink)
-        try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: .global(qos: .userInitiated))
+        try stream.addStreamOutput(sink, type: .screen, sampleHandlerQueue: samples)
         lock.lock()
         self.encoder = encoder
         self.sink = sink
+        if region.window == nil {
+            audioSink = PhysicalScreenAudio { [weak self] bytes in
+                guard let self, !PhysicalScreenMode.sessionLocked(),
+                      PhysicalScreenConsent.read(path: consentPath) != nil else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                guard self.generation == mine, self.acceptAudio, self.region?.fit?.valid != false else { return }
+                self.pipe.send(StreamRecord.encode(type: StreamRecord.typeSystemAudio, flags: 0, payload: bytes), audio: true)
+            }
+        }
         lock.unlock()
 
+        if let audioSink {
+            do {
+                try stream.addStreamOutput(audioSink, type: .audio, sampleHandlerQueue: audioQueue)
+            } catch {
+                self.audioSink = nil
+                if audioEnabled { stop(); throw error }
+                log("System audio unavailable: \(error.localizedDescription)")
+            }
+        }
         let answer = ValueBox<Result<Void, Error>>()
         let pending = AbandonableStart()
         sink.watchStart(stream) { answer.set(.failure($0)) }
@@ -179,6 +223,7 @@ final class PhysicalScreenCapture {
         }
         lock.lock()
         self.stream = stream
+        acceptAudio = audioEnabled
         lock.unlock()
         startKeepAlive(generation: mine)
     }
@@ -190,8 +235,23 @@ final class PhysicalScreenCapture {
         let encoder = self.encoder
         self.stream = nil
         self.sink = nil
+        audioSink = nil
+        audioEnabled = false
+        acceptAudio = false
         self.encoder = nil
         lastBuffer = nil
+        sampleArrived = nil
+        captureCount = 0
+        droppedCount = 0
+        replayCount = 0
+        encodeCount = 0
+        queueTotalMs = 0
+        encodeTotalMs = 0
+        lastReport = DispatchTime.now().uptimeNanoseconds
+        encodeScheduled = false
+        encodeInFlight = false
+        hasPendingEncode = false
+        needsKeyframe = false
         size = nil
         region = nil
         filterRequest += 1
@@ -208,14 +268,59 @@ final class PhysicalScreenCapture {
     /// brain keeps the config record and gives it to a new viewer itself.
     func requestKeyframe() {
         lock.lock()
-        let buffer = lastBuffer
-        let current = generation
+        scheduleLocked(forceKeyframe: true)
         lock.unlock()
-        if let buffer { encode(buffer, forceKeyframe: true, generation: current) }
+    }
+
+    var supportsAudio: Bool { audioSink != nil }
+
+    /// Pause delivery before a disable. Start delivery only after ScreenCaptureKit
+    /// has actually enabled system audio on this same stream.
+    func setAudio(_ enabled: Bool) throws {
+        guard let stream, let size, let region, region.window == nil, audioSink != nil else {
+            throw CaptureError.failed("Mac audio is unavailable for this screen.")
+        }
+        if audioEnabled == enabled { return }
+        let previous = audioEnabled
+        audioEnabled = enabled
+        lock.lock()
+        acceptAudio = false
+        lock.unlock()
+        let answer = ValueBox<Result<Void, Error>>()
+        stream.updateConfiguration(configuration(size: size, fps: fps, region: region)) { error in
+            answer.set(error.map { .failure($0) } ?? .success(()))
+        }
+        RunLoopPump.wait(until: { answer.value != nil }, timeout: 5)
+        guard self.stream === stream, case .success = answer.value else {
+            if self.stream === stream {
+                if answer.value == nil {
+                    // A late configuration callback could still switch on capture.
+                    stop()
+                    onStopped("Mac audio timed out.")
+                } else {
+                    audioEnabled = previous
+                }
+            }
+            throw CaptureError.failed("The Mac could not change system audio.")
+        }
+        lock.lock()
+        acceptAudio = enabled
+        lock.unlock()
+    }
+
+    /// Only changes the cursor in captured frames. The Mac pointer stays visible locally.
+    func setCursorVisible(_ visible: Bool) {
+        guard showsCursor != visible else { return }
+        showsCursor = visible
+        guard let stream, let size, let region else { return }
+        stream.updateConfiguration(configuration(size: size, fps: fps, region: region)) { [weak self] error in
+            if let error { self?.log("cursor update failed: \(error.localizedDescription)") }
+        }
     }
 
     func setRate(fps: Int, bitrateKbps: Int?) {
         lock.lock()
+        let previousRate = self.fps
         self.fps = max(1, min(60, fps))
         self.bitrateKbps = bitrateKbps
         let rate = self.fps
@@ -225,7 +330,9 @@ final class PhysicalScreenCapture {
         let region = self.region
         lock.unlock()
         encoder?.setRate(fps: rate, bitrateKbps: bitrateKbps ?? 0)
-        if let stream, let size, let region {
+        // A bitrate-only adjustment belongs to VideoToolbox. Reconfiguring
+        // ScreenCaptureKit for it can interrupt both picture and sound.
+        if previousRate != rate, let stream, let size, let region {
             stream.updateConfiguration(configuration(size: size, fps: rate, region: region)) { [weak self] error in
                 if let error { self?.log("capture rate change failed: \(error.localizedDescription)") }
             }
@@ -275,10 +382,18 @@ final class PhysicalScreenCapture {
         configuration.width = size.width
         configuration.height = size.height
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
-        configuration.pixelFormat = kCVPixelFormatType_32BGRA
-        configuration.showsCursor = true
-        configuration.queueDepth = 5
-        configuration.capturesAudio = false
+        // Native 4:2:0 YCbCr avoids VideoToolbox's internal BGRA->NV12 transfer
+        // stage, removing multi-frame async encoder buffering and CPU overhead.
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+        configuration.showsCursor = showsCursor
+        configuration.queueDepth = 3
+        configuration.capturesAudio = audioEnabled && region.window == nil
+        if configuration.capturesAudio {
+            configuration.sampleRate = 24000
+            configuration.channelCount = 1
+            configuration.excludesCurrentProcessAudio = true
+        }
         if region.window != nil {
             // Exactly the window's frame, so a target-local point maps 1:1.
             configuration.sourceRect = PhysicalInputGate.sourceRect(
@@ -300,13 +415,16 @@ final class PhysicalScreenCapture {
     }
 
     private func contentFilter(for region: PhysicalCaptureRegion, content: SCShareableContent) throws -> SCContentFilter {
-        guard !VirtualDisplayIdentity.isADEDisplay(region.displayId),
+        let allowed = region.fit.map { $0.source == region.displayId && $0.valid }
+            ?? !VirtualDisplayIdentity.isADEDisplay(region.displayId)
+        guard allowed,
               let display = content.displays.first(where: { $0.displayID == region.displayId })
         else {
             throw DriverError(code: PhysicalScreenErrorCode.targetGone, message: "That display is not connected.")
         }
         guard let window = region.window else {
-            // The sharing notice stays in the picture, so a viewer sees what it covers.
+            // Show what actually receives clicks, including any open menu.
+            // Input authorization still protects the helper's own controls.
             return SCContentFilter(display: display, excludingWindows: [])
         }
         let shown = content.windows.filter { window.shown.contains($0.windowID) || $0.windowID == window.id }
@@ -316,28 +434,115 @@ final class PhysicalScreenCapture {
         return SCContentFilter(display: display, including: shown)
     }
 
-    private func encode(_ buffer: CVPixelBuffer, forceKeyframe: Bool, generation mine: Int) {
+    /// Coalesce raw samples before compression. Dropping encoded deltas here
+    /// would break the decoder until its next keyframe.
+    private func submit(_ buffer: CVPixelBuffer, generation mine: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == mine, encoder != nil else { return }
+        captureCount += 1
+        lastBuffer = buffer
+        sampleArrived = DispatchTime.now().uptimeNanoseconds
+        scheduleLocked(forceKeyframe: false)
+    }
+
+    /// Called with lock held. Replay requests always use the newest sample,
+    /// even when a fresh frame arrives while the encoder is busy.
+    private func scheduleLocked(forceKeyframe: Bool) {
+        guard lastBuffer != nil else { return }
+        needsKeyframe = needsKeyframe || forceKeyframe
+        hasPendingEncode = true
+        guard !encodeScheduled, !encodeInFlight else { return }
+        encodeScheduled = true
+        let mine = generation
+        encoding.async { [weak self] in self?.encodeLatest(generation: mine) }
+    }
+
+    private func encodeLatest(generation mine: Int) {
         encodeLock.lock()
         defer { encodeLock.unlock() }
         lock.lock()
-        let encoder = generation == mine ? self.encoder : nil
-        if encoder != nil {
-            lastBuffer = buffer
-            lastEncodedAt = Date()
+        guard generation == mine else {
+            lock.unlock()
+            return
         }
+        encodeScheduled = false
+        guard let encoder, let buffer = lastBuffer, hasPendingEncode else {
+            lock.unlock()
+            return
+        }
+        let forceKeyframe = needsKeyframe
+        needsKeyframe = false
+        hasPendingEncode = false
+        encodeInFlight = true
+        lastEncodedAt = Date()
+        // Exclude keepalive replays of an old buffer from latency statistics.
+        let arrived = sampleArrived
+        sampleArrived = nil
+        let submitted = DispatchTime.now().uptimeNanoseconds
         lock.unlock()
-        encoder?.encode(
+        encoder.encode(
             pixelBuffer: buffer,
             presentationTime: CMClockGetTime(CMClockGetHostTimeClock()),
-            forceKeyframe: forceKeyframe
+            forceKeyframe: forceKeyframe,
+            onComplete: { [weak self] emitted in
+                self?.finishEncode(generation: mine, forcedKeyframe: forceKeyframe, emitted: emitted,
+                                   arrived: arrived, submitted: submitted)
+            }
         )
+    }
+
+    private func finishEncode(generation mine: Int, forcedKeyframe: Bool, emitted: Bool,
+                              arrived: UInt64?, submitted: UInt64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        defer { lock.unlock() }
+        guard generation == mine else { return }
+        encodeInFlight = false
+        if !emitted {
+            droppedCount += 1
+        } else if let arrived {
+            queueTotalMs += Double(submitted - arrived) / 1e6
+            encodeTotalMs += Double(now - submitted) / 1e6
+            encodeCount += 1
+        } else {
+            replayCount += 1
+        }
+        reportLocked(now: now)
+        if forcedKeyframe && !emitted {
+            // Preserve a pending keyframe request for the next real frame or
+            // keepalive without spinning if VideoToolbox dropped/rejected it.
+            needsKeyframe = true
+        }
+        guard hasPendingEncode, !encodeScheduled, lastBuffer != nil else { return }
+        encodeScheduled = true
+        encoding.async { [weak self] in self?.encodeLatest(generation: mine) }
+    }
+
+    /// Fresh video only. Count idle replays separately and report even
+    /// when the encoder drops every submission in the interval.
+    private func reportLocked(now: UInt64) {
+        guard now > lastReport, now - lastReport >= 5_000_000_000 else { return }
+        let count = Double(max(1, encodeCount))
+        let seconds = Double(now - lastReport) / 1e9
+        log(String(format: "physical.video frames=%d meanQueueMs=%.2f meanEncodeMs=%.2f lowLatency=%d captured=%d dropped=%d replays=%d encodedFps=%.1f targetFps=%d capKbps=%d width=%d height=%d",
+                   encodeCount, queueTotalMs / count, encodeTotalMs / count, encoder?.isLowLatency == true ? 1 : 0,
+                   captureCount, droppedCount, replayCount, Double(encodeCount) / seconds, fps, bitrateKbps ?? 0,
+                   size?.width ?? 0, size?.height ?? 0))
+        lastReport = now
+        captureCount = 0
+        droppedCount = 0
+        replayCount = 0
+        encodeCount = 0
+        queueTotalMs = 0
+        encodeTotalMs = 0
     }
 
     /// On VideoToolbox's thread.
     private func emit(_ data: Data, keyframe: Bool, codec: String?, generation mine: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard generation == mine else { return }
+        guard generation == mine, region?.fit?.valid != false else { return }
         if keyframe, !configSent, let codec, let size {
             configSent = true
             let config: [String: JSONValue] = [
@@ -356,11 +561,10 @@ final class PhysicalScreenCapture {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.lock.lock()
-            let buffer = self.generation == mine && Date().timeIntervalSince(self.lastEncodedAt) >= Self.keepAliveInterval
-                ? self.lastBuffer
-                : nil
+            if self.generation == mine, Date().timeIntervalSince(self.lastEncodedAt) >= Self.keepAliveInterval {
+                self.scheduleLocked(forceKeyframe: true)
+            }
             self.lock.unlock()
-            if let buffer { self.encode(buffer, forceKeyframe: true, generation: mine) }
         }
         lock.lock()
         if generation == mine {

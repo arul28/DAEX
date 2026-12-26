@@ -70,10 +70,11 @@ Same claim + HMAC design as `apps/push-relay`:
   after it reaches the host.
 - **Lane-share guest** `/connect/g1.<token>` — AES-256-GCM sealed admission
   token minted by `ade-account-directory` with shared
-  `GUEST_RELAY_ADMISSION_SECRET` (`src/guestToken.ts`, kept identical to
-  `apps/account-directory/src/laneShares/guestRelayToken.ts`). Verified at the
-  Worker edge before touching the DO, rewritten to `/connect/:machineKey` with
-  `waitMs`/`kind`/`path` stripped, and isolated into the guest tunnel quota.
+  `GUEST_RELAY_ADMISSION_SECRET`
+  (`apps/worker-common/src/guestRelayToken.ts`, which both Workers import).
+  Verified at the Worker edge before touching the DO, rewritten to
+  `/connect/:machineKey` with `waitMs`/`kind`/`path` stripped, and isolated into
+  the guest tunnel quota.
 - **Prewarm** `GET /prewarm/:machineKey` — same stance as `/connect`. Returns
   `{ok:true, control:<bool>}` saying whether a host control socket is currently
   registered. Reaching the object is the point: a client that expects to connect
@@ -327,7 +328,7 @@ Cloudflare: "storage is no longer accessible", "instance is no longer active",
 fresh stub when the request can be sent twice (a `GET`, a prewarm, a claim),
 never for a WebSocket upgrade or an MCP call, and otherwise answers `503` with
 `Retry-After: 5`; the brain and the phone reconnect on a failed upgrade with
-their usual backoff (`src/cloudflareTransient.ts`). Cost is already gated by design (signed upgrades, one
+their usual backoff (`apps/worker-common/src/cloudflareTransient.ts`). Cost is already gated by design (signed upgrades, one
 control socket per machine, the max-tunnels cap, and the idle sweep above), so
 no request-budget limiter is needed here — unlike `apps/push-relay`, whose
 request-driven surface carries the in-worker spend cap.

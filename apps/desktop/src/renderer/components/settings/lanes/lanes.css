@@ -1,49 +1,73 @@
 /*
- * Settings → Project → Lanes. Built on the surface kit and the modern settings
+ * Settings › Lanes & pull requests, and the lane lists of Disk space. Built on the surface kit and the modern settings
  * primitives; only the lane list's own layout lives here. Every colour is a
  * theme token or a --kit-* mix.
  */
 
-/* ── The view tabs ─────────────────────────────────────────────────────── */
+/* ── The branches ──────────────────────────────────────────────────────── */
 
-/* The page is its own `modernpage` container, so the list can drop columns as
-   the settings column narrows (it is not inside a ModernPage). */
-.ade-lanes-page { container: modernpage / inline-size; display: flex; flex-direction: column; gap: 22px; min-width: 0; }
-.ade-lanes-tabs {
+/* The project's lanes off main: green runs, amber has unsaved work, gray is
+   safe to archive. Each branch opens its lane. */
+.ade-br-stage { display: flex; flex-direction: column; padding: 14px 16px 12px; --br-line: color-mix(in oklab, var(--lead) 70%, var(--color-fg)); }
+.ade-br-side { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); margin: 0; padding: 0; list-style: none; }
+.ade-br-side[data-side="up"] { padding-right: 6%; }
+.ade-br-side[data-side="down"] { padding-left: 6%; }
+.ade-br {
+  --br: var(--br-line);
   display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  border-bottom: 1px solid var(--kit-rule);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.ade-lanes-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: -1px;
-  padding: 9px 12px 10px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
   border: 0;
-  border-bottom: 2px solid transparent;
   background: transparent;
-  color: var(--kit-text-3);
+  color: inherit;
   font: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  white-space: nowrap;
+  text-align: left;
   cursor: pointer;
 }
-.ade-lanes-tab:hover { color: var(--color-fg); }
-.ade-lanes-tab[aria-selected="true"] { color: var(--color-fg); border-bottom-color: var(--color-accent); }
-.ade-lanes-tab:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; border-radius: 6px 6px 0 0; }
-.ade-lanes-tab-badge {
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
+.ade-br[data-tone="running"] { --br: var(--kit-ok); }
+.ade-br[data-tone="work"] { --br: var(--kit-warn); }
+.ade-br[data-tone="done"] { --br: color-mix(in srgb, var(--color-fg) 34%, transparent); }
+.ade-br > svg { flex: none; overflow: visible; }
+.ade-br path { fill: none; stroke: var(--br); stroke-width: 2.5; stroke-linecap: round; }
+.ade-br-root { fill: var(--color-bg); stroke: var(--br-line); stroke-width: 2; }
+.ade-br-tip { fill: var(--br); transition: r 120ms ease; }
+.ade-br[data-tone="done"] .ade-br-tip { fill: var(--color-bg); stroke: var(--br); stroke-width: 2.5; }
+.ade-br:hover .ade-br-tip, .ade-br:focus-visible .ade-br-tip { r: 7px; }
+.ade-br-text { display: flex; flex-direction: column; min-width: 0; margin-left: 6px; padding-right: 8px; }
+.ade-br-side[data-side="down"] .ade-br-text { margin-top: 26px; }
+.ade-br-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; font-weight: 500; line-height: 20px; color: var(--color-fg); }
+.ade-br[data-tone="done"] .ade-br-name { color: var(--kit-text-2); }
+.ade-br:hover .ade-br-name { text-decoration: underline; text-underline-offset: 3px; }
+.ade-br-state { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; line-height: 15px; color: var(--kit-text-3); }
+.ade-br:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 3px; border-radius: 6px; }
+.ade-br-main { position: relative; height: 3px; border-radius: 2px; background: var(--br-line); }
+.ade-br-main > span {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  padding: 1px 0 1px 10px;
+  font-size: 12px;
+  font-weight: 500;
   color: var(--kit-text-2);
-  background: color-mix(in srgb, var(--color-fg) 7%, transparent);
+  background: color-mix(in oklab, var(--lead) 11%, var(--color-bg));
 }
-.ade-lanes-tab-badge[data-tone="warn"] { color: var(--kit-warn); background: color-mix(in srgb, var(--kit-warn) 14%, transparent); }
+.ade-br-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 14px; font-size: 12px; color: var(--kit-text-2); }
+.ade-br-key { display: inline-flex; align-items: center; gap: 6px; --br: var(--br-line); }
+.ade-br-key[data-tone="running"] { --br: var(--kit-ok); }
+.ade-br-key[data-tone="work"] { --br: var(--kit-warn); }
+.ade-br-key[data-tone="done"] { --br: color-mix(in srgb, var(--color-fg) 34%, transparent); }
+.ade-br-key > i { width: 8px; height: 8px; border-radius: 50%; background: var(--br); }
+.ade-br-key[data-tone="done"] > i { background: transparent; box-shadow: inset 0 0 0 2px var(--br); }
+.ade-br-legend > .ade-modern-btn { margin-left: auto; }
+.ade-br-wait { padding: 0; }
+.ade-br-wait > .ade-st-shimmer { height: 190px; }
+@container modernpage (max-width: 680px) {
+  .ade-br-side { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .ade-br-side > :nth-child(n + 4) { display: none; }
+}
+@media (prefers-reduced-motion: reduce) { .ade-br-tip { transition: none; } }
 
 /* ── Summary and toolbar ────────────────────────────────────────────────── */
 

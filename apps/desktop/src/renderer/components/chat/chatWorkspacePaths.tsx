@@ -191,11 +191,11 @@ function singleSegmentLooksLikeProse(path: string): boolean {
   return NON_FILE_SINGLE_SEGMENT_SUFFIXES.has(suffix.toLowerCase());
 }
 
-/** Outside the workspace (`../x`, `~/x`), macOS `.app` bundles, or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
+/** Only slashes (`/`, `//`), outside the workspace (`../x`, `~/x`), macOS `.app` bundles, or shortened (`/tmp/claude-501/.../out.txt`): no file to open, except allowlisted harness artifacts. */
 function namesNoWorkspaceFile(path: string): boolean {
   if (isMacAppBundlePath(path)) return true;
   if (isLikelyHarnessArtifactPath(path)) return false;
-  if (path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
+  if (/^\/+$/.test(path) || path === "." || path === ".." || path.startsWith("../") || path.startsWith("~/")) return true;
   return path.split("/").some((segment) => segment === "..." || segment === "…");
 }
 

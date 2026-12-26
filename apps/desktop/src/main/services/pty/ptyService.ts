@@ -1,17 +1,19 @@
 import fs from "node:fs";
 import { applyDaexEnvAliases, withDaexEnvAliases } from "../../../shared/envAliases";
 import { AdeExpectedError, markExpected } from "../../../shared/expectedError";
-import { cloudMacCliGuidance } from "../adeCloud/cloudComputerRules";
+import { cloudMacCliGuidance, laneForNewWork } from "../adeCloud/cloudComputerRules";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { summarizeBackgroundWork } from "../../../shared/sessionCanonicalState";
-import { readProcChildren, readPtyForeground, type ProcChildren } from "./procForeground";
+import { readPtyForeground, readSharedProcChildren } from "./procForeground";
 import { agentCliInterruptKeys, isAgentCliInterruptWrite } from "./agentCliKeys";
+import { unansweringRootOf } from "../state/unansweringRoots";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
-import { gunzip } from "node:zlib";
+import { StringDecoder } from "node:string_decoder";
+import { createGunzip, gunzip } from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { IPty, IWindowsPtyForkOptions } from "node-pty";
@@ -78,7 +80,7 @@ import {
   windowsPowerShellCommand,
   windowsTaskkillInvocation,
 } from "../shared/processExecution";
-import { pathKey, pathsEqual } from "../shared/pathCompare";
+import { isReallyInside, pathKey, pathsEqual } from "../shared/pathCompare";
 import { stripHostRuntimeEnv, withAdeTerminalIdentityEnv } from "../shared/hostRuntimeEnv";
 import type { TerminalShellPreferenceStore } from "./terminalShells";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
@@ -97,7 +99,7 @@ import { CODEX_LARGE_PASTE_CHARS, codexComposerPasteState } from "./codexPasteSu
 import { remoteWorkLaneIdFor } from "../remoteWork/remoteWorkCopyService";
 import { parseForeignCallerSessionId } from "../../../shared/runtimeClientNames";
 import {
-  augmentProcessPathWithShellAndKnownCliDirs,
+  augmentProcessPathWithShellAndKnownCliDirsAsync,
   getPathEnvValue,
   setPathEnvValue,
 } from "../ai/cliExecutableResolver";
@@ -194,6 +196,7 @@ import {
   missingCliFlagValueArgs,
   legacyDroidLaunchLineSettings,
   withDroidSettingsFile,
+  droidCeilingAfterPick,
   quotePowerShellArg,
   resolveWindowsShellLaunchFields,
   resolveWindowsShellKind,
@@ -211,7 +214,7 @@ import {
 import { claudeProjectSlugForCwd } from "../externalSessions/discoveryUtils";
 import { discoverPiSessions } from "../externalSessions/discoverPi";
 import { cursorCliChatIdsCreatedBetween } from "../externalSessions/discoverCursor";
-import { droidProjectSlugForCwd } from "../externalSessions/discoverDroid";
+import { droidProjectSlugForCwd, droidSessionAfterClears } from "../externalSessions/discoverDroid";
 import { readKimiWorkspaceRoots } from "../externalSessions/discoverKimi";
 import { adeHarnessConfigHomes, providerConfigHomeDirs, routeHomeLaunchEnv } from "../externalSessions/adeConfigHomes";
 import { resolveClaudeSdkTranscriptPath } from "../chat/claudeThinkingTranscriptRepair";
@@ -269,6 +272,7 @@ import {
   claudeHookSubtitle,
   buildCodexReplyHookConfigArgs,
   codexHookReplyIsStale,
+  cliHookConversation,
   hasVendorFirstRunPrompts,
   vendorFirstRunPromptOnScreen,
   codexHookTrustPreimage,
@@ -318,6 +322,8 @@ import {
   withClaudeMachineLaunchSettings,
   withCliFolderTrustArgs,
   withCodexDeveloperInstructions,
+  withCodexPersonReviewer,
+  withDevinAskFirst,
   type ProviderLaunchParts,
 } from "./cliLaunchArgs";
 import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
@@ -501,12 +507,15 @@ const PTY_DATA_SUMMARY_INTERVAL_MS = 10_000;
 const PTY_LIVE_SESSION_RESYNC_INTERVAL_MS = 1_000;
 const DEFAULT_TERMINAL_READ_MAX_BYTES = 220_000;
 const LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS = 2_000_000;
-// The live tail may overshoot its cap by this much before it is cut back.
-// Cutting on every chunk copied the whole 2M-char tail per PTY read, which
-// pinned the brain at ~100% CPU under an output flood and stalled every other
-// request for tens of seconds. Readers go through `readRecentOutputTail`, so
-// they still never see more than the cap.
+// The live tail is stored as an O(1) chunk ring and may overshoot its cap by
+// this much before oldest chunks are dropped. Readers go through
+// `readRecentOutputTail` / `readRecentOutputTailSuffix`, which join lazily and
+// never return more than the cap.
 const LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS = 500_000;
+const RECENT_OUTPUT_RING_COMPACT_MIN_HEAD = 256;
+const MAX_RETAINED_TERMINAL_CHAT_SESSIONS = 2_048;
+const MAX_MISSING_RESUME_BACKFILL_FAILURES = 2_048;
+const MAX_DETACHED_PROJECTION_LOGGED = 2_048;
 // How often a running terminal's on-disk snapshot catches up with its output.
 // Every live reader (terminal preview, screen hydrate) serializes the live
 // mirror or flushes first, and exit and dispose flush, so this cadence only
@@ -1072,8 +1081,12 @@ type PtyEntry = {
   transcriptStream: fs.WriteStream | null;
   /** Logical UTF-8 byte offset immediately after all output observed so far. */
   transcriptBytesWritten: number;
+  /** Logical UTF-16 code-unit offset immediately after all output observed so far. */
+  transcriptCharsWritten: number;
   /** Logical offset represented by byte zero of the retained transcript file. */
   transcriptBaseOffset: number;
+  /** Logical UTF-16 code-unit offset represented by char zero of the retained transcript file. */
+  transcriptBaseCharOffset: number;
   /** Bytes currently retained in the transcript file (including buffered writes). */
   transcriptRetainedBytes: number;
   transcriptRolloverInProgress: boolean;
@@ -1209,7 +1222,13 @@ type PtyEntry = {
    */
   agentShellCleanupCandidate: boolean;
   terminalSnapshot: TerminalSnapshotMirror | null;
-  recentOutputTail: string;
+  recentOutputChunks: string[];
+  recentOutputHead: number;
+  recentOutputChars: number;
+  /** Monotonic UTF-16 char count emitted by this PTY run before `recentOutputChunks[recentOutputHead]`. */
+  recentOutputStartOffset: number;
+  /** Existing transcript length (UTF-16 code units) on disk before this PTY run started (0 for fresh runs). */
+  initialTranscriptChars: number;
   shellPromptVisible: boolean;
   cliStatusLastTailHash: string | null;
   runtimeWindowTitleScanBuffer: string;
@@ -1255,6 +1274,8 @@ type PtyEntry = {
   cliTurnEnd: { at: number; inputGeneration: number; draftAtEnd: boolean } | null;
   /** The secret this launch's Claude, Copilot or Codex hooks send back (`CLI_TURN_HOOK_TOKEN_ENV`); null without hooks. */
   cliTurnHookToken: string | null;
+  /** The time (ms) of the newest hook report that named this CLI's conversation (`cliHookConversation`); an older one never moves it back. */
+  cliConversationAt: number | null;
   /**
    * Agents the CLI reported starting and not yet stopping (Claude's
    * SubagentStart / SubagentStop hooks), by agent id, with the time each
@@ -1781,6 +1802,98 @@ const REMOTE_RUN_ONCE_ENV: Readonly<Record<string, string>> = {
 };
 
 /**
+ * Windows `CreateProcess` caps command lines at ~32,767 UTF-16 chars, and
+ * PowerShell `-EncodedCommand` expands UTF-16LE base64 by ~2.67x (~12 KB
+ * scripts hit the limit). Stage larger Windows scripts into a temp file run
+ * via `-File` (or a `.sh` file for Git Bash) and remove it on exit.
+ */
+const WINDOWS_REMOTE_RUN_ONCE_INLINE_MAX_CHARS = 8_000;
+const WINDOWS_REMOTE_RUN_ONCE_ENCODED_MAX_CHARS = 24_000;
+const REMOTE_RUN_ONCE_SCRIPT_DIR_NAME = "daex-remote-shell-scripts";
+const REMOTE_RUN_ONCE_SCRIPT_STALE_MS = 6 * 60 * 60_000;
+const REMOTE_RUN_ONCE_SCRIPT_SWEEP_LIMIT = 32;
+const REMOTE_RUN_ONCE_STAGED_FILENAME_RE = /^run-\d+-[0-9a-zA-Z_-]+\.(?:ps1|sh)$/i;
+const POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE = /^\s*(?:(?:#[^\r\n]*\r?\n|<#[\s\S]*?#>)\s*)*(?:using\s+|param\s*\(|\[cmdletbinding\b)/i;
+
+function defaultRemoteRunOnceScriptDir(): string {
+  return path.join(os.tmpdir(), REMOTE_RUN_ONCE_SCRIPT_DIR_NAME);
+}
+
+function sweepStaleRemoteRunOnceScripts(stagingDir: string): void {
+  try {
+    const entries = fs.readdirSync(stagingDir);
+    const cutoff = Date.now() - REMOTE_RUN_ONCE_SCRIPT_STALE_MS;
+    let inspected = 0;
+    for (const name of entries) {
+      if (inspected >= REMOTE_RUN_ONCE_SCRIPT_SWEEP_LIMIT) break;
+      if (!REMOTE_RUN_ONCE_STAGED_FILENAME_RE.test(name)) continue;
+      inspected += 1;
+      const fullPath = path.join(stagingDir, name);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.isFile() && stat.mtimeMs > 0 && stat.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // best effort
+      }
+    }
+  } catch {
+    // best effort
+  }
+}
+
+function stageWindowsRemoteRunOnceScript(
+  body: string,
+  script: string,
+  stagingDir: string,
+  extension: "ps1" | "sh",
+): string {
+  fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
+  sweepStaleRemoteRunOnceScripts(stagingDir);
+  const scriptPath = path.join(stagingDir, `run-${process.pid}-${randomUUID()}.${extension}`);
+  if (extension === "ps1") {
+    // PowerShell parses the entire file before executing line 1, so deleting
+    // `$PSCommandPath` on line 1 cleans up the staged file immediately without
+    // wrapping user code in `try/finally` (which would swallow terminating
+    // errors on the last statement into exit code 0). Skip prepending when
+    // top-of-file directives (`using`, `param(...)`, `[CmdletBinding()]`) must
+    // appear first; `cleanupPaths` still removes the file on PTY exit.
+    const stagedBody = POWERSHELL_SCRIPT_HEADER_DIRECTIVE_RE.test(body)
+      ? `${script}\r\n`
+      : `Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n${script}\r\n`;
+    // Windows PowerShell 5.1 reads UTF-8 `-File` scripts as Windows-1252 ANSI
+    // unless prefixed with a UTF-8 BOM.
+    fs.writeFileSync(scriptPath, `\uFEFF${stagedBody}`, { encoding: "utf8", mode: 0o600 });
+  } else {
+    const stagedBody = `trap 'rm -f -- "$0"' EXIT\n${script}\n`;
+    fs.writeFileSync(scriptPath, stagedBody, { encoding: "utf8", mode: 0o600 });
+  }
+  return scriptPath;
+}
+
+function stagedRemoteRunOnceScriptPathFromArgs(args: readonly string[]): string | null {
+  const stagingRoot = path.resolve(defaultRemoteRunOnceScriptDir());
+  const matchesStagedPath = (candidate: string | undefined): string | null => {
+    if (!candidate) return null;
+    const base = path.basename(candidate);
+    if (!REMOTE_RUN_ONCE_STAGED_FILENAME_RE.test(base)) return null;
+    return pathsEqual(path.dirname(candidate), stagingRoot) ? candidate : null;
+  };
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index]?.toLowerCase() === "-file") {
+      const staged = matchesStagedPath(args[index + 1]);
+      if (staged) return staged;
+    }
+  }
+  if (args.length > 0) {
+    const last = matchesStagedPath(args[args.length - 1]);
+    if (last) return last;
+  }
+  return null;
+}
+
+/**
  * How to run one command once, for a chat on another machine
  * (`ade shell start --machine … --wait`): this machine's shell, started clean
  * (no rc files, as for every command ADE runs), not interactive, so the output
@@ -1790,24 +1903,39 @@ const REMOTE_RUN_ONCE_ENV: Readonly<Record<string, string>> = {
  *
  * `preferredShellPath` is the machine's saved terminal shell, when it has one.
  * On Windows, PowerShell runs it (pwsh when that is the saved shell) with
- * `-EncodedCommand`, so no quoting is lost on the way, and with this run's
- * execution policy bypassed so npm's `.ps1` shims start; Git Bash runs it when
- * that is the saved shell. cmd.exe is never used: its quoting cannot carry an
- * arbitrary line.
+ * `-EncodedCommand` for compact scripts so no quoting is lost on the way (and
+ * stages scripts past the inline threshold into a self-cleaning temp `.ps1`
+ * file executed via `-File` so large commands stay well under Windows' 32 KB
+ * `CreateProcess` cap), and with this run's execution policy bypassed so npm's
+ * `.ps1` shims start; Git Bash runs it when that is the saved shell. cmd.exe
+ * is never used: its quoting cannot carry an arbitrary line.
  */
 export function remoteRunOnceShellLaunch(
   command: { argv: string[] } | { line: string },
   preferredShellPath: string | null,
   platform: NodeJS.Platform = process.platform,
+  options?: { stagingDir?: string; inlineMaxChars?: number },
 ): { command: string; args: string[]; env: Record<string, string> } {
   const preferred = preferredShellPath ? shellSpecForInstalledShell(preferredShellPath, "clean") : null;
   const posixLine = "argv" in command ? posixArgvLine(command.argv) : command.line;
+  const inlineMaxChars = typeof options?.inlineMaxChars === "number" && Number.isFinite(options.inlineMaxChars)
+    ? Math.max(1, Math.floor(options.inlineMaxChars))
+    : WINDOWS_REMOTE_RUN_ONCE_INLINE_MAX_CHARS;
+  const stagingDir = options?.stagingDir?.trim() || defaultRemoteRunOnceScriptDir();
   if (platform !== "win32") {
     const spec = preferred ?? resolveShellCandidates("clean")[0] ?? { file: "/bin/sh", args: [] };
     return { command: spec.file, args: [...spec.args, "-c", posixLine], env: { ...spec.env, ...REMOTE_RUN_ONCE_ENV } };
   }
   const preferredKind = preferred ? resolveWindowsShellKind(preferred.file) : null;
   if (preferred && preferredKind === "git-bash") {
+    if (posixLine.length > inlineMaxChars) {
+      const stagedPath = stageWindowsRemoteRunOnceScript(posixLine, posixLine, stagingDir, "sh");
+      return {
+        command: preferred.file,
+        args: [...preferred.args, stagedPath.replace(/\\/g, "/")],
+        env: { ...preferred.env, ...REMOTE_RUN_ONCE_ENV },
+      };
+    }
     return { command: preferred.file, args: [...preferred.args, "-c", posixLine], env: { ...preferred.env, ...REMOTE_RUN_ONCE_ENV } };
   }
   const usePwsh = Boolean(preferred && /pwsh(\.exe)?$/i.test(preferred.file));
@@ -1831,9 +1959,18 @@ export function remoteRunOnceShellLaunch(
   // swallow them. `$?` is read before anything else runs: the `if` would reset
   // it. A command that never ran leaves $LASTEXITCODE null; its success decides then.
   const script = `${body}\n$adeOk = $?\nif ($null -eq $LASTEXITCODE) { exit [int](-not $adeOk) }\nexit $LASTEXITCODE`;
+  const encoded = script.length <= inlineMaxChars ? Buffer.from(script, "utf16le").toString("base64") : null;
+  if (!encoded || encoded.length > WINDOWS_REMOTE_RUN_ONCE_ENCODED_MAX_CHARS) {
+    const stagedPath = stageWindowsRemoteRunOnceScript(body, script, stagingDir, "ps1");
+    return {
+      command: shellPath,
+      args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", stagedPath],
+      env: { ...REMOTE_RUN_ONCE_ENV },
+    };
+  }
   return {
     command: shellPath,
-    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    args: ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
     env: { ...REMOTE_RUN_ONCE_ENV },
   };
 }
@@ -2026,7 +2163,9 @@ function withPinnedProviderArgv(
  */
 function withPinnedStartupLine(line: string, binaries: readonly string[], argv: readonly string[]): string {
   if (!line) return line;
-  if (process.platform === "win32") {
+  // A canonical line is never PowerShell's: `& claude` in it is text in an
+  // argument, and a swap there made the line unreadable, so it was typed raw.
+  if (process.platform === "win32" && !resolveCanonicalCommandLineLaunch(line)) {
     const powerShell = withPowerShellProviderCommand(line, binaries, argv.map(quotePowerShellArg).join(" "));
     if (powerShell !== line) return powerShell;
   }
@@ -2097,12 +2236,93 @@ function cliScreenShowsSelectionMenu(screen: string): boolean {
     || /\besc(?:ape)?\s+to\s+(?:cancel|close|go back|dismiss)\b/u.test(bottom);
 }
 
-/** The live output tail, cut back to its cap (appends let it overshoot). */
-function readRecentOutputTail(entry: Pick<PtyEntry, "recentOutputTail">): string {
-  if (entry.recentOutputTail.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
-    entry.recentOutputTail = tailString(entry.recentOutputTail, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+type RecentOutputRingFields = Pick<
+  PtyEntry,
+  "recentOutputChunks" | "recentOutputHead" | "recentOutputChars" | "recentOutputStartOffset"
+>;
+
+function clearRecentOutputTail(entry: RecentOutputRingFields): void {
+  entry.recentOutputStartOffset += entry.recentOutputChars;
+  entry.recentOutputChunks.length = 0;
+  entry.recentOutputHead = 0;
+  entry.recentOutputChars = 0;
+}
+
+function hasRecentOutputTail(entry: RecentOutputRingFields): boolean {
+  return entry.recentOutputChars > 0;
+}
+
+/** The live output tail, joined lazily and cut back to its cap. */
+function readRecentOutputTail(entry: RecentOutputRingFields): string {
+  if (entry.recentOutputChars <= 0) return "";
+  const activeCount = entry.recentOutputChunks.length - entry.recentOutputHead;
+  if (activeCount <= 0) {
+    clearRecentOutputTail(entry);
+    return "";
   }
-  return entry.recentOutputTail;
+  const joined = activeCount === 1
+    ? entry.recentOutputChunks[entry.recentOutputHead]!
+    : (entry.recentOutputHead === 0
+      ? entry.recentOutputChunks.join("")
+      : entry.recentOutputChunks.slice(entry.recentOutputHead).join(""));
+  const trimmed = joined.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
+    ? tailString(joined, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS)
+    : joined;
+  if (joined.length > trimmed.length) {
+    entry.recentOutputStartOffset += joined.length - trimmed.length;
+  }
+  entry.recentOutputChunks = trimmed.length > 0 ? [trimmed] : [];
+  entry.recentOutputHead = 0;
+  entry.recentOutputChars = trimmed.length;
+  return trimmed;
+}
+
+/** Reads at most the trailing `maxChars` without joining the full 2 MB ring. */
+function readRecentOutputTailSuffix(entry: RecentOutputRingFields, maxChars: number): string {
+  const limit = Math.min(Math.max(0, Math.floor(maxChars)), LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+  if (limit <= 0 || entry.recentOutputChars <= 0) return "";
+  const len = entry.recentOutputChunks.length;
+  const head = entry.recentOutputHead;
+  if (len <= head) {
+    clearRecentOutputTail(entry);
+    return "";
+  }
+  if (len - head === 1) {
+    const only = entry.recentOutputChunks[head]!;
+    return only.length <= limit ? only : only.slice(-limit);
+  }
+  let collected = 0;
+  let start = len;
+  for (let i = len - 1; i >= head; i -= 1) {
+    const chunk = entry.recentOutputChunks[i]!;
+    start = i;
+    collected += chunk.length;
+    if (collected >= limit) break;
+  }
+  const joined = start === len - 1
+    ? entry.recentOutputChunks[start]!
+    : entry.recentOutputChunks.slice(start).join("");
+  return joined.length <= limit ? joined : joined.slice(-limit);
+}
+
+function setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedSetEntry<T>(set: Set<T>, value: T, maxSize: number): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
 }
 
 function computeSuffixPrefixOverlap(left: string, right: string, maxChars = 12_000): number {
@@ -2590,12 +2810,12 @@ function inferSessionCwdFromTranscriptPath(transcriptPath: string | null | undef
   return transcriptPath.slice(0, markerIndex) || null;
 }
 
-function withResolvedCliLaunchPath(
+async function withResolvedCliLaunchPath(
   env: NodeJS.ProcessEnv,
   options: { includeInteractiveShell?: boolean } = {},
-): NodeJS.ProcessEnv {
+): Promise<NodeJS.ProcessEnv> {
   const next = { ...env };
-  setPathEnvValue(next, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(next, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env: next,
     includeInteractiveShell: options.includeInteractiveShell,
   }));
@@ -2651,7 +2871,7 @@ function hasProviderStorageBackfillEvidence(provider: TerminalResumeProvider, te
   }
   if (provider === "cursor") {
     // Cursor draws "ctrl+c to stop" only while a turn runs (2026.10.16 through
-    // 2026.12.04). A terminal that never sent a message has no chat to resume.
+    // 2026.12.23). A terminal that never sent a message has no chat to resume.
     return normalized.includes("ctrl+c to stop");
   }
   if (provider === "opencode") {
@@ -2703,6 +2923,8 @@ type TranscriptRolloverState = {
   version: typeof TRANSCRIPT_ROLLOVER_STATE_VERSION;
   baseOffset: number;
   retainedBytes: number;
+  /** Logical UTF-16 code-unit offset represented by char zero of the retained transcript file. */
+  baseCharOffset?: number;
 };
 
 type TranscriptRolloverJournal = {
@@ -2711,6 +2933,8 @@ type TranscriptRolloverJournal = {
   previousRetainedBytes: number;
   nextBaseOffset: number;
   nextRetainedBytes: number;
+  previousBaseCharOffset?: number;
+  nextBaseCharOffset?: number;
 };
 
 type ResolvedTranscriptRolloverState = TranscriptRolloverState & {
@@ -2803,7 +3027,12 @@ function parseTranscriptRolloverState(raw: unknown): TranscriptRolloverState | n
     || !isSafeTranscriptOffset(candidate.baseOffset)
     || !isSafeTranscriptOffset(candidate.retainedBytes)
   ) return null;
-  return candidate as TranscriptRolloverState;
+  return {
+    version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
+    baseOffset: candidate.baseOffset,
+    retainedBytes: candidate.retainedBytes,
+    ...(isSafeTranscriptOffset(candidate.baseCharOffset) ? { baseCharOffset: candidate.baseCharOffset } : {}),
+  };
 }
 
 function parseTranscriptRolloverJournal(raw: unknown): TranscriptRolloverJournal | null {
@@ -2816,7 +3045,15 @@ function parseTranscriptRolloverJournal(raw: unknown): TranscriptRolloverJournal
     || !isSafeTranscriptOffset(candidate.nextBaseOffset)
     || !isSafeTranscriptOffset(candidate.nextRetainedBytes)
   ) return null;
-  return candidate as TranscriptRolloverJournal;
+  return {
+    version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
+    previousBaseOffset: candidate.previousBaseOffset,
+    previousRetainedBytes: candidate.previousRetainedBytes,
+    nextBaseOffset: candidate.nextBaseOffset,
+    nextRetainedBytes: candidate.nextRetainedBytes,
+    ...(isSafeTranscriptOffset(candidate.previousBaseCharOffset) ? { previousBaseCharOffset: candidate.previousBaseCharOffset } : {}),
+    ...(isSafeTranscriptOffset(candidate.nextBaseCharOffset) ? { nextBaseCharOffset: candidate.nextBaseCharOffset } : {}),
+  };
 }
 
 function readJsonFileBestEffort(filePath: string): unknown {
@@ -2856,6 +3093,7 @@ function loadTranscriptRolloverStateSync(
         version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
         baseOffset: journal.nextBaseOffset,
         retainedBytes,
+        ...(journal.nextBaseCharOffset !== undefined ? { baseCharOffset: journal.nextBaseCharOffset } : {}),
         recoveredJournal: true,
       };
     }
@@ -2863,6 +3101,7 @@ function loadTranscriptRolloverStateSync(
       version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
       baseOffset: journal.previousBaseOffset,
       retainedBytes,
+      ...(journal.previousBaseCharOffset !== undefined ? { baseCharOffset: journal.previousBaseCharOffset } : {}),
       recoveredJournal: true,
     };
   }
@@ -2871,6 +3110,7 @@ function loadTranscriptRolloverStateSync(
     version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
     baseOffset: state?.baseOffset ?? 0,
     retainedBytes,
+    ...(state?.baseCharOffset !== undefined ? { baseCharOffset: state.baseCharOffset } : {}),
     recoveredJournal: false,
   };
 }
@@ -3491,6 +3731,123 @@ export function createPtyService({
   const terminalChatSessions = new Map<string, string>();
   const activeTerminalByChatSession = new Map<string, string>();
   const activeAuxiliaryTerminalByChatSession = new Map<string, string>();
+  const MAX_EXITED_TERMINAL_SNAPSHOTS = 64;
+  const EXITED_TERMINAL_SNAPSHOT_MAX_CHARS = DEFAULT_TERMINAL_READ_MAX_BYTES * 2;
+  type ExitedTerminalReadSnapshot = {
+    text: string;
+    startOffset: number;
+    endOffset: number;
+    initialTranscriptChars: number;
+  };
+  const exitedTerminalSnapshots = new Map<string, ExitedTerminalReadSnapshot>();
+  const exitedTerminalEndOffsets = new Map<string, number>();
+  const transcriptCharCountCache = new Map<string, number>();
+  const captureExitedTerminalReadState = (entry: PtyEntry) => {
+    const liveTail = readRecentOutputTail(entry);
+    const endOffset = entry.recentOutputStartOffset + liveTail.length;
+    if (endOffset <= 0) return;
+    const kept = liveTail.length > EXITED_TERMINAL_SNAPSHOT_MAX_CHARS
+      ? tailString(liveTail, EXITED_TERMINAL_SNAPSHOT_MAX_CHARS)
+      : liveTail;
+    const startOffset = endOffset - kept.length;
+    setBoundedMapEntry(
+      exitedTerminalSnapshots,
+      entry.sessionId,
+      {
+        text: kept,
+        startOffset,
+        endOffset,
+        initialTranscriptChars: entry.initialTranscriptChars,
+      },
+      MAX_EXITED_TERMINAL_SNAPSHOTS,
+    );
+    setBoundedMapEntry(
+      exitedTerminalEndOffsets,
+      entry.sessionId,
+      entry.initialTranscriptChars + endOffset,
+      MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+    );
+  };
+  const countUtf16CharsInFileAsync = async (filePath: string, compressed: boolean): Promise<number> => {
+    const decoder = new StringDecoder("utf8");
+    let chars = 0;
+    const fileStream = fs.createReadStream(filePath);
+    const gunzipStream = compressed ? createGunzip() : null;
+    const source: NodeJS.ReadableStream = gunzipStream ? fileStream.pipe(gunzipStream) : fileStream;
+    return await new Promise<number>((resolve, reject) => {
+      let settled = false;
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        fileStream.destroy();
+        gunzipStream?.destroy();
+        reject(err);
+      };
+      fileStream.on("error", fail);
+      gunzipStream?.on("error", fail);
+      source.on("data", (chunk: Buffer) => {
+        chars += decoder.write(chunk).length;
+      });
+      source.on("end", () => {
+        if (settled) return;
+        settled = true;
+        chars += decoder.end().length;
+        resolve(chars);
+      });
+    });
+  };
+  const readTranscriptTotalCharsAsync = async (transcriptPath: string, maxBytes: number): Promise<number> => {
+    if (!transcriptPath) return 0;
+    try {
+      let targetPath = transcriptPath;
+      let compressed = false;
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fs.promises.stat(transcriptPath);
+        if (!stat.isFile()) return 0;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") return 0;
+        const gzPath = `${transcriptPath}.gz`;
+        try {
+          stat = await fs.promises.stat(gzPath);
+          if (!stat.isFile()) return 0;
+          targetPath = gzPath;
+          compressed = true;
+        } catch {
+          return 0;
+        }
+      }
+      const cacheKey = `${targetPath}\0${stat.mtimeMs}\0${stat.size}`;
+      const cached = transcriptCharCountCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+      let logicalBytes = stat.size;
+      if (compressed) {
+        const uncompressed = readGzipUncompressedSizeSync(targetPath);
+        if (uncompressed == null) return 0;
+        logicalBytes = uncompressed;
+      }
+      const rollover = loadTranscriptRolloverStateSync(transcriptPath, logicalBytes);
+      const baseCharOffset = rollover.baseCharOffset ?? rollover.baseOffset;
+      if (rollover.baseOffset === 0 && baseCharOffset === 0 && logicalBytes <= maxBytes) {
+        return 0;
+      }
+      const retainedChars = await countUtf16CharsInFileAsync(targetPath, compressed);
+      const totalChars = baseCharOffset + retainedChars;
+      setBoundedMapEntry(transcriptCharCountCache, cacheKey, totalChars, MAX_EXITED_TERMINAL_SNAPSHOTS);
+      return totalChars;
+    } catch {
+      return 0;
+    }
+  };
+  const sliceUtf16Safe = (text: string, limit: number): string => {
+    if (text.length <= limit) return text;
+    let end = limit;
+    if (end > 1) {
+      const lastCode = text.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    return text.slice(0, end);
+  };
   const missingResumeTargetBackfillFailures = new Map<string, { toolType: TerminalToolType | null; checkedAtMs: number }>();
   const claudeTitleCaptureKeys = new Set<string>();
   const resumeRuntimeFlights = new Map<string, Promise<PtyCreateResult>>();
@@ -4891,6 +5248,8 @@ export function createPtyService({
   };
 
   const safeTranscriptPathFor = (sessionId: string) => path.join(transcriptsDir, `${sessionId}.log`);
+  /** Whether a row's log is in this project's transcripts folder: only there does this service write or delete one. */
+  const isOwnTranscriptPath = (transcriptPath: string): boolean => isReallyInside(transcriptPath, transcriptsDir);
 
   const computeHeadShaBestEffort = async (worktreePath: string): Promise<string | null> => {
     const res = await runGit(["rev-parse", "HEAD"], { cwd: worktreePath, timeoutMs: 6_000 });
@@ -5204,6 +5563,8 @@ export function createPtyService({
         const filePath = path.join(claudeProjectDir, name);
         const stat = fs.statSync(filePath);
         if (hasStartedAt) {
+          // Last written before this window opened, so it started before it too: no need to open the file.
+          if (stat.mtimeMs < windowStartMs) continue;
           const firstLine = readJsonlFirstLine(filePath);
           if (!firstLine) continue;
           let firstRecord: Record<string, unknown>;
@@ -5848,6 +6209,7 @@ export function createPtyService({
       if (isClaudeTrackedCliToolType(effectiveToolType) && cwd) {
         scheduleClaudeRuntimeTitleCaptureBestEffort(sessionId, existingTargetId, cwd);
       }
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
     const recentMissing = missingResumeTargetBackfillFailures.get(sessionId);
@@ -5862,10 +6224,10 @@ export function createPtyService({
     // Strategy 1: Try parsing the transcript for an explicit resume command
     const transcript = await sessionService.readTranscriptTail(session.transcriptPath, 220_000);
     if (isCodexTrackedCliToolType(effectiveToolType) && isCodexCliUpdateTranscript(transcript)) {
-      missingResumeTargetBackfillFailures.set(sessionId, {
+      setBoundedMapEntry(missingResumeTargetBackfillFailures, sessionId, {
         toolType: effectiveToolType,
         checkedAtMs: Date.now(),
-      });
+      }, MAX_MISSING_RESUME_BACKFILL_FAILURES);
       logger.warn("pty.resume_target_backfill_skipped_codex_update", {
         sessionId,
         toolType: effectiveToolType,
@@ -5878,6 +6240,7 @@ export function createPtyService({
       missingResumeTargetBackfillFailures.delete(sessionId);
       sessionService.setResumeCommand(sessionId, detected);
       logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "transcript" });
+      if (effectiveToolType === "droid") followDroidClears(sessionId);
       return true;
     }
 
@@ -5938,6 +6301,7 @@ export function createPtyService({
         missingResumeTargetBackfillFailures.delete(sessionId);
         sessionService.setResumeCommand(sessionId, resumeCmd);
         logger.info("pty.resume_target_backfilled", { sessionId, toolType: effectiveToolType, reason, source: "droid-storage", droidSessionId });
+        followDroidClears(sessionId);
         return true;
       }
     }
@@ -6076,10 +6440,10 @@ export function createPtyService({
       return true;
     }
     if (reason === "session-list") {
-      missingResumeTargetBackfillFailures.set(sessionId, {
+      setBoundedMapEntry(missingResumeTargetBackfillFailures, sessionId, {
         toolType: effectiveToolType,
         checkedAtMs: Date.now(),
-      });
+      }, MAX_MISSING_RESUME_BACKFILL_FAILURES);
     }
     logger.warn("pty.resume_target_missing", { sessionId, toolType: effectiveToolType, reason });
     return false;
@@ -6181,14 +6545,72 @@ export function createPtyService({
     void sessionId;
   };
 
-  const listOtherAdoptedCodexTargetIds = (sessionId: string): Set<string> => {
+  /** The conversations every other terminal row of this provider reopens. */
+  const listOtherAdoptedTargetIds = (sessionId: string, provider: TerminalResumeProvider): Set<string> => {
     const adoptedIds = new Set<string>();
     for (const candidate of sessionService.list({ limit: null })) {
       if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "codex");
+      const targetId = resumeTargetIdForProvider(candidate, provider);
       if (targetId) adoptedIds.add(targetId);
     }
     return adoptedIds;
+  };
+
+  /**
+   * Claude and Codex: keep the stored conversation the one the terminal is in
+   * (`turnSignals/cliConversation.ts`), so a resume, a handoff, a move and the
+   * import list all name the conversation the person sees.
+   */
+  const followCliConversation = (entry: PtyEntry, provider: "claude" | "codex", payload: Record<string, unknown>): void => {
+    const conversation = cliHookConversation(payload);
+    if (!conversation || (entry.cliConversationAt != null && conversation.at < entry.cliConversationAt)) return;
+    try {
+      const session = sessionService.get(entry.sessionId);
+      if (!session) return;
+      const previousId = resumeTargetIdForProvider(session, provider);
+      entry.cliConversationAt = conversation.at;
+      // The hook is exact: a screen scan still waiting must not put an older id back.
+      clearResumeScanTimer(entry);
+      entry.resumeScanBuffer = "";
+      if (previousId === conversation.id) return;
+      entry.resumeCommand = provider === "codex" ? `codex resume ${conversation.id}` : `claude --resume ${conversation.id}`;
+      entry.resumeCommandIsFallback = false;
+      sessionService.setResumeCommand(entry.sessionId, entry.resumeCommand);
+      logger.info("pty.resume_target_followed", { sessionId: entry.sessionId, provider, previousId, conversationId: conversation.id });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId: entry.sessionId,
+        provider,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  /**
+   * Droid has no hook here, so its `/clear` is read from its session files
+   * (`droidSessionAfterClears`) when the stored session is looked up: it moves
+   * to the one the person went on in.
+   */
+  const followDroidClears = (sessionId: string): void => {
+    try {
+      const session = sessionService.get(sessionId);
+      const storedId = session ? resumeTargetIdForProvider(session, "droid") : null;
+      if (!session || !storedId) return;
+      const nextId = droidSessionAfterClears({
+        sessionId: storedId,
+        endedAtMs: session.endedAt ? Date.parse(session.endedAt) : null,
+        excludedIds: listOtherAdoptedTargetIds(sessionId, "droid"),
+      });
+      if (nextId === storedId) return;
+      sessionService.setResumeCommand(sessionId, `droid --resume ${nextId}`);
+      logger.info("pty.resume_target_followed", { sessionId, provider: "droid", previousId: storedId, conversationId: nextId });
+    } catch (error) {
+      logger.warn("pty.resume_target_follow_failed", {
+        sessionId,
+        provider: "droid",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   };
 
   // Codex CLI has no pre-assigned session ID flag (unlike Claude's --session-id), so the
@@ -6244,7 +6666,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedCodexTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "codex");
       } catch (err) {
         // Capturing no target is safer than assigning a thread when the
         // cross-session ownership check could not run.
@@ -6426,16 +6848,6 @@ export function createPtyService({
     });
   };
 
-  const listOtherAdoptedKimiTargetIds = (sessionId: string): Set<string> => {
-    const adoptedIds = new Set<string>();
-    for (const candidate of sessionService.list({ limit: null })) {
-      if (candidate.id === sessionId) continue;
-      const targetId = resumeTargetIdForProvider(candidate, "kimi");
-      if (targetId) adoptedIds.add(targetId);
-    }
-    return adoptedIds;
-  };
-
   /**
    * Adopt the session id Kimi minted for a tracked terminal launch.
    *
@@ -6482,7 +6894,7 @@ export function createPtyService({
       }
       let excludedIds: Set<string>;
       try {
-        excludedIds = listOtherAdoptedKimiTargetIds(sessionId);
+        excludedIds = listOtherAdoptedTargetIds(sessionId, "kimi");
       } catch (err) {
         // Capturing nothing is safer than adopting an id when the cross-session
         // ownership check could not run.
@@ -6658,16 +7070,16 @@ export function createPtyService({
     if (entry.disposed) return;
     flushPendingPtyOutput(entry);
     // Before the row ends, with Devin's last words: its exit hint names the session.
-    devinFinalCaptures.get(entry.sessionId)?.(entry.recentOutputTail.slice(-DEVIN_EXIT_HINT_SCAN_CHARS));
+    devinFinalCaptures.get(entry.sessionId)?.(readRecentOutputTailSuffix(entry, DEVIN_EXIT_HINT_SCAN_CHARS));
     // After the CLI's own last words (Kimi 2.8.1: `Model "…" is not configured
     // in config.toml`), before the output closes.
     const initialInputExitNotice = entry.initialInputExitNotice;
     entry.initialInputExitNotice = null;
     initialInputExitNotice?.();
-    // Qwen's one-line refusal of `tools.executionSandbox` names ACP and LSP,
-    // not the settings fix, so the fix follows it in the terminal.
+    // Qwen's one-line refusal of `tools.executionSandbox` names the setting,
+    // not the fix, so the fix follows it in the terminal.
     if (entry.toolTypeHint === "qwen") {
-      const sandboxRefusal = qwenExecutionSandboxRefusal(entry.recentOutputTail.slice(-4_096), "terminal");
+      const sandboxRefusal = qwenExecutionSandboxRefusal(readRecentOutputTailSuffix(entry, 4_096), "terminal");
       if (sandboxRefusal) entry.processOutputData?.(`\r\n${BRAND.NAME}: ${sandboxRefusal}\r\n`);
     }
     entry.processOutputData = null;
@@ -6701,6 +7113,7 @@ export function createPtyService({
       clearTimeout(entry.startupTimer);
       entry.startupTimer = null;
     }
+    entry.signInScreenWatchStop?.();
     flushResumeCommandScan(entry);
     if (entry.initialInputTimer) {
       clearTimeout(entry.initialInputTimer);
@@ -6710,11 +7123,12 @@ export function createPtyService({
     }
     cleanupEntryPaths(entry);
     flushPreview(entry);
-    // Release the live-tail buffer (up to LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
-    // per session). Disposed entries linger in the `ptys` map for replacement
-    // lookups; without this, every ended terminal would keep its 2 MB tail
-    // pinned indefinitely.
-    entry.recentOutputTail = "";
+    // Preserve the bounded output tail and monotonic end offset before clearing
+    // the 2 MB live ring so post-exit `terminal.read` cursors past 220 KB keep working.
+    captureExitedTerminalReadState(entry);
+    // Release the live-tail chunk ring (up to LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS
+    // per session) immediately so async close callbacks cannot keep 2 MB pinned.
+    clearRecentOutputTail(entry);
 
     entry.processExitCode = exitCode;
     const endedAt = new Date().toISOString();
@@ -6861,6 +7275,7 @@ export function createPtyService({
         const pendingBytes = entry.transcriptRolloverPendingBytes;
         const pendingTrimmed = entry.transcriptRolloverPendingTrimmed;
         const rolloverEndOffset = entry.transcriptBytesWritten;
+        const rolloverEndCharOffset = entry.transcriptCharsWritten;
         entry.transcriptRolloverPendingChunks = [];
         entry.transcriptRolloverPendingBytes = 0;
         entry.transcriptRolloverPendingTrimmed = false;
@@ -6880,10 +7295,13 @@ export function createPtyService({
           ? Buffer.concat([oldTail, pending], oldTail.length + pending.length)
           : pending;
         const nextBaseOffset = Math.max(0, rolloverEndOffset - retained.length);
+        const retainedChars = retained.toString("utf8").length;
+        const nextBaseCharOffset = Math.max(0, rolloverEndCharOffset - retainedChars);
         const state: TranscriptRolloverState = {
           version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
           baseOffset: nextBaseOffset,
           retainedBytes: retained.length,
+          baseCharOffset: nextBaseCharOffset,
         };
         const journal: TranscriptRolloverJournal = {
           version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
@@ -6891,6 +7309,8 @@ export function createPtyService({
           previousRetainedBytes: previous.size,
           nextBaseOffset,
           nextRetainedBytes: retained.length,
+          previousBaseCharOffset: entry.transcriptBaseCharOffset,
+          nextBaseCharOffset,
         };
 
         await writeFileAtomicAsync(
@@ -6909,6 +7329,7 @@ export function createPtyService({
           throw error;
         }
         entry.transcriptBaseOffset = nextBaseOffset;
+        entry.transcriptBaseCharOffset = nextBaseCharOffset;
         entry.transcriptRetainedBytes = retained.length;
         await writeFileAtomicAsync(
           transcriptRolloverStatePath(entry.transcriptPath),
@@ -6972,6 +7393,7 @@ export function createPtyService({
     try {
       const chunk = Buffer.from(data, "utf8");
       entry.transcriptBytesWritten += chunk.length;
+      entry.transcriptCharsWritten += data.length;
       if (entry.transcriptRolloverInProgress) {
         queueTranscriptRolloverChunk(entry, chunk);
         return;
@@ -7030,10 +7452,44 @@ export function createPtyService({
 
   const appendRecentOutput = (entry: PtyEntry, data: string) => {
     if (!data) return;
-    const next = `${entry.recentOutputTail}${data}`;
-    entry.recentOutputTail = next.length > LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS + LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS
-      ? tailString(next, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS)
-      : next;
+    if (data.length >= LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
+      const prevEnd = entry.recentOutputStartOffset + entry.recentOutputChars;
+      const trimmed = tailString(data, LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS);
+      entry.recentOutputStartOffset = prevEnd + (data.length - trimmed.length);
+      entry.recentOutputChunks = [trimmed];
+      entry.recentOutputHead = 0;
+      entry.recentOutputChars = trimmed.length;
+      return;
+    }
+    entry.recentOutputChunks.push(data);
+    entry.recentOutputChars += data.length;
+    const maxChars = LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS + LIVE_TRANSCRIPT_TAIL_TRIM_SLACK_CHARS;
+    if (entry.recentOutputChars > maxChars) {
+      while (entry.recentOutputHead < entry.recentOutputChunks.length && entry.recentOutputChars > maxChars) {
+        const headChunk = entry.recentOutputChunks[entry.recentOutputHead]!;
+        if (entry.recentOutputChars - headChunk.length >= LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS) {
+          entry.recentOutputChunks[entry.recentOutputHead] = "";
+          entry.recentOutputHead += 1;
+          entry.recentOutputChars -= headChunk.length;
+          entry.recentOutputStartOffset += headChunk.length;
+        } else {
+          const excess = entry.recentOutputChars - LIVE_TRANSCRIPT_TAIL_BUFFER_CHARS;
+          const nextHead = tailString(headChunk, headChunk.length - excess);
+          const dropped = headChunk.length - nextHead.length;
+          entry.recentOutputChunks[entry.recentOutputHead] = nextHead;
+          entry.recentOutputChars -= dropped;
+          entry.recentOutputStartOffset += dropped;
+          break;
+        }
+      }
+      if (
+        entry.recentOutputHead >= RECENT_OUTPUT_RING_COMPACT_MIN_HEAD
+        && entry.recentOutputHead * 2 >= entry.recentOutputChunks.length
+      ) {
+        entry.recentOutputChunks = entry.recentOutputChunks.slice(entry.recentOutputHead);
+        entry.recentOutputHead = 0;
+      }
+    }
   };
 
   const outputClearsSettledState = (entry: PtyEntry): boolean =>
@@ -7841,9 +8297,12 @@ export function createPtyService({
     return trimmed.length ? trimmed : null;
   };
 
-  const liveEntryBySessionId = (sessionId: string): [string, PtyEntry] | null => (
-    Array.from(ptys.entries()).find(([, entry]) => entry.sessionId === sessionId && !entry.disposed) ?? null
-  );
+  const liveEntryBySessionId = (sessionId: string): [string, PtyEntry] | null => {
+    for (const pair of ptys.entries()) {
+      if (pair[1].sessionId === sessionId && !pair[1].disposed) return pair;
+    }
+    return null;
+  };
 
   /** Sessions `noteSessionProjectedDetached` has logged, until they read live again. */
   const detachedProjectionLogged = new Set<string>();
@@ -7874,7 +8333,7 @@ export function createPtyService({
    */
   const noteSessionProjectedDetached = (row: TerminalSessionSummary, ownedByLivePeer: boolean): void => {
     if (detachedProjectionLogged.has(row.id)) return;
-    detachedProjectionLogged.add(row.id);
+    addBoundedSetEntry(detachedProjectionLogged, row.id, MAX_DETACHED_PROJECTION_LOGGED);
     const held = [...ptys.entries()].filter(([, entry]) => entry.sessionId === row.id);
     logger.info("pty.session_projected_detached", {
       sessionId: row.id,
@@ -8349,11 +8808,12 @@ export function createPtyService({
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
     if (provider === "kimi") {
-      // Kimi 2.8.1: "Trust this folder?" in a new folder, then "Preparing Kimi
+      // Kimi 2.10.0: "Trust this project?" in a new folder (2.8.1: "Trust this
+      // folder?"), then "Preparing Kimi
       // Code…" under an empty `>` box, then the box with a "context: 0%"
       // footer. Signed out, its welcome box says "Model: not set, run /login".
       if (normalized.includes("model: not set")) return false;
-      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this folder?", "preparing kimi code"]);
+      const lastBlockerIndex = lastIndexOfAny(normalized, ["trust this project?", "trust this folder?", "preparing kimi code"]);
       const lastReadyIndex = normalized.lastIndexOf("context:");
       return lastReadyIndex >= 0 && lastReadyIndex > lastBlockerIndex;
     }
@@ -8438,7 +8898,7 @@ export function createPtyService({
   /**
    * Launch dialogs a person answers before the CLI's prompt opens, from the
    * same real screens as `providerLaunchReadyMarkerVisible` (Copilot 1.0.117,
-   * Kimi 2.8.1, Qwen 0.28.7) and Pi 1.7.0's trust dialog. Only dialogs: a
+   * Kimi 2.8.1 and 2.10.0, Qwen 0.28.7) and Pi 1.7.0's trust dialog. Only dialogs: a
    * loading screen ("Loading:", "Preparing Kimi Code…") already shows the
    * composer, so a key there is the person's own message.
    *
@@ -8460,7 +8920,7 @@ export function createPtyService({
     muse: ["do you trust this workspace?"],
     grok: ["do you trust the contents of this directory?"],
     copilot: ["confirm folder trust", "do you trust the files in this folder"],
-    kimi: ["trust this folder?"],
+    kimi: ["trust this project?", "trust this folder?"],
     qwen: ["do you trust this folder", "connect a provider"],
     pi: ["trust project folder?"],
     droid: ["trust this folder?", "exit without trusting"],
@@ -8954,7 +9414,8 @@ export function createPtyService({
     };
     let resolvedSession = session;
     let storedResumeTargetId = resumeTargetIdForProvider(resolvedSession, provider);
-    if (!storedResumeTargetId && isTrackedAgentCliToolType(resolvedSession.toolType)) {
+    // Droid with a stored id too: a crash skips the check at its exit.
+    if ((!storedResumeTargetId || provider === "droid") && isTrackedAgentCliToolType(resolvedSession.toolType)) {
       const cwd = resolveSessionRunCwd(resolvedSession);
       let sessionEnv: NodeJS.ProcessEnv | undefined;
       if (provider === "pi") {
@@ -9644,6 +10105,7 @@ export function createPtyService({
       logger.warn("pty.agent_shell_sweep_failed", { error: String(error) });
     },
     removeTranscript: (transcriptPath, sessionId) => {
+      if (!isOwnTranscriptPath(transcriptPath)) return;
       setImmediate(() => {
         const pending = transcriptDependentWorkBySession.get(sessionId);
         if (!pending) {
@@ -9777,6 +10239,10 @@ export function createPtyService({
     ): Promise<PtyCreateResult> {
       const signInRelaunch = internal.signInRelaunch ?? null;
       const freshSignInRelaunch = signInRelaunch === "fresh";
+      // A cloud computer's agent CLIs go in the lane it holds, like its chats. A shell may still name the main checkout,
+      // and a session that exists starts again where it is.
+      const startsAgentCli = isTrackedAgentCliToolType(args.toolType) && !(args.sessionId && sessionService.get(args.sessionId));
+      if (startsAgentCli || !args.laneId?.trim()) args = { ...args, laneId: laneForNewWork(laneService, args.laneId) };
       const { laneId } = args;
       const title = normalizePtySessionTitle(args.title);
       const chatSessionId = cleanOptionalId(args.chatSessionId);
@@ -9897,14 +10363,17 @@ export function createPtyService({
           endedAt: existingSession.endedAt ?? null,
         }
         : null;
-      const liveAttachedEntry = existingSession
-        ? Array.from(ptys.entries()).find(([, entry]) => entry.sessionId === existingSession.id && !entry.disposed)
-        : null;
+      const liveAttachedEntry = existingSession ? liveEntryBySessionId(existingSession.id) : null;
       if (existingSession && liveAttachedEntry) {
         const [attachedPtyId, attachedEntry] = liveAttachedEntry;
         if (chatSessionId) {
           attachedEntry.chatSessionId = chatSessionId;
-          terminalChatSessions.set(existingSession.id, chatSessionId);
+          setBoundedMapEntry(
+            terminalChatSessions,
+            existingSession.id,
+            chatSessionId,
+            MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+          );
           promoteActiveChatTerminal(chatSessionId, existingSession.id, attachedEntry.toolTypeHint);
           if (existingSession.chatSessionId !== chatSessionId) {
             try { sessionService.setChatSessionId(existingSession.id, chatSessionId); } catch {}
@@ -10105,9 +10574,12 @@ export function createPtyService({
       if (freshSignInRelaunch && existingSession) {
         sessionService.updateMeta({ sessionId, resumeCommand: initialResumeCommand, resumeMetadata: initialResumeMetadata });
       }
-      const transcriptPath = tracked
-        ? (existingSession?.transcriptPath?.trim() || safeTranscriptPathFor(sessionId))
-        : "";
+      const storedTranscriptPath = existingSession?.transcriptPath?.trim();
+      const transcriptPath = !tracked
+        ? ""
+        : storedTranscriptPath && isOwnTranscriptPath(storedTranscriptPath)
+          ? storedTranscriptPath
+          : safeTranscriptPathFor(sessionId);
       let startupCommand = requestedStartupCommand.trim();
       const cleanupPaths: string[] = [];
       let piSessionLease: PiSessionLease | null = null;
@@ -10124,13 +10596,19 @@ export function createPtyService({
 
       let transcriptStream: fs.WriteStream | null = null;
       let transcriptBytesWritten = 0;
+      let initialTranscriptChars = 0;
       let transcriptBaseOffset = 0;
+      let transcriptBaseCharOffset = 0;
       let transcriptRetainedBytes = 0;
       let transcriptJournalRecovered = false;
       let transcriptWriteDisabled = false;
       let transcriptLastErrorAt = 0;
       // `args.freshRun`, not `freshRun`: a row deleted mid-relaunch is recreated
       // under the same id and transcript path, and must not inherit its old log.
+      if (args.freshRun === true || !existingSession) {
+        exitedTerminalSnapshots.delete(sessionId);
+        exitedTerminalEndOffsets.delete(sessionId);
+      }
       if (tracked && args.freshRun === true) {
         // A fresh run starts a fresh log, so `app-control logs` shows this run
         // and not the one it replaces. The old run's close work (rollover, stream
@@ -10147,11 +10625,20 @@ export function createPtyService({
             transcriptRetainedBytes = fs.existsSync(transcriptPath) ? fs.statSync(transcriptPath).size : 0;
             const rolloverState = loadTranscriptRolloverStateSync(transcriptPath, transcriptRetainedBytes);
             transcriptBaseOffset = rolloverState.baseOffset;
+            transcriptBaseCharOffset = rolloverState.baseCharOffset ?? rolloverState.baseOffset;
             transcriptBytesWritten = transcriptBaseOffset + transcriptRetainedBytes;
             transcriptJournalRecovered = rolloverState.recoveredJournal;
+            if (transcriptRetainedBytes > 0) {
+              const retainedChars = await countUtf16CharsInFileAsync(transcriptPath, false).catch(() => transcriptRetainedBytes);
+              initialTranscriptChars = transcriptBaseCharOffset + retainedChars;
+            } else {
+              initialTranscriptChars = transcriptBaseCharOffset;
+            }
           } catch {
             transcriptBytesWritten = 0;
+            initialTranscriptChars = 0;
             transcriptBaseOffset = 0;
+            transcriptBaseCharOffset = 0;
             transcriptRetainedBytes = 0;
           }
           if (transcriptJournalRecovered) {
@@ -10161,6 +10648,7 @@ export function createPtyService({
                 version: TRANSCRIPT_ROLLOVER_STATE_VERSION,
                 baseOffset: transcriptBaseOffset,
                 retainedBytes: transcriptRetainedBytes,
+                baseCharOffset: transcriptBaseCharOffset,
               } satisfies TranscriptRolloverState)}\n`,
             );
             await clearCompletedTranscriptRolloverTransaction(transcriptPath);
@@ -10383,6 +10871,10 @@ export function createPtyService({
         // `AGY_CLI_OSC7501=on` is agy's switch for that case
         // (`antigravityOscTurnSignal`). The person's own value wins.
         if (!launchEnv.AGY_CLI_OSC7501?.trim()) launchEnv.AGY_CLI_OSC7501 = "on";
+        // Since 1.6.1 every report also carries the conversation title, and one
+        // longer than `agentCliStateFromChunk` carries over is lost when two
+        // reads split it. `brief` drops the title and details and keeps `kind`.
+        if (!launchEnv.AGY_CLI_OSC7501_MESSAGES?.trim()) launchEnv.AGY_CLI_OSC7501_MESSAGES = "brief";
       }
       // Kimi 2.8 and Pi 1.7 (both pi-tui) report their turn over OSC 7501 once
       // the probe is answered, or always with `PI_PROGRAM_STATUS=1`; the switch
@@ -10404,7 +10896,7 @@ export function createPtyService({
           launchEnv,
         ));
       }
-      launchEnv = withResolvedCliLaunchPath(launchEnv, {
+      launchEnv = await withResolvedCliLaunchPath(launchEnv, {
         includeInteractiveShell: Boolean(directCommand || startupCommand),
       });
       const shouldBackfillResumeTarget =
@@ -10504,7 +10996,7 @@ export function createPtyService({
         && chosenShell
         && pathKey(chosenShell) !== pathKey(launchEnv.SHELL?.trim() || "/bin/sh")
       ) {
-        setPathEnvValue(launchEnv, getPathEnvValue(withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
+        setPathEnvValue(launchEnv, getPathEnvValue(await withResolvedCliLaunchPath({ ...launchEnv, SHELL: chosenShell })) ?? "");
       }
       let launchedDirectCommand = false;
       // Set when the launch names a provider CLI: its pinned copy runs, and a
@@ -10885,6 +11377,23 @@ export function createPtyService({
             });
           }
         }
+        // Every Codex launch, a spawned agent's (`codex-orchestrated`) too.
+        if (pinnedCliProvider === "codex") {
+          ({ directCommand, directArgs, startupCommand } = withCodexPersonReviewer(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
+        }
+        // Every Devin launch: it asks before it controls this computer, or it
+        // does not start.
+        if (pinnedCliProvider === "devin") {
+          ({ directCommand, directArgs, startupCommand } = withDevinAskFirst(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
+        }
         // DAEX's guidance for a Copilot terminal, out of view: a private
         // instructions file Copilot reads from `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`
         // (cliLaunch.ts `customInstructions`). A resume reuses the file its
@@ -11111,6 +11620,8 @@ export function createPtyService({
         let lastErr: unknown = null;
         let created: IPty | null = null;
         if (directCommand) {
+          const stagedRunOnceScript = stagedRemoteRunOnceScriptPathFromArgs(directArgs);
+          if (stagedRunOnceScript) cleanupPaths.push(stagedRunOnceScript);
           // Windows cannot start a command line past its limit, and conpty
           // does not say so: the spawn hangs, then the fallback below would
           // type the same line into a shell. Refused here, with the reason.
@@ -11226,6 +11737,7 @@ export function createPtyService({
           sessionId,
           ptyId,
           startedAt: freshRun ? startedAt : existingSession.startedAt,
+          ...(transcriptPath && transcriptPath !== storedTranscriptPath ? { transcriptPath } : {}),
           ...(ownerPid != null ? { ownerPid } : {}),
           ...(ownerProcessStartedAt != null ? { ownerProcessStartedAt } : {}),
         });
@@ -11267,7 +11779,9 @@ export function createPtyService({
         transcriptPath,
         transcriptStream,
         transcriptBytesWritten,
+        transcriptCharsWritten: initialTranscriptChars,
         transcriptBaseOffset,
+        transcriptBaseCharOffset,
         transcriptRetainedBytes,
         transcriptRolloverInProgress: false,
         transcriptRolloverPromise: null,
@@ -11322,7 +11836,11 @@ export function createPtyService({
         // exit sweeps and a keystroke still claims it for the user.
         agentShellCleanupCandidate: (!existingSession || freshRun) && args.launchedBy === "agent",
         terminalSnapshot: tracked ? createTerminalSnapshotMirror(cols, rows) : null,
-        recentOutputTail: "",
+        recentOutputChunks: [],
+        recentOutputHead: 0,
+        recentOutputChars: 0,
+        recentOutputStartOffset: 0,
+        initialTranscriptChars,
         shellPromptVisible: false,
         cliStatusLastTailHash: null,
         runtimeWindowTitleScanBuffer: "",
@@ -11364,6 +11882,7 @@ export function createPtyService({
         cliGoalCheckTimer: null,
         cliSubagentRecheckTimer: null,
         cliTurnHookToken: launchEnv[CLI_TURN_HOOK_TOKEN_ENV] ?? copilotHookToken,
+        cliConversationAt: null,
         cliCopilotHome: toolTypeHint === "copilot" ? copilotConfigHome({ env: launchEnv }) : null,
         cliTurnEnd: null,
         cliSubagents: null,
@@ -11455,7 +11974,12 @@ export function createPtyService({
         scheduleProviderSessionHandleCapture(entry);
       }
       if (chatSessionId) {
-        terminalChatSessions.set(sessionId, chatSessionId);
+        setBoundedMapEntry(
+          terminalChatSessions,
+          sessionId,
+          chatSessionId,
+          MAX_RETAINED_TERMINAL_CHAT_SESSIONS,
+        );
         promoteActiveChatTerminal(chatSessionId, sessionId, toolTypeHint);
         if (existingSession && existingSession.chatSessionId !== chatSessionId) {
           try { sessionService.setChatSessionId(sessionId, chatSessionId); } catch {}
@@ -11776,7 +12300,10 @@ export function createPtyService({
         entry.startupTimer = null;
         if (entry.disposed) return;
         try {
-          pty.write(`${line}\r`);
+          // PowerShell reads a typed line feed as "insert a line above", which
+          // runs a script's lines out of order. A carriage return is Enter.
+          const typed = selectedWindowsShellKind && toolTypeHint === "shell" ? line.replace(/\r?\n/g, "\r") : line;
+          pty.write(`${typed}\r`);
           setRuntimeState(sessionId, "running");
           scheduleIdleTransition(sessionId);
         } catch (err) {
@@ -12510,11 +13037,13 @@ export function createPtyService({
       const overrides = resumeLaunchOverrides(args);
       const resetsStoredCodexPermissionProfile = provider === "codex"
         && overrides.permissionMode !== undefined;
+      const droidCeiling = droidCeilingAfterPick(resumableSession.resumeMetadata?.launch, overrides.permissionMode);
       const launchOverridePatch = {
         ...(overrides.model !== undefined ? { model: overrides.model } : {}),
         ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
         ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
         ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+        ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
         ...(overrides.codexApprovalPolicy !== undefined
           ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
           : resetsStoredCodexPermissionProfile
@@ -12721,12 +13250,17 @@ export function createPtyService({
      */
     async interruptAgentCli(sessionId: string): Promise<AgentCliInterruptResult> {
       const normalizedSessionId = sessionId.trim();
-      const session = normalizedSessionId ? sessionService.get(normalizedSessionId) : null;
+      const live = liveEntryBySessionId(normalizedSessionId);
+      // The row is on the project's drive. While that does not answer, the terminal that runs here says what it is.
+      const withoutRow = live !== null && unansweringRootOf(projectRoot) !== null;
+      if (withoutRow && (!live[1].tracked || !isTrackedAgentCliToolType(live[1].toolTypeHint))) {
+        throw ptySendPreDeliveryError(`Terminal session '${normalizedSessionId}' is not an agent CLI session.`);
+      }
+      const session = normalizedSessionId && !withoutRow ? sessionService.get(normalizedSessionId) : null;
       assertAgentCliSessionAction(normalizedSessionId, session, "interrupted");
       if (session && isOwnedByLivePeerRuntime(session)) {
         throw new Error(`Terminal session '${normalizedSessionId}' runs under another live ${BRAND.NAME} runtime; stop it from there.`);
       }
-      const live = liveEntryBySessionId(normalizedSessionId);
       const provider = session?.resumeMetadata?.provider ?? providerFromTool(session?.toolType ?? live?.[1].toolTypeHint);
       if (!live || !provider) return { live: Boolean(live), interrupted: false, key: null };
       const [, entry] = live;
@@ -12737,10 +13271,15 @@ export function createPtyService({
       for (const [index, key] of keys.entries()) {
         if (index > 0) await delay(AGENT_CLI_REPEAT_CANCEL_KEY_DELAY_MS);
         if (entry.disposed) break;
+        // The key first: the note can write the row, and a drive that does not answer must not cost the Stop.
+        entry.pty.write(key);
         // The same note a person's Esc gets, so a CLI with no interrupt
         // signal of its own (Claude) ends its turn after the short quiet.
-        noteCliTurnInput(entry, key, false);
-        entry.pty.write(key);
+        try {
+          noteCliTurnInput(entry, key, false);
+        } catch (error) {
+          logger.warn("pty.agent_cli_interrupt_note_failed", { sessionId: normalizedSessionId, error: error instanceof Error ? error.message : String(error) });
+        }
       }
       logger.info("pty.agent_cli_interrupted", { sessionId: normalizedSessionId, provider, key: label });
       return { live: true, interrupted: true, key: label };
@@ -12811,11 +13350,13 @@ export function createPtyService({
       }
       if (metadata) {
         const resetsCodexProfile = provider === "codex" && overrides.permissionMode !== undefined;
+        const droidCeiling = droidCeilingAfterPick(metadata.launch, overrides.permissionMode);
         const launchPatch = {
           ...(overrides.model !== undefined ? { model: overrides.model } : {}),
           ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
           ...(overrides.fastMode !== undefined ? { fastMode: overrides.fastMode } : {}),
           ...(overrides.permissionMode !== undefined ? { permissionMode: overrides.permissionMode } : {}),
+          ...(overrides.permissionMode !== undefined && droidCeiling ? { droidPermissionCeiling: droidCeiling } : {}),
           ...(overrides.codexApprovalPolicy !== undefined
             ? { codexApprovalPolicy: overrides.codexApprovalPolicy }
             : resetsCodexProfile ? { codexApprovalPolicy: null } : {}),
@@ -13319,18 +13860,119 @@ export function createPtyService({
       const maxBytes = typeof args.maxBytes === "number" && Number.isFinite(args.maxBytes)
         ? Math.max(1, Math.min(MAX_TRANSCRIPT_BYTES, Math.floor(args.maxBytes)))
         : DEFAULT_TERMINAL_READ_MAX_BYTES;
-      const diskTail = await sessionService.readTranscriptTail(session.transcriptPath, maxBytes, { raw: true });
+      const hasSince = typeof args.since === "number" && Number.isFinite(args.since);
+      const since = hasSince ? Math.max(0, Math.floor(args.since!)) : 0;
+
+      // Only skip the disk transcript when the in-memory ring/snapshot already
+      // covers everything the caller asked for (including large `--max-bytes`
+      // requests exceeding the 440 KB exited snapshot or cursors before the
+      // live/exited window). Decide before awaiting, then capture live/exited
+      // in-memory state AFTER `readTranscriptTail` settles so output emitted
+      // during the disk read never makes `diskTail` newer than `streamText`.
+      const preEntry = liveEntryBySessionId(terminalId)?.[1];
+      const preSnapshot = preEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
+      const preInitialChars = preEntry ? preEntry.initialTranscriptChars : (preSnapshot?.initialTranscriptChars ?? 0);
+      const preStreamStartOffset = preEntry ? preEntry.recentOutputStartOffset : (preSnapshot?.startOffset ?? 0);
+      const preWindowLen = preEntry ? preEntry.recentOutputChars : (preSnapshot?.text.length ?? 0);
+      const preWindowStart = preInitialChars + preStreamStartOffset;
+      const preWindowEnd = preWindowStart + preWindowLen;
+      const inMemoryCoversRequest = preWindowLen > 0 && (
+        hasSince
+          ? since >= preWindowStart
+          : preWindowLen >= maxBytes
+      );
+      const skipDiskRead = preStreamStartOffset > 0 && inMemoryCoversRequest;
+      const diskReadBudget = hasSince && preWindowEnd > since
+        ? Math.max(maxBytes, Math.min(MAX_TRANSCRIPT_BYTES, preWindowEnd - since))
+        : maxBytes;
+      const diskTail = skipDiskRead
+        ? ""
+        : await sessionService.readTranscriptTail(session.transcriptPath, diskReadBudget, { raw: true });
       const liveEntry = liveEntryBySessionId(terminalId)?.[1];
-      const live = liveEntry ? readRecentOutputTail(liveEntry) : "";
-      const full = mergeTranscriptTailWithLiveOutput(diskTail, live, maxBytes);
-      const since = typeof args.since === "number" && Number.isFinite(args.since)
-        ? Math.max(0, Math.floor(args.since))
-        : 0;
-      const data = since > 0 ? full.slice(Math.min(since, full.length)) : full;
+      const exitedSnapshot = liveEntry ? null : (exitedTerminalSnapshots.get(terminalId) ?? null);
+      const streamText = liveEntry ? readRecentOutputTail(liveEntry) : (exitedSnapshot?.text ?? "");
+      const streamStartOffset = liveEntry
+        ? liveEntry.recentOutputStartOffset
+        : (exitedSnapshot?.startOffset ?? 0);
+      const initialTranscriptChars = liveEntry
+        ? liveEntry.initialTranscriptChars
+        : (exitedSnapshot?.initialTranscriptChars ?? 0);
+
+      let windowText: string;
+      let windowStart: number;
+      let windowEnd: number;
+      if (streamText.length > 0) {
+        let preWindowPrefix = "";
+        if (diskTail.length > 0) {
+          const diskAlreadyCovered =
+            streamText.startsWith(diskTail)
+            || streamText.endsWith(diskTail)
+            || streamText.includes(diskTail)
+            || (diskTail.startsWith("\uFFFD") && diskTail.length > 4 && streamText.includes(diskTail.replace(/^\uFFFD+/, "")));
+          if (!diskAlreadyCovered) {
+            const overlap = computeSuffixPrefixOverlap(diskTail, streamText, Math.max(diskReadBudget, diskTail.length));
+            if (overlap > 0 || streamStartOffset === 0) {
+              preWindowPrefix = diskTail.slice(0, diskTail.length - overlap);
+            }
+          }
+        }
+        windowText = preWindowPrefix ? `${preWindowPrefix}${streamText}` : streamText;
+        windowStart = preWindowPrefix
+          ? Math.max(0, initialTranscriptChars + streamStartOffset - preWindowPrefix.length)
+          : (initialTranscriptChars + streamStartOffset);
+        windowEnd = windowStart + windowText.length;
+      } else {
+        const knownExitedEndOffset = exitedTerminalEndOffsets.get(terminalId) ?? 0;
+        const diskOverflowEndOffset = knownExitedEndOffset > 0
+          ? 0
+          : await readTranscriptTotalCharsAsync(session.transcriptPath, maxBytes);
+        windowText = diskTail;
+        windowEnd = Math.max(diskTail.length, knownExitedEndOffset, diskOverflowEndOffset);
+        windowStart = Math.max(0, windowEnd - windowText.length);
+      }
+
+      let data: string;
+      let nextSince: number;
+      let truncated = false;
+      let droppedBytes = 0;
+
+      if (!hasSince) {
+        if (windowText.length > maxBytes) {
+          data = tailString(windowText, maxBytes);
+          droppedBytes = windowEnd - data.length;
+          truncated = true;
+        } else {
+          data = windowText;
+          droppedBytes = windowStart;
+          truncated = windowStart > 0;
+        }
+        nextSince = windowEnd;
+      } else if (since >= windowEnd) {
+        data = "";
+        nextSince = since;
+        truncated = false;
+        droppedBytes = 0;
+      } else {
+        const effectiveStart = Math.max(since, windowStart);
+        droppedBytes = effectiveStart - since;
+        const available = windowText.slice(effectiveStart - windowStart);
+        if (available.length > maxBytes) {
+          data = sliceUtf16Safe(available, maxBytes);
+          nextSince = effectiveStart + data.length;
+          truncated = true;
+        } else {
+          data = available;
+          nextSince = effectiveStart + data.length;
+          truncated = droppedBytes > 0;
+        }
+      }
+
       return {
         terminalId,
         data,
-        nextSince: since + data.length,
+        nextSince,
+        truncated,
+        droppedBytes,
         status: session.status,
         exitCode: session.exitCode ?? null,
       };
@@ -13359,7 +14001,7 @@ export function createPtyService({
       // disk snapshot scheduled for persistence.
       let snapshot: TerminalSerializedSnapshot | null = null;
       if (live) {
-        if (live[1].recentOutputTail.length > 0) {
+        if (hasRecentOutputTail(live[1])) {
           snapshot = buildTerminalSnapshot(live[1]);
           if (snapshot) scheduleTerminalSnapshotWrite(live[1]);
         }
@@ -13607,12 +14249,10 @@ export function createPtyService({
      */
     listBusyFacts(): CloudBusyTerminalFacts[] {
       const facts: CloudBusyTerminalFacts[] = [];
-      let children: ProcChildren | null = null;
-      const procChildren = () => children ??= readProcChildren();
       for (const entry of ptys.values()) {
         if (entry.disposed || !entry.tracked || isChatToolType(entry.toolTypeHint)) continue;
         const runtime = runtimeStates.get(entry.sessionId);
-        const foreground = readPtyForeground(entry.pty.pid, procChildren);
+        const foreground = readPtyForeground(entry.pty.pid, readSharedProcChildren);
         facts.push({
           kind: isTrackedAgentCliToolType(entry.toolTypeHint) ? "agent_cli" : "shell",
           state: runtime?.state ?? "running",
@@ -13851,7 +14491,7 @@ export function createPtyService({
         live
         && live.tracked
         && !live.transcriptWriteDisabled
-        && live.recentOutputTail.length > 0
+        && hasRecentOutputTail(live)
       ) {
         const encoded = Buffer.from(readRecentOutputTail(live), "utf8");
         const logicalEnd = live.transcriptBytesWritten;
@@ -14225,7 +14865,7 @@ export function createPtyService({
       flushPendingPtyOutput(entry);
       // A Devin terminal closed while it runs prints no exit hint; its exit
       // attempt still gets its one try (`scheduleDevinSessionIdCaptureBestEffort`).
-      devinFinalCaptures.get(entry.sessionId)?.(entry.recentOutputTail.slice(-DEVIN_EXIT_HINT_SCAN_CHARS));
+      devinFinalCaptures.get(entry.sessionId)?.(readRecentOutputTailSuffix(entry, DEVIN_EXIT_HINT_SCAN_CHARS));
       entry.processOutputData = null;
       if (entry.piSessionLeaseUpgradeTimer) {
         clearTimeout(entry.piSessionLeaseUpgradeTimer);
@@ -14248,10 +14888,15 @@ export function createPtyService({
         clearTimeout(entry.aiTitleTimer);
         entry.aiTitleTimer = null;
       }
+      if (entry.sessionHandleCaptureTimer) {
+        clearTimeout(entry.sessionHandleCaptureTimer);
+        entry.sessionHandleCaptureTimer = null;
+      }
       if (entry.startupTimer) {
         clearTimeout(entry.startupTimer);
         entry.startupTimer = null;
       }
+      entry.signInScreenWatchStop?.();
       flushResumeCommandScan(entry);
       if (entry.initialInputTimer) {
         clearTimeout(entry.initialInputTimer);
@@ -14261,8 +14906,9 @@ export function createPtyService({
       }
       flushQueuedPtyData(entry, { ptyId, sessionId: entry.sessionId });
       cleanupEntryPaths(entry);
-      // Release the live-tail buffer; see closeEntry for rationale.
-      entry.recentOutputTail = "";
+      captureExitedTerminalReadState(entry);
+      // Release the live-tail chunk ring; see closeEntry for rationale.
+      clearRecentOutputTail(entry);
       stopPtyAndTrackExit(ptyId, entry);
       const endedAt = new Date().toISOString();
       sessionService.end({ sessionId: entry.sessionId, endedAt, exitCode: null, status: "disposed" });
@@ -14279,6 +14925,30 @@ export function createPtyService({
       clearIdleTimer(entry.sessionId);
       setRuntimeState(entry.sessionId, "killed", { touch: false });
       runtimeStates.delete(entry.sessionId);
+      if (
+        entry.chatSessionId
+        && isChatCliRoutingEntry(entry)
+        && activeTerminalByChatSession.get(entry.chatSessionId) === entry.sessionId
+      ) {
+        const replacement = liveChatCliEntriesFor(entry.chatSessionId)[0] ?? null;
+        if (replacement) {
+          activeTerminalByChatSession.set(entry.chatSessionId, replacement.sessionId);
+        } else {
+          activeTerminalByChatSession.delete(entry.chatSessionId);
+        }
+      }
+      if (
+        entry.chatSessionId
+        && isAuxiliaryRoutingEntry(entry)
+        && activeAuxiliaryTerminalByChatSession.get(entry.chatSessionId) === entry.sessionId
+      ) {
+        const replacement = liveAuxiliaryEntriesFor(entry.chatSessionId)[0] ?? null;
+        if (replacement) {
+          activeAuxiliaryTerminalByChatSession.set(entry.chatSessionId, replacement.sessionId);
+        } else {
+          activeAuxiliaryTerminalByChatSession.delete(entry.chatSessionId);
+        }
+      }
       try {
         onSessionRuntimeSignal?.({
           laneId: entry.laneId,
@@ -14490,6 +15160,7 @@ export function createPtyService({
       // Codex's Stop hook: the reply's line only. Its turn is OSC 7501's.
       if (args.provider === "codex") {
         if (providerFromTool(entry.toolTypeHint) !== "codex") return true;
+        followCliConversation(entry, "codex", args.payload);
         const subtitle = claudeHookSubtitle(args.payload);
         // OSC 7501 announced Done before this hook ran.
         if (subtitle?.kind === "reply" && !codexHookReplyIsStale(args.payload, entry.cliTurn)) {
@@ -14498,6 +15169,8 @@ export function createPtyService({
         return true;
       }
       if (args.provider !== "claude" || !isClaudeTrackedCliToolType(entry.toolTypeHint)) return true;
+      // Before the turn moves: who listens for the turn reads the conversation.
+      followCliConversation(entry, "claude", args.payload);
       // The row's line, before the turn moves, so the change the turn
       // announces carries it. A UserPromptSubmit that lands after its own Stop
       // (each hook is its own process) never covers that turn's reply.

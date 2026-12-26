@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { useAccountProjectList } from "../../state/accountProjectListStore";
+import { projectRecordScope } from "../../../shared/projectRecord";
 import type { OpenProjectBinding } from "../../../shared/types";
 import {
   getLastKnownRemoteIcon,
@@ -15,6 +17,9 @@ import {
  */
 export function useProjectLogo(rootPath: string | null, binding: OpenProjectBinding | null, enabled: boolean): string | null {
   const remote = binding?.kind === "remote" ? binding : null;
+  const scope = projectRecordScope(binding?.gitOriginUrl ?? null);
+  const row = useAccountProjectList().projects.find((project) =>
+    project.id === remote?.projectId || (scope && (project.repoKey === scope || project.aliases.includes(scope))));
   const remoteKey = remote?.key ?? null;
   const remoteIcon = remote ? (remote.iconDataUrl ?? getLastKnownRemoteIcon([remote.key])) : null;
   const [localIcon, setLocalIcon] = useState<string | null>(() =>
@@ -57,5 +62,6 @@ export function useProjectLogo(rootPath: string | null, binding: OpenProjectBind
   }, [enabled, rootPath, remoteKey]);
 
   if (!enabled) return null;
+  if (row?.iconSource) return row.iconDataUrl ?? null;
   return remote ? remoteIcon : localIcon;
 }

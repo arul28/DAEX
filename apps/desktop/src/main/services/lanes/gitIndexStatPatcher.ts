@@ -159,7 +159,7 @@ function splitNs(ns: bigint): { sec: number; nsec: number } {
 }
 
 /** Git's varint decoding (`varint.c`): 7 bits per byte, +1 bias on continuation. */
-function decodeGitVarint(buf: Buffer, offset: number, limit: number): { value: number; nextOffset: number } | null {
+export function decodeGitVarint(buf: Buffer, offset: number, limit: number): { value: number; nextOffset: number } | null {
   if (offset >= limit) return null;
   let pos = offset;
   let c = buf[pos++]!;

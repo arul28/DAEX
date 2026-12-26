@@ -34,7 +34,8 @@ struct MachineDesktopPlayerPreview: Identifiable {
         platform: "darwin",
         display: display,
         viewOnly: false,
-        locked: false
+        locked: false,
+        target: .init(type: "display", id: 1)
       ),
       display: display,
       controlling: controlling,
@@ -76,7 +77,8 @@ struct MachineDesktopPlayerPreview: Identifiable {
         platform: "win32",
         display: display,
         viewOnly: false,
-        locked: false
+        locked: false,
+        target: .init(type: "display", id: 1)
       ),
       display: display,
       controlling: controlling,
@@ -85,7 +87,7 @@ struct MachineDesktopPlayerPreview: Identifiable {
   }
 }
 
-/// Dedicated preview provider for `MachineDesktopPlayer` fixtures.
+/// Dedicated preview provider for `MachineDesktopViewerSheet` / `MachineDesktopPlayer` fixtures.
 ///
 /// Parent wires `MachineDesktopPlayerPreviews.view` into `DuoPreviewRouter`:
 /// - `-adePreviewScreen duo-machine-desktop`           MacBook Pro, controlling, Touch (default)
@@ -98,96 +100,85 @@ enum MachineDesktopPlayerPreviews {
   static func view(_ name: String) -> AnyView? {
     switch name {
     case "duo-machine-desktop":
-      return AnyView(MachineDesktopPlayerPreviewHost(initial: .macBuiltIn(controlling: true, inputMode: nil)))
+      return AnyView(MachineDesktopPlayerPreviewHost(
+        machineId: "mbp",
+        scenario: .macReady,
+        initial: .macBuiltIn(controlling: true, inputMode: nil)
+      ))
     case "duo-machine-desktop-trackpad":
-      return AnyView(MachineDesktopPlayerPreviewHost(initial: .macBuiltIn(controlling: true, inputMode: .trackpad)))
+      return AnyView(MachineDesktopPlayerPreviewHost(
+        machineId: "mbp",
+        scenario: .macReady,
+        initial: .macBuiltIn(controlling: true, inputMode: .trackpad)
+      ))
     case "duo-machine-desktop-watching":
-      return AnyView(MachineDesktopPlayerPreviewHost(initial: .macBuiltIn(controlling: false, inputMode: nil)))
+      return AnyView(MachineDesktopPlayerPreviewHost(
+        machineId: "mbp",
+        scenario: .macReady,
+        initial: .macBuiltIn(controlling: false, inputMode: nil)
+      ))
     case "duo-machine-desktop-virtual":
-      return AnyView(MachineDesktopPlayerPreviewHost(initial: .macVirtual(controlling: true, inputMode: .trackpad)))
+      return AnyView(MachineDesktopPlayerPreviewHost(
+        machineId: "studio",
+        scenario: .macReady,
+        initial: .macVirtual(controlling: true, inputMode: .trackpad)
+      ))
     case "duo-machine-desktop-windows":
-      return AnyView(MachineDesktopPlayerPreviewHost(initial: .windowsDisplay(controlling: true, inputMode: .trackpad)))
+      return AnyView(MachineDesktopPlayerPreviewHost(
+        machineId: "windows-live",
+        scenario: .windowsReady,
+        initial: .windowsDisplay(controlling: true, inputMode: .trackpad)
+      ))
     default:
       return nil
     }
   }
 }
 
-/// Hosts the real `MachineDesktopPlayer` with sample data and local callbacks
-/// for Switch Display (`onStopped`) and Close (`close`). No real actions or
-/// network transport run here.
+/// Hosts the real production `MachineDesktopViewerSheet` using sample machines
+/// from `SettingsMachinesPreviewHost` and `MachineScreensPreviewScenario`,
+/// returning cleanly to the sample Machines list on Close (`X`). No network
+/// commands or live transport run here.
 private struct MachineDesktopPlayerPreviewHost: View {
   @EnvironmentObject private var syncService: SyncService
-  @State private var active: MachineDesktopPlayerPreview?
-  @State private var lastExitReason: String?
+  let machine: SettingsMachine
+  let scenario: MachineScreensPreviewScenario
+  let initial: MachineDesktopPlayerPreview
 
-  init(initial: MachineDesktopPlayerPreview) {
-    _active = State(initialValue: initial)
+  @State private var viewerOpen = true
+
+  init(
+    machineId: String,
+    scenario: MachineScreensPreviewScenario,
+    initial: MachineDesktopPlayerPreview
+  ) {
+    self.machine = SettingsMachinesPreviewHost.machines.first { $0.id == machineId }
+      ?? SettingsMachinesPreviewHost.machines[0]
+    self.scenario = scenario
+    self.initial = initial
   }
 
   var body: some View {
-    Group {
-      if let active {
-        MachineDesktopPlayer(
-          preview: active,
-          service: syncService,
-          onStopped: {
-            lastExitReason = "Returned to display chooser via onStopped"
-            self.active = nil
-          },
-          close: {
-            lastExitReason = "Closed player"
-            self.active = nil
-          }
-        )
-        .id(active.id)
-      } else {
-        chooserStandIn
-      }
+    if viewerOpen {
+      let sample = scenario.fixture(for: machine)
+      let host = MachineDesktopHost(key: machine.machineKey ?? "preview:\(machine.id)")
+      MachineDesktopViewerSheet(
+        machine: machine,
+        host: host,
+        service: syncService,
+        initialSession: initial.desktop,
+        initialOptions: sample.options,
+        initialTargets: sample.targets,
+        room: MachineDesktopRoom(size: CGSize(width: 393, height: 852), fold: nil),
+        previewScenario: scenario,
+        previewControlling: initial.controlling,
+        previewInputMode: initial.initialInputMode,
+        onCloseToMachine: { viewerOpen = false }
+      )
+    } else {
+      SettingsMachinesPreviewHost()
+        .machineViewerHost()
     }
-    .preferredColorScheme(.dark)
-  }
-
-  private var chooserStandIn: some View {
-    VStack(spacing: 16) {
-      Image(systemName: "rectangle.on.rectangle")
-        .font(.system(size: 32, weight: .medium))
-        .foregroundStyle(ADEColor.accent)
-      Text(lastExitReason ?? "Choose a sample display")
-        .font(.headline)
-        .foregroundStyle(.white)
-        .multilineTextAlignment(.center)
-      VStack(spacing: 10) {
-        sampleButton("MacBook Pro · Built-in Display (Touch)") {
-          active = .macBuiltIn(controlling: true, inputMode: nil)
-        }
-        sampleButton("MacBook Pro · Built-in Display (Trackpad)") {
-          active = .macBuiltIn(controlling: true, inputMode: .trackpad)
-        }
-        sampleButton("Mac Studio · Virtual Display") {
-          active = .macVirtual(controlling: true, inputMode: .trackpad)
-        }
-        sampleButton("Windows PC · Main Display") {
-          active = .windowsDisplay(controlling: true, inputMode: .trackpad)
-        }
-      }
-      .frame(maxWidth: 340)
-    }
-    .padding(24)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Color.black.ignoresSafeArea())
-  }
-
-  private func sampleButton(_ title: String, action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Text(title)
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity)
-        .frame(height: 44)
-        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-    .buttonStyle(.plain)
   }
 }
 #endif

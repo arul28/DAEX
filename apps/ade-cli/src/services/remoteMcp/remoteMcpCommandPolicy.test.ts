@@ -12,6 +12,10 @@ describe("checkRemoteAdeCommand", () => {
   it.each([
     ["write", "a socket path in place of the command word", ["/Users/u/.ade/sock/ade.sock", "mcp", "token", "create"]],
     ["write", "a leading global flag", ["--headless", "lanes", "create"]],
+    ["write", "publishing source", ["projects", "publish-github"]],
+    ["write", "publishing through the short verb", ["projects", "publish"]],
+    ["write", "publishing through the singular command", ["project", "publish-github"]],
+    ["write", "publishing through both aliases", ["project", "publish"]],
     ["write", "managing ADE MCP", ["mcp", "token", "create"]],
     ["write", "account tokens behind a flag or --", ["account", "--", "token", "create"]],
     ["write", "an account token through actions, split spelling", ["actions", "run", "account", "createToken"]],
@@ -59,6 +63,9 @@ describe("checkRemoteAdeCommand", () => {
     ["read", "rebuilding the search index", ["search", "--rebuild"]],
     ["read", "an action named after an Object prototype member", ["actions", "run", "constructor.x"]],
     ["read", "another machine", ["lanes", "list", "--all-machines"]],
+    ["read", "listing lane shares", ["lanes", "share", "--lane", "l", "--text"]],
+    ["read", "listing lane shares through lane alias", ["lane", "share", "--lane=l", "--json", "--project-root", "/p"]],
+    ["read", "listing lane shares through actions", ["actions", "run", "lane_share.list"]],
     ["read", "making a lane share", ["lanes", "share", "--lane", "l", "--add", "guest@example.com"]],
     ["read", "stopping a lane share, = spelling", ["lane", "share", "--lane", "l", "--remove=guest@example.com"]],
     ["read", "a lane share by an old alias", ["lanes", "share", "--lane", "l", "--invite", "guest@example.com"]],
@@ -68,9 +75,6 @@ describe("checkRemoteAdeCommand", () => {
     ["read", "making a lane share through actions", ["actions", "run", "lane_share.create", "--input-json", '{"laneId":"l"}']],
     ["read", "stopping a lane share through actions", ["actions", "run", "lane_share", "revoke"]],
     ["read", "`--help` swallowed as a flag's value", ["chat", "send", "x", "--project-root", "--help"]],
-    ["read", "setting the agents' paid extra disk", ["cloud", "limits", "--extra-disk", "10"]],
-    ["read", "setting a limit, = spelling", ["cloud", "limits", "--per-day=1"]],
-    ["read", "choosing a limits preset", ["cloud", "limits", "hands_off"]],
     ["read", "deleting an ADE Cloud lane", ["cloud", "lanes", "delete", "fix-login"]],
     ["read", "freeing an ADE Cloud lane behind a value flag", ["cloud", "lanes", "--project", "p", "free", "fix-login"]],
     ["read", "starting a lane's new computer", ["cloud", "lane", "start", "fix-login"]],
@@ -83,6 +87,8 @@ describe("checkRemoteAdeCommand", () => {
     ["read", "a read verb as an unknown flag's value, before a write", ["cloud", "lanes", "--size", "list", "keep", "l1"]],
     ["read", "an unknown flag after a read verb", ["cloud", "lanes", "show", "l1", "--keep-chats"]],
     ["read", "arming a chat wait", ["chat", "wait", "x", "--async"]],
+    ["read", "cancelling an event wait", ["chat", "event-waits", "--cancel", "w1"]],
+    ["read", "cancelling an event wait inline", ["chat", "event-waits", "--cancel=w1"]],
     ["read", "cancelling a chat wait", ["chat", "wait", "--cancel", "w1"]],
     ["read", "reading an env file", ["files", "read", "--workspace", "l", "app/.env.local"]],
     ["read", "reading an env file named in --path=", ["files", "read", "--workspace", "l", "--path=.env"]],
@@ -97,11 +103,11 @@ describe("checkRemoteAdeCommand", () => {
     ["write", "a new cloud lane with --all-machines", ["lanes", "create", "--machine", "cloud", "--all-machines", "--name", "x"]],
     ["write", "a new cloud lane with --machine-project", ["lanes", "create", "--machine=cloud", "--machine-project", "p", "--name", "x"]],
     ["read", "cancelling a cloud lane launch", ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
-    ["read", "making an ADE Cloud machine", ["cloud", "create", "--kind", "box"]],
     ["write", "stopping a computer's work", ["cloud", "prepare-stop"]],
     ["write", "pushing a computer's lanes", ["cloud", "push-work"]],
     ["write", "saving a computer for rest", ["cloud", "save-for-rest", "--capsules"]],
     ["write", "draining a computer's queued messages", ["cloud", "messages", "drain"]],
+    ["write", "taking over another computer's Scouts", ["cloud", "adopt-scouts", "--from", "i-1"]],
     ["write", "a stdin-reading command without stdin", ["files", "write", "--workspace", "l", "a.txt", "--stdin"]],
     ["write", "a body read from stdin without stdin", ["prs", "create", "--body-file", "-"]],
     // Scouts: a connected app reads and asks; the rest is the person's.
@@ -142,16 +148,15 @@ describe("checkRemoteAdeCommand", () => {
     ["read", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
     ["write", ["chat", "launch-cancel", "l1", "--machine", "cloud"], ["chat", "launch-cancel", "l1", "--machine", "cloud"]],
     ["read", ["cloud", "hours", "--text"], ["cloud", "hours", "--text"]],
-    ["read", ["cloud", "limits", "--json"], ["cloud", "limits", "--json"]],
+    ["read", ["cloud", "always-allowed", "--json"], ["cloud", "always-allowed", "--json"]],
     ["read", ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"], ["cloud", "lanes", "--project", "github.com/o/r", "--stale", "--text"]],
     ["read", ["cloud", "lanes", "show", "fix-login"], ["cloud", "lanes", "show", "fix-login"]],
     ["read", ["cloud", "chats", "read", "c1", "--before=40"], ["cloud", "chats", "read", "c1", "--before=40"]],
     ["read", ["cloud", "sessions", "--machine-key", "k1"], ["cloud", "sessions", "--machine-key", "k1"]],
     ["read", ["cloud", "backups", "--json"], ["cloud", "backups", "--json"]],
     ["read", ["cloud", "project", "--origin", "github.com/o/r"], ["cloud", "project", "--origin", "github.com/o/r"]],
-    ["read", ["lanes", "share", "--lane", "l", "--text"], ["lanes", "share", "--lane", "l", "--text"]],
-    ["read", ["lane", "share", "--lane=l", "--json", "--project-root", "/p"], ["lane", "share", "--lane=l", "--json", "--project-root", "/p"]],
-    ["read", ["actions", "run", "lane_share.list"], ["actions", "run", "lane_share.list"]],
+    ["write", ["lanes", "share", "--lane", "l", "--text"], ["lanes", "share", "--lane", "l", "--text"]],
+    ["write", ["actions", "run", "lane_share.list"], ["actions", "run", "lane_share.list"]],
     ["read", ["devices", "--text"], ["devices", "--text"]],
     ["read", ["device", "current", "--kind", "ios"], ["devices", "current", "--kind", "ios"]],
     ["write", ["lanes", "share", "--lane", "l", "--add", "guest@example.com"], ["lanes", "share", "--lane", "l", "--add", "guest@example.com"]],
@@ -162,6 +167,7 @@ describe("checkRemoteAdeCommand", () => {
     ["write", ["actions", "run", "ios_simulator.openDevice", "--input-json", '{"laneId":"l","openWindow":false}'], ["actions", "run", "ios_simulator.openDevice", "--input-json", '{"laneId":"l","openWindow":false}']],
     ["write", ["actions", "run", "ios_simulator.launch", "--arg", "keepSimulatorInBackground=true"], ["actions", "run", "ios_simulator.launch", "--arg", "keepSimulatorInBackground=true"]],
     ["write", ["chat", "create", "--machine", "cloud", "--size", "medium", "--prompt", "fix it"], ["chat", "create", "--machine", "cloud", "--size", "medium", "--prompt", "fix it"]],
+    ["write", ["chat", "create", "--machine", "cloud", "--type", "container", "--memory", "16", "--prompt", "fix it"], ["chat", "create", "--machine", "cloud", "--type", "container", "--memory", "16", "--prompt", "fix it"]],
     ["write", ["lanes", "create", "--machine=cloud", "--name", "x"], ["lanes", "create", "--machine=cloud", "--name", "x"]],
     ["write", ["chat", "launch-status", "l1", "--machine", "cloud"], ["chat", "launch-status", "l1", "--machine", "cloud"]],
     ["write", ["action", "run", "lane.create", "--arg", "name=x"], ["action", "run", "lane.create", "--arg", "name=x"]],
@@ -220,7 +226,7 @@ describe("isMachineAgnosticDaexCall", () => {
   it("treats account-wide daex cloud commands and --machine cloud launches as machine-agnostic", () => {
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "status", "--json"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "lanes", "--stale", "--json"] })).toBe(true);
-    expect(isMachineAgnosticDaexCall({ args: ["cloud", "limits", "--json"] })).toBe(true);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "always-allowed", "--json"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["chat", "create", "--machine", "cloud", "--prompt", "hi"] })).toBe(true);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "create", "--machine=cloud", "--name", "demo"] })).toBe(true);
     // Brain-local launch status/cancel must still target the brain that owns the launch.
@@ -231,6 +237,7 @@ describe("isMachineAgnosticDaexCall", () => {
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--need-free", "5"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "--machine-key", "k", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["cloud", "resize", "--disk", "32"] })).toBe(false);
+    expect(isMachineAgnosticDaexCall({ args: ["cloud", "--type", "full", "--memory", "16", "--shape", "vm-4x16", "resize", "--disk", "32"] })).toBe(false);
     expect(isMachineAgnosticDaexCall({ args: ["lanes", "list", "--text"] })).toBe(false);
   });
 });

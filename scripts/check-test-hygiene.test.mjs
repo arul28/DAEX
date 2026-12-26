@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
-import { analyzeTestSource, compareHygieneCounts } from "./check-test-hygiene.mjs";
+import { analyzeTestSource, compareHygieneCounts, readCountsOnMain, scanTestHygiene } from "./check-test-hygiene.mjs";
 
 describe("check-test-hygiene", () => {
   it("flags readFileSync/readFile on source files", () => {
@@ -12,10 +16,11 @@ describe("check-test-hygiene", () => {
     assert.deepEqual(analyzeTestSource(src), { "no-source-file-read": 1 });
   });
 
-  it("allows reading fixture JSON or generated temp YAML config files", () => {
+  it("allows reading fixture JSON, generated temp YAML config files, and DAEX's own Files API", () => {
     const src = `
       const data = fs.readFileSync(path.join(tmpDir, "fixture.json"), "utf8");
       const cfg = fs.readFileSync(path.join(tmpDir, "local.yaml"), "utf8");
+      const viaApi = await adapter.ade.files.readFile({ workspaceId: "primary", path: "src/app.ts" });
       expect(JSON.parse(data).ok).toBe(true);
       expect(cfg).toContain("mode:");
     `;
@@ -101,6 +106,16 @@ describe("check-test-hygiene", () => {
     `;
     assert.deepEqual(analyzeTestSource(mixed), { "no-wall-clock-sleep": 1 });
 
+    const imported = `
+      import { setTimeout as delay } from "node:timers/promises";
+      it("sleeps twice", async () => {
+        await delay(20);
+        await delay(20); // not delay(20) again
+        expect(clock.delay(20)).toBe(1);
+      });
+    `;
+    assert.deepEqual(analyzeTestSource(imported), { "no-wall-clock-sleep": 2 });
+
     const siblingSuites = `
       describe("real-timer suite", () => {
         it("sleeps on real clock", async () => {
@@ -137,11 +152,13 @@ describe("check-test-hygiene", () => {
           await new Promise(function (resolve) {
             globalThis.setTimeout(resolve, 50);
           });
+          await new Promise((resolve, reject) => setTimeout(() => resolve(), 50));
+          await Promise.race([work, new Promise((_, reject) => setTimeout(() => reject(new Error("late")), 50))]);
           expect(1).toBe(1);
         });
       });
     `;
-    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 5 });
+    assert.deepEqual(analyzeTestSource(siblingSuites), { "no-wall-clock-sleep": 6 });
   });
 
   it("flags focused and skipped parameterized tables while allowing skipIf and runIf", () => {
@@ -171,6 +188,59 @@ describe("check-test-hygiene", () => {
       "b.test.ts": { "no-over-mocked-test": 1 },
     });
     assert.equal(regressed.grown.length, 2);
+
+    // Two merged branches each grew this suite by one line and recorded 1601.
+    const suite = (lines) => ({ "big.test.ts": { "no-kitchen-sink-test": lines } });
+    assert.deepEqual(compareHygieneCounts(suite(1601), suite(1602), () => suite(1602)["big.test.ts"]).grown, []);
+    assert.equal(compareHygieneCounts(suite(1601), suite(1603), () => suite(1602)["big.test.ts"]).grown[0].before, 1602);
+  });
+
+  it("holds main to the recorded baseline, and a branch to what main already has", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-test-hygiene-"));
+    const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd: root, stdio: "ignore" });
+    const file = "a.test.ts";
+    const rule = "no-kitchen-sink-test";
+    const commitSuite = (lines) => {
+      fs.writeFileSync(path.join(root, file), "// line\n".repeat(lines));
+      git("add", file);
+      git("commit", "--no-gpg-sign", "-m", `${lines} lines`);
+    };
+    const grown = () => compareHygieneCounts({ [file]: { [rule]: 1601 } }, scanTestHygiene(root), readCountsOnMain(root)).grown;
+    try {
+      git("init", "-b", "main");
+      commitSuite(1602);
+      assert.deepEqual(grown(), [{ file, rule, before: 1601, after: 1602 }], "main grew past the baseline");
+
+      git("checkout", "-b", "feature");
+      git("commit", "--no-gpg-sign", "--allow-empty", "-m", "unrelated");
+      assert.deepEqual(grown(), [], "a branch does not answer for main's growth");
+      commitSuite(1603);
+      assert.deepEqual(grown(), [{ file, rule, before: 1602, after: 1603 }], "a branch answers for its own growth");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("counts each table row as a test, and only real test calls", () => {
+    const rows = (count) => Array.from({ length: count }, (_, i) => `[${i}, () => "a, b"],`).join("\n");
+    const isSplinter = (src) => "no-splinter-test-file" in analyzeTestSource(src, "scripts/foo.test.mjs");
+    for (const [name, src, expected] of [
+      ["a two-row table", `it.each([\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a three-row table", `it.each([\n${rows(3)}\n])("case %s", () => {});`, false],
+      ["a typed table", `it.each<[number, (a: string) => void]>([\n${rows(3)}\n])("case %s", () => {});`, false],
+      ["a named table", `const CASES: Array<[number, () => string]> = [\n${rows(3)}\n];\nit.each(CASES)("case %s", () => {});`, false],
+      ["a two-row tagged table", "it.each`\n a | b\n ${1} | ${2}\n ${3} | ${4}\n`('case $a', () => {});", true],
+      ["one test in a three-row suite table", `describe.each([\n${rows(3)}\n])("suite %s", () => { it("one", () => {}); });`, false],
+      ["a table after a comment", `it.each(// both\n[\n${rows(2)}\n])("case %s", () => {});`, true],
+      ["a two-row typed tagged table", "it.each<{ a: number }> `\n a\n ${1}\n ${2}\n`('case $a', () => {});", true],
+      ["a table made by a method", `const CASES = [1, 2].flatMap((n) => [n, -n]);\nit.each(CASES)("case %s", () => {});`, false],
+      ["a table that spreads another", `it.each([...importedCases])("case %s", () => {});`, false],
+      ["a table built elsewhere", `it.each(importedCases)("case %s", () => {});`, false],
+      ["one call beside text that looks like tests", `it("one", () => { /a/.test(b); }); // it(1) it(2)\nconst s = "it(3)";`, true],
+      ["three modified calls", `it.concurrent("a", f); it.skipIf(win)("b", f); test("c", (t) => t.test("d", f));`, false],
+    ]) {
+      assert.equal(isSplinter(src), expected, name);
+    }
   });
 
   it("flags new tsx tests, splinter files, kitchen-sink files, and Swift UI/sleep bloat", () => {
@@ -184,9 +254,10 @@ describe("check-test-hygiene", () => {
     });
 
     const kitchenSink = `${"it(\"case\", () => expect(1).toBe(1));\n".repeat(1600)}`;
-    assert.deepEqual(analyzeTestSource(kitchenSink, "apps/desktop/src/Big.test.ts"), {
-      "no-kitchen-sink-test": 1,
-    });
+    const before = analyzeTestSource(kitchenSink, "apps/desktop/src/Big.test.ts");
+    assert.deepEqual(before, { "no-kitchen-sink-test": 1600 });
+    const oneMoreLine = analyzeTestSource(`${kitchenSink}\n`, "apps/desktop/src/Big.test.ts");
+    assert.equal(compareHygieneCounts({ big: before }, { big: oneMoreLine }).grown.length, 1);
 
     const swiftBloat = `
       import SwiftUI

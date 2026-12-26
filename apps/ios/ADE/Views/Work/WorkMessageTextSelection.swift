@@ -374,6 +374,8 @@ struct WorkMessageTextSelectionSheet: View {
     errorMessage = nil
     defer { saving = false }
     do {
+      // `SyncService.createThreadComment` applies optimistically at 0ms and
+      // syncs in the background with automatic retry, so this returns immediately.
       try await onCreateComment(WorkThreadCommentDraft(
         clientId: draftClientId,
         messageKey: commentKey,

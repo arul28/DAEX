@@ -28,10 +28,18 @@ import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNe
 import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { fetchAccountMachines } from "../../lib/account";
 import type { CrossMachineMachineLanes } from "../../state/appStore";
-import { machineLabelForMachine } from "../../state/adeCloudLaneIndex";
+import { adeCloudLaneIndexKnown, isAdeCloudComputer, machineLabelForMachine } from "../../state/adeCloudLaneIndex";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
 import { BRAND } from "../../../shared/brand";
+import { isCloudMacInstanceId } from "../../../shared/cloudMac";
 import { botsSnapshot, ensureBotsLoaded } from "../../state/botsStore";
+
+const isFallbackCloudMentionHost = (name: string | null | undefined): boolean => {
+  const trimmed = name?.trim() ?? "";
+  return trimmed === BRAND.CLOUD_NAME
+    || isCloudMacInstanceId(trimmed)
+    || (!adeCloudLaneIndexKnown() && /^[a-z0-9]{10}$/.test(trimmed));
+};
 
 /** How long one menu query waits for a cold machine read before it answers without it. */
 const MACHINE_MENU_WAIT_MS = 800;
@@ -66,7 +74,11 @@ async function accountMachineMentionRows(localMachineKey: string | null): Promis
   });
   if (!machines) return [];
   const nowMs = Date.now();
-  return machines.map((machine) => accountMachineMentionSuggestion(machine, { activityItems: null, localMachineKey, nowMs }));
+  // Per-lane DAEX Cloud computers are private to their lanes; never surface
+  // them as individual machines in the `@` mention menu.
+  return machines
+    .filter((machine) => !isAdeCloudComputer({ machineKey: machine.machineKey, hostname: machine.name }) && !isFallbackCloudMentionHost(machine.name))
+    .map((machine) => accountMachineMentionSuggestion(machine, { activityItems: null, localMachineKey, nowMs }));
 }
 
 /**
@@ -242,7 +254,10 @@ export async function chatMentionMenu(args: {
       ? mergeMentionRows(rows, [bots], query, additive)
       : rows;
   }
-  const fromMachine = args.away ? [] : await args.machineRows();
+  const fromMachineRaw = args.away ? [] : await args.machineRows();
+  const fromMachine = fromMachineRaw.filter(
+    (row) => row.kind !== "machine" || (!isAdeCloudComputer({ machineKey: row.id, hostname: row.title }) && !isFallbackCloudMentionHost(row.title)),
+  );
   const accountMachines = accountRead && !fromMachine.some((row) => row.kind === "machine") ? await accountRead : [];
   const windowRows = args.away
     ? [...restingMachineMentionRows(args.away, args.excludeSessionId), accountMachines, bots]

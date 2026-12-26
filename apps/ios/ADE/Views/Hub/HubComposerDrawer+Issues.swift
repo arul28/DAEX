@@ -27,7 +27,7 @@ extension HubInlineComposer {
     if pickedAccountCloud {
       return sessionMode == .chat
         && (syncService.linearReadsThroughAccount
-          || (syncService.connectionState == .connected && syncService.projectHostIsLive))
+          || (syncService.presentedLink.showsLive && syncService.projectHostIsLive))
     }
     return pickedIsFocusedActiveProject && syncService.canInvokeRemoteAction("lanes.attachLinearIssueToSession")
   }

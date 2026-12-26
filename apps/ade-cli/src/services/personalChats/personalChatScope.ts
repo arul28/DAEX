@@ -30,12 +30,15 @@ import type { AccountSettingsStore } from "../account/accountSettingsStore";
 import type { BufferedEvent, EventBufferDrainResult } from "../../eventBuffer";
 import { resolveMachineAdeLayout, resolvePersonalChatsStateRoot } from "../projects/machineLayout";
 import { asObject, requiredString, type ObjectArgs } from "./rpcArgs";
+import { answerCloudTierRequestIn } from "../cloudTierRequestAnswer";
 import { credentialStoreProviderForHarness } from "../../../../desktop/src/shared/harnessCredentialProviders";
 import { decodeRoutePresetId, isRoutePresetId } from "../../../../desktop/src/shared/harnessRoutes";
+import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
+import { assertOwnStatusReport } from "../../../../desktop/src/main/services/adeActions/ownStatusReport";
 import { EmbeddedHostSettings } from "./embeddedHostSettings";
 import { getMachineProviderInstanceStore } from "../providerInstances/providerInstanceStore";
 import { isProviderInstanceProvider } from "../../../../desktop/src/shared/types/providerInstances";
-import { readImageFileAsDataUrl, saveImageTempAttachment } from "../imageAttachment";
+import { readScopedImageDataUrl, saveImageTempAttachment } from "../imageAttachment";
 import { IMAGE_ATTACHMENT_MEDIA_TYPES } from "../../../../desktop/src/shared/types/chat";
 import {
   projectAttachmentsDir,
@@ -325,11 +328,17 @@ export class PersonalChatScope {
     // user-client privilege on consent cards regardless of caller flags.
     const verifiedUserClient = this.options.runtimeProfile !== "embedded"
       && Boolean(signalOrOptions && !("aborted" in signalOrOptions) && signalOrOptions.userClient === true);
+    const callerSessionId = signalOrOptions && !("aborted" in signalOrOptions) ? signalOrOptions.callerSessionId : null;
     const action = actionValue;
     const args = asObject(argsValue);
     const runtime = await this.getRuntime();
     const service = runtime.agentChatService;
     if (!service) throw new Error("Personal chat service is not available.");
+    /** A chat's own row reports, held to that chat as a project's are. */
+    const reportsOnItself = (sessionId: string): void => assertOwnStatusReport({ action, sessionId, callerSessionId }, {
+      isSideChat: (id) => service.isSideChat?.(id) === true,
+      parentSessionId: (id) => service.getChatParentSessionId?.(id),
+    });
 
     let result: unknown;
     switch (action) {
@@ -432,7 +441,7 @@ export class PersonalChatScope {
           // A `--via` route id carries its setup in itself; the launch decodes it.
           const route = isRoutePresetId(presetId) && decodeRoutePresetId(presetId) !== null;
           if (!stored && !route && snapshot?.id !== presetId) {
-            throw new Error(`Custom provider '${presetId}' is not on this machine. \`daex harness providers --text\` lists them.`);
+            throw new AdeExpectedError(`Custom provider '${presetId}' is not on this machine. \`daex harness providers --text\` lists them.`, "user");
           }
         }
         if (args.reasoningEffort !== undefined && args.reasoningEffort !== null) {
@@ -771,6 +780,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         result = await service.getChatEventHistory(sessionId, {
+          ...(args.includeLeadingMessage === true ? { includeLeadingMessage: true } : {}),
           ...(typeof args.maxEvents === "number" ? { maxEvents: args.maxEvents } : {}),
           ...(typeof args.maxBytes === "number" ? { maxBytes: args.maxBytes } : {}),
           ...(signal ? { signal } : {}),
@@ -851,20 +861,18 @@ export class PersonalChatScope {
         // its agent saved and viewed in its own workspace or artifact store.
         // Nothing else on the machine.
         // A relative name is one the agent used in its own workspace.
-        const requestedPath = await fs.promises.realpath(
-          path.resolve(runtime.workspaceRoot, requiredString(args.path, "path")),
-        );
-        const roots = await Promise.all([
-          projectAttachmentsDir(runtime.projectRoot),
-          resolveAdeLayout(runtime.projectRoot).artifactsDir,
-          runtime.workspaceRoot,
-        ].map((root) => fs.promises.realpath(root).catch(() => null)));
-        const inside = roots.some((root) =>
-          root !== null && (requestedPath === root || requestedPath.startsWith(`${root}${path.sep}`)));
-        if (!inside) {
-          throw new Error("Personal chat image path is outside the attachment store and the chat's workspace.");
-        }
-        result = await readImageFileAsDataUrl(requestedPath, { logger: runtime.logger });
+        result = await readScopedImageDataUrl({
+          baseDir: runtime.workspaceRoot,
+          inputPath: requiredString(args.path, "path"),
+          allowedRoots: [
+            projectAttachmentsDir(runtime.projectRoot),
+            resolveAdeLayout(runtime.projectRoot).artifactsDir,
+            runtime.workspaceRoot,
+          ],
+          onOutsideRoot: () => new Error("Personal chat image path is outside the attachment store and the chat's workspace."),
+          onMissing: () => new AdeExpectedError("That picture is no longer on this computer.", "user"),
+          options: { logger: runtime.logger },
+        });
         break;
       }
       // The agent's own row reports. A personal chat's `ade chat activity`
@@ -877,6 +885,7 @@ export class PersonalChatScope {
         if (value !== null && typeof value !== "string") {
           throw new Error("setSessionActivity requires a supported string `value` or null.");
         }
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.setSessionActivity(sessionId, value)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -887,6 +896,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         if (typeof args.note !== "string") throw new Error("setSessionStatusNote requires a string `note` field.");
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.setStatusNote(sessionId, args.note || null)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -897,6 +907,7 @@ export class PersonalChatScope {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
         const message = requiredString(args.message, "message");
+        reportsOnItself(sessionId);
         if (!runtime.sessionService.requestAttention(sessionId, message)) {
           throw new Error(`Personal chat session '${sessionId}' was not found.`);
         }
@@ -908,6 +919,7 @@ export class PersonalChatScope {
       case "clearAsk": {
         const sessionId = readSessionId(args);
         await this.requirePersonalSession(service, sessionId);
+        reportsOnItself(sessionId);
         const row = runtime.sessionService.get(sessionId);
         const raisedByAgent = Boolean(row?.attentionRequestedAt && row.attentionSource === "agent_explicit");
         const cleared = raisedByAgent
@@ -1024,6 +1036,17 @@ export class PersonalChatScope {
     return summary?.status === "active";
   }
 
+  /** No project holds a personal chat, so its own runtime marks the card and tells the agent. */
+  async answerCloudTierRequest(argsValue: unknown): Promise<unknown> {
+    const args = asObject(argsValue);
+    const sessionId = requiredString(args.chatSessionId, "chatSessionId");
+    const runtime = await this.getRuntime();
+    const service = runtime.agentChatService;
+    if (!service) throw new Error("Personal chat service is not available.");
+    await this.requirePersonalSession(service, sessionId);
+    return await answerCloudTierRequestIn(runtime, args);
+  }
+
   async dispose(): Promise<void> {
     const pending = this.runtimePromise;
     this.runtimePromise = null;
@@ -1066,6 +1089,7 @@ export class PersonalChatScope {
       ?? (await import("../../bootstrap")).createAdeRuntime;
     return await createRuntime({
       projectRoot: stateRoot,
+      ownFolderInMachineHome: true,
       workspaceRoot,
       primaryWorktreePath: workspaceRoot,
       chatRuntime: "agent",

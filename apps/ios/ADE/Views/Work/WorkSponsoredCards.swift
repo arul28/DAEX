@@ -265,7 +265,7 @@ struct WorkSponsoredReplySlot: View {
           )
         case .ad(let ad):
           if let gravity = ad.gravity {
-            WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, whyContext: whyContext) {
+            WorkSponsoredGravityCard(ad: ad, gravity: gravity, sessionId: sessionId, whyContext: whyContext, feedback: CloudSponsoredFeedbackTarget(chatId: sessionId, turnId: turn.turnId)) {
               store.hide(chatId: sessionId, turnId: turn.turnId)
             }
           } else {
@@ -1067,8 +1067,10 @@ private enum WorkSponsoredGravityTheme {
 /// sentence, `WorkSponsoredInlineLine`). The renderer sends the card's view link once half of it is on
 /// screen, and its measured and viewable links, and opens Gravity's tracked
 /// link on a tap; so nothing here calls `noteViewed` (that would count the
-/// view twice). ADE keeps the rest: the place, the one card on screen, `?`, and
-/// hide, as small round badges on the card's top right corner.
+/// view twice). ADE keeps the rest: the place, the one card on screen, thumbs
+/// up and down, `?`, and hide, as small round badges on the card's top right
+/// corner. A thumbs down hides the card at once; a thumbs up stays as a quiet
+/// filled thumb (one reaction per card, as on desktop and the web).
 struct WorkSponsoredGravityCard: View {
   let ad: CloudSponsoredAd
   let gravity: AdResponse
@@ -1076,7 +1078,10 @@ struct WorkSponsoredGravityCard: View {
   let sessionId: String
   var place: WorkSponsoredGravityPlace = .transcript
   var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  /// The card as its hide names it: with it, the thumbs up and down show.
+  var feedback: CloudSponsoredFeedbackTarget? = nil
   let onHide: () -> Void
+  @ObservedObject private var store = CloudSponsoredStore.shared
 
   /// The badge's size, and how far it reaches past the card's top and
   /// right edges (its center sits on the corner). The card keeps that much
@@ -1105,9 +1110,12 @@ struct WorkSponsoredGravityCard: View {
     }
   }
 
-  /// Compact `?` and `×` corner badges sitting outside the Gravity design.
+  /// Compact thumbs, `?` and `×` corner badges sitting outside the Gravity design.
   private var cornerBadges: some View {
     HStack(spacing: 6) {
+      if let feedback {
+        feedbackBadges(feedback)
+      }
       WorkSponsoredWhyButton(context: whyContext, badge: true)
       Button(action: onHide) {
         Image(systemName: "xmark")
@@ -1122,6 +1130,43 @@ struct WorkSponsoredGravityCard: View {
       .accessibilitySortPriority(-1)
     }
     .offset(x: Self.overhang, y: -Self.overhang)
+  }
+
+  @ViewBuilder
+  private func feedbackBadges(_ target: CloudSponsoredFeedbackTarget) -> some View {
+    switch store.reaction(chatId: target.chatId, turnId: target.turnId) {
+    case .thumbsUp:
+      badgeFace("hand.thumbsup.fill", tint: ADEColor.accent)
+        .accessibilityElement()
+        .accessibilityLabel("You liked this ad")
+    case .thumbsDown:
+      EmptyView()
+    case nil:
+      Button {
+        store.react(chatId: target.chatId, turnId: target.turnId, sentiment: .thumbsUp)
+      } label: {
+        badgeFace("hand.thumbsup", tint: ADEColor.textSecondary)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Good ad")
+      Button {
+        store.react(chatId: target.chatId, turnId: target.turnId, sentiment: .thumbsDown)
+        onHide()
+      } label: {
+        badgeFace("hand.thumbsdown", tint: ADEColor.textSecondary)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Not for me: hide this ad")
+    }
+  }
+
+  private func badgeFace(_ symbol: String, tint: Color) -> some View {
+    Image(systemName: symbol)
+      .font(.system(size: 9, weight: .semibold))
+      .foregroundStyle(tint)
+      .frame(width: Self.badge, height: Self.badge)
+      .background(ADEColor.raisedBackground, in: Circle())
+      .overlay(Circle().strokeBorder(ADEColor.border, lineWidth: 0.75))
   }
 }
 

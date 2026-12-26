@@ -17,6 +17,7 @@ import { readComputerSignal, serverComputerHash } from "./freePlan";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson, tooManyRequests } from "./http";
 import {
   GRANT_LANDED_SQL,
+  isCompAccount,
   isProduction,
   loadAccount,
   logCloud,
@@ -342,7 +343,7 @@ async function claimSurveyReward(request: Request, env: CloudEnv, userId: string
     env,
     ctx.waitUntil,
     userId,
-    { action: "survey_reward", plan: planIdOf(account), origin: "person" },
+    { action: "survey_reward", plan: planIdOf(account), ...(isCompAccount(account) ? { comp: true } : {}), origin: "person" },
     surveyId,
     ctx.now,
   );

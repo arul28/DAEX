@@ -48,6 +48,8 @@ export type PersistentTranscriber = {
   tryRun: (config: PersistentWorkerConfig, samples: Float32Array, timeoutMs: number) => Promise<string>;
   /** Push the idle shutdown out (the user is about to dictate). */
   touch: () => void;
+  /** Release the file before uninstall, without disabling later downloads. */
+  unload: () => Promise<void>;
   dispose: () => void;
 };
 
@@ -129,6 +131,8 @@ export function createPersistentTranscriber({
   failureCooldownMs: number;
 }): PersistentTranscriber {
   let worker: Worker | null = null;
+  // Idle retirement clears worker before the OS releases the mapped model.
+  const openWorkers = new Set<Promise<void>>();
   let nextId = 1;
   let consecutiveFailures = 0;
   let disabledUntil = 0;
@@ -220,6 +224,9 @@ export function createPersistentTranscriber({
       ["--ade-server", "-m", config.modelPath, "--threads", String(config.threads), "-l", "en"],
       { stdio: ["pipe", "pipe", "pipe"], windowsHide: true },
     );
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    openWorkers.add(closed);
+    void closed.then(() => openWorkers.delete(closed));
     let markReady!: () => void;
     let failReady!: (error: PersistentTranscriberError) => void;
     const target: Worker = {
@@ -429,6 +436,11 @@ export function createPersistentTranscriber({
     run,
     tryRun,
     touch: scheduleIdleUnload,
+    async unload() {
+      if (worker?.pending) throw new Error("Finish dictation before removing the speech model.");
+      if (worker) stopWorker(worker, "model removal");
+      await Promise.all(openWorkers);
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

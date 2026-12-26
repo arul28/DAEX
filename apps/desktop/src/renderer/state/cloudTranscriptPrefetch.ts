@@ -18,8 +18,8 @@ import {
 } from "./cloudTranscriptDiskCache";
 
 const inFlightPrefetches = new Map<string, Promise<void>>();
-const PEER_MAC_PREFETCH_MAX_EVENTS = 60;
-const PEER_MAC_PREFETCH_MAX_BYTES = 96_000;
+const PEER_MAC_PREFETCH_MAX_EVENTS = 250;
+const PEER_MAC_PREFETCH_MAX_BYTES = 256_000;
 const PEER_MAC_PREFETCH_MIN_INTERVAL_MS = 400;
 const PEER_MAC_PREFETCH_MAX_CONCURRENT = 2;
 let lastPeerMacPrefetchAtMs = 0;
@@ -95,6 +95,7 @@ export function prefetchCloudChatTranscript(
           turnActive: false,
           historyCursor: snapshot.hasOlderHistory ? (snapshot.tailStartOffset ?? null) : 0,
           headTrimmed: snapshot.hasOlderHistory === true,
+          source: "saved",
           model: cachedModelFromSessionSummary(summary),
         });
       } catch {
@@ -132,6 +133,7 @@ export function prefetchCloudChatTranscript(
         sessionId,
         maxEvents: PEER_MAC_PREFETCH_MAX_EVENTS,
         maxBytes: PEER_MAC_PREFETCH_MAX_BYTES,
+        includeLeadingMessage: true,
       }, pin);
       if (
         !snapshot
@@ -150,6 +152,10 @@ export function prefetchCloudChatTranscript(
         turnActive: false,
         historyCursor: snapshot.hasOlderHistory ? (snapshot.tailStartOffset ?? null) : 0,
         headTrimmed: snapshot.hasOlderHistory === true,
+        tailEndOffset: typeof snapshot.tailEndOffset === "number" ? snapshot.tailEndOffset : null,
+        historyGeneration: typeof snapshot.historyGeneration === "number" ? snapshot.historyGeneration : null,
+        routeKey: pin.key,
+        source: "prefetch",
       });
     } catch {
       // Best-effort prefetch: failures stay silent.

@@ -895,7 +895,7 @@ function readValue(args: string[], index: number, flag: string): string {
 function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpdateOptions {
   const args = [...rest];
   if (args[0] === "update") args.shift();
-  let action: BrainUpdateOptions["action"] = "run";
+  let action = "run" as BrainUpdateOptions["action"];
   let repo = env.ADE_RELEASE_REPO?.trim() || DEFAULT_RELEASE_REPO;
   let version = env.ADE_VERSION?.trim() || "latest";
   let installDir: string | null = null;
@@ -905,21 +905,29 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
   let force = false;
   let manifestPath: string | null = null;
   let trackTarget: UpdateTrack | null = null;
+  // One action per call. The last one once won: `check track beta` switched the
+  // account's track, and `track --go-back` went back a version.
+  const setAction = (next: BrainUpdateOptions["action"]): void => {
+    if (action !== "run" && action !== next) {
+      throw new BrainUpdateUsageError(`${BRAND.NAME} update takes one of ${action} and ${next}, not both.`);
+    }
+    action = next;
+  };
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (!arg) continue;
     if (arg === "status") {
-      action = "status";
+      setAction("status");
       continue;
     }
     if (arg === "check") {
-      action = "check";
+      setAction("check");
       dryRun = true;
       continue;
     }
     if (arg === "track") {
-      action = "track";
+      setAction("track");
       const next = args[i + 1];
       if (next && !next.startsWith("-")) {
         const normalized = normalizeUpdateTrack(next);
@@ -975,22 +983,27 @@ function parseBrainUpdateArgs(rest: string[], env: NodeJS.ProcessEnv): BrainUpda
       continue;
     }
     if (arg === "--go-back") {
-      action = "go-back";
+      setAction("go-back");
       continue;
     }
     if (arg === "--apply-staged") {
-      action = "apply-staged";
+      setAction("apply-staged");
       manifestPath = readValue(args, i, arg);
       i += 1;
       continue;
     }
     if (arg.startsWith("--apply-staged=")) {
-      action = "apply-staged";
+      setAction("apply-staged");
       manifestPath = arg.slice("--apply-staged=".length);
       continue;
     }
     throw new BrainUpdateUsageError(`Unknown ${BRAND.NAME} brain update option: ${arg}`);
   }
+
+  // Neither action reads these: `track beta --dry-run` switched the track for real.
+  const trackFlag = action === "track" ? args.find((arg) => arg.startsWith("-")) : undefined;
+  if (trackFlag) throw new BrainUpdateUsageError(`${BRAND.NAME} update track does not take ${trackFlag}.`);
+  if (action === "apply-staged" && dryRun) throw new BrainUpdateUsageError("--apply-staged does not take --dry-run.");
 
   return {
     action,

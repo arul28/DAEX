@@ -74,6 +74,18 @@ export function applyBrowserMockGithubConnect(ade: any): void {
     getStatus: async (...args: unknown[]) => {
       const base = typeof github.getStatus === "function" ? await github.getStatus(...args) : {};
       if (localGh) return { ...base, connected: true, authSource: "gh", tokenStored: false, patTokenStored: false };
+      // The account's GitHub App: this computer has no sign-in of its own.
+      if (connected) {
+        return {
+          ...base,
+          connected: true,
+          tokenStored: false,
+          patTokenStored: false,
+          accountApp: status(),
+          userLogin: "octo",
+          writeUserLogin: "octo",
+        };
+      }
       return {
         ...base,
         connected: false,

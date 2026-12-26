@@ -12,6 +12,7 @@ import { ACCOUNT_SESSION_CREDENTIAL_KEY } from "../account/accountAuthService";
 import { GITHUB_APP_USER_TOKEN_KEY } from "../../../../desktop/src/main/services/github/githubAppUserAuthService";
 import {
   supportsAtomicCredentialUpdate,
+  updateCredentialKeyAsync,
   updateCredentialKeySync,
   type UpdatableCredentialStore,
 } from "../../../../desktop/src/shared/updateCredentialKey";
@@ -470,6 +471,51 @@ describe("updateCredentialKeySync ladder", () => {
       // their write is not weaker, it is a different write that clobbers a peer.
       const { store } = createStore({ atomicKey: false, atomicMap: false });
       expect(supportsAtomicCredentialUpdate(store)).toBe(false);
+    });
+  });
+
+  describe("updateKeyAsync and updateCredentialKeyAsync", () => {
+    it("updates and deletes keys asynchronously through EncryptedFileCredentialStore and routed stores", async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cred-async-comp-"));
+      try {
+        const fileStore = new EncryptedFileCredentialStore({ secretsDir: dir });
+        const routed = createRoutedCredentialStore({
+          primary: fileStore,
+          fileStore,
+        });
+
+        await updateCredentialKeyAsync(routed, "github.app.auth", (current) => {
+          expect(current).toBeNull();
+          return JSON.stringify({ token: "v1" });
+        });
+        expect(routed.getSync("github.app.auth")).toBe(JSON.stringify({ token: "v1" }));
+
+        await routed.updateKeyAsync?.("github.app.auth", (current) => {
+          expect(current).toBe(JSON.stringify({ token: "v1" }));
+          return JSON.stringify({ token: "v2" });
+        });
+        expect(routed.getSync("github.app.auth")).toBe(JSON.stringify({ token: "v2" }));
+
+        await updateCredentialKeyAsync(routed, "github.app.auth", () => null);
+        expect(routed.getSync("github.app.auth")).toBeNull();
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses updateKeyAsync with project_data_missing when the project folder is gone", async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cred-missing-proj-"));
+      const projectDir = path.join(root, "deleted-project");
+      const secretsDir = path.join(projectDir, ".ade", "secrets");
+      try {
+        const store = new EncryptedFileCredentialStore({ secretsDir, projectRoot: projectDir });
+        await expect(
+          store.updateKeyAsync("github.app.auth", () => "secret-val"),
+        ).rejects.toMatchObject({ code: "project_data_missing" });
+        expect(fs.existsSync(projectDir)).toBe(false);
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
     });
   });
 });

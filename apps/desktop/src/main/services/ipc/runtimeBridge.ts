@@ -9,6 +9,8 @@ import { normalizeUpdateTrack } from "../../../shared/updateTrack";
 import { failedCheckResult } from "../../../../../ade-cli/src/services/runtime/machineUpdateAndRestart";
 import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
 import { showRememberedOpenDialog } from "../shared/rememberedOpenDialog";
+import { pathKey } from "../shared/pathCompare";
+import { sameFolder } from "../shared/sameFolder";
 import { resolveMovedProjectRoot } from "../../../../../ade-cli/src/services/projects/projectMove/moveJournal";
 import { thisMachineDisplayName } from "../../../../../ade-cli/src/services/sync/deviceRegistryService";
 import { accountProjectIdForCopy, localLinkOwnership } from "../../../../../ade-cli/src/services/projects/localLinkOwnership";
@@ -116,16 +118,27 @@ import {
   shouldSendPtyDataToWebContents,
   type RemotePtyDataFilter,
 } from "../pty/ptyDataSubscriptions";
+import {
+  openRemoteChatEventFilter,
+  shouldSendChatEventToWebContents,
+  type RemoteChatEventFilter,
+} from "./chatEventSubscriptions";
+import {
+  readChatEnvelopeSessionId,
+  shouldFlushChatEventImmediately,
+} from "../../../shared/chatEventFilter";
 
-function withRemotePtyDataFilter(
+function withRemoteEventFilters(
   sender: WebContents,
   bindingKey: string,
   carriesPtyData: boolean,
+  carriesChatEvents: boolean,
   subscribe: (
     onEvent: (event: RemoteRuntimeBufferedEvent, eventEpoch?: string | null) => void,
     onEnded: () => void,
     onSubscribed?: (result: RuntimeEventSubscriptionInit) => void,
     ptyDataFilter?: RemotePtyDataFilter,
+    chatEventFilter?: RemoteChatEventFilter,
   ) => Promise<() => void>,
 ): (
   onEvent: (event: RemoteRuntimeBufferedEvent, eventEpoch?: string | null) => void,
@@ -134,17 +147,29 @@ function withRemotePtyDataFilter(
 ) => Promise<() => void> {
   return async (onEvent, onEnded, onSubscribed) => {
     const ptyFilter = carriesPtyData ? openRemotePtyDataFilter(sender, bindingKey) : null;
+    const chatFilter = carriesChatEvents ? openRemoteChatEventFilter(sender, bindingKey) : null;
     try {
-      const cleanup = await subscribe(onEvent, onEnded, onSubscribed, ptyFilter?.filter);
+      const cleanup = await subscribe(
+        onEvent,
+        onEnded,
+        onSubscribed,
+        ptyFilter?.filter,
+        chatFilter?.filter,
+      );
       return () => {
         try {
           ptyFilter?.release();
         } finally {
-          cleanup();
+          try {
+            chatFilter?.release();
+          } finally {
+            cleanup();
+          }
         }
       };
     } catch (error) {
       ptyFilter?.release();
+      chatFilter?.release();
       throw error;
     }
   };
@@ -155,6 +180,7 @@ import {
   shouldSendAppControlFrameToWebContents,
 } from "../appControl/appControlFrameSubscriptions";
 import { createRemoteAppControlFramePump } from "../remoteRuntime/remoteAppControlFrames";
+import { createRemoteSignIns, LINEAR_SIGN_IN_FAMILY } from "../remoteRuntime/remoteSignIns";
 import type { AppControlScreencastFrame } from "../../../shared/types/appControl";
 import { actionWakesCloudComputer, adeActionAccess } from "../../../shared/adeActionAccess";
 import { goneTargetMachineKey, noteGoneTarget, reachGoneTarget } from "../machines/goneTargets";
@@ -167,6 +193,7 @@ import {
   createRuntimeEventSubscriptionRegistry,
   type RuntimeEventWindowSubscription,
 } from "./runtimeEventSubscriptionRegistry";
+import { createRuntimeEventSubscribeRetry, RUNTIME_EVENT_STREAM_MIN_AGE_MS } from "./runtimeEventSubscribeRetry";
 import { validateAttachmentSourcePath } from "./attachmentSourcePathGuard";
 import { BRAND } from "../../../shared/brand";
 import { MACHINE_UPDATE_DOWNLOAD_GRACE_MS, MACHINE_UPDATE_INSTALL_GRACE_MS } from "../../../shared/machineUpdating";
@@ -208,6 +235,8 @@ type RuntimeBridgeArgs = {
   localRuntimeConnectionPool?: LocalRuntimeConnectionPool | null;
   getGitHubTokenForRemoteClone?: (() => string | null | Promise<string | null>) | null;
   getLocalMachineIdentity?: (() => AdeAccountLocalMachineIdentity) | null;
+  /** Ends a Linear sign-in that this app runs itself, before another one needs the callback port. */
+  endOwnLinearSignIn?: () => Promise<void>;
 };
 
 const RUNTIME_ACTION_CLIENT_ID_FIELD = "__adeRuntimeClientId";
@@ -409,6 +438,7 @@ function remoteConnectErrorKind(failure: RemoteRuntimeConnectionAttemptFailure |
     case "authentication":
     case "pairing":
     case "identity":
+    case "clock_skew":
       return "permission";
     default: return "other";
   }
@@ -489,9 +519,9 @@ function normalizeLocalRuntimeRootPath(
   return path.resolve(trimmed);
 }
 
+/** The one comparison key for a local root here (`pathKey`): this computer's case rule, and no `\\?\` prefix. */
 function localRuntimeRootKey(rootPath: string): string {
-  const resolved = path.resolve(rootPath);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  return pathKey(path.resolve(rootPath));
 }
 
 function collectAuthorizedLocalRuntimeRoots(
@@ -550,10 +580,9 @@ function resolveAuthorizedLocalRuntimeRootPath(
     }
     const additionallyAuthorized = authorizeLocalRuntimeRoot?.(session, requested);
     const normalizedAdditional = normalizeLocalRuntimeRootPath(additionallyAuthorized);
-    return normalizedAdditional &&
-      localRuntimeRootKey(normalizedAdditional) === localRuntimeRootKey(requested)
-      ? normalizedAdditional
-      : null;
+    // The answer is the registered root, which can be another spelling of the
+    // folder asked for (a link, another case), but never another folder.
+    return sameFolder(normalizedAdditional, requested) ? normalizedAdditional : null;
   }
 
   const fallbackRoot =
@@ -566,21 +595,32 @@ function resolveAuthorizedLocalRuntimeRootPath(
     : null;
 }
 
-// A window bound to the same local project shares that binding's key; any other
-// authorized root gets a root-scoped key of its own.
 /** The binding's kind for a log line; the key itself can hold a local path. */
 function runtimeEventBindingKind(bindingKey: string): "local" | "remote" {
   return bindingKey.startsWith("remote:") ? "remote" : "local";
 }
 
+/** Which copy a stream reads, for its log lines: the kind, and a remote one's computer. */
+function runtimeEventBindingLogMeta(bindingKey: string): { kind: "local" | "remote"; targetId?: string } {
+  const kind = runtimeEventBindingKind(bindingKey);
+  const targetId = kind === "remote" ? bindingKey.split(":")[1] : undefined;
+  return { kind, ...(targetId ? { targetId } : {}) };
+}
+
+/**
+ * The key a local event stream is sent under: the key of the page's own binding
+ * for the folder, which the page matches as text (`preload.ts`). So it keeps
+ * the folder as the page spelled it, also when the authorized root is another
+ * spelling of it (a link, another case). A page that names no folder, or the
+ * window's own, listens on the window's binding.
+ */
 function localRuntimeEventBindingKey(
   binding: WindowRuntimeSession["binding"] | null | undefined,
-  rootPath: string,
-): string {
-  return binding?.kind === "local" &&
-    localRuntimeRootKey(binding.rootPath) === localRuntimeRootKey(rootPath)
-    ? binding.key
-    : `local:${rootPath}`;
+  requestedRootPath: string | null | undefined,
+): string | null {
+  const requested = typeof requestedRootPath === "string" ? requestedRootPath.trim() : "";
+  if (binding?.kind === "local" && (!requested || requested === binding.rootPath)) return binding.key;
+  return requested ? `local:${requested}` : null;
 }
 
 /**
@@ -651,6 +691,8 @@ export type RuntimeBridgeRegistration = {
    * budget.
    */
   isTargetConnected(targetId: string): boolean;
+  /** The local project folder this window may reach at `rootPath`, as its runtime calls are checked. */
+  authorizedLocalRoot(windowId: number | null, rootPath: string): string | null;
   /** Display name for the paired machine, for user-facing failure copy. */
   resolveTargetNameForMachineKey(machineKey: string): string | null;
   /**
@@ -667,6 +709,10 @@ export type RuntimeBridgeRegistration = {
   }): string[];
   /** This app asked the account to wake the machine with this key: its connections redial as it comes up. */
   noteCloudWakeRequested(machineKey: string): void;
+  /** Cancels an open Linear sign-in of a project on another machine, so the callback port is free. */
+  cancelLinearSignIn(): Promise<void>;
+  /** The same before this runtime action starts a sign-in on this computer. */
+  makeRoomForSignIn(request: Pick<RemoteRuntimeActionRequest, "domain" | "action" | "args">): Promise<void>;
   /** One chunk of a proof file on a paired computer, for the media server. */
   readRemoteArtifactRange: RemoteArtifactRangeReader;
   /**
@@ -690,6 +736,13 @@ export type RuntimeBridgeRegistration = {
     params?: Record<string, unknown>,
     options?: { timeoutMs?: number },
   ): Promise<T>;
+  /** Opportunistic machine RPC over an already-open link; never dials or wakes a sleeping cloud box. */
+  callConnectedMachineMethod<T>(
+    targetId: string,
+    method: string,
+    params?: Record<string, unknown>,
+    options?: { timeoutMs?: number },
+  ): Promise<{ connected: true; value: T } | { connected: false }>;
   openRemoteProjectForWindow(args: {
     targetId: string;
     projectId: string;
@@ -721,6 +774,13 @@ export type RuntimeBridgeRegistration = {
     resolveBinding(targetId: string, projectId: string, rootPath: string): Promise<OpenProjectBinding & { kind: "remote" }>;
     /** One runtime action through a pin; the action's own result. */
     callAction(binding: OpenProjectBinding & { kind: "remote" }, request: RemoteRuntimeActionRequest): Promise<unknown>;
+    /** Opportunistic machine RPC over an already-open link; never dials or wakes a sleeping cloud box. */
+    callConnectedMachineMethod<T>(
+      targetId: string,
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { timeoutMs?: number },
+    ): Promise<{ connected: true; value: T } | { connected: false }>;
     /** The account machine key a saved connection reaches (or a gone one reached, or now reaches after a move), or null. */
     machineKeyOf(targetId: string): string | null;
     /** Streams one file from this computer to the pin's project there; the path there. */
@@ -764,15 +824,14 @@ export function registerRuntimeBridge({
   getLocalMachineIdentity,
   getWindowSession,
   localRuntimeConnectionPool,
+  endOwnLinearSignIn,
 }: RuntimeBridgeArgs): RuntimeBridgeRegistration {
   // Registered from inside registerIpc, so these channels sit behind the same
   // deny-by-default sender check as the rest of the app's IPC surface.
   const handle = createTrustedIpcHandle(getMachineMainLogger());
   const remoteTargetRegistry = new RemoteTargetRegistry();
   const pairedMachineStore = new DesktopPairedMachineStore();
-  const accountAuthService = getSharedAccountAuthService({
-    projectRoots: () => [],
-  });
+  const accountAuthService = getSharedAccountAuthService();
   const getAccountRelayProof = async (): Promise<{
     userId: string;
     token: string;
@@ -789,14 +848,42 @@ export function registerRuntimeBridge({
     ) return null;
     return { userId, token };
   };
-  const getAuthorizedAccountOwnerId = async (): Promise<string | null> =>
-    (await getAccountRelayProof())?.userId ?? null;
+  /**
+   * Synchronous fast-path for an unexpired signed-in session so live RPC calls
+   * never stall behind a Clerk `/oauth/token` refresh. When within 2 minutes of
+   * expiry, triggers a non-blocking background refresh. Returns null if the
+   * token is expired or expiry is unknown so callers fall back to a live check.
+   */
+  const getCachedValidAccountOwnerId = (): string | null => {
+    const status = accountAuthService.getStatus();
+    const userId = status.signedIn ? status.userId?.trim() ?? "" : "";
+    if (!userId) return null;
+    const expiresAtMs = status.expiresAt ? Date.parse(status.expiresAt) : Number.NaN;
+    const nowMs = Date.now();
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) return null;
+    if (expiresAtMs - nowMs <= 2 * 60_000) {
+      void accountAuthService.getAccessToken().catch(() => undefined);
+    }
+    return userId;
+  };
+  const getAuthorizedAccountOwnerId = async (): Promise<string | null> => {
+    const cached = getCachedValidAccountOwnerId();
+    if (cached) return cached;
+    const status = accountAuthService.getStatus();
+    const userId = status.signedIn ? status.userId?.trim() ?? "" : "";
+    if (!userId) return null;
+    const token = (await accountAuthService.getAccessToken()).trim();
+    const refreshedStatus = accountAuthService.getStatus();
+    if (!token || !refreshedStatus.signedIn) return null;
+    return refreshedStatus.userId?.trim() || null;
+  };
   const remoteConnectionPool = new RemoteConnectionPool(
     remoteTargetRegistry,
     appVersion,
     pairedMachineStore,
     {
       getAccountRelayProof,
+      getCurrentAccountOwnerId: getCachedValidAccountOwnerId,
     },
   );
   const remoteConnectionService = new RemoteConnectionService(
@@ -941,6 +1028,7 @@ export function registerRuntimeBridge({
     });
     return response.result;
   };
+  const subscribeRetry = createRuntimeEventSubscribeRetry();
   const {
     addRuntimeEventSubscription,
     attachRuntimeEventSubscriptionCleanup,
@@ -949,7 +1037,7 @@ export function registerRuntimeBridge({
     getRuntimeEventSubscription,
     refreshRuntimeEventSubscription,
     removeRuntimeEventSubscription,
-  } = createRuntimeEventSubscriptionRegistry();
+  } = createRuntimeEventSubscriptionRegistry({ onSenderGone: (senderId) => subscribeRetry.forget(senderId) });
   const remoteOpenProjectGenerations = new Map<string, number>();
   let remoteOpenProjectGeneration = 0;
   let lastDiscoveredMachines: RemoteRuntimeDiscoveryResult["machines"] = [];
@@ -991,7 +1079,26 @@ export function registerRuntimeBridge({
     }
   });
 
+  // `localhost` also reaches a listener on `::1` only, and keeps this forward
+  // apart from a browser tab's own one to the same port (`127.0.0.1`).
+  const remoteSignIns = createRemoteSignIns({
+    ensureForward: (targetId, remotePort) =>
+      remoteConnectionService.ensurePortForward(targetId, { remoteHost: "localhost", remotePort, label: "sign-in" }),
+    releaseForward: (targetId, remotePort) =>
+      remoteConnectionService.closePortForward(targetId, { remoteHost: "localhost", remotePort }),
+    endOwn: async (family) => {
+      if (family === LINEAR_SIGN_IN_FAMILY) await endOwnLinearSignIn?.();
+    },
+    logger: getMachineMainLogger(),
+  });
+
   remoteConnectionService.onSnapshotChanged((snapshot) => {
+    // A machine the person disconnected or removed takes no callback any more.
+    // A link that only dropped comes back, and its forward with it.
+    void remoteSignIns.cancelWhere(({ targetId }) => {
+      const connection = snapshot.connections.find((candidate) => candidate.target.id === targetId);
+      return !connection || connection.reconnectBlocked === "disconnected";
+    });
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.webContents.isDestroyed()) continue;
       window.webContents.send(
@@ -1049,10 +1156,14 @@ export function registerRuntimeBridge({
     resolveTargetIdForMachineKey: (machineKey) =>
       targetForMachineKey(machineKey)?.id ?? null,
     isTargetConnected: (targetId) => remoteConnectionService.isConnected(targetId),
+    authorizedLocalRoot: (windowId, rootPath) =>
+      resolveAuthorizedLocalRuntimeRootPath(getWindowSession?.(windowId), rootPath, authorizeLocalRuntimeRoot),
     resolveTargetNameForMachineKey: (machineKey) => {
       const target = targetForMachineKey(machineKey);
       return target?.name?.trim() || target?.hostname?.trim() || null;
     },
+    cancelLinearSignIn: () => remoteSignIns.cancelWhere(({ family }) => family === LINEAR_SIGN_IN_FAMILY),
+    makeRoomForSignIn: (request) => remoteSignIns.makeRoomFor(request),
     noteCloudWakeRequested: (machineKey) => {
       const key = machineKey.trim();
       if (!key) return;
@@ -1109,6 +1220,12 @@ export function registerRuntimeBridge({
       params?: Record<string, unknown>,
       options?: { timeoutMs?: number },
     ) => remoteConnectionService.callMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
+    callConnectedMachineMethod: <T,>(
+      targetId: string,
+      method: string,
+      params?: Record<string, unknown>,
+      options?: { timeoutMs?: number },
+    ) => remoteConnectionService.callConnectedMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
     openRemoteProjectForWindow: async ({ targetId, projectId, rootPath, windowId }) => {
       const binding = await openRemoteProjectForRead(targetId, projectId, rootPath);
       bindRemoteProject?.(windowId, binding);
@@ -1140,6 +1257,12 @@ export function registerRuntimeBridge({
         request,
         { projectRootPath: binding.rootPath },
       )).result,
+      callConnectedMachineMethod: <T,>(
+        targetId: string,
+        method: string,
+        params?: Record<string, unknown>,
+        options?: { timeoutMs?: number },
+      ) => remoteConnectionService.callConnectedMachineMethod<T>(targetId, method, params ?? {}, options ?? {}),
       machineKeyOf: (targetId) => remoteConnectionService.getTarget(targetId)?.pairedMachine?.machineKey ?? goneTargetMachineKey(targetId),
       uploadAttachment: (binding, input) => remoteConnectionService.uploadChatAttachment({
         targetId: requireRemoteTarget(binding.targetId).id,
@@ -1171,14 +1294,32 @@ export function registerRuntimeBridge({
     if (target && await cloudAsleepForUse(target) === true) throw new CloudComputerAsleepError();
   }
 
-  /** A person opening a remote project: refused on a sleeping cloud computer, and the connect never wakes one. */
+  /**
+   * A person opening a remote project: refused on a sleeping cloud computer,
+   * and the connect never wakes one. Only skip the pre-open `/cloud/instances`
+   * check when the open pool link has proven recent inbound traffic (<= 5s)
+   * so a silently-slept half-open socket can never return stale cached projects.
+   */
   async function openRemoteProjectForRead(
     targetId: string,
     projectId: string,
     rootPath?: string | null,
   ): Promise<OpenProjectBinding & { kind: "remote" }> {
-    await refuseOpenOnSleepingCloudComputer(targetId);
-    return await resolveRemoteProjectBinding(targetId, projectId, rootPath, { wake: false });
+    const trimmedTargetId = targetId.trim();
+    const provenLive = trimmedTargetId.length > 0
+      && typeof remoteConnectionService.hasRecentInboundTraffic === "function"
+      && remoteConnectionService.hasRecentInboundTraffic(trimmedTargetId);
+    if (!provenLive) {
+      await refuseOpenOnSleepingCloudComputer(targetId);
+    }
+    try {
+      return await resolveRemoteProjectBinding(targetId, projectId, rootPath, { wake: false });
+    } catch (error) {
+      if (provenLive) {
+        await refuseOpenOnSleepingCloudComputer(targetId);
+      }
+      throw error;
+    }
   }
 
   async function resolveRemoteProjectBinding(
@@ -1294,6 +1435,10 @@ export function registerRuntimeBridge({
     if (appControlFrameLaneId !== undefined) {
       return shouldSendAppControlFrameToWebContents(sender, appControlFrameLaneId);
     }
+    const chatSessionId = readChatEnvelopeSessionId(event.payload);
+    if (chatSessionId !== null) {
+      return shouldSendChatEventToWebContents(sender, event.payload);
+    }
     if (event.category !== "pty") return true;
     if (event.payload.type !== "pty_data") return true;
     const ptyEvent = isObjectRecord(event.payload.event)
@@ -1348,6 +1493,60 @@ export function registerRuntimeBridge({
     });
   };
 
+  const RUNTIME_EVENT_BATCH_WINDOW_MS = 6;
+  const RUNTIME_EVENT_BATCH_MAX_SIZE = 64;
+  type PendingRuntimeEventBatch = {
+    sender: WebContents;
+    items: RemoteRuntimeEventNotificationPayload[];
+    timer: ReturnType<typeof setTimeout> | null;
+  };
+  const pendingRuntimeEventBatches = new Map<number, PendingRuntimeEventBatch>();
+  const batchCleanupRegistered = new Set<number>();
+
+  const clearPendingRuntimeEventBatch = (senderId: number): void => {
+    const entry = pendingRuntimeEventBatches.get(senderId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingRuntimeEventBatches.delete(senderId);
+  };
+
+  const flushPendingRuntimeEventBatch = (senderId: number): void => {
+    const entry = pendingRuntimeEventBatches.get(senderId);
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    pendingRuntimeEventBatches.delete(senderId);
+    if (entry.items.length === 0 || entry.sender.isDestroyed()) return;
+    try {
+      if (entry.items.length === 1) {
+        entry.sender.send(IPC.runtimeEvent, entry.items[0]);
+      } else {
+        entry.sender.send(IPC.runtimeEventBatch, entry.items);
+      }
+    } catch {
+      // Renderer may have gone away between the destroyed check and send.
+    }
+  };
+
+  const isBatchableStreamingRuntimeEvent = (event: RemoteRuntimeBufferedEvent): boolean => {
+    const chatSessionId = readChatEnvelopeSessionId(event.payload);
+    if (chatSessionId !== null) {
+      // Flush immediately on user_message, first streamed text after a user_message,
+      // and all lifecycle/attention/error/done edges; only coalesce sustained streaming deltas.
+      if (forwardedUserMessages.has(chatSessionId)) return false;
+      return !shouldFlushChatEventImmediately(event.payload);
+    }
+    if (event.category === "pty" && event.payload.type === "pty_data") {
+      return true;
+    }
+    return false;
+  };
+
   const sendRuntimeEvent = (
     subscription: RuntimeEventWindowSubscription,
     event: RemoteRuntimeBufferedEvent,
@@ -1366,10 +1565,36 @@ export function registerRuntimeBridge({
       event,
       ...(eventEpoch ? { eventEpoch } : {}),
     };
-    try {
-      sender.send(IPC.runtimeEvent, payload);
-    } catch {
-      // Renderer may have gone away between the destroyed check and send.
+    const senderId = sender.id;
+    if (isBatchableStreamingRuntimeEvent(event)) {
+      let entry = pendingRuntimeEventBatches.get(senderId);
+      if (!entry) {
+        entry = { sender, items: [], timer: null };
+        pendingRuntimeEventBatches.set(senderId, entry);
+        if (!batchCleanupRegistered.has(senderId) && typeof sender.once === "function") {
+          batchCleanupRegistered.add(senderId);
+          sender.once("destroyed", () => {
+            batchCleanupRegistered.delete(senderId);
+            clearPendingRuntimeEventBatch(senderId);
+          });
+        }
+      }
+      entry.items.push(payload);
+      if (entry.items.length >= RUNTIME_EVENT_BATCH_MAX_SIZE) {
+        flushPendingRuntimeEventBatch(senderId);
+      } else if (!entry.timer) {
+        entry.timer = setTimeout(() => {
+          flushPendingRuntimeEventBatch(senderId);
+        }, RUNTIME_EVENT_BATCH_WINDOW_MS);
+      }
+    } else {
+      // Preserve strict FIFO ordering by flushing any buffered streaming deltas first.
+      flushPendingRuntimeEventBatch(senderId);
+      try {
+        sender.send(IPC.runtimeEvent, payload);
+      } catch {
+        // Renderer may have gone away between the destroyed check and send.
+      }
     }
     noteChatEventForward(event);
   };
@@ -1378,23 +1603,30 @@ export function registerRuntimeBridge({
    * Tell the window that a stream ended by itself (the runtime's connection
    * closed), so its pump re-subscribes now. A local pump polls only as a
    * keep-alive (its events come by push), so without this it would wait up to
-   * its slow keep-alive interval. A stream that ends less than 2 s after it
-   * started is not told: a runtime that keeps closing streams must not turn
-   * this into a subscribe loop, and the pump's own schedule re-subscribes.
+   * its slow keep-alive interval.
    */
-  const RUNTIME_EVENT_STREAM_ENDED_MIN_AGE_MS = 2_000;
   const noticeRuntimeEventStreamEnded = (
     sender: WebContents,
     bindingKey: string,
-    subscribedAtMs: number,
   ): void => {
-    if (Date.now() - subscribedAtMs < RUNTIME_EVENT_STREAM_ENDED_MIN_AGE_MS) return;
     if (sender.isDestroyed()) return;
+    flushPendingRuntimeEventBatch(sender.id);
     try {
       sender.send(IPC.runtimeEventStreamEnded, { bindingKey });
     } catch {
       // The renderer went away between the check and the send.
     }
+  };
+
+  /** Tells the window later that it has no stream (`runtimeEventSubscribeRetry.ts`). */
+  const noticeRuntimeEventStreamMissing = (sender: WebContents, bindingKey: string, requestKey: string): void => {
+    // A closed window has no id to read.
+    if (sender.isDestroyed()) return;
+    const senderId = sender.id;
+    subscribeRetry.schedule(senderId, requestKey, () => {
+      if (sender.isDestroyed()) subscribeRetry.forget(senderId);
+      else noticeRuntimeEventStreamEnded(sender, bindingKey);
+    });
   };
 
   const ensureRuntimeEventSubscription = async (
@@ -1412,27 +1644,56 @@ export function registerRuntimeBridge({
     // current epoch, so a pump that did not subscribe still sees a restarted
     // runtime and rewinds; without it, it drops every event of the new runtime.
     const existing = refreshRuntimeEventSubscription(sender.id, requestKey);
-    if (existing) return existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : null;
+    if (existing) {
+      // Still opening: its answer is this pump's too. Called healthy at once,
+      // a stream that then failed to open left this pump quiet for 45 s.
+      if (!existing.cleanup) await existing.opening;
+      return existing.eventEpoch ? { eventEpoch: existing.eventEpoch } : null;
+    }
     const subscription = addRuntimeEventSubscription({
       sender,
       bindingKey,
       requestKey,
       cleanup: null,
     });
-    const subscribedAtMs = Date.now();
-    // Rare (a pump's first poll, or one after a release or a stream end), so
-    // the log shows when a window's push stream started and stopped.
-    getMachineMainLogger().info("runtime_events.subscribed", {
-      webContentsId: sender.id,
-      kind: runtimeEventBindingKind(bindingKey),
+    const opening = openRuntimeEventSubscription(subscription, subscribe, fileWatchRuntimeKey);
+    subscription.opening = opening;
+    try {
+      return await opening;
+    } finally {
+      subscription.opening = null;
+    }
+  };
+
+  const openRuntimeEventSubscription = async (
+    subscription: RuntimeEventWindowSubscription,
+    subscribe: RuntimeEventSubscribe,
+    fileWatchRuntimeKey: string,
+  ): Promise<Partial<RuntimeEventSubscriptionInit> | null> => {
+    const { sender, bindingKey, requestKey } = subscription;
+    const senderId = sender.id;
+    const askedAtMs = Date.now();
+    let openedAtMs: number | null = null;
+    const logMeta = {
+      webContentsId: senderId,
+      ...runtimeEventBindingLogMeta(bindingKey),
       request: requestKey.slice(bindingKey.length + 1),
-    });
+    };
     const onEnded = () => {
       // False when the window already released it or it was replaced: then
       // no pump waits on this stream.
-      const endedByItself = removeRuntimeEventSubscription(sender.id, requestKey, subscription);
-      notePageRuntimeDisconnected(sender.id, fileWatchRuntimeKey);
-      if (endedByItself) noticeRuntimeEventStreamEnded(sender, bindingKey, subscribedAtMs);
+      const endedByItself = removeRuntimeEventSubscription(senderId, requestKey, subscription);
+      notePageRuntimeDisconnected(senderId, fileWatchRuntimeKey);
+      if (!endedByItself) return;
+      const livedMs = openedAtMs == null ? 0 : Date.now() - openedAtMs;
+      getMachineMainLogger().info("runtime_events.ended", { ...logMeta, livedMs });
+      if (livedMs >= RUNTIME_EVENT_STREAM_MIN_AGE_MS) {
+        noticeRuntimeEventStreamEnded(sender, bindingKey);
+        return;
+      }
+      // One that ended while it was opening counts below, when its open fails.
+      if (openedAtMs != null) subscribeRetry.noteFailed(senderId, requestKey);
+      noticeRuntimeEventStreamMissing(sender, bindingKey, requestKey);
     };
     let subscriptionInit: Partial<RuntimeEventSubscriptionInit> | null = null;
     try {
@@ -1446,7 +1707,7 @@ export function registerRuntimeBridge({
       );
       if (
         !attachRuntimeEventSubscriptionCleanup(
-          sender.id,
+          senderId,
           requestKey,
           subscription,
           cleanup,
@@ -1455,11 +1716,24 @@ export function registerRuntimeBridge({
         cleanup();
         return subscriptionInit;
       }
-      restorePageFileWatches(sender.id, fileWatchRuntimeKey);
+      openedAtMs = Date.now();
+      subscribeRetry.noteOpened(senderId, requestKey);
+      // Rare (a pump's first poll, or one after a release or a stream end), so
+      // the log shows when a window's push stream started and stopped.
+      getMachineMainLogger().info("runtime_events.subscribed", { ...logMeta, waitMs: openedAtMs - askedAtMs });
+      restorePageFileWatches(senderId, fileWatchRuntimeKey);
       return subscriptionInit;
     } catch (error) {
       if (!subscription.cleanup) {
-        removeRuntimeEventSubscription(sender.id, requestKey, subscription);
+        removeRuntimeEventSubscription(senderId, requestKey, subscription);
+      }
+      // The first of a row only: a pump asks again for as long as it fails.
+      if (subscribeRetry.noteFailed(senderId, requestKey) === 1) {
+        getMachineMainLogger().info("runtime_events.subscribe_failed", {
+          ...logMeta,
+          waitMs: Date.now() - askedAtMs,
+          error: error instanceof Error ? error.message : String(error),
+        });
       }
       console.warn("Runtime event subscription failed", error);
       throw error;
@@ -1564,7 +1838,7 @@ export function registerRuntimeBridge({
   const botCallRouter = createBotCallRouter({
     localMachineKey: botLocalMachineKey,
     callLocal: localRuntimeConnectionPool
-      ? (params) => localRuntimeConnectionPool.callSync<unknown>(BOTS_CALL_METHOD, params)
+      ? (params, options) => localRuntimeConnectionPool.callSync<unknown>(BOTS_CALL_METHOD, params, options)
       : null,
     savedTargetId: botSavedTargetId,
     targetName: (targetId) => {
@@ -1575,11 +1849,11 @@ export function registerRuntimeBridge({
     connect: async (targetId) => {
       await remoteConnectionService.connect(targetId, { explicit: true });
     },
-    callRemote: (targetId, params) => remoteConnectionService.callMachineMethod<unknown>(targetId, BOTS_CALL_METHOD, params),
+    callRemote: (targetId, params, options) => remoteConnectionService.callMachineMethod<unknown>(targetId, BOTS_CALL_METHOD, params, options),
     callLocalMethod: localRuntimeConnectionPool
-      ? (method, params) => localRuntimeConnectionPool.callSync<unknown>(method, params)
+      ? (method, params, options) => localRuntimeConnectionPool.callSync<unknown>(method, params, options)
       : null,
-    callRemoteMethod: (targetId, method, params) => remoteConnectionService.callMachineMethod<unknown>(targetId, method, params),
+    callRemoteMethod: (targetId, method, params, options) => remoteConnectionService.callMachineMethod<unknown>(targetId, method, params, options),
     machineKeyOf: (targetId) => remoteConnectionService.getTarget(targetId)?.pairedMachine?.machineKey ?? null,
     pairMachineKey: () => botCallDeps.pairMachineKey ?? null,
     queueCloudSend: () => botCallDeps.queueCloudSend ?? null,
@@ -2007,8 +2281,11 @@ export function registerRuntimeBridge({
     async (
       _event,
       arg: { id: string; input?: CreateProjectInput },
-    ): Promise<RemoteRuntimeProjectRecord> => {
+    ): Promise<RemoteRuntimeProjectRecord | { rootPath: string }> => {
       const id = typeof arg?.id === "string" ? arg.id.trim() : "";
+      if (arg.input && "validateOnly" in arg.input && arg.input.validateOnly === true) {
+        return remoteConnectionService.validateProjectDestination(id, arg.input);
+      }
       return await remoteConnectionService.createProject(
         id,
         arg?.input ?? { name: "", parentDir: "" },
@@ -2149,17 +2426,23 @@ export function registerRuntimeBridge({
         throw new Error("Remote action domain and action are required.");
       await checkPersonBeforeRuntimeAction(domain, action, request);
       const target = await targetForAction(id, domain, action);
+      if (target.id !== id && !event.sender.isDestroyed()) {
+        // A stale pin redirected transparently via goneTargets: nudge this window's
+        // connection snapshot so open panes drop the dead target id promptly.
+        event.sender.send(IPC.remoteRuntimeConnectionSnapshotChanged, remoteConnectionService.snapshot());
+      }
       const actionRequest = withRuntimeActionClientMetadata(
         { ...request!, domain, action },
         event.sender.id,
       );
-      // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
-      const mayWake = actionWakesCloudComputer(domain, action) !== null;
-      const result = await remoteConnectionService.callAction(
-        target.id,
-        projectId,
+      const result = await remoteSignIns.callAction(
+        { targetId: target.id, name: target.name?.trim() || target.hostname },
         actionRequest,
-        { projectRootPath, ...(mayWake ? { wakeCause: "user" as const } : {}) },
+        (sent) => remoteConnectionService.callAction(target.id, projectId, sent, {
+          projectRootPath,
+          // Only stamp `wakeCause: "user"` when this action is allowed to wake a sleeping cloud computer.
+          ...(actionWakesCloudComputer(sent.domain, sent.action) !== null ? { wakeCause: "user" as const } : {}),
+        }),
       );
       // A click or a key on that machine's app: read its picture now.
       if (domain === "app_control" && adeActionAccess(domain, action) === "write") {
@@ -2559,6 +2842,7 @@ export function registerRuntimeBridge({
         { ...request!, domain, action },
         event.sender.id,
       );
+      await remoteSignIns.makeRoomFor(actionRequest);
       const result = await localRuntimeConnectionPool.callActionForRoot(
         rootPath,
         actionRequest,
@@ -2624,14 +2908,14 @@ export function registerRuntimeBridge({
         throw new Error(LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE);
       }
       const request = normalizeRuntimeStreamEventsRequest(arg?.request);
-      const requestedRootPath = normalizeLocalRuntimeRootPath(arg?.rootPath);
-      if (binding?.kind === "local" || requestedRootPath) {
-        const bindingKey = localRuntimeEventBindingKey(binding, rootPath);
+      const bindingKey = localRuntimeEventBindingKey(binding, arg?.rootPath);
+      if (bindingKey) {
         const carriesPtyData = request.category === undefined || request.category === "pty";
-        const subscribe = withRemotePtyDataFilter(
+        const subscribe = withRemoteEventFilters(
           event.sender,
           bindingKey,
           carriesPtyData,
+          false,
           (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
             localRuntimeConnectionPool.subscribeEventsForRoot(
               rootPath,
@@ -2696,15 +2980,17 @@ export function registerRuntimeBridge({
       // the machine is asked by the id it lists, found at each (re)subscribe.
       const bindingKey = remoteProjectBindingKey(id, projectId);
       const requestKey = runtimeEventRequestKey(bindingKey, request);
-      // Terminal output crosses the link only for the terminals this window
-      // shows; it drops the rest itself (`shouldForwardRuntimeEvent`).
+      // Terminal output and streaming chat deltas cross the link only for what
+      // this window shows/retains; lifecycle chat edges always pass.
       const carriesPtyData = request.category === undefined || request.category === "pty";
+      const carriesChatEvents = request.category === undefined || request.category === "runtime";
       const makeSubscribe = (cursor: number | undefined) =>
-        withRemotePtyDataFilter(
+        withRemoteEventFilters(
           event.sender,
           bindingKey,
           carriesPtyData,
-          (onEvent, onEnded, onSubscribed, ptyDataFilter) =>
+          carriesChatEvents,
+          (onEvent, onEnded, onSubscribed, ptyDataFilter, chatEventFilter) =>
             remoteConnectionService.subscribeEvents(
               target.id,
               projectId,
@@ -2717,7 +3003,11 @@ export function registerRuntimeBridge({
               onEvent,
               onEnded,
               onSubscribed,
-              { projectRootPath, ...(ptyDataFilter ? { ptyDataFilter } : {}) },
+              {
+                projectRootPath,
+                ...(ptyDataFilter ? { ptyDataFilter } : {}),
+                ...(chatEventFilter ? { chatEventFilter } : {}),
+              },
             ),
         );
       if (request.replay === false) {
@@ -2783,7 +3073,10 @@ export function registerRuntimeBridge({
         requestKey,
         makeSubscribe(subscribeCursor),
         remoteFileWatchRuntimeKey(target.id, projectId),
-      ).catch(() => {});
+      ).catch(() => {
+        // This poll already answered, so its pump does not know it has no stream.
+        noticeRuntimeEventStreamMissing(event.sender, bindingKey, requestKey);
+      });
       return result;
     },
   );
@@ -2819,14 +3112,8 @@ export function registerRuntimeBridge({
       } else {
         const windowId = BrowserWindow.fromWebContents(event.sender)?.id ?? null;
         const session = getWindowSession ? getWindowSession(windowId) : null;
-        const rootPath = resolveAuthorizedLocalRuntimeRootPath(
-          session,
-          rawRootPath,
-          authorizeLocalRuntimeRoot,
-        );
-        if (rootPath) {
-          bindingKey = localRuntimeEventBindingKey(session?.binding, rootPath);
-        }
+        // No authorization: it only drops this page's own streams.
+        bindingKey = localRuntimeEventBindingKey(session?.binding, rawRootPath);
       }
       if (!bindingKey) return { released: 0 };
       // A pump's replay flag flips from `live` to `replay` once it is caught up,
@@ -2839,10 +3126,11 @@ export function registerRuntimeBridge({
         event.sender.id,
         (subscription) => subscription.requestKey.startsWith(prefix),
       );
+      subscribeRetry.forget(event.sender.id, prefix);
       if (released > 0) {
         getMachineMainLogger().info("runtime_events.released", {
           webContentsId: event.sender.id,
-          kind: runtimeEventBindingKind(bindingKey),
+          ...runtimeEventBindingLogMeta(bindingKey),
           category: prefix.slice(bindingKey.length + 1, -1),
           released,
         });

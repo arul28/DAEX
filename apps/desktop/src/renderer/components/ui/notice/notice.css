@@ -164,6 +164,7 @@
 
 /* A card with no eyebrow: its title beside the icon, on one or two lines. */
 .ade-suggest-title[data-in-head="true"] {
+  flex: 1 1 auto;
   min-width: 0;
   font-size: 15.5px;
   line-height: 1.25;

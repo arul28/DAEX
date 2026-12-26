@@ -17,12 +17,11 @@ export const ADE_GITHUB_APP_DISPLAY_NAME = BRAND.NAME;
 export const GITHUB_APP_INSTALLATIONS_URL = "https://github.com/settings/installations";
 // Default hosted GitHub App webhook relay. This is a project-operated Cloudflare
 // Worker used for the ADE GitHub App integration during beta; it can be pointed
-// at a self-hosted relay via GITHUB_RELAY_API_BASE_REF or the *_API_BASE_ENV_KEYS
-// env vars. Replacing this personal default with a first-party/self-hostable
-// endpoint is a tracked pre-external-launch item.
+// at a self-hosted relay via the *_API_BASE_ENV_KEYS env vars. Replacing this
+// personal default with a first-party/self-hostable endpoint is a tracked
+// pre-external-launch item.
 export const DEFAULT_GITHUB_RELAY_API_BASE_URL = "https://ade-github-webhook-relay.arulsharma1028.workers.dev";
 
-export const GITHUB_RELAY_API_BASE_REF = "automations.githubRelay.apiBaseUrl";
 export const GITHUB_RELAY_PROJECT_REF = "automations.githubRelay.remoteProjectId";
 export const GITHUB_RELAY_TOKEN_REF = "automations.githubRelay.accessToken";
 export const GITHUB_RELAY_API_BASE_ENV_KEYS = ["ADE_GITHUB_RELAY_API_BASE_URL", "GITHUB_RELAY_API_BASE_URL"] as const;
@@ -81,10 +80,12 @@ function readSecret(reader: GitHubRelaySecretReader | null | undefined, ref: str
   return value || null;
 }
 
+/**
+ * The relay's address comes from this computer's environment, else DAEX's own.
+ * It is the same for every project.
+ */
 export function readGitHubRelayConfig(secretReader?: GitHubRelaySecretReader | null): GitHubRelayConfig {
-  const configuredApiBaseUrl =
-    readSecret(secretReader, GITHUB_RELAY_API_BASE_REF)
-    || firstEnvValue(GITHUB_RELAY_API_BASE_ENV_KEYS);
+  const configuredApiBaseUrl = firstEnvValue(GITHUB_RELAY_API_BASE_ENV_KEYS);
   const apiBaseUrl = configuredApiBaseUrl || DEFAULT_GITHUB_RELAY_API_BASE_URL;
   const remoteProjectId =
     readSecret(secretReader, GITHUB_RELAY_PROJECT_REF)
@@ -360,13 +361,10 @@ export async function fetchGitHubAppInstallationStatus(args: {
  * The whole installation check for one repository: ask for the App user token,
  * keep the reason when there is none, and fetch the status with both.
  *
- * The desktop GitHub service and its headless CLI twin ran identical copies of
- * this sequence, and the reason it must not be split back apart is the middle
- * step: the failure the token lookup produced is what the repo axis is ALLOWED
- * to say. A copy that drops it reports the relay's own 401 — "GitHub auth token
- * is required" — which blames the repository for a problem with ADE's
- * authorization. Only the repo, and how each caller reaches its own config,
- * differ between the two.
+ * Do not split the middle step out: the failure the token lookup produced is
+ * what the repo axis is ALLOWED to say. A copy that drops it reports the
+ * relay's own 401 — "GitHub auth token is required" — which blames the
+ * repository for a problem with ADE's authorization.
  */
 export async function fetchAppInstallationStatusForRepo(args: {
   repo: GitHubRepoRef | null;

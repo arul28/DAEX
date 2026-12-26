@@ -45,6 +45,7 @@ type SharedAccountSettingsCache = {
   scopeCache: Map<string, ScopeCacheEntry>;
   inFlightLists: Map<string, { generation: number; lease: SessionLease; promise: Promise<AccountSettingRow[] | null> }>;
   generation: number;
+  failedKeys: Set<string>;
 };
 
 // One in-memory read cache per `BrowserAccountClient`, shared across the
@@ -53,11 +54,11 @@ const sharedCaches = new WeakMap<BrowserAccountClient, SharedAccountSettingsCach
 
 function getSharedCache(accountClient?: BrowserAccountClient): SharedAccountSettingsCache {
   if (!accountClient) {
-    return { scopeCache: new Map(), inFlightLists: new Map(), generation: 0 };
+    return { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, failedKeys: new Set() };
   }
   let cache = sharedCaches.get(accountClient);
   if (!cache) {
-    cache = { scopeCache: new Map(), inFlightLists: new Map(), generation: 0 };
+    cache = { scopeCache: new Map(), inFlightLists: new Map(), generation: 0, failedKeys: new Set() };
     sharedCaches.set(accountClient, cache);
   }
   return cache;
@@ -103,6 +104,7 @@ export function createAccountSettingsNamespace(
     args.scope === ACCOUNT_SCOPE_ALL && args.key === ANNOUNCEMENTS_SEEN_SETTING_KEY;
   const brainServesSeen = () => Boolean(infra?.commands.hasAction("announcements.getSeen"));
   const changed = new Set<() => void>();
+  let offProject: (() => void) | null = null;
 
   /** One relay call with the account token; null when signed out or it failed. `onRefused` hears a 409's `code`. */
   const relay = async (
@@ -171,6 +173,7 @@ export function createAccountSettingsNamespace(
     cache.generation += 1;
     scopeCache.clear();
     inFlightLists.clear();
+    cache.failedKeys.clear();
   };
 
   const isFresh = (entry: ScopeCacheEntry | undefined, nowMs: number): entry is ScopeCacheEntry =>
@@ -232,7 +235,10 @@ export function createAccountSettingsNamespace(
         if (cursor) query.set("since", cursor);
         const suffix = query.toString() ? `?${query.toString()}` : "";
         const answer = await relay("GET", `/attention/account/settings${suffix}`) as RelaySettingsPage | null;
-        if (!answer || !Array.isArray(answer.settings)) return null;
+        if (!answer || !Array.isArray(answer.settings)) {
+          cache.failedKeys.add(cacheKey);
+          return null;
+        }
         for (const value of answer.settings) {
           const row = settingRowOf(value);
           if (row) rows.push(row);
@@ -240,6 +246,7 @@ export function createAccountSettingsNamespace(
         if (!answer.truncated || !answer.cursor || answer.cursor === cursor) break;
         cursor = answer.cursor;
       }
+      cache.failedKeys.delete(cacheKey);
       if (
         !startedDuringWrite
         && writesInFlight === 0
@@ -247,6 +254,7 @@ export function createAccountSettingsNamespace(
         && accountClient.isSessionLeaseCurrent(lease)
       ) {
         scopeCache.set(cacheKey, { lease, rows, fetchedAtMs: Date.now() });
+        if (cacheKey === "") cache.failedKeys.clear();
       }
       return rows;
     })();
@@ -440,13 +448,30 @@ export function createAccountSettingsNamespace(
     // on it is the moment to read again. A write from this page reads again too.
     onChanged: (cb) => {
       changed.add(cb);
-      const offProject = infra?.events.on("projectChanged", () => {
-        clearCache();
-        cb();
-      }) ?? (() => {});
+      if (changed.size === 1 && infra) {
+        offProject = infra.events.on("projectChanged", () => {
+          const nowMs = Date.now();
+          let hasFreshEntry = false;
+          for (const entry of scopeCache.values()) {
+            if (isFresh(entry, nowMs)) {
+              hasFreshEntry = true;
+              break;
+            }
+          }
+          // Account settings are account-wide, not per-project: keep a warm
+          // cache intact across project tab switches and only clear/re-notify
+          // when the cache is currently empty/stale or any scope read failed.
+          if (cache.failedKeys.size === 0 && hasFreshEntry) return;
+          clearCache();
+          notify();
+        });
+      }
       return () => {
         changed.delete(cb);
-        offProject();
+        if (changed.size === 0 && offProject) {
+          offProject();
+          offProject = null;
+        }
       };
     },
   };

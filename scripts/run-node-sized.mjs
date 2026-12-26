@@ -80,6 +80,12 @@ if (isDirectRun()) {
   const alreadyCapped = /--max-old-space-size(?:=|\s)\d+/.test(existingNodeOpts);
   const capMb = computeNodeMaxOldSpaceMb(effectiveTotalMemMb(), readLinuxSwapTotalMb());
   const nodeArgs = alreadyCapped ? args : [`--max-old-space-size=${capMb}`, ...args];
+  // Become the tool instead of waiting beside it: an idle launcher holds ~135 MB
+  // for the whole typecheck or lint. Same pid, stdio, signals and exit code.
+  // Windows has no execve, so there (and on an older Node) it stays the parent.
+  if (process.platform !== "win32" && typeof process.execve === "function") {
+    process.execve(process.execPath, [process.execPath, ...nodeArgs], process.env);
+  }
   const result = spawnSync(process.execPath, nodeArgs, { stdio: "inherit", windowsHide: true });
   if (result.error) {
     console.error(result.error.message);

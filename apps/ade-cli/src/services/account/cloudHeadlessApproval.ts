@@ -31,9 +31,10 @@ import path from "node:path";
 import WebSocket from "ws";
 import { killWindowsProcessTree, killWindowsProcessTreeAsync } from "../../../../desktop/src/main/services/shared/processExecution";
 import { signalProcessGroup } from "../../../../desktop/src/main/services/shared/childProcessTree";
+import type { CloudApprovalWindowResult } from "../../../../desktop/src/shared/adeCloud";
 
 /** How the approval ended; the same values as the desktop's window (`CloudApprovalWindowResult`). */
-export type HeadlessApprovalResult = "signed_in" | "closed" | "timed_out" | "cancelled";
+export type HeadlessApprovalResult = CloudApprovalWindowResult;
 
 type Logger = {
   info?(event: string, meta?: Record<string, unknown>): void;
@@ -327,13 +328,38 @@ export async function approveInHeadlessChromium(args: {
 const DIRECT_STEP_TIMEOUT_MS = 20_000;
 /** Redirects followed from the authorize step to the account service's callback. */
 const DIRECT_MAX_REDIRECTS = 8;
+/** Transient edge/origin blips (e.g. Cloudflare 522, 502/503/504, 429, network timeout) retried per step. */
+const DIRECT_STEP_ATTEMPTS = 3;
+const DIRECT_RETRY_BASE_MS = 1_000;
+
+function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted || ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /**
- * The direct approval's answer. `unused`: it stopped before the ticket was
- * spent (a link it doesn't trust, Clerk unreachable or refusing the ticket),
- * so a browser may still open the same link.
+ * The direct approval's answer.
+ * - `unused`: stopped deterministically before the ticket was spent (untrusted
+ *   link or non-transient refusal), so a browser may still open the same link.
+ * - `transient`: Step 1 or Step 2 failed transiently (5xx/429/408/network or
+ *   mid-body stream drop) after retries; caller should retry automatic join
+ *   with a fresh device sign-in instead of asking a person.
  */
-export type DirectApprovalResult = "signed_in" | "closed" | "cancelled" | "unused";
+export type DirectApprovalResult = "signed_in" | "closed" | "cancelled" | "unused" | "transient";
 
 /**
  * Where this machine's sign-in links may lead, from the config it already
@@ -423,6 +449,7 @@ export async function approveSignInLinkDirectly(args: {
   signal: AbortSignal;
   trust: () => SignInLinkTrust;
   logger?: Logger;
+  sleep?: (ms: number) => Promise<void>;
 }): Promise<DirectApprovalResult> {
   const logger = args.logger ?? {};
   if (args.signal.aborted) return "cancelled";
@@ -431,6 +458,7 @@ export async function approveSignInLinkDirectly(args: {
   const { ticket, authorize, callback } = trusted;
   const clerk = trusted.clerkOrigin;
   const step = (signal: AbortSignal) => AbortSignal.any([signal, AbortSignal.timeout(DIRECT_STEP_TIMEOUT_MS)]);
+  const wait = (ms: number) => (args.sleep ? args.sleep(ms) : sleepAbortable(ms, args.signal));
   const cookies = new Map<string, string>();
   const keepCookies = (response: Response) => {
     for (const line of response.headers.getSetCookie?.() ?? []) {
@@ -441,59 +469,130 @@ export async function approveSignInLinkDirectly(args: {
   };
   const cookieHeader = () => [...cookies].map(([name, value]) => `${name}=${value}`).join("; ");
 
-  // 1. The ticket sign-in, as Clerk's hosted page sends it.
-  let signIn: Response;
-  try {
-    signIn = await fetch(`${clerk}/v1/client/sign_ins`, {
+  type FetchStepResult =
+    | { kind: "ok"; response: Response; sawTransient: boolean }
+    | { kind: "cancelled" }
+    | { kind: "network" }
+    | { kind: "http"; status: number };
+
+  const fetchStepWithRetry = async (
+    targetUrl: string,
+    init: Omit<RequestInit, "redirect" | "signal">,
+    onRetry: (attempt: number, detail: { status: number } | { reason: "network" }) => void,
+  ): Promise<FetchStepResult> => {
+    let sawTransient = false;
+    for (let attempt = 1; attempt <= DIRECT_STEP_ATTEMPTS; attempt += 1) {
+      if (args.signal.aborted) return { kind: "cancelled" };
+      let res: Response;
+      try {
+        res = await fetch(targetUrl, { ...init, redirect: "manual", signal: step(args.signal) });
+      } catch {
+        if (args.signal.aborted) return { kind: "cancelled" };
+        sawTransient = true;
+        if (attempt < DIRECT_STEP_ATTEMPTS) {
+          onRetry(attempt, { reason: "network" });
+          await wait(DIRECT_RETRY_BASE_MS * attempt);
+          continue;
+        }
+        return { kind: "network" };
+      }
+      if (isTransientHttpStatus(res.status)) {
+        await res.body?.cancel().catch(() => undefined);
+        sawTransient = true;
+        if (attempt < DIRECT_STEP_ATTEMPTS) {
+          onRetry(attempt, { status: res.status });
+          await wait(DIRECT_RETRY_BASE_MS * attempt);
+          continue;
+        }
+        return { kind: "http", status: res.status };
+      }
+      return { kind: "ok", response: res, sawTransient };
+    }
+    return { kind: "network" };
+  };
+
+  // 1. The ticket sign-in, as Clerk's hosted page sends it. Retry transient
+  // edge/origin errors (e.g. Cloudflare 522, 5xx, 429, network blip) before giving up.
+  const signInStep = await fetchStepWithRetry(
+    `${clerk}/v1/client/sign_ins`,
+    {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json", origin: trusted.accountsOrigin },
       body: new URLSearchParams({ strategy: "ticket", ticket }).toString(),
-      redirect: "manual",
-      signal: step(args.signal),
-    });
-  } catch {
-    if (args.signal.aborted) return "cancelled";
+    },
+    (attempt, detail) => logger.warn?.("cloud.direct_approval_sign_in_retry", { host: authorize.host, attempt, ...detail }),
+  );
+  if (signInStep.kind === "cancelled") return "cancelled";
+  if (signInStep.kind === "network") {
     logger.warn?.("cloud.direct_approval_unreachable", { host: authorize.host });
-    return "unused";
+    return "transient";
   }
+  if (signInStep.kind === "http") {
+    logger.warn?.("cloud.direct_approval_sign_in_refused", { status: signInStep.status, signIn: null });
+    return "transient";
+  }
+  const signIn = signInStep.response;
   keepCookies(signIn);
-  const signedIn = await signIn.json().catch(() => null) as { response?: { status?: unknown }; status?: unknown } | null;
+  let signInBodyFailed = false;
+  const signedIn = await signIn.json().catch(() => {
+    signInBodyFailed = true;
+    return null;
+  }) as { response?: { status?: unknown }; status?: unknown } | null;
+  if (args.signal.aborted) return "cancelled";
   const signInStatus = signedIn?.response?.status ?? signedIn?.status;
   if (!signIn.ok || signInStatus !== "complete" || cookies.size === 0) {
-    // Refused before it was spent (an expired or wrong ticket reads the same): a browser can try the link.
+    // If an earlier attempt hit a transient error (or a 200 body dropped mid-stream), the one-time
+    // ticket may already be spent — surface as transient so the caller mints a fresh join cleanly.
     logger.warn?.("cloud.direct_approval_sign_in_refused", { status: signIn.status, signIn: typeof signInStatus === "string" ? signInStatus : null });
-    return "unused";
+    return signInStep.sawTransient || (signInBodyFailed && signIn.ok) ? "transient" : "unused";
   }
 
   // 2. The authorize step with that session, to the account service's callback.
   let next = authorize;
   for (let hop = 0; hop < DIRECT_MAX_REDIRECTS; hop += 1) {
     if (args.signal.aborted) return "cancelled";
-    let response: Response;
-    try {
-      response = await fetch(next.toString(), {
-        headers: next.origin === clerk ? { cookie: cookieHeader() } : {},
-        redirect: "manual",
-        signal: step(args.signal),
-      });
-    } catch {
-      if (args.signal.aborted) return "cancelled";
+    const isCallback = next.origin === callback.origin && next.pathname === callback.pathname;
+    const hopStep = await fetchStepWithRetry(
+      next.toString(),
+      { headers: next.origin === clerk ? { cookie: cookieHeader() } : {} },
+      (attempt, detail) => logger.warn?.("cloud.direct_approval_step_retry", { host: next.host, path: next.pathname, attempt, ...detail }),
+    );
+    if (hopStep.kind === "cancelled") return "cancelled";
+    if (hopStep.kind === "network") {
       logger.warn?.("cloud.direct_approval_step_failed", { host: next.host, path: next.pathname });
-      return "closed";
+      return "transient";
     }
+    if (hopStep.kind === "http") {
+      if (isCallback) {
+        logger.warn?.("cloud.direct_approval_callback_failed", { status: hopStep.status, title: "" });
+      } else {
+        logger.warn?.("cloud.direct_approval_stopped", { host: next.host, path: next.pathname, status: hopStep.status });
+      }
+      return "transient";
+    }
+    const response = hopStep.response;
     if (next.origin === clerk) keepCookies(response);
-    if (next.origin === callback.origin && next.pathname === callback.pathname) {
-      const html = await response.text().catch(() => "");
+    if (isCallback) {
+      let callbackBodyFailed = false;
+      const html = await response.text().catch(() => {
+        callbackBodyFailed = true;
+        return "";
+      });
+      if (args.signal.aborted) return "cancelled";
       const title = /<title>([^<]*)<\/title>/i.exec(html)?.[1]?.trim() ?? "";
       if (response.status === 200 && /signed in/i.test(title)) return "signed_in";
       logger.warn?.("cloud.direct_approval_callback_failed", { status: response.status, title: title.slice(0, 80) });
-      return "closed";
+      // A prior transient error or mid-stream drop on the callback may have consumed oauth_state_hash:
+      // surface as transient so the caller polls for the completed session and otherwise rejoins cleanly.
+      return hopStep.sawTransient || (callbackBodyFailed && response.status === 200) ? "transient" : "closed";
     }
     const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
     if (!location) {
-      // Clerk answered with a page (a consent or a challenge): only a person goes on from here.
+      await response.body?.cancel().catch(() => undefined);
+      // Clerk answered with a page (a consent or a challenge): only a person goes on from here,
+      // unless a prior transient error left Clerk's one-time handshake returning 4xx.
       logger.warn?.("cloud.direct_approval_stopped", { host: next.host, path: next.pathname, status: response.status });
-      return "closed";
+      return hopStep.sawTransient && response.status >= 400 ? "transient" : "closed";
     }
     try {
       next = new URL(location, next);
@@ -524,13 +623,18 @@ export async function approveSignInLink(args: {
   trust: () => SignInLinkTrust;
   logger?: Logger;
   platform?: NodeJS.Platform;
+  sleep?: (ms: number) => Promise<void>;
 }): Promise<HeadlessApprovalResult> {
   if (args.signal.aborted) return "cancelled";
   // An untrusted link is `unused` to the direct path, but the browser mustn't open it either.
   if (!resolveTrustedSignInLink(args.url, args.trust, args.logger ?? {})) return "closed";
   const direct = await approveSignInLinkDirectly(args);
   args.logger?.info?.("cloud.direct_approval", { result: direct });
-  if (direct !== "unused") return direct;
+  if (direct === "signed_in" || direct === "closed" || direct === "cancelled") return direct;
+  // Transient 5xx/429/network failures (Step 1 or Step 2) return `timed_out` immediately rather
+  // than spending ~25 s in headless Chromium on Linux hitting Turnstile against the same outage,
+  // so `cloudBootLaunch` retries automatic join with backoff instead.
+  if (direct === "transient") return "timed_out";
   if (!args.binary) return "closed";
   return await approveInHeadlessChromium({ url: args.url, signal: args.signal, binary: args.binary, logger: args.logger, platform: args.platform });
 }

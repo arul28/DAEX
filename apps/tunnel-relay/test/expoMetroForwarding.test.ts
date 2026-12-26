@@ -9,7 +9,7 @@ import {
   isExpoTunnelTokenActive,
 } from "../src/expoMetroForwarding";
 import { routeTunnelPath } from "../src/relayShared";
-import { scrubString } from "../src/sentryScrub";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 
 const MACHINE_KEY = "a".repeat(32);
 const TOKEN = "b".repeat(32);

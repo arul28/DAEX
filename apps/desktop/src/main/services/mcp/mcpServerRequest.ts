@@ -195,7 +195,11 @@ function readRegistry(deps: McpServerRequestDeps): {
     servers: normalizeMcpRegistry(deps.settings.get(ACCOUNT_SCOPE_ALL, MCP_SERVERS_SETTING_KEY)),
     off: {
       machine: context.deviceOffKey ? normalizeMcpOffList(deps.settings.get(ACCOUNT_SCOPE_ALL, context.deviceOffKey)) : [],
-      project: context.repoScope ? normalizeMcpOffList(deps.settings.get(context.repoScope, MCP_OFF_SETTING_KEY)) : [],
+      // No list under the repository's current address: the one a chat obeys
+      // from an address it had before, as the Settings page shows it.
+      project: context.repoScope
+        ? normalizeMcpOffList(deps.settings.get(context.repoScope, MCP_OFF_SETTING_KEY) ?? context.cached?.off.project)
+        : [],
     },
     context,
     live: true,
@@ -211,7 +215,7 @@ const REDACTED = "<hidden>";
 /** A flag that names a credential: `--api-key`, `--token`, `--client-secret`, `--password`. */
 const SECRET_FLAG = /^--?[\w-]*(key|token|secret|password|passwd|credential|auth)[\w-]*$/i;
 /** A value shaped like a credential: a known key prefix, a JWT, or a long random run of letters and digits. */
-const SECRET_VALUE = /^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AKIA|eyJ)[\w.-]{8,}$|^(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{32,}$/;
+const SECRET_VALUE = /^(sk-|sk_|pk_|rk_|ghp_|gho_|ghs_|github_pat_|glpat-|xox[abpr]-|AKIA|eyJ)[\w.-]{8,}$|^(?:crsr|grok)_[A-Za-z0-9]{24,}$|^(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{32,}$/;
 /** A name that holds a credential: `API_KEY=…` (`docker run -e`), `Authorization: …`, `X-Api-Token: …`. */
 const SECRET_NAME = /(key|token|secret|password|passwd|credential|auth|cookie)/i;
 /** `Name: value`, as `--header` takes it. */

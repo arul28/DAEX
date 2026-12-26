@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { buildSignedLayers, downloadWithRetry } from "./build-signed-layers.mjs";
+import { buildSignedLayers, classifyKind, compatibleChain, downloadWithRetry, eligibleReleasesForKind, resolveMinShellVersion } from "./build-signed-layers.mjs";
 import { collectSourceDdl, computeSchemaFingerprint } from "./compute-real-schema-hash.mjs";
 import {
   layerSeqForVersion,
@@ -263,6 +263,67 @@ test("signed desktop code + media and the brain pass the shipped verifier; patch
   fs.rmSync(scratch, { recursive: true, force: true });
 });
 
+test("concurrent GitHub history keeps signed bytes and distinguishes optional patch bases from required signatures", async (t) => {
+  const scratch = tempDir("daex-release-history-");
+  t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+  const keys = keyPair();
+  const root = path.join(scratch, "repo");
+  const previousDir = path.join(scratch, "previous");
+  const build = (version, outDir, history) => {
+    makeFixture(root, { version, active: keys.spki, rendererText: version });
+    return buildSignedLayers({
+      root, tag: `v${version}`, outDir, signingKeyPem: keys.pem, requireSigning: true,
+      shellCompat: { ...SHELL_COMPAT, shellVersion: version }, createdAt: "2026-12-17T00:00:00.000Z", ...history,
+    });
+  };
+  // Build a known-good serial reference with more than one batch of signed
+  // manifests. Only the newest three betas and the stable become patch bases.
+  const serial = t.mock.method(process, "availableMemory", () => 0);
+  const releases = [];
+  for (const version of ["1.2.144", "1.2.145-beta.4", "1.2.145-beta.2", "1.2.145-beta.3", "1.2.145-beta.1"]) {
+    const tag = `v${version}`;
+    const { outputs } = await build(version, path.join(previousDir, tag), { previousDir: path.join(scratch, "empty") });
+    const assets = outputs.map((name) => ({ name, browser_download_url: `https://cdn.test/${tag}/${name}` }));
+    releases.push({ tag_name: tag, prerelease: version.includes("-"), assets });
+  }
+  const referenceDir = path.join(scratch, "serial");
+  const reference = await build("1.2.145-beta.5", referenceDir, { previousDir });
+  serial.mock.mockImplementation(() => 16 * 2 ** 30);
+  let missing = null;
+  let active = 0;
+  let peak = 0;
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const { hostname, pathname } = new URL(url);
+    if (hostname === "api.github.com") return Response.json(releases);
+    assert.ok(!headers.authorization, "release downloads use public assets");
+    const [name, tag] = pathname.split("/").reverse();
+    if (missing === `${tag}/${name}`) return new Response(null, { status: 404 });
+    peak = Math.max(peak, ++active);
+    // Let signatures complete before their indexes.
+    await Promise.resolve();
+    if (name === "layer-release.json") await Promise.resolve();
+    active--;
+    return new Response(fs.readFileSync(path.join(previousDir, tag, name)));
+  });
+  const out = path.join(scratch, "github");
+  const remote = () => build("1.2.145-beta.5", out, { previousFromGithub: true });
+  const actual = await remote();
+  assert.ok(peak > 1 && peak <= 8);
+  assert.deepEqual(actual.outputs, reference.outputs);
+  for (const name of reference.outputs) {
+    assert.deepEqual(fs.readFileSync(path.join(out, name)), fs.readFileSync(path.join(referenceDir, name)), name);
+  }
+  // A failed desktop base download leaves the brain patches untouched.
+  const newest = releases.find(({ tag_name }) => tag_name === "v1.2.145-beta.4");
+  missing = `${newest.tag_name}/${newest.assets.find(({ name }) => name.startsWith("layer-desktop-")).name}`;
+  const partial = await remote();
+  assert.equal(partial.release.desktop.patches.length, reference.release.desktop.patches.length - 1);
+  assert.deepEqual(partial.release.brain.patches, reference.release.brain.patches);
+  // A failed signature download outside the patch set must still fail.
+  missing = "v1.2.145-beta.1/layer-release.json.sig";
+  await assert.rejects(remote(), /Layer history check failed: .*answered HTTP 404/);
+});
+
 test("tar packing is deterministic and unpacking refuses traversal and links; zstd patches round-trip multi-MB tars", () => {
   const files = [
     { path: "dist/renderer/b.js", bytes: Buffer.from("b") },
@@ -367,10 +428,15 @@ test("the shell bundles parse no app, cloud, renderer or layer-only module", asy
   assert.deepEqual(leaks, [], "a shell entry imports past the shell boundary; import the small module directly");
 
   const shellFiles = listShellNativeFiles(repoRoot);
-  assert.ok(
-    !shellFiles.includes("apps/desktop/scripts/bundled-agent-skills.mjs"),
-    "bundled-agent-skills.mjs ships inside the Brain layer and must not bump shellNativeHash",
-  );
+  for (const devOnly of ["bundled-agent-skills.mjs", "bench-webclient.mjs", "demo/cdp.mjs", "lint-ratchet.mjs", "phosphor-types.mjs"]) {
+    assert.ok(
+      !shellFiles.includes(`apps/desktop/scripts/${devOnly}`),
+      `${devOnly} never ships in the shell and must not bump shellNativeHash`,
+    );
+  }
+  for (const shipped of ["after-pack-runtime-fixes.cjs", "build-capture-helper-win.mjs", "sentry-before-pack.cjs", "windows-authenticode.mjs"]) {
+    assert.ok(shellFiles.includes(`apps/desktop/scripts/${shipped}`), `${shipped} is packaging and stays in shellNativeHash`);
+  }
   assert.ok(
     shellFiles.some((file) => file.startsWith("apps/desktop/scripts/")),
     "real shell build/packaging scripts remain hashed into shellNativeHash",
@@ -417,4 +483,59 @@ test("layer downloads retry network errors and 5xx, fail fast on 404, and report
     /failed after 3 attempts: fetch failed <- UND_ERR_SOCKET: other side closed/,
   );
   assert.equal(down.calls.length, 3);
+});
+
+test("compatibleChain skips other-track releases so a stable release never resets a beta chain's minShellVersion", () => {
+  const betaShell = { ...SHELL_COMPAT, shellVersion: "1.2.149-beta.1", shellNativeHash: "1".repeat(64) };
+  const olderStableShell = { ...SHELL_COMPAT, shellVersion: "1.2.148", shellNativeHash: "2".repeat(64) };
+  const previous = [
+    // Newest seq first: stable 1.2.148 sits between 1.2.148-beta.6 and 1.2.149-beta.1 with a different shell.
+    { prerelease: false, release: { version: "1.2.148", seq: layerSeqForVersion("1.2.148"), shellCompat: { ...olderStableShell, minShellVersion: "1.2.148" } } },
+    { prerelease: true, release: { version: "1.2.148-beta.6", seq: layerSeqForVersion("1.2.148-beta.6"), shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" } } },
+    { prerelease: true, release: { version: "1.2.148-beta.3", seq: layerSeqForVersion("1.2.148-beta.3"), shellCompat: { ...olderStableShell, minShellVersion: "1.2.148-beta.1" } } },
+  ];
+
+  const chain = compatibleChain(betaShell, previous, "1.2.149-beta.1");
+  assert.deepEqual(chain.map((entry) => entry.release.version), ["1.2.148-beta.6"]);
+  assert.equal(resolveMinShellVersion("1.2.149-beta.1", betaShell, previous), "1.2.148-beta.4");
+
+  // Cross-track safety for classifyKind: if stable 1.2.148 shares the same
+  // shell as 1.2.149-beta.2 and falls within [minShellVersion, version) with
+  // different main/brain code, classifyKind must NOT emit renderer_only.
+  const crossTrackPrevious = [
+    {
+      prerelease: true,
+      release: {
+        version: "1.2.149-beta.1",
+        seq: layerSeqForVersion("1.2.149-beta.1"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" },
+        desktop: { mainSha256: "main-new" },
+        brain: { brainSha256: "brain-new" },
+      },
+    },
+    {
+      prerelease: false,
+      release: {
+        version: "1.2.148",
+        seq: layerSeqForVersion("1.2.148"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148" },
+        desktop: { mainSha256: "main-stable-old" },
+        brain: { brainSha256: "brain-stable-old" },
+      },
+    },
+    {
+      prerelease: true,
+      release: {
+        version: "1.2.148-beta.6",
+        seq: layerSeqForVersion("1.2.148-beta.6"),
+        shellCompat: { ...betaShell, minShellVersion: "1.2.148-beta.4" },
+        desktop: { mainSha256: "main-new" },
+        brain: { brainSha256: "brain-new" },
+      },
+    },
+  ];
+  const minShell = resolveMinShellVersion("1.2.149-beta.2", betaShell, crossTrackPrevious);
+  assert.equal(minShell, "1.2.148-beta.4");
+  const eligible = eligibleReleasesForKind(betaShell, crossTrackPrevious, minShell, "1.2.149-beta.2");
+  assert.equal(classifyKind({ mainSha256: "main-new", brainSha256: "brain-new" }, eligible), "desktop_and_brain");
 });

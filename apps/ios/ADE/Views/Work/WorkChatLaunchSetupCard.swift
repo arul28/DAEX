@@ -61,12 +61,9 @@ struct WorkChatLaunchSetupCard: View {
           .allowsHitTesting(false)
       }
     }
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.stages)
-    .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: launch.phase)
-    .confirmationDialog(
+    .alert(
       "Delete this lane and chat?",
-      isPresented: $deleteConfirmationPresented,
-      titleVisibility: .visible
+      isPresented: $deleteConfirmationPresented
     ) {
       Button("Delete lane and chat", role: .destructive) {
         actions?.onDelete()
@@ -94,6 +91,7 @@ struct WorkChatLaunchSetupCard: View {
             .lineLimit(2)
             .fixedSize(horizontal: false, vertical: true)
             .contentTransition(.opacity)
+            .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: chatLaunchCardTitle(launch))
           Spacer(minLength: 8)
           WorkChatLaunchDurationText(
             startedAt: launch.startedAt,
@@ -235,6 +233,9 @@ struct WorkChatLaunchSetupCard: View {
     add("Base", launch.baseRef, .mono)
     add("Worktree", launch.worktreePath, .mono)
     add("Template", launch.templateName, .prose)
+    // A DAEX Cloud launch: the size its computer got, and why it is bigger than the one asked for.
+    add("Computer", cloudSizeLabel(key: launch.cloud?.sizeKey, in: AccountCloudStore.shared.allSizes), .prose)
+    add("Why this size", launch.cloud?.sizeNote, .prose)
     add("Error", launch.phase == .failed ? launch.error : nil, .error)
     return items
   }

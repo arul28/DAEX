@@ -20,6 +20,7 @@ import { deleteAccountOwnedKeys, isReadStillOwned, registerAccountOwnedCache, us
 import { accountReadStamp } from "../../state/accountScopedStorage";
 import { useActivityStore } from "../../state/activityStore";
 import { useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
+import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
 import { feedFromAttention, feedFromProjectPrs, mergeFeed, type HomeFeedEvent } from "../home/homeFeed";
 import { usePullRequests, type HomePr, type HomePullRequests } from "../projects/ProjectWelcomeHome";
 import type { DraftContextAttachment, ProjectWidgetItem } from "./projectDashboardLayout";
@@ -768,6 +769,7 @@ export function useProjectDashboardSnapshot(args: {
     return s.crossMachineLanesByMachineId ?? NO_MACHINES;
   });
   heldMachines.current = crossMachine;
+  const projectMachines = useMachinesWithoutUpstream(crossMachine);
   const heldItems = useRef<ActivityItems>(NO_ITEMS);
   const activityItems = useActivityStore((s) => (live ? s.itemsById : heldItems.current));
   heldItems.current = activityItems;
@@ -781,8 +783,8 @@ export function useProjectDashboardSnapshot(args: {
   const localName = projectBinding?.kind === "remote" ? projectBinding.runtimeName || "Remote" : thisMachineName;
 
   const others = useMemo(
-    () => Object.values(crossMachine ?? {}).filter((entry) => entry && entry.binding?.key !== projectBinding?.key && !entry.computerGone),
-    [crossMachine, projectBinding?.key],
+    () => Object.values(projectMachines).filter((entry) => entry && entry.binding?.key !== projectBinding?.key && !entry.computerGone),
+    [projectBinding?.key, projectMachines],
   );
 
   const laneRows = useMemo(() => {
@@ -852,19 +854,19 @@ export function useProjectDashboardSnapshot(args: {
 
   const projectItems = useMemo(() => {
     if (!enabled) return [];
-    // The same folder AND the same project name: two machines can use one
-    // path (C:\work) for different repositories.
+    // The folder of one of the project's copies AND the same project name: two
+    // machines can use one path (C:\work) for different repositories.
     // An item that names no project (an older publisher) falls back to the folder alone.
     const ours = projectName.trim().toLowerCase();
     const sameProject = (item: AttentionItem) => {
       const name = typeof item.project?.name === "string" ? item.project.name.trim().toLowerCase() : "";
       return !name || name === ours;
     };
-    return Object.values(activityItems).filter((item) => !item.dismissedAt && item.project != null && sameProject(item) && (
-      samePath(item.project.rootPath, projectRoot)
-      || (projectBinding?.kind === "remote" && samePath(item.project.rootPath, projectBinding.rootPath))
-    ));
-  }, [enabled, activityItems, projectRoot, projectBinding, projectName]);
+    // The copies on other computers too, as the lanes and chats above.
+    const roots = [projectRoot, projectBinding?.rootPath, ...others.map((entry) => entry.binding?.rootPath)];
+    return Object.values(activityItems).filter((item) => !item.dismissedAt && item.project != null && sameProject(item)
+      && roots.some((root) => samePath(item.project.rootPath, root)));
+  }, [enabled, activityItems, others, projectRoot, projectBinding, projectName]);
 
   const reviewQueue = useMemo(() => {
     if (!domains.has("prs")) return [];

@@ -241,7 +241,7 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(result.hidden.count, 1)
     XCTAssertEqual(result.hidden.first?.keys, [stable, legacy])
     XCTAssertEqual(result.hidden.first?.computerKey, "account-one")
-    XCTAssertTrue(result.sections.isEmpty)
+    XCTAssertTrue(result.presentations.isEmpty)
   }
 
   func testOldAndNewBrainRowsDecode() throws {
@@ -257,6 +257,32 @@ final class AccountProjectsJoinTests: XCTestCase {
     var patched = oldRow
     patched.apply(head: try decoder.decode(RemoteRosterProjectHead.self, from: Data(new.utf8)))
     XCTAssertEqual(patched.asRemoteMachineProjectSummary.accountProjectId, "ap_1")
+  }
+
+  /// An open project loses its PRs tab only when the computer said it is not
+  /// on GitHub (`repoOwner: null`), never because nobody has said yet.
+  @MainActor
+  func testPullRequestsHideOnlyForAProjectKnownNotOnGitHub() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let database = DatabaseService(baseURL: folder)
+    defer { database.close() }
+    let service = SyncService(database: database)
+    service.setActiveProjectForTesting(projectId: nil, rootPath: nil)
+    XCTAssertFalse(service.projectSupportsPullRequests, "no project open")
+    service.setActiveProjectForTesting(projectId: "p", rootPath: "/repo")
+    XCTAssertTrue(service.projectSupportsPullRequests, "not in the list yet")
+    for (fields, expected) in [
+      ("", true),
+      (#","repoOwner":null,"repoName":null"#, false),
+      (#","repoOwner":"owner","repoName":"repo""#, true),
+      (#","repoOwner":null,"repoName":null,"githubRepoId":42"#, true),
+      (#","repoScopeKey":"repo:gitlab.com/owner/repo""#, false),
+    ] {
+      let row = #"{"id":"p","displayName":"Repo","rootPath":"/repo","laneCount":0,"isAvailable":true,"isCached":true\#(fields)}"#
+      service.seedRemoteProjectCatalogForTesting([try JSONDecoder().decode(MobileProjectSummary.self, from: Data(row.utf8))])
+      XCTAssertEqual(service.projectSupportsPullRequests, expected, fields)
+    }
   }
 
   func testOnlyGitHubOriginsGiveANameToMatch() {
@@ -311,6 +337,507 @@ final class AccountProjectsJoinTests: XCTestCase {
     }
     let onlyOffline = resolveStartOn([row("a", .offline), row("b", .offline, seen: 4)], lastMachineKey: "a")
     XCTAssertNil(startOnDefault(onlyOffline))
+  }
+
+  // MARK: - Account server
+
+  /// The retry id stops a second hosted project after a lost answer, and the
+  /// publish codes pick the phone's next step.
+  func testCreateAndPublishMatchTheServerContract() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    func sent(status: Int, _ answer: String, _ call: () async throws -> Void) async throws -> (fields: NSDictionary, error: AccountProjectsClient.ChangeError?) {
+      AccountProjectsStub.answer = (status, Data(answer.utf8))
+      var refusal: AccountProjectsClient.ChangeError?
+      do { try await call() } catch { refusal = try XCTUnwrap(error as? AccountProjectsClient.ChangeError) }
+      return (try XCTUnwrap(JSONSerialization.jsonObject(with: AccountProjectsStub.body) as? NSDictionary), refusal)
+    }
+
+    let made = #"{"project":{"id":"ap_1","repoKey":"repo:daex/p/x","name":"App","host":"daex","addedAt":1},"cursor":1}"#
+    for requestId in ["try-1", nil] {
+      let create = try await sent(status: 201, made) {
+        _ = try await client.createHosted(baseURL: base, token: "t", name: "App", requestId: requestId) { nil }
+      }
+      var expected: [String: Any] = ["name": "App", "initialSeed": true]
+      expected["requestId"] = requestId
+      XCTAssertEqual(create.fields, expected as NSDictionary)
+      XCTAssertNil(create.error)
+    }
+
+    for (code, status, existing) in [
+      ("repo_name_taken", 409, false), ("destination_not_empty", 409, true), ("public_publish_requires_desktop", 422, false),
+    ] {
+      let publish = try await sent(status: status, #"{"error":{"code":"\#(code)","message":"No."}}"#) {
+        _ = try await client.publishDirect(baseURL: base, token: "t", projectId: projectId("a"), owner: "octo", name: "app",
+                                           description: nil, isPrivate: true, existingEmptyRepo: existing) { nil }
+      }
+      var expected: [String: Any] = ["name": "app", "owner": "octo", "isPrivate": true]
+      if existing { expected["existingEmptyRepo"] = true }
+      XCTAssertEqual(publish.fields, expected as NSDictionary)
+      XCTAssertEqual(publish.error?.code, code)
+      XCTAssertEqual(publish.error?.unconfirmed, false)
+    }
+  }
+
+  /// A refusal keeps the server's words, code and links; only a refused
+  /// sign-in asks the person to sign in again.
+  func testARefusalKeepsTheServersAnswer() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    let cases: [(status: Int, answer: String, code: String?, message: String?)] = [
+      (403, #"{"error":{"code":"verification_required","message":"Connect GitHub or add a card."}}"#,
+       "verification_required", "Connect GitHub or add a card."),
+      (403, #"{"error":"This computer was signed out.","code":"machine_signed_out"}"#, "machine_signed_out", "This computer was signed out."),
+      (401, #"{"error":{"code":"unauthorized","message":"No."}}"#, "unauthorized", nil),
+      (403, "<html>", nil, nil),
+    ]
+    for item in cases {
+      AccountProjectsStub.answer = (item.status, Data(item.answer.utf8))
+      do {
+        _ = try await client.remove(baseURL: base, token: "t", projectId: projectId("a"))
+        XCTFail("\(item.status) was accepted")
+      } catch let error as AccountProjectsClient.ChangeError {
+        XCTAssertEqual(error.code, item.code)
+        if let message = item.message { XCTAssertEqual(error.message, message) }
+        XCTAssertEqual(error.message.contains("again, then try again"), item.status == 401, item.answer)
+      }
+    }
+  }
+
+  /// iOS sends a wait again after a suspend, and its token expired meanwhile.
+  /// That 401 gets a new token and more tries. A sign-in that the server always
+  /// refuses gets a fixed number of requests, so a signed-out phone stops.
+  func testARefusedWaitForChangesTriesAgainAndASignedOutOneStops() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [AccountProjectsStub.self]
+    let client = AccountProjectsClient(session: URLSession(configuration: config))
+    let base = try XCTUnwrap(URL(string: "https://account.test"))
+    let refusal = (status: 401, data: Data(#"{"error":{"code":"unauthorized","message":"No."}}"#.utf8))
+    typealias Step = AccountChangesRetry.Step
+
+    AccountProjectsStub.tokens = []
+    AccountProjectsStub.firstAnswers = [refusal]
+    AccountProjectsStub.answer = (200, Data(#"{"cursor":9}"#.utf8))
+    let cursor = try await client.changes(baseURL: base, token: "expired", since: 8) { "new" }
+    XCTAssertEqual(cursor, 9)
+    XCTAssertEqual(AccountProjectsStub.tokens, ["Bearer expired", "Bearer new"])
+
+    AccountProjectsStub.answer = refusal
+    let signIn = AccountPairingAuthorization(ownerId: "user", generation: 1)
+    let wait = AccountChangesRetry.Wait(authorization: signIn, cursor: 8)
+    var retry = AccountChangesRetry()
+    func step(_ error: Error, inBackground: Bool = false) -> Step {
+      retry.step(after: error, of: wait, inBackground: inBackground)
+    }
+    // With a new token each time, and with none (the session ended).
+    for (token, requests) in [("new", 6), (nil, 3)] as [(String?, Int)] {
+      AccountProjectsStub.tokens = []
+      retry = AccountChangesRetry()
+      var steps: [Step] = []
+      repeat {
+        do {
+          _ = try await client.changes(baseURL: base, token: "old", since: 8) { token }
+          XCTFail("A refused sign-in was accepted.")
+          break
+        } catch {
+          steps.append(step(error))
+        }
+      } while steps.last?.pause != nil && steps.count < 10
+      XCTAssertEqual(steps, [Step(pause: 15, isReported: false), Step(pause: 30, isReported: false), Step(pause: nil, isReported: true)])
+      XCTAssertEqual(AccountProjectsStub.tokens.count, requests)
+    }
+
+    // The list read that succeeds next proves the sign-in, so the wait starts
+    // again, also on a phone that sleeps in every wait.
+    let refused = AccountProjectsClient.ListError.unauthorized
+    for _ in 0..<5 {
+      XCTAssertTrue(retry.mayStart(wait))
+      XCTAssertEqual(step(refused), Step(pause: 15, isReported: false))
+    }
+    // In the background a refusal does not count and sends no report.
+    for _ in 0..<3 { XCTAssertEqual(step(refused, inBackground: true), Step(pause: 15, isReported: false)) }
+    XCTAssertEqual(step(refused), Step(pause: 30, isReported: false))
+
+    // A bad connection between the refusals does not keep a refused wait alive.
+    retry = AccountChangesRetry()
+    let mixed: [AccountProjectsClient.ListError] = [refused, .transport, refused, .transport, refused]
+    XCTAssertEqual(mixed.map { step($0).pause }, [15, 15, 30, 30, nil])
+
+    // An answer that would repeat stops the wait until the list or the sign-in changes.
+    XCTAssertNil(step(AccountProjectsClient.ListError.unreadable).pause)
+    XCTAssertFalse(retry.mayStart(wait))
+    XCTAssertTrue(retry.mayStart(.init(authorization: signIn, cursor: 9)))
+  }
+
+  // MARK: - Upgrade
+
+  /// A list saved before the projects DAEX hosts still shows offline, and its
+  /// cursor goes so the next read gets the whole list.
+  func testAnOlderCacheShowsOfflineAndReadsTheWholeListNext() throws {
+    func cache(version: Int) -> Data {
+      Data("""
+      {"version":\(version),"userId":"user_1","fetchedAt":1,"display":{},"state":{"cursor":7,"rows":{"\(projectId("a"))":
+      {"id":"\(projectId("a"))","host":"github.com","repoKey":"repo:github.com/owner/ade","owner":"owner","name":"ade","addedAt":1,"aliases":[],"copies":[]}}}}
+      """.utf8)
+    }
+    let old = try XCTUnwrap(AccountProjectStore.decodeCache(cache(version: 1), userId: "user_1"))
+    XCTAssertEqual(old.state.liveProjects.map(\.name), ["ade"])
+    XCTAssertEqual(old.state.liveProjects.first?.storageKind, "github")
+    XCTAssertNil(old.state.cursor)
+    XCTAssertEqual(AccountProjectStore.decodeCache(cache(version: 2), userId: "user_1")?.state.cursor, 7)
+    XCTAssertNil(AccountProjectStore.decodeCache(cache(version: 1), userId: "user_2"))
+    XCTAssertNil(AccountProjectStore.decodeCache(cache(version: 3), userId: "user_1"))
+  }
+
+  // MARK: - What may reach GitHub
+
+  /// A private address must never be asked of GitHub as `owner/name`, and a
+  /// real GitHub user named `p` still works.
+  func testOnlyAGitHubAddressNamesAGitHubRepository() {
+    let slug = "k3jd92ksla0x1mfpq7rt5uvw"
+    let cases: [(origin: String?, repo: String?)] = [
+      ("github.com/p/site", "p/site"),
+      ("repo:github.com/Octo/App", "Octo/App"),
+      ("https://github.com/octo/app.git", "octo/app"),
+      ("https://token@github.com/octo/app/", "octo/app"),
+      ("git@github.com:octo/app.git", "octo/app"),
+      ("ssh://git@github.com:22/octo/app.git", "octo/app"),
+      ("git.ade-app.dev/p/\(slug)", nil),
+      ("https://git-dev.ade-app.dev/p/\(slug).git", nil),
+      ("https://github.com.evil.example/octo/app", nil),
+      ("https://evil.example/github.com/octo/app", nil),
+      ("https://evil.example/x@github.com/octo/app", nil),
+      ("gitlab.com/octo/app", nil),
+      ("github.com/octo", nil),
+      (nil, nil),
+    ]
+    for item in cases {
+      XCTAssertEqual(gitHubRepo(fromOrigin: item.origin)?.fullName, item.repo, item.origin ?? "none")
+    }
+    var hosted = project("a", name: slug, host: "daex")
+    hosted.storageKind = "daex"
+    XCTAssertNil(hosted.gitHubRepo)
+    XCTAssertNil(project("b", name: "app", host: "github.example.com").gitHubRepo)
+    XCTAssertEqual(project("c", name: "app").gitHubRepo?.fullName, "owner/app")
+  }
+
+  /// The phone refuses what the account server refuses.
+  func testNamesFollowTheServersRules() {
+    for owner in ["a", "octo-cat", "A1", String(repeating: "a", count: 39)] { XCTAssertTrue(GitHubOwnerName.isValid(owner), owner) }
+    for owner in ["", "-a", "a-", "a--b", "a_b", "a b", "a\n", String(repeating: "a", count: 40)] {
+      XCTAssertFalse(GitHubOwnerName.isValid(owner), owner)
+    }
+    for name in ["App", "My app 2", String(repeating: "a", count: 100)] { XCTAssertTrue(ProjectName.isValid(name), name) }
+    for name in ["", "  ", ".app", "a/b", "a\\b", "a\u{200B}b", String(repeating: "a", count: 101)] {
+      XCTAssertFalse(ProjectName.isValid(name), name)
+    }
+    for name in ["app", "my.app_2"] { XCTAssertTrue(ProjectRepositoryName.isValid(name), name) }
+    for name in ["", "a b", "app.git", "..", "app\n", String(repeating: "a", count: 101)] {
+      XCTAssertFalse(ProjectRepositoryName.isValid(name), name)
+    }
+  }
+
+  /// The open project's computer holds a second clone of the repository. A
+  /// command for a lane or a chat there names that clone's project on the wire,
+  /// with the lane's own id: in the open project it would change another lane,
+  /// or answer nobody.
+  @MainActor
+  func testCommandsForTheOpenComputersOtherCloneNameThatClone() async throws {
+    let (service, database, lead) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+
+    func sent(_ action: String, _ run: @escaping @MainActor () async -> Void) async throws -> (projectId: String?, args: [String: Any]?) {
+      try await self.sent(action, by: service, run)
+    }
+
+    let lane = try await sent("lanes.rename") {
+      try? await service.renameLane(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"), name: "Renamed")
+    }
+    XCTAssertEqual(lane.projectId, "clone")
+    XCTAssertEqual(lane.args?["laneId"] as? String, "lane-clone")
+
+    // A notification's Approve names only the chat, and the Work tab may never have listed it.
+    let chat = try await sent("chat.approve") {
+      _ = await service.sendRemoteCommand(.approveSession, payload: ["sessionId": "chat-clone", "itemId": "item"])
+    }
+    XCTAssertEqual(chat.projectId, "clone")
+
+    // A lane both clones list goes nowhere by its id alone, and to the clone
+    // that the lane id or the caller's project names.
+    let both = workRemoteLaneId(machineKey: machineKey, laneId: "lane-both")
+    XCTAssertThrowsError(try service.laneRepo(laneId: both))
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let picked = try await sent("lanes.rename") {
+      try? await service.renameLane(service.copyLaneIds(of: [clone]).laneId(both, in: clone), name: "Renamed")
+    }
+    XCTAssertEqual(picked.projectId, "clone")
+    XCTAssertEqual(picked.args?["laneId"] as? String, "lane-both")
+
+    // Settings › Sharing changes who can open a lane, so it acts only in the
+    // copy that has it: not when both do, nor when neither is known to.
+    let copies = [
+      ProjectCopyMachine(id: "", name: "Mac Studio", projectId: nil, rootPath: nil),
+      ProjectCopyMachine(repo: clone),
+    ]
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-clone"), .one(copies[1]))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-both"), .ambiguous(machineName: "Mac Studio"))
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-nowhere"), .unknown(machineName: "Mac Studio"))
+
+    // No roster lists an archived lane. Archived in both, the copy that
+    // answered about it is not the only one.
+    let archivedId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-archived")
+    SyncLaneCheckouts.shared.note(laneId: archivedId, projectId: "clone")
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .one(copies[1]))
+    var archived = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first).lane
+    archived.id = "lane-archived"
+    try database.replaceLaneSnapshots([archived])
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-archived"), .ambiguous(machineName: "Mac Studio"))
+    // Nor when one copy lists it and the other has it archived.
+    SyncLaneCheckouts.shared.note(laneId: workRemoteLaneId(machineKey: machineKey, laneId: "lane-main"), projectId: "clone")
+    XCTAssertEqual(service.laneShareLiveCopy(among: copies, laneId: "lane-main"), .ambiguous(machineName: "Mac Studio"))
+
+    // The clone's Lead is found before its chat opens, and from either scope
+    // an open chat has; a chat of the clone names the clone for its lane.
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    service.setCrossProjectChatScope(sessionId: "chat-clone", projectId: "clone", projectRootPath: "/clone/Repo")
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    service.setRemoteMachineChatScope(
+      sessionId: "chat-clone", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+    XCTAssertEqual(service.currentLead(sessionId: "chat-clone"), lead)
+    let bundle = try await sent("chat.openBundle") {
+      _ = await service.fetchChatOpenBundle(sessionId: "chat-clone", laneId: both)
+    }
+    XCTAssertEqual(bundle.projectId, "clone")
+    XCTAssertEqual(bundle.args?["laneId"] as? String, "lane-both")
+  }
+
+  /// Two copies of a folder have a Lead with one id. Deleting it, from either
+  /// copy, names only that copy's threads: the other copy's are live work.
+  @MainActor
+  func testALeadDeleteNeverNamesTheThreadsOfTheOtherCopy() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let mainLead = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats.first { $0.id == "lead" })
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+    let cloneLead = try XCTUnwrap(clone.chats.first { $0.id == "lead" })
+
+    func threads(of lead: TerminalSessionSummary, listed: [TerminalSessionSummary]) -> [String] {
+      service.leadDeletePlan(
+        for: lead,
+        sessions: service.leadDeleteCandidateSessions(of: lead, additional: listed),
+        chatSummaries: [:],
+        listedCount: 0
+      )?.threads.map(\.id).sorted() ?? []
+    }
+
+    let listed = clone.chats.map { workRemoteChatRow($0, in: clone) }
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: listed), ["thread-both", "thread-main"])
+    XCTAssertEqual(threads(of: mainLead.asTerminalSessionSummary(laneName: ""), listed: []), ["thread-both", "thread-main"])
+
+    service.setRemoteMachineChatScope(
+      sessionId: "lead", machineKey: machineKey, projectId: "clone", projectRootPath: "/clone/Repo"
+    )
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: listed), ["thread-both", "thread-clone"])
+    XCTAssertEqual(threads(of: workRemoteChatRow(cloneLead, in: clone), listed: []), ["thread-both", "thread-clone"])
+  }
+
+  /// A lane's delete goes to the copy its id means, never to the open project
+  /// because that one is open; and nowhere while two copies can be meant.
+  @MainActor
+  func testALaneDeleteGoesToTheCopyItsIdMeans() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let clone = try XCTUnwrap(service.focusedMachineOtherCheckouts().first)
+
+    let named = try await sent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+    }
+    XCTAssertEqual(named.projectId, "clone")
+    XCTAssertEqual(named.args?["laneId"] as? String, "lane-both")
+
+    let onlyThere = try await sent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone"))
+    }
+    XCTAssertEqual(onlyThere.projectId, "clone")
+
+    let ambiguous = await firstSent("lanes.delete", by: service) {
+      _ = service.beginLaneDeletion(workRemoteLaneId(machineKey: machineKey, laneId: "lane-both"))
+    }
+    XCTAssertNil(ambiguous)
+
+    // A lane restored in the clone comes back under an id that leads there,
+    // although the open project has a lane with it too.
+    var restored: String?
+    let lane = try XCTUnwrap(laneRemoteRosterSnapshots(clone).first { $0.lane.id.hasSuffix("lane-both") }).lane
+    var reply = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(lane)) as? [String: Any])
+    reply["id"] = "lane-both"
+    _ = try await sent(
+      "lanes.restoreDeleted", by: service,
+      result: ["lane": reply, "branchName": "lane-both", "restoredUncommitted": true]
+    ) {
+      restored = try? await service.restoreDeletedLane(
+        "deleted", targetProjectId: clone.markedProjectId, targetProjectRootPath: clone.rootPath
+      ).lane.id
+    }
+    XCTAssertEqual(restored, workRemoteLaneId(machineKey: machineKey, laneId: "lane-both", checkoutProjectId: "clone"))
+  }
+
+  /// A chat asked for in one copy is there or nowhere: another copy's chat with
+  /// the same id is other work.
+  @MainActor
+  func testAChatNamedWithItsCopyIsNotFoundInAnother() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    func project(of chatId: String, in projectId: String?) -> String? {
+      service.fleetChatLocation(
+        sessionId: chatId, preferredMachineKey: service.focusedMachineKey, preferredProjectId: projectId
+      )?.projectId
+    }
+    XCTAssertEqual(project(of: "lead", in: "clone"), "clone")
+    XCTAssertNil(project(of: "thread-main", in: "clone"))
+    XCTAssertEqual(project(of: "thread-main", in: nil), "main")
+  }
+
+  /// The lane a launch reopens was in the clone. Until the computer says which
+  /// copies it has, its id must not be saved as one of the open project's.
+  @MainActor
+  func testARestoredLaneOfTheCloneStaysThereBeforeTheRosterArrives() throws {
+    let (service, _, _) = try serviceWithTwoClones(rosterArrives: false)
+    let machineKey = try XCTUnwrap(service.focusedMachineKey)
+    let scope = service.screenScope
+    let laneId = workRemoteLaneId(machineKey: machineKey, laneId: "lane-clone")
+    AppRestorationStore.shared.setRoute(LanesTabRoute(laneId: laneId), for: .lanes, scope: scope)
+    addTeardownBlock { @MainActor in
+      AppRestorationStore.shared.setRoute(nil as LanesTabRoute?, for: .lanes, scope: scope)
+    }
+    let model = LanesRootModel(sync: service, fleet: MachineFleet(), pinnedLaneIds: LanePins(storage: ""))
+    XCTAssertEqual(model.route.laneId, laneId)
+    XCTAssertTrue(model.isWaiting(forLane: laneId))
+  }
+
+  /// The next account's chat with an old one's id must not be sent to the old
+  /// account's computer.
+  @MainActor
+  func testAnAccountThatLeavesTakesTheRoutesOfItsChats() throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    service.setRemoteMachineChatScope(
+      sessionId: "old-chat", machineKey: "machine:old-mac", projectId: "old-project", projectRootPath: "/old"
+    )
+    service.removeAllPairingsForSignOut()
+    XCTAssertNil(service.remoteMachineChat(sessionId: "old-chat"))
+  }
+
+  /// The open project "main" and the copy "clone", both on the open computer.
+  @MainActor
+  private func serviceWithTwoClones(rosterArrives: Bool = true) throws -> (SyncService, DatabaseService, SessionLeadConfig) {
+    let defaults = UserDefaults.standard
+    let savedDefaults = [
+      "ade.sync.hostProfile", "ade.sync.hostProfiles", "ade.sync.connectionDraft",
+      "ade.sync.autoReconnectPausedByUser", "ade.sync.activeProjectHostIdentity", "ade.sync.remoteCommandDescriptors",
+    ].map { ($0, defaults.object(forKey: $0)) }
+    let database = DatabaseService(
+      baseURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    )
+    let service = SyncService(database: database)
+    service.beginOutboundEnvelopeCaptureForTesting()
+    service.configureConnectedTransportForTesting()
+    addTeardownBlock { @MainActor in
+      service.endOutboundEnvelopeCaptureForTesting()
+      service.disconnect(clearCredentials: false)
+      for (key, value) in savedDefaults { UserDefaults.standard.set(value, forKey: key) }
+      SyncLaneCheckouts.shared.clear()
+      database.close()
+    }
+    try service.applyHelloPayloadForTesting([
+      "brain": ["deviceId": "host-two-clones", "deviceName": "Mac Studio"],
+      "features": ["crossProjectChat": true],
+    ])
+    service.setRemoteCommandDescriptorsForTesting(["lanes.rename", "lanes.delete", "lanes.restoreDeleted", "chat.approve", "chat.openBundle"].map {
+      SyncRemoteCommandDescriptor(action: $0, policy: SyncRemoteCommandPolicy(viewerAllowed: true))
+    })
+    service.seedRemoteProjectCatalogForTesting(["main", "clone"].map { id in
+      MobileProjectSummary(
+        id: id, displayName: "Repo", rootPath: "/\(id)/Repo", repoOwner: "owner", repoName: "repo",
+        laneCount: 1, isAvailable: true, isCached: true
+      )
+    })
+    service.setActiveProjectForTesting(projectId: "main", rootPath: "/main/Repo")
+    // "lane-both" and the Lead "lead" are in both: a folder copied with its
+    // `.ade`. Each copy's Lead has a thread of its own, and "thread-both".
+    let lead = SessionLeadConfig(promotedAt: "2026-12-24T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
+    guard rosterArrives else { return (service, database, lead) }
+    service.applyRosterSnapshot(RemoteRosterSnapshotPayload(seq: 1, projects: try ["main", "clone"].map { id in
+      RemoteRosterProject(
+        projectId: id, rootPath: "/\(id)/Repo", displayName: "Repo", iconDataUrl: nil, lastOpenedAt: nil,
+        booted: true, runningCount: 0, attentionCount: 0,
+        lanes: ["lane-\(id)", "lane-both"].map {
+          RemoteRosterLane(id: $0, name: id, color: nil, icon: nil, laneType: "worktree", branchRef: id)
+        },
+        chats: [
+          try rosterChat("lead", leadOf: lead),
+          try rosterChat("thread-\(id)", parentId: "lead"),
+          try rosterChat("thread-both", parentId: "lead"),
+          RemoteRosterChat(
+            id: "chat-\(id)", laneId: "lane-\(id)", chatSessionId: nil, title: "Chat", provider: "codex", model: nil,
+            toolType: "codex-chat", status: .awaiting, awaitingInput: true, pinned: nil, archived: nil, lastActivityAt: nil, preview: nil,
+            lead: id == "clone" ? lead : nil
+          ),
+        ],
+        repoOriginUrl: "https://github.com/owner/repo.git"
+      )
+    }))
+    return (service, database, lead)
+  }
+
+  private func rosterChat(_ id: String, leadOf lead: SessionLeadConfig? = nil, parentId: String? = nil) throws -> RemoteRosterChat {
+    let parent = parentId.map { #","orchestrationParentSessionId":"\#($0)","spawnKind":"subagent""# } ?? ""
+    var chat = try JSONDecoder().decode(RemoteRosterChat.self, from: Data(
+      #"{"id":"\#(id)","laneId":"lane-both","title":"\#(id)","toolType":"claude-chat","status":"idle"\#(parent)}"#.utf8
+    ))
+    chat.lead = lead
+    return chat
+  }
+
+  /// The command `action` that `run` sends, answered with `result`. Nil when it
+  /// sends none.
+  @MainActor
+  private func firstSent(
+    _ action: String,
+    by service: SyncService,
+    result: Any = ["ok": true],
+    _ run: @escaping @MainActor () async -> Void
+  ) async -> (projectId: String?, args: [String: Any]?)? {
+    service.resetOutboundEnvelopeCaptureForTesting()
+    let task = Task { await run() }
+    var id: String?
+    for _ in 0..<50 where id == nil {
+      await Task.yield()
+      id = service.capturedOutboundRequestIdsForTesting(type: "command")
+        .first { service.capturedCommandForTesting(requestId: $0)?.action == action }
+    }
+    guard let requestId = id else {
+      task.cancel()
+      return nil
+    }
+    let command = (service.capturedCommandForTesting(requestId: requestId)?.projectId, service.capturedCommandArgsForTesting(requestId: requestId))
+    service.completeCapturedRequestForTesting(requestId: requestId, result: result)
+    await task.value
+    return command
+  }
+
+  @MainActor
+  private func sent(
+    _ action: String,
+    by service: SyncService,
+    result: Any = ["ok": true],
+    _ run: @escaping @MainActor () async -> Void
+  ) async throws -> (projectId: String?, args: [String: Any]?) {
+    let command = await firstSent(action, by: service, result: result, run)
+    return try XCTUnwrap(command, action)
   }
 
   private func projectId(_ seed: String) -> String {
@@ -377,4 +904,34 @@ final class AccountProjectsJoinTests: XCTestCase {
   private func response(cursor: Int, reset: Bool, _ projects: [AccountProject]) -> AccountProjectListResponse {
     AccountProjectListResponse(cursor: cursor, reset: reset, projects: projects)
   }
+}
+
+/// Records the last body and every token, and gives the case's answer.
+private final class AccountProjectsStub: URLProtocol {
+  nonisolated(unsafe) static var answer = (status: 200, data: Data())
+  /// Given once each, in order, before `answer`.
+  nonisolated(unsafe) static var firstAnswers: [(status: Int, data: Data)] = []
+  nonisolated(unsafe) static var body = Data()
+  nonisolated(unsafe) static var tokens: [String] = []
+
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    let answer = Self.firstAnswers.isEmpty ? Self.answer : Self.firstAnswers.removeFirst()
+    Self.tokens.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
+    Self.body = request.httpBody ?? Data()
+    if let stream = request.httpBodyStream {
+      stream.open()
+      defer { stream.close() }
+      var buffer = [UInt8](repeating: 0, count: 4096)
+      while case let count = stream.read(&buffer, maxLength: buffer.count), count > 0 { Self.body.append(contentsOf: buffer[..<count]) }
+    }
+    let response = HTTPURLResponse(url: request.url!, statusCode: answer.status, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: answer.data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }

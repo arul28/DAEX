@@ -41,9 +41,10 @@ import {
   showFileAsCtoProof,
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
-import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
+import { createEventWaitSchema } from "../../chat/eventWaitInput";
+import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
-import { z } from "zod";
+import { z, type ZodType } from "zod";
 import { getModelById, resolveModelDescriptor, resolveChatProviderForDescriptor } from "../../../../shared/modelRegistry";
 import type {
   AgentChatCreateArgs,
@@ -73,6 +74,8 @@ import type {
 } from "../../../../shared/types";
 import { CTO_ARCHIVE_KINDS, CTO_TIDY_STALE_DAYS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
 import { ctoSentByMetadata } from "../../../../shared/types/chat";
+import { isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { botMayRunOnProvider } from "../../../../shared/botBrain";
 import type {
   TerminalUnwatchArgs,
@@ -121,6 +124,7 @@ import {
   AGENT_CHAT_PERMISSION_MODE_VALUES,
   AGENT_CHAT_SPAWN_KIND_VALUES,
   CTO_REACTION_EMOJIS,
+  ctoReactionEndsTurn,
   CTO_REACT_TOOL_DESCRIPTION,
   isUnsupportedActiveTurnDispatchModeError,
   type AgentChatSteerResult,
@@ -272,6 +276,7 @@ export interface CtoOperatorToolDeps {
   followChats?: CtoFollowChatsDeps | null;
   listChats: (laneId?: string, options?: { includeIdentity?: boolean; includeAutomation?: boolean; includeArchived?: boolean }) => Promise<AgentChatSessionSummary[]>;
   getChatStatus: (sessionId: string) => Promise<AgentChatSessionSummary | null>;
+  eventWaitService?: EventWaitApi;
   /** Durable wait: wake this thread when other chats reach a state. */
   armChatWait?: (args: ArmChatWaitArgs) => Promise<ChatWaiter>;
   getChatTranscript: (args: {
@@ -502,6 +507,14 @@ export type CtoBotToolDeps = {
   now?: () => number;
 };
 
+/**
+ * Told when a tool ended the turn. agy refuses a final message with no text and
+ * no tool call as an error, so a model there needs one character to write:
+ * DAEX drops everything written after a quiet end (`stepCtoQuietTurn`).
+ */
+const QUIET_END_NOTE =
+  "The turn is over: write nothing more. If your harness refuses an empty final message, write only \".\"; it is not shown.";
+
 /** The optional `machine` argument shared by every tool that can reach another machine. */
 const machineArgSchema = z
   .string()
@@ -536,10 +549,16 @@ const laneMachineArgSchema = machineArgSchema.describe(
   + "The person approves it in this chat, with the size and its credits rate.",
 );
 
+/** A tier, a size's own id, or its kind and memory (`cloudSizeOfWord`): the brain that starts the lane reads it against the account's sizes. */
 const cloudSizeArgSchema = z
-  .enum(CLOUD_TIER_IDS as unknown as [CloudTierId, ...CloudTierId[]])
+  .string()
+  .regex(/^(?:small|medium|large|xlarge|(?:c|vm)-\d{1,3}x\d{1,4}|(?:standard|full)(?:-\d{1,4}gb)?|\d{1,4}gb)$/)
   .optional()
-  .describe("machine \"cloud\" only: the computer's size. Omit for the person's saved size. Large or X-Large only for Android or Docker.");
+  .describe(
+    "machine \"cloud\" only: the computer's size. Omit for the person's saved size. small, medium, large or xlarge; "
+    + "or a kind with its memory (\"standard-16gb\", \"full-32gb\"), when DAEX Cloud offers it (a refusal lists the sizes). "
+    + "A full computer (Large, X-Large) only for Android, Docker or a Windows VM.",
+  );
 
 /** The home machine's own clamp on one action call: the approval card can outlast it, and the launch goes on. */
 const CLOUD_LANE_START_TIMEOUT_MS = 180_000;
@@ -744,6 +763,197 @@ export type CtoOperatorTool = Tool & {
 };
 
 export type CtoOperatorToolMap = Record<string, CtoOperatorTool>;
+
+/**
+ * Dispatcher tool added by {@link filterCtoCompactAdvertisedTools} so models on
+ * 128-tool-capped or non-ToolSearch providers can invoke any unloaded extension
+ * tool by name without registering all 155 schemas upfront.
+ */
+export const CTO_CALL_TOOL_NAME = "callCtoTool";
+
+/**
+ * Repository-write stubs that unconditionally throw `CTO_REPOSITORY_WRITE_REFUSED`.
+ * Kept in {@link createCtoOperatorTools} so direct calls and existing refusal
+ * tests still receive the explicit refusal, but omitted from compact advertised
+ * tool catalogs and `loadCtoTools` listings so they do not burn tool slots.
+ */
+export const CTO_ALWAYS_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "gitCommit",
+  "gitPush",
+  "gitPull",
+  "gitUndoLastHeadChange",
+  "gitRedoLastHeadChange",
+  "gitCheckoutBranch",
+  "gitStashPush",
+  "gitStashPop",
+  "gitRebaseContinue",
+  "gitRebaseAbort",
+  "gitMergeAbort",
+  "applyConflictProposal",
+  "undoConflictProposal",
+]);
+
+function compactJsonSchemaNode(node: unknown, depth = 0): unknown {
+  if (Array.isArray(node)) return node.map((item) => compactJsonSchemaNode(item, depth + 1));
+  if (!isRecord(node)) return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "$schema") continue;
+    if (key === "additionalProperties" && typeof value === "boolean") continue;
+    if (key === "properties" && isRecord(value)) {
+      const entries = Object.entries(value).map(([prop, child]) => [prop, compactJsonSchemaNode(child, depth + 1)] as const);
+      if (depth > 0 && entries.length === 0) continue;
+      out.properties = Object.fromEntries(entries);
+      continue;
+    }
+    out[key] = compactJsonSchemaNode(value, depth + 1);
+  }
+  return out;
+}
+
+/** Compact JSON Schema for a CTO tool's input contract (returned by `loadCtoTools`). */
+function compactJsonSchemaForCtoTool(
+  inputSchema: Tool["inputSchema"],
+  options?: { toolName?: string; logger?: Pick<CtoOperatorToolDeps["logger"], "warn"> },
+): Record<string, unknown> {
+  try {
+    const raw = z.toJSONSchema(inputSchema as ZodType, { unrepresentable: "any" });
+    const compacted = compactJsonSchemaNode(raw);
+    return isRecord(compacted) ? compacted : { type: "object" };
+  } catch (error) {
+    const toolName = options?.toolName ?? "unknown";
+    if (options?.logger) {
+      options.logger.warn("cto.tool_schema_compact_failed", {
+        toolName,
+        error: getErrorMessage(error),
+      });
+    } else {
+      console.warn(`[cto] failed to compact JSON schema for ${toolName}: ${getErrorMessage(error)}`);
+    }
+    return { type: "object" };
+  }
+}
+
+export type CtoCompactAdvertisedToolsOptions = {
+  /**
+   * Optional hard cap on the number of advertised tools returned (including
+   * `callCtoTool`). Always keeps non-refused `core` tools and `callCtoTool`;
+   * loaded extension packs are included most-recently-loaded first while they
+   * fit, and any remaining extension tools stay callable via `callCtoTool`.
+   */
+  maxTools?: number;
+};
+
+/**
+ * Compact advertised view of the CTO tool map for providers without native
+ * tool search or with strict tool-count caps (e.g. 128-tool APIs).
+ *
+ * - Omits the 13 always-refused repository-write stubs (they remain in the
+ *   runtime `tools` map so direct calls still return the refusal).
+ * - Advertises non-refused `core` tools (88) + non-refused `loadedPacks` tools
+ *   (bounded by `options.maxTools` when supplied).
+ * - Adds a single `callCtoTool` dispatcher that validates args against the
+ *   target tool's Zod schema and executes any runtime CTO tool by name, so
+ *   every one of the 155 CTO tools remains reachable at all times.
+ */
+export function filterCtoCompactAdvertisedTools(
+  tools: CtoOperatorToolMap,
+  loadedPacks: Iterable<CtoToolPack>,
+  options?: CtoCompactAdvertisedToolsOptions,
+): CtoOperatorToolMap {
+  const out: CtoOperatorToolMap = {};
+  for (const [name, definition] of Object.entries(tools)) {
+    if (CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name)) continue;
+    if (definition.alwaysLoad || definition.pack === "core") {
+      out[name] = definition;
+    }
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(out, CTO_CALL_TOOL_NAME)) {
+    const callCtoToolSchema = z.object({
+      name: z.string().trim().min(1).describe("Exact DAEX operator tool name to execute."),
+      args: z.record(z.string(), z.unknown()).optional().describe("JSON object of arguments matching that tool's inputSchema (omit or pass {} when none)."),
+    });
+    const callCtoTool: CtoOperatorTool = {
+      pack: "core",
+      alwaysLoad: true,
+      description:
+        "Invoke any DAEX operator tool by name, including extension-pack tools omitted from this turn's direct tool list. "
+        + "Call loadCtoTools with no pack to list packs, or loadCtoTools({ pack }) to inspect exact tool names and inputSchema contracts.",
+      inputSchema: callCtoToolSchema,
+      budgetMs: (rawArgs: unknown) => {
+        const parsedOuter = callCtoToolSchema.safeParse(rawArgs);
+        if (!parsedOuter.success) return DEFAULT_ADE_TOOL_BUDGET_MS;
+        const { name, args } = parsedOuter.data;
+        if (name === CTO_CALL_TOOL_NAME || !Object.prototype.hasOwnProperty.call(tools, name)) {
+          return DEFAULT_ADE_TOOL_BUDGET_MS;
+        }
+        const target = tools[name]!;
+        if (typeof target.budgetMs === "function") {
+          const parsedInner = target.inputSchema.safeParse(args ?? {});
+          return parsedInner.success ? target.budgetMs(parsedInner.data) : DEFAULT_ADE_TOOL_BUDGET_MS;
+        }
+        return target.budgetMs ?? DEFAULT_ADE_TOOL_BUDGET_MS;
+      },
+      execute: async (rawArgs: unknown) => {
+        const parsedOuter = callCtoToolSchema.safeParse(rawArgs);
+        if (!parsedOuter.success) {
+          return { success: false, error: "Pass { name, args? } with a non-empty tool name." };
+        }
+        const { name, args } = parsedOuter.data;
+        if (name === CTO_CALL_TOOL_NAME || !Object.prototype.hasOwnProperty.call(tools, name)) {
+          return {
+            success: false,
+            error: `Unknown DAEX tool "${name}". Call loadCtoTools with no pack to list tool packs, or loadCtoTools({ pack }) to inspect tool names and input schemas.`,
+          };
+        }
+        const target = tools[name]!;
+        const parsedInner = target.inputSchema.safeParse(args ?? {});
+        if (!parsedInner.success) {
+          const issues = parsedInner.error.issues
+            .map((issue) => `${issue.path.length ? issue.path.join(".") : "args"}: ${issue.message}`)
+            .join("; ");
+          return {
+            success: false,
+            error: `Invalid arguments for ${name}: ${issues}`,
+            inputSchema: compactJsonSchemaForCtoTool(target.inputSchema, { toolName: name }),
+          };
+        }
+        try {
+          return await target.execute(parsedInner.data);
+        } catch (error) {
+          return { success: false, error: getErrorMessage(error) };
+        }
+      },
+    };
+    out[CTO_CALL_TOOL_NAME] = callCtoTool;
+  }
+
+  const requestedPacks: CtoToolPack[] = [];
+  for (const pack of loadedPacks) {
+    if (pack === "core" || requestedPacks.includes(pack)) continue;
+    requestedPacks.push(pack);
+  }
+  const maxTools = typeof options?.maxTools === "number" && Number.isFinite(options.maxTools) && options.maxTools > 0
+    ? Math.floor(options.maxTools)
+    : null;
+  const packOrder = maxTools === null ? requestedPacks : [...requestedPacks].reverse();
+  let count = Object.keys(out).length;
+  for (const pack of packOrder) {
+    const members = Object.entries(tools).filter(
+      ([name, definition]) =>
+        definition.pack === pack
+        && !CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name)
+        && !Object.prototype.hasOwnProperty.call(out, name),
+    );
+    if (maxTools !== null && count + members.length > maxTools) continue;
+    for (const [name, definition] of members) {
+      out[name] = definition;
+      count += 1;
+    }
+  }
+  return out;
+}
 
 /** First sentence (or 180 chars) of a description — enough for ToolSearch to match on. */
 function summarizeToolDescription(description: string): string {
@@ -1032,6 +1242,34 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   };
 
   /**
+   * The login whose limit a chat on `account` spends, as the spawn guard
+   * compares it: an email names its account, and a copy of a login counts as
+   * that login. A new chat for an account that is gone runs on the default one
+   * (`newChatAccountId` in the chat service); a chat already stopped on that
+   * account keeps its name, because the limit was that account's.
+   */
+  const limitAccountId = (
+    provider: string,
+    account: string | null | undefined,
+    options: { newChat: boolean },
+  ): string | null => {
+    const named = account?.trim();
+    if (!named) return null;
+    if (!isProviderInstanceProvider(provider)) return named;
+    try {
+      const store = getMachineProviderInstanceStore();
+      const { instance, fellBack } = store.resolve(provider, named);
+      // An email this computer does not hold is no account here: starting the chat refuses it.
+      if (fellBack && (!options.newChat || named.includes("@"))) return named;
+      const used = fellBack ? store.getDefault(provider) : instance;
+      return used.sameLoginAs ?? used.id;
+    } catch (error) {
+      deps.logger.warn("cto.spawn_guard.read_failed", { what: "account", error: getErrorMessage(error) });
+      return named;
+    }
+  };
+
+  /**
    * The spawn guard's read of now: the CTO's live children and lanes here,
    * and the usage snapshot. A read that fails counts as nothing found, so a
    * broken read never blocks work; the kv counts still hold.
@@ -1054,7 +1292,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     return {
       liveChildren: ctoLiveChildren({
         ctoSessionId: deps.currentSessionId,
-        chats,
+        chats: chats
+          .filter((chat) => chat.orchestrationParentSessionId?.trim() === deps.currentSessionId)
+          .map((chat) => ({ ...chat, instanceId: limitAccountId(chat.provider, chat.instanceId, { newChat: false }) ?? undefined })),
         settled: (sessionId) => Boolean(readSessionLifecycle(deps, sessionId)?.settledAt),
         primaryLaneIds,
         nowMs: Date.now(),
@@ -1117,10 +1357,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   /**
    * `machine: "cloud"`: one new ADE Cloud computer for one new lane, through
    * the home brain's `cloud.lane_launch` under this CTO chat's identity, so
-   * the approval card (or the agent limits, unattended) decides. Returns as
+   * the approval card (or a saved always-allow rule) decides. Returns as
    * soon as the launch starts; the computer, the clone and the chat follow.
    */
-  const startCloudLane = async (launch: Record<string, unknown>, size: CloudTierId | undefined, project?: string | null) => {
+  const startCloudLane = async (launch: Record<string, unknown>, size: string | undefined, project?: string | null) => {
     const cross = deps.crossMachine;
     if (!cross) {
       throw new Error("A lane on DAEX Cloud starts where DAEX runs in the background. Ask the person to start it in the DAEX app (Run on: DAEX Cloud).");
@@ -1495,6 +1735,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
+        // Another machine's account ids are its own, but an email names the same login everywhere.
+        instanceId: !isRemote || instanceId?.includes("@")
+          ? limitAccountId(resolved.provider, instanceId, { newChat: true })
+          : instanceId?.trim() || null,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
@@ -2196,9 +2440,46 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     },
   }));
 
+  defineLazyTool(tools, "waitForEvent", () => core({
+    description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. "
+      + "For a GitHub Actions workflow run use event github.workflow_run_completed with at least one of runId, workflow, branch, or sha. Returns immediately. "
+      + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
+    inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
+      event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
+      numbers: createEventWaitSchema.shape.numbers.describe("GitHub PR or issue numbers in this project."),
+      runId: createEventWaitSchema.shape.runId.describe("GitHub Actions workflow run ID (decimal string) for github.workflow_run_completed."),
+      workflow: createEventWaitSchema.shape.workflow.describe("Workflow display name, path, or filename (e.g. ci.yml) for github.workflow_run_completed."),
+      branch: createEventWaitSchema.shape.branch.describe("Exact branch name for github.workflow_run_completed."),
+      sha: createEventWaitSchema.shape.sha.describe("Commit SHA (7-40 hex chars) for github.workflow_run_completed."),
+      issue: createEventWaitSchema.shape.issue.describe("Linear issue ID or identifier."),
+      state: createEventWaitSchema.shape.state.describe("New Linear status."),
+      prompt: createEventWaitSchema.shape.prompt.describe("What to do on waking."),
+    }),
+    execute: async (args) => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.createEventWait({ ...args, sessionId: deps.currentSessionId }))
+      : unavailable("Event waits"),
+  }));
+
+  defineLazyTool(tools, "listEventWaits", () => scheduling({
+    description: "Inspect this chat's active one-time event waits and partial matches.",
+    inputSchema: z.object({}),
+    execute: async () => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.listEventWaits({ sessionId: deps.currentSessionId }))
+      : unavailable("Event waits"),
+  }));
+
+  defineLazyTool(tools, "cancelEventWait", () => scheduling({
+    description: "Cancel this chat's one-time event wait by id. Existing schedules and saved rules are unaffected.",
+    inputSchema: z.object({ id: z.string().min(1) }),
+    execute: async ({ id }) => deps.eventWaitService
+      ? attempt(() => deps.eventWaitService!.cancelEventWait({ sessionId: deps.currentSessionId, id }))
+      : unavailable("Event waits"),
+  }));
+
   defineLazyTool(tools, "watchPullRequest", () => core({
     description:
-      "Have DAEX wake a chat whenever its pull request changes: a check fails, the checks pass, someone comments "
+      "For merge-only waits use waitForEvent with github.pr_merged. Have DAEX wake a chat whenever its pull request changes: a check fails, the checks pass, someone comments "
       + "or reviews, the branch starts conflicting, or the PR merges or closes. 'ship' adds standing instructions to "
       + "take the PR all the way to merged (fix CI and review findings in one push, rebase only on a real conflict, "
       + "merge when green) and waits until CI and the review bots have finished before waking. 'off' stops it. "
@@ -4637,7 +4918,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       try {
         // A refusal means the turn still needs a reply: not a success.
         const result = await deps.endTurnQuietly();
-        return result.quiet ? { success: true, quiet: true } : { success: false, error: result.note ?? "Not done." };
+        return result.quiet ? { success: true, quiet: true, note: result.note ?? QUIET_END_NOTE } : { success: false, error: result.note ?? "Not done." };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
@@ -4653,7 +4934,8 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       if (!deps.reactToMessage) return { success: false, error: "Reactions are not available on this runtime." };
       try {
         const result = await deps.reactToMessage({ emoji });
-        return result.reacted ? { success: true, reacted: true } : { success: false, error: result.note ?? "Not done." };
+        if (!result.reacted) return { success: false, error: result.note ?? "Not done." };
+        return { success: true, reacted: true, ...(ctoReactionEndsTurn(emoji) ? { note: result.note ?? QUIET_END_NOTE } : {}) };
       } catch (error) {
         return { success: false, error: getErrorMessage(error) };
       }
@@ -4766,13 +5048,14 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     description: string;
     note?: string;
     detail?: Record<string, unknown>;
-  }): Promise<{ success: false; error: string } | null> => {
+  }): Promise<{ success: false; error: string; declined?: true } | null> => {
     if (!deps.requestApproval) return null;
     try {
       const verdict = await deps.requestApproval(args);
       if (verdict.approved) return null;
       return {
         success: false,
+        declined: true,
         error: verdict.reason?.trim()
           ? `Declined by the user: ${verdict.reason.trim()}`
           : "Declined by the user.",
@@ -4819,8 +5102,12 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
       }
       deps.onToolPackLoaded?.(pack);
       const members = Object.entries(tools)
-        .filter(([, definition]) => definition.pack === pack)
-        .map(([name, definition]) => ({ name, description: definition.description }));
+        .filter(([name, definition]) => definition.pack === pack && !CTO_ALWAYS_REFUSED_TOOL_NAMES.has(name))
+        .map(([name, definition]) => ({
+          name,
+          description: definition.description,
+          inputSchema: compactJsonSchemaForCtoTool(definition.inputSchema, { toolName: name, logger: deps.logger }),
+        }));
       return {
         success: true,
         pack,
@@ -4926,8 +5213,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         });
         if (declined) return declined;
       }
+      const { savedBy: _ignoredSavedBy, ...cleanDraft } = draft;
       return attempt(() => automationPlanner.saveDraft({
-        draft,
+        draft: cleanDraft,
+        savedBy: "agent",
         ...(confirmations?.length ? { confirmations } : {}),
       }));
     },
@@ -5043,7 +5332,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "scheduleWork", () => scheduling({
     description:
-      "Schedule durable work on a chat: a one-shot wakeup (delaySeconds or runAt) or a recurring five-field cron in the "
+      "For GitHub, Linear or webhook events use waitForEvent. Schedule durable work on a chat: a one-shot wakeup (delaySeconds or runAt) or a recurring five-field cron in the "
       + "person's time zone (the one in your context). Survives restarts. Pass exactly one of cron, runAt, or delaySeconds. "
       + "A cron can take a check: a shell command DAEX runs in the project folder before each fire. The chat wakes only "
       + "when the check's stdout differs from its last run, or the first time it fails (non-zero exit); a failing check "

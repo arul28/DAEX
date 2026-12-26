@@ -1,9 +1,25 @@
 ---
 name: test
-description: 'Prove the new code works: enforce the logging/PostHog ground truth, prune dead tests, consolidate fragments, add only tests that prove new contracts or close a real coverage gap (no tautological, change-detector, or duplicate regression tests; the default is zero new tests), then run only the touched test files and harvest the early PR. Also keeps docs/mobile/CLI parity in lockstep, and syncs the published @daex-dev SDK packages when a mirrored DAEX surface changes (mirror-sync only, never scope expansion).'
+description: >-
+  Validate the local change before publication. Check parity, logging and
+  affected contracts, prune dead tests and add coverage only for a critical
+  gap. Run focused checks once on the final tree and hand evidence to /ship.
 ---
 
 # /test — Test Suite Steward
+
+## Before running tests
+
+Check the effective temporary directory in the same shell as the test command.
+
+```bash
+node -e "console.log(require('os').tmpdir())"
+node scripts/check-test-temp.mjs || exit 1
+```
+
+Keep TMPDIR (Windows TEMP and TMP) outside every project and worktree. Use an authorized scratch directory such as `/Volumes/Dev/scratch/<lane>/tmp` on the Dev drive. When writes are confined to the checkout, use isolated CI. Never bypass the check.
+
+A lane path may resolve to the parent repository. Create fixtures with `fs.mkdtempSync` or `fs.promises.mkdtemp` and keep the original directory for cleanup. Never recursively delete paths from a registry, command output, environment variable or inferred parent. To simulate a missing project, rename the fixture you created.
 
 ## Linux desktop evidence
 
@@ -26,10 +42,10 @@ The suite has bloated for three reasons. You exist to fight all three:
 
 Every run does three passes in this order: **PRUNE → CONSOLIDATE → ADD**. You may finish at any pass — adding is optional.
 
-**Consume the `/quality` result.** A non-empty `/quality` gate blocks this skill:
-the branch still contains a verified finding awaiting an author decision, and
-committing a knowingly failing test is not a substitute for fixing it. Resume
-after the decision and the corresponding `/quality` fix.
+**Consume the `/quality` result.** In the dev loop, require a clean review
+and an empty gate. Resolve any blocker and review the fix before continuing.
+A standalone test run without a quality handoff can verify behavior, but
+cannot certify readiness for publication.
 
 Take two inputs from the quality summary: the **"For /test" list** (CI failures
 caused by the test itself, and coverage gaps) and the **accepted correctness
@@ -61,7 +77,12 @@ Handle the rest of the "For /test" list too:
 List both groups in the summary with their outcome. No quality result available → derive
 the findings from the diff and say that quality evidence was unavailable.
 
-**Run only what you touched.** After the suite work, run the new and edited test files once — never a shard and never the full suite (CI is the full gate; `/quality` already ran the branch's one check pass). Verify every new/edited test file matches a vitest workspace glob so CI actually picks it up.
+**Prove the regression is covered.** Take the most plausible failure from
+the review through the real boundary. Compare pre-fix and corrected behavior
+using a focused test, a static invariant or direct evidence. When relevant,
+try a late completion, retry or state change and check what the downstream
+caller observes. Explain any unverified path. Avoid tests that only repeat
+a mock's answer. Run focused checks on the final change under **Verification**.
 
 ---
 
@@ -85,7 +106,7 @@ CI (`node scripts/check-test-hygiene.mjs`) mechanically ratchets and blocks new:
 
 In addition, enforce this bright-line **Allowed vs. Never write these** split:
 
-### Never write these (and delete them whenever you touch their folder)
+### Never write these (remove them from affected tests)
 - **UI / React / DOM / jsdom / SwiftUI presentation tests:** component render tests (`*.test.tsx`), `fireEvent`/`screen.getByText`/`querySelector`, layout/geometry/CSS/Tailwind/theme/icon/SVG/animation/modal/popover/card tests, or SwiftUI `*PresentationTests` / `*RedesignTests` / widget layout tests. Verify UI visually in the running app instead.
 - **Copy / formatting / display-label / prompt-prose pins:** exact error wording, titles, badges, status pills, relative dates, byte/cost/duration formatters, CLI `--text` help/output phrasing, or system prompt prose.
 - **Trivial JS/Swift logic & type-checkable shapes:** pure array/string/map helpers, sorting/filtering/slugging, constants/enum/catalog existence, default objects, trivial store selectors/reducers, or `toBeDefined()` checks TypeScript/Swift already guarantee.
@@ -130,7 +151,7 @@ The gate applies even when the branch's main purpose is unrelated to analytics. 
 1. **New failure paths report.** Every new `catch` that recovers silently, returns a fallback (`null`, `[]`, a default), or turns an error into a status must either call `captureError` / `captureProblem` (`apps/desktop/src/shared/sentry/capture.ts`; Swift `CrashReporting.capture`) or log it with `logger.warn` / `logger.error` so the log bridge carries it. An expected outcome (user cancel, not-installed, offline) is the one exception, and the summary names it. Grep the diff for `catch {`, `catch (_`, `.catch(() =>`, `try?`, and `?? []` after an await.
 2. **New surfaces and processes are wired.** A new Electron window or preload, a new forked worker, a new runtime process, a new Worker or Durable Object, or a new app target: confirm it reports to the right project (the table in `docs/logging.md`), or record why it does not. A forked worker reports through its parent; do not load an SDK into it.
 3. **Grouping and budget.** New capture calls set a `fingerprint` that names the failure, so repeats are one issue. A call site that can fire per keystroke, frame, poll or streamed event must not capture per occurrence; capture the first and aggregate. Never raise the limits in `shared/sentry/guardrails.ts` to fit a call site.
-4. **Nothing forbidden crosses.** No prompt, transcript, model output, file content, diff, terminal output or secret in `extra`, tags, messages or breadcrumbs. New field names that carry such content are added to `CONTENT_KEY` in `shared/sentry/scrub.ts`; new secret shapes to its patterns (and to each Worker's `src/sentry.ts` and the iOS `ADECrashScrubber`).
+4. **Nothing forbidden crosses.** No prompt, transcript, model output, file content, diff, terminal output or secret in `extra`, tags, messages or breadcrumbs. New field names that carry such content are added to `CONTENT_KEY` in `shared/sentry/scrub.ts`; new secret shapes to its patterns (and to `apps/worker-common/src/sentryScrub.ts` for the Workers and the iOS `ADECrashScrubber`).
 5. **Release plumbing.** A new bundle, entry point or deploy target gets source maps uploaded under the shared release name, maps never ship, and the upload never fails the release.
 6. **Prove one path.** For a new capture site, run it once with `ADE_SENTRY_DEV=1` and confirm the issue with `sentry issue list ade-app/<project> --query "environment:development" --period 1h`, then resolve or delete the test issue. When that is not possible (no packaged runtime, no display), say so.
 7. **Update the doc** when a project, surface, capture category, scrub rule or budget changes.
@@ -141,9 +162,11 @@ The gate applies even when the branch's main purpose is unrelated to analytics. 
 
 Run end-to-end without user interaction. Do not ask, pause, or request clarification — make judgment calls and note assumptions in the final summary. Stop only on a fatal blocker (e.g. cannot determine the changed feature at all).
 
-**Subagent limits:** follow the **Subagents** rules in `AGENTS.md`. The parity passes below that say "Spawn a general-purpose agent" start one leaf agent each, never in parallel; add "Do not start subagents or parallel reviewers; do all the work yourself." to each prompt, and do a pass yourself when it is small or the user asked to limit agents.
-
-**Do all the work yourself in the main loop.** Do NOT spawn parallel tester sub-agents — that pattern is what produced the current bloat (more agents → more files → more tests). One agent, one judgment.
+The lead owns test selection and the final combined checks. After inspecting
+the diff, parallelize disjoint parity work when it helps. Keep related edits
+with one owner. Follow `AGENTS.md` and the user's limits. Every delegated
+brief must include "Do not start subagents. Do all the work yourself."
+Keep all work in this lane.
 
 **Arguments:** `$ARGUMENTS` — optional feature hint plus optional
 `--base <ref>` (for example `/test prs --base codex/stack-parent`). If the
@@ -171,9 +194,9 @@ agree when both exist.
 # TEST_BASE_REF is the validated, normalized plain branch name selected above.
 # TEST_EXACT_BASE is true for --base, stack metadata/trusted state, a
 # non-default PR base, or a PR confirmed in gh-stack.
-git check-ref-format --branch "$TEST_BASE_REF"
-git fetch origin "refs/heads/$TEST_BASE_REF:refs/remotes/origin/$TEST_BASE_REF"
-TEST_BASE_SHA=$(git rev-parse "origin/$TEST_BASE_REF")
+git check-ref-format --branch "$TEST_BASE_REF" || exit 1
+git fetch origin "+refs/heads/${TEST_BASE_REF}:refs/remotes/origin/${TEST_BASE_REF}" || exit 1
+TEST_BASE_SHA=$(git rev-parse --verify "refs/remotes/origin/$TEST_BASE_REF^{commit}") || exit 1
 if [ "$TEST_EXACT_BASE" = true ]; then
   git merge-base --is-ancestor "$TEST_BASE_SHA" HEAD || {
     echo "stack-coordinator-sync-required: direct parent is not an ancestor of HEAD"
@@ -181,7 +204,7 @@ if [ "$TEST_EXACT_BASE" = true ]; then
   }
   TEST_REVIEW_BASE="$TEST_BASE_SHA"
 else
-  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA")
+  TEST_REVIEW_BASE=$(git merge-base HEAD "$TEST_BASE_SHA") || exit 1
 fi
 ```
 
@@ -243,22 +266,19 @@ visible diff looks unrelated.
 
 Goal: delete tests that no longer earn their place. Verify before each delete.
 
-Deleting slop in the touched folders is expected on every run, not optional.
-Read every test file in the folders this branch touched. Delete each test
-that matches the **Never write these** list in **Test value rules**, and
-delete the whole file when nothing of value remains. A run that finds slop in
-a touched folder and keeps it is incomplete. Keep tests that guard a critical
-path, even when they are slow or ugly; if one depends on the machine, fix its
-seam instead.
+Scope the suite work below to the affected contracts, including any
+regression found by `/quality`. Look across directories for public callers
+and existing coverage. Keep unrelated cleanup separate. In that scope,
+remove tests that match **Never write these** after verifying the behavior
+has no meaningful coverage to preserve. Keep tests that guard a critical
+path and fix any dependence on the machine.
 
 ### 1a. Orphaned tests — sibling source is gone
 
-For every `*.test.ts` / `*.test.tsx` in the changed feature folder AND its parents:
-
-- If the expected sibling source file does not exist (`foo.test.ts` with no `foo.ts`), the test is orphaned.
-- If imports in the test resolve to nothing (symbol no longer exported anywhere), the test is orphaned.
-
-**Verify** with `ls` + `grep` for the imported symbols across `apps/`, then `git rm` the file. Do not delete on suspicion alone.
+Check tests that covered moved or removed code. A missing same-name
+source file is a clue. Trace the public contract, imported symbols and
+any callers of the test file. Remove a file only when the behavior it
+verified is gone or fully covered elsewhere.
 
 ### 1b. Skip / todo / only — committed bit-rot
 
@@ -269,7 +289,7 @@ For each `.skip` you find, check whether the underlying feature still exists. If
 
 ### 1c. Anti-pattern tests — pass even when broken
 
-Search the suite (or at minimum the changed feature folder) for:
+Inspect the affected tests for these patterns.
 
 - `expect(true).toBe(true)` and equivalents — delete the test or rewrite to assert what the comment claims.
 - Test bodies with zero `expect(...)` — delete or fix.
@@ -369,27 +389,55 @@ Rules:
 - Use `node` environment unless DOM is genuinely required.
 - Wait on events, receipts, resolved promises, or fake timers — never on wall-clock sleeps. A test that needs a real `sleep` or a raised timeout to pass is testing a race, not a contract; fix the seam (expose the completion signal) instead of padding the wait. Never depend on the machine (see **No machine-dependent tests**).
 
-### 3d. Run as you write
+### 3d. Prove the failure
 
-After each test file is created or extended:
+Confirm each added or extended case fails for the expected reason on the
+broken behavior. Group checks on the corrected code in **Verification**.
+
+### 3e. Run the CLI against a throwaway project
+
+An agent shell carries its own project, lane and chat (`ADE_PROJECT_ROOT`,
+`ADE_WORKSPACE_ROOT`, `ADE_LANE_ID`, `ADE_CHAT_SESSION_ID`) and the installed
+brain's socket. A `daex` run in a fixture folder uses those, not the fixture, and
+writes to the real project (inside another repository it says so once on stderr). Clear them, and give the
+fixture its own home, project and socket:
 
 ```bash
-cd apps/desktop && npx vitest run <file>
+node scripts/check-test-temp.mjs || exit 1
+F="$(node -e 'console.log(require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "ade-fixture-")))')" || exit 1
+S="$F/brain.sock"            # Windows: S=//./pipe/ade-fixture-<lane>
+mkdir -p "$F/home" "$F/project" && git -C "$F/project" init -q
+fx() {
+  env -u ADE_PROJECT_ROOT -u ADE_WORKSPACE_ROOT -u ADE_LANE_ID -u ADE_CHAT_SESSION_ID \
+    -u DAEX_PROJECT_ROOT -u DAEX_WORKSPACE_ROOT -u DAEX_LANE_ID -u DAEX_CHAT_SESSION_ID \
+    -u DAEX_RPC_SOCKET_PATH -u DAEX_RPC_URL -u DAEX_HOME \
+    -u ADE_RPC_SOCKET_PATH -u ADE_RPC_URL ADE_HOME="$F/home" \
+    node apps/ade-cli/dist/cli.cjs "$@"   # this lane's build, not the installed daex
+}
+fx --role cto serve --no-sync --socket "$S" > "$F/brain.log" 2>&1 &   # the brain, in the background
+fx --socket "$S" --project-root "$F/project" projects add "$F/project" --text
+fx --socket "$S" --project-root "$F/project" lanes list --text
 ```
 
-Fix until passing before moving to the next.
+- `--socket`, `--role` and `--project-root` go before the command (`serve` also
+  takes its own `--socket`, the one it listens on).
+- When done, stop that brain by its own PID (check its command line names your
+  socket first), then delete `$F`. Never stop a `daex` you did not start.
 
 ---
 
 ## Parity Passes (4–8)
 
-After the test-suite work above, the parity passes keep docs, iOS, the CLI, the published SDK packages, and DAEX MCP in lockstep with the changes on this branch. They are independent of one another and of Passes 1–3.
+Coordinate docs, iOS, CLI, published SDK packages and DAEX MCP with the
+reviewed change. Defer commit-bound proof until all dependent edits are
+in. Collect it during Verification or refresh it there if the commit changed.
 
 **Triage first. The number of agents is not fixed.** Map the changed paths (`git diff "$TEST_REVIEW_BASE" --name-only` plus untracked files) to the surfaces each pass owns, using the trigger paths in each pass below:
 
 - **No trigger path changed** → skip the pass. Record "not applicable — <reason>" in the summary.
 - **A small or obvious check** (one README line, one type field, one renamed flag) → do it yourself in the main loop. Do not start an agent.
-- **Real parity work** → start one agent for that pass with the prompt below.
+- **Real parity work** → use the relevant brief below. Assign reviewers by
+  affected contracts and risk. Combine overlapping passes.
 
 **Pass 5 is never skipped as "small" when a shared flow changed.** When
 `/quality`'s **Shared-flow parity** table has a row whose iPhone or web column
@@ -397,7 +445,9 @@ is **changed**, or the diff touches `apps/ios/` or
 `apps/desktop/src/renderer/webclient/`, Pass 5 runs with its proof step, by an
 agent or by you.
 
-A diff that changes only skills, docs, or tests usually needs no parity agent. A UI-only renderer change usually needs only Pass 4. Start agents only for the passes that need one. When you start several, use **TeamCreate** or parallel `Agent` calls in one round. Per the global git-worktrees policy, do not pass worktree isolation.
+Use the following prompts as briefs for yourself or a delegated pass.
+Keep documentation, CLI, SDK and mobile changes coordinated where they
+depend on each other. Start independent passes together.
 
 ---
 
@@ -407,7 +457,7 @@ The internal docs live under `docs/` (do NOT confuse with the public Mintlify si
 
 Each `features/<name>/` contains a `README.md` (overview + source file map at top), sometimes with detail `*.md` files.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the documentation updater for the DAEX project.
@@ -460,7 +510,7 @@ Report what docs were updated and what was changed.
 
 ## Pass 5: MOBILE parity
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the mobile parity reviewer for the DAEX project.
@@ -504,10 +554,29 @@ Step 4: Apply required iOS updates
 - For mobile-host compatibility, include tests for both a legacy host that omits
   `mobileCompatibility` and a host/action path that is explicitly unsupported.
 
-Step 5: Validate what you touched
-- At minimum: `xcrun swiftc -parse <changed swift files>` when a full Xcode
-  build/test run is unavailable.
-- Prefer an iOS build/test when the local simulator/runtime environment supports it.
+Step 5: Validate what you touched (REQUIRED — GitHub PR CI does NOT build or test iOS)
+- GitHub Actions PR CI has zero iOS jobs (only `ios-testflight.yml` archives
+  asynchronously after desktop betas). Green PR CI proves nothing about Swift
+  changes, and `xcrun swiftc -parse` is syntax-only and NEVER counts as
+  validation.
+- Whenever the branch touches `apps/ios/`, compile the iOS app with Xcode on a
+  Mac (`daex apple` or `xcodebuild build-for-testing` with `-derivedDataPath`
+  on `/Volumes/Dev` or the lane's simulator cache) and confirm the build
+  succeeds.
+- Whenever the diff touches non-UI iOS logic (`Models/`, `Services/`, sync,
+  CRR/SQLite, auth/pairing, wire decoding, or `ADETests/`), find and run the
+  existing `ADETests` suites that cover the changed logic (not only modified
+  test files — e.g. changing `MobileUsageQuotaSnapshot` requires running
+  `UsageQuotaAccountDecodingTests`) via `-only-testing:ADETests/<Suite>` with
+  `-parallel-testing-enabled NO`, and confirm every required suite **passes**.
+  If changed logic spans multiple areas or no narrower suite can be reliably
+  identified, run the full `ADETests` target and note any uncovered area in the
+  report.
+- On Windows or Linux, follow **Another machine before "unverified"**: list
+  machines (`daex machines list --projects --text`), ask once (`daex chat ask`,
+  naming the Mac and why), and run the Xcode build and relevant `ADETests`
+  there with `--machine`. If no Mac is reachable, report Mobile validation as
+  `blocked — iOS changes not compiled on a Mac`, never PASS.
 
 Step 6: Judge the screen, then prove it (required for every new or changed
 iPhone screen, sheet, menu, card or dialog on this branch)
@@ -538,10 +607,17 @@ Report:
 - Validation run and any environment limitations
 ```
 
-**Proof gate.** `/test` does not report Mobile as PASS while a changed iPhone
-or web screen has no screenshot in the proof drawer. "NOT PROVEN" rows go to
-the summary as **blocked**, and `/ship` does not merge over them unless the
-user accepts each one by name.
+**Proof & Mac-build gate.** `/test` does not report Mobile as PASS while:
+- any `apps/ios/` edit has not passed an Xcode build on a Mac (plus passing
+  `ADETests` suites covering any changed non-UI logic, falling back to full
+  `ADETests` when no narrower suite can be identified) — GitHub PR CI does not
+  build or test iOS; or
+- a changed iPhone or web screen has no screenshot in the proof drawer.
+
+Uncompiled `apps/ios/` changes and failing required `ADETests` stay **blocked**
+and `/ship` never merges over them. "NOT PROVEN" screens also go to the summary
+as **blocked**, and `/ship` does not merge over them unless the user accepts
+each one by name.
 
 ---
 
@@ -556,7 +632,7 @@ subcommand (`daex lanes …`, `daex prs …`, `daex chat …`, `daex tests …`,
 feature, the CLI silently drifts unless someone updates it in the same PR.
 This agent closes that gap.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the DAEX CLI parity reviewer.
@@ -646,7 +722,7 @@ already mirrors, the SDK must be updated to match in the same PR; when DAEX
 adds something new, the SDK does NOT grow to cover it. "Sync what exists,
 never add what doesn't" is the whole rule.
 
-Spawn a general-purpose agent with this prompt:
+Review brief for this pass
 
 ```
 You are the DAEX SDK parity reviewer.
@@ -780,9 +856,10 @@ target — case-insensitive path comparison, process-tree termination, pipe
 scoping, file-lock retries, `PATHEXT` resolution, and shell quoting each have a
 named helper whose contract a test can pin.
 
-- Run the narrow contract tests locally with injectable `win32`, `darwin`, and
-  `linux` cases. Native Windows CI must repeat the Windows-sensitive files on a
-  `windows-latest` runner; a Linux simulation alone is insufficient.
+- Before handoff, run the narrow contract tests locally with injectable
+  `win32`, `darwin`, and `linux` cases. After publication, `/ship` must verify
+  that the Windows-sensitive tests passed on `windows-latest` for the exact
+  head before merging or declaring a stack entry ready.
 - Prove Stable/Beta service identity, per-user/channel pipe naming and listen
   restrictions, `.exe` and argument-array launch resolution, supervisor
   restart/backoff, runtime readiness and stale-PID diagnostics, and packaged
@@ -804,49 +881,54 @@ named helper whose contract a test can pin.
 
 ## Verification
 
-After the passes that applied:
+Keep the result local. Never open a PR, push or trigger reviews here.
+After the relevant passes, review all changes since `qualityReviewedSha`
+under the `/quality` delta rules, including untracked files and parity
+changes. Apply the same test-value rules to new findings. Commit only the
+reviewed lane changes when authorized, before capturing SHA-bound proof.
+If the user requested no commit, identify the working-tree changes and
+leave the binding open.
 
-1. **Run the new and edited test files once**, never a shard or the full suite (CI is the full gate):
-   ```bash
-   cd apps/desktop && npx vitest run <new + edited test files>
-   ```
-   For deleted files, run only the files that imported them (Pass 1).
+1. **Run focused checks once on the combined result.** Include affected
+   existing tests, tests edited or added, and importers of deleted files.
+   Follow the package commands in `AGENTS.md`. For example,
+   `npm --prefix apps/desktop run test -- <file> --single-thread`.
+   Reuse results from a parity pass when they cover this exact input.
+   CI owns full shards.
 
-2. **CI coverage check** — vitest workspace + CI are glob-based and shard 8-way (`.github/workflows/ci.yml` runs `npx vitest run --shard=${{ matrix.shard }}/8`). Any colocated `*.test.{ts,tsx}` file inside these globs is auto-picked-up; consolidating or deleting test files NEVER requires CI/workspace edits:
+2. **Check CI coverage.** Verify that all affected tests match the
+   workspace globs and the selection in `scripts/ci/ci-scope.mjs`.
    - `unit-main`: `src/main/**/*.test.{ts,tsx}`
    - `unit-renderer`: `src/renderer/**/*.test.{ts,tsx}`
    - `unit-shared`: `src/shared/**/*.test.{ts,tsx}` and `src/preload/**/*.test.{ts,tsx}`
    - `integration-main`: `src/main/services/__tests__/*.integration.test.{ts,tsx}`
 
-   DAEX CLI tests live in `apps/ade-cli/` and are picked up by its own `vitest.config.ts` (CI runs them in 2 shards). Update workspace config ONLY if you introduce a path outside these globs (you shouldn't — colocated naming makes this automatic).
+   CLI tests live under `apps/ade-cli/` and use its `vitest.config.ts`.
+   If the change falls outside current globs, update the affected
+   workspace and CI selection together.
 
-3. **Do not run** typecheck, lint, or the full sharded suite — that's `/finalize`'s job.
+3. **Preflight.** Run affected package typechecks, applicable lint and
+   repo gates (`node scripts/validate-docs.mjs`,
+   `node scripts/check-repo-invariants.mjs` and
+   `node scripts/check-test-hygiene.mjs`). Run independent checks together
+   where safe. Aim for under 45 seconds of additional local checks without
+   timing out or dropping required verification. Fix failures, review
+   the new delta and repeat changed or failed checks. Refresh proof whose
+   binding changed.
 
-## Harvest and push (when an early PR exists)
-
-After verification, follow **Early PR and harvests → Harvest** in
-`docs/playbooks/ship-lane.md`: run `node scripts/ship-poll.mjs --pr <n> --text`
-and act on all of it — CI, open review threads, review-body findings, new
-comments and bot notices. It reads round 1 leftovers or round 2 — whatever
-finished while this skill ran — and does not wait for the rest.
-
-- Rerun each failed CI test file locally and fix the real failures. Apply the
-  Test value rules: when a failing test pins implementation, rewrite or
-  delete it instead of bending the code to it.
-- Verify each new bot comment against the code, then fix it or reject it.
-- Commit, then apply the push rule. A push first runs Commit-bound quality
-  revalidation, which reviews only what `/test` changed since
-  `qualityReviewedSha`. When a bot is still in flight, hold the commits;
-  `/ship` pushes them.
+4. **Hand off evidence.** Record the base and merge-base, exact reviewed
+   and tested HEAD and tree, commands and results, proofs and outstanding
+   blockers. Check `git status --short` for drift. Recheck any changed inputs
+   before claiming readiness. Keep existing PR state and all pending
+   feedback for `/ship`. A local pass cannot clear remote checks.
 
 ---
 
 ## Reference: where tests live & how to run them
 
 **Desktop** (`apps/desktop/`) — Vitest workspace, 4 projects (`unit-main`, `unit-renderer`, `unit-shared`, `integration-main`), `node` env, forks pool, 20s timeout (60s for integration; scaled up on Windows):
-- One file: `cd apps/desktop && npx vitest run <file>`
-- One project: `cd apps/desktop && npx vitest run --project unit-main`
-- Sharded (CI uses 8): `cd apps/desktop && npx vitest run --shard=1/8`
+- One file: `npm --prefix apps/desktop run test -- <file> --single-thread`
+- Use `scripts/ci/ci-scope.mjs` for the current shard plan. CI runs shards.
 
 **DAEX CLI** (`apps/ade-cli/`) — one file: `cd apps/ade-cli && npx vitest run <file>`.
 
@@ -895,9 +977,10 @@ From the "For /test" list:
 - <coverage gap> — <already caught | extended | gap closed | no test> — <test or reason>
 - Or "none"
 
-PR harvest:
-- PR #<n> — CI: <n failed → n fixed | green | n running>; bots: <n fixed, n stale, n rejected | pending: names>
-- Push: <pushed <sha> | held — <bot> in flight; /ship pushes it | no PR>
+Local handoff:
+- Branch, parent branch/SHA, merge-base, qualityReviewedSha, test-evidence SHA, tree SHA: [...]
+- Regression scenario and observed result: [...]
+- Existing PR if any, missing evidence and blockers: [...]
 
 Parity:
 - Windows: <proven — evidence | capability "<name>" not achievable: <OS reason>; macOS/Linux <keep|lose> it; recommend <hidden|disabled-with-reason|removed> — AWAITING DECISION> — PASS / blocked
@@ -911,7 +994,7 @@ Parity:
 - Breaking flag/command/slash renames: <list, or "none">
 
 Verification:
-- Affected files: PASS (<N> tests)
+- Focused tests, typechecks, lint and repo gates: <commands, outcomes, counts>
 
 Notes / assumptions:
 - <anything non-obvious>
@@ -942,7 +1025,10 @@ Mark **completed** only if all of:
 9. The Windows parity line is `PASS` — the branch works on Windows, or a human
    decision (hidden / disabled-with-reason / removed) is recorded for each named
    capability and covered by a test. A branch whose Windows behavior is unknown
-   or knowingly broken is **blocked**, never completed.
-10. When an early PR exists, the harvest ran, every finished CI failure and
-    bot comment is fixed or rejected with a reason, and the push rule was
-    applied (pushed, or held with the in-flight bot named).
+   or knowingly broken is **blocked**, never completed. Pending native CI
+   alone does not make behavior unknown when the local contracts passed
+   and all other required local proof is present.
+10. The affected local checks passed, including applicable injectable Windows
+    contracts. The reviewed and tested tree matches the final local result.
+    Missing required local proof or a stale binding blocks publication.
+    Hand off pending native CI to `/ship` with the files it must verify.

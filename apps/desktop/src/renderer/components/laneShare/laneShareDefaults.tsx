@@ -10,6 +10,7 @@ import {
   type LaneShareRights,
 } from "../../../shared/laneShareRights";
 import { confirmDialog } from "../ui/dialog";
+import { requireVisibleRecipient } from "./laneShareIdentity";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 
@@ -90,7 +91,7 @@ export function useLaneShareDefaults(): { defaults: LaneShareDefaults; loaded: b
  */
 export async function confirmHighRiskShare(who: string, rights: LaneShareRights): Promise<boolean> {
   const { reasons } = laneShareRiskLevel(rights);
-  return await confirmDialog({
+  const confirmed = await confirmDialog({
     title: "Confirm high risk share",
     message: "These rights let this person act on your computer:",
     tone: "warning",
@@ -103,4 +104,6 @@ export async function confirmHighRiskShare(who: string, rights: LaneShareRights)
     ),
     checkboxes: [{ key: "trust", label: `I trust ${who} with this computer`, defaultChecked: false, required: true }],
   });
+  // Another window can switch on the mask while this dialog is open.
+  return confirmed && requireVisibleRecipient(who);
 }

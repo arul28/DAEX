@@ -13,7 +13,7 @@ import {
   standaloneNativeHelperCandidates,
   resolveMacDesktopDriverBinary,
   resolveMusicHostExecutable,
-  resolveNowPlayingHelperBinary,
+  resolveNowPlayingHelper,
 } from "./nativeHelperPaths";
 
 // Spotlight, codesign and plutil answer for whatever this machine has
@@ -66,24 +66,26 @@ describe("native helper paths", () => {
   });
 
 
-  it("finds the music host on Windows and macOS only, and the Now Playing helper only on Windows once it is on disk", () => {
+  it("finds the music host on Windows and macOS only, and the Now Playing helper on Windows and Linux once it is on disk", () => {
     const resources = fs.mkdtempSync(path.join(os.tmpdir(), "ade-native-helpers-"));
     try {
       const packaged = { isPackaged: true, resourcesPath: resources, appPath: "/unused" };
       // Not built yet: the widget says the helper is missing instead of failing to spawn.
-      expect(resolveNowPlayingHelperBinary({ ...packaged, platform: "win32" })).toBeNull();
+      expect(resolveNowPlayingHelper({ ...packaged, platform: "win32" })).toBeNull();
       fs.mkdirSync(path.join(resources, "native"));
       fs.writeFileSync(path.join(resources, "native", "ade-now-playing.exe"), "");
-      expect(resolveNowPlayingHelperBinary({ ...packaged, platform: "win32" })).toBe(path.join(resources, "native", "ade-now-playing.exe"));
+      expect(resolveNowPlayingHelper({ ...packaged, platform: "win32" })).toEqual({ file: path.join(resources, "native", "ade-now-playing.exe"), args: [] });
+      expect(resolveNowPlayingHelper({ ...packaged, platform: "linux" })).toBeNull();
+      fs.writeFileSync(path.join(resources, "native", "ade-desktop-driver"), "");
+      expect(resolveNowPlayingHelper({ ...packaged, platform: "linux" }))
+        .toEqual({ file: path.join(resources, "native", "ade-desktop-driver"), args: ["now-playing"] });
       expect(resolveMusicHostExecutable({ ...packaged, platform: "win32", env: {} }))
         .toBe(path.join(resources, "native", "ade-music-host", "ade-music-host.exe"));
 
       expect(resolveMusicHostExecutable({ ...packaged, platform: "darwin", env: {} }))
         .toBe(path.join(resources, "native", "ade-music-host", "ade-music-host"));
 
-      for (const platform of ["darwin", "linux"] as const) {
-        expect(resolveNowPlayingHelperBinary({ ...packaged, platform })).toBeNull();
-      }
+      expect(resolveNowPlayingHelper({ ...packaged, platform: "darwin" })).toBeNull();
       // No host at all on Linux, even when an override names a real file.
       expect(resolveMusicHostExecutable({ ...packaged, platform: "linux", env: { ADE_MUSIC_HOST_PATH: path.join(resources, "native", "ade-now-playing.exe") } })).toBeNull();
     } finally {

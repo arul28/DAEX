@@ -8,9 +8,12 @@ export function normalizeBrowserUrl(rawUrl: string): string {
   // "C:\x", "C:/x" and "\\server\share" have no scheme, so they would parse as
   // https://c/x and https://server/share: a silent navigation to a made-up host.
   if (/^[a-zA-Z]:[\\/]/.test(trimmed) || /^\\\\/.test(trimmed) || /^file:\\/i.test(trimmed)) {
-    throw new Error(`Local file paths are not supported in the ${BRAND.NAME} browser. Use an http:// or https:// URL.`);
+    throw new Error(`Local file paths are not supported in the ${BRAND.NAME} browser. Use ${BRAND.CLI} browser open --file <path> for local HTML.`);
   }
 
+  if (/^file:/i.test(trimmed)) {
+    throw new Error(`Unsupported browser URL protocol: file:. Use ${BRAND.CLI} browser open --file <path> for local HTML.`);
+  }
   const localhostLike = /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::|\/|$)/i.test(trimmed);
   const hasScheme = /^[a-zA-Z][a-zA-Z\d+.-]*:\/\//.test(trimmed) || /^about:/i.test(trimmed);
   let candidate: string;

@@ -3,6 +3,7 @@ import { runWithConcurrency } from "./concurrency";
 import type { GravityEnv } from "./gravity";
 import {
   CLOUD_CHAT_MESSAGE_MAX_CHARS,
+  CLOUD_CHAT_NOT_RESTORED_ERROR,
   CLOUD_CHAT_MESSAGE_PRUNE_MS,
   CLOUD_CHAT_MESSAGE_TTL_MS,
   CLOUD_CHAT_MESSAGES_LIST_MAX,
@@ -27,21 +28,25 @@ import {
   type CloudBotAskEnvelope,
   type CloudRemoteWakeEnvelope,
   CLOUD_BOT_COMPUTER_GONE_CODE,
+  CLOUD_COMPUTER_SIGNED_OUT_REFUSAL,
 } from "./contract";
 import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bots";
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
+import { launchOriginOf, ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { addLaunchMessage, cancelLaunchMessageStatement, LAUNCH_MESSAGE_ID, launchMessageOf } from "./launchMessages";
-import { activeContinueLaunch, githubOriginOf, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
+import { noteLaunchComputerUse } from "./launchComputerUse";
+import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
-import { cloudSizeForTier, type CloudSize } from "./plans";
+import { LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchSizeFields, sizeOfKey, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
-import { laneSizeIdOf } from "./lanesWithoutComputer";
+import { laneSizeOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { handOverQueuedMessagesStatements, logCloud, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
+import { scoutsHomedOn } from "./scoutFacts";
+import { sessionDeleted } from "./sessionEditRows";
 import { MOVE_HOLDS_MESSAGES_SQL, MOVE_JOB_KIND, moveMessageRouteOf } from "./moves";
 import { MAC_TEMPLATE_VERSION, channelTemplate, readUpdateTargets } from "./updates";
 
@@ -81,6 +86,10 @@ const OPEN_STATES = "('queued', 'sending', 'waiting_for_sign_in')";
  */
 const CONTROLS_FEATURE = "chat_controls";
 const REMOTE_WAKE_FEATURE = "remote_wake";
+/** It restores a chat it doesn't have into its lane there before the send (`laneTargetOf`). */
+const CHAT_RESTORE_FEATURE = "chat_restore";
+/** How long after a launch's last change its checkout stage stands in for the lane index, which comes up to 30 s later. */
+const LANE_INDEX_LAG_MS = 2 * 60_000;
 const REMOTE_WAKE_MAX_BYTES = 32_000;
 const REMOTE_WAKE_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that can't accept queued child wakes yet.";
 const CONTROLS_NOT_CARRIED_MESSAGE = "DAEX Cloud can't carry the access level you picked with a queued message.";
@@ -88,11 +97,6 @@ const CONTROLS_UPDATE_NEEDED_MESSAGE = "This computer runs an older DAEX that ca
 const CONTROLS_DRAIN_FAILED_MESSAGE = "This computer's DAEX is too old to change the chat's access level, so the message wasn't sent. Send it again: it goes straight to the computer now.";
 const CONTROLS_NEW_COMPUTER_MESSAGE = "This chat continues on a new DAEX Cloud computer, which can't change its access level with a message yet. Send it without changing the access level, then change it once the chat runs there.";
 const CONTROLS_MOVING_MESSAGE = "This chat is on its way to a new computer. Send this without changing the access level, then change it once the chat runs there.";
-
-/** Whether a comma list of `CLOUD_COMPUTER_FEATURES` names the feature. */
-function namesFeature(list: string | null | undefined, feature: string): boolean {
-  return (list ?? "").split(",").some((entry) => entry.trim() === feature);
-}
 
 /**
  * Whether the image a continue launch starts from applies required controls:
@@ -113,13 +117,14 @@ async function launchImageAppliesControls(env: CloudEnv, onMac: boolean): Promis
   // A Linux image holds its DAEX (an update moves a computer to another image): any computer on the beta image that
   // reported the feature from that image speaks for it. A continue launch is made on the beta channel
   // (`sendThroughLaunch`). An update moves `template_version` before the new image boots, so a report older than the
-  // computer's last update start came from the image it left.
+  // computer's last update start came from the image it left, and a deferred update's image has sent none.
   const template = channelTemplate(await readUpdateTargets(env), "beta");
   if (!template) return false;
   const known = await env.DB.prepare(`
     select 1 as known from cloud_computers
     where template_version = ? and instr(',' || coalesce(ade_features, '') || ',', ',${CONTROLS_FEATURE},') > 0
       and ade_version_at is not null and (update_started_at is null or ade_version_at > update_started_at)
+      and coalesce(update_state, '') <> 'deferred'
     limit 1
   `).bind(template).first<{ known: number }>();
   return known != null;
@@ -425,6 +430,8 @@ type TargetFacts = { provider: string | null; model: string | null; laneName: st
 /** What a send goes to: a saved chat, or a saved CLI session (its session id in `chat_id`). */
 type QueueTarget = Pick<CopyRow, "machine_key" | "chat_id" | "instance_id" | "project_key" | "lane_id"> & {
   kind: "chat" | "cli";
+  /** The last activity its saved copy knows of. */
+  last_activity_at?: number | null;
   /** A chat with no saved copy yet, on a computer a move took (`movedChatTarget`): the insert has no copy to find. */
   bare?: true;
   facts: (keys: UserKeys) => Promise<TargetFacts>;
@@ -447,6 +454,7 @@ function chatTarget(chat: CopyRow): QueueTarget {
     instance_id: chat.instance_id,
     project_key: chat.project_key,
     lane_id: chat.lane_id,
+    last_activity_at: chat.last_activity_at,
     facts: async (keys) => {
       const summary = await openSummary(keys, chat) as Record<string, unknown> | null;
       return {
@@ -467,6 +475,8 @@ function chatTarget(chat: CopyRow): QueueTarget {
  * took (`movedChatTarget`) or a scout launch made (`scoutChatTarget`).
  */
 async function resolveTarget(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<QueueTarget | null> {
+  // Deleted, and its computer has yet to do it: a message would run it again.
+  if (await sessionDeleted(env, userId, chatId)) return null;
   const direct = await copyRow(env, userId, machineKey, chatId);
   if (direct) return chatTarget(direct);
   const moved = await env.DB.prepare(`
@@ -557,7 +567,7 @@ async function movedChatTarget(env: CloudEnv, userId: string, machineKey: string
 async function scoutChatTarget(env: CloudEnv, userId: string, machineKey: string, chatId: string): Promise<QueueTarget | null> {
   const computer = await env.DB.prepare(`
     select c.machine_key, c.instance_id from cloud_computers c
-      join cloud_bot_computers b on b.instance_id = c.instance_id and b.user_id = c.user_id and b.launched = 1
+      join cloud_bot_computers b on b.instance_id = c.instance_id and b.user_id = c.user_id and b.launched = 1 and b.unlinked_at is null
     where c.user_id = ? and lower(c.machine_key) = lower(?) and c.deleted_at is null and c.mac_delete_after_save_at is null
       and not exists (select 1 from cloud_session_copies s where s.user_id = ? and s.session_id = ?)
     order by c.created_at desc limit 1
@@ -575,21 +585,84 @@ async function scoutChatTarget(env: CloudEnv, userId: string, machineKey: string
   };
 }
 
+/**
+ * Whether this account had a launched scout computer with `machineKey` (or
+ * `instanceId`) that is now deleted, with no live computer holding that key.
+ * Scoped to `userId` so foreign machine keys still answer 404.
+ */
+async function deletedScoutComputerFor(
+  env: CloudEnv,
+  userId: string,
+  machineKey: string,
+  instanceId: string | null,
+): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select 1 as gone from cloud_bot_computers b
+    join cloud_computers c on c.instance_id = b.instance_id and c.user_id = b.user_id
+    where b.user_id = ? and b.launched = 1 and b.unlinked_at is null
+      and (c.deleted_at is not null or c.mac_delete_after_save_at is not null)
+      and (lower(c.machine_key) = lower(?) or (? is not null and c.instance_id = ?))
+      and not exists (
+        select 1 from cloud_computers live
+        where live.user_id = ? and lower(live.machine_key) = lower(?)
+          and live.deleted_at is null and live.mac_delete_after_save_at is null
+      )
+    limit 1
+  `).bind(userId, machineKey, instanceId, instanceId, userId, machineKey).first<{ gone: number }>();
+  return row != null;
+}
+
+const botComputerGone = (isBotAsk: boolean): Response => fail(
+  CLOUD_BOT_COMPUTER_GONE_CODE,
+  isBotAsk
+    ? `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`
+    : `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Send your message again to start a new one.`,
+  409,
+);
+
+/**
+ * Whether the asked scout lives on this computer: as the scout it was made
+ * for, or as another whose home names it (one a person made on that computer
+ * or moved onto it). `unknown` when the account's scouts can't be read, or a
+ * move holds the computer and may have written the home for the new one
+ * already (`maybeElsewhere`, also when the other computer couldn't be asked
+ * about). The asker reads "gone" as a reason to clear the scout's home and
+ * start another computer, so that is only said when it is known.
+ */
+async function scoutLivesOn(env: CloudEnv, userId: string, computer: ComputerRow, botId: string, maybeElsewhere: boolean): Promise<boolean | "unknown"> {
+  if (computer.bot_id === botId) return true;
+  try {
+    const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key });
+    return homed?.includes(botId) || (maybeElsewhere ? "unknown" : false);
+  } catch {
+    return "unknown";
+  }
+}
+
 /** A move from a computer a move made, and so on: the queue follows at most this many. */
 const MOVE_HOPS = 4;
 
 /**
  * The live computer a message to this chat goes to, and whether a move of
  * it holds the message (`moveMessageRouteOf`): held from the move's making
- * until the new computer has the lane, then (and after the move, also when
+ * until the new computer has the lane (or an undo knows who has it), then (and after the move, also when
  * the old computer is gone) on to the new computer. Null with no computer:
  * the chat's computer is gone.
+ *
+ * A Scout that came to the old computer during the move, and couldn't come
+ * along, stays there with it. An agent's ask names its Scout (`botId`), whose
+ * home decides (`unread` when the account didn't say whether it is that one).
+ * A person's message names only the chat: one with no saved
+ * copy, or with work in it since the move ended, is the old computer's own,
+ * as the move saved each chat that it took along.
  */
 async function queueComputerOf(
   env: CloudEnv,
   userId: string,
   chat: QueueTarget,
-): Promise<{ computer: ComputerRow | null; held: boolean; landsOn: CloudSize | null }> {
+  botId: string | null = null,
+): Promise<{ computer: ComputerRow | null; held: boolean; landsOn: CloudSize | null; unread?: boolean }> {
+  let unread = false;
   let computer = await liveComputerOf(env, userId, chat);
   let from: { instanceId: string | null; machineKey: string | null } = {
     instanceId: computer?.instance_id ?? chat.instance_id,
@@ -599,12 +672,82 @@ async function queueComputerOf(
     const route = await moveMessageRouteOf(env, userId, from);
     if (route?.kind === "held") return { computer, held: true, landsOn: route.size };
     if (route?.kind !== "moved") break;
+    if (computer && route.source && botId) {
+      const homed = await scoutsHomedOn(env, userId, { instanceId: computer.instance_id, machineKey: computer.machine_key }).catch(() => "unread" as const);
+      if (homed === "unread") unread = true;
+      // While the move goes on, the new computer may still take it over.
+      else if (homed?.includes(botId)) return route.source.ended ? { computer, held: false, landsOn: null } : { computer: null, held: true, landsOn: null };
+    }
+    const stayedAt = route.source?.scoutsStayedAt;
+    if (!botId && stayedAt != null && (chat.bare || (chat.last_activity_at ?? 0) > stayedAt)) break;
     const target = await ownedComputer(env, userId, route.targetInstanceId);
     if (!target) break;
     computer = target;
     from = { instanceId: target.instance_id, machineKey: target.machine_key };
   }
-  return { computer, held: false, landsOn: null };
+  return { computer, held: false, landsOn: null, unread };
+}
+
+/**
+ * The live computer that already holds the lane of a chat whose own computer
+ * is gone: a cancelled continue whose computer the person used keeps it, and a
+ * second computer for the lane would split its work. The message goes there,
+ * and that computer restores the chat first. Only one that says it can
+ * (`chat_restore`) and that has the lane: its own lane index names it, or its
+ * launch still makes it (the message waits there for it), or reported the
+ * checkout done moments ago (`LANE_INDEX_LAG_MS`). Later
+ * only the index counts: a lane deleted there leaves it, but never the
+ * computer's row or its launch's stages. Otherwise null, and a launch makes a new computer (`sendThroughLaunch`).
+ * Never while a launch continues this chat (it takes the message), never a
+ * CLI, never a computer where a message of this chat already failed (it would
+ * fail there each time: the next one gets a new computer), and never a scout's computer, which has one chat. The answer is the
+ * address to route by: that computer's, so a move of it holds the message too.
+ */
+async function laneTargetOf(env: CloudEnv, userId: string, chat: QueueTarget, now: number): Promise<QueueTarget | null> {
+  if (!chat.lane_id || chat.kind !== "chat" || chat.bare) return null;
+  const found = await env.DB.prepare(`
+    select c.* from cloud_computers c
+    where c.user_id = ? and c.lane_id = ? and c.deleted_at is null and c.mac_delete_after_save_at is null
+      and not exists (select 1 from cloud_bot_computers b where b.instance_id = c.instance_id and b.launched = 1 and b.unlinked_at is null)
+      and not exists (select 1 from cloud_chat_messages m where m.instance_id = c.instance_id and m.state = 'failed' and m.user_id = c.user_id and m.chat_id = ?)
+      and (
+        exists (select 1 from account_lane_index i where i.user_id = c.user_id and i.machine_key = c.machine_key and i.lane_id = c.lane_id)
+        or exists (
+          select 1 from cloud_launches l
+          where l.user_id = c.user_id and l.instance_id = c.instance_id and l.lane_id = c.lane_id and (
+            l.state not in ('failed', 'cancelled', 'done')
+            or (l.updated_at > ? and exists (
+              select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end) s
+              where json_extract(s.value, '$.id') = 'checkout' and json_extract(s.value, '$.status') in ('done', 'warning')
+            ))
+          )
+        )
+      )
+    order by c.created_at desc
+  `).bind(userId, chat.lane_id, chat.chat_id, now - LANE_INDEX_LAG_MS).all<ComputerRow>();
+  const holder = (found.results ?? []).find((computer) => namesFeature(computer.ade_features, CHAT_RESTORE_FEATURE));
+  if (!holder || await activeContinueLaunch(env, userId, chat.lane_id, chat.chat_id)) return null;
+  if (await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) return null;
+  return { ...chat, machine_key: holder.machine_key ?? chat.machine_key, instance_id: holder.instance_id };
+}
+
+/**
+ * Whether the chat's saved copy is filed under a computer that could not
+ * restore the chat (its restore moves the copy first): the chat is not there,
+ * so for a message its computer is gone. Its newest settled message says so,
+ * unless the chat's saved copy changed there since: then it came back after
+ * all (a restore can move the copy and save nothing new). Settling the chat
+ * changes the copy too: at most one more send fails there then.
+ */
+async function notRestoredOn(env: CloudEnv, userId: string, chatId: string, instanceId: string): Promise<boolean> {
+  const last = await env.DB.prepare(`
+    select error, exists (
+      select 1 from cloud_chat_copies c where c.user_id = m.user_id and c.chat_id = m.chat_id and c.instance_id = m.instance_id and c.updated_at > m.updated_at
+    ) as came_back
+    from cloud_chat_messages m where instance_id = ? and state in ('delivered', 'failed') and user_id = ? and chat_id = ?
+    order by updated_at desc limit 1
+  `).bind(instanceId, userId, chatId).first<{ error: string | null; came_back: number }>();
+  return last?.error === CLOUD_CHAT_NOT_RESTORED_ERROR && !last.came_back;
 }
 
 export async function routeChatMessages(
@@ -755,7 +898,7 @@ type SendInput = {
   modelId: string | null;
   settings: CloudChatMessageSettings | null;
   /** The new computer's size, when the person picked one; used only by a launch. */
-  sizeId?: CloudTierId | null;
+  size?: CloudSize | null;
   /** Sent by an outside agent (`origin: "mcp"`). Left out: a person. */
   outsideAgent?: boolean;
   /** A bot ask (`origin: "bot"`): never a person's act (no proof, no Free Models meter start over). */
@@ -782,9 +925,10 @@ type Inserted = { row: ChatMessageRow; created: boolean };
  * Queues one message. With `copyAt`, only while the chat's or CLI's saved
  * copy is still at this address, read in the insert itself: a move that took
  * the copy since `resolveTarget` read it leaves nothing queued here, where no
- * computer would drain it. Null then.
+ * computer would drain it. Null then. `onlyLive`: nor when the computer it
+ * names was deleted since it was picked.
  */
-async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere & { copyAt: QueueTarget["kind"] }, now: number): Promise<Inserted | null>;
+async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere & { copyAt: QueueTarget["kind"]; onlyLive?: boolean }, now: number): Promise<Inserted | null>;
 async function insertRow(env: CloudEnv, keys: UserKeys, userId: string, chat: Pick<QueueTarget, "machine_key" | "chat_id">, input: SendInput, where: InsertWhere, now: number): Promise<Inserted>;
 async function insertRow(
   env: CloudEnv,
@@ -792,7 +936,7 @@ async function insertRow(
   userId: string,
   chat: Pick<QueueTarget, "machine_key" | "chat_id">,
   input: SendInput,
-  where: InsertWhere & { copyAt?: QueueTarget["kind"] },
+  where: InsertWhere & { copyAt?: QueueTarget["kind"]; onlyLive?: boolean },
   now: number,
 ): Promise<Inserted | null> {
   const sealed = await sealJson(keys, bodyAad({ user_id: userId, message_id: input.messageId }), {
@@ -806,10 +950,13 @@ async function insertRow(
     : where.copyAt === "chat"
       ? "where exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ?)"
       : "";
+  const live = copyHere && where.onlyLive
+    ? "and exists (select 1 from cloud_computers where instance_id = ? and deleted_at is null and mac_delete_after_save_at is null)"
+    : "";
   const insert = () => env.DB.prepare(`
     insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, launch_id, via_launch, seq, body_sealed, provider, model_id, state, created_at, updated_at)
     select ?, ?, ?, ?, ?, ?, ?, coalesce((select max(seq) from cloud_chat_messages where user_id = ? and machine_key = ? and chat_id = ?), 0) + 1, ?, ?, ?, 'queued', ?, ?
-    ${copyHere}
+    ${copyHere} ${live}
     on conflict (user_id, machine_key, chat_id, message_id) do nothing
     returning *
   `).bind(
@@ -817,6 +964,7 @@ async function insertRow(
     userId, chat.machine_key, chat.chat_id,
     sealed, input.provider, input.modelId, now, now,
     ...(copyHere ? [userId, chat.machine_key, chat.chat_id] : []),
+    ...(live ? [where.instanceId] : []),
   ).all<ChatMessageRow>();
   let inserted: ChatMessageRow | null;
   try {
@@ -857,15 +1005,21 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   // Known keys and short values only; anything else is left out.
   const settings = cloudChatMessageSettingsOf(body.settings);
   // The size of a new computer, when this message makes one: a size ADE Cloud offers, or left out.
-  const sizeId = body.sizeId == null ? null : cloudSizeForTier(body.sizeId) ? body.sizeId as CloudTierId : undefined;
-  if (sizeId === undefined) return badRequest("That size isn't one DAEX Cloud offers.");
+  const size = askedSize(body);
+  if (size === null || size?.type === "mac") return badRequest("That size isn't one DAEX Cloud offers.");
   // `origin: "bot"`: a chat or another bot asking a cloud bot. Its envelope is required and read strictly.
   const botAsk = body.origin === "bot" ? parseBotAsk(body.botAsk) : null;
   if (body.origin === "bot" && !botAsk) return badRequest(`A ${BRAND.BOT_NOUN}'s ask needs who asked.`);
   if (botAsk && botAsk.hops > BOT_ASK_MAX_HOPS) return fail("bot_ask_too_deep", `This ask was passed between ${BRAND.BOTS_NOUN} too many times.`, 409);
 
   const chat = await resolveTarget(env, userId, machineKey, chatId);
-  if (!chat) return notFound();
+  if (!chat) {
+    // Manual delete purges saved copies; still tell scout senders the computer is gone so they relaunch.
+    if (!(await sessionDeleted(env, userId, chatId)) && await deletedScoutComputerFor(env, userId, machineKey, null)) {
+      return botComputerGone(Boolean(botAsk));
+    }
+    return notFound();
+  }
   // A required control this server can't keep: the app sends the message itself, with the controls (`update_needed`).
   // A CLI ignores controls, so its message goes without them.
   if (chat.kind !== "cli" && !cloudChatMessageRequiredControlsKept(body.settings, settings)) {
@@ -877,9 +1031,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   ]);
   if (!keys) return unavailable();
 
-  // The same id again is the same message: its answer, with no second wake.
+  // The same id again is the same message: its answer, with no second wake. Its row names the computer it went to,
+  // which can be the one that has the lane (`laneTargetOf`).
   if (repeat) {
-    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, chat);
+    const routed = repeat.via_launch ? null : await queueComputerOf(env, userId, { ...chat, instance_id: repeat.instance_id ?? chat.instance_id });
     const wake: CloudWakeOutcome = repeat.via_launch
       ? { state: "launching", launchId: repeat.launch_id }
       : routed?.held
@@ -899,11 +1054,15 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
   if (botAsk) {
     // A bot ask goes only to that bot's own computer, never through a launch (the app starts the bot's computer
     // with `kind: "bot"`, then asks again). Nothing is stored on a refusal.
-    const target = botTarget = await queueComputerOf(env, userId, chat);
+    const target = botTarget = await queueComputerOf(env, userId, chat, botAsk.botId);
+    // Never "gone" while a move holds it: the asker would clear its home and start another computer.
+    if (target.held && !target.computer) return fail("computer_busy", `This ${BRAND.BOT_NOUN}'s computer is moving to a new one. Ask again in a minute.`, 409);
     await withBotLink(env, target.computer);
-    if (!target.computer || target.computer.bot_id !== botAsk.botId) {
-      return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
-    }
+    const lives = target.computer ? await scoutLivesOn(env, userId, target.computer, botAsk.botId, target.held || target.unread === true) : false;
+    if (lives === "unknown") return fail("unavailable", `DAEX couldn't check where this ${BRAND.BOT_NOUN} lives right now. Ask again in a minute.`, 503);
+    if (!target.computer || !lives) return botComputerGone(true);
+    // A person's message waits for "Sign in again", which they see on the chat. An agent sees nothing there, so it is told now.
+    if (target.computer.signed_out_at != null) return fail("computer_unavailable", CLOUD_COMPUTER_SIGNED_OUT_REFUSAL, 409);
   }
   const missingFile = await attachmentsUploaded(env, userId, attachments);
   if (missingFile) return badRequest(missingFile);
@@ -912,11 +1071,15 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
 
   // `origin: "mcp"`: an outside agent (ADE MCP) sending; on the free plan it can't wake or start a computer.
   const input: SendInput = {
-    messageId, text, attachments, provider, modelId, settings, sizeId, outsideAgent: body.origin === "mcp",
+    messageId, text, attachments, provider, modelId, settings, size: size ?? null, outsideAgent: body.origin === "mcp",
     restoresLastSize: knowsPricingV3(request), botAsk,
   };
   // The chat's computer, or the one a move took its lane to; `held` while a move of it runs.
-  const { computer, held, landsOn } = botTarget ?? await queueComputerOf(env, userId, chat);
+  let own = botTarget ?? await queueComputerOf(env, userId, chat);
+  if (own.computer && !own.held && !botAsk && await notRestoredOn(env, userId, chat.chat_id, own.computer.instance_id)) own = { computer: null, held: false, landsOn: null };
+  // Its own is gone: the live computer that has its lane, before a new one is made.
+  const onLane = own.computer || own.held || botAsk ? null : await laneTargetOf(env, userId, chat, now);
+  const { computer, held, landsOn } = onLane ? await queueComputerOf(env, userId, onLane) : own;
   if (held && !computer) return fail("computer_busy", "This chat's computer is moving to a new one. Send the message again in a minute.", 409);
   // Required controls, for a computer whose last boot report said it can't apply them: the app wakes it and sends
   // itself, before any wake check (a proof) runs. No report yet, or a held send (the new computer's report is
@@ -939,18 +1102,21 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     if (input.botAsk && !await takeRequest(env, userId, "bot_queue_asks", now)) {
       return fail("rate_limited", `Your ${BRAND.BOTS_NOUN} asked each other too many times today. Try again tomorrow.`, 429);
     }
+    // A failed launch's computer is the person's from here: no sweep deletes it under the message. Not a running
+    // one's: should that launch fail or be cancelled, its computer goes as before, and the message can be sent again.
+    if (onLane) await noteLaunchComputerUse(env, computer.instance_id, now, ["failed"]);
     const where: InsertWhere = { instanceId: computer.instance_id, launchId: null, viaLaunch: false };
     // A chat with no saved copy has none for the insert to find.
     const inserted = chat.bare
       ? await insertRow(env, keys, userId, chat, input, where, now)
-      : await insertRow(env, keys, userId, chat, input, { ...where, copyAt: chat.kind }, now);
-    // The chat moved to another machine since it was read: nothing is queued, and a send again reaches it there.
+      : await insertRow(env, keys, userId, chat, input, { ...where, copyAt: chat.kind, onlyLive: onLane != null }, now);
+    // The chat moved to another machine since it was read (or its lane's computer was deleted): nothing is queued, and a send again reaches it there.
     if (!inserted) return fail("chat_moved", "This chat moved to another machine just as the message was sent. Send it again.", 409);
     const { row, created } = inserted;
     // Pricing v3: an outside agent's work gives the computer the full price (`adPrice.ts`).
     if (input.outsideAgent && created) await noteOutsideAgentWork(env as GravityEnv, computer, now);
     // A move holds it: nothing wakes the old computer or asks it to send, and the move hands it on.
-    const askTo = held ? await computerAfterHold(env, userId, chat, computer, now) : computer;
+    const askTo = held ? await computerAfterHold(env, userId, onLane ?? chat, computer, now) : computer;
     if (askTo) {
       const work = deps.wake.wakeAndDrain(askTo).catch((error: unknown) => {
         logCloud("cloud.chat_message_wake_failed", { userId, instanceId: askTo.instance_id, error: error instanceof Error ? error.message : "unknown" });
@@ -963,8 +1129,10 @@ async function handleSend(request: Request, env: CloudEnv, userId: string, machi
     // Another request with the same id may have stored the message first: the answer is about the stored one.
     return json({ message: await messageOf(env, keys, row), wake, ...controlsKeptOf(created ? input : await openBody(keys, row)) } satisfies CloudChatMessageAddResult, created ? 201 : 200);
   }
-  // A bot ask never gets here (checked above); a launch's start is a person's message's (`startServerLaunch`).
-  if (input.botAsk) return fail(CLOUD_BOT_COMPUTER_GONE_CODE, `This ${BRAND.BOT_NOUN}'s ${BRAND.CLOUD_NAME} computer isn't there. Start it, then ask again.`, 409);
+  // A scout's computer is gone (idle cleanup, plan cleanup, manual delete, provider removal): never start a lane launch.
+  if (input.botAsk || await deletedScoutComputerFor(env, userId, chat.machine_key, chat.instance_id)) {
+    return botComputerGone(Boolean(input.botAsk));
+  }
   return await sendThroughLaunch(env, keys, userId, chat, input, deps);
 }
 
@@ -1095,7 +1263,7 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   const provider = input.provider ?? facts.provider;
   // A CLI needs no model: the computer restores it from its capsule with its own settings, or starts it fresh.
   const modelId = input.modelId ?? facts.model ?? (chat.kind === "cli" ? "" : null);
-  const origin = await cloneOriginOf(env.DB, userId, githubOriginOf(lane.projectOrigin ?? chat.project_key));
+  const origin = await cloneOriginOf(env.DB, userId, launchOriginOf(lane.projectOrigin ?? chat.project_key));
   if (!provider || modelId == null || !origin) {
     return gone(chat.kind === "cli"
       ? "This CLI's computer is gone and DAEX can't tell which CLI or repository it used. Start a new CLI in the lane."
@@ -1107,19 +1275,23 @@ async function sendThroughLaunch(env: CloudEnv, keys: UserKeys, userId: string, 
   // An app that knows Pricing v3 shows the lane's last size before the send and gets it: a named size wins,
   // also over a Mac, and one that can't start now is refused as a new start of it is (never another size).
   // An older app gets today's: Small, or bigger if the project needed it, and a Mac lane its Mac.
-  const last = input.restoresLastSize && !input.sizeId && lane.size ? laneSizeIdOf(lane.size, macShown) : null;
-  const onMac = input.restoresLastSize ? last === "mac" : macShown;
+  const last = input.restoresLastSize && !input.size && lane.size ? laneSizeOf(lane.size, macShown) : null;
+  const onMac = input.restoresLastSize ? last?.type === "mac" : macShown;
   // The new computer applies the controls before the message only on an image that can (`chat_controls`).
   if (controlsRequired && !await launchImageAppliesControls(env, onMac)) {
     return fail("controls_need_computer", CONTROLS_NEW_COMPUTER_MESSAGE, 409);
   }
-  const sizeId = input.sizeId ?? (last && last !== "mac" ? last : "small");
+  // One with no tier (`sizeId` null) comes back only when the app names it: the apps in use show such a lane as Small.
+  const lastSize = last?.sizeId ? sizeOfKey(last.shapeId) : null;
+  // A legacy size is made again only for the lane that ran at it.
+  if (input.size && isLegacySize(input.size) && input.size !== (lane.size && sizeOfKey(laneSizeOf(lane.size, macShown).shapeId))) return badRequest(LEGACY_SIZE_MESSAGE);
+  const size = input.size ?? lastSize ?? cloudSizeForTier("small")!;
   const parsed: ParsedLaunchRequest = {
     launchId: crypto.randomUUID(),
     kind: "chat",
     // A picked or restored size stays; Small left to DAEX may move up once (`startSizeOf`). A Mac has one size.
-    sizeId,
-    sizeChoice: input.sizeId || onMac || sizeId !== "small" ? "picked" : "default",
+    ...launchSizeFields(size),
+    sizeChoice: input.size || onMac || size.tier !== "small" ? "picked" : "default",
     ...(onMac ? { os: "mac" as const } : {}),
     project: { origin },
     lane: {

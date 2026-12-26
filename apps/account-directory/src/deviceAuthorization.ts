@@ -1,7 +1,9 @@
+import { decodeJwt } from "jose";
 import { BRAND_IMG_SRC, LEGAL_AGREEMENT_HTML, brandDocument, escapeHtml } from "./brandPage";
 import { isLoopbackHostname, trustedHttpsOrigin } from "./trustedOrigin";
-import { boundedDisplayText } from "./displayText";
+import { boundedDisplayText } from "../../worker-common/src/displayText";
 import { readBoundedBody, readBoundedFormData } from "./sinkUtils";
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 
 const DEVICE_CODE_TTL_SECONDS = 10 * 60;
 const DEVICE_POLL_INTERVAL_SECONDS = 5;
@@ -190,15 +192,6 @@ async function sha256(value: string): Promise<string> {
   return bytesToBase64Url(new Uint8Array(digest));
 }
 
-function constantTimeEqual(left: string, right: string): boolean {
-  const length = Math.max(left.length, right.length);
-  let mismatch = left.length ^ right.length;
-  for (let index = 0; index < length; index += 1) {
-    mismatch |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
-  }
-  return mismatch === 0;
-}
-
 function randomUserCode(randomBytes: (size: number) => Uint8Array): string {
   const bytes = randomBytes(8);
   const characters = Array.from(bytes, (byte) => USER_CODE_ALPHABET[byte % USER_CODE_ALPHABET.length]);
@@ -291,6 +284,25 @@ function continueToSignIn(authorizeUrl: string): Response {
 
 function approvalMessage(title: string, message: string, status = 200): Response {
   return page({ title, status, body: `<p class="sub">${escapeHtml(message)}</p>`, foot: "You can close this page." });
+}
+
+/**
+ * The answer to an account that does not own the cloud computer of this code.
+ * Opened again, the page would sign in with the same account at once: the
+ * browser is still signed in. The button asks for another one.
+ */
+function otherAccountPage(userCode: string): Response {
+  return page({
+    title: "Switch accounts",
+    status: 403,
+    body: `<p class="sub">${OTHER_ACCOUNTS_COMPUTER}</p>
+      <form method="post" action="/device">
+        <input type="hidden" name="user_code" value="${escapeHtml(userCode)}">
+        <input type="hidden" name="switch_account" value="1">
+        <button class="primary" type="submit">Use another account</button>
+      </form>`,
+    foot: "This signs this browser out of the account it uses now.",
+  });
 }
 
 /**
@@ -543,6 +555,7 @@ async function handleDeviceApproval(
   }
 
   let rawUserCode: string | null = null;
+  let switchAccount = false;
   try {
     // The same 8 KB streamed cap as the JSON device routes: request.formData()
     // would buffer and parse an anonymous body of any size before this check.
@@ -550,6 +563,7 @@ async function handleDeviceApproval(
     if (form) {
       const value = form.get("user_code");
       rawUserCode = typeof value === "string" ? value : null;
+      switchAccount = form.get("switch_account") === "1";
     }
   } catch {
     // Invalid form submissions fall through to the blank confirmation form.
@@ -583,7 +597,7 @@ async function handleDeviceApproval(
 
   const oauth = clerkOAuthConfig(env);
   if (!oauth) return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
-  const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options);
+  const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options, switchAccount);
   if (!authorizeUrl) return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   return continueToSignIn(authorizeUrl);
 }
@@ -605,7 +619,8 @@ export function clerkOAuthConfig(env: DeviceAuthorizationEnv): ClerkOAuthConfig 
  * Claim a pending device authorization for one Clerk sign-in and return its
  * authorize URL, or `null` when the code cannot be claimed any more. The claim
  * is atomic, so a code confirmed twice (two tabs, or the browser page and the
- * app) starts exactly one sign-in.
+ * app) starts exactly one sign-in. `switchAccount`: Clerk ends the browser's
+ * session and asks who signs in (`prompt=login`; it has no `select_account`).
  */
 export async function claimForClerkSignIn(
   env: DeviceAuthorizationEnv,
@@ -613,6 +628,7 @@ export async function claimForClerkSignIn(
   deviceCode: string,
   origin: string,
   options: Required<Pick<DeviceAuthorizationRequestOptions, "now" | "randomBytes">>,
+  switchAccount = false,
 ): Promise<string | null> {
   const codeVerifier = bytesToBase64Url(options.randomBytes(32));
   const codeChallenge = await sha256(codeVerifier);
@@ -634,7 +650,45 @@ export async function claimForClerkSignIn(
     ["code_challenge_method", "S256"],
     ["state", oauthState],
     ["scope", "openid profile email offline_access"],
+    ...(switchAccount ? [["prompt", "login"] as [string, string]] : []),
   ])}`;
+}
+
+export const OTHER_ACCOUNTS_COMPUTER = "This cloud computer belongs to another DAEX account. Use that account to approve it.";
+
+type DeviceApproval = "allowed" | "other_account" | "unknown";
+
+/**
+ * Whether this account may approve the sign-in with this code. The code of a
+ * DAEX Cloud computer's join (a launch, a move, a copy, or "Sign in again") is
+ * for the account that owns the computer, which its own row names. No row: a
+ * sign-in on a person's own computer, for any account. `unknown`: that can't
+ * be told now, and nothing is approved.
+ */
+export async function approvalOfAccount(env: DeviceAuthorizationEnv, userCode: string, account: string | null): Promise<DeviceApproval> {
+  let owners: string[];
+  try {
+    owners = ((await env.DB.prepare(`
+      select user_id from cloud_launches where join_user_code = ?1
+      union select user_id from cloud_computer_sign_ins where join_user_code = ?1
+    `).bind(userCode).all<{ user_id: string }>()).results ?? []).map((row) => row.user_id);
+  } catch {
+    return "unknown";
+  }
+  if (!owners.length) return "allowed";
+  if (!account) return "unknown";
+  return owners.every((owner) => owner === account) ? "allowed" : "other_account";
+}
+
+/** The same for the account of a token that came straight from Clerk's token endpoint, so it is read as it is. */
+async function approvalOf(env: DeviceAuthorizationEnv, userCode: string, accessToken: string): Promise<DeviceApproval> {
+  let account: string | null;
+  try {
+    account = nonEmptyString(decodeJwt(accessToken).sub);
+  } catch {
+    account = null;
+  }
+  return await approvalOfAccount(env, userCode, account);
 }
 
 async function handleDeviceCallback(
@@ -777,6 +831,20 @@ async function handleDeviceCallback(
     }
   }
 
+  const approval = await approvalOf(env, row.user_code, accessToken);
+  if (approval !== "allowed") {
+    if (refreshToken && verifiedSession && options.revokeEarlySessionGrant) {
+      await options.revokeEarlySessionGrant({ ...verifiedSession, machineKey: null, refreshToken }).catch(() => false);
+    }
+    // The code is free again: the same page takes the right account, and the computer goes on waiting.
+    await env.DB.prepare("update device_authorizations set code_verifier = null, oauth_state_hash = null where device_code = ? and status = 'pending'")
+      .bind(row.device_code)
+      .run();
+    return approval === "other_account"
+      ? otherAccountPage(row.user_code)
+      : approvalMessage("Try again shortly", "DAEX couldn't check this computer's account right now.", 503);
+  }
+
   // Enforce the tombstone check atomically inside the approval transition so a
   // concurrent session webhook cannot be raced between the read above and write.
   const approved = verifiedSession
@@ -826,14 +894,16 @@ async function handleDeviceCallback(
     }
     return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   }
-  return approvalMessage("You're signed in", "Go back to DAEX.");
+  // DAEX fetches and saves the sign-in only after this page, and that can fail.
+  // Released versions read "signed in" in the title as the approval (`cloudHeadlessApproval.ts`), so the words stay.
+  return approvalMessage("Almost signed in", "Go back to DAEX. It finishes signing in there.");
 }
 
 async function handleDeviceToken(
   request: Request,
   env: DeviceAuthorizationEnv,
   options: Required<Pick<DeviceAuthorizationRequestOptions, "now">>
-    & Pick<DeviceAuthorizationRequestOptions, "mintPairingGrant" | "escrowGrant">,
+    & Pick<DeviceAuthorizationRequestOptions, "mintPairingGrant" | "escrowGrant" | "revokeEarlySessionGrant">,
 ): Promise<Response> {
   if (request.method !== "POST") return new Response("method not allowed", { status: 405 });
   const body = await parseJsonBody(request);
@@ -897,6 +967,22 @@ async function handleDeviceToken(
 
   const oauth = clerkOAuthConfig(env);
   if (!oauth) return json({ error: "server_error" }, { status: 500 });
+
+  // Asked again here: a join can name its code after the code was approved.
+  const approval = await approvalOf(env, row.user_code, row.access_token);
+  if (approval === "unknown") return json({ error: "authorization_pending", interval: row.poll_interval_seconds }, { status: 400 });
+  if (approval === "other_account") {
+    if (row.refresh_token && row.clerk_session_id && options.revokeEarlySessionGrant) {
+      const userId = String(decodeJwt(row.access_token).sub);
+      await options.revokeEarlySessionGrant({ userId, sessionId: row.clerk_session_id, machineKey: null, refreshToken: row.refresh_token }).catch(() => false);
+    }
+    await env.DB.prepare(`
+      update device_authorizations
+         set status = 'error', error_message = ?, access_token = null, refresh_token = null, clerk_session_id = null
+       where device_code = ? and status = 'approved'
+    `).bind(OTHER_ACCOUNTS_COMPUTER, deviceCode).run();
+    return json({ error: "access_denied", error_description: OTHER_ACCOUNTS_COMPUTER }, { status: 400 });
+  }
 
   const approvedToken = {
     access_token: row.access_token,

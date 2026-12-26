@@ -5,6 +5,7 @@ import type {
 } from "../chat/agentChatService";
 import type { AppleDeviceAnalyticsOutcome } from "../../../shared/types/iosSimulator";
 import type { AndroidDeviceAnalyticsOutcome } from "../../../shared/types/androidEmulator";
+import type { SurfaceStreamKind } from "../../../shared/types/surfaceStream";
 import type { ChatAutoResumeAnalyticsProperties } from "../chat/chatAutoResumeCoordinator";
 import type { CrossMachineMoveOutcome } from "../chat/crossMachineHandoffOrchestrator";
 import type { MacDesktopAnalyticsProperties } from "../macDesktop/macDesktopService";
@@ -404,6 +405,37 @@ export function captureAppControlAnalytics(args: {
       dedupeKey: `work_app_control:${args.outcome}`,
       minimumIntervalMs: MAC_DESKTOP_ANALYTICS_MIN_INTERVAL_MS,
       properties: { feature: "work", action: "app_control", outcome: args.outcome },
+    });
+  } catch {
+    // Dropped: analytics is best-effort.
+  }
+}
+
+/** What somebody did with a live view. */
+export type LiveSurfaceUse = "viewed_video" | "viewed_pictures" | "took_control";
+
+/**
+ * One coarse fact when somebody opens a live view of the lane's app or of a
+ * browser tab, or takes control in it: which of the two, and whether this
+ * machine could send video or only pictures. Per outcome per installation per
+ * UTC day, so six accepted events a day at most. Never the app, the page, the
+ * lane or the viewer.
+ */
+export function captureLiveSurfaceAnalytics(args: {
+  analytics: AgentTurnAnalytics | null | undefined;
+  surface: SurfaceStreamKind;
+  outcome: LiveSurfaceUse;
+}): void {
+  const { outcome } = args;
+  const action = args.surface === "browser" ? "browser_live_view" : "app_control";
+  // Called while a viewer opens: a broken analytics handle must never fail it.
+  try {
+    args.analytics?.captureInternal({
+      event: "ade_feature_used",
+      surface: "api",
+      dedupeKey: `work_${action}:${outcome}`,
+      minimumIntervalMs: MAC_DESKTOP_ANALYTICS_MIN_INTERVAL_MS,
+      properties: { feature: "work", action, outcome },
     });
   } catch {
     // Dropped: analytics is best-effort.

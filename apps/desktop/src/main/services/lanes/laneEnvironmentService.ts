@@ -84,8 +84,9 @@ function commandFailure(result: { stdout: string; stderr: string; tail: string }
   const enospc = all.split(/\r?\n/).find((entry) => /\bENOSPC\b/.test(entry))?.trim().slice(0, 300);
   return { diskFull: false, text: enospc || failureExcerpt(result) };
 }
+import { watchCommandEnd, type CommandEnd } from "../shared/commandEnd";
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 
 import type { Logger } from "../logging/logger";
 import {
@@ -96,6 +97,7 @@ import {
   signalChildProcessTree,
 } from "../shared/utils";
 import {
+  quoteWindowsCmdArg,
   resolveCliSpawnInvocation,
   resolveWindowsCmdLineInvocation,
   type SpawnInvocation,
@@ -104,9 +106,20 @@ import { mergeLaneEnvInitConfig } from "./laneEnvInitMerge";
 import { createLaneEnvInitProgressStore, snapshotLaneEnvInitProgress } from "./laneEnvInitProgressStore";
 import { assignBatchKeys, groupBatches, laneSetupGroupConcurrency, lastOutputLine } from "./laneSetupSteps";
 import { runWithConcurrency } from "../../../shared/concurrency";
+import { BRAND } from "../../../shared/brand";
 import { createLaneEnvironmentProcesses } from "./laneEnvironmentProcesses";
 import { watchSetupMemory, type SetupMemoryStop } from "./laneSetupMemoryGuard";
-import type { LaneHotSparePool } from "./hotSparePool";
+import { normalizeDepRootRelPath } from "./depTreeManifest";
+import {
+  classifyPureLockfileNodeInstallCommand,
+  hasInstallLifecycleScripts,
+  installedDepRoot,
+  installMayFillOtherFolders,
+  mayInstallNodePackages,
+  npmInstallMatchesLockfile,
+  npmSettingsChangeInstall,
+} from "./hotSpareFs";
+import { configuredDepRootsFromProjectConfig, type LaneHotSparePool } from "./hotSparePool";
 import {
   resolveSetupScriptConfig,
   unsupportedWindowsScriptPathError,
@@ -184,6 +197,32 @@ async function secureCopyPath(
   }
 }
 
+/** Older templates copy DAEX's own settings file. It is in DAEX's home now, and a lane has no use for the old one. */
+function isDaexSettingsFile(projectRoot: string, source: string): boolean {
+  const inProject = path.relative(projectRoot, path.resolve(projectRoot, source.replace(/\\/g, "/")));
+  return /^\.(ade|daex)[\\/]local(\.secret)?\.yaml$/i.test(inProject);
+}
+
+/**
+ * Says on a copy step what it skipped: as its note, and before what its label
+ * said. File names come first because the iPhone cuts a label to one line.
+ */
+function noteSkippedFiles(step: LaneEnvInitStep, missingSources: string[]): void {
+  const sources = [...new Set(missingSources)];
+  if (sources.length === 0) return;
+  const baseNames = sources.map((source) => path.basename(source));
+  // Two files with the same name are told apart by their paths.
+  const names = sources.map((source) => {
+    const baseName = path.basename(source);
+    return baseNames.filter((name) => name === baseName).length > 1 ? source : baseName;
+  });
+  const parts = names.length > 3 ? [...names.slice(0, 3), `${names.length - 3} more`] : names;
+  step.note = names.length === 1
+    ? `${names[0]} isn't in this project folder, so ${BRAND.NAME} skipped it`
+    : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)} aren't in this project folder, so ${BRAND.NAME} skipped them`;
+  step.label = `${step.note}. ${step.label}`;
+}
+
 function escapeRegExp(value: string): string {
   return value.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&");
 }
@@ -209,6 +248,19 @@ function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): Sp
   return { command: "/bin/sh", args: ["-c", commandLine], windowsVerbatimArguments: false };
 }
 
+/** A plain command name that is not one of cmd.exe's own commands. */
+const NAME_IN_PATH_RE = /^(?!(?:assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|endlocal|erase|exit|for|ftype|goto|if|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|rmdir|set|setlocal|shift|start|time|title|type|ver|verify|vol)$)[\w-]+(\.cmd|\.bat)?$/i;
+
+/**
+ * `npm.cmd` looks for npm beside itself. When cmd.exe finds it in PATH by a quoted
+ * name, it takes the current folder for its own, and npm doesn't start. So no quotes,
+ * except where cmd.exe would then run its own command, such as its `mkdir`.
+ */
+export function resolveSetupCommandInvocation(cmd: string, args: string[], env: NodeJS.ProcessEnv, platform = process.platform): SpawnInvocation {
+  if (platform !== "win32" || !NAME_IN_PATH_RE.test(cmd)) return resolveCliSpawnInvocation(cmd, args, env, platform);
+  return resolveWindowsCmdLineInvocation([cmd, ...args.map(quoteWindowsCmdArg)].join(" "), env);
+}
+
 /**
  * The env lane setup spawns into: the brain's own env with the user's login
  * shell PATH (and the known CLI dirs) merged in, the same PATH ADE's terminals
@@ -221,9 +273,9 @@ function resolveShellInvocation(commandLine: string, env: NodeJS.ProcessEnv): Sp
  * The host-only keys go too: `ELECTRON_RUN_AS_NODE` left in an install made any
  * Electron binary a package's install script starts run as plain Node.
  */
-function laneSetupProcessEnv(overrides: Record<string, string> = {}): NodeJS.ProcessEnv {
+async function laneSetupProcessEnv(overrides: Record<string, string> = {}): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env, ...overrides };
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({
     env,
     includeInteractiveShell: true,
     preferShellOrder: true,
@@ -258,8 +310,29 @@ export function lowerSetupChildPriority(
   }
 }
 
+// A Linux setup shell can fork its build before the parent gets a chance to
+// call setPriority. nice execs the shell in the same process group, at the
+// intended priority from its first instruction. Never resolve it on the lane PATH.
+function linuxSetupShellNiceAdjustment(): number | null {
+  if (process.platform !== "linux") return null;
+  try {
+    fs.accessSync("/usr/bin/nice", fs.constants.X_OK);
+    return Math.max(0, os.constants.priority.PRIORITY_BELOW_NORMAL - os.getPriority());
+  } catch {
+    // Fall back to the existing best-effort setPriority on minimal hosts.
+    return null;
+  }
+}
+
 export const LANE_ENV_COMMAND_TIMEOUT_MS = 20 * 60_000;
 const SETUP_SCRIPT_TIMEOUT_MS = LANE_ENV_COMMAND_TIMEOUT_MS;
+
+/**
+ * A command whose shell has exited is done when its output closes. A process
+ * it left running (`npm run dev &`) holds that output open for as long as it
+ * lives, so this long without a new line also ends the command.
+ */
+const LEFT_OUTPUT_QUIET_MS = 60_000;
 
 export type LaneEnvInitOptions = {
   /**
@@ -289,6 +362,8 @@ export type LaneEnvInitOptions = {
   /** The lane template the run comes from, carried on its progress for status readers. */
   templateId?: string | null;
   templateName?: string | null;
+  /** Parts of that template that can't be read. They are left out, and a last step names them. */
+  unreadableParts?: string[];
 };
 
 /** A step planned for one init run, with the work it does. */
@@ -303,7 +378,8 @@ type PlannedInitStep = {
   run: (progress: LaneEnvInitProgress, step: LaneEnvInitStep) => Promise<string | null>;
 };
 
-type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
+/** `exitCode` is the command's own (its shell's). `leftRunning`: something it started still held its output open when it ended. */
+type SpawnResult = { exitCode: number; stdout: string; stderr: string; tail: string; leftRunning?: boolean; stoppedBySignal?: boolean; stoppedForMemory?: SetupMemoryStop };
 
 export function createLaneEnvironmentService({
   projectRoot,
@@ -481,7 +557,9 @@ export function createLaneEnvironmentService({
       updateStep(progress, step, { status: "completed", durationMs: Date.now() - startTime });
       return true;
     } catch (err: any) {
-      const message = err?.message ?? String(err);
+      // A part of an old template in a form the step can't use.
+      const message = err instanceof TypeError ? "A part of this template can't be read. Open the template in Settings > Lanes and write it again." : err?.message ?? String(err);
+      if (err instanceof TypeError) logger.warn("lane_env_init.step_unreadable", { laneId: progress.laneId, kind: step.kind, error: err.message });
       updateStep(progress, step, {
         status: "failed",
         error: setupStepError(message, err?.code),
@@ -504,6 +582,7 @@ export function createLaneEnvironmentService({
     label: string,
     run: (onLine: (line: string) => void) => Promise<SpawnResult>,
   ): Promise<SpawnResult> {
+    hotSparePool?.endFreshHandoff(progress.laneId);
     const startedAt = Date.now();
     const timing: LaneEnvInitCommandTiming = { label: commandLabel(label), status: "running", startedAt: new Date(startedAt).toISOString() };
     step.commands = [...(step.commands ?? []), timing];
@@ -511,18 +590,24 @@ export function createLaneEnvironmentService({
       if (step.status === "running") step.detail = line;
     });
     timing.durationMs = Date.now() - startedAt;
-    timing.status = result.exitCode === 0 && !result.stoppedBySignal && !result.stoppedForMemory ? "completed" : "failed";
+    const stopped = result.stoppedBySignal || result.stoppedForMemory || processes.isCleanupRequested(progress.laneId);
+    timing.status = result.exitCode === 0 && !stopped ? "completed" : "failed";
     logger.info("lane_env_init.command_done", {
       laneId: progress.laneId,
       step: step.id ?? step.kind,
       command: timing.label,
       exitCode: result.exitCode,
       durationMs: timing.durationMs,
+      ...(result.leftRunning ? { leftRunning: true } : {}),
     });
     return result;
   }
 
   /**
+   * Runs one command to its end (`watchCommandEnd`): its output closed, or,
+   * once the command itself (its shell) has exited, a quiet minute or
+   * `timeoutMs` in total. A process it leaves running keeps running.
+   *
    * `guardMemory`: a setup or install command that could take a cloud
    * computer's last memory. Never a teardown (it frees memory) or Docker (its
    * containers run under the daemon, outside the command's process group).
@@ -538,7 +623,10 @@ export function createLaneEnvironmentService({
     { guardMemory = false, lowPriority = false, onLine }: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
   ): Promise<SpawnResult> {
     return new Promise((resolve) => {
-      const child = spawn(invocation.command, invocation.args, {
+      const adjustment = lowPriority && invocation.command === "/bin/sh" ? linuxSetupShellNiceAdjustment() : null;
+      const command = adjustment === null ? invocation.command : "/usr/bin/nice";
+      const args = adjustment === null ? invocation.args : ["-n", String(adjustment), invocation.command, ...invocation.args];
+      const child = spawn(command, args, {
         cwd,
         env,
         stdio: ["ignore", "pipe", "pipe"],
@@ -549,8 +637,7 @@ export function createLaneEnvironmentService({
         // otherwise leaves the grandchild holding the output pipe open.
         detached: process.platform !== "win32",
       });
-      if (lowPriority) lowerSetupChildPriority(child.pid);
-      processes.trackChild(child, cwd);
+      if (lowPriority && adjustment === null) lowerSetupChildPriority(child.pid);
       // On a cloud computer, a command that takes the last memory is stopped before the provider restarts the computer.
       const memoryGuard = !guardMemory ? null : watchSetupMemory(child.pid, {
         onError: (error) => logger.warn("lane_env_init.memory_guard_failed", { error: error instanceof Error ? error.message : String(error) }),
@@ -559,86 +646,104 @@ export function createLaneEnvironmentService({
       let stderr = "";
       // Both streams' last 64 KB together, so a reason said past the 10 MB cap is still read.
       let tail = "";
-      let settled = false;
       let timedOut = false;
       const maxBuffer = 10 * 1024 * 1024;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        timedOut = true;
-        signalChildProcessTree(child, "SIGKILL");
-      }, timeoutMs);
-      const append = (current: string, chunk: Buffer): string =>
-        current.length >= maxBuffer
-          ? current
-          : current + chunk.toString("utf8").slice(0, maxBuffer - current.length);
-      const keepTail = (chunk: Buffer) => {
-        tail += chunk.toString("utf8");
-        if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
-      };
-      // The last line said, for a status reader (a field write, no event).
-      const noteLine = (chunk: Buffer) => {
-        if (!onLine) return;
-        const line = lastOutputLine(chunk.toString("utf8"));
-        if (line) onLine(line);
-      };
-      child.stdout?.on("data", (chunk: Buffer) => { stdout = append(stdout, chunk); keepTail(chunk); noteLine(chunk); });
-      child.stderr?.on("data", (chunk: Buffer) => { stderr = append(stderr, chunk); keepTail(chunk); noteLine(chunk); });
-      child.on("error", (error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
+      const settle = (result: SpawnResult) => {
         memoryGuard?.dispose();
-        resolve({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
-      });
-      child.on("close", (code, signal) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const finish = () => {
-          memoryGuard?.dispose();
+        resolve(result);
+      };
+      /** Nothing is waited for or recorded after it. */
+      const stopTracking = () => {
+        clearTimeout(limitTimer);
+        processes.untrackChild(child);
+      };
+      const onEnd = ({ code, signal, leftRunning }: CommandEnd) => {
+        stopTracking();
+        const end = () => {
           const stoppedForMemory = memoryGuard?.stopped() ?? null;
           // Killed by a signal, or a shell that exited 128 + HUP/INT/TERM: and not our timeout's or the memory guard's kill.
           const stoppedBySignal = !timedOut && !stoppedForMemory && (signal != null || code === 129 || code === 130 || code === 143);
-          resolve({
+          settle({
             exitCode: code ?? 1,
             stdout,
             stderr,
             tail: tail.slice(-OUTPUT_TAIL_CHARS),
+            ...(leftRunning ? { leftRunning } : {}),
             ...(stoppedBySignal ? { stoppedBySignal } : {}),
             ...(stoppedForMemory ? { stoppedForMemory } : {}),
           });
         };
         // The guard exits right after its kill; a SIGKILL'd command waits for it to know whether it was the guard's.
-        if (memoryGuard && (signal === "SIGKILL" || code === 137)) void memoryGuard.settled(2_000).then(finish);
-        else finish();
+        if (memoryGuard && (signal === "SIGKILL" || code === 137)) void memoryGuard.settled(2_000).then(end);
+        else end();
+      };
+      const append = (current: string, chunk: Buffer): string =>
+        current.length >= maxBuffer
+          ? current
+          : current + chunk.toString("utf8").slice(0, maxBuffer - current.length);
+      const noteOutput = (chunk: Buffer) => {
+        tail += chunk.toString("utf8");
+        if (tail.length > OUTPUT_TAIL_CHARS * 2) tail = tail.slice(-OUTPUT_TAIL_CHARS);
+        // The last line said, for a status reader (a field write, no event).
+        const line = onLine ? lastOutputLine(chunk.toString("utf8")) : null;
+        if (line) onLine?.(line);
+      };
+      const watch = watchCommandEnd(child, {
+        quietMs: LEFT_OUTPUT_QUIET_MS,
+        onStdout: (chunk) => {
+          stdout = append(stdout, chunk);
+          noteOutput(chunk);
+        },
+        onStderr: (chunk) => {
+          stderr = append(stderr, chunk);
+          noteOutput(chunk);
+        },
+        onError: (error) => {
+          stopTracking();
+          settle({ exitCode: 1, stdout, stderr: error instanceof Error ? error.message : String(error), tail: tail.slice(-OUTPUT_TAIL_CHARS) });
+        },
+        onEnd,
       });
+      const limitTimer = setTimeout(() => {
+        if (watch.stopWaiting()) return;
+        timedOut = true;
+        signalChildProcessTree(child, "SIGKILL");
+      }, timeoutMs);
+      processes.trackChild(child, cwd, () => void watch.stopWaiting());
     });
   }
 
-  function execCommand(
+  async function execCommand(
     command: string[],
     cwd: string,
     timeoutMs = 120_000,
-    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void } = {}
+    options: { guardMemory?: boolean; lowPriority?: boolean; onLine?: (line: string) => void; laneId?: string } = {}
   ): Promise<SpawnResult> {
     const [cmd, ...args] = command;
     if (!cmd) {
-      return Promise.resolve({ exitCode: 1, stdout: "", stderr: "Missing command", tail: "" });
+      return { exitCode: 1, stdout: "", stderr: "Missing command", tail: "" };
     }
-    const env = laneSetupProcessEnv();
-    return runSpawn(resolveCliSpawnInvocation(cmd, args, env), cwd, env, timeoutMs, options);
+    const env = await laneSetupProcessEnv();
+    if (options.laneId && processes.isCleanupRequested(options.laneId)) {
+      return { exitCode: 1, stdout: "", stderr: CANCELLED_FOR_CLEANUP_MESSAGE, tail: CANCELLED_FOR_CLEANUP_MESSAGE };
+    }
+    return runSpawn(resolveSetupCommandInvocation(cmd, args, env), cwd, env, timeoutMs, options);
   }
 
+  /** Returns the sources the project folder doesn't have: skipped, never a reason to stop the setup. */
   async function copyEnvFiles(
     worktreePath: string,
     envFiles: LaneEnvFileConfig[],
     laneVars: Record<string, string>
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     for (const file of envFiles) {
+      if (isDaexSettingsFile(projectRoot, file.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, file.source, logger, "lane_env_init.env_file_source_escape", { source: file.source, projectRoot }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
         logger.warn("lane_env_init.env_file_missing", { source: file.source });
+        missing.push(file.source);
         continue;
       }
 
@@ -661,6 +766,7 @@ export function createLaneEnvironmentService({
       );
       logger.debug("lane_env_init.env_file_copied", { source: file.source, dest: file.dest });
     }
+    return missing;
   }
 
   async function startDocker(
@@ -690,122 +796,8 @@ export function createLaneEnvironmentService({
       args.push(...docker.services);
     }
 
-    return execCommand(["docker", ...args], worktreePath, 300_000);
-  }
-
-  // Any command runs here, like the setup script beside it. Both come only
-  // from this machine's `.ade/local.yaml` (a lane template or the project's
-  // lane config), never from the repo, so an allowlist guarded nothing and
-  // only stopped tools it did not list (uv, pod, mise, make, …).
-  function classifyPureLockfileNodeInstallCommand(
-    command: string[],
-  ): { isPure: boolean; ignoreScripts: boolean } {
-    if (command.length === 0) return { isPure: false, ignoreScripts: false };
-    const bin = path.basename(command[0]!).toLowerCase().replace(/\.(?:cmd|exe|bat)$/i, "");
-    const rawArgs = command.slice(1);
-    const ignoreScripts = rawArgs.includes("--ignore-scripts");
-    const args = rawArgs.filter((a) => a !== "--ignore-scripts");
-    if (bin === "npm" && args.length === 1 && (args[0] === "ci" || args[0] === "install")) {
-      return { isPure: true, ignoreScripts };
-    }
-    if (
-      (bin === "pnpm" || bin === "yarn" || bin === "bun") &&
-      args.length === 2 &&
-      args[0] === "install" &&
-      args[1] === "--frozen-lockfile"
-    ) {
-      return { isPure: true, ignoreScripts };
-    }
-    return { isPure: false, ignoreScripts: false };
-  }
-
-  const INSTALL_LIFECYCLE_SCRIPT_KEYS = ["preinstall", "install", "postinstall", "prepare"] as const;
-
-  function packageJsonHasInstallLifecycleScripts(pkgJsonPath: string): boolean {
-    let parsed: { scripts?: Record<string, unknown>; workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8")) as {
-        scripts?: Record<string, unknown>;
-        workspaces?: unknown;
-      };
-    } catch {
-      // Fail closed: if package.json is missing or unreadable, keep install running.
-      return true;
-    }
-    const scripts = parsed?.scripts;
-    if (scripts && typeof scripts === "object") {
-      for (const key of INSTALL_LIFECYCLE_SCRIPT_KEYS) {
-        const val = scripts[key];
-        if (typeof val === "string" && val.trim().length > 0) return true;
-      }
-    }
-    return false;
-  }
-
-  /**
-   * True if `pkgDir/package.json` (or any workspace package it declares) has
-   * `preinstall` / `install` / `postinstall` / `prepare` lifecycle scripts that
-   * may generate files outside `node_modules`. Fails closed on unreadable JSON
-   * or complex workspace globs so required install-script outputs are never skipped.
-   */
-  function hasInstallLifecycleScripts(pkgDir: string): boolean {
-    const rootPkgPath = path.join(pkgDir, "package.json");
-    if (packageJsonHasInstallLifecycleScripts(rootPkgPath)) return true;
-
-    // pnpm workspaces are declared in pnpm-workspace.yaml rather than
-    // package.json; fail closed so workspace postinstall scripts still run.
-    if (
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yaml")) ||
-      fs.existsSync(path.join(pkgDir, "pnpm-workspace.yml"))
-    ) {
-      return true;
-    }
-
-    let parsed: { workspaces?: unknown };
-    try {
-      parsed = JSON.parse(fs.readFileSync(rootPkgPath, "utf8")) as { workspaces?: unknown };
-    } catch {
-      return true;
-    }
-    const rawWorkspaces = Array.isArray(parsed.workspaces)
-      ? parsed.workspaces
-      : parsed.workspaces &&
-          typeof parsed.workspaces === "object" &&
-          Array.isArray((parsed.workspaces as { packages?: unknown }).packages)
-        ? (parsed.workspaces as { packages: unknown[] }).packages
-        : null;
-    if (!rawWorkspaces || rawWorkspaces.length === 0) return false;
-
-    for (const pattern of rawWorkspaces) {
-      if (typeof pattern !== "string") return true;
-      const trimmed = pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
-      if (!trimmed || trimmed.startsWith("!")) continue;
-      if (trimmed.includes("**") || trimmed.includes("?") || trimmed.includes("[")) {
-        return true;
-      }
-      if (trimmed.endsWith("/*")) {
-        const parentRel = trimmed.slice(0, -2);
-        if (parentRel.includes("*")) return true;
-        const parentDir = path.join(pkgDir, ...parentRel.split("/"));
-        let entries: fs.Dirent[];
-        try {
-          entries = fs.readdirSync(parentDir, { withFileTypes: true });
-        } catch {
-          return true;
-        }
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue;
-          const wsPkg = path.join(parentDir, entry.name, "package.json");
-          if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-        }
-      } else if (trimmed.includes("*")) {
-        return true;
-      } else {
-        const wsPkg = path.join(pkgDir, ...trimmed.split("/"), "package.json");
-        if (fs.existsSync(wsPkg) && packageJsonHasInstallLifecycleScripts(wsPkg)) return true;
-      }
-    }
-    return false;
+    hotSparePool?.endFreshHandoff(laneId);
+    return execCommand(["docker", ...args], worktreePath, 300_000, { laneId });
   }
 
   function seedSnapshotWorktree(worktreePath: string): boolean {
@@ -813,6 +805,10 @@ export function createLaneEnvironmentService({
     return seedWorktreeNodeModulesFromSnapshot(projectRoot, worktreePath, logger);
   }
 
+  // Any command runs here, like the setup script beside it. Both come only
+  // from this machine's `local.yaml` (a lane template or the project's
+  // lane config), never from the repo, so an allowlist guarded nothing and
+  // only stopped tools it did not list (uv, pod, mise, make, …).
   async function installDependencies(
     worktreePath: string,
     deps: LaneDependencyInstallConfig[],
@@ -835,6 +831,11 @@ export function createLaneEnvironmentService({
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
       }
+      // An old template can hold any form here.
+      if (!Array.isArray(dep.command) || !dep.command.every((part) => typeof part === "string") || (dep.cwd != null && typeof dep.cwd !== "string")) {
+        failures.push("An install step can't be read. Open the template in Settings > Lanes and write its install command again.");
+        continue;
+      }
       if (!dep.command[0]?.trim()) {
         failures.push("An install step has no command.");
         continue;
@@ -849,14 +850,19 @@ export function createLaneEnvironmentService({
       }
       const cwd = resolveCheckedPath(worktreePath, dep.cwd ?? ".", logger, "lane_env_init.dependency_cwd_escape", { cwd: dep.cwd ?? ".", worktreePath });
       const installClass = classifyPureLockfileNodeInstallCommand(dep.command);
-      if (
-        hotSparePool &&
-        installClass.isPure &&
-        (installClass.ignoreScripts || !hasInstallLifecycleScripts(cwd))
-      ) {
-        const relCwd = path.relative(worktreePath, cwd).split(path.sep).join("/");
-        const nodeModulesRel = relCwd && relCwd !== "." ? `${relCwd}/node_modules` : "node_modules";
-        if (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, "install")) {
+      if (hotSparePool && mayInstallNodePackages(dep.command)) {
+        const nodeModulesRel = installedDepRoot(dep.cwd);
+        const npmInstall = { ignoreScripts: installClass.ignoreScripts };
+        if (
+          nodeModulesRel &&
+          installClass.isPure &&
+          // Only npm leaves a record that shows what it installed.
+          installClass.manager === "npm" &&
+          (npmInstall.ignoreScripts || !hasInstallLifecycleScripts(cwd)) &&
+          !npmSettingsChangeInstall(cwd, worktreePath, await laneSetupProcessEnv()) &&
+          npmInstallMatchesLockfile(cwd, npmInstall) &&
+          (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, nodeModulesRel, { npmInstall }))
+        ) {
           logger.info("lane_env_init.dependency_reused_from_spare", {
             laneId,
             command: commandLabel(dep.command.join(" ")),
@@ -864,9 +870,20 @@ export function createLaneEnvironmentService({
           });
           continue;
         }
+        // Whatever its flags: an install never starts on a copy it can't be skipped for.
+        const onlyHere = nodeModulesRel && !installMayFillOtherFolders(dep.command, cwd, worktreePath) ? nodeModulesRel : undefined;
+        try {
+          await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, onlyHere);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          logger.warn("lane_env_init.dependency_not_started", { laneId, command: commandLabel(dep.command.join(" ")), error: reason });
+          failures.push(`${commandLabel(dep.command.join(" "))}: not started. ${reason}`);
+          // Nor is any command after it: it would run with those packages.
+          break;
+        }
       }
       const result = await timedCommand(progress, step, dep.command.join(" "), (onLine) =>
-        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine }));
+        execCommand(dep.command, cwd, LANE_ENV_COMMAND_TIMEOUT_MS, { guardMemory: true, lowPriority: true, onLine, laneId }));
       if (processes.isCleanupRequested(laneId)) {
         failures.push(CANCELLED_FOR_CLEANUP_MESSAGE);
         break;
@@ -895,6 +912,7 @@ export function createLaneEnvironmentService({
     mountPoints: LaneMountPointConfig[]
   ): Promise<void> {
     for (const mp of mountPoints) {
+      if (isDaexSettingsFile(path.dirname(adeDir), path.join(adeDir, mp.source))) continue;
       const sourcePath = resolveCheckedPath(adeDir, mp.source, logger, "lane_env_init.mount_source_path_escape", { source: mp.source, adeDir }, { allowMissing: true });
 
       if (!fs.existsSync(sourcePath)) {
@@ -918,23 +936,32 @@ export function createLaneEnvironmentService({
     }
   }
 
+  /** Returns the sources the project folder doesn't have, like `copyEnvFiles`. */
   async function setupCopyPaths(
     worktreePath: string,
     copyPaths: LaneCopyPathConfig[],
     laneId: string,
-  ): Promise<void> {
+  ): Promise<string[]> {
+    const missing: string[] = [];
     const copiedDepRoots: string[] = [];
     for (const cp of copyPaths) {
+      if (isDaexSettingsFile(projectRoot, cp.source)) continue;
       const sourcePath = resolveCheckedPath(projectRoot, cp.source, logger, "lane_env_init.copy_source_path_escape", { source: cp.source, projectRoot }, { allowMissing: true });
       const dest = cp.dest ?? cp.source;
 
-      if (hotSparePool && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
+      // The spare holds a folder from the same place in the project folder.
+      const fromSamePlace = normalizeDepRootRelPath(cp.source) === normalizeDepRootRelPath(dest);
+      if (hotSparePool && fromSamePlace && (await hotSparePool.canReuseClaimedDepRoot(laneId, worktreePath, dest, "copy-paths"))) {
         logger.info("lane_env_init.copy_path_reused_from_spare", { laneId, source: cp.source, dest });
         continue;
       }
+      // Nor is a copy put on top of one that it can't be skipped for.
+      const depRoot = normalizeDepRootRelPath(dest);
+      if (hotSparePool && depRoot) await hotSparePool.dropUnusedInstallCopies(laneId, worktreePath, depRoot);
 
       if (!fs.existsSync(sourcePath)) {
         logger.warn("lane_env_init.copy_path_missing", { source: cp.source });
+        missing.push(cp.source);
         continue;
       }
 
@@ -968,11 +995,12 @@ export function createLaneEnvironmentService({
         });
       });
     }
+    return missing;
   }
 
   /** The env setup commands run in: the lane's variables, and the primary checkout's path when asked for. */
-  function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): NodeJS.ProcessEnv {
-    const env = laneSetupProcessEnv(laneVars);
+  async function setupScriptEnv(resolved: ResolvedSetupScript, laneVars: Record<string, string>): Promise<NodeJS.ProcessEnv> {
+    const env = await laneSetupProcessEnv(laneVars);
     if (resolved.injectPrimaryPath) {
       // The primary lane's root is the project checkout ADE manages lanes from.
       env.PRIMARY_WORKTREE_PATH = projectRoot;
@@ -1036,8 +1064,11 @@ export function createLaneEnvironmentService({
     timeoutMs: number,
   ): Promise<string | null> {
     for (const command of commands) {
+      if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       const result = await timedCommand(progress, step, command.label, (onLine) =>
         runSpawn(command.invocation, worktreePath, env, timeoutMs, { guardMemory: true, lowPriority: true, onLine }));
+      // Also after exit code 0: a teardown ends the wait for what the shell left running.
+      if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
       if (result.stoppedForMemory) {
         logger.warn("lane_env_init.setup_stopped_for_memory", { laneId, command: commandLabel(command.label), ...result.stoppedForMemory });
         return laneSetupOutOfMemoryError(result.stoppedForMemory.totalMb);
@@ -1084,7 +1115,8 @@ export function createLaneEnvironmentService({
     laneVars: Record<string, string>,
     laneId: string,
   ): Promise<string | null> {
-    const env = setupScriptEnv(resolved, laneVars);
+    const env = await setupScriptEnv(resolved, laneVars);
+    if (processes.isCleanupRequested(laneId)) return CANCELLED_FOR_CLEANUP_MESSAGE;
     const commands: SetupInvocation[] = declared.commands.map(
       (line) => ({ label: line, invocation: resolveShellInvocation(line, env) }),
     );
@@ -1240,6 +1272,12 @@ export function createLaneEnvironmentService({
       const laneVars = buildLaneVars(lane, overrides);
       // On a snapshot-born cloud computer, move harvested primary node_modules into the lane worktree before any setup step runs.
       seedSnapshotWorktree(lane.worktreePath);
+      let copiesStuck: string | null = null;
+      try {
+        await hotSparePool?.keepOnlyAskedInstallCopies(lane.id, lane.worktreePath, configuredDepRootsFromProjectConfig({ laneEnvInit: config }));
+      } catch (error) {
+        copiesStuck = error instanceof Error ? error.message : String(error);
+      }
 
       /**
        * The steps to announce and the work each one does, planned together so
@@ -1254,14 +1292,40 @@ export function createLaneEnvironmentService({
       const plan = (entry: Omit<PlannedInitStep, "phase"> & { phase?: LaneSetupStepPhase }) =>
         planned.push({ ...entry, phase: entry.phase ?? "blocking" });
 
-      const envFiles = config.envFiles;
+      if (copiesStuck) {
+        // First, and it fails: no other step may start on top of those packages.
+        const reason = copiesStuck;
+        plan({ id: "spare-packages", kind: "dependencies", label: "Clear unused packages", run: async () => reason });
+      }
+
+      const unreadable = [...(options?.unreadableParts ?? [])];
+      // An entry that can't be copied broke the setup only where its source exists: there it is left out and named.
+      // An environment file is never a folder. A mount with an empty destination is one: it fills the lane's own folder.
+      const copyable = <T extends { source: string; dest: string }>(field: string, root: string, files: T[] | undefined): T[] | undefined => {
+        const kept = files?.filter(({ source, dest }) => {
+          // A source outside the root, or on another host, is never looked at: the copy step refuses it.
+          let from: string;
+          try {
+            from = resolvePathWithinRoot(root, source, { allowMissing: true });
+          } catch {
+            return true;
+          }
+          if (isDaexSettingsFile(projectRoot, path.resolve(root, source)) || !fs.existsSync(from)) return true;
+          const isFolder = fs.statSync(from).isDirectory();
+          return field === "envFiles" ? Boolean(dest) && !isFolder : Boolean(dest) || (dest === "" && isFolder);
+        });
+        if (kept && kept.length < files!.length) unreadable.push(field);
+        return kept;
+      };
+
+      const envFiles = copyable("envFiles", projectRoot, config.envFiles);
       if (envFiles && envFiles.length > 0) {
         plan({
           id: "env-files",
           kind: "env-files",
           label: `Copy ${envFiles.length} env file(s)`,
-          run: async () => {
-            await copyEnvFiles(lane.worktreePath, envFiles, laneVars);
+          run: async (_progress, step) => {
+            noteSkippedFiles(step, await copyEnvFiles(lane.worktreePath, envFiles, laneVars));
             return null;
           },
         });
@@ -1274,6 +1338,7 @@ export function createLaneEnvironmentService({
           label: "Start Docker services",
           run: async () => {
             const result = await startDocker(lane.worktreePath, docker, lane.id);
+            if (processes.isCleanupRequested(lane.id)) return CANCELLED_FOR_CLEANUP_MESSAGE;
             // A pull that fills the disk says so after pages of progress: the whole output is read for it.
             if (result.exitCode === 0) return null;
             return commandFailure(result).text || `exited with code ${result.exitCode}`;
@@ -1292,7 +1357,7 @@ export function createLaneEnvironmentService({
           },
         });
       }
-      const mountPoints = config.mountPoints;
+      const mountPoints = copyable("mountPoints", adeDir, config.mountPoints);
       if (mountPoints && mountPoints.length > 0) {
         plan({
           id: "mount-points",
@@ -1310,8 +1375,8 @@ export function createLaneEnvironmentService({
           id: "copy-paths",
           kind: "copy-paths",
           label: `Copy ${copyPaths.length} path(s)`,
-          run: async () => {
-            await setupCopyPaths(lane.worktreePath, copyPaths, lane.id);
+          run: async (_progress, step) => {
+            noteSkippedFiles(step, await setupCopyPaths(lane.worktreePath, copyPaths, lane.id));
             return null;
           },
         });
@@ -1334,6 +1399,18 @@ export function createLaneEnvironmentService({
             run: (progress, step) => runSetupStep(progress, step, lane.worktreePath, resolvedSetupScript, declared, laneVars, lane.id),
           });
         }
+      }
+
+      unreadable.push(...(resolvedSetupScript?.unreadable ?? []));
+      if (unreadable.length) {
+        // Last, also behind background steps: a failed step ends the run, and what can be read must run.
+        plan({
+          id: "template-unreadable",
+          kind: "setup-script",
+          label: "Check the lane's setup",
+          phase: planned.some((entry) => entry.phase === "background") ? "background" : "blocking",
+          run: async () => `This lane's setup has parts that can't be read, so they were left out: ${[...new Set(unreadable)].join(", ")}. Write them again in ${options?.templateId ? "the template (Settings > Lanes) or " : ""}the project's settings.`,
+        });
       }
 
       const templateLabels = {

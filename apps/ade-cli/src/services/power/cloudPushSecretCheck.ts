@@ -24,6 +24,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runGit } from "../../../../desktop/src/main/services/git/git";
+import { copyGitIndex } from "../../../../desktop/src/main/services/git/privateIndex";
 import { maskSecretValues } from "../../../../desktop/src/main/services/secrets/secretExec";
 
 /** One git read (a few per lane, inside the free's 4 minutes); a read that can't finish keeps the work on the computer, unpushed. */
@@ -44,6 +45,7 @@ const TOKEN_SHAPES: ReadonlyArray<RegExp> = [
   /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/, // OpenAI
   /\bAIza[0-9A-Za-z_-]{35}\b/, // Google
   /\bnpm_[A-Za-z0-9]{36}\b/,
+  /\b(?:crsr|grok)_[A-Za-z0-9]{24,}/, // Cursor
 ];
 
 /** `.env` and `.env.<anything>` but the usual templates, ssh keys, `.netrc`, certificate bundles with their key. */
@@ -131,9 +133,11 @@ export async function checkPushForSecrets(cwd: string, secretValues: readonly st
     const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "ade-push-check-"));
     try {
       const index = path.join(scratch, "index");
-      await fs.copyFile(path.resolve(cwd, indexPath.trim()), index).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== "ENOENT") throw error;
-      });
+      try {
+        copyGitIndex(path.resolve(cwd, indexPath.trim()), index);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
       const env = { GIT_INDEX_FILE: index };
       const staged = await read(["-c", "core.sparseCheckout=false", "add", "-A", "--", "."], env);
       if (typeof staged !== "string") return failed("changes", staged);

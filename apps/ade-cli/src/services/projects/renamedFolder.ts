@@ -13,7 +13,7 @@ import { findMoveInProgress, findMoveInto, listMoveRecords, resolveMovedProjectR
 import { previousProjectRoots } from "./projectMove/movePreviousRoots";
 import { rewriteAdeJsonFiles, rewriteSimulatorMarkers } from "./projectMove/projectMoveEngine";
 import { readProjectFolderStates } from "./projectFolderPresence";
-import { deriveProjectId, ProjectRegistry } from "./projectRegistry";
+import { deriveProjectId, ProjectRegistry, type ProjectRecord, type ProjectRegistrationIntent } from "./projectRegistry";
 
 /**
  * A project folder renamed or moved by hand (Finder, Explorer, `mv`).
@@ -149,6 +149,20 @@ export async function followRenamedProject(folder: string): Promise<ProjectMoveR
 }
 
 /**
+ * Adds a folder that a person or an agent names to the project list. One that
+ * they renamed by hand is no new project: it keeps its registration, and with
+ * it the settings that DAEX has for it.
+ */
+export async function addProjectFolder(
+  registry: ProjectRegistry,
+  folder: string,
+  registration: ProjectRegistrationIntent,
+): Promise<ProjectRecord> {
+  if (!registry.findByRootPath(folder)) await followRenamedProject(folder).catch(() => null);
+  return registry.add(folder, registration);
+}
+
+/**
  * Joins the project row an older DAEX made for a renamed folder with the row
  * the folder had before, so its earlier lanes and chats show again. Nothing is
  * deleted: the emptied row keeps a name that no folder has.
@@ -255,9 +269,17 @@ export async function repairRenamedProject(args: { db: PathRewriteDb; projectRoo
     problems,
   });
   // Reads the whole folder, so the project doesn't wait for it.
-  if (process.platform !== "win32") {
-    void relinkAbsoluteSymlinks({ copyRoot: own, finalRoot: own, oldSpellings }).catch((error: unknown) => {
+  void relinkAbsoluteSymlinks({ copyRoot: own, finalRoot: own, oldSpellings })
+    .then((result) => {
+      if (result.failed.length > 0) {
+        logger?.warn?.("project.renamed_folder_links_failed", {
+          projectRoot: own,
+          failedCount: result.failed.length,
+          error: result.failed[0]!.error,
+        });
+      }
+    })
+    .catch((error: unknown) => {
       logger?.warn?.("project.renamed_folder_links_failed", { projectRoot: own, error: errorText(error) });
     });
-  }
 }

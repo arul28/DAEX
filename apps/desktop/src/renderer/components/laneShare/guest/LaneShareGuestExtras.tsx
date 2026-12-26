@@ -8,6 +8,7 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "../../ui/paneMenuTokens";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { laneShareRightsPreset } from "../laneShareModel";
 import { LANE_SHARE_ROLES, LaneShareAvatar, laneShareRoleGuestHint, laneShareRoleLabel, laneShareRoleOf, type LaneShareRole } from "../laneShareIdentity";
+import { LaneShareRoleChip } from "../laneShareRoleSeg";
 import { laneShareGuestConnection, laneShareGuestProblem } from "./laneShareGuestStore";
 
 /**
@@ -29,12 +30,12 @@ function roleOfEntry(entry: LaneShareReceivedEntry, rights: LaneShareRights | nu
 function canDoLines(rights: LaneShareRights | null, ownerLabel: string): string[] {
   if (!rights) return [];
   const lines: string[] = [];
-  if (rights.see.chats) lines.push("Read the lane's chats as they happen");
-  if (rights.speak.send) lines.push("Send messages to its agents");
-  else if (rights.speak.drafts) lines.push(`Comment and write drafts for ${ownerLabel} to send`);
+  if (rights.see.chats) lines.push("Watch chats live");
+  if (rights.speak.send) lines.push("Run agent turns");
+  else if (rights.speak.drafts) lines.push(`Comment and draft messages for ${ownerLabel}`);
   else if (rights.speak.comment) lines.push("Comment on replies");
-  if (rights.run.startChats) lines.push("Start new chats in the lane");
-  if (rights.see.shells) lines.push("Watch its terminals (read only)");
+  if (rights.run.startChats) lines.push("Start new chats");
+  if (rights.see.shells) lines.push("Watch terminals (read-only)");
   return lines.slice(0, 4);
 }
 
@@ -71,11 +72,12 @@ export function LaneShareGuestWelcome({
   };
   return (
     <section className="ade-ls-welcome" aria-label={`Welcome to ${laneName}`} data-testid="lane-share-guest-welcome">
-      <LaneShareAvatar person={{ name: ownerLabel, seed: (entry.giverLabel ?? ownerLabel).toLowerCase() }} size={32} />
+      <LaneShareAvatar person={{ name: ownerLabel, seed: (entry.giverLabel ?? ownerLabel).toLowerCase() }} size={36} />
       <div className="ade-ls-welcome-body">
         <h2 className="ade-ls-welcome-title">{ownerLabel} shared {laneName} with you</h2>
         <p className="ade-ls-welcome-sub">
-          You have {laneShareRoleLabel(role)} access. The lane runs on {ownerLabel}'s computer; nothing is copied to yours.
+          <LaneShareRoleChip role={role} label={laneShareRoleLabel(role)} />
+          <span>Runs on {ownerLabel}'s computer — nothing is copied locally.</span>
         </p>
         {lines.length ? (
           <ul className="ade-ls-welcome-list">
@@ -143,7 +145,7 @@ export function LaneShareAskForMore({
   if (above.length === 0) return null;
   if (asked) {
     return (
-      <span className="ade-ls-asked-chip" title={`${ownerLabel} sees your request in their Share menu.`} data-testid="lane-share-asked-more">
+      <span className="ade-ls-asked-chip" title={`${ownerLabel} sees your request in Share.`} data-testid="lane-share-asked-more">
         <Hourglass size={12} aria-hidden />
         Asked for {laneShareRoleLabel(asked.role)}
       </span>
@@ -172,7 +174,7 @@ export function LaneShareAskForMore({
         <DropdownMenu.Trigger asChild disabled={busy}>
           <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" title={problem ?? undefined} data-testid="lane-share-ask-more">
             <ArrowUp size={13} />
-            {busy ? "Asking…" : "Ask for more access"}
+            {busy ? "Asking…" : "Ask for more"}
             <CaretDown size={10} weight="bold" aria-hidden />
           </button>
         </DropdownMenu.Trigger>
@@ -206,17 +208,17 @@ export function LaneShareGuestWake({ grantId, ownerLabel }: { grantId: string; o
       switch (answer.outcome) {
         case "woken":
         case "awake":
-          setResult({ text: answer.minutesLeftToday != null ? `Waking it. ${answer.minutesLeftToday} min of guest wake time left today.` : "Waking it. This takes a minute.", tone: "ok" });
+          setResult({ text: answer.minutesLeftToday != null ? `Waking up (${answer.minutesLeftToday}m guest wake left today).` : "Waking up…", tone: "ok" });
           laneShareGuestConnection(grantId)?.reconnect();
           break;
         case "asked":
-          setResult({ text: `Asked ${ownerLabel} to wake it. It connects here when they do.`, tone: null });
+          setResult({ text: `Asked ${ownerLabel} to wake the computer.`, tone: null });
           break;
         case "not_cloud":
-          setResult({ text: `${ownerLabel}'s computer is off. The lane comes back when they open it.`, tone: null });
+          setResult({ text: `${ownerLabel}'s computer is offline.`, tone: null });
           break;
         default:
-          setResult({ text: answer.message || "It can't be woken right now.", tone: "crit" });
+          setResult({ text: answer.message || "Couldn't wake the computer right now.", tone: "crit" });
       }
     } catch (error) {
       setResult({ text: laneShareGuestProblem(error).message, tone: "crit" });

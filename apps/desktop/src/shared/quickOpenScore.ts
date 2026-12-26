@@ -16,7 +16,10 @@ const BROWSE_BASE_SCORE = 100;
  */
 function scoreBrowseDepth(normalizedPath: string): number {
   let depth = 0;
-  for (const ch of normalizedPath) if (ch === "/" || ch === "\\") depth += 1;
+  for (let i = 0; i < normalizedPath.length; i++) {
+    const ch = normalizedPath.charCodeAt(i);
+    if (ch === 47 || ch === 92) depth += 1;
+  }
   return Math.max(1, BROWSE_BASE_SCORE - depth);
 }
 
@@ -57,27 +60,46 @@ export function createQuickOpenScorer(query: string, allowComposerPrefixFallback
   };
 }
 
+// The live index already has lowercase names. Saved snapshots hold just paths.
+type QuickOpenPath = string | { path: string; lowerPath: string };
+
+function compareMatches(a: FilesQuickOpenItem, b: FilesQuickOpenItem): number {
+  return b.score - a.score || a.path.localeCompare(b.path);
+}
+
 /** Files, then folders when asked, ranked best first (equal scores by path). */
 export function rankQuickOpenPaths(args: {
-  files: Iterable<string>;
-  directories?: Iterable<string>;
+  files: Iterable<QuickOpenPath>;
+  directories?: Iterable<QuickOpenPath>;
   query: string;
   limit: number;
   allowComposerPrefixFallback?: boolean;
   includeDirectories?: boolean;
 }): FilesQuickOpenItem[] {
+  const limit = Math.trunc(args.limit);
+  if (!(limit > 0)) return [];
   const scorePath = createQuickOpenScorer(args.query, Boolean(args.allowComposerPrefixFallback));
   const scored: FilesQuickOpenItem[] = [];
-  for (const path of args.files) {
-    const score = scorePath(path.toLowerCase());
-    if (score >= 0) scored.push({ path, score });
-  }
-  if (args.includeDirectories && args.directories) {
-    for (const path of args.directories) {
-      const score = scorePath(path.toLowerCase());
-      if (score >= 0) scored.push({ path, score, isDirectory: true });
+  // Keep a sorted page and at most one more page of contenders. A later
+  // match tying the last retained row loses by the stable input order.
+  let last: FilesQuickOpenItem | undefined;
+  const collect = (paths: Iterable<QuickOpenPath>, isDirectory: boolean) => {
+    for (const entry of paths) {
+      const path = typeof entry === "string" ? entry : entry.path;
+      const score = scorePath(typeof entry === "string" ? entry.toLowerCase() : entry.lowerPath);
+      if (score < 0) continue;
+      if (last && (score < last.score || (score === last.score && path.localeCompare(last.path) >= 0))) continue;
+      scored.push(isDirectory ? { path, score, isDirectory: true } : { path, score });
+      if (scored.length === 2 * limit) {
+        scored.sort(compareMatches);
+        scored.length = limit;
+        last = scored[limit - 1];
+      }
     }
-  }
-  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
-  return scored.slice(0, Math.max(0, args.limit));
+  };
+  collect(args.files, false);
+  if (args.includeDirectories && args.directories) collect(args.directories, true);
+  scored.sort(compareMatches);
+  if (scored.length > limit) scored.length = limit;
+  return scored;
 }

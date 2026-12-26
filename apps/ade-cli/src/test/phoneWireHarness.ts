@@ -51,7 +51,7 @@ export async function startMeasurementSyncHost(args: {
   const layout = resolveAdeLayout(projectRoot);
   const db = await openKvDb(args.dbPath ?? path.join(projectRoot, ".ade", "ade.db"), silentLogger as never);
   const sessionService = createSessionService({ db, logger: silentLogger as never });
-  const projectConfigService = createProjectConfigService({ projectRoot, adeDir: path.join(projectRoot, ".ade"), projectId: args.projectId, db, logger: silentLogger as never });
+  const projectConfigService = createProjectConfigService({ projectRoot, settingsDir: path.join(projectRoot, ".ade"), projectId: args.projectId, db, logger: silentLogger as never });
   const agentChatService = createAgentChatService({
     getAccountUsage: () => null,
     projectRoot,

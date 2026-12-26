@@ -68,6 +68,7 @@ function issueAccessHint(access: GitHubIssueWriteAccess): string {
   }
   return via ? `Edits go through ${via}.` : "Sign in with the GitHub CLI or a token to edit issues.";
 }
+import { isMachineScopePin } from "../../../shared/machineScope";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
 import "./IntegrationsSettings.css";
 import { Banner } from "../ui/notice";
@@ -476,7 +477,10 @@ export function GitHubSection() {
   const tag = (tone: StatusTone, label: string) => (
     <span className="kit-tag" data-tone={tone === "neutral" ? undefined : tone}>{label}</span>
   );
-  const repoName = githubStatus?.repo ? `${githubStatus.repo.owner}/${githubStatus.repo.name}` : null;
+  // With no copy of the project online this reads a computer's sign-in, which
+  // knows no project: the repository is the open project's.
+  const repo = isMachineScopePin(pin) ? issueRepo : githubStatus?.repo ?? null;
+  const repoName = repo ? `${repo.owner}/${repo.name}` : null;
   const readsWith = outage && !activeReadCredential ? "Unknown" : readsWithLabel;
   // While GitHub is down ADE can't resolve which credential would win, so it
   // reports the honest "Unknown" rather than the false-negative "Not connected".
@@ -781,8 +785,8 @@ export function GitHubSection() {
       {repoName ? (
         <IntegrationCard anchor="github-reminders" icon={<Bell size={16} weight="duotone" />} title="Reminders"
           hint={remindersDismissed
-            ? `Setup reminders are dismissed for ${repoName}, across its worktrees.`
-            : `Setup reminders are enabled for ${repoName}. Credential and Git transport failures are reported separately.`}
+            ? "Setup reminders are dismissed across your account."
+            : "Setup reminders are enabled across your account. Credential and Git transport failures are reported separately."}
           actions={(
             <button type="button" className="ade-modern-btn" onClick={() => {
               if (remindersDismissed) resetGithubReminders(repoName, projectRoot);
@@ -917,7 +921,7 @@ export function GitHubSection() {
       {!cliOnly ? (
         <GitHubAppRepoDiagnostics
           appConnected={accountAppUi.connected}
-          activeRepo={githubStatus?.repo ?? null}
+          activeRepo={repo}
           activeRepoProbeFailed={repoProbeFailed}
           fallbackSignIn={(() => {
             const healthy = (source: "gh" | "account_gh" | "pat" | "environment") =>

@@ -65,7 +65,6 @@ struct DuoChatRail: ViewModifier {
   let actions: DuoChatRailActions
   @Environment(\.duoLayout) private var duo
   @Environment(\.duoWorkFamily) private var family
-  @Environment(\.duoRailRetired) private var retired
   /// The column's frame (global), so the title capsule can span the chat's
   /// own top and the pane's header can start at the hinge.
   /// Horizontal extent only, in whole points: a value that moved with the
@@ -144,21 +143,17 @@ struct DuoChatRail: ViewModifier {
     // The pane's controls (the PR's ⋯, a tool's rotate…) arrive as a
     // preference; on the edge bar the header row that shows them is the
     // bar's.
-    if retired {
-      titled
-    } else {
-      #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
-      if #available(iOS 27.1, *) {
-        titled.backgroundPreferenceValue(DuoPaneHeaderActionsKey.self) { paneActions in
-          Color.clear.toolbar { rail27(paneActions: paneActions) }
-        }
-      } else {
-        titled.toolbar { rail26 }
+    #if compiler(>=6.4) && !ADE_IOS_SDK_27_0
+    if #available(iOS 27.1, *) {
+      titled.backgroundPreferenceValue(DuoPaneHeaderActionsKey.self) { paneActions in
+        Color.clear.toolbar { rail27(paneActions: paneActions) }
       }
-      #else
+    } else {
       titled.toolbar { rail26 }
-      #endif
     }
+    #else
+    titled.toolbar { rail26 }
+    #endif
   }
 
   /// On the edge bar, the open pane's header row, laid from the hinge to the
@@ -225,11 +220,7 @@ struct DuoChatRail: ViewModifier {
   @ViewBuilder
   private var closeSlot: some View {
     if paneBesideChat {
-      // Tools already takes the person back to the grid. Reuse the other
-      // slot for the phone, keeping the full frame free of floating buttons.
-      if pane.tab == .simulator || pane.tab == .android {
-        DuoDeviceControlsButton()
-      } else if pane.tab != nil {
+      if pane.tab != nil {
         paneBackToGridButton
       }
       paneCloseButton
@@ -605,24 +596,5 @@ struct DuoChatTitleBlock: View {
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isHeader)
-  }
-}
-
-private struct DuoDeviceControlsButton: View {
-  @ObservedObject private var stage = LiveStage.shared
-
-  var body: some View {
-    Button {
-      ADEHaptics.light()
-      stage.togglePaneControls()
-    } label: {
-      Label("Device controls", systemImage: stage.activeDeviceControlling
-        ? "hand.point.up.left.fill" : "slider.horizontal.3")
-    }
-    .disabled(!stage.supportsPaneControls)
-    .tint(stage.activeDeviceControlling ? ADEColor.warning : stage.paneControlsOpen ? ADEColor.accent : nil)
-    .badge(stage.activeDeviceNeedsAttention ? 1 : 0)
-    .accessibilityLabel(stage.paneControlsOpen ? "Hide device controls" : "Show device controls")
-    .accessibilityIdentifier("Duo.Work.DeviceControls")
   }
 }

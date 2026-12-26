@@ -555,9 +555,8 @@ describe("createAppleStreamRelay forwarding", () => {
       upstreams.at(-1)!.push(new Uint8Array([1])); // complete probe
 
       // Resume, then trigger a lower cap based on the smoothed estimate.
-      // 640 ms have elapsed since T0, leaving 360 ms of probe cooldown.
-      // The helper succeeds without an IDR on the now-idle screen, so the
-      // fallback timer must wait until the exact 1,000 ms cooldown boundary.
+      // The encoder takes the cap without an IDR on the now-idle screen, so
+      // the probe opens after the 100 ms this source gets to send one.
       upstream.push(keyframeRecord); // seq 8
       vi.advanceTimersByTime(20);    // T0 + 20
       ack2(8);
@@ -574,9 +573,9 @@ describe("createAppleStreamRelay forwarding", () => {
       await flushAsync();
       expect(upstreams.length).toBe(probesBeforeNoOp);
       expect(recordedCaps.at(-1)).toBeLessThan(1_500);
-      vi.advanceTimersByTime(359); // T0 + 999 ms: still 1 ms inside cooldown.
+      vi.advanceTimersByTime(99);
       expect(upstreams.length).toBe(probesBeforeNoOp);
-      vi.advanceTimersByTime(1);   // T0 + 1,000 ms: exact cooldown boundary, no frames/ACKs.
+      vi.advanceTimersByTime(1);   // No frames and no ACKs: the timer alone asks.
       expect(upstreams.length).toBe(probesBeforeNoOp + 1);
       rec.relay.dispose();
     } finally {
@@ -1004,8 +1003,8 @@ describe("createAppleStreamRelay forwarding", () => {
       vi.advanceTimersByTime(1);
       expect(upstreams).toHaveLength(3);
 
-      // Probe #2 times out at 3,000 ms without IDR -> Retry #2 after 2,000 ms -> probe #3.
-      vi.advanceTimersByTime(3_000);
+      // Probe #2 times out at 400 ms without IDR -> Retry #2 after 2,000 ms -> probe #3.
+      vi.advanceTimersByTime(400);
       expect(upstreams).toHaveLength(3);
       vi.advanceTimersByTime(1_999);
       expect(upstreams).toHaveLength(3);
@@ -1065,6 +1064,61 @@ describe("createAppleStreamRelay forwarding", () => {
     expect(openSource).toHaveBeenCalledTimes(1);
     expect(openSource).toHaveBeenCalledWith({ laneId: "lane-a" });
     expect(relay.viewerCount("lane-a")).toBe(3);
+  });
+
+  it("never stomps an H.264 viewer with HEVC and disconnects on downgrade failure", async () => {
+    const hevcConfigRecord = record(VIDEO_RECORD_TYPE_CONFIG, new TextEncoder().encode(JSON.stringify({ codec: "hvc1.1.6.L93.B0", width: 1600, height: 1124, annexB: true })));
+    const requestKeyframe = vi.fn(() => true);
+    const { relay, upstream, openSource } = harness({ requestKeyframe });
+    const hevcTicket = relay.issue({ laneId: "lane-a", preferredCodec: "hevc" });
+    await relay.attach(fakeSocket(), { ticket: hevcTicket.ticket, token: hevcTicket.token });
+    upstream.push(hevcConfigRecord);
+    upstream.push(keyframeRecord);
+    expect(relay.resolveRemoteCodec("lane-a", "h264")).toBe("h264");
+    const h264Ticket = relay.issue({ laneId: "lane-a", preferredCodec: "h264" });
+    const h264Socket = fakeSocket();
+    await relay.attach(h264Socket, { ticket: h264Ticket.ticket, token: h264Ticket.token });
+    expect(openSource).toHaveBeenLastCalledWith({ laneId: "lane-a", preferredCodec: "h264" });
+    expect(requestKeyframe).toHaveBeenCalledWith({ laneId: "lane-a" });
+    upstream.push(hevcConfigRecord);
+    upstream.push(keyframeRecord);
+    expect(h264Socket.sent).toEqual([]);
+    upstream.push(configRecord);
+    upstream.push(keyframeRecord);
+    expect(h264Socket.sent).toEqual([configRecord, keyframeRecord]);
+    expect(relay.resolveRemoteCodec("lane-a", "hevc")).toBe("h264");
+    relay.dispose();
+    // Pre-switched H.264 config arriving before attach (via streamTicket) is preserved, not wiped.
+    const pre = harness({ requestKeyframe });
+    const pt1 = pre.relay.issue({ laneId: "lane-c", preferredCodec: "hevc" });
+    await pre.relay.attach(fakeSocket(), { ticket: pt1.ticket, token: pt1.token });
+    pre.upstream.push(hevcConfigRecord);
+    pre.upstream.push(configRecord);
+    const pt2 = pre.relay.issue({ laneId: "lane-c", preferredCodec: "h264" });
+    const ps2 = fakeSocket();
+    await pre.relay.attach(ps2, { ticket: pt2.ticket, token: pt2.token });
+    expect(ps2.sent).toEqual([configRecord]);
+    pre.relay.dispose();
+    // If downgrade fails, incompatible H.264 viewers are closed cleanly while HEVC viewers stay up.
+    const failUpstream = fakeUpstream();
+    const failRelay = createAppleStreamRelay({
+      openSource: vi.fn(async (args: { preferredCodec?: "h264" | "hevc" | null }) => {
+        if (args.preferredCodec === "h264") throw new Error("helper downgrade failed");
+        return { url: "http://127.0.0.1:4100/ios-simulator-video-remote", token: "tok" };
+      }),
+      closeSource: vi.fn(async () => undefined),
+      connect: () => failUpstream,
+      logger: { debug: vi.fn(), warn: vi.fn() },
+    });
+    const t1 = failRelay.issue({ laneId: "lane-b", preferredCodec: "hevc" });
+    const s1 = fakeSocket();
+    await failRelay.attach(s1, { ticket: t1.ticket, token: t1.token });
+    failUpstream.push(hevcConfigRecord);
+    const t2 = failRelay.issue({ laneId: "lane-b", preferredCodec: "h264" });
+    const s2 = fakeSocket();
+    await failRelay.attach(s2, { ticket: t2.ticket, token: t2.token });
+    expect([s2.sent, s2.closeCode, s1.closeCode]).toEqual([[], 1012, null]);
+    failRelay.dispose();
   });
 
   it("stops forwarding on hidden and resumes on visible", async () => {
@@ -1171,19 +1225,269 @@ describe("createAppleStreamRelay posture", () => {
     expect(thirdSocket.sent.map((data) => typeof data === "string")).toEqual([false]);
   });
 
-  it("starts the capture when the pose read never answers", async () => {
-    vi.useFakeTimers();
+  it("sends the first frame before the pose is read, and the pose as soon as it is", async () => {
+    let answer!: () => void;
+    const readPosture = vi.fn(() => new Promise<void>((resolve) => { answer = resolve; }));
+    const { relay, upstream } = harness({
+      readPosture: () => readPosture().then(() => relay.notePosture("lane-a", openDuo)),
+    });
+    const ticket = relay.issue({ laneId: "lane-a" });
+    const socket = fakeSocket();
+    await relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+    upstream.push(configRecord);
+    upstream.push(keyframeRecord);
+    expect(socket.sent).toHaveLength(2);
+
+    answer();
+    await vi.waitFor(() => expect(socket.sent).toHaveLength(3));
+    expect(JSON.parse(String(socket.sent[2]))).toMatchObject({ t: "posture", screen: "inner" });
+  });
+});
+
+describe("createAppleStreamRelay keyframe command", () => {
+  it("asks for a keyframe itself after it lowers the cap, asks again after 400 ms, and limits a viewer that asks", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
-      const readPosture = vi.fn(() => new Promise<void>(() => {}));
-      const { relay } = harness({ readPosture });
+      const requestKeyframe = vi.fn(() => ({ applied: true }));
+      const applyBitrateCap = vi.fn();
+      const { relay, upstream } = harness({
+        now: () => Date.now(),
+        bitrateCapKbps: () => 8_000,
+        applyBitrateCap,
+        requestKeyframe,
+      });
       const ticket = relay.issue({ laneId: "lane-a" });
       const socket = fakeSocket();
-      const attached = relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
-      // Well past the relay's wait: the point is that a read that never
-      // answers cannot hold the first frame for good.
-      await vi.advanceTimersByTimeAsync(1_000);
-      await expect(attached).resolves.toBe(true);
-      expect(readPosture).toHaveBeenCalledWith({ laneId: "lane-a" });
+      await relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+      const say = (message: unknown) => socket.emit("message", JSON.stringify(message), false);
+
+      upstream.push(configRecord);
+      upstream.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      say({ t: "ack", n: 2 });
+      vi.advanceTimersByTime(1_000);
+
+      // 30 KB takes 600 ms to cross: past 120 ms the deltas stop.
+      upstream.push(deltaRecord);
+      upstream.push(record(VIDEO_RECORD_TYPE_ACCESS_UNIT, new Uint8Array(30_000)));
+      vi.advanceTimersByTime(20);
+      say({ t: "ack", n: 3 });
+      vi.advanceTimersByTime(150);
+      const sentBefore = socket.sent.length;
+      upstream.push(deltaRecord);
+      expect(socket.sent).toHaveLength(sentBefore);
+      vi.advanceTimersByTime(430);
+      say({ t: "ack", n: 4 });
+      await vi.advanceTimersByTimeAsync(0);
+      // The measured rate lowered the cap, and the keyframe did not wait on that.
+      expect(applyBitrateCap).toHaveBeenLastCalledWith(expect.objectContaining({ laneId: "lane-a" }));
+      expect(requestKeyframe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(399);
+      expect(requestKeyframe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requestKeyframe).toHaveBeenCalledTimes(2);
+      upstream.push(keyframeRecord);
+      vi.advanceTimersByTime(20);
+      say({ t: "ack", n: 5 });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(requestKeyframe).toHaveBeenCalledTimes(2);
+
+      // The viewer's decoder lost the picture. The deltas still go out.
+      requestKeyframe.mockClear();
+      for (let ask = 0; ask < 5; ask += 1) say({ t: "keyframe" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestKeyframe).toHaveBeenCalledTimes(1);
+      const sentWhileAsking = socket.sent.length;
+      upstream.push(deltaRecord);
+      expect(socket.sent).toHaveLength(sentWhileAsking + 1);
+      upstream.push(keyframeRecord);
+      await vi.advanceTimersByTimeAsync(249);
+      say({ t: "keyframe" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestKeyframe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      say({ t: "keyframe" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requestKeyframe).toHaveBeenCalledTimes(2);
+      relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("createAppleStreamRelay live input", () => {
+  /** A relay with one attached viewer. The device calls it makes are in `device`. */
+  async function liveHarness() {
+    const device: unknown[][] = [];
+    const lane = { udid: "device-a", owner: null as string | null };
+    const h = harness({
+      now: () => Date.now(),
+      liveInputAllowed: ({ deviceUdid, chatSessionId }) =>
+        deviceUdid === lane.udid && (lane.owner === null || lane.owner === chatSessionId),
+      onLiveTouch: ({ deviceUdid, p, s }) => { device.push([p, deviceUdid, s]); },
+      onLiveTouchDisconnect: ({ deviceUdid }) => { device.push(["lift", deviceUdid]); },
+      onLiveHinge: ({ deviceUdid, angle }) => { device.push(["hinge", deviceUdid, angle]); },
+    });
+    const ticket = h.relay.issue({ laneId: "lane-a", peerId: "phone" });
+    const socket = fakeSocket();
+    await h.relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+    const who = { viewerId: ticket.viewerId, laneId: "lane-a", peerId: "phone" };
+    return {
+      ...h,
+      device,
+      lane,
+      who,
+      socket,
+      say: (message: unknown) => socket.emit("message", JSON.stringify(message), false),
+      grant: () => h.relay.grantControl({ ...who, deviceUdid: "device-a" }),
+    };
+  }
+  const begin = { t: "touch", g: 1, p: "begin", s: [[0, 0.5, 0.5]] };
+
+  it.each<[string, (h: Awaited<ReturnType<typeof liveHarness>>) => void]>([
+    ["the socket closes", (h) => h.socket.emit("close")],
+    ["the viewer hides", (h) => h.say({ t: "hidden" })],
+    ["the grant is revoked", (h) => { h.relay.revokeControl(h.who); }],
+    ["the grant runs out", () => { vi.advanceTimersByTime(30_000); }],
+    ["another chat claims the device", (h) => {
+      h.lane.owner = "agent-chat";
+      h.say({ t: "touch", g: 1, p: "move", s: [[8, 0.6, 0.6]] });
+    }],
+    ["the lane gets another device", (h) => {
+      h.lane.udid = "device-b";
+      h.say({ t: "touch", g: 1, p: "move", s: [[8, 0.6, 0.6]] });
+    }],
+    ["the relay stops", (h) => h.relay.dispose()],
+  ])("lifts a held finger, on the device that holds it, when %s", async (_when, stop) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const h = await liveHarness();
+      expect(h.grant()).toEqual({ ok: true, expiresInMs: 30_000 });
+      h.say(begin);
+      expect(h.device).toEqual([["begin", "device-a", [[0, 0.5, 0.5]]]]);
+      stop(h);
+      expect(h.device.slice(1)).toEqual([["lift", "device-a"]]);
+      // And nothing goes on from there: no move or new finger, no late end.
+      h.say({ t: "touch", g: 1, p: "end", s: [[8, 0.6, 0.6]] });
+      h.say({ ...begin, g: 2 });
+      expect(h.device.filter(([kind]) => kind === "end" || kind === "move")).toEqual([]);
+      h.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops a message that is too large, malformed or out of range, and still lets a finger up", async () => {
+    const h = await liveHarness();
+    h.grant();
+    for (const message of [
+      { ...begin, pad: "x".repeat(2_048) },
+      { ...begin, s: Array.from({ length: 17 }, () => [0, 0.5, 0.5]) },
+      { ...begin, s: [] },
+      { ...begin, s: [[0, 1.01, 0.5]] },
+      { ...begin, s: [[0, "0.5", 0.5]] },
+      { ...begin, s: [[0, 0.5]] },
+      { ...begin, s: [[-1, 0.5, 0.5]] },
+      { ...begin, g: 1.5 },
+      { ...begin, p: "hover" },
+      { ...begin, scr: "1" },
+      { t: "hinge", a: 181 },
+      { t: "hinge", a: "90" },
+      { t: "hinge", pose: "origami" },
+      { t: "hinge", o: "sideways" },
+      null,
+      [],
+    ]) h.say(message);
+    expect(h.device).toEqual([]);
+
+    h.say(begin);
+    h.say({ t: "touch", g: 1, p: "end", s: "gone" });
+    expect(h.device.map(([kind]) => kind)).toEqual(["begin", "end"]);
+    expect(h.device[1]).toEqual(["end", "device-a", []]);
+    h.relay.dispose();
+  });
+
+  it("keeps begin, each point and end in order when moves come in a burst, and only the newest hinge", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const h = await liveHarness();
+      h.grant();
+      h.say(begin);
+      for (const [ms, x] of [[8, 0.1], [16, 0.2], [24, 0.3]]) h.say({ t: "touch", g: 1, p: "move", s: [[ms, x, 0.5]] });
+      h.say({ t: "touch", g: 1, p: "end", s: [[32, 0.4, 0.5]] });
+      expect(h.device).toEqual([
+        ["begin", "device-a", [[0, 0.5, 0.5]]],
+        ["move", "device-a", [[8, 0.1, 0.5], [16, 0.2, 0.5], [24, 0.3, 0.5]]],
+        ["end", "device-a", [[32, 0.4, 0.5]]],
+      ]);
+
+      h.device.length = 0;
+      for (const a of [10, 20, 30, 40]) h.say({ t: "hinge", a });
+      expect(h.device).toEqual([["hinge", "device-a", 10]]);
+      vi.advanceTimersByTime(17);
+      expect(h.device).toEqual([["hinge", "device-a", 10], ["hinge", "device-a", 40]]);
+      // One that still waits when the grant ends does not go out.
+      h.say({ t: "hinge", a: 50 });
+      h.relay.revokeControl(h.who);
+      vi.advanceTimersByTime(100);
+      expect(h.device).toHaveLength(2);
+      h.relay.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("createAppleStreamRelayForService encoders", () => {
+  function service(profile: "local" | "remote" | null, running = false) {
+    const stopStream = vi.fn(async () => {});
+    const liftStreamBitrateCap = vi.fn(async () => {});
+    const relay = createAppleStreamRelayForService({
+      remoteBitrateKbpsCap: () => 8_000,
+      connect: () => fakeUpstream(),
+      service: {
+        getStreamStatus: () => ({ running }),
+        startStream: async () => ({
+          ...(profile ? { profile } : {}),
+          transport: { url: "http://127.0.0.1:52341/stream", token: "helper-token" },
+        }),
+        stopStream,
+        liftStreamBitrateCap,
+      },
+    });
+    return { relay, stopStream, liftStreamBitrateCap };
+  }
+
+  it.each([
+    // The Mac's own view runs, and the phone has its own encoder beside it.
+    { profile: "remote", running: true, stops: "remote", lifts: 0 },
+    { profile: "remote", running: false, stops: "remote", lifts: 0 },
+    // A helper with no profiles: the shared one, which the relay brought up or joined.
+    { profile: null, running: false, stops: "local", lifts: 0 },
+    { profile: null, running: true, stops: null, lifts: 1 },
+  ] as const)("stops the $stops encoder when the last viewer leaves (profile $profile, running $running)", async ({ profile, running, stops, lifts }) => {
+    const { relay, stopStream, liftStreamBitrateCap } = service(profile, running);
+    const ticket = relay.issue({ laneId: "lane-a" });
+    const socket = fakeSocket();
+    await relay.attach(socket, { ticket: ticket.ticket, token: ticket.token });
+    socket.emit("close");
+    await vi.waitFor(() => expect(stopStream.mock.calls.length + liftStreamBitrateCap.mock.calls.length).toBe(1));
+    expect(stopStream.mock.calls).toEqual(stops ? [[{ laneId: "lane-a", profile: stops }]] : []);
+    expect(liftStreamBitrateCap).toHaveBeenCalledTimes(lifts);
+    relay.dispose();
+  });
+
+  it("stops the encoder a ticket brought up when nobody uses the ticket", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const { relay, stopStream } = service(null, true);
+      relay.issue({ laneId: "lane-a", startedProfile: "local" });
+      await vi.advanceTimersByTimeAsync(APPLE_STREAM_TICKET_TTL_MS - 1);
+      expect(stopStream).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stopStream.mock.calls).toEqual([[{ laneId: "lane-a", profile: "local" }]]);
+      relay.dispose();
     } finally {
       vi.useRealTimers();
     }

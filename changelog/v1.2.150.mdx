@@ -1,0 +1,44 @@
+---
+title: "v1.2.150"
+description: "Release notes for DAEX v1.2.150, December 21, 2026"
+---
+
+DAEX 1.2.150 adds global Cmd K search across projects and windows, Streamer mode for demos, a unified Providers page across all your computers, a native Windows daex.exe launcher, big speedups across desktop, brain, web and iPhone, and key iPhone crash fixes.
+
+## New
+
+- Press Cmd K (Ctrl K on Windows and Linux) to search across all your DAEX projects and windows (#3584).
+- Turn on Streamer mode in Settings > Appearance to mask account details, home folders and pairing codes while sharing your screen (#3581).
+- Manage every coding agent across all your computers from one Settings > Providers page with per-computer details (#3601).
+- Paste any GitHub pull request link into PR search to open it directly, even when the PR is not linked to a lane (#3575, #3585).
+- In the web app, attach files up to 50 MiB, inspect tools, use managed voice, record DAEX Cloud iPhone video and set up Cloud Android (#3587, #3593).
+- Pick a default simulator model per project on the Apple plan card and in Settings (#3608).
+- DAEX Free Models are now available in the UK and Australia in addition to the US and Canada (#3557, #3577).
+
+## Improved
+
+- Cut CPU, SQLite, IPC, sidebar and streaming overhead across desktop, the brain, sync relay, web and iPhone (#3570, #3571, #3572, #3573, #3595).
+- Speed up diffs, search and usage scans while keeping selected files intact, and retry interrupted file saves without overwriting newer edits (#3564, #3569).
+- Share machine settings across your computers and link DAEX Cloud approvals cleanly (#3593).
+- Record browser sessions and render scenes with a native ffmpeg engine and sandboxed scene previewer (#3591).
+- Keep the focused chat in place when switching views and move DAEX Cloud sends to Working immediately (#3594).
+- Rewrite the user docs into short, task-based pages with fresh screenshots (#3556).
+- Support percentage rollouts for fast layers on the stable track (#3568).
+
+## Fixed
+
+- Eliminated brain freezes, auto-update Sentry noise, CLI and clipboard attachment drops, and CSV viewer hangs (#3576, #3586, #3602).
+- Fixed Scout tool delivery across providers, Antigravity Scout tools, slash-command attachment drops and private child replies (#3574, #3580, #3596).
+- Fixed cross-provider account switching, expiring GitHub CLI tokens and battery-safe Keep Awake (#3559, #3566, #3580).
+- Fixed Mac paste caret placement, PR Watch duplicate wakes and DAEX Cloud disk growth, lockouts and wake races (#3577, #3582, #3583, #3592, #3599, #3605).
+- Hardened browser, iOS, Android and desktop computer-use drivers, Apple device holds and stream notices, and CLI chat cleanup and error reporting (#3578, #3579, #3597, #3598, #3600, #3606, #3607, #3608).
+
+## iOS
+
+- Fixed a main-thread stack crash when opening a chat on iPhone and let phones restored from a backup connect cleanly (#3610).
+- Stopped session replay in the background to prevent SwiftUI crashes, and eliminated floating menu drag lag and extra stream re-renders (#3603, #3607).
+- Cut MainActor stalls, SQLite churn and SwiftUI cascades under load, and upgraded Stream it here and install-link cards (#3567, #3573).
+
+## Windows
+
+- Install a native Windows daex.exe launcher for Terminal (#3565).

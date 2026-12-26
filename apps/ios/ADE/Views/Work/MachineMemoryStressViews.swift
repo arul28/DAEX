@@ -220,10 +220,9 @@ struct MachineMemoryHogList: View {
       }
     }
     .task(id: fleetKey) { await load() }
-    .confirmationDialog(
+    .alert(
       confirmClose.map { "Close \($0.displayName)?" } ?? "",
       isPresented: Binding(get: { confirmClose != nil }, set: { if !$0 { confirmClose = nil } }),
-      titleVisibility: .visible,
       presenting: confirmClose
     ) { group in
       Button("Close", role: .destructive) { Task { await stop(group, force: false) } }
@@ -231,10 +230,9 @@ struct MachineMemoryHogList: View {
     } message: { group in
       Text("\(group.displayName) on \(machineLabel) (\(group.processCountText), about \(machineMemoryBytes(group.shownBytes))) is asked to quit. Unsaved work in \(group.displayName) may be lost.")
     }
-    .confirmationDialog(
+    .alert(
       confirmForce.map { "\($0.group.displayName) is still running" } ?? "",
       isPresented: Binding(get: { confirmForce != nil }, set: { if !$0 { confirmForce = nil } }),
-      titleVisibility: .visible,
       presenting: confirmForce
     ) { ask in
       Button("Force close", role: .destructive) { Task { await stop(ask.group, force: true) } }

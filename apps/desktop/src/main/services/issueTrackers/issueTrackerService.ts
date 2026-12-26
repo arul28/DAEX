@@ -223,7 +223,7 @@ export function createIssueTrackerService(args: IssueTrackerServiceArgs): IssueT
     const adapter = adapters.get(kind);
     if (!adapter) throw new IssueTrackerError(kind, "resolve", "not-connected", `${kind} is not available on this machine.`);
     for (const capability of capabilities) requireCapability(adapter, capability, operation);
-    if (!(await isConnected(kind))) throw new IssueTrackerError(kind, "resolve", "not-connected", `${kind} is not connected on this machine.`);
+    if (!(await isConnected(kind))) throw new IssueTrackerError(kind, "resolve", "not-connected", `${kind} is not connected.`);
     return adapter;
   };
 
@@ -245,19 +245,19 @@ export function createIssueTrackerService(args: IssueTrackerServiceArgs): IssueT
     },
     async getViewer({ tracker }) {
       const adapter = adapters.get(tracker);
-      if (!adapter || !(await isConnected(tracker))) throw new IssueTrackerError(tracker, "getViewer", "not-connected", `${tracker} is not connected on this machine.`);
+      if (!adapter || !(await isConnected(tracker))) throw new IssueTrackerError(tracker, "getViewer", "not-connected", `${tracker} is not connected.`);
       return await withIssueTrackerError(tracker, "getViewer", () => adapter.getViewer());
     },
     async list(input: IssueListArgs = {}) {
       const limit = Math.min(100, Math.max(1, Math.floor(input.limit ?? 25)));
       if (input.tracker) {
         const adapter = adapters.get(input.tracker);
-        if (!adapter || !(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "list", "not-connected", `${input.tracker} is not connected on this machine.`);
+        if (!adapter || !(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "list", "not-connected", `${input.tracker} is not connected.`);
         return await withIssueTrackerError(input.tracker, "list", () => adapter.listIssues({ ...input, limit }));
       }
       const connected = await Promise.all([...adapters.values()].map(async (adapter) => ({ adapter, connected: await isConnected(adapter.kind) })));
       const active = connected.filter((entry) => entry.connected);
-      if (!active.length) throw new IssueTrackerError("linear", "list", "not-connected", "No issue tracker is connected on this machine.");
+      if (!active.length) throw new IssueTrackerError("linear", "list", "not-connected", "No issue tracker is connected.");
       const settled = await Promise.allSettled(active.map(async ({ adapter }) => await withIssueTrackerError(adapter.kind, "list", () => adapter.listIssues({ ...input, cursor: null, limit }))));
       // A signed-in tracker with nothing set up for this project (GitHub with
       // no repository) is left out of an unscoped list; any other failure fails it.
@@ -310,7 +310,7 @@ export function createIssueTrackerService(args: IssueTrackerServiceArgs): IssueT
       if (input.labels?.length) requireCapability(adapter, "labels", "create");
       if (input.assignees?.length) requireCapability(adapter, "assignees", "create");
       if (input.state) requireCapability(adapter, "states", "create");
-      if (!(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "create", "not-connected", `${input.tracker} is not connected on this machine.`);
+      if (!(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "create", "not-connected", `${input.tracker} is not connected.`);
       return await withIssueTrackerError(input.tracker, "create", async () => {
         const created = await adapter.create(input);
         if (!input.state) return created;
@@ -329,7 +329,7 @@ export function createIssueTrackerService(args: IssueTrackerServiceArgs): IssueT
         adapter = adapters.get(input.tracker);
         if (!adapter) throw new IssueTrackerError(input.tracker, "listStates", "not-connected", `${input.tracker} is not available on this machine.`);
         requireCapability(adapter, "states", "listStates");
-        if (!(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "listStates", "not-connected", `${input.tracker} is not connected on this machine.`);
+        if (!(await isConnected(input.tracker))) throw new IssueTrackerError(input.tracker, "listStates", "not-connected", `${input.tracker} is not connected.`);
       } else {
         throw new IssueTrackerError("linear", "listStates", "invalid", "Pass a tracker or issue reference.");
       }

@@ -10,13 +10,13 @@ import type { AttentionAction, AttentionItem } from "../../../shared/types";
 import { relativeWhen } from "../../lib/format";
 import { ProviderLogo } from "../shared/ProviderLogos";
 import { cn } from "../ui/cn";
-import { activityCardPreview } from "./ActivityCard";
 import { activityBoardColumn } from "../../../shared/attention/activityBoardColumn";
 import { ActivityColumnMark } from "./ActivityColumnMark";
 import { Banner } from "../ui/notice";
 import { BRAND } from "../../../shared/brand";
 import { isDeletedCloudComputer, useDeletedCloudComputers } from "./useDeletedCloudComputers";
 import {
+  activityCardPreview,
   activityItemFailed,
   activityRowStatus,
   activityStateElapsed,

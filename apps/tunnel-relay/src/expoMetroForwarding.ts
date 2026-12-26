@@ -1,10 +1,10 @@
 import {
-  constantTimeEqual,
   EXPO_TUNNEL_TOKEN_PATTERN,
   generateConnectionId,
   logTunnel,
   readBytesCapped,
 } from "./relayShared";
+import { constantTimeEqual } from "../../worker-common/src/crypto";
 
 /**
  * Ephemeral HTTPS/WSS Metro preview proxy on a machine Durable Object.

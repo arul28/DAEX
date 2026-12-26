@@ -90,6 +90,7 @@ export function laneBulkArchiveSkipReason(lane: ProjectLaneHealth, risk: LaneRec
   const blocked = risk.blockedReasons.find((reason) => reason.disposition === "blocked");
   if (blocked) return blocked.message;
   for (const reason of risk.blockedReasons) {
+    if (reason.code === "ignored_files") return "Review ignored files in this lane before reclaiming.";
     if (reason.code === "dirty_worktree" || reason.code === "active_work") return reason.message;
   }
   const savedByMergedPr = lane.pr?.state === "merged" && lane.unpushedCommits === 0;

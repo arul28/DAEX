@@ -3,10 +3,12 @@ import { MagnifyingGlass } from "@phosphor-icons/react";
 
 import { COLORS, SANS_FONT, fgTint } from "../../lanes/laneDesignTokens";
 import { isImeComposing } from "../../../lib/imeComposition";
+import { pastedPrTarget, type PrRouteSelectionTarget } from "../prsRouteState";
 
 export type GitHubPrSearchInputProps = {
   value: string;
   onChange: (value: string) => void;
+  onOpenPr?: (target: PrRouteSelectionTarget) => void;
   /** Enter, outside IME composition (reads a last `label:x` still being typed). */
   onSubmit?: () => void;
   placeholder?: string;
@@ -15,6 +17,7 @@ export type GitHubPrSearchInputProps = {
 export const GitHubPrSearchInput = memo(function GitHubPrSearchInput({
   value,
   onChange,
+  onOpenPr,
   onSubmit,
   placeholder = "Search pull requests",
 }: GitHubPrSearchInputProps) {
@@ -38,6 +41,14 @@ export const GitHubPrSearchInput = memo(function GitHubPrSearchInput({
         type="text"
         value={value}
         onChange={(event) => onChange(event.target.value)}
+        onPaste={(event) => {
+          const input = event.currentTarget;
+          if (!onOpenPr || input.selectionStart !== 0 || input.selectionEnd !== input.value.length) return;
+          const target = pastedPrTarget(event.clipboardData.getData("text/plain"));
+          if (!target) return;
+          event.preventDefault();
+          onOpenPr(target);
+        }}
         onKeyDown={(event) => {
           if (event.key === "Enter" && onSubmit && !isImeComposing(event)) {
             event.preventDefault();

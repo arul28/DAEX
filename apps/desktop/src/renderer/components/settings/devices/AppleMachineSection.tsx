@@ -1,22 +1,24 @@
 import React from "react";
-import { AppleLogo, Cloud, DeviceMobileCamera } from "@phosphor-icons/react";
+import { AppleLogo, Cloud } from "@phosphor-icons/react";
 import { isMacRuntimeTarget } from "../../../lib/platform";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { adeCloudEnabled } from "../../../state/cloudAccess";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
+import { isStandaloneSettings } from "../settingsManifest";
 import { useMachineFacts, type MachineFacts } from "../machines/machineFacts";
 import { useSettingsMachines } from "../machines/settingsMachinesContext";
-import { ModernSection } from "../primitives";
+import { SettingsLead } from "../primitives";
+import { SkyWindow } from "../art/SettingsSky";
+import { AppleDevState } from "../art/DevToolsArt";
 import { AppleToolsSection } from "./AppleToolsSection";
-import { ListSkeleton } from "./devToolsList";
 import { useDevToolsStorage } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
 
 /**
- * The machine half of Settings › Apple devices, for the machine picked in the
- * page title (`?machine=`). A Mac shows its Xcode, simulators, runtimes and
+ * The machine half of Settings › iPhone simulators, for the machine picked in
+ * the page title (`?machine=`). A Mac shows its Xcode, simulators, runtimes and
  * build data. Any other machine says the simulator needs a Mac and offers the
- * ADE Cloud iPhone and the person's own Macs instead, so a Windows laptop
+ * DAEX Cloud iPhone and the person's own Macs instead, so a Windows laptop
  * never meets an empty page or an error.
  */
 
@@ -35,8 +37,6 @@ function machineKind(isThisMachine: boolean, fact: MachineFacts | undefined): Ma
   return fact.platform === "mac" ? "mac" : "other";
 }
 
-const SECTION_TITLE = "Xcode and simulators";
-
 export function AppleMachineSection() {
   const scope = useSettingsMachineScope();
   const { machines, machineNames, openMachine, openTab } = useSettingsMachines();
@@ -48,7 +48,7 @@ export function AppleMachineSection() {
     .filter((entry) => entry.machineId !== scope.machineId && entry.online && entry.hasRepo && facts.get(entry.machineId)?.platform === "mac")
     .map((entry) => ({ id: entry.machineId, name: machineNames.get(entry.machineId) ?? entry.machineName }));
   const needsMac = (
-    <NeedsMacCard
+    <NeedsMacLead
       machineName={scope.isThisMachine ? "This computer" : scope.machineName}
       macs={macs}
       onPickMac={(id) => openMachine(id, "apple")}
@@ -58,13 +58,27 @@ export function AppleMachineSection() {
 
   if (kind === "other") return needsMac;
   if (!scope.target) {
-    const why = machine && !machine.online
-      ? `${scope.machineName} is offline. Its simulators show here when it is back.`
-      : `${scope.machineName} has no copy of this project, so its simulators can't be read from here.`;
+    const offline = Boolean(machine && !machine.online);
+    const standalone = !offline && isStandaloneSettings();
+    const fact = offline
+      ? `${scope.machineName} is offline`
+      : standalone
+        ? "Open a project to manage simulators"
+        : `${scope.machineName} has no copy of this project`;
+    const sub = offline
+      ? "Its simulators show here when it is back."
+      : standalone
+        ? "Xcode, simulators, runtimes and build data are managed once a project is open."
+        : "Its simulators can't be read from here without a copy of this project.";
     return (
-      <ModernSection group="Apple Development" anchor="apple-xcode" title={SECTION_TITLE}>
-        <div className="ade-dev-empty">{why}</div>
-      </ModernSection>
+      <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+        <SettingsLead
+          tone="slate"
+          window={<SkyWindow at="26% 42%"><AppleDevState state="dim" kind="device" /></SkyWindow>}
+          fact={fact}
+          sub={sub}
+        />
+      </div>
     );
   }
   return (
@@ -85,16 +99,21 @@ function AppleMachineTools({ machineName, confirmMac, needsMac }: { machineName:
     if (answer?.supported === false) return <>{needsMac}</>;
     if (!answer && !storage.buildData.error) {
       return (
-        <ModernSection group="Apple Development" anchor="apple-xcode" title={SECTION_TITLE}>
-          <ListSkeleton rows={2} />
-        </ModernSection>
+        <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+          <SettingsLead
+            tone="slate"
+            window={<SkyWindow at="26% 42%"><AppleDevState state="loading" kind="device" /></SkyWindow>}
+            fact="Checking Xcode…"
+            sub={`Reading simulator tools on ${machineName}…`}
+          />
+        </div>
       );
     }
   }
   return <AppleToolsSection storage={storage} pin={scope.pin} machineName={machineName} />;
 }
 
-function NeedsMacCard({
+function NeedsMacLead({
   machineName,
   macs,
   onPickMac,
@@ -108,33 +127,38 @@ function NeedsMacCard({
   const offer = onOpenCloud
     ? `Use the ${BRAND.CLOUD_NAME} iPhone from any computer${macs.length ? ", or one of your Macs" : ""}.`
     : macs.length ? "Use one of your Macs." : `Open ${BRAND.NAME} on a Mac to use one.`;
+  const hasActions = Boolean(onOpenCloud || macs.length);
   return (
-    <ModernSection group="Apple Development" anchor="apple-xcode" title={SECTION_TITLE}>
-      <div className="ade-dev-card ade-dev-needsmac">
-        <span className="ade-dev-needsmac-art" aria-hidden>
-          <DeviceMobileCamera size={30} weight="duotone" />
-        </span>
-        <div className="ade-dev-needsmac-text">
-          <div className="ade-dev-needsmac-title">The iOS Simulator runs on a Mac</div>
-          <p className="ade-dev-needsmac-body">{machineName} can't run Xcode. {offer} A lane's Apple pane picks it for you.</p>
-          {onOpenCloud || macs.length ? (
-            <div className="ade-dev-needsmac-actions">
-              {onOpenCloud ? (
-                <button type="button" className="ade-modern-btn" data-size="sm" onClick={onOpenCloud}>
-                  <Cloud size={13} />
-                  {BRAND.CLOUD_NAME} iPhone
-                </button>
-              ) : null}
-              {macs.map((mac) => (
-                <button key={mac.id} type="button" className="ade-modern-btn" data-size="sm" data-variant="ghost" onClick={() => onPickMac(mac.id)} title={`Show ${mac.name}'s simulators`}>
-                  <AppleLogo size={13} weight="fill" />
-                  {mac.name}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-      </div>
-    </ModernSection>
+    <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+      <SettingsLead
+        tone="slate"
+        window={<SkyWindow at="26% 42%"><AppleDevState state="dim" kind="device" /></SkyWindow>}
+        fact="The iOS Simulator runs on a Mac"
+        sub={`${machineName} can't run Xcode. ${offer} A lane's Apple pane picks it for you.`}
+        action={hasActions ? (
+          <>
+            {onOpenCloud ? (
+              <button type="button" className="ade-modern-btn" data-tone="primary" onClick={onOpenCloud}>
+                <Cloud size={13} />
+                {BRAND.CLOUD_NAME} iPhone
+              </button>
+            ) : null}
+            {macs.map((mac) => (
+              <button
+                key={mac.id}
+                type="button"
+                className="ade-modern-btn"
+                data-variant={onOpenCloud ? "ghost" : undefined}
+                onClick={() => onPickMac(mac.id)}
+                title={`Show ${mac.name}'s simulators`}
+              >
+                <AppleLogo size={13} weight="fill" />
+                {mac.name}
+              </button>
+            ))}
+          </>
+        ) : undefined}
+      />
+    </div>
   );
 }

@@ -1,0 +1,1 @@
+function e(e){return new Worker(`/demo/assets/pdf.worker.min-CNVD-Lsr.js`,{name:e?.name})}export{e as default};

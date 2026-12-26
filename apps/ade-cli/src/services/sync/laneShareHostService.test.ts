@@ -4,6 +4,13 @@ import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../.
 import { laneSharePresetRights, type LaneShareRights } from "../../../../desktop/src/shared/laneShareRights";
 import { createLaneShareAgentRate, createLaneShareHostService, type LaneShareAgentRate } from "./laneShareHostService";
 import { createLaneShareMoveService } from "./laneShareMoveService";
+import { filterLaneShareHistory } from "./laneShareGuestScrub";
+import {
+  LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION,
+  evaluateLaneShareGuestCommand,
+  type LaneShareGuestRole,
+} from "./laneShareGuestPolicy";
+import { createLaneShareGuestCommandPrep } from "./laneShareGuestCommandPrep";
 
 type DatabaseSyncType = {
   prepare(sql: string): { run(...params: never[]): unknown; get(...params: never[]): unknown; all(...params: never[]): unknown[] };
@@ -28,6 +35,8 @@ function makeStore() {
   ensureLaneShareRightsSchema(db);
   sqlite.exec("create table lanes (id text primary key, name text, branch_ref text, lane_type text, archived_at text)");
   sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values (?, 'shared lane', 'refs/heads/ade/shared', 'worktree', null)").run(laneId as never);
+  sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values ('lane-primary', 'main checkout', 'refs/heads/main', 'primary', null)").run();
+  sqlite.prepare("insert into lanes (id, name, branch_ref, lane_type, archived_at) values ('lane-archived', 'old lane', 'refs/heads/ade/old', 'worktree', '2026-01-01T00:00:00Z')").run();
   return createLaneShareRightsStore({ db });
 }
 
@@ -119,6 +128,35 @@ describe("lane share host service", () => {
     const listed = await service.list();
     expect(listed.cliTyping).toEqual(available ? { available: true, reason: null } : { available: false, reason: "windows_host" });
     expect(listed.shares[0]).toMatchObject({ rights: { run: { typeInCliSessions: available } }, risk: { level: available ? "high" : "low" } });
+  });
+
+  it("allows sharing the primary lane while still refusing archived, missing, and unreadable lanes", async () => {
+    const { service, store, fetchImpl } = makeService(async () => invited());
+    const created = await service.create(
+      { laneId: "lane-primary", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    );
+    expect(created.grantId).toBe(grantId);
+    expect(store.get(grantId)?.laneId).toBe("lane-primary");
+
+    fetchImpl.mockClear();
+    await expect(service.create(
+      { laneId: "lane-archived", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "invalid_args" });
+    await expect(service.create(
+      { laneId: "lane-missing", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "invalid_args" });
+
+    // An active lane whose row cannot be read must still fail closed.
+    const spy = vi.spyOn(store, "laneInfo").mockReturnValueOnce(null);
+    await expect(service.create(
+      { laneId: "lane-primary", receiverEmail: "other@example.com", rights: laneSharePresetRights("watch") },
+      "person",
+    )).rejects.toMatchObject({ code: "unavailable" });
+    spy.mockRestore();
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 
@@ -253,6 +291,80 @@ describe("lane share host service, a share made by an agent", () => {
     rights.privacy = { hideMachines: flags.hideMachines ?? false, hideModels: flags.hideModels ?? false };
     const created = await service.create({ laneId, receiverEmail: "guest@example.com", rights }, "agent");
     expect(store.get(created.grantId)?.rights).toEqual({ ...laneSharePresetRights("watch"), privacy });
+  });
+
+  // Two clones of one repository on this computer both see the grant; only the
+  // clone that holds the lane enforces its rights.
+  it("refuses rights for a grant whose lane another clone here holds, and changes nothing", async () => {
+    const { service, store, fetchImpl } = makeService(async () => json(200, {
+      grants: [{ id: grantId, state: "active", laneId: "lane-other-clone", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets" }],
+    }));
+    await expect(service.updateRights({ grantId, rights: laneSharePresetRights("watch") }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(store.list()).toEqual([]);
+    // An older version stored rights here anyway.
+    const old = store.put({ grantId, laneId: "lane-other-clone", receiverEmail: "guest@example.com", rights: laneSharePresetRights("collaborate") });
+    await expect(service.updateRights({ grantId, rights: laneSharePresetRights("watch") }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(store.get(grantId)?.rights).toEqual(old.rights);
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "PATCH")).toEqual([]);
+  });
+
+  // `.ade` copied to a second clone gives both the same lane ids: the project
+  // the directory names on the grant then tells whose lane it is.
+  it.each<[string, { laneId: string; projectLabel?: string }]>([
+    ["another clone here holds the lane", { laneId: "lane-other-clone" }],
+    ["a clone made with a copied .ade holds the same lane id", { laneId, projectLabel: "widgets-copy" }],
+  ])("neither revokes nor claims a grant when %s", async (_label, held) => {
+    const { service, fetchImpl } = makeService(async () => json(200, {
+      grants: [{ id: grantId, state: "active", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets", ...held }],
+    }));
+    const posts = () => fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST");
+    for (const caller of ["agent", "person"] as const) {
+      await expect(service.revoke({ grantId }, caller)).rejects.toMatchObject({ code: "not_found" });
+    }
+    expect((await service.list({ scope: "account" })).shares).toMatchObject([{ grantId, local: false, needsRights: false }]);
+    // This project's own list never names it, nor its invite link.
+    expect((await service.list()).shares).toEqual([]);
+    expect(posts()).toEqual([]);
+  });
+
+  it("does not revoke another clone's grant through rights an older version stored here", async () => {
+    const { service, store, fetchImpl } = makeService(async () => json(200, { grants: [] }));
+    store.put({ grantId, laneId: "lane-other-clone", receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") });
+    for (const caller of ["agent", "person"] as const) {
+      await expect(service.revoke({ grantId }, caller)).rejects.toMatchObject({ code: "not_found" });
+    }
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+  });
+
+  // The guest is out at once; only the account's record of the share is left.
+  it("revokes a deleted lane's share again when the directory was down, but not one it never held", async () => {
+    const otherGrant = `ls_${"b".repeat(32)}`;
+    let down = true;
+    let label = "widgets";
+    const { service, store, fetchImpl } = makeService(async (_url, init) => {
+      if (init?.method === "POST") return down ? json(503, {}) : json(200, {});
+      const grant = { state: "active", machineKey: "machine-1", repoKey: "repo:github.com/acme/widgets", laneId };
+      return json(200, { grants: [{ ...grant, id: grantId, projectLabel: label }, { ...grant, id: otherGrant, projectLabel: "widgets" }] });
+    });
+    store.put({ grantId, laneId, receiverEmail: "guest@example.com", rights: laneSharePresetRights("watch") });
+    vi.spyOn(store, "laneState").mockReturnValue("missing");
+    expect(await service.endLane(laneId)).toBe(0);
+    down = false;
+
+    expect((await service.list({ scope: "account" })).shares).toMatchObject([
+      { grantId, local: true, laneState: "missing", rights: null },
+      { grantId: otherGrant, local: false },
+    ]);
+    fetchImpl.mockClear();
+    // Another clone's live share, and a lane id a copied clone shared again since.
+    await expect(service.revoke({ grantId: otherGrant }, "person")).rejects.toMatchObject({ code: "not_found" });
+    label = "widgets-copy";
+    await expect(service.revoke({ grantId }, "person")).rejects.toMatchObject({ code: "not_found" });
+    expect(fetchImpl.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+
+    label = "widgets";
+    await expect(service.revoke({ grantId }, "person")).resolves.toMatchObject({ grantId, directoryRevoked: true });
+    await expect(service.revoke({ grantId }, "person")).rejects.toMatchObject({ code: "not_found" });
   });
 
   it("lets a person raise an agent's share, which keeps its label", async () => {
@@ -509,5 +621,100 @@ describe("lane share move consent", () => {
     await expect(moves.guestCommand(guest(), { op: "put", moveId: moveId("8"), index: 0, data: "AA==" })).rejects.toThrow();
     expect(landed).not.toHaveBeenCalled();
     moves.dispose();
+  });
+
+  it("scrubs pre-share threadComments from chat_subscribe snapshots without flipping hasOlderHistory", () => {
+    const cutoff = Date.UTC(2026, 5, 1, 12, 0, 0);
+    const filtered = filterLaneShareHistory({
+      sessionId: "s1",
+      events: [{ timestamp: "2026-06-01T12:05:00.000Z", event: { type: "text", text: "after" } }],
+      hasOlderHistory: true,
+      threadComments: [
+        { id: "before", createdAt: "2026-06-01T11:59:59.000Z", body: "secret" },
+        { id: "missing-time", body: "no timestamp" },
+        { id: "after", createdAt: "2026-06-01T12:00:00.000Z", body: "visible" },
+      ],
+    }, cutoff) as { hasOlderHistory: boolean; threadComments: Array<{ id: string }> };
+    expect(filtered.threadComments.map((c) => c.id)).toEqual(["after"]);
+    expect(filtered.hasOlderHistory).toBe(true);
+  });
+
+  it("preserves guest clientId on chat.createThreadComment and allows idempotent retries at the comment cap", async () => {
+    const store = makeStore();
+    const rights = laneSharePresetRights("comment");
+    store.put({ grantId, laneId, rights });
+    const role: LaneShareGuestRole = {
+      guest: true,
+      grantId,
+      userId: "user_guest",
+      clientDeviceId: "dev-guest-1",
+      dpopPublicKey: "pk-guest-1",
+      grants: [{ grantId, laneId, endsAtMs: null, sharedAtMs: Date.now() - 60_000, receiverName: "Pat" }],
+      name: "Pat",
+      rights,
+      historyFallbackMs: Date.now() - 60_000,
+      sessionLanes: new Map(),
+      rate: { windowStartMs: Date.now(), count: 0 },
+    };
+    const resolveSession = () => ({ laneId, kind: "chat" as const, startedAtMs: Date.now() - 10_000 });
+    const evaluated = evaluateLaneShareGuestCommand({
+      action: "chat.createThreadComment",
+      args: {
+        sessionId: "s1",
+        messageKey: "m1",
+        messageExcerpt: "Reply",
+        anchor: { kind: "text", quote: "step", prefix: "", suffix: "" },
+        body: "Note",
+        clientId: "guest-cid-1",
+      },
+      role,
+      resolveSession,
+    });
+    expect(evaluated.ok).toBe(true);
+    if (evaluated.ok) expect(evaluated.args.clientId).toBe("guest-cid-1");
+
+    // Fill the guest comment cap for session s1, with comment-0 owning clientId "guest-cid-0".
+    for (let i = 0; i < LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION; i += 1) {
+      const hold = store.holdItem(grantId, "comment", "s1", LANE_SHARE_MAX_GUEST_COMMENTS_PER_SESSION, true);
+      expect(hold).toBeTruthy();
+      store.settleItem(grantId, "comment", hold!, `comment-${i}`);
+    }
+    const { prepareLaneShareGuestCommand: prepare } = createLaneShareGuestCommandPrep({
+      cliTyping: { available: true, reason: null },
+      chat: () => null,
+      laneShareRights: store,
+      logger: { warn: vi.fn() },
+      runningTurns: new Map(),
+      turnOwners: new Map(),
+      resolveSession,
+      laneState: () => "active",
+      projectRoot: () => null,
+      laneWorktreePath: () => null,
+      historyCutoff: () => null,
+    });
+    const run = vi.fn(async (action: string) => {
+      if (action === "chat.listThreadComments") return [{ id: "comment-0", clientId: "guest-cid-0" }];
+      return [];
+    });
+    // Retry of an already-owned comment at the cap is allowed without allocating a new slot.
+    const retry = await prepare(
+      "chat.createThreadComment",
+      { sessionId: "s1", messageKey: "m1", messageExcerpt: "Reply", anchor: { kind: "text", quote: "step", prefix: "", suffix: "" }, body: "Note", clientId: "guest-cid-0" },
+      role,
+      {},
+      run,
+    );
+    expect(retry.ok).toBe(true);
+    if (retry.ok) expect(retry.hold).toBeUndefined();
+    // A brand new comment at the cap is still refused.
+    const brandNew = await prepare(
+      "chat.createThreadComment",
+      { sessionId: "s1", messageKey: "m1", messageExcerpt: "Reply", anchor: { kind: "text", quote: "step", prefix: "", suffix: "" }, body: "Note", clientId: "guest-cid-new" },
+      role,
+      {},
+      run,
+    );
+    expect(brandNew.ok).toBe(false);
+    if (!brandNew.ok) expect(brandNew.refusal.code).toBe("lane_share_limit");
   });
 });

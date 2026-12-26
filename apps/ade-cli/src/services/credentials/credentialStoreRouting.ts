@@ -3,7 +3,7 @@ import {
   normalizeCredentialKey,
   type SyncCredentialStore,
 } from "./credentialStore";
-import { updateCredentialKeySync } from "../../../../desktop/src/shared/updateCredentialKey";
+import { updateCredentialKeyAsync, updateCredentialKeySync } from "../../../../desktop/src/shared/updateCredentialKey";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 
 /**
@@ -70,6 +70,10 @@ export function createRoutedCredentialStore(args: {
     updateKeySync: (key, mutator) => {
       updateCredentialKeySync(storeFor(key), key, mutator);
     },
+    updateKeyAsync: async (key, mutator) => {
+      await updateCredentialKeyAsync(storeFor(key), key, mutator);
+    },
+    waitUntilWritable: async (key, timeoutMs) => await storeFor(key).waitUntilWritable?.(key, timeoutMs) ?? true,
     credentialStoreIdentity: () => args.fileStore.credentialStoreIdentity?.()
       ?? args.primary.credentialStoreIdentity?.()
       ?? "ade.routed-credential-store",
@@ -177,6 +181,10 @@ export function createLazyCredentialStore(build: () => SyncCredentialStore): Syn
     updateKeySync: (key, mutator) => {
       updateCredentialKeySync(resolve(), key, mutator);
     },
+    updateKeyAsync: async (key, mutator) => {
+      await updateCredentialKeyAsync(resolve(), key, mutator);
+    },
+    waitUntilWritable: async (key, timeoutMs) => await resolve().waitUntilWritable?.(key, timeoutMs) ?? true,
     // Not built by a question about the last read: before the first call,
     // there was no read.
     getLastReadState: () => store?.getLastReadState?.() ?? (buildFailed ? "unreadable" : "missing"),

@@ -51,6 +51,8 @@ export type StaleRunSweepManagedSession = {
   session: { id: string };
   runtime: unknown;
   closed?: boolean;
+  /** Restart recovery read this chat's transcript and closed the rows the restart left open. */
+  restartRecoveryClosedRows?: boolean;
 };
 
 /** The child-chat row fields the verdict reads, plus what the report comes from. */
@@ -98,6 +100,8 @@ export type StaleRunSweepDeps<TManaged extends StaleRunSweepManagedSession> = {
    * announces a foreign owner once per verdict change instead.
    */
   chatRuntimeAdoptable: (sessionId: string, options?: { quiet?: boolean }) => boolean;
+  /** The chat's work runs on its provider's own computers, which report its end: a dead process here ended nothing. */
+  runsElsewhere?: (managed: TManaged) => boolean;
   /** This brain's managed session when it already has one; never constructs. */
   peekManagedSession: (sessionId: string) => TManaged | undefined;
   ensureManagedSession: (sessionId: string) => TManaged;
@@ -243,10 +247,13 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
   /** The spawned ADE chat behind a subagent row, when the row really is one. */
   const resolveOrphanChildChat = (
     parentSessionId: string,
-    rowId: string,
+    snapshot: SubagentSnapshot,
   ): { state: OrphanChildChatState; report: string | null; childSessionId: string } | null => {
-    const candidate = orphanRowChildSessionCandidate(rowId);
+    const candidate = orphanRowChildSessionCandidate(snapshot.id);
     if (!candidate || candidate === parentSessionId) return null;
+    // On another machine nothing that happens to this process ends it, and
+    // there is no row here to ask. Its own machine reports its end.
+    if (snapshot.childMachineName) return { state: "active", report: null, childSessionId: candidate };
     try {
       if (deferChildTerminal?.(candidate)) return { state: "active", report: null, childSessionId: candidate };
     } catch {
@@ -261,7 +268,9 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     if (!row) {
       // Only a row that looked like a chat pointer earns the "gone" verdict; a
       // plain SDK task id is not a deleted chat.
-      return rowId.trim().startsWith("chat:") ? { state: "missing", report: null, childSessionId: candidate } : null;
+      return snapshot.childSessionId || snapshot.id.trim().startsWith("chat:")
+        ? { state: "missing", report: null, childSessionId: candidate }
+        : null;
     }
     return {
       state: deriveOrphanChildChatState(row, chatRuntimeOwnerLive(row.id)),
@@ -278,7 +287,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
   ): StaleRunSweepOutcome & { leftRunningIds: string[] } => {
     const sessionId = managed.session.id;
     const decisions = stale.subagents.map((snapshot) => {
-      const child = resolveOrphanChildChat(sessionId, snapshot.id);
+      const child = resolveOrphanChildChat(sessionId, snapshot);
       return {
         snapshot,
         childSessionId: child?.childSessionId ?? null,
@@ -390,6 +399,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     // transcript and throw again in silence. Letting it reach
     // `reconcileStaleRuns` warns once and backs the chat off with a revisit
     // mark, the same as any other failed sweep.
+    const loadedHere = !peekManagedSession(sessionId);
     const managed = ensureManagedSession(sessionId);
     // A live runtime appeared between the scan and here: it owns these rows.
     if (managed.runtime || managed.closed) return null;
@@ -397,6 +407,17 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
     // `ensureManagedSession` reads persisted state, so re-ask afterwards rather
     // than trusting the verdict the candidate list was built from.
     if (!chatRuntimeAdoptable(sessionId, { quiet: true })) return null;
+    if (deps.runsElsewhere?.(managed)) {
+      // Only a chat it started in DAEX can have ended here without its provider's word.
+      const spawned = stale.subagents.filter((snapshot) => resolveOrphanChildChat(sessionId, snapshot));
+      const outcome = withoutIds(emitStaleTerminals(managed, restartRecoveryStopAttribution(sessionId), { background: [], subagents: spawned }));
+      const skipped = stale.background.length + stale.subagents.length - spawned.length;
+      return { ...outcome, subagentsLeftRunning: outcome.subagentsLeftRunning + skipped };
+    }
+    // Loading it ran its restart recovery, which closed these rows already.
+    if (loadedHere && managed.restartRecoveryClosedRows) {
+      return { ...EMPTY_OUTCOME, subagentsLeftRunning: liveDelegateRowIds(sessionId, envelopes).length };
+    }
 
     const detailed = emitStaleTerminals(managed, restartRecoveryStopAttribution(sessionId), stale);
     // The host's recovery logs its own failures; it must never fail the pass.
@@ -554,7 +575,7 @@ export function createStaleRunSweep<TManaged extends StaleRunSweepManagedSession
 
   const liveDelegateRowIds = (sessionId: string, envelopes: AgentChatEventEnvelope[]): string[] =>
     collectStaleRows(envelopes).subagents
-      .filter((snapshot) => resolveOrphanChildChat(sessionId, snapshot.id)?.state === "active")
+      .filter((snapshot) => resolveOrphanChildChat(sessionId, snapshot)?.state === "active")
       .map((snapshot) => snapshot.id);
 
   return {

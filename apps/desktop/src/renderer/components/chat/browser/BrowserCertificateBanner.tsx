@@ -45,7 +45,7 @@ export function BrowserCertificateBanner({
 }) {
   const scope = isolatedProfile
     ? `Applies to the "${isolatedProfile}" sign-in until its tabs close.`
-    : `Remembered for this site until you remove it in Settings → ${BRAND.NAME} browser.`;
+    : `Remembered for this site until you remove it in Settings → Browser.`;
   const issued = [
     problem.subjectName ? `Issued to ${problem.subjectName}` : null,
     problem.issuerName ? `by ${problem.issuerName}` : null,

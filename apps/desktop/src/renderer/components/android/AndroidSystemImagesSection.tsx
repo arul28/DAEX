@@ -1,3 +1,4 @@
+import { isWebClientMode } from "../../lib/webClientMode";
 import { useState, type ReactNode } from "react";
 import { CaretRight } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../shared/types";
@@ -45,7 +46,7 @@ export function AndroidSystemImagesSection({
 
   const askInstall = (entry: AndroidSystemImageEntry) => {
     images.clearActionError();
-    if (!entry.available?.licenseId) {
+    if (!entry.available?.licenseId && !isWebClientMode()) {
       void images.startInstall(entry, []);
       return;
     }

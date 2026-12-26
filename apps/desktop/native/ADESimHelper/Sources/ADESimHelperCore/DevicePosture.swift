@@ -28,7 +28,10 @@ enum DevicePosture {
         let angle: Double?
         let orientation: String?
         let tableMode: Bool?
-        let displays: [Display]
+        var displays: [Display]
+        /// When the display read began. Reads overlap, and one that began
+        /// earlier must not undo a later one's answer.
+        var readAt: ContinuousClock.Instant = .now
 
         /// The screen CoreDevice says is showing, else nil.
         var activeScreenID: UInt32? { displays.first(where: \.active)?.screenID }
@@ -101,12 +104,14 @@ enum DevicePosture {
             return State(supported: false, angle: nil, orientation: nil, tableMode: nil, displays: [])
         }
         let hinge = await held(udid: udid)
+        let readAt = ContinuousClock.now
         return State(
             supported: true,
             angle: hinge.angle,
             orientation: hinge.orientation,
             tableMode: hinge.tableMode,
-            displays: await displays(udid: udid)
+            displays: await displays(udid: udid),
+            readAt: readAt
         )
     }
 
@@ -126,60 +131,7 @@ enum DevicePosture {
     /// The angle each of Device Hub's presets puts the hinge at.
     private static let poseAngles: [String: Double] = ["closed": 0, "open": 180, "laptop": 90, "book": 90, "tent": 80]
 
-    /// Apply a preset or a raw angle. Returns false when the device has no hinge
-    /// or CoreDevice refused the send; never throws for "this is not a Duo".
-    ///
-    /// The hinge SWEEPS to its target, as Device Hub's default does, rather
-    /// than jumping. SpringBoard's fold state machine has hysteresis: a jump
-    /// straight between 0° and 180° can leave it on the old panel (the inner
-    /// screen stays on with the phone closed, or the cover with it open). A
-    /// sweep of ~10° steps, a frame apart, crosses every threshold the way a
-    /// real hinge does; the preset is then applied for its orientation and
-    /// Table Mode.
-    static func apply(udid: String, pose: String?, angle: Double?) async -> Bool {
-        let bridge = CoreDeviceBridge.shared
-        guard await bridge.supportsHingeAngle(udid: udid) else { return false }
-        guard let target = pose.flatMap({ poseAngles[$0] }) ?? angle else { return false }
-        // A fresh helper may not know the angle yet. The active panel says
-        // which end the hinge is nearer: the cover shows only when closed.
-        var current = await bridge.hingeState(udid: udid).angle
-        if current == nil, let active = await displays(udid: udid).first(where: \.active)?.screenID {
-            current = active == DuoScreen.cover ? 0 : 180
-        }
-        if let current, abs(current - target) > 10 {
-            let steps = Int((abs(current - target) / 10).rounded(.up))
-            for step in 1..<steps {
-                let value = current + (target - current) * Double(step) / Double(steps)
-                guard await bridge.setHingeAngle(udid: udid, angle: value) else { return false }
-                try? await Task.sleep(nanoseconds: 16_000_000)
-            }
-        }
-        if let pose { return await bridge.setHingePose(udid: udid, pose: pose) }
-        // A raw angle leaves the presets: like Device Hub's slider it releases
-        // Table Mode (Tent's), and a phone left face down by Tent stands back
-        // up, or the cover stays the live panel at any angle.
-        guard await bridge.setHingeAngle(udid: udid, angle: target) else { return false }
-        _ = await bridge.setTableMode(udid: udid, enabled: false)
-        if await held(udid: udid).orientation == "facedown" {
-            _ = await bridge.setPhysicalOrientation(udid: udid, value: "portrait")
-        }
-        return true
-    }
-
-    /// Turn a foldable the way Device Hub's orientation picker does.
-    ///
-    /// The legacy GSEvent rotation never reaches the Duo's inner panel: the
-    /// device stays put and so does the picture. CoreDevice's physical
-    /// orientation is what the guest reads on a Duo, for either panel. `value`
-    /// is the UIDeviceOrientation the `orientation` command carries. Tent's
-    /// Table Mode is released first, as a raw angle does.
-    /// The caller has checked the device folds.
-    static func setOrientation(udid: String, value: Int) async -> Bool {
-        let bridge = CoreDeviceBridge.shared
-        // Always: a helper that did not set Table Mode cannot tell it is on.
-        _ = await bridge.setTableMode(udid: udid, enabled: false)
-        return await bridge.setOrientation(udid: udid, deviceOrientation: UInt32(value))
-    }
+    static func angle(ofPose pose: String) -> Double? { poseAngles[pose] }
 }
 
 /// The iPhone Duo's panels by SimScreen id (the TS side's
@@ -230,14 +182,19 @@ actor DevicePostureWatchers {
                 var lastActive: DevicePosture.Display?? = .none
                 for delayMs in [0, 250, 600, 1_200] {
                     if delayMs > 0 { try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000) }
+                    // A newer snapshot owns the report from here on, and does
+                    // its own read: a sweep must not queue one per snapshot.
+                    guard await self.isLatest(udid: udid, generation: snapshot.generation, revision: snapshot.revision) else { return }
+                    let readAt = ContinuousClock.now
                     let state = DevicePosture.State(
                         supported: true,
                         angle: snapshot.state.angle,
                         orientation: snapshot.state.orientation,
                         tableMode: snapshot.state.tableMode,
-                        displays: await DevicePosture.displays(udid: udid)
+                        displays: await DevicePosture.displays(udid: udid),
+                        readAt: readAt
                     )
-                    // A newer snapshot owns the report from here on.
+                    // Again: a newer one may have come during the read.
                     guard await self.isLatest(udid: udid, generation: snapshot.generation, revision: snapshot.revision) else { return }
                     let active = state.displays.first(where: \.active)
                     if case let .some(previous) = lastActive, previous == active { continue }

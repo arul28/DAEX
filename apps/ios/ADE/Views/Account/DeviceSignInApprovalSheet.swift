@@ -151,6 +151,7 @@ final class DeviceSignInApprovalModel: NSObject, ObservableObject, ASWebAuthenti
 /// already has the account, so the person approves here and types no password
 /// on the other computer.
 struct DeviceSignInApprovalSheet: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let request: DeviceSignInRequest
   let onDismiss: () -> Void
 
@@ -251,8 +252,11 @@ struct DeviceSignInApprovalSheet: View {
   private var detail: String {
     switch model.phase {
     case .loading:
-      return "Code \(request.userCode)"
+      return streamerMode ? "Code hidden" : "Code \(request.userCode)"
     case .ready, .approving:
+      if streamerMode {
+        return "Stop sharing your screen and turn off Streamer mode in Appearance to compare the codes before approving this computer."
+      }
       return "Approve only if you started this sign-in and the code matches the one on your computer. That computer gets full access to your \(Brand.name) account."
     case .approved(let machineName):
       return "\(machineName ?? "That computer") signs in to your \(Brand.name) account in a few seconds."
@@ -266,6 +270,8 @@ struct DeviceSignInApprovalSheet: View {
         return "This code expired. Start the sign-in again on the computer."
       case .alreadyUsed:
         return "This code was already used. Start the sign-in again on the computer."
+      case .otherAccount:
+        return "This cloud computer belongs to another \(Brand.name) account. Use that account to approve it."
       case .unavailable:
         return "\(Brand.name) cannot approve this here right now. Continue in the browser."
       case .unfinished:
@@ -335,7 +341,7 @@ struct DeviceSignInApprovalSheet: View {
           Text("Code")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
-          Text(request.userCode)
+          Text(streamerMode ? StreamerMode.hidden : request.userCode)
             .font(.system(.title2, design: .monospaced).weight(.semibold))
             .tracking(1.5)
             .lineLimit(1)
@@ -343,7 +349,7 @@ struct DeviceSignInApprovalSheet: View {
         }
       }
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("Code \(request.userCode)")
+      .accessibilityLabel(streamerMode ? "Code hidden" : "Code \(request.userCode)")
     }
     .foregroundStyle(ADEColor.textPrimary)
     .adeKitCard()
@@ -364,7 +370,7 @@ struct DeviceSignInApprovalSheet: View {
       }
     }
     .buttonStyle(ADEKitButtonStyle(prominent: true, wide: true, brand: ADEColor.accentDeep))
-    .disabled(busy)
+    .disabled(busy || streamerMode)
   }
 
   private func closeButton(_ title: String, prominent: Bool = false) -> some View {

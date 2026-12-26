@@ -4,7 +4,8 @@
  * - `createOpenCodeCarryWriter`: apply writes the carried opencode.ai row
  *   into ADE's own OpenCode store through OpenCode's `credential` API on the
  *   shared server. OpenCode makes and migrates its store and checks the
- *   value, and a running server has the row at once; no SQL is written.
+ *   value, and a running server has the row at once. SQL writes only when a
+ *   row leaves (`removeOpenCodeCredentialHere`).
  * - `renewOpenCodeLogin`: the owner computer's renewal ahead of expiry.
  *
  * What OpenCode 2.0.29 does, checked against the pinned binary on 2026-11-17
@@ -23,6 +24,10 @@
  * - `credential.create` with an id that exists answers 409. Each copy is a
  *   new row instead: created and made the one in use first, then the copy
  *   before is removed, so a failed write never leaves no sign-in.
+ *
+ * Since 2.6.0 `credential.remove` also revokes an opencode.ai login at the
+ * server. A copy that leaves one computer must keep working on the others, so
+ * the row is detached before it is removed (2.6.7, same stand-in: no revoke).
  */
 
 import fs from "node:fs";
@@ -35,9 +40,13 @@ import { resolveAdeOpenCodeRuntimeRoot } from "../../../shared/opencodeDataHome"
 import type { OpenCodeCredentialWriter } from "../providerLogins/providerLoginApply";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { SHARED_OPENCODE_PROFILE } from "./openCodeConfig";
-import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import { credentialsChanged } from "./openCodeAccounts";
-import { readOpenCodeCredentialValue, resolveAdeOpenCodeDbPath } from "./openCodeCredentials";
+import {
+  deleteOpenCodeCredentialRow,
+  readOpenCodeCredentialValue,
+  removeOpenCodeCredentialHere,
+  resolveAdeOpenCodeDbPath,
+} from "./openCodeCredentials";
 import { acquireOpenCodeServer } from "./openCodeServer";
 import { BRAND } from "../../../shared/brand";
 
@@ -46,14 +55,21 @@ const CARRY_OWNER_ID = "provider-login-carry";
 /**
  * Run `fn` on the shared server, started when none runs. Null when ADE's
  * OpenCode is not on this computer: the carry never downloads OpenCode only
- * to write a sign-in. The next pass tries again.
+ * to write a sign-in. The next pass tries again. `oneOff`: a server only this
+ * used stops soon after, instead of holding ~600 MB for the shared idle window
+ * (every DAEX Cloud computer applies a synced sign-in as it boots).
  */
-async function withSharedClient<T>(logger: Logger | null, fn: (client: OpenCodeClient) => Promise<T>): Promise<T | null> {
+async function withSharedClient<T>(
+  logger: Logger | null,
+  fn: (client: OpenCodeClient) => Promise<T>,
+  options: { oneOff: boolean },
+): Promise<T | null> {
   if (!resolveOpenCodeBinaryPath()) return null;
   const lease = await acquireOpenCodeServer({
     profile: SHARED_OPENCODE_PROFILE,
     ownerKind: "auth",
     ownerId: CARRY_OWNER_ID,
+    oneOff: options.oneOff,
     logger,
   });
   try {
@@ -72,18 +88,6 @@ function hasCredential(dbPath: string, id: string): boolean {
   const value = readOpenCodeCredentialValue(dbPath, id);
   if (value === "unreadable") throw Object.assign(new Error("OpenCode's store is busy."), { code: "EBUSY" });
   return value !== null;
-}
-
-/** One row out by SQL, for a store with no OpenCode to ask. Nothing else is ever written by SQL. */
-function deleteCredentialRow(dbPath: string, id: string): void {
-  const { DatabaseSync } = loadNodeSqlite();
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec("PRAGMA busy_timeout = 2000");
-    db.prepare("DELETE FROM credential WHERE id = ?").run(id);
-  } finally {
-    db.close();
-  }
 }
 
 /** The shared server writes ADE's own store only: a write meant for another store is refused, never sent there. */
@@ -106,7 +110,7 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
           activate: true,
         });
         return true;
-      });
+      }, { oneOff: true });
       if (!done) return "not_installed";
       credentialsChanged("opencode");
       return "ok";
@@ -115,11 +119,11 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
       assertAdeStore(dbPath);
       if (!hasCredential(dbPath, id)) return;
       const done = await withSharedClient(logger, async (client) => {
-        await client.credential.remove({ credentialID: id });
+        await removeOpenCodeCredentialHere(client, id, dbPath);
         return true;
-      });
+      }, { oneOff: true });
       // No OpenCode here (it was removed): the row still goes, so an ADE sign-out never leaves an account's sign-in.
-      if (!done) deleteCredentialRow(dbPath, id);
+      if (!done) deleteOpenCodeCredentialRow(dbPath, id);
       credentialsChanged("opencode");
     },
   };
@@ -131,6 +135,9 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
  * before expiry. A new, empty folder makes the shared server load a location,
  * which resolves the login (see the top). True when OpenCode answered; the
  * sync then reads the store again and pushes the renewed row.
+ *
+ * Never `oneOff`: OpenCode 2.5.1 answers first and renews after, so the server
+ * must outlive this call until the rotated token is stored.
  */
 export async function renewOpenCodeLogin(logger: Logger | null): Promise<boolean> {
   const root = resolveAdeOpenCodeRuntimeRoot();
@@ -145,7 +152,7 @@ export async function renewOpenCodeLogin(logger: Logger | null): Promise<boolean
     const answered = await withSharedClient(logger, async (client) => {
       await client.integration.list({ location: { directory: folder! } });
       return true;
-    });
+    }, { oneOff: false });
     if (answered) credentialsChanged("opencode");
     return Boolean(answered);
   } finally {

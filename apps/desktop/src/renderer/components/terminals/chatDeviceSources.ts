@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
-import type { ChatDeviceSources, DeviceKind } from "../../../shared/types/deviceSources";
+import type { ChatDeviceSources, CloudDeviceRunnerOs, CloudDeviceRunnerSize, DeviceKind } from "../../../shared/types/deviceSources";
 import { normalizeChatDeviceSources } from "../../../shared/types/deviceSources";
 import { isRemoteMachineAwayError } from "../../../shared/runtimeErrors";
 import { isUnavailableOnConnectedHostMessage } from "../../../shared/codedError";
@@ -160,8 +160,12 @@ export async function setChatDeviceSource(args: {
   sessionId: string;
   pin: OpenProjectBinding | null;
   kind: DeviceKind;
-  /** Another machine, `"cloud"` for the ADE Cloud iPhone, or null for the chat's own machine. */
-  machine: { key: string; name: string } | "cloud" | null;
+  /** Another machine, `"cloud"` for the Cloud iPhone, `{ kind: "cloud", os, size }` for a borrowed runner, or null for this machine. */
+  machine:
+    | { key: string; name: string }
+    | "cloud"
+    | { kind: "cloud"; os?: CloudDeviceRunnerOs; size?: CloudDeviceRunnerSize }
+    | null;
 }): Promise<boolean> {
   const { set } = apiOf();
   const entry = ensureEntry(args.sessionId, args.pin);
@@ -171,9 +175,17 @@ export async function setChatDeviceSource(args: {
   }
   const previous = entry.sources;
   const next: ChatDeviceSources = { ...(previous ?? {}) };
-  if (args.machine === "cloud") {
-    next[args.kind] = { kind: "cloud", chosenAt: new Date().toISOString() };
-  } else if (args.machine) {
+  const isCloudSpec = args.machine === "cloud" || (args.machine != null && "kind" in args.machine && args.machine.kind === "cloud");
+  const cloudOs = typeof args.machine === "object" && args.machine != null && "kind" in args.machine ? args.machine.os : undefined;
+  const cloudSize = typeof args.machine === "object" && args.machine != null && "kind" in args.machine ? args.machine.size : undefined;
+  if (isCloudSpec) {
+    next[args.kind] = {
+      kind: "cloud",
+      ...(cloudOs ? { os: cloudOs } : {}),
+      ...(cloudSize ? { size: cloudSize } : {}),
+      chosenAt: new Date().toISOString(),
+    };
+  } else if (typeof args.machine === "object" && args.machine && "key" in args.machine) {
     next[args.kind] = { kind: "machine", machineKey: args.machine.key, machineName: args.machine.name, chosenAt: new Date().toISOString() };
   } else {
     delete next[args.kind];
@@ -186,9 +198,9 @@ export async function setChatDeviceSource(args: {
     const answer = await set({
       sessionId: args.sessionId,
       kind: args.kind,
-      source: args.machine === "cloud"
-        ? { kind: "cloud" }
-        : args.machine
+      source: isCloudSpec
+        ? { kind: "cloud", ...(cloudOs ? { os: cloudOs } : {}), ...(cloudSize ? { size: cloudSize } : {}) }
+        : typeof args.machine === "object" && args.machine && "key" in args.machine
           ? { kind: "machine", machineKey: args.machine.key, machineName: args.machine.name }
           : { kind: "here" },
     }, args.pin);

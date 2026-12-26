@@ -44,7 +44,7 @@ changing it.
 | `pty/terminalWatchService.ts`, `pty/terminalWatchOutput.ts` | `daex terminal watch`. |
 | `pty/terminalShells.ts` | Default shell discovery and setting. |
 | `pty/resourceUsageSampling.ts` | CPU and memory sampling for Service status and animation decisions ([attribution](./pty-and-sessions.md#resource-pressure-attribution)). |
-| `pty/cliTurnSignals.ts`, `pty/turnSignals/*` | Exact turn status for agent CLIs: a barrel over one module per source (`claudeHooks`, `copilotHooks`, `codexSignals`, `osc7501`, `openCodeEvents`, `firstRunPrompts`, `text`), all feeding the one tracker in `turnState.ts` ([doc](./pty-and-sessions.md#exact-turn-status-for-agent-clis)). |
+| `pty/cliTurnSignals.ts`, `pty/turnSignals/*` | Exact turn status for agent CLIs: a barrel over one module per source (`claudeHooks`, `copilotHooks`, `codexSignals`, `osc7501`, `openCodeEvents`, `cliConversation`, `firstRunPrompts`, `text`), all feeding the one tracker in `turnState.ts` ([doc](./pty-and-sessions.md#exact-turn-status-for-agent-clis)). |
 | `pty/cliHookHttpServer.ts`, `apps/ade-cli/src/cliTurnHook.ts` | The loopback listener for Copilot's HTTP hooks; the `__ade-cli-turn-hook` command Claude's and Codex's hooks run. |
 | `pty/cliGoalTracker.ts` | A Claude terminal's `/goal`, from its hooks and the typed line. |
 | `pty/agentCliKeys.ts` | Each agent CLI's stop keys (Esc, Esc twice, Ctrl-C). |
@@ -82,7 +82,7 @@ Shared and renderer:
 | `apps/desktop/src/shared/sessionStatusPresentation.ts` | Label, glyph and tone per phase; stall and wake deadlines. |
 | `apps/desktop/src/shared/sessionActivity.ts` | The activity vocabulary. |
 | `apps/desktop/src/shared/sessionToolUse.ts`, `components/terminals/SessionToolUseMarks.tsx` | The tool-use mark type, its liveness rule, and the one component the row and both headers draw. |
-| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`. |
+| `apps/desktop/src/shared/sessionSpawnNesting.ts` | By-lane filing of subagents and shells; `isChatToolType`, and `isLiveChatToolType` for a chat with an agent behind it. |
 | `apps/desktop/src/shared/types/sync.ts` | Terminal stream envelopes (`terminal_subscribe` … `terminal_resize`). |
 | `renderer/lib/sessionSnooze.ts`, `components/terminals/sessionLifecycleActions.ts` | Snooze presets and the one place for snooze/wake/override writes. |
 | `renderer/lib/sessionLifecycleOverlay.ts` | The optimistic overlay for settle, un-settle, snooze, wake, keep-active and the woke clear, shared by the desktop and the web client, plus its patch builders. A second action on a row layers over the first; a failed write drops only its own layer. |
@@ -104,7 +104,7 @@ Renderer and iOS files: [ui-surfaces.md](./ui-surfaces.md#source-file-map).
 - **Never stamp `provider_structured` without an item id**, or the row says Needs you with no card to answer. `chatSessionProjection` stamps it only when it can name the card.
 - **Settling a card is not the whole answer.** `respondToInput` clears the turn-start markers once, after delivery succeeds; paths that empty a provider's pending map emit a `pending_input_resolved` receipt per item.
 - **Process exit is not settlement.** Exit 0 stays `ended`.
-- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
+- **The settle tuple is host-authoritative.** A controller never writes `settled_at` / `settle_override` / `settle_source` into its replica; `syncHostService` drops them from inbound phone changesets. iOS uses a local overlay (`PendingSessionSettleStates.swift`; its `AccountSessionEdits` shows the names, pins, snoozes and settles the account took while the open cloud computer slept, also without writing the replica); desktop and web use `lib/sessionLifecycleOverlay.ts`. See [sync → host-authoritative columns](../sync-and-multi-device/README.md#host-authoritative-columns-are-peer-scoped).
 - **Lifecycle clicks paint first, and only Work readers see it.** `useWorkSessions`, `useCrossMachineLaneUnion`, `TerminalsPage` and `useSessionLifecycleSnapshot` decorate rows; `useRetainedCrossMachineSlices` stays raw so the chat and PR panes do not re-render. A patch retires when the host row agrees (never while an older write on the row still runs), on a failed or no-op write, or at 20 s. A write that a later action on the same settle or snooze state replaced fails quietly (`SupersededLifecycleWriteError`).
 - **Settlement is not a pending-input response.** Keep dismissal and settle inside `settleTerminalSession`; raw native CLI prompts are not dismissible.
 - **Persisted chat `running` is not UI running.** Route list/detail reads through `chatSessionProjection.ts`.
@@ -124,7 +124,9 @@ A session is a `terminal_sessions` row. Tool types
 (`TerminalToolType`, `shared/types/sessions.ts`): `shell`; tracked agent CLIs
 (`claude`, `codex`, `cursor-cli`, `droid`, `opencode`, `pi`, `muse`, `qwen`,
 `kimi`, `grok`, `copilot`, `devin`, `antigravity`); chats (`<provider>-chat`,
-except Cursor's chat, which is `cursor`); and `aider`, `continue`, `other`.
+except Cursor's chat, which is `cursor`); `t3-chat`, a read-only copy of a T3
+Code chat with no agent behind it
+([import](../onboarding-and-settings/first-run.md#import-from-t3-code)); and `aider`, `continue`, `other`.
 
 Process status: `running` → `completed` | `failed` | `disposed` | `detached`.
 `detached` keeps the row and transcript but the PTY is unreachable from this
@@ -288,6 +290,17 @@ The URL and password change per server start and are never persisted.
 `config-toml` means "use your own OpenCode configuration": DAEX sets no agent
 or permission policy.
 
+## Showing and closing a terminal
+
+Use `daex terminal show` to open the Work terminal pane. To select one of the
+chat's tabs, use `daex terminal show <id>` or `daex ui show terminal --terminal <id>`.
+The desktop checks ownership on the chat's machine before selecting a tab.
+A hidden pane can return `held` until the person opens the chat.
+
+`daex terminal stop <id>` sends SIGTERM and `daex terminal kill <id>` sends
+SIGKILL. `daex terminal dispose <id>` (also `close`) releases the PTY.
+Use `--machine <name> --project <project>` to target a specific remote checkout.
+
 ## Terminal watch (`daex terminal watch`)
 
 A chat can be woken when a terminal prints something new instead of polling.
@@ -298,6 +311,7 @@ A chat can be woken when a terminal prints something new instead of polling.
 - The wake is `messageSession({ kind: "wake" })` with a `terminal_watch_wake` card, held until a running turn ends. A settled chat is still woken.
 - Caps: 5 per chat, 100 per brain, 2 h default lifetime (1 min–24 h), 20 wakes an hour. Exit, lifetime or the cap end the watch with one final wake.
 - Actions `terminal.watch` / `unwatch` / `listWatches` run on the brain that owns the chat. The chat's **Watching** section reads them through the chat's pin. In memory only; a brain restart ends them.
+- Cross-machine (`daex terminal watch <terminal-id> --machine <name>`): requires an existing shell owned by the calling chat on the target (no `--command`), advertised via the `remoteTerminalWatch` capability. The caller brain persists a token-authenticated grant (`cross-machine/remote-terminal-watches.json`) before sending, builds the wake prose and `terminal_watch_wake` card locally with the authoritative machine name, deduplicates by monotonic `seq`, holds non-final wakes while mid-turn (`pending`), enforces the 20/hr cap and `expiresAt + 60s` `watch_lost` watchdog, and merges remote watches into `terminal.listWatches` / `unwatch` and chat archive/delete cleanup. Final wakes (exit/expiry/restart) queue durably on the target; only final and `--match` wakes may start a sleeping DAEX Cloud caller, and remote watches use a renewable 30 min Cloud keep-awake lease on the target.
 
 ## Type-ahead on a slow link
 
@@ -317,8 +331,8 @@ text. It is a DOM layer, never input. See
 that have ended, are not archived, and nobody typed into. One replaced by a
 relaunch goes at once; exit 0 or a DAEX stop waits 10 minutes; a crash waits
 until the chat settles. Deletion, not archive, because hidden rows still fill
-a `session.list` page (the cross-machine read uses `limit: 200`,
-`settledLimit: 40`).
+the first `session.list` page (the cross-machine read uses `limit: 200`,
+`settledLimit: 60`).
 
 - **Relaunch reuses the shell** when the same chat launches again on the lane: it waits up to 5 s for the old process, checks eligibility (`canRelaunchIn`), and runs the new process in that row (`freshRun`) with a fresh transcript. `daex app-control launch --new-shell` opts out.
 - **Typing makes a shell the person's** (`terminal.write { fromUser }` from a user client); it is never deleted or reused. The RPC server strips `fromUser` from non-user callers.
@@ -327,7 +341,7 @@ a `session.list` page (the cross-machine read uses `limit: 200`,
 
 ## Releasing what settled chats were using
 
-Settings › Lanes › "Release what settled chats were using" (off by default,
+Settings › Lanes & pull requests › "Release what settled chats were using" (off by default,
 machine-wide, `<ADE home>/session-lifecycle.json`). Once every live chat in a
 lane has been settled for five minutes (`settledLaneReleaseService.ts`), DAEX
 powers off simulators and emulators those chats' agents booted, stops dev

@@ -9,8 +9,8 @@ describe("buildRendererCspPolicy", () => {
   it("allows packaged renderer fetches to local simulator stream URLs without blanket HTTPS", () => {
     const policy = buildRendererCspPolicy(false);
 
-    expect(policy).toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:*");
-    expect(policy).not.toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* https:");
+    expect(policy).toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ws://127.0.0.1:*");
+    expect(policy).not.toContain("connect-src 'self' daex-ui: file: app: http://localhost:* http://127.0.0.1:* ws://127.0.0.1:* https:");
   });
 
   it("keeps dev websocket sources for Vite while allowing local fetches", () => {

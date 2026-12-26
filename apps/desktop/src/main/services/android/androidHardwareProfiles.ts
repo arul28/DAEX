@@ -191,20 +191,18 @@ function androidStudioSdklibJars(platform: NodeJS.Platform, env: AndroidEnv, hom
 }
 
 /** The SDK jars that may hold `com/android/sdklib/devices/*.xml`, best first. */
-function androidSdklibJarCandidates(
+async function androidSdklibJarCandidates(
   sdkRoot: string | null,
   options: { platform?: NodeJS.Platform; env?: AndroidEnv; home?: string } = {},
-): string[] {
+): Promise<string[]> {
   const jars: string[] = [];
-  const cmdline = sdkRoot ? androidCmdlineToolsDir(sdkRoot) : null;
+  const cmdline = sdkRoot ? await androidCmdlineToolsDir(sdkRoot) : null;
   if (cmdline) {
     for (const dir of [path.join(cmdline, "lib", "sdklib"), path.join(cmdline, "lib")]) {
-      try {
-        for (const name of fs.readdirSync(dir).sort()) {
-          if (/sdklib.*\.jar$/u.test(name)) jars.push(path.join(dir, name));
-        }
-      } catch {
-        // No such folder in this cmdline-tools version.
+      // Not every cmdline-tools version has both folders.
+      const names = await fs.promises.readdir(dir).catch((): string[] => []);
+      for (const name of names.sort()) {
+        if (/sdklib.*\.jar$/u.test(name)) jars.push(path.join(dir, name));
       }
     }
   }
@@ -214,21 +212,20 @@ function androidSdklibJarCandidates(
 
 type FileKey = { path: string; key: string };
 
-function fileKey(filePath: string): FileKey | null {
-  try {
-    const stat = fs.statSync(filePath);
-    return stat.isFile() ? { path: filePath, key: `${filePath}:${stat.mtimeMs}:${stat.size}` } : null;
-  } catch {
-    return null;
-  }
+async function fileKey(filePath: string): Promise<FileKey | null> {
+  const stat = await fs.promises.stat(filePath).catch(() => null);
+  return stat?.isFile() ? { path: filePath, key: `${filePath}:${stat.mtimeMs}:${stat.size}` } : null;
 }
 
 const parsedCache = new Map<string, AndroidDeviceDefinition[]>();
 
-function cachedParse(file: FileKey, read: () => AndroidDeviceDefinition[]): AndroidDeviceDefinition[] {
+async function cachedParse(
+  file: FileKey,
+  read: () => AndroidDeviceDefinition[] | Promise<AndroidDeviceDefinition[]>,
+): Promise<AndroidDeviceDefinition[]> {
   const hit = parsedCache.get(file.key);
   if (hit) return hit;
-  const parsed = read();
+  const parsed = await read();
   for (const key of parsedCache.keys()) {
     if (key.startsWith(`${file.path}:`)) parsedCache.delete(key);
   }
@@ -252,7 +249,7 @@ export type AndroidProfileListOptions = {
  * earlier ones (SDK, then system images, then the user's own), the order
  * Android Studio uses. Parsed once per file version.
  */
-export function listAndroidDeviceDefinitions(options: AndroidProfileListOptions): AndroidDeviceDefinition[] {
+export async function listAndroidDeviceDefinitions(options: AndroidProfileListOptions): Promise<AndroidDeviceDefinition[]> {
   const env = options.env ?? process.env;
   const home = options.home ?? os.homedir();
   const byId = new Map<string, AndroidDeviceDefinition>();
@@ -260,19 +257,22 @@ export function listAndroidDeviceDefinitions(options: AndroidProfileListOptions)
     for (const definition of definitions) byId.set(definition.profile.id, definition);
   };
   // One truncated jar or bad devices.xml must not hide every other profile.
-  const parse = (file: FileKey, read: () => AndroidDeviceDefinition[]): AndroidDeviceDefinition[] => {
+  const parse = async (
+    file: FileKey,
+    read: () => AndroidDeviceDefinition[] | Promise<AndroidDeviceDefinition[]>,
+  ): Promise<AndroidDeviceDefinition[]> => {
     try {
-      return cachedParse(file, read);
+      return await cachedParse(file, read);
     } catch (error) {
       options.onUnreadable?.(file.path, error);
       return [];
     }
   };
 
-  for (const jar of androidSdklibJarCandidates(options.sdkRoot, { platform: options.platform, env, home })) {
-    const file = fileKey(jar);
+  for (const jar of await androidSdklibJarCandidates(options.sdkRoot, { platform: options.platform, env, home })) {
+    const file = await fileKey(jar);
     if (!file) continue;
-    const definitions = parse(file, () => {
+    const definitions = await parse(file, () => {
       const entries = readZipTextEntries(jar, (name) => name.startsWith(SDKLIB_DEVICE_PREFIX) && name.endsWith(".xml"));
       return [...entries.keys()].sort().flatMap((name) => parseAndroidDeviceXml(entries.get(name)!, "sdk"));
     });
@@ -281,11 +281,11 @@ export function listAndroidDeviceDefinitions(options: AndroidProfileListOptions)
     break;
   }
   for (const dir of options.systemImageDirs ?? []) {
-    const file = fileKey(path.join(dir, "devices.xml"));
-    if (file) add(parse(file, () => parseAndroidDeviceXml(fs.readFileSync(file.path, "utf8"), "sdk")));
+    const file = await fileKey(path.join(dir, "devices.xml"));
+    if (file) add(await parse(file, async () => parseAndroidDeviceXml(await fs.promises.readFile(file.path, "utf8"), "sdk")));
   }
-  const userFile = fileKey(path.join(androidUserHome(env, home), "devices.xml"));
-  if (userFile) add(parse(userFile, () => parseAndroidDeviceXml(fs.readFileSync(userFile.path, "utf8"), "user")));
+  const userFile = await fileKey(path.join(androidUserHome(env, home), "devices.xml"));
+  if (userFile) add(await parse(userFile, async () => parseAndroidDeviceXml(await fs.promises.readFile(userFile.path, "utf8"), "user")));
   return [...byId.values()];
 }
 

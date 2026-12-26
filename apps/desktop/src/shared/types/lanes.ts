@@ -585,6 +585,7 @@ export type LaneReclaimBlockReason =
   | "symlink_path"
   | "active_work"
   | "dirty_worktree"
+  | "ignored_files"
   | "unmerged_work";
 
 export type LaneReclaimRisk = LaneDeleteRisk & {
@@ -600,9 +601,12 @@ export type LaneReclaimRisk = LaneDeleteRisk & {
    * its git metadata is gone. Reclaim finishes removing it.
    */
   finishRemoval?: boolean;
+  /** Identifies the ignored files covered by the existing RECLAIM confirmation. */
+  ignoredFilesReview?: string;
   blockedReasons: Array<{
     code: LaneReclaimBlockReason;
     message: string;
+    detail?: string;
     disposition: "blocked" | "confirmation_required";
   }>;
   lastFailure: string | null;
@@ -613,6 +617,8 @@ export type ArchiveAndReclaimLaneArgs = {
   laneId: string;
   /** Required for every reclaim so a stale or accidental action cannot remove files. */
   confirmation: "RECLAIM";
+  /** From the single-lane preview. Never supplied by automatic or bulk cleanup. */
+  ignoredFilesReview?: string;
   /** Allows confirmed removal of uncommitted files. Never used by scheduled cleanup. */
   forceDirty?: boolean;
 };
@@ -726,9 +732,10 @@ export type DeletedLaneSnapshot = {
 /**
  * A commit kept alongside the lane's HEAD: `remote` is the tip of the remote
  * branch the delete removed, `previous` the lane's branch when its folder had
- * moved to another one.
+ * moved to another one, `staged` the staged version of files edited further
+ * after `git add` (an older DAEX skips this one).
  */
-export type DeletedLaneTip = { label: "remote" | "previous"; commit: string };
+export type DeletedLaneTip = { label: "remote" | "previous" | "staged"; commit: string };
 
 export type RestoreDeletedLaneArgs = { id: string };
 
@@ -1108,7 +1115,7 @@ export type AcknowledgeLaneDependencyStatusArgs = {
 export type NewLaneSettingsScope = {
   /**
    * `account-repo`: your ADE account, for this repository, on every computer.
-   * `this-computer`: the project has no remote, so the settings stay here.
+   * `this-computer`: the project has no remote, or nobody is signed in, so the settings stay here.
    */
   kind: "account-repo" | "this-computer";
   /** `github.com/owner/name` when `kind` is `account-repo`. */
@@ -1317,3 +1324,56 @@ export type LaneCreatedFrom = {
   /** Plain-language notes about fallbacks (a failed fetch, a missing branch). */
   notes: string[];
 };
+
+export type LaneFinishResult =
+  | {
+      status: "merged";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      parentMainSha: string;
+      laneSha: string;
+      primaryUpdated: boolean;
+      primaryNeedsUpdate: boolean;
+      /** The file another program holds open, so the main checkout could not take the new version. */
+      primaryLockedPath?: string;
+      /** Changed files the lane commit left out because they can hold a secret. */
+      skippedSecretFiles?: string[];
+    }
+  | {
+      status: "already_merged";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+    }
+  | {
+      status: "conflict";
+      laneId: string;
+      targetBranch: string;
+      conflictingFiles: string[];
+    }
+  | {
+      status: "uncommitted_changes";
+      laneId: string;
+      files: string[];
+    };
+
+export type LaneUndoFinishResult =
+  | {
+      status: "undone";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      undoCommitSha: string;
+      primaryUpdated: boolean;
+      primaryNeedsUpdate: boolean;
+      /** The file another program holds open, so the main checkout could not take the new version. */
+      primaryLockedPath?: string;
+    }
+  | {
+      status: "conflict";
+      laneId: string;
+      targetBranch: string;
+      mergeCommitSha: string;
+      conflictingFiles: string[];
+    };

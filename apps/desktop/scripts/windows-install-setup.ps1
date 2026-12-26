@@ -152,11 +152,20 @@ $cliTarget = if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
 }
 $cliTargetExisted = Test-Path -LiteralPath $cliTarget -PathType Leaf
 $previousCliTargetBytes = if ($cliTargetExisted) { [IO.File]::ReadAllBytes($cliTarget) } else { $null }
-# install-path.cmd also writes the `daex` twins (daex.cmd and the Git Bash
-# daex beside it); a rollback puts them back as they were too.
+# install-path.cmd also writes the `daex` twins, the Git Bash shims, and the
+# native `.exe` + `.launch` launchers beside `.cmd`; a rollback puts them back
+# as they were too.
+$cliTargetParent = Split-Path $cliTarget -Parent
+$adeShimStem = [IO.Path]::GetFileNameWithoutExtension($cliName)
+$daexShimStem = "daex" + $adeShimStem.Substring(3)
 $daexShimTargets = @(
-  (Join-Path (Split-Path $cliTarget -Parent) ("daex" + $cliName.Substring(3))),
-  (Join-Path (Split-Path $cliTarget -Parent) ("daex" + [IO.Path]::GetFileNameWithoutExtension($cliName).Substring(3)))
+  (Join-Path $cliTargetParent $adeShimStem),
+  (Join-Path $cliTargetParent "$adeShimStem.exe"),
+  (Join-Path $cliTargetParent "$adeShimStem.launch"),
+  (Join-Path $cliTargetParent "$daexShimStem.cmd"),
+  (Join-Path $cliTargetParent $daexShimStem),
+  (Join-Path $cliTargetParent "$daexShimStem.exe"),
+  (Join-Path $cliTargetParent "$daexShimStem.launch")
 )
 $previousDaexShimBytes = @{}
 foreach ($daexShimTarget in $daexShimTargets) {
@@ -327,7 +336,41 @@ try {
   foreach ($daexShimTarget in $daexShimTargets) {
     try {
       if ($previousDaexShimBytes.ContainsKey($daexShimTarget)) {
-        [IO.File]::WriteAllBytes($daexShimTarget, $previousDaexShimBytes[$daexShimTarget])
+        $prevBytes = $previousDaexShimBytes[$daexShimTarget]
+        $sameNow = $false
+        if (Test-Path -LiteralPath $daexShimTarget -PathType Leaf) {
+          try {
+            $curBytes = [IO.File]::ReadAllBytes($daexShimTarget)
+            $sameNow = [System.Linq.Enumerable]::SequenceEqual([byte[]]$curBytes, [byte[]]$prevBytes)
+          } catch {
+            $sameNow = $false
+          }
+        }
+        if (-not $sameNow) {
+          try {
+            [IO.File]::WriteAllBytes($daexShimTarget, $prevBytes)
+          } catch {
+            # A running `.exe` cannot be overwritten in place on Windows: rename
+            # it aside so the previous bytes can be restored cleanly.
+            $asidePath = "$daexShimTarget.old.$PID.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+            $restoreTemp = "$daexShimTarget.$PID.restore.tmp"
+            [IO.File]::WriteAllBytes($restoreTemp, $prevBytes)
+            try {
+              [IO.File]::Move($daexShimTarget, $asidePath)
+              try {
+                [IO.File]::Move($restoreTemp, $daexShimTarget)
+              } catch {
+                try { [IO.File]::Move($asidePath, $daexShimTarget) } catch {}
+                throw
+              }
+              try { [IO.File]::Delete($asidePath) } catch {}
+            } finally {
+              if (Test-Path -LiteralPath $restoreTemp -PathType Leaf) {
+                try { [IO.File]::Delete($restoreTemp) } catch {}
+              }
+            }
+          }
+        }
       } else {
         Remove-Item -LiteralPath $daexShimTarget -Force -ErrorAction SilentlyContinue
       }

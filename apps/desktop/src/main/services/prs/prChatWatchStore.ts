@@ -95,6 +95,8 @@ function rowToRecord(row: WatchRow): PrChatWatchRecord {
   };
 }
 
+export type ActiveChatWatch = SessionActivePrWatch & { fingerprint?: string };
+
 export function prChatWatchSummary(
   record: PrChatWatchRecord,
   extras: { githubPrNumber: number | null },
@@ -177,8 +179,8 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
    * Every chat's live watches, folded for its Work row. One read for a whole
    * chat listing: the list is a hot path and most chats have no watch.
    */
-  const activeBySession = (): Map<string, SessionActivePrWatch> => {
-    const bySession = new Map<string, SessionActivePrWatch>();
+  const activeBySession = (): Map<string, ActiveChatWatch> => {
+    const bySession = new Map<string, ActiveChatWatch>();
     let rows: Array<{ session_id: string; pr_id: string; started_at: string; github_pr_number: number | null }> = [];
     try {
       rows = db.all(
@@ -186,7 +188,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
            from pull_request_chat_watches w
            left join pull_requests p on p.id = w.pr_id
           where w.project_id = ? and w.stopped_at is null
-          order by w.started_at asc`,
+          order by w.started_at asc, w.pr_id asc`,
         [projectId],
       );
     } catch (error) {
@@ -196,8 +198,14 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       const existing = bySession.get(row.session_id);
       // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
       const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
-      if (existing) existing.count += 1;
-      else bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1 });
+      // Replacing even a non-oldest watch invalidates a quiet report.
+      const key = JSON.stringify([row.pr_id, row.started_at]);
+      if (existing) {
+        existing.count += 1;
+        existing.fingerprint += key;
+      } else {
+        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, fingerprint: key });
+      }
     }
     return bySession;
   };
@@ -280,13 +288,17 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
   const commitPass = (input: {
     watchId: string;
     expectedStartedAt: string;
+    expectedPassSeq: number;
     state: PrWatchState;
     told?: { summary: string; at: string } | null;
     stopReason?: PrWatchStopReason | null;
   }): boolean => {
     const now = nowIso();
     const sets = ["state_json = ?", "updated_at = ?"];
-    const params: SqlValue[] = [JSON.stringify(input.state), now];
+    // Mode changes preserve state. Compare its revision instead of the wall
+    // clock, which can also repeat across two commits in the same millisecond.
+    const state = { ...input.state, passSeq: input.expectedPassSeq + 1 };
+    const params: SqlValue[] = [JSON.stringify(state), now];
     if (input.told) {
       sets.push("last_told_at = ?", "last_told_summary = ?");
       params.push(input.told.at, input.told.summary);
@@ -295,12 +307,11 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       sets.push("stopped_at = ?", "stop_reason = ?");
       params.push(now, input.stopReason);
     }
-    const before = get(input.watchId);
-    if (!before || before.stoppedAt || before.startedAt !== input.expectedStartedAt) return false;
     return db.runChanged(
       `update pull_request_chat_watches set ${sets.join(", ")}
-        where id = ? and project_id = ? and started_at = ? and stopped_at is null`,
-      [...params, input.watchId, projectId, input.expectedStartedAt],
+        where id = ? and project_id = ? and started_at = ? and stopped_at is null
+          and coalesce(json_extract(case when json_valid(state_json) then state_json end, '$.passSeq'), 0) = ?`,
+      [...params, input.watchId, projectId, input.expectedStartedAt, input.expectedPassSeq],
     ) > 0;
   };
 

@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { DotsThree } from "@phosphor-icons/react";
 import { Banner } from "../ui/notice";
 import type { OpenProjectBinding, TerminalSessionSummary } from "../../../shared/types";
-import type { ChatReadFailure } from "./chatMachinePin";
+import type { ChatComputerAway, ChatReadFailure } from "./chatMachinePin";
 import { canonicalInputFromSummary, sessionCanonicalUiState, sessionStatusDisplay } from "../../lib/terminalAttention";
 import { sessionElapsedAnchor } from "../../../shared/sessionStatusPresentation";
 import { focusWorkSession, openWorkSessionMenu } from "../../lib/workSessionRequests";
@@ -57,6 +57,13 @@ export function ChatShellsSection({
   );
 }
 
+const AWAY_NOTICE: Record<ChatComputerAway, { title: string; detail: string }> = {
+  asleep: { title: "This chat’s computer is asleep.", detail: "Its shells and terminal watches show when it wakes." },
+  restarting: { title: "This chat’s computer is restarting.", detail: "Its shells and terminal watches show when it is back." },
+  unreachable: { title: "Can’t reach this chat’s computer right now.", detail: "Its shells and terminal watches show when it connects." },
+  gone: { title: "This chat’s computer was deleted.", detail: "Its shells and terminal watches went with it." },
+};
+
 /**
  * The one notice for a chat's shells and terminal watches that could not be
  * read, instead of a red box per section (notices.md: never a false empty
@@ -95,10 +102,8 @@ export function ChatTerminalsReadNotice({
             model={{
               id: "chat-terminals-away",
               tone: "info",
-              title: away === "gone" ? "This chat’s computer was deleted." : "This chat’s computer is asleep.",
-              detail: away === "gone"
-                ? "Its shells and terminal watches went with it."
-                : "Its shells and terminal watches show when it wakes.",
+              title: AWAY_NOTICE[away].title,
+              detail: AWAY_NOTICE[away].detail,
             }}
           />
         </div>

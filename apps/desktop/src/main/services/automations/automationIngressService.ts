@@ -31,6 +31,8 @@ import {
 } from "./customWebhookService";
 import { lowerCaseHeaders, queryRecord } from "./webhookRequest";
 import { WEBHOOK_MAX_BODY_BYTES } from "../../../shared/automationWebhooks";
+import { workflowRunWaitFact } from "../../../shared/routineEventFilter";
+import { CLOCK_SKEW_SLACK_MS, githubWaitIsStateful } from "../chat/chatEventWaitRegistry";
 import { captureProblem } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
 import { canonicalGithubRepoHere } from "../../../../../ade-cli/src/services/projects/accountProjectAliases";
@@ -598,6 +600,8 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         db: args.webhooks.db,
         projectId: args.webhooks.projectId,
         logger: args.logger,
+        waitingHookIds: () => automationServiceForWebhooks.eventWaits?.waitingHookIds() ?? [],
+        receiveWait: (hookId, at) => automationServiceForWebhooks.eventWaits?.signal({ event: "webhook", hookId, at }) ?? false,
         listRules: args.listRules,
         readSecret: args.webhooks.readSecret,
         getAccountAccessToken: args.getAccountAccessToken,
@@ -621,6 +625,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         onDeliveriesChanged: (hookId) => automationServiceForWebhooks.notifyWebhookDeliveries(hookId),
       })
     : null;
+  automationServiceForWebhooks?.eventWaits?.start(webhooks);
   if (webhooks) automationServiceForWebhooks?.onRuleDeleted((rule) => {
     void webhooks.retireForDeletedRule(rule).catch((error: unknown) => {
       args.logger.warn("automations.webhook_retire_failed", {
@@ -692,6 +697,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
 
   /** The first drain's history skip read the relay once; a repo with no events yet leaves nothing to skip. */
   let relayHistorySkipChecked = false;
+  let lastCompleteRelayReadAt = 0;
   /** Drains in this service run whose history-skip stack repair failed. */
   let relayHistoryRepairFailures = 0;
   const setIngressCursor = (entry: { source: AutomationIngressSource; cursor: string | null }): void => {
@@ -1407,6 +1413,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         return response;
       };
       const hasEnabledGithubAutomationRules = (): boolean =>
+        args.automationService?.eventWaits?.has("github") ||
         args.listRules().some((rule) =>
           rule.enabled
           && rule.triggers.some((trigger) => {
@@ -1414,13 +1421,116 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
             return key === "github" || key === "githubWebhook";
           }),
         );
+      let headTime = NaN;
       const fetchRelayHeadCursor = async (): Promise<string | null> => {
         const headUrl = new URL(eventsUrl);
         headUrl.searchParams.delete("order");
         headUrl.searchParams.set("limit", "1");
         const headResponse = await relayFetch(headUrl);
-        const head = await run.wait(headResponse.json()) as { nextCursor?: unknown };
+        const head = await run.wait(headResponse.json()) as { nextCursor?: unknown; events?: Array<{ createdAt?: string }> };
+        headTime = Date.parse(head.events?.[0]?.createdAt ?? "");
         return typeof head.nextCursor === "string" && head.nextCursor ? head.nextCursor : null;
+      };
+      const waits = args.automationService?.eventWaits;
+      const relayReadAt = Date.now();
+      const mapRelayEvent = (githubEvent: string, rawPayload: Record<string, unknown>) =>
+        withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService);
+      // A wait stores the name in this checkout's origin. After a rename the
+      // relay sends the current name, so a wait must hear both.
+      const waitRepoNames = (name: string | undefined): Array<string | undefined> => {
+        if (!repo || !detectedRepo) return [name];
+        const current = `${repo.owner}/${repo.name}`;
+        const origin = `${detectedRepo.owner}/${detectedRepo.name}`;
+        return name?.toLowerCase() === current.toLowerCase() && origin.toLowerCase() !== current.toLowerCase()
+          ? [name, origin]
+          : [name];
+      };
+      const signalWaits = (
+        githubEvent: string,
+        mapped: ReturnType<typeof mapGithubWebhookToTrigger>,
+        rawPayload: Record<string, unknown>,
+        at: string,
+      ): void => {
+        if (!waits) return;
+        if (mapped) {
+          for (const name of waitRepoNames(mapped.pr?.repo ?? mapped.issue?.repo ?? readRepoName(rawPayload) ?? undefined)) {
+            waits.signal({
+              event: mapped.triggerType, at, repo: name,
+              number: mapped.pr?.number ?? mapped.issue?.number,
+              targetBranch: mapped.targetBranch ?? undefined,
+            });
+          }
+          return;
+        }
+        // `workflow_run` stays unmapped in `mapGithubWebhookToTrigger` so saved
+        // `github-webhook` rules keep firing; signal one-shot chat waits directly.
+        if (githubEvent === "workflow_run") {
+          const fact = workflowRunWaitFact(rawPayload);
+          if (!fact) return;
+          // Evaluate same-repo head against the payload's own repository name BEFORE
+          // aliasing to an older local checkout name after a GitHub repo rename.
+          const payloadRepo = fact.repo ?? readRepoName(rawPayload) ?? undefined;
+          const sameHeadRepo = Boolean(payloadRepo && fact.headRepo && fact.headRepo.toLowerCase() === payloadRepo.toLowerCase());
+          for (const name of waitRepoNames(payloadRepo)) {
+            waits.signal({
+              event: fact.type,
+              at,
+              repo: name,
+              runId: fact.runId,
+              runAttempt: fact.runAttempt,
+              workflowName: fact.workflowName ?? undefined,
+              workflowPath: fact.workflowPath ?? undefined,
+              workflowEvent: fact.workflowEvent ?? undefined,
+              branch: fact.branch ?? null,
+              sha: fact.sha ?? undefined,
+              conclusion: fact.conclusion ?? undefined,
+              headRepo: sameHeadRepo ? (name ?? null) : null,
+              htmlUrl: fact.htmlUrl,
+            });
+          }
+        }
+      };
+      // A wait armed before the first drain may already have its event in the
+      // skipped history. Show that history to waits only: saved rules must not
+      // start on events from before this machine's first drain.
+      const signalWaitsFromHistory = async (headCursor: string): Promise<void> => {
+        if (!waits?.has("github")) return;
+        // Usually the entire retained history predates the first wait. The
+        // one-row head read already proves that, even on a very busy repo.
+        // It says nothing for a wait that takes an older event, or for one
+        // still being set up, which the list does not show yet.
+        const active = waits.list?.().filter(wait => wait.status === "waiting" && wait.event.startsWith("github."));
+        if (active?.length && !waits.hasArmingWorkflow?.() && active.every(wait => {
+          const slackMs = wait.event === "github.workflow_run_completed" ? CLOCK_SKEW_SLACK_MS : 0;
+          return !githubWaitIsStateful(wait) && Date.parse(wait.createdAt) - slackMs > headTime;
+        })) return;
+        let after: string | null = null;
+        const visited = new Set<string>();
+        while (waits.has("github")) {
+          const url = new URL(eventsUrl);
+          if (after) url.searchParams.set("after", after);
+          const response = await relayFetch(url);
+          const page = await run.wait(response.json()) as {
+            events?: Array<Record<string, unknown>>;
+            nextCursor?: unknown;
+            hasMore?: unknown;
+          };
+          let reachedHead = false;
+          for (const event of page.events ?? []) {
+            if (isRecord(event.payload)) {
+              const githubEvent = typeof event.githubEvent === "string" ? event.githubEvent : "pull_request";
+              signalWaits(githubEvent, mapRelayEvent(githubEvent, event.payload), event.payload, String(event.createdAt));
+            }
+            reachedHead ||= event.cursor === headCursor;
+          }
+          if (reachedHead || page.hasMore !== true) return;
+          if (typeof page.nextCursor !== "string" || !page.nextCursor || visited.has(page.nextCursor)) {
+            throw new Error("GitHub relay pagination did not advance its cursor.");
+          }
+          visited.add(page.nextCursor);
+          after = page.nextCursor;
+          await run.wait(yieldToEventLoop(GITHUB_RELAY_PAGE_YIELD_MS));
+        }
       };
       // Skip relay history to a known head cursor after repairing stacks.
       // Used both on a project's first drain (no saved cursor — the ~1,500
@@ -1438,6 +1548,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         fromCursor?: string | null,
         firstEventAt?: string | null,
       ): Promise<string | null> => {
+        // A chat can arm during the head request. Drain a backlog from the
+        // durable cursor instead of skipping its first event.
+        if (reason === "stale_backlog" && waits?.has("github")) return null;
         if (headCursor) {
           try {
             await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(target)));
@@ -1457,6 +1570,8 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
               fingerprint: ["automations", "github-relay", "history-repair-failed"],
             });
           }
+          if (reason === "stale_backlog" && waits?.has("github")) return null;
+          if (reason === "initial") await signalWaitsFromHistory(headCursor);
           setIngressCursor({ source: "github-relay", cursor: headCursor });
           if (reason === "stale_backlog") {
             args.logger.info("automations.github_relay_stale_backlog_skipped", {
@@ -1480,6 +1595,9 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         startCursor = await commitSkippedRelayHistory(repo, await fetchRelayHeadCursor(), "initial");
       }
 
+      // Without the start: when the relay's numbers have stepped back, a later
+      // page can end on that number again. A true loop still repeats a page's cursor.
+      const visitedCursors = new Set<string>();
       let pageCursor = startCursor;
       let lastSeenCursor = startCursor;
       let lastDeliveryAt: string | null = null;
@@ -1496,8 +1614,11 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           events?: Array<Record<string, unknown>>;
           nextCursor?: unknown;
           cursorExpired?: unknown;
+          retentionDays?: unknown;
+          retentionMs?: unknown;
           hasMore?: unknown;
         };
+        const pageReadAt = Date.now();
         const events = Array.isArray(payload.events)
           ? useLegacyProjectRoute ? [...payload.events].reverse() : payload.events
           : [];
@@ -1558,6 +1679,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           }
         }
         let pageLastCursor = pageCursor;
+        let waitFailure: Error | undefined;
         for (const event of events) {
           const eventId = typeof event.eventId === "string" ? event.eventId : "";
           const eventCursor = typeof event.cursor === "string" && event.cursor ? event.cursor : null;
@@ -1584,6 +1706,18 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
             });
             return null;
           })));
+          // A wait observes the occurrence, even when a newer PR snapshot
+          // makes this delivery stale for saved rules.
+          const mapped = (args.relayDispatchesTypedGithubEvents || waits?.has("github")) && isRecord(rawPayload)
+            ? mapRelayEvent(githubEvent, rawPayload)
+            : null;
+          try {
+            if (isRecord(rawPayload)) signalWaits(githubEvent, mapped, rawPayload, lastDeliveryAt);
+          } catch (error) {
+            // Let saved rules see the page. Their event keys deduplicate
+            // retries. Keep the cursor until the wait inbox accepts it too.
+            waitFailure ??= error instanceof Error ? error : new Error(String(error));
+          }
           // DAEX already knows newer state than this event. A rule must not start
           // on it (a review of a PR that has merged since), and one refresh of
           // the PR in this drain is enough.
@@ -1636,10 +1770,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           // the raw one. Where no poller emits them, the relay must, or those
           // rules never run. Same mapping as the local-webhook path. Its own
           // try: a failed raw dispatch must not drop the typed one.
-          const mapped = args.relayDispatchesTypedGithubEvents && isRecord(rawPayload)
-            ? withTrackedPrBranches(mapGithubWebhookToTrigger(githubEvent, rawPayload), args.prService)
-            : null;
-          if (mapped) {
+          if (mapped && args.relayDispatchesTypedGithubEvents) {
             try {
               await run.wait(Promise.resolve(args.automationService?.dispatchIngressTrigger({
                 source: "github-relay",
@@ -1667,10 +1798,28 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
           pageLastCursor = eventCursor ?? eventId;
           await run.wait(yieldToEventLoop());
         }
+        if (waitFailure) throw waitFailure;
         const responseCursor = typeof payload.nextCursor === "string" && payload.nextCursor
           ? payload.nextCursor
           : null;
         if (responseCursor) pageLastCursor = responseCursor;
+        // A seq: cursor still works after its events are pruned. On a cold
+        // start or a long disconnect, repair only numbered waits old enough
+        // to have missed history. A relay whose database was full holds less
+        // than a day and says so in `retentionMs`; older relays send days, and
+        // keep at least one. Count back from the answer, not from the request:
+        // an event the relay dropped in between is then inside the gap.
+        const retentionDays = typeof payload.retentionDays === "number" && payload.retentionDays >= 1 ? payload.retentionDays : 1;
+        const retentionMs = typeof payload.retentionMs === "number" && payload.retentionMs >= 0
+          ? payload.retentionMs
+          : retentionDays * 86_400_000;
+        const cutoff = pageReadAt - retentionMs;
+        const possibleGap = pageCursor === startCursor && lastCompleteRelayReadAt < cutoff;
+        if (repo && waits?.reconcile && (payload.cursorExpired === true || possibleGap)) {
+          const waitRepo = detectedRepo ?? repo;
+          await run.wait(waits.reconcile(`${waitRepo.owner}/${waitRepo.name}`, pageCursor,
+            payload.cursorExpired === true ? undefined : cutoff));
+        }
         if (payload.cursorExpired === true && repo) {
           await run.wait(Promise.resolve(args.prService?.reconcileGithubStacks(repo)));
         }
@@ -1678,6 +1827,8 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
         // page have completed. A failed page is replayed from its previous
         // durable cursor on the next drain.
         if (pageLastCursor && pageLastCursor !== pageCursor) {
+          if (visitedCursors.has(pageLastCursor)) throw new Error("GitHub relay pagination repeated a cursor.");
+          visitedCursors.add(pageLastCursor);
           setIngressCursor({ source: "github-relay", cursor: pageLastCursor });
           for (const [prId, late] of pageIngestedPrIds) {
             committedIngestedPrIds.set(prId, late && committedIngestedPrIds.get(prId) !== false);
@@ -1697,6 +1848,7 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
       if (outdatedEvents > 0) {
         args.logger.info("automations.github_relay_outdated_events_skipped", { count: outdatedEvents });
       }
+      lastCompleteRelayReadAt = relayReadAt;
       if (lastDeliveryAt) noteRelayActivity();
       relayPollFailureCount = 0;
       relayPollUnauthorizedCount = 0;
@@ -1800,10 +1952,13 @@ export function createAutomationIngressService(args: AutomationIngressServiceArg
     pollInFlight = (async () => {
       do {
         pollRerunRequested = false;
+        const finishDrain = args.automationService?.eventWaits?.beginGithubDrain?.();
         try {
           await pollGithubRelay(relayPollGeneration);
         } catch (error) {
           if (!(error instanceof GithubRelayPollSupersededError)) throw error;
+        } finally {
+          finishDrain?.();
         }
         if (repairedDuringPoll) {
           repairedDuringPoll = false;

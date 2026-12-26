@@ -59,6 +59,8 @@ export function agentRelaySenderNote(
  * - An outside app through DAEX MCP (`remoteMcp`): a person-side message the
  *   app sent for the person.
  * - The CTO (`sentBy.kind === "cto"`): sent for the person, not by them.
+ * - A text from the person's phone (`phoneText`): theirs, with how its answer
+ *   goes back.
  * - A scout's or a chat's ask (`sentBy.kind` "bot" or "chat", stamped
  *   in-process by `acceptBotAsk` only): who asked, and that the turn's final
  *   reply goes back to it.
@@ -77,6 +79,10 @@ export function messageSourceNote(
     : "";
   if (label) return `${MESSAGE_SOURCE_NOTE.mcp} "${label}", on behalf of the person in this chat.`;
   if (metadata?.sentBy?.kind === "cto") return `${MESSAGE_SOURCE_NOTE.cto}, not the person in this chat.`;
+  if (metadata?.phoneText && !metadata.sentBy) {
+    return `${MESSAGE_SOURCE_NOTE.phoneText} Your last message of this turn is texted back: keep it short and plain, with no tables, code or charts. `
+      + `To text them sooner or send a picture: ${BRAND.CLI} ${BRAND.BOTS_NOUN} text "<message>" [--file <path>]. Never text a password or key.`;
+  }
   return botAskSenderNote(metadata?.sentBy);
 }
 

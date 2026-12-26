@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   isPackageNoticeFile,
+  RUNTIME_FETCHED_TOOL_PACKAGES,
   RUNTIME_INLINED_PACKAGES,
   RUNTIME_INLINED_PACKAGE_NOTICE_PATHS,
   shouldCopyPackageEntry,
@@ -75,17 +76,65 @@ async function exists(filePath) {
 }
 
 async function readJson(filePath) {
-  return JSON.parse(await fs.readFile(filePath, "utf8"));
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
+  } catch (error) {
+    throw new Error(`Cannot read ${filePath}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function packagePath(packageName) {
   return path.join(nodeModulesRoot, ...packageName.split("/"));
 }
 
-async function readPackageManifest(packageName) {
-  const manifestPath = path.join(packagePath(packageName), "package.json");
-  if (!(await exists(manifestPath))) return null;
-  return await readJson(manifestPath);
+/**
+ * The lockfile key of the copy of `packageName` that the package at `issuerKey`
+ * ("" for the app itself) loads: the nearest `node_modules` going up, as Node
+ * looks. npm nests a package when another version holds the top-level place
+ * (`raw-body/node_modules/iconv-lite`), so the lockfile, not the disk, says
+ * which copy is right: with the nested one gone, Node would load the other
+ * version. Null when the lockfile has none.
+ */
+function resolveLockKey(packageName, issuerKey, lock) {
+  for (let holder = issuerKey; ; holder = holder.slice(0, Math.max(holder.lastIndexOf("/node_modules/"), 0))) {
+    const key = `${holder ? `${holder}/` : ""}node_modules/${packageName}`;
+    if (lock.packages?.[key]) return key;
+    if (!holder) return null;
+  }
+}
+
+/** npm's `os`/`cpu`/`libc` rule: a list of allowed values, or of `!refused` ones. */
+function npmFieldExcludes(list, value) {
+  if (!Array.isArray(list) || list.length === 0) return false;
+  if (list.includes(`!${value}`)) return true;
+  const allowed = list.filter((item) => !item.startsWith("!"));
+  return allowed.length > 0 && !allowed.includes(value);
+}
+
+/**
+ * Optional speed-ups that npm drops when it cannot compile them, on any
+ * platform. `ssh2` (desktop only) runs without `cpu-features`.
+ */
+const OPTIONAL_ACCELERATORS = new Set(["cpu-features"]);
+
+/**
+ * The only packages a build may go without:
+ * - an agent CLI in `RUNTIME_FETCHED_TOOL_PACKAGES`, which no build carries;
+ * - an optional package in `OPTIONAL_ACCELERATORS`;
+ * - an optional package that the lockfile limits to another os, cpu or libc
+ *   than the target's (the published Linux builds are glibc).
+ * Any other package that is not installed would be missing on the machine that
+ * runs the build, so it fails.
+ */
+function mayBeMissing(packageName, lockEntry, target) {
+  if (RUNTIME_FETCHED_TOOL_PACKAGES.has(packageName)) return true;
+  // npm writes `devOptional` for a package that only dev and optional ones need.
+  if (!lockEntry?.optional && !lockEntry?.devOptional) return false;
+  if (OPTIONAL_ACCELERATORS.has(packageName)) return true;
+  const { platform, arch } = targetParts(target);
+  return npmFieldExcludes(lockEntry.os, platform)
+    || npmFieldExcludes(lockEntry.cpu, arch)
+    || (platform === "linux" && npmFieldExcludes(lockEntry.libc, "glibc"));
 }
 
 function isOpenCodePlatformPackage(packageName) {
@@ -158,54 +207,67 @@ async function installCrossTargetPackage(packageName, target) {
   return true;
 }
 
-async function collectRuntimePackages(target) {
-  const rootManifest = await readJson(path.join(packageRoot, "package.json"));
-  const crossTarget = target !== currentTarget();
+/**
+ * The top-level packages the app at `root` ships for `target`: its production
+ * dependencies and everything they need. A nested package ships inside the
+ * package that holds it, so only its own dependencies are followed. Throws,
+ * naming each one, when a package `target` needs is not installed. For a
+ * target other than this computer's, ade-cli's missing platform packages are
+ * downloaded first; `root` elsewhere (the desktop app) is only checked.
+ */
+async function collectRuntimePackages(target, root = packageRoot) {
+  const rootManifest = await readJson(path.join(root, "package.json"));
+  const lock = await readJson(path.join(root, "package-lock.json"));
+  const installMissing = root === packageRoot && target !== currentTarget();
+  const appName = path.relative(path.join(packageRoot, "..", ".."), root).split(path.sep).join("/");
   const platformCursorPackage = `@cursor/sdk-${target}`;
-  const queue = [
-    ...Object.keys(rootManifest.dependencies ?? {}),
-    platformCursorPackage,
-  ];
+  const queue = [...Object.keys(rootManifest.dependencies ?? {}), platformCursorPackage]
+    .map((packageName) => ({ packageName, issuerKey: "", neededBy: appName }));
   const visited = new Set();
   const packages = [];
+  const missing = new Map();
 
   while (queue.length > 0) {
-    const packageName = queue.shift();
-    if (!packageName || visited.has(packageName)) continue;
+    const { packageName, issuerKey, neededBy } = queue.shift();
+    if (packageName.startsWith("@cursor/sdk-") && packageName !== platformCursorPackage) continue;
     if (isOpenCodePlatformPackage(packageName)) continue;
     if (isPackageForOtherTarget(packageName, target)) continue;
-    visited.add(packageName);
-    let manifest = await readPackageManifest(packageName);
-    if (!manifest && crossTarget && await installCrossTargetPackage(packageName, target)) {
-      manifest = await readPackageManifest(packageName);
+    const key = resolveLockKey(packageName, issuerKey, lock);
+    if (key && visited.has(key)) continue;
+    const manifestPath = key && path.join(root, ...key.split("/"), "package.json");
+    const installed = Boolean(manifestPath) && (
+      await exists(manifestPath)
+      || (installMissing && await installCrossTargetPackage(packageName, target))
+    );
+    if (!installed) {
+      if (!mayBeMissing(packageName, key && lock.packages[key], target)) missing.set(key ?? packageName, neededBy);
+      continue;
     }
-    if (!manifest) continue;
-    packages.push(packageName);
+    visited.add(key);
+    if (key === `node_modules/${packageName}`) packages.push(packageName);
 
-    const deps = {
-      ...(manifest.dependencies ?? {}),
-      ...(manifest.optionalDependencies ?? {}),
-    };
-    for (const dependencyName of Object.keys(deps)) {
-      if (dependencyName.startsWith("@cursor/sdk-") && dependencyName !== platformCursorPackage) {
-        continue;
-      }
-      if (isOpenCodePlatformPackage(dependencyName)) {
-        continue;
-      }
-      if (isPackageForOtherTarget(dependencyName, target)) {
-        continue;
-      }
-      if (!visited.has(dependencyName)) queue.push(dependencyName);
+    // Peers are left out: the one that needs a peer at run time also gets it
+    // from an ordinary dependency, and the rest are for type declarations. The
+    // desktop app does not install them (`legacy-peer-deps`).
+    const manifest = await readJson(manifestPath);
+    for (const dependencyName of Object.keys({ ...manifest.dependencies, ...manifest.optionalDependencies })) {
+      queue.push({ packageName: dependencyName, issuerKey: key, neededBy: packageName });
     }
   }
 
+  if (missing.size > 0) {
+    throw new Error(
+      `${missing.size} package(s) ${appName} needs for ${target} are not installed:\n` +
+        [...missing].map(([key, neededBy]) => `  - ${key.replace(/^node_modules\//, "")} (needed by ${neededBy})\n`).join("") +
+        `Run \`npm ci\` in ${appName}. A build may only go without a package that package-lock.json marks ` +
+        "optional and limits to another os, cpu or libc.",
+    );
+  }
   return packages.sort((a, b) => a.localeCompare(b));
 }
 
 async function copyPackage(packageName, destinationRoot, target) {
   const source = packagePath(packageName);
-  if (!(await exists(source))) return false;
   const destination = path.join(destinationRoot, "node_modules", ...packageName.split("/"));
   await fs.mkdir(path.dirname(destination), { recursive: true });
   await fs.rm(destination, { recursive: true, force: true });
@@ -217,7 +279,6 @@ async function copyPackage(packageName, destinationRoot, target) {
         && shouldCopyPackageEntry(packageName, source, entry, target);
     },
   });
-  return true;
 }
 
 async function copyInlinedPackageNotices(bundleRoot, packageName) {
@@ -541,9 +602,8 @@ async function main() {
       inlined.push(packageName);
       continue;
     }
-    if (await copyPackage(packageName, bundleRoot, args.target)) {
-      copied.push(packageName);
-    }
+    await copyPackage(packageName, bundleRoot, args.target);
+    copied.push(packageName);
   }
   await copyAgentSkills(bundleRoot);
   await copyCrsqliteExtension(bundleRoot, args.target);
@@ -572,9 +632,11 @@ async function main() {
 export {
   DARWIN_RUNTIME_NATIVE_HELPERS,
   CRSQLITE_REQUIRED_TARGETS,
+  collectRuntimePackages,
   copyCrsqliteExtension,
   crsqliteExtensionFileName,
   currentTarget,
+  validateTarget,
 };
 
 if (import.meta.url === pathToFileURL(path.resolve(process.argv[1] ?? "")).href) {

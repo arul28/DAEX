@@ -94,6 +94,7 @@ export function WorkGridView({
   onAddSessionToGrid,
   onRemoveFromGrid,
   onFocusSession,
+  focusSlots,
   columns,
   className,
 }: {
@@ -108,23 +109,27 @@ export function WorkGridView({
   /** A tile was dragged out of the grid (released outside any pane). */
   onRemoveFromGrid: (sessionId: string) => void;
   onFocusSession: (sessionId: string) => void;
+  /** Focus keeps the split tree mounted and replaces only the occupants of its slots. */
+  focusSlots?: readonly (string | null)[];
   /** Tiles per row for the seed layout; omitted = near-square auto layout. */
   columns?: number;
   className?: string;
 }) {
   const members = useMemo(
     () =>
-      gridSet.sessionIds
-        .map((id) => sessions.find((s) => s.id === id) ?? null)
-        .filter((s): s is TerminalSessionSummary => s != null),
-    [gridSet.sessionIds, sessions],
+      gridSet.sessionIds.flatMap((slot, index) => {
+        const id = focusSlots ? focusSlots[index] : slot;
+        const session = sessions.find((s) => s.id === id);
+        return session || focusSlots ? [{ slot, session }] : [];
+      }),
+    [focusSlots, gridSet.sessionIds, sessions],
   );
 
   // Key the fallback tree on the stable resolved-id signature, NOT on the
   // `members`/`sessions` object identity. The session list refreshes every few
   // seconds with fresh objects; without this the `tree` prop changed identity
   // each poll and retriggered PaneTilingLayout's load effect — a visible flicker.
-  const liveMemberKey = members.map((m) => m.id).join("|");
+  const liveMemberKey = members.map((m) => m.slot).join("|");
   const fallbackTree = useMemo(
     () => buildWorkSessionTilingTree(liveMemberKey ? liveMemberKey.split("|") : [], "auto", columns),
     [columns, liveMemberKey],
@@ -132,10 +137,11 @@ export function WorkGridView({
 
   const panes = useMemo(() => {
     const map: Record<string, PaneConfig> = {};
-    for (const session of members) {
+    for (const { slot, session } of members) {
+      if (!session) continue;
       const lane = lanes.find((entry) => entry.id === session.laneId) ?? null;
       const laneAccent = getLaneAccent(lane, 0);
-      map[session.id] = {
+      map[slot] = {
         title: primarySessionLabel(session),
         laneAccentColor: laneAccent,
         // The session's own header is the tile header + drag handle.
@@ -167,7 +173,7 @@ export function WorkGridView({
       // `addSessionBesideTarget` counts `sessionIds`, so measuring anything else
       // here would advertise a drop that then silently no-ops.
       acceptExternalDropMime={
-        gridSet.sessionIds.length >= MAX_WORK_GRID_TILES ? undefined : GRID_SESSION_DND_MIME
+        focusSlots || gridSet.sessionIds.length >= MAX_WORK_GRID_TILES ? undefined : GRID_SESSION_DND_MIME
       }
       onExternalDrop={onAddSessionToGrid}
       onLeafDraggedOut={onRemoveFromGrid}

@@ -8,7 +8,8 @@ import { findBundledScene } from "./sceneLibrary";
  *  - `plain`: the theme's flat background, no picture and no motion (the web default).
  *  - `image`: one picture, bundled (`ade:<id>`) or the user's own (`user:<id>`).
  *  - `shuffle`: a picture from the library, changed on `shuffleEvery`
- *    (by default a new one each time the computer wakes). The desktop default.
+ *    (by default a new one each time the computer wakes). Shuffle is opt-in.
+ * Desktop starts with `ade:twilight-sky`. Web Home paints CSS twilight over `plain`.
  * With `showImage` off a picture only lends its colours to the mesh.
  */
 export type SceneMode = "gradient" | "plain" | "image" | "shuffle";

@@ -85,8 +85,17 @@ export function summarizeRuntimeActivity(runtime: AdeRuntime): RuntimeActivityCo
   const prWatchRead = readRuntimePrWatchSnapshots(runtime);
   const activePrWatches = prWatchRead.failed ? 1 : prWatchRead.watches.length;
   const activeRecordings = countActiveAppControlRecordings(runtime);
+  const hasActive = Boolean(runtime.agentChatService?.hasActiveWorkloads());
+  const hasKeepAwake = typeof runtime.agentChatService?.hasKeepAwakeWorkloads === "function"
+    ? runtime.agentChatService.hasKeepAwakeWorkloads()
+    : hasActive;
+  const waitingOnPersonTurns = hasActive && !hasKeepAwake ? 1 : 0;
+  const busyChats = hasActive ? Math.max(1, runtime.agentChatService?.listBusyFacts?.().length ?? 1) : 0;
+  const runningAgents = busyChats + activeAgentCliSessions;
   return {
-    activeAgentTurns: runtime.agentChatService?.hasActiveWorkloads() ? 1 : 0,
+    activeAgentTurns: hasKeepAwake ? 1 : 0,
+    ...(runningAgents > 0 ? { runningAgents } : {}),
+    ...(waitingOnPersonTurns > 0 ? { waitingOnPersonTurns } : {}),
     activeWorkSessions: activeWorkSessions.length,
     ...(activeAgentCliSessions > 0 ? { activeAgentCliSessions } : {}),
     ...(laneSetups > 0 ? { laneSetups } : {}),
@@ -149,7 +158,8 @@ export async function summarizeRuntimeUpdateImpact(
     title: chat.title,
     projectName: project?.displayName ?? PERSONAL_CHATS_IMPACT_LABEL,
     projectRoot: project?.rootPath ?? null,
-    ...(project ? {} : { resumable: false }),
+    // Nor can a chat on a DAEX Free Model, which runs only for a message from the person.
+    ...(project && chat.continueHold !== "free_model" ? {} : { resumable: false }),
     // What the restart does to it, by this machine's continue rule.
     ...(chat.continueHold !== undefined ? { continueHold: chat.continueHold } : {}),
   }));

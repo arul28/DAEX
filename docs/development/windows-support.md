@@ -32,7 +32,6 @@ means the OS offers no route and the surface does not exist.
 | Native OS computer use (screenshot, video, GUI automation) | Degraded | [Windows Desktop](../features/windows-desktop/README.md) gives each lane a Windows screen through `daex screen`: a private Remote Desktop child session after a one-time admin setup, or the user's main desktop when they tap Allow in the chat. Codex Computer Use and Ghost OS stay macOS-only. | The private seat needs the setup, the brain in the console session, an unlocked PC and one lane at a time; the shared seat takes the user's foreground. |
 | Desktop app started as administrator | Degraded | Agents get no built-in browser, App Control recording or demo videos while it runs; the app docks a warning banner. | Windows refuses the medium-integrity brain access to the elevated app's desktop-bridge pipe. Quit and open it normally. |
 | iOS Simulator drawer, Xcode Preview | Unavailable | Hidden. | Requires macOS and Xcode. |
-| Claude Code background-job reattach | Supported | DAEX resolves the daemon at `\\.\pipe\cc-daemon-<nonce>-control`, reading the nonce from `<Claude config dir>/daemon/pipe.key`. No key or no answer resolves to nothing. Verified against a stand-in pipe server, not a live Claude daemon. | Claude Code publishes a named pipe on Windows instead of a socket file. |
 | Auto-update install time | Degraded | Installing an update takes about 42-44 s, not the under 10 s macOS needs. See [windows-update-timeline.md](./windows-update-timeline.md). | NSIS extraction of about 800 MB (2,900 files) is nearly all of it. |
 | Graceful brain shutdown | Degraded | DAEX asks the brain to shut down over its RPC channel and force-terminates only after the grace window. | Windows has no deliverable `SIGTERM`. |
 | Orphan agent recovery | Degraded | Uses the on-disk PID registry and a listening-port scan. | Windows cannot read another process's environment. |
@@ -44,7 +43,7 @@ means the OS offers no route and the surface does not exist.
 | Windows ARM64 | Unavailable | x64 only. Cursor is also gated on ARM64. | Native and provider payloads are incomplete; `@cursor/sdk` has no `win32-arm64` package. |
 | Cross-channel phone-sync launch gate | Degraded | The launch gate answers from the sync-host lock file instead of a listener scan. A brain that holds phone sync without a usable lock file is not seen at launch, so two channels can briefly both hold it. `daex serve` still runs the full scan. | The scan is a full-machine PowerShell query that would block first paint. |
 | Symlink-dependent operations | Degraded | Junctions where possible; a real symlink needs Developer Mode or an elevated shell. | Windows restricts symlink creation. |
-| Moving a project to another folder or drive | Blocked | Settings > General has no Project location card on Windows, and the move preflight refuses ("Moving a project is only available on macOS for now."). | The move uses macOS `ditto`, `df`, `diskutil` and `lsof`. |
+| Moving a project to another folder or drive | Blocked | Settings > This project has no Move button on Windows, and the move preflight refuses ("Moving a project is only available on macOS for now."). | The move uses macOS `ditto`, `df`, `diskutil` and `lsof`. |
 | Keep awake with the lid closed | Blocked | The Keep awake picker has no lid-closed level. "While I'm away" stops idle sleep, not the lid. | No `pmset disablesleep` equivalent. |
 
 Not downgrades, though often assumed to be:
@@ -320,7 +319,7 @@ DAEX's data (chats, settings, saved secrets) stays unless the person ticks
 in `apps/desktop/build/installer.nsh`; unticked by default, never shown on a
 silent uninstall or an update). Ticked, the uninstaller runs this install's
 `ade.cmd reset --all --yes` after removing the service and before deleting its
-files: the same hard reset as Settings > System > Advanced > Reset or uninstall
+files: the same hard reset as Settings > Repair & reset > Reset or uninstall
 DAEX, which commits unsaved lane work to its branch first and leaves code and
 repositories. That reset covers every DAEX version on the computer (Stable and
 Alpha), not only the one being uninstalled, so the page says so and a ticked box

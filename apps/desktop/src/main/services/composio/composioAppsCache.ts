@@ -103,3 +103,41 @@ export function hasActiveComposioApps(adeHome: string, scope?: ComposioLaunchSco
   if (!scope || !cache.entries) return true;
   return cache.entries.some((entry) => scopeAllows(entry.where, entry.projects, scope));
 }
+
+export type ComposioWarmRunner = (options?: { force?: boolean }) => Promise<void> | null;
+const composioWarmRunners = new Map<string, ComposioWarmRunner>();
+
+export function registerComposioAppsWarm(adeHome: string, runner: ComposioWarmRunner): void {
+  const key = adeHome.trim();
+  if (key) composioWarmRunners.set(key, runner);
+}
+
+export function triggerComposioAppsWarm(adeHome: string, options?: { force?: boolean }): Promise<void> | null {
+  const runner = composioWarmRunners.get(adeHome.trim());
+  return runner ? runner(options) : null;
+}
+
+/**
+ * Wait briefly (at most `timeoutMs`) for the connected-apps cache to warm,
+ * ONLY when `composio-active.json` does not exist yet on this computer.
+ * Returns null synchronously when the file already exists or no warm runner is active.
+ */
+export function waitForComposioAppsWarm(adeHome: string, timeoutMs = 3_000): Promise<void> | null {
+  const key = adeHome.trim();
+  if (!key) return null;
+  if (fs.existsSync(path.join(key, CACHE_FILE))) return null;
+  const runner = composioWarmRunners.get(key);
+  if (!runner) return null;
+  const pending = runner();
+  if (!pending) return null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return Promise.race([
+    pending.catch(() => undefined),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, timeoutMs);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}

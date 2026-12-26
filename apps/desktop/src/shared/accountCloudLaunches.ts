@@ -1,18 +1,12 @@
 /**
- * ADE Cloud launches straight from the account server, for a client with no
- * computer of its own (the web app; the iPhone has its own copy in Swift).
- * The routes are in `account-directory/src/cloud/contract.ts`
- * ("Launches from the web and the phone"). Account-level: no pin. These
- * calls go to the account server, never to the tab's machine.
+ * The account server's sign-ins and models for DAEX Cloud chats, for every
+ * client. Account-level: no pin. These calls go to the account server, never
+ * to the tab's machine.
  */
 
 import type {
   CloudAccountSignIns,
   CloudAccountSignInsWithCarried,
-  CloudLaunchList,
-  CloudLaunchMessage,
-  CloudLaunchRecord,
-  CloudLaunchStartRequest,
   CloudLaunchState,
   CloudModelCatalog,
 } from "../../../account-directory/src/cloud/contract";
@@ -20,42 +14,23 @@ import type {
 export type {
   CloudAccountSignIn,
   CloudAccountSignIns,
-  CloudCatalogModel,
   CloudCatalogProvider,
-  CloudLaunchList,
-  CloudLaunchMessage,
   CloudLaunchRecord,
-  CloudLaunchSignIn,
-  CloudLaunchSnapshotInfo,
-  CloudLaunchStage,
-  CloudLaunchStartRequest,
-  CloudLaunchState,
-  CloudLaunchSummary,
   CloudModelCatalog,
-  CloudRemoteSignInKind,
   CloudRemoteSignInStatus,
 } from "../../../account-directory/src/cloud/contract";
 export {
   CLOUD_FIRST_LAUNCH_SNAPSHOT_NOTICE,
-  CLOUD_REMOTE_SIGN_IN,
   CLOUD_WARM_SNAPSHOT_LABEL,
   cloudRemoteSignInOf,
   cloudRemoteSignInRefusal,
   isWarmSnapshotLaunch,
   shouldShowFirstLaunchSnapshotNotice,
 } from "../../../account-directory/src/cloud/contract";
+import { BRAND } from "./brand";
 import { CloudApiError, type CloudApiClient } from "./cloudApiClient";
 
 export type AccountCloudLaunchesBridge = {
-  start: (launch: CloudLaunchStartRequest) => Promise<CloudLaunchRecord>;
-  /** A file of the first message, before `start` names it by `fileId` (`PUT /cloud/launches/:id/files/:fileId`). */
-  uploadFile?: (launchId: string, fileId: string, bytes: Uint8Array, contentType: string) => Promise<{ fileId: string; sizeBytes: number }>;
-  status: (launchId: string) => Promise<CloudLaunchRecord>;
-  active: () => Promise<CloudLaunchList>;
-  /** `deleteComputer`: only after the person saw that someone used its computer (`computerInUse`); without it such a computer is kept. */
-  cancel: (launchId: string, options?: { deleteComputer?: boolean }) => Promise<CloudLaunchRecord>;
-  messages: (launchId: string) => Promise<{ messages: CloudLaunchMessage[] }>;
-  addMessage: (launchId: string, message: { messageId: string; text: string }) => Promise<CloudLaunchMessage>;
   signIns: () => Promise<CloudAccountSignInsWithCarried>;
   saveSignIn: (signInId: string, key: string) => Promise<CloudAccountSignIns>;
   removeSignIn: (signInId: string) => Promise<CloudAccountSignIns>;
@@ -82,6 +57,28 @@ export async function launchFreeModelVia(api: Pick<CloudApiClient, "launchFreeMo
   }
 }
 
+export type CloudLaunchSwitchModelResult =
+  | { ok: true }
+  | { ok: false; code: "free_models_consent" | "free_models_unavailable" | "launch_not_waiting" | "unsupported" | "failed"; message: string };
+
+/** `POST .../model` as a result, so the sign-in wait card can switch to ANY model/provider in place. */
+export async function launchSwitchModelVia(
+  api: Pick<CloudApiClient, "launchSwitchModel">,
+  args: { launchId: string; provider: string; modelId: string },
+): Promise<CloudLaunchSwitchModelResult> {
+  try {
+    await api.launchSwitchModel(args.launchId, { provider: args.provider, modelId: args.modelId });
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof CloudApiError && error.status === 404) {
+      return { ok: false, code: "unsupported", message: `Update ${BRAND.CLOUD_NAME} to switch models mid-launch.` };
+    }
+    const code = error instanceof CloudApiError ? error.code : null;
+    const known = code === "free_models_consent" || code === "free_models_unavailable" || code === "launch_not_waiting" ? code : "failed";
+    return { ok: false, code: known, message: error instanceof Error ? error.message : "That didn't work. Try again." };
+  }
+}
+
 /** Launch states that are still on their way to a chat. */
 export const CLOUD_LAUNCH_IN_PROGRESS: ReadonlySet<CloudLaunchState> = new Set<CloudLaunchState>([
   "draft",
@@ -95,11 +92,4 @@ export const CLOUD_LAUNCH_IN_PROGRESS: ReadonlySet<CloudLaunchState> = new Set<C
 /** A new launch id: the server takes only a UUID. */
 export function newCloudLaunchId(): string {
   return globalThis.crypto.randomUUID();
-}
-
-/** A new id for a queued message: 1 to 64 of `A-Za-z0-9_-`. */
-export function newCloudMessageId(): string {
-  const bytes = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(bytes);
-  return `msg_${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }

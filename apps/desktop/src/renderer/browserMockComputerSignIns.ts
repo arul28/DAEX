@@ -145,6 +145,11 @@ function rowsFor(base: ProviderLoginProviderStatus[], machineKey: string): Provi
     const saved: Local | undefined = row.carry === "carried" ? locals[row.provider] : { state: "not_checked", key: null };
     const local: Local | undefined = ONE && saved?.state === "from_account" ? { state: "not_signed_in", key: null } : saved;
     const next: ProviderLoginProviderStatus = local ? { ...row, local: { ...local } } : row;
+    // `mockAgy=named`: agy names its OS-store sign-in (`agy login --status`), as a current DAEX does.
+    if (row.provider === "antigravity" && local?.state === "os_store" && flagValue("mockAgy") === "named") {
+      const account = machineKey === THIS_KEY ? "ada@example.com" : "jo.martin@example.com";
+      return { ...next, keychain: { store: "keychain", canAllow: true, allowedAt: null, message: "", ...next.keychain, account } };
+    }
     if (row.provider !== "copilot" || machineKey === THIS_KEY) return next;
     // MacBook has no GitHub CLI login; Work server has the same one as this computer.
     return machineKey === "mk_work_server"
@@ -170,7 +175,7 @@ function target(computer: MockComputer) {
     port: null,
     sshKeyPath: null,
     lastSeenArch: computer.arch,
-    runtimeBinaryVersion: "0.0.0-browser",
+    runtimeBinaryVersion: "1.2.152",
     lastConnectedAt: computer.lastSeenAt,
   };
 }
@@ -180,7 +185,7 @@ function connection(computer: MockComputer, repo: { rootPath: string; displayNam
     target: target(computer),
     state: computer.online ? "connected" : "idle",
     arch: computer.arch,
-    version: "0.0.0-browser",
+    version: "1.2.152",
     route: computer.online ? { kind: "tailnet", endpoint: "100.64.0.9" } : null,
     capabilities: computer.online ? { projects: true } : null,
     projects: repo ? [{ projectId: `mock-project-${computer.id}`, addedAt: Date.now() - 30 * DAY, lastOpenedAt: Date.now() - DAY, ...repo }] : [],

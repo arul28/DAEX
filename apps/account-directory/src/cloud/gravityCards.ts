@@ -194,7 +194,7 @@ async function serveBackgroundCard(
     kind: "card",
   };
   const answer = await deps.askGravity(env, request, cardAsk, now, waitUntil) ?? { ad: null, reason: "unavailable" as const };
-  await saveTurn(env, userId, resolved.slotChatId, key, now, answer);
+  await saveTurn(env, userId, resolved.slotChatId, key, now, answer, { sessionChatId: chatId });
   return json({ ...answer, key, ...resolved.meta, proved } satisfies CloudSponsoredAdAnswer);
 }
 

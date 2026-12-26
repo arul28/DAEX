@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Pair with DAEX</title>
+    <title>Pair your iPhone with DAEX</title>
     <!-- iPhone: offer the ADE App Clip card for instant pairing. The pairing
          payload rides the URL fragment, so it never reaches this server and
          is available to the clip at invocation. -->
@@ -18,7 +18,9 @@
         --muted: #666;
         --bg: #fafafa;
         --card: #fff;
+        --surface: rgba(0, 0, 0, 0.03);
         --border: rgba(0, 0, 0, 0.08);
+        --accent: #6d4aff;
       }
       @media (prefers-color-scheme: dark) {
         :root {
@@ -26,34 +28,68 @@
           --muted: #9a9a9a;
           --bg: #0c0c0c;
           --card: #161616;
+          --surface: rgba(255, 255, 255, 0.04);
           --border: rgba(255, 255, 255, 0.1);
+          --accent: #8b6eff;
         }
       }
       * { box-sizing: border-box; }
       body {
         margin: 0;
-        min-height: 100vh;
+        min-height: 100dvh;
         display: flex;
         align-items: center;
         justify-content: center;
         background: var(--bg);
         color: var(--fg);
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        padding: 24px;
+        padding: 20px;
       }
       .card {
-        max-width: 420px;
+        max-width: 480px;
         width: 100%;
         background: var(--card);
         border: 1px solid var(--border);
         border-radius: 20px;
-        padding: 36px 32px;
+        padding: 32px 28px;
         text-align: center;
       }
-      h1 { font-size: 22px; margin: 0 0 8px; font-weight: 600; }
-      p { color: var(--muted); font-size: 15px; line-height: 1.5; margin: 0 0 20px; }
-      .steps { text-align: left; color: var(--muted); font-size: 14px; line-height: 1.7; margin: 0 auto 20px; padding-left: 20px; }
-      .actions { display: flex; flex-direction: column; gap: 10px; margin: 0 0 18px; }
+      @media (max-width: 420px) {
+        .card { padding: 26px 20px; }
+      }
+      .eyebrow {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent);
+        border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+        background: color-mix(in srgb, var(--accent) 8%, transparent);
+        border-radius: 999px;
+        padding: 4px 11px;
+        margin-bottom: 14px;
+      }
+      h1 { font-size: 24px; margin: 0 0 10px; font-weight: 600; letter-spacing: -0.02em; }
+      p { color: var(--muted); font-size: 15px; line-height: 1.55; margin: 0 0 20px; }
+      .steps-box {
+        text-align: left;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 16px 18px;
+        margin: 0 0 22px;
+      }
+      .steps-title {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--muted);
+        margin: 0 0 10px;
+      }
+      .steps { color: var(--muted); font-size: 14px; line-height: 1.6; margin: 0; padding-left: 20px; }
+      .steps li + li { margin-top: 6px; }
+      .steps strong { color: var(--fg); font-weight: 600; }
+      .actions { display: flex; flex-direction: column; gap: 10px; margin: 0 0 14px; }
       .btn {
         display: inline-flex;
         align-items: center;
@@ -63,32 +99,79 @@
         font-size: 15px;
         font-weight: 600;
         text-decoration: none;
+        transition: opacity 120ms ease, background-color 120ms ease;
+      }
+      .btn:focus-visible, .quiet-link:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
       }
       .btn-primary { background: var(--fg); color: var(--bg); }
+      .btn-primary:hover { opacity: 0.88; }
       .btn-secondary { border: 1px solid var(--border); color: var(--fg); }
+      .btn-secondary:hover { background: var(--surface); }
+      .quiet-link {
+        display: inline-block;
+        color: var(--muted);
+        font-size: 14px;
+        font-weight: 500;
+        text-decoration: none;
+        padding: 4px 8px;
+        border-radius: 8px;
+        margin-bottom: 14px;
+      }
+      .quiet-link:hover { color: var(--fg); text-decoration: underline; text-underline-offset: 3px; }
+      .footnote { font-size: 13px; margin: 0; }
     </style>
   </head>
   <body>
     <div class="card">
-      <h1>Pair your iPhone with DAEX</h1>
-      <p id="lead">Scan the pairing code shown in DAEX on your computer with your iPhone camera to pair instantly.</p>
+      <span class="eyebrow">iPhone pairing</span>
+      <h1 id="title">Pair your iPhone with DAEX</h1>
+      <p id="lead">
+        Sign in with the same DAEX account on your iPhone and computer to pair automatically — or scan the pairing QR code displayed inside the DAEX desktop app on your computer.
+      </p>
+      <div class="steps-box">
+        <div id="steps-title" class="steps-title">Where to find your pairing QR code</div>
+        <ol id="steps-default" class="steps">
+          <li><strong>Open DAEX Desktop</strong> on your computer — the pairing QR code lives under <strong>Connections → Phone</strong> in the top bar, never on this web page.</li>
+          <li><strong>Scan it with your iPhone Camera</strong> after installing DAEX for iPhone, then confirm the pairing code shown on your computer.</li>
+          <li><strong>Or sign in with the same DAEX account</strong> on both devices to connect automatically without a QR code.</li>
+        </ol>
+        <ol id="steps-ios-finish" class="steps" hidden>
+          <li><strong>Install DAEX for iPhone</strong> using the button below (or tap the DAEX banner at the top of Safari).</li>
+          <li><strong>Scan the QR code again</strong> from your computer (under <strong>Connections → Phone</strong> in DAEX Desktop) and confirm the pairing code shown on your computer.</li>
+          <li><strong>Or sign in with the same DAEX account</strong> on both devices to connect automatically without a QR code.</li>
+        </ol>
+      </div>
       <div class="actions">
         <a class="btn btn-primary" href="https://daex.dev/ios" referrerpolicy="no-referrer">Get DAEX for iPhone</a>
-        <a class="btn btn-secondary" href="https://app.ade-app.dev" target="_blank" rel="noreferrer" referrerpolicy="no-referrer">Open DAEX Web instead</a>
+        <a id="desktop-btn" class="btn btn-secondary" href="https://daex.dev/desktop" referrerpolicy="no-referrer">Get DAEX Desktop</a>
       </div>
-      <ol class="steps">
-        <li>Open the Camera app on your iPhone</li>
-        <li>Scan the pairing QR shown in DAEX on your computer</li>
-        <li>Enter the PIN your computer displays</li>
-      </ol>
-      <p>Have the DAEX app already? Scanning the same code inside the app's Settings works too.</p>
+      <a class="quiet-link" href="https://app.ade-app.dev" target="_blank" rel="noreferrer" referrerpolicy="no-referrer">Open DAEX Web instead ↗</a>
+      <p class="footnote">Have the DAEX iPhone app already? Scanning your computer's QR code inside the app works too.</p>
     </div>
     <script>
-      // A phone browser landing here (banner dismissed or clip unavailable)
-      // still has the payload in the fragment; never read or transmit its value.
-      if (/iPhone|iPad/.test(navigator.userAgent) && location.hash.length > 1) {
+      // Check ONLY whether a fragment exists (`location.hash.length > 1`);
+      // never read, parse, log, or transmit the pairing payload value.
+      var hasFragment = location.hash.length > 1;
+      var isIos = /iPhone|iPad|iPod/i.test(navigator.userAgent);
+      if (isIos) {
+        var desktopBtn = document.getElementById("desktop-btn");
+        if (desktopBtn) desktopBtn.style.display = "none";
+      }
+      if (hasFragment && isIos) {
+        document.getElementById("title").textContent = "Get DAEX for iPhone";
         document.getElementById("lead").textContent =
-          "Tap the DAEX banner above to pair instantly, or get DAEX for iPhone below and scan the code again.";
+          "Tap the DAEX banner above to pair instantly, or install DAEX for iPhone below and scan the QR code shown inside DAEX on your computer again.";
+        document.getElementById("steps-title").textContent = "How to finish pairing";
+        var defaultSteps = document.getElementById("steps-default");
+        var iosSteps = document.getElementById("steps-ios-finish");
+        if (defaultSteps) defaultSteps.hidden = true;
+        if (iosSteps) iosSteps.hidden = false;
+      } else if (hasFragment && !isIos) {
+        document.getElementById("title").textContent = "Open this pairing link on your iPhone";
+        document.getElementById("lead").textContent =
+          "This link pairs an iPhone with your computer. Scan the pairing QR code inside the DAEX desktop app with your iPhone camera, or sign in with the same DAEX account on both devices.";
       }
     </script>
   </body>

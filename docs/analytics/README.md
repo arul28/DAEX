@@ -21,12 +21,14 @@ brain event is declared but never captured, or a dashboard in
 | Source | Events | Declared in |
 |---|---|---|
 | Desktop, brain, CLI, hosted web client | `ade_*` | `PRODUCT_ANALYTICS_EVENTS`, `apps/desktop/src/shared/types/productAnalytics.ts`; properties allowlisted in `productAnalyticsPolicy.ts` |
-| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
-| In-app surveys (desktop) | `survey shown`, `survey dismissed`, `survey sent` | the same list; sent only by `main/services/analytics/surveyService.ts` |
+| Hosted web client before a computer connects | `ade_app_opened` (`source: web_client_boot`), `ade_feature_used` (`feature: onboarding`, `action: web_gate_viewed` / `web_signed_in` / `web_no_machine` / `web_machine_picked` / `web_cloud_started`, plus zero-machine fallback for Focus Home, Tour, and Publish funnel steps, `source: web_pre_connect`) | `apps/desktop/src/renderer/webclient/preConnectAnalytics.ts` (its own closed list), sent from the browser through `app.ade-app.dev/_t/batch/` (`webclient/public/_worker.js`) |
+| In-app surveys (desktop and web) | `survey shown`, `survey dismissed`, `survey sent` | the same list; sent by `main/services/analytics/surveyService.ts` on desktop and `apps/account-directory/src/surveys/analytics.ts` (via `webclient/adapter/surveys.ts`) on hosted web |
 | iOS | `ade_mobile_*` | `ADEAnalyticsEventName`, `apps/ios/ADE/Services/ProductAnalytics.swift` |
 | Marketing site | `ade_marketing_*` | `MARKETING_ANALYTICS_EVENTS`, `apps/web/src/lib/marketingAnalytics.ts` |
 | Account directory (server) | `ade_signed_up`, `ade_account_deleted` | `apps/account-directory/src/signupAnalytics.ts` (Clerk webhook) |
-| DAEX Cloud (account server) | `ade_cloud_*` | `apps/account-directory/src/cloud/analytics.ts` |
+| DAEX Cloud & Artifacts (account server) | `ade_cloud_*`, `ade_artifacts`, `ade_free_models_*`, `ade_jev_bonus`, `ade_daex_voice`, `ade_update_control` | `apps/account-directory/src/cloud/analytics.ts` |
+| Texting a scout (account server) | `ade_scout_texts` | `apps/account-directory/src/cloud/analytics.ts` |
+| DAEX Upstream tasks (account server) | `ade_upstream_task` | `apps/account-directory/src/cloud/analytics.ts` |
 | PostHog identify | `$identify` | desktop `productAnalyticsService.ts`, iOS `ProductAnalytics.swift`, hosted web `preConnectAnalytics.ts`, account directory `signupAnalytics.ts` |
 
 The hosted web client sends most events through the connected computer, which
@@ -103,7 +105,12 @@ product analytics and never goes to PostHog. The pieces:
   link pages (`/open`, `/pair`, `/invite`, `/device`).
 - **The web app** (`webclient/preConnectAnalytics.ts`): keeps `?daex_gr=` (or
   Gravity's raw parameters, for an ad that lands there) under its own consent
-  plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up.
+  plus GPC and sends it as `unsafe_metadata.daex_gr` with the Clerk sign-up,
+  or in `signupOrigin` of a one-step GitHub sign-up, whose account the server
+  makes with the same metadata. Inside another app's browser, "Open in Chrome"
+  and "Copy link" carry the kept click (or `?daex_gm=0`, when this browser may
+  not measure), since the real browser has its own storage
+  (`webBrowserHandoffHref`); that browser applies its own consent and region.
 - **The account server** (`apps/account-directory/src/cloud/gravityAdvertiser.ts`):
   the Clerk webhook keeps a valid click in `ad_attributions` and reports
   `CompleteRegistration`; the first paid plan (`billing.ts` `applyAndAnnounce`)
@@ -143,8 +150,11 @@ product analytics and never goes to PostHog. The pieces:
   `app_version`, `release_channel`, ...) are added by each surface's analytics
   client, never by a call site.
 - The one free-text exception is a survey answer the person types and chooses to
-  send. It is scrubbed for secrets and home-folder paths and cut at 2,000
-  characters before it leaves the machine.
+  send (on desktop or hosted web). It is scrubbed for secrets, email addresses
+  and absolute paths, then cut at 2,000 characters, before it is sent to
+  PostHog; DAEX's account server checks it (and, on desktop, whether it earns
+  the reward) and does not store the text. Always scrub before a cut: a secret
+  that a cut splits no longer matches its pattern.
 
 ## How to add an event
 
@@ -172,17 +182,18 @@ PostHog survey of type **API**, launched, and named with a DAEX key prefix:
 | `[ade:returning]` | Opened DAEX after 10 or more days away |
 | `[ade:early]` | 3 to 10 days after first open, used on at most 2 days |
 
-At most one survey per install every 21 days, never in the first session or
+At most one survey per install (or per account across desktop and web via `apps/account-directory/src/surveys/`) every 21 days, never in the first session or
 during onboarding, never the same survey twice, and nothing (not even the
 fetch) while analytics is off. A survey appears only after ten minutes of use
-in that launch (time with the window focused), and never for DAEX's own team:
+in that launch (time with the window focused) and after a fresh completed turn, and never for DAEX's own team:
 before it offers one, DAEX asks PostHog for the feature flag
 `surveys-real-users` with the install's distinct id, and anything but a clear
 yes means no survey. `survey dismissed` and `survey sent` carry
-`shown_for_ms`, how long the card was on screen. Supported questions: open text, rating (1–5,
-1–7 or 0–10), single choice, multiple choice (with an optional "Other"), and
+`shown_for_ms`, how long the card was on screen, plus `surface` (`desktop` or `web`). Supported questions: open text, rating (1-5,
+1-7 or 0-10), single choice, multiple choice (with an optional "Other"), and
 link. Put the question you want to read at a glance first: dashboards show the
-first question's answer as `$survey_response`. Do not use PostHog targeting,
+first question's answer as `$survey_response`, and each question's scrubbed
+answer goes under `$survey_response_<question id>`. Do not use PostHog targeting,
 URL or event conditions; DAEX's rules above decide who sees a survey.
 
 ## Weekly review
@@ -224,7 +235,9 @@ them in PostHog and update this list in the same branch.
 - **Session replay**: recording on, minimum duration 5 seconds, console and
   performance capture off, project masking of inputs only. The desktop masks
   all text in code; the site keeps public text so replays show what people
-  read. Heatmaps on (site). See `docs/logging.md` › Session replay.
+  read. Heatmaps on (site). The iOS app may record in 10% of its launches
+  (`LaunchRecorder` in `SessionReplay.swift`), so its replay counts are a sample.
+  See `docs/logging.md` › Session replay.
 - **Transformation "Fill release_channel from app_version"**: builds before
   1.2.128 do not send `release_channel`. For `ade_*` app events missing it,
   it is inferred from `app_version` (`-beta` → beta, `-alpha` → alpha, a
@@ -236,6 +249,10 @@ them in PostHog and update this list in the same branch.
   for `is_internal` people, so DAEX's own accounts are never recorded. Its only
   use; do not repurpose it. The site's per-browser opt-out is
   `?ade_no_replay=1`.
+- **Feature flag `session-replay-ios-disabled`** (not created): the kill switch
+  for replay on iOS only (`SessionReplay.swift`). Create it as true to stop iOS
+  recording and leave desktop, web and site replay on. See
+  `docs/logging.md` › Session replay for when a phone reads it.
 - **Feature flag `surveys-real-users`**: false for `is_internal` people, so
   DAEX's own accounts never see an in-app survey (`surveyService.ts`). Its only
   use. It reads the person property, which the `Analytics reconcile` workflow
@@ -262,10 +279,13 @@ them in PostHog and update this list in the same branch.
   `Analytics reconcile` workflow keeps the list and the `is_internal` person
   flag in sync (`reconcile-signups.mjs --sync-internal`, which needs the
   `POSTHOG_INTERNAL_SYNC_API_KEY` secret). After you flag a new account in
-  Clerk, run that workflow by hand. The sync only adds; take an id off the list
-  in PostHog. Like every transformation, it does not mark events ingested
-  before an id was on the list (the owner's accounts: before 2026-11-05 07:00
-  UTC).
+  Clerk, run that workflow by hand: only the account server's cloud events
+  (`cloud/analytics.ts`) pick the flag up without it, within 10 minutes. An
+  account Apple's reviewers sign in to needs the flag too: their app events say
+  `review_context: app_review`, but the server cannot see that. The sync only
+  adds; take an id off the list in PostHog. Like every transformation, it does
+  not mark events ingested before an id was on the list (the owner's accounts:
+  before 2026-11-05 07:00 UTC).
 - **Self-driving** (reports only, PR generation off, nothing starts on its
   own): connected to `arul28/DAEX`. The destination "Self-driving reports →
   Linear (ADE)" files each surfaced `$scout_report_emitted` of priority P0–P2
@@ -362,6 +382,12 @@ them in PostHog and update this list in the same branch.
   open charts leave out signed-out `web_client_boot` / `web_pre_connect`
   landings (keeping them in the hosted web onboarding funnel only) so crawlers
   and sign-in-card bounces do not inflate product active users.
+- **`ade_cloud_day` covers more accounts** from the first account-directory
+  deploy after 2026-12-25. Before it, only accounts with a power change that day
+  were in it; now also those whose computers slept all day with a disk, and
+  those with only a cost (stored repository snapshots, the iPhone). Expect more
+  events a day and more with 0 wakes: read activity with `wakes` or `starts`
+  over 0, and costs from `cost_driver` and the `*_cost` buckets, new from then.
 - **iPhone machine actions** are counted from the first iOS build after
   2026-11-30: `ade_mobile_feature_used` with `feature: machines` and `action`
   `removed_from_account` (signs the computer out), `forgotten` (hides it from

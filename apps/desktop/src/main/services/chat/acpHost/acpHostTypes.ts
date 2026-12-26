@@ -31,9 +31,11 @@ import type {
   AcpPromptCapabilities,
   AcpPromptResponse,
   AcpPromptUsage,
+  AcpRpcErrorPayload,
   AcpSessionConfigOption,
   AcpSessionId,
   AcpSessionUpdate,
+  AcpToolCall,
   AcpToolCallUpdate,
   AcpUsageUpdate,
 } from "./acpProtocolTypes";
@@ -47,6 +49,7 @@ import type {
   AgentChatWorkflowProgress,
 } from "../../../../shared/types";
 import type { SkillDeliveryMechanism } from "../../skills/skillDelivery";
+import type { QuietEvidence } from "../chatQuietWatchdog";
 export { ACP_PROVIDER_IDS, type AcpProviderId } from "../../../../shared/acpProviderMetadata";
 
 /** Media kinds an ACP agent reads from an embedded `resource` blob. Audio has its own block. */
@@ -97,10 +100,10 @@ export type AcpCancelStyle = "request" | "notification";
 /**
  * How to end a session.
  *
- * `kill_process` means the agent has no `session/close`. Qwen 0.22.3/0.24.0/
- * 0.25.0 is in that group: it does not advertise close and answers -32601.
- * Each such chat owns its own process and the host ends the chat by ending the
- * process.
+ * `kill_process` means DAEX ends the chat by ending its own private process,
+ * because the agent has no `session/close` or DAEX does not use it. Qwen is in
+ * that group: builds before 0.30.8 answer -32601, and later ones have it but
+ * still get one process per session.
  * Kimi advertises and implements close on 0.39.1 and 2.1.1, so it is
  * `close_request`.
  */
@@ -447,6 +450,7 @@ export type AcpBackgroundEvent =
     agentType?: string | null;
     model?: string | null;
     summary: string;
+    standby?: boolean;
     lastToolName: string | null;
     usage?: AgentChatSubagentUsage;
     taskType?: AcpBackgroundTaskType;
@@ -485,6 +489,8 @@ export type AcpBackgroundItem =
   | { kind: "waiting"; toolCallId: string; name: string; title: string };
 
 export type AcpBackgroundWork = {
+  /** When this agent process opened the conversation (ms). What was written before is history. */
+  openedAt: number;
   /** A prompt is about to start: report what was written while idle. */
   turnStarting(): void;
   /** The prompt answered: report the turn's launches, then watch them. */
@@ -499,6 +505,14 @@ export type AcpBackgroundWork = {
   hasOpenWork(): boolean;
   /** Work still running in the background: open subagents and tools (a held tool is not running). */
   runningCount(): number;
+  /** What it says of one swarm worker, for the Team panel; null for one it does not watch. */
+  swarmWorkerState?(conversationId: string): "working" | "parked" | "stopped" | null;
+  /**
+   * What the agent's own records say about a turn that has shown nothing since
+   * `sinceMs`. Read when the quiet watch fires, and while its card is up.
+   * Never throws.
+   */
+  quietEvidence(sinceMs: number): QuietEvidence;
   /** The runtime is going away. Open work is reported stopped. */
   dispose(): void;
 };
@@ -512,6 +526,20 @@ export type AcpAsyncQuestion = {
 
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
+
+/** See `AcpDialect.ownPlanMode`. */
+export type AcpOwnPlanMode = {
+  /** The `mode` value of the agent's Plan mode. */
+  modeId: string;
+  /** The plan (Markdown) in a request to leave Plan mode, or a line that says it has none; null for any other request. */
+  readPlanExit(toolCall: AcpToolCallUpdate): string | null;
+  /**
+   * The options that approve the plan, the best one first. `pickedByPerson`: the
+   * chat itself is in Plan, so there is no other mode of the person's to go back
+   * to. It continues in Edit, the lowest mode above Plan that a chat offers.
+   */
+  approveOptionIds(args: { pickedByPerson: boolean }): readonly string[];
+};
 
 /** See `AcpDialect.autoEditAllowOption`. `cwd` is the folder the agent session opened in. */
 export type AcpAutoEditAllowOption = (
@@ -908,6 +936,13 @@ export type AcpDialectBase = {
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
 
   /**
+   * The agent's own Plan mode, for an agent that enters it by itself and asks
+   * to leave it with a plan. DAEX then shows the shared plan card, and the
+   * chat's mode reads Plan while the agent plans (`syncAcpOwnPlanMode`).
+   */
+  readonly ownPlanMode?: AcpOwnPlanMode;
+
+  /**
    * Accept edits done by DAEX, for an agent whose own accept-edits spawn flag
    * cannot be used: the option id DAEX selects on this request in an `auto-edit`
    * chat, or null to show the card. Only an allow that is limited to edits
@@ -941,6 +976,18 @@ export type AcpDialectBase = {
     /** The spawn env, for an agent whose log lives under a configurable home (`KIMI_CODE_HOME`). */
     env?: NodeJS.ProcessEnv;
   }) => Promise<AcpTurnOutcomeCheck | null>;
+
+  /**
+   * For an agent that rejects `session/prompt` when the turn it ran failed
+   * (Kimi 2.10): the failure that error describes, or `null` when the error is
+   * something else (a refused prompt, a sign-in), which then fails the turn as
+   * before. `message` is the agent's own text. Never asked about a turn the
+   * person stopped. Only for an agent that keeps the failed prompt in its
+   * session (Kimi 2.10.0 does, checked with a stub model server): DAEX does not
+   * send that prompt's earlier-conversation text again.
+   * Absent: every rejected prompt fails the turn as an error.
+   */
+  readonly promptErrorFailure?: (error: AcpRpcErrorPayload) => AcpTurnFailure | null;
 
   /**
    * Correct an agent's known protocol quirks in one `session/update` before
@@ -1076,8 +1123,7 @@ export type AcpDialectBase = {
   readonly oneProcessPerSession: boolean;
 
   /**
-   * For an agent with no `session/close` whose process ends with the chat: the
-   * request that closes the session first, so the agent saves it before the
+   * For a `kill_process` agent: the request that closes the session first, so the agent saves it before the
    * kill (Qwen's `qwen/control/session/close`). Bounded; a failure still kills.
    */
   readonly closeBeforeKill?: (args: { sessionId: AcpSessionId }) => { method: string; params: Record<string, unknown> };
@@ -1132,6 +1178,16 @@ export type AcpDialectBase = {
   readonly extensionNotifications: Readonly<Record<string, AcpExtensionNotificationReader>>;
 
   /**
+   * Fills in a permission request from the `tool_call` that opened its call,
+   * for an agent whose request carries only the call's id. `reads` picks the
+   * calls the host keeps for it. Absent: every request is used as sent.
+   */
+  readonly permissionCall?: {
+    readonly reads: (opened: AcpToolCall) => boolean;
+    readonly complete: (asked: AcpToolCallUpdate, opened: AcpToolCall | null) => AcpToolCallUpdate;
+  };
+
+  /**
    * The agent's own ask-the-user request (Grok's `_x.ai/ask_user_question`),
    * answered on the same answer card as an `elicitation/create` form: the
    * request becomes a form and the card's answer goes back in the agent's own
@@ -1182,6 +1238,20 @@ export type AcpDialectBase = {
   readonly modelConfigOptionId?: string;
 
   /**
+   * True when the session's model choices do not name every model the agent
+   * runs, so a model missing from them is not refused. Devin's sessions list
+   * model families, while `--model` takes their variants.
+   */
+  readonly modelChoicesIncomplete?: boolean;
+
+  /**
+   * The most UTF-8 bytes of text the agent reads from one prompt request, all
+   * text blocks together. It drops the rest with no error, so DAEX keeps every
+   * prompt under it. Absent: no known limit.
+   */
+  readonly promptTextMaxBytes?: number;
+
+  /**
    * True when user messages the agent reports outside an ADE-dispatched turn
    * are real messages ADE has not seen: a replayed history on first attach, or
    * a message someone sent from the provider's own web app. Inside an ADE turn
@@ -1198,6 +1268,13 @@ export type AcpDialectBase = {
    * it has not got (-32002) opens a new one for every dialect.
    */
   readonly loadFailureOpensNewSession?: boolean;
+
+  /**
+   * How long each try to open a session (new, resume or load) may take, for an
+   * agent that can hang there while a fresh process answers at once. Each try
+   * after the first is a new process. Absent: one try, with the usual time.
+   */
+  readonly sessionOpenTriesMs?: readonly number[];
 
   /**
    * True when the agent keeps every session it opens, even an empty one after

@@ -54,10 +54,13 @@ import { randomUUID } from "node:crypto";
 import type { AgentChatEvent } from "../../../../shared/types";
 import type { Logger } from "../../logging/logger";
 import { getErrorMessage, settleWithin } from "../../shared/utils";
+import { CTO_MCP_SERVER_NAME } from "../../../../shared/callerMcpServers";
 import { DAEX_APPS_MCP_SERVER_NAME, registryBridgeLaunch, resolveDaexCliSpawn } from "../mcpRegistryLaunch";
 import {
   AcpConnectionClosedError,
+  AcpRequestTimeoutError,
   AcpRpcError,
+  acpAgentErrorText,
   type AcpConnection,
 } from "./acpConnection";
 import {
@@ -69,6 +72,7 @@ import {
   type AcpUsageSample,
 } from "./acpHostTypes";
 import { createAcpEventTranslator, usageSampleToEvents, type AcpEventTranslator } from "./acpEventTranslator";
+import { isAntigravityChildToolCallUpdate } from "./antigravityChildToolFilter";
 import { createAcpTurnTelemetry, type AcpDoneTelemetry } from "./acpTurnTelemetry";
 import { createAcpMidTurnDelivery, type AcpMidTurnArgs, type AcpMidTurnResult } from "./acpMidTurn";
 import {
@@ -98,12 +102,16 @@ import {
   type AcpPromptUsage,
   type AcpSessionConfigOption,
   type AcpStopReason,
+  type AcpToolCall,
 } from "./acpProtocolTypes";
 import { acpSessionIdHeldByAnother, holdAcpSessionId } from "./acpSessionIdHolders";
 import { acpSessionPool, type AcpPooledConnection, type AcpSessionPool } from "./acpSessionPool";
 
 /** A turn is bounded by the user, not by a timer. Cancel is the way out. */
 const ACP_PROMPT_NO_TIMEOUT = 0;
+
+/** A prompt the agent has not refused by then counts as taken, even when it has shown no work yet. */
+const ACP_PROMPT_TAKEN_AFTER_MS = 8_000;
 /**
  * How long after DAEX stops a background task a report turn for it is still
  * cancelled. Grok reported a killed task about 2 s after the kill (1.0.92,
@@ -203,7 +211,8 @@ export type AcpTurnOutcome = {
   usage: AcpUsageSample | null;
   /**
    * Set when the agent answered the turn as finished but it failed upstream
-   * (`dialect.turnOutcome`). Never set on an interrupted turn.
+   * (`dialect.turnOutcome`), or it rejected the prompt because the turn failed
+   * (`dialect.promptErrorFailure`). Never set on an interrupted turn.
    */
   failure?: AcpTurnFailure | null;
   /** Events derived from the prompt result. Publish them after the stream. */
@@ -355,6 +364,12 @@ export type AcpPromptArgs = {
    * never started, so the one resend is safe.
    */
   pathOnlyBlocks?: () => Promise<AcpContentBlock[]>;
+  /**
+   * The agent has the prompt, called once: at its first `session/update`, or
+   * when it refused nothing for `ACP_PROMPT_TAKEN_AFTER_MS`. `session/prompt`
+   * itself answers only when the turn ends.
+   */
+  onTaken?: () => void;
 };
 
 /**
@@ -369,6 +384,14 @@ export type AcpDaexHttpMcpLease = {
   headers?: Record<string, string>;
   stdioBridgeCommand: string;
   shim?: () => Promise<ReturnType<typeof registryBridgeLaunch>>;
+  /**
+   * Override whether this lease is listed in dialect `eagerMcpServers` (e.g.
+   * Antigravity `_meta.antigravity.eagerMcpServers`). Defaults to `false` for
+   * `daex-cto` (which uses per-tool `_meta["antigravity/alwaysLoad"]` so its
+   * 155 tools don't overflow `agy`'s 20k-token budget) and `true` for compact
+   * leases such as `daex-apps`.
+   */
+  eager?: boolean;
 };
 
 /**
@@ -483,10 +506,28 @@ class AcpRejoinCrashedError extends Error {
  * the new session opens on a fresh one, once: a failure there is the open's
  * failure, and the dead id is never tried again. Every other dialect keeps
  * the stored id and fails the open with the agent's error.
+ *
+ * An agent that hangs here (`sessionOpenTriesMs`) is ended, and a fresh
+ * process gets the same open, stored id and all.
  */
 export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSession> {
+  const { dialect, logger } = args;
+  const tries = dialect.sessionOpenTriesMs;
+  for (let index = 0; ; index += 1) {
+    try {
+      return await openAcpSessionOrNew(args, tries?.[index]);
+    } catch (error) {
+      if (!tries || !(error instanceof AcpRequestTimeoutError)) throw error;
+      const last = index >= tries.length - 1;
+      logger?.warn("agent_chat.acp_session_open_hung", { provider: dialect.providerId, try: index + 1, last, error: error.message });
+      if (last) throw new Error(`${dialect.displayName} did not respond in time. Its service may have trouble: try again in a minute.`, { cause: error });
+    }
+  }
+}
+
+async function openAcpSessionOrNew(args: OpenAcpSessionArgs, answerMs: number | undefined): Promise<AcpSession> {
   try {
-    return await openAcpSessionOnce(args, null);
+    return await openAcpSessionOnce(args, null, answerMs);
   } catch (error) {
     if (!(error instanceof AcpRejoinCrashedError)) throw error;
     args.logger?.warn("agent_chat.acp_rejoin_crashed_opening_new", {
@@ -498,11 +539,12 @@ export async function openAcpSession(args: OpenAcpSessionArgs): Promise<AcpSessi
     return openAcpSessionOnce(
       { ...args, existingSessionId: null },
       `agent exited during session/${error.mode}; opened a new session on a fresh process`,
+      answerMs,
     );
   }
 }
 
-async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null): Promise<AcpSession> {
+async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string | null, answerMs: number | undefined): Promise<AcpSession> {
   const { dialect, callbacks } = args;
   const pool = args.pool ?? acpSessionPool;
 
@@ -524,10 +566,11 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     leased.release();
     throw error;
   };
-  const leaseServers = await buildDaexLeaseMcpServers(
+  const rawLeaseServers = await buildDaexLeaseMcpServers(
     args.daexHttpMcpLeases ?? [],
     agentCapabilities.mcpCapabilities?.http === true,
   ).catch(releaseOnBridgeFailure);
+  const leaseServers = filterMcpServers(dialect, rawLeaseServers, agentCapabilities.mcpCapabilities ?? null);
   const leaseNames = new Set(leaseServers.map((server) => server.name));
   const bridgedMcpServers = await bridgeUnsupportedRegistryAcpMcpServers(
     args.mcpServers ?? [],
@@ -559,6 +602,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
    * `prompt()` exits. `idle` otherwise, including after a failed prompt.
    */
   let turnPhase: "idle" | "preparing" | "prompting" | "answered" = "idle";
+  /** The running prompt's `onTaken`, until it is called. */
+  let notePromptTaken: (() => void) | null = null;
   const unsubscribers: Array<() => void> = [];
   const midTurn = createAcpMidTurnDelivery({
     dialect,
@@ -715,19 +760,25 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   };
 
   /** This session's recent tool calls, so a session-less ask (`userQuestion`) finds its owner. */
-  const seenToolCallIds = new Set<string>();
-  const rememberToolCall = (toolCallId: string): void => {
-    seenToolCallIds.add(toolCallId);
-    if (seenToolCallIds.size > 256) seenToolCallIds.delete(seenToolCallIds.values().next().value as string);
+  const seenToolCalls = new Map<string, AcpToolCall | null>();
+  const rememberToolCall = (call: AcpToolCall): void => {
+    // The call itself only when its permission request needs it: its input can be large.
+    seenToolCalls.set(call.toolCallId, dialect.permissionCall?.reads(call) ? call : null);
+    if (seenToolCalls.size > 256) seenToolCalls.delete(seenToolCalls.keys().next().value as string);
   };
 
+  const ownPlanMode = dialect.ownPlanMode;
   const permissionBridge: AcpPermissionBridge = createAcpPermissionBridge({
+    ...(ownPlanMode ? { asksToLeavePlan: (toolCall) => ownPlanMode.readPlanExit(toolCall) !== null } : {}),
     callbacks: {
       onPermissionRequested: (pending) => {
         // Counted before the card is raised. Whether the user answers is the
         // user's business; what matters is that the agent asked at all.
         supervision.notePermissionRequest();
-        callbacks.onPermissionRequested(pending);
+        const { toolCall } = pending;
+        callbacks.onPermissionRequested(dialect.permissionCall
+          ? { ...pending, toolCall: dialect.permissionCall.complete(toolCall, seenToolCalls.get(toolCall.toolCallId) ?? null) }
+          : pending);
       },
       onPermissionSettled: callbacks.onPermissionSettled,
     },
@@ -737,6 +788,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     connection.onSessionUpdate((notification) => {
       if (suppressUpdates) return;
       if (sessionId && notification.sessionId && notification.sessionId !== sessionId) return;
+      // Antigravity leaks swarm-worker/subagent tool calls (`<childUuid>:<callId>`)
+      // onto the parent `session/update` stream while keeping approval cards on the
+      // independent `session/request_permission` RPC. Drop them before translation
+      // so child commands never bloat or fragment the parent's streaming reply.
+      if (dialect.providerId === "antigravity" && isAntigravityChildToolCallUpdate(notification.update, sessionId || rejoiningSessionId)) {
+        return;
+      }
+      if (turnPhase === "prompting") notePromptTaken?.();
       if (stoppedTaskIds.size && dialect.backgroundReportTurn?.methods.includes(ACP_METHOD.sessionUpdate)) {
         cancelReportTurn(ACP_METHOD.sessionUpdate, notification.update);
       }
@@ -745,7 +804,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         : notification.update;
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         supervision.noteToolCall(update.kind);
-        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update.toolCallId);
+        if (update.sessionUpdate === "tool_call" && update.toolCallId) rememberToolCall(update);
       }
       const events = translator.translate(update);
       if (events.length) callbacks.onEvents(events);
@@ -819,7 +878,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             if (typeof requestSessionId === "string") return requestSessionId === (sessionId || rejoiningSessionId);
             // No session named (a pooled process carries several): the
             // session whose tool call is asking is the one that answers.
-            return typeof toolCallId === "string" && seenToolCallIds.has(toolCallId);
+            return typeof toolCallId === "string" && seenToolCalls.has(toolCallId);
           },
         },
       ),
@@ -865,13 +924,25 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
   let entrySessionModels: unknown = null;
   const systemPromptAppend = args.systemPromptAppend?.trim() || null;
   const entryMeta = systemPromptAppend && dialect.systemPromptMeta ? dialect.systemPromptMeta(systemPromptAppend) : null;
-  // DAEX's own servers load eagerly: the leases, and `daex-apps` (connected
-  // apps), whose compact tool entries (composioMcpCompact.ts) fit agy's
-  // smallest-first eager budget even beside a large lease like `daex-cto`.
-  const eagerMcpNames = [
-    ...leaseNames,
-    ...effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME) ? [DAEX_APPS_MCP_SERVER_NAME] : [],
-  ];
+  // Only compact DAEX servers (such as `daex-apps`, compacted to 3 meta tools
+  // in `composioMcpCompact.ts`) go into server-wide `eagerMcpServers`. Large
+  // servers like `daex-cto` (155 tools, ~91 KiB) stay out of `eagerMcpServers`
+  // and instead mark their curated hot core with per-tool
+  // `_meta["antigravity/alwaysLoad"]: true`, keeping the remaining tools on
+  // the same server lazy so `agy`'s 20k-token budget never silently drops tools.
+  const leaseByName = new Map(
+    (args.daexHttpMcpLeases ?? []).map((lease) => [lease.name, lease] as const),
+  );
+  const eagerMcpNameSet = new Set<string>();
+  for (const server of leaseServers) {
+    const lease = leaseByName.get(server.name);
+    const eager = lease?.eager ?? (server.name !== CTO_MCP_SERVER_NAME);
+    if (eager) eagerMcpNameSet.add(server.name);
+  }
+  if (effectiveMcpServers.some((server) => server.name === DAEX_APPS_MCP_SERVER_NAME)) {
+    eagerMcpNameSet.add(DAEX_APPS_MCP_SERVER_NAME);
+  }
+  const eagerMcpNames = [...eagerMcpNameSet];
   const eagerMcpMeta = eagerMcpNames.length && dialect.eagerMcpServersMeta
     ? dialect.eagerMcpServersMeta(eagerMcpNames)
     : null;
@@ -886,7 +957,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       cwd: args.cwd,
       mcpServers: effectiveMcpServers,
       ...skillParams,
-    }));
+    }), { timeoutMs: answerMs });
     sessionId = response.sessionId;
     entryResponseMeta = metaRecord(response._meta);
     entrySessionModels = response.models ?? null;
@@ -920,7 +991,11 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
       const call = behavior({ sessionId: storedId, cwd: args.cwd, mcpServers: effectiveMcpServers });
       suppressUpdates = entryPlan.suppressReplay;
       try {
-        const response = await connection.request<AcpNewSessionResponse>(call.method, withEntryMeta(call.params));
+        const response = await connection.request<AcpNewSessionResponse>(
+          call.method,
+          withEntryMeta({ ...call.params, ...skillParams }),
+          { timeoutMs: answerMs },
+        );
         sessionId = response.sessionId ?? storedId;
         entryResponseMeta = metaRecord(response._meta);
         entrySessionModels = response.models ?? null;
@@ -1004,7 +1079,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
     releaseSessionIdHold();
     for (const unsubscribe of unsubscribers) unsubscribe();
     permissionBridge.rejectAll("the session could not be opened");
-    leased.release();
+    leased.release({ keepWarm: !(error instanceof AcpRequestTimeoutError) });
     throw error;
   }
   rejoiningSessionId = "";
@@ -1078,7 +1153,13 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
 
     sendMidTurn: (message) => midTurn.send(message),
 
-    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks }) => {
+    prompt: async ({ turnId, blocks: givenBlocks, isInterrupted, pathOnlyBlocks, onTaken }) => {
+      let takenTimer: ReturnType<typeof setTimeout> | null = null;
+      const settlePromptTaken = (): void => {
+        if (takenTimer) clearTimeout(takenTimer);
+        takenTimer = null;
+        notePromptTaken = null;
+      };
       // DAEX's `/compact` under the agent's own name (`dialect.compactCommand`).
       const withAgentCommands = (prompt: AcpContentBlock[]): AcpContentBlock[] => {
         const lead = prompt[0];
@@ -1132,6 +1213,8 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         // so its notice waits for the first turn to have a live event path.
         publishSupervision(supervision.drainQueued(turnId));
         let response: AcpPromptResponse | null = null;
+        /** The failed turn a rejected prompt describes (`dialect.promptErrorFailure`). */
+        let promptFailure: AcpTurnFailure | null = null;
         let interrupted = false;
         // A Stop while the dialect prepares its outcome check is kept, and
         // the prompt is then never sent.
@@ -1144,6 +1227,14 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           if (cancelRequested) {
             interrupted = true;
           } else {
+            if (onTaken) {
+              notePromptTaken = () => {
+                settlePromptTaken();
+                onTaken();
+              };
+              takenTimer = setTimeout(notePromptTaken, ACP_PROMPT_TAKEN_AFTER_MS);
+              takenTimer.unref?.();
+            }
             try {
               response = await midTurn.followSteers(await sendPromptWithMediaFallback());
             } catch (primaryError) {
@@ -1156,7 +1247,20 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
                 await sendSessionCancel().catch(() => undefined);
                 await midTurn.drainSteers();
               }
-              throw primaryError;
+              // The hook is asked for first: without one, nothing else is read.
+              if (
+                dialect.promptErrorFailure
+                && primaryError instanceof AcpRpcError
+                && !cancelRequested
+                && isInterrupted?.() !== true
+              ) {
+                promptFailure = dialect.promptErrorFailure({
+                  code: primaryError.code,
+                  message: acpAgentErrorText(primaryError),
+                  data: primaryError.data,
+                });
+              }
+              if (!promptFailure) throw primaryError;
             }
             turnPhase = "answered";
             // The verdict, taken once, the moment the agent answered. Client-side
@@ -1166,6 +1270,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
             interrupted = cancelRequested || response?.stopReason === "cancelled" || isInterrupted?.() === true;
           }
         } finally {
+          settlePromptTaken();
           if (turnPhase === "prompting") turnPhase = "idle";
           // Every open permission request belongs to the turn that just ended.
           permissionBridge.cancelAll("the turn ended");
@@ -1175,9 +1280,9 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
           publishSupervision(supervision.endTurn(turnId));
         }
 
-        let failure = outcomeCheck && !interrupted
+        let failure = promptFailure ?? (outcomeCheck && !interrupted
           ? await outcomeCheck(response).catch(() => null)
-          : null;
+          : null);
         // One resume on the same native session. Antigravity reports a
         // transient edge 404 after the model answered; the agent's own
         // `continue` prompt gets the turn back without the user retyping.
@@ -1353,7 +1458,7 @@ async function openAcpSessionOnce(args: OpenAcpSessionArgs, freshReason: string 
         leased.release();
         return;
       }
-      // No `session/close` was advertised by this agent. A shared process must
+      // DAEX sends this agent no `session/close`. A shared process must
       // stay alive for its other sessions; only a private process is safe to
       // evict here, after the agent's own close when it has one.
       const isPrivateProcess = dialect.oneProcessPerSession || args.privateProcess === true;

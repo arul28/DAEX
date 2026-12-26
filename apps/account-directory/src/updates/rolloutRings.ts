@@ -16,6 +16,7 @@ import {
   ALL_PLATFORMS,
   DEFAULT_APP_ID,
   DEFAULT_RING_NAME,
+  INSTALL_TIMINGS,
   MAX_MANIFEST_BYTES,
   MAX_NOTE_CHARS,
   RingValidationError,
@@ -29,13 +30,13 @@ import {
   normalizeRingName,
   normalizeTrack,
   normalizeVersion,
-  ringTakesLayerOffers,
-  STABLE_DEFAULT_LAYER_OFFER_REFUSAL,
   parseStoredLayerOffer,
+  type AccountInstallTimingRecord,
   type AccountRingAssignment,
   type LayerOffer,
   type AccountTrackRecord,
   type EffectiveAccountTrack,
+  type InstallTiming,
   type PinnedTagRecord,
   type PinnedTagsSummary,
   type RevokedRelease,
@@ -203,6 +204,37 @@ export async function setAccountUpdateTrack(
   return { userId, track: normalized, updatedAt: now };
 }
 
+export function normalizeInstallTiming(value: unknown): InstallTiming | null {
+  return (INSTALL_TIMINGS as readonly unknown[]).includes(value) ? value as InstallTiming : null;
+}
+
+export async function getAccountInstallTiming(
+  db: D1Database,
+  userId: string,
+): Promise<AccountInstallTimingRecord | null> {
+  const row = await db.prepare(
+    "select install_timing, updated_at from account_update_install_timing where user_id = ?",
+  ).bind(userId).first<{ install_timing: string; updated_at: number }>();
+  const installTiming = normalizeInstallTiming(row?.install_timing);
+  return row && installTiming ? { userId, installTiming, updatedAt: row.updated_at } : null;
+}
+
+export async function setAccountInstallTiming(
+  db: D1Database,
+  userId: string,
+  installTiming: InstallTiming,
+  now = Date.now(),
+): Promise<AccountInstallTimingRecord> {
+  await db.prepare(`
+    insert into account_update_install_timing (user_id, install_timing, updated_at)
+    values (?, ?, ?)
+    on conflict(user_id) do update set
+      install_timing = excluded.install_timing,
+      updated_at = excluded.updated_at
+  `).bind(userId, installTiming, now).run();
+  return { userId, installTiming, updatedAt: now };
+}
+
 /**
  * Resolves the canonical account-wide update track (`'stable' | 'beta'`).
  *
@@ -348,7 +380,7 @@ export async function pinRingReleaseBatch(
     ringName: string;
     targetVersion: string;
     platforms: readonly PinPlatformInput[];
-    /** Optional layer offer for every pinned platform (refused on stable `default`). */
+    /** Optional layer offer for every pinned platform. */
     layerOffer?: unknown;
     now?: number;
   },
@@ -364,7 +396,6 @@ export async function pinRingReleaseBatch(
   const now = args.now ?? Date.now();
   let layerOffer: LayerOffer | null = null;
   if (args.layerOffer !== undefined && args.layerOffer !== null) {
-    if (!ringTakesLayerOffers(track, ringName)) throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
     layerOffer = normalizeLayerOffer(args.layerOffer, now);
   }
 
@@ -454,10 +485,6 @@ export async function promoteRing(
   if (args.autoLayerOffer && !args.includeLayerOffers) {
     throw new RingValidationError("autoLayerOffer needs includeLayerOffers.");
   }
-  const targetTakesOffers = ringTakesLayerOffers(track, toRing);
-  if (!targetTakesOffers && args.includeLayerOffers) {
-    throw new RingValidationError(STABLE_DEFAULT_LAYER_OFFER_REFUSAL);
-  }
   const now = args.now ?? Date.now();
 
   let filterSet: Set<string> | null = null;
@@ -535,9 +562,9 @@ export async function promoteRing(
   }
 
   await db.batch(selected.map((row) => {
-    const offer = targetTakesOffers ? parseStoredLayerOffer(row.layer_offer_json, () => {
+    const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
       console.warn("updates.promote_unreadable_layer_offer", JSON.stringify({ track, fromRing, toRing, platform: row.platform }));
-    }) : null;
+    });
     return ringPinStatement(db, {
       appId, track, ringName: toRing, platform: row.platform, targetVersion: row.target_version,
       manifestYml: row.manifest_yml, manifestJson: row.manifest_json,
@@ -935,10 +962,11 @@ export async function resolveRingTracks(
   };
 }
 
-/** Purges an erased user's update ring assignment and track row (`accountErasure.ts`). */
+/** Purges an erased user's update ring assignment, track and install timing (`accountErasure.ts`). */
 export async function deleteAccountUpdateState(db: D1Database, userId: string): Promise<void> {
   await db.batch([
     db.prepare("delete from account_update_rings where user_id = ?").bind(userId),
     db.prepare("delete from account_update_tracks where user_id = ?").bind(userId),
+    db.prepare("delete from account_update_install_timing where user_id = ?").bind(userId),
   ]);
 }

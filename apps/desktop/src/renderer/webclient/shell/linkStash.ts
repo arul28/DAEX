@@ -11,11 +11,13 @@ export type LinkStash<T> = {
   write(value: T, nowMs?: number): void;
   /** The kept value, if it is fresh and still parses; anything else is removed. */
   read(nowMs?: number): T | null;
+  /** When the kept value was saved. Null with none kept. */
+  savedAtMs(): number | null;
   remove(): void;
 };
 
-/** `legacyField` names the field an older build wrote the value under, so a link saved just before a deploy still restores. */
-export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: string; ttlMs: number; parse: (value: unknown) => T | null; legacyField?: string }): LinkStash<T> {
+/** `parse` also gets the value's age. `legacyField` names the field an older build wrote the value under, so a link saved just before a deploy still restores. */
+export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: string; ttlMs: number; parse: (value: unknown, ageMs: number) => T | null; legacyField?: string }): LinkStash<T> {
   const remove = () => {
     try {
       localStorage.removeItem(key);
@@ -45,12 +47,20 @@ export function createLinkStash<T>({ key, ttlMs, parse, legacyField }: { key: st
         const stored = JSON.parse(raw) as (Partial<Stored> & Record<string, unknown>) | null;
         const savedAtMs = typeof stored?.savedAtMs === "number" ? stored.savedAtMs : Number.NaN;
         const age = nowMs - savedAtMs;
-        if (Number.isFinite(age) && age >= 0 && age <= ttlMs) value = parse(stored?.value ?? (legacyField ? stored?.[legacyField] : undefined));
+        if (Number.isFinite(age) && age >= 0 && age <= ttlMs) value = parse(stored?.value ?? (legacyField ? stored?.[legacyField] : undefined), age);
       } catch {
         value = null;
       }
       if (value === null) remove();
       return value;
+    },
+    savedAtMs() {
+      try {
+        const at = (JSON.parse(localStorage.getItem(key) ?? "null") as Partial<Stored> | null)?.savedAtMs;
+        return typeof at === "number" ? at : null;
+      } catch {
+        return null;
+      }
     },
     remove,
   };

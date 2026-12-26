@@ -59,9 +59,10 @@ import {
 } from "./syncRuntimeTransport";
 import { SYNC_ADOPTION_HANDOFF } from "../../../shared/types/sync";
 import { raceAdoptionRoutes } from "./raceAdoptionRoutes";
-import { MAX_ROUTE_ATTEMPTS, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
+import { MAX_ROUTE_ATTEMPTS, pairedRuntimeFailureMessage, prioritizeRaceRoutes } from "./pairedRuntimeRoutes";
 import { BRAND } from "../../../shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
+import { isRecord } from "../../../shared/guards";
 
 const STORE_FILE_NAME = "desktop-paired-machines.json";
 const DEFAULT_PAIRING_TIMEOUT_MS = 15_000;
@@ -253,6 +254,8 @@ function classifyAccountMachineAdoptionFailure(
   failure: AccountMachineAdoptionFailure,
 ): RemoteRuntimeConnectionAttemptFailure {
   switch (failure.helloCode) {
+    case "clock_skew":
+      return "clock_skew";
     case "account_not_signed_in":
     case "account_verification_failed":
     case "account_session_changed":
@@ -298,6 +301,7 @@ const ACCOUNT_ADOPTION_FAILURE_PRECEDENCE: readonly RemoteRuntimeConnectionAttem
   "authentication",
   "pairing",
   "identity",
+  "clock_skew",
   "capability",
   "protocol",
   "superseded",
@@ -338,6 +342,8 @@ function accountMachineAdoptionFailureMessage(
     )
     .find((reason): reason is string => reason != null);
   switch (dominant) {
+    case "clock_skew":
+      return pairedRuntimeFailureMessage(dominant, machineName);
     case "authentication":
       if (retryLaterReason) {
         return `Could not connect to ${machineName}. ${retryLaterReason}.`;
@@ -367,10 +373,6 @@ function accountMachineAdoptionFailureMessage(
 
 function nowIso(): string {
   return new Date().toISOString();
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function requiredString(value: unknown): string | null {
@@ -711,13 +713,28 @@ export class DesktopPairedMachineStore {
   }
 
   remove(hostDeviceIdOrMachineKey: string): boolean {
-    const id = hostDeviceIdOrMachineKey.trim();
-    if (!id) return false;
-    const lowerId = id.toLowerCase();
+    return this.removeMany([hostDeviceIdOrMachineKey]);
+  }
+
+  /**
+   * Drops all pairings matching any of `hostDeviceIdsOrMachineKeys` in one
+   * read (and zero writes when nothing matched), avoiding 2N sync read/parse
+   * loops when pruning historical dropped machines.
+   */
+  removeMany(hostDeviceIdsOrMachineKeys: Iterable<string>): boolean {
+    const exactIds = new Set<string>();
+    const lowerIds = new Set<string>();
+    for (const raw of hostDeviceIdsOrMachineKeys) {
+      const id = raw.trim();
+      if (!id) continue;
+      exactIds.add(id);
+      lowerIds.add(id.toLowerCase());
+    }
+    if (exactIds.size === 0) return false;
     const file = this.read();
     const machines = file.machines.filter((machine) =>
-      machine.hostIdentity.deviceId !== id
-      && machine.machineKey?.trim().toLowerCase() !== lowerId
+      !exactIds.has(machine.hostIdentity.deviceId)
+      && !(machine.machineKey && lowerIds.has(machine.machineKey.trim().toLowerCase()))
     );
     if (machines.length === file.machines.length) return false;
     this.write({ version: 1, machines });
@@ -1504,6 +1521,7 @@ export class DesktopPairedMachineStore {
     const answered = kinds.filter((kind) => !isNetwork(kind));
     const allAnswered = (kind: RemoteRuntimeConnectionAttemptFailure) => answered.length > 0 && answered.every((each) => each === kind);
     if (allAnswered("protocol")) throw markExpected(failure, "environment");
+    if (allAnswered("clock_skew")) throw markExpected(failure, "user");
     if (allAnswered("authentication") && failures.every((attempt) =>
       isNetwork(classifyAccountMachineAdoptionFailure(attempt)) || accountMachineTargetIsSignedOut(attempt))) {
       throw markExpected(failure, "user");

@@ -18,7 +18,9 @@ import {
   type SettingValueHome,
   type SettingValueSpec,
 } from "../../../shared/settingValues";
-import type { DesktopAppSettingsPort } from "../../../shared/desktopAppSettings";
+import { validateDownloadDirectory } from "../builtInBrowser/builtInBrowserSettings";
+import { brainOwnedAppSettings } from "./brainOwnedAppSettings";
+import { DesktopSettingsDisconnected, DesktopSettingUnknown, isBrainOwnedAppSetting, type DesktopAppSetting, type DesktopAppSettingsPort } from "../../../shared/desktopAppSettings";
 import { defaultQuickSlots, normalizeQuickSlots, QUICK_SLOTS_ACCOUNT_KEY, type ModelProfile, type QuickSlotsPreferences } from "../../../shared/quickSlots";
 import type { RepositoryKeys } from "../../../shared/repositoryAliases";
 import { deviceTimeZone, normalizeSpendCapSettings, SPEND_CAP_SETTING_KEY, type SpendCapKind, type SpendCapSettings } from "../../../shared/spendCap";
@@ -33,10 +35,13 @@ import type { KeybindingOverride, LaneTemplate } from "../../../shared/types";
 import type { NewLaneDefaultsPatch, NewLaneDefaultsSnapshot, SetComputerBranchNamesArgs } from "../../../shared/types/lanes";
 import type { ProjectConfigCandidate, ProjectConfigSnapshot } from "../../../shared/types/config";
 import type { TerminalShellSettings } from "../../../shared/types/terminalShells";
+import type { UpdateInstallTiming } from "../../../shared/types/core";
+import { DEFAULT_UPDATE_INSTALL_TIMING, normalizeUpdateInstallTiming, switchesFromInstallTiming } from "../../../shared/updateInstallTiming";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { cardTimeoutMs, joinInFlight, type CardRequestChatInput } from "../chat/chatCardRequest";
 import type { ProjectSettingReach } from "../config/projectConfigAccountLayer";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * Reads and changes the settings in `shared/settingValues.ts`, for
@@ -87,6 +92,8 @@ export type SettingValuesDeps = {
   sessions: { getLifecycleSettings(): unknown; updateLifecycleSettings(patch: Record<string, unknown>): unknown } | null;
   /** Settings this computer's desktop app holds. */
   app: DesktopAppSettingsPort | null;
+  /** False: signed out, or the server is too old, so the choice is this computer's own. */
+  saveInstallTimingOnAccount(timing: UpdateInstallTiming): Promise<boolean>;
   /** Null puts the folder's name back. */
   projectName: { get(): Promise<string | null>; set(name: string | null): Promise<{ saved: "account" | "this-computer" }> } | null;
   /** The open project's repository on the account; null with none. */
@@ -160,10 +167,6 @@ function need<T>(service: T | null, what: string): T {
 
 function settingLink(entry: SettingValueSpec): string {
   return `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.entryId}`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function readPath(source: unknown, path: readonly string[]): Value {
@@ -260,6 +263,99 @@ export async function askBeforeSettingChange(
 }
 
 export function createSettingValuesService(deps: SettingValuesDeps) {
+  const machineSettings = () => brainOwnedAppSettings(deps.app?.machineAdeDir?.());
+  const updatesWhere = (): string => deps.accountUserId() ? WHERE.account : WHERE.app;
+
+  const readInstallTiming = async (): Promise<UpdateInstallTiming> => {
+    if (deps.app) {
+      try { return normalizeUpdateInstallTiming(await deps.app.get("updates.install")) ?? DEFAULT_UPDATE_INSTALL_TIMING; }
+      catch (error) { if (!(error instanceof DesktopSettingsDisconnected || error instanceof DesktopSettingUnknown)) throw error; }
+    }
+    return machineSettings().getInstallTiming(deps.app?.desktopStatePath);
+  };
+
+  /** Answers where it was saved. The app saves it on the account itself; without one, this does. */
+  const writeInstallTiming = async (timing: UpdateInstallTiming): Promise<string> => {
+    let olderApp: DesktopAppSettingsPort | null = null;
+    if (deps.app) {
+      try {
+        await deps.app.set("updates.install", timing);
+        return updatesWhere();
+      } catch (error) {
+        if (error instanceof DesktopSettingUnknown) olderApp = deps.app;
+        else if (!(error instanceof DesktopSettingsDisconnected)) throw error;
+      }
+    }
+    const everywhere = await deps.saveInstallTimingOnAccount(timing);
+    machineSettings().setInstallTiming(timing);
+    if (olderApp) {
+      if (timing === "manual") {
+        await olderApp.set("updates.automatic", false);
+      } else {
+        const switches = switchesFromInstallTiming(timing);
+        await olderApp.set("updates.automatic", switches.automaticInstall);
+        await olderApp.set("updates.onlyWhenIdle", switches.onlyWhenIdle);
+      }
+    }
+    return everywhere ? WHERE.account : WHERE.app;
+  };
+
+  const readApp = async (key: DesktopAppSetting) => {
+    if (key === "updates.install") return await readInstallTiming();
+    if (deps.app) {
+      try { return await deps.app.get(key); }
+      catch (error) { if (!(error instanceof DesktopSettingsDisconnected)) throw error; }
+    }
+    if (!isBrainOwnedAppSetting(key)) throw new DesktopSettingsDisconnected();
+    return machineSettings().get(key, deps.app?.desktopStatePath);
+  };
+
+  const writeApp = async (key: DesktopAppSetting, value: Value): Promise<string | void> => {
+    switch (key) {
+      case "updates.install":
+        return await writeInstallTiming(normalizeUpdateInstallTiming(value) ?? DEFAULT_UPDATE_INSTALL_TIMING);
+      case "updates.automatic": {
+        if (value === false) return await writeInstallTiming("manual");
+        const onlyWhenIdle = await readApp("updates.onlyWhenIdle") !== false;
+        return await writeInstallTiming(onlyWhenIdle ? "when-idle" : "when-ready");
+      }
+      case "updates.onlyWhenIdle": {
+        const onlyWhenIdle = value !== false;
+        if (await readInstallTiming() !== "manual") {
+          return await writeInstallTiming(onlyWhenIdle ? "when-idle" : "when-ready");
+        }
+        let attached = false;
+        if (deps.app) {
+          try {
+            await deps.app.set("updates.onlyWhenIdle", onlyWhenIdle);
+            attached = true;
+          } catch (error) {
+            if (!(error instanceof DesktopSettingsDisconnected)) throw error;
+          }
+        }
+        if (!attached) machineSettings().set("updates.onlyWhenIdle", onlyWhenIdle);
+        return WHERE.app;
+      }
+    }
+    let attached = false;
+    if (deps.app) {
+      try {
+        await deps.app.set(key, value);
+        attached = true;
+        if (!isBrainOwnedAppSetting(key)) return;
+      } catch (error) {
+        if (!(error instanceof DesktopSettingsDisconnected)) throw error;
+      }
+    }
+    if (!isBrainOwnedAppSetting(key)) throw new DesktopSettingsDisconnected();
+    if (!attached && key === "browser.downloadDir" && typeof value === "string") {
+      value = await validateDownloadDirectory(value);
+    }
+    // Older desktops only persist to ade-state.json. A current desktop already
+    // mirrored the change, in which case the store skips the write.
+    machineSettings().set(key, value);
+  };
+
   const requireSpec = (id: unknown): SettingValueSpec => {
     const text = typeof id === "string" ? id : "";
     return settingValueSpec(text)
@@ -540,6 +636,7 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
 
   const whereOf = ({ home }: SettingValueSpec): string => {
     if (home.in === "project") return PROJECT_WHERE[deps.projectConfig?.settingReach(home.path) ?? "project-here"];
+    if (home.in === "app" && home.setting.startsWith("updates.")) return updatesWhere();
     if (home.in !== "service") return WHERE[home.in];
     return home.service === "jira"
       ? PROJECT_WHERE[deps.projectConfig?.settingReach(["issueTrackers", "jira", "projectKeys"]) ?? "project-here"]
@@ -597,7 +694,7 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
       const id = place?.id ?? deps.thisComputer();
       value = id ? deps.account?.get(ACCOUNT_SCOPE_ALL, computerKey(id, home.key)) as Value : undefined;
     } else if (home.in === "app") {
-      value = await need(deps.app, entry.label).get(home.setting);
+      value = await readApp(home.setting);
     } else if (home.in === "project") {
       const config = need(deps.projectConfig, "Project settings").get();
       value = readPath(config.local, home.path) ?? readPath(config.effective, home.path);
@@ -634,10 +731,7 @@ export function createSettingValuesService(deps: SettingValuesDeps) {
       for (const place of places.length ? places : [null]) savedIn = await writeService(home, value, place, everyComputer);
       return savedIn;
     }
-    if (home.in === "app") {
-      await need(deps.app, entry.label).set(home.setting, value);
-      return;
-    }
+    if (home.in === "app") return await writeApp(home.setting, value);
     if (home.in === "project") {
       const config = need(deps.projectConfig, "Project settings");
       const snapshot = config.get();

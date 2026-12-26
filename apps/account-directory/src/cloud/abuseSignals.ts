@@ -1,7 +1,8 @@
-import type { CloudSustainedCpuReport } from "./contract";
+import { deletedAccountKey, DELETION_RECORDED_SQL } from "./deletedAccount";
+import { CLOUD_DELETED_ACCOUNT_PREFIX, type CloudSustainedCpuReport } from "./contract";
 import { workerKeyedHash } from "./freePlan";
 import { alertedSince, sendOwnerAlert, type OwnerAlertEnv } from "./blocks";
-import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 
 /**
  * Two abuse signals for the owner's daily report (`costReport.ts`). No
@@ -18,7 +19,9 @@ import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from ".
  * same. The line is for a person to look at; nothing acts on it.
  *
  * Sign-up bursts. Clerk's `user.created` webhook carries the sign-up's
- * client IP (`event_attributes.http_request.client_ip`). Only an HMAC of it
+ * client IP (`event_attributes.http_request.client_ip`), unless a DAEX Worker
+ * made the account: then the sign-in route records the person's own
+ * (`githubApp/accountAuthRoutes.ts`). Only an HMAC of it
  * under a key derived from `CLOUD_CHAT_MASTER_KEY` is stored (the way
  * `freePlan.ts` keys a computer id), one row per account, and rows go after
  * {@link SIGNUP_IP_KEEP_DAYS} days. The report counts sign-ups per hashed
@@ -62,7 +65,7 @@ export async function recordSustainedCpu(env: CloudEnv, computer: ComputerRow, r
   logCloud("cloud.cpu_sustained_reported", { userId: computer.user_id, instanceId: computer.instance_id, minutes: report.minutes, cpuPercent: report.cpuPercent });
 }
 
-type CpuRow = { instance_id: string; user_id: string; plan: string | null; since: number; cpu_percent: number; minutes: number };
+type CpuRow = { instance_id: string; user_id: string; plan: string | null; comp_plan: string | null; since: number; cpu_percent: number; minutes: number };
 
 const hoursText = (minutes: number): string => `${Math.round((minutes / 60) * 10) / 10} hours`;
 const utcTime = (at: number): string => new Date(at).toISOString().slice(11, 16);
@@ -70,13 +73,13 @@ const utcTime = (at: number): string => new Date(at).toISOString().slice(11, 16)
 /** The report's lines for computers that reported hours near full CPU with no chat turn during `day`. */
 export async function sustainedCpuAlarms(env: CloudEnv, day: string): Promise<string[]> {
   const rows = await env.DB.prepare(`
-    select r.instance_id, r.user_id, a.plan, r.since, r.cpu_percent, r.minutes
+    select r.instance_id, r.user_id, a.plan, a.comp_plan, r.since, r.cpu_percent, r.minutes
     from cloud_cpu_reports r left join cloud_accounts a on a.user_id = r.user_id
     where r.day = ?
     order by r.minutes desc
   `).bind(day).all<CpuRow>();
   return (rows.results ?? []).map((row) =>
-    `Computer ${row.instance_id} of account ${row.user_id} (${row.plan ?? "free"}) ran at ${row.cpu_percent}% CPU or more for ${hoursText(row.minutes)} from ${utcTime(row.since)} UTC with no chat turn or agent working. That looks like mining.`);
+    `Computer ${row.instance_id} of account ${row.user_id} (${row.comp_plan ? `${row.comp_plan} (gifted)` : row.plan ?? "free"}) ran at ${row.cpu_percent}% CPU or more for ${hoursText(row.minutes)} from ${utcTime(row.since)} UTC with no chat turn or agent working. That looks like mining.`);
 }
 
 /* ---- Sign-up bursts ---- */
@@ -100,13 +103,18 @@ let noKeyLogged = false;
 /**
  * Stores the sign-up's hashed address, once per account (never without
  * `CLOUD_CHAT_MASTER_KEY`), and answers the hash, or null when none was
- * stored. Never throws: a failure is reported and the webhook goes on.
+ * stored. An account deleted by then is stored under its hash, as the deletion
+ * leaves it, so a webhook Clerk sends again neither names nor counts it twice.
+ * One more than a day late isn't stored: the list of deletions may not know its
+ * account any more, and the burst alert is long past. Never throws: a failure
+ * is reported and the webhook goes on.
  */
 export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MASTER_KEY">, userId: string, ip: string | null, signedUpAt: number): Promise<string | null> {
   if (!ip) {
     logCloud("cloud.signup_ip_missing", { userId });
     return null;
   }
+  if (Date.now() - signedUpAt > DAY_MS) return null;
   // Without the secret the hash would be keyed with a public constant, which anyone could reverse over IPv4.
   if (!env.CLOUD_CHAT_MASTER_KEY?.trim()) {
     if (!noKeyLogged) {
@@ -117,8 +125,12 @@ export async function recordSignupIp(env: Pick<CloudEnv, "DB" | "CLOUD_CHAT_MAST
   }
   try {
     const hash = await workerKeyedHash(env, SIGNUP_IP_KEY_LABEL, ip);
-    await env.DB.prepare("insert into cloud_signup_ips (user_id, ip_hash, signed_up_at) values (?, ?, ?) on conflict (user_id) do nothing")
-      .bind(userId, hash, signedUpAt).run();
+    await env.DB.prepare(`
+      insert into cloud_signup_ips (user_id, ip_hash, signed_up_at)
+      select case when ${DELETION_RECORDED_SQL} then ?2 else ?1 end, ?3, ?4
+      where not exists (select 1 from cloud_signup_ips where user_id in (?1, ?2))
+      on conflict (user_id) do nothing
+    `).bind(userId, await deletedAccountKey(userId), hash, signedUpAt).run();
     return hash;
   } catch (error) {
     reportCloudFailure("cloud.signup_ip_record_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
@@ -147,7 +159,7 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
       kind: "signup_burst",
       userId,
       subject: `DAEX: ${accounts.length} sign-ups from one address in an hour`,
-      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.`,
+      reason: `${accounts.length} accounts signed up from one IP address in the last hour (alarm at ${SIGNUP_BURST_PER_IP_HOUR}). Nothing was held. The facts below are about the newest; block any of them with the same command and its id.${accounts.some((id) => id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) ? ` An id that starts with "${CLOUD_DELETED_ACCOUNT_PREFIX}" is an account deleted since: blocking it covers the GitHub account and cards it used.` : ""}`,
       counts: { "Sign-ups in the last hour from this address": accounts.length },
       more: accounts.slice(-20),
       step: "signup_burst",
@@ -158,11 +170,14 @@ export async function alertSignupBurst(env: OwnerAlertEnv, userId: string, ipHas
   }
 }
 
-/** Deletes hashed sign-up addresses older than {@link SIGNUP_IP_KEEP_DAYS} days. */
-export async function pruneSignupIps(env: CloudEnv, now: number): Promise<void> {
-  await env.DB.prepare("delete from cloud_signup_ips where signed_up_at < ?").bind(now - SIGNUP_IP_KEEP_DAYS * DAY_MS).run();
-  // CPU reports go after the same days.
-  await env.DB.prepare("delete from cloud_cpu_reports where day < ?").bind(new Date(now - SIGNUP_IP_KEEP_DAYS * DAY_MS).toISOString().slice(0, 10)).run();
+/** Deletes hashed sign-up addresses older than {@link SIGNUP_IP_KEEP_DAYS} days, the ones in a burst alert's key too, and CPU reports. */
+export async function pruneSignupIps(env: CloudDb, now: number): Promise<void> {
+  const before = now - SIGNUP_IP_KEEP_DAYS * DAY_MS;
+  await env.DB.batch([
+    env.DB.prepare("delete from cloud_signup_ips where signed_up_at < ?").bind(before),
+    env.DB.prepare("delete from cloud_owner_alerts where kind = 'signup_burst' and created_at < ?").bind(before),
+    env.DB.prepare("delete from cloud_cpu_reports where day < ?").bind(new Date(before).toISOString().slice(0, 10)),
+  ]);
 }
 
 /**

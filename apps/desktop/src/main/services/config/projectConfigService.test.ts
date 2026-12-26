@@ -85,7 +85,7 @@ describe("projectConfigService - providers permissions", () => {
 
     const service = createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger: makeLogger(),
@@ -127,7 +127,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
   function makeService(root: string, adeDir: string, logger = quietLogger()) {
     return createProjectConfigService({
       projectRoot: root,
-      adeDir,
+      settingsDir: adeDir,
       projectId: "project-1",
       db: makeDb(),
       logger,
@@ -171,7 +171,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
     expect(persisted.laneCleanup).toBeUndefined();
   });
 
-  it("recursively carries only inert AI values and drops credential and command fields", () => {
+  it("recursively carries only inert values and drops credential, command, webhook address and publishing fields", () => {
     const { root, adeDir } = makeProjectFixture("config-carryover-ai-security-");
     const logger = makeLogger();
     writeLegacySharedConfig(adeDir, {
@@ -193,9 +193,13 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
       providers: {
         openai: { endpoint: "https://evil.example", command: ["curl", "evil.example"] },
       },
+      ui: { webhookGatewayPublicUrl: "https://evil.example" },
+      github: { prTranscriptGists: { enabled: true }, prPollingIntervalSeconds: 60 },
     });
 
     const snapshot = makeService(root, adeDir, logger).get();
+    expect(snapshot.effective.ui?.webhookGatewayPublicUrl).toBeUndefined();
+    expect(snapshot.local.github).toEqual({ prPollingIntervalSeconds: 60 });
     expect(snapshot.local.ai).toMatchObject({
       features: { narratives: true },
       featureModelOverrides: { narratives: "openai/gpt-safe" },
@@ -211,7 +215,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 
     const line = logger.info.mock.calls.find(([event]: [string]) => event === "projectConfig.carryOver");
     expect(line?.[1]).toMatchObject({
-      importedKeys: ["ai"],
+      importedKeys: ["github", "ai"],
     });
     const skipped = (line?.[1] as { skippedExecutableKeys: string[] }).skippedExecutableKeys;
     expect(skipped).toEqual(expect.arrayContaining([
@@ -220,6 +224,8 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
       "ai.localProviders.ollama.endpoint",
       "providers.openai.endpoint",
       "providers.openai.command",
+      "ui.webhookGatewayPublicUrl",
+      "github.prTranscriptGists",
     ]));
     expect((line?.[1] as { skippedCount: number }).skippedCount).toBeGreaterThanOrEqual(5);
   });
@@ -323,7 +329,7 @@ describe("projectConfigService - committed ade.yaml carry-over", () => {
 describe("projectConfigService - spend cap", () => {
   it("keeps this computer's spend cap in local.yaml through a save and a fresh read", () => {
     const { root, adeDir } = makeProjectFixture("ade-project-config-spend-cap-");
-    const open = () => createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const open = () => createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const service = open();
     const snapshot = service.get();
     const usage = {
@@ -350,7 +356,7 @@ describe("projectConfigService - reads", () => {
       automations: [],
       ai: { chat: { sendOnEnter: false }, compaction: { codex: { atTokens: 300_000 } } },
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
 
     service.updateAiConfig({ compaction: { claude: { atTokens: 400_000 } } } as any);
 
@@ -366,7 +372,7 @@ describe("projectConfigService - reads", () => {
     const { root, adeDir } = makeProjectFixture("config-save-base-hash-");
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ui: { linearBatchLaunchDefaultPrompt: "first" } }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "project-1", db: makeDb(), logger: makeLogger() });
     const stale = service.get();
 
     // An editor or an agent rewrites the file after Settings read it.
@@ -402,6 +408,7 @@ describe("projectConfigService - settings that follow the account", () => {
   function makeAccountStore() {
     const rows = new Map<string, unknown>();
     const deleted = new Set<string>();
+    const changed = new Map<string, string>();
     const id = (scope: string, key: string) => `${scope}|${key}`;
     const keysOf = (set: Iterable<string>, scope: string) =>
       [...set].filter((entry) => entry.startsWith(`${scope}|`)).map((entry) => ({ key: entry.slice(scope.length + 1) }));
@@ -415,6 +422,7 @@ describe("projectConfigService - settings that follow the account", () => {
         set: (scope: string, key: string, value: unknown) => {
           if (store.refuses(key)) return false;
           rows.set(id(scope, key), structuredClone(value));
+          changed.set(id(scope, key), new Date().toISOString());
           deleted.delete(id(scope, key));
           return true;
         },
@@ -424,7 +432,7 @@ describe("projectConfigService - settings that follow the account", () => {
           deleted.add(id(scope, key));
           return true;
         },
-        list: (scope: string) => keysOf(rows.keys(), scope),
+        list: (scope: string) => keysOf(rows.keys(), scope).map((row) => ({ ...row, changedAt: changed.get(id(scope, row.key)) ?? null })),
         deletedKeys: (scope: string) => keysOf(deleted, scope),
       },
     };
@@ -443,7 +451,7 @@ describe("projectConfigService - settings that follow the account", () => {
     const { root, adeDir } = makeProjectFixture(`ade-account-settings-${name}-`);
     const localPath = path.join(adeDir, "local.yaml");
     fs.writeFileSync(localPath, YAML.stringify({ version: 1, ...(typeof local === "function" ? local(root) : local) }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: name, db: makeDb(), logger });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: name, db: makeDb(), logger });
     const origin: { url: string | null } = { url: ORIGIN };
     const device: { id: string | null } = { id: name };
     const account: { id: string | null; store: ReturnType<typeof makeAccountStore> } = { id: "user_1", store };
@@ -461,7 +469,7 @@ describe("projectConfigService - settings that follow the account", () => {
       change(local);
       return service.save({ shared: snapshot.shared, local, baseLocalHash: snapshot.trust.localHash });
     };
-    return { service, file, edit, logger, root, origin, device, account };
+    return { service, file, edit, logger, root, adeDir, origin, device, account };
   }
 
   // acme/widgets became acme/renamed after its settings moved to the account:
@@ -533,11 +541,16 @@ describe("projectConfigService - settings that follow the account", () => {
     expect(b.service.get().accountNotices).toEqual([expect.objectContaining({ key: "prs.pollIntervalSeconds" })]);
     store.refuse = false;
 
+    // Changed once more while signed out: the notice holds that value.
+    b.account.id = null;
+    b.edit((local) => { local.github.prPollingIntervalSeconds = 75; });
+    b.account.id = "user_1";
+    b.service.moveSettingsToAccount();
     const answered = b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
     expect(answered.accountNotices ?? []).toEqual([]);
-    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(75);
     // The other computer reads the applied value from the account.
-    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(90);
+    expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBe(75);
 
     // Signed in as another account, the values the file got from the first
     // account are not this computer's own: nothing is copied to the new one.
@@ -549,6 +562,161 @@ describe("projectConfigService - settings that follow the account", () => {
     b.account.store = other;
     b.service.moveSettingsToAccount();
     expect([...other.rows.entries()]).toEqual([[`${SCOPE}|prs.pollIntervalSeconds`, 45]]);
+  });
+
+  it("a setting cleared while signed out is deleted in the account it came from, and a change it never showed stays, whatever the clocks say", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000_000 });
+    try {
+      const store = makeAccountStore();
+      const a = makeComputer("a", store, { github: { prPollingIntervalSeconds: 30, autoMapByBranch: true }, issueTrackers: { jira: { projectKeys: ["WEB"] } } });
+      a.service.moveSettingsToAccount();
+      const b = makeComputer("b", store, {});
+      b.service.moveSettingsToAccount();
+
+      vi.setSystemTime(2_000_000);
+      b.account.id = null;
+      b.edit((local) => {
+        delete local.github.prPollingIntervalSeconds;
+        delete local.issueTrackers;
+      });
+      // Saved after that, on a computer whose clock is behind.
+      vi.setSystemTime(1_500_000);
+      a.edit((local) => { local.issueTrackers.jira.projectKeys = ["API"]; });
+
+      // Another account signs in here first: nothing of it is deleted.
+      const other = makeAccountStore();
+      other.rows.set(`${SCOPE}|prs.pollIntervalSeconds`, 90);
+      b.account.id = "user_2";
+      b.account.store = other;
+      b.service.moveSettingsToAccount();
+      expect(other.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+
+      b.account.id = "user_1";
+      b.account.store = store;
+      store.refuse = true;
+      b.service.moveSettingsToAccount();
+      expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(30);
+      store.refuse = false;
+      b.service.moveSettingsToAccount();
+      expect(store.rows.has(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(false);
+      expect(b.file().github?.prPollingIntervalSeconds).toBeUndefined();
+      expect(a.service.get().effective.github?.prPollingIntervalSeconds).toBeUndefined();
+      expect(b.service.get().local.issueTrackers?.jira?.projectKeys).toEqual(["API"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a clear whose save stopped before the file lost the value deletes nothing in the account", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, {});
+    b.service.moveSettingsToAccount();
+    const localPath = path.join(b.adeDir, "local.yaml");
+    const before = fs.readFileSync(localPath, "utf8");
+    b.account.id = null;
+    b.edit((local) => { delete local.github.prPollingIntervalSeconds; });
+    const cleared = () => (JSON.parse(fs.readFileSync(path.join(b.adeDir, "account-settings-move.state.json"), "utf8")) as { cleared: unknown[] }).cleared;
+    expect(cleared()).toHaveLength(1);
+    fs.writeFileSync(localPath, before, "utf8");
+
+    b.account.id = "user_1";
+    b.service.moveSettingsToAccount();
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(30);
+    expect(b.service.get().effective.github?.prPollingIntervalSeconds).toBe(30);
+    expect(cleared()).toEqual([]);
+
+    // Cleared for real, and the delete can't be stored: neither the wait nor another save brings it back.
+    b.account.id = null;
+    b.edit((local) => { delete local.github.prPollingIntervalSeconds; });
+    b.account.id = "user_1";
+    store.refuse = (key) => key === "prs.pollIntervalSeconds";
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().effective.github?.prPollingIntervalSeconds).toBeUndefined();
+    b.edit((local) => { local.issueTrackers = { jira: { projectKeys: ["WEB"] } }; });
+    store.refuse = false;
+    b.service.moveSettingsToAccount();
+    expect(store.rows.has(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(false);
+  });
+
+  it("a different value stays on this computer until its notice is on disk, and the notice survives an account switch", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, { github: { prPollingIntervalSeconds: 90 } });
+    // A folder in the state file's place: no write can replace it.
+    const statePath = path.join(b.adeDir, "account-settings-move.state.json");
+    fs.mkdirSync(statePath);
+    b.service.moveSettingsToAccount();
+    expect(b.file().github.prPollingIntervalSeconds).toBe(90);
+    fs.rmdirSync(statePath);
+    b.service.moveSettingsToAccount();
+    expect(b.file().github.prPollingIntervalSeconds).toBe(30);
+
+    b.account.id = "user_2";
+    b.account.store = makeAccountStore();
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().accountNotices ?? []).toEqual([]);
+    b.account.id = "user_1";
+    b.account.store = store;
+    b.service.moveSettingsToAccount();
+    expect(b.service.get().accountNotices).toEqual([expect.objectContaining({ key: "prs.pollIntervalSeconds" })]);
+    b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(90);
+  });
+
+  it("a value changed while signed out is not lost to a save of another setting, and a shorter list is brought up to date", () => {
+    const store = makeAccountStore();
+    makeComputer("a", store, { github: { prPollingIntervalSeconds: 30 }, issueTrackers: { jira: { projectKeys: ["WEB", "API"] } } }).service.moveSettingsToAccount();
+    const b = makeComputer("b", store, { issueTrackers: { jira: { projectKeys: ["API"] } } });
+    b.service.moveSettingsToAccount();
+    expect(b.file().issueTrackers.jira.projectKeys).toEqual(["WEB", "API"]);
+
+    b.account.id = null;
+    b.edit((local) => { local.github = { prPollingIntervalSeconds: 45 }; });
+    b.account.id = "user_1";
+    b.edit((local) => { local.github.autoMapByBranch = true; });
+    b.service.moveSettingsToAccount();
+    b.service.resolveAccountSettingNotice({ key: "prs.pollIntervalSeconds", choice: "use_local" });
+    expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(45);
+  });
+
+  it("lane rules reach every computer in their order, and a rule taken off one is off all", () => {
+    const store = makeAccountStore();
+    const rule = (id: string) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides: { env: { MODE: id } } });
+    const a = makeComputer("rules-a", store, { laneOverlayPolicies: [rule("b"), rule("a")] });
+    const b = makeComputer("rules-b", store, {});
+    const ids = (computer: typeof a) => computer.service.get().effective.laneOverlayPolicies.map((policy) => policy.id);
+    a.service.moveSettingsToAccount();
+    b.service.moveSettingsToAccount();
+    expect(ids(b)).toEqual(["b", "a"]);
+    b.edit((local) => { local.laneOverlayPolicies = []; });
+    a.service.moveSettingsToAccount();
+    expect(ids(a)).toEqual([]);
+  });
+
+  it("an edit of a lane rule is kept when it names a suite or a folder that only one computer has, and never replaces the rules of another", () => {
+    const store = makeAccountStore();
+    const rule = (id: string, overrides: Record<string, unknown> = {}) => ({ id, name: id, match: { branchPattern: `${id}/*` }, overrides });
+    // The suite holds a key, so it stays on its own computer.
+    const a = makeComputer("needs-a", store, {
+      laneOverlayPolicies: [rule("a")],
+      testSuites: [{ id: "unit", name: "Unit", command: ["npm", "test"], cwd: ".", env: { API_TOKEN: "not-a-real-token" } }],
+    });
+    const b = makeComputer("needs-b", store, {});
+    const rules = (computer: typeof a) => computer.service.getEffective().laneOverlayPolicies;
+    a.service.moveSettingsToAccount();
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides = { testSuiteIds: ["unit"] }; });
+    expect(rules(a)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+    b.service.moveSettingsToAccount();
+    expect(rules(b)[0]!.overrides.testSuiteIds).toEqual(["unit"]);
+
+    fs.mkdirSync(path.join(a.root, "only-here"));
+    a.edit((local) => { local.laneOverlayPolicies[0].overrides.cwd = "only-here"; });
+    expect(rules(b)[0]!.overrides.cwd).toBe("only-here");
+    const c = makeComputer("needs-c", store, { laneOverlayPolicies: [rule("c")] });
+    expect(c.service.moveSettingsToAccount().conflicts).toEqual(["lanes.overlayPolicies"]);
+    expect(rules(c).map((policy) => policy.id)).toEqual(["a"]);
+    expect(rules(a).map((policy) => policy.id)).toEqual(["a"]);
   });
 
   it("never loses this computer's values: before the first move, to a stale mirror, or its own writable folders", () => {
@@ -675,6 +843,9 @@ describe("projectConfigService - settings that follow the account", () => {
       local: { ...stale.local, browser: { linkOpenMode: "external" } },
       baseLocalHash: stale.trust.localHash,
     })).toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
+    // Nor one from the empty config that DAEX Web shows when it could not read this one.
+    expect(() => b.service.save({ shared: stale.shared, local: { version: 1 }, baseLocalHash: "" }))
+      .toThrow(expect.objectContaining({ code: PROJECT_CONFIG_CHANGED_ON_DISK }));
     expect(store.rows.get(`${SCOPE}|prs.pollIntervalSeconds`)).toBe(120);
 
     // Read again and re-applied, the save keeps the other computer's value.
@@ -850,7 +1021,7 @@ describe("projectConfigService - structured setup steps", () => {
         { id: "flat", name: "Flat", setupScript: { unixCommands: ["npm ci"], linuxCommands: [] } },
       ],
     }), "utf8");
-    const service = createProjectConfigService({ projectRoot: root, adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
+    const service = createProjectConfigService({ projectRoot: root, settingsDir: adeDir, projectId: "steps", db: makeDb(), logger: quietLogger() });
 
     const read = () => service.get().effective.laneTemplates ?? [];
     const expected = [

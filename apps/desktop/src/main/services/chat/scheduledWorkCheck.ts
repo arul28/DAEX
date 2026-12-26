@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { augmentProcessPathWithShellAndKnownCliDirs, setPathEnvValue } from "../ai/cliExecutableResolver";
+import { augmentProcessPathWithShellAndKnownCliDirsAsync, setPathEnvValue } from "../ai/cliExecutableResolver";
 import { stripHostRuntimeEnv } from "../shared/hostRuntimeEnv";
 import { resolveWindowsCmdLineInvocation } from "../shared/processExecution";
 import { runReapedCommand } from "../shared/runReapedCommand";
@@ -23,9 +23,9 @@ function tail(text: string, max = CHECK_DETAIL_CHARS): string {
  * the same PATH lane setup commands get. A brain started by launchd has only
  * `/usr/bin:/bin`, where `gh` or `npm` would not be found.
  */
-function checkEnv(extraEnv?: (env: NodeJS.ProcessEnv) => Record<string, string> | null): NodeJS.ProcessEnv {
+async function checkEnv(extraEnv?: (env: NodeJS.ProcessEnv) => Record<string, string> | null): Promise<NodeJS.ProcessEnv> {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  setPathEnvValue(env, augmentProcessPathWithShellAndKnownCliDirs({ env, includeInteractiveShell: true, preferShellOrder: true }));
+  setPathEnvValue(env, await augmentProcessPathWithShellAndKnownCliDirsAsync({ env, includeInteractiveShell: true, preferShellOrder: true }));
   const stripped = stripHostRuntimeEnv(env);
   const patch = extraEnv?.(stripped);
   return patch ? { ...stripped, ...patch } : stripped;
@@ -46,7 +46,7 @@ export async function runScheduledWorkCheck(
   } = {},
 ): Promise<ChatScheduledWorkCheckRun> {
   const timeoutMs = options.timeoutMs ?? SCHEDULED_WORK_CHECK_TIMEOUT_MS;
-  const env = checkEnv(options.extraEnv);
+  const env = await checkEnv(options.extraEnv);
   const invocation = process.platform === "win32"
     ? resolveWindowsCmdLineInvocation(command, env)
     : { command: "/bin/sh", args: ["-c", command], windowsVerbatimArguments: false };

@@ -33,7 +33,7 @@ export const TINT = { sky: "#0ea5e9", amber: "#f59e0b", green: "#10b981" } as co
 
 /** Where a callout sits on the window's edge. */
 type CalloutSpot = "top-left" | "top-right" | "left" | "right" | "bottom-left" | "bottom-right";
-type Callout = {
+export type Callout = {
   spot: CalloutSpot;
   icon: ReactNode;
   title: string;

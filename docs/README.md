@@ -61,7 +61,8 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
 - [DAEX Cloud](./features/ade-cloud/README.md): one machine per account, a
   computer per cloud lane, plans, the server launcher, sleep and wake.
   [Account test tool](./features/ade-cloud/account-test-tool.md) (act as any
-  plan, flip server switches).
+  plan, flip server switches). [Upstream](./features/ade-cloud/upstream.md)
+  (people's own AI plans on open source issues).
 - [Remote runtime](./features/remote-runtime/README.md): the brain, remote
   machines, SSH bootstrap.
   [Internal architecture](./features/remote-runtime/internal-architecture.md).
@@ -150,7 +151,7 @@ The folders `ade-cloud` and `ade-mcp` keep the old name on purpose.
 - [Search](./features/search/README.md): the FTS5 index, ⌘K and `daex search`.
 - [Deeplinks](./features/deeplinks/README.md): `daex://` (and `ade://`) links
   and https open links.
-- [Music](./features/music/README.md): Apple Music and Spotify players.
+- [Music](./features/music/README.md): Apple Music, and control of the Spotify app.
 
 ### Devices, computer use and proof
 

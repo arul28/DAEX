@@ -1,21 +1,18 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Lock } from "@phosphor-icons/react";
-import { base64ToBytes } from "../../../../lib/base64";
 import { plainErrorText } from "../../../../lib/plainError";
 import { COLORS, MONO_FONT } from "../../../lanes/laneDesignTokens";
+import { InlineErrorNotice } from "../../../ui/notice";
+import { streamFileText } from "../streamBytes";
 import type { ViewerProps } from "./types";
 import { formatBytes } from "../../../../../shared/formatting";
 
 const LINE_HEIGHT = 18;
-const STREAM_CHUNK_BYTES = 512 * 1024;
 // Cap streamed text so a multi-GB file can't exhaust renderer memory.
 const MAX_STREAM_BYTES = 25 * 1024 * 1024;
-
-export function decodeFileRangeContent(content: string, encoding: "utf-8" | "base64"): string {
-  if (encoding === "utf-8") return content;
-  return new TextDecoder().decode(base64ToBytes(content));
-}
+/** Show what has arrived every few ranges, rather than only once all of it has. */
+const RANGES_PER_PAINT = 8;
 
 /** Read-only, virtualized viewer for oversized text streamed via readFileRange. */
 export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProps) {
@@ -36,48 +33,22 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
       return;
     }
     setStreaming(true);
-    (async () => {
-      const parts: string[] = [content.content];
-      let next: number | null = content.nextOffset ?? null;
-      let guard = 0;
-      try {
-        while (next != null) {
-          const remainingBytes = MAX_STREAM_BYTES - next;
-          if (remainingBytes <= 0) {
-            setCapped(true);
-            break;
-          }
-          const requestOffset = next;
-          const page = await files.readFileRange({
-            workspaceId,
-            path: tab.path,
-            offset: requestOffset,
-            length: Math.min(STREAM_CHUNK_BYTES, remainingBytes),
-          });
-          if (cancelled) return;
-          parts.push(decodeFileRangeContent(page.content, page.encoding));
-          next = page.nextOffset;
-          if ((page.rangeEnd >= MAX_STREAM_BYTES && next != null) || page.rangeEnd <= requestOffset) {
-            setCapped(true);
-            break;
-          }
-          if (++guard > 10_000) {
-            setCapped(true);
-            break;
-          }
-        }
-        if (!cancelled) {
-          setText(parts.join(""));
-          setStreaming(false);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setText(parts.join(""));
-          setStreamError(plainErrorText(err, "Could not load the rest of this file."));
-          setStreaming(false);
-        }
-      }
-    })();
+    void streamFileText(files, workspaceId, tab.path, {
+      prefix: content.content,
+      startOffset: content.nextOffset,
+      endOffset: MAX_STREAM_BYTES,
+      isCancelled: () => cancelled,
+      onText: (soFar) => {
+        if (!cancelled) setText(soFar);
+      },
+      textEvery: RANGES_PER_PAINT,
+    }).then((result) => {
+      if (cancelled || result.cancelled) return;
+      setText(result.text);
+      if (result.error) setStreamError(plainErrorText(result.error, "Could not load the rest of this file."));
+      else setCapped(result.truncated);
+      setStreaming(false);
+    });
     return () => {
       cancelled = true;
     };
@@ -103,15 +74,15 @@ export function LargeTextViewer({ files, workspaceId, tab, content }: ViewerProp
         {streaming ? <span style={{ color: COLORS.textDim }}>· loading…</span> : null}
         {capped ? <span style={{ color: COLORS.warning }}>· showing first {formatBytes(MAX_STREAM_BYTES)}</span> : null}
         {streamError ? (
-          <span className="ml-auto flex items-center gap-2" style={{ color: COLORS.danger }}>
-            <span>{streamError}</span>
+          <span className="ml-auto flex min-w-0 items-center gap-2">
+            <InlineErrorNotice id="files-large-text-stream" message={streamError} maxWidth={360} />
             <button
               type="button"
               onClick={() => setRetryNonce((n) => n + 1)}
               className="underline hover:opacity-80"
               style={{ color: COLORS.textPrimary }}
             >
-              Retry
+              Try again
             </button>
           </span>
         ) : null}

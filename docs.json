@@ -32,159 +32,107 @@
         "icon": "book-open",
         "groups": [
           {
-            "group": "Start here",
+            "group": "Get started",
             "icon": "hand-wave",
             "expanded": true,
             "pages": [
               "welcome",
-              "quickstart",
-              "getting-started/first-task",
-              "key-concepts"
+              "start/install",
+              "start/first-chat",
+              "start/how-its-free"
             ]
           },
           {
-            "group": "Guides",
-            "icon": "map",
+            "group": "The basics",
+            "icon": "layer-group",
             "expanded": true,
             "pages": [
-              "guides/multi-agent-setup",
-              "guides/claude-code-in-the-cloud-free",
-              "guides/codespaces-alternative-for-coding-agents",
-              "guides/run-coding-agents-with-laptop-closed",
-              "guides/daex-vs-t3-code"
+              "basics/projects",
+              "basics/chats",
+              "basics/lanes",
+              "basics/review-and-ship"
+            ]
+          },
+          {
+            "group": "Agents and models",
+            "icon": "brain",
+            "pages": [
+              "agents/pick-an-agent",
+              "agents/free-models"
             ]
           },
           {
             "group": "DAEX Cloud",
             "icon": "cloud",
             "pages": [
-              "cloud/overview",
-              "cloud/pricing",
-              "getting-started/web"
+              "cloud/computers",
+              "cloud/mac-and-iphone",
+              "cloud/plans-and-credits"
             ]
           },
           {
-            "group": "Set up DAEX",
-            "icon": "flag-checkered",
-            "pages": [
-              "getting-started/install",
-              "getting-started/daex-beta",
-              "getting-started/connect-machine",
-              "getting-started/connect-provider",
-              "getting-started/open-project",
-              "getting-started/windows",
-              "getting-started/linux"
-            ]
-          },
-          {
-            "group": "Work on several things",
-            "icon": "layer-group",
-            "pages": [
-              "lanes/overview",
-              "lanes/creating",
-              "lanes/environment"
-            ]
-          },
-          {
-            "group": "Agents",
-            "icon": "brain",
-            "pages": [
-              "configuration/ai-providers",
-              "ai-tools/claude-code",
-              "ai-tools/codex",
-              "ai-tools/cursor",
-              "ai-tools/droid",
-              "ai-tools/opencode",
-              "ai-tools/pi",
-              "ai-tools/muse",
-              "ai-tools/qwen",
-              "ai-tools/kimi",
-              "ai-tools/grok",
-              "ai-tools/copilot",
-              "ai-tools/devin",
-              "ai-tools/antigravity"
-            ]
-          },
-          {
-            "group": "Give agents context and tools",
-            "icon": "toolbox",
-            "pages": [
-              "chat/overview",
-              "chat/capabilities",
-              "chat/context",
-              "tools/files-editor",
-              "tools/terminals",
-              "tools/browser"
-            ]
-          },
-          {
-            "group": "Review and ship",
-            "icon": "code-pull-request",
-            "pages": [
-              "tools/pull-requests",
-              "tools/conflicts",
-              "tools/history"
-            ]
-          },
-          {
-            "group": "Work across machines",
+            "group": "Build apps",
             "icon": "mobile-screen",
             "pages": [
-              "tools/remote-machines",
-              "tools/ios-companion",
-              "tools/ios-simulator",
-              "tools/android-development"
+              "build/ios-apps",
+              "build/android-apps",
+              "build/web-apps",
+              "build/desktop-apps"
             ]
           },
           {
-            "group": "Capture proof",
-            "icon": "camera",
+            "group": "Tools in every chat",
+            "icon": "toolbox",
             "pages": [
-              "computer-use/overview",
-              "computer-use/setup",
-              "computer-use/proofs",
-              "computer-use/config"
+              "tools/browser",
+              "tools/terminal",
+              "tools/files",
+              "tools/connected-apps",
+              "tools/proof"
             ]
           },
           {
-            "group": "Automate and operate",
+            "group": "Automate",
             "icon": "robot",
             "pages": [
-              "tools/automations",
-              "cto/overview",
-              "cto/setup",
-              "integrations/linear",
-              "integrations/github"
+              "automate/automations",
+              "automate/scouts"
             ]
           },
           {
-            "group": "Configure and secure",
+            "group": "Your devices",
+            "icon": "laptop-mobile",
+            "pages": [
+              "devices/iphone-app",
+              "devices/other-computers",
+              "devices/web-app"
+            ]
+          },
+          {
+            "group": "Make it yours",
             "icon": "sliders",
             "pages": [
-              "configuration/overview",
-              "configuration/settings",
-              "configuration/permissions"
+              "settings/settings",
+              "settings/permissions"
             ]
           },
           {
-            "group": "Concepts",
-            "icon": "lightbulb",
+            "group": "Help",
+            "icon": "life-ring",
             "pages": [
-              "concepts/machines-and-clients",
-              "concepts/lanes",
-              "concepts/work-sessions",
-              "concepts/agents-and-models",
-              "concepts/tools",
-              "concepts/subagents"
+              "help/troubleshooting",
+              "help/cli"
             ]
           },
           {
-            "group": "Reference",
-            "icon": "code",
+            "group": "Guides",
+            "icon": "map",
             "pages": [
-              "reference/cli",
-              "architecture",
-              "reference/troubleshooting"
+              "guides/claude-code-in-the-cloud-free",
+              "guides/run-coding-agents-with-laptop-closed",
+              "guides/codespaces-alternative-for-coding-agents",
+              "guides/multi-agent-setup",
+              "guides/daex-vs-t3-code"
             ]
           }
         ]
@@ -319,8 +267,8 @@
             "href": "https://daex.dev/ios"
           },
           {
-            "label": "Lanes",
-            "href": "/lanes/overview"
+            "label": "Build iPhone apps",
+            "href": "/build/ios-apps"
           },
           {
             "label": "SDK",
@@ -340,12 +288,12 @@
             "href": "/welcome"
           },
           {
-            "label": "Quickstart",
-            "href": "/quickstart"
+            "label": "Install",
+            "href": "/start/install"
           },
           {
-            "label": "Key concepts",
-            "href": "/key-concepts"
+            "label": "Your first chat",
+            "href": "/start/first-chat"
           },
           {
             "label": "Embed DAEX chat",
@@ -371,15 +319,15 @@
   "redirects": [
     {
       "source": "/lanes/stacks",
-      "destination": "/tools/pull-requests"
+      "destination": "/basics/review-and-ship"
     },
     {
       "source": "/lanes/repos-and-worktrees",
-      "destination": "/lanes/overview"
+      "destination": "/basics/lanes"
     },
     {
       "source": "/guides/stacked-prs",
-      "destination": "/tools/pull-requests"
+      "destination": "/basics/review-and-ship"
     },
     {
       "source": "/chat/grid",
@@ -387,23 +335,275 @@
     },
     {
       "source": "/tools/ade-relay",
-      "destination": "/tools/remote-machines"
+      "destination": "/devices/other-computers"
     },
     {
       "source": "/getting-started/first-lane",
-      "destination": "/getting-started/first-task"
+      "destination": "/start/first-chat"
     },
     {
       "source": "/getting-started/first-agent",
-      "destination": "/getting-started/first-task"
+      "destination": "/start/first-chat"
     },
     {
       "source": "/getting-started/ade-beta",
-      "destination": "/getting-started/daex-beta"
+      "destination": "/start/install"
     },
     {
       "source": "/ai-tools/windsurf",
-      "destination": "/ai-tools/opencode"
+      "destination": "/agents/pick-an-agent#opencode"
+    },
+    {
+      "source": "/quickstart",
+      "destination": "/start/first-chat"
+    },
+    {
+      "source": "/key-concepts",
+      "destination": "/welcome"
+    },
+    {
+      "source": "/architecture",
+      "destination": "/welcome"
+    },
+    {
+      "source": "/getting-started/first-task",
+      "destination": "/start/first-chat"
+    },
+    {
+      "source": "/getting-started/install",
+      "destination": "/start/install"
+    },
+    {
+      "source": "/getting-started/daex-beta",
+      "destination": "/start/install"
+    },
+    {
+      "source": "/getting-started/windows",
+      "destination": "/start/install"
+    },
+    {
+      "source": "/getting-started/linux",
+      "destination": "/start/install"
+    },
+    {
+      "source": "/getting-started/web",
+      "destination": "/devices/web-app"
+    },
+    {
+      "source": "/getting-started/connect-machine",
+      "destination": "/devices/other-computers"
+    },
+    {
+      "source": "/getting-started/connect-provider",
+      "destination": "/agents/pick-an-agent"
+    },
+    {
+      "source": "/getting-started/open-project",
+      "destination": "/basics/projects"
+    },
+    {
+      "source": "/cloud/overview",
+      "destination": "/cloud/computers"
+    },
+    {
+      "source": "/cloud/pricing",
+      "destination": "/cloud/plans-and-credits"
+    },
+    {
+      "source": "/lanes/overview",
+      "destination": "/basics/lanes"
+    },
+    {
+      "source": "/lanes/creating",
+      "destination": "/basics/lanes"
+    },
+    {
+      "source": "/lanes/environment",
+      "destination": "/basics/lanes"
+    },
+    {
+      "source": "/configuration/ai-providers",
+      "destination": "/agents/pick-an-agent"
+    },
+    {
+      "source": "/configuration/overview",
+      "destination": "/settings/settings"
+    },
+    {
+      "source": "/configuration/settings",
+      "destination": "/settings/settings"
+    },
+    {
+      "source": "/configuration/permissions",
+      "destination": "/settings/permissions"
+    },
+    {
+      "source": "/chat/overview",
+      "destination": "/basics/chats"
+    },
+    {
+      "source": "/chat/capabilities",
+      "destination": "/basics/chats"
+    },
+    {
+      "source": "/chat/context",
+      "destination": "/basics/chats"
+    },
+    {
+      "source": "/tools/files-editor",
+      "destination": "/tools/files"
+    },
+    {
+      "source": "/tools/terminals",
+      "destination": "/tools/terminal"
+    },
+    {
+      "source": "/tools/pull-requests",
+      "destination": "/basics/review-and-ship"
+    },
+    {
+      "source": "/tools/conflicts",
+      "destination": "/basics/review-and-ship"
+    },
+    {
+      "source": "/tools/history",
+      "destination": "/basics/review-and-ship"
+    },
+    {
+      "source": "/tools/remote-machines",
+      "destination": "/devices/other-computers"
+    },
+    {
+      "source": "/tools/ios-companion",
+      "destination": "/devices/iphone-app"
+    },
+    {
+      "source": "/tools/ios-simulator",
+      "destination": "/build/ios-apps"
+    },
+    {
+      "source": "/tools/android-development",
+      "destination": "/build/android-apps"
+    },
+    {
+      "source": "/tools/automations",
+      "destination": "/automate/automations"
+    },
+    {
+      "source": "/computer-use/overview",
+      "destination": "/tools/proof"
+    },
+    {
+      "source": "/computer-use/setup",
+      "destination": "/tools/proof"
+    },
+    {
+      "source": "/computer-use/proofs",
+      "destination": "/tools/proof"
+    },
+    {
+      "source": "/computer-use/config",
+      "destination": "/tools/proof"
+    },
+    {
+      "source": "/cto/overview",
+      "destination": "/automate/scouts"
+    },
+    {
+      "source": "/cto/setup",
+      "destination": "/automate/scouts"
+    },
+    {
+      "source": "/integrations/linear",
+      "destination": "/tools/connected-apps"
+    },
+    {
+      "source": "/integrations/github",
+      "destination": "/tools/connected-apps"
+    },
+    {
+      "source": "/concepts/machines-and-clients",
+      "destination": "/devices/other-computers"
+    },
+    {
+      "source": "/concepts/lanes",
+      "destination": "/basics/lanes"
+    },
+    {
+      "source": "/concepts/work-sessions",
+      "destination": "/basics/chats"
+    },
+    {
+      "source": "/concepts/agents-and-models",
+      "destination": "/agents/pick-an-agent"
+    },
+    {
+      "source": "/concepts/tools",
+      "destination": "/welcome"
+    },
+    {
+      "source": "/concepts/subagents",
+      "destination": "/basics/chats"
+    },
+    {
+      "source": "/reference/cli",
+      "destination": "/help/cli"
+    },
+    {
+      "source": "/reference/troubleshooting",
+      "destination": "/help/troubleshooting"
+    },
+    {
+      "source": "/ai-tools/claude-code",
+      "destination": "/agents/pick-an-agent#claude-code"
+    },
+    {
+      "source": "/ai-tools/codex",
+      "destination": "/agents/pick-an-agent#codex"
+    },
+    {
+      "source": "/ai-tools/cursor",
+      "destination": "/agents/pick-an-agent#cursor"
+    },
+    {
+      "source": "/ai-tools/droid",
+      "destination": "/agents/pick-an-agent#droid"
+    },
+    {
+      "source": "/ai-tools/opencode",
+      "destination": "/agents/pick-an-agent#opencode"
+    },
+    {
+      "source": "/ai-tools/pi",
+      "destination": "/agents/pick-an-agent#pi"
+    },
+    {
+      "source": "/ai-tools/muse",
+      "destination": "/agents/pick-an-agent#muse-code"
+    },
+    {
+      "source": "/ai-tools/qwen",
+      "destination": "/agents/pick-an-agent#qwen-code"
+    },
+    {
+      "source": "/ai-tools/kimi",
+      "destination": "/agents/pick-an-agent#kimi-code"
+    },
+    {
+      "source": "/ai-tools/grok",
+      "destination": "/agents/pick-an-agent#grok"
+    },
+    {
+      "source": "/ai-tools/copilot",
+      "destination": "/agents/pick-an-agent#github-copilot"
+    },
+    {
+      "source": "/ai-tools/devin",
+      "destination": "/agents/pick-an-agent#devin"
+    },
+    {
+      "source": "/ai-tools/antigravity",
+      "destination": "/agents/pick-an-agent#antigravity"
     }
   ]
 }

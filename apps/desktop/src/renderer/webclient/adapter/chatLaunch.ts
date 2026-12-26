@@ -7,6 +7,7 @@ import type {
   ChatLaunchSnapshot,
 } from "../../../shared/types";
 import type { AdapterInfra, AdeNamespace } from "./types";
+import { whenReconnected } from "./infra/reconnect";
 import { assertWebRuntimePinRoutable, type RuntimePinArg } from "./runtimePinGuard";
 import { BRAND } from "../../../shared/brand";
 
@@ -26,21 +27,21 @@ export function createChatLaunchNamespace(infra: AdapterInfra): AdeNamespace<"ch
     assertWebRuntimePinRoutable(`chatLaunch.${operation}`, pin, infra);
   }
 
-  function call<T>(action: string, args: unknown, idempotent: boolean): Promise<T> {
+  function call<T>(action: string, args: unknown, idempotent: boolean, authoritative = false): Promise<T> {
     const unavailable = () => {
       throw new Error(`New-lane launch action '${action}' is unavailable on the connected ${BRAND.NAME} host.`);
     };
     return idempotent
-      ? commands.call<T>(action, asRecord(args), { fallback: unavailable })
+      ? commands.call<T>(action, asRecord(args), { fallback: unavailable, authoritative })
       : commands.call<T>(action, asRecord(args), mutation);
   }
 
   return {
     start: async (args: ChatLaunchArgs, pin?: RuntimePinArg) => {
       guardPin("start", pin);
-      // A new ADE Cloud computer is made by the desktop app (or a brain's `cloud.lane_launch` for an agent);
-      // `chat.startLaunch` ignores `cloud` and would make the lane on the connected machine instead.
-      if (args.cloud) throw new Error(`Start lanes on ${BRAND.CLOUD_NAME} from the ${BRAND.NAME} desktop app.`);
+      // A new DAEX Cloud computer is the account server's (`cloudChatLaunches.ts` takes these before they come here);
+      // `chat.startLaunch` ignores `cloud` and would make the lane on this machine instead.
+      if (args.cloud) throw new Error(`${BRAND.NAME} can't start a ${BRAND.CLOUD_NAME} lane through this computer.`);
       // A write: never served from the read cache, and an older host that
       // lacks the action rejects (the composer then falls back to its own
       // create-lane chain) instead of resolving a fallback.
@@ -48,7 +49,8 @@ export function createChatLaunchNamespace(infra: AdapterInfra): AdeNamespace<"ch
     },
     get: async (args: ChatLaunchIdArgs, pin?: RuntimePinArg) => {
       guardPin("get", pin);
-      return await call<ChatLaunchSnapshot | null>("chat.getLaunch", args, true);
+      // An earlier answer is no answer while the computer is away: its launch would look stopped.
+      return await call<ChatLaunchSnapshot | null>("chat.getLaunch", args, true, true);
     },
     list: async (pin?: RuntimePinArg) => {
       guardPin("list", pin);
@@ -79,19 +81,9 @@ export function createChatLaunchNamespace(infra: AdapterInfra): AdeNamespace<"ch
       const removeEvents = events.on("chatLaunchEvent", listener);
       if (!onResync) return removeEvents;
       // Events pushed while the socket was down are gone; a reconnect is a resync.
-      const isReady = () => {
-        const status = client.getStatus();
-        return status.state === "connected" && status.readiness === "ready";
-      };
-      let ready = isReady();
-      const removeStatus = client.subscribe(() => {
-        const next = isReady();
-        const reconnected = next && !ready;
-        ready = next;
-        if (reconnected) onResync();
-      });
+      const removeReconnect = whenReconnected(client, onResync);
       return () => {
-        removeStatus();
+        removeReconnect();
         removeEvents();
       };
     },

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { cloudMachineLaneFactsOf, CLOUD_LANE_BRANCH_METADATA } from "../../../shared/cloudLaneLaunch";
 import {
+  CLOUD_LANE_CHECK_TOO_OLD,
   CLOUD_WORK_UNREAD_MESSAGE,
   cloudRestingWorkState,
   cloudWorkLaneName,
+  type CloudLaneDeleteOptions,
   type CloudLaneDeleteResult,
   type CloudLaneFreeResult,
   type CloudLaneWithoutComputer,
@@ -54,6 +56,12 @@ export type CloudLaneAccountDeps = {
   changed: () => void;
   /** A change this app runs on the computer (a tier change): a delete or a free waits for it. */
   busy?: (instanceId: string) => boolean;
+  /**
+   * Live in-memory agent work probe over the paired brain link (`cloud.busyState`).
+   * Tried before provider `getInstance` / `exec` when available (0 ms staleness,
+   * zero exec overhead); falls back when disconnected or `"unknown"`.
+   */
+  readLiveAgentWork?: ((machineKey: string) => Promise<"idle" | "busy" | "setup" | "unknown">) | null;
   /** This app is quitting: a long free stops following the server. */
   disposed?: () => boolean;
   logger: CloudLogger;
@@ -88,6 +96,17 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const busy = (instanceId: string) => deps.busy?.(instanceId) === true;
   const disposed = () => deps.disposed?.() === true;
+  /** Last known account machine key per instance id, so repeat `agentWork(instanceId)` polls can hit live RPC without a provider `getInstance` call. */
+  const machineKeyByInstance = new Map<string, string>();
+  const rememberMachineKey = (instanceId: string, machineKey: string | null | undefined): string | null => {
+    const trimmed = machineKey?.trim() || null;
+    if (!trimmed) return null;
+    if (!machineKeyByInstance.has(instanceId) && machineKeyByInstance.size >= 200) {
+      machineKeyByInstance.delete(machineKeyByInstance.keys().next().value!);
+    }
+    machineKeyByInstance.set(instanceId, trimmed);
+    return trimmed;
+  };
 
   const readInstance = async (instanceId: string): Promise<CloudInstance | null> => {
     const client = await deps.client();
@@ -132,13 +151,40 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   };
 
   /**
-   * Whether the agent's work keeps the computer busy, from its keep-awake
-   * facts: `idle` (asleep counts), `busy`, or `unknown` when they can't be read.
+   * Whether the agent's work keeps the computer busy: tries the live in-memory
+   * paired brain probe (`readLiveAgentWork`) first when available (0 ms
+   * staleness, zero exec overhead), then falls back to provider `getInstance`
+   * + `keep-awake.json` over `exec`. Transient errors return `"unknown"`
+   * instead of aborting the caller's wait loop.
    */
-  const agentWork = async (instanceId: string): Promise<"idle" | "busy" | "setup" | "unknown"> => {
-    const client = await deps.client();
-    const instance = await client.getInstance(instanceId);
+  const agentWork = async (instanceId: string, machineKey?: string | null): Promise<"idle" | "busy" | "setup" | "unknown"> => {
+    const liveReader = deps.readLiveAgentWork ?? null;
+    const probeLive = async (key: string | null): Promise<"idle" | "busy" | "setup" | "unknown"> => {
+      if (!liveReader || !key) return "unknown";
+      return await liveReader(key).catch((error: unknown) => {
+        logger.warn?.("cloud.lane_live_agent_work_failed", { instanceId, error: getErrorMessage(error) });
+        return "unknown" as const;
+      });
+    };
+    const knownKey = rememberMachineKey(instanceId, machineKey) ?? machineKeyByInstance.get(instanceId) ?? null;
+    const liveFromKnown = await probeLive(knownKey);
+    if (liveFromKnown !== "unknown") return liveFromKnown;
+    const client = await deps.client().catch((error: unknown) => {
+      logger.warn?.("cloud.lane_keep_awake_client_failed", { instanceId, error: getErrorMessage(error) });
+      return null;
+    });
+    if (!client) return "unknown";
+    const instance = await client.getInstance(instanceId).catch((error: unknown) => {
+      logger.warn?.("cloud.lane_keep_awake_instance_failed", { instanceId, error: getErrorMessage(error) });
+      return null;
+    });
+    if (!instance) return "unknown";
+    const discoveredKey = rememberMachineKey(instanceId, instance.metadata[CLOUD_MACHINE_KEY_METADATA]);
     if (instance.status !== "running") return "idle";
+    if (discoveredKey && discoveredKey !== knownKey) {
+      const liveFromDiscovered = await probeLive(discoveredKey);
+      if (liveFromDiscovered !== "unknown") return liveFromDiscovered;
+    }
     const read = await client.exec(instanceId, KEEP_AWAKE_STATE_COMMAND, { timeoutMs: 30_000, onlyIfRunning: true }).catch((error: unknown) => {
       logger.warn?.("cloud.lane_keep_awake_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
@@ -150,6 +196,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
   };
 
   const forgetConnections = (machineKey: string | null, instanceId: string): void => {
+    machineKeyByInstance.delete(instanceId);
     try {
       deps.forgetMachineConnections({ machineKey, instanceId });
     } catch (error) {
@@ -162,14 +209,15 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    * page at a time. The cursor names the last row read (`updatedAt:chatId`),
    * so a delete never moves the next page, and a page with nothing to delete
    * still leads on to the rest. True when some are left past the page limit.
+   * `ended`: the chats end here, and what they borrowed goes with them.
    */
-  const clearSavedChats = async (client: CloudProvider, machineKey: string, deletable: (chat: CloudSavedChatRow) => boolean, count: () => void): Promise<boolean> => {
+  const clearSavedChats = async (client: CloudProvider, machineKey: string, deletable: (chat: CloudSavedChatRow) => boolean, count: () => void, options: { ended?: boolean } = {}): Promise<boolean> => {
     let cursor: string | null = null;
     for (let pass = 0; pass < SAVED_CHAT_PAGES; pass += 1) {
       const page = await client.listSavedChats({ machineKey, limit: SAVED_CHAT_PAGE, cursor });
       const mine = page.chats.filter((chat) => sameMachineKey(chat.machineKey, machineKey) && deletable(chat));
       for (const chat of mine) {
-        await client.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId });
+        await client.deleteSavedChat({ machineKey: chat.machineKey, chatId: chat.chatId, ...options });
         count();
       }
       cursor = page.nextCursor;
@@ -216,11 +264,10 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
    * chats go too, unless `keepChats`: then they stay readable from ADE Cloud.
    * `onlyChats` deletes only those (a move's), and keeps the rest.
    */
-  const deleteLane = async (args: { instanceId: string; skipCheck?: boolean; keepChats?: boolean; onlyChats?: readonly string[]; keepLane?: boolean; onlyIfRestedAt?: number }): Promise<CloudLaneDeleteResult> => {
-    if (busy(args.instanceId)) {
-      // A tier change mid-way would make a computer the delete doesn't know.
-      return { ok: false, message: "This lane is changing size. Wait for it to finish, or cancel it, then delete.", unpushed: null, unpushedLanes: [], chatsKept: true };
-    }
+  const deleteLane = async (args: { instanceId: string; skipCheck?: boolean } & CloudLaneDeleteOptions): Promise<CloudLaneDeleteResult> => {
+    const refuse = (message: string): CloudLaneDeleteResult => ({ ok: false, message, unpushed: null, unpushedLanes: [], chatsKept: true });
+    // A tier change mid-way would make a computer the delete doesn't know.
+    if (busy(args.instanceId)) return refuse("This lane is changing size. Wait for it to finish, or cancel it, then delete.");
     const instance = await readInstance(args.instanceId);
     const machineKey = instance?.metadata[CLOUD_MACHINE_KEY_METADATA] ?? null;
     // "Delete anyway" keeps the lane and its chats, and checks, saves and pushes nothing.
@@ -228,6 +275,7 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
     const state = args.skipCheck || keepLane || !instance ? null : await workState({ instanceId: args.instanceId, instance });
     // A check read from the saved copy holds only while the computer still rests from that rest (the server refuses otherwise).
     const onlyIfRestedAt = keepLane ? undefined : args.onlyIfRestedAt ?? state?.restedAt;
+    if (args.onlyBefore != null && now() >= args.onlyBefore) return refuse(CLOUD_LANE_CHECK_TOO_OLD);
     const result = await deps.machines.run({
       action: "delete",
       instanceId: args.instanceId,
@@ -409,11 +457,11 @@ export function createCloudLaneAccount(deps: CloudLaneAccountDeps) {
       }
       for (const machineKey of keys) {
         const deletable = (chat: CloudSavedChatRow) => chat.laneId === args.laneId && chat.computer?.state === "deleted";
-        if (await clearSavedChats(client, machineKey, deletable, count)) chatsLeft = true;
+        if (await clearSavedChats(client, machineKey, deletable, count, { ended: true })) chatsLeft = true;
         // Also purge saved CLI/shell copies, fork capsules and Git summaries for this lane,
         // but only once confirmed no live cloud computer holds this machine key.
         if (liveMachineKeys != null && !liveMachineKeys.has(machineKey.toLowerCase())) {
-          await client.deleteSavedChatsForLane({ machineKey, laneId: args.laneId }).catch((error: unknown) => {
+          await client.deleteSavedChatsForLane({ machineKey, laneId: args.laneId, ended: true }).catch((error: unknown) => {
             if (!(error instanceof CloudProviderError && error.status === 404)) throw error;
           });
         }

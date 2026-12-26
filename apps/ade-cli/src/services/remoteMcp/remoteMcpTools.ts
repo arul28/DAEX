@@ -4,11 +4,14 @@ import { launchModelRequiredMessage } from "../../../../desktop/src/shared/launc
 import { resolveModelDescriptor } from "../../../../desktop/src/shared/modelRegistry";
 import { redactOutgoingChatText } from "../../../../desktop/src/main/utils/redaction";
 import { CHAT_SETTING_FIELDS } from "../../../../desktop/src/shared/chatTurnStatus";
+import { LIVE_QUOTA_PROVIDERS } from "../../../../desktop/src/shared/types/usage";
 import type { SessionPermissionFields } from "../../../../desktop/src/shared/permissionLadder";
 import { spawnedChatAccess } from "../../../../desktop/src/shared/permissionLadder";
+import { canonicalizeChatProvider } from "../../chatProviderAlias";
 import type { RemoteMcpToolResult } from "./remoteMcpForward";
 import { MAX_OUTPUT_BYTES, MAX_STDIN_BYTES, type RemoteRunResult } from "./remoteMcpRunner";
 import { ADE_DIR_NAME_PATTERN } from "../../../../desktop/src/shared/adeDirNames";
+import { LANE_SHARE_GRANT_ID_PATTERN } from "../../../../desktop/src/shared/laneShareDirectory";
 import {
   MAX_SEND_ATTACHMENTS,
   MAX_SEND_IMAGE_BYTES,
@@ -16,11 +19,11 @@ import {
   attachedSummary,
   fileReadNext,
   fileReadPicture,
-  imageBlockFromBase64,
   lanePaths,
   readToolImage,
   shapeFileRead,
   stagedPicturesOf,
+  type ToolImage,
 } from "./remoteMcpImages";
 
 /**
@@ -106,13 +109,20 @@ export type TypedTool = {
    * or `.ade/artifacts` are read (`readToolImage`).
    */
   image?: (value: unknown) => string | null;
-  /** A picture in the command's own JSON, as base64, sent beside the text as an image block. */
-  inlineImage?: (value: unknown) => string | null;
+  /** A picture in the command's own JSON, sent beside the text as an image block. */
+  inlineImage?: (value: unknown) => Promise<ToolImage | { error: string } | null>;
   /** Takes `images` and `attach`; the protocol saves the pictures before the run (remoteMcpImages.ts). */
   attachments?: true;
 };
 
 const CLOUD_SIZE = { type: "string", enum: ["small", "medium", "large", "xlarge"], description: "DAEX Cloud size." };
+const CLOUD_TYPE = { type: "string", enum: ["standard", "full"], description: "Or by kind (full: Docker, Android), with memory_gb." };
+const CLOUD_MEMORY_GB = { type: "integer" };
+/** The inputs only a cloud start takes, and the flag each becomes. */
+const CLOUD_START_FLAGS = [
+  ["size", "--size"], ["cloud_type", "--type"], ["memory_gb", "--memory"], ["os", "--os"], ["launch_id", "--launch-id"],
+] as const;
+const CLOUD_ONLY_ERROR = "`size`, `cloud_type`, `memory_gb`, `os`, and `launch_id` require `machine: \"cloud\"`.";
 const CLOUD_OS = { type: "string", enum: ["linux", "mac"], description: "DAEX Cloud OS." };
 /** 5 min approval card wait + 5 min cloud launch so a late approval still finishes. */
 export const CLOUD_LAUNCH_TIMEOUT_MS = 10 * 60_000;
@@ -124,7 +134,7 @@ function isCloudStartInput(input: TypedToolInput): boolean {
 }
 
 function hasCloudOnlyField(input: TypedToolInput): boolean {
-  return nonEmptyString(input.size) !== null || nonEmptyString(input.os) !== null || nonEmptyString(input.launch_id) !== null;
+  return CLOUD_START_FLAGS.some(([key]) => typeof input[key] === "number" || nonEmptyString(input[key]) !== null);
 }
 
 const LANE = { type: "string", description: "Lane id." };
@@ -207,7 +217,10 @@ export function sweepsEveryProject(input: TypedToolInput): boolean {
 }
 
 function text(input: TypedToolInput, key: string): string | null {
-  return nonEmptyString(input[key]);
+  const value = input[key];
+  // File tools pass this on as a literal path, including any spaces at either end.
+  if (key === "path" && typeof value === "string" && value.trim()) return value;
+  return nonEmptyString(value);
 }
 
 function integer(input: TypedToolInput, key: string, fallback: number, max: number): number {
@@ -223,11 +236,13 @@ function integer(input: TypedToolInput, key: string, fallback: number, max: numb
 function word(input: TypedToolInput, key: string): { value: string } | { error: string } {
   const value = text(input, key);
   if (!value) return { error: `Pass \`${key}\`.` };
-  if (value.startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
+  if (value.trimStart().startsWith("-")) return { error: `\`${key}\` cannot start with "-".` };
   return { value };
 }
 
 function optionalWord(input: TypedToolInput, key: string): { value: string | null } | { error: string } {
+  const given = input[key];
+  if (typeof given === "number" && Number.isFinite(given)) return { value: String(given) };
   if (!text(input, key)) return { value: null };
   return word(input, key);
 }
@@ -407,7 +422,7 @@ function attachFlags(input: TypedToolInput): { flags: string[] } | { error: stri
 export const MACHINES_TOOL_NAME = "machines_list";
 
 /** How long `projects_clone` lets the clone run: git's own five minutes, plus registering the project. */
-const CLONE_TIMEOUT_MS = 6 * 60_000;
+export const CLONE_TIMEOUT_MS = 6 * 60_000;
 
 export const TYPED_TOOLS: readonly TypedTool[] = [
   // result: { projects: [{ projectId, displayName, rootPath, lastOpenedAt, exists, gitOriginUrl }], hiddenMissing }
@@ -439,12 +454,12 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
   {
     name: "projects_clone",
     title: "Clone a repository",
-    description: "Clones a GitHub repository here, with this machine's GitHub sign-in, as a new project.",
+    description: "Clones or reuses a GitHub or DAEX private project here.",
     machineWide: true,
     write: true,
     properties: {
-      repo: { type: "string", description: "GitHub URL or owner/name." },
-      path: { type: "string", description: "Parent folder. Default: beside other projects." },
+      repo: { type: "string", description: "GitHub owner/name, DAEX or GitHub URL, or account project." },
+      path: { type: "string", description: "Parent folder. Defaults to the Projects folder." },
       name: { type: "string", description: "Folder name." },
     },
     required: ["repo"],
@@ -452,7 +467,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const repo = word(input, "repo");
       if ("error" in repo) return repo;
       const argv = ["projects", "clone", repo.value];
-      const folder = text(input, "path");
+      if (input.path && input.cloneDir) return { error: "Choose either path or cloneDir." };
+      const folder = nonEmptyString(input.cloneDir) ?? nonEmptyString(input.path);
       if (folder) argv.push(freeText("--path", folder));
       const name = optionalWord(input, "name");
       if ("error" in name) return name;
@@ -495,6 +511,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       branch_name: { type: "string" },
       existing_branch: { type: "string", description: "Use this branch instead of making one." },
       size: CLOUD_SIZE,
+      cloud_type: CLOUD_TYPE,
+      memory_gb: CLOUD_MEMORY_GB,
       os: CLOUD_OS,
       launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
     },
@@ -504,13 +522,13 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if (!name) return { error: "Pass `name`." };
       const cloud = isCloudStartInput(input);
       if (!cloud && hasCloudOnlyField(input)) {
-        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+        return { error: CLOUD_ONLY_ERROR };
       }
       const argv = ["lanes", "create", freeText("--name", name)];
       if (cloud) argv.push("--machine", "cloud");
       for (const [key, flag] of [
         ["from", "--from"], ["on", "--on"], ["branch_name", "--branch-name"], ["existing_branch", "--existing-branch"],
-        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+        ...(cloud ? CLOUD_START_FLAGS : []),
       ] as const) {
         const value = optionalWord(input, key);
         if ("error" in value) return value;
@@ -549,6 +567,59 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       return { argv: ["lanes", "show", lane.value, "--json"] };
     },
   },
+  // result: lane share list, new Watch share, or revoke outcome (plain text; full-access only)
+  {
+    name: "lane_share",
+    title: "Share a lane",
+    description: "List, start a Watch share, or revoke lane shares.",
+    write: true,
+    properties: {
+      action: { type: "string", enum: ["list", "create_watch", "revoke"] },
+      lane: LANE,
+      receiverEmail: { type: "string" },
+      grantId: { type: "string" },
+    },
+    required: ["action"],
+    build: (input) => {
+      const action = text(input, "action");
+      if (action !== "list" && action !== "create_watch" && action !== "revoke") {
+        return { error: 'Pass `action`: "list", "create_watch", or "revoke".' };
+      }
+      if (action === "list") {
+        const lane = optionalWord(input, "lane");
+        if ("error" in lane) return lane;
+        return {
+          argv: lane.value
+            ? ["lanes", "share", "--lane", lane.value, "--json"]
+            : ["actions", "run", "lane_share.list", "--json"],
+        };
+      }
+      if (action === "create_watch") {
+        const lane = word(input, "lane");
+        if ("error" in lane) return lane;
+        const email = word(input, "receiverEmail");
+        if ("error" in email) return email;
+        return { argv: ["lanes", "share", "--lane", lane.value, "--add", email.value, "--access", "watch", "--json"] };
+      }
+      const lane = optionalWord(input, "lane");
+      if ("error" in lane) return lane;
+      const grant = optionalWord(input, "grantId");
+      if ("error" in grant) return grant;
+      const email = optionalWord(input, "receiverEmail");
+      if ("error" in email) return email;
+      if (lane.value) {
+        const target = grant.value ?? email.value;
+        if (!target) return { error: "Pass `grantId` or `receiverEmail` to revoke." };
+        return { argv: ["lanes", "share", "--lane", lane.value, "--remove", target, "--json"] };
+      }
+      if (grant.value) {
+        if (!LANE_SHARE_GRANT_ID_PATTERN.test(grant.value)) return { error: "That lane share id is not valid." };
+        return { argv: ["actions", "run", "lane_share.revoke", "--arg", `grantId=${grant.value}`, "--json"] };
+      }
+      return { error: "Pass `grantId`, or `lane` and `receiverEmail` to revoke." };
+    },
+    shape: (value) => unwrap(value),
+  },
   // result: the CLI's file tree
   {
     name: "files_tree",
@@ -584,8 +655,14 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       if ("error" in lane) return lane;
       const file = word(input, "path");
       if ("error" in file) return file;
-      // The file service sends a picture up to this size inline (1 MB without it).
-      return { argv: ["files", "read", "--workspace", lane.value, file.value, "--arg", `maxImageBytes=${MAX_TOOL_IMAGE_BYTES}`, "--json"] };
+      // The file service sends a picture up to this size inline (1 MB without
+      // it), and copies a large PNG to a JPEG first, so the copy is what counts.
+      return {
+        argv: [
+          "files", "read", "--workspace", lane.value, file.value,
+          "--arg", `maxImageBytes=${MAX_TOOL_IMAGE_BYTES}`, "--arg", "compressPngForInline=true", "--json",
+        ],
+      };
     },
     // A picture's base64 rides in the JSON until it becomes an image block.
     maxOutputBytes: LARGE_OUTPUT_BYTES,
@@ -1067,7 +1144,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     properties: {
       provider: {
         type: "string",
-        enum: ["claude", "codex", "cursor", "copilot", "grok", "opencode", "kimi", "muse"],
+        enum: [...LIVE_QUOTA_PROVIDERS],
         description: "Only this provider.",
       },
     },
@@ -1348,6 +1425,8 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       lane_name: { type: "string", description: "Name for a new lane." },
       base: { type: "string", description: "Branch a new lane starts from." },
       size: CLOUD_SIZE,
+      cloud_type: CLOUD_TYPE,
+      memory_gb: CLOUD_MEMORY_GB,
       os: CLOUD_OS,
       launch_id: { type: "string", description: "Cloud launch UUID (for retry)." },
       title: { type: "string" },
@@ -1360,12 +1439,12 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
     build: (input) => {
       const prompt = text(input, "prompt");
       if (!prompt) return { error: "Pass `prompt`." };
-      if (!text(input, "model")) return { error: launchModelRequiredMessage(text(input, "provider") || null, "model") };
+      if (!text(input, "model")) return { error: launchModelRequiredMessage(canonicalizeChatProvider(text(input, "provider")), "model") };
       const lane = optionalWord(input, "lane");
       if ("error" in lane) return lane;
       const cloud = isCloudStartInput(input);
       if (!cloud && hasCloudOnlyField(input)) {
-        return { error: "`size`, `os`, and `launch_id` require `machine: \"cloud\"`." };
+        return { error: CLOUD_ONLY_ERROR };
       }
       if (cloud && lane.value) {
         return { error: "`machine: \"cloud\"` makes a new cloud lane; omit `lane`, or pass the cloud computer's name as `machine`." };
@@ -1390,7 +1469,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const wordFlags = [
         ["provider", "--provider"], ["model", "--model"], ["reasoning_effort", "--reasoning-effort"], ["instance", "--instance"],
         ["base", "--from"], ["notify_url", "--notify-url"],
-        ...(cloud ? [["size", "--size"], ["os", "--os"], ["launch_id", "--launch-id"]] as const : []),
+        ...(cloud ? CLOUD_START_FLAGS : []),
       ] as const;
       for (const [key, flag] of wordFlags) {
         const value = optionalWord(input, key);
@@ -1456,7 +1535,7 @@ export const TYPED_TOOLS: readonly TypedTool[] = [
       const startSha = nonEmptyString(launch.startSha);
       const startNotes = Array.isArray(launch.startNotes) ? launch.startNotes.filter((note) => typeof note === "string" && note.trim()) : [];
       // The chat's real access, when its provider is known here (the launch does not print it).
-      const access = chatAccess(session, text(input, "provider"));
+      const access = chatAccess(session, canonicalizeChatProvider(text(input, "provider")));
       const modelLabel = chatModelLabel(session.model ?? session.modelId ?? text(input, "model"));
       const attached = attachedSummary(input);
       // While the lane is still being made, the launch is what to follow (`chat launch-status`): its chat starts after.
@@ -1617,14 +1696,15 @@ export async function withToolImage(
   projectRoot: string | null,
 ): Promise<RemoteMcpToolResult> {
   if (answer.isError) return answer;
-  const inline = tool.inlineImage?.(raw) ?? null;
+  const inline = await tool.inlineImage?.(raw) ?? null;
   const imagePath = inline ? null : tool.image?.(raw) ?? null;
   if (!inline && !imagePath) return answer;
-  const image = inline
-    ? imageBlockFromBase64(inline)
+  const picture = inline
+    ? inline
     : projectRoot ? await readToolImage(imagePath!, projectRoot) : { error: "No project is open here to read it from." };
-  if ("error" in image) {
-    return { ...answer, content: [...answer.content, { type: "text", text: `No picture attached: ${image.error}` }] };
+  if ("error" in picture) {
+    return { ...answer, content: [...answer.content, { type: "text", text: `No picture attached: ${picture.error}` }] };
   }
-  return { ...answer, content: [...answer.content, image] };
+  const note = picture.note ? [{ type: "text" as const, text: picture.note }] : [];
+  return { ...answer, content: [...answer.content, picture.image, ...note] };
 }

@@ -22,6 +22,9 @@ const wranglerConfigPath = resolve(
 );
 
 const completeVars = {
+  ARTIFACTS_GIT_HOST: "git.ade-app.dev",
+  ARTIFACTS_NAMESPACE: "daex-projects",
+  ARTIFACTS_ACCOUNT_ID: "a608fa81ac144c473ec55c5935937614",
   PUSH_RELAY_URL: "https://relay.test",
   WEB_CLIENT_ORIGIN: "https://app.test",
   ONLINE_WINDOW_MS: "90000",
@@ -35,7 +38,7 @@ const completeVars = {
 const relayBinding = [{ binding: "ACTIVITY_RELAY", service: "ade-push-relay" }];
 
 const completeConfig = {
-  vars: completeVars,
+  vars: { ...completeVars, ARTIFACTS_GIT_HOST: "git-dev.ade-app.dev", ARTIFACTS_NAMESPACE: "daex-projects-dev" },
   services: relayBinding,
   env: { production: { vars: completeVars, services: relayBinding } },
 };
@@ -162,6 +165,7 @@ describe("account directory deployment preflight", () => {
     };
     const result = verify({ config: { vars, services: relayBinding, env: { production: { vars, services: relayBinding } } } });
     expect(result.warnings).toEqual(["default", "production"].flatMap((environment) => [
+      "ARTIFACTS_GIT_HOST", "ARTIFACTS_NAMESPACE", "ARTIFACTS_ACCOUNT_ID",
       "ONLINE_WINDOW_MS",
       "DIAGNOSTICS_DAILY_GLOBAL_LIMIT",
       "USAGE_RESEARCH_DAILY_GLOBAL_LIMIT",
@@ -179,6 +183,19 @@ describe("account directory deployment preflight", () => {
     expect(result.warnings).toEqual([
       expect.stringContaining("DIAGNOSTICS_DAILY_GLOBAL_LIMIT for the production environment is not a non-negative number"),
     ]);
+  });
+
+  it("keeps hosted Git in its own environment with either native storage or the REST fallback", () => {
+    const config = parseJsonc(readFileSync(wranglerConfigPath, "utf8")) as { vars: Record<string, string>; artifacts?: unknown };
+    delete config.vars.ARTIFACTS_GIT_HOST;
+    expect(() => verify({ config })).toThrow(/ARTIFACTS_GIT_HOST/);
+    config.vars.ARTIFACTS_GIT_HOST = "git-dev.ade-app.dev";
+    delete config.artifacts;
+    expect(() => verify({ config })).toThrow(/Artifacts binding/);
+    const secretsByEnvironment = { default: [...allSecrets, "CLOUDFLARE_ARTIFACTS_TOKEN"] };
+    expect(verify({ config, secretsByEnvironment }).warnings).toEqual([]);
+    config.vars.ARTIFACTS_NAMESPACE = "daex-projects";
+    expect(() => verify({ config, secretsByEnvironment })).toThrow(/ARTIFACTS_NAMESPACE/);
   });
 
   it("accepts the committed wrangler.jsonc with no warnings, and names the sign-in page a production deploy must find live", () => {

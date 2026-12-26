@@ -11,21 +11,21 @@
         "apps/ade-cli/src/services/account/**",
         "apps/desktop/src/main/services/updates/**",
         "apps/desktop/src/main/services/adeCloud/**",
-        "apps/account-directory/src/cloud/plans.ts"
+        "apps/account-directory/src/cloud/plans.ts",
+        "apps/ios/**",
+        "apps/web/**"
       ],
       "pages": [
-        "concepts/machines-and-clients",
-        "getting-started/install",
-        "getting-started/daex-beta",
-        "getting-started/connect-machine",
-        "getting-started/windows",
-        "getting-started/linux",
-        "cloud/overview",
-        "cloud/pricing",
-        "getting-started/web",
+        "devices/other-computers",
+        "start/install",
+        "cloud/computers",
+        "cloud/plans-and-credits",
+        "devices/web-app",
         "guides/claude-code-in-the-cloud-free",
         "guides/codespaces-alternative-for-coding-agents",
-        "guides/run-coding-agents-with-laptop-closed"
+        "guides/run-coding-agents-with-laptop-closed",
+        "start/how-its-free",
+        "cloud/mac-and-iphone"
       ]
     },
     {
@@ -36,10 +36,7 @@
         "apps/desktop/src/renderer/components/lanes/**"
       ],
       "pages": [
-        "concepts/lanes",
-        "lanes/overview",
-        "lanes/creating",
-        "lanes/environment"
+        "basics/lanes"
       ]
     },
     {
@@ -48,13 +45,13 @@
       "sources": [
         "apps/desktop/src/main/services/chat/**",
         "apps/desktop/src/renderer/components/chat/**",
-        "apps/desktop/src/renderer/components/work/**"
+        "apps/desktop/src/renderer/components/work/**",
+        "apps/desktop/src/main/services/chat/spawnMissionOwnership.ts",
+        "apps/desktop/src/main/services/chat/ctoTurnContext.ts",
+        "apps/desktop/src/main/services/chat/codexCtoToolDeferral.ts"
       ],
       "pages": [
-        "concepts/work-sessions",
-        "chat/overview",
-        "chat/capabilities",
-        "chat/context"
+        "basics/chats"
       ]
     },
     {
@@ -67,22 +64,8 @@
         "apps/desktop/src/shared/routerRegistry.ts"
       ],
       "pages": [
-        "concepts/agents-and-models",
-        "configuration/ai-providers",
-        "getting-started/connect-provider",
-        "ai-tools/claude-code",
-        "ai-tools/cursor",
-        "ai-tools/codex",
-        "ai-tools/droid",
-        "ai-tools/opencode",
-        "ai-tools/pi",
-        "ai-tools/muse",
-        "ai-tools/qwen",
-        "ai-tools/kimi",
-        "ai-tools/grok",
-        "ai-tools/copilot",
-        "ai-tools/devin",
-        "ai-tools/antigravity"
+        "agents/pick-an-agent",
+        "agents/free-models"
       ]
     },
     {
@@ -94,8 +77,9 @@
         "apps/desktop/src/renderer/components/browser/**"
       ],
       "pages": [
-        "concepts/tools",
-        "tools/browser"
+        "welcome",
+        "tools/browser",
+        "build/web-apps"
       ]
     },
     {
@@ -107,7 +91,6 @@
         "apps/desktop/src/main/services/chat/codexCtoToolDeferral.ts"
       ],
       "pages": [
-        "concepts/subagents",
         "guides/multi-agent-setup"
       ]
     },
@@ -122,7 +105,7 @@
         "apps/desktop/src/renderer/components/files/**"
       ],
       "pages": [
-        "tools/files-editor"
+        "tools/files"
       ]
     },
     {
@@ -134,7 +117,7 @@
         "apps/desktop/src/renderer/components/terminals/**"
       ],
       "pages": [
-        "tools/terminals"
+        "tools/terminal"
       ]
     },
     {
@@ -145,22 +128,12 @@
         "apps/desktop/src/main/services/git/**",
         "apps/desktop/src/main/services/conflicts/**",
         "apps/desktop/src/renderer/components/prs/**",
-        "apps/desktop/src/renderer/components/github/**"
-      ],
-      "pages": [
-        "tools/pull-requests",
-        "tools/conflicts"
-      ]
-    },
-    {
-      "id": "history",
-      "title": "History",
-      "sources": [
+        "apps/desktop/src/renderer/components/github/**",
         "apps/desktop/src/main/services/history/**",
         "apps/desktop/src/renderer/components/history/**"
       ],
       "pages": [
-        "tools/history"
+        "basics/review-and-ship"
       ]
     },
     {
@@ -174,10 +147,8 @@
         "apps/desktop/src/main/services/windowsDesktop/**"
       ],
       "pages": [
-        "computer-use/overview",
-        "computer-use/setup",
-        "computer-use/proofs",
-        "computer-use/config"
+        "tools/proof",
+        "build/desktop-apps"
       ]
     },
     {
@@ -188,7 +159,7 @@
         "apps/desktop/src/renderer/components/automations/**"
       ],
       "pages": [
-        "tools/automations"
+        "automate/automations"
       ]
     },
     {
@@ -199,8 +170,7 @@
         "apps/desktop/src/renderer/components/cto/**"
       ],
       "pages": [
-        "cto/overview",
-        "cto/setup"
+        "automate/scouts"
       ]
     },
     {
@@ -212,8 +182,7 @@
         "apps/desktop/src/main/services/issueTrackers/**"
       ],
       "pages": [
-        "integrations/linear",
-        "integrations/github"
+        "tools/connected-apps"
       ]
     },
     {
@@ -224,10 +193,9 @@
         "apps/web/**"
       ],
       "pages": [
-        "tools/ios-companion",
-        "tools/ios-simulator",
-        "tools/android-development",
-        "tools/remote-machines"
+        "devices/iphone-app",
+        "build/ios-apps",
+        "build/android-apps"
       ]
     },
     {
@@ -239,9 +207,8 @@
         "apps/desktop/src/renderer/components/settings/**"
       ],
       "pages": [
-        "configuration/overview",
-        "configuration/settings",
-        "configuration/permissions"
+        "settings/settings",
+        "settings/permissions"
       ]
     },
     {
@@ -274,14 +241,11 @@
     }
   ],
   "shared": [
-    "architecture",
-    "getting-started/first-task",
-    "getting-started/open-project",
+    "welcome",
+    "start/first-chat",
+    "basics/projects",
     "guides/daex-vs-t3-code",
-    "key-concepts",
-    "quickstart",
-    "reference/cli",
-    "reference/troubleshooting",
-    "welcome"
+    "help/cli",
+    "help/troubleshooting"
   ]
 }

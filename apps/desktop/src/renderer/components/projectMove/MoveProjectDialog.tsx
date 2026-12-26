@@ -825,7 +825,7 @@ export function MoveProjectDialog({
                     {record.cleanup.choice === "pending" ? (
                       <>
                         <div className="ade-pm-muted ade-pm-mono" title={record.originalParkedAt ?? ""}>{displayPath(record.originalParkedAt ?? "")}</div>
-                        <div className="ade-pm-muted">No rush. You can also decide later in Settings → Location.</div>
+                        <div className="ade-pm-muted">No rush. You can also decide later in Settings → This project.</div>
                       </>
                     ) : (
                       <div className="ade-pm-muted">

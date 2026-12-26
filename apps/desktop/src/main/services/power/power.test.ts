@@ -808,7 +808,7 @@ describe("keep-awake setting", () => {
       await first.setLevel("while-away");
       first.dispose();
 
-      expect(readGlobalState(statePath).keepAwakePreferences).toEqual({ level: "while-away" });
+      expect(readGlobalState(statePath).keepAwakePreferences).toEqual({ level: "while-away", allowOnBattery: false });
 
       const second = createKeepAwakeService({
         globalStatePath: statePath,

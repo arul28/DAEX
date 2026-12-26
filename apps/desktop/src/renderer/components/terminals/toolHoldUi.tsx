@@ -50,7 +50,8 @@ export type HandBackHandler = (note: string | null) => void | Promise<boolean>;
 /**
  * The optional one-line note and Done — hand back. Enter in the note hands
  * back too. `withNote` false (a browser sign-in, which carries no note) shows
- * the button alone.
+ * the button alone. A card keeps the note behind "Add a note", so its buttons
+ * stay on one row in a narrow chat; the field then takes a row of its own.
  */
 export function HandBackNote({
   onHandBack,
@@ -66,12 +67,13 @@ export function HandBackNote({
   withNote?: boolean;
   /** `bar`: the tool's own row. `card`: the chat's hand-off card. */
   size: "bar" | "card";
-  /** The button's colour (a CSS colour or variable). */
-  accent: string;
+  /** `bar`: the button's colour (a CSS colour or variable). A card's is the card's own. */
+  accent?: string;
   title?: string;
   testIdPrefix: string;
 }) {
   const [note, setNote] = useState("");
+  const [noteOpen, setNoteOpen] = useState(size === "bar");
   const handBack = () => {
     if (disabled) return;
     const text = note.trim();
@@ -82,12 +84,18 @@ export function HandBackNote({
     }
     void result.then((ok) => { if (ok) setNote(""); });
   };
-  const height = size === "bar" ? "h-7 rounded-[7px]" : "h-8 rounded-[8px]";
+  const bar = size === "bar";
   return (
     <>
-      {withNote ? (
+      {withNote && !noteOpen ? (
+        <button type="button" onClick={() => setNoteOpen(true)} className="ade-pc-btn" data-kind="quiet" data-testid={`${testIdPrefix}-add-note`}>
+          Add a note
+        </button>
+      ) : null}
+      {withNote && noteOpen ? (
         <input
           value={note}
+          autoFocus={!bar}
           onChange={(event) => setNote(event.target.value)}
           onKeyDown={(event) => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -96,14 +104,12 @@ export function HandBackNote({
             }
           }}
           maxLength={TOOL_HOLD_NOTE_MAX_CHARS}
-          placeholder="Note for the agent (optional)"
+          placeholder={bar ? "Note (optional)" : "What should the agent know?"}
           aria-label="Note for the agent"
-          className={cn(
-            "min-w-0 flex-1 border border-fg/[0.10] font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--hand-back-accent)] focus:outline-none",
-            height,
-            size === "bar" ? "bg-bg/60 px-2" : "min-w-[10rem] bg-bg/50 px-2.5",
-          )}
-          style={{ ["--hand-back-accent" as string]: accent }}
+          className={bar
+            ? "h-7 min-w-0 flex-1 rounded-[7px] border border-fg/[0.10] bg-bg/60 px-2 font-sans text-[12px] text-fg placeholder:text-fg/38 focus:border-[color:var(--hand-back-accent)] focus:outline-none"
+            : "ade-pc-note-field"}
+          style={bar ? { ["--hand-back-accent" as string]: accent } : undefined}
           data-testid={`${testIdPrefix}-note`}
         />
       ) : null}
@@ -111,16 +117,15 @@ export function HandBackNote({
         type="button"
         onClick={handBack}
         disabled={disabled}
-        className={cn(
-          "inline-flex shrink-0 items-center gap-1.5 font-sans font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60",
-          height,
-          size === "bar" ? "px-2.5 text-[12px]" : "px-3 text-[12.5px]",
-        )}
-        style={{ background: accent }}
+        className={bar
+          ? "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2.5 font-sans text-[12px] font-semibold text-white shadow-sm transition-[filter] duration-[120ms] hover:brightness-110 disabled:opacity-60"
+          : "ade-pc-btn ade-pc-push"}
+        data-kind={bar ? undefined : "primary"}
+        style={bar ? { background: accent } : undefined}
         title={title}
         data-testid={testIdPrefix}
       >
-        <HandPalm size={size === "bar" ? 13 : 14} weight="fill" aria-hidden="true" />
+        <HandPalm size={bar ? 13 : 14} weight="fill" aria-hidden="true" />
         Done — hand back
       </button>
     </>

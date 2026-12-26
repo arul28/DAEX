@@ -94,13 +94,6 @@ extension EnvironmentValues {
 }
 
 extension EnvironmentValues {
-  /// The wide Work layout is on its way out (the Duo was just folded): its
-  /// bars give their items back before it goes, or the outer display's tab
-  /// bar keeps them as empty glass.
-  @Entry var duoRailRetired = false
-}
-
-extension EnvironmentValues {
   /// The family of the whole Work area, set once by the wide Work root. A
   /// column inside it can be narrower than it is tall while the screen is
   /// still held landscape, so columns read this rather than their own size.
@@ -224,9 +217,6 @@ extension WorkRootListScreen {
     } else {
       remoteTerminal = nil
     }
-    if let previous = duoSelectedRoute?.sessionId, previous != session.id {
-      WorkSeenStore.stamp([previous])
-    }
     if duoPane.isOpen { duoPane.close() }
     duoComposeRoute = nil
     // A card tapped on the board opens the chat in the board's place, and the
@@ -235,40 +225,27 @@ extension WorkRootListScreen {
     // Held portrait, the list is an overlay over the chat; picking a row is
     // what puts it away.
     if duoWorkFamily == .tall { duoShowsSessionList = false }
-    // Keeps the route the phone layout will push if the display folds, and the
-    // row's selected highlight.
-    selectedSessionTransitionId = session.id
     clearWokeMarkerOnVisit(session)
     ChatOpenCloseTiming.openTapped(sessionId: session.id)
     // A row from another machine opens through that machine, exactly as the
     // pushed route does.
-    let remoteChat: WorkChatCrossProjectContext? = isWorkRemoteLaneId(session.laneId) && remoteTerminal == nil
-      ? syncService.remoteMachineChat(sessionId: session.id).map { remote in
-        WorkChatCrossProjectContext(
-          projectId: remote.projectId,
-          projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
-          displayName: "",
-          machineKey: remote.machineKey
-        )
-      }
+    let remoteChat = remoteTerminal == nil
+      ? syncService.otherCheckoutChatContext(sessionId: session.id, laneId: session.laneId)
       : nil
-    duoSelectedRoute = WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat, remoteTerminal: remoteTerminal)
-    if remoteChat == nil, remoteTerminal == nil {
-      syncService.persistOpenWorkSessionRoute(sessionId: session.id)
+    // The chat already in the column stays: opened again, it would load again.
+    let isOpen = openRoute.map {
+      $0.sessionId == session.id && $0.remoteChat == remoteChat
+        && $0.remoteTerminal?.machineKey == remoteTerminal?.machineKey
+    } ?? false
+    if !isOpen {
+      openRoute = WorkSessionRoute(sessionId: session.id, remoteChat: remoteChat, remoteTerminal: remoteTerminal)
     }
-    scheduleSessionPresentationRebuild()
   }
 
   /// The chat was deleted (or the column was emptied): back to the empty state.
   func duoClearSelection() {
-    if let sessionId = duoSelectedRoute?.sessionId {
-      WorkSeenStore.stamp([sessionId])
-    }
     if duoPane.isOpen { duoPane.close() }
-    duoSelectedRoute = nil
-    selectedSessionTransitionId = nil
-    syncService.clearOpenWorkSessionRoute()
-    scheduleSessionPresentationRebuild()
+    openRoute = nil
   }
 
   var duoViewMode: DuoWorkViewMode {
@@ -287,7 +264,7 @@ extension WorkRootListScreen {
           if mode == .list { duoShowsSessionList = true }
           if mode == .board {
             duoComposeRoute = nil
-            if duoSelectedRoute != nil { duoClearSelection() }
+            if openRoute != nil { duoClearSelection() }
           }
         }
       }
@@ -358,7 +335,7 @@ func duoWorkBoardColumns(
       session: session,
       phase: phase,
       laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-      nextWakeAt: chatSummaries[session.id]?.nextWakeAt,
+      nextWakeAt: workEffectiveNextWakeAt(session: session, summary: chatSummaries[session.id]),
       busySubagentParentIds: busySubagentParentIds,
       now: now
     ) {
@@ -382,19 +359,50 @@ func duoWorkBoardColumns(
 ///
 /// Held landscape the four columns run across (two per page on a book fold);
 /// held portrait they are a two-by-two grid (one row per half on a laptop).
-struct DuoWorkBoard<Card: View>: View {
+struct DuoWorkBoard<LeadsHeader: View, Card: View>: View {
   let columns: [DuoWorkBoardColumn]
   let waitingReasons: [String: WorkBoardWaitingReason]
   let laneColor: (TerminalSessionSummary) -> Color?
+  @ViewBuilder let leadsHeader: () -> LeadsHeader
   @ViewBuilder let card: (TerminalSessionSummary) -> Card
   @Environment(\.duoWorkFamily) private var family
 
+  init(
+    columns: [DuoWorkBoardColumn],
+    waitingReasons: [String: WorkBoardWaitingReason],
+    laneColor: @escaping (TerminalSessionSummary) -> Color?,
+    @ViewBuilder leadsHeader: @escaping () -> LeadsHeader,
+    @ViewBuilder card: @escaping (TerminalSessionSummary) -> Card
+  ) {
+    self.columns = columns
+    self.waitingReasons = waitingReasons
+    self.laneColor = laneColor
+    self.leadsHeader = leadsHeader
+    self.card = card
+  }
+
+  init(
+    columns: [DuoWorkBoardColumn],
+    waitingReasons: [String: WorkBoardWaitingReason],
+    laneColor: @escaping (TerminalSessionSummary) -> Color?,
+    @ViewBuilder card: @escaping (TerminalSessionSummary) -> Card
+  ) where LeadsHeader == EmptyView {
+    self.columns = columns
+    self.waitingReasons = waitingReasons
+    self.laneColor = laneColor
+    self.leadsHeader = { EmptyView() }
+    self.card = card
+  }
+
   var body: some View {
-    DuoLocalFoldReader { fold, size, _ in
-      if family == .tall {
-        tallGrid(fold: fold, size: size)
-      } else {
-        wideRow(fold: fold, size: size)
+    VStack(spacing: 0) {
+      leadsHeader()
+      DuoLocalFoldReader { fold, size, _ in
+        if family == .tall {
+          tallGrid(fold: fold, size: size)
+        } else {
+          wideRow(fold: fold, size: size)
+        }
       }
     }
     .background(ADEColor.pageBackground)
@@ -648,7 +656,7 @@ private struct DuoWorkPreviewHost: View {
   var body: some View {
     Group {
       if seeded {
-        WorkRootScreen(isTabActive: true)
+        WorkRootScreen()
       } else {
         Color.clear
       }

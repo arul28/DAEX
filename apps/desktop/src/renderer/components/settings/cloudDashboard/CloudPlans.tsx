@@ -14,6 +14,7 @@ import {
   cloudCatalogOf,
   cloudExtraHourCentsOf,
   cloudFreePlanOf,
+  cloudHasStripeSubscription,
   cloudPlanIdOf,
   cloudPlanLabelOf,
   cloudPlanComputerLimitOf,
@@ -117,6 +118,8 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   const paid = account.plan === "paid";
   const pastDue = account.billing.notice === "past_due";
   const { billing, extraHours, sponsored } = account;
+  // Paid plans backed by Stripe change in place; paid plans with no Stripe subscription open normal Checkout so subscribing replaces them cleanly.
+  const hasStripeSubscription = cloudHasStripeSubscription(account);
   // Shown where cards can show, and to an account that said yes, so a paid
   // plan can still take that yes back before a move to Free.
   // Under Pricing v3 the hero's Ads switch is the one switch (`CloudAdsBand`): this row stays away.
@@ -216,6 +219,18 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       return;
     }
     const label = CLOUD_PLAN_LABELS[target.id];
+    if (!hasStripeSubscription) {
+      if (CLOUD_PLAN_RANK[target.id] < CLOUD_PLAN_RANK[current]) {
+        const ok = await confirmDialog({
+          title: `Subscribe to ${label}?`,
+          message: `${label} is $${target.facts.priceUsd} a month with ${cloudPlanComputerLimitOf(target.facts)} cloud computers. Once you finish checkout, your account switches to ${label} right away.`,
+          confirmLabel: `Continue to ${label}`,
+        });
+        if (!ok) return;
+      }
+      await checkout(target);
+      return;
+    }
     if (CLOUD_PLAN_RANK[target.id] > CLOUD_PLAN_RANK[current]) {
       const ok = await confirmCloudPlanMoveUp({
         planId: target.id,
@@ -241,7 +256,11 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
     if (!ok) return;
     const plan = target.id;
     await run(async () => {
-      await bridge?.openCheckout?.(plan);
+      const result = await bridge?.openCheckout?.(plan);
+      if (result?.opened && !result.change) {
+        showToast({ title: `Finish ${label} in your browser` });
+        return;
+      }
       showToast({ title: `You move to ${label} on ${formatCloudDate(billing.periodEnd)}.` });
     });
   };
@@ -249,6 +268,11 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   // The dialog shows a refusal itself; only a move that went through reaches the toast.
   const moveDownWith = async (plan: CloudPaidPlanId, pick: CloudPlanCleanupPick) => {
     const result = await bridge?.openCheckout?.(plan, pick);
+    if (result?.opened && !result.change) {
+      showToast({ title: `Finish ${CLOUD_PLAN_LABELS[plan]} in your browser` });
+      onChanged();
+      return;
+    }
     if (result?.change !== "next_period") throw new Error(`${BRAND.CLOUD_NAME} didn't change your plan. Nothing changed. Try again in a moment.`);
     const freeing = result.freeing?.length ?? 0;
     if (pick.instanceIds.length > 0 && freeing === 0) {
@@ -296,7 +320,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
 
   // The account's own notes (a cancel's what-if, old terms, the free plan's rule): said once, in the "how it works" panel.
   const notes: string[] = [];
-  if (paid && !billing.cancelAtPeriodEnd && account.downgradePreviews?.free) {
+  if (hasStripeSubscription && !billing.cancelAtPeriodEnd && account.downgradePreviews?.free) {
     notes.push(`If you cancel: ${account.downgradePreviews.free.sentence} ${BRAND.NAME} deletes nothing on its own; once Free starts, new computers wait until you clean up or pick what ${BRAND.NAME} frees here.`);
   }
   if (keepsOldTerms && afterFacts && oldTerms?.hoursMilli != null) {
@@ -316,7 +340,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
         {statusLine && !(paid && !pastDue && !billing.cancelAtPeriodEnd && !nextPlanId) ? (
           <span className="adecd-head-note" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>{statusLine}</span>
         ) : null}
-        {paid || pastDue ? (
+        {hasStripeSubscription ? (
           <button type="button" className="kit-card-head-action" disabled={busy} onClick={() => void run(bridge?.openBillingPortal)}>
             Manage billing <ArrowSquareOut size={11} />
           </button>

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { FIRST_COMMIT } from "../../../../../account-directory/src/artifacts/contract";
 import { runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
 import type { Logger } from "../logging/logger";
@@ -39,6 +40,9 @@ export function createLaneUpstreamPushes(deps: {
           if (upstreamCheck.exitCode === 0 || controller.signal.aborted) return;
         }
         if (!fs.existsSync(args.worktreePath)) return;
+        // A lane of a project with no commit yet: online, its empty branch would stand there without the project's own one.
+        const tip = await runGit(["rev-parse", "--verify", "--quiet", args.branchRef], { cwd: args.worktreePath, timeoutMs: 5_000, signal: controller.signal });
+        if (tip.stdout.trim() === FIRST_COMMIT.oid || controller.signal.aborted) return;
         const result = await runGitWithGithubAuthFallback(["push", "-u", "origin", args.branchRef], {
           cwd: args.worktreePath,
           timeoutMs: 60_000,

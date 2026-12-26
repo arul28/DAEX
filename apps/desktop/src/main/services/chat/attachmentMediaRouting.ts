@@ -10,7 +10,13 @@ import {
 } from "../../../shared/attachmentMedia";
 import { attachmentAgentPath, attachmentIsReferenceOnly, type AgentChatFileRef } from "../../../shared/types/chat";
 import { readFileWithinRootSecure } from "../shared/utils";
-import { decideMediaInline, exceedsInlineFileLimit, newInlineMediaBudget, spendInlineMediaBudget } from "./attachmentInlineGuard";
+import {
+  decideMediaInline,
+  exceedsInlineFileLimit,
+  newInlineMediaBudget,
+  spendInlineMediaBudget,
+  type InlineMediaBudget,
+} from "./attachmentInlineGuard";
 import {
   readRetainedPdf,
   retainedBytesForInline,
@@ -45,55 +51,131 @@ function readHeadWithinRoot(rootPath: string, filePath: string): Buffer | null {
   }
 }
 
+/** Audio OpenAI's Responses API documents, less WebM: OpenCode reads any WebM file as video. */
+const OPENCODE_OPENAI_AUDIO: readonly string[] = ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg"];
+/** Audio Meta documents for its Muse models. */
+const OPENCODE_META_AUDIO: readonly string[] = ["audio/wav", "audio/mpeg"];
+/** Audio both Gemini and OpenCode name (`Mime.audioVideo` in OpenCode's core). */
+const OPENCODE_GEMINI_AUDIO: readonly string[] = [...OPENCODE_OPENAI_AUDIO, "audio/aac", "audio/aiff", "audio/flac"];
+
 /**
- * OpenCode's server drops an audio or video file part before the request,
- * with no note to the model, whatever the model lists: checked on the pinned
- * 2.4.3 on 2026-12-10 through `session.prompt` for the openai-compatible,
- * openrouter and google providers (a PDF and an image went; an mp4 and an mp3
- * did not). Such a file goes as a path hint, so the agent knows of it.
+ * The model packages (`package` in OpenCode's `model.list`) whose requests
+ * carry the sound itself, and the types each takes. OpenCode blocks audio on
+ * every other API, whatever the model lists, and tells the model it cannot
+ * read the file (a free model such as MiMo on `openai-compatible` is one); on
+ * a generic Responses host it sends audio as a plain document, which hosts
+ * refuse. Checked on 2.6.7 on 2026-12-26 with a stand-in server for the
+ * `openai` and `google` rows and the two blocked cases; `azure`, `meta` and
+ * `google-vertex` from OpenCode's source, which uses the same request code.
  */
-const OPENCODE_DROPS_MEDIA: ReadonlySet<AttachmentMediaKind> = new Set(["audio", "video"]);
+const OPENCODE_AUDIO_BY_PACKAGE: Readonly<Record<string, readonly string[]>> = {
+  openai: OPENCODE_OPENAI_AUDIO,
+  "openai/responses": OPENCODE_OPENAI_AUDIO,
+  azure: OPENCODE_OPENAI_AUDIO,
+  "azure/responses": OPENCODE_OPENAI_AUDIO,
+  meta: OPENCODE_META_AUDIO,
+  "meta/responses": OPENCODE_META_AUDIO,
+  google: OPENCODE_GEMINI_AUDIO,
+  "google/interactions": OPENCODE_GEMINI_AUDIO,
+  "google-vertex": OPENCODE_GEMINI_AUDIO,
+  "google-vertex/gemini": OPENCODE_GEMINI_AUDIO,
+  "google-vertex/interactions": OPENCODE_GEMINI_AUDIO,
+};
+
+/**
+ * The audio types OpenCode sends as sound for this model; empty when it sends
+ * none. OpenCode Zen serves Meta's `muse-` models through the OpenAI package.
+ */
+export function openCodeAudioTypes(modelPackage: string | null | undefined, modelId?: string): readonly string[] {
+  const name = modelPackage?.match(/^@opencode\/ai\/providers\/(.+)$/)?.[1];
+  const types = name && Object.hasOwn(OPENCODE_AUDIO_BY_PACKAGE, name) ? OPENCODE_AUDIO_BY_PACKAGE[name]! : [];
+  return modelId && /(?:^|\/)muse-/.test(modelId) ? types.filter((type) => OPENCODE_META_AUDIO.includes(type)) : types;
+}
+
+/**
+ * The audio type OpenCode reads from a file's first bytes, or null when it
+ * would not call the file audio. OpenCode trusts the bytes over the name, so
+ * an M4A with a plain MP4 brand is video to it, and the model would get an
+ * error in place of the sound.
+ */
+function openCodeAudioTypeOfBytes(bytes: Uint8Array): string | null {
+  if (bytes.length < 12) return null;
+  const head = asciiHeader(bytes, 0, 4);
+  const form = asciiHeader(bytes, 8, 12);
+  if (head === "RIFF") return form === "WAVE" ? "audio/wav" : null;
+  if (head === "FORM") return form === "AIFF" || form === "AIFC" ? "audio/aiff" : null;
+  if (head === "fLaC") return "audio/flac";
+  if (head === "OggS") return asciiHeader(bytes, 28, 35) === "\x80theora" ? null : "audio/ogg";
+  if (asciiHeader(bytes, 4, 8) === "ftyp") return form === "M4A " ? "audio/mp4" : null;
+  if (head.startsWith("ID3")) return "audio/mpeg";
+  if (bytes[0] !== 0xFF) return null;
+  if ((bytes[1]! & 0xF6) === 0xF0) return "audio/aac";
+  return (bytes[1]! & 0xE0) === 0xE0 ? "audio/mpeg" : null;
+}
+
+const AUDIO_TYPE_LABEL: Readonly<Record<string, string>> = {
+  "audio/wav": "WAV",
+  "audio/mpeg": "MP3",
+  "audio/mp4": "M4A",
+  "audio/ogg": "OGG",
+  "audio/aac": "AAC",
+  "audio/aiff": "AIFF",
+  "audio/flac": "FLAC",
+};
+
+/** "WAV, MP3 and OGG" */
+function audioTypeList(types: readonly string[]): string {
+  const names = types.map((type) => AUDIO_TYPE_LABEL[type] ?? type);
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names.join("");
+}
 
 /**
  * The attachments OpenCode gets as file parts, which its server reads and
  * sends to the model, and the path hints for the media it does not get. A
  * media file goes as a file part only when the model lists its kind in
- * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides), it
- * fits the per-file and per-message limits, and its first bytes are that kind.
- * Audio and video never go as a file part (`OPENCODE_DROPS_MEDIA`).
+ * `mediaInput` (absent: OpenCode was never asked, so OpenCode decides a PDF),
+ * it fits the per-file and per-message limits, and its first bytes are that
+ * kind. Audio also needs a route that carries it (`audioTypes`,
+ * {@link openCodeAudioTypes}). Video never goes as a file part: OpenCode 2.4.3
+ * dropped it without a word, and which 2.6 routes send it is not checked.
  * A reference-only attachment gets no file part; its path hint is the caller's.
  */
 export function openCodeMediaFiles(args: {
   attachments: readonly RoutedAttachment[];
   mediaInput: readonly AttachmentMediaKind[] | undefined;
+  audioTypes?: readonly string[];
   byteSize: (attachment: RoutedAttachment) => number | null;
 }): { filePaths: string[]; hints: string[] } {
   const filePaths: string[] = [];
   const hints: string[] = [];
   const budget = newInlineMediaBudget();
+  const audioTypes = args.audioTypes ?? [];
   for (const attachment of args.attachments) {
     if (attachmentIsReferenceOnly(attachment)) continue;
     const agentPath = attachmentAgentPath(attachment);
     const media = attachmentMedia(attachment, agentPath);
     if (media) {
-      if (OPENCODE_DROPS_MEDIA.has(media.kind)) {
-        hints.push(mediaAttachmentPathHint(agentPath, media.type, `OpenCode does not pass ${MEDIA_KIND_LABEL[media.kind]} to the model`));
-        continue;
-      }
+      const pathHint = (reason: string) => hints.push(mediaAttachmentPathHint(agentPath, media.type, reason));
       if (args.mediaInput && !args.mediaInput.includes(media.kind)) {
         hints.push(mediaNotSupportedHint(agentPath, media));
         continue;
       }
+      if (media.kind === "video" || (media.kind === "audio" && !audioTypes.length)) {
+        pathHint(`OpenCode does not pass ${MEDIA_KIND_LABEL[media.kind]} to this model`);
+        continue;
+      }
       const size = args.byteSize(attachment);
       if (size != null) {
-        const tooLarge = exceedsInlineFileLimit(size);
-        const decision = decideMediaInline({
-          agentPath,
-          media,
-          byteLength: size,
-          bytes: tooLarge ? null : readHeadWithinRoot(attachment._rootPath, attachment._resolvedPath),
-          budget,
-        });
+        const head = exceedsInlineFileLimit(size) ? null : readHeadWithinRoot(attachment._rootPath, attachment._resolvedPath);
+        // Checked before the budget is spent on a file that stays a path.
+        if (media.kind === "audio" && head && mediaBytesMatchKind(head, "audio")) {
+          const type = openCodeAudioTypeOfBytes(head);
+          if (!type || !audioTypes.includes(type)) {
+            pathHint(`OpenCode sends this model ${audioTypeList(audioTypes)} audio only`);
+            continue;
+          }
+        }
+        const decision = decideMediaInline({ agentPath, media, byteLength: size, bytes: head, budget });
         if (!decision.inline) {
           hints.push(decision.hint);
           continue;
@@ -201,11 +283,12 @@ export function droidPdfDocuments(args: {
 }
 
 /**
- * Extensions Codex `localAudio` accepts (`codex-rs/user-input/src/local_media.rs`).
- * Codex checks `path.extension()` and rejects anything outside these five, and
+ * The audio types OpenAI models read, with the extension Codex `localAudio`
+ * wants for each (`codex-rs/user-input/src/local_media.rs`). Copilot's runtime
+ * takes the same five ({@link copilotAudioDecision}). Codex checks `path.extension()` and rejects anything outside these five, and
  * rejects any audio input over `MAX_PROMPT_AUDIO_INPUT_BYTES` (50 MiB).
  */
-const CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
+const OPENAI_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
   "audio/wav": ".wav",
   "audio/mpeg": ".mp3",
   "audio/mp4": ".m4a",
@@ -213,12 +296,14 @@ const CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME: Readonly<Record<string, string>> = {
   "audio/webm": ".webm",
 };
 
+const OPENAI_AUDIO_READS = "reads WAV, MP3, M4A, OGG and WebM audio inline";
+
 function asciiHeader(bytes: Uint8Array, start: number, end: number): string {
   return String.fromCharCode(...bytes.subarray(start, end));
 }
 
-/** Verify the leading container signature matches the exact Codex audio extension. */
-function bytesMatchCodexAudioExtension(bytes: Uint8Array, extension: string): boolean {
+/** Verify the leading container signature matches the exact audio extension. */
+function bytesMatchOpenAiAudioExtension(bytes: Uint8Array, extension: string): boolean {
   if (bytes.length < 12) return false;
   switch (extension) {
     case ".wav":
@@ -272,13 +357,13 @@ export async function codexAudioAttachmentDecision(args: {
   if (!args.supportsAudioInput) {
     return { inline: false, media, reason: "unsupported_model", hint: mediaNotSupportedHint(args.agentPath, media) };
   }
-  const extension = CODEX_LOCAL_AUDIO_EXTENSION_BY_MIME[media.type];
+  const extension = OPENAI_AUDIO_EXTENSION_BY_MIME[media.type];
   if (!extension) {
     return {
       inline: false,
       media,
       reason: "unsupported_format",
-      hint: mediaAttachmentPathHint(args.agentPath, media.type, "Codex reads WAV, MP3, M4A, OGG and WebM audio inline"),
+      hint: mediaAttachmentPathHint(args.agentPath, media.type, `Codex ${OPENAI_AUDIO_READS}`),
     };
   }
   if (args.byteLength != null && args.byteLength > MAX_CHAT_ATTACHMENT_BYTES) {
@@ -289,7 +374,7 @@ export async function codexAudioAttachmentDecision(args: {
   if (resolvedLength != null && resolvedLength > MAX_CHAT_ATTACHMENT_BYTES) {
     return codexAudioTooLargeDecision(args.agentPath, media, resolvedLength);
   }
-  if (!bytes || !bytesMatchCodexAudioExtension(bytes, extension)) {
+  if (!bytes || !bytesMatchOpenAiAudioExtension(bytes, extension)) {
     return {
       inline: false,
       media,
@@ -303,5 +388,41 @@ export async function codexAudioAttachmentDecision(args: {
     extension,
     pathText: mediaAttachedText(args.agentPath, media.type),
     bytes,
+  };
+}
+
+/**
+ * Whether an audio attachment goes to Copilot as sound, with the note that
+ * goes with it either way. Copilot reports no audio flag for a model; its
+ * runtime (SDK 2.0.15+) knows which model and API take audio, which also
+ * covers Auto. Given sound for any other model it sends none of it and says so
+ * in the request (checked on 2.0.16 with a stand-in server), so DAEX hands it
+ * every file in a format it reads, and the note keeps the path for the rest.
+ */
+export async function copilotAudioDecision(args: {
+  media: AttachmentMedia;
+  agentPath: string;
+  byteLength: number | null;
+  readBytes: () => Promise<Uint8Array>;
+  budget: InlineMediaBudget;
+}): Promise<{ bytes: Uint8Array | null; note: string }> {
+  const extension = OPENAI_AUDIO_EXTENSION_BY_MIME[args.media.type];
+  if (!extension) {
+    return { bytes: null, note: mediaAttachmentPathHint(args.agentPath, args.media.type, `Copilot ${OPENAI_AUDIO_READS}`) };
+  }
+  const tooLarge = args.byteLength != null && exceedsInlineFileLimit(args.byteLength);
+  const read = tooLarge ? null : await args.readBytes().catch(() => null);
+  const bytes = read && bytesMatchOpenAiAudioExtension(read, extension) ? read : null;
+  const decision = decideMediaInline({
+    agentPath: args.agentPath,
+    media: args.media,
+    byteLength: read?.byteLength ?? args.byteLength ?? 0,
+    bytes,
+    budget: args.budget,
+  });
+  if (!decision.inline) return { bytes: null, note: decision.hint };
+  return {
+    bytes,
+    note: `${mediaAttachedText(args.agentPath, args.media.type)} If you did not get its sound, open it from that path with your tools.`,
   };
 }

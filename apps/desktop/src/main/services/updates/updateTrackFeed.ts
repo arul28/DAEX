@@ -9,6 +9,7 @@ import { compareUpdateVersions } from "../../../shared/updateVersions";
 import { trafficCopFeedBaseUrl } from "../../../shared/trafficCopClient";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
 import type { Logger } from "../logging/logger";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * Which builds this launch takes, and from which feed (docs/plans/beta-track.md).
@@ -29,12 +30,6 @@ export type TrackFeedUpdater = {
 };
 
 export type TrackFeedPolicy = ReturnType<typeof createTrackFeedPolicy>;
-
-// Local on purpose: the service's formatter lives in autoUpdateService.ts,
-// which imports this module.
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 export function createTrackFeedPolicy(args: {
   updater: TrackFeedUpdater;
@@ -76,7 +71,7 @@ export function createTrackFeedPolicy(args: {
     try {
       return args.readSelectedTrack?.() ?? runningTrack;
     } catch (error) {
-      logger.warn("autoUpdate.track_read_failed", { message: errorText(error) });
+      logger.warn("autoUpdate.track_read_failed", { message: errorMessage(error) });
       return runningTrack;
     }
   };
@@ -105,7 +100,7 @@ export function createTrackFeedPolicy(args: {
       try {
         if (args.isRevokedVersion(version)) return true;
       } catch (error) {
-        logger.warn("autoUpdate.revocation_check_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+        logger.warn("autoUpdate.revocation_check_failed", { message: scrubFreeTextThenCut(errorMessage(error), 300) });
       }
     }
     if (!args.readSkippedVersions) return false;
@@ -114,7 +109,7 @@ export function createTrackFeedPolicy(args: {
         if (denied && compareUpdateVersions(version, denied) === 0) return true;
       }
     } catch (error) {
-      logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+      logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorMessage(error), 300) });
     }
     return false;
   };
@@ -169,7 +164,7 @@ export function createTrackFeedPolicy(args: {
         feedMode: desiredMode,
       });
     } catch (error) {
-      logger.warn("autoUpdate.track_feed_config_failed", { track, feedMode: desiredMode, message: errorText(error) });
+      logger.warn("autoUpdate.track_feed_config_failed", { track, feedMode: desiredMode, message: errorMessage(error) });
     }
   }
 
@@ -200,7 +195,7 @@ export function createTrackFeedPolicy(args: {
           if (denied && compareUpdateVersions(version, denied) === 0) return true;
         }
       } catch (error) {
-        logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorText(error), 300) });
+        logger.warn("autoUpdate.policy_read_failed", { message: scrubFreeTextThenCut(errorMessage(error), 300) });
       }
       return false;
     },
@@ -227,7 +222,7 @@ export function createTrackFeedPolicy(args: {
       // A release that is gone is the answer to a go-back, not "nothing new".
       if (goingBack || targetTrack() !== "beta" || overrideFeedUrl) return false;
       if ((error as { code?: unknown } | null)?.code === "ERR_UPDATER_CHANNEL_FILE_NOT_FOUND") return true;
-      return phase === "check" && /\b404\b/.test(errorText(error));
+      return phase === "check" && /\b404\b/.test(errorMessage(error));
     },
 
     state(): AutoUpdateTrackState {
@@ -269,7 +264,7 @@ export function createTrackFeedPolicy(args: {
         updater.allowDowngrade = true;
         logger.info("autoUpdate.go_back_feed_configured", { version, url: releaseUrl, runningTrack });
       } catch (error) {
-        logger.warn("autoUpdate.go_back_feed_config_failed", { version, message: errorText(error) });
+        logger.warn("autoUpdate.go_back_feed_config_failed", { version, message: errorMessage(error) });
       }
     },
 

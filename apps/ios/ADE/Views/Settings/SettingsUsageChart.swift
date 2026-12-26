@@ -197,6 +197,7 @@ struct ADEUsageAccountDetailSheet: View {
           }
         }
       }
+      .scrollIndicators(.hidden)
       .navigationTitle("\(providerLabel(provider)) · \(windowLabel)")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

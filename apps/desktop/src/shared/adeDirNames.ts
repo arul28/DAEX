@@ -107,6 +107,27 @@ export function linkLeadsTo(linkPath: string, targetPath: string): boolean {
 }
 
 /**
+ * Whether `folder` is really at its own place below `base`: no folder on the
+ * way from `base` to it is a link that leads somewhere else. `base` itself may
+ * be reached through a link, and `.ade` as a link to the `.daex` beside it is
+ * the same place. An automatic delete of what a folder holds asks this first,
+ * so it removes only what is in the project's own folder. A folder that is not
+ * there is not at its place.
+ */
+export function isAtOwnPlace(base: string, folder: string): boolean {
+  const [first, ...rest] = path.relative(path.resolve(base), path.resolve(folder)).split(path.sep);
+  if (!first || first === "..") return false;
+  try {
+    const realBase = fs.realpathSync.native(base);
+    const realFolder = fs.realpathSync.native(folder);
+    return (isAdeDirName(first) ? ADE_DIR_NAMES : [first])
+      .some((name) => pathsEqual(path.join(realBase, name, ...rest), realFolder));
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Whether a project data folder holds a project's own state, not just the
  * files a repository can carry (`.gitignore`, `skills/`, `templates/`, ...).
  */

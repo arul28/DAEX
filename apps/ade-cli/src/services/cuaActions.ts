@@ -1,6 +1,7 @@
 import type { ReflexServices } from "./cuaGoal";
 import { createHash, randomBytes } from "node:crypto";
 import { normalizeDragPoints } from "../lib/cliDragPath";
+import { APP_CONTROL_SCROLL_MAX_PX } from "../../../desktop/src/shared/types/appControl";
 
 type Fields = Record<string, unknown>;
 type Invoke = (args: Fields) => Promise<unknown>;
@@ -234,18 +235,20 @@ function parseSteps(domain: string, steps: unknown): Step[] {
     if (rawAction === "click" || rawAction === "tap" || rawAction === "tap-element") {
       if (rawAction === "tap-element" || mobile) {
         if (mobile && args.x !== undefined && args.y !== undefined && rawAction !== "tap-element") {
-          checkAllowed("x", "y");
+          checkAllowed("x", "y", "count");
           if (!finiteNum("x") || !finiteNum("y")) throw err(`(${rawAction}): "x" and "y" must be finite numbers.`);
-          return makeAction("tap", { x: Number(args.x), y: Number(args.y) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tap", { x: Number(args.x), y: Number(args.y), ...(count != null ? { count } : {}) });
         }
         if (mobile) {
-          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs");
+          checkAllowed("ref", "handle", "label", "identifier", "text", "role", "index", "holdMs", "count");
           const query = extractMobileQuery();
           if (Object.keys(query).filter((k) => k !== "index").length === 0) {
             throw err(`(${rawAction}): requires x/y or a target (ref, handle, label, identifier, text, or role).`);
           }
           const holdMs = readBoundedNum("holdMs", 1, 10_000);
-          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}) });
+          const count = readBoundedNum("count", 1, 3);
+          return makeAction("tapElement", { query, ...(holdMs != null ? { holdMs } : {}), ...(count != null ? { count } : {}) });
         }
       }
       if (args.x !== undefined || args.y !== undefined) {
@@ -382,7 +385,7 @@ function parseSteps(domain: string, steps: unknown): Step[] {
       checkAllowed(
         "direction", "amount", "deltaX", "deltaY", "dx", "dy", "x", "y",
         ...(mobile ? ["anchorX", "anchorY"] : []),
-        ...(domain === "built_in_browser" ? ["handle", "ref", "selector", "testId", "text", "label"] : []),
+        ...(web ? ["handle", "ref", "selector", "testId", "text", "label"] : []),
         ...(domain === "mac_desktop" ? ["handle", "ref", "text", "label"] : []),
       );
       const dir = typeof args.direction === "string" ? args.direction.toLowerCase() : null;
@@ -413,12 +416,18 @@ function parseSteps(domain: string, steps: unknown): Step[] {
         if (deltaX === 0 && deltaY === 0) {
           throw err(`(scroll): requires "direction" or non-zero "deltaX"/"deltaY".`);
         }
-        const target = domain === "built_in_browser" ? extractWebTarget() : {};
+        const target = extractWebTarget();
+        if (domain === "app_control") {
+          if (args.x !== undefined && Object.keys(target).length) throw err(`(scroll): pass "x" and "y" or an element, not both.`);
+          if (Math.max(Math.abs(deltaX), Math.abs(deltaY)) > APP_CONTROL_SCROLL_MAX_PX) {
+            throw err(`(scroll): goes at most ${APP_CONTROL_SCROLL_MAX_PX} px at a time.`);
+          }
+        }
         return makeAction(methods[domain]!.scroll!, {
           deltaX,
           deltaY,
           ...target,
-          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : domain === "app_control" ? { x: 0, y: 0 } : {}),
+          ...(args.x !== undefined ? { x: Number(args.x), y: Number(args.y) } : {}),
         });
       }
       let direction = dir;
@@ -464,7 +473,13 @@ function parseSteps(domain: string, steps: unknown): Step[] {
       }
       const timeoutMs = readBoundedNum("timeoutMs", 1, 120_000);
       if (web) {
-        checkAllowed("selector", "text", "label", "testId", "handle", "ref", "url", "loadState", "timeoutMs", "networkIdleMs");
+        checkAllowed(
+          "selector", "text", "label", "testId", "handle", "ref", "url", "loadState", "timeoutMs", "networkIdleMs",
+          ...(domain === "built_in_browser" ? ["visible"] : []),
+        );
+        if (args.visible !== undefined && typeof args.visible !== "boolean") {
+          throw err(`(wait): "visible" must be a boolean.`);
+        }
         const target = extractWebTarget();
         const url = nonEmptyStr("url") ? args.url : undefined;
         const loadState = nonEmptyStr("loadState") ? args.loadState : undefined;
@@ -476,6 +491,7 @@ function parseSteps(domain: string, steps: unknown): Step[] {
           ...target,
           ...(url ? { url } : {}),
           ...(loadState ? { loadState } : {}),
+          ...(args.visible === true ? { visible: true } : {}),
           ...(timeoutMs != null ? { timeoutMs } : {}),
           ...(networkIdleMs != null ? { networkIdleMs } : {}),
         });
@@ -579,7 +595,10 @@ function screen(observation: Fields, previous?: Baseline, known = previous) {
   const surface = hash([observation.tabId, observation.cdpTargetId, observation.sessionId, observation.url,
     observation.deviceUdid, observation.foregroundPackage]);
   for (const element of elements(observation)) {
-    const { index, handle, ref, ...data } = element;
+    // The rest of a whole page is not what the next read of the screen shows,
+    // so it is no baseline for it: a click would report it all as removed.
+    if (element.offscreen === true) continue;
+    const { index, handle, ref, offscreen: _offscreen, ...data } = element;
     const stableRef = typeof ref === "string" && /^obs-.*:e:\d+$/.test(ref) ? undefined : ref;
     const identity = hash([data.framePath, data.windowId, data.role, data.testId ?? data.selector ?? data.identifier ?? stableRef ?? data.id ?? index]);
     const occurrence = seen.get(identity) ?? 0;
@@ -636,9 +655,12 @@ function guard(observation: Fields, web: boolean, allowEmpty = false, allowIncom
   }
   const nodes = elements(observation);
   if (!nodes.length && !allowEmpty) throw new Error("Empty accessibility tree. Batch stopped.");
-  const dialogs = nodes.filter((node) => /dialog|alert|sheet|popover|modal/i.test(
-    [node.role, node.subrole, node.elementType, node.className, node.identifier].join(" "),
-  )).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
+  const dialogs = nodes.filter((node) => {
+    const roleText = [node.role, node.subrole, node.elementType].filter((v) => typeof v === "string").join(" ");
+    if (/(?:^|\b)(?:ax)?(?:dialog|alertdialog|sheet|popover|modal|alert)(?:\b|$)/i.test(roleText)) return true;
+    const cls = typeof node.className === "string" ? node.className : "";
+    return /(?:AlertDialog|Dialog|PopupWindow|ActionSheet)/i.test(cls);
+  }).map((node) => [node.role, node.title ?? node.label ?? node.text, node.identifier]);
   const windows = Array.isArray(observation.windows) ? observation.windows.filter(record).map((win) => {
     if (win.sheetOf != null || win.layer === 8) dialogs.push(["window", win.title, win.id]);
     return [win.id, win.pid, win.title, win.minimized, win.sheetOf, win.layer];
@@ -767,25 +789,37 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     let latest = initial ?? await read();
     let lastHash = screen(latest).baseline.frameHash;
     let seenHashes = new Set<string>([lastHash]);
-    let stableSince = performance.now();
+    // Anchor `stableSince` to the start of the baseline read so slow-capture
+    // devices whose single read already exceeds `quietMs` can still settle on
+    // two consecutive matching reads instead of failing an impossible cadence.
+    let stableSince = initial ? performance.now() : settleStart;
+    let comparisons = 0;
+    let matchedSinceChange = false;
     const pollMs = Math.min(120, Math.max(40, Math.floor(quietMs / 2) || 40));
     while (!signal?.aborted) {
       const now = performance.now();
-      if (now - stableSince >= quietMs) {
+      if (
+        (quietMs === 0 && comparisons > 0)
+        || (matchedSinceChange && now - stableSince >= quietMs)
+      ) {
         return { settled: true, observation: latest, waitedMs: Math.round(now - settleStart) };
       }
-      if (now - settleStart >= timeoutMs) {
+      // Always perform at least one comparison read before honoring timeout so
+      // a slow initial read cannot make `settle` fail with zero comparisons.
+      if (comparisons > 0 && now - settleStart >= timeoutMs) {
         return { settled: false, observation: latest, waitedMs: Math.round(now - settleStart) };
       }
       const remaining = Math.min(pollMs, Math.max(10, timeoutMs - (now - settleStart)));
       await abortableSleep(remaining, signal);
       if (signal?.aborted) break;
       latest = await read();
+      comparisons += 1;
       const nextHash = screen(latest).baseline.frameHash;
       if (nextHash !== lastHash) {
         lastHash = nextHash;
         if (ignoreOscillating && seenHashes.has(nextHash)) {
           // Bounded 2–3 frame oscillation (e.g. blinking caret): keep stableSince.
+          matchedSinceChange = true;
           continue;
         }
         if (ignoreOscillating && seenHashes.size < 3) {
@@ -793,7 +827,10 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
         } else {
           seenHashes = new Set<string>([nextHash]);
         }
+        matchedSinceChange = false;
         stableSince = performance.now();
+      } else {
+        matchedSinceChange = true;
       }
     }
     return { settled: false, observation: latest, waitedMs: Math.round(performance.now() - settleStart) };
@@ -910,12 +947,14 @@ export async function runCuaAction(runtime: CuaRuntime, caller: string, call: Fi
     const compact = input.diff === true || (action !== observe && input.diff !== false && !mobile
       && input.includeScreenshot !== true && !input.map
       && (!web || input.includeScreenshot === false) && !input.includeElementMap && !input.includeDiagnostics);
-    let args = web && compact ? { ...input, batchGuard: true } : input;
+    // `observe --full` on a page lists what is below the fold too.
+    let args = web && compact ? { ...input, batchGuard: true }
+      : action === observe && domain === "built_in_browser" && input.diff === false ? { ...input, wholePage: true } : input;
     if (hasAlias) {
       const fresh = await read();
       const previous = cache.get(keyFor(fresh));
       if (!previous) throw new Error("Expired element ref. Observe again before acting.");
-      args = { ...resolve(input, screen(fresh, previous)), ...targetScope(domain, fresh),
+      args = { ...resolve(args, screen(fresh, previous)), ...targetScope(domain, fresh),
         ...(web ? { batchGuard: fresh.batchGuard } : {}) };
     }
     const envelope = await invoke({ ...call, args });

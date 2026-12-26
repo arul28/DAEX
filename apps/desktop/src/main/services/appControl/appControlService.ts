@@ -659,6 +659,8 @@ export function createAppControlService(serviceArgs: CreateAppControlServiceArgs
       return controller ? await controller.listTargets() : [];
     },
     attachToTarget,
+    /** The lane a call would act on, or null. For a caller that must know it first. */
+    laneOfCall: async (ref: AppControlLaneRef): Promise<string | null> => await resolveCallLaneId(ref),
     // Agent action model (parity with the built-in browser).
     listDrivers: (ref: AppControlLaneRef = {}): AppControlDriversResult => {
       const laneId = knownLaneId(ref);

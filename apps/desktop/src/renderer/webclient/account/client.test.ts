@@ -221,6 +221,9 @@ describe("BrowserAccountClient", () => {
     const dropped = await droppedStash.bootstrap();
     expect(dropped.state).toBe("auth_expired");
     expect(dropped.message).toContain("Sign-in couldn't complete in this browser");
+    // The next attempt starts clean: a card that polls it must not hear the old failure.
+    await droppedStash.startSignIn();
+    expect(droppedStash.getSnapshot()).toMatchObject({ state: "signed_out", message: null });
   });
 
   it("completes each tab's sign-in when two tabs authorize at once", async () => {

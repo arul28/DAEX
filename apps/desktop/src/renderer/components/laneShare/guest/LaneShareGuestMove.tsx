@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../../lib/streamerMode";
 import React from "react";
 import { ArrowsLeftRight, FolderPlus } from "@phosphor-icons/react";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../../shared/types";
@@ -10,11 +11,14 @@ import { remoteProjectBindingKey } from "../../../../shared/projectIdentity";
 import { Banner } from "../../ui/notice";
 import { showToast } from "../../app/toast/toastStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { useWithCatalogFolders } from "../../../state/thisComputerCatalog";
+import { captureError } from "../../../../shared/sentry/capture";
 import { useRemoteConnectionSnapshot } from "../../../state/projectMachines";
 import { localProjectBindingForRoot } from "../../../state/appStore";
 import { copyMachines, existingCopiesForRepo, repoKeyForUrl } from "../../projects/projectCopies";
 import { LaneShareRightsPanel } from "../LaneShareRightsPanel";
 import { confirmHighRiskShare } from "../laneShareDefaults";
+import { requireVisibleRecipient } from "../laneShareIdentity";
 import type { LaneShareGuestConnection } from "./laneShareGuestConnection";
 import { receiveMoveHere, sendMoveToOwner, type LaneShareMoveProgress } from "./laneShareMoveRunner";
 import { BRAND } from "../../../../shared/brand";
@@ -50,19 +54,23 @@ function repoUrlFromKey(repoKey: string | null): string | null {
 /** The guest's own computers that are online and have a copy of the shared repository. */
 function useMoveDestinations(repoKey: string | null, active: boolean): { destinations: Destination[]; loaded: boolean } {
   const { snapshot, loaded } = useRemoteConnectionSnapshot(active);
-  const [recents, setRecents] = React.useState<RecentProjectSummary[] | null>(null);
+  const [recents, setRecents] = React.useState<readonly RecentProjectSummary[] | null>(null);
+  const localProjects = useWithCatalogFolders(recents, active);
   React.useEffect(() => {
     if (!active) return;
     let cancelled = false;
     void window.ade.project.listRecent()
       .then((rows) => { if (!cancelled) setRecents(rows); })
-      .catch(() => { if (!cancelled) setRecents([]); });
+      .catch((error: unknown) => {
+        captureError(error, { fingerprint: ["lane-share-move", "recent-projects-read"], level: "warning", handled: true });
+        if (!cancelled) setRecents([]);
+      });
     return () => { cancelled = true; };
   }, [active]);
   const destinations = React.useMemo(() => {
     const key = repoKeyForUrl(repoUrlFromKey(repoKey));
     if (!key) return [];
-    const copies = existingCopiesForRepo(key, { recents: recents ?? [], snapshot });
+    const copies = existingCopiesForRepo(key, { recents: localProjects ?? [], snapshot });
     const out: Destination[] = [];
     for (const machine of copyMachines(snapshot, { includeLocal: true })) {
       const copy = copies.get(machine.machineId);
@@ -96,7 +104,7 @@ function useMoveDestinations(repoKey: string | null, active: boolean): { destina
       });
     }
     return out;
-  }, [recents, repoKey, snapshot]);
+  }, [localProjects, repoKey, snapshot]);
   return { destinations, loaded: loaded && recents != null };
 }
 
@@ -166,6 +174,7 @@ export function LaneShareGuestMoveCard({
   const [machineId, setMachineId] = React.useState("");
   const abortRef = React.useRef<AbortController | null>(null);
   const { destinations, loaded } = useMoveDestinations(entry.repoKey, Boolean(offered) && !webMode);
+  const streamerMode = useStreamerMode();
   const ownerLabel = entry.giverLabel ?? "The owner";
 
   React.useEffect(() => {
@@ -194,7 +203,11 @@ export function LaneShareGuestMoveCard({
     if (!destination || running) return;
     const shareRights = rights ?? move.rights;
     const high = shareRights ? laneShareRiskLevel(shareRights).level === "high" : false;
-    if (shareRights && high && move.shareBackEmail && !(await confirmHighRiskShare(move.shareBackEmail, shareRights))) return;
+    if (shareRights && move.shareBackEmail) {
+      const recipient = streamerMode && entry.giverLabel?.trim() ? entry.giverLabel : move.shareBackEmail;
+      if (!requireVisibleRecipient(recipient)) return;
+      if (high && !(await confirmHighRiskShare(recipient, shareRights))) return;
+    }
     const controller = new AbortController();
     abortRef.current = controller;
     setOutcome(null);
@@ -356,7 +369,7 @@ export function LaneShareGuestMoveOut({
   React.useEffect(() => () => abortRef.current?.abort(), []);
 
   const start = async () => {
-    if (!destination || !sessionId || running) return;
+    if (!destination || !sessionId || running || !requireVisibleRecipient(ownerLabel)) return;
     const controller = new AbortController();
     abortRef.current = controller;
     setOutcome(null);

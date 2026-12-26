@@ -1,5 +1,5 @@
 import { CLOUD_SIGN_IN_END_GRACE_MS, cloudSignInWaitMsFor } from "./contract";
-import { cloudSizeFor, cloudSizeForTier, usesHours } from "./plans";
+import { cloudSizeFor, sizeOfKey, usesHours } from "./plans";
 import { logCloud, reportCloudFailure, settleStatements, stretchChargeEnd, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
 
 /**
@@ -59,7 +59,7 @@ export type SignInWaitLaunch = {
 
 /** The size's name for the step's line. */
 function sizeLabelOf(launch: SignInWaitLaunch, computer: Pick<ComputerRow, "type" | "cpu" | "memory_gb"> | null): string {
-  const size = (computer ? cloudSizeFor(computer.type, computer.cpu, computer.memory_gb) : null) ?? cloudSizeForTier(launch.size_id);
+  const size = (computer ? cloudSizeFor(computer.type, computer.cpu, computer.memory_gb) : null) ?? sizeOfKey(launch.size_id);
   return size?.label ?? "cloud";
 }
 

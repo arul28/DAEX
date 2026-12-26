@@ -79,7 +79,7 @@ describe("a send to a chat on an ADE Cloud computer that may have just gone to s
     expect(send).toHaveBeenCalledTimes(1);
     // The queue sends the same id the direct send carried, so the computer runs it once.
     expect(queueSend.mock.calls).toEqual(queued
-      ? [[{ machineKey: "machine-key-1", chatId: "chat-1", row: { provider: null, model: null } }, ARGS]]
+      ? [[{ machineKey: "machine-key-1", chatId: "chat-1", pinKey: PIN.key, row: { provider: null, model: null } }, ARGS]]
       : []);
   });
 
@@ -507,6 +507,34 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
       env({ type: "status", turnStatus: "started", turnId: "t2", silentTurn: true }),
       env({ type: "text", text: "background note", turnId: "t2" }),
     ])).toBe(false);
+    // Turnless out-of-turn ACP background wakeups and late trailing events for an ended turn are not cut-short replies.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "failed", turnId: "t1" }),
+      env({ type: "text", text: "Individual quota reached. Resets in 4m30s." }),
+    ])).toBe(false);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "late chunk", turnId: "t1" }),
+    ])).toBe(false);
+    // A new turn's work (distinct turnId or new user message) after a prior done IS cut short.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "text", text: "started next turn", turnId: "t2" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "user_message", text: "continue" }),
+      env({ type: "text", text: "working on it" }),
+    ])).toBe(true);
+    // An unfinished silent turn must not mask a real cut-short turn after it, and tool_call counts as turn work.
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "status", turnStatus: "started", turnId: "t-silent", silentTurn: true }),
+      env({ type: "user_message", text: "real follow-up" }),
+    ])).toBe(true);
+    expect(transcriptHasUnfinishedTurn([
+      env({ type: "done", status: "completed", turnId: "t1" }),
+      env({ type: "tool_call", itemId: "tc-1", tool: "Read", args: {}, turnId: "t2" }),
+    ])).toBe(true);
   });
 
   it("opens a cloud chat that just fell asleep directly from the saved copy without waiting for wake and seeds the disk cache", async () => {
@@ -598,5 +626,113 @@ describe("a model change for a chat whose ADE Cloud computer is asleep", () => {
     expect(result).toEqual({ delivered: true });
     expect(pinFor).toHaveBeenCalledTimes(1);
     expect(messageSubagent).toHaveBeenCalledWith({ sessionId: "chat-1", taskId: "task-1", text: "Keep going" }, wokenPin);
+  });
+
+  it("routes sends through the new computer during a move handoff and downgrades transient errors to status notices", async () => {
+    const { shownChatNotice } = await import("../components/chat/chatNotice");
+    const { REMOTE_TARGET_NOT_FOUND_MESSAGE } = await import("../../shared/types/remoteRuntime");
+    const row = { chatId: "chat-moved", machineKey: "mk-old", laneId: "lane-moved", provider: "antigravity", model: "gemini" } as CloudSavedChatRow;
+    replaceSavedChatLocations([{
+      pinKey: PIN.key,
+      location: { machineKey: "mk-old", readMachineKey: "mk-old", chatId: "chat-moved", machineId: "env-cloud", computerGone: true, row },
+    }]);
+    const queueSend = vi.fn(async () => "sent" as const);
+    const send = vi.fn(async () => { throw new Error(REMOTE_TARGET_NOT_FOUND_MESSAGE); });
+    const api = withSavedChatReads({ send } as unknown as AgentChatApi, {} as never, () => false, {
+      pinFor: async () => null,
+      reached: () => {},
+      queueSend,
+      movedMachineKeyFor: () => "mk-new",
+    });
+
+    await expect(api.send({ sessionId: "chat-moved", text: "continue", clientSendId: "s-moved" }, PIN)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue" }),
+    );
+
+    // Direct send hitting REMOTE_TARGET_NOT_FOUND_MESSAGE right after old computer removal also queues to mk-new.
+    replaceSavedChatLocations([]);
+    replaceCloudConnectionTargets([]);
+    queueSend.mockClear();
+    await expect(api.send({ sessionId: "chat-moved", text: "continue 2", clientSendId: "s-moved-2" }, { ...PIN, hostname: "inst-old" } as OpenProjectBinding)).resolves.toBeUndefined();
+    expect(queueSend).toHaveBeenCalledWith(
+      expect.objectContaining({ machineKey: "mk-new", chatId: "chat-moved" }),
+      expect.objectContaining({ sessionId: "chat-moved", text: "continue 2" }),
+    );
+
+    // Transient or gone-target errors during an active/recent handoff render as a calm status notice, not red failure.
+    const downgraded = shownChatNotice(
+      { kind: "failure", message: REMOTE_TARGET_NOT_FOUND_MESSAGE },
+      true,
+      false,
+      "Approval Flow",
+      { toLabel: "X-Large" },
+    );
+    expect(downgraded).toEqual({
+      kind: "status",
+      message: "Connecting to X-Large… Your chat stays here and reconnects automatically.",
+    });
+  });
+
+  it("resolves newer scoped saved models via location.pinKey in picksChangeAccessLevel and preferAccount", async () => {
+    const { picksChangeAccessLevel } = await import("./cloudSavedChats");
+    const { rememberAccountModels, resolveScopedModelDescriptor } = await import("../components/shared/ModelPicker/modelCatalog");
+    const { clearAccountModelDescriptors, runtimeCatalogScopeDescriptors } = await import("../components/shared/ModelPicker/runtimeCatalogCache");
+    const scopeKey = "remote:cloud-box-scope:proj-1";
+    try {
+      rememberAccountModels(scopeKey, [{
+        id: "anthropic/claude-future-9",
+        provider: "claude",
+        displayName: "Claude Future 9 (saved)",
+        reasoningTiers: ["low", "high", "max"],
+        providerRoute: "claude-sdk",
+        providerModelId: "claude-future-9",
+      }]);
+      // Simulate a stale pre-sleep live descriptor in the same scope with Fast and custom window.
+      runtimeCatalogScopeDescriptors(scopeKey).set("anthropic/claude-future-9", {
+        id: "anthropic/claude-future-9",
+        shortId: "claude-future-9",
+        displayName: "Claude Future 9 (stale live)",
+        family: "anthropic",
+        authTypes: ["oauth"],
+        contextWindow: 400_000,
+        maxOutputTokens: 16_000,
+        capabilities: { tools: true, vision: true, reasoning: true, streaming: true },
+        color: "#D97757",
+        reasoningTiers: ["low"],
+        defaultReasoningEffort: "low",
+        serviceTiers: ["fast"],
+        providerRoute: "claude-sdk",
+        providerModelId: "claude-future-9",
+        isCliWrapped: true,
+      });
+
+      const preferred = resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, true);
+      expect(preferred?.displayName).toBe("Claude Future 9 (saved)");
+      expect(preferred?.reasoningTiers).toEqual(["low", "high", "max"]);
+      // Live-only fields that saved lists omit (serviceTiers, contextWindow, valid default) are preserved.
+      expect(preferred?.serviceTiers).toEqual(["fast"]);
+      expect(preferred?.contextWindow).toBe(400_000);
+      expect(preferred?.defaultReasoningEffort).toBe("low");
+      expect(preferred?.capabilities.reasoning).toBe(true);
+      expect(resolveScopedModelDescriptor("anthropic/claude-future-9", scopeKey, false)?.reasoningTiers).toEqual(["low"]);
+
+      const row = {
+        chatId: "chat-future",
+        machineKey: "mk-1",
+        laneId: "lane-1",
+        provider: "claude",
+        model: "anthropic/claude-opus-5-5",
+        settings: { claudePermissionMode: "bypassPermissions" },
+      } as CloudSavedChatRow;
+      // Same access level on a newer scoped saved model must NOT force controlsRequired.
+      expect(picksChangeAccessLevel(row, { modelId: "anthropic/claude-future-9", claudePermissionMode: "bypassPermissions" }, scopeKey)).toBe(false);
+      // Lowering access level still requires controls.
+      expect(picksChangeAccessLevel(row, { modelId: "anthropic/claude-future-9", claudePermissionMode: "default" }, scopeKey)).toBe(true);
+    } finally {
+      clearAccountModelDescriptors();
+      runtimeCatalogScopeDescriptors(scopeKey).clear();
+    }
   });
 });

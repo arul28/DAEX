@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -76,6 +78,52 @@ describe("claude pass sync: sign-out", () => {
     // Signed out again: nothing left to drop, nothing restarts.
     sync.reconcile({ accountUserId: null });
     expect(restart).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * Claude Code keeps MCP server sign-ins in the same `.credentials.json` as its
+ * own login, and a signed-out Claude writes the file for them alone. Read as a
+ * login, that file kept the pass from every chat of a new cloud computer.
+ */
+describe("claude pass sync: a login made on the cloud computer", () => {
+  function reconcileWith(credentials: object) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-claude-home-"));
+    try {
+      fs.writeFileSync(path.join(home, ".credentials.json"), JSON.stringify(credentials));
+      const restart = vi.fn();
+      const sync = createClaudePassSync({
+        cloudComputer: true,
+        adeDir: ADE_DIR,
+        vault: fakeVault,
+        settings: () => ({ get: () => ({ enabled: true }) }),
+        store: fakeStore,
+        accountUserId: () => "user_a",
+        restart,
+        noteChanged: () => {},
+        env: { CLAUDE_CONFIG_DIR: home },
+      });
+      sync.reconcile({ accountUserId: "user_a" });
+      return {
+        token: withClaudePassEnv({}).CLAUDE_CODE_OAUTH_TOKEN,
+        restarted: restart.mock.calls.flatMap((call) => [...call[1].instanceIds]),
+      };
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }
+  const mcpOAuth = { "higgsfield|1": { serverName: "higgsfield", accessToken: "", clientId: "client" } };
+
+  it("gives the pass to a chat with no account, and restarts it, when the file holds only MCP sign-ins", () => {
+    const { token, restarted } = reconcileWith({ mcpOAuth });
+    expect(token).toBe(TOKEN);
+    expect(restarted).toContain("claude");
+  });
+
+  it("keeps a Claude login made on the computer, with no pass over it", () => {
+    const { token, restarted } = reconcileWith({ mcpOAuth, claudeAiOauth: { accessToken: "sk-ant-oat01-own-login" } });
+    expect(token).toBeUndefined();
+    expect(restarted).not.toContain("claude");
   });
 });
 

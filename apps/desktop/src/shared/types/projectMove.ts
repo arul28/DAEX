@@ -154,6 +154,8 @@ export type ProjectMoveRecord = {
   pid?: number;
   /** When this Mac last booted (minutes since the epoch): a pid from before a reboot is someone else's. */
   bootMinute?: number;
+  /** Names that one run of the process, so a corrected clock cannot make a live move look dead. Absent on Windows. */
+  startId?: string;
   /** What a restart needs to finish an interrupted switch-over. */
   resume?: {
     sourceSpellings: string[];

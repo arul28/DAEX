@@ -48,9 +48,15 @@ import {
   isSettledCursorStrictlyOlder,
   mergeSessionsByStartedAtDesc,
   oldestSettledSessionCursor,
+  settledCursorOfRow,
   settledRoomFor,
 } from "../../shared/sessionPagination";
+import { readWorkHistoryPage, type WorkHistoryCursor } from "../lib/workHistoryPage";
+import { sameSessionWorkGroupValue, setSessionWorkGroups, withSessionWorkGroups } from "../lib/sessionListCache";
+import type { SessionWorkGroup } from "../../shared/workGroups";
+import { isHiddenFromWork } from "../../shared/types/sessions";
 import { registerAccountOwnedCache } from "./accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "./accountScopedStorage";
 import {
   buildOptimisticChatSessionSummary,
   isChatToolType,
@@ -61,10 +67,14 @@ import {
   checkoutSlotId,
   machineIdForBinding,
   machineIdOfSlot,
+  machineNameForBinding,
   THIS_MACHINE_ID,
   THIS_MACHINE_NAME,
 } from "../../shared/machineIdentity";
-import { normalizeGitRemoteIdentity } from "../../shared/crossMachineHandoff";
+import { normalizeGitRemoteIdentity, pickCtoCheckoutOf } from "../../shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../shared/linkedWorktree";
+import { folderMayBeThere, preferFoldersThatMayBeThere } from "../../shared/projectFolderState";
+import { lastOpenedMs } from "../../shared/repositoryTab";
 import {
   EMPTY_MACHINE_BRANCH_STATES,
   toMachineBranchState,
@@ -113,9 +123,20 @@ import {
   type RemoteReadTier,
 } from "./machineReadTimeout";
 import { createSessionFeeds } from "./crossMachineSessionFeeds";
+import {
+  applyHeldWorkGroup,
+  holdWorkGroups,
+  type HeldWorkGroup,
+  type WorkGroupChanges,
+  type WorkGroupHoldState,
+} from "./workGroupWrites";
+import { captureError } from "../../shared/sentry/capture";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { BindingKeyMap, localPathKey, sameBindingKey, sameLocalPath } from "../lib/pathUtils";
+import { resetThisComputerCatalogForTest, useLiveThisComputerCatalog, withCatalogFolders } from "./thisComputerCatalog";
 import { isWebClientMode } from "../lib/webClientMode";
 import { subscribeAdeCloudAccess } from "./cloudAccess";
+import { useMachinesWithoutUpstream, useSlicesWithoutUpstream } from "./upstreamLanes";
 import { claimSessionsLiveFirst, machineIsCloudResting, rowShowsConnected } from "./cloudRestingRows";
 import { sessionTurnLive } from "../../shared/sessionStatusPresentation";
 import { useStableBinding } from "./laneMachineRouting";
@@ -128,7 +149,8 @@ import { isAdeCloudBinding } from "../../shared/adeCloud/binding";
 import { cloudMachineResting } from "../../shared/adeCloud";
 import { cloudBoxForMachine } from "../components/remoteTargets/cloudMachineModel";
 import { readWebAccountMachineKeys } from "./webAccountMachineKeys";
-import { scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { cloudMachineKeyAtRest, dropWaitingCloudSavedChatsRead, isDeletedCloudTarget, noteCloudConnectionStates, scheduleCloudSavedChatsRefresh, type SavedChatsContext } from "./cloudSavedChatsSync";
+import { withoutDeletesWaiting } from "./cloudSavedSessionEdits";
 import { adeCloudLaneComputersNow, isAdeCloudLaneComputerMachine, isForgottenAdeCloudComputer, machineLabelForMachine, subscribeAdeCloudLaneComputers, useAdeCloudLaneComputers, type AdeCloudLaneComputer } from "./adeCloudLaneIndex";
 
 /**
@@ -259,7 +281,6 @@ const FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = {
  * asked for 200 summaries on every tick.
  */
 const LEGACY_FOREIGN_SESSION_LIST_ARGS: ListSessionsArgs = { limit: 60, includeArchived: false };
-const MAX_OLDER_SETTLED_SESSIONS_PER_BINDING = 600;
 /** Match the local optimistic-session window while a foreign list catches up. */
 const FOREIGN_OPTIMISTIC_SESSION_TTL_MS = 2 * 60 * 1000;
 
@@ -268,23 +289,21 @@ type PendingForeignOptimisticSession = {
   createdAtMs: number;
 };
 
-const pendingForeignOptimisticSessionsByBinding = new Map<
-  string,
-  Map<string, PendingForeignOptimisticSession>
->();
+const pendingForeignOptimisticSessionsByBinding = new BindingKeyMap<Map<string, PendingForeignOptimisticSession>>();
 /**
  * Sessions hydrated on demand (for example an older settled chat opened from
  * the Lanes tab or via "Open parent thread") that fell outside the bounded
  * foreign page (`FOREIGN_SETTLED_SESSION_LIMIT`). Kept per binding in LRU
  * order so periodic cross-machine polls do not evict an actively viewed chat.
  */
-const hydratedForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+const hydratedForeignSessionsByBinding = new BindingKeyMap<Map<string, TerminalSessionSummary>>();
 /**
- * Older settled top-level rows explicitly paged in by the user ("Load older")
- * beyond the initial `FOREIGN_SETTLED_SESSION_LIMIT` page. Kept append-only so
- * periodic background refreshes never re-fetch historical settled pages.
+ * Older Work rows explicitly paged in by the user ("Load older") beyond the
+ * initial 200/60 page — both settled-only rows and supplemental `workPage`
+ * history rows (settled or unsettled). Kept append-only with no arbitrary cap
+ * so periodic background refreshes never re-fetch historical pages.
  */
-const olderSettledForeignSessionsByBinding = new Map<string, Map<string, TerminalSessionSummary>>();
+const olderSettledForeignSessionsByBinding = new BindingKeyMap<Map<string, TerminalSessionSummary>>();
 type ForeignSettledPagingEntry = {
   machineId: string;
   machineName: string;
@@ -292,24 +311,79 @@ type ForeignSettledPagingEntry = {
   hasMore: boolean;
   loading: boolean;
   loadingToken?: number;
+  /** True while the settled-only track can page older settled rows. */
+  settledEligible: boolean;
+  /** True once settled-only paging has run for this binding. */
+  settledPaged: boolean;
   exhausted: boolean;
   cursor: SettledSessionCursor | null;
+  /** True when a full first page (>=200) requires supplemental `workPage` history. */
+  workHistoryActive: boolean;
+  /** True once `readWorkHistoryPage` has run for this binding. */
+  workHistoryPaged: boolean;
+  workHistoryExhausted: boolean;
+  workHistoryCursor: WorkHistoryCursor | null;
 };
 let foreignSettledLoadingTokenSeq = 0;
 const foreignSettledPagingByMachineId = new Map<string, ForeignSettledPagingEntry>();
+const inFlightForeignPagingDropsByToken = new Map<number, { bindingKey: string; droppedIds: Set<string> }>();
 const foreignSettledPagingListeners = new Set<() => void>();
 let foreignSettledPagingSnapshot: { hasMore: boolean; loading: boolean } = { hasMore: false, loading: false };
 
-function isForeignMachineOnline(machineId: string): boolean {
-  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId];
-  return slice?.online === true;
+function hasMoreSettledTrack(
+  entry: Pick<ForeignSettledPagingEntry, "settledEligible" | "exhausted" | "cursor">,
+): boolean {
+  return entry.settledEligible && !entry.exhausted && entry.cursor != null;
+}
+
+function hasMoreWorkHistoryTrack(
+  entry: Pick<ForeignSettledPagingEntry, "workHistoryActive" | "workHistoryExhausted">,
+): boolean {
+  return entry.workHistoryActive && !entry.workHistoryExhausted;
+}
+
+function computeForeignPagingHasMore(
+  entry: Pick<
+    ForeignSettledPagingEntry,
+    "settledEligible" | "exhausted" | "cursor" | "workHistoryActive" | "workHistoryExhausted"
+  >,
+): boolean {
+  return hasMoreWorkHistoryTrack(entry) || hasMoreSettledTrack(entry);
+}
+
+function noteForeignSessionDroppedDuringPaging(bindingKey: string, sessionIds: readonly string[]): void {
+  if (inFlightForeignPagingDropsByToken.size === 0 || sessionIds.length === 0) return;
+  for (const tracker of inFlightForeignPagingDropsByToken.values()) {
+    if (!sameBindingKey(tracker.bindingKey, bindingKey)) continue;
+    for (const sessionId of sessionIds) tracker.droppedIds.add(sessionId);
+  }
+}
+
+function isForeignPagingEntryActive(entry: ForeignSettledPagingEntry): boolean {
+  const slice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+  if (!slice || slice.online !== true) return false;
+  if (slice.binding && !sameBindingKey(slice.binding.key, entry.binding.key)) return false;
+  if (sameBindingKey(runtime.scope.tabBinding?.key, entry.binding.key)) return false;
+  const activeMachineId = runtime.scope.boundTargetId ?? (runtime.scope.scopeKey != null ? THIS_MACHINE_ID : null);
+  if (activeMachineId && entry.machineId === activeMachineId) return false;
+  return true;
+}
+
+function isPagingRequestCurrent(
+  machineId: string,
+  requestedBindingKey: string,
+  requestToken: number,
+): boolean {
+  const latest = foreignSettledPagingByMachineId.get(machineId);
+  return !!latest && sameBindingKey(latest.binding.key, requestedBindingKey)
+    && latest.loadingToken === requestToken && isForeignPagingEntryActive(latest);
 }
 
 function emitForeignSettledPagingChange(): void {
   let hasMore = false;
   let loading = false;
   for (const entry of foreignSettledPagingByMachineId.values()) {
-    if (!isForeignMachineOnline(entry.machineId)) continue;
+    if (!isForeignPagingEntryActive(entry)) continue;
     if (entry.hasMore) hasMore = true;
     if (entry.loading) loading = true;
   }
@@ -346,6 +420,7 @@ export function useForeignSettledPagingState(): { hasMore: boolean; loading: boo
 
 registerAccountOwnedCache("crossMachineLanes: hydrated foreign sessions", () => {
   hydratedForeignSessionsByBinding.clear();
+  pendingForeignWorkGroupsByBinding.clear();
   clearForeignSettledPagingState();
 });
 
@@ -357,16 +432,28 @@ const NO_LINKED_ROOTS: ReadonlySet<string> = new Set();
  * on this computer (`linkedRoots`). A repository renamed on its host has two
  * origins, and this computer's checkouts can hold either; the account project
  * joins them, as it joins other machines' copies (`otherMatchedCheckouts`).
- * A linked folder must be a checkout of its own, never a worktree.
+ * A Git worktree opened as a project is no checkout of its own, whatever it says.
+ * `linkedRoots` holds `localPathKey` keys: the account list and
+ * the folder catalog can spell one Windows path in two ways.
  */
 function isCheckoutOfRepository(
   candidate: RecentProjectSummary,
   originIdentity: string | null,
   linkedRoots: ReadonlySet<string>,
 ): boolean {
-  if (candidate.kind === "remote" || candidate.exists === false) return false;
+  if (candidate.kind === "remote" || candidate.exists === false || isLinkedWorktree(candidate)) return false;
   if (originIdentity && normalizeGitRemoteIdentity(candidate.gitOriginUrl) === originIdentity) return true;
-  return linkedRoots.has(candidate.rootPath) && !candidate.worktreeOf;
+  return linkedRoots.has(localPathKey(candidate.rootPath));
+}
+
+function localBindingOf(project: Pick<RecentProjectSummary, "rootPath" | "displayName" | "gitOriginUrl">): Extract<OpenProjectBinding, { kind: "local" }> {
+  return {
+    kind: "local",
+    key: `local:${project.rootPath}`,
+    rootPath: project.rootPath,
+    displayName: project.displayName,
+    gitOriginUrl: project.gitOriginUrl ?? null,
+  };
 }
 
 export function resolveThisMachineBindingForOrigin(
@@ -379,19 +466,31 @@ export function resolveThisMachineBindingForOrigin(
   // The repository's main folder first, under any of its addresses. Else a
   // checkout with the tab's own origin, which main accepts on the origin
   // alone; a linked checkout on the other origin only when there is none.
-  const localProject = projects.find((candidate) => candidate.isMain && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    ?? (originIdentity
-      ? projects.find((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
-      : undefined)
-    ?? projects.find((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots));
-  if (!localProject) return null;
-  return {
-    kind: "local",
-    key: `local:${localProject.rootPath}`,
-    rootPath: localProject.rootPath,
-    displayName: localProject.displayName,
-    gitOriginUrl: localProject.gitOriginUrl ?? null,
-  };
+  // A folder whose drive is not plugged in comes after all of them.
+  const checkouts = preferFoldersThatMayBeThere(
+    projects.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, linkedRoots)),
+  );
+  const ownOrigin = originIdentity
+    ? checkouts.filter((candidate) => isCheckoutOfRepository(candidate, originIdentity, NO_LINKED_ROOTS))
+    : [];
+  const localProject = checkouts.find((candidate) => candidate.isMain)
+    ?? ownOrigin[0]
+    ?? checkouts[0];
+  return localProject ? localBindingOf(localProject) : null;
+}
+
+/** This computer's folder of a repository's CTO, whose addresses are `origins` (`pickCtoCheckoutOf`). */
+export function resolveThisMachineCtoBinding(
+  projects: readonly RecentProjectSummary[],
+  origins: readonly string[],
+): Extract<OpenProjectBinding, { kind: "local" }> | null {
+  const folder = pickCtoCheckoutOf(
+    projects
+      .filter((project) => project.kind !== "remote")
+      .map((project) => ({ ...project, lastOpenedAt: lastOpenedMs(project.lastOpenedAt) })),
+    origins,
+  );
+  return folder ? localBindingOf(folder) : null;
 }
 
 /**
@@ -414,7 +513,8 @@ function accountCopiesOnMachineKey(list: AccountProjectListState, machineKey: st
 
 /**
  * This computer's checkouts of the repository, other than `exceptRootPath`.
- * Lane worktrees and folders that are gone are not checkouts.
+ * Lane worktrees and folders that are gone are not checkouts, and one on a
+ * drive that is not plugged in has no lanes or chats to read.
  */
 function resolveThisMachineCheckoutsForOrigin(
   projects: readonly RecentProjectSummary[],
@@ -426,16 +526,10 @@ function resolveThisMachineCheckoutsForOrigin(
   if (!originIdentity && linkedRoots.size === 0) return [];
   return projects
     .filter((candidate) =>
-      !candidate.worktreeOf
-      && candidate.rootPath !== exceptRootPath
+      !sameLocalPath(candidate.rootPath, exceptRootPath)
+      && folderMayBeThere(candidate)
       && isCheckoutOfRepository(candidate, originIdentity, linkedRoots))
-    .map((candidate) => ({
-      kind: "local" as const,
-      key: `local:${candidate.rootPath}`,
-      rootPath: candidate.rootPath,
-      displayName: candidate.displayName,
-      gitOriginUrl: candidate.gitOriginUrl ?? null,
-    }))
+    .map(localBindingOf)
     .sort((a, b) => a.rootPath.localeCompare(b.rootPath));
 }
 
@@ -564,7 +658,7 @@ type RetainedCrossMachineSlices = {
   pendingMachineIds: Set<string> | null;
   /** Derived array & lookup indices, replaced only when `machinesById` actually mutates. */
   slices: readonly CrossMachineMachineLanes[];
-  byBindingKey: Map<string, CrossMachineMachineLanes>;
+  byBindingKey: BindingKeyMap<CrossMachineMachineLanes>;
   laneIdBySessionId: Map<string, string>;
   /** Last root store references reconciled into this slot for O(1) idempotent reads. */
   lastLive: Record<string, CrossMachineMachineLanes> | null;
@@ -610,7 +704,7 @@ function emptyRetainedSlices(
     machinesById: new Map(),
     pendingMachineIds: null,
     slices: EMPTY_RETAINED_SLICES,
-    byBindingKey: new Map(),
+    byBindingKey: new BindingKeyMap(),
     laneIdBySessionId: new Map(),
     lastLive: null,
     lastIntended: null,
@@ -632,7 +726,7 @@ function retainSlotKey(repoKey: string | null, projectStateKey: string | null): 
  */
 const retainedSlots = new Map<string, RetainedCrossMachineSlices>();
 /** Cross-slot index by binding key so pin lookups stay O(1) without scanning every slot. */
-const retainedByBindingKey = new Map<string, CrossMachineMachineLanes>();
+const retainedByBindingKey = new BindingKeyMap<CrossMachineMachineLanes>();
 let rootStoreRetainedSubInstalled = false;
 
 function retainedEntryForPin(pin: OpenProjectBinding): CrossMachineMachineLanes | null {
@@ -682,10 +776,11 @@ function rebuildGlobalRetainedByBindingKey(): void {
 }
 
 function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
+  const previousByBindingKey = slot.byBindingKey;
   const slices = slot.machinesById.size === 0
     ? EMPTY_RETAINED_SLICES
     : Array.from(slot.machinesById.values());
-  const byBindingKey = new Map<string, CrossMachineMachineLanes>();
+  const byBindingKey = new BindingKeyMap<CrossMachineMachineLanes>();
   const laneIdBySessionId = new Map<string, string>();
   for (const entry of slices) {
     if (entry.binding?.key) byBindingKey.set(entry.binding.key, entry);
@@ -698,7 +793,21 @@ function rebuildRetainedSlotDerived(slot: RetainedCrossMachineSlices): void {
   slot.slices = slices;
   slot.byBindingKey = byBindingKey;
   slot.laneIdBySessionId = laneIdBySessionId;
-  rebuildGlobalRetainedByBindingKey();
+  // Incrementally patch `retainedByBindingKey` instead of clearing & rebuilding across every slot.
+  let needsFullRebuild = false;
+  for (const oldKey of previousByBindingKey.keys()) {
+    if (!byBindingKey.has(oldKey)) {
+      needsFullRebuild = true;
+      break;
+    }
+  }
+  if (needsFullRebuild) {
+    rebuildGlobalRetainedByBindingKey();
+  } else {
+    for (const [bindingKey, entry] of byBindingKey) {
+      retainedByBindingKey.set(bindingKey, entry);
+    }
+  }
 }
 
 function findExistingRetainedSlot(
@@ -880,9 +989,9 @@ function useRetainedScopeInputs(enabled: boolean): {
  */
 export function useRetainedCrossMachineSlices(): readonly CrossMachineMachineLanes[] {
   const { projectStateKey, projectBinding } = useRetainedScopeInputs(true);
-  return useRootAppStore((state) => (
+  return useSlicesWithoutUpstream(useRootAppStore((state) => (
     reconcileRetainedSlot(state, projectStateKey, resolveRepoKeyForScope(projectStateKey, projectBinding)).slices
-  ));
+  )));
 }
 
 function machineEntryForBindingKey(
@@ -893,7 +1002,7 @@ function machineEntryForBindingKey(
   if (!map) return null;
   for (const machineId in map) {
     const entry = map[machineId];
-    if (entry?.binding?.key === pinKey) return entry;
+    if (sameBindingKey(entry?.binding?.key, pinKey)) return entry;
   }
   return null;
 }
@@ -1013,7 +1122,7 @@ export function useForeignSessionLaneId(
  */
 export function usePinTargetsTab(pin: { key: string } | null | undefined): boolean {
   const key = pin?.key ?? null;
-  return useAppStore((state) => key == null || key === state.projectBinding?.key);
+  return useAppStore((state) => key == null || sameBindingKey(key, state.projectBinding?.key));
 }
 
 /**
@@ -1041,7 +1150,7 @@ export function useLanesForPin(
   const entryLanes = usePinnedMachineSlice(pinKey, (entry) => entry.lanes);
   // A pin that names the tab's own copy reads the tab's live lane list.
   const tabLanes = useAppStore((state) =>
-    (pinKey && pinKey === state.projectBinding?.key ? state.lanes : null));
+    (sameBindingKey(pinKey, state.projectBinding?.key) ? state.lanes : null));
   const cachedLanes = useAppStore((state) =>
     (pinCacheKey ? state.laneCacheByProject[pinCacheKey]?.lanes ?? null : null));
   if (!pinKey) return null;
@@ -1066,6 +1175,24 @@ export function useSessionsForPin(
     (pinStateKey ? state.sessionsCacheByProject[pinStateKey] ?? null : null));
   if (!pinKey) return null;
   return entrySessions ?? cachedSessions ?? EMPTY_SESSIONS;
+}
+
+/** What `useLanesForPin` and `useSessionsForPin` answer, read once: for a click, not for a render. */
+export function readMachineRowsForPin(
+  tabState: AppState,
+  pin: OpenProjectBinding | null | undefined,
+): { lanes: LaneSummary[] | null; sessions: TerminalSessionSummary[] | null } {
+  if (!pin) return { lanes: null, sessions: null };
+  const entry = machineEntryForBinding(rootAppStoreApi.getState(), pin);
+  return {
+    lanes: (sameBindingKey(pin.key, tabState.projectBinding?.key) ? tabState.lanes : null)
+      ?? entry?.lanes
+      ?? tabState.laneCacheByProject[laneCacheKeyForPin(pin)]?.lanes
+      ?? EMPTY_LANES,
+    sessions: entry?.sessions
+      ?? tabState.sessionsCacheByProject[projectStateKeyForBinding(pin)]
+      ?? EMPTY_SESSIONS,
+  };
 }
 
 const NOOP_STORE_SUBSCRIBE = () => () => {};
@@ -1204,6 +1331,7 @@ function evictCrossMachineHydratedSessions(
   binding: OpenProjectBinding,
   sessionIds: readonly string[],
 ): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, sessionIds);
   const bucket = hydratedForeignSessionsByBinding.get(binding.key);
   if (bucket?.size) {
     for (const sessionId of sessionIds) bucket.delete(sessionId);
@@ -1269,7 +1397,7 @@ export function patchCrossMachineSessionsPinned(
 }
 
 /** A pin shown before its write lands, per machine binding and session id. */
-const pendingForeignPinsByBinding = new Map<string, Map<string, { pinned: boolean; expiresAtMs: number; writing: boolean }>>();
+const pendingForeignPinsByBinding = new BindingKeyMap<Map<string, { pinned: boolean; expiresAtMs: number; writing: boolean }>>();
 const FOREIGN_PENDING_PIN_TTL_MS = 15_000;
 
 /** Keep a pin the person just set over a read of that machine that predates it. */
@@ -1298,6 +1426,75 @@ function applyPendingForeignPins(
   return changed ? next : sessions;
 }
 
+/** A Workstream Group change shown before its foreign write lands, per binding and session id. */
+const pendingForeignWorkGroupsByBinding = new BindingKeyMap<Map<string, HeldWorkGroup>>();
+
+/**
+ * Show a Workstream Group assignment/ungroup/dissolve on another machine's rows
+ * immediately in the cross-machine union store.
+ */
+export function patchCrossMachineSessionsWorkGroup(
+  binding: OpenProjectBinding,
+  changes: WorkGroupChanges,
+  state: WorkGroupHoldState,
+): void {
+  if (changes.size === 0) return;
+  const held = pendingForeignWorkGroupsByBinding.get(binding.key) ?? new Map<string, HeldWorkGroup>();
+  holdWorkGroups(held, changes, state, Date.now());
+  if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
+  else pendingForeignWorkGroupsByBinding.set(binding.key, held);
+
+  const optimistic = pendingForeignOptimisticSessionsByBinding.get(binding.key);
+  for (const [id, workGroup] of changes) {
+    const entry = optimistic?.get(id);
+    if (entry && !sameSessionWorkGroupValue(entry.session.workGroup, workGroup)) {
+      optimistic?.set(id, { ...entry, session: { ...entry.session, workGroup } });
+    }
+  }
+  setSessionWorkGroups(hydratedForeignSessionsByBinding.get(binding.key), changes);
+  setSessionWorkGroups(olderSettledForeignSessionsByBinding.get(binding.key), changes);
+
+  const store = rootAppStoreApi.getState();
+  const existing = machineEntryForBinding(store, binding);
+  if (!existing) return;
+  const sessions = withSessionWorkGroups(existing.sessions, changes);
+  if (sessions === existing.sessions) return;
+  store.mergeCrossMachineLanes({
+    machineId: existing.machineId,
+    machineName: existing.machineName,
+    sessions,
+  });
+}
+
+/** Keep a Workstream Group change the person just made over a stale foreign read. */
+function applyPendingForeignWorkGroups(
+  binding: OpenProjectBinding,
+  sessions: TerminalSessionSummary[],
+  nowMs: number,
+): TerminalSessionSummary[] {
+  const held = pendingForeignWorkGroupsByBinding.get(binding.key);
+  if (!held?.size) return sessions;
+  for (const [id, entry] of held) {
+    if (entry.expiresAtMs <= nowMs) held.delete(id);
+  }
+  let changed = false;
+  const next = sessions.map((session) => {
+    const shown = applyHeldWorkGroup(held, session, nowMs);
+    if (shown !== session) changed = true;
+    return shown;
+  });
+  if (held.size === 0) pendingForeignWorkGroupsByBinding.delete(binding.key);
+  return changed ? next : sessions;
+}
+
+function applyPendingForeignMetadata(
+  binding: OpenProjectBinding,
+  sessions: TerminalSessionSummary[],
+  nowMs: number,
+): TerminalSessionSummary[] {
+  return applyPendingForeignWorkGroups(binding, applyPendingForeignPins(binding, sessions, nowMs), nowMs);
+}
+
 /** Chat-shaped entry point for {@link seedCrossMachineOptimisticSession}. */
 export function seedCrossMachineOptimisticChatSession(
   session: AgentChatSession,
@@ -1318,6 +1515,7 @@ export function cancelCrossMachineOptimisticChatSession(
   binding: OpenProjectBinding,
   sessionId: string,
 ): void {
+  noteForeignSessionDroppedDuringPaging(binding.key, [sessionId]);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   pending?.delete(sessionId);
   if (pending && pending.size === 0) {
@@ -1349,14 +1547,40 @@ export function reconcileCrossMachineOptimisticSessions(
   binding: OpenProjectBinding,
   incoming: TerminalSessionSummary[],
   nowMs: number = Date.now(),
-  options: { isFullFirstPage?: boolean } = {},
+  options: {
+    isFullFirstPage?: boolean;
+    previousSessions?: readonly TerminalSessionSummary[];
+    machineId?: string;
+  } = {},
 ): TerminalSessionSummary[] {
-  const sessions = applyPendingForeignPins(binding, incoming, nowMs);
+  const sessions = applyPendingForeignMetadata(binding, incoming, nowMs);
   const pending = pendingForeignOptimisticSessionsByBinding.get(binding.key);
   const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
-  const older = olderSettledForeignSessionsByBinding.get(binding.key);
-  if (!pending?.size && !hydrated?.size && !older?.size) return sessions;
+  let older = olderSettledForeignSessionsByBinding.get(binding.key);
+  const pagingEntry = options.machineId
+    ? foreignSettledPagingByMachineId.get(options.machineId)
+    : undefined;
+  // Mixed history already retains every overlap by ID. The settled-only
+  // cursor starts below the head, so retain settled rows pushed past that
+  // boundary on a later refresh as well.
+  const pagedSettled = pagingEntry != null && sameBindingKey(pagingEntry.binding.key, binding.key) && pagingEntry.settledPaged;
+  if (!pending?.size && !hydrated?.size && !older?.size && !pagedSettled) return sessions;
   const authoritativeById = new Map(sessions.map((session) => [session.id, session] as const));
+  if (pagedSettled && options.isFullFirstPage && options.previousSessions?.length) {
+    const cutoff = oldestSettledSessionCursor(sessions);
+    const settledCount = sessions.reduce((count, row) => count + (row.settledAt ? 1 : 0), 0);
+    if (cutoff && (sessions.length >= FOREIGN_SESSION_LIMIT || settledCount >= FOREIGN_SETTLED_SESSION_LIMIT)) {
+      for (const row of options.previousSessions) {
+        if (!row.settledAt || row.archivedAt || authoritativeById.has(row.id) || older?.has(row.id)
+          || hydrated?.has(row.id) || pending?.has(row.id) || !isSettledCursorStrictlyOlder(settledCursorOfRow(row), cutoff)) continue;
+        if (!older) {
+          older = new Map();
+          olderSettledForeignSessionsByBinding.set(binding.key, older);
+        }
+        older.set(row.id, row);
+      }
+    }
+  }
   const retainedOptimistic: TerminalSessionSummary[] = [];
   const retainedHydrated: TerminalSessionSummary[] = [];
   const retainedIds = new Set<string>();
@@ -1391,14 +1615,10 @@ export function reconcileCrossMachineOptimisticSessions(
     for (const [sessionId, entry] of older) {
       const authoritative = authoritativeById.get(sessionId);
       if (authoritative) {
-        // Retire from the older bucket ONLY when confirmed on a genuine full
-        // first-page list (never when reconciling a narrow cadence or event patch
-        // that echoed the already-merged slice back to us).
-        if (options.isFullFirstPage) {
-          older.delete(sessionId);
-        } else {
-          older.set(sessionId, authoritative);
-        }
+        // Keep the retained snapshot fresh rather than dropping it so a row
+        // that temporarily re-enters a full head does not vanish if later
+        // pushed back past the head cutoff.
+        older.set(sessionId, authoritative);
       } else if (!retainedIds.has(sessionId)) {
         retainedHydrated.push(entry);
         retainedIds.add(sessionId);
@@ -1407,10 +1627,10 @@ export function reconcileCrossMachineOptimisticSessions(
     if (older.size === 0) olderSettledForeignSessionsByBinding.delete(binding.key);
   }
   const merged = retainedHydrated.length > 0
-    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignPins(binding, retainedHydrated, nowMs))
+    ? mergeSessionsByStartedAtDesc(sessions, applyPendingForeignMetadata(binding, retainedHydrated, nowMs))
     : sessions;
   return retainedOptimistic.length > 0
-    ? [...applyPendingForeignPins(binding, retainedOptimistic, nowMs), ...merged]
+    ? [...applyPendingForeignMetadata(binding, retainedOptimistic, nowMs), ...merged]
     : merged;
 }
 
@@ -1447,6 +1667,22 @@ function crossMachineLaneOrderInput(row: CrossMachineLaneRow): WorkLaneOrderInpu
     pinned: false,
   };
 }
+
+const laneIdSetCache = new WeakMap<readonly LaneSummary[], Set<string>>();
+function getLaneIdSetForMachine(lanes: readonly LaneSummary[]): Set<string> {
+  let cached = laneIdSetCache.get(lanes);
+  if (!cached) {
+    cached = new Set(lanes.map((lane) => lane.id));
+    laneIdSetCache.set(lanes, cached);
+  }
+  return cached;
+}
+
+type CachedMachineLaneRows = {
+  cloudResting: boolean;
+  rows: CrossMachineLaneRow[];
+};
+const uncollidedMachineRowsCache = new WeakMap<CrossMachineMachineLanes, CachedMachineLaneRows>();
 
 /**
  * Builds the union rows: this machine's lanes plus every machine slice held in
@@ -1524,13 +1760,18 @@ export function buildCrossMachineLaneRows(input: {
   // the session would vanish from the sidebar entirely — worse than the
   // duplicate this dedupe exists to remove. A machine that reports the chat
   // itself owns it over a saved copy (`claimSessionsLiveFirst`).
-  const laneIdsByMachineId = new Map(entries.map((entry) => [entry.machineId, new Set(entry.lanes.map((lane) => lane.id))]));
+  const laneIdsByMachineId = new Map<string, Set<string>>();
+  for (const entry of entries) {
+    laneIdsByMachineId.set(entry.machineId, getLaneIdSetForMachine(entry.lanes));
+  }
   const sessionsByMachineId = new Map<string, Map<string, TerminalSessionSummary[]>>();
+  const claimedCountByMachineId = new Map<string, number>();
   for (const { entry, session } of claimSessionsLiveFirst(entries, {
     claimed: input.localSessionIds ?? [],
     laneFilter: (owner, laneId) => laneIdsByMachineId.get(owner.machineId)?.has(laneId) === true,
   })) {
     const laneId = session.laneId!;
+    claimedCountByMachineId.set(entry.machineId, (claimedCountByMachineId.get(entry.machineId) ?? 0) + 1);
     let sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
     if (!sessionsByLaneId) {
       sessionsByLaneId = new Map();
@@ -1552,22 +1793,46 @@ export function buildCrossMachineLaneRows(input: {
       && !isSavedChatsMachineId(entry.machineId)
       && !isCloudConnectionTarget(entry.machineId)
     ) continue;
+    // Fast path: when every valid session in `entry` survived dedupe uncollided
+    // (the common case for unchanged foreign machines), reuse the cached
+    // `CrossMachineLaneRow[]` for this exact `entry` reference in O(lanes).
+    const laneIdSet = laneIdsByMachineId.get(entry.machineId)!;
+    let eligibleSessionCount = 0;
+    for (let i = 0; i < entry.sessions.length; i += 1) {
+      const s = entry.sessions[i]!;
+      if (s.id && s.laneId && laneIdSet.has(s.laneId)) eligibleSessionCount += 1;
+    }
+    const uncollided = (claimedCountByMachineId.get(entry.machineId) ?? 0) === eligibleSessionCount;
+    if (uncollided) {
+      const cached = uncollidedMachineRowsCache.get(entry);
+      if (cached && cached.cloudResting === cloudResting) {
+        for (let i = 0; i < cached.rows.length; i += 1) rows.push(cached.rows[i]!);
+        continue;
+      }
+    }
     const sessionsByLaneId = sessionsByMachineId.get(entry.machineId);
+    const machineRows: CrossMachineLaneRow[] = [];
+    const isThisMachine = machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID;
     for (const lane of entry.lanes) {
-      rows.push({
+      const row: CrossMachineLaneRow = {
         lane,
         machineId: entry.machineId,
         machineName: entry.machineName,
         online: entry.online,
         ...(cloudResting ? { cloudResting: true } : {}),
         ...(entry.computerGone === true ? { computerGone: true } : {}),
-        isThisMachine: machineIdOfSlot(entry.machineId) === THIS_MACHINE_ID,
+        isThisMachine,
         isActiveBinding: false,
         sessions: sessionsByLaneId?.get(lane.id) ?? [],
         targetId: entry.targetId,
         projectId: entry.projectId,
         binding: entry.binding ?? null,
-      });
+      };
+      machineRows.push(row);
+      rows.push(row);
+    }
+    if (uncollided) {
+      uncollidedMachineRowsCache.set(entry, { cloudResting, rows: machineRows });
     }
   }
   return rows;
@@ -1678,6 +1943,7 @@ type BranchStateCacheKey = {
   lanes: readonly LaneSummary[];
   machines: Readonly<Record<string, CrossMachineMachineLanes>>;
   projectBinding: OpenProjectBinding | null;
+  subjectBinding: OpenProjectBinding | null;
   laneId: string;
   expiresAtMs: number | null;
   value: MachineBranchState[] | readonly MachineBranchState[];
@@ -1700,10 +1966,15 @@ let branchStateCache: BranchStateCacheKey | null = null;
  * Offline machines are deliberately included: a machine being unreachable does
  * not make its unpushed commits safe to strand — it makes them *less* visible,
  * which is exactly when the warning is worth the most.
+ *
+ * `subjectBinding` is the checkout that pushes. Two clones on one computer hold
+ * lanes with the same id (`primary`), so the lane id alone names no checkout,
+ * and each clone is an "other" of its own.
  */
 export function selectOtherMachineBranchStates(
   state: Pick<AppState, "lanes" | "crossMachineLanesByMachineId" | "projectBinding">,
   laneId: string,
+  subjectBinding: OpenProjectBinding | null = state.projectBinding,
 ): readonly MachineBranchState[] {
   const trimmedLaneId = laneId?.trim() ?? "";
   if (!trimmedLaneId) return EMPTY_MACHINE_BRANCH_STATES;
@@ -1715,6 +1986,7 @@ export function selectOtherMachineBranchStates(
     && cached.lanes === state.lanes
     && cached.machines === state.crossMachineLanesByMachineId
     && cached.projectBinding === state.projectBinding
+    && cached.subjectBinding === subjectBinding
     && (cached.expiresAtMs == null || Date.now() < cached.expiresAtMs)
   ) {
     return cached.value;
@@ -1728,6 +2000,7 @@ export function selectOtherMachineBranchStates(
       lanes: state.lanes,
       machines: state.crossMachineLanesByMachineId,
       projectBinding: state.projectBinding,
+      subjectBinding,
       laneId: trimmedLaneId,
       expiresAtMs,
       value,
@@ -1735,31 +2008,16 @@ export function selectOtherMachineBranchStates(
     return value;
   };
 
-  const activeMachineId = state.projectBinding?.kind === "remote"
-    ? state.projectBinding.targetId
-    : THIS_MACHINE_ID;
-  const activeMachineName = state.projectBinding?.kind === "remote"
-    ? state.projectBinding.runtimeName
-    : THIS_MACHINE_NAME;
-
-  // Resolve the lane and, with it, the machine that owns it. `state.lanes`
-  // belongs to the active tab binding, which may be a remote machine.
-  let subjectBranch = "";
-  let subjectMachineId = "";
-  const localLane = state.lanes.find((lane) => lane.id === trimmedLaneId);
-  if (localLane) {
-    subjectBranch = normalizeBranchRef(localLane.branchRef);
-    subjectMachineId = activeMachineId;
-  } else {
-    for (const entry of Object.values(state.crossMachineLanesByMachineId)) {
-      const match = entry.lanes.find((lane) => lane.id === trimmedLaneId);
-      if (!match) continue;
-      subjectBranch = normalizeBranchRef(match.branchRef);
-      subjectMachineId = entry.machineId;
-      break;
-    }
-  }
-  if (!subjectBranch || !subjectMachineId) return remember(EMPTY_MACHINE_BRANCH_STATES);
+  // `state.lanes` belongs to the active tab's checkout, which may be on a
+  // remote machine. Any other checkout's lanes are in its own slice.
+  const activeSlotId = unionSlotIdForBinding(state.projectBinding);
+  const subjectSlotId = unionSlotIdForBinding(subjectBinding);
+  const subjectIsActive = !subjectBinding || sameBindingKey(subjectBinding.key, state.projectBinding?.key);
+  const subjectLanes = subjectIsActive
+    ? state.lanes
+    : (machineEntryForBinding(state, subjectBinding) ?? retainedEntryForPin(subjectBinding))?.lanes ?? EMPTY_LANES;
+  const subjectBranch = normalizeBranchRef(subjectLanes.find((lane) => lane.id === trimmedLaneId)?.branchRef ?? "");
+  if (!subjectBranch) return remember(EMPTY_MACHINE_BRANCH_STATES);
 
   const others: MachineBranchState[] = [];
   let expiresAtMs: number | null = null;
@@ -1767,12 +2025,7 @@ export function selectOtherMachineBranchStates(
     // `state.lanes` is the authoritative active-binding slice. Ignore any
     // retained union copy of that machine and add the live slice below only
     // when it is genuinely "other" than the subject.
-    if (
-      entry.machineId === subjectMachineId
-      || entry.machineId === activeMachineId
-    ) {
-      continue;
-    }
+    if (entry.machineId === subjectSlotId || entry.machineId === activeSlotId) continue;
     if (
       !entry.online
       && (
@@ -1801,13 +2054,13 @@ export function selectOtherMachineBranchStates(
   }
   // A lane outside the active binding compares against the active binding too;
   // `state.lanes` is not necessarily This computer.
-  if (subjectMachineId !== activeMachineId) {
+  if (!subjectIsActive) {
     for (const lane of state.lanes) {
       if (normalizeBranchRef(lane.branchRef) !== subjectBranch) continue;
       others.push(
         toMachineBranchState({
-          machineId: activeMachineId,
-          machineName: activeMachineName,
+          machineId: activeSlotId,
+          machineName: machineNameForBinding(state.projectBinding),
           lane,
         }),
       );
@@ -1927,6 +2180,10 @@ type MachineDrop = {
   sawAttempt: boolean;
   /** That dial has since finished without reaching `connected`. */
   attemptFailed: boolean;
+  /** The open tab's own computer: its saved chats were read for this drop. */
+  savedChatsRead?: boolean;
+  /** The open tab's own computer: a snapshot since the drop did not list it. */
+  unlisted?: boolean;
 };
 
 const runtime: SyncRuntime = {
@@ -2070,7 +2327,15 @@ onKeptSlicesForgotten(() => {
   const store = rootAppStoreApi.getState();
   const machineIds = Object.keys(store.crossMachineLanesByMachineId);
   if (machineIds.length > 0) store.dropCrossMachineLanes(machineIds);
+  restingCloud.machineIds.clear();
+  // A drop remembers that its saved chats were read: for the last account.
+  runtime.dropsByMachineId.clear();
+  // With nobody attached, the connections are the last account's too: no snapshot replaces them.
+  if (!connectionSnapshotSeen) runtime.connections = [];
+  publishCloudConnectionStates();
   clearRetainedSlots();
+  hydratedForeignSessionsByBinding.clear();
+  clearForeignSettledPagingState();
   sessionFeeds.forgetUnlistedChats();
   runtime.laneReadAtMsByMachineId.clear();
   runtime.laneStatusReadAtMsByMachineId.clear();
@@ -2240,133 +2505,296 @@ function noteForeignSessionPage(
   const isLegacy = runtime.legacySessionPageMachineIds.has(machineId);
   const unsettled = sessions.length - settled;
   const expectedSettledRoom = settledRoomFor(FOREIGN_SETTLED_SESSION_LIMIT, FOREIGN_SESSION_LIMIT, unsettled);
+  const settledPageWasFull = !isLegacy && expectedSettledRoom > 0 && settled >= expectedSettledRoom;
+  const totalPageWasFull = !isLegacy && sessions.length >= FOREIGN_SESSION_LIMIT;
   const existing = foreignSettledPagingByMachineId.get(machineId);
-  const pageWasFull = expectedSettledRoom > 0 && settled >= expectedSettledRoom;
-  if (isLegacy || !pageWasFull) {
-    if (existing) {
+  const sameBinding = existing != null && sameBindingKey(existing.binding.key, binding.key);
+  const preserveWorkHistory = !isLegacy && sameBinding && existing.workHistoryPaged;
+  const workHistoryActive = totalPageWasFull || preserveWorkHistory;
+
+  if (isLegacy || (!settledPageWasFull && !workHistoryActive)) {
+    if (sameBinding) {
       foreignSettledPagingByMachineId.set(machineId, {
         ...existing,
         binding,
         machineName: machineName ?? existing.machineName,
+        settledEligible: false,
+        workHistoryActive: false,
         hasMore: false,
       });
+      emitForeignSettledPagingChange();
+    } else if (existing) {
+      foreignSettledPagingByMachineId.delete(machineId);
       emitForeignSettledPagingChange();
     }
     return;
   }
-  const firstPageCursor = oldestSettledSessionCursor(sessions);
-  const hasOlderLoaded = (olderSettledForeignSessionsByBinding.get(binding.key)?.size ?? 0) > 0;
-  if (existing && existing.binding.key === binding.key && (existing.exhausted || hasOlderLoaded)) {
-    foreignSettledPagingByMachineId.set(machineId, {
+
+  const firstPageSettledCursor = settledPageWasFull ? oldestSettledSessionCursor(sessions) : null;
+  if (sameBinding) {
+    const keepSettledProgress = existing.exhausted || existing.settledPaged;
+    const settledEligible = settledPageWasFull
+      || (expectedSettledRoom === 0 && existing.settledEligible && !existing.exhausted && existing.cursor != null);
+    const cursor = keepSettledProgress
+      ? (existing.cursor ?? firstPageSettledCursor)
+      : (firstPageSettledCursor ?? existing.cursor);
+    const next: ForeignSettledPagingEntry = {
       ...existing,
       binding,
       machineName: machineName ?? existing.machineName,
-      hasMore: !existing.exhausted && existing.cursor != null,
-    });
+      settledEligible,
+      cursor,
+      workHistoryActive,
+      hasMore: false,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
   } else {
-    foreignSettledPagingByMachineId.set(machineId, {
+    const next: ForeignSettledPagingEntry = {
       machineId,
       machineName: machineName ?? machineId,
       binding,
-      hasMore: firstPageCursor != null,
-      loading: existing?.loading ?? false,
-      ...(existing?.loadingToken !== undefined ? { loadingToken: existing.loadingToken } : {}),
+      hasMore: false,
+      loading: false,
+      settledEligible: settledPageWasFull,
+      settledPaged: false,
       exhausted: false,
-      cursor: firstPageCursor,
-    });
+      cursor: firstPageSettledCursor,
+      workHistoryActive,
+      workHistoryPaged: false,
+      workHistoryExhausted: false,
+      workHistoryCursor: null,
+    };
+    next.hasMore = computeForeignPagingHasMore(next);
+    foreignSettledPagingByMachineId.set(machineId, next);
   }
   emitForeignSettledPagingChange();
 }
 
+function retainWorkHistoryOverlap(
+  machineId: string,
+  binding: OpenProjectBinding,
+  overlap: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): void {
+  if (overlap.length === 0) return;
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || sameBindingKey(existingSlice.binding.key, binding.key));
+  const liveById = sliceMatchesBinding
+    ? new Map(existingSlice.sessions.map((session) => [session.id, session] as const))
+    : null;
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  for (const row of overlap) {
+    if (row.archivedAt || droppedDuringRequest.has(row.id)) continue;
+    if (!olderBucket) {
+      olderBucket = new Map();
+      olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+    }
+    if (!olderBucket.has(row.id)) {
+      olderBucket.set(row.id, liveById?.get(row.id) ?? row);
+    }
+  }
+}
+
+function mergeOlderForeignSessions(
+  machineId: string,
+  binding: OpenProjectBinding,
+  incoming: readonly TerminalSessionSummary[],
+  droppedDuringRequest: ReadonlySet<string>,
+): TerminalSessionSummary[] {
+  const store = rootAppStoreApi.getState();
+  const existingSlice = store.crossMachineLanesByMachineId[machineId];
+  const sliceMatchesBinding = existingSlice != null && (!existingSlice.binding || sameBindingKey(existingSlice.binding.key, binding.key));
+  const existingIds = new Set<string>();
+  if (sliceMatchesBinding) {
+    for (const session of existingSlice.sessions) existingIds.add(session.id);
+  }
+  let olderBucket = olderSettledForeignSessionsByBinding.get(binding.key);
+  if (olderBucket) {
+    for (const sessionId of olderBucket.keys()) existingIds.add(sessionId);
+  }
+  const newlyAdded = incoming.filter(
+    (session) => !session.archivedAt && !droppedDuringRequest.has(session.id) && !existingIds.has(session.id),
+  );
+  if (newlyAdded.length === 0) return newlyAdded;
+  if (!olderBucket) {
+    olderBucket = new Map();
+    olderSettledForeignSessionsByBinding.set(binding.key, olderBucket);
+  }
+  const pinnedAdded = applyPendingForeignMetadata(binding, newlyAdded, Date.now());
+  for (const row of pinnedAdded) {
+    olderBucket.set(row.id, row);
+  }
+  if (sliceMatchesBinding) {
+    store.mergeCrossMachineLanes({
+      machineId,
+      machineName: existingSlice.machineName,
+      sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, pinnedAdded),
+    });
+  }
+  return pinnedAdded;
+}
+
 /**
- * Loads the next page of older top-level settled sessions from every online
- * foreign machine that still has more settled history beyond its initial page.
+ * Loads the next page of older Work sessions from every online foreign machine
+ * that still has more history beyond its initial page — via supplemental
+ * `workPage` history when the first page hit the total cap (>=200), or
+ * settled-only paging when below it.
  */
 export async function loadMoreForeignSettledSessions(): Promise<void> {
   const listSessions = window.ade?.sessions?.list;
   if (!isAdeAvailable(listSessions)) return;
   const candidates = [...foreignSettledPagingByMachineId.values()].filter(
-    (entry) => entry.hasMore && !entry.loading && !entry.exhausted && entry.cursor != null && isForeignMachineOnline(entry.machineId),
+    (entry) => entry.hasMore && !entry.loading && computeForeignPagingHasMore(entry) && isForeignPagingEntryActive(entry),
   );
   if (candidates.length === 0) return;
   await Promise.all(
     candidates.map(async (entry) => {
       const current = foreignSettledPagingByMachineId.get(entry.machineId);
-      if (!current || current.loading || !current.hasMore || !current.cursor || !isForeignMachineOnline(entry.machineId)) return;
-      const requestedCursor = current.cursor;
-      const requestedBindingKey = current.binding.key;
+      if (
+        !current
+        || current.loading
+        || !current.hasMore
+        || !computeForeignPagingHasMore(current)
+        || !isForeignPagingEntryActive(current)
+      ) {
+        return;
+      }
+      const requestedBinding = current.binding;
+      const requestedBindingKey = requestedBinding.key;
+      const requestedMachineName = current.machineName;
+      const withoutDeleted = (rows: TerminalSessionSummary[]) => (
+        requestedBinding.kind === "remote" ? withoutDeletesWaiting(requestedBinding.targetId, rows) : rows
+      );
       const requestToken = ++foreignSettledLoadingTokenSeq;
+      const droppedDuringRequest = new Set<string>();
+      inFlightForeignPagingDropsByToken.set(requestToken, {
+        bindingKey: requestedBindingKey,
+        droppedIds: droppedDuringRequest,
+      });
       foreignSettledPagingByMachineId.set(entry.machineId, { ...current, loading: true, loadingToken: requestToken });
       emitForeignSettledPagingChange();
       try {
-        const timeoutMs = entry.binding.kind === "remote"
-          ? machineReadTimeoutMs(entry.binding.targetId, "light")
+        const timeoutMs = requestedBinding.kind === "remote"
+          ? machineReadTimeoutMs(requestedBinding.targetId, "light")
           : MACHINE_READ_TIMEOUT_MS;
-        const raw = await withTimeout(
-          trackMachineCall(
-            entry.machineId,
-            listSessions(
-              {
-                limit: FOREIGN_SETTLED_SESSION_LIMIT,
-                settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
-                includeArchived: false,
-                excludeSettledSubagents: true,
-                settledOnly: true,
-                settledBefore: requestedCursor,
-              },
-              entry.binding,
-              { authoritative: true },
-            ),
-          ),
-          timeoutMs,
-          `session.list older settled on ${entry.machineName}`,
-        );
-        // Scope changes clear `foreignSettledPagingByMachineId`, so checking
-        // `latest.binding.key` and `latest.loadingToken` guards against stale
-        // scopes without discarding valid reads across 10s background refreshes.
-        const latest = foreignSettledPagingByMachineId.get(entry.machineId);
-        if (!latest || latest.binding.key !== requestedBindingKey || latest.loadingToken !== requestToken) return;
-        const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
-        const store = rootAppStoreApi.getState();
-        const existingSlice = store.crossMachineLanesByMachineId[entry.machineId];
-        const existingIds = new Set((existingSlice?.sessions ?? []).map((session) => session.id));
-        const newlyAdded = decoded.filter((session) => !existingIds.has(session.id));
-        let olderBucket = olderSettledForeignSessionsByBinding.get(entry.binding.key);
-        if (newlyAdded.length > 0) {
-          if (!olderBucket) {
-            olderBucket = new Map();
-            olderSettledForeignSessionsByBinding.set(entry.binding.key, olderBucket);
+        let activeEntry = foreignSettledPagingByMachineId.get(entry.machineId);
+        if (!activeEntry || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+
+        let runSettledFallback = false;
+        if (hasMoreWorkHistoryTrack(activeEntry)) {
+          const knownIds = new Set<string>();
+          const initialSlice = rootAppStoreApi.getState().crossMachineLanesByMachineId[entry.machineId];
+          if (initialSlice && (!initialSlice.binding || sameBindingKey(initialSlice.binding.key, requestedBindingKey))) {
+            for (const session of initialSlice.sessions) knownIds.add(session.id);
           }
-          for (const row of newlyAdded) {
-            olderBucket.set(row.id, row);
-            if (olderBucket.size > MAX_OLDER_SETTLED_SESSIONS_PER_BINDING) {
-              const oldestKey = olderBucket.keys().next().value;
-              if (oldestKey !== undefined) olderBucket.delete(oldestKey);
-            }
+          const existingOlder = olderSettledForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingOlder) {
+            for (const sessionId of existingOlder.keys()) knownIds.add(sessionId);
           }
-          if (existingSlice) {
-            store.mergeCrossMachineLanes({
-              machineId: entry.machineId,
-              machineName: existingSlice.machineName,
-              sessions: mergeSessionsByStartedAtDesc(existingSlice.sessions, newlyAdded),
-            });
+          const existingHydrated = hydratedForeignSessionsByBinding.get(requestedBindingKey);
+          if (existingHydrated) {
+            for (const sessionId of existingHydrated.keys()) knownIds.add(sessionId);
+          }
+          const existingPending = pendingForeignOptimisticSessionsByBinding.get(requestedBindingKey);
+          if (existingPending) {
+            for (const sessionId of existingPending.keys()) knownIds.add(sessionId);
+          }
+          const page = await readWorkHistoryPage({
+            before: activeEntry.workHistoryCursor,
+            knownIds,
+            read: async (args) => {
+              if (!isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) {
+                return [];
+              }
+              const raw = await withTimeout(
+                trackMachineCall(
+                  entry.machineId,
+                  listSessions(args, requestedBinding, { authoritative: true }),
+                ),
+                timeoutMs,
+                `session.list work history on ${requestedMachineName}`,
+              );
+              return decodeForeignSessions(raw);
+            },
+          });
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          if (!page.repeated) {
+            retainWorkHistoryOverlap(entry.machineId, requestedBinding, withoutDeleted(page.overlap), droppedDuringRequest);
+          }
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(page.rows), droppedDuringRequest);
+          const workHistoryExhausted = page.next == null;
+          const workHistoryCursor = page.next ?? latest.workHistoryCursor;
+          const settledExhausted = latest.exhausted || (workHistoryExhausted && !page.repeated);
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            workHistoryPaged: true,
+            workHistoryExhausted,
+            workHistoryCursor,
+            exhausted: settledExhausted,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          if (workHistoryExhausted && page.repeated && hasMoreSettledTrack(updated)) {
+            // An older host that supports `settledBefore` but ignores `workPage`
+            // repeated its head page; fall back immediately to settled-only
+            // paging so older settled rows remain reachable.
+            foreignSettledPagingByMachineId.set(entry.machineId, updated);
+            activeEntry = updated;
+            runSettledFallback = true;
+          } else {
+            foreignSettledPagingByMachineId.set(entry.machineId, { ...updated, loading: false });
+            return;
           }
         }
-        const pageOldestCursor = oldestSettledSessionCursor(decoded);
-        const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
-        const nextCursor = advanced ? pageOldestCursor : requestedCursor;
-        const reachedCap = (olderBucket?.size ?? 0) >= MAX_OLDER_SETTLED_SESSIONS_PER_BINDING;
-        const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT || reachedCap;
-        foreignSettledPagingByMachineId.set(entry.machineId, {
-          ...latest,
-          loading: false,
-          exhausted,
-          hasMore: !exhausted && nextCursor != null,
-          cursor: nextCursor,
-        });
+
+        if (runSettledFallback || hasMoreSettledTrack(activeEntry)) {
+          const requestedCursor = activeEntry.cursor;
+          if (!requestedCursor) return;
+          const raw = await withTimeout(
+            trackMachineCall(
+              entry.machineId,
+              listSessions(
+                {
+                  limit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  settledLimit: FOREIGN_SETTLED_SESSION_LIMIT,
+                  includeArchived: false,
+                  excludeSettledSubagents: true,
+                  settledOnly: true,
+                  settledBefore: requestedCursor,
+                },
+                requestedBinding,
+                { authoritative: true },
+              ),
+            ),
+            timeoutMs,
+            `session.list older settled on ${requestedMachineName}`,
+          );
+          const latest = foreignSettledPagingByMachineId.get(entry.machineId);
+          if (!latest || !isPagingRequestCurrent(entry.machineId, requestedBindingKey, requestToken)) return;
+          const decoded = decodeForeignSessions(raw).filter((session) => Boolean(session.settledAt));
+          mergeOlderForeignSessions(entry.machineId, requestedBinding, withoutDeleted(decoded), droppedDuringRequest);
+          const pageOldestCursor = oldestSettledSessionCursor(decoded);
+          const advanced = isSettledCursorStrictlyOlder(pageOldestCursor, requestedCursor);
+          const nextCursor = advanced ? pageOldestCursor : requestedCursor;
+          const exhausted = !advanced || decoded.length < FOREIGN_SETTLED_SESSION_LIMIT;
+          const updated: ForeignSettledPagingEntry = {
+            ...latest,
+            loading: false,
+            settledPaged: true,
+            exhausted,
+            cursor: nextCursor,
+            hasMore: false,
+          };
+          updated.hasMore = computeForeignPagingHasMore(updated);
+          foreignSettledPagingByMachineId.set(entry.machineId, updated);
+        }
       } catch {
         // Handled by finally: releases loading if this request still owns the slot.
       } finally {
+        inFlightForeignPagingDropsByToken.delete(requestToken);
         const latest = foreignSettledPagingByMachineId.get(entry.machineId);
         if (latest && latest.loading && latest.loadingToken === requestToken) {
           foreignSettledPagingByMachineId.set(entry.machineId, { ...latest, loading: false });
@@ -2648,7 +3076,8 @@ async function readMachine(
     // Cancellation: a scope change or a newer snapshot bumped the generation
     // while this read was in flight, so its answer is about a different world.
     if (generation !== runtime.generation) return;
-    const sessions = decodeForeignSessions(sessionsAnswer.result);
+    const listed = decodeForeignSessions(sessionsAnswer.result);
+    const sessions = withoutDeletesWaiting(targetId, listed);
     if (sessionsAnswer.full) {
       sessionFeeds.noteFullSessionList(machineId, targetId, previousSessions, sessions);
     }
@@ -2679,6 +3108,7 @@ async function readMachine(
       || (connForKey ? cloudConnectionMachineKey(connForKey.target.id) : null)
       || savedChatsMachineKey(machineId)
       || null;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[machineId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId,
       machineName,
@@ -2698,13 +3128,16 @@ async function readMachine(
       ...(prResult ? { prs: prResult } : {}),
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
         isFullFirstPage: sessionsAnswer.full,
+        previousSessions: sessionsAnswer.full ? latestSliceSessions : undefined,
+        machineId,
       }),
       error: null,
     });
     // Only a full page can say a launched chat is absent from it, and paging
     // availability must publish AFTER the online slice commits to the store.
     if (sessionsAnswer.full) {
-      noteForeignSessionPage(machineId, sessions, binding, machineName);
+      // The page as it was read: one hidden delete must not make a full page look like the last one.
+      noteForeignSessionPage(machineId, listed, binding, machineName);
       noteChatLaunchSourceRead(chatLaunchBindingKey(binding), readStartedAtMs, new Set(sessions.map((session) => session.id)));
     }
   } catch (error) {
@@ -2839,6 +3272,7 @@ async function readThisMachine(
     // off-cadence catch-up, so a slow PR read never holds back lanes and chats.
     const prs = duePrs ?? (lanes && !lanesDue ? await readPrs() : null);
     if (generation !== runtime.generation) return;
+    const latestSliceSessions = rootAppStoreApi.getState().crossMachineLanesByMachineId[slotId]?.sessions;
     store.mergeCrossMachineLanes({
       machineId: slotId,
       machineName: THIS_MACHINE_NAME,
@@ -2850,6 +3284,8 @@ async function readThisMachine(
       ...(prs ? { prs } : {}),
       sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
         isFullFirstPage: true,
+        previousSessions: latestSliceSessions,
+        machineId: slotId,
       }),
       error: null,
     });
@@ -2988,19 +3424,19 @@ function bindingForUnionSlot(slotId: string, targets: readonly UnionReadTarget[]
 }
 
 /** The normal read of one union slot (its session page, its lanes when due), whichever kind of slot it is. */
-function readUnionSlot(slotId: string, generation: number): void {
+async function readUnionSlot(slotId: string, generation: number): Promise<void> {
   const target = resolveReadTargets().find((candidate) => candidate.slotId === slotId);
   if (target) {
-    void readUnionTarget(target, generation, "identity", "full");
+    await readUnionTarget(target, generation, "identity", "full");
     return;
   }
   const binding = bindingForUnionSlot(slotId);
-  if (binding?.kind === "local") void readThisMachine(binding, generation, "identity", slotId);
+  if (binding?.kind === "local") await readThisMachine(binding, generation, "identity", slotId);
 }
 
 /** The copies whose event feeds the union holds: every slot it reads, but the tab's own copy (`retargetTabFeed`). */
-function wantedSessionFeeds(targets: readonly UnionReadTarget[]): Map<string, { slotId: string; binding: OpenProjectBinding }> {
-  const wanted = new Map<string, { slotId: string; binding: OpenProjectBinding }>();
+function wantedSessionFeeds(targets: readonly UnionReadTarget[]): BindingKeyMap<{ slotId: string; binding: OpenProjectBinding }> {
+  const wanted = new BindingKeyMap<{ slotId: string; binding: OpenProjectBinding }>();
   if (runtime.refCount === 0) return wanted;
   for (const target of targets) {
     const binding = bindingForUnionTarget(target);
@@ -3110,11 +3546,11 @@ function thisMachineMainBinding(): Extract<OpenProjectBinding, { kind: "local" }
  * tab's repository, is refused on every read. That answer is not a machine
  * failure: the folder leaves the union quietly, until the scope changes.
  */
-const refusedLocalCopyKeys = new Set<string>();
+const refusedLocalCopyKeys = new BindingKeyMap<true>();
 
 function refuseLocalCopy(binding: Extract<OpenProjectBinding, { kind: "local" }>, slotId: string): void {
   if (refusedLocalCopyKeys.has(binding.key)) return;
-  refusedLocalCopyKeys.add(binding.key);
+  refusedLocalCopyKeys.set(binding.key, true);
   forwardSignalToSentry("work.local_copy_refused", { slot: slotId === THIS_MACHINE_ID ? "this_machine" : "other_checkout" });
   sessionFeeds.syncSessionFeeds(wantedSessionFeeds(resolveReadTargets()));
   rootAppStoreApi.getState().dropCrossMachineLanes([slotId]);
@@ -3129,11 +3565,8 @@ function refuseLocalCopy(binding: Extract<OpenProjectBinding, { kind: "local" }>
 export function unionSlotIdForBinding(binding: OpenProjectBinding | null | undefined): string {
   const machineId = machineIdForBinding(binding);
   if (!binding) return machineId;
-  const live = rootAppStoreApi.getState().crossMachineLanesByMachineId ?? {};
-  for (const entry of Object.values(live)) {
-    if (entry.binding?.key === binding.key) return entry.machineId;
-  }
-  return retainedEntryForPin(binding)?.machineId ?? machineId;
+  const live = machineEntryForBinding(rootAppStoreApi.getState(), binding);
+  return live?.machineId ?? retainedEntryForPin(binding)?.machineId ?? machineId;
 }
 
 /**
@@ -3421,6 +3854,53 @@ function applyReachability(): void {
   }
   const localSlotIds = new Set(thisMachineOtherCheckouts().map(({ slotId }) => slotId));
   for (const slotId of localSlotIds) reachable.push(slotId);
+  const boundTargetId = runtime.scope.boundTargetId;
+  let readSavedChats = false;
+  if (boundTargetId) {
+    const bound = connectivity.get(boundTargetId);
+    // Paired here again: that record is about the connection before.
+    if (bound && runtime.dropsByMachineId.get(boundTargetId)?.unlisted) runtime.dropsByMachineId.delete(boundTargetId);
+    // Not connected, or a snapshot does not list it any more.
+    const boundLost = bound ? bound.state !== "connected" : connectionSnapshotSeen;
+    // Its relay can outlast it, and a read made meanwhile leaves its chats to that connection.
+    const deleted = isDeletedCloudTarget(boundTargetId);
+    if (bound?.state === "connected" && bound.reconnectingSinceMs != null && !restingCloud.machineIds.has(boundTargetId)) {
+      const known = runtime.dropsByMachineId.get(boundTargetId);
+      const drop = known && known.droppedAtMs >= bound.reconnectingSinceMs
+        ? known
+        : { droppedAtMs: bound.reconnectingSinceMs, sawAttempt: true, attemptFailed: false };
+      runtime.dropsByMachineId.set(boundTargetId, drop);
+    } else if (bound?.state === "connected" && bound.reconnectingSinceMs == null && !asleepOnItsConnection(boundTargetId)) {
+      runtime.dropsByMachineId.delete(boundTargetId);
+      restingCloud.machineIds.delete(boundTargetId);
+    } else if (
+      boundLost
+      && !store.crossMachineLanesByMachineId[boundTargetId]
+      && !runtime.dropsByMachineId.has(boundTargetId)
+    ) {
+      // With no rows here, the pass below records no drop for it: without this
+      // one the account is never asked whether it went to sleep.
+      runtime.dropsByMachineId.set(boundTargetId, { droppedAtMs: nowMs, sawAttempt: false, attemptFailed: false });
+    }
+    // Its saved chats take over when the floor ends, as another machine's rows
+    // dim: the account may never call it asleep (deleted, failed, or no answer).
+    const drop = runtime.dropsByMachineId.get(boundTargetId);
+    if (drop && !bound && boundLost) drop.unlisted = true;
+    if (
+      drop && !drop.savedChatsRead
+      && boundLost
+      && !store.crossMachineLanesByMachineId[boundTargetId]
+      && (deleted || isCloudConnectionTarget(boundTargetId))
+    ) {
+      // No blip to wait out: the person disconnected it, it is not paired here any more, or it was deleted.
+      const readAtMs = !bound || bound.userDisconnected || deleted ? nowMs : drop.droppedAtMs + UNREACHABLE_FLOOR_MS;
+      if (nowMs < readAtMs) noteDeadline(readAtMs);
+      else {
+        drop.savedChatsRead = true;
+        readSavedChats = true;
+      }
+    }
+  }
   const scopedMachineIds = new Set([
     ...Object.keys(store.crossMachineLanesByMachineId),
     ...(store.crossMachineLaneIntendedMachineIds ?? []),
@@ -3441,8 +3921,24 @@ function applyReachability(): void {
     if (otherSlotIds.has(machineId)) continue;
     const machine = connectivity.get(slotMachineId);
     if (slotMachineId === machineId && machine?.eligible) continue;
+    // The active remote tab's own computer is not a foreign union slice while
+    // awake: drop any resting slice saved-chats placed here while it slept so
+    // live RPCs take over again immediately on wake. Keep `computerGone` slices
+    // intact even if a stale relay still briefly reads connected.
+    if (
+      machineId === runtime.scope.boundTargetId
+      && entry?.computerGone !== true
+      && machine?.state === "connected"
+      && machine.reconnectingSinceMs == null
+      && !asleepOnItsConnection(machineId)
+    ) {
+      forgotten.push(machineId);
+      continue;
+    }
 
     if (!machine) {
+      // Its saved chats list with no connection from here on, once they are read again.
+      if (entry && (isCloudConnectionTarget(slotMachineId) || isDeletedCloudTarget(slotMachineId))) readSavedChats = true;
       forgotten.push(machineId);
       continue;
     }
@@ -3521,8 +4017,12 @@ function applyReachability(): void {
       runtime.unresolvedLaneIdsByMachineId.delete(machineId);
       runtime.legacySessionPageMachineIds.delete(machineId);
       const pagingEntry = foreignSettledPagingByMachineId.get(machineId);
+      const forgottenBindingKey = pagingEntry?.binding.key
+        ?? store.crossMachineLanesByMachineId[machineId]?.binding?.key;
+      if (forgottenBindingKey) {
+        olderSettledForeignSessionsByBinding.delete(forgottenBindingKey);
+      }
       if (pagingEntry) {
-        olderSettledForeignSessionsByBinding.delete(pagingEntry.binding.key);
         foreignSettledPagingByMachineId.delete(machineId);
       }
     }
@@ -3552,8 +4052,9 @@ function applyReachability(): void {
   // A machine whose rows just dimmed may be an ADE Cloud computer that fell
   // asleep: its saved chats take over its rows now, not at the next snapshot
   // (ADE Web's relay can keep the connection up, so none may come).
-  if (dimmed && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+  if ((dimmed || readSavedChats) && connectionSnapshotSeen) scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
 
+  publishCloudConnectionStates();
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -3902,6 +4403,17 @@ function cloudReadsWanted(lifecycle: number): boolean {
 }
 
 /**
+ * The account just named a computer asleep: its saved chats take over now.
+ * `applyReachability` asks for them when rows dim, but the open tab's own
+ * computer has no rows here, and its relay can stay connected, so no snapshot
+ * may come. Without this read its chat stays "working" and a send goes to a
+ * connection that no longer answers.
+ */
+function readSavedChatsOfComputersNowAsleep(): void {
+  scheduleCloudSavedChatsRefresh(savedChatsContext, { force: true });
+}
+
+/**
  * Asks the account whether a dropped ADE Cloud computer went to sleep: one read
  * of the account's computers, again every few seconds while the floor runs (the
  * provider can name the box asleep a little after its brain stopped). The same
@@ -3912,20 +4424,28 @@ function probeRestingCloudComputers(): void {
   const lifecycle = runtime.lifecycle;
   const listMachines = window.ade?.cloud?.listMachines;
   if (!cloudReadsWanted(lifecycle) || !isAdeAvailable(listMachines)) return;
-  if (droppedCloudConnections(Date.now()).length === 0 && asleepConnectedCloudConnections().length === 0) return;
+  const dropped = droppedCloudConnections(Date.now());
+  if (dropped.length === 0 && asleepConnectedCloudConnections().length === 0) return;
+  // A computer can wake and drop again while the read runs: the answer is about
+  // the drop it was asked for, never a later one.
+  const askedDrops = new Map(dropped.map((connection) => [connection.target.id, runtime.dropsByMachineId.get(connection.target.id)]));
   restingCloud.probing = true;
   void listMachines().then(
     (result) => {
       if (result?.state !== "ok" || lifecycle !== runtime.lifecycle) return;
       let changed = false;
+      let fellAsleep = false;
       for (const connection of droppedCloudConnections(Date.now())) {
+        const targetId = connection.target.id;
+        if (askedDrops.get(targetId) !== runtime.dropsByMachineId.get(targetId)) continue;
         const box = cloudBoxForMachine(result.machines, {
           machineKey: cloudKeyOfConnection(connection),
           hostname: connection.target.hostname,
         });
         if (!box || !cloudMachineResting(box.state)) continue;
-        restingCloud.machineIds.set(connection.target.id, null);
+        restingCloud.machineIds.set(targetId, null);
         changed = true;
+        fellAsleep = true;
       }
       for (const connection of asleepConnectedCloudConnections()) {
         const box = cloudBoxForMachine(result.machines, {
@@ -3938,6 +4458,7 @@ function probeRestingCloudComputers(): void {
       }
       if (changed) {
         applyReachability();
+        if (fellAsleep) readSavedChatsOfComputersNowAsleep();
         scheduleRefresh("status");
         // A computer that now rests is watched for a wake from another device.
         syncCloudTurnWatch();
@@ -3946,6 +4467,12 @@ function probeRestingCloudComputers(): void {
     () => undefined,
   ).finally(() => {
     restingCloud.probing = false;
+    // A detach+reattach bumped `lifecycle` while this probe was in flight, so
+    // the new lifecycle's `probeRestingCloudComputers()` bailed on `probing`.
+    if (lifecycle !== runtime.lifecycle) {
+      if (runtime.refCount > 0 && isDocumentVisible()) probeRestingCloudComputers();
+      return;
+    }
     // The last reader left or the window hid: the next attach or show asks again.
     if (!cloudReadsWanted(lifecycle)) return;
     if (droppedCloudConnections(Date.now()).length === 0 && asleepConnectedCloudConnections().length === 0) return;
@@ -4048,7 +4575,10 @@ function readCloudTurnComputers(): void {
         restingCloud.machineIds.set(connection.target.id, mark);
         changed = true;
       }
-      if (changed) applyReachability();
+      if (changed) {
+        applyReachability();
+        readSavedChatsOfComputersNowAsleep();
+      }
       // Woken elsewhere: connect now, in the background (a background connect
       // never wakes a computer). The rows and the chat read the computer as
       // asleep until that connection lands; it ends the rest (`applySnapshot`).
@@ -4093,8 +4623,21 @@ function connectWokenCloudComputer(targetId: string, machineKey: string): void {
     .finally(() => backgroundWakeConnects.delete(targetId));
 }
 
+/** Publishes live connection states and the computers the account named asleep, for `machineOnline` and the comment rule. */
+function publishCloudConnectionStates(): void {
+  const asleepCloudIds = new Set<string>();
+  for (const connection of runtime.connections) {
+    const id = connection.target.id;
+    const linkDown = connection.state !== "connected" || typeof connection.reconnectingSinceMs === "number";
+    if (asleepOnItsConnection(id) || (linkDown && restingCloud.machineIds.has(id))) {
+      asleepCloudIds.add(id);
+    }
+  }
+  noteCloudConnectionStates(runtime.connections, asleepCloudIds, connectionSnapshotSeen);
+}
+
 /** Forgets every per-machine record. Used by teardown and by scope changes. */
-function resetMachineTracking(): void {
+function resetMachineTracking(options: { preserveSessionHistory?: boolean; preserveRestingCloud?: boolean } = {}): void {
   if (runtime.graceTimer) {
     clearTimeout(runtime.graceTimer);
     runtime.graceTimer = null;
@@ -4108,7 +4651,22 @@ function resetMachineTracking(): void {
     restingCloud.turnWatchTimer = null;
   }
   restingCloud.restWatch = null;
-  restingCloud.machineIds.clear();
+  if (options.preserveRestingCloud) {
+    // Cloud sleep state is machine-global, not per-repo: keep marks that still
+    // match the current connection snapshot across tab switches.
+    for (const [id, mark] of [...restingCloud.machineIds]) {
+      const connection = runtime.connections.find((candidate) => candidate.target.id === id);
+      const stillMatches = connection != null && (
+        mark != null
+          ? connection.state === "connected" && String(connection.connectedAt ?? "") === mark
+          : connection.state !== "connected" || typeof connection.reconnectingSinceMs === "number"
+      );
+      if (!stillMatches) restingCloud.machineIds.delete(id);
+    }
+  } else {
+    restingCloud.machineIds.clear();
+  }
+  publishCloudConnectionStates();
   wokenConnectRetries.clear();
   unpairedCloudConnectGen += 1;
   clearUnpairedCloudConnectTimer();
@@ -4119,9 +4677,27 @@ function resetMachineTracking(): void {
   runtime.laneStatusReadAtMsByMachineId.clear();
   runtime.unresolvedLaneIdsByMachineId.clear();
   runtime.legacySessionPageMachineIds.clear();
-  hydratedForeignSessionsByBinding.clear();
-  clearForeignSettledPagingState();
+  if (!options.preserveSessionHistory) {
+    hydratedForeignSessionsByBinding.clear();
+    clearForeignSettledPagingState();
+  }
   runtime.connectionsReadSignature = null;
+}
+
+/** Whether two sync scopes refer to the same repository (e.g. a rebind across machines). */
+function isSameRepoScope(prev: CrossMachineLaneScope, next: CrossMachineLaneScope): boolean {
+  if (prev.scopeKey == null || next.scopeKey == null) return false;
+  if (prev.scopeKey === next.scopeKey) return true;
+  const prevAccountProjectId = prev.repoAccountProjectId?.trim() || null;
+  const nextAccountProjectId = next.repoAccountProjectId?.trim() || null;
+  if (prevAccountProjectId && nextAccountProjectId) return prevAccountProjectId === nextAccountProjectId;
+  const prevOrigin = prev.repoOriginUrl ?? resolveBoundRepoOriginUrl(prev);
+  const nextOrigin = next.repoOriginUrl ?? resolveBoundRepoOriginUrl(next);
+  const prevRepoKey = prevOrigin ? cachedGitRemoteIdentity(prevOrigin) : null;
+  const nextRepoKey = nextOrigin ? cachedGitRemoteIdentity(nextOrigin) : null;
+  if (prevRepoKey && nextRepoKey && prevRepoKey === nextRepoKey) return true;
+  if (prevOrigin && nextOrigin && sameRepositoryNow(prevOrigin, nextOrigin)) return true;
+  return false;
 }
 
 /**
@@ -4150,22 +4726,34 @@ function savedChatsContext(): SavedChatsContext {
   const projectIdOf = () => runtime.scope.boundProjectId;
   const projectKey = projectKeyOf();
   const machineKey = projectKey ? null : machineKeyOf();
-  const projectId = projectKey ? null : projectIdOf();
+  const projectId = projectIdOf();
+  const account = accountReadStamp();
   return {
-    connections: runtime.connections,
+    get connections() {
+      return runtime.connections;
+    },
     projectKey,
     machineKey,
     projectId,
+    // Before the first snapshot of an attach the connections are old ones.
     isActive: () => runtime.refCount > 0
+      && connectionSnapshotSeen
       && isDocumentVisible()
+      && isAccountReadCurrent(account)
       && projectKeyOf() === projectKey
-      && (projectKey != null || (machineKeyOf() === machineKey && projectIdOf() === projectId)),
+      && projectIdOf() === projectId
+      && (projectKey != null || machineKeyOf() === machineKey),
   };
 }
 
 let connectionSnapshotSeen = false;
+/** The keys of the cloud computers that the last snapshot named as paired. ADE Web lists a connection first and its key in a later snapshot. */
+let pairedCloudKeys: readonly string[] = [];
 
 function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
+  // Before the first snapshot of this attach the connections are old ones: a
+  // computer paired again in between is a new one here too.
+  const pairedBefore = connectionSnapshotSeen ? pairedCloudKeys : [];
   runtime.connections = Array.isArray(snapshot?.connections) ? snapshot.connections : [];
   connectionSnapshotSeen = true;
   // A computer named asleep on a live connection that then dropped rests as a
@@ -4184,8 +4772,14 @@ function applySnapshot(snapshot: RemoteRuntimeConnectionSnapshot): void {
   // there, and its rows should not wait out the floor.
   probeRestingCloudComputers();
   syncCloudTurnWatch();
-  // A machine going to sleep is when its saved chats start to matter.
-  scheduleCloudSavedChatsRefresh(savedChatsContext);
+  // A machine going to sleep is when its saved chats start to matter. One that
+  // is paired here again still lists them with no connection until a read moves them.
+  const listedMachineIds = Object.keys(rootAppStoreApi.getState().crossMachineLanesByMachineId);
+  pairedCloudKeys = runtime.connections.flatMap((connection) => cloudKeyOfConnection(connection) ?? []);
+  const pairedAgain = pairedCloudKeys.some((key) =>
+    !pairedBefore.some((before) => sameMachineKey(before, key))
+    && listedMachineIds.some((machineId) => sameMachineKey(savedChatsMachineKey(machineId), key)));
+  scheduleCloudSavedChatsRefresh(savedChatsContext, { force: pairedAgain });
   connectUnpairedRunningCloudLanes();
   // A machine that just appeared has no rows at all, so its first read has to be
   // the full one or it renders statusless until the cadence comes round. A
@@ -4237,6 +4831,7 @@ function attach(): void {
     if (state.crossMachineLanesByMachineId === lastSlices) return;
     lastSlices = state.crossMachineLanesByMachineId;
     syncCloudTurnWatch();
+    emitForeignSettledPagingChange();
     // What a project switch back, or the next launch, shows before these machines answer.
     rememberUnionSlices();
   }));
@@ -4247,6 +4842,8 @@ function attach(): void {
       probeRestingCloudComputers();
       connectUnpairedRunningCloudLanes();
       scheduleRefresh("status");
+      // The open tab's own computer can have gone to sleep while nobody asked.
+      scheduleCloudSavedChatsRefresh(savedChatsContext);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     runtime.disposers.push(() => {
@@ -4319,6 +4916,7 @@ function retargetTabFeed(): void {
 
 function detach(): void {
   connectionSnapshotSeen = false;
+  dropWaitingCloudSavedChatsRead();
   runtime.tabFeed?.dispose();
   runtime.tabFeed = null;
   sessionFeeds.disposeSessionFeeds();
@@ -4335,7 +4933,7 @@ function detach(): void {
     clearTimeout(runtime.refreshTimer);
     runtime.refreshTimer = null;
   }
-  resetMachineTracking();
+  resetMachineTracking({ preserveSessionHistory: true, preserveRestingCloud: true });
   runtime.refreshQueued = false;
   runtime.refreshQueuedStatus = false;
   runtime.refreshInFlight = false;
@@ -4376,6 +4974,114 @@ export function requestCrossMachineLanesForMachine(machineId: string): void {
   if (!trimmed || runtime.refCount === 0) return;
   forgetLaneReads(trimmed);
   scheduleRefresh("status");
+}
+
+const MAX_DIRECT_SESSION_METADATA_REFRESH = 6;
+
+/**
+ * Lightweight session-only refresh for one foreign machine binding after a
+ * session metadata write (such as changing or dissolving a workstream group).
+ * Unlike {@link requestCrossMachineLanesForMachine}, this never clears lane
+ * status clocks or queues a full multi-machine `lanes.list({ includeStatus: true })`
+ * + `pr.listAll` refresh behind the background poll.
+ */
+export function refreshCrossMachineSessionsForBinding(
+  binding: OpenProjectBinding,
+  sessionIds?: readonly string[],
+): void {
+  // A DAEX Cloud computer at rest has nothing to read: the account took the change, and its rows show it already.
+  if (cloudMachineKeyAtRest(binding)) return;
+  const store = rootAppStoreApi.getState();
+  const existing = machineEntryForBinding(store, binding);
+  if (!existing) return;
+  const generation = runtime.generation;
+  const uniqueIds = sessionIds
+    ? Array.from(new Set(sessionIds.map((id) => id.trim()).filter((id) => id.length > 0)))
+    : [];
+  const timeoutMs = binding.kind === "remote" ? machineReadTimeoutMs(binding.targetId) : MACHINE_READ_TIMEOUT_MS;
+
+  if (
+    uniqueIds.length > 0
+    && uniqueIds.length <= MAX_DIRECT_SESSION_METADATA_REFRESH
+    && isAdeAvailable(window.ade?.sessions?.get)
+  ) {
+    const getSession = window.ade.sessions.get;
+    void Promise.all(
+      uniqueIds.map((id) =>
+        withTimeout(getSession(id, binding, { authoritative: true }), timeoutMs, "sessions.get")
+          .then((row) => ({ id, row, ok: true as const }))
+          .catch(() => ({ id, row: null, ok: false as const })),
+      ),
+    ).then((results) => {
+      if (generation !== runtime.generation) return;
+      const latestStore = rootAppStoreApi.getState();
+      const latestEntry = latestStore.crossMachineLanesByMachineId[existing.machineId];
+      if (!latestEntry || (latestEntry.binding && !sameBindingKey(latestEntry.binding.key, binding.key))) return;
+      const byId = new Map<string, TerminalSessionSummary | null>();
+      for (const item of results) {
+        if (!item.ok) continue;
+        const hidden = item.row && isHiddenFromWork(item.row) && isChatToolType(item.row.toolType);
+        byId.set(item.id, item.row && !item.row.archivedAt && !hidden ? item.row : null);
+      }
+      if (byId.size === 0) return;
+      const hydrated = hydratedForeignSessionsByBinding.get(binding.key);
+      const older = olderSettledForeignSessionsByBinding.get(binding.key);
+      let changed = false;
+      const nextRaw: TerminalSessionSummary[] = [];
+      for (const session of latestEntry.sessions) {
+        if (!byId.has(session.id)) {
+          nextRaw.push(session);
+          continue;
+        }
+        const fresh = byId.get(session.id) ?? null;
+        if (!fresh) {
+          hydrated?.delete(session.id);
+          older?.delete(session.id);
+          changed = true;
+          continue;
+        }
+        if (hydrated?.has(fresh.id)) hydrated.set(fresh.id, fresh);
+        if (older?.has(fresh.id)) older.set(fresh.id, fresh);
+        nextRaw.push(fresh);
+        changed = true;
+      }
+      if (!changed) return;
+      latestStore.mergeCrossMachineLanes({
+        machineId: latestEntry.machineId,
+        machineName: latestEntry.machineName,
+        sessions: reconcileCrossMachineOptimisticSessions(binding, nextRaw),
+      });
+    });
+    return;
+  }
+
+  if (!isAdeAvailable(window.ade?.sessions?.list)) return;
+  const listSessions = window.ade.sessions.list;
+  void withTimeout(
+    listSessions(foreignSessionListArgs(existing.machineId), binding, { authoritative: true }),
+    timeoutMs,
+    "sessions.list",
+  ).then((raw) => {
+    if (generation !== runtime.generation) return;
+    const latestStore = rootAppStoreApi.getState();
+    const latestEntry = latestStore.crossMachineLanesByMachineId[existing.machineId];
+    if (!latestEntry || (latestEntry.binding && !sameBindingKey(latestEntry.binding.key, binding.key))) return;
+    const listed = decodeForeignSessions(raw);
+    const sessions = binding.kind === "remote"
+      ? withoutDeletesWaiting(binding.targetId, listed)
+      : listed;
+    latestStore.mergeCrossMachineLanes({
+      machineId: latestEntry.machineId,
+      machineName: latestEntry.machineName,
+      sessions: reconcileCrossMachineOptimisticSessions(binding, sessions, Date.now(), {
+        isFullFirstPage: true,
+        previousSessions: latestEntry.sessions,
+        machineId: latestEntry.machineId,
+      }),
+    });
+  }).catch(() => {
+    // Periodic sync retains optimistic rows and reconciles on the next tick.
+  });
 }
 
 /**
@@ -4438,11 +5144,42 @@ export async function confirmForeignLaneDeleted(machineId: string, laneId: strin
   }
 }
 
+/** Everyone who uses the union now, oldest first. `front`: a page over the project tabs, with a repository of its own. */
+let scopeHolders: readonly { scope: CrossMachineLaneScope; front: boolean }[] = [];
+
+function frontScopeHolder(): (typeof scopeHolders)[number] | null {
+  return scopeHolders.filter((holder) => holder.front).at(-1) ?? null;
+}
+
 /**
  * Starts (or joins) the union sync for a repo scope. Ref-counted: many mounted
- * consumers share ONE set of subscriptions and one fetch path.
+ * consumers share ONE set of subscriptions and one fetch path, on the scope of
+ * the newest. A `front` consumer keeps its scope until it stops: the shell
+ * reads for the project tab behind it all the time, and starts at any moment.
  */
-export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => void {
+export function startCrossMachineLaneSync(ownScope: CrossMachineLaneScope, options: { front?: boolean } = {}): () => void {
+  const holder = { scope: ownScope, front: options.front === true };
+  scopeHolders = [...scopeHolders, holder];
+  joinScope(frontScopeHolder()?.scope ?? ownScope);
+  return () => {
+    if (!scopeHolders.includes(holder)) return;
+    scopeHolders = scopeHolders.filter((entry) => entry !== holder);
+    runtime.refCount = scopeHolders.length;
+    if (runtime.refCount === 0) {
+      detach();
+      return;
+    }
+    if (!holder.front) return;
+    // After this commit: an effect that only restarts, or the tab that comes in front, starts its own first.
+    queueMicrotask(() => {
+      const next = frontScopeHolder() ?? scopeHolders.at(-1);
+      if (next && !sameScope(runtime.scope, next.scope)) joinScope(next.scope);
+    });
+  };
+}
+
+/** Points the shared runtime at a scope, for everyone in `scopeHolders`. */
+function joinScope(scope: CrossMachineLaneScope): void {
   const scopeChanged = !sameScope(runtime.scope, scope);
   if (scopeChanged) {
     const preserveExistingIntent = runtime.scope.scopeKey === scope.scopeKey;
@@ -4458,7 +5195,8 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // The new scope does wipe every machine slice, though, so a deadline carried
     // over from the old one could hide a machine with no grace at all the moment
     // it reappears here.
-    resetMachineTracking();
+    const preserveSessionHistory = isSameRepoScope(runtime.scope, scope);
+    resetMachineTracking({ preserveSessionHistory, preserveRestingCloud: true });
     keptReadClocks = null;
     resetSliceFreshness();
     refusedLocalCopyKeys.clear();
@@ -4468,15 +5206,21 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
     // Every kept slice comes in offline; `applyReachability` decides from the
     // live snapshot which machines are reachable.
     seedKeptSlices(scope, resolveRefillIntendedMachineIds(resolveReadTargets(), preserveExistingIntent));
+    emitForeignSettledPagingChange();
     takeSavedSeedPending();
   }
   runtime.scope = scope;
-  runtime.refCount += 1;
-  if (runtime.refCount === 1) attach();
+  const first = runtime.refCount === 0;
+  runtime.refCount = scopeHolders.length;
+  if (first) attach();
   else if (scopeChanged) retargetTabFeed();
   // The saved copy came back while the union was detached on this same scope.
   if (!scopeChanged && takeSavedSeedPending()) seedKeptSlices(scope, undefined, { savedOnly: true });
-  if (scopeChanged || runtime.refCount === 1) {
+  if (scopeChanged || first) {
+    if (restingCloud.machineIds.size > 0) {
+      probeRestingCloudComputers();
+      syncCloudTurnWatch();
+    }
     scheduleRefresh("status");
     // Before a first connection snapshot every saved computer would look deleted.
     if (connectionSnapshotSeen) {
@@ -4484,15 +5228,12 @@ export function startCrossMachineLaneSync(scope: CrossMachineLaneScope): () => v
       connectUnpairedRunningCloudLanes();
     }
   }
-  return () => {
-    runtime.refCount = Math.max(0, runtime.refCount - 1);
-    if (runtime.refCount === 0) detach();
-  };
 }
 
 /** Test seam — the sync engine is a module singleton. */
 export function resetCrossMachineLaneSyncForTest(): void {
   detach();
+  restingCloud.machineIds.clear();
   unpairedCloudConnectGen += 1;
   clearUnpairedCloudConnectTimer();
   backgroundUnpairedCloudConnects.clear();
@@ -4501,12 +5242,16 @@ export function resetCrossMachineLaneSyncForTest(): void {
   keptReadClocks = null;
   resetSliceFreshness();
   runtime.refCount = 0;
+  scopeHolders = [];
   forgetKeptSlices();
   runtime.connections = [];
+  noteCloudConnectionStates(null);
   pendingForeignOptimisticSessionsByBinding.clear();
   hydratedForeignSessionsByBinding.clear();
+  inFlightForeignPagingDropsByToken.clear();
   clearForeignSettledPagingState();
   pendingForeignPinsByBinding.clear();
+  pendingForeignWorkGroupsByBinding.clear();
   clearRetainedSlots();
   projectListReadAtMs.clear();
   refusedLocalCopyKeys.clear();
@@ -4520,18 +5265,47 @@ export function resetCrossMachineLaneSyncForTest(): void {
     thisMachineBinding: null,
   };
   resetCrossMachineBranchStateCacheForTest();
+  resetThisComputerCatalogForTest();
 }
 
 // ── React entry point ───────────────────────────────────────────────────────
+
+/** What the active tab's repository is, and this computer's checkouts of it. */
+type RepoIdentity = {
+  scopeKey: string | null;
+  originUrl: string | null;
+  /** The bound remote checkout's account project id. Local recents do not carry one yet. */
+  accountProjectId?: string | null;
+  thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
+  thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
+};
+
+/**
+ * This computer's folder catalog, held by what decides a checkout: a folder
+ * opened again (a new `lastOpenedAt`) keeps the same list, so it does not
+ * restart the identity read.
+ */
+function useCheckoutCatalog(active: boolean): readonly RecentProjectSummary[] {
+  const catalog = useLiveThisComputerCatalog(active);
+  const held = useRef<{ key: string; folders: readonly RecentProjectSummary[] }>({ key: "[]", folders: [] });
+  return useMemo(() => {
+    const key = JSON.stringify(catalog.map((folder) => [
+      folder.rootPath, folder.displayName, folder.gitOriginUrl ?? null, folder.exists, folder.folderState ?? null, folder.isMain === true, folder.worktreeOf != null,
+    ]));
+    if (held.current.key !== key) held.current = { key, folders: catalog };
+    return held.current.folders;
+  }, [catalog]);
+}
 
 /**
  * Joins the shared, ref-counted union sync for the active project tab's repo,
  * without deriving any rows. Every surface that shows other machines' lanes
  * (Work, Lanes, Files) mounts this while visible; the runtime below keeps ONE
  * set of subscriptions and one bounded refresh across all of them, so a second
- * consumer adds no reads.
+ * consumer adds no reads. `front`: the surface covers the project tabs and has a
+ * repository of its own, so no surface of a tab behind it may take the sync.
  */
-export function useCrossMachineLaneSync(active = true): void {
+export function useCrossMachineLaneSync(active = true, front = false): void {
   const projectBinding = useAppStore((state) => state.projectBinding);
   const tabBinding = useStableBinding(projectBinding);
   // Read by the identity effect below, which restarts only on the binding's ids.
@@ -4544,14 +5318,7 @@ export function useCrossMachineLaneSync(active = true): void {
   const scopeKey = useAppStore((state) => selectActiveProjectStateKey(state));
   const projectRoot = useAppStore((state) => state.project?.rootPath ?? null);
   const projectDisplayName = useAppStore((state) => state.project?.displayName ?? null);
-  const [localRepoIdentity, setLocalRepoIdentity] = useState<{
-    scopeKey: string | null;
-    originUrl: string | null;
-    /** The bound remote checkout's account project id. Local recents do not carry one yet. */
-    accountProjectId?: string | null;
-    thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
-    thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
-  } | null>(null);
+  const [localRepoIdentity, setLocalRepoIdentity] = useState<RepoIdentity | null>(null);
 
   const repoDisplayName = projectBinding?.displayName ?? projectDisplayName;
   const boundTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
@@ -4582,14 +5349,18 @@ export function useCrossMachineLaneSync(active = true): void {
   );
   const thisMachineAccountCopies = useMemo(
     () => new Map<string, ReadonlySet<string>>(
-      (JSON.parse(thisMachineAccountCopiesKey) as Array<[string, string[]]>).map(([id, roots]) => [id, new Set(roots)]),
+      (JSON.parse(thisMachineAccountCopiesKey) as Array<[string, string[]]>).map(([id, roots]) => [id, new Set(roots.map(localPathKey))]),
     ),
     [thisMachineAccountCopiesKey],
   );
+  // Every folder this computer's brain registers. It can arrive after this
+  // mounts (Work restored before the brain connected), and the identity effect
+  // below runs again then.
+  const catalogFolders = useCheckoutCatalog(Boolean(projectRoot));
   const listedAccountProjectId = useMemo(() => {
     if (!isLocalTab || !thisMachineKey || !projectRoot || accountProjectList.state !== "ready") return null;
     return accountProjectList.projects.find((project) =>
-      project.copies.some((copy) => copy.machineKey === thisMachineKey && copy.rootPath === projectRoot))?.id ?? null;
+      project.copies.some((copy) => copy.machineKey === thisMachineKey && sameLocalPath(copy.rootPath, projectRoot)))?.id ?? null;
   }, [accountProjectList, isLocalTab, projectRoot, thisMachineKey]);
   const repoAccountProjectId = localRepoIdentity?.scopeKey === scopeKey
     ? localRepoIdentity.accountProjectId ?? listedAccountProjectId
@@ -4617,21 +5388,20 @@ export function useCrossMachineLaneSync(active = true): void {
     // Only write when something the sync scope keys on actually changed. The
     // scope effect depends on `thisMachineBinding`'s identity, so an unguarded
     // write would tear down and restart the whole union on every connection tick.
-    const commitIdentity = (identity: {
-      originUrl: string | null;
-      accountProjectId?: string | null;
-      thisMachineBinding: Extract<OpenProjectBinding, { kind: "local" }> | null;
-      thisMachineOtherBindings?: readonly Extract<OpenProjectBinding, { kind: "local" }>[];
-    }) => {
-      setLocalRepoIdentity((current) =>
-        current
-        && current.scopeKey === scopeKey
-        && current.originUrl === identity.originUrl
-        && (current.accountProjectId ?? null) === (identity.accountProjectId ?? null)
-        && current.thisMachineBinding?.key === identity.thisMachineBinding?.key
-        && bindingKeysOf(current.thisMachineOtherBindings) === bindingKeysOf(identity.thisMachineOtherBindings)
+    // `resolve` answers from the identity this tab holds now; null keeps it.
+    const commitIdentity = (resolve: (current: RepoIdentity | null) => Omit<RepoIdentity, "scopeKey"> | null) => {
+      setLocalRepoIdentity((held) => {
+        const current = held?.scopeKey === scopeKey ? held : null;
+        const identity = resolve(current);
+        if (!identity) return held;
+        return current
+          && current.originUrl === identity.originUrl
+          && (current.accountProjectId ?? null) === (identity.accountProjectId ?? null)
+          && current.thisMachineBinding?.key === identity.thisMachineBinding?.key
+          && bindingKeysOf(current.thisMachineOtherBindings) === bindingKeysOf(identity.thisMachineOtherBindings)
           ? current
-          : { scopeKey, ...identity });
+          : { scopeKey, ...identity };
+      });
     };
     // Every local checkout of the repository: the first is the one a remote
     // tab reads as this computer, the rest get slices of their own.
@@ -4647,7 +5417,7 @@ export function useCrossMachineLaneSync(active = true): void {
       const first = resolveThisMachineBindingForOrigin(projects, originUrl, linkedRoots);
       return {
         thisMachineBinding: first,
-        thisMachineOtherBindings: checkouts.filter((checkout) => checkout.key !== first?.key),
+        thisMachineOtherBindings: checkouts.filter((checkout) => !sameBindingKey(checkout.key, first?.key)),
       };
     };
     const applySnapshotIdentity = (
@@ -4655,11 +5425,11 @@ export function useCrossMachineLaneSync(active = true): void {
       projects: readonly RecentProjectSummary[],
     ) => {
       if (!boundTargetId || !boundProjectId) {
-        const project = projects.find((candidate) => candidate.rootPath === projectRoot);
-        commitIdentity({
+        const project = projects.find((candidate) => candidate.kind !== "remote" && sameLocalPath(candidate.rootPath, projectRoot));
+        commitIdentity(() => ({
           originUrl: project?.gitOriginUrl ?? null,
           ...localCheckouts(projects, project?.gitOriginUrl, projectRoot, listedAccountProjectId),
-        });
+        }));
         return;
       }
       if (snapshot == null || snapshot.updatedAt < latestAppliedSnapshotUpdatedAt) return;
@@ -4697,32 +5467,32 @@ export function useCrossMachineLaneSync(active = true): void {
         // binding, or the one the recents and account copies remembered):
         // seed the identity from it, so this computer's copy and other
         // machines' copies stay listed while the tab's own copy is offline.
+        // An identity already resolved for this tab keeps its origin; only this
+        // computer's folders are looked up again, since the catalog can answer
+        // after the first pass.
         const knownOrigin = tabOrigin ?? originUrlForBinding(tabBindingRef.current);
-        if (!knownOrigin) return;
-        setLocalRepoIdentity((current) =>
-          current && current.scopeKey === scopeKey && current.originUrl
-            ? current
-            : {
-              scopeKey,
-              originUrl: knownOrigin,
-              accountProjectId: null,
-              ...localCheckouts(projects, knownOrigin, null, null),
-            });
+        commitIdentity((current) => {
+          const originUrl = current?.originUrl ?? knownOrigin;
+          if (!originUrl) return null;
+          const accountProjectId = current?.accountProjectId ?? null;
+          return { originUrl, accountProjectId, ...localCheckouts(projects, originUrl, null, accountProjectId) };
+        });
         return;
       }
-      commitIdentity({
+      commitIdentity(() => ({
         originUrl: boundProject?.gitOriginUrl ?? null,
         accountProjectId: boundProject?.accountProjectId ?? null,
         ...localCheckouts(projects, boundProject?.gitOriginUrl, null, boundProject?.accountProjectId),
-      });
+      }));
     };
     // Recents are stable for the life of this effect — opening a local project
-    // changes `projectRoot`/`scopeKey` and re-runs it — so the snapshot
-    // subscription reuses this promise instead of re-reading on every tick.
+    // changes `projectRoot`/`scopeKey` and re-runs it, and a changed catalog
+    // re-runs it too — so the snapshot subscription reuses this promise instead
+    // of re-reading on every tick. The recents alone miss a checkout only the
+    // brain knows (opened by the CLI or the phone, or past the recents' cap).
     const projectsPromise = listRecent().then((projects) => {
-      if (cancelled) return projects;
-      rememberProjectOriginSummaries(projects, { replace: true });
-      return projects;
+      if (!cancelled) rememberProjectOriginSummaries(projects, { replace: true });
+      return withCatalogFolders(projects, catalogFolders);
     });
     const resolveAndApply = (snapshotOverride?: RemoteRuntimeConnectionSnapshot) => {
       void (async () => {
@@ -4734,8 +5504,9 @@ export function useCrossMachineLaneSync(active = true): void {
           if (cancelled) return;
         }
         applySnapshotIdentity(snapshot, projects);
-      })().catch(() => {
+      })().catch((error: unknown) => {
         if (cancelled) return;
+        captureError(error, { fingerprint: ["cross-machine-lanes", "repo-identity-read"], level: "warning", handled: true });
         // A failed read must not clobber an identity already resolved for this
         // scope; only seed the empty one on a first-run failure.
         setLocalRepoIdentity((current) =>
@@ -4760,13 +5531,13 @@ export function useCrossMachineLaneSync(active = true): void {
       cancelled = true;
       unsubscribe?.();
     };
-  }, [boundProjectId, boundTargetId, listedAccountProjectId, projectRoot, scopeKey, tabOrigin, thisMachineAccountCopies]);
+  }, [boundProjectId, boundTargetId, catalogFolders, listedAccountProjectId, projectRoot, scopeKey, tabOrigin, thisMachineAccountCopies]);
 
   useEffect(
     () => {
       if (!active) return undefined;
       if (repoOriginUrl === undefined) {
-        rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
+        if (!frontScopeHolder()) rootAppStoreApi.getState().applyCrossMachineLaneScope(scopeKey);
         return undefined;
       }
       return startCrossMachineLaneSync({
@@ -4779,9 +5550,9 @@ export function useCrossMachineLaneSync(active = true): void {
         thisMachineBinding,
         thisMachineOtherBindings,
         tabBinding,
-      });
+      }, { front });
     },
-    [active, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
+    [active, front, boundProjectId, boundTargetId, repoAccountProjectId, repoDisplayName, repoOriginUrl, scopeKey, tabBinding, thisMachineBinding, thisMachineOtherBindings],
   );
 }
 
@@ -4824,7 +5595,7 @@ export function useCrossMachineLaneUnion(
   }, [localSessions]);
   const localLanes = useAppStore((state) => state.lanes);
   const projectBinding = useAppStore((state) => state.projectBinding);
-  const rawMachines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const rawMachines = useMachinesWithoutUpstream(useRootAppStore((state) => state.crossMachineLanesByMachineId));
   // A settle, snooze or wake pressed on another machine's row reads on its card
   // and menu at once, as it does in the filing (`sessionLifecycleOptimism`).
   const decorateLifecycle = useLifecycleRowDecorator();

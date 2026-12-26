@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { EyeSlash, UserMinus } from "@phosphor-icons/react";
-import { ACCOUNT_MACHINE_MENU_LABELS } from "../../../shared/accountDirectory";
-import { cloudCatalogOf, cloudMachineSelfUpdating, type CloudMachine } from "../../../shared/adeCloud";
-import { cloudUnitWords } from "../../../shared/cloudUnitWords";
-import { accountMachineDisplayName } from "../../../shared/accountDirectory";
+import { ACCOUNT_MACHINE_MENU_LABELS, accountMachineDisplayName } from "../../../shared/accountDirectory";
+import type { CloudMachine } from "../../../shared/adeCloud";
 import { accountMachinePresence, machineIsAwake } from "../../../shared/machinePresence";
 import type { AdeAccountMachine, RemoteRuntimeTarget } from "../../../shared/types";
-import { useActivityStore } from "../../state/activityStore";
-import { AdeCloudMachineRow, CloudBoxStrip, CloudGroupBanners, CloudGroupHead, cloudDeletedRow, cloudParkedRow } from "./CloudMachineGroup";
+import { AdeCloudMachineRow, CloudGroupBanners, CloudGroupHead, cloudDeletedRow } from "./CloudMachineGroup";
 import { isDeletedCloudRow, matchCloudBoxes } from "./cloudMachineModel";
 import type { MachineAction } from "./MachineActionsMenu";
 import type { MachineRow, MachineSection, MachineSections } from "./remoteMachineModel";
-import { cloudBoxContext, useCloudBoxActions, type CloudBoxContext } from "./useCloudBoxActions";
+import { useCloudBoxActions } from "./useCloudBoxActions";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useCloudMachines } from "./useCloudMachines";
@@ -62,7 +59,6 @@ export function useCloudMachineGroup(args: {
 }) {
   const {
     accountMachines,
-    accountKnown,
     sections,
     accountMachineForTarget,
     forgetTarget,
@@ -115,9 +111,6 @@ export function useCloudMachineGroup(args: {
     return () => window.clearTimeout(timer);
   }, [cloudRowsBehind, cloudMacRowBehind, onAccountMachinesChanged, accountMachines]);
 
-  const activityItemsById = useActivityStore((state) => state.itemsById);
-  const activityItems = useMemo(() => Object.values(activityItemsById), [activityItemsById]);
-
   /** The account row a list row is (directly, or through its saved connection). */
   const rowAccountMachine = useCallback((row: MachineRow): AdeAccountMachine | null => {
     if (row.kind === "account") return row.machine;
@@ -145,56 +138,17 @@ export function useCloudMachineGroup(args: {
     forgetTarget,
   });
 
-  const boxContext = useCallback((box: CloudMachine, row: MachineRow | null): CloudBoxContext => cloudBoxContext({
-    box,
-    accountMachine: row ? rowAccountMachine(row) : null,
-    name: row?.kind === "saved" ? row.target.name : null,
-    targetId: row?.kind === "saved" ? row.target.id : row?.kind === "account" ? row.matchedTargetId : null,
-    activityItems,
-    accountKnown,
-  }), [accountKnown, activityItems, rowAccountMachine]);
-
-  // A row puts Wake where Connect goes; a box with no row gets it on its card.
-  const boxStrip = (ctx: CloudBoxContext, wakeOnCard: boolean) => (
-    <CloudBoxStrip
-      box={ctx.box}
-      catalog={cloudCatalogOf(cloudResult?.account)}
-      words={cloudUnitWords(cloudResult?.account)}
-      account={cloudResult?.account ?? null}
-      work={ctx.work}
-      pending={cloudActions.pendingById[ctx.box.instanceId] ?? null}
-      approvalUrl={cloudActions.approvalById[ctx.box.instanceId] ?? null}
-      error={cloudActions.errorById[ctx.box.instanceId] ?? null}
-      onDismissError={() => cloudActions.dismissError(ctx.box.instanceId)}
-      onWake={wakeOnCard ? () => void cloudActions.wake(ctx) : null}
-      onRetryUpdate={() => void cloudActions.update(ctx)}
-      onOpenSettings={onOpenSettings}
-    />
-  );
-
   /**
-   * The extras every row gets: a cloud box its strip and box actions, any
-   * other account machine Remove from account and Forget.
+   * The extras every non-cloud row gets: Remove from account and Forget
+   * (or Forget alone for a cloud box deleted on the provider's side).
+   * Live cloud boxes are folded into the single DAEX Cloud row in `renderGroup`.
    */
   function rowExtrasFor(row: MachineRow): RowExtras {
     const accountMachine = rowAccountMachine(row);
-    const box = rowBox(row);
-    const onAccountError = (message: string) => {
-      if (accountMachine) setAccountRowError(accountMachine.machineKey, message);
-    };
-    if (box) {
-      const ctx = boxContext(box, row);
-      return {
-        footer: boxStrip(ctx, false),
-        extraActions: cloudActions.actionsFor(ctx, onAccountError),
-        // Delete computer takes the saved connection with it; without an
-        // account row, the row keeps its own Remove from this computer.
-        hideLocalRemove: ctx.accountMachine != null,
-        selfUpdating: cloudMachineSelfUpdating(box),
-        parked: cloudParkedRow(box, ctx.name, cloudActions.pendingById[box.instanceId] ?? null, () => void cloudActions.wake(ctx)),
-      };
-    }
     if (!accountMachine) return {};
+    const onAccountError = (message: string) => {
+      setAccountRowError(accountMachine.machineKey, message);
+    };
     const name = row.kind === "saved" ? row.target.name : accountMachineDisplayName(accountMachine) ?? "this computer";
     // A box deleted on the provider site leaves its row on the account, offline for good.
     const deletedBox = cloudResult?.state === "ok" && isDeletedCloudRow(accountMachine, cloudResult.deletedInstanceIds ?? []);

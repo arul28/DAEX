@@ -162,6 +162,8 @@ type OpenCodeServerEntry = {
   configFile: string;
   configJson: string;
   refCount: number;
+  /** Something other than one-off work has used this server, so it stays warm for the next use. */
+  keepWarm: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   closed: boolean;
   listeners: Set<OpenCodeEventListener>;
@@ -200,6 +202,15 @@ class OpenCodeStartTimeoutError extends Error {
 }
 /** The shared server outlives a quiet spell; restarting it costs a cold boot. */
 const SHARED_SERVER_IDLE_MS = 10 * 60_000;
+/**
+ * A shared server only one-off work has used (`oneOff`): about 600 MB that no
+ * chat asked for, so it goes soon. Not at once: OpenCode renews an expiring
+ * login in the background after it has answered (2.5.1 sent the token request
+ * ~1.6 s after `integration.list` returned), and a stop in between can lose a
+ * rotated refresh token, which signs the person out. The wait also lets the
+ * next step (a second credential write, the chat being launched) reuse it.
+ */
+const ONE_OFF_SERVER_IDLE_MS = 30_000;
 /** A per-chat profile has no other users; free its memory soon after release. */
 const PROFILE_SERVER_IDLE_MS = 60_000;
 const EVENT_STREAM_RETRY_MIN_MS = 250;
@@ -817,7 +828,8 @@ function closeEntry(entry: OpenCodeServerEntry, reason: string, logger?: Logger 
 function scheduleIdleShutdown(entry: OpenCodeServerEntry, logger?: Logger | null): void {
   clearIdleTimer(entry);
   if (entry.refCount > 0 || entry.closed) return;
-  const idleMs = entry.shared ? SHARED_SERVER_IDLE_MS : PROFILE_SERVER_IDLE_MS;
+  const sharedIdleMs = entry.keepWarm ? SHARED_SERVER_IDLE_MS : ONE_OFF_SERVER_IDLE_MS;
+  const idleMs = entry.shared ? sharedIdleMs : PROFILE_SERVER_IDLE_MS;
   entry.idleTimer = setTimeout(() => {
     if (entry.refCount > 0) return;
     closeEntry(entry, "idle", logger);
@@ -937,6 +949,7 @@ async function startEntry(args: {
     configFile,
     configJson,
     refCount: 0,
+    keepWarm: false,
     idleTimer: null,
     closed: false,
     listeners: new Set(),
@@ -1050,6 +1063,12 @@ export async function acquireOpenCodeServer(args: {
    * reaches a running server and leaves the chats' skills and agents alone.
    */
   configMode?: "replace" | "if-starting" | "providers";
+  /**
+   * Work no person is waiting to follow with a chat (a synced sign-in). A
+   * server used only by such work stops after `ONE_OFF_SERVER_IDLE_MS`; one
+   * that anything else has used keeps its normal idle window.
+   */
+  oneOff?: boolean;
   ownerKind: OpenCodeServerOwnerKind;
   ownerId?: string | null;
   logger?: Logger | null;
@@ -1084,6 +1103,7 @@ export async function acquireOpenCodeServer(args: {
   }
   clearIdleTimer(entry);
   entry.refCount += 1;
+  if (!args.oneOff) entry.keepWarm = true;
   entry.lastUsedAt = Date.now();
   const lease = buildLease(entry, args.logger, { kind: args.ownerKind, id: args.ownerId ?? null });
   const configMode = args.configMode ?? "replace";

@@ -3,6 +3,7 @@ import type { SyncCredentialStore } from "../../../../../ade-cli/src/services/cr
 import type { AccountVaultBridge } from "../account/accountVaultBridge";
 import { createGithubGhAccountSync } from "./githubGhAccountSync";
 import { createGithubPatAccountSync } from "./githubPatAccountSync";
+import { parseGhAuthTokenMetadata, parseGhHostsFileToken } from "./ghCliAuth";
 
 // Obviously fake tokens. They are never real credentials.
 const TOKEN_A = "gho_fake_machine_a_0001";
@@ -361,5 +362,135 @@ describe("githubGhAccountSync", () => {
     // DAEX Cloud computers cannot opt out.
     const cloudPat = makePat(true);
     await expect(cloudPat.setOffHere(true)).rejects.toThrow(/always use your account/i);
+  });
+
+  it("refreshes and republishes an expiring keyring gh token even when hosts.yml never changes", async () => {
+    let clock = Date.parse("2026-12-18T10:00:00.000Z");
+    let localToken = {
+      token: TOKEN_A,
+      expiring: true,
+      expiresAt: "2026-12-18T18:00:00.000Z",
+    };
+    const { store } = createStore();
+    const vault = createFakeVault();
+    const readLocalGhToken = vi.fn(async (_options: { fresh: boolean }) => localToken);
+    const sync = createGithubGhAccountSync({
+      credentialStore: store,
+      getAccountVault: () => vault.bridge,
+      getAccountUserId: () => "acct-A",
+      readLocalGhToken,
+      readGhHostsSignature: async () => "unchanged-sig",
+      readGhLoginHost: async () => "github.com",
+      readEnvironmentTokens: () => [],
+      now: () => clock,
+    });
+
+    await sync.hydrate();
+    expect(vault.decoded()).toEqual({
+      v: 1,
+      token: TOKEN_A,
+      expiring: true,
+      expiresAt: "2026-12-18T18:00:00.000Z",
+    });
+
+    // Mid-window: hosts.yml is unchanged, so gh is not polled again.
+    clock = Date.parse("2026-12-18T14:00:00.000Z");
+    await sync.hydrate();
+    expect(readLocalGhToken).toHaveBeenCalledTimes(1);
+
+    // Entering gh's refresh leeway (T-8 min): asks gh fresh even though hosts.yml never changed.
+    localToken = {
+      token: TOKEN_B,
+      expiring: true,
+      expiresAt: "2026-12-19T02:00:00.000Z",
+    };
+    clock = Date.parse("2026-12-18T17:52:00.000Z");
+    await sync.hydrate();
+    expect(readLocalGhToken).toHaveBeenLastCalledWith({ fresh: true });
+    expect(vault.decoded()).toEqual({
+      v: 1,
+      token: TOKEN_B,
+      expiring: true,
+      expiresAt: "2026-12-19T02:00:00.000Z",
+    });
+    sync.purgeAccountCredentials();
+  });
+
+  it("replaces an expired account gh copy from an awake machine and refreshes adopted copies on 401", async () => {
+    let clock = Date.parse("2026-12-18T18:05:00.000Z");
+    const vault = createFakeVault();
+    const { store: storeB } = createStore();
+    const syncB = createGithubGhAccountSync({
+      credentialStore: storeB,
+      getAccountVault: () => vault.bridge,
+      getAccountUserId: () => "acct-A",
+      readLocalGhToken: async () => ({
+        token: TOKEN_B,
+        expiring: true,
+        expiresAt: "2026-12-19T02:00:00.000Z",
+      }),
+      readGhHostsSignature: async () => "sig-b",
+      readGhLoginHost: async () => "github.com",
+      readEnvironmentTokens: () => [],
+      now: () => clock,
+    });
+
+    // Machine B publishes first, then Machine A overwrites with an expiring token that later expires.
+    await syncB.hydrate();
+    vault.putAsOtherMachine({
+      v: 1,
+      token: TOKEN_OTHER_MACHINE,
+      expiring: true,
+      expiresAt: "2026-12-18T18:00:00.000Z",
+    });
+
+    // Cloud computer adopts the stale token, then Machine B replaces the expired vault copy.
+    const { store: storeCloud } = createStore();
+    const cloudSync = createGithubGhAccountSync({
+      credentialStore: storeCloud,
+      getAccountVault: () => vault.bridge,
+      getAccountUserId: () => "acct-A",
+      readLocalGhToken: async () => null,
+      readGhHostsSignature: async () => "missing",
+      readGhLoginHost: async () => "other",
+      readEnvironmentTokens: () => [],
+      isCloudComputer: () => true,
+      now: () => clock,
+    });
+    await cloudSync.hydrate();
+    expect(cloudSync.readAccountToken()).toBe(TOKEN_OTHER_MACHINE);
+
+    await syncB.hydrate();
+    expect(vault.decoded()).toEqual({
+      v: 1,
+      token: TOKEN_B,
+      expiring: true,
+      expiresAt: "2026-12-19T02:00:00.000Z",
+    });
+
+    // Concurrent 401s on Cloud coalesce into one vault pull and immediately return TOKEN_B.
+    const [r1, r2] = await Promise.all([
+      cloudSync.refreshAdoptedTokenOnRejected(TOKEN_OTHER_MACHINE),
+      cloudSync.refreshAdoptedTokenOnRejected(TOKEN_OTHER_MACHINE),
+    ]);
+    expect(r1).toBe(TOKEN_B);
+    expect(r2).toBe(TOKEN_B);
+    syncB.purgeAccountCredentials();
+  });
+
+  it("ignores raw hosts.yml when refreshable_oauth_token is stored and parses gh v2.108 expiry stderr", () => {
+    expect(parseGhHostsFileToken(
+      "github.com:\n  users:\n    alice:\n      refreshable_oauth_token:\n        access_token: gho_stale\n",
+    )).toBeNull();
+    expect(parseGhHostsFileToken(
+      "github.com:\n  user: alice\n  oauth_token: gho_permanent\n",
+    )).toBe("gho_permanent");
+    expect(parseGhAuthTokenMetadata(
+      "! This token will expire on 2026-12-18T18:00:00Z, or may be revoked before that time as a result of an expected refresh.\n",
+    )).toEqual({
+      expiring: true,
+      expiresAt: "2026-12-18T18:00:00.000Z",
+      expiresAtMs: Date.parse("2026-12-18T18:00:00.000Z"),
+    });
   });
 });

@@ -55,9 +55,12 @@ export type ChatLaunchRecord = {
 /**
  * `kind`: what the host is making room in. Absent is the disk (a grow);
  * `memory` is an ADE Cloud computer moving up a size for its setup
- * (`cloudSetupUpsize.ts`). Either restarts the computer.
+ * (`cloudSetupUpsize.ts`), to the size `to` names (`CloudAutoSizeStep.to`;
+ * absent from an older brain: Medium). Either restarts the computer.
+ * `checking`: that move isn't asked for yet, and may be refused, so a restart
+ * now is no sign of a bigger computer.
  */
-export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory" };
+export type ChatLaunchRoomMark = { at: string; resumes: number; kind?: "memory"; to?: string; checking?: true };
 
 /** A launch waiting for room is resumed after this many restarts at most; the next one reads as interrupted. */
 export const CHAT_LAUNCH_ROOM_MAX_RESUMES = 3;
@@ -72,7 +75,7 @@ export const CHAT_LAUNCH_ROOM_MAX_AGE_MS = 60 * 60_000;
 function roomMarkOf(record: ChatLaunchRecord): ChatLaunchRoomMark | null {
   const mark = record.roomMark;
   if (mark && typeof mark.at === "string" && typeof mark.resumes === "number") {
-    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const } : {}) };
+    return { at: mark.at, resumes: mark.resumes, ...(mark.kind === "memory" ? { kind: "memory" as const, ...(typeof mark.to === "string" ? { to: mark.to } : {}), ...(mark.checking === true ? { checking: true as const } : {}) } : {}) };
   }
   if (record.awaitingRoom === true) return { at: record.snapshot.updatedAt, resumes: 0 };
   return null;
@@ -95,7 +98,7 @@ export function chatLaunchRoomVerdict(record: ChatLaunchRecord, nowMs: number): 
 }
 
 function roomRefused(kind: "cap" | "age", mark: ChatLaunchRoomMark): { stage: string; launch: string } {
-  const after = mark.kind === "memory" ? `after ${BRAND.NAME} moved the computer to a bigger size` : "after the disk grew";
+  const after = mark.kind !== "memory" ? "after the disk grew" : mark.checking ? "after it ran out of memory" : `after ${BRAND.NAME} moved the computer to a bigger size`;
   return kind === "cap"
     ? {
       stage: `Interrupted: ${BRAND.NAME} restarted ${CHAT_LAUNCH_ROOM_MAX_RESUMES + 1} times while setup ran again ${after}.`,
@@ -196,7 +199,7 @@ export function createChatLaunchRecordStore(args: { launchesDir: string; logger:
     }
   };
 
-  /** Every record worth keeping, revived (and re-persisted); the rest are deleted. */
+  /** Every record worth keeping, revived (and re-persisted); the other records are deleted. */
   const loadAll = (nowIso: string): ChatLaunchRecord[] => {
     let entries: string[] = [];
     try {
@@ -210,6 +213,8 @@ export function createChatLaunchRecordStore(args: { launchesDir: string; logger:
       const file = path.join(launchesDir, entry);
       try {
         const raw = JSON.parse(fs.readFileSync(file, "utf8")) as ChatLaunchRecord;
+        // A record is named after its launch; any other file is not this store's to delete.
+        if (typeof raw?.snapshot?.launchId !== "string" || file !== recordPath(raw.snapshot.launchId)) continue;
         const room = chatLaunchRoomVerdict(raw, Date.parse(nowIso));
         if (room && room.kind !== "resume") {
           logger.warn("chat_launch.environment_resume_refused", {

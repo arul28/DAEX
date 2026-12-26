@@ -1,4 +1,7 @@
 import { isAdeRuntimeNamedPipePath } from "../../../desktop/src/shared/adeRuntimeIpc";
+import { restoreNamedPipePath } from "../../../desktop/src/shared/namedPipePath";
+
+export { restoreNamedPipePath };
 
 /**
  * Global flags `parseCliArgs` reads with the next token as their value. Kept
@@ -30,10 +33,37 @@ export function looksLikeSocketPathOverride(value: string): boolean {
     value.startsWith("./") ||
     value.startsWith("../") ||
     value.startsWith("~") ||
-    isAdeRuntimeNamedPipePath(value) ||
+    isAdeRuntimeNamedPipePath(restoreNamedPipePath(value)) ||
     // Windows absolute paths (C:\... / C:/...) never start with "/", so without
     // this they would be dropped and left behind as a stray positional.
     /^[A-Za-z]:[\\/]/.test(value) ||
     value.endsWith(".sock")
   );
+}
+
+/**
+ * The leading global part of an `ade` argv: the flags before the first
+ * command word (a value flag's value is skipped, not listed), and that word.
+ * `--` ends the walk with no word.
+ */
+export function scanCliArgv(argv: readonly string[]): { word: string | null; flags: string[] } {
+  const flags: string[] = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (token === "--") return { word: null, flags };
+    if (!token.startsWith("-")) return { word: token, flags };
+    flags.push(token);
+    if (isCliGlobalValueFlag(token)) {
+      index += 1;
+    } else if (token === "--socket" && looksLikeSocketPathOverride(argv[index + 1] ?? "")) {
+      // Bare, `--socket` means "the default socket".
+      index += 1;
+    }
+  }
+  return { word: null, flags };
+}
+
+/** The first command word of an `ade` argv, after the global flags. */
+export function cliCommandWord(argv: readonly string[]): string | null {
+  return scanCliArgv(argv).word;
 }

@@ -114,7 +114,7 @@ struct BotMemoryPage: View {
       }
     }
     .scrollDismissesKeyboard(.interactively)
-    .task { await model.loadMemory(bot, sync: syncService) }
+    .task(id: home.live) { await model.loadMemory(bot, sync: syncService) }
     .onChange(of: bot) { _, next in host.bot = next }
   }
 

@@ -1,7 +1,8 @@
 import type { OpenProjectBinding, RemoteRuntimeConnectionStatus, TerminalSessionSummary } from "../../shared/types";
-import type { TerminalSessionChangedEvent } from "../../shared/types/sessions";
+import { isHiddenFromWork, SESSIONS_INVALIDATED_SESSION_ID, type TerminalSessionChangedEvent } from "../../shared/types/sessions";
 import { isSameLiveConnection } from "../../shared/remoteConnectionPhase";
 import { isAdeAvailable } from "../lib/adeAvailability";
+import { BindingKeyMap } from "../lib/pathUtils";
 import { shouldRefreshSessionListForChatEvent } from "../lib/chatSessionEvents";
 import { isChatToolType } from "../../shared/sessionSpawnNesting";
 import type { CrossMachineMachineLanes } from "./appStore";
@@ -18,7 +19,9 @@ import type { CrossMachineMachineLanes } from "./appStore";
  *   rename, an archive, a settle or snooze, an end, a status or activity change
  *   the brain wrote from whatever signal the CLI gave it). The named sessions
  *   are read one by one (`readSessionsById`) and patched into the slice. PTY
- *   output and resizes ride another stream and are never heard here.
+ *   output and resizes ride another stream and are never heard here. On ADE
+ *   Web the event names no session, so the machine's list is read
+ *   (`requestUnnamedChange`).
  * - **Health**: while a machine's feed is healthy, the cadence tick reads only
  *   that machine's running rows (`readRunningSessions`); the whole session page
  *   stays the safety net (`fullSessionListDue`).
@@ -49,7 +52,7 @@ type SessionFeedDeps = {
   /** The pin a union slot is read through, or null when the scope no longer reads that slot. */
   bindingForSlot: (slotId: string) => OpenProjectBinding | null;
   /** The machine's normal read (its session page, its lanes when due). */
-  readSlot: (slotId: string, generation: number) => void;
+  readSlot: (slotId: string, generation: number) => Promise<void> | void;
   coalesceMs: number;
 };
 
@@ -90,6 +93,13 @@ const SESSION_EVENT_GRACE_MS = 5_000;
 const MAX_RUNNING_SESSION_READS = 4;
 /** More sessions than this changed at once: one list read costs less than as many single reads. */
 const MAX_SESSION_READS_PER_WINDOW = 6;
+/**
+ * The shortest time between two list reads for changes that name no session. A
+ * running turn writes its session's row all the time, and each read is a whole
+ * page over the relay. Shorter than `SESSION_EVENT_GRACE_MS`, so a session the
+ * wait held back is not taken for one the feed missed.
+ */
+const UNNAMED_CHANGE_READ_GAP_MS = 4_000;
 
 /**
  * A slice's session list with the sessions read by id written into it: a
@@ -100,9 +110,8 @@ const MAX_SESSION_READS_PER_WINDOW = 6;
  *
  * A chat is never added from a single read. `session.get` answers for any
  * chat by id, including the ones `session.list` hides from Work (a scout's
- * own chat, a side chat), and its row carries nothing that tells them apart
- * on any brain version. The machine's list decides whether a new chat is a
- * Work row.
+ * own chat, a side chat), and an older brain's row does not say which it is.
+ * The machine's list decides whether a new chat is a Work row.
  */
 function patchSessions(
   current: readonly TerminalSessionSummary[],
@@ -117,7 +126,11 @@ function patchSessions(
   const unlistedChats: TerminalSessionSummary[] = [];
   const droppedIds: string[] = [];
   for (const [sessionId, session] of read) {
-    const keep = session && !session.archivedAt ? session : null;
+    const hidden = session != null && isHiddenFromWork(session);
+    // A terminal the CTO or a scout opened is never added; one held here for
+    // its open tab is kept fresh (it is no sidebar row, `buildWorkNesting`).
+    if (hidden && !isChatToolType(session.toolType) && !session.archivedAt && !currentIds.has(sessionId)) continue;
+    const keep = session && !session.archivedAt && !(hidden && isChatToolType(session.toolType)) ? session : null;
     if (!keep) droppedIds.push(sessionId);
     if (keep && !currentIds.has(sessionId) && isChatToolType(keep.toolType)) {
       unlistedChats.push(keep);
@@ -134,7 +147,16 @@ function patchSessions(
       continue;
     }
     const next = replaced.get(session.id);
-    if (next) sessions.push(next);
+    if (next) {
+      sessions.push(next);
+    } else if (
+      (session.settledSubagentCount ?? 0) > 0
+      || (session.spawnKind === "subagent" && Boolean(session.settledAt))
+    ) {
+      // Removing a parent with rolled-up settled children (or a settled subagent)
+      // requires a full list read so newly orphaned rows or ancestor counts refresh.
+      needsListRead = true;
+    }
   }
   return { sessions, needsListRead, unlistedChats, droppedIds };
 }
@@ -174,13 +196,16 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
   /**
    * Per machine: chats a change event named that its slice did not list (sent
    * to the machine's list), and the ones that list then left out too (a
-   * scout's chat, a side chat, a settled chat past the page's limit), each
-   * with its `settledAt` then. A busy scout's chat changes on every turn: once
-   * its machine's list has left it out, its changes read only the chat, and
-   * the list again only when its settled state moved (a chat unsettled back
-   * into the page). A list that returns it takes it off.
+   * scout's chat, a side chat, a settled nested subagent or settled chat past
+   * the page's limit), keyed by its list-eligibility state (`settledAt|pinned|lead`).
+   * A busy scout's chat changes on every turn: once its machine's list has left
+   * it out, its changes read only the chat, and re-read the list only when its
+   * eligibility moves (e.g., unsettled back into the page, pinned as a settled
+   * nested Lead, or promoted to a pinned Lead). A list that returns it takes it off.
    */
-  const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string | null>; hidden: Map<string, string | null> }>();
+  const unlistedChatEligibilityKey = (chat: TerminalSessionSummary): string =>
+    `${chat.settledAt ?? ""}|${chat.pinned ? 1 : 0}|${chat.lead ? 1 : 0}`;
+  const unlistedChatsByMachineId = new Map<string, { asked: Map<string, string>; hidden: Map<string, string> }>();
   const unlistedChatsOf = (machineId: string) => {
     let entry = unlistedChatsByMachineId.get(machineId);
     if (!entry) {
@@ -208,7 +233,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (!unlisted) return;
     const listed = new Set(next.map((session) => session.id));
     for (const sessionId of unlisted.hidden.keys()) if (listed.has(sessionId)) unlisted.hidden.delete(sessionId);
-    for (const [sessionId, settledAt] of unlisted.asked) if (!listed.has(sessionId)) unlisted.hidden.set(sessionId, settledAt);
+    for (const [sessionId, eligibilityKey] of unlisted.asked) if (!listed.has(sessionId)) unlisted.hidden.set(sessionId, eligibilityKey);
     unlisted.asked.clear();
     if (unlisted.hidden.size > 1_000) unlisted.hidden.clear();
   }
@@ -310,6 +335,7 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     const current = deps.slice(machineId) ?? slice;
     const patched = patchSessions(current.sessions, current.lanes, read);
     if (patched.droppedIds.length > 0) deps.onSessionsDropped?.(binding, patched.droppedIds);
+    if (patched.needsListRead) return null;
     return patched.sessions;
   }
 
@@ -350,9 +376,9 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     if (patched.unlistedChats.length > 0) {
       const memory = unlistedChatsOf(machineId);
       for (const chat of patched.unlistedChats) {
-        const settledAt = chat.settledAt ?? null;
-        if (memory.hidden.has(chat.id) && memory.hidden.get(chat.id) === settledAt) continue;
-        memory.asked.set(chat.id, settledAt);
+        const eligibilityKey = unlistedChatEligibilityKey(chat);
+        if (memory.hidden.has(chat.id) && memory.hidden.get(chat.id) === eligibilityKey) continue;
+        memory.asked.set(chat.id, eligibilityKey);
         needsListRead = true;
       }
     }
@@ -364,10 +390,12 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
 
   /* ---- Feeds and event reads ---- */
 
-  const feeds = new Map<string, { slotId: string; dispose: () => void }>();
+  // By checkout: the same folder spelled another way keeps its one feed.
+  const feeds = new BindingKeyMap<{ slotId: string; dispose: () => void }>();
   const slotReadIds = new Set<string>();
   const sessionChangesByMachineId = new Map<string, Map<string, TerminalSessionChangedEvent["reason"]>>();
   let eventReadTimer: ReturnType<typeof setTimeout> | null = null;
+  const unnamedChangeBySlotId = new Map<string, { readAtMs: number; timer: ReturnType<typeof setTimeout> | null }>();
 
   function syncSessionFeeds(wanted: ReadonlyMap<string, { slotId: string; binding: OpenProjectBinding }>): void {
     const subscribeChat = window.ade?.agentChat?.onEvent;
@@ -383,6 +411,8 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
       // No listener, no trust: the next tick reads that machine's whole page.
       healthByMachineId.delete(feed.slotId);
       unlistedChatsByMachineId.delete(feed.slotId);
+      clearTimeout(unnamedChangeBySlotId.get(feed.slotId)?.timer ?? undefined);
+      unnamedChangeBySlotId.delete(feed.slotId);
     }
     for (const [key, { slotId, binding }] of wanted) {
       if (feeds.has(key)) continue;
@@ -392,12 +422,13 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
           if (!shouldRefreshSessionListForChatEvent(envelope)) return;
           noteFeedEvent(slotId);
           requestSlotRead(slotId);
-        }, binding, { forcePinned: true }));
+        }, binding, { forcePinned: true, mode: "lifecycle" }));
       }
       if (isAdeAvailable(subscribeSessions)) {
         disposers.push(subscribeSessions((event) => {
           noteFeedEvent(slotId);
-          requestSessionChange(slotId, event);
+          if (event?.sessionId === SESSIONS_INVALIDATED_SESSION_ID) requestUnnamedChange(slotId);
+          else requestSessionChange(slotId, event);
         }, binding));
         // Not trusted until a whole page has been read with it listening.
         healthByMachineId.set(slotId, { verifiedAtMs: null, connectedAt: "", missedAtMs: null, lastEventAtMs: null });
@@ -428,6 +459,29 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
     }
     slotReadIds.clear();
     sessionChangesByMachineId.clear();
+    for (const { timer } of unnamedChangeBySlotId.values()) if (timer) clearTimeout(timer);
+    unnamedChangeBySlotId.clear();
+  }
+
+  /** Something changed on a machine, not said what: its list, at once and then at most every `UNNAMED_CHANGE_READ_GAP_MS`. */
+  function requestUnnamedChange(slotId: string): void {
+    const last = unnamedChangeBySlotId.get(slotId) ?? { readAtMs: 0, timer: null };
+    if (last.timer) return;
+    unnamedChangeBySlotId.set(slotId, last);
+    const read = () => {
+      unnamedChangeBySlotId.set(slotId, { readAtMs: Date.now(), timer: null });
+      requestSlotRead(slotId);
+    };
+    // A call to this machine is out: a moment for a quick one. Still out is a slow link: the wait starts again, or one list would follow the other.
+    let gapMs = last.readAtMs ? UNNAMED_CHANGE_READ_GAP_MS : deps.coalesceMs;
+    const readOrWait = () => {
+      if (!deps.callInFlight(slotId)) return read();
+      last.timer = setTimeout(readOrWait, gapMs);
+      gapMs = UNNAMED_CHANGE_READ_GAP_MS;
+    };
+    const waitMs = last.readAtMs + UNNAMED_CHANGE_READ_GAP_MS - Date.now();
+    if (waitMs > 0) last.timer = setTimeout(readOrWait, waitMs);
+    else readOrWait();
   }
 
   /** Reads one machine's sessions (and its lanes, when its cadence says so) after an event there. */
@@ -487,7 +541,11 @@ export function createSessionFeeds(deps: SessionFeedDeps): SessionFeeds {
         requestSlotRead(machineId);
         continue;
       }
-      deps.readSlot(machineId, generation);
+      void Promise.resolve(deps.readSlot(machineId, generation)).then(() => {
+        // A refresh that started meanwhile left this machine out (its read was
+        // out) and made that read's answer void: read once more.
+        if (deps.generation() !== generation) requestSlotRead(machineId);
+      });
     }
     // Session changes held back behind a read that was out: once more after it.
     if (sessionChangesByMachineId.size > 0) scheduleEventReads();

@@ -140,10 +140,10 @@ describe("OpenCode turn usage", () => {
   });
 
   it("compares a served Anthropic alias under its canonical row id", () => {
-    // The `opus` row is Claude Opus 5.5, so OpenCode naming the canonical id
+    // The `opus` row is Claude Opus 5.6, so OpenCode naming the canonical id
     // is the same model.
     const requested = { providerID: "anthropic", modelID: "opus" };
-    expect(resolveOpenCodeServedModel(requested, { providerID: "anthropic", modelID: "claude-opus-5-5" })).toBeNull();
+    expect(resolveOpenCodeServedModel(requested, { providerID: "anthropic", modelID: "claude-opus-5-6" })).toBeNull();
     expect(resolveOpenCodeServedModel(requested, { providerID: "anthropic", modelID: "claude-sonnet-5" }))
       .toBe("opencode/anthropic/claude-sonnet-5");
   });

@@ -66,6 +66,8 @@ export const ipcChannelRedactionMap: Record<string, ReadonlySet<string>> = {
   [IPC.passwordsCall]: new Set(["args"]),
   // App Store Connect: `connect` carries the .p8 private key inside `args`.
   [IPC.appStoreConnectCall]: new Set(["args"]),
+  // A Linear API key is the bare `arg`; a Jira token is inside `args`.
+  [IPC.adeCloudProjectConnection]: new Set(["arg", "args"]),
   // An answer can be a secret: the private secret card and every `isSecret`
   // question send their value here, under a generic word.
   [IPC.agentChatRespondToInput]: new Set(["answers", "responseText"]),

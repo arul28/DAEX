@@ -29,6 +29,10 @@ See also [internal architecture](internal-architecture.md) and
   writes, fast redial and the reconnect hold.
 - `syncRuntimeTransport.ts`, `syncPortForwardClient.ts` — paired transport and
   preview port forwards.
+- `remoteSignIns.ts` (which runtime actions start a provider's browser sign-in),
+  `signInCallbackBridge.ts` (its callback port on this computer),
+  `main/services/shared/signInReturnPage.ts` (the page it answers the browser with),
+  `shared/signInReach.ts` (where a sign-in can be finished from).
 - `syncPairedMachineStore.ts` — paired credentials and endpoint history; only
   `forgetEndpoint` removes an address (one that answered as another host).
 - `pairedRuntimeRoutes.ts` — route order and failure classification
@@ -128,7 +132,9 @@ See also [internal architecture](internal-architecture.md) and
 - `apps/ade-cli/src/multiProjectRpcServer.ts` — `projects.*` (list with icons,
   `inspectRemoval` / `removeCopy`, handoff storage preflight), `sync.*`,
   `runtimeEvents.*`, `machine.updateAndRestart`, `machine.bootIdentity` (which
-  brain answers and since when, for `daex doctor --machine`).
+  brain answers and since when, for `daex doctor --machine`),
+  `machine.diagnostics` (owner-only compact redacted diagnostic report for
+  remote/cloud bug reporting).
 - `apps/ade-cli/src/backgroundActionJobs.ts`, `connectionLinkSummary.ts`,
   `lib/brainConnectionLoss.ts` — long actions by id, link summaries,
   `brain_connection_lost`.
@@ -213,6 +219,11 @@ See also [internal architecture](internal-architecture.md) and
 - **`crossMachineLanesByMachineId` lives only in the root store.** Use
   `useRootAppStore` hooks; `useLanesForPin` is the only lane list a pinned lane
   id may resolve against (lane ids are unique per machine).
+- **List this computer's folders with `useWithCatalogFolders`, or find one with
+  `findThisComputerProject`** (`state/thisComputerCatalog.ts`), never
+  `project.listRecent` alone. The recents are capped and miss a clone only the
+  brain registered, and its lanes and chats then show nowhere. Compare folders
+  with `normalizePathForComparison`.
 - **An account-answered pin never dials.** A resting DAEX Cloud lane is read
   from the account server; opening it never wakes the computer
   (`CloudComputerAsleepError` opens the DAEX Cloud tab instead). See
@@ -338,8 +349,10 @@ closed, never retried as SSH.
 
 ### A remote machine whose brain is not running
 
-The POSIX SSH relay runs `daex --socket … rpc --stdio`, which never spawns a
-brain, so a stopped machine answers `ENOENT` / `ECONNREFUSED`.
+The POSIX SSH relay runs `daex --socket … --timeout-ms … rpc --stdio`, which never
+spawns a brain, so a stopped machine answers `ENOENT` / `ECONNREFUSED`. The timeout
+is the longest call this side makes (`runTests`): a relay that gives up first
+cancels the call on the remote brain.
 
 - A connect the person asked for (`"user"`) runs `daex brain start --text` over
   SSH and redials every 2 s for up to 90 s (`REMOTE_BRAIN_SOCKET_WAIT_MS`).
@@ -394,8 +407,13 @@ directory; nothing re-pairs on its own. Account adoption keeps its own classifie
   was too busy to answer" or "macOS is asking on Studio's screen…" instead of a
   network error. See
   [storage and recovery](../storage-and-recovery/README.md#a-folder-waiting-on-a-permission-prompt).
-- **Recent freezes.** The freeze toast says it once and goes; the Connection
-  Doctor keeps the last five of each machine from the past 24 hours in this
+- **Recent freezes.** The toast says when the machine recovered and how long
+  it paused. Desktop and web show the Cloud lane when the account's local
+  index matches the reporting machine. Web maps the reporting environment to
+  its account machine key. If either lookup arrives late, the visible notice
+  updates in place without extending its timer. A restart or CPU overload
+  keeps a warning with details. An unexplained pause gets a brief information
+  notice. The Connection Doctor keeps the last five freezes per machine from the past 24 hours in this
   window (`renderer/lib/hostStallToast.ts` `recordHostStall` /
   `recentHostStalls`) and lists them under **Recent freezes**, one row each:
   time · cause (`hostStallShortCause`: `CPU 21/8`, `restarted`, `folder wait`,
@@ -528,7 +546,10 @@ both trigger reconciliation, as does expiry while the chat remains open.
 A warm tab on another machine or on DAEX Cloud comes to the front at once from
 its cached view, with no veil; its open runs behind it
 (`preload/windowBindingChanges.ts`, the one owner of which tab is in front).
-When that open fails, the tab stays in front, readable, under a "Can't reach
+The open can answer with a new folder for the same copy (a computer that moved
+its data folder keeps the copy's id); the store then moves the project with its
+tab, because the app shows a project whose folder is not its tab's as a folder
+of this computer. When that open fails, the tab stays in front, readable, under a "Can't reach
 <machine>" banner with **Try again** (`useRemoteOpenFailureBanner.tsx`). The
 banner clears by itself when that machine's link comes back. Details:
 [Architecture › Typed preload](../../ARCHITECTURE.md#51-typed-preload).
@@ -552,6 +573,35 @@ listener scan), publishes `dev_server_event`, and answers
 `work_tools.listDevServers` / `work_tools.probePort`. Clicking opens the page in
 this desktop's DAEX browser through the tunnel; nothing opens by itself.
 
+### Provider sign-ins on another machine
+
+Many browser sign-ins send the browser back to `http://localhost:<port>`, and
+the program that waits there runs on the project's machine. The desktop app
+listens on that port here and passes the one callback through a port forward.
+Linear (the person's own and the agent install) and every OpenCode sign-in use
+it. The pages call the same runtime actions for every machine; main sees the
+start in `remoteRuntimeCallAction`.
+
+- **The address comes from the sign-in link in the machine's own answer** (one
+  `redirect_uri` on `localhost`, `127.0.0.1` or `[::1]` with a port, and one
+  `state`). No window names a port or a path.
+- **Only the callback crosses**: `GET` on that path, with this exact `Host` and
+  the link's `state`. A wrong state is answered here, because most of
+  OpenCode's sign-ins end on one. No cookie goes either way, and the machine's
+  page runs no script here.
+- **DigitalOcean answers in the address's `#` part**, so its page may run its
+  script and post to `/auth/token`; the post needs the page's own `Origin` and
+  the state.
+- **Before the browser opens**, a check request must reach the machine's
+  listener. A port in use here or there, an old host and a dead link each give a
+  sentence that names the computer.
+- **One callback, then the port is free.** A cancel, a newer sign-in on the same
+  port, a disconnect, the machine's removal and ten minutes free it too, and
+  cancel on the machine. A callback lost to a dropped link can be reloaded.
+- **DAEX Web cannot listen on a port**: `signInFinishesHere` turns those methods
+  off there, with the reason. A new provider sign-in that returns to localhost
+  needs a row in `remoteSignIns.ts`.
+
 <a id="the-ade-browser-for-a-remote-chat"></a>
 
 ## The DAEX browser for a remote chat
@@ -569,8 +619,8 @@ changes where `localhost` points and which desktop answers.
   no desktop takes a chat's open, the brain opens the URL on that chat's
   lane's own screen (`openOnOwnScreen` in `remoteBrowserForwarder.ts`, then
   `openOnLaneScreen` in `macDesktopService.ts`, starting a private screen if
-  needed) and answers `opened_on_lane_screen`. A scout, a personal chat and a
-  caller with no chat (placed by its folder, which only `daex screen` sees)
+  needed) and answers `opened_on_lane_screen`; a scout's page goes to the
+  scout's own screen. A personal chat and a caller with no chat (placed by its folder, which only `daex screen` sees)
   keep the next step, `daex screen open <url>`. On Windows it starts only a
   private screen that can start now: with no saved password, a host that
   cannot open one, or host facts the helper did not report, it starts
@@ -636,15 +686,18 @@ Each machine connection measures itself; nothing is global.
   it in about 22 s. One check per link runs at a time. The ping uses the open
   connection only (`pingOpenLink`) and never dials.
 - **One dial per machine, staggered across routes.** The 30 s maintenance, a
-  host-return redial and a person's Connect join the dial in flight. Paired
+  host-return redial and a person's Connect join the dial in flight. When a
+  person joined a background dial and it fails, one more dial goes out as
+  theirs (not after a refused SSH key or host key). Paired
   bootstrap (`pairedRuntimeBootstrap.ts`) uses staggered Happy Eyeballs across
   LAN, tailnet and Relay so a blackholed LAN route falls back without waiting
   out its full connect timeout, aborting and closing losing transports before
   RPC open. Account adoption races only through host verification, then
   sends one authenticated hello. Both paths prefer the last successful
   endpoint for that peer, stagger alternatives by 60 ms and give a healthy
-  relay one of the first three slots. Consecutive adoption relays allow
-  400 ms for the readiness negotiation.
+  relay one of the first three slots. A second adoption relay starts 400 ms
+  after the first. A relay that has not answered `ready=2` in 2 s gets a fresh
+  plain socket, never a hello on the first one (close code 4510).
 - **A slow connect says so.** A connect that has not finished in 150 s reads
   "<machine> is taking longer than expected to connect. DAEX is still trying."
   A DAEX Cloud Mac the connect starts gets its own wait (about 11 minutes:
@@ -875,13 +928,12 @@ guests) update and restart a machine from anywhere. One run per process
   refusal for the exact version it runs at launch (also after a fast layer),
   so a refused switch to an older track still shows.
 - **Stop waiting.** A row that waits on an update offers "Stop waiting"
-  (Settings › General and Account rows; the Connections row menu, and the row
+  (Settings › Your computers; the Connections row menu, and the row
   itself after 2 minutes; on the phone, Settings machine updates and the
   update gate). It forgets this computer's attempt, ends a
   canary-first rollout that waits on that machine, and does not stop an
   install that already runs there.
-- **Where.** Settings › General update rows, **Update other machines** on the
-  Account page, `MachinesBehindBanner`, and this computer's restart dialog; all
+- **Where.** Settings › Your computers, `MachinesBehindBanner`, and this computer's restart dialog; all
   share `components/remoteTargets/machineUpdates.ts`. The web client sends the
   same sync command as the phone (`webclient/adapter/federated.ts`), and the
   CLI runs `daex update` on its own machine only.

@@ -57,6 +57,8 @@ export type DroidSdkBridge = {
   onPermissionRequest: ((request: DroidSdkPermissionRequest) => Promise<DroidSdkPermissionDecision>) | null;
   onAskUserRequest: ((request: DroidSdkAskUserRequest) => Promise<DroidSdkAskUserResponse>) | null;
   onReady: ((ready: DroidSdkReady) => void) | null;
+  /** The worker process is gone, with a request open or not. */
+  onExit?: (() => void) | null;
 };
 
 export type DroidSdkPooled = {
@@ -429,6 +431,7 @@ async function createDroidSdkConnection(args: Parameters<typeof acquireDroidSdkC
   child.on("exit", (code, signal) => {
     rejectPending(new Error(`Droid SDK worker exited (${code ?? signal ?? "unknown"}).`));
     cleanupPoolEntry(pooled);
+    bridge.onExit?.();
   });
 
   const inheritedEffort = args.resumeSessionId ? statedReasoningEffortByChat.get(args.sessionId) : undefined;

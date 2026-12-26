@@ -24,6 +24,9 @@ struct LaneShareTarget: Equatable, Identifiable {
   /// the sheet opened (`SyncService.laneShareFocusScope`). A later switch of
   /// either never sends this lane's calls to the new focus.
   var focusScope: String? = nil
+  /// True when this target is the repository's primary (main) checkout, so the
+  /// Share sheet can show the inline amber Collaborate warning.
+  var isPrimary: Bool = false
 
   var id: String { "\(machine.id)|\(focusScope ?? "")|\(laneId)" }
 }
@@ -36,39 +39,225 @@ struct LaneShareFailure: Error, Equatable {
   let blocking: Bool
 }
 
+/// Normalizes a stored lane name for display: `"Primary"` reads `"Main checkout"`.
+func laneShareDisplayLaneName(_ name: String) -> String {
+  let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.lowercased() == "primary" ? "Main checkout" : name
+}
+
+/// A chat's lane, for its share controls (`SyncService.laneShareChatLane`).
+struct LaneShareChatLane {
+  let laneId: String
+  let name: String
+  let isPrimary: Bool
+  let isArchived: Bool
+}
+
+/// The live copy of the open project a directory row's lane is in, on the
+/// row's computer (`SyncService.laneShareLiveCopy`).
+enum LaneShareLiveCopy: Equatable {
+  /// No copy there is live now.
+  case offline
+  case one(ProjectCopyMachine)
+  /// Two copies there have the lane, and the row does not say which. The name
+  /// is their computer's.
+  case ambiguous(machineName: String)
+  /// The computer has several copies and none is known to have the lane.
+  case unknown(machineName: String)
+
+  /// Where the row's action can run. Nil also when the copy is not known: a
+  /// guess would change the access of another copy's lane.
+  var machine: ProjectCopyMachine? {
+    if case .one(let machine) = self { return machine }
+    return nil
+  }
+
+  var isAmbiguous: Bool {
+    if case .ambiguous = self { return true }
+    return false
+  }
+
+  var isUnknown: Bool {
+    if case .unknown = self { return true }
+    return false
+  }
+
+  var machineName: String? {
+    switch self {
+    case .offline: return nil
+    case .one(let machine): return machine.name
+    case .ambiguous(let name), .unknown(let name): return name
+    }
+  }
+}
+
 extension SyncService {
   // MARK: Machines
+
+  /// The live copy of the open project on the account machine
+  /// `accountMachineKey` that has the lane, where a directory row's action (Let
+  /// in, the share sheet) can run now. Asked once for a row.
+  func laneShareLiveCopy(accountMachineKey: String?, laneId: String?) -> LaneShareLiveCopy {
+    guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return .offline }
+    let copies = ProjectCopyMachine.everyLiveCopy(sync: self).filter { machine in
+      let fleetKey = machine.machineKey ?? focusedMachineKey
+      return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
+    }
+    return laneShareLiveCopy(among: copies, laneId: laneId)
+  }
+
+  /// `copies` are one computer's: the only one, else the one that lists the lane.
+  func laneShareLiveCopy(among copies: [ProjectCopyMachine], laneId: String?) -> LaneShareLiveCopy {
+    guard let first = copies.first else { return .offline }
+    guard copies.count > 1 else { return .one(first) }
+    guard let laneId = nonEmptyTrimmed(laneId) else { return .unknown(machineName: first.name) }
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    // Every copy known to have it counts: one can list the lane while another
+    // has it archived.
+    let holding = copies.filter { copyHasLane($0, plainLaneId: plainLaneId) }
+    switch holding.count {
+    case 0: return .unknown(machineName: first.name)
+    case 1: return .one(holding[0])
+    default: return .ambiguous(machineName: first.name)
+    }
+  }
+
+  /// Whether a copy of the open project is known to have the lane, an archived
+  /// one or one made a moment ago too.
+  private func copyHasLane(_ copy: ProjectCopyMachine, plainLaneId: String) -> Bool {
+    if copy.isFocused { return openProjectLaneIds().contains(plainLaneId) }
+    return (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      .first { $0.id == copy.id }
+      .map { workKnownLaneIds($0).contains(plainLaneId) } ?? false
+  }
+
+  /// Where the owner of a link goes to open its lane now. A link does not say
+  /// its project's folder, so a copy of the open project counts only when it is
+  /// known to have the lane, or when the link names this project.
+  func laneShareOwnerCopy(_ visit: LaneShareLinkVisit) -> ProjectCopyMachine? {
+    guard let laneId = nonEmptyTrimmed(visit.ownerLaneId),
+          let copy = laneShareLiveCopy(accountMachineKey: visit.ownerMachineKey, laneId: laneId).machine
+    else { return nil }
+    if copyHasLane(copy, plainLaneId: workParseRemoteLaneId(laneId)?.laneId ?? laneId) { return copy }
+    let linked = nonEmptyTrimmed(visit.projectLabel)
+    return linked != nil && linked == nonEmptyTrimmed(activeProject?.displayName) ? copy : nil
+  }
 
   /// The machine a lane lives on, for its share sheet. Nil when the phone
   /// cannot reach it right now (another machine's lane whose machine no
   /// longer lists the project).
-  func laneShareTarget(laneId rawLaneId: String, laneName: String) -> LaneShareTarget? {
+  func laneShareTarget(laneId rawLaneId: String, laneName: String, isPrimary: Bool) -> LaneShareTarget? {
     let laneId = rawLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
-      guard let repo = remoteLaneRepo(machineKey: remote.machineKey) else { return nil }
-      let machine = ProjectCopyMachine(
-        id: repo.machineKey,
-        name: repo.machineName,
-        projectId: repo.markedProjectId,
-        rootPath: repo.rootPath
+    let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      guard let repo = remoteLaneRepo(laneId: laneId) else { return nil }
+      return LaneShareTarget(
+        machine: ProjectCopyMachine(repo: repo),
+        laneId: remote.laneId,
+        navigationLaneId: laneId,
+        laneName: shownName,
+        isPrimary: isPrimary
       )
-      return LaneShareTarget(machine: machine, laneId: remote.laneId, navigationLaneId: laneId, laneName: laneName)
     }
     let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
     let machine = ProjectCopyMachine(id: "", name: focusedMachineDisplayName, projectId: nil, rootPath: nil)
-    return laneShareTarget(machine: machine, laneId: plain, navigationLaneId: laneId, laneName: laneName)
+    return laneShareTarget(
+      machine: machine,
+      laneId: plain,
+      navigationLaneId: laneId,
+      laneName: shownName,
+      isPrimary: isPrimary
+    )
+  }
+
+  /// Whether a lane is the main checkout, also before the open project's lane
+  /// list has loaded (a chat opened from a push or the Hub): the loaded lane,
+  /// else the Hub roster's lane, else the name the host gives the main
+  /// checkout. A missed answer here would hide the main-checkout warning.
+  func laneShareLaneIsPrimary(laneId: String, laneName: String?, loaded: LaneSummary?) -> Bool {
+    if let loaded { return loaded.laneType == "primary" }
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      // Its own checkout says. When two list the lane and its id names neither,
+      // either one counts.
+      let types = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+        .filter { repo in
+          repo.machineKey == remote.machineKey
+            && (remote.checkoutProjectId.map { $0 == repo.projectId } ?? true)
+        }
+        .compactMap { repo in repo.lanes.first { $0.id == remote.laneId }?.laneType }
+      if !types.isEmpty { return types.contains("primary") }
+    } else {
+      // The open project's own lane first; another project's when a push or the
+      // Hub opened its chat.
+      let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+      let open = activeProject.flatMap { rosterProject(for: $0) }
+      for project in [open].compactMap({ $0 }) + rosterProjects {
+        if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
+          return type == "primary"
+        }
+      }
+    }
+    let name = (laneName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return name == "primary" || name == "main checkout"
+  }
+
+  /// The same for a directory row, whose plain lane id is of the copy `on`. With
+  /// no one copy known, any that lists the lane as its main checkout counts.
+  func laneShareLaneIsPrimary(laneId: String, laneName: String?, on copy: LaneShareLiveCopy) -> Bool {
+    if let machine = copy.machine {
+      return laneShareLaneIsPrimary(laneId: machine.navigationLaneId(laneId), laneName: laneName, loaded: nil)
+    }
+    let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return laneShareLaneIsPrimary(laneId: plain, laneName: laneName, loaded: nil)
+      || (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).contains { repo in
+        repo.lanes.contains { $0.id == plain && $0.laneType == "primary" }
+      }
+  }
+
+  /// `laneId`'s row in `lanes`. The open project's row with the same plain id
+  /// answers only for a lane of the open project, never for another checkout's.
+  func laneShareLoadedLane(_ laneId: String, in lanes: [LaneSummary]) -> LaneSummary? {
+    if let exact = lanes.first(where: { $0.id == laneId }) { return exact }
+    guard let remote = workParseRemoteLaneId(laneId), !isLaneOfOtherCheckout(laneId) else { return nil }
+    return lanes.first { $0.id == remote.laneId }
+  }
+
+  /// A chat's lane as its share controls name it: its row in `lanes` when that
+  /// has loaded, else the lane name the chat carries.
+  func laneShareChatLane(laneId: String, laneName: String, in lanes: [LaneSummary]) -> LaneShareChatLane {
+    let lane = laneShareLoadedLane(laneId, in: lanes)
+    let isPrimary = laneShareLaneIsPrimary(laneId: laneId, laneName: laneName, loaded: lane)
+    return LaneShareChatLane(
+      laneId: laneId,
+      name: isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(laneName)),
+      isPrimary: isPrimary,
+      isArchived: lane?.archivedAt != nil
+    )
+  }
+
+  /// Convenience target builder from a `LaneSummary`, carrying `isPrimary`.
+  func laneShareTarget(for lane: LaneSummary) -> LaneShareTarget? {
+    laneShareTarget(laneId: lane.id, laneName: lane.displayName, isPrimary: lane.laneType == "primary")
   }
 
   /// A share target on `machine`, holding the focus it was made under when
   /// that machine is the focused one.
-  func laneShareTarget(machine: ProjectCopyMachine, laneId: String, navigationLaneId: String, laneName: String) -> LaneShareTarget {
-    LaneShareTarget(
+  func laneShareTarget(
+    machine: ProjectCopyMachine,
+    laneId: String,
+    navigationLaneId: String,
+    laneName: String,
+    isPrimary: Bool
+  ) -> LaneShareTarget {
+    let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
+    return LaneShareTarget(
       machine: machine,
       laneId: laneId,
       navigationLaneId: navigationLaneId,
-      laneName: laneName,
-      focusScope: machine.isFocused ? laneShareFocusScope : nil
+      laneName: shownName,
+      focusScope: machine.isFocused ? laneShareFocusScope : nil,
+      isPrimary: isPrimary
     )
   }
 
@@ -84,41 +273,41 @@ extension SyncService {
   /// The lane's own machine answers now: the focused link for its lanes
   /// (`focusedLive`, the screen's own live check), that machine's link for another's.
   func laneShareMachineIsLive(_ machine: ProjectCopyMachine, focusedLive: Bool) -> Bool {
-    machine.isFocused ? focusedLive : machineFleet?.isLive(machine.id) == true
+    machine.machineKey.map { $0 == focusedMachineKey ? isFocusedAndLive($0) : machineFleet?.isLive($0) == true } ?? focusedLive
   }
 
-  /// The command list of the machine a lane share call goes to.
-  private func laneShareDescriptor(_ action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
-    machine.isFocused
-      ? commandDescriptor(for: action)
-      : machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)
+  /// What the machine of a copy says about `action`: the focused machine for
+  /// each of its own checkouts.
+  func commandDescriptor(for action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
+    guard let key = machine.machineKey, key != focusedMachineKey else { return commandDescriptor(for: action) }
+    return machineFleet?.connection(for: key)?.commandDescriptor(for: action)
   }
 
   /// Whether the machine can list its shares for this phone. A cloud
   /// computer's lanes can be shared too (guests get in while it is awake).
   func supportsLaneShareList(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.list", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether the machine has share links and requests (a newer host).
   func supportsLaneShareLinks(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.links", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.links", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether this phone may share lanes of the machine: it answers the
   /// list and lets this phone (a controlling device) make a share.
   func supportsLaneSharing(on machine: ProjectCopyMachine) -> Bool {
     return supportsLaneShareList(on: machine)
-      && laneShareDescriptor("laneShare.create", on: machine)?.policy.allowsPhone == true
+      && commandDescriptor(for: "laneShare.create", on: machine)?.policy.allowsPhone == true
   }
 
-  /// Whether the lane can be shared from the phone: a lane (not the main
-  /// checkout), not archived, on a live machine that takes shares from the
-  /// phone. `focusedLive` gates only the focused machine's lanes; another
+  /// Whether the lane can be shared from the phone: not archived, on a live
+  /// machine that takes shares from the phone (primary checkouts are shareable
+  /// too). `focusedLive` gates only the focused machine's lanes; another
   /// machine's lane needs its own link, whatever the focused one does.
   func canShareLane(_ lane: LaneSummary, focusedLive: Bool) -> Bool {
-    guard lane.laneType != "primary", lane.archivedAt == nil,
-          let target = laneShareTarget(laneId: lane.id, laneName: lane.name),
+    guard lane.archivedAt == nil,
+          let target = laneShareTarget(for: lane),
           laneShareMachineIsLive(target.machine, focusedLive: focusedLive) else { return false }
     return supportsLaneSharing(on: target.machine)
   }
@@ -131,7 +320,7 @@ extension SyncService {
     on machine: ProjectCopyMachine,
     as type: T.Type
   ) async throws -> T {
-    guard laneShareDescriptor(action, on: machine) != nil else {
+    guard commandDescriptor(for: action, on: machine) != nil else {
       throw LaneShareFailure(
         code: "old_host",
         message: "\(machine.name) runs an older \(Brand.name). Update it to share lanes from this phone.",
@@ -179,23 +368,109 @@ extension SyncService {
     try await sendLaneShareCommand("laneShare.list", args: [:], on: machine, as: LaneShareListResult.self)
   }
 
-  /// Invites a person to a lane. The directory emails the invite; the rights stay on the lane's machine.
+  /// Invites a person to a lane by email. Kept for source compatibility with existing sheets.
   func createLaneShare(
     _ target: LaneShareTarget,
     receiverEmail: String,
     rights: LaneShareRights,
     confirmHighRisk: Bool
   ) async throws -> LaneShareCreateResult {
+    try await createLaneShare(
+      target,
+      receiverEmail: receiverEmail,
+      receiverGithub: nil,
+      rights: rights,
+      confirmHighRisk: confirmHighRisk
+    )
+  }
+
+  /// Invites a person to a lane by email or by GitHub collaborator (`receiverGithub`).
+  /// The directory emails or binds the invite; the rights stay on the lane's machine.
+  func createLaneShare(
+    _ target: LaneShareTarget,
+    receiverEmail: String? = nil,
+    receiverGithub: LaneShareGithubReceiver? = nil,
+    rights: LaneShareRights,
+    confirmHighRisk: Bool
+  ) async throws -> LaneShareCreateResult {
     var args: [String: Any] = [
       "laneId": target.laneId,
-      "receiverEmail": receiverEmail,
       "rights": rights.commandArgs,
       "endsAt": rights.limits.endsAt.map { NSNumber(value: Int64($0.rounded())) as Any } ?? NSNull(),
     ]
+    if let receiverGithub {
+      args["receiverGithub"] = receiverGithub.commandArgs
+    } else if let receiverEmail = receiverEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !receiverEmail.isEmpty {
+      args["receiverEmail"] = receiverEmail
+    }
     if confirmHighRisk { args["confirmHighRisk"] = true }
     let result = try await sendLaneShareCommand("laneShare.create", args: args, on: target.machine, as: LaneShareCreateResult.self)
     ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
     return result
+  }
+
+  /// Lists repository collaborators for `@github` invite suggestions on `machine`.
+  /// Gracefully returns `[]` on older hosts, non-GitHub repos, or when GitHub isn't connected.
+  func listLaneShareCollaborators(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator] {
+    await listLaneShareCollaboratorsOrNil(on: machine) ?? []
+  }
+
+  /// Returns `nil` on a transient transport/command failure so callers can retry later,
+  /// or `[]` when the host doesn't support collaborator listing or isn't a GitHub repo.
+  func listLaneShareCollaboratorsOrNil(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator]? {
+    if commandDescriptor(for: "laneShare.collaborators", on: machine) != nil {
+      do {
+        let result = try await sendLaneShareCommand(
+          "laneShare.collaborators",
+          args: [:],
+          on: machine,
+          as: LaneShareCollaboratorsEnvelope.self
+        )
+        return result.collaborators
+      } catch {
+        do {
+          let list = try await sendLaneShareCommand(
+            "laneShare.collaborators",
+            args: [:],
+            on: machine,
+            as: [LaneShareLossyCollaborator].self
+          )
+          return list.compactMap(\.value)
+        } catch let listError {
+          laneShareLog.warning("laneShare.collaborators failed on \(machine.name, privacy: .public): \(listError.localizedDescription, privacy: .public)")
+          return nil
+        }
+      }
+    }
+    guard commandDescriptor(for: "github.detectRepo", on: machine) != nil,
+          commandDescriptor(for: "github.listRepoCollaborators", on: machine) != nil else {
+      return []
+    }
+    let repo: LaneShareDetectedGitHubRepo
+    do {
+      repo = try await sendLaneShareCommand(
+        "github.detectRepo",
+        args: [:],
+        on: machine,
+        as: LaneShareDetectedGitHubRepo.self
+      )
+    } catch {
+      laneShareLog.warning("github.detectRepo for lane share collaborators failed: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
+    guard !repo.owner.isEmpty, !repo.name.isEmpty else { return [] }
+    do {
+      let rows = try await sendLaneShareCommand(
+        "github.listRepoCollaborators",
+        args: ["owner": repo.owner, "name": repo.name],
+        on: machine,
+        as: [LaneShareLossyCollaborator].self
+      )
+      return rows.compactMap(\.value)
+    } catch {
+      laneShareLog.warning("github.listRepoCollaborators for lane share failed: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
   }
 
   /// Changes a person's rights; `endsAt` goes only when it changed.
@@ -204,10 +479,12 @@ extension SyncService {
     rights: LaneShareRights,
     endsAtChanged: Bool,
     confirmHighRisk: Bool,
+    endsWhenPrMerges: Bool? = nil,
     on machine: ProjectCopyMachine
   ) async throws -> LaneShareUpdateRightsResult {
     var args: [String: Any] = ["grantId": grantId, "rights": rights.commandArgs]
     if endsAtChanged { args["endsAt"] = rights.limits.endsAt.map { NSNumber(value: Int64($0.rounded())) as Any } ?? NSNull() }
+    if let endsWhenPrMerges { args["endsWhenPrMerges"] = endsWhenPrMerges }
     if confirmHighRisk { args["confirmHighRisk"] = true }
     let result = try await sendLaneShareCommand("laneShare.updateRights", args: args, on: machine, as: LaneShareUpdateRightsResult.self)
     ProductAnalytics.shared.captureFeature(.laneShare, outcome: .completed)
@@ -231,6 +508,30 @@ extension SyncService {
     var args: [String: Any] = ["laneId": laneId, "kind": kind, "preset": role.preset.rawValue]
     if reset { args["reset"] = true }
     return try await sendLaneShareCommand("laneShare.createLink", args: args, on: machine, as: LaneShareCreateLinkResult.self)
+  }
+
+  /// Updates an existing knock link's starting role in place without resetting its address,
+  /// matching Desktop `LaneSharePanel.tsx`.
+  @discardableResult
+  func updateLaneShareKnockLinkRole(laneId: String, role: LaneShareRole, on machine: ProjectCopyMachine) async throws -> LaneShareCreateLinkResult {
+    try await createLaneShareLink(laneId: laneId, kind: "knock", role: role, reset: false, on: machine)
+  }
+
+  /// Reads a cloud lane's guest-wake allowance (`laneShare.laneSettings`).
+  func laneShareSettings(laneId: String, on machine: ProjectCopyMachine) async throws -> LaneShareLaneSettings {
+    try await sendLaneShareCommand("laneShare.laneSettings", args: ["laneId": laneId], on: machine, as: LaneShareLaneSettings.self)
+  }
+
+  /// Updates a cloud lane's guest-wake allowance (`laneShare.setLaneSettings`).
+  func setLaneShareSettings(
+    laneId: String,
+    guestWake: Bool,
+    guestWakeMinutes: Int? = nil,
+    on machine: ProjectCopyMachine
+  ) async throws -> LaneShareLaneSettings {
+    var args: [String: Any] = ["laneId": laneId, "guestWake": guestWake]
+    if let guestWakeMinutes { args["guestWakeMinutes"] = guestWakeMinutes }
+    return try await sendLaneShareCommand("laneShare.setLaneSettings", args: args, on: machine, as: LaneShareLaneSettings.self)
   }
 
   /// Turns a link off: whoever has it can no longer use it.
@@ -296,6 +597,15 @@ final class LaneShareStatusStore {
   /// when a newer list (the sheet's, Settings') was stored while it waited.
   @ObservationIgnored private var storeCount: [String: Int] = [:]
 
+  /// An account left: its shares are not the next one's, also in a read that
+  /// is still running.
+  func clear() {
+    byMachine = [:]
+    revokePending = []
+    failedAt = [:]
+    for key in reading { storeCount[key, default: 0] += 1 }
+  }
+
   /// One key per machine and project: a project switch never shows another project's shares.
   static func key(_ machine: ProjectCopyMachine, sync: SyncService) -> String {
     machine.isFocused
@@ -357,7 +667,8 @@ final class LaneShareStatusStore {
         guard storeCount[key, default: 0] == countAtStart else { return }
         store(result, forKey: key)
       } catch {
-        failedAt[key] = Date()
+        // Not an answer: the next connect asks again.
+        if sync.canSendLiveRequests() { failedAt[key] = Date() }
         laneShareLog.warning("laneShare.statusRefresh failed: \(error.localizedDescription, privacy: .public)")
       }
     }
@@ -427,6 +738,7 @@ final class LaneSharePresenter: ObservableObject {
 }
 
 private struct LaneShareSheetHost: ViewModifier {
+  private static let sheetName = "lane-share"
   var allowsColumn = true
   @ObservedObject private var presenter = LaneSharePresenter.shared
   @Environment(\.duoLayout) private var duo
@@ -476,11 +788,12 @@ private struct LaneShareSheetHost: ViewModifier {
         // dismisses the sheet to promote it to the trailing column.
         if next == nil, !asColumn { presenter.close() }
       }
-    )) { sheetTarget in
+    ), onDismiss: { LaneShareGuestPresenter.shared.rootSheetDismissed(Self.sheetName) }) { sheetTarget in
       LaneShareSheet(target: sheetTarget, model: presenter.model, onClose: { presenter.close() })
         .id(sheetTarget.id)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .laneShareRootSheet(Self.sheetName)
     }
     .onAppear { presenter.attach(id) }
     .onDisappear { presenter.detach(id) }
@@ -502,4 +815,234 @@ struct LaneShareApproveOutcome: Decodable {
 
 struct LaneShareIgnored: Decodable {
   init(from decoder: Decoder) throws {}
+}
+
+private struct LaneShareDetectedGitHubRepo: Decodable {
+  let owner: String
+  let name: String
+}
+
+private struct LaneShareLossyCollaborator: Decodable {
+  let value: LaneShareCollaborator?
+  init(from decoder: Decoder) throws {
+    value = try? LaneShareCollaborator(from: decoder)
+  }
+}
+
+private struct LaneShareCollaboratorsEnvelope: Decodable {
+  let collaborators: [LaneShareCollaborator]
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: LaneShareKey.self)
+    let raw = (try? c.decodeIfPresent([LaneShareLossyCollaborator].self, forKey: LaneShareKey("collaborators"))).flatMap { $0 } ?? []
+    collaborators = raw.compactMap(\.value)
+  }
+}
+
+// MARK: - Presenting guest lane-sharing surfaces
+
+/// Coordinates native presentation of guest lane-sharing flows across the app:
+/// - `pendingLinkToken`: opens `LaneShareLinkSheet` for a knock or one-time link.
+/// - `pendingInviteGrantId`: opens the invite accept sheet for a pending grant.
+/// - `activeGuestGrantId`: opens `LaneShareGuestScreen` for an active shared lane.
+@Observable
+@MainActor
+final class LaneShareGuestPresenter {
+  static let shared = LaneShareGuestPresenter()
+
+  /// Token (`lk_...` or `lo_...`) waiting to present `LaneShareLinkSheet`.
+  var pendingLinkToken: String?
+  /// Grant id (`ls_...`) currently open in `LaneShareGuestScreen`.
+  var activeGuestGrantId: String?
+  /// Grant id (`ls_...`) waiting in an invite accept sheet before entering the lane.
+  var pendingInviteGrantId: String?
+
+  /// Root sheets and covers on screen now, by name (`markRootSheet`). SwiftUI
+  /// drops a sheet or cover presented while another of the root's shows, or
+  /// while one is still closing, so guest surfaces wait for the last one's
+  /// `onDismiss` instead of guessing with a sleep.
+  @ObservationIgnored private var rootSheetsOnScreen: Set<String> = []
+  /// Root sheets whose content disappeared (`.onDisappear`) but whose dismissal
+  /// animation / `onDismiss` callback has not completed yet. Kept blocking until
+  /// `rootSheetDismissed(_:)` fires (or a 1.2s safety fallback elapses).
+  @ObservationIgnored private var dismissingRootSheets: Set<String> = []
+  @ObservationIgnored private var dismissFallbackTasks: [String: Task<Void, Never>] = [:]
+  /// What runs once no root sheet it waits on is on screen (`afterClosingRootSheets`).
+  @ObservationIgnored private var afterRootSheets: (waitsOnGuestLane: Bool, action: @MainActor () -> Void)?
+
+  /// True while the app root's `.laneShareGuestHost()` modifier is mounted.
+  @ObservationIgnored private(set) var isHostMounted = false
+
+  private static let dismissFallbackDelay = Duration.milliseconds(1_200)
+
+  private init() {}
+
+  /// Marks the root guest host as mounted and drains any cold-launch share link/grant
+  /// held by `DeepLinkRouter` before the root view attached.
+  func attachHost(sync: SyncService?) {
+    isHostMounted = true
+    guard let pending = DeepLinkRouter.shared.consumePendingGuestLaneRoute() else { return }
+    switch pending {
+    case .link(let token):
+      openLinkClosingRootSheets(token: token, sync: sync)
+    case .grant(let grantId):
+      openGrantClosingRootSheets(grantId: grantId, sync: sync)
+    }
+  }
+
+  func detachHost() {
+    isHostMounted = false
+  }
+
+  /// A root sheet's content appeared.
+  func rootSheetAppeared(_ name: String) {
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
+    dismissingRootSheets.remove(name)
+    rootSheetsOnScreen.insert(name)
+  }
+
+  /// A root sheet's content left the screen. Moves it into `dismissingRootSheets`
+  /// so readiness stays blocked until `rootSheetDismissed(_:)` fires, with a
+  /// short safety timer in case UIKit drops `onDismiss`.
+  func rootSheetDisappeared(_ name: String) {
+    guard rootSheetsOnScreen.remove(name) != nil else { return }
+    dismissingRootSheets.insert(name)
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
+    dismissFallbackTasks[name] = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: Self.dismissFallbackDelay)
+      guard let self, !Task.isCancelled else { return }
+      self.rootSheetDismissed(name)
+    }
+  }
+
+  /// A root sheet's `onDismiss`: it has fully gone. The queued step runs once none is left.
+  func rootSheetDismissed(_ name: String) {
+    dismissFallbackTasks.removeValue(forKey: name)?.cancel()
+    rootSheetsOnScreen.remove(name)
+    dismissingRootSheets.remove(name)
+    guard let next = afterRootSheets, sheetsBlocking(waitsOnGuestLane: next.waitsOnGuestLane).isEmpty else { return }
+    afterRootSheets = nil
+    next.action()
+  }
+
+  /// The open shared lane is a cover too; a step that keeps it open does not wait on it.
+  private func sheetsBlocking(waitsOnGuestLane: Bool) -> Set<String> {
+    let active = rootSheetsOnScreen.union(dismissingRootSheets)
+    return waitsOnGuestLane ? active : active.subtracting([Self.guestLaneSheet])
+  }
+
+  static let guestLaneSheet = "guest-lane"
+
+  /// Closes the root's sheets (Settings, Activity, Linear, the cloud panes,
+  /// GitHub issues, a lane's share sheet, the guest link sheet, and the open
+  /// shared lane when `closingGuestLane`), then runs `action` from the last
+  /// one's `onDismiss`, or now when none is on screen. A machine-wake card is
+  /// a question waiting on an answer: it stays, and `action` waits for it.
+  func afterClosingRootSheets(
+    sync: SyncService?,
+    closingGuestLane: Bool = false,
+    _ action: @escaping @MainActor () -> Void
+  ) {
+    pendingLinkToken = nil
+    pendingInviteGrantId = nil
+    if closingGuestLane {
+      activeGuestGrantId = nil
+      LaneShareGuestStore.shared.closeGuestLane()
+    }
+    if let sync {
+      sync.dismissSheetsCompetingWithMachineWake()
+      sync.githubIssuesPanePresented = false
+    }
+    LaneSharePresenter.shared.close()
+    guard !sheetsBlocking(waitsOnGuestLane: closingGuestLane).isEmpty else {
+      afterRootSheets = nil
+      action()
+      return
+    }
+    afterRootSheets = (closingGuestLane, action)
+  }
+
+  /// Opens a share link (`daex://lane-share-link/<token>` or universal link).
+  func openLink(token rawToken: String) {
+    let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !token.isEmpty else { return }
+    pendingInviteGrantId = nil
+    pendingLinkToken = token
+  }
+
+  /// A link arriving from outside (a tap, a push): whatever covers the root
+  /// closes first, then the link sheet presents from its `onDismiss`.
+  func openLinkClosingRootSheets(token: String, sync: SyncService?) {
+    afterClosingRootSheets(sync: sync, closingGuestLane: true) { [weak self] in
+      self?.openLink(token: token)
+    }
+  }
+
+  /// A grant arriving from outside: the same, for the invite sheet or the lane.
+  func openGrantClosingRootSheets(grantId: String, sync: SyncService?) {
+    afterClosingRootSheets(sync: sync, closingGuestLane: activeGuestGrantId != nil && activeGuestGrantId != grantId) { [weak self] in
+      self?.openGrant(grantId: grantId)
+    }
+  }
+
+  /// Opens a shared lane grant (`daex://lane-share/<grantId>` or Hub row).
+  /// If the grant is already known to be a pending invite, opens the invite
+  /// accept sheet; otherwise opens the guest lane screen directly (which also
+  /// handles checking/accepting if needed).
+  func openGrant(grantId rawGrantId: String) {
+    let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !grantId.isEmpty else { return }
+    pendingLinkToken = nil
+    if let known = LaneShareGuestStore.shared.received.first(where: { $0.grantId == grantId }),
+       known.state == "pending" {
+      pendingInviteGrantId = grantId
+      return
+    }
+    pendingInviteGrantId = nil
+    activeGuestGrantId = grantId
+  }
+
+  /// Explicitly presents the invite accept sheet for a pending grant.
+  func openInvite(grantId rawGrantId: String) {
+    let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !grantId.isEmpty else { return }
+    pendingLinkToken = nil
+    pendingInviteGrantId = grantId
+  }
+
+  /// Transitions cleanly from an accepted invite (or joined link) straight into the live guest screen.
+  func enterGuestLane(grantId rawGrantId: String) {
+    let grantId = rawGrantId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !grantId.isEmpty else { return }
+    pendingLinkToken = nil
+    pendingInviteGrantId = nil
+    activeGuestGrantId = grantId
+  }
+
+  func dismissLink() {
+    pendingLinkToken = nil
+  }
+
+  func dismissInvite() {
+    pendingInviteGrantId = nil
+  }
+
+  func dismissGuest() {
+    activeGuestGrantId = nil
+  }
+
+  func dismissAll() {
+    afterRootSheets = nil
+    for (_, task) in dismissFallbackTasks { task.cancel() }
+    dismissFallbackTasks.removeAll()
+    pendingLinkToken = nil
+    pendingInviteGrantId = nil
+    activeGuestGrantId = nil
+  }
+
+  /// Cancels any queued or presented guest surfaces when signing out or switching accounts.
+  func cancelForAccountChange() {
+    dismissAll()
+    DeepLinkRouter.shared.clearPendingGuestLaneRoute()
+    LaneShareGuestStore.shared.closeGuestLane()
+  }
 }

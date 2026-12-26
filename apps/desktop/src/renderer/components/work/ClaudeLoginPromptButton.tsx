@@ -82,20 +82,6 @@ export function revealTerminalSessionInWork(
   }, delayMs);
 }
 
-export async function createClaudeLoginTerminalInWork({
-  navigate,
-  laneId,
-  chatSessionId,
-}: {
-  navigate: WorkNavigate;
-  laneId?: string | null;
-  chatSessionId?: string | null;
-}): Promise<ClaudeLoginTerminalCreated> {
-  const terminal = await createClaudeLoginTerminal({ laneId, chatSessionId });
-  revealTerminalSessionInWork(navigate, terminal);
-  return terminal;
-}
-
 function dismissedKey(storageKey: string): string {
   return `ade.claudeLoginPrompt.dismissed.v1:${storageKey}`;
 }

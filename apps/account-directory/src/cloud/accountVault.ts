@@ -41,39 +41,14 @@ export function relayCallerOf(request: Request): RelayCaller {
 
 /** The vault items a cloud computer's git can use (`ACCOUNT_GIT_CREDENTIAL_ITEMS` in cloudGitCredential.ts). */
 const GIT_CREDENTIAL_KEYS = ["github", "github-cli"] as const;
-/** The agent limits' vault item (`CLOUD_AGENT_LIMITS_VAULT_KEY` in cloudSleep.ts). */
-export const AGENT_LIMITS_KEY = "cloud-budget";
+/** The vault item with the always-allow rules (`CLOUD_ALWAYS_ALLOW_VAULT_KEY` in the desktop's cloudAlwaysAllow.ts). */
+export const ALWAYS_ALLOW_KEY = "cloud-budget";
 const VAULT_PAGES = 4;
 const RELAY_TIMEOUT_MS = 8_000;
 const GITHUB_TIMEOUT_MS = 5_000;
 
-/** What an unattended agent may spend (`CloudAgentLimits` in the desktop's adeCloud.ts). */
-export type CloudAgentLimits = {
-  unattendedSpend: boolean;
-  machinesPerDay: number;
-  maxShape: string;
-  /** Older apps' limit on paid extra disk (no longer sold, Pricing v2), cents a month: kept as saved, never read as a limit. */
-  extraDiskMonthCents?: number | null;
-  /** "May they start a Mac?": with `unattendedSpend`, an unattended agent may start a DAEX Cloud Mac with no card. Unset: false. */
-  allowMacStart?: boolean;
-  /** Saved always-allow rules for starting DAEX Cloud lane computers without asking. Unset: empty. */
-  alwaysAllow?: CloudAgentAlwaysAllowRule[];
-};
-/** The desktop's default (`CLOUD_DEFAULT_AGENT_LIMITS`, "balanced"). */
-export const DEFAULT_AGENT_LIMITS: CloudAgentLimits = { unattendedSpend: true, machinesPerDay: 3, maxShape: "4x16", extraDiskMonthCents: null, allowMacStart: false, alwaysAllow: [] };
-
-export type VaultFacts = {
-  /** `ok`: a git-capable credential follows the account; `none`: none does; `unknown`: the vault didn't answer. */
-  git: "ok" | "none" | "unknown";
-  /**
-   * The agent limits: the stored ones, the default when the vault answered
-   * with none stored, or null when the vault didn't answer (unknown, which
-   * a caller must not read as permission to spend).
-   */
-  limits: CloudAgentLimits | null;
-};
-
-const UNKNOWN: VaultFacts = { git: "unknown", limits: null };
+/** `ok`: a git-capable credential follows the account; `none`: none does; `unknown`: the vault didn't answer. */
+export type VaultGit = "ok" | "none" | "unknown";
 
 /** The push relay through the service binding, or null when it isn't set up. For calls with the directory's own secret; the caller's token goes through `callerRelayFetch`. */
 export function relayFetch(env: RelayEnv): { base: string; fetch: typeof fetch } | null {
@@ -126,14 +101,6 @@ function tokenOf(raw: unknown): boolean {
   } catch {
     return false;
   }
-}
-
-/** The most `extraDiskMonthCents` may be (as `cloudAgentExtraDiskCentsOf` in the desktop's shared/adeCloud/accountCalls.ts). */
-export const AGENT_EXTRA_DISK_MAX_CENTS = 100_000;
-
-/** A whole number of cents from 0 to the max, or null (the account's own limit), like the desktop's `cloudAgentExtraDiskCentsOf`. */
-export function extraDiskCentsOf(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw <= AGENT_EXTRA_DISK_MAX_CENTS ? raw : null;
 }
 
 const ALWAYS_ALLOW_SCOPES: ReadonlySet<string> = new Set<CloudAgentAlwaysAllowScope>(["chat", "scout", "project", "all"]);
@@ -201,21 +168,13 @@ export function alwaysAllowRulesOf(raw: unknown): CloudAgentAlwaysAllowRule[] {
   return Array.from(byId.values());
 }
 
-export function limitsOf(raw: unknown): CloudAgentLimits | null {
+/** The `agents` object of a stored `cloud-budget` value, or null when it is in a format this server can't read. */
+export function storedAgentsOf(raw: unknown): Record<string, unknown> | null {
   if (typeof raw !== "string" || !raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { v?: unknown; agents?: Record<string, unknown> } | null;
-    if ((parsed?.v !== 2 && parsed?.v !== 3) || !parsed.agents || typeof parsed.agents !== "object") return null;
-    const agents = parsed.agents;
-    const perDay = agents.machinesPerDay;
-    return {
-      unattendedSpend: typeof agents.unattendedSpend === "boolean" ? agents.unattendedSpend : DEFAULT_AGENT_LIMITS.unattendedSpend,
-      machinesPerDay: typeof perDay === "number" && Number.isInteger(perDay) && perDay >= 0 && perDay <= 100 ? perDay : DEFAULT_AGENT_LIMITS.machinesPerDay,
-      maxShape: typeof agents.maxShape === "string" && /^\d+x\d+$/.test(agents.maxShape) ? agents.maxShape : DEFAULT_AGENT_LIMITS.maxShape,
-      extraDiskMonthCents: extraDiskCentsOf(agents.extraDiskMonthCents),
-      allowMacStart: agents.allowMacStart === true,
-      alwaysAllow: alwaysAllowRulesOf(agents.alwaysAllow),
-    };
+    const parsed = JSON.parse(raw) as { v?: unknown; agents?: unknown } | null;
+    if ((parsed?.v !== 2 && parsed?.v !== 3) || !parsed.agents || typeof parsed.agents !== "object" || Array.isArray(parsed.agents)) return null;
+    return parsed.agents as Record<string, unknown>;
   } catch {
     return null;
   }
@@ -367,39 +326,26 @@ export async function writeVaultItem(
   }
 }
 
-function factsOf(rows: Array<VaultRecord | null>): VaultFacts {
-  let git = false;
-  let limits: CloudAgentLimits | null = null;
-  let limitsStored = false;
-  for (const item of rows) {
-    if (!item || item.kind !== "integration" || item.deleted === true) continue;
-    if (GIT_CREDENTIAL_KEYS.includes(item.key as typeof GIT_CREDENTIAL_KEYS[number]) && tokenOf(item.value)) git = true;
-    if (item.key === AGENT_LIMITS_KEY) {
-      limitsStored = true;
-      const parsed = limitsOf(item.value);
-      if (parsed) limits = parsed;
-      else logCloud("cloud.vault_limits_unreadable", {});
-    }
-  }
-  // Limits stored but unreadable (a newer ADE's format, a broken value) are unknown,
-  // and unknown never spends; the defaults apply only when none are stored.
-  return { git: git ? "ok" : "none", limits: limits ?? (limitsStored ? null : DEFAULT_AGENT_LIMITS) };
+function vaultGitOf(rows: Array<VaultRecord | null>): VaultGit {
+  const found = rows.some((item) => item && item.kind === "integration" && item.deleted !== true
+    && GIT_CREDENTIAL_KEYS.includes(item.key as typeof GIT_CREDENTIAL_KEYS[number]) && tokenOf(item.value));
+  return found ? "ok" : "none";
 }
 
 /**
- * The git credential and the agent limits, read from the account-wide
- * (`all`) part of the vault with the caller's own token: three named items
+ * Whether a git credential follows the account, read from the account-wide
+ * (`all`) part of the vault with the caller's own token: the named items
  * through the relay's narrow read, or the old paged read of the whole scope
  * on a relay without it. Never throws.
  */
-export async function readVaultFacts(env: RelayEnv, authorization: string | null): Promise<VaultFacts> {
-  if (!relayFetch(env) || !authorization) return UNKNOWN;
-  const reads = await Promise.all([...GIT_CREDENTIAL_KEYS, AGENT_LIMITS_KEY].map((key) =>
+export async function readVaultGit(env: RelayEnv, authorization: string | null): Promise<VaultGit> {
+  if (!relayFetch(env) || !authorization) return "unknown";
+  const reads = await Promise.all(GIT_CREDENTIAL_KEYS.map((key) =>
     readVaultItem(env, authorization, { scope: "all", kind: "integration", key })));
-  if (reads.every((read) => read.ok)) return factsOf(reads.map((read) => (read.ok ? read.value : null)));
-  if (reads.some((read) => !read.ok && read.reason === "failed")) return UNKNOWN;
+  if (reads.every((read) => read.ok)) return vaultGitOf(reads.map((read) => (read.ok ? read.value : null)));
+  if (reads.some((read) => !read.ok && read.reason === "failed")) return "unknown";
   const rows = await readVaultScope(env, authorization, "all", VAULT_PAGES, { partial: true });
-  return rows ? factsOf(rows) : UNKNOWN;
+  return rows ? vaultGitOf(rows) : "unknown";
 }
 
 export type RepoVisibility = "public" | "private" | "unknown";
@@ -426,7 +372,7 @@ export async function githubRepoVisibility(origin: string): Promise<RepoVisibili
 /** The plain sentence a refused launch gives (the desktop's `cloudGitPreflight`). */
 export function connectGitHubSentence(origin: string): string {
   const name = origin.replace(/^github\.com\//, "");
-  return `${name} isn't public on GitHub, and your DAEX account has no GitHub sign-in a cloud computer can clone it with. Connect GitHub in Settings › GitHub so your sign-in follows your DAEX account, then send again.`;
+  return `${name} isn't public on GitHub, and your DAEX account has no GitHub sign-in a cloud computer can clone it with. Connect GitHub in Settings › Integrations › GitHub so your sign-in follows your DAEX account, then send again.`;
 }
 
 /** The plain sentence a launch refused for a repository the App can't see gives. */
@@ -541,14 +487,14 @@ export async function githubAppRepoAccess(env: GithubAppEnv, userId: string, ori
  * goes on, with a log line.
  */
 export async function serverGitCheck(env: RelayEnv & GithubAppEnv, authorization: string | null, origin: string, userId: string): Promise<ServerGitCheck> {
-  const facts = await readVaultFacts(env, authorization);
-  if (facts.git === "ok") return { ok: true };
+  const git = await readVaultGit(env, authorization);
+  if (git === "ok") return { ok: true };
   // The installations read (which page fixes it) only when a refusal could follow.
-  const reach = await githubAppRepoReachOf(env, userId, origin, facts.git === "none");
+  const reach = await githubAppRepoReachOf(env, userId, origin, git === "none");
   const app = reach.kind;
   if (app === "ok") return { ok: true };
   // Refused only when the vault surely has no git credential: an unreadable vault may hold one.
-  if ((reach.kind === "repo_not_selected" || reach.kind === "app_not_installed") && facts.git === "none") {
+  if ((reach.kind === "repo_not_selected" || reach.kind === "app_not_installed") && git === "none") {
     const visibility = await githubRepoVisibility(origin);
     if (visibility !== "public") {
       return reach.kind === "repo_not_selected"
@@ -559,9 +505,9 @@ export async function serverGitCheck(env: RelayEnv & GithubAppEnv, authorization
     logCloud("cloud.git_check_app_not_installed_public", {});
     return { ok: true };
   }
-  if (facts.git === "unknown" || app === "unknown") {
+  if (git === "unknown" || app === "unknown") {
     // Inconclusive: the vault or the App may hold access, so the launch goes on.
-    logCloud("cloud.git_check_unknown", { reason: facts.git === "unknown" ? "vault" : "github_app" });
+    logCloud("cloud.git_check_unknown", { reason: git === "unknown" ? "vault" : "github_app" });
     return { ok: true };
   }
   const visibility = await githubRepoVisibility(origin);

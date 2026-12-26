@@ -81,11 +81,6 @@ export const signInAad = (signInId: string, userId: string): string => `ade.gith
 /** The additional data of the tokens a sign-in holds while it waits for the person's confirmation or redeem. */
 export const signInTokensAad = (signInId: string, userId: string): string => `ade.github-app.v1:sign-in-tokens:${signInId}:${userId}`;
 
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 export async function sha256Base64Url(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return bytesToBase64Url(new Uint8Array(digest));
@@ -95,13 +90,3 @@ export const randomBase64Url = (size: number): string => bytesToBase64Url(crypto
 
 export const randomHex = (size: number): string =>
   Array.from(crypto.getRandomValues(new Uint8Array(size)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-
-/** Equal-time compare of two strings of hex or base64url. */
-export function constantTimeEqual(left: string, right: string): boolean {
-  const length = Math.max(left.length, right.length);
-  let mismatch = left.length ^ right.length;
-  for (let index = 0; index < length; index += 1) {
-    mismatch |= (left.charCodeAt(index) || 0) ^ (right.charCodeAt(index) || 0);
-  }
-  return mismatch === 0;
-}

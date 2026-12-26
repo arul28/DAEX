@@ -6,9 +6,25 @@
 // motion / audio-context availability.
 // ---------------------------------------------------------------------------
 
-export type VoiceCueKind = "connect" | "lookup" | "disconnect";
+export type VoiceCueKind = "connect" | "lookup" | "ending" | "disconnect";
 
 let sharedCtx: AudioContext | null = null;
+let suspendTimer: number | null = null;
+/** Longer than any cue below. */
+const CUE_END_MS = 1_000;
+
+/**
+ * A running context keeps the computer's audio output open and fed in small
+ * steps, also with nothing to play. That can make other sound crackle, so it
+ * only runs while a cue does.
+ */
+function suspendAfterCue(ctx: AudioContext): void {
+  if (suspendTimer !== null) window.clearTimeout(suspendTimer);
+  suspendTimer = window.setTimeout(() => {
+    suspendTimer = null;
+    if (ctx.state === "running") void ctx.suspend().catch(() => {});
+  }, CUE_END_MS);
+}
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -58,6 +74,7 @@ export function playVoiceCue(
   if (!options.enabled || options.muted) return;
   const ctx = getAudioContext();
   if (!ctx) return;
+  suspendAfterCue(ctx);
   try {
     if (kind === "connect") {
       // Warm ascending fifth: A4 -> E5
@@ -66,6 +83,10 @@ export function playVoiceCue(
     } else if (kind === "lookup") {
       // Soft single tactile tick: G5
       playTone(ctx, 783.99, 0, 0.055, 0.022);
+    } else if (kind === "ending") {
+      // One soft tone: the call is about to end by itself. Short enough that the
+      // microphone does not take it for speech (`sampleLevels`).
+      playTone(ctx, 587.33, 0, 0.16, 0.026);
     } else if (kind === "disconnect") {
       // Calm descending fifth: E5 -> A4
       playTone(ctx, 659.25, 0, 0.09, 0.032);

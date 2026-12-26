@@ -1,7 +1,6 @@
 import { lazy, type ComponentType, type LazyExoticComponent } from "react";
 import { adeFreeModelById } from "../../../shared/adeFreeModels";
 import { BRAND } from "../../../shared/brand";
-import { cloudMacOfferOf } from "../../../shared/cloudMac";
 import { cloudAccountNow } from "../../state/cloudAccountStore";
 import { isMacRuntimeTarget } from "../../lib/platform";
 
@@ -102,20 +101,38 @@ function freeGptOffered(): boolean {
  *   `issue-to-pr`), `media-comments`, `side-chats` and `open-any-file` (now
  *   `ways-to-chat`), `windows-desktop` (now `own-screen`), `music` (removed)
  *   (all 2026-12-14).
+ * - `even-faster` (now `ademark`), `cloud-mac` (now `daex-cloud`),
+ *   `free-models` (now `free-gpt-models`), `start-from-home`,
+ *   `updates-on-their-own`, `agent-cards` and `usage-at-a-glance` (removed)
+ *   (all 2026-12-18).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
+  {
+    id: "daex-voice",
+    added: "2026-12-18",
+    title: "Talk to your agents",
+    desktopOnly: true,
+    ...lazyPage(() => import("./pages/DaexVoiceAnnouncement")),
+  },
+  {
+    id: "screen-control",
+    added: "2026-12-18",
+    title: "Help on your screen",
+    desktopOnly: true,
+    ...lazyPage(() => import("./pages/ScreenControlAnnouncement")),
+  },
+  {
+    id: "ademark",
+    added: "2026-12-18",
+    title: "Faster and lighter",
+    ...lazyPage(() => import("./pages/AdemarkAnnouncement")),
+  },
   {
     id: "free-gpt-models",
     added: "2026-12-16",
     title: "GPT-6 for free",
     available: freeGptOffered,
     ...lazyPage(() => import("./pages/FreeGptModelsAnnouncement")),
-  },
-  {
-    id: "start-from-home",
-    added: "2026-12-14",
-    title: "Start from Home",
-    ...lazyPage(() => import("./pages/StartFromHomeAnnouncement")),
   },
   {
     id: "iphone-apps",
@@ -128,19 +145,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-14",
     title: "Agents that work together",
     ...lazyPage(() => import("./pages/AgentsTogetherAnnouncement")),
-  },
-  {
-    id: "updates-on-their-own",
-    added: "2026-12-14",
-    title: "Updates that look after themselves",
-    desktopOnly: true,
-    ...lazyPage(() => import("./pages/AutoUpdatesAnnouncement")),
-  },
-  {
-    id: "even-faster",
-    added: "2026-12-14",
-    title: "Faster again",
-    ...lazyPage(() => import("./pages/EvenFasterAnnouncement")),
   },
   {
     id: "share-a-lane",
@@ -168,12 +172,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/OwnScreenAnnouncement")),
   },
   {
-    id: "agent-cards",
-    added: "2026-12-09",
-    title: "One card for every ask",
-    ...lazyPage(() => import("./pages/AgentCardsAnnouncement")),
-  },
-  {
     id: "daex-cloud",
     added: "2026-12-09",
     title: "Unlimited Linux for your agents",
@@ -192,12 +190,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/BringYourOwnAnnouncement")),
   },
   {
-    id: "usage-at-a-glance",
-    added: "2026-12-09",
-    title: "Every limit at a glance",
-    ...lazyPage(() => import("./pages/UsageCockpitAnnouncement")),
-  },
-  {
     id: "notch",
     added: "2026-12-09",
     title: "Agents in the notch",
@@ -206,25 +198,10 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     ...lazyPage(() => import("./pages/NotchAnnouncement")),
   },
   {
-    id: "cloud-mac",
-    added: "2026-12-03",
-    title: "Your own cloud Mac",
-    available: () => cloudMacOfferOf(cloudAccountNow()) !== null,
-    ...lazyPage(() => import("./pages/CloudMacAnnouncement")),
-  },
-  {
     id: "scouts",
     added: "2026-12-03",
     title: BRAND.BOTS_NAME,
     ...lazyPage(() => import("./pages/ScoutsAnnouncement")),
-  },
-  {
-    id: "free-models",
-    added: "2026-12-03",
-    title: "Free models",
-    // The GPT page says the same and more, so an account gets one of the two.
-    available: () => cloudAccountNow()?.freeModels?.available === true && !freeGptOffered(),
-    ...lazyPage(() => import("./pages/FreeModelsAnnouncement")),
   },
   {
     id: "across-computers",

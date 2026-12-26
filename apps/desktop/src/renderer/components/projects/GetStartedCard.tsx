@@ -10,7 +10,7 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { freePlanGithubHold } from "../settings/cloudDashboard/CloudFreeGithubNotice";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { accountProjectListUserId } from "../../state/accountProjectListClient";
-import { useAccountCloudLaunches } from "../../state/accountCloudLaunches";
+import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAccountSavedChats } from "../../state/savedChatsOfOrigin";
 import { useAppStore } from "../../state/appStore";
@@ -20,11 +20,14 @@ import { extractError } from "../../lib/format";
 import { openExternalUrl } from "../../lib/openExternal";
 import { addRepoToAccount, openAddedAccountProject } from "./useAddToAccount";
 import { BRAND } from "../../../shared/brand";
+import type { HomeLandingGateMode } from "../../../shared/types/productAnalytics";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { captureWebNoMachineCtaClicked, captureWebNoMachineHomeSeen } from "../home/homeAnalytics";
 
 const DONE_KEY = "ade.getStarted.done.v1";
 const INSTALL_CHIP_DISMISSED_KEY = "ade.getStarted.installChip.dismissed.v1";
 /** Where a person with no computer of their own gets DAEX. */
-export const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/download";
+export const ADE_DOWNLOAD_PAGE_URL = "https://daex.dev/desktop";
 
 function readFlag(key: string): boolean {
   try {
@@ -53,10 +56,9 @@ function openAccountProject(project: { id: string; name: string }): void {
  * `priorWork` is a real chat already sent (the account's chat session count
  * on Desktop), never a saved folder: a new folder is not a chat.
  */
-export function useGetStartedState({ priorWork }: { priorWork: boolean | null }) {
+export function useGetStartedState({ priorWork, localProjectCount = 0 }: { priorWork: boolean | null; localProjectCount?: number }) {
   const github = useGithubAccountApp();
   const list = useAccountProjectList();
-  const launches = useAccountCloudLaunches();
   const cloudLanes = useAdeCloudLaneComputers();
   const savedChats = useAccountSavedChats();
   // Finished once per account: another account in this browser starts over.
@@ -68,12 +70,12 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
   // A `gh` login or token on this computer already reaches GitHub: no "Connect GitHub" step for it.
   const localGithub = useLocalGithubReachable();
   const githubDone = github.connected || localGithub === true;
-  const projectDone = projects.length > 0;
-  const chatDone = priorWork === true || launches.entries.some((entry) => Boolean(entry.record?.sessionId)) || cloudLanes.computers.length > 0
-    || savedChats.length > 0;
+  const projectDone = projects.length > 0 || localProjectCount > 0;
+  const chatDone = priorWork === true || cloudLanes.computers.length > 0 || savedChats.length > 0;
   const allDone = projectDone && chatDone;
   // Unknown is not "to do": the card waits for the reads before it shows.
-  const known = github.loaded && localGithub != null && list.state === "ready" && launches.known && priorWork != null;
+  // (The web keeps no copy of the account's cloud computers: there they count once this page read them.)
+  const known = list.state === "ready" && priorWork != null && (cloudLanes.known || !accountCloudLaunchesAvailable());
   useEffect(() => {
     // Only once every read is in: a step still loading never counts as done for good.
     if (!allDone || !known || !accountProjectListUserId()) return;
@@ -102,10 +104,13 @@ export function useGetStartedState({ priorWork }: { priorWork: boolean | null })
 export function GetStartedCard({
   state,
   onAddProject,
+  trackNoMachine = false,
 }: {
   state: ReturnType<typeof useGetStartedState>;
   /** Opens the Add project form. */
   onAddProject: () => void;
+  /** True only on Web when the account has no machines yet (gates zero-machine CTA telemetry). */
+  trackNoMachine?: boolean;
 }) {
   const { github, projects, githubDone, projectDone, chatDone } = state;
   const repos = useAccountGithubRepositories(githubDone && !projectDone);
@@ -136,32 +141,27 @@ export function GetStartedCard({
   };
 
   const firstProject = projects[0] ?? null;
+  const webMode = isWebClientMode();
   const steps: SetupStep[] = [
     {
-      id: "github",
-      title: githubDone ? (github.status?.githubLogin ? `GitHub connected as ${github.status.githubLogin}` : "GitHub connected") : "Connect GitHub",
-      hint: !githubDone && github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : undefined,
-      state: githubDone ? "done" : connecting ? "running" : github.phase.kind === "failed" ? "failed" : "todo",
-      action: githubDone ? undefined : (
+      id: "project",
+      title: projectDone && firstProject ? `Added ${firstProject.name}` : projectDone ? "Project added" : "Add a project",
+      hint: projectDone
+        ? undefined
+        : webMode
+          ? "Start a new project or choose a GitHub repository."
+          : "Start a new project, open a local folder, or choose a GitHub repository.",
+      state: projectDone ? "done" : "todo",
+      action: projectDone ? undefined : (
         <button
           type="button"
           className="kit-btn kit-btn-primary"
           data-size="sm"
-          disabled={connecting}
-          onClick={() => connectGithubForCloud("home_card")}
+          onClick={() => {
+            if (trackNoMachine) captureWebNoMachineCtaClicked("add_project_get_started");
+            onAddProject();
+          }}
         >
-          <GithubLogo size={13} aria-hidden />
-          {connecting ? "Finish on GitHub…" : "Connect GitHub"}
-        </button>
-      ),
-    },
-    {
-      id: "project",
-      title: projectDone && firstProject ? `Added ${firstProject.owner}/${firstProject.name}` : "Add a project",
-      hint: projectDone ? undefined : `Paste a public GitHub URL or choose a connected repository.`,
-      state: projectDone ? "done" : "todo",
-      action: projectDone ? undefined : (
-        <button type="button" className={githubDone ? "kit-btn kit-btn-primary" : "kit-btn"} data-size="sm" onClick={onAddProject}>
           Add a project
         </button>
       ),
@@ -174,10 +174,13 @@ export function GetStartedCard({
               className="ade-repo-chip"
               disabled={addingRepo != null}
               title={`Add ${repo.fullName}`}
-              onClick={() => void addRepo(repo)}
+              onClick={() => {
+                if (trackNoMachine) captureWebNoMachineCtaClicked("quick_add_github_repo");
+                void addRepo(repo);
+              }}
             >
               {repo.private ? <Lock size={11} aria-hidden /> : <GithubLogo size={11} aria-hidden />}
-              <span>{addingRepo === repo.fullName ? `Adding ${repo.name}…` : repo.fullName}</span>
+              <span>{addingRepo === repo.fullName ? `Adding ${repo.name}...` : repo.fullName}</span>
             </button>
           ))}
         </div>
@@ -189,11 +192,37 @@ export function GetStartedCard({
       hint: chatDone ? undefined : "Open a project and send a message.",
       state: chatDone ? "done" : "todo",
       action: chatDone || !firstProject ? undefined : (
-        <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => openAccountProject(firstProject)}>
+        <button
+          type="button"
+          className="kit-btn kit-btn-primary"
+          data-size="sm"
+          onClick={() => {
+            if (trackNoMachine) captureWebNoMachineCtaClicked("open_first_project");
+            openAccountProject(firstProject);
+          }}
+        >
           Open {firstProject.name}
         </button>
       ),
     },
+    ...(!githubDone ? [{
+      id: "github",
+      title: "Connect GitHub (optional)",
+      hint: github.phase.kind === "failed" ? githubSignInFailureDetail(github.phase) : "Browse repositories and pull requests.",
+      state: connecting ? "running" as const : github.phase.kind === "failed" ? "failed" as const : "todo" as const,
+      action: (
+        <button
+          type="button"
+          className="kit-btn kit-btn-ghost"
+          data-size="sm"
+          disabled={connecting}
+          onClick={() => connectGithubForCloud("home_card")}
+        >
+          <GithubLogo size={13} aria-hidden />
+          {connecting ? "Finish on GitHub..." : "Connect GitHub"}
+        </button>
+      ),
+    }] : []),
   ];
 
   return (
@@ -265,7 +294,7 @@ export function GithubCloudReadyCard({
         <div className="flex items-start gap-2.5">
           <CheckCircle size={18} weight="fill" aria-hidden style={{ color: "var(--kit-ok, #22c55e)", flex: "none", marginTop: 1 }} />
           <div className="min-w-0 flex-1">
-            <div className="text-[13.5px] font-semibold" style={{ color: "var(--kit-text-1)" }}>
+            <div className="text-[13.5px] font-semibold" style={{ color: "var(--color-fg)" }}>
               GitHub connected
             </div>
             <p className="m-0 mt-0.5 text-[12px]" style={{ color: "var(--kit-text-2)" }}>
@@ -336,7 +365,10 @@ export function DesktopDownloadCard() {
         type="button"
         className="inline-flex items-center gap-0.5 border-0 bg-transparent p-0 font-medium underline-offset-2 hover:underline"
         style={{ color: "var(--kit-text-2)", cursor: "pointer" }}
-        onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+        onClick={() => {
+          captureWebNoMachineCtaClicked("download_desktop_card");
+          openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+        }}
       >
         <span>Download {BRAND.NAME} Desktop</span>
         <ArrowUpRight size={12} aria-hidden />
@@ -349,8 +381,23 @@ export function DesktopDownloadCard() {
  * After the first chat, on a client with no computer of the person's own:
  * one quiet line that a computer joins by itself once ADE is installed on it.
  */
-export function InstallAdeChip() {
+export function InstallAdeChip({
+  projectCount = 1,
+  freeGithubGateMode = "unknown",
+}: {
+  projectCount?: number;
+  freeGithubGateMode?: HomeLandingGateMode;
+} = {}) {
   const [dismissed, setDismissed] = useState(() => readFlag(INSTALL_CHIP_DISMISSED_KEY));
+  useEffect(() => {
+    if (dismissed || !isWebClientMode()) return;
+    captureWebNoMachineHomeSeen({
+      surface: "dashboard_install_chip",
+      hasProjects: projectCount > 0,
+      projectCount,
+      freeGithubGateMode,
+    });
+  }, [dismissed, freeGithubGateMode, projectCount]);
   if (dismissed) return null;
   return (
     <div className="kit-panel flex items-center gap-2 px-3 py-1.5" style={{ maxWidth: 520, width: "100%", flex: "none" }} data-testid="ade-install-chip">
@@ -362,7 +409,10 @@ export function InstallAdeChip() {
         type="button"
         className="kit-btn kit-btn-ghost"
         data-size="sm"
-        onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+        onClick={() => {
+          captureWebNoMachineCtaClicked("download_desktop_chip");
+          openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+        }}
       >
         Get {BRAND.NAME}
       </button>
@@ -371,6 +421,7 @@ export function InstallAdeChip() {
         className="kit-icon-btn"
         aria-label="Hide"
         onClick={() => {
+          captureWebNoMachineCtaClicked("dismiss_install_chip");
           writeFlag(INSTALL_CHIP_DISMISSED_KEY);
           setDismissed(true);
         }}

@@ -1,4 +1,4 @@
-import { EnvelopeSink, isRecord, str, textOf, toIso, type JsonlConverter } from "./common";
+import { attachmentLabel, EnvelopeSink, isRecord, str, textOf, toIso, type JsonlConverter } from "./common";
 import { isCopilotPrompt } from "../discoverCopilot";
 
 /**
@@ -7,7 +7,7 @@ import { isCopilotPrompt } from "../discoverCopilot";
  * `assistant.message` (`content`, `reasoningText`, `toolRequests
  * [{ toolCallId, name, arguments }]`), `tool.execution_start` and
  * `tool.execution_complete` (`toolCallId`, `success`, `result.content`,
- * `error`). Rows with `parentToolCallId` belong to a subagent run and are left
+ * `error`), and `session.compaction_complete`. Rows with `parentToolCallId` belong to a subagent run and are left
  * out; the parent tool call and its result stand for that run.
  */
 export const copilotRecordsToEvents: JsonlConverter = (records, ctx) => {
@@ -22,7 +22,22 @@ export const copilotRecordsToEvents: JsonlConverter = (records, ctx) => {
     switch (str(record.type)) {
       case "user.message":
         if (!isCopilotPrompt(record)) return;
-        sink.user(textOf(data.content), timestamp, rowId);
+        sink.user([
+          textOf(data.content),
+          ...(Array.isArray(data.attachments) ? data.attachments : []).filter(isRecord).map((attachment) => (
+            attachmentLabel(str(attachment.displayName) ?? str(attachment.path), str(attachment.mimeType))
+          )),
+        ].join("\n"), timestamp, rowId);
+        return;
+      case "session.compaction_complete":
+        if (data.success === false) return;
+        sink.compaction(timestamp, rowId, {
+          id: data.compactionAttemptId ?? record.id,
+          manual: data.trigger === "manual",
+          preTokens: data.preCompactionTokens,
+          postTokens: data.postCompactionTokens,
+          summary: data.summaryContent,
+        });
         return;
       case "assistant.message": {
         const itemId = str(data.messageId) ?? rowId;

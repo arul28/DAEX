@@ -27,6 +27,7 @@ import {
   type AccountWriteResult,
 } from "../push/accountRelayRows";
 import {
+  ACCOUNT_VAULT_LOCAL_REVISION_PREFIX,
   ACCOUNT_VAULT_NO_REVISION,
   type AccountVaultWriteOptions,
 } from "../../../../desktop/src/shared/types/accountVault";
@@ -402,7 +403,7 @@ export function createAccountVaultStore(args: {
     remoteKey: (item) => cacheKey(item.scope, item.kind, item.key),
     decodeRow: decodeCachedItem,
     decodePending: decodePendingWrite,
-    async upload(pending) {
+    async upload(pending, abandoned) {
       const relay = args.relay!;
       const deviceId = args.getDeviceId?.() ?? null;
       let lastGatedSuperseded: { firstSeq: number; second: PendingWrite } | null = null;
@@ -470,6 +471,7 @@ export function createAccountVaultStore(args: {
             deviceId,
             ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
           }),
+          abandoned,
         });
         if (!firstResult || !sequencedPair) return firstResult;
         const { first: firstAsc, second: secondAsc } = sequencedPair;
@@ -547,6 +549,7 @@ export function createAccountVaultStore(args: {
             deviceId,
             ...(entry.checkRevision && entry.baseRevision ? { ifRevision: entry.baseRevision } : {}),
           }),
+          abandoned,
         });
         if (!secondResult) return firstResult;
         return {
@@ -695,10 +698,10 @@ export function createAccountVaultStore(args: {
     composite: string,
   ): string => {
     const pending = pendingFor(current, composite);
-    if (pending) return `local:${pending.seq}`;
+    if (pending) return `${ACCOUNT_VAULT_LOCAL_REVISION_PREFIX}${pending.seq}`;
     const row = current.rows[composite];
     if (!row) return ACCOUNT_VAULT_NO_REVISION;
-    if (row.unconfirmed) return `local:unconfirmed:${row.updatedAt}`;
+    if (row.unconfirmed) return `${ACCOUNT_VAULT_LOCAL_REVISION_PREFIX}unconfirmed:${row.updatedAt}`;
     return row.updatedAt;
   };
 
@@ -868,7 +871,7 @@ export function createAccountVaultStore(args: {
           refreshOwner: item.refreshOwner,
           ...(item.deleted === true ? { deleted: true } : {}),
           // Same rule as `revisionOf`, without a scan of the queue per row.
-          revision: seq !== undefined ? `local:${seq}` : item.updatedAt,
+          revision: seq !== undefined ? `${ACCOUNT_VAULT_LOCAL_REVISION_PREFIX}${seq}` : item.updatedAt,
           ...(item.withheld ? { withheld: true as const, ...(item.account ? { account: item.account } : {}) } : {}),
           ...(item.where && item.whereAt ? { where: item.where, whereAt: item.whereAt } : {}),
         });

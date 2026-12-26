@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,7 +9,9 @@ import {
   isDisallowedProjectRoot,
   recordLocalProjectDatabaseIdentity,
 } from "./projectRegistry";
+import { findProjectHome, openProjectHome } from "./projectHome";
 import { createTestDirectoryLink, removeTestTree } from "../../test/filesystem";
+import { connectSentry, type SentryApi } from "../../../../desktop/src/shared/sentry/capture";
 
 const spawnSyncMock = vi.hoisted(() => vi.fn());
 
@@ -33,6 +36,25 @@ afterEach(async () => {
   tempRoots.clear();
 });
 
+it("refuses recursive fixture cleanup outside owned roots, including through a linked parent", async () => {
+  // Even with the guard removed both targets are disposable empty directories.
+  const sibling = path.join(os.tmpdir(), `unowned-${randomUUID()}`);
+  const child = path.join(sibling, "child");
+  const link = path.join(makeTempRoot(), "linked");
+  fs.mkdirSync(sibling);
+  try {
+    fs.mkdirSync(child);
+    createTestDirectoryLink(sibling, link);
+    await expect(fs.promises.rm(path.join(link, "child"), { recursive: true, force: true }))
+      .rejects.toThrow("Refusing recursive test removal");
+    expect(() => fs.rmSync(child, { recursive: true, force: true })).toThrow("Refusing recursive test removal");
+    expect(fs.existsSync(child)).toBe(true);
+  } finally {
+    if (fs.existsSync(child)) fs.rmdirSync(child);
+    fs.rmdirSync(sibling);
+  }
+});
+
 describe("ProjectRegistry", () => {
   beforeEach(() => {
     spawnSyncMock.mockReset();
@@ -52,9 +74,22 @@ describe("ProjectRegistry", () => {
     legacy.setDisplayName(record.projectId, "My App");
     fs.mkdirSync(path.join(legacyHome, "project-data"), { recursive: true });
     fs.writeFileSync(path.join(legacyHome, "project-data", `${record.projectId}.json`), '{"dev":"1","ino":"2"}');
+    const settings = path.join(openProjectHome(record.rootPath, { known: true, machineDir: legacyHome }), "local.yaml");
     const current = new ProjectRegistry({ adeDir: currentHome, projectsPath: path.join(currentHome, "projects.json") } as any);
 
+    // Its settings cannot be copied now: it waits for the next start, and comes with them.
+    const inTheWay = path.join(currentHome, "project-data", path.basename(path.dirname(settings)));
+    fs.writeFileSync(settings, "version: 1\n");
+    fs.mkdirSync(path.dirname(inTheWay), { recursive: true });
+    fs.writeFileSync(inTheWay, "");
+    expect(current.importStrandedSiblingList()).toBe(0);
+    expect(current.findByRootPath(added)).toBeNull();
+    // Nor does it start without them when a person adds it meanwhile.
+    expect(() => current.add(added)).toThrow();
+    expect(current.findByRootPath(added)).toBeNull();
+    fs.rmSync(inTheWay);
     expect(current.importStrandedSiblingList()).toBe(1);
+    expect(fs.readFileSync(path.join(findProjectHome(record.rootPath, currentHome)!, "local.yaml"), "utf8")).toBe("version: 1\n");
     expect(current.findByRootPath(added)).toMatchObject({ displayName: "My App", catalogVisibility: "recent", registrationSource: "cli-explicit" });
     expect(fs.existsSync(path.join(currentHome, "project-data", `${record.projectId}.json`))).toBe(true);
     // Removed on purpose afterwards: the stale list never brings it back.
@@ -288,9 +323,14 @@ describe("ProjectRegistry", () => {
 
     expect(isDisallowedProjectRoot(homeDir)).toBe(true);
     expect(() => registry.add(homeDir)).toThrow(/Refusing to register/);
+    const file = path.join(homeDir, "archive.zip");
+    fs.writeFileSync(file, "not a directory");
+    for (const invalid of [homeDir, file, path.join(file, "nested"), path.join(homeDir, "missing")]) {
+      expect(() => registry.add(invalid)).toThrowError(expect.objectContaining({ adeExpected: "user" }));
+    }
 
     // A Windows profile seen from WSL looks like a project with a `.ade` folder.
-    const otherInstall = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-windows-profile`);
+    const otherInstall = makeTempRoot("ade-windows-profile-");
     fs.mkdirSync(path.join(otherInstall, ".ade"), { recursive: true });
     fs.writeFileSync(path.join(otherInstall, ".ade", "projects.json"), "{}\n");
     expect(() => registry.add(otherInstall)).toThrow(/Refusing to register/);
@@ -298,17 +338,12 @@ describe("ProjectRegistry", () => {
 
     // A DAEX Cloud Mac drive root (`~/drive`) holds template scripts in `.daex/{boot,env}.sh`
     // and the machine's own `ADE_HOME` at `.ade` — never a project root.
-    const cloudDrive = path.join(path.dirname(homeDir), `${path.basename(homeDir)}-cloud-drive`);
-    try {
-      fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
-      fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
-      expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
-      expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
-    } finally {
-      fs.rmSync(otherInstall, { recursive: true, force: true });
-      fs.rmSync(cloudDrive, { recursive: true, force: true });
-    }
+    const cloudDrive = makeTempRoot("ade-cloud-drive-");
+    fs.mkdirSync(path.join(cloudDrive, ".daex"), { recursive: true });
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "boot.sh"), "#!/bin/bash\n");
+    fs.writeFileSync(path.join(cloudDrive, ".daex", "env.sh"), "# env\n");
+    expect(isDisallowedProjectRoot(cloudDrive)).toBe(true);
+    expect(() => registry.add(cloudDrive)).toThrow(/Refusing to register/);
   });
 
   // Two brains with different device ids writing one project database corrupt
@@ -504,8 +539,11 @@ describe("ProjectRegistry", () => {
     });
     registry.add(projectRoot);
     // git's answer stands until a config file it reads changes; this one gains
-    // a config (no origin in it, so git is asked again).
-    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    // a quoted origin config (which needs git's own decoding, so git is asked again).
+    fs.writeFileSync(
+      path.join(projectRoot, ".git", "config"),
+      '[core]\n\trepositoryformatversion = 0\n[remote "origin"]\n\turl = "git@github.com:arul28/ADE.git"\n',
+    );
     spawnSyncMock.mockClear();
     spawnSyncMock.mockReturnValueOnce({
       status: 0,
@@ -516,6 +554,47 @@ describe("ProjectRegistry", () => {
 
     expect(spawnSyncMock).toHaveBeenCalledTimes(1);
     expect(updated.gitOriginUrl).toBe("git@github.com:arul28/ADE.git");
+  });
+
+  it("returns null without spawning git for a self-contained local-only repo when global gitconfig has no remote section", () => {
+    const homeDir = makeTempRoot("ade-project-registry-local-only-");
+    const projectRoot = path.join(homeDir, "LocalOnly");
+    const registryDir = path.join(homeDir, ".ade-runtime");
+    fs.mkdirSync(path.join(projectRoot, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(projectRoot, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n");
+    const prevHome = process.env.HOME;
+    const prevGlobal = process.env.GIT_CONFIG_GLOBAL;
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    const prevSystem = process.env.GIT_CONFIG_SYSTEM;
+    const prevNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    process.env.HOME = homeDir;
+    process.env.GIT_CONFIG_GLOBAL = path.join(homeDir, ".gitconfig");
+    process.env.XDG_CONFIG_HOME = path.join(homeDir, ".config");
+    delete process.env.GIT_CONFIG_SYSTEM;
+    process.env.GIT_CONFIG_NOSYSTEM = "1";
+    fs.writeFileSync(process.env.GIT_CONFIG_GLOBAL, "[user]\n\tname = Test\n");
+    try {
+      const registry = new ProjectRegistry({
+        adeDir: registryDir,
+        projectsPath: path.join(registryDir, "projects.json"),
+        secretsDir: path.join(registryDir, "secrets"),
+        sockDir: path.join(registryDir, "sock"),
+        socketPath: path.join(registryDir, "sock", "ade.sock"),
+        desktopBridgeSocketPath: path.join(registryDir, "sock", "desktop-bridge.sock"),
+        binDir: path.join(registryDir, "bin"),
+        runtimeDir: path.join(registryDir, "runtime"),
+      });
+      spawnSyncMock.mockClear();
+      const registered = registry.add(projectRoot);
+      expect(registered.gitOriginUrl).toBeNull();
+      expect(spawnSyncMock).not.toHaveBeenCalled();
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+      if (prevGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = prevGlobal;
+      if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = prevXdg;
+      if (prevSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM; else process.env.GIT_CONFIG_SYSTEM = prevSystem;
+      if (prevNoSystem === undefined) delete process.env.GIT_CONFIG_NOSYSTEM; else process.env.GIT_CONFIG_NOSYSTEM = prevNoSystem;
+    }
   });
 
   it("lists the origin from the config file alone, for a project saved without one or with an origin that changed since", async () => {
@@ -705,8 +784,18 @@ describe("ProjectRegistry", () => {
           copy.projects.push({ projectId, rootPath, displayName: "theirs", addedAt: 1, lastOpenedAt: 1,
             gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "cli-explicit" });
           fs.writeFileSync(projectsPath, JSON.stringify(copy));
+          // As the real lock lets go: the name first, then the open file. The
+          // waiter opens the lock too, and Windows refuses the unlink meanwhile.
+          for (let attempt = 0; ; attempt += 1) {
+            try {
+              fs.unlinkSync(lockPath);
+              break;
+            } catch (error) {
+              if (attempt >= 200 || !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+            }
+          }
           fs.closeSync(fd);
-          fs.unlinkSync(lockPath);
           process.exit(0);
         }, 300);
       `;
@@ -747,17 +836,52 @@ describe("ProjectRegistry", () => {
       expect(journal).not.toContain('"lockWaitMs":null');
     });
 
-    it("keeps an old project id working after the folder resolves to a new one", () => {
+    /** A list that stored `heldId` for a folder whose id is now a different hash, and what Sentry gets. */
+    function makeChangedId(heldId: string) {
       const { layout, makeProject } = makeRegistry("ade-project-registry-id-change-");
       const project = makeProject("project");
-      // A window or phone holds the id the list stored. The folder now
-      // resolves differently, so its id is a different hash.
-      const heldId = "project_000000000000000000c0ffee";
-      fs.writeFileSync(layout.projectsPath, JSON.stringify({
-        version: 2,
-        projects: [{ projectId: heldId, rootPath: project, displayName: "project", addedAt: 1, lastOpenedAt: 1,
-          gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "desktop" }],
+      const store = (stored: ReadonlyArray<readonly [projectId: string, rootPath: string]>) =>
+        fs.writeFileSync(layout.projectsPath, JSON.stringify({
+          version: 2,
+          projects: stored.map(([projectId, rootPath]) => ({ projectId, rootPath, displayName: "project", addedAt: 1,
+            lastOpenedAt: 1, gitOriginUrl: null, catalogVisibility: "recent", registrationSource: "desktop" })),
+        }));
+      store([[heldId, project]]);
+      const captureException = vi.fn();
+      const scope = { setTag: vi.fn(), setExtras: vi.fn(), setFingerprint: vi.fn(), setLevel: vi.fn() };
+      connectSentry({
+        withScope: (callback) => callback(scope),
+        captureException,
+        addBreadcrumb: vi.fn(),
+        logger: { warn: vi.fn(), error: vi.fn() },
+      } satisfies SentryApi);
+      const aliasesPath = path.join(layout.adeDir, "project-aliases.json");
+      return { layout, project, makeProject, store, aliasesPath, captureException, scope };
+    }
+
+    afterEach(() => connectSentry(null as unknown as SentryApi));
+
+    it("files an issue when a changed id could not be mapped to the new one", () => {
+      const heldId = "project_000000000000000000badbad";
+      const { layout, captureException, scope } = makeChangedId(heldId);
+      // The alias file cannot be written: a folder stands where it goes.
+      fs.mkdirSync(path.join(layout.adeDir, "project-aliases.json"));
+      const registry = new ProjectRegistry(layout);
+
+      registry.list();
+
+      expect(registry.resolveMovedProjectId(heldId)).toBeNull();
+      expect(captureException).toHaveBeenCalledTimes(1);
+      expect(scope.setExtras).toHaveBeenCalledWith(expect.objectContaining({
+        storedId: heldId,
+        failure: expect.stringMatching(/^alias_write_failed:/),
       }));
+    });
+
+    it("keeps an old project id working after the folder resolves to a new one, without an issue", () => {
+      // A window or phone holds the id the list stored.
+      const heldId = "project_000000000000000000c0ffee";
+      const { layout, project, captureException } = makeChangedId(heldId);
       const registry = new ProjectRegistry(layout);
 
       const [record] = registry.list();
@@ -768,6 +892,68 @@ describe("ProjectRegistry", () => {
       // The next write stores the new id; the alias still answers for the old one.
       registry.touch(record!.projectId);
       expect(new ProjectRegistry(layout).resolveMovedProjectId(heldId)).toBe(record?.projectId);
+      expect(captureException).not.toHaveBeenCalled();
+      const journal = fs.readFileSync(path.join(layout.adeDir, "projects.journal.jsonl"), "utf8");
+      expect(journal).toContain('"op":"id_changed"');
+    });
+
+    it("follows an id that changed twice, and never leads a listed project's id away", () => {
+      const [oldest, older] = ["project_00000000000000000000aaaa", "project_00000000000000000000bbbb"];
+      const { layout, project, makeProject, store, aliasesPath, captureException } = makeChangedId(older);
+      const current = deriveProjectId(project);
+      fs.writeFileSync(aliasesPath, JSON.stringify({ [oldest]: older }));
+      new ProjectRegistry(layout).list();
+      expect(new ProjectRegistry(layout).getFollowingMoves(oldest)?.projectId).toBe(current);
+
+      // The list stored this project's id for a second folder: the id stays with
+      // the project that has it now, and its identity file is not handed over.
+      const second = makeProject("second");
+      const identity = (id: string) => path.join(layout.adeDir, "project-data", `${id}.json`);
+      fs.mkdirSync(path.dirname(identity(current)), { recursive: true });
+      fs.writeFileSync(identity(current), JSON.stringify({ dev: "1", ino: "2" }));
+      store([[older, project], [current, second]]);
+      const registry = new ProjectRegistry(layout);
+      registry.list();
+      const settled = fs.statSync(aliasesPath, { bigint: true }).mtimeNs;
+      new ProjectRegistry(layout).list();
+
+      expect(registry.getFollowingMoves(current)?.rootPath).toBe(project);
+      expect(registry.getFollowingMoves(older)?.rootPath).toBe(project);
+      expect(fs.existsSync(identity(deriveProjectId(second)))).toBe(false);
+      expect(fs.statSync(aliasesPath, { bigint: true }).mtimeNs).toBe(settled);
+      // Only the second folder's id could not be carried.
+      expect(captureException).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the stored aliases, and files no issue, while another program holds their file", () => {
+      const [other, heldId] = ["project_00000000000000000000cccc", "project_00000000000000000000dddd"];
+      const { layout, project, makeProject, aliasesPath, captureException } = makeChangedId(heldId);
+      const moved = makeProject("moved");
+      fs.writeFileSync(aliasesPath, JSON.stringify({ [other]: "project_00000000000000000000eeee" }));
+      const readFileSync = fs.readFileSync;
+      const held = vi.spyOn(fs, "readFileSync").mockImplementation(((file: fs.PathOrFileDescriptor, options?: never) => {
+        if (file === aliasesPath) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+        return readFileSync(file, options);
+      }) as typeof fs.readFileSync);
+      try {
+        new ProjectRegistry(layout).list();
+        // Opening the project writes the list; the old id has to outlive that.
+        new ProjectRegistry(layout).touch(deriveProjectId(project));
+        // A move that can't store the old id leaves the list as it was, to be tried again.
+        expect(() => new ProjectRegistry(layout).relocate([project], moved)).toThrow("EBUSY");
+        expect(new ProjectRegistry(layout).list().map((record) => record.rootPath)).toEqual([project]);
+      } finally {
+        held.mockRestore();
+      }
+      expect(captureException).not.toHaveBeenCalled();
+      expect(JSON.parse(fs.readFileSync(aliasesPath, "utf8"))).toHaveProperty(other);
+
+      // Once it is free, the next read stores the changed id beside them.
+      new ProjectRegistry(layout).list();
+      expect(JSON.parse(fs.readFileSync(aliasesPath, "utf8"))).toEqual({
+        [other]: "project_00000000000000000000eeee",
+        [heldId]: deriveProjectId(project),
+      });
     });
   });
 });

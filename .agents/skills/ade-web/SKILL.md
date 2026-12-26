@@ -79,21 +79,52 @@ echo $! > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"
 
 Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
 is in `.ade/cache/ade-web-vite.port`). Mock
-switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`).
+switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`,
+`browserMockProjectFlows.ts` for project copies, Publish to GitHub and
+account projects, `browserMockOpenCodeSignIn.ts` and
+`browserMockAntigravitySignIn.ts` for sign-ins, and `browserMockConnectCard.ts`
+for the connect card). `mockCard=<kind>` raises a chat card
+(`browserMockCards.ts`). `mockTheme` and `mockScene` (a bundled picture, or
+`plain`) apply from the second load.
 
-### 5. Open in the DAEX browser (optional)
+To open straight on one chat, add its id: `/work?sessionId=<id>`. Take the id from
+the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallback
+data has `mock-session-claude-1` and `mock-session-codex-1`. An id the data does
+not have opens the plain Work tab.
+
+### 5. Open in the DAEX browser and capture proof
+
+Pass `--keep-rendering` when you open the tab in the background: an idle hidden tab
+stops drawing after a few seconds, and the app can stay stuck on the
+`"Starting DAEX..."` splash. Then switch to the tab and show the panel BEFORE
+verifying content or capturing proof:
 
 ```bash
-daex actions run built_in_browser createTab --socket --text --arg url=http://localhost:<port>/work
+daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --keep-rendering --text   # prints the tab id
+daex browser wait --tab <tab-id> --load-state network-idle --text
+daex browser switch --tab <tab-id> --text
+daex browser panel --text
+daex browser wait --tab <tab-id> --text-match "Work" --text                                                 # confirm hydrated UI, not "Starting DAEX"
 ```
 
-Or navigate an existing tab:
+Verify the rendered UI with `daex browser text --tab <tab-id> --text` (or
+`snapshot`). To file a screenshot for the user, use **`daex browser proof`**
+(not `browser screenshot`, which is scratch-only, and never `daex browser eval`
+or raw Playwright/Puppeteer):
 
 ```bash
-daex actions run built_in_browser navigate --socket --text --arg url=http://localhost:<port>/work
+daex browser proof --tab <tab-id> --caption "Work UI rendered" --text   # prints cite: line to paste in reply
 ```
 
-`--socket` talks to the running DAEX instance. It does **not** start a runtime.
+On Windows PowerShell 5.1, start Vite detached from the worktree root with hidden window + redirected logs and write a BOM-free PID file:
+
+```powershell
+$WORKTREE_ROOT = (Get-Location).Path
+$port = (Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.port").Trim()
+$p = Start-Process node -WorkingDirectory "$WORKTREE_ROOT/apps/desktop" -ArgumentList 'node_modules/vite/bin/vite.js','--port',$port,'--strictPort' -WindowStyle Hidden -RedirectStandardOutput "$WORKTREE_ROOT/.ade/cache/ade-web-vite.log" -RedirectStandardError "$WORKTREE_ROOT/.ade/cache/ade-web-vite.err.log" -PassThru
+[IO.File]::WriteAllText("$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid", "$($p.Id)")
+# Stop later: Stop-Process -Id ([int](Get-Content "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"))
+```
 
 ## Important constraints
 

@@ -59,6 +59,29 @@ extension EnvironmentValues {
   }
 }
 
+/// Owner of one chat surface's team board sheet so transcript text runs do not
+/// each mount a `.sheet` modifier.
+@MainActor
+final class WorkTeamBoardPresenter: ObservableObject {
+  @Published var isPresented = false
+
+  func present(sessionId: String) {
+    guard workTeamBoardServed(sessionId: sessionId) else { return }
+    isPresented = true
+  }
+}
+
+private struct WorkTeamBoardKey: EnvironmentKey {
+  static let defaultValue: WorkTeamBoardPresenter? = nil
+}
+
+extension EnvironmentValues {
+  var workTeamBoard: WorkTeamBoardPresenter? {
+    get { self[WorkTeamBoardKey.self] }
+    set { self[WorkTeamBoardKey.self] = newValue }
+  }
+}
+
 struct WorkInlineMarkdownText: View {
   let text: String
   /// Set on the one block that is still growing, so its throwaway revisions
@@ -73,9 +96,6 @@ struct WorkInlineMarkdownText: View {
   /// `@ObservedObject WorkThreadEntityDirectory.shared` on every leaf paragraph.
   @State private var entityVersion = 0
   @Environment(\.workMarkdownForeground) private var foregroundOverride
-  @Environment(\.workSkillInstructions) private var skillInstructions
-  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
-  @State private var teamBoardPresented = false
 
   var body: some View {
     let _ = entityVersion
@@ -93,6 +113,9 @@ struct WorkInlineMarkdownText: View {
       .tint(foregroundOverride ?? ADEColor.accentText)
       .frame(maxWidth: .infinity, alignment: .leading)
       .textSelection(.enabled)
+      // Selectable text also takes touches about 15 points above itself. A tap
+      // on the last line of the list item over it then missed that line's link.
+      .contentShape(Rectangle())
       .background {
         if rendered.mayContainEntity {
           WorkThreadEntityObserver(
@@ -101,29 +124,75 @@ struct WorkInlineMarkdownText: View {
           )
         }
       }
-      .environment(\.openURL, OpenURLAction { url in
-        if let raw = workThreadTimeRaw(from: url) {
-          if revealedTimes.contains(raw) {
-            revealedTimes.remove(raw)
-          } else {
-            revealedTimes.insert(raw)
-          }
-          return .handled
+      .modifier(WorkInlineLinks(revealedTimes: $revealedTimes))
+  }
+}
+
+/// What a tap on a link inside chat text does. One for a paragraph, and one for
+/// a whole table.
+private struct WorkInlineLinks: ViewModifier {
+  @Binding var revealedTimes: Set<String>
+  @Environment(\.workSkillInstructions) private var skillInstructions
+  @Environment(\.workTeamBoardSessionId) private var teamBoardSessionId
+  @Environment(\.workTeamBoard) private var teamBoard
+
+  func body(content: Content) -> some View {
+    content.environment(\.openURL, OpenURLAction { url in
+      if let raw = workThreadTimeRaw(from: url) {
+        if revealedTimes.contains(raw) {
+          revealedTimes.remove(raw)
+        } else {
+          revealedTimes.insert(raw)
         }
-        if let name = workSkillName(from: url) {
-          skillInstructions?.present(name: name)
-          return .handled
-        }
-        // Antigravity's own Swarm UI link opens the chat's team board.
-        if workIsSwarmBoardLink(url) {
-          if let teamBoardSessionId, workTeamBoardServed(sessionId: teamBoardSessionId) { teamBoardPresented = true }
-          return .handled
-        }
-        return workOpenChipURL(url)
-      })
-      .sheet(isPresented: $teamBoardPresented) {
-        if let teamBoardSessionId {
-          WorkTeamBoardView(sessionId: teamBoardSessionId, syncService: SyncMenuSafePublisher.shared.service)
+        return .handled
+      }
+      if let name = workSkillName(from: url) {
+        skillInstructions?.present(name: name)
+        return .handled
+      }
+      // Antigravity's own Swarm UI link opens the chat's team board.
+      if workIsSwarmBoardLink(url) {
+        if let teamBoardSessionId { teamBoard?.present(sessionId: teamBoardSessionId) }
+        return .handled
+      }
+      return workOpenChipURL(url)
+    })
+  }
+}
+
+/// Lightweight inline markdown for table cells: shares the table's single
+/// `openURL` handler and `revealedTimes` state instead of mounting per-cell
+/// handlers and sheets.
+private struct WorkTableCellMarkdownText: View {
+  let text: String
+  var isStreamingTail = false
+  let revealedTimes: Set<String>
+  @State private var entityVersion = 0
+  @Environment(\.workMarkdownForeground) private var foregroundOverride
+
+  var body: some View {
+    let _ = entityVersion
+    let directory = WorkThreadEntityDirectory.shared
+    let rendered = workThreadEntityRenderResult(
+      text,
+      intermediate: isStreamingTail,
+      lookup: directory.lookup,
+      lookupRevision: directory.structureRevision,
+      revealedTimes: revealedTimes,
+      tintChips: foregroundOverride == nil
+    )
+    Text(rendered.attributed)
+      .foregroundStyle(foregroundOverride ?? ADEColor.textPrimary)
+      .tint(foregroundOverride ?? ADEColor.accentText)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .textSelection(.enabled)
+      .contentShape(Rectangle())
+      .background {
+        if rendered.mayContainEntity {
+          WorkThreadEntityObserver(
+            referencedEntityKeys: rendered.referencedEntityKeys,
+            entityVersion: $entityVersion
+          )
         }
       }
   }
@@ -232,11 +301,14 @@ private final class WorkThreadEntityCacheBox: Sendable {
   /// Snapshot of live facts for each referenced key when cached, compared
   /// directly via `Equatable` on cache hit without allocating strings.
   let referencedFacts: [String: WorkThreadEntityFacts?]
+  /// True when a future directory structure change could change the matches.
+  let mayContainEntity: Bool
 
-  init(_ value: AttributedString, referencedFacts: [String: WorkThreadEntityFacts?]) {
+  init(_ value: AttributedString, referencedFacts: [String: WorkThreadEntityFacts?], mayContainEntity: Bool) {
     self.value = value
     self.referencedEntityKeys = Set(referencedFacts.keys)
     self.referencedFacts = referencedFacts
+    self.mayContainEntity = mayContainEntity
   }
 }
 
@@ -278,15 +350,35 @@ func workThreadEntityCacheHolds(
   tintChips: Bool = true,
   revealedTimes: Set<String> = []
 ) -> Bool {
-  let key = workThreadEntityCacheKey(
+  let keys = workThreadEntityCacheKeys(
     text,
     lookupRevision: lookupRevision,
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
-  return workThreadEntityCache.withLock { $0.object(forKey: key) != nil }
+  return workThreadEntityCache.withLock {
+    $0.object(forKey: keys.anyRevision) != nil || $0.object(forKey: keys.ofRevision) != nil
+  }
 }
 #endif
+
+/// The two keys a text can be kept under: for good (`anyRevision`), or, when
+/// what its chips are depends on the lanes, chats and teams this phone knows,
+/// for one revision of those.
+private func workThreadEntityCacheKeys(
+  _ text: String,
+  lookupRevision: Int,
+  tintChips: Bool,
+  revealedTimes: Set<String>
+) -> (anyRevision: NSString, ofRevision: NSString) {
+  // The local day is part of the key: a timestamp formatted "today" as a bare
+  // time must gain its date after midnight, not stay cached as today's.
+  let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
+  let revealed = revealedTimes.isEmpty ? "" : revealedTimes.sorted().joined(separator: "\u{1}")
+  let digest = workStableDigest(text)
+  let rest = "\(day):\(tintChips ? 1 : 0):\(revealed)"
+  return ("\(digest):-1:\(rest)" as NSString, "\(digest):\(lookupRevision):\(rest)" as NSString)
+}
 
 func workTextMayContainThreadEntity(_ text: String) -> Bool {
   if text.contains("`") || text.contains("-") || text.contains("#") || text.contains("@") {
@@ -295,19 +387,6 @@ func workTextMayContainThreadEntity(_ text: String) -> Bool {
   guard text.contains("://") else { return false }
   return text.range(of: "ade://", options: .caseInsensitive) != nil
     || text.range(of: "daex://", options: .caseInsensitive) != nil
-}
-
-private func workThreadEntityCacheKey(
-  _ text: String,
-  lookupRevision: Int,
-  tintChips: Bool,
-  revealedTimes: Set<String>
-) -> NSString {
-  // The local day is part of the key: a timestamp formatted "today" as a bare
-  // time must gain its date after midnight, not stay cached as today's.
-  let day = Int(Calendar.current.startOfDay(for: Date()).timeIntervalSince1970)
-  let revealed = revealedTimes.isEmpty ? "" : revealedTimes.sorted().joined(separator: "\u{1}")
-  return "\(workStableDigest(text)):\(lookupRevision):\(day):\(tintChips ? 1 : 0):\(revealed)" as NSString
 }
 
 /// Inline markdown with the ADE things an agent names drawn as chips: the
@@ -336,19 +415,23 @@ func workThreadEntityRenderResult(
   // Check the decorated entity cache BEFORE parsing inline markdown so cache
   // hits do zero `markdownAttributedString` work and zero regex matching.
   // Streaming revisions bypass the cache, including the body digest and local-day lookup.
-  let key = intermediate ? nil : workThreadEntityCacheKey(
+  let keys = intermediate ? nil : workThreadEntityCacheKeys(
     text,
     lookupRevision: lookupRevision,
     tintChips: tintChips,
     revealedTimes: revealedTimes
   )
-  if let key, let cached = workThreadEntityCache.withLock({ $0.object(forKey: key) }) {
-    if cached.referencedFacts.isEmpty
-      || cached.referencedFacts.allSatisfy({ lookup.facts(forKey: $0.key) == $0.value }) {
+  if let keys {
+    let cached = workThreadEntityCache.withLock { cache in
+      cache.object(forKey: keys.anyRevision) ?? cache.object(forKey: keys.ofRevision)
+    }
+    if let cached,
+       cached.referencedFacts.isEmpty
+         || cached.referencedFacts.allSatisfy({ lookup.facts(forKey: $0.key) == $0.value }) {
       return WorkThreadEntityRenderResult(
         attributed: cached.value,
         referencedEntityKeys: cached.referencedEntityKeys,
-        mayContainEntity: true
+        mayContainEntity: cached.mayContainEntity
       )
     }
   }
@@ -371,6 +454,7 @@ func workThreadEntityRenderResult(
 
   var pieces: [Piece] = []
   var changed = false
+  var dependsOnLookup = false
   for (link, linkRange) in base.runs[\.link] {
     if let link {
       if let chip = WorkThreadEntityRules.adeLinkChip(link) {
@@ -385,6 +469,7 @@ func workThreadEntityRenderResult(
       let slice = AttributedString(base[run.range])
       let plain = String(slice.characters)
       if (run.inlinePresentationIntent ?? []).contains(.code) {
+        dependsOnLookup = true
         if let entity = WorkThreadEntityRules.matchInlineCode(plain, lookup: lookup) {
           pieces.append(.entity(entity))
           changed = true
@@ -393,10 +478,20 @@ func workThreadEntityRenderResult(
         }
         continue
       }
+      if !dependsOnLookup, WorkThreadEntityRules.proseMayDependOnLookup(plain) {
+        dependsOnLookup = true
+      }
       let matches = WorkThreadEntityRules.findProse(plain, lookup: lookup)
       guard !matches.isEmpty else {
         pieces.append(.keep(slice))
         continue
+      }
+      // A model's name comes with the model list, which can arrive later.
+      if !dependsOnLookup {
+        dependsOnLookup = matches.contains { match in
+          if case .chip(let chip) = match.entity { return chip.kind == .model }
+          return false
+        }
       }
       changed = true
       let ns = plain as NSString
@@ -415,14 +510,15 @@ func workThreadEntityRenderResult(
     }
   }
   guard changed else {
-    if let key {
-      let entry = WorkThreadEntityCacheBox(base, referencedFacts: [:])
-      workThreadEntityCache.withLock { $0.setObject(entry, forKey: key, cost: cacheCost) }
+    let storeKey = dependsOnLookup ? keys?.ofRevision : keys?.anyRevision
+    if let storeKey {
+      let entry = WorkThreadEntityCacheBox(base, referencedFacts: [:], mayContainEntity: dependsOnLookup)
+      workThreadEntityCache.withLock { $0.setObject(entry, forKey: storeKey, cost: cacheCost) }
     }
     return WorkThreadEntityRenderResult(
       attributed: base,
       referencedEntityKeys: [],
-      mayContainEntity: true
+      mayContainEntity: dependsOnLookup
     )
   }
 
@@ -481,9 +577,11 @@ func workThreadEntityRenderResult(
     }
   }
   let referencedKeys: Set<String>
-  if let key {
-    let entry = WorkThreadEntityCacheBox(out, referencedFacts: referencedFacts)
-    workThreadEntityCache.withLock { $0.setObject(entry, forKey: key, cost: cacheCost) }
+  let mayContainEntity = dependsOnLookup || !referencedFacts.isEmpty
+  let storeKey = dependsOnLookup ? keys?.ofRevision : keys?.anyRevision
+  if let storeKey {
+    let entry = WorkThreadEntityCacheBox(out, referencedFacts: referencedFacts, mayContainEntity: mayContainEntity)
+    workThreadEntityCache.withLock { $0.setObject(entry, forKey: storeKey, cost: cacheCost) }
     referencedKeys = entry.referencedEntityKeys
   } else {
     referencedKeys = Set(referencedFacts.keys)
@@ -491,7 +589,7 @@ func workThreadEntityRenderResult(
   return WorkThreadEntityRenderResult(
     attributed: out,
     referencedEntityKeys: referencedKeys,
-    mayContainEntity: true
+    mayContainEntity: mayContainEntity
   )
 }
 
@@ -783,6 +881,7 @@ private struct WorkMarkdownTableGrid: View {
   /// Widest a column may grow before its cells wrap. A cell with a long
   /// sentence would otherwise lay out on one line as wide as the sentence.
   private let maxColumnWidth: CGFloat = 260
+  @State private var revealedTimes: Set<String> = []
   @Environment(\.pixelLength) private var pixel
 
   var body: some View {
@@ -800,6 +899,7 @@ private struct WorkMarkdownTableGrid: View {
     }
     // The table has its own opaque surface even inside a tinted user bubble.
     .environment(\.workMarkdownForeground, nil)
+    .modifier(WorkInlineLinks(revealedTimes: $revealedTimes))
     // Preserve intrinsic width for both the scroller and the PNG renderer.
     .background(ADEKit.surface)
     .clipShape(shape)
@@ -807,7 +907,7 @@ private struct WorkMarkdownTableGrid: View {
   }
 
   private func cell(_ text: String, font: Font, isHeader: Bool) -> some View {
-    WorkInlineMarkdownText(text: text, isStreamingTail: isStreamingTail)
+    WorkTableCellMarkdownText(text: text, isStreamingTail: isStreamingTail, revealedTimes: revealedTimes)
       .font(font)
       .padding(.horizontal, 12)
       .padding(.vertical, isHeader ? 10 : 9)
@@ -874,10 +974,13 @@ struct WorkMarkdownTableLayout: Layout {
   private func measure(_ subviews: Subviews) -> Cache {
     guard columns > 0, !subviews.isEmpty else { return Cache() }
     var widths = Array(repeating: minColumnWidth, count: columns)
+    var idealSizes: [CGSize] = []
+    idealSizes.reserveCapacity(subviews.count)
     for (index, subview) in subviews.enumerated() {
-      let ideal = subview.sizeThatFits(.unspecified).width
+      let ideal = subview.sizeThatFits(.unspecified)
+      idealSizes.append(ideal)
       let column = index % columns
-      widths[column] = max(widths[column], min(ideal.rounded(.up), maxColumnWidth))
+      widths[column] = max(widths[column], min(ideal.width.rounded(.up), maxColumnWidth))
     }
     let rowCount = (subviews.count + columns - 1) / columns
     var heights: [CGFloat] = []
@@ -887,8 +990,14 @@ struct WorkMarkdownTableLayout: Layout {
       for column in 0..<columns {
         let index = row * columns + column
         guard index < subviews.count else { break }
-        let size = subviews[index].sizeThatFits(ProposedViewSize(width: widths[column], height: nil))
-        height = max(height, size.height.rounded(.up))
+        let ideal = idealSizes[index]
+        let cellHeight: CGFloat
+        if ideal.width <= widths[column] {
+          cellHeight = ideal.height
+        } else {
+          cellHeight = subviews[index].sizeThatFits(ProposedViewSize(width: widths[column], height: nil)).height
+        }
+        height = max(height, cellHeight.rounded(.up))
       }
       heights.append(height)
     }
@@ -914,6 +1023,11 @@ extension EnvironmentValues {
   }
 }
 
+/// The language a code fence is highlighted as.
+func workCodeBlockLanguage(_ language: String?) -> FilesLanguage {
+  FilesLanguage.detect(languageId: language, filePath: "snippet.\(language ?? "txt")")
+}
+
 /// A ```markdown or ```md fence, any case.
 func workIsMarkdownFenceLanguage(_ language: String?) -> Bool {
   guard let language = language?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
@@ -931,7 +1045,7 @@ struct WorkCodeBlockView: View {
   @Environment(\.workMarkdownPreviewDepth) private var previewDepth
 
   var detectedLanguage: FilesLanguage {
-    FilesLanguage.detect(languageId: language, filePath: "snippet.\(language ?? "txt")")
+    workCodeBlockLanguage(language)
   }
 
   private var offersPreview: Bool {

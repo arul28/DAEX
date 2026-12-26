@@ -213,9 +213,14 @@ export function createKeybindingIndex<T>(
   };
 }
 
+/** The keys of a binding: "" for `KEYBINDING_UNASSIGNED`. */
+function keysOf(binding: string): string {
+  return binding.trim().toLowerCase() === KEYBINDING_UNASSIGNED ? "" : binding;
+}
+
 /**
- * The binding an action answers to. An override of `KEYBINDING_UNASSIGNED`
- * returns "", which matches no event and draws no chip.
+ * The binding an action answers to. An override (or a default) of
+ * `KEYBINDING_UNASSIGNED` returns "", which matches no event and draws no chip.
  */
 export function getEffectiveBinding(
   snapshot: KeybindingsSnapshot | null,
@@ -227,12 +232,12 @@ export function getEffectiveBinding(
   // switching), so this client's default replaces the table's — including over
   // a snapshot that still carries the desktop table. An override still wins.
   const clientDefault = clientKeybindingDefault(actionId, { web: isWebClientMode(), mac: isMacPlatform() });
-  const fallback = clientDefault ?? desktopFallback;
+  const fallback = keysOf(clientDefault ?? desktopFallback);
   if (!snapshot) return fallback;
   const def = snapshot.definitions.find((d) => d.id === actionId) as KeybindingDefinition | undefined;
-  const defaultBinding = clientDefault ?? def?.defaultBinding;
+  const defaultBinding = clientDefault ?? (def && keysOf(def.defaultBinding));
   const override = snapshot.overrides.find((o) => o.id === actionId);
-  if (override?.binding.trim().toLowerCase() === KEYBINDING_UNASSIGNED) return "";
+  if (override && !keysOf(override.binding)) return "";
   const candidate = (override?.binding ?? defaultBinding ?? fallback).trim();
   if (parseBinding(candidate).length > 0) return candidate;
   // Invalid/empty binding: fall back to default.

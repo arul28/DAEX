@@ -1,0 +1,233 @@
+/*
+ * The ways to sign in as rows, and the fields a way asks for first. Drawn
+ * inside `.ade-sis` (a sign-in sheet) or on a provider's page; the accent is
+ * the provider's. Corners come from the theme, so a sharp theme is sharp here.
+ */
+
+.ade-ways {
+  --sim-accent: var(--provider-accent, var(--color-accent));
+  --sim-ease: cubic-bezier(.16, 1, .3, 1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  font-family: var(--font-sans);
+  text-align: left;
+}
+
+/* One panel of rows, not a pile of cards. Also the accounts list's panel. */
+.ade-ways-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 11%, transparent);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--kit-panel-bg);
+  overflow: hidden;
+}
+.ade-ways-row + .ade-ways-row { border-top: 1px solid var(--kit-rule); }
+.ade-ways-row[data-lead="true"] { background: color-mix(in srgb, var(--sim-accent, var(--color-accent)) 7%, transparent); }
+
+.ade-ways-hit {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 58px;
+  padding: 11px 14px 11px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 160ms var(--sim-ease, ease);
+}
+.ade-ways-row:not([data-open]) > .ade-ways-hit:hover:not(:disabled, [aria-disabled="true"]) { background: var(--kit-hover); }
+.ade-ways-hit:focus-visible { outline: 2px solid var(--sim-accent, var(--color-accent)); outline-offset: -2px; }
+.ade-ways-row:first-child > .ade-ways-hit { border-radius: calc(var(--radius-lg, 12px) - 1px) calc(var(--radius-lg, 12px) - 1px) 0 0; }
+.ade-ways-row:last-child:not([data-open]) > .ade-ways-hit { border-radius: 0 0 calc(var(--radius-lg, 12px) - 1px) calc(var(--radius-lg, 12px) - 1px); }
+.ade-ways-row:only-child:not([data-open]) > .ade-ways-hit { border-radius: calc(var(--radius-lg, 12px) - 1px); }
+.ade-ways-hit:disabled { cursor: default; opacity: 0.6; }
+.ade-ways-hit[aria-disabled="true"] { cursor: default; }
+
+.ade-ways-well {
+  --well: var(--sim-accent, var(--color-accent));
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 1px solid color-mix(in srgb, var(--well) 22%, transparent);
+  border-radius: var(--radius-md, 10px);
+  background: color-mix(in srgb, var(--well) 13%, transparent);
+  color: color-mix(in oklab, var(--well) 78%, var(--color-fg));
+}
+.ade-ways-well[data-tone="ok"] { --well: var(--kit-ok); }
+.ade-ways-well[data-tone="crit"] { --well: var(--kit-crit); }
+.ade-ways-well[data-tone="plain"] { --well: var(--color-fg); }
+
+.ade-ways-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ade-ways-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.ade-ways-line { font-size: 12px; line-height: 1.45; color: var(--kit-text-2); overflow-wrap: anywhere; text-wrap: pretty; }
+.ade-ways-line[data-tone="crit"] { color: color-mix(in srgb, var(--kit-crit) 78%, var(--color-fg)); }
+.ade-ways-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--kit-ok) 15%, transparent);
+  color: color-mix(in srgb, var(--kit-ok) 84%, var(--color-fg));
+  font-size: 11px;
+  font-weight: 600;
+}
+.ade-ways-tag[data-tone="crit"] { background: color-mix(in srgb, var(--kit-crit) 15%, transparent); color: color-mix(in srgb, var(--kit-crit) 80%, var(--color-fg)); }
+.ade-ways-caret { color: var(--kit-text-3); transition: transform 160ms var(--sim-ease, ease); }
+.ade-ways-row[data-open="true"] .ade-ways-caret { transform: rotate(90deg); }
+.ade-ways-go { pointer-events: none; }
+
+/* A row that is a state, not a way to choose. */
+.ade-ways-static {
+  --sim-accent: var(--provider-accent, var(--color-accent));
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 11px 12px;
+}
+.ade-ways-static > .ade-ways-text { flex: 1 1 160px; }
+.ade-ways-acts { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Off here: the way is dimmed, the reason is not. */
+.ade-ways-row[data-blocked="true"] .ade-ways-well { --well: var(--color-fg); opacity: 0.5; }
+.ade-ways-row[data-blocked="true"] .ade-ways-name { opacity: 0.55; }
+
+/* What opens under a row lines up with the row's words. */
+.ade-ways-body { padding: 0 14px 14px 58px; animation: ade-ways-in 160ms var(--sim-ease, ease); }
+@keyframes ade-ways-in { from { opacity: 0; transform: translateY(-3px); } }
+
+.ade-ways-more {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: var(--radius-md, 8px);
+  background: transparent;
+  color: var(--kit-text-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.ade-ways-more:hover { background: var(--kit-hover); color: var(--color-fg); }
+.ade-ways-more:focus-visible { outline: 2px solid var(--sim-accent); outline-offset: 1px; }
+.ade-ways-more > svg { transition: transform 160ms var(--sim-ease); }
+.ade-ways-more[aria-expanded="true"] > svg { transform: rotate(90deg); }
+
+/* ── Fields ── */
+.ade-sif { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.ade-sif-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.ade-sif-label { padding: 0; font-size: 12.5px; font-weight: 600; color: var(--color-fg); }
+.ade-sif-optional { margin-left: 6px; font-weight: 400; color: var(--kit-text-3); }
+.ade-sif-input {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 13%, transparent);
+  border-radius: var(--radius-md, 10px);
+  background: var(--craft-recessed);
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 13.5px;
+  outline: none;
+  caret-color: var(--provider-accent, var(--color-accent));
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+[data-theme="light"] .ade-sif-input { background: color-mix(in srgb, var(--color-card) 82%, transparent); }
+.ade-sif-input::-webkit-calendar-picker-indicator { opacity: 0.55; }
+.ade-sif-input[data-code="true"] { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; }
+.ade-sif-input::placeholder { color: var(--kit-text-3); font-family: var(--font-sans); opacity: 1; }
+.ade-sif-input:is(:focus, :focus-visible) {
+  border-color: var(--provider-accent, var(--color-accent)) !important;
+  outline: none !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--provider-accent, var(--color-accent)) 18%, transparent) !important;
+}
+.ade-sif-input[aria-invalid="true"] { border-color: var(--kit-crit) !important; }
+.ade-sif-input[aria-invalid="true"]:focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--kit-crit) 18%, transparent) !important; }
+.ade-sif-hint { font-size: 12px; line-height: 1.5; color: var(--kit-text-2); overflow-wrap: anywhere; text-wrap: pretty; }
+.ade-sif-hint code, .ade-ways-line code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--kit-active);
+  color: var(--color-fg);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+.ade-sif-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--kit-crit) 80%, var(--color-fg));
+  overflow-wrap: anywhere;
+}
+.ade-sif-error > svg { flex: none; margin-top: 2px; }
+.ade-sif-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ade-sif-row > .ade-sif-input { flex: 1 1 200px; width: auto; }
+.ade-sif-row > .ade-sis-button { height: 38px; padding: 0 15px; font-size: 13px; border-radius: var(--radius-md, 10px); }
+
+/* Two or three choices, all in view: no menu to open. */
+.ade-sif-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px; }
+.ade-sif-choice {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 12%, transparent);
+  border-radius: var(--radius-md, 10px);
+  background: var(--kit-panel-bg);
+  cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.ade-sif-choice:hover { background: var(--kit-hover); }
+.ade-sif-choice:has(input:checked) {
+  border-color: color-mix(in srgb, var(--provider-accent, var(--color-accent)) 60%, transparent);
+  background: color-mix(in srgb, var(--provider-accent, var(--color-accent)) 11%, transparent);
+}
+.ade-sif-choice:has(input:focus-visible) { outline: 2px solid var(--provider-accent, var(--color-accent)); outline-offset: 2px; }
+.ade-sif-choice > input { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--provider-accent, var(--color-accent)); outline: none; }
+.ade-sif-choice > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-size: 13px; font-weight: 550; line-height: 1.35; overflow-wrap: anywhere; }
+.ade-sif-choice small { font-size: 12px; font-weight: 400; color: var(--kit-text-2); }
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-ways-body { animation: none; }
+  .ade-ways-caret, .ade-ways-more > svg { transition: none; }
+}
+html[data-motion="reduced"] .ade-ways-body { animation: none; }
+html[data-motion="reduced"] :is(.ade-ways-caret, .ade-ways-more > svg) { transition: none; }
+
+@media (max-width: 520px) {
+  .ade-ways-body { padding-left: 14px; }
+  .ade-ways-hit { gap: 10px; padding-right: 12px; }
+}

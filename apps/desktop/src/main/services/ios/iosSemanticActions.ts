@@ -172,6 +172,50 @@ export function elementTapPoint(element: IosScreenElement): { x: number; y: numb
 
 export type IosViewportSize = { width: number; height: number };
 
+const SWITCH_ROLE_RE = /^(?:checkbox|switch|toggle)$/iu;
+/** No switch is this wide on its own (iOS draws 51 to 63 pt): a wider one is a row. */
+const SWITCH_ROW_MIN_WIDTH = 120;
+/** From the row's edge to a point on its switch, with or without a list's inset. */
+const SWITCH_EDGE_INSET = 38;
+const RTL_LETTER_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFC]/u;
+
+/** "on" or "off" for a switch whose value the screen reads, null for anything else. */
+export function switchState(element: IosScreenElement): "on" | "off" | null {
+  if (!SWITCH_ROLE_RE.test(element.role ?? "") && !SWITCH_ROLE_RE.test(element.elementType ?? "")) return null;
+  const value = element.value?.trim();
+  return value === "1" ? "on" : value === "0" ? "off" : null;
+}
+
+/**
+ * Where to tap a switch row, best first; empty when it is no switch row.
+ *
+ * SwiftUI reports a `Toggle` as one element the width of its row, and only
+ * the switch at one end answers a touch: a tap on the row's centre does
+ * nothing. The screen does not say which end. It is the trailing one, which
+ * is the left in a right-to-left language, and a button-style toggle sits at
+ * the leading one, so both ends are named.
+ */
+export function switchRowTapPoints(
+  element: IosScreenElement,
+  viewport: IosViewportSize | null | undefined,
+): Array<{ x: number; y: number }> {
+  const frame = tapFrameOf(element);
+  if (!frame || frame.width < SWITCH_ROW_MIN_WIDTH || switchState(element) === null) return [];
+  const y = Math.round(frame.y + frame.height / 2);
+  const left = { x: Math.round(frame.x + SWITCH_EDGE_INSET), y };
+  const right = { x: Math.round(frame.x + frame.width - SWITCH_EDGE_INSET), y };
+  const firstLetter = /\p{L}/u.exec(element.label ?? "")?.[0] ?? "";
+  const width = viewport && viewport.width > 0 ? viewport.width : Number.POSITIVE_INFINITY;
+  return (RTL_LETTER_RE.test(firstLetter) ? [left, right] : [right, left])
+    .filter((point) => point.x >= 0 && point.x <= width);
+}
+
+const EDITABLE_FIELD_ROLE_RE = /textfield|securetextfield|textarea|searchfield|textbox|textinput/iu;
+
+export function isEditableField(element: IosScreenElement): boolean {
+  return EDITABLE_FIELD_ROLE_RE.test(`${element.role ?? ""} ${element.elementType ?? ""}`);
+}
+
 /**
  * True when the element's tap center lies inside the visible device viewport.
  * Returns true when viewport dimensions are unknown (0x0) so callers do not
@@ -572,7 +616,7 @@ function singleCriterionSentence(criterion: QueryCriterion): string {
 export function matchElements(
   elements: IosScreenElement[],
   rawQuery: IosSimulatorElementQuery | null | undefined,
-  options: { labelPrefix?: boolean } = {},
+  options: { labelPrefix?: boolean; fieldValue?: boolean } = {},
 ): ElementMatchOutcome {
   // Caller input over RPC: no query at all is the empty query (ADE-BRAIN-6Z).
   const query: IosSimulatorElementQuery = rawQuery && typeof rawQuery === "object" ? rawQuery : {};
@@ -590,6 +634,19 @@ export function matchElements(
   let matches = orderMatches(
     visible.filter((element) => criteria.every((criterion) => matchesCriterion(element, criterion))),
   );
+  let note: string | null = null;
+  const labelCriterion = criteria.find((criterion) => criterion.field === "label");
+  // For a fill only: iOS reads an unlabelled field's placeholder as its value,
+  // so "Email address" names the one field that shows exactly that.
+  if (!matches.length && options.fieldValue && labelCriterion) {
+    const wanted = normalise(labelCriterion.value);
+    const showing = visible.filter((element) => isEditableField(element) && normalise(element.value ?? "") === wanted
+      && criteria.every((criterion) => criterion === labelCriterion || matchesCriterion(element, criterion)));
+    if (showing.length === 1) {
+      matches = showing;
+      note = `No element has the label ${JSON.stringify(labelCriterion.value)}; matched the text field that shows it.`;
+    }
+  }
   // No exact label: one label that starts with those words, so "Work" finds
   // the menu row "Work, 3 need you". Exact labels always win; two prefix
   // matches are a guess, and a wait or an assert never takes one ("Save" is
@@ -603,8 +660,6 @@ export function matchElements(
   // Still nothing, and no element on screen carries that label at all: the
   // caller most likely read an accessibility identifier off the snapshot
   // ("BackButton"), so an EXACT identifier match answers, and says so.
-  let note: string | null = null;
-  const labelCriterion = criteria.find((criterion) => criterion.field === "label");
   if (!matches.length && labelCriterion && !visible.some((element) => matchesCriterion(element, labelCriterion))) {
     const asIdentifier: QueryCriterion = { field: "identifier", value: labelCriterion.value };
     const byIdentifier = orderMatches(visible.filter((element) => criteria.every((criterion) => (

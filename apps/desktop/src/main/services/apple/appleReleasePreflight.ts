@@ -23,6 +23,7 @@ export const CHECK_LABELS: Readonly<Record<AppleReleasePreflightCheck["id"], str
   appRecord: "App in App Store Connect",
   version: "Version and build",
   developmentTeam: "Developer team",
+  signingKeychain: "Signing keychain",
   infoPlist: "Info.plist",
   appIcon: "App icon",
   exportCompliance: "Export compliance",
@@ -64,7 +65,7 @@ export function dryRunPreflightResult(input: {
       "Dry run passed: no archive was built and nothing was uploaded.",
       input.exportOnly
         ? "Re-run without --dry-run to export a signed .ipa locally."
-        : "Re-run without --dry-run to archive, sign, and upload to App Store Connect (TestFlight).",
+        : "Replace --dry-run with --upload to archive, sign, and upload to App Store Connect (TestFlight).",
     ];
   return {
     ok: failed.length === 0,

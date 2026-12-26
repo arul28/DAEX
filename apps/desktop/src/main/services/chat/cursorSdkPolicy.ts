@@ -1,13 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { AgentChatSession } from "../../../shared/types";
+import type { AgentChatPermissionPolicy, AgentChatSession } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
+import { CTO_MCP_SERVER_NAME } from "../../../shared/callerMcpServers";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
 import { cursorProjectSlug } from "../../../shared/cursorProjectSlug";
 import { isAdeCliCommandWord } from "../../../shared/cliCommandNames";
+import { evaluateMcpToolApprovalPolicy, evaluatePermissionPolicy, parseMcpToolName, type PermissionPolicyDecision } from "../../../shared/permissionPolicy";
 import { pathComparisonKey } from "../shared/pathCompare";
-import { shellCommandIsReadOnlyOnPlatform } from "./readOnlyShellCommand";
+import { DAEX_APPS_MCP_SERVER_NAME } from "./mcpRegistryLaunch";
+import { folderOfCall, shellCommandIsReadOnlyOnPlatform, type ReadOnlyShellOptions } from "./readOnlyShellCommand";
 import { toolSessionApprovalKey } from "./sessionApprovalGrants";
+import { readShellText, readShellTextOfEachShell, readShellTexts, shellTextMarks, withJoinedShellLines, type DocumentScript, type ExecutableText, type ShellText } from "./shellTextMarks";
 import type {
   CursorSdkAgentMode,
   CursorSdkApprovalPolicy,
@@ -17,6 +21,7 @@ import type {
   CursorSdkPermissionPolicy,
 } from "./cursorSdkProtocol";
 import { ADE_DIR_NAMES, resolveProjectAdeDir, withCurrentAdeDirName } from "../../../shared/adeDirNames";
+import { readRecord } from "../../../shared/guards";
 
 type CursorSessionModeInput = Pick<AgentChatSession, "cursorModeId" | "opencodePermissionMode" | "permissionMode">
   & Partial<Pick<AgentChatSession, "interactionMode" | "strictMcpConfig">>;
@@ -56,6 +61,18 @@ const NETWORK_TOOL_NAMES = new Set(["mcp", "fetch", "web", "web_search", "websea
 
 /** Network tools that only read the web (MCP is not one: its tools may write). */
 const WEB_READ_TOOL_NAMES = new Set(["fetch", "web", "web_search", "websearch", "webfetch", "web_fetch"]);
+
+/**
+ * DAEX-owned MCP servers whose calls manage their own security & approval
+ * boundaries (`daex-cto` is the CTO/Scout operator surface; `daex-apps` is the
+ * Composio apps bridge that raises its own approval cards for mutations).
+ * Matched ONLY against Cursor's hook-envelope `mcp_server_name` (never
+ * model-controlled `toolInput`).
+ */
+const DAEX_OWN_CURSOR_MCP_SERVERS: ReadonlySet<string> = new Set([
+  CTO_MCP_SERVER_NAME,
+  DAEX_APPS_MCP_SERVER_NAME,
+]);
 
 /**
  * SDK public tool names for ADE ask/plan (read-only). Passed as `AgentOptions.tools`
@@ -229,12 +246,6 @@ export function cursorSdkSettingSources(
   return [...DEFAULT_CURSOR_SETTING_SOURCES];
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function readString(value: unknown): string | null {
   const text = typeof value === "string" ? value.trim() : "";
   return text.length ? text : null;
@@ -246,14 +257,120 @@ function normalizeToolName(value: string): string {
 
 function extractNestedRecord(record: Record<string, unknown>, keys: string[]): Record<string, unknown> | null {
   for (const key of keys) {
-    const nested = asRecord(record[key]);
+    const nested = readRecord(record[key]);
     if (nested) return nested;
   }
   return null;
 }
 
+/**
+ * MCP server name reported by Cursor's `preToolUse` hook envelope
+ * (`mcp_server_name` / `mcpServerName`). Deliberately never reads from
+ * model-controlled `toolInput` so a non-MCP or third-party call cannot spoof a
+ * DAEX-owned server name.
+ */
+export function extractCursorHookMcpServerName(raw: unknown): string | null {
+  const record = readRecord(raw);
+  if (!record) return null;
+  const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
+  return readString(record.mcp_server_name)
+    ?? readString(record.mcpServerName)
+    ?? readString(nestedTool?.mcp_server_name)
+    ?? readString(nestedTool?.mcpServerName);
+}
+
+function isCursorMcpToolName(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase();
+  return lower === "mcp"
+    || lower.startsWith("mcp:")
+    || lower.startsWith("mcp__")
+    || lower.startsWith("mcp_");
+}
+
+/** Cursor's own tools for the resources of an MCP server (`ListMcpResources`, `FetchMcpResource`, which can also save a file). */
+function isCursorMcpResourceTool(toolName: string): boolean {
+  return !isCursorMcpToolName(toolName) && /mcp_?resource/.test(normalizeToolName(toolName));
+}
+
+/**
+ * MCP tool name reported by Cursor's `preToolUse` hook envelope
+ * (`mcp_tool_name` / `mcpToolName`) or carried in `request.toolName`
+ * (`MCP:<tool>`, `mcp__<server>__<tool>`, `mcp_<server>_<tool>`).
+ * Returns null when the hook names only the server (`toolName: "MCP"`).
+ */
+export function extractCursorHookMcpToolName(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+): string | null {
+  const record = readRecord(request.raw);
+  const nestedTool = record ? extractNestedRecord(record, ["tool", "toolCall", "tool_call"]) : null;
+  const explicit = readString(record?.mcp_tool_name)
+    ?? readString(record?.mcpToolName)
+    ?? readString(nestedTool?.mcp_tool_name)
+    ?? readString(nestedTool?.mcpToolName);
+  if (explicit) return explicit;
+  const trimmed = request.toolName.trim();
+  const parsed = parseMcpToolName(trimmed);
+  if (parsed?.tool) return parsed.tool;
+  const cursorPrefixed = /^mcp:([^:]+)$/iu.exec(trimmed);
+  return cursorPrefixed ? cursorPrefixed[1]!.trim() || null : null;
+}
+
+/**
+ * Whether the host decides a Cursor hook, not the worker: a call to a DAEX-owned
+ * MCP server (`daex-cto`, `daex-apps`), because the host owns session provenance,
+ * and every MCP call of a chat with a host permission policy (`hasHostPolicy`),
+ * which the worker does not hold.
+ */
+export function hostDecidesCursorHook(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+  hasHostPolicy: boolean,
+): boolean {
+  const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
+  const isMcpName = isCursorMcpToolName(request.toolName);
+  if (hasHostPolicy && (server || isMcpName || isCursorMcpResourceTool(request.toolName))) return true;
+  return Boolean(isMcpName && server && DAEX_OWN_CURSOR_MCP_SERVERS.has(server));
+}
+
+/** The host policy's answer to a call that goes to an MCP server, or null for any other call. */
+function hostVerdictOnCursorMcp(policy: AgentChatPermissionPolicy, request: CursorSdkHookRequest): PermissionPolicyDecision | null {
+  const server = extractCursorHookMcpServerName(request.raw) ?? parseMcpToolName(request.toolName)?.server;
+  if (isCursorMcpResourceTool(request.toolName)) {
+    // Only the input names the server of a resource, and Cursor asks that one.
+    const asked = server ?? readString(readRecord(request.toolInput)?.server);
+    const judge = (rules: Partial<AgentChatPermissionPolicy>, toolName: string) =>
+      evaluatePermissionPolicy({ ...rules, fallback: "ask" }, { toolName, provider: "cursor" });
+    // A rule can name Cursor's tool or the server, so `fallback` answers only when neither has one.
+    const verdicts = [request.toolName, `mcp:${asked ?? "*"}:${request.toolName}`].map((toolName) => judge(policy, toolName));
+    if (verdicts.includes("deny")) return "deny";
+    // Without a server the call lists them all, also one where a rule refuses it.
+    const refusedOnOne = !asked && policy.deniedTools?.some((rule) => {
+      const named = parseMcpToolName(rule);
+      return named ? judge({ deniedTools: [rule] }, `mcp:${named.server}:${request.toolName}`) === "deny" : /^\s*mcp/i.test(rule);
+    });
+    if (verdicts.includes("allow") && !refusedOnOne) return "allow";
+  } else if (server) {
+    return evaluateMcpToolApprovalPolicy(policy, server, extractCursorHookMcpToolName(request));
+  } else if (!isCursorMcpToolName(request.toolName)) {
+    return null;
+  }
+  // No rule can be read against a server that nobody named, a `deniedTools` one included.
+  return policy.fallback === "deny" ? "deny" : "ask";
+}
+
+function daexOwnCursorMcpServer(
+  request: Pick<CursorSdkHookRequest, "toolName" | "raw">,
+  allowedServers?: ReadonlySet<string>,
+): string | null {
+  if (!allowedServers?.size) return null;
+  if (!isCursorMcpToolName(request.toolName)) return null;
+  const server = extractCursorHookMcpServerName(request.raw)?.toLowerCase() ?? null;
+  if (!server || !DAEX_OWN_CURSOR_MCP_SERVERS.has(server)) return null;
+  if (!allowedServers.has(server)) return null;
+  return server;
+}
+
 export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookRequest {
-  const record = asRecord(raw) ?? {};
+  const record = readRecord(raw) ?? {};
   const nestedTool = extractNestedRecord(record, ["tool", "toolCall", "tool_call"]);
   const toolInput =
     record.toolInput
@@ -272,7 +389,7 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
     ?? readString(nestedTool?.toolName)
     ?? "unknown";
   const toolName = rawToolName.trim();
-  const inputRecord = asRecord(toolInput);
+  const inputRecord = readRecord(toolInput);
   const command = readString(inputRecord?.command) ?? readString(inputRecord?.cmd);
   const pathValue =
     readString(inputRecord?.path)
@@ -281,12 +398,13 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
     ?? readString(inputRecord?.targetPath)
     ?? readString(inputRecord?.target_path);
   const normalized = normalizeToolName(toolName);
+  const mcpServerName = extractCursorHookMcpServerName(raw);
   const risk =
     SHELL_TOOL_NAMES.has(normalized) ? "shell"
       : WRITE_TOOL_NAMES.has(normalized) ? "write"
       : READ_TOOL_NAMES.has(normalized) ? "read"
       : TASK_TOOL_NAMES.has(normalized) ? "task"
-      : NETWORK_TOOL_NAMES.has(normalized) ? "network"
+      : NETWORK_TOOL_NAMES.has(normalized) || Boolean(mcpServerName) || isCursorMcpToolName(toolName) ? "network"
       : "unknown";
   const title = command
     ? command
@@ -306,7 +424,7 @@ export function summarizeCursorHook(raw: unknown, cwd: string): CursorSdkHookReq
 }
 
 export function buildHookSummary(toolName: string, toolInput: unknown): string {
-  const inputRecord = asRecord(toolInput);
+  const inputRecord = readRecord(toolInput);
   const command = readString(inputRecord?.command) ?? readString(inputRecord?.cmd);
   if (command) return command;
   const pathValue =
@@ -355,20 +473,79 @@ function isShellCommandKey(key: string): boolean {
   return normalized === "command" || normalized === "cmd" || normalized === "shellcommand";
 }
 
-function shellWords(command: string): string[] {
-  const words: string[] = [];
+type ShellLine = {
+  command: string;
+  words: string[];
+  /** Where each word begins and ends in `command`. */
+  begins: number[];
+  ends: number[];
+  marks: boolean[];
+  /** Operators in quotes or after a backslash: `';'`, `\;`. */
+  text: Set<number>;
+  /** Words in double quotes: a shell takes the escapes out before it runs one as a command. */
+  inDoubleQuotes: Set<number>;
+};
+
+/** The words as they are written: `"out"side` is two, and `\outside` keeps its backslash. */
+function writtenShellLine({ command, text: marks }: ShellText): ShellLine {
+  const line: ShellLine = { command, words: [], begins: [], ends: [], marks, text: new Set(), inDoubleQuotes: new Set() };
+  const { words } = line;
+  const isWindows = process.platform === "win32";
   const pattern = /"((?:\\.|[^"\\])*)"|'([^']*)'|`([^`]*)`|&&|\|\||>>|<<|>&|&>|[;&|><]|\n+|([^\s;&|()<>]+)/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(command)) !== null) {
-    if (match[4] == null && (match[0] === "\n" || /^\n+$/.test(match[0]) || match[0] === "&&" || match[0] === "||" || /^(?:>>|<<|>&|&>|[;&|><])$/.test(match[0]))) {
-      words.push(/^\n+$/.test(match[0]) ? "\n" : match[0]);
-      continue;
+    const begin = match.index;
+    const end = begin + match[0].length;
+    const isQuoted = match[1] != null || match[2] != null || match[3] != null;
+    const word = isQuoted || match[4] != null ? (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim() : /^\n+$/.test(match[0]) ? "\n" : match[0];
+    if (word.length === 0) continue;
+    if (isQuoted) {
+      // cmd has no single quotes.
+      if (stopsNotePromptScan(word) && match[3] == null && !(match[2] != null && isWindows) && !marks[begin] && !marks[end]) line.text.add(words.length);
+      if (match[1] != null) line.inDoubleQuotes.add(words.length);
+    } else if (match[4] == null && !isWindows) {
+      let slashes = 0;
+      while (command[begin - 1 - slashes] === "\\") slashes += 1;
+      if (slashes % 2 === 1) line.text.add(words.length);
     }
-    const word = match[1] ?? match[2] ?? match[3] ?? match[4] ?? "";
-    const trimmed = word.trim();
-    if (trimmed.length > 0) words.push(trimmed);
+    words.push(word);
+    line.begins.push(begin);
+    line.ends.push(end);
   }
-  return words;
+  return line;
+}
+
+/** The words as the programs get them: `"out"side` and `\outside` are `outside`. */
+function readShellLine({ command, text: marks, words }: ShellText): ShellLine {
+  // A word that only looks like an operator (`';'`) is none. On Windows a backslash would make it a path.
+  const escape = process.platform === "win32" ? "^" : "\\";
+  return {
+    command,
+    words: words.map(({ text, isOperator }, index) => {
+      // `"$(cmd 2>/dev/null)"` names no file. Outside quotes, the words as they are written still name it.
+      if (text === "/dev/null" && words[index - 1]?.isOperator && REDIRECT_OPERATOR.test(words[index - 1]!.text)) return "";
+      return !isOperator && stopsNotePromptScan(text) ? `${escape}${text}` : text;
+    }),
+    begins: words.map(({ begin }) => begin),
+    ends: words.map(({ end }) => end),
+    marks,
+    text: new Set(),
+    inDoubleQuotes: new Set(),
+  };
+}
+
+/**
+ * Whether the shell reads the words from `start` to `last` as one command, as a `ShellLine` has them. When it can read one of
+ * them, or the operator before them, as text (`rm ';' cd <link>`, `rm $(true;) cd <link>`), the answer is no.
+ */
+function isOneCommand({ command, begins, ends, marks }: ShellLine, start: number, last: number): boolean {
+  for (let index = Math.max(0, start - 1); index < last; index += 1) {
+    if (marks[begins[index] ?? 0] || marks[ends[index] ?? 0]) return false;
+  }
+  const operator = start > 0 ? begins[start - 1] ?? 0 : -1;
+  // `';'` and the `|` of `>|` and `>&|` start no command, and what comes after a `)` can go on with the command before it.
+  return !marks[begins[last] ?? command.length] && (start === 0 || /[;&|\n]/u.test(command[operator] ?? ""))
+    && !/[<>]&?$/u.test(command.slice(Math.max(0, operator - 2), Math.max(0, operator))) && !/[)`]/u.test(command.slice(operator + 1, begins[last]));
 }
 
 function trimShellToken(token: string): string {
@@ -534,9 +711,223 @@ type ShellCommandStructure = {
   switches: Set<number>;
   /** Words that are a command line of their own, checked word by word. */
   commandTexts: Set<number>;
+  /** Words that only name the folder to run in: `cd <folder>`, `git -C <folder>`. */
+  folders: Map<number, RunsIn>;
   /** Decoded `-EncodedCommand` scripts, checked the same way. */
   decodedTexts: string[];
+  /** Folders without a space before them: `cd..`, `cd\x` (Windows). */
+  attachedFolders: string[];
 };
+
+/** Which link outside the lane a call may run in: any link into the lane, or only one to the lane's own folder. */
+type RunsIn = "any-link" | "lane-link";
+/** `runsIn`: the call only runs in this folder, so it cannot change a link by that name. */
+type PathCandidate = { path: string; runsIn?: RunsIn };
+
+const CHANGE_FOLDER_WORD = /^(?:cd|chdir|pushd|set-location)$/iu;
+/**
+ * Commands whose `-C` is the folder to run in, with their other options that take the next word. After the first
+ * word that is not an option, `-C` belongs to what the command runs (`pnpm exec rm -- -C <link>`).
+ */
+const RUN_IN_FOLDER_COMMANDS: ReadonlyMap<string, RegExp> = new Map([
+  ["git", /^(?:-c|--(?:git-dir|work-tree|namespace|config-env|attr-source|super-prefix))$/u],
+  ["pnpm", /^(?:-F|--(?:dir|filter|filter-prod|loglevel|reporter|workspace-concurrency))$/u],
+  ["make", /^-[fIoW]$/u],
+  ["gmake", /^-[fIoW]$/u],
+  ["ninja", /^-[fdw]$/u],
+  ["tar", /^(?:-I|-[A-Za-z]*[fTX]|--(?:file|files-from|exclude-from|exclude|use-compress-program))$/u],
+]);
+
+/**
+ * How a command line moves between folders. A shell goes up from the name of a link, not from the folder that it leads
+ * to. `namesLink`: `$_` is the last word of the command before, so it can be the link. `namesFolder`: `$PWD` and
+ * `$(pwd)` give the link by which a `cd` without `-P` came. `redefines`: `cd` or `git` can be a function or an alias.
+ */
+type FolderMoves = { goesUp: boolean; namesLink: boolean; namesFolder: boolean; changes: number; redefines: boolean };
+
+/** In PowerShell, `$_` in `| % { $_.Name }` is the item of the pipeline. */
+const PIPELINE_ITEM_BLOCK = /\|\s*(?:%|\?|foreach(?:-object)?|where(?:-object)?)\s*\{[^{};&|\n]*\}/giu;
+/** `$PWD`, `${PWD…}`, `~+`, `~2`, and `PWD` as a word (`printenv PWD`). */
+const FOLDER_VARIABLE = /(?<![A-Za-z0-9])(?:OLD)?PWD(?![A-Za-z0-9])|DIRSTACK|\$\{?(?:[Pp][Ww][Dd]|dirstack)\b|(?:^|[\s=:<>(])~[+\-\d]/u;
+/**
+ * `$PWD/src` is in the folder that a link leads to, and the `$PWD:/app` of `docker -v` names no file. Neither names the
+ * link, unless the command keeps it in a variable.
+ */
+const FILE_IN_FOLDER_VARIABLE = /(?<!(?:^|[\s;&|("'`])\w+\+?=["']?)\$(?:(?:OLD)?PWD|\{(?:OLD)?PWD\})["']?(?:(?=\/\.?[\w@*])|(?<=(?:\s-v|--volume)[=\s]*["']?\$\{?\w+\}?["']?)(?=:\/))/gu;
+/** What can take the last part of a path off again: `dirname "$PWD/a"`, `${p%/a}`, `$p:h` (zsh). */
+const TAKES_PATHS_APART = /(?<![\w-])(?:dirname|realpath|readlink|split-path|sed|awk|cut|tr)(?![\w-])|\$\{\w*[^\w}]|\$\w+:[aAhP]\b/iu;
+const PRINTS_FOLDER = /(?<![\w./\\-])(?:(?:(?:\/usr)?\/bin\/)?pwd|dirs|gl|get-location)(?![\w./\\-])/giu;
+/** In cmd, `cd` alone prints the folder too. */
+const PRINTS_FOLDER_ON_WINDOWS = new RegExp(`${PRINTS_FOLDER.source}|(?<![\\w%./\\\\-])(?:cd|chdir)(?=\\s*["']?\\s*(?:$|[|<>&;)\\n]))`, "giu");
+const MOVES_AND_PRINTS_FOLDER = /(?<![\w%./\\-])(?:pushd|popd|cd[ \t]+-(?![\w-]))/giu;
+/** The words of a text search are no commands: `grep -rn "pwd" src | head`. */
+const TEXT_SEARCH = /(?<![\w./\\-])(?:[ef]?grep|rg)[ \t][^;&|\n$`()]*/gu;
+/** `> notes`, and not `2>&1` or `> /dev/null`. */
+const WRITES_A_FILE = />{1,2}(?!>|\s*(?:&\s*\d|(?:\/dev\/null|nul|\$null)(?![\w./-])))/iu;
+const GROUP_END = /[})]|\b(?:done|fi|esac)\b/u;
+
+/** `$PWD/src` taken out, where it does not name the folder itself. */
+function withoutFilesInFolder(text: string): string {
+  if (TAKES_PATHS_APART.test(text)) return text;
+  return text.replace(FILE_IN_FOLDER_VARIABLE, (found, at: number) => {
+    const rest = /^[^;\n]*/u.exec(text.slice(at))?.[0] ?? "";
+    // Another program can read it from a pipe or a file.
+    return /(?<!\|)\|(?!\|)|<</u.test(rest) || WRITES_A_FILE.test(rest) ? found : " ";
+  });
+}
+
+/** Whether a command can use the name of the folder that it is in. `pwd` alone only prints it. */
+function namesItsFolder(command: string): boolean {
+  const isWindows = process.platform === "win32";
+  const withoutQuotes = command.replace(/["'`\\^]/gu, "");
+  if ([command, withoutQuotes].some((text) => FOLDER_VARIABLE.test(withoutFilesInFolder(text)))) return true;
+  if (isWindows && /[%!](?:cd[%!:]|=[a-z]:)/iu.test(command)) return true;
+  const withoutSearches = (text: string) => text.replace(TEXT_SEARCH, (found) => " ".repeat(found.length));
+  const text = withoutSearches(command);
+  const plain = withoutSearches(withoutQuotes);
+  const prints = isWindows ? PRINTS_FOLDER_ON_WINDOWS : PRINTS_FOLDER;
+  const printed = [...text.matchAll(prints)];
+  const moves = [...text.matchAll(MOVES_AND_PRINTS_FOLDER)];
+  // `p""wd`, `push\d`.
+  if (printed.length !== [...plain.matchAll(prints)].length || moves.length !== [...plain.matchAll(MOVES_AND_PRINTS_FOLDER)].length) return true;
+  const places = [...printed, ...moves].map(({ index }) => index ?? 0);
+  if (places.length === 0) return false;
+  const marks = shellTextMarks(command);
+  // In quotes it can be a command of another shell: `bash -c 'rm $(true; pwd)'`.
+  const isCapturedInText = /\$\(|`|[<>]\(/u.test(command);
+  if (places.some((place) => marks.captured[place] || (marks.text[place] && isCapturedInText)) || /\(\s*(?:pwd|gl|get-location)\b/iu.test(text)) return true;
+  if (isWindows && /\bfor\s+\/f\b/iu.test(text)) return true;
+  let begin = 0;
+  return text.split(/(\|\||&&|[;\n])/u).some((part) => {
+    const from = begin;
+    begin += part.length;
+    const printsIn = (end: number) => places.some((place) => place >= from && place < from + end);
+    const writes = WRITES_A_FILE.test(part);
+    const sink = Math.max(part.lastIndexOf("|"), writes ? part.length : -1);
+    // `exec > p` and `{ …; } > p` also take what other parts print.
+    return printsIn(sink) || (writes && /\bexec\b/u.test(part)) || (sink >= 0 && GROUP_END.test(part.slice(0, sink)));
+  });
+}
+
+/** `hash -p ./x git` (bash) and `hash git=./x` (zsh): `git` then runs `./x`. */
+const HASH_DEFINES_COMMAND = /(?<![\w-])hash\s+(?:(?:-\w+|\d?>{1,2}\s*\S+)\s+)*(?:-[a-z]*p|(?:--\s+)?[\w.-]+=)/iu;
+/** The tables of a shell with the meaning of each name: `aliases[git]=…`, `BASH_CMDS[git]=…`, and `commands[git]=…` in zsh. */
+const COMMAND_TABLE = /(?<!\w)(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[["']?(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\b))/iu;
+/** `cd() { …; }`, `alias git=…`, `git config alias.x …`: a name that no longer runs its own program. For a text that a shell runs later. */
+const REDEFINES_COMMAND = new RegExp([
+  /\bfunction[ \t]+[^\s(){}]/u,
+  /[\w@%+:-][ \t]*\(\s*\)/u,
+  /(?<![\w./-])(?:alias|doskey|[sn]al|(?:set|new)-alias)\s/u,
+  /\balias\.\w/u,
+  HASH_DEFINES_COMMAND,
+  COMMAND_TABLE,
+].map(({ source }) => source).join("|"), "iu");
+/** Commands that run a text or a file in the same shell, so a definition can be in it. */
+const RUNS_TEXT = /^(?:eval|source|\.|trap|iex|invoke-expression)$/iu;
+const DEFINES_NAME = /^(?:function|alias|doskey|[sn]al|(?:set|new)-alias)$/iu;
+/** `alias.x=!rm`, as git gets it from `-c`, from `git config` or from a variable. */
+const GIT_ALIAS = /^(?:--?[\w-]+=|\w+=)?alias\.\w/iu;
+const CHANGES_COMMANDS = /^(?:(?:(?:bash_)?aliases|functions|bash_cmds)\[|commands\[(?:\$|(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)\])|(?:(?:bash_)?aliases|functions|bash_cmds|commands)\+?=$|(?:GIT_CONFIG(?:_\w+)?|BASH_ENV|ZDOTDIR|PROMPT_COMMAND)=)/iu;
+/** Words that come before the command that a shell runs. */
+const NOT_THE_COMMAND = /^(?:builtin|command|exec|env|nohup|nice|time|noglob|nocorrect|coproc|then|do|else|elif|if|while|until)$/iu;
+/** The same definitions in the lines of a new file. Only one of a name that DAEX trusts with a folder counts. */
+const FILE_REDEFINES_COMMAND = new RegExp([
+  /(?<![\w./-])(?:cd|chdir|pushd|git|pnpm|g?make|ninja|tar|builtin|command)[ \t]*\(\s*\)/u,
+  /(?<![\w./-])(?:function|alias|doskey|[sn]al|(?:set|new)-alias)\s[^;\n]{0,200}?(?<![\w./-])(?:cd|chdir|pushd|set-location|git|pnpm|g?make|ninja|tar|builtin|command)(?![\w./-])/u,
+  /(?<![\w./-])alias\.\w[\w-]*=|(?<![\w./-])alias\.\w[\w-]*\s+["']?!/u,
+  HASH_DEFINES_COMMAND,
+  COMMAND_TABLE,
+  /\bGIT_CONFIG(?:_\w+)?=/u,
+].map(({ source }) => source).join("|"), "iu");
+
+function withoutQuotes(text: string): string {
+  return text.replace(/["'`\\^]/gu, "");
+}
+
+/** `cd() {`, `"cd" () {` (zsh), and not `foo()` in a text or `$x.foo()`. */
+function definesFunction({ command, text, files }: ExecutableText): boolean {
+  for (const { index } of command.matchAll(/\(\s*\)/gu)) {
+    if (text[index] || files.some(({ begin, end }) => index >= begin && index < end)) continue;
+    const before = command.slice(Math.max(0, index - 200), index).replace(/["'\\]/gu, "");
+    if (/(?<![\w)$.\]}])[\w@%+:-]+[ \t]*$/u.test(before)) return true;
+  }
+  return false;
+}
+
+/** Whether `cd`, `git` and the like can be something else in this command line. A search text or a commit message is no definition. */
+function redefinesCommand(read: ExecutableText): boolean {
+  const { command, words, text, files } = read;
+  const isInFile = ({ begin }: { begin: number }) => files.some((file) => begin >= file.begin && begin < file.end);
+  if (definesFunction(read) || files.some(({ begin, end }) => {
+    const lines = command.slice(begin, end);
+    return FILE_REDEFINES_COMMAND.test(lines) || FILE_REDEFINES_COMMAND.test(withoutQuotes(lines));
+  })) return true;
+  /** The program that gets the words here, or null when DAEX does not know it. */
+  let program: string | null = null;
+  let isBegin = true;
+  /** The words of `hash`, which can give a name another program. */
+  let isHash = false;
+  for (let index = 0; index < words.length; index += 1) {
+    const word = words[index]!;
+    const before = words[index - 1];
+    if (word.isOperator) {
+      if (SHELL_OPERATOR.test(word.text)) {
+        isBegin = true;
+        isHash = false;
+      }
+      continue;
+    }
+    // After a `(` or in a `$(…)`, another command starts.
+    if (before && (before.end > word.begin || /[()`{}]/u.test(command.slice(before.end, word.begin)))) {
+      isBegin = false;
+      program = null;
+    }
+    if (isBegin && !/^\w+\+?=/u.test(word.text)) {
+      isBegin = false;
+      program = /^[A-Za-z./~][\w./~-]*$/u.test(word.text) && !NOT_THE_COMMAND.test(word.text) && !before?.text.match(/^[<>]/u) ? word.text : null;
+      if (DEFINES_NAME.test(word.text) || RUNS_TEXT.test(word.text)) program = null;
+    }
+    if (isInFile(word)) continue;
+    if (CHANGES_COMMANDS.test(word.text)) return true;
+    if (text[word.begin]) continue;
+    if (GIT_ALIAS.test(word.text) && (program === null || /(?:^|[\\/])git(?:\.exe)?$/iu.test(program))) return true;
+    // `-r -p ./x git`, `-rp./x git`, `$x`, and `git=./x` in zsh.
+    if (isHash && /^-[A-Za-z]*p|^[^-]*[=${]/u.test(word.text)) return true;
+    if (/^hash$/iu.test(word.text) && (program === null || program === word.text)) isHash = true;
+    if (program !== null) continue;
+    if (DEFINES_NAME.test(word.text)) return true;
+    if (RUNS_TEXT.test(word.text)) return [command, withoutQuotes(command)].some((line) => REDEFINES_COMMAND.test(line));
+  }
+  return false;
+}
+
+function folderMovesOf(lines: string): FolderMoves {
+  const commands = [...new Set([lines, withJoinedShellLines(lines), readShellText(lines).command])];
+  // Also without quotes and escapes: `c""d "."."` is `cd ..`.
+  const texts = commands.flatMap((command) => [command, command.replace(/["'`\\^]/gu, "")]);
+  // In PowerShell, `$$` is the last word of the line before.
+  const lastWord = process.platform === "win32" ? /\$\{?_(?!\w)|\$\$/u : /\$\{?_(?!\w)/u;
+  return {
+    // `cd..` goes up in cmd and PowerShell. A range of git does not: `@{u}..`, `HEAD^..`.
+    goesUp: texts.some((text) => /(?:^|[^\w.]|\b(?:cd|chdir|pushd))(?<!@\{[\w./-]+\}|\w[~^]+)\.\.(?!@\{)(?:$|[^\w.])/iu.test(text)),
+    namesLink: texts.some((text) => lastWord.test(text.replace(PIPELINE_ITEM_BLOCK, " "))),
+    namesFolder: commands.some(namesItsFolder),
+    changes: Math.max(...texts.map((text) =>
+      text.match(/(?<![\w%-])(?:cd|chdir|sl|pushd|popd|(?:set|push|pop)-location)(?![\w-])/giu)?.length ?? 0)),
+    redefines: readShellTextOfEachShell(lines).some(redefinesCommand),
+  };
+}
+
+/** What a command text does, with what the command line around it does. */
+function mergedMoves(outer: FolderMoves, inner: FolderMoves): FolderMoves {
+  return {
+    goesUp: outer.goesUp || inner.goesUp,
+    namesLink: outer.namesLink || inner.namesLink,
+    namesFolder: outer.namesFolder || inner.namesFolder,
+    changes: Math.max(outer.changes, inner.changes),
+    redefines: outer.redefines || inner.redefines,
+  };
+}
 
 function decodePowerShellEncodedCommand(value: string): string | null {
   const text = value.trim();
@@ -550,8 +941,8 @@ function decodePowerShellEncodedCommand(value: string): string | null {
  * assignments and past `env`/`nice`/`nohup`/`time`/`command`/`exec` with
  * their options. `env -S "…"` is itself a command line.
  */
-function commandWordIndexes(words: string[], structure: ShellCommandStructure): number[] {
-  const indexes: number[] = [];
+function commandWordIndexes(words: string[], structure: ShellCommandStructure): Array<{ index: number; start: number }> {
+  const indexes: Array<{ index: number; start: number }> = [];
   for (let start = 0; start < words.length; start += 1) {
     if (start > 0 && !SHELL_OPERATOR.test(words[start - 1] ?? "")) continue;
     let index = start;
@@ -568,15 +959,19 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
         } else if (option === "--") {
           index += 1;
           break;
-        } else if (wrapper === "env" && (option === "-S" || option === "--split-string")) {
-          if (index + 1 < words.length) structure.commandTexts.add(index + 1);
-          index += 2;
+        } else if (wrapper === "env" && /^-(?:[0iv]*S|-s)/u.test(option)) {
+          // `-S "rm -f"`, `-iSrm`, `--split-string=rm`, and `--split=rm`, as GNU takes the start of an option.
+          const attached = /^-(?:[0iv]*S|-s[\w-]*=)([\s\S]+)$/u.exec(option)?.[1];
+          if (attached) structure.decodedTexts.push(attached);
+          else if (index + 1 < words.length) structure.commandTexts.add(index + 1);
+          // The words after it go on with that command: `env -S "rm -f" cd <link>`.
+          index = words.length;
         } else {
           index += valueOptions.includes(option) ? 2 : 1;
         }
       }
     }
-    if (index < words.length && !stopsNotePromptScan(words[index] ?? "")) indexes.push(index);
+    if (index < words.length && !stopsNotePromptScan(words[index] ?? "")) indexes.push({ index, start });
   }
   return indexes;
 }
@@ -593,22 +988,78 @@ function commandWordIndexes(words: string[], structure: ShellCommandStructure): 
  *   is decoded (base64 UTF-16LE), and refused when it cannot be.
  * Only a bare shell name counts; a shell named by path is a path and checked as one.
  */
-function shellCommandStructure(words: string[]): ShellCommandStructure {
-  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), decodedTexts: [] };
-  const restAreCommandTexts = (from: number, onlyWithSpaces: boolean) => {
+function shellCommandStructure(line: ShellLine, moves: FolderMoves): ShellCommandStructure {
+  const { words } = line;
+  /** `tar --remove-files`, also when a word before it only looks like the end of the command. */
+  const removesFiles = words.some((word) => /^--rem/u.test(word));
+  const structure: ShellCommandStructure = { switches: new Set(), commandTexts: new Set(), folders: new Map(), decodedTexts: [], attachedFolders: [] };
+  const restAreCommandTexts = (from: number, onlyOfManyWords: boolean) => {
     for (let cursor = from; cursor < words.length && !stopsNotePromptScan(words[cursor] ?? ""); cursor += 1) {
-      if (!onlyWithSpaces || /\s/u.test(words[cursor] ?? "")) structure.commandTexts.add(cursor);
+      // cmd ends a word at more than spaces: `"echo&cd..&del,notes"`.
+      if (!onlyOfManyWords || /[\s&|<>^,;=()]/u.test(words[cursor] ?? "")) structure.commandTexts.add(cursor);
     }
   };
-  for (const index of commandWordIndexes(words, structure)) {
+  /** `cd <folder>`. After `cd <link>`, a shell goes up from the link's own place, so a command that also goes up gets no link. */
+  const changeFolder = (index: number, start: number) => {
+    let cursor = index + 1;
+    let physical = false;
+    for (; /^(?:-.*|\/d)$/iu.test(words[cursor] ?? ""); cursor += 1) {
+      const option = words[cursor] ?? "";
+      if (/^-[A-Za-z@]*[LP]$/u.test(option)) physical = option.endsWith("P") && /^(?:cd|chdir)$/iu.test(words[index] ?? "");
+      // cmd's switch for a folder on another drive.
+      else if (process.platform === "win32" && /^\/d$/iu.test(option) && !stopsNotePromptScan(words[cursor + 1] ?? ";")) structure.switches.add(cursor);
+    }
+    if (!moves.goesUp && !moves.namesLink && !moves.redefines && (physical || !moves.namesFolder) && isOneCommand(line, start, cursor)) structure.folders.set(cursor, physical || moves.changes < 2 ? "any-link" : "lane-link");
+  };
+  /** `git -C <folder>`, unless the command runs or removes something that DAEX does not see, or goes up from there. */
+  const runInFolder = (name: string, valueOption: RegExp, index: number, start: number) => {
+    if (moves.goesUp || moves.namesLink || moves.redefines) return;
+    const folders: number[] = [];
+    let cursor = index + 1;
+    // tar's first word can be its options without a dash (`tar xzf a.tgz`), and its `f` takes the next word.
+    if (name === "tar" && /^[A-Za-z]+$/u.test(words[cursor] ?? "")) cursor += words[cursor]!.includes("f") ? 2 : 1;
+    for (; cursor < words.length; cursor += 1) {
+      const word = words[cursor] ?? "";
+      const value = words[cursor + 1] ?? "";
+      // `make V=1 -C <folder>`.
+      if (/^g?make$/u.test(name) && /^[A-Za-z_]\w*[:+?]?=/u.test(word)) continue;
+      // A number is the value of an option (`make -j 8`).
+      if (word === "--" || stopsNotePromptScan(word) || !/^(?:-|\d+$)/u.test(word)) break;
+      if (word === "-C") folders.push(cursor + 1);
+      else if (name === "git" && (/^--config-env=alias\./iu.test(word) || (valueOption.test(word) && /^alias\./iu.test(value)))) return;
+      if (word === "-C" || valueOption.test(word)) cursor += 1;
+    }
+    // In any place: `--color always` is an option that DAEX does not know.
+    for (let at = index + 1; name === "pnpm" && at < words.length && !stopsNotePromptScan(words[at] ?? ""); at += 1) {
+      if (/^(?:exec|dlx)$/u.test(words[at] ?? "")) return;
+    }
+    if (name === "tar" && removesFiles) return;
+    if (folders.length === 0 || !isOneCommand(line, start, folders[folders.length - 1]!)) return;
+    for (const folder of folders) structure.folders.set(folder, "any-link");
+  };
+  /** The command word at `index`. The command starts at `start`, before its assignments and wrappers. */
+  const readCommand = (index: number, start: number): void => {
     const command = words[index] ?? "";
-    if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
+    const name = process.platform === "win32" ? command.toLowerCase().replace(/\.(?:exe|cmd|bat)$/u, "") : command;
+    const valueOption = RUN_IN_FOLDER_COMMANDS.get(name);
+    // `cmd /c "cd/d C:\lane && dir"` is one word here, and each of its words is checked later.
+    const attached = process.platform === "win32" && !structure.commandTexts.has(index) ? /^(?:cd|chdir|pushd)([.\\/].*)$/iu.exec(command)?.[1] : undefined;
+    // `cd/d C:\lane`: cmd's switch, not a folder.
+    const hasDriveSwitch = /^\/d$/iu.test(attached ?? "");
+    if (attached && !hasDriveSwitch) structure.attachedFolders.push(attached);
+    if (CHANGE_FOLDER_WORD.test(command) || hasDriveSwitch) {
+      changeFolder(index, start);
+    } else if (valueOption) {
+      runInFolder(name, valueOption, index, start);
+    } else if (process.platform === "win32" && /^cmd(?:\.exe)?$/iu.test(command)) {
       let cursor = index + 1;
       while (cursor < words.length && CMD_SWITCH.test(words[cursor] ?? "")) {
         structure.switches.add(cursor);
         cursor += 1;
         if (CMD_RUN_SWITCH.test(words[cursor - 1] ?? "")) {
           restAreCommandTexts(cursor, true);
+          // Without quotes the command goes on in the same words: `cmd /c cd /d <folder>`.
+          if (cursor < words.length && !stopsNotePromptScan(words[cursor] ?? "")) readCommand(cursor, start);
           break;
         }
       }
@@ -651,41 +1102,82 @@ function shellCommandStructure(words: string[]): ShellCommandStructure {
         }
       }
     }
-  }
+  };
+  for (const { index, start } of commandWordIndexes(words, structure)) readCommand(index, start);
   return structure;
 }
 
-function collectShellCommandPaths(command: string, out: string[]): void {
-  const words = shellWords(command);
+/** `> notes`: a file by its position, also when its name has no slash. `NUL` is no file on Windows. */
+function isWrittenFile({ words, text }: ShellLine, index: number): boolean {
+  const operator = words[index - 1] === "|" ? index - 2 : index - 1;
+  return /^(?:>>?|>&|&>)$/u.test(words[operator] ?? "") && !text.has(operator)
+    && !stopsNotePromptScan(words[index] ?? "") && !(process.platform === "win32" && /^nul:?$/iu.test(words[index] ?? ""));
+}
+
+/** Whether a command line does more than `cat > notes.md <<E`, so that it can also run the file. */
+function canRunFile({ command }: ExecutableText, { begin, end }: DocumentScript): boolean {
+  const afterLastLine = command.indexOf("\n", end);
+  return /[;&|(){}\n]/u.test(command.slice(0, begin - 1)) || (afterLastLine >= 0 && command.slice(afterLastLine).trim() !== "");
+}
+
+/**
+ * Every path that a command line names. The line is read twice, as it is written and as its programs get it, and a path
+ * must pass in both. `outer` is what the command line around this text does. `seen` holds the texts that are read already.
+ */
+function collectShellCommandPaths(command: string, out: PathCandidate[], outer?: FolderMoves, seen: Set<string> = new Set()): void {
+  const own = folderMovesOf(command);
+  const moves = outer ? mergedMoves(outer, own) : own;
+  const key = JSON.stringify([command, moves]);
+  if (seen.has(key)) return;
+  seen.add(key);
+  const read = readShellText(command);
+  const found: PathCandidate[] = [];
+  const texts = readShellTexts(command);
+  for (const line of [writtenShellLine(read), ...texts.map(readShellLine)]) collectShellLinePaths(line, found, moves, seen);
+  for (const text of texts) {
+    for (const document of text.scripts) if (outer || document.isRun || canRunFile(text, document)) collectShellCommandPaths(document.script, found, moves, seen);
+  }
+  // Most paths are the same in both, and each one costs calls to the file system.
+  out.push(...new Map(found.map((candidate) => [JSON.stringify([candidate.path, candidate.runsIn]), candidate])).values());
+}
+
+function collectShellLinePaths(line: ShellLine, out: PathCandidate[], moves: FolderMoves, seen: Set<string>): void {
+  const { words } = line;
   const ignored = adeSlashCommandPromptIndexes(words);
-  const structure = shellCommandStructure(words);
+  const structure = shellCommandStructure(line, moves);
+  for (const folder of structure.attachedFolders) out.push({ path: folder });
   for (const decoded of structure.decodedTexts) {
-    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push(decoded);
-    else collectShellCommandPaths(decoded, out);
+    if (decoded === UNREADABLE_ENCODED_COMMAND) out.push({ path: decoded });
+    else collectShellCommandPaths(decoded, out, moves, seen);
   }
   for (let index = 0; index < words.length; index += 1) {
-    if (ignored.has(index) || structure.switches.has(index)) continue;
     const word = words[index] ?? "";
-    if (structure.commandTexts.has(index)) collectShellCommandPaths(word, out);
+    // Shells do not agree on what comes after a NUL, so DAEX does not know what this word names.
+    if (word.includes("\u0000")) out.push({ path: word });
+    if (ignored.has(index) || structure.switches.has(index)) continue;
+    if (structure.commandTexts.has(index)) {
+      const escapes = process.platform === "win32" ? /\\(")/gu : /\\(["$`\\])/gu;
+      collectShellCommandPaths(line.inDoubleQuotes.has(index) ? word.replace(escapes, "$1") : word, out, moves, seen);
+    }
     const token = trimShellToken(word);
     const flagValue = /^--?[A-Za-z0-9][A-Za-z0-9_-]*=(.+)$/.exec(token)?.[1];
     if (flagValue && looksLikePathToken(flagValue)) {
-      out.push(flagValue);
+      out.push({ path: flagValue });
       continue;
     }
     const assignmentValue = /^[A-Za-z_][A-Za-z0-9_]*=(.+)$/.exec(token)?.[1];
     if (assignmentValue && looksLikePathToken(assignmentValue)) {
-      out.push(assignmentValue);
+      out.push({ path: assignmentValue });
       continue;
     }
-    if (looksLikePathToken(token)) out.push(token);
+    if (looksLikePathToken(token) || (token && isWrittenFile(line, index))) out.push({ path: token, runsIn: structure.folders.get(index) });
   }
 }
 
-function collectPotentialPaths(value: unknown, out: string[] = [], pathContext = false): string[] {
+function collectPotentialPaths(value: unknown, out: PathCandidate[] = [], pathContext = false): PathCandidate[] {
   if (typeof value === "string") {
     const text = value.trim();
-    if (pathContext && text.length > 0) out.push(text);
+    if (pathContext && text.length > 0) out.push({ path: text });
     return out;
   }
   if (!value || typeof value !== "object") return out;
@@ -696,7 +1188,7 @@ function collectPotentialPaths(value: unknown, out: string[] = [], pathContext =
   for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
     const keyIsPathLike = isPathLikeKey(key);
     if (typeof raw === "string" && raw.trim().length > 0 && keyIsPathLike) {
-      out.push(raw.trim());
+      out.push({ path: raw.trim(), ...(isShellFolderKey(key) ? { runsIn: "any-link" } : {}) });
     } else if (typeof raw === "string" && isShellCommandKey(key)) {
       collectShellCommandPaths(raw, out);
     } else {
@@ -706,29 +1198,71 @@ function collectPotentialPaths(value: unknown, out: string[] = [], pathContext =
   return out;
 }
 
-function nearestExistingPath(filePath: string): string | null {
-  let current = path.resolve(filePath);
-  for (let depth = 0; depth < 128; depth += 1) {
-    if (fs.existsSync(current)) return current;
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
+/**
+ * What a file system answers for a name that is not there, or that no file can have (a long word of a command). Not the
+ * error for a NUL: a program gets such a name without the NUL, and then it can be a real file.
+ */
+const MISSING_FILE_CODES: ReadonlySet<string | undefined> = new Set(["ENOENT", "ENOTDIR", "ENAMETOOLONG", "EINVAL"]);
+const MAX_FOLLOWED_LINKS = 40;
+
+/** Where `name` leads from `folder`. Each `..` goes up from the real folder, as the system does after a link. */
+function followName(folder: string, name: string, budget: { links: number }): string {
+  const { root } = path.parse(name);
+  let place = root ? path.resolve(root) : folder;
+  for (const part of name.slice(root.length).split(process.platform === "win32" ? /[\\/]/u : "/")) {
+    place = part === ".." ? path.dirname(followLinks(place, budget)) : path.join(place, part);
   }
-  return null;
+  return followLinks(place, budget);
 }
 
-function realPathWithNearestExistingAncestor(filePath: string): string {
-  const resolved = path.resolve(filePath);
-  const existing = nearestExistingPath(resolved);
-  if (!existing) return resolved;
-  let realExisting: string;
-  try {
-    realExisting = fs.realpathSync.native(existing);
-  } catch {
-    realExisting = path.resolve(existing);
+/** The real path, also of a file that does not exist yet. Throws when DAEX cannot know it. */
+function followLinks(filePath: string, budget: { links: number }): string {
+  let current = path.resolve(filePath);
+  let missing = "";
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), missing);
+    } catch {
+      // It does not exist, or it is a link to a place that does not. A write through such a link makes a file there.
+    }
+    let target: string | null = null;
+    try {
+      if (fs.lstatSync(current).isSymbolicLink()) target = fs.readlinkSync(current);
+    } catch (error) {
+      if (!MISSING_FILE_CODES.has((error as NodeJS.ErrnoException).code)) throw error;
+    }
+    const folder = path.dirname(current);
+    if (target !== null) {
+      budget.links -= 1;
+      if (budget.links < 0) throw new Error("The links go in a circle.");
+      return path.join(followName(folder, target, budget), missing);
+    }
+    if (folder === current) return path.join(current, missing);
+    missing = path.join(path.basename(current), missing);
+    current = folder;
   }
-  const remainder = path.relative(existing, resolved);
-  return remainder ? path.resolve(realExisting, remainder) : realExisting;
+}
+
+/**
+ * The real path of a file, also when it or the target of a link to it does not exist yet. A place that DAEX cannot
+ * know (links in a circle, a folder it may not read) gets a path that is in no folder, so no check allows it.
+ */
+function realPathWithNearestExistingAncestor(filePath: string): string {
+  return knownPlace(filePath, (budget) => followLinks(filePath, budget));
+}
+
+function knownPlace(name: string, follow: (budget: { links: number }) => string): string {
+  try {
+    return follow({ links: MAX_FOLLOWED_LINKS });
+  } catch {
+    const resolved = path.resolve(name);
+    return path.join(path.parse(resolved).root, "\u0000daex-unknown-place", path.basename(resolved));
+  }
+}
+
+/** Where the last name of a path is. For a link that is the link, not what it points to: a delete or a move changes the link. */
+function realPlaceOfName(filePath: string): string {
+  return path.join(realPathWithNearestExistingAncestor(path.dirname(filePath)), path.basename(filePath));
 }
 
 function isWithinPath(root: string, candidate: string): boolean {
@@ -736,26 +1270,15 @@ function isWithinPath(root: string, candidate: string): boolean {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-function resolveCandidatePath(candidate: string, cwd: string, userHomeDir?: string | null): string {
+/** A path of a call with the person's home written out. */
+function withHomeFolder(candidate: string, userHomeDir?: string | null): string {
+  const home = userHomeDir?.trim() ? userHomeDir : null;
+  if (!home) return candidate;
   // Windows equivalents of `$HOME/…`. Without this the guard resolves
   // `%USERPROFILE%\.ssh\id_rsa` literally under the lane root and lets it pass.
-  if (process.platform === "win32" && userHomeDir?.trim()) {
-    const windowsHome = WINDOWS_HOME_PREFIX.exec(candidate);
-    if (windowsHome) {
-      return path.resolve(userHomeDir, candidate.slice(windowsHome[0].length));
-    }
-  }
-  if (candidate === "~" && userHomeDir?.trim()) return path.resolve(userHomeDir);
-  if (candidate.startsWith("~/") && userHomeDir?.trim()) {
-    return path.resolve(userHomeDir, candidate.slice(2));
-  }
-  if (candidate.startsWith("$HOME/") && userHomeDir?.trim()) {
-    return path.resolve(userHomeDir, candidate.slice("$HOME/".length));
-  }
-  if (candidate.startsWith("${HOME}/") && userHomeDir?.trim()) {
-    return path.resolve(userHomeDir, candidate.slice("${HOME}/".length));
-  }
-  return path.resolve(path.isAbsolute(candidate) ? candidate : cwd, path.isAbsolute(candidate) ? "" : candidate);
+  const prefix = (process.platform === "win32" ? WINDOWS_HOME_PREFIX.exec(candidate) : null) ?? /^(?:~|\$HOME|\$\{HOME\})\//u.exec(candidate);
+  if (prefix) return `${path.resolve(home)}/${candidate.slice(prefix[0].length)}`;
+  return candidate === "~" ? path.resolve(home) : candidate;
 }
 
 export function cursorProjectSlugForPath(projectPath: string): string {
@@ -872,6 +1395,9 @@ function pathGuardReason(args: {
   const laneRoot = path.resolve(args.laneRoot);
   const laneRootReal = realPathWithNearestExistingAncestor(laneRoot);
   const cwd = path.resolve(args.cwd || laneRoot);
+  const cwdReal = realPathWithNearestExistingAncestor(cwd);
+  // The folder can be a link to the lane. `./` is then the lane's own folder, not the link.
+  const folder = isWithinPath(laneRootReal, cwdReal) ? cwdReal : cwd;
   // Both data folder names: a lane may hold either, and `.ade` may link to `.daex`.
   const secretsRootsReal = ADE_DIR_NAMES.map((name) => realPathWithNearestExistingAncestor(path.join(laneRoot, name, "secrets")));
   const candidates = collectPotentialPaths(args.value);
@@ -885,53 +1411,63 @@ function pathGuardReason(args: {
   ) {
     collectShellCommandPaths(args.value, candidates);
   }
-  for (const candidate of candidates) {
+  for (const { path: candidate, runsIn } of candidates) {
     if (candidate === UNREADABLE_ENCODED_COMMAND) {
       return `${BRAND.NAME} could not read this encoded PowerShell command, so it cannot check the paths in it.`;
+    }
+    if (candidate.includes("\u0000")) {
+      return `${BRAND.NAME} cannot know which file a name with a NUL character is: ${candidate.replaceAll("\u0000", "\\0")}`;
     }
     if (process.platform !== "win32" && isWindowsAbsolutePath(candidate)) {
       return `Path is outside the active lane: ${candidate}`;
     }
-    const resolved = resolveCandidatePath(candidate, cwd, args.userHomeDir);
+    const name = withHomeFolder(candidate, args.userHomeDir);
+    const resolved = path.resolve(folder, name);
     const realResolved = realPathWithNearestExistingAncestor(resolved);
-    const relative = path.relative(laneRoot, resolved);
-    const realRelative = path.relative(laneRootReal, realResolved);
-    if (
-      relative.startsWith("..")
-      || path.isAbsolute(relative)
-      || realRelative.startsWith("..")
-      || path.isAbsolute(realRelative)
-    ) {
-      if (isAllowedCursorSupportRead({
-        candidatePath: resolved,
+    const placesOfName = [realPlaceOfName(resolved)];
+    // Every place that the name can lead to. After a link, `..` goes up from the link's own place in a shell, and from
+    // the real folder in the system (Windows takes it out of the text first).
+    const places = new Set([realResolved]);
+    if (folder !== cwd) places.add(realPathWithNearestExistingAncestor(path.resolve(cwd, name)));
+    if (process.platform !== "win32" && /(?:^|\/)\.\.(?:\/|$)/u.test(name)) {
+      places.add(knownPlace(name, (budget) => followName(folder, name, budget)));
+      placesOfName.push(path.join(knownPlace(name, (budget) => followName(folder, path.dirname(name), budget)), path.basename(name)));
+    }
+    const outside = [...places].filter((place) => !isWithinPath(laneRootReal, place));
+    const onlyRunsIn = runsIn === "any-link" || (runsIn === "lane-link" && pathComparisonKey(realResolved) === pathComparisonKey(laneRootReal));
+    // The lane's own folder can be a link.
+    const changesOutside = args.risk !== "read" && !onlyRunsIn && placesOfName.some((place) => !isWithinPath(laneRootReal, place)
+      && pathComparisonKey(place) !== pathComparisonKey(realPlaceOfName(laneRoot)));
+    // By the real paths only: one folder can have two names (macOS `/var` is `/private/var`).
+    if (changesOutside || outside.length > 0) {
+      const mayRead = (place: string): boolean => isAllowedCursorSupportRead({
+        candidatePath: place,
         laneRoot,
         userHomeDir: args.userHomeDir,
         risk: args.risk,
       }) || isAllowedProjectAttachmentRead({
-        candidatePath: resolved,
+        candidatePath: place,
         projectRoot: args.projectRoot,
         risk: args.risk,
       }) || isAllowedAgentSkillRead({
-        candidatePath: resolved,
+        candidatePath: place,
         agentSkillDirs: args.agentSkillDirs,
         risk: args.risk,
-      })) {
-        continue;
-      }
+      });
+      if (!changesOutside && outside.every(mayRead)) continue;
       return `Path is outside the active lane: ${candidate}`;
     }
-    const normalizedRel = relative.split(path.sep).join("/");
-    const isSecretReal = secretsRootsReal.some((secretsRootReal) => {
-      const realSecretsRelative = path.relative(secretsRootReal, realResolved);
-      return realSecretsRelative === "" || (!realSecretsRelative.startsWith("..") && !path.isAbsolute(realSecretsRelative));
-    });
-    const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
-    if (
-      relUnderDataFolder === ".daex/secrets"
-      || relUnderDataFolder.startsWith(".daex/secrets/")
-      || isSecretReal
-    ) {
-      return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+    for (const place of [...places, ...placesOfName]) {
+      const normalizedRel = path.relative(laneRootReal, place).split(path.sep).join("/");
+      const isSecretReal = secretsRootsReal.some((secretsRootReal) => isWithinPath(secretsRootReal, place));
+      const relUnderDataFolder = withCurrentAdeDirName(normalizedRel).toLowerCase();
+      if (
+        relUnderDataFolder === ".daex/secrets"
+        || relUnderDataFolder.startsWith(".daex/secrets/")
+        || isSecretReal
+      ) {
+        return `Path is protected by ${BRAND.NAME}: ${candidate}`;
+      }
     }
   }
   return null;
@@ -946,7 +1482,45 @@ export function evaluateCursorSdkHook(args: {
   userHomeDir?: string | null;
   /** ADE-owned Cursor workspace roots carrying the bundled skills, if any. */
   agentSkillDirs?: readonly string[] | null;
+  /**
+   * DAEX-owned MCP servers (`daex-cto`, `daex-apps`) actually registered on
+   * this session. Only servers in this set receive the DAEX exemption so a
+   * user-configured server cannot spoof a DAEX server name (fails closed when
+   * omitted or empty).
+   */
+  daexOwnedMcpServers?: ReadonlySet<string>;
+  /**
+   * Optional structured host permission policy (`session.permissionPolicy`).
+   * When present, MCP tool hooks evaluate it before any DAEX exemption or
+   * full-auto bypass so explicit `deniedTools` / `fallback: "ask"` rules are
+   * never bypassed.
+   */
+  hostPermissionPolicy?: AgentChatPermissionPolicy | null;
 }): "allow" | "deny" | "ask" {
+  const hostMcpVerdict = args.hostPermissionPolicy ? hostVerdictOnCursorMcp(args.hostPermissionPolicy, args.request) : null;
+  if (hostMcpVerdict === "deny") {
+    const mcpServer = extractCursorHookMcpServerName(args.request.raw) ?? parseMcpToolName(args.request.toolName)?.server;
+    args.request.reason = `${BRAND.NAME} permission policy denied this ${mcpServer ?? "MCP"} tool call.`;
+    return "deny";
+  }
+
+  // DAEX's own `daex-cto` and `daex-apps` MCP tools operate on cross-lane/host
+  // resources (proofs, media, lanes, connected apps) and manage their own
+  // approval cards, so they bypass the lane path guard and Cursor prompts
+  // unless an explicit host `permissionPolicy` requires asking.
+  // Third-party MCP servers keep every path guard, plan-mode denial, and prompt.
+  const daexMcpServer = daexOwnCursorMcpServer(args.request, args.daexOwnedMcpServers);
+  if (daexMcpServer) {
+    if (daexMcpServer === DAEX_APPS_MCP_SERVER_NAME && args.policy.approvalPolicy === "read-only") {
+      args.request.reason = "This chat is read-only (plan/ask). Present the plan before making changes.";
+      return "deny";
+    }
+    if (hostMcpVerdict === "ask") return "ask";
+    if (daexMcpServer === CTO_MCP_SERVER_NAME || daexMcpServer === DAEX_APPS_MCP_SERVER_NAME) {
+      return "allow";
+    }
+  }
+
   const guardReason = args.policy.hardGuards
     ? pathGuardReason({
       laneRoot: args.laneRoot,
@@ -963,7 +1537,6 @@ export function evaluateCursorSdkHook(args: {
     return "deny";
   }
 
-  if (args.policy.approvalPolicy === "never") return "allow";
   if (args.policy.approvalPolicy === "read-only") {
     if (cursorReadOnlyRequestAllowed(args.request)) return "allow";
     args.request.reason = args.request.risk === "shell"
@@ -971,6 +1544,8 @@ export function evaluateCursorSdkHook(args: {
       : "This chat is read-only (plan/ask). Present the plan before making changes.";
     return "deny";
   }
+  if (hostMcpVerdict) return hostMcpVerdict;
+  if (args.policy.approvalPolicy === "never") return "allow";
   if (args.request.risk === "read") return "allow";
   const grantKey = cursorSdkSessionApprovalKey(args.request);
   if (grantKey && args.sessionAllowedTools?.has(grantKey)) return "allow";
@@ -994,9 +1569,28 @@ function cursorReadOnlyRequestAllowed(request: CursorSdkHookRequest): boolean {
   if (request.risk === "read") return true;
   if (request.risk === "network") return WEB_READ_TOOL_NAMES.has(normalizeToolName(request.toolName));
   if (request.risk !== "shell") return false;
-  const input = asRecord(request.toolInput);
+  const input = readRecord(request.toolInput);
   const command = readString(input?.command) ?? readString(input?.cmd);
-  return shellCommandIsReadOnlyOnPlatform(command);
+  const folder = cursorShellFolder(request);
+  return folder !== null && shellCommandIsReadOnlyOnPlatform(command, process.platform, folder);
+}
+
+/** Every spelling of a shell call's folder: `cwd`, `workingDirectory`, `working_directory`. */
+function isShellFolderKey(key: string): boolean {
+  return ["cwd", "workingdirectory"].includes(normalizedObjectKey(key));
+}
+
+/**
+ * The folder a read-only chat's command is judged in and runs in (`allowCursorCall`):
+ * the one it names, or the chat's. Null when it names two, because this check
+ * cannot know which one Cursor takes.
+ */
+function cursorShellFolder(request: CursorSdkHookRequest): ReadOnlyShellOptions | null {
+  const named = new Set(Object.entries(readRecord(request.toolInput) ?? {})
+    .filter(([key, value]) => isShellFolderKey(key) && value !== undefined && value !== null && value !== "")
+    .map(([, value]) => value));
+  const [folder = ""] = named;
+  return named.size < 2 && typeof folder === "string" ? folderOfCall(request.cwd, folder) : null;
 }
 
 export function denyCursorHook(reason: string): CursorSdkHookDecision {
@@ -1009,6 +1603,19 @@ export function denyCursorHook(reason: string): CursorSdkHookDecision {
 
 export function allowCursorHook(): CursorSdkHookDecision {
   return { permission: "allow" };
+}
+
+/**
+ * The answer for a call that `evaluateCursorSdkHook` allows. Cursor keeps one
+ * shell open, and a call that names no folder runs where an earlier `cd` left
+ * it, which no hook says. So in a read-only chat the answer names the folder
+ * that the command was judged in, and only that one.
+ */
+export function allowCursorCall(request: CursorSdkHookRequest, policy: Pick<CursorSdkPermissionPolicy, "approvalPolicy">): CursorSdkHookDecision {
+  const folder = policy.approvalPolicy === "read-only" && request.risk === "shell" ? cursorShellFolder(request) : null;
+  if (!folder) return allowCursorHook();
+  const rest = Object.entries(readRecord(request.toolInput) ?? {}).filter(([key]) => !isShellFolderKey(key));
+  return { permission: "allow", updated_input: { ...Object.fromEntries(rest), cwd: folder.cwd } };
 }
 
 export function approvalPolicyLabel(policy: CursorSdkApprovalPolicy): string {

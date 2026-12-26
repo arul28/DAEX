@@ -25,6 +25,8 @@ export function ElsewhereAccountCard({
   nowMs,
   reducedMotion,
   onRemoveLogin = null,
+  cardRef,
+  highlighted = false,
 }: {
   provider: ProviderInstanceProvider;
   name: string;
@@ -36,14 +38,20 @@ export function ElsewhereAccountCard({
   reducedMotion: boolean;
   /** Set when it is a computer's own login that can be taken out of DAEX there. */
   onRemoveLogin?: (() => void) | null;
+  cardRef?: (node: HTMLDivElement | null) => void;
+  /** Flashes once, for a link that named it (the top bar's signed-out account). */
+  highlighted?: boolean;
 }) {
   const usage = email ? elsewhereLimitRow(snapshot, provider, email, nowMs) : null;
   const readAt = usage?.readAt ?? null;
   const quiet: React.CSSProperties = { fontSize: 11, fontFamily: SANS_FONT, color: COLORS.textDim };
   return (
     <div
+      ref={cardRef}
+      tabIndex={-1}
       role="group"
       aria-label={`${name} account`}
+      className={highlighted ? "ade-settings-flash" : undefined}
       style={{
         display: "flex",
         flexDirection: "column",

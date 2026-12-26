@@ -106,6 +106,11 @@ export function usePersonalChatPaneScope(
     modelCatalogScopeKey: personalCatalogScopeKey,
     machineName,
     cloudMachine: machineId ? { machineKey: machineId, targetId: machineId } : null,
+    openChatTarget: (sessionId) => (
+      machineId
+        ? { kind: "route", route: `/bots/chat/${encodeURIComponent(machineId)}/${encodeURIComponent(sessionId)}` }
+        : { kind: "route", route: `/bots?chat=${encodeURIComponent(sessionId)}` }
+    ),
   }), [machineId, machineName, personalCatalogScopeKey]);
 
   /** The request id of the pane's own load while it runs; null once it settled. */

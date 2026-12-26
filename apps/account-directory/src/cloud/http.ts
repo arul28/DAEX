@@ -1,3 +1,4 @@
+import { GIT_ORIGIN } from "../artifacts/contract";
 import { readBoundedJson } from "../sinkUtils";
 import { CLOUD_PRICING_HEADER, CLOUD_PRICING_VERSION } from "./contract";
 
@@ -125,6 +126,14 @@ export function githubOriginOf(raw: unknown): string | null {
   const match = /^(?:(?:https?|ssh|git):\/\/(?:[^@/]+@)?|git@)?github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/i.exec(text);
   if (!match || match[1] === "." || match[1] === ".." || match[2] === "." || match[2] === "..") return null;
   return `github.com/${match[1]!.toLowerCase()}/${match[2]!.toLowerCase()}`;
+}
+
+/** A cloud clone identity. Hosted remotes accept only our exact HTTPS URL or its stored identity. */
+export function launchOriginOf(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  const identity = text.replace(/^https:\/\//, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  return GIT_ORIGIN.test(identity) ? identity : githubOriginOf(text);
 }
 
 /** Largest request body a `/cloud` route reads. */

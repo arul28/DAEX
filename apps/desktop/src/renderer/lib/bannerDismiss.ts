@@ -8,8 +8,9 @@
  * close/reopen, and app updates.
  *
  * Ordinary banners expire after a grace window and track the exact state.
- * GitHub setup reminders instead stay dismissed per repository until reset in
- * Settings. Credential failures have separate durable keys per failure, so a
+ * GitHub setup reminders stay dismissed account-wide until reset in Settings.
+ * A composer status chip (`chipHideKey`) stays hidden until its content changes.
+ * Credential failures have separate durable keys per machine/repository, so a
  * new actionable problem can appear without re-arming an optional reminder.
  *
  * Modeled on `staleCliNoticeSnooze.ts` (see that file for the localStorage
@@ -21,7 +22,15 @@ import { useCallback, useEffect, useState } from "react";
 
 const DISMISSALS_CHANGED = "ade:banner-dismissals-changed";
 const persistentGithubKey = (key: string) => key.startsWith("github-reminder:") || key.startsWith("github-alarm:") || key.startsWith("github-working:") || key.startsWith("github-repo:");
-export const githubReminderKey = (repo: string) => `github-reminder:${repo.toLowerCase()}`;
+const CHIP_KEY_PREFIX = "chip:";
+/** Hidden chips kept, newest first: they never expire, so the count bounds them. */
+const CHIP_KEYS_MAX = 500;
+const neverExpires = (key: string) => persistentGithubKey(key) || key.startsWith(CHIP_KEY_PREFIX);
+/** The key a hidden composer status chip is kept under. */
+export const chipHideKey = (...parts: string[]) => `${CHIP_KEY_PREFIX}${parts.join(":")}`;
+/** Account-wide dismissal key for optional GitHub setup reminders. */
+export const GITHUB_ACCOUNT_REMINDER_KEY = "github-reminder:account";
+export const githubReminderKey = (_repo?: string) => GITHUB_ACCOUNT_REMINDER_KEY;
 
 const STORAGE_KEY = "ade.bannerDismiss.v1";
 
@@ -31,10 +40,15 @@ export const BANNER_DISMISS_GRACE_MS = 14 * 24 * 3_600e3;
 type DismissEntry = { fingerprint: string; dismissedAt: number };
 type DismissMap = Record<string, DismissEntry>;
 
+// The last parse: chips read this while a chat streams, and it seldom changes.
+let parsedRaw: string | null = null;
+let parsedMap: DismissMap = {};
+
 function readMap(): DismissMap {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return {};
+    if (raw === parsedRaw) return { ...parsedMap };
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: DismissMap = {};
@@ -47,6 +61,8 @@ function readMap(): DismissMap {
         out[key] = { fingerprint, dismissedAt };
       }
     }
+    parsedRaw = raw;
+    parsedMap = { ...out };
     return out;
   } catch {
     return {};
@@ -72,7 +88,12 @@ export function dismissBanner(key: string, fingerprint: string, nowMs: number = 
   const map = readMap();
   map[trimmed] = { fingerprint, dismissedAt: nowMs };
   for (const [k, entry] of Object.entries(map)) {
-    if (k !== trimmed && !persistentGithubKey(k) && !k.startsWith("github-app-") && !k.startsWith("github-cli:") && nowMs - entry.dismissedAt >= BANNER_DISMISS_GRACE_MS) delete map[k];
+    if (k !== trimmed && !persistentGithubKey(k) && !k.startsWith("github-app-") && !k.startsWith("github-cli:") && nowMs - entry.dismissedAt >= BANNER_DISMISS_GRACE_MS && !k.startsWith(CHIP_KEY_PREFIX)) delete map[k];
+  }
+  const chips = Object.keys(map).filter((k) => k.startsWith(CHIP_KEY_PREFIX));
+  if (chips.length > CHIP_KEYS_MAX) {
+    chips.sort((a, b) => map[b]!.dismissedAt - map[a]!.dismissedAt);
+    for (const k of chips.slice(CHIP_KEYS_MAX)) delete map[k];
   }
   writeMap(map);
 }
@@ -112,7 +133,7 @@ export function isBannerDismissed(
   const entry = readMap()[trimmed];
   if (!entry) return false;
   if (entry.fingerprint !== fingerprint) return false;
-  return persistentGithubKey(trimmed) || nowMs - entry.dismissedAt < graceMs;
+  return neverExpires(trimmed) || nowMs - entry.dismissedAt < graceMs;
 }
 
 /**
@@ -136,16 +157,18 @@ export function hasRecentBannerDismissal(
 /** Use the last discovered identity without fetching GitHub during shell startup. */
 export function hasDismissedGithubReminder(projectRoot: string): boolean {
   const map = readMap();
+  const accountEntry = map[GITHUB_ACCOUNT_REMINDER_KEY];
+  if (accountEntry) return accountEntry.fingerprint === "setup";
   const repo = map[`github-repo:${projectRoot}`]?.fingerprint;
-  return repo ? map[githubReminderKey(repo)]?.fingerprint === "setup"
+  return repo ? map[`github-reminder:${repo}`]?.fingerprint === "setup"
     : hasRecentBannerDismissal(`github-cli:${projectRoot}`);
 }
 
-/** Carry older repo/path snoozes forward without reviving them after a healthy read. */
+/** Carry older repo/path snoozes forward to the account-wide reminder key without reviving them after a healthy read. */
 export function migrateGithubReminder(repo: string, projectRoot: string, machineId: string): void {
   const map = readMap();
   const normalized = repo.toLowerCase();
-  const key = githubReminderKey(normalized);
+  const key = GITHUB_ACCOUNT_REMINDER_KEY;
   const identityKey = `github-repo:${projectRoot}`;
   let changed = map[identityKey]?.fingerprint !== normalized;
   if (changed) map[identityKey] = { fingerprint: normalized, dismissedAt: Date.now() };
@@ -161,8 +184,16 @@ export function migrateGithubReminder(repo: string, projectRoot: string, machine
   }
   if (!map[key]) {
     const issueReminder = map["github-app-issues-permission"];
-    const legacy = Object.entries(map).find(([oldKey]) => oldKey.toLowerCase() === `github-app-repo:${normalized}`)?.[1]
-      ?? map[`github-cli:${projectRoot}`] ?? map["github-app-account"]
+    const legacyPerRepo = Object.entries(map).find(
+      ([oldKey, entry]) =>
+        oldKey !== key
+        && oldKey.startsWith("github-reminder:")
+        && entry.fingerprint === "setup",
+    )?.[1];
+    const legacy = legacyPerRepo
+      ?? Object.entries(map).find(([oldKey]) => oldKey.toLowerCase() === `github-app-repo:${normalized}`)?.[1]
+      ?? map[`github-cli:${projectRoot}`]
+      ?? map["github-app-account"]
       ?? (issueReminder?.fingerprint.toLowerCase().startsWith(`${normalized}:`) ? issueReminder : undefined);
     if (legacy) {
       map[key] = { fingerprint: "setup", dismissedAt: legacy.dismissedAt };
@@ -193,16 +224,21 @@ export function clearGithubAlarms(scope: string, bannerId?: string): void {
   if (changed) writeMap(map);
 }
 
-export function resetGithubReminders(repo: string, projectRoot?: string | null): void {
+export function resetGithubReminders(repo?: string | null, projectRoot?: string | null): void {
   const map = readMap();
-  const normalized = repo.toLowerCase();
+  const normalized = repo?.toLowerCase() ?? null;
   for (const key of Object.keys(map)) {
-    if (key === githubReminderKey(repo)
-      || key.toLowerCase() === `github-app-repo:${normalized}` || key === "github-app-account"
-      || (projectRoot && key === `github-cli:${projectRoot}`)) delete map[key];
+    if (
+      key.startsWith("github-reminder:")
+      || (normalized && key.toLowerCase() === `github-app-repo:${normalized}`)
+      || key === "github-app-account"
+      || (projectRoot && key === `github-cli:${projectRoot}`)
+    ) {
+      delete map[key];
+    }
   }
-  // Keep a marker so legacy path snoozes from another worktree cannot re-migrate.
-  map[githubReminderKey(repo)] = { fingerprint: "enabled", dismissedAt: Date.now() };
+  // Keep a marker so legacy path/repo snoozes from another worktree cannot re-migrate.
+  map[GITHUB_ACCOUNT_REMINDER_KEY] = { fingerprint: "enabled", dismissedAt: Date.now() };
   writeMap(map);
 }
 

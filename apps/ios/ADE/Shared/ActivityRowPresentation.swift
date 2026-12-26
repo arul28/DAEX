@@ -865,10 +865,9 @@ public struct ActivityRowPresentation: Identifiable, Hashable, Sendable {
     /// exists it now sits on the same line and says it in one glyph, so the word
     /// is gone, exactly as it is on the Work session card this row mirrors.
     ///
-    /// Where a mark does NOT exist the word stays. Pi and Gemini ship no
-    /// bundled imageset, and the wire also publishes provider strings this build
-    /// has no family for at all — `pushPublisherService.ts` falls back to
-    /// `"CLI"` and `attentionItemBuilder.ts` passes through anything it does not
+    /// Where a mark does NOT exist the word stays. Pi draws none here, and
+    /// the wire also publishes provider strings this build has no family for
+    /// at all — `pushPublisherService.ts` falls back to `"CLI"` and `attentionItemBuilder.ts` passes through anything it does not
     /// recognise, so `"Shell"` reaches the phone verbatim. Dropping the word for
     /// those rows traded a name for nothing, which is strictly worse than the
     /// line it replaced. A generic SF Symbol is not the alternative: the Work

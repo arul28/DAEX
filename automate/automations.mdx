@@ -1,0 +1,99 @@
+---
+title: "Automations"
+description: "Rules that start an agent, run a command or open a lane when something happens."
+icon: "clock"
+---
+
+An automation is a rule: when something happens, do these steps. It can run on a schedule, when a pull request opens, when CI fails, when a webhook arrives, or when you press a button.
+
+<Frame caption="The automation builder: a trigger, where it runs, and the steps.">
+  <img src="/media/current/automations.jpg" alt="The Automations tab showing the rule list and the rule builder" />
+</Frame>
+
+## Start from a template
+
+<Steps>
+  <Step title="Open Automations">
+    Click **Automations** in the project sidebar, or press **Ctrl+5** (**Cmd+5** on a Mac).
+  </Step>
+  <Step title="Pick a template">
+    Click **Templates**. Examples: **Daily agent task**, **Fix failing CI on a PR**, **Fix review comments**, **Clean up merged lanes** and **Finished chat → draft PR**.
+  </Step>
+  <Step title="Edit and save">
+    Change the name, trigger or steps if you want, then click **Save**.
+  </Step>
+</Steps>
+
+To start blank, click **New automation** instead.
+
+## Choose when it runs
+
+In the **Trigger** section, pick a source:
+
+| Source | Fires on |
+| --- | --- |
+| Schedule | A time, such as **Every weekday at 9 AM**, or your own custom schedule (cron) |
+| GitHub | A pull request opened, merged or commented on, failed checks, issues opened or labeled |
+| Linear | Linear issue events |
+| Chat session | A chat that ended, hit a usage limit, failed or finished without a pull request |
+| Lanes, Git, Files | Changes to lanes, commits or files |
+| Webhook | Any service that calls a private URL |
+| Manual | Only when you press **Run now** |
+
+## Choose what it does
+
+Under **Workflow**, add steps. Each step is one of:
+
+- **Run an agent** with a prompt you write
+- **DAEX action**, such as creating a lane or posting a comment
+- **Run tests**
+- **Run a command**
+- **Predict conflicts**
+- **Delete the lane**
+
+Under **Where it runs**, choose the lane: **A new lane each run**, **An existing lane**, **The lane that triggered it**, or **The PR's branch**.
+
+## Set limits for an agent step
+
+An agent step has a **Permissions** picker. The default, **Rule default**, lets the agent act without asking, because nobody is there to approve. Pick a stricter mode for anything risky.
+
+Click **Add a limit** to stop a run after a set time, or when the agent has been idle for a while. There is no limit unless you add one.
+
+## Test before you turn it on
+
+Click **Test**. Its menu has three choices:
+
+- **Preview** shows what each step would do. Nothing runs.
+- **Safe test** runs in a throwaway lane. Posts and pushes are only reported.
+- **Live test** runs for real. Notifications say [Test].
+
+**Run now** starts a saved rule immediately, outside its trigger.
+
+## Pick where it runs
+
+Under **Runs on**, choose the computer that runs the rule. To run with no computer on, turn on **Run on DAEX Cloud** and choose a size. See [Plans and credits](/cloud/plans-and-credits).
+
+## Webhooks
+
+A webhook trigger gives you a private URL. Ask a chat to create it, for example `Make a webhook that runs an agent when Sentry reports a new error.` The chat saves the signing secret for you. While your computer sleeps, requests wait for up to 3 days.
+
+## Wait one time
+
+A chat can wait one time for a pull request, a Linear issue or a callback, with no saved rule. Ask, for example, `Wake me when both pull requests are merged.` See or cancel these under **Active waits**.
+
+## See what happened
+
+Open a rule and click **History**. A run is Waiting to run, Running, Finished, Failed, Cancelled, Paused or Skipped. Click one to see each step.
+
+## Let a chat build it
+
+You can also describe the rule in a chat: `Every weekday at 9, check for new GitHub issues and start a lane for each one.` The chat creates the rule, and it shows up in the list. Rules a scout wrote appear under the **By CTO** filter (CTO is the old name for a scout).
+
+<CardGroup cols={2}>
+  <Card title="Scouts" icon="robot" href="/automate/scouts">
+    A helper that keeps watching and remembers.
+  </Card>
+  <Card title="Connected apps" icon="plug" href="/tools/connected-apps">
+    Let rules use GitHub, Linear and more.
+  </Card>
+</CardGroup>

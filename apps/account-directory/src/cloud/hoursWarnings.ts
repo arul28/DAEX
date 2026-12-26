@@ -1,7 +1,8 @@
 /**
  * The credits emails (80%, 95% and out), once each a period: the minute tick
  * sends them for accounts with computers (`cron.ts`), and the ten-minute
- * phone check for accounts with a running iPhone (`phones.ts`).
+ * phone check for accounts with a running iPhone (`phones.ts`). One that
+ * failed is tried again.
  */
 
 import { freeSmallWayOut } from "./adPrice";
@@ -10,7 +11,8 @@ import type { GravityEnv } from "./gravity";
 import { sendCloudEmail } from "./email";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { phoneAccess } from "./phones";
-import { allowancePercentUsed, reportCloudFailure, type AccountRow, type CloudEnv } from "./store";
+import { allowancePercentUsed, reportCloudFailure, takeRequest, type AccountRow, type CloudEnv } from "./store";
+import { sha256Hex } from "../../../worker-common/src/crypto";
 
 type WarningText = { all: string; small: string; ads: string };
 
@@ -74,21 +76,26 @@ const WARNINGS: Record<Exclude<CloudHoursState, "none">, {
   },
 };
 
-/** Whether `state` has a warning this period hasn't sent yet. */
-export const hoursWarningDue = (account: AccountRow, state: CloudHoursState): boolean => state !== "none" && account[WARNINGS[state].column] == null;
+/** Whether `state` has a warning this period hasn't sent yet: a new one, or one whose email failed. */
+export const hoursWarningDue = (account: AccountRow, state: CloudHoursState): boolean => state !== "none" && (account[WARNINGS[state].column] ?? -1) < 0;
 
 /**
  * Sends the account's warning for `state` once a period. The thresholds count
- * the one balance (`credits.ts`), the iPhone's use included.
+ * the one balance (`credits.ts`), the iPhone's use included. One that didn't go
+ * out is tried again, a few times an hour (`credit_warnings`). Its stamp stays
+ * set meanwhile, only negated: credits that come back look for it to restart
+ * the idle clock (`hours_restored_at`).
  */
 export async function warnHours(env: CloudEnv, account: AccountRow, state: CloudHoursState, used: number, now: number, allStop: boolean): Promise<void> {
-  if (state === "none") return;
+  if (state === "none" || !hoursWarningDue(account, state)) return;
   const warning = WARNINGS[state];
-  if (account[warning.column] != null) return;
+  const stamp = account[warning.column];
+  if (stamp != null && !(await takeRequest(env, account.user_id, "credit_warnings", now))) return;
+  const reachedAt = stamp == null ? now : -stamp;
   const smallFree = !allStop && (await smallUsesNoHours(env, account));
   const smallWithAds = !allStop && !smallFree && (await freeSmallWayOut(env as GravityEnv, account)) === "ads_on";
   // Claimed in the write: the minute tick and the phone check may both reach it, and only one sends.
-  const claimed = await env.DB.prepare(`update cloud_accounts set ${warning.column} = ?, updated_at = ? where user_id = ? and ${warning.column} is null`).bind(now, now, account.user_id).run();
+  const claimed = await env.DB.prepare(`update cloud_accounts set ${warning.column} = ?, updated_at = ? where user_id = ? and ${warning.column} is ?`).bind(reachedAt, now, account.user_id, stamp).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return;
   // Of everything the period may use (plan and earned hours), as the warning itself counts.
   const percent = state === "zero" ? 100 : allowancePercentUsed(account, used);
@@ -98,6 +105,17 @@ export async function warnHours(env: CloudEnv, account: AccountRow, state: Cloud
     return false;
   });
   const text = phoneOn ? warning.phone : warning.text;
-  await sendCloudEmail(env, { userId: account.user_id, subject: warning.subject, text: smallFree ? text.small : smallWithAds ? text.ads : text.all, percentUsed: percent });
+  const sent = await sendCloudEmail(env, {
+    userId: account.user_id,
+    subject: warning.subject,
+    text: smallFree ? text.small : smallWithAds ? text.ads : text.all,
+    percentUsed: percent,
+    kind: `credits_${state}`,
+    // Every try at this warning is one email, also when Resend took one and its answer was lost. The next warning is another.
+    idempotencyKey: `credits-${state}/${(await sha256Hex(`${account.user_id}:${reachedAt}`)).slice(0, 32)}`,
+    failure: { event: "cloud.hours_warning_not_sent", meta: { userId: account.user_id, step: state } },
+  });
+  if (sent !== "failed") return;
+  await env.DB.prepare(`update cloud_accounts set ${warning.column} = ? where user_id = ? and ${warning.column} = ?`).bind(-reachedAt, account.user_id, reachedAt).run();
 }
 

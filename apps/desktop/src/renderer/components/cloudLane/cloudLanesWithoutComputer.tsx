@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
 import { savedChatsMachineKey, type CloudChatComputer } from "../../../shared/cloudSavedChats";
 import { CLOUD_KEPT_LANE_FATE, cloudComputerFateSentence, type CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
-import { cloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeNameOf, cloudSizeOfFields, isCloudTierId, type CloudSizeId, type CloudTierId } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { sameRepository } from "../../../shared/repositoryAliases";
@@ -17,10 +17,13 @@ import { useCloudAccount } from "../../state/cloudAccountStore";
 import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 import { noteCloudSavedChatsDeleted } from "../../state/cloudSavedChatsSync";
 import { requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
+import { useRowsWithoutUpstream } from "../../state/upstreamLanes";
 import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
 import { CloudMark } from "../remoteTargets/cloudBrand";
 import { confirmDialog } from "../ui/dialog";
+import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
+import { borrowedLead } from "./borrowedLead";
 import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
@@ -148,11 +151,12 @@ export function useCloudLanesWithoutComputerRows(): CloudLaneWithoutComputerRow[
   const { lanes: keptLanes } = useCloudLanesWithoutComputer(enabled && cloudLaneLifeAvailable());
   const accountList = useAccountProjectList();
   const accountProjects = accountList.state === "ready" ? accountList.projects : null;
-  return useMemo(() => {
-    const rows = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects) : NO_ROWS;
+  const rows = useMemo(() => {
+    const built = enabled ? buildRows(entries ?? {}, keptLanes, identity, accountProjects) : NO_ROWS;
     // None is the common case: one empty list, so memos keyed on it hold.
-    return rows.length ? rows : NO_ROWS;
+    return built.length ? built : NO_ROWS;
   }, [enabled, entries, identity, keptLanes, accountProjects]);
+  return useRowsWithoutUpstream(rows);
 }
 
 /** One lane's row as the stores hold it now, read at the moment of a click (no subscription). */
@@ -231,9 +235,24 @@ export function cloudLaneWithoutComputerBranch(kept: CloudLaneWithoutComputer | 
  */
 export const CLOUD_QUEUE_SIZE_ID: CloudTierId = "small";
 
-/** A tier's name as the account's catalog gives it ("Small"). */
-export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudTierId): string {
-  return cloudTier(cloudCatalogOf(account), id)?.label ?? `${id.slice(0, 1).toUpperCase()}${id.slice(1)}`;
+/**
+ * The size a kept lane's last computer had, which the message that continues
+ * one of its chats makes again; null for a Mac's lane, or when an older server
+ * doesn't say.
+ */
+export function cloudKeptLaneSize(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  return cloudSizeOfFields(kept);
+}
+
+/** That size when the message must name it to get it again: one with no tier. The server makes a tier again by itself. */
+export function cloudKeptLaneSizeToAsk(kept: CloudLaneWithoutComputer | null): CloudSizeId | null {
+  const size = cloudKeptLaneSize(kept);
+  return isCloudTierId(size) ? null : size;
+}
+
+/** A size's name as the account's catalog gives it ("Small", "Standard 16 GB"). */
+export function cloudTierLabel(account: CloudAccountState | null | undefined, id: CloudSizeId): string {
+  return cloudSizeNameOf(cloudCatalogOf(account), id);
 }
 
 /**
@@ -385,7 +404,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
     // A chat with no known copy is found by the scan of its lane's computers below.
     if (!machineKey) continue;
     machineKeys.add(machineKey);
-    await savedChats.delete({ machineKey, chatId: session.id });
+    await savedChats.delete({ machineKey, chatId: session.id, ended: true });
     deletedOnKey.add(keyChat(machineKey, session.id));
     removed.add(session.id);
   }
@@ -394,7 +413,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
   let cut = false;
   for (const machineKey of machineKeys) {
     try {
-      await savedChats.deleteLane({ machineKey, laneId: row.laneId });
+      await savedChats.deleteLane({ machineKey, laneId: row.laneId, ended: true });
       for (const session of row.sessions) {
         const loc = savedChatLocationForSession(session.id);
         const locKey = loc?.readMachineKey ?? loc?.machineKey ?? null;
@@ -422,7 +441,7 @@ async function deleteRowChats(row: CloudLaneWithoutComputerRow, removed: Set<str
           || !sameMachineKey(chat.machineKey, machineKey)
           || deletedOnKey.has(keyChat(chat.machineKey, chat.chatId))
         ) continue;
-        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId });
+        await savedChats.delete({ machineKey: chat.machineKey, chatId: chat.chatId, ended: true });
         deletedOnKey.add(keyChat(chat.machineKey, chat.chatId));
         removed.add(chat.chatId);
       }
@@ -450,18 +469,27 @@ export function onlyChatsLeftSentence(count: number): string {
   return count === 1 ? "Only its saved chat is left." : `Only its ${count} saved chats are left.`;
 }
 
+/** The lanes whose delete question is on its way: a second click asks nothing. */
+const askingAbout = new Set<string>();
+
 /**
  * Delete a lane whose computer is gone: the kept lane's record and every saved
  * chat, after one question. Account level (no pin). A failure shows a toast.
  */
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
+  if (askingAbout.has(row.laneId)) return;
+  askingAbout.add(row.laneId);
+  const runnerWarning = await readWarningForLaneWithoutComputer(row.laneId, row.sessions).finally(() => askingAbout.delete(row.laneId));
   const count = row.sessions.length;
   const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
   const ok = await confirmDialog({
     title: `Delete ${row.laneName}?`,
-    message: row.kept
-      ? `${BRAND.NAME} stops listing the lane and deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays on GitHub.`
-      : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    message: borrowedLead(
+      runnerWarning,
+      row.kept
+        ? `Deletes ${chats ?? "any saved chats it has"} and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays.`
+        : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
+    ),
     icon: <CloudMark size={16} brand />,
     confirmLabel: CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
     destructive: true,
@@ -502,5 +530,6 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
   } finally {
     // The list says what is left now, not after its 30 s wait.
     requestCloudSavedChatsRead();
+    readBorrowedComputersAgain();
   }
 }

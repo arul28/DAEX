@@ -5,9 +5,41 @@ permissions, subagents and background shells. Read before changing
 `apps/desktop/src/main/services/opencode/**`, the OpenCode block of
 `agentChatService.ts`, or `openCodeEventMapper.ts`.
 
-DAEX pins `@opencode/cli` and `@opencode/client` at **2.5.1** exactly
+DAEX pins `@opencode/cli` and `@opencode/client` at **2.6.7** exactly
 (`apps/desktop/package.json`, `apps/ade-cli/package.json`). There is no 1.x
 path.
+
+## 2.5.1 to 2.6.7 (2026-12-26)
+
+Checked on the real 2.6.7 server with local stand-ins for opencode.ai and for a
+model server, unless a line says otherwise.
+
+- **Removing the opencode.ai login revokes it** at `<server>/auth/oauth/revoke`
+  (2.6.0). DAEX detaches the row first; see "Accounts and cloud logins".
+  OpenCode finds the revoke only once the location of its own config folder has
+  loaded, so a check must load that location first or it proves nothing.
+- **`opencode.session.create` and `opencode.session.prompt`** are always on for
+  local sessions and ask no permission (2.6.0). DAEX denies them in every mode,
+  Full access too; see "Lane guard".
+- **Subagents nest two levels** by default, up from one (release notes).
+- **`provider.go-active`** is a new typed limit: a free model refused because
+  OpenCode Go is active. DAEX shows OpenCode's sentence and does not try another
+  free model, which would be refused too.
+- **`generate_image` can save svg, heic, heif, avif, bmp and tiff** (source).
+- **Kong and LiteLLM are always listed.** Their key form needs an address DAEX
+  cannot ask for, so `OPENCODE_UNOFFERED_INTEGRATION_IDS` hides both. One set up
+  in OpenCode's own config is still listed.
+- **`/api/event` is gzipped** when the client asks, and Node's fetch does
+  (2.6.4). Each frame is flushed: a streamed word reached DAEX's listener 2 to
+  24 ms after the model server sent it.
+- **The store migrates one way** on first start. A chat 2.5.1 wrote opened and
+  continued on 2.6.7, and 2.5.1 then opened and continued the migrated store.
+- **Shell commands run non-interactive** (`GIT_TERMINAL_PROMPT=0`, `PAGER=cat`,
+  `NO_COLOR=1` and more), over any value DAEX sets. A foreground command moves
+  to the background after 10 minutes (source); DAEX's tracker follows it.
+- **Smaller context windows** (release notes): Claude models stop at 432,000
+  tokens and OpenAI models at their first higher price step, so the context
+  meter shows less and compaction comes earlier. DAEX keeps these caps.
 
 ## 2.4.2 to 2.4.3 (2026-11-29)
 
@@ -82,7 +114,8 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 | `apps/desktop/src/main/services/chat/openCodeTurnUsage.ts` | Turn usage and cost from step tokens. |
 | `apps/desktop/src/main/services/opencode/openCodeAuthService.ts`, `openCodeInventory.ts` | Provider login via 2.0 integrations; model list with a disk cache. |
 | `apps/desktop/src/main/services/opencode/openCodeAccounts.ts`, `openCodeCloudLoginSync.ts`, `openCodeCloudReadiness.ts` | Several logins per provider, cloud logins and their account sync, machine readiness for them. |
-| `apps/desktop/src/renderer/components/settings/providers/opencode/OpenCodeAccounts.tsx` | Accounts list in a provider's Settings dialog. |
+| `apps/desktop/src/renderer/components/settings/OpenCodeProviderDetailModal.tsx`, `OAuthConnectModal.tsx` | A provider's Settings dialog (accounts, ways to sign in, key), and the sign-in alone where a page needs only one. |
+| `apps/desktop/src/renderer/components/settings/providers/opencode/` | Their parts: the sheet (`OpenCodeSignInSheet.tsx`), the running sign-in (`useOpenCodeSignIn.ts`), rows and order of the methods (`openCodeMethods.tsx`), accounts, brand. |
 
 ## Gotchas
 
@@ -110,6 +143,11 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   provider, strict MCP) gets a profile keyed by that content.
 - One `opencode serve --hostname=127.0.0.1` per profile. Idle shutdown: shared
   10 min, per-chat 1 min (`SHARED_SERVER_IDLE_MS`, `PROFILE_SERVER_IDLE_MS`).
+  A shared server only one-off work has used (`oneOff`: a synced sign-in, and
+  the inventory on a DAEX Cloud computer) stops after 30 s
+  (`ONE_OFF_SERVER_IDLE_MS`), so a booting cloud computer does not hold ~600 MB
+  for a chat that never comes. Never `stopIfUnused` there: OpenCode renews an
+  expiring login after it has answered, and a stop could lose the new token.
   Electron main and `daex serve` stop every server on exit.
 - A chat's own profile holds a DAEX Free Models relay key or the chat's DAEX
   tool-server addresses, which end with its runtime. No later turn can match
@@ -152,6 +190,15 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   provider from `integration.list`; just after a server start, providers whose
   plugins have not loaded are missing (and `integration.connect.*` reports them
   missing).
+- Seven providers' browser sign-ins come back to a localhost port that OpenCode
+  opens (`shared/opencodeOAuth.ts` lists them). For another machine the desktop
+  app [passes the callback on](../remote-runtime/README.md#provider-sign-ins-on-another-machine);
+  DAEX Web keeps them off with the reason (`openCodeHostSignIn.ts`).
+- The dialog lists the methods as rows, the suggested one first. Methods that
+  OpenCode names "legacy" fold under **Other ways to sign in**; one that is off
+  here stays, dimmed, with its reason. Cancel, Escape and closing the dialog stop
+  the sign-in on the machine; one that was approved meanwhile still shows as
+  signed in.
 - UI names: the `opencode` provider is **OpenCode Zen** (free models, no sign-in,
   so inventory `connected` is true before login; `signedIn` means "Connected");
   `opencode-go` is **OpenCode Go**, whose models come with the `opencode`
@@ -166,6 +213,17 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 - Settings → provider → **Accounts** (`ai.opencodeAccounts`,
   `opencodeAccountActivate`, `…Rename`, `…Remove`; all pinned to the page's
   machine). No secret leaves SQLite.
+- Sign out, Disconnect and the sign-in carry end the opencode.ai login on this
+  computer only (`removeOpenCodeCredentialHere`): the row loses its method id and
+  refresh token before `credential.remove`, so OpenCode sends no revoke that
+  would end it on the other computers. Every other provider's login goes through
+  OpenCode's own removal, which revokes it where the provider has a revoke
+  (ChatGPT, xAI, Google and others, already in 2.5.1).
+- **"Sign out everywhere" is the one action that ends an opencode.ai login at the
+  server** (`endOpenCodeLogin`, called by the brain from the account's full copy).
+  It sends the request OpenCode sends itself, compared on the 2.6.7 binary, so a
+  failure is known: an unreachable or refusing server gives the same words as
+  Codex ("To end it at the provider too, use the provider's website").
 - **Cloud logins** are OpenCode `external` methods (`google-adc`,
   `aws-profile`, `azure-cli` when the Azure CLI is installed). Only these three
   method ids are offered as cloud logins (`openCodeAuthMethods.ts`); any other
@@ -177,18 +235,41 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 
 ## Lane guard
 
-DAEX owns worktrees, so `OPENCODE_LANE_GUARD_RULES` go last on every DAEX agent
-and every session (including `config-toml`) except Full access, which is
-`* allow` with no lane guard (the owner's no-limits rule): deny `opencode_worktree_create`,
-`opencode_worktree_list`, `opencode_session_move` (removes them from the Code
-Mode catalog) and `edit` on `.` (stops `worktree_remove` removing the chat's own
-lane). 2.4 moved the session tool to `tools.opencode.session.move` in Code
-Mode; its permission name is still `opencode_session_move` (a namespaced tool
+Agents make chats the DAEX way (owner's rule), so `OPENCODE_SESSION_TOOL_RULES`
+deny `opencode_session_create`, `opencode_session_prompt`,
+`opencode_session_interrupt` and `opencode_session_move` on every DAEX agent and
+session, **Full access and `config-toml` included**. They reach any session on
+the shared server without asking, and DAEX cannot show or stop a session they
+start. The `subagent` tool is not one of them. A denied tool leaves the Code Mode
+catalog, and a call answers OpenCode's own `Unknown tool 'opencode.session.create'`
+(no text of DAEX's fits there, 2.6.7), so the OpenCode prompt names
+`daex new chat`, `daex chat message` and `daex lanes create`
+(`systemPrompt.ts`). OpenCode's own prompt still recommends `opencode.session.move` for a new worktree.
+
+DAEX owns worktrees, so `OPENCODE_LANE_GUARD_RULES` go last in every mode except
+Full access, which is `* allow` plus the session tool rules: they add denies for
+`opencode_worktree_create`, `opencode_worktree_list` and `edit` on `.` (stops
+`worktree_remove` removing the chat's own lane). 2.4 moved
+the session tool to `tools.opencode.session.move` in Code Mode; its permission
+name is still `opencode_session_move` (a namespaced tool
 is named `<namespace>_<name>`, dots as underscores; 2.4.2 source). The `cd`
 tool that changes a session's working directory exists only behind the
 `machines` flag, which is off in releases.
 
 ## Custom providers
+
+**Load models** (`keys/ProviderModelsField.tsx`, `ai.loadProviderModels`,
+`ai/providerModelList.ts`) lists the models of the provider's server, so nobody
+types every name. The page machine's brain asks `<endpoint>/models` and nothing
+else: no second path is tried and redirects are refused. A saved key is used
+only at the address stored with it (host, path and query); a key that came
+through the account has none, so the project's `customProviders` entry counts.
+For another address the person types the key. The action is operator-only.
+Answers carry model names or one sentence, never the key or the server's text. DAEX does
+not use OpenCode's own `discovery` key: 2.6.7 asked a stand-in server nothing
+when tested, and other harnesses read the names DAEX saves (`models` on the key, through
+`harnessRouteCatalog.ts`). An edit that leaves the key empty writes the project's
+entry only, not the key's `models`. The web client cannot ask; names are typed there.
 
 Optional request compression (`settings.encoding`: gzip/zstd) and cache marker
 style (`compatibility.cacheFormat`: anthropic/alibaba). Both off by default; an
@@ -245,8 +326,10 @@ endpoint that cannot read them rejects every request.
 
 - Rules are ordered, last match wins, after OpenCode's base policy.
   `ade-full-auto` = `* allow`; `ade-plan` denies edits and asks for shell, and the
-  chat service answers a shell ask `once` when every parsed command only reads
-  (`shellCommandIsReadOnlyOnPlatform`); `ade-edit` asks for edits and shell; `ade-helper` denies
+  chat service answers a shell ask `once` when the command only reads
+  (`shellCommandIsReadOnlyOnPlatform`). It judges the tool call's own `command` and
+  `workdir` (from `session.tool.called`), because the ask leaves out every `cd` and
+  the `workdir`; a call DAEX did not see, or a host policy, gets a card. `ade-edit` asks for edits and shell; `ade-helper` denies
   all side effects.
 - Agent rules do not reach children (a child runs under its own agent), so the
   mode's rules are also set on the session (`openCodeSessionRulesFor`) and

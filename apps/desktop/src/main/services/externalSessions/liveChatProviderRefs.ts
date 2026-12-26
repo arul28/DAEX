@@ -92,6 +92,19 @@ export function chatImportedRefsProvider(
   };
 }
 
+/**
+ * The session a chat was copied from. A copy does not claim its original, so
+ * the pointers above leave it out; a recovery must still not copy it twice.
+ */
+export function copiedSessionPointer(raw: unknown): ProviderPointer | null {
+  const importedFrom = raw && typeof raw === "object" ? (raw as Record<string, unknown>).importedFrom : null;
+  if (!importedFrom || typeof importedFrom !== "object") return null;
+  const { provider, sessionId, mode } = importedFrom as Record<string, unknown>;
+  const externalId = asId(sessionId);
+  const source = asProvider(provider);
+  return mode === "fork" && source && externalId ? { provider: source, externalId } : null;
+}
+
 function pointersFromRecord(raw: unknown): ProviderPointer[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
   const record = raw as Record<string, unknown>;
@@ -131,12 +144,13 @@ function pointersFromRecord(raw: unknown): ProviderPointer[] {
  * repeat scan re-parses only the chats that actually changed.
  */
 const POINTER_CACHE_MAX_ENTRIES = 1_024;
-const pointerCache = new Map<string, { mtimeMs: number; size: number; pointers: ProviderPointer[] }>();
+type ChatFilePointers = { pointers: ProviderPointer[]; copiedFrom: ProviderPointer | null };
+const pointerCache = new Map<string, ChatFilePointers & { mtimeMs: number; size: number }>();
 
 function cachePointers(
   filePath: string,
   stamp: { mtimeMs: number; size: number },
-  pointers: ProviderPointer[],
+  found: ChatFilePointers,
 ): void {
   // Plain insertion-order eviction: chat files are re-read in the same order
   // each scan, so the oldest key is the least likely to be asked for again.
@@ -144,7 +158,7 @@ function cachePointers(
     const oldest = pointerCache.keys().next();
     if (!oldest.done) pointerCache.delete(oldest.value);
   }
-  pointerCache.set(filePath, { mtimeMs: stamp.mtimeMs, size: stamp.size, pointers });
+  pointerCache.set(filePath, { mtimeMs: stamp.mtimeMs, size: stamp.size, ...found });
 }
 
 /**
@@ -159,21 +173,25 @@ function cachePointers(
 export async function liveChatProviderRefsFromPersistedState(
   chatSessionsDir: string,
   chatSessionId: string,
+  /** Also name the session this chat was copied from. */
+  options: { includeCopied?: boolean } = {},
 ): Promise<ImportedChatSessionRef[]> {
   const filePath = path.join(chatSessionsDir, `${chatSessionId}.json`);
-  let pointers: ProviderPointer[];
+  let found: ChatFilePointers;
   try {
     const stat = await fs.stat(filePath);
     const cached = pointerCache.get(filePath);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      pointers = cached.pointers;
+      found = cached;
     } else {
-      pointers = pointersFromRecord(JSON.parse(await fs.readFile(filePath, "utf8")) as unknown);
-      cachePointers(filePath, { mtimeMs: stat.mtimeMs, size: stat.size }, pointers);
+      const raw = JSON.parse(await fs.readFile(filePath, "utf8")) as unknown;
+      found = { pointers: pointersFromRecord(raw), copiedFrom: copiedSessionPointer(raw) };
+      cachePointers(filePath, { mtimeMs: stat.mtimeMs, size: stat.size }, found);
     }
   } catch {
     pointerCache.delete(filePath);
     return [];
   }
-  return pointers.map((pointer) => ({ ...pointer, chatSessionId }));
+  const copied = options.includeCopied && found.copiedFrom ? [found.copiedFrom] : [];
+  return [...found.pointers, ...copied].map((pointer) => ({ ...pointer, chatSessionId }));
 }

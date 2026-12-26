@@ -15,7 +15,7 @@ const TAKEN = "repo:github.com/acme/legacy";
 const NOW = 1_000_000;
 
 const renamed: AccountProjectView = {
-  id: "ap_1", host: "github.com", repoId: 42, owner: "acme", name: "renamed", repoKey: NEW, aliases: [OLD, NEW, TAKEN],
+  id: "ap_1", host: "github.com", repoId: 42, stableId: "42", storageKind: "github", owner: "acme", name: "renamed", repoKey: NEW, aliases: [OLD, NEW, TAKEN],
   defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null, copies: [],
 };
 

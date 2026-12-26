@@ -60,6 +60,8 @@ enum DeviceSignInApprovalError: Error, Equatable {
   case notFound
   case expired
   case alreadyUsed
+  /// The code is for a cloud computer of another account.
+  case otherAccount
   /// The directory cannot approve from an app; the browser page still can.
   case unavailable
   /// Too many approvals from this network in the last minute.
@@ -149,6 +151,7 @@ struct DeviceSignInApprovalClient {
       }
       return body
     case 401: throw DeviceSignInApprovalError.signedOut
+    case 403: throw DeviceSignInApprovalError.otherAccount
     case 404: throw DeviceSignInApprovalError.notFound
     case 409: throw DeviceSignInApprovalError.alreadyUsed
     case 410: throw DeviceSignInApprovalError.expired

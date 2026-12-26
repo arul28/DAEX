@@ -29,8 +29,8 @@
   // `npm run deploy` refuses to ship without it (verify:auth-preflight).
   //
   // Spend + abuse controls. Change these without a code change; redeploy to apply.
-  // DAILY_REQUEST_BUDGET is the hard daily request ceiling (the ~$10-ceiling
-  // backstop — see DEFAULT_DAILY_REQUEST_BUDGET in relay.ts for the math).
+  // DAILY_REQUEST_BUDGET is the hard daily request ceiling (the ~$70-a-month
+  // backstop — see DEFAULT_DAILY_REQUEST_BUDGET in spendGuards.ts for the math).
   "vars": {
     // Public Sentry DSN of the ade-workers project. Not a secret (it only lets
     // events in). SENTRY_RELEASE is set at deploy, not here.
@@ -38,7 +38,7 @@
     // This config is the deployed one, so it reports as `production`.
     // `npm run dev` passes `development`, which src/sentry.ts never sends.
     "SENTRY_ENVIRONMENT": "production",
-    "DAILY_REQUEST_BUDGET": "750000",
+    "DAILY_REQUEST_BUDGET": "1500000",
     "IP_RATE_LIMIT_PER_MIN": "120",
     "CLAIM_RATE_LIMIT_PER_MIN": "10",
     "WEB_CLIENT_ORIGIN": "https://app.ade-app.dev",

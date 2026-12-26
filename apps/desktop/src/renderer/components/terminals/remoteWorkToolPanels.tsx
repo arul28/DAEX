@@ -164,7 +164,7 @@ const REMOTE_SIMULATOR: RemoteDeviceKind = {
 const REMOTE_ANDROID: RemoteDeviceKind = {
   noun: "Android emulator",
   idPrefix: "remote-android",
-  read: (laneId, pin) => window.ade?.androidEmulator?.getStatus?.({ laneId }, pin)
+  read: (laneId, pin) => window.ade?.androidEmulator?.getStatus?.({ laneId, known: true }, pin)
     .then((status) => Boolean(status?.lane?.device)),
   follow: (laneId, pin, changed) => window.ade?.androidEmulator?.onEvent?.((event) => {
     if (event.type === "android.device.state" && event.laneId === laneId) changed();

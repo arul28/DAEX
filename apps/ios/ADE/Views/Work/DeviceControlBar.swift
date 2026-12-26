@@ -1,26 +1,10 @@
 import SwiftUI
 
-// The controls of the simulator's and the emulator's live view. One list of
-// items draws as a compact bar on phones, as a floating glass popover in a
-// beside-chat pane (never a second vertical rail), or as a spacious labeled
-// Control Center beside/below the phone on a wide or folded Duo.
+// The controls for bar-based live viewers (`AppControlLiveView`). One list of
+// items draws as a compact bar on phones, or as a centered grid on one half of
+// a folded Duo.
 
 // MARK: - Items
-
-/// Logical section a device control belongs to inside the expanded Control Center.
-enum DeviceControlGroup: String, Equatable {
-  case navigation
-  case device
-  case inspect
-
-  var title: String {
-    switch self {
-    case .navigation: return "Navigation"
-    case .device: return "Device"
-    case .inspect: return "Inspect"
-    }
-  }
-}
 
 struct DeviceControlItem: Identifiable {
   let id: String
@@ -28,9 +12,6 @@ struct DeviceControlItem: Identifiable {
   let symbol: String
   var tint: Color = .white
   var isOn = false
-  /// True when this lead item represents active Control mode ("Stop control" /
-  /// "Return to agent") so pill styling never guesses from tint/symbol names.
-  var isControlling = false
   /// Not available now. A tap still runs `action`, which says why.
   var dimmed = false
   var busy = false
@@ -38,37 +19,11 @@ struct DeviceControlItem: Identifiable {
   var showsTitle = false
   /// The order items leave a short bar: the highest first. 0 never leaves.
   var priority = 0
-  /// False: only the Control Center / popover has room for it; the bar leaves it to More.
+  /// False: only the folded half grid has room for it; the bar leaves it to More.
   var inBar = true
-  /// Section in the expanded Control Center.
-  var group: DeviceControlGroup = .device
   var hint = ""
   var identifier: String?
   let action: () -> Void
-}
-
-/// Metadata that enriches the expanded Control Center (device identity, live
-/// telemetry leaf, building progress, inline typing, and transient status hints).
-struct DeviceControlCenterMeta {
-  var title: String
-  var subtitle: String? = nil
-  var hostLabel: String? = nil
-  var speedStore: AppleStreamSpeedStore? = nil
-  var isStreaming = false
-  var isBuilding = false
-  var isControlling = false
-  var isOff = false
-  var isBooting = false
-  /// True when tapping `⌄` docks back into the chat's tools pane rather than
-  /// hiding controls to full-bleed.
-  var canCollapseToPane = false
-  /// Red indicator dot on the More button (active recording or unseen app error).
-  var hasBadge = false
-  /// Transient status line shown cleanly inside the Control Center column
-  /// instead of covering the live device screen.
-  var statusHint: String? = nil
-  var typePlaceholder = "Type on the device…"
-  var onType: ((String) -> Void)? = nil
 }
 
 /// Which items a bar of one length shows.
@@ -133,16 +88,11 @@ struct DeviceControls<More: View>: View {
   /// colours the grid has no ground, and the bar brings its own.
   var onBlack = true
   var recording = false
-  var centerMeta: DeviceControlCenterMeta? = nil
-  var focusInlineKeyboard: Binding<Bool> = .constant(false)
   let onHide: () -> Void
   let onClose: () -> Void
   let closeID: String
   /// The More menu's rows, after the items that did not fit.
   @ViewBuilder let more: () -> More
-
-  @State private var inlineTyped = ""
-  @FocusState private var inlineFocused: Bool
 
   var body: some View {
     switch layout.placement {
@@ -152,379 +102,7 @@ struct DeviceControls<More: View>: View {
       bar(axis: .vertical, length: layout.controls.height - 12)
     case .half:
       half
-    case .controlCenter:
-      controlCenter
     }
-  }
-
-  // MARK: Expanded Control Center (Duo flat, Book, Laptop)
-
-  /// Expanded control layout: a compact, flush-aligned console column in the
-  /// main space paired with a sleek vertical edge rail (`×`, `⌄`, `⋯`) along
-  /// the right edge space (matching the Duo's vertical rail chrome with zero
-  /// duplicate rail, zero disconnected circles, zero uppercase section headers,
-  /// and zero jagged partial rows).
-  @ViewBuilder
-  private var controlCenter: some View {
-    let area = layout.controls.size
-    let meta = centerMeta
-    let compactHeight = layout.stackedControlCenter || area.height < 380
-    let hasBadge = recording || (meta?.hasBadge == true)
-    let showsInlineTyping = (meta?.isControlling == true)
-      && (meta?.onType != nil)
-      && (!layout.stackedControlCenter || area.height >= 260 || inlineFocused)
-    let lead = items.first(where: { $0.id == "lead" })
-    // Omit the redundant Keyboard button when the inline typing field is visible.
-    let visibleItems = items.filter { $0.id != "lead" && !(showsInlineTyping && $0.id == "keyboard") }
-    let navItems = visibleItems.filter { $0.group == .navigation }
-    let actionItems = visibleItems.filter { $0.group != .navigation }
-
-    let railWidth: CGFloat = 52
-    let railGap: CGFloat = 12
-    let trailingPad: CGFloat = 10
-    let consoleAvailable = max(200, area.width - railWidth - railGap - trailingPad - 12)
-    let consoleWidth: CGFloat = layout.stackedControlCenter
-      ? min(consoleAvailable, 500)
-      : min(consoleAvailable, 316)
-    let rowColumns = layout.stackedControlCenter && consoleWidth >= 360 ? 3 : 2
-    let tileHeight: CGFloat = compactHeight ? 44 : 48
-
-    let consoleContent = VStack(alignment: .leading, spacing: compactHeight ? 8 : 10) {
-      if let meta {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-          Text(meta.title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.white.opacity(0.92))
-            .lineLimit(1)
-          if let subtitle = meta.subtitle, !subtitle.isEmpty {
-            Text("· \(subtitle)")
-              .font(.footnote)
-              .foregroundStyle(.white.opacity(0.52))
-              .lineLimit(1)
-          }
-          Spacer(minLength: 4)
-          if let speedStore = meta.speedStore, meta.isStreaming {
-            DeviceControlSpeedFooter(hostLabel: nil, store: speedStore)
-          } else if let host = meta.hostLabel, !host.isEmpty {
-            Text(host)
-              .font(.caption)
-              .foregroundStyle(.white.opacity(0.45))
-              .lineLimit(1)
-          }
-        }
-        .padding(.horizontal, 2)
-        .padding(.bottom, 2)
-      }
-
-      if let lead {
-        controlCenterLeadButton(lead, compact: compactHeight)
-      }
-
-      if meta?.isBuilding == true {
-        HStack(spacing: 8) {
-          ProgressView()
-            .controlSize(.mini)
-            .tint(ADEColor.accentBright)
-          Text("Building app…")
-            .font(.caption.weight(.medium))
-            .foregroundStyle(ADEColor.accentBright)
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(ADEColor.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .transition(.opacity)
-      }
-
-      // Navigation keys when controlling: one flush equal-width hardware row.
-      if !navItems.isEmpty {
-        HStack(spacing: 8) {
-          ForEach(navItems) { item in
-            button(item) {
-              controlCenterTile(
-                item,
-                height: compactHeight ? 44 : 46,
-                centered: navItems.count >= 3
-              )
-            }
-          }
-        }
-      }
-
-      // Balanced uniform rounded-rect action rows: every row spans 100% of the
-      // column width cleanly (an odd trailing item fills full width rather than
-      // leaving a jagged hole).
-      let rows = balancedRows(of: actionItems, maxPerRow: rowColumns)
-      if !rows.isEmpty {
-        VStack(spacing: 8) {
-          ForEach(rows.indices, id: \.self) { rowIndex in
-            let row = rows[rowIndex]
-            HStack(spacing: 8) {
-              ForEach(row) { item in
-                button(item) {
-                  controlCenterTile(item, height: tileHeight, centered: false)
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if let statusHint = meta?.statusHint, !statusHint.isEmpty {
-        HStack(spacing: 8) {
-          Image(systemName: "info.circle.fill")
-            .font(.caption)
-            .foregroundStyle(ADEColor.accentBright)
-          Text(statusHint)
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.white.opacity(0.9))
-            .lineLimit(2)
-            .multilineTextAlignment(.leading)
-          Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .transition(.opacity)
-      }
-
-      if showsInlineTyping, let onType = meta?.onType {
-        HStack(spacing: 8) {
-          TextField(meta?.typePlaceholder ?? "Type on the device…", text: $inlineTyped)
-            .accessibilityLabel(meta?.typePlaceholder ?? "Type on the device…")
-            .font(.subheadline)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .focused($inlineFocused)
-            .submitLabel(.send)
-            .onSubmit {
-              let text = inlineTyped
-              inlineTyped = ""
-              onType(text)
-              inlineFocused = true
-            }
-            .padding(.horizontal, 14)
-            .frame(minHeight: 44)
-            .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(
-              RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-            )
-            .foregroundStyle(.white)
-          Button {
-            ADEHaptics.light()
-            onType("\n")
-          } label: {
-            Image(systemName: "return")
-              .font(.system(size: 15, weight: .semibold))
-              .foregroundStyle(.white)
-              .frame(width: 44, height: 44)
-              .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-              .overlay(
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
-                  .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-              )
-          }
-          .buttonStyle(DeviceControlPressStyle())
-          .accessibilityLabel("Return")
-        }
-        .padding(.top, 2)
-      }
-    }
-    .padding(.vertical, compactHeight ? 8 : 14)
-    .frame(width: consoleWidth)
-
-    HStack(spacing: 0) {
-      // Keep one text field across keyboard resizes. Swapping to another
-      // copy inside a scroll view resigns first responder mid-keystroke.
-      ScrollView(.vertical, showsIndicators: false) {
-        consoleContent
-          .frame(minHeight: area.height)
-      }
-      .scrollBounceBehavior(.basedOnSize)
-      .scrollDismissesKeyboard(.interactively)
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-
-      expandedEdgeRail(
-        canCollapseToPane: meta?.canCollapseToPane == true,
-        hasBadge: hasBadge
-      )
-      .padding(.trailing, trailingPad)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .onChange(of: focusInlineKeyboard.wrappedValue) { _, wantsFocus in
-      if wantsFocus { inlineFocused = true }
-    }
-    .onChange(of: inlineFocused) { _, focused in
-      if !focused, focusInlineKeyboard.wrappedValue {
-        focusInlineKeyboard.wrappedValue = false
-      }
-    }
-  }
-
-  /// Splits items into even rows of `maxPerRow`. Any trailing item(s) form a
-  /// clean full-width row via `HStack` so the grid never has a jagged gap.
-  private func balancedRows(of list: [DeviceControlItem], maxPerRow: Int) -> [[DeviceControlItem]] {
-    guard !list.isEmpty else { return [] }
-    let step = max(1, maxPerRow)
-    var rows: [[DeviceControlItem]] = []
-    var index = 0
-    while index < list.count {
-      let end = min(index + step, list.count)
-      rows.append(Array(list[index..<end]))
-      index = end
-    }
-    return rows
-  }
-
-  /// Trailing vertical glass rail in the right edge space for expanded chrome
-  /// (`×` Close, dock/hide, `⋯` More) — matches Duo's vertical rail rhythm
-  /// without duplicating the system rail.
-  private func expandedEdgeRail(canCollapseToPane: Bool, hasBadge: Bool) -> some View {
-    VStack(spacing: 12) {
-      VStack(spacing: 2) {
-        expandedRailButton(
-          symbol: "xmark",
-          label: "Close viewer",
-          identifier: closeID,
-          action: onClose
-        )
-        expandedRailButton(
-          symbol: canCollapseToPane ? "rectangle.righthalf.inset.filled" : "chevron.down",
-          label: canCollapseToPane ? "Dock beside chat" : "Hide controls",
-          identifier: "DeviceControls.Hide",
-          action: onHide
-        )
-      }
-      .padding(3)
-      .background(Color.white.opacity(0.08), in: Capsule())
-      .glassEffect(.regular, in: Capsule())
-
-      ADEMenu {
-        more()
-      } label: {
-        Image(systemName: "ellipsis")
-          .font(.system(size: 16, weight: .semibold))
-          .foregroundStyle(.white.opacity(0.92))
-          .frame(width: 44, height: 44)
-          .contentShape(Circle())
-          .overlay(alignment: .topTrailing) {
-            if hasBadge {
-              Circle()
-                .fill(ADEColor.danger)
-                .frame(width: 8, height: 8)
-                .overlay(Circle().strokeBorder(Color.black, lineWidth: 1.5))
-                .offset(x: -6, y: 6)
-            }
-          }
-      }
-      .menuOrder(.fixed)
-      .padding(3)
-      .background(Color.white.opacity(0.08), in: Capsule())
-      .glassEffect(.regular, in: Capsule())
-      .accessibilityLabel("More")
-      .accessibilityValue(recording ? "Recording" : (hasBadge ? "Needs attention" : ""))
-      .accessibilityIdentifier("DeviceControls.More")
-    }
-  }
-
-  private func expandedRailButton(
-    symbol: String,
-    label: String,
-    identifier: String,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button {
-      ADEHaptics.light()
-      action()
-    } label: {
-      Image(systemName: symbol)
-        .font(.system(size: 16, weight: .semibold))
-        .foregroundStyle(.white.opacity(0.92))
-        .frame(width: 44, height: 44)
-        .contentShape(Circle())
-    }
-    .buttonStyle(DeviceControlPressStyle())
-    .accessibilityLabel(label)
-    .accessibilityIdentifier(identifier)
-  }
-
-  private func controlCenterLeadButton(_ lead: DeviceControlItem, compact: Bool) -> some View {
-    let isControllingPill = lead.isControlling
-    let fillColor: Color = {
-      if isControllingPill { return ADEColor.warning.opacity(0.18) }
-      if lead.tint == ADEColor.warning { return ADEColor.warning }
-      return ADEColor.accentBright
-    }()
-    let foreground: Color = isControllingPill ? ADEColor.warning : .black
-
-    return button(lead) {
-      HStack(spacing: 8) {
-        if lead.busy {
-          ProgressView()
-            .controlSize(.small)
-            .tint(foreground)
-        } else {
-          Image(systemName: lead.symbol)
-            .font(.system(size: compact ? 15 : 16, weight: .semibold))
-        }
-        Text(lead.title)
-          .font(.system(size: compact ? 15 : 16, weight: .semibold))
-          .lineLimit(1)
-          .minimumScaleFactor(0.85)
-      }
-      .foregroundStyle(foreground)
-      .frame(maxWidth: .infinity, minHeight: compact ? 44 : 48)
-      .background(fillColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay {
-        if isControllingPill {
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(ADEColor.warning.opacity(0.55), lineWidth: 1.5)
-        }
-      }
-    }
-  }
-
-  private func controlCenterTile(
-    _ item: DeviceControlItem,
-    height: CGFloat,
-    centered: Bool
-  ) -> some View {
-    HStack(spacing: 9) {
-      if centered { Spacer(minLength: 0) }
-      if item.busy {
-        ProgressView()
-          .controlSize(.small)
-          .tint(.white)
-          .frame(width: 20, height: 20)
-      } else {
-        Image(systemName: item.symbol)
-          .font(.system(size: 15, weight: .medium))
-          .foregroundStyle(item.isOn ? ADEColor.accentBright : item.tint.opacity(0.92))
-          .frame(width: 20, height: 20)
-      }
-      Text(item.title)
-        .font(.subheadline.weight(.medium))
-        .foregroundStyle(item.isOn ? ADEColor.accentBright : (item.tint == .white ? Color.white.opacity(0.92) : item.tint))
-        .lineLimit(1)
-        .minimumScaleFactor(0.82)
-      Spacer(minLength: 0)
-    }
-    .padding(.horizontal, centered ? 8 : 13)
-    .frame(maxWidth: .infinity, minHeight: height, maxHeight: height)
-    .background(
-      item.isOn ? ADEColor.accent.opacity(0.22) : Color.white.opacity(0.09),
-      in: RoundedRectangle(cornerRadius: 13, style: .continuous)
-    )
-    .overlay {
-      RoundedRectangle(cornerRadius: 13, style: .continuous)
-        .strokeBorder(
-          item.isOn ? ADEColor.accentBright.opacity(0.75) : Color.white.opacity(0.08),
-          lineWidth: item.isOn ? 1.25 : 0.75
-        )
-    }
-    .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
-    .dynamicTypeSize(...DynamicTypeSize.xLarge)
   }
 
   // MARK: Bar
@@ -655,7 +233,7 @@ struct DeviceControls<More: View>: View {
         style: style
       )
       .overlay(alignment: .top) {
-        if recording || centerMeta?.hasBadge == true {
+        if recording {
           Circle()
             .fill(ADEColor.danger)
             .frame(width: 7, height: 7)
@@ -681,29 +259,6 @@ struct DeviceControls<More: View>: View {
     .accessibilityLabel("Hide controls")
     .accessibilityShowsLargeContentViewer { Label("Hide controls", systemImage: symbol) }
     .accessibilityIdentifier("DeviceControls.Hide")
-  }
-}
-
-// MARK: - Isolated Speed Telemetry Footer
-
-/// Observes `AppleStreamSpeedStore` in its own leaf view so 4 Hz fps/rtt ticks
-/// re-render ONLY this single caption line and never the Control Center buttons.
-private struct DeviceControlSpeedFooter: View {
-  let hostLabel: String?
-  @ObservedObject var store: AppleStreamSpeedStore
-
-  var body: some View {
-    let parts = [
-      hostLabel,
-      store.speed.fps.map { "\($0) fps" },
-      store.speed.rttMs.map { "\(Int($0.rounded())) ms" },
-    ].compactMap { $0 }.filter { !$0.isEmpty }
-    if !parts.isEmpty {
-      Text(parts.joined(separator: " · "))
-        .font(.caption.monospacedDigit())
-        .foregroundStyle(.white.opacity(0.48))
-        .lineLimit(1)
-    }
   }
 }
 

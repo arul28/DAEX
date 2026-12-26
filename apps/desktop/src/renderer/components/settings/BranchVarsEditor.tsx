@@ -27,7 +27,7 @@ import "../lanes/createLaneComposer.css";
 import "../lanes/branchVarTones.css";
 
 /**
- * Settings › Lanes › New lanes › Branch names → Custom: one tab per custom
+ * Settings › Lanes & pull requests › Branch names → Custom: one tab per custom
  * `{variable}` in the pattern, and below it the selected one's source (four
  * cards) beside only the fields that source needs. Nothing here runs code: an
  * agent variable is a sentence for the AI, never a command.

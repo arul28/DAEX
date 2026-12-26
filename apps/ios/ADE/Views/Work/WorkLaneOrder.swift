@@ -109,8 +109,8 @@ private func compareByMode(
     return ai == bi ? 0 : (ai < bi ? -1 : 1)
   case .created:
     return compareDescNilsLast(
-      workLaneOrderParsedDate(a.createdAt),
-      workLaneOrderParsedDate(b.createdAt)
+      workParsedDate(a.createdAt),
+      workParsedDate(b.createdAt)
     )
   }
 }
@@ -142,8 +142,8 @@ func compareWorkLanes(
   if modeDelta != 0 { return modeDelta }
 
   let createdDelta = compareDescNilsLast(
-    workLaneOrderParsedDate(a.createdAt),
-    workLaneOrderParsedDate(b.createdAt)
+    workParsedDate(a.createdAt),
+    workParsedDate(b.createdAt)
   )
   if createdDelta != 0 { return createdDelta }
 
@@ -246,25 +246,4 @@ func workHeaderlessLaneIds(
     if lane.topLevelSessionCount == 1 { ids.insert(lane.laneId) }
   }
   return ids
-}
-
-// MARK: - Shared date parsing
-
-private let workLaneOrderISO8601: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return formatter
-}()
-
-private let workLaneOrderISO8601NoFractional: ISO8601DateFormatter = {
-  let formatter = ISO8601DateFormatter()
-  formatter.formatOptions = [.withInternetDateTime]
-  return formatter
-}()
-
-func workLaneOrderParsedDate(_ value: String?) -> Date? {
-  guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
-    return nil
-  }
-  return workLaneOrderISO8601.date(from: trimmed) ?? workLaneOrderISO8601NoFractional.date(from: trimmed)
 }

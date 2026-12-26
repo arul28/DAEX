@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
+import { createCloudChatMessageQueue } from "./cloudChatMessageQueue";
 import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from "./cloudChatRestore";
 
 /**
@@ -10,16 +14,21 @@ import { restoreCloudChat, restoreLaneChats, type CloudChatRestoreDeps } from ".
 describe("restoreCloudChat for a CLI", () => {
   const capsuleBytes = gzipSync(Buffer.from(JSON.stringify({
     v: 1,
-    capsule: { version: 1, source: { provider: "claude", title: "Fix the login page" }, cli: { toolType: "claude" } },
+    capsule: { version: 1, source: { provider: "claude", title: "Fix the login page", workGroup: { id: "wg-old", name: "Old group" } }, cli: { toolType: "claude" } },
   })));
 
-  const setup = (saved: { copy: boolean; moveFails?: boolean }) => {
+  const setup = (saved: { copy: boolean; moveFails?: boolean; failedReads?: number }) => {
     const steps: string[] = [];
+    const groups: unknown[] = [];
+    let failedReads = saved.failedReads ?? 0;
     const warnings: string[] = [];
     const api = {
-      savedSession: async (machineKey: string) => (saved.copy && machineKey === "key-old"
-        ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page" }, format: "text", text: "$ ready\n" }
-        : null),
+      savedSession: async (machineKey: string) => {
+        if (failedReads-- > 0) throw new Error("DAEX Cloud is busy.");
+        return saved.copy && machineKey === "key-old"
+          ? { session: { kind: "cli", toolType: "claude", title: "Fix the login page", workGroup: { id: "wg-1", name: "Group" } }, format: "text", text: "$ ready\n" }
+          : null;
+      },
       capsuleManifest: async (machineKey: string) => (machineKey === "key-old"
         ? { sessionKind: "cli", bytes: capsuleBytes.byteLength, parts: 1 }
         : null),
@@ -39,13 +48,14 @@ describe("restoreCloudChat for a CLI", () => {
       adopt: async () => true,
       hold: () => {},
       release: () => {},
-      restoreCli: async (args: { sessionId: string; capsule: unknown }) => {
+      restoreCli: async (args: { sessionId: string; capsule: unknown; workGroup?: unknown }) => {
+        groups.push(args.workGroup);
         steps.push(`restore ${args.sessionId} ${args.capsule ? "with capsule" : "fresh"}`);
         return { sessionId: args.sessionId, restoredWith: "capsule" as const };
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { steps, warnings, run: () => restoreCloudChat(deps, args) };
+    return { steps, groups, warnings, run: () => restoreCloudChat(deps, args) };
   };
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
@@ -63,6 +73,17 @@ describe("restoreCloudChat for a CLI", () => {
     expect(await moveFails.run()).toMatchObject({ sessionId: "cli-1", promptSent: true, moved: false });
     expect(moveFails.steps).toHaveLength(2);
     expect(moveFails.warnings).toEqual(["cloud.restore_move_failed"]);
+  });
+
+  it("never brings back the capsule's older Workstream Group when the saved copy can't be read", async () => {
+    // Read on the second try; not readable at all; no copy there, so the capsule's own group stands.
+    const groups: unknown[] = [];
+    for (const saved of [{ copy: true, failedReads: 1 }, { copy: true, failedReads: 2 }, { copy: false }]) {
+      const cli = setup(saved);
+      await cli.run();
+      groups.push(...cli.groups);
+    }
+    expect(groups).toEqual([{ id: "wg-1", name: "Group" }, null, undefined]);
   });
 });
 
@@ -150,15 +171,21 @@ describe("restoreCloudChat for a chat", () => {
  * computer is gone, each with its own id, and leaves every other chat where it is.
  */
 describe("restoreLaneChats", () => {
-  it("restores the lane's chats from gone computers (newest copy, read over pages), skips live, own, other-lane and unreadable ones", async () => {
+  it("restores the lane's chats from gone computers (newest copy, read over pages), skips live, own, other-lane, subagent and unreadable ones, and one a message brought back already", async () => {
     const gone = { state: "deleted", deletedAt: 1, reason: "freed" } as const;
     const row = (chatId: string, machineKey: string, laneId: string, updatedAt: number, computer: unknown) =>
       ({ chatId, machineKey, laneId, updatedAt, computer, model: "claude-sonnet", title: chatId, lastSeq: 1 });
     const pages = [
-      { chats: [row("c1", "key-old", "lane-1", 10, gone), row("c1", "key-older", "lane-1", 5, gone), row("live", "key-live", "lane-1", 9, { state: "exists" })], nextCursor: "p2" },
-      { chats: [row("mine", "key-new", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone)], nextCursor: null },
+      { chats: [row("first", "key-old", "lane-1", 10, gone), row("first", "key-older", "lane-1", 5, gone), row("live", "key-live", "lane-1", 9, { state: "exists" })], nextCursor: "p2" },
+      // Newer than the chat that it reports to: it still comes back after that one.
+      { chats: [{ ...row("child", "key-old", "lane-1", 12, gone), parentChatId: "first" }, row("mine", "key-new", "lane-1", 8, gone), row("used", "key-old", "lane-1", 8, gone), row("other-lane", "key-old", "lane-2", 7, gone), row("cli", "key-old", "lane-1", 6, gone),
+        // A subagent's transcript, saved beside its parent chat: never a chat of its own.
+        { ...row("first:sub:a", "key-old", "lane-1", 11, gone), spawnKind: "native_subagent" }], nextCursor: null },
     ];
     const steps: string[] = [];
+    const groups: unknown[] = [];
+    const leads: unknown[] = [];
+    const parents: unknown[] = [];
     const warnings: string[] = [];
     const api = {
       savedChats: async (args: { projectKey: string; cursor: string | null }) => {
@@ -168,7 +195,7 @@ describe("restoreLaneChats", () => {
       // The CLI row has no saved transcript: it isn't restored as a chat.
       savedChat: async ({ machineKey, chatId }: { machineKey: string; chatId: string }) => (chatId === "cli"
         ? null
-        : { chat: row(chatId, machineKey, "lane-1", 10, gone), parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
+        : { chat: { ...row(chatId, machineKey, "lane-1", 10, gone), ...(chatId === "first" ? { workGroup: { id: "wg-1", name: "Group" }, lead: {} } : {}), ...(chatId === "child" ? { parentChatId: "first", spawnKind: "subagent" } : {}) }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }),
       capsuleManifest: async () => null,
       moveSavedChat: async (from: string, chatId: string, move: { toMachineKey: string }) => {
         steps.push(`move ${from}/${chatId} -> ${move.toMachineKey}`);
@@ -181,8 +208,11 @@ describe("restoreLaneChats", () => {
       instanceId: "newbox1234",
       machineKey: "key-new",
       logger: { info: () => {}, warn: (event: string) => warnings.push(event) } as never,
-      restore: async (args: { sessionId: string; laneId: string }) => {
+      restore: async (args: { sessionId: string; laneId: string; workGroup?: unknown; lead?: unknown; parentChatId?: string | null; spawnKind?: string | null }) => {
         steps.push(`restore ${args.sessionId} in ${args.laneId}`);
+        groups.push(args.workGroup);
+        leads.push(args.lead);
+        if (args.parentChatId) parents.push([args.sessionId, args.parentChatId, args.spawnKind]);
         return { sessionId: args.sessionId, restoredWith: "replay" as const };
       },
       adopt: async () => true,
@@ -191,13 +221,100 @@ describe("restoreLaneChats", () => {
       restoreCli: async () => { throw new Error("a lane's chats never restore as a CLI"); },
     } satisfies CloudChatRestoreDeps;
 
-    expect(await restoreLaneChats(deps, { laneId: "lane-1", projectKey: "github.com/acme/widgets" })).toBe(1);
+    // A message restored this one after the list was read: restored again, its new turns would stand twice.
+    await restoreCloudChat(deps, { fromMachineKey: "key-old", chatId: "used", laneId: "lane-1", modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
+    steps.length = 0;
+    expect(await restoreLaneChats(deps, { laneId: "lane-1", projectKey: "github.com/acme/widgets" })).toBe(2);
     expect(steps).toEqual([
       "list github.com/acme/widgets first",
       "list github.com/acme/widgets p2",
-      "move key-old/c1 -> key-new",
-      "restore c1 in lane-1",
+      "move key-old/first -> key-new",
+      "restore first in lane-1",
+      "move key-old/child -> key-new",
+      "restore child in lane-1",
     ]);
+    expect(parents).toEqual([["child", "first", "subagent"]]);
+    // Each keeps the Workstream Group its copy names; one that names none leaves it to the capsule.
+    expect(groups).toEqual([undefined, { id: "wg-1", name: "Group" }, undefined]);
+    // A DAEX Lead stays one on its new computer.
+    expect(leads).toEqual([undefined, {}, undefined]);
     expect(warnings).toEqual(["cloud.lane_chat_restore_failed"]);
+  });
+});
+
+/**
+ * A chat whose own computer is gone, sent to the live computer that has its
+ * lane: two messages at the same moment, the second under the address the
+ * first one's restore moves the chat to.
+ */
+describe("a queued message for a chat that is not here", () => {
+  it.each([
+    ["is restored into its lane once, then each message is sent once", "restores"],
+    ["whose restore already runs gets the messages only after its history", "already runs"],
+    ["whose lane a launch here still makes waits, and fails nothing", "lane not made"],
+    ["whose restore fails gets no message: both can be sent again", "fails"],
+  ])("%s", async (_label, how) => {
+    const restoreFails = how === "fails";
+    let laneMade = how !== "lane not made";
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-queue-restore-"));
+    const steps: string[] = [];
+    const here = new Set(["other-chat"]);
+    const message = (messageId: string, machineKey: string) => ({
+      messageId, machineKey, chatId: "c1", seq: 1, state: "queued", text: messageId, attachments: [], provider: null, modelId: null,
+      createdAt: 1, updatedAt: 1, projectId: null, laneId: "lane-1", clientSendId: messageId, targetKind: "chat",
+    });
+    const api = {
+      computerMessages: async () => [message("m1", "key-old"), message("m2", "key-new")],
+      claimComputerMessage: async () => ({}),
+      reportComputerMessage: async (_instance: string, messageId: string, report: { state: string }) => { steps.push(`${messageId} ${report.state}`); },
+      savedChat: async ({ machineKey }: { machineKey: string }) => (machineKey === "key-old"
+        ? { chat: { chatId: "c1", machineKey, lastSeq: 1, model: "claude-sonnet", title: null, forkedFrom: null }, parts: [{ seq: 1, text: "" }], hasMore: false, nextBefore: null }
+        : null),
+      capsuleManifest: async () => null,
+      moveSavedChat: async () => ({ moved: true, chat: { lastSeq: 1 } }),
+    } as never;
+    const restore: CloudChatRestoreDeps = {
+      api, instanceId: "newbox1234", machineKey: "key-new", logger: { info: () => {}, warn: () => {} },
+      restore: async ({ sessionId, laneId }) => {
+        if (restoreFails) {
+          steps.push(`restore ${sessionId} in ${laneId}`);
+          throw new Error("The chat could not be made.");
+        }
+        // The chat's row comes first, its history after.
+        here.add(sessionId);
+        for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+        steps.push(`restore ${sessionId} in ${laneId}`);
+        return { sessionId, restoredWith: "replay" };
+      },
+      adopt: async () => true, hold: () => {}, release: () => {},
+    };
+    const queue = createCloudChatMessageQueue({
+      instanceId: "newbox1234", adeHome, logger: { info: () => {}, warn: () => {} }, api: async () => api,
+      locateChat: async ({ chatId }) => (here.has(chatId) ? { projectId: "p1", rootPath: adeHome } : null),
+      restoreChat: async ({ chatId, machineKey, laneId }) => {
+        if (!laneMade) return { wait: true };
+        await restoreCloudChat(restore, { fromMachineKey: machineKey, chatId, laneId: laneId!, modelId: null, prompt: "", clientMessageId: "m", kind: "chat" });
+        return { projectId: "p1", rootPath: adeHome };
+      },
+      chatProvider: async () => "claude",
+      waitForChatIdle: async () => true,
+      sendChatMessage: async (_project, sessionId, { text }) => { steps.push(`send ${text} to ${sessionId}`); },
+    });
+    try {
+      if (!laneMade) {
+        expect([await queue.drain("test"), steps]).toEqual([{ listed: 2, done: false }, []]);
+        laneMade = true;
+      }
+      if (how === "already runs") {
+        void restoreCloudChat(restore, { fromMachineKey: "key-old", chatId: "c1", laneId: "lane-1", modelId: null, prompt: "", clientMessageId: "lane", kind: "chat" });
+        while (!here.has("c1")) await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(await queue.drain("test")).toEqual({ listed: 2, done: true });
+    } finally {
+      fs.rmSync(adeHome, { recursive: true, force: true });
+    }
+    expect([steps[0], steps.slice(1).sort()]).toEqual(["restore c1 in lane-1", restoreFails
+      ? ["m1 failed", "m2 failed"]
+      : ["m1 delivered", "m2 delivered", "send m1 to c1", "send m2 to c1"]]);
   });
 });

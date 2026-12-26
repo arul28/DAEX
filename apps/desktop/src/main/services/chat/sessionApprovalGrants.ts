@@ -11,9 +11,12 @@ export function sessionApprovalGrantKey(request: PendingInputRequest | null | un
   if (!request || !meta) return null;
   if (request.source === "codex") {
     // The command where it runs and with what extra access: the same command
-    // asking for more, or somewhere else, is a new question.
+    // asking for more, or somewhere else, is a new question. So is Codex's
+    // retry of it without the sandbox (0.179).
     if (typeof meta.command === "string" && meta.command.trim()) {
-      return `codex:command:${JSON.stringify([meta.command, meta.cwd ?? null, meta.additionalPermissions ?? null])}`;
+      return `codex:command:${JSON.stringify([
+        meta.command, meta.cwd ?? null, meta.additionalPermissions ?? null, ...(meta.sandboxRetry === true ? ["sandbox-retry"] : []),
+      ])}`;
     }
     if (typeof meta.grantRoot === "string" && meta.grantRoot.trim()) return `codex:file_root:${meta.grantRoot}`;
     // Like Codex's own "don't ask again for these files": the same set of files.

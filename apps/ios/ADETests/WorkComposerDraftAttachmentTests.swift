@@ -11,6 +11,88 @@ final class WorkComposerDraftAttachmentTests: XCTestCase {
     WorkComposerDraftStore.chatKey(sessionId: "draft-attach-\(UUID().uuidString)")
   }
 
+  /// A new-chat message must outlive the composer that sent it. A failed start
+  /// gives it back with its file, before what the person typed meanwhile, and
+  /// so does an app that stopped during the start. An accepted start and a
+  /// sign-out leave nothing behind.
+  @MainActor
+  func testAHeldMessageComesBackAfterAFailureAndGoesOnceAccepted() {
+    let held = key()
+    let draft = key()
+    defer {
+      WorkComposerDraftStore.clear(held)
+      WorkComposerDraftStore.clear(draft)
+    }
+    let file = WorkChatInputAttachment(uploadData: Data("notes".utf8), filename: "notes.txt", kind: .file, state: .ready)
+    let store = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    func send() -> UUID {
+      store.begin(owner: UUID(), text: "Fix the login", attachments: [file], issues: [])
+    }
+
+    let failed = send()
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(draft))
+    WorkComposerDraftStore.save("and the logout", for: draft)
+    store.fail(failed, message: "No answer")
+    let taken = store.takeFailed(before: .init(text: "", attachments: []))
+    XCTAssertEqual(taken?.content.text, "Fix the login\n\nand the logout")
+    XCTAssertEqual(WorkComposerDraftStore.loadComposer(draft).attachments.map(\.filename), ["notes.txt"])
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+    WorkComposerDraftStore.clear(draft)
+
+    // The app stops during the start: the next launch recovers the message.
+    let interrupted = send()
+    _ = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    XCTAssertEqual(WorkComposerDraftStore.load(draft), "Fix the login")
+    XCTAssertEqual(WorkComposerDraftStore.loadComposer(draft).attachments.count, 1)
+    store.accept(interrupted)
+    WorkComposerDraftStore.clear(draft)
+
+    store.accept(send())
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+    XCTAssertFalse(store.isSubmitting)
+
+    let signedOut = send()
+    store.discardSubmission()
+    store.fail(signedOut, message: "Late")
+    XCTAssertNil(store.takeFailed(before: .init(text: "", attachments: [])))
+    XCTAssertNil(WorkComposerDraftStore.loadEntry(held))
+  }
+
+  /// A failed start gives back a full set of files while the person pasted
+  /// one more: every file must come back, on screen and on disk, and the
+  /// message must wait until one is removed.
+  @MainActor
+  func testAFailedSendAtTheAttachmentLimitKeepsTheFilePastedMeanwhile() {
+    let held = key()
+    let draft = key()
+    defer {
+      WorkComposerDraftStore.clear(held)
+      WorkComposerDraftStore.clear(draft)
+    }
+    func file(_ name: String) -> WorkChatInputAttachment {
+      WorkChatInputAttachment(uploadData: Data(name.utf8), filename: name, kind: .file, state: .ready)
+    }
+    let sent = (1...workChatInputAttachmentLimit).map { file("sent-\($0).txt") }
+    let pasted = file("pasted.txt")
+    let names = Set((sent + [pasted]).map(\.filename))
+    let store = WorkPendingSubmissionStore(heldKey: held, draftKey: draft)
+    let id = store.begin(owner: UUID(), text: "Read these", attachments: sent, issues: [])
+    XCTAssertEqual(store.reservedAttachmentCount, sent.count)
+
+    store.fail(id, message: "No answer")
+    let taken = store.takeFailed(before: .init(text: "", attachments: [pasted]))
+    var back = taken?.content.attachments ?? []
+    XCTAssertEqual(Set(back.filter { $0.state == .ready }.map(\.filename)), names)
+    XCTAssertEqual(Set(WorkComposerDraftStore.loadComposer(draft).attachments.filter { $0.state == .ready }.map(\.filename)), names)
+    XCTAssertEqual(store.reservedAttachmentCount, 0)
+
+    XCTAssertFalse(workChatInputCanSend(text: "Read these", attachments: back, baseEnabled: true, canUploadAttachments: true))
+    back.removeAll { $0.filename == "sent-1.txt" }
+    XCTAssertTrue(workChatInputCanSend(
+      text: "Read these", attachments: workChatInputMarkingLimit(back), baseEnabled: true, canUploadAttachments: true
+    ))
+  }
+
   /// v1 held `{text, updatedAt}` under `ade.work.composerDrafts.v1`. The lift to
   /// v2 must keep the text: an unsent prompt is the entire reason this store
   /// exists, and dropping it on upgrade would be the regression the store was

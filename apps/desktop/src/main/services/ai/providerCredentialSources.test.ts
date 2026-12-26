@@ -41,8 +41,8 @@ function fakeSecurityChild(stdout: string, exitCode = 0) {
     kill: () => void;
     pid: number | undefined;
   };
-  child.stdout = new EventEmitter();
-  child.stderr = new EventEmitter();
+  child.stdout = Object.assign(new EventEmitter(), { resume: vi.fn() });
+  child.stderr = Object.assign(new EventEmitter(), { resume: vi.fn() });
   child.kill = vi.fn();
   child.pid = undefined;
   queueMicrotask(() => {

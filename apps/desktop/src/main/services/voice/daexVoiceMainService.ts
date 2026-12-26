@@ -54,12 +54,20 @@ const HTTP_TIMEOUT_MS = 15_000;
 // Managed `/voice/session` makes two sequential 15s upstream calls to Google
 // plus D1 admission/ownership writes, so give it headroom above 2x15s.
 const MANAGED_MINT_TIMEOUT_MS = 35_000;
+// Managed `/voice/revoke` waits up to 15s for Google's upstream DELETE plus D1
+// persistence; match Web (20s) and iOS (20s) so tail latency does not abort early.
+const MANAGED_REVOKE_TIMEOUT_MS = 20_000;
 const USAGE_REPORT_RETRY_DELAYS_MS = [500, 1_500] as const;
 const STATUS_CACHE_TTL_MS = 30_000;
+/** How long a sign-out waits for a live call to hang up and report its usage. */
+const SIGN_OUT_SETTLE_MS = 3_000;
+const MAX_REMEMBERED_CALLS = 8;
 
 export type DaexVoiceMainDeps = {
   getDirectoryBaseUrl: () => string | null;
   getAccountToken: () => Promise<string | null>;
+  /** The signed-in account, or null when signed out. */
+  getAccountUserId: () => string | null;
   isSignedIn: () => boolean;
   getMachineKey: () => string | null;
   sampleCacheDir?: string | null;
@@ -71,6 +79,31 @@ export type DaexVoiceMainDeps = {
 function normalizePlanId(value: unknown): DaexVoiceStatusResult["planId"] {
   return value === "plus" || value === "pro" || value === "max" ? value : "free";
 }
+
+/** Google answers 400, not 401, for a key that was deleted or expired. */
+function isKeyRejection(status: number, detail: string): boolean {
+  return status === 401 || status === 403 || (status === 400 && /api key/i.test(detail));
+}
+
+/** What to tell a person whose preview request got this HTTP status. */
+function sampleRefusalText(status: number): string {
+  return status === 429
+    ? "Voice previews are busy right now. Try again later."
+    : "Voice sample unavailable. Try again in a moment.";
+}
+
+/** A call on the DAEX plan whose revoke and usage reports have not both finished yet. */
+type IncludedCall = {
+  userId: string | null;
+  headers: Record<string, string>;
+  settled: Promise<void>;
+  markSettled: () => void;
+  revoked: Promise<void>;
+  markRevoked: () => void;
+  settledDone: boolean;
+  revokedDone: boolean;
+  startedAt: number;
+};
 
 function unavailableStatus(
   signedIn: boolean,
@@ -96,7 +129,14 @@ function isValidWavBuffer(buf: Buffer): boolean {
 
 export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
   const fetchFn = deps.fetchImpl ?? fetch;
-  let cachedWorkerStatus: { fetchedAt: number; data: Omit<DaexVoiceStatusResult, "hasByoKey" | "byoKeyHint"> } | null = null;
+  let cachedWorkerStatus: {
+    userId: string | null;
+    fetchedAt: number;
+    data: Omit<DaexVoiceStatusResult, "hasByoKey" | "byoKeyHint">;
+  } | null = null;
+  const includedCalls = new Map<string, IncludedCall>();
+  /** The key each own-key call started with: it can be changed or removed during the call. */
+  const ownKeyCalls = new Map<string, string>();
   const sampleCache = new Map<string, DaexVoiceSampleResult>();
   const sampleInflight = new Map<string, Promise<DaexVoiceSampleResult>>();
 
@@ -167,6 +207,69 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     };
   };
 
+  const rememberIncludedCall = (interactionId: string, userId: string | null, headers: Record<string, string>): void => {
+    if (includedCalls.size >= MAX_REMEMBERED_CALLS) includedCalls.delete(includedCalls.keys().next().value!);
+    let markSettled = (): void => {};
+    const settled = new Promise<void>((resolve) => { markSettled = resolve; });
+    let markRevoked = (): void => {};
+    const revoked = new Promise<void>((resolve) => { markRevoked = resolve; });
+    includedCalls.set(interactionId, {
+      userId,
+      headers,
+      settled,
+      markSettled,
+      revoked,
+      markRevoked,
+      settledDone: false,
+      revokedDone: false,
+      startedAt: Date.now(),
+    });
+  };
+
+  const finishIncludedCallStep = (interactionId: string, step: "settled" | "revoked"): void => {
+    const call = includedCalls.get(interactionId);
+    if (!call) return;
+    if (step === "settled") {
+      call.settledDone = true;
+      call.markSettled();
+    } else {
+      call.revokedDone = true;
+      call.markRevoked();
+    }
+    if (call.settledDone && call.revokedDone) {
+      includedCalls.delete(interactionId);
+    }
+  };
+
+  /**
+   * Only the account that started a call can settle it. While it is signed in
+   * its current token is used (the first one can expire during the call); after
+   * a sign-out or a change of account, the token the call started with.
+   */
+  const callAuthHeaders = async (interactionId: string): Promise<Record<string, string> | null> => {
+    const call = includedCalls.get(interactionId);
+    if (call && call.userId !== deps.getAccountUserId()) return call.headers;
+    return await authHeaders() ?? call?.headers ?? null;
+  };
+
+  /**
+   * Ends live calls while the sign-in that pays for them still works.
+   * `hangUp` tells the windows; each then sends its revoke and usage report.
+   */
+  const endCallsBeforeSignOut = async (hangUp: () => void): Promise<void> => {
+    // A call whose window crashed never settles, and can't be live this long after its start.
+    const calls = [...includedCalls.values()]
+      .filter((call) => Date.now() - call.startedAt < DAEX_VOICE_AUTH_TOKEN_TTL_SECONDS * 1_000);
+    hangUp();
+    if (calls.length === 0) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(calls.map((call) => Promise.all([call.settled, call.revoked]))),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, SIGN_OUT_SETTLE_MS); }),
+    ]);
+    clearTimeout(timer);
+  };
+
   const recordStartAnalytics = (
     args: DaexVoiceMintSessionArgs,
     mode: "daex_voice" | "daex_voice_byo",
@@ -195,14 +298,22 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       cachedWorkerStatus = null;
       return unavailableStatus(false, byo);
     }
+    const userId = deps.getAccountUserId();
+    if (cachedWorkerStatus?.userId !== userId) cachedWorkerStatus = null;
     if (!options?.forceRefresh && cachedWorkerStatus && Date.now() - cachedWorkerStatus.fetchedAt < STATUS_CACHE_TTL_MS) {
       return { ...cachedWorkerStatus.data, ...byo };
     }
+    // A failed check says nothing about the plan: keep this account's last
+    // answer, marked unknown so the renderer still schedules retries.
+    const uncheckedStatus = (): DaexVoiceStatusResult => {
+      const last = cachedWorkerStatus;
+      return last?.userId === userId
+        ? { ...last.data, ...byo, unknown: true }
+        : { ...unavailableStatus(true, byo), unknown: true };
+    };
     const base = directoryBase();
     const headers = await authHeaders();
-    if (!base || !headers) {
-      return unavailableStatus(signedIn, byo);
-    }
+    if (!base || !headers) return uncheckedStatus();
     try {
       const response = await fetchFn(`${base}/voice/status`, {
         method: "GET",
@@ -211,7 +322,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       });
       if (!response.ok) {
         deps.logger.warn("daex_voice.status_http_failed", { status: response.status });
-        return unavailableStatus(signedIn, byo);
+        return uncheckedStatus();
       }
       const data = await response.json() as Partial<DaexVoiceStatusResult>;
       const normalized = {
@@ -222,13 +333,13 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         capped: Boolean(data.capped),
         model: typeof data.model === "string" && data.model.trim() ? data.model.trim() : DAEX_VOICE_DEFAULT_MODEL,
       };
-      cachedWorkerStatus = { fetchedAt: Date.now(), data: normalized };
+      cachedWorkerStatus = { userId, fetchedAt: Date.now(), data: normalized };
       return { ...normalized, ...byo };
     } catch (error) {
       deps.logger.warn("daex_voice.status_fetch_failed", {
         error: error instanceof Error ? error.message : String(error),
       });
-      return unavailableStatus(signedIn, byo);
+      return uncheckedStatus();
     }
   };
 
@@ -360,6 +471,14 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       if (!createRes.ok) {
         const detail = await extractGoogleError(createRes);
         deps.logger.warn("daex_voice.byo_create_failed", { status: createRes.status, detail });
+        if (isKeyRejection(createRes.status, detail)) {
+          recordStartAnalytics(args, "daex_voice_byo", "failed", "auth");
+          return {
+            ok: false,
+            code: "byo_key_rejected",
+            message: "Your Gemini API key was rejected. Check it in Settings → Voice.",
+          };
+        }
         if (createRes.status === 400 || createRes.status >= 500) {
           captureProblem("daex_voice_byo_create_failed", {
             level: createRes.status === 400 ? "error" : "warning",
@@ -367,17 +486,10 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
             tags: { area: "daex_voice", source: "byo", status: String(createRes.status) },
           });
         }
-        const reason = createRes.status === 401 || createRes.status === 403
-          ? "auth"
-          : createRes.status === 429
-            ? "rate_limited"
-            : "unavailable";
-        recordStartAnalytics(args, "daex_voice_byo", "failed", reason);
-        const msg = createRes.status === 401 || createRes.status === 403
-          ? "Your Gemini API key was rejected. Check it in Settings → Voice."
-          : detail
-            ? `Gemini returned HTTP ${createRes.status}: ${detail}`
-            : `Gemini returned HTTP ${createRes.status}.`;
+        recordStartAnalytics(args, "daex_voice_byo", "failed", createRes.status === 429 ? "rate_limited" : "unavailable");
+        const msg = detail
+          ? `Gemini returned HTTP ${createRes.status}: ${detail}`
+          : `Gemini returned HTTP ${createRes.status}.`;
         return { ok: false, code: "upstream_failed", message: msg };
       }
       const created = await createRes.json() as { id?: unknown };
@@ -424,9 +536,12 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const tokenBody = await tokenRes.json() as { auth_token?: unknown; expires_at?: unknown };
       const authToken = typeof tokenBody?.auth_token === "string" ? tokenBody.auth_token.trim() : "";
       if (!authToken) {
+        deps.logger.warn("daex_voice.byo_mint_missing_auth_token");
         recordStartAnalytics(args, "daex_voice_byo", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "Gemini did not return an ephemeral auth token." };
       }
+      if (ownKeyCalls.size >= MAX_REMEMBERED_CALLS) ownKeyCalls.delete(ownKeyCalls.keys().next().value!);
+      ownKeyCalls.set(interactionId, apiKey);
       deps.logger.info("daex_voice.byo_session_minted", { model: DAEX_VOICE_DEFAULT_MODEL });
       recordStartAnalytics(args, "daex_voice_byo", "completed");
       return {
@@ -464,6 +579,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     }
 
     const base = directoryBase();
+    const userId = deps.getAccountUserId();
     const headers = await authHeaders();
     if (!base || !headers) {
       recordStartAnalytics(args, "daex_voice", "failed", "signed_out");
@@ -506,7 +622,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           return {
             ok: false,
             code: "safety_cap",
-            message: "DAEX Voice is temporarily busy. Using Codex Voice or your own Gemini key instead.",
+            message: "DAEX Voice is busy right now. Try again later, or use ChatGPT or your own Gemini key.",
           };
         }
         if (code === "voice_not_configured") {
@@ -542,6 +658,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         recordStartAnalytics(args, "daex_voice", "failed", "start_failed");
         return { ok: false, code: "upstream_failed", message: "DAEX Voice returned an incomplete session." };
       }
+      rememberIncludedCall(interactionId, userId, headers);
       recordStartAnalytics(args, "daex_voice", "completed");
       return {
         ok: true,
@@ -625,28 +742,102 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     return { status: res.status, body };
   };
 
+  type ManagedVoicePostResult =
+    | { ok: true }
+    | { ok: false; kind: "skipped" }
+    | { ok: false; kind: "http"; status: number; attempt: number }
+    | { ok: false; kind: "network"; error: string; attempt: number };
+
+  const postManagedVoiceWithRetry = async (
+    route: "revoke" | "usage",
+    interactionId: string,
+    body: Record<string, unknown>,
+    opts: { timeoutMs: number; acceptNotFound?: boolean },
+  ): Promise<ManagedVoicePostResult> => {
+    const base = directoryBase();
+    const headers = await callAuthHeaders(interactionId);
+    if (!base || !headers) return { ok: false, kind: "skipped" };
+    const payload = JSON.stringify(body);
+    for (let attempt = 0; ; attempt += 1) {
+      const delay = USAGE_REPORT_RETRY_DELAYS_MS[attempt];
+      try {
+        const res = await fetchFn(`${base}/voice/${route}`, {
+          method: "POST",
+          headers: { ...headers, "content-type": "application/json" },
+          body: payload,
+          signal: AbortSignal.timeout(opts.timeoutMs),
+        });
+        if (res.ok || (opts.acceptNotFound && res.status === 404)) return { ok: true };
+        const retryable = res.status === 408 || res.status === 429 || res.status >= 500;
+        if (!retryable || delay === undefined) {
+          return { ok: false, kind: "http", status: res.status, attempt: attempt + 1 };
+        }
+      } catch (error) {
+        if (delay === undefined) {
+          return {
+            ok: false,
+            kind: "network",
+            error: error instanceof Error ? error.message : String(error),
+            attempt: attempt + 1,
+          };
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  };
+
   const revokeToken = async (args: { interactionId: string; authToken: string; source: "daex" | "byo" }): Promise<void> => {
     const interactionId = typeof args?.interactionId === "string" ? args.interactionId.trim() : "";
     const suffix = stripVoiceAuthTokenPrefix(args?.authToken);
     if (!SAFE_VOICE_INTERACTION_ID.test(interactionId) || !SAFE_VOICE_AUTH_TOKEN_SUFFIX.test(suffix)) return;
     if (args.source === "byo") {
-      const apiKey = getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
+      const apiKey = ownKeyCalls.get(interactionId) ?? getApiCredentialKey(BYO_PROVIDER, BYO_CREDENTIAL_ID)?.trim();
+      ownKeyCalls.delete(interactionId);
       if (!apiKey) return;
-      await fetchFn(
-        `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
-        { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(5_000), redirect: "manual" },
-      ).catch(() => {});
+      try {
+        const res = await fetchFn(
+          `${GEMINI_API_BASE}/v1beta/interactions/${encodeURIComponent(interactionId)}/auth_tokens/${encodeURIComponent(suffix)}`,
+          { method: "DELETE", headers: { "x-goog-api-key": apiKey }, signal: AbortSignal.timeout(HTTP_TIMEOUT_MS), redirect: "manual" },
+        );
+        if (!res.ok && res.status !== 404) {
+          deps.logger.warn("daex_voice.revoke_failed", { source: "byo", status: res.status });
+        }
+      } catch (error) {
+        deps.logger.warn("daex_voice.revoke_failed", {
+          source: "byo",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
       return;
     }
-    const base = directoryBase();
-    const headers = await authHeaders();
-    if (!base || !headers) return;
-    await fetchFn(`${base}/voice/revoke`, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ interactionId, authToken: args.authToken }),
-      signal: AbortSignal.timeout(5_000),
-    }).catch(() => {});
+    try {
+      const result = await postManagedVoiceWithRetry(
+        "revoke",
+        interactionId,
+        { interactionId, authToken: args.authToken },
+        { timeoutMs: MANAGED_REVOKE_TIMEOUT_MS, acceptNotFound: true },
+      );
+      if (result.ok) return;
+      if (result.kind === "skipped") {
+        deps.logger.warn("daex_voice.revoke_skipped");
+      } else if (result.kind === "http") {
+        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", status: result.status, attempt: result.attempt });
+        captureProblem("daex_voice_revoke_failed", {
+          level: "warning",
+          fingerprint: ["daex_voice", "revoke_failed", String(result.status)],
+          tags: { area: "daex_voice", source: "daex", status: String(result.status) },
+        });
+      } else {
+        deps.logger.warn("daex_voice.revoke_failed", { source: "daex", error: result.error, attempt: result.attempt });
+        captureProblem("daex_voice_revoke_failed", {
+          level: "warning",
+          fingerprint: ["daex_voice", "revoke_failed", "network"],
+          tags: { area: "daex_voice", source: "daex", kind: "network" },
+        });
+      }
+    } finally {
+      finishIncludedCallStep(interactionId, "revoked");
+    }
   };
 
   const reportUsage = async (args: DaexVoiceUsageReportArgs): Promise<void> => {
@@ -668,56 +859,43 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
           duration_ms: Math.max(0, Math.round(args.durationSeconds * 1000)),
           call_count: Math.max(0, Math.floor(args.lookupCount)),
           interaction_count: Math.max(0, Math.floor(args.handoffCount)),
-          input_token_count: Math.max(0, Math.floor(args.inputAudioTokens + args.inputVideoTokens + args.inputTextTokens + args.cachedInputTokens)),
+          input_token_count: Math.max(0, Math.floor(args.inputAudioTokens + args.inputVideoTokens + args.inputTextTokens)),
           output_token_count: Math.max(0, Math.floor(args.outputAudioTokens + args.outputTextTokens)),
         },
       });
     }
 
-    if (args.source !== "daex" || !args.interactionId || !SAFE_VOICE_INTERACTION_ID.test(args.interactionId)) return;
-    const base = directoryBase();
-    const headers = await authHeaders();
-    if (!base || !headers) return;
-    const payload = JSON.stringify({
-      interactionId: args.interactionId,
-      durationSeconds: args.durationSeconds,
-      inputAudioTokens: args.inputAudioTokens,
-      inputVideoTokens: args.inputVideoTokens,
-      inputTextTokens: args.inputTextTokens,
-      cachedInputTokens: args.cachedInputTokens,
-      outputAudioTokens: args.outputAudioTokens,
-      outputTextTokens: args.outputTextTokens,
-    });
-    const maxAttempts = USAGE_REPORT_RETRY_DELAYS_MS.length + 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      let retryable = false;
-      try {
-        const response = await fetchFn(`${base}/voice/usage`, {
-          method: "POST",
-          headers: { ...headers, "content-type": "application/json" },
-          body: payload,
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (response.ok) return;
-        retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-        if (!retryable || attempt === maxAttempts - 1) {
-          deps.logger.warn("daex_voice.usage_report_http_failed", { status: response.status, attempt: attempt + 1 });
-          return;
-        }
-      } catch (error) {
-        retryable = true;
-        if (attempt === maxAttempts - 1) {
-          deps.logger.warn("daex_voice.usage_report_failed", {
-            error: error instanceof Error ? error.message : String(error),
-            attempt: attempt + 1,
-          });
-          return;
-        }
-      }
-      if (retryable && attempt < USAGE_REPORT_RETRY_DELAYS_MS.length) {
-        await new Promise((resolve) => setTimeout(resolve, USAGE_REPORT_RETRY_DELAYS_MS[attempt]));
-      }
+    const interactionId = args.interactionId;
+    if (args.source !== "daex" || !interactionId || !SAFE_VOICE_INTERACTION_ID.test(interactionId)) return;
+    try {
+      await sendUsageReport(interactionId, args);
+    } finally {
+      finishIncludedCallStep(interactionId, "settled");
     }
+  };
+
+  const sendUsageReport = async (interactionId: string, args: DaexVoiceUsageReportArgs): Promise<void> => {
+    const result = await postManagedVoiceWithRetry(
+      "usage",
+      interactionId,
+      {
+        interactionId,
+        durationSeconds: args.durationSeconds,
+        inputAudioTokens: args.inputAudioTokens,
+        inputVideoTokens: args.inputVideoTokens,
+        inputTextTokens: args.inputTextTokens,
+        cachedInputTokens: args.cachedInputTokens,
+        outputAudioTokens: args.outputAudioTokens,
+        outputTextTokens: args.outputTextTokens,
+        ...(args.groundedSearches ? { groundedSearches: args.groundedSearches } : {}),
+        ...(args.skipAnalytics ? { skipAnalytics: true } : {}),
+      },
+      { timeoutMs: 10_000 },
+    );
+    if (result.ok) return;
+    if (result.kind === "skipped") deps.logger.warn("daex_voice.usage_report_skipped");
+    else if (result.kind === "http") deps.logger.warn("daex_voice.usage_report_http_failed", { status: result.status, attempt: result.attempt });
+    else deps.logger.warn("daex_voice.usage_report_failed", { error: result.error, attempt: result.attempt });
   };
 
   /** Synthesizes (and caches in memory + disk) a crisp sample clip for a Gemini voice. */
@@ -755,11 +933,10 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
         if (!res.ok) {
           const detail = await extractGoogleError(res);
           deps.logger.warn("daex_voice.byo_sample_failed", { voice, status: res.status, detail });
-          const kind = res.status === 401 || res.status === 403 ? "user" : "network";
-          throw new AdeExpectedError(
-            detail ? `Voice sample unavailable: ${detail}` : `Voice sample unavailable (HTTP ${res.status}).`,
-            kind,
-          );
+          if (isKeyRejection(res.status, detail)) {
+            throw new AdeExpectedError("Google rejected your Gemini API key. Check that it is still active.", "user");
+          }
+          throw new AdeExpectedError(sampleRefusalText(res.status), "network");
         }
         const payload = await res.json().catch(() => null);
         const decoded = decodeGeminiTtsAudioResponse(payload);
@@ -800,10 +977,11 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
       const body = await response.json().catch(() => null) as { audioBase64?: unknown; mimeType?: unknown; error?: unknown } | null;
       if (!response.ok || typeof body?.audioBase64 !== "string") {
         deps.logger.warn("daex_voice.worker_sample_failed", { voice, status: response.status, error: body?.error });
-        const errCode = typeof body?.error === "string" ? body.error : null;
         const kind = response.status === 403 || response.status === 429 ? "user" : "network";
         throw new AdeExpectedError(
-          errCode ? `Voice sample unavailable (${errCode}).` : "Voice sample unavailable.",
+          response.status === 403
+            ? "Voice previews are included on Plus, Pro, and Max plans, or with your own Gemini API key."
+            : sampleRefusalText(response.status),
           kind,
         );
       }
@@ -834,6 +1012,7 @@ export function createDaexVoiceMainService(deps: DaexVoiceMainDeps) {
     exchangeWebRtcSdp,
     revokeToken,
     reportUsage,
+    endCallsBeforeSignOut,
     sampleVoice,
   };
 }

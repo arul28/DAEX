@@ -183,6 +183,44 @@ describe("terminalizeStaleRowsForSession", () => {
     expect(results(emitted)).toEqual([]);
   });
 
+  it("counts only the helper a restart really cut off as lost, in a chat saved with replayed and wrong stops", () => {
+    const sessionId = "chat-saved";
+    const at = (minute: number, event: object): AgentChatEventEnvelope => ({
+      ...envelope(sessionId, minute, event as AgentChatEvent),
+      timestamp: `2026-12-23T04:${String(minute).padStart(2, "0")}:00.000Z`,
+    });
+    const restartStop = {
+      type: "subagent_result",
+      status: "stopped",
+      stopSource: "system",
+      stopReason: "the DAEX brain restarted",
+      summary: "Stopped: the DAEX brain restarted",
+    };
+    const saved = [
+      at(0, { type: "subagent_started", taskId: "worker", agentType: "swarm", description: "@worker" }),
+      at(1, { type: "subagent_result", taskId: "worker", status: "completed", summary: "Swarm worker standing by." }),
+      at(2, { type: "subagent_started", taskId: "chat:remote", agentId: "remote", description: "On the Mac", spawnKind: "subagent", childMachineName: "Mac" }),
+      at(3, { type: "subagent_started", taskId: "cut-off", description: "Local helper" }),
+      at(4, { type: "done", turnId: "turn-old", status: "completed" }),
+      // A new agent process announced the finished worker again, and a restart then stopped all three.
+      at(5, { type: "subagent_started", taskId: "worker", agentType: "swarm", description: "@worker" }),
+      at(6, { ...restartStop, taskId: "worker" }),
+      at(7, { ...restartStop, taskId: "chat:remote", agentId: "remote" }),
+    ];
+    const { sweep, emitted } = harness({ transcripts: { [sessionId]: saved } });
+
+    const outcome = sweep.terminalizeStaleRowsForSession(
+      { session: { id: sessionId }, runtime: null },
+      { stopSource: "system", stopReason: "the DAEX brain restarted" },
+    );
+
+    expect(outcome).toEqual({ backgroundStopped: 0, subagentsTerminalized: 1, subagentsLeftRunning: 1 });
+    expect(results(emitted).map((event) => event.taskId)).toEqual(["cut-off"]);
+    expect(sweep.liveDelegateRowIds(sessionId, saved)).toEqual(["remote"]);
+    const swept = [...saved, at(8, results(emitted)[0])];
+    expect(collectRestartCancelledWork(swept).map((work) => work.id)).toEqual(["subagent:cut-off"]);
+  });
+
   it("leaves a card whose child another path terminalizes (a tracked CLI child) instead of calling it gone", () => {
     const sessionId = "chat-cli-parent";
     const deferred: string[] = [];

@@ -190,7 +190,11 @@ export function fileContentToBlob(filePath: string, content: FileContent): SyncF
     // Forwarded so a mobile client can say WHY only part of a large file
     // arrived. Without these the phone shows a prefix with no explanation.
     ...(typeof content.isPartial === "boolean" ? { isPartial: content.isPartial } : {}),
+    ...(content.nextOffset !== undefined ? { nextOffset: content.nextOffset } : {}),
     ...(typeof content.totalSize === "number" ? { totalSize: content.totalSize } : {}),
+    // Without it a web client would let a non-UTF-8 file be saved as UTF-8.
+    ...(content.textDecoding ? { textDecoding: content.textDecoding } : {}),
+    ...(content.modifiedAtMs != null ? { modifiedAtMs: content.modifiedAtMs } : {}),
   };
 }
 

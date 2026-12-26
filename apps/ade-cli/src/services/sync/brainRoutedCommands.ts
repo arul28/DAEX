@@ -12,6 +12,8 @@ import {
   commandErrorResult,
   evaluateRemoteCommandPolicy,
   isInteractiveControllerPeer,
+  isLiveSessionCommand,
+  ShowConnection,
   remoteCommandArgsFingerprint,
   type SyncRemoteCommandExecutionContext,
 } from "./syncRemoteCommandService";
@@ -40,7 +42,7 @@ export type BrainProjectCommandRouter = {
   getDescriptor(projectId: string, action: string): Promise<SyncRemoteCommandDescriptor | null>;
   execute(
     payload: SyncCommandPayload & { projectId: string },
-    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller">,
+    context: Pick<SyncRemoteCommandExecutionContext, "signal" | "controller" | "attachmentOwner" | "showSink">,
   ): Promise<unknown>;
 };
 
@@ -68,6 +70,11 @@ const BRAIN_COMMAND_RESULT_CACHE_MAX_ENTRIES = 256;
 
 function optionalString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+/** Whether a command says which project it is for. */
+export function namesProject(payload: Pick<SyncCommandPayload, "projectId" | "projectRootPath"> | null, envelopeProjectId: string | null): boolean {
+  return Boolean(optionalString(payload?.projectId) || envelopeProjectId || optionalString(payload?.projectRootPath));
 }
 
 type BrainCommandRecord<P extends BrainRoutedCommandPeer> = {
@@ -99,11 +106,14 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
   send: SendEnvelope;
   /** A successful command added or removed a roster-visible row. */
   onRosterDirty: () => void;
+  /** A command saved a file, as `syncHostService` tells it for a project it hosts. */
+  onRemoteFileWrite?: () => void;
   /** Where kept answers live across a restart; none keeps them in memory only. */
   ledgerPath?: string | null;
   logger?: Pick<Logger, "warn">;
 }) {
   const { router, send } = args;
+  const connections = new WeakMap<P, ShowConnection>();
   // Idempotency for routed commands, keyed like the project host's ledger:
   // a phone retrying a command id after a reconnect gets the first answer
   // instead of running `chat.send` twice. The kept actions' answers are on
@@ -170,6 +180,11 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
   };
 
   return {
+    releasePeer(peer: P): void {
+      connections.get(peer)?.dispose();
+      connections.delete(peer);
+    },
+
     /** Routable project descriptors to advertise to a roster socket. */
     async advertisedDescriptors(): Promise<SyncRemoteCommandDescriptor[]> {
       if (!router) return [];
@@ -193,12 +208,7 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
 
     /** True when a command names a project this handler should route. */
     wantsCommand(payload: SyncCommandPayload | null, envelopeProjectId: string | null): boolean {
-      return Boolean(router)
-        && Boolean(
-          optionalString(payload?.projectId)
-          || envelopeProjectId
-          || optionalString(payload?.projectRootPath),
-        );
+      return Boolean(router) && namesProject(payload, envelopeProjectId);
     },
 
     /**
@@ -219,12 +229,13 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       if (!targetProjectId && !targetRootPath) return false;
       const commandId = optionalString(payload.commandId) ?? optionalString(requestId) ?? `cmd-${Date.now()}`;
       const action = typeof payload.action === "string" ? payload.action : "";
-      const reject = (message: string, code: string): void => {
+      const reject = (message: string, code: string, ackCode?: string): void => {
         send(peer.ws, "command_ack", {
           commandId,
           accepted: false,
           status: "rejected",
           message,
+          ...(ackCode ? { code: ackCode } : {}),
         } satisfies SyncCommandAckPayload, requestId);
         send(peer.ws, "command_result", {
           commandId,
@@ -240,7 +251,8 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
       pruneRecords();
       const cacheKey = `${projectId}\u0000${peer.metadata?.deviceId ?? ""}\u0000${commandId}`;
       const argsFingerprint = remoteCommandArgsFingerprint(payload.args ?? {});
-      const existing = records.get(cacheKey);
+      const live = isLiveSessionCommand(action);
+      const existing = live ? undefined : records.get(cacheKey);
       if (existing) {
         if (existing.action !== action || existing.argsFingerprint !== argsFingerprint) {
           reject("A command with this id already exists for a different action or payload.", "duplicate_command_mismatch");
@@ -264,7 +276,10 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         descriptor = await router.getDescriptor(projectId, action);
       } catch (error) {
         if (!isCurrent()) return true;
-        reject(error instanceof Error ? error.message : String(error), "command_failed");
+        // Opening the project can fail here (its drive is gone): keep that
+        // code, on the ack too, which is where the web client stops listening.
+        const { code, message } = commandErrorResult(commandId, error).error ?? { code: "command_failed", message: String(error) };
+        reject(message, code, code === "command_failed" ? undefined : code);
         return true;
       }
       if (!isCurrent()) return true;
@@ -290,16 +305,30 @@ export function createBrainRoutedCommandHandler<P extends BrainRoutedCommandPeer
         waiters: [{ peer, requestId }],
         createdAtMs: Date.now(),
       };
-      records.set(cacheKey, record);
+      if (!live) records.set(cacheKey, record);
       send(peer.ws, "command_ack", record.ack, requestId);
       let result: SyncCommandResultPayload;
       try {
         // The pairing decides, as the policy gate above did; never the wire.
+        const controller = isInteractiveControllerPeer(peer);
+        let connection = connections.get(peer);
+        if (!connection && controller && action.startsWith("workTools.")) {
+          connection = new ShowConnection();
+          connections.set(peer, connection);
+        }
         const created = await router.execute(
           { ...payload, action, projectId },
-          isInteractiveControllerPeer(peer) ? { controller: true } : {},
+          {
+            ...(controller ? { controller: true } : {}),
+            attachmentOwner: JSON.stringify([projectId, peer.metadata?.deviceId, peer.pairingRecord?.accountOwnerUserId]),
+            ...(controller && connection ? { showSink: {
+              projectId, connection,
+              send: (event) => isCurrent() && isInteractiveControllerPeer(peer) && send(peer.ws, "work_tool_show_request", event),
+            } } : {}),
+          },
         );
         result = { commandId, ok: true, result: created };
+        if (action === "files.writeTextAtomic") args.onRemoteFileWrite?.();
         if (ROSTER_DIRTYING_COMMAND_ACTIONS.has(action)) {
           if (action.startsWith("lanes.")) invalidateLaneExistsCache();
           args.onRosterDirty();

@@ -98,6 +98,24 @@ registerAccountOwnedCache("issues: Jira issue store caches", () => {
   notifyThreadBindings();
 });
 
+/** The site and the person of a connection, or null with none. Another one has other projects, issue types, people and labels. */
+export function jiraConnectionIdentity(status: JiraConnectionStatus | null | undefined): string | null {
+  return status?.connected ? JSON.stringify([status.siteUrl, status.email, status.account?.accountId ?? null]) : null;
+}
+
+/**
+ * Keeps a status that was read. Another computer can connect another site or
+ * person, and nothing tells this window. The event of a change made here then
+ * drops all that came from the connection before it, and reads it again.
+ */
+function keepConnectionStatus(key: string, status: JiraConnectionStatus): void {
+  const before = connections.get(key)?.status;
+  setBounded(connections, key, { status, checkedAt: Date.now(), promise: null }, MAX_JIRA_STORE_ENTRIES);
+  if (before && jiraConnectionIdentity(before) !== jiraConnectionIdentity(status)) {
+    window.dispatchEvent(new Event(JIRA_CONNECTION_CHANGED_EVENT));
+  }
+}
+
 export function loadJiraConnectionStatus(
   projectRoot: string | null,
   options: { pin?: OpenProjectBinding | null; force?: boolean } = {},
@@ -112,7 +130,7 @@ export function loadJiraConnectionStatus(
   const promise = read(options.pin)
     .then((status) => {
       if (revisionAtStart !== jiraConnectionRevision) return null;
-      setBounded(connections, key, { status, checkedAt: Date.now(), promise: null }, MAX_JIRA_STORE_ENTRIES);
+      keepConnectionStatus(key, status);
       return status;
     })
     .catch(() => {
@@ -131,7 +149,7 @@ export function rememberJiraConnectionStatus(
   status: JiraConnectionStatus,
   pin?: OpenProjectBinding | null,
 ): void {
-  setBounded(connections, scopeKey(projectRoot, pin), { status, checkedAt: Date.now(), promise: null }, MAX_JIRA_STORE_ENTRIES);
+  keepConnectionStatus(scopeKey(projectRoot, pin), status);
   notify();
 }
 
@@ -265,7 +283,7 @@ function statusForIssue(siteUrl: string, status: JiraConnectionStatus | null): v
   }
   const connectedSite = status.siteUrl ? normalizeJiraSite(status.siteUrl) : null;
   if (connectedSite !== normalizeJiraSite(siteUrl)) {
-    throw new Error(`[jira:not-connected] Connect ${siteUrl} on this machine to read this issue.`);
+    throw new Error(`[jira:not-connected] Connect ${siteUrl} to read this issue.`);
   }
 }
 
@@ -373,7 +391,8 @@ export function useJiraIssue(ref: Extract<IssueRef, { provider: "jira" }> | null
   useEffect(() => {
     if (!siteUrl || !issueKeyValue || !pinRef.current) return;
     void loadJiraIssue(projectRoot, { provider: "jira", siteUrl, key: issueKeyValue }, { pin: pinRef.current });
-  }, [issueKeyValue, partial, pinKey, projectRoot, siteUrl]);
+    // `key` also changes with the connection.
+  }, [issueKeyValue, key, partial, pinKey, projectRoot, siteUrl]);
   const refresh = useCallback(() => {
     if (siteUrl && issueKeyValue) {
       void loadJiraIssue(projectRoot, { provider: "jira", siteUrl, key: issueKeyValue }, { force: true, pin: pinRef.current });

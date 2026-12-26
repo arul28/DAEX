@@ -3,9 +3,10 @@
  *
  * Who: the scout's NEW home, and only a home on one of the person's own
  * computers (`home.kind === "machine"`). Exactly one brain is a scout's home,
- * so exactly one asks. A move between DAEX Cloud computers does not happen:
- * the server keeps one live computer per scout, and a second launch answers
- * the first computer's.
+ * so exactly one asks. A move between DAEX Cloud computers is the server's
+ * (standard to full or back, `cloudScoutHandoff.ts` here): it deletes the old
+ * one itself, and keeps one live computer per scout, so a second launch
+ * answers the first computer's.
  *
  * How: through the account server's own delete (`DELETE /cloud/instances/:id`,
  * `cloudApi.deleteComputer`), never the provider. Only a computer the server

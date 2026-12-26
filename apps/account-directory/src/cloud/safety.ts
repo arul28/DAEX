@@ -1,19 +1,22 @@
 import { OWNER_MAC_TESTERS_PATH, handleOwnerMacTesters } from "./macSwitch";
+import { OWNER_UPSTREAM_PATH, handleOwnerUpstream } from "./upstream";
 import { OWNER_MAC_TEMPLATE_PATH, handleOwnerMacTemplate } from "./macDrives";
 import { stopAccountMacs } from "./macProvider";
+import { deletedAccountKey, deletedKeyOf } from "./deletedAccount";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { cancelAccountSubscription, savedCardFingerprints } from "./billing";
-import { blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
-import { constantTimeEqual } from "../githubApp/seal";
-import { sha256Hex } from "../sinkUtils";
+import { blockEmailOf, blockedUsersAmong, forgetNotBlocked, isCloudBlocked } from "./blocks";
+import { constantTimeEqual, sha256Hex } from "../../../worker-common/src/crypto";
+import { lastFreeNetwork } from "./freeNetworks";
 import { fail, json, readJson } from "./http";
-import { OWNER_AB_PATH, OWNER_ACCOUNT_PATH, OWNER_AD_PRICE_PATH, OWNER_SETTINGS_PATH, handleOwnerAb, handleOwnerAccount, handleOwnerAdPrice, handleOwnerSettings } from "./ownerAccounts";
+import { OWNER_AB_PATH, OWNER_ACCOUNT_PATH, OWNER_AD_PRICE_PATH, OWNER_COMPS_PATH, OWNER_SETTINGS_PATH, handleOwnerAb, handleOwnerAccount, handleOwnerAdPrice, handleOwnerComps, handleOwnerSettings } from "./ownerAccounts";
 import { OWNER_LEDGER_PATH, handleOwnerLedger } from "../agentLedger/routes";
 import { OWNER_PROMO_PATH, handleOwnerPromo } from "./promoCodes";
 import { OWNER_PHONE_BETA_PATH, handleOwnerPhoneBeta } from "./phoneBeta";
 import { stopAccountPhones } from "./phones";
 import { CloudProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
 import {
+  applyCloudCompChange,
   isPendingId,
   listComputers,
   logCloud,
@@ -45,6 +48,7 @@ import {
  * - `POST /cloud/owner/unblock` `{ userId?, githubUserId?, cardFingerprint? }`
  * - `POST /cloud/owner/promo` `{ code?, credits?, enabled?, maxUses? }`: the promo codes (`promoCodes.ts`)
  * - `POST /cloud/owner/phone-beta` `{ email? | userId?, enabled? }`: the ADE Cloud iPhone's beta list (`phoneBeta.ts`)
+ * - `POST /cloud/owner/upstream` `{ email? | userId? | repo?, enabled? }`: DAEX Upstream's testers and projects (`upstream.ts`)
  * - `POST /cloud/owner/account` and `/cloud/owner/settings`: the account test tool and the instant switches (`ownerAccounts.ts`)
  */
 
@@ -56,7 +60,7 @@ const TICK_ENFORCE_LIMIT = 10;
 const STOPPED_DENY_RETRY_MS = 60 * 60_000;
 const MAX_REASON = 200;
 
-type BlockSummary = { computers: number; stopped: number; failed: number; subscriptionCancelled: boolean; alreadyBlocked: boolean };
+type BlockSummary = { computers: number; stopped: number; failed: number; subscriptionCancelled: boolean; alreadyBlocked: boolean; /** `blockIp` found a network of the account from the last week to refuse. */ networkBlocked: boolean };
 
 /**
  * Cuts one computer off the internet, then stops it. A pending reservation
@@ -117,7 +121,7 @@ export async function enforceBlockAfterCreate(env: CloudEnv, provider: CloudProv
     if (!(await isCloudBlocked(env, userId))) return;
     const computer = await env.DB.prepare("select * from cloud_computers where instance_id = ? and deleted_at is null").bind(instanceId).first<ComputerRow>();
     if (computer) await enforceBlockOnComputer(env, provider, computer, now);
-    await reportCloudAbuse(env, "blocked_computer_made", userId, { instanceId }, now);
+    await reportCloudAbuse(env, "blocked_computer_made", await deletedKeyOf(env, userId) ?? userId, { instanceId }, now);
   } catch (error) {
     reportCloudFailure("cloud.block_after_create_failed", { userId, instanceId, message: error instanceof Error ? error.message : "unknown" });
   }
@@ -186,24 +190,31 @@ async function reopenComputer(env: CloudEnv, provider: CloudProvider, computer: 
 /**
  * The account's GitHub id (its grant, else its free-plan claim) and its cards:
  * the ones that unlocked its free hours and the ones saved on its Stripe
- * customer (best effort: Stripe failing never stops a block).
+ * customer (best effort: Stripe failing never stops a block). What a deletion
+ * keeps is under `gone`, so deleting the account first doesn't escape a block.
  */
-async function identityOf(env: CloudEnv, userId: string): Promise<{ githubUserId: number | null; cards: string[] }> {
-  const [github, claimed, customer] = await Promise.all([
+async function identityOf(env: CloudEnv, userId: string, gone: string, blockIp = false) {
+  const [github, claimed, account] = await Promise.all([
     env.DB.prepare(`
-      select coalesce((select github_user_id from github_app_grants where user_id = ?), (select github_user_id from cloud_free_github_claims where user_id = ?)) as github_user_id
-    `).bind(userId, userId).first<{ github_user_id: number | null }>(),
-    env.DB.prepare("select card_fingerprint from cloud_free_card_claims where user_id = ?").bind(userId).all<{ card_fingerprint: string }>(),
+      select coalesce((select github_user_id from github_app_grants where user_id = ?), (select github_user_id from cloud_free_github_claims where user_id in (?, ?))) as github_user_id
+    `).bind(userId, userId, gone).first<{ github_user_id: number | null }>(),
+    env.DB.prepare("select card_fingerprint from cloud_free_card_claims where user_id in (?, ?)").bind(userId, gone).all<{ card_fingerprint: string }>(),
     env.DB.prepare("select stripe_customer_id from cloud_accounts where user_id = ?").bind(userId).first<{ stripe_customer_id: string | null }>(),
   ]);
-  const saved = customer?.stripe_customer_id
-    ? await savedCardFingerprints(env, customer.stripe_customer_id).catch((error: unknown) => {
+  const saved = account?.stripe_customer_id
+    ? await savedCardFingerprints(env, account.stripe_customer_id).catch((error: unknown) => {
       reportCloudFailure("cloud.block_cards_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
       return [] as string[];
     })
     : [];
   const cards = [...new Set([...(claimed.results ?? []).map((row) => row.card_fingerprint), ...saved])];
-  return { githubUserId: github?.github_user_id ?? null, cards };
+  const email = await blockEmailOf(env, userId).catch(() => {
+    reportCloudFailure("cloud.block_email_hash_failed", { surface: "worker", component: "cloud-safety" });
+    return null;
+  });
+  const ipPrefixHash = blockIp ? await lastFreeNetwork(env, userId, gone) : null;
+  // DAEX Cloud never had a row for it, and Clerk has no such account or can't say now: only its ID may be left of it.
+  return { githubUserId: github?.github_user_id ?? null, cards, emailHash: email?.hash ?? null, ipPrefixHash, unknown: !account && (!email || email.missing) };
 }
 
 /** One block list row: an account, a GitHub account, a card, or several of them. */
@@ -218,16 +229,30 @@ function blockRowStatement(env: CloudEnv, row: { userId: string | null; githubUs
  * computer is counted and left to the tick. The block rows, the abuse row and
  * the safety event are written before Stripe is called, so a Stripe failure
  * loses none of them; it throws, and the owner can send the block again.
+ * A deleted account is listed under its hash, never its ID, and so is one
+ * with no row here that Clerk doesn't answer for: it is refused all the same.
+ * One that Clerk no longer has but whose row isn't marked deleted keeps its
+ * ID: its projects and computers are still read by it, and its deletion moves
+ * the block (`accountDeletion.ts`).
  */
-export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil): Promise<BlockSummary> {
+export async function blockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, reason: string, now: number, waitUntil?: CloudWaitUntil, options: { hardLock?: boolean; blockIp?: boolean } = {}): Promise<BlockSummary> {
+  const gone = await deletedAccountKey(userId);
   const alreadyBlocked = await isCloudBlocked(env, userId);
-  if (!alreadyBlocked) {
-    const { githubUserId, cards } = await identityOf(env, userId);
-    await env.DB.batch([
-      blockRowStatement(env, { userId, githubUserId, card: cards[0] ?? null, reason, now }),
-      ...cards.slice(1).map((card) => blockRowStatement(env, { userId, githubUserId: null, card, reason, now })),
-    ]);
-  }
+  // The owner needs the current identity even if this user just changed email.
+  forgetNotBlocked(userId);
+  const { githubUserId, cards, emailHash, ipPrefixHash, unknown } = await identityOf(env, userId, gone, options.blockIp);
+  const listedAs = unknown ? gone : await deletedKeyOf(env, userId) ?? userId;
+  await env.DB.batch([
+    ...(!alreadyBlocked ? [
+      blockRowStatement(env, { userId: listedAs, githubUserId, card: cards[0] ?? null, reason, now }),
+      ...cards.slice(1).map((card) => blockRowStatement(env, { userId: listedAs, githubUserId: null, card, reason, now })),
+    ] : []),
+    env.DB.prepare("update cloud_blocks set user_id = ?, email_hash = coalesce(?,email_hash), ip_prefix_hash = coalesce(?,ip_prefix_hash) where user_id in (?, ?)")
+      .bind(listedAs, emailHash, ipPrefixHash, userId, gone),
+    env.DB.prepare("update daex_git_tokens set revoked_at = ? where user_id = ? and revoked_at is null").bind(now, userId),
+    ...(options.hardLock ? [env.DB.prepare("update daex_hosted_repos set hard_locked_at = ?, hard_lock_reason = ? where user_id = ?")
+      .bind(now, reason, userId)] : []),
+  ]);
   forgetNotBlocked(userId);
   // Timed and pull request wakes would only knock on stopped computers; they go.
   await env.DB.prepare("delete from cloud_wakes where user_id = ?").bind(userId).run();
@@ -265,7 +290,15 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   // and the block sent again only retries the cancel.
   let cancelled = 0;
   let billingFailure: unknown = null;
+  let compFailure: unknown = null;
   if (account) {
+    // End any owner-gifted plan and cancel any Stripe subscription independently so one failure never blocks the other or the block report.
+    try {
+      await applyCloudCompChange(env, userId, { compPlan: null }, now);
+    } catch (error) {
+      compFailure = error;
+      reportCloudFailure("cloud.block_comp_clear_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
     try {
       cancelled = await cancelAccountSubscription(env, account, now, "blocked_account");
     } catch (error) {
@@ -274,19 +307,26 @@ export async function blockAccount(env: CloudEnv, provider: CloudProvider | null
   }
   const subscriptionCancelled = cancelled > 0;
   if (!alreadyBlocked) {
-    await reportCloudAbuse(env, "account_blocked", userId, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null }, now);
-    captureCloudSafety(env, waitUntil, userId, "blocked", "block", now);
+    await reportCloudAbuse(env, "account_blocked", listedAs, { reason, computers: computers.length, stopped, failed, subscriptionCancelled, billingFailed: billingFailure != null || compFailure != null }, now);
+    captureCloudSafety(env, waitUntil, listedAs, "blocked", "block", now);
   }
   if (billingFailure) throw billingFailure;
-  return { computers: computers.length, stopped, failed, subscriptionCancelled, alreadyBlocked };
+  if (compFailure) throw compFailure;
+  return { computers: computers.length, stopped, failed, subscriptionCancelled, alreadyBlocked, networkBlocked: ipPrefixHash != null };
 }
 
 /**
  * Takes the account off the block list. Its computers get the internet back
  * but stay stopped (the person starts them). A cancelled plan stays cancelled.
+ * A deleted account's block is under its hash (`accountDeletion.ts`) and still
+ * covers its email and network, so that one goes too.
  */
 export async function unblockAccount(env: CloudEnv, provider: CloudProvider | null, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<{ removed: number; reopened: number }> {
-  const removed = await env.DB.prepare("delete from cloud_blocks where user_id = ?").bind(userId).run();
+  const who = await deletedKeyOf(env, userId) ?? userId;
+  const [removed] = await env.DB.batch([
+    env.DB.prepare("delete from cloud_blocks where user_id in (?, ?)").bind(userId, await deletedAccountKey(userId)),
+    env.DB.prepare("update daex_hosted_repos set hard_locked_at = null, hard_lock_reason = null where user_id = ?").bind(userId),
+  ]);
   let reopened = 0;
   if (provider) {
     // One that fails keeps its deny marks: the minute tick tries it again.
@@ -295,14 +335,14 @@ export async function unblockAccount(env: CloudEnv, provider: CloudProvider | nu
     }
   }
   logCloud("cloud.account_unblocked", { userId, removed: removed.meta.changes ?? 0, reopened });
-  captureCloudSafety(env, waitUntil, userId, "unblocked", "unblock", now);
+  captureCloudSafety(env, waitUntil, who, "unblocked", "unblock", now);
   return { removed: removed.meta.changes ?? 0, reopened };
 }
 
 /* ---- The owner routes ---- */
 
 export const isCloudOwnerRequest = (path: string): boolean =>
-  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH || path === OWNER_LEDGER_PATH || path === OWNER_PROMO_PATH;
+  path === OWNER_BLOCK_PATH || path === OWNER_UNBLOCK_PATH || path === OWNER_PHONE_BETA_PATH || path === OWNER_ACCOUNT_PATH || path === OWNER_COMPS_PATH || path === OWNER_SETTINGS_PATH || path === OWNER_AB_PATH || path === OWNER_AD_PRICE_PATH || path === OWNER_MAC_TESTERS_PATH || path === OWNER_MAC_TEMPLATE_PATH || path === OWNER_LEDGER_PATH || path === OWNER_PROMO_PATH || path === OWNER_UPSTREAM_PATH;
 
 /** Compares the bearer with `CLOUD_OWNER_TOKEN` in constant time (both hashed first, so length leaks nothing). */
 async function ownerTokenMatches(env: Pick<CloudEnv, "CLOUD_OWNER_TOKEN">, request: Request): Promise<boolean | null> {
@@ -348,8 +388,9 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   if (!body) return fail("bad_request", "That request could not be read.", 400);
   // The ADE Cloud iPhone's beta list (`phoneBeta.ts`).
   if (path === OWNER_PHONE_BETA_PATH) return handleOwnerPhoneBeta(env, body, deps.now);
-  // The account test tool and the instant switches (`ownerAccounts.ts`).
-  if (path === OWNER_ACCOUNT_PATH) return handleOwnerAccount(env, body, deps.now);
+  // The account test tool, gifted plans, bonus credits, and instant switches (`ownerAccounts.ts`).
+  if (path === OWNER_ACCOUNT_PATH) return handleOwnerAccount(env, body, deps.now, deps.waitUntil);
+  if (path === OWNER_COMPS_PATH) return handleOwnerComps(env);
   if (path === OWNER_SETTINGS_PATH) return handleOwnerSettings(env, body, deps.now);
   if (path === OWNER_AB_PATH) return handleOwnerAb(env, body, deps.now);
   if (path === OWNER_AD_PRICE_PATH) return handleOwnerAdPrice(env, body, deps.now);
@@ -361,6 +402,8 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   if (path === OWNER_LEDGER_PATH) return handleOwnerLedger(env, body, deps.now);
   // Promo codes: their credits, on/off switch and cap (`promoCodes.ts`).
   if (path === OWNER_PROMO_PATH) return handleOwnerPromo(env, body, deps.now);
+  // DAEX Upstream: its testers and its approved projects (`upstream.ts`).
+  if (path === OWNER_UPSTREAM_PATH) return handleOwnerUpstream(env, body, deps.now);
   const userId = textField(body.userId, 200);
   const githubUserId = typeof body.githubUserId === "number" && Number.isSafeInteger(body.githubUserId) && body.githubUserId > 0 ? body.githubUserId : null;
   const cardFingerprint = textField(body.cardFingerprint, 100);
@@ -376,7 +419,7 @@ export async function handleCloudOwnerRequest(request: Request, env: CloudEnv, p
   }
 
   const reason = textField(body.reason, MAX_REASON) ?? "owner";
-  const account = userId ? await blockAccount(env, provider, userId, reason, now, waitUntil) : null;
+  const account = userId ? await blockAccount(env, provider, userId, reason, now, waitUntil, { blockIp: body.blockIp === true, hardLock: body.hardLock === true }) : null;
   // A GitHub account or card alone: refused on any account that brings it from now on.
   if (githubUserId != null || cardFingerprint) {
     await blockRowStatement(env, { userId: null, githubUserId, card: cardFingerprint, reason, now }).run();

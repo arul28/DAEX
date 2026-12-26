@@ -2,9 +2,12 @@ import { useAccountProjectList } from "../../state/accountProjectListStore";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { LaneSummary, OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
-import { useAppStore, useRootAppStore } from "../../state/appStore";
+import { captureError } from "../../../shared/sentry/capture";
+import { sameLocalPath } from "../../lib/pathUtils";
+import { useAppStore } from "../../state/appStore";
 import { buildAllMachineLanes } from "../../state/laneMachineRouting";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
+import { useLiveThisComputerCatalog, withCatalogFolders } from "../../state/thisComputerCatalog";
 import {
   canCreateLaneOnMachine,
   deriveLaneMachineOptions,
@@ -20,6 +23,7 @@ import { useMachinePlacement } from "./useMachinePlacement";
 import { ADE_CLOUD_MACHINE_ID, useAdeCloudLaneTarget } from "./useAdeCloudLaneTarget";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useActiveStartOn } from "../../state/repositoryScope";
+import { useLaneCatalogMachines } from "../../state/upstreamLanes";
 
 export type LaneMachineTarget = {
   /** That machine's copy of the repository: where every call for the new lane goes. */
@@ -57,13 +61,20 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
   const projectBinding = useAppStore((s) => s.projectBinding);
   const project = useAppStore((s) => s.project);
   const openProjectTabRoots = useAppStore((s) => s.openProjectTabRoots);
-  const unionMachines = useRootAppStore((s) => s.crossMachineLanesByMachineId);
+  const unionMachines = useLaneCatalogMachines();
 
   const { snapshot: remoteSnapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(open);
   /** The machine the user picked; "" until they pick one. */
   const [pickedMachineId, setPickedMachineId] = useState<string>("");
   /** This computer's checkouts with their origins, read while the dialog is open. */
-  const [localProjects, setLocalProjects] = useState<RecentProjectSummary[] | undefined>(undefined);
+  const [localRecents, setLocalRecents] = useState<readonly RecentProjectSummary[] | undefined>(undefined);
+  /** The folders the brain registers that the recents miss are checkouts too. */
+  const localCatalog = useLiveThisComputerCatalog(open);
+  const localProjects = useMemo(
+    () => localRecents && withCatalogFolders(localRecents, localCatalog)
+      .filter((candidate) => candidate.kind !== "remote" && candidate.exists !== false),
+    [localCatalog, localRecents],
+  );
   /** This computer's checkouts have been read (or cannot be), so the machine list is final. */
   const [localProjectsSettled, setLocalProjectsSettled] = useState(false);
 
@@ -72,7 +83,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     if (open) return;
     setPickedMachineId("");
     // A reopen reads them again; the old list must not match machines first.
-    setLocalProjects(undefined);
+    setLocalRecents(undefined);
     setLocalProjectsSettled(false);
   }, [open]);
 
@@ -116,13 +127,13 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
       .then((projects) => {
         if (cancelled) return;
         rememberProjectOriginSummaries(projects, { replace: true });
-        setLocalProjects(projects.filter(
-          (candidate) => candidate.kind !== "remote" && candidate.exists !== false,
-        ));
+        setLocalRecents(projects);
       })
       .catch((error: unknown) => {
-        // Origins then fall back to what the binding and snapshot carry.
-        console.warn("[useLaneMachineChoice] listRecent failed", error);
+        // No recents: the brain's own folders still answer, and origins fall
+        // back to what the binding and snapshot carry.
+        if (!cancelled) setLocalRecents([]);
+        captureError(error, { fingerprint: ["lane-machine-choice", "recent-projects-read"], level: "warning", handled: true });
       })
       .finally(() => {
         if (!cancelled) setLocalProjectsSettled(true);
@@ -148,7 +159,7 @@ export function useLaneMachineChoice(open: boolean, options: { savedOs?: boolean
     }
     const rootPath = projectBinding?.rootPath ?? project?.rootPath ?? null;
     if (!rootPath) return null;
-    return localProjects?.find((candidate) => candidate.rootPath === rootPath)?.gitOriginUrl ?? null;
+    return localProjects?.find((candidate) => sameLocalPath(candidate.rootPath, rootPath))?.gitOriginUrl ?? null;
   }, [localProjects, originMemory, project, projectBinding, remoteSnapshot]);
 
   // A lane's own ADE Cloud computer is never a place for a new lane (one lane per computer).

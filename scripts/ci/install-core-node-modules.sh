@@ -11,13 +11,16 @@
 # script fails when either one fails.
 set -euo pipefail
 
+# A second try: npm does not repeat a download that stops in the middle.
+npm_ci() { npm ci --no-audit --no-fund --maxsockets=50 || npm ci --no-audit --no-fund --maxsockets=50; }
+
 # Electron 42+ fetches its binary on first require instead of in npm ci; fetch
 # it here so the cached node_modules carries it, as it did on Electron 41.
 # Without it, every brain a test starts from source downloads Electron before
 # it can listen.
-(cd apps/desktop && npm ci --no-audit --no-fund --maxsockets=50 && node scripts/ensure-electron.cjs) &
+(cd apps/desktop && npm_ci && node scripts/ensure-electron.cjs) &
 desktop=$!
-(cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50) &
+(cd apps/ade-cli && npm_ci) &
 cli=$!
 
 fail=0

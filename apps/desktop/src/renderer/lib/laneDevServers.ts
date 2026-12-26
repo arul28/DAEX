@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type { DevServerRecord, OpenProjectBinding } from "../../shared/types";
 import { cacheScopeKey } from "./tabBindingKey";
+import { isBotsScopePin } from "../../shared/botScreen";
 import { isUnsupportedAdeActionError } from "../../shared/codedError";
 import { captureError } from "../../shared/sentry/capture";
 import { accountReadStamp } from "../state/accountScopedStorage";
@@ -115,8 +116,9 @@ const ALL_LANES = "*";
 function load(key: string, pin: OpenProjectBinding | null, laneId: string): void {
   const entry = entries.get(key);
   const list = window.ade?.workTools?.listDevServers;
-  // No machine named: nothing to read; the entry stays empty.
-  if (!entry || !list || !pin) return;
+  // No machine named, or bots scope (where `work_tools.listDevServers` is
+  // refused by scope policy): nothing to read; the entry stays empty.
+  if (!entry || !list || !pin || isBotsScopePin(pin)) return;
   if (entry.loading) {
     entry.stale = true;
     return;
@@ -278,7 +280,7 @@ export function useLaneDevServers(
   const machine = pinKey(runtimePin);
   const readEpoch = useAccountOwnedReadEpoch(machine);
   useEffect(() => {
-    if (!enabled || !laneId) {
+    if (!enabled || !laneId || isBotsScopePin(runtimePin)) {
       setServers(EMPTY);
       return undefined;
     }
@@ -306,7 +308,7 @@ export function useSessionDevServers(
   const machine = pinKey(runtimePin);
   const readEpoch = useAccountOwnedReadEpoch(machine);
   useEffect(() => {
-    if (!enabled || !sessionId) {
+    if (!enabled || !sessionId || isBotsScopePin(runtimePin)) {
       setServers(EMPTY);
       return undefined;
     }

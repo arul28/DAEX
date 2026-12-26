@@ -5,6 +5,7 @@ import {
   getModelById,
   modelSupportsFastMode,
   resolveChatProviderForDescriptor,
+  resolveModelDescriptor,
   type ModelDescriptor,
 } from "../../../shared/modelRegistry";
 import { CTO_LIVE_REDIRECT_PROVIDERS, providerSupportsLiveRedirect } from "../../../shared/types/chat";
@@ -80,10 +81,10 @@ export function resolveModelSelection(
   modelId: string,
   preferredReasoning: string | null | undefined,
 ): CtoModelSelection | null {
-  const descriptor = getModelById(modelId);
+  const descriptor = getModelById(modelId) ?? resolveModelDescriptor(modelId);
   if (!descriptor) return null;
   return {
-    provider: descriptor.family,
+    provider: resolveChatProviderForDescriptor(descriptor).provider,
     model: descriptor.shortId ?? descriptor.id.split("/").pop() ?? descriptor.id,
     modelId: descriptor.id,
     // A model choice must not rewrite the selected thinking level. Runtime
@@ -97,6 +98,7 @@ export function resolveModelSelection(
 const CTO_DOWNLOADED_PROVIDERS = [
   { provider: "claude", family: "anthropic" },
   { provider: "codex", family: "openai" },
+  { provider: "cursor", family: "cursor" },
   { provider: "copilot", family: "github-copilot" },
   { provider: "antigravity", family: "antigravity" },
 ] as const satisfies readonly { provider: keyof AiProviderConnections; family: ProviderFamily }[];

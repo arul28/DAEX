@@ -75,6 +75,7 @@ const WORK_TOOL_SHOW_SURFACE_LABELS: Record<WorkToolShowSurface, string> = {
   apple: "Apple device in the tools pane",
   "floating-apple": "floating Apple device",
   browser: "browser in the tools pane",
+  terminal: "terminal in the tools pane",
   proof: "proof drawer",
   "mac-desktop": "Mac Desktop in the tools pane",
   "floating-mac-desktop": "floating Mac Desktop",
@@ -117,7 +118,14 @@ type PendingShow = {
 /** The chat an agent drove a device or lane display from, and its lane. */
 export type AgentDeviceActivity = { chatSessionId: string | null; laneId: string | null };
 
+export type ShowSubscription = {
+  acknowledge(input: import("../../../../desktop/src/shared/types/workToolShow").WorkToolShowAck): { ok: boolean };
+  dispose(): void;
+};
+export type SubscribeShowRequests = (send: (request: WorkToolShowRequest) => boolean) => ShowSubscription;
+
 export type WorkToolShowRequests = {
+  subscribeShowRequests: SubscribeShowRequests;
   show(input: unknown): Promise<WorkToolShowResult>;
   acknowledgeShow(input: unknown): { ok: boolean };
   /**
@@ -164,6 +172,7 @@ export function createWorkToolShowRequests(args: {
   const retargetMs = args.retargetMs ?? WORK_TOOL_SHOW_RETARGET_MS;
   const activityThrottleMs = args.activityThrottleMs ?? WORK_TOOL_AGENT_ACTIVITY_THROTTLE_MS;
   const now = args.now ?? Date.now;
+  const listeners = new Map<(request: WorkToolShowRequest) => boolean, Set<string>>();
   const pending = new Map<string, PendingShow>();
   const lastActivityByChat = new Map<string, number>();
   let disposed = false;
@@ -184,6 +193,18 @@ export function createWorkToolShowRequests(args: {
   });
 
   const publish = (request: WorkToolShowRequest): boolean => {
+    let delivered = false;
+    for (const [send, ids] of listeners) {
+      if (!request.auto && !pending.has(request.requestId)) break;
+      try {
+        if (send(request)) {
+          delivered = true;
+          if (!request.auto && pending.has(request.requestId)) ids.add(request.requestId);
+        }
+      } catch {
+        // A closing socket must not suppress delivery to other windows.
+      }
+    }
     try {
       args.emitEvent({ type: WORK_TOOL_SHOW_REQUEST_EVENT, event: request });
       return true;
@@ -192,7 +213,7 @@ export function createWorkToolShowRequests(args: {
         requestId: request.requestId,
         reason: error instanceof Error ? error.message : String(error),
       });
-      return false;
+      return delivered;
     }
   };
 
@@ -211,6 +232,7 @@ export function createWorkToolShowRequests(args: {
     const entry = pending.get(requestId);
     if (!entry) return false;
     pending.delete(requestId);
+    for (const ids of listeners.values()) ids.delete(requestId);
     clearTimeout(entry.timer);
     if (entry.heldTimer) clearTimeout(entry.heldTimer);
     if (entry.retargetTimer) clearTimeout(entry.retargetTimer);
@@ -255,6 +277,20 @@ export function createWorkToolShowRequests(args: {
   };
 
   return {
+    subscribeShowRequests(send) {
+      if (disposed) throw new Error("Project closed.");
+      const ids = new Set<string>();
+      const listener = (request: WorkToolShowRequest) => send(request);
+      listeners.set(listener, ids);
+      return {
+        acknowledge: (input) => ids.delete(input.requestId) ? this.acknowledgeShow(input) : { ok: false },
+        dispose: () => {
+          listeners.delete(listener);
+          ids.clear();
+        },
+      };
+    },
+
     async show(input) {
       const record = isRecord(input) ? input : {};
       const surface = record.surface;
@@ -269,6 +305,8 @@ export function createWorkToolShowRequests(args: {
       }
       if (disposed) throw new Error("work_tools.show is not available while this runtime shuts down.");
       const request = buildRequest(surface, chatSessionId, trimmedOrNull(record.laneId), false);
+      const terminalId = surface === "terminal" && trimmedOrNull(record.terminalId);
+      if (terminalId) request.terminalId = terminalId;
       const effectiveTimeoutMs = request.targetClientId && args.ackTimeoutMs === undefined
         ? Math.max(ackTimeoutMs, retargetMs + WORK_TOOL_SHOW_RETARGET_POST_WAIT_MS)
         : ackTimeoutMs;
@@ -360,6 +398,7 @@ export function createWorkToolShowRequests(args: {
 
     dispose() {
       disposed = true;
+      listeners.clear();
       for (const requestId of [...pending.keys()]) finish(requestId, "no_desktop", null);
       lastActivityByChat.clear();
     },

@@ -1,4 +1,7 @@
 // @vitest-environment node
+import type * as Monaco from "monaco-editor";
+import { createMonacoModelRegistry } from "../monacoModelRegistry";
+import { createEditorSaves, type SaveNotice } from "./editorSaves";
 import { unzipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FileTreeNode, FilesReadFileRangeResult, FilesWriteTextArgs, OpenProjectBinding } from "../../../../shared/types";
@@ -7,6 +10,7 @@ import {
   downloadWorkspaceFile,
   downloadWorkspaceFolderZip,
   MAX_CROSS_MACHINE_COPY_FILE_BYTES,
+  runFileCopy,
 } from "./fileTransfer";
 import type { PinnedFilesApi } from "./pinnedFilesApi";
 
@@ -19,7 +23,7 @@ function makeBinding(key: string, kind: "local" | "remote" = "remote"): OpenProj
 function makeMemoryFilesApi(
   pin: OpenProjectBinding,
   initialFiles: Record<string, Uint8Array>,
-  opts: { extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number } = {},
+  opts: { text?: boolean; extraDirs?: string[]; readChunkSize?: number; failAtOffset?: number; ignoreCase?: boolean } = {},
 ): { api: PinnedFilesApi; store: Map<string, Uint8Array>; createdDirs: string[] } {
   const store = new Map<string, Uint8Array>(Object.entries(initialFiles));
   const createdDirs: string[] = [...(opts.extraDirs ?? [])];
@@ -51,12 +55,26 @@ function makeMemoryFilesApi(
     return [...seen.values()];
   };
 
+  const resolveDir = (requested: string): string => {
+    if (!requested) return "";
+    const same = (a: string) => a === requested || (opts.ignoreCase === true && a.toLowerCase() === requested.toLowerCase());
+    for (const entry of [...createdDirs.map((dir) => `${dir}/`), ...store.keys()]) {
+      const parts = entry.split("/");
+      for (let depth = 1; depth < parts.length; depth += 1) {
+        const dir = parts.slice(0, depth).join("/");
+        if (same(dir)) return dir;
+      }
+    }
+    if ([...store.keys()].some(same)) throw new Error(`ENOTDIR: not a directory, scandir '${requested}'`);
+    throw new Error(`Path does not exist: ${requested}`);
+  };
+
   const api = {
     pin,
     listWorkspaces: async () => [],
     listTree: async () => [],
     listTreeChildren: async ({ parentPath, offset = 0, limit = 2000 }) => {
-      const all = listChildrenOf(parentPath);
+      const all = listChildrenOf(resolveDir(parentPath));
       const children = all.slice(offset, offset + limit);
       const nextOffset = offset + limit < all.length ? offset + limit : null;
       return { parentPath, children, offset, limit, total: all.length, nextOffset };
@@ -66,12 +84,12 @@ function makeMemoryFilesApi(
       const bytes = store.get(path);
       if (!bytes) throw new Error(`ENOENT: ${path} does not exist`);
       return {
-        content: "",
-        encoding: "base64",
+        content: opts.text ? new TextDecoder().decode(bytes) : "",
+        encoding: opts.text ? "utf-8" : "base64",
         size: bytes.byteLength,
         totalSize: bytes.byteLength,
         languageId: "plaintext",
-        isBinary: true,
+        isBinary: !opts.text,
       };
     },
     readFileRange: async ({ path, offset }): Promise<FilesReadFileRangeResult> => {
@@ -96,10 +114,13 @@ function makeMemoryFilesApi(
       };
     },
     writeText: async (args: FilesWriteTextArgs) => {
+      if (args.retry && args.retry.expectedText !== new TextDecoder().decode(store.get(args.path))) {
+        throw new Error("The file changed on disk");
+      }
       const offset = args.offset ?? 0;
       const chunk = args.encoding === "base64"
         ? new Uint8Array(Buffer.from(args.text, "base64"))
-        : new TextEncoder().encode(args.text);
+        : new TextEncoder().encode(args.retry?.text ?? args.text);
       if (offset === 0) {
         store.set(args.path, chunk);
       } else {
@@ -137,6 +158,7 @@ function makeMemoryFilesApi(
 }
 
 function installNativeSaveHarness() {
+  const clipboardFiles: string[] = [];
   const chunks: Buffer[] = [];
   const aborted: string[] = [];
   const saved: { path: string; bytes: Buffer }[] = [];
@@ -145,16 +167,17 @@ function installNativeSaveHarness() {
   (globalThis as unknown as { window: unknown }).window = {
     ade: {
       files: {
-        beginLocalSave: async ({ defaultFileName }: { defaultFileName: string }) => {
+        beginLocalSave: async ({ defaultFileName, clipboard }: { defaultFileName: string; clipboard?: boolean }) => {
+          if (clipboard) clipboardFiles.push(defaultFileName);
           if (canceled) return { canceled: true as const };
           return { canceled: false as const, saveId: "save-1", filePath: `/downloads/${defaultFileName}` };
         },
         writeLocalSaveChunk: async ({ chunkBase64 }: { chunkBase64: string }) => {
           chunks.push(Buffer.from(chunkBase64, "base64"));
         },
-        finishLocalSave: async () => {
+        finishLocalSave: async ({ clipboardFileName }: { clipboardFileName?: string }) => {
           const buf = Buffer.concat(chunks);
-          saved.push({ path: "/downloads/out", bytes: buf });
+          saved.push({ path: clipboardFileName ?? "/downloads/out", bytes: buf });
           return { path: "/downloads/out", bytesWritten: buf.length };
         },
         abortLocalSave: async ({ saveId }: { saveId: string }) => {
@@ -165,6 +188,7 @@ function installNativeSaveHarness() {
   };
 
   return {
+    clipboardFiles,
     chunks,
     aborted,
     saved,
@@ -177,9 +201,129 @@ function installNativeSaveHarness() {
 afterEach(() => {
   delete (globalThis as unknown as { window?: unknown }).window;
   vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe("interrupted editor saves", () => {
+  const draftTarget = { workspaceId: "lane", path: "notes.md", tabId: "notes" };
+
+  function openDraft() {
+    // Model version 1 is the open file. Undo can return to that exact version.
+    let text = "original";
+    let version = 1;
+    let onClose = () => {};
+    const model = {
+      getValue: () => text,
+      getAlternativeVersionId: () => version,
+      isDisposed: () => false,
+      onWillDispose: (cancel: () => void) => {
+        onClose = cancel;
+        return { dispose: () => { onClose = () => {}; } };
+      },
+      dispose: () => onClose(),
+    };
+    const registry = createMonacoModelRegistry();
+    const monaco = { editor: { createModel: () => model } } as unknown as typeof Monaco;
+    registry.getOrCreate(monaco, draftTarget.tabId, text, "markdown");
+    const { api, store } = makeMemoryFilesApi(makeBinding("local", "local"), {
+      [draftTarget.path]: new TextEncoder().encode(text),
+    }, { text: true });
+    let notice: SaveNotice | undefined;
+    const saves = createEditorSaves(api, registry, () => {}, (notices) => { [notice] = notices; });
+    return {
+      api, registry,
+      disk: () => new TextDecoder().decode(store.get(draftTarget.path)),
+      edit(value: string, id = version + 1) { text = value; version = id; },
+      save: () => saves.save(draftTarget),
+      notice: () => notice,
+      dirty: () => registry.isDirty(draftTarget.tabId),
+    };
+  }
+
+  it("keeps Undo dirty after a lost reply and retries the latest draft only while its model lives", async () => {
+    vi.useFakeTimers();
+    const file = openDraft();
+    const write = file.api.writeText;
+    const transport = vi.spyOn(file.api, "writeText").mockImplementationOnce(async (args) => {
+      await write(args);
+      throw new Error("Connection changed before the request completed.");
+    });
+    file.edit("landed");
+    await file.save();
+    file.edit("original", 1);
+    expect(file.dirty()).toBe(true);
+    await vi.runOnlyPendingTimersAsync();
+    expect(file.disk()).toBe("original");
+    expect(file.dirty()).toBe(false);
+
+    transport.mockRejectedValueOnce(new Error("Remote target is not connected"));
+    file.edit("unsent");
+    await file.save();
+    file.registry.dispose(draftTarget.tabId);
+    await vi.runOnlyPendingTimersAsync();
+    expect(file.disk()).toBe("original");
+  });
+
+  it.each(["between saves", "after stopping retries"])("protects competing edits %s", async (when) => {
+    const file = openDraft();
+    const otherWrite = () => file.api.writeText({ ...draftTarget, text: "from another editor" });
+    file.edit("first");
+    const first = file.save();
+    file.edit("second");
+    const second = file.save();
+    file.edit("unsaved");
+    // The in-memory host writes synchronously, before returning its reply.
+    if (when === "between saves") await otherWrite();
+    await Promise.all([first, second]);
+    if (when === "after stopping retries") {
+      expect(file.disk()).toBe("second");
+      expect(file.dirty()).toBe(true);
+      vi.spyOn(file.api, "writeText").mockRejectedValueOnce(new Error("Remote target is not connected"));
+      await file.save();
+      file.notice()!.cancel();
+      await otherWrite();
+      await file.save();
+    }
+    expect(file.disk()).toBe("from another editor");
+    expect(file.notice()?.copyText()).toBe("unsaved");
+    expect(file.dirty()).toBe(true);
+  });
 });
 
 describe("fileTransfer download & folder zip contracts", () => {
+  it("publishes only the latest binary copy when an older file resolves late", async () => {
+    const harness = installNativeSaveHarness();
+    const bytes = new Uint8Array([0xff, 0x00, 1, 2, 3, 4, 5, 6, 0xfe]);
+    const { api } = makeMemoryFilesApi(makeBinding("remote:mac"), { "out/new.bin": bytes });
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const old = runFileCopy(async () => {
+      start();
+      await wait;
+      return { fileName: "old.bin", bytes: new Uint8Array([1]) };
+    });
+    await started;
+    expect(harness.clipboardFiles).toHaveLength(1);
+    await runFileCopy({ files: api, workspaceId: "ws-1", path: "out/new.bin" });
+    release();
+    await old;
+    expect(harness.clipboardFiles).toHaveLength(2);
+    expect(harness.saved).toEqual([{ path: "new.bin", bytes: Buffer.from(bytes) }]);
+  });
+
+  it("aborts clipboard staging without publishing a truncated remote stream", async () => {
+    const harness = installNativeSaveHarness();
+    const { api } = makeMemoryFilesApi(makeBinding("remote:mac"), {
+      "partial.bin": new Uint8Array(16),
+    }, { failAtOffset: 4 });
+    await runFileCopy({ files: api, workspaceId: "ws-1", path: "partial.bin" });
+    expect(harness.chunks).toHaveLength(1);
+    expect(harness.aborted).toEqual(["save-1"]);
+    expect(harness.saved).toHaveLength(0);
+  });
+
   it("streams multi-chunk binary files to native local save and handles 0-byte files", async () => {
     const harness = installNativeSaveHarness();
     const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0x10, 0x20, 0x30, 0x40]);
@@ -295,9 +439,40 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
     expect(dst.store.get("out/spec (2).pdf")).toEqual(sourceBytes);
   });
 
-  it("rejects path traversal, self-nested folders, sleeping cloud destinations, and files over 64 MB before writing", async () => {
+  it("asks before merging into a folder the destination disk treats as the same name", async () => {
+    const copy = (ignoreCase: boolean, conflictMode: "ask" | "rename", existing: Record<string, Uint8Array>) => {
+      const src = makeMemoryFilesApi(makeBinding("remote:linux"), { "reports/totals.csv": new Uint8Array([1]) });
+      const dst = makeMemoryFilesApi(makeBinding("local:pc", "local"), existing, { ignoreCase });
+      const result = copyBetweenWorkspaces({
+        source: { files: src.api, workspaceId: "ws-1", path: "reports" },
+        destination: { files: dst.api, workspaceId: "ws-2", path: "reports" },
+        isDirectory: true,
+        conflictMode,
+      });
+      return result.then((value) => ({ value, dst }));
+    };
+    const original = new Uint8Array([9]);
+
+    const asked = await copy(true, "ask", { "Reports/totals.csv": original });
+    expect(asked.value).toEqual({ status: "conflict", existingPath: "reports" });
+    expect([...asked.dst.store]).toEqual([["Reports/totals.csv", original]]);
+    expect(asked.dst.createdDirs).toEqual([]);
+
+    // A file in the way counts too, and so does an already numbered copy.
+    expect((await copy(true, "ask", { Reports: original })).value).toMatchObject({ status: "conflict" });
+    const kept = await copy(true, "rename", { "Reports/totals.csv": original, "Reports (2)/totals.csv": original });
+    expect(kept.value).toMatchObject({ status: "copied", destinationPath: "reports (3)" });
+
+    // Case-sensitive disks keep the two names as separate folders.
+    const separate = await copy(false, "ask", { "Reports/totals.csv": original });
+    expect(separate.value).toMatchObject({ status: "copied", destinationPath: "reports" });
+    expect(separate.dst.store.get("Reports/totals.csv")).toEqual(original);
+  });
+
+  it("rejects unsafe paths, incomplete folder copies, sleeping cloud destinations and files over 64 MB before writing", async () => {
     const src = makeMemoryFilesApi(makeBinding("remote:mac"), {
       "dir/a.txt": new TextEncoder().encode("hi"),
+      "dir/child\\name.txt": new TextEncoder().encode("do not silently omit"),
     });
     const dst = makeMemoryFilesApi(makeBinding("local:pc", "local"), {});
 
@@ -315,6 +490,26 @@ describe("copyBetweenWorkspaces cross-machine & conflict contracts", () => {
         isDirectory: true,
       }),
     ).rejects.toThrow(/inside itself/i);
+    // The same folder, opened under another spelling of its path.
+    const here = makeMemoryFilesApi(makeBinding("local:/repo", "local"), { "dir/a.txt": new Uint8Array([1]) });
+    const respelled = makeMemoryFilesApi(makeBinding("local:/repo/", "local"), {});
+    await expect(
+      copyBetweenWorkspaces({
+        source: { files: here.api, workspaceId: "ws-1", path: "dir" },
+        destination: { files: respelled.api, workspaceId: "ws-1", path: "dir/nested" },
+        isDirectory: true,
+      }),
+    ).rejects.toThrow(/inside itself/i);
+
+    await expect(
+      copyBetweenWorkspaces({
+        source: { files: src.api, workspaceId: "ws-1", path: "dir" },
+        destination: { files: dst.api, workspaceId: "ws-2", path: "copy" },
+        isDirectory: true,
+      }),
+    ).rejects.toThrow();
+    expect(dst.createdDirs).toEqual([]);
+    expect(dst.store.size).toBe(0);
 
     const oversizedApi: PinnedFilesApi = {
       ...src.api,

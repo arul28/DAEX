@@ -71,6 +71,39 @@
   --chip-accent: var(--kit-warn, #f59e0b);
 }
 
+/* "Cancelled 2 schedules": opens to list them. */
+button.ade-cto-chip {
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+button.ade-cto-chip[aria-expanded="true"] {
+  height: auto;
+  min-height: 24px;
+  padding-block: 4px;
+}
+
+button.ade-cto-chip[aria-expanded="true"] .ade-cto-chip-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  line-height: 1.35;
+}
+
+button.ade-cto-chip:hover {
+  background: color-mix(in srgb, var(--chip-accent) 12%, transparent);
+}
+
+button.ade-cto-chip:focus-visible {
+  outline: 1px solid color-mix(in srgb, var(--chip-accent) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.ade-cto-chip-caret {
+  flex-shrink: 0;
+  color: color-mix(in srgb, var(--color-fg) 40%, transparent);
+}
+
 /* Light themes: the 62% grey on a 7% tint reads faint; lift the text. */
 [data-theme="light"] .ade-cto-chip {
   color: color-mix(in srgb, var(--color-fg) 72%, transparent);

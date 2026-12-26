@@ -5,8 +5,10 @@ import { GITHUB_APP_INSTALL_URL } from "../../../shared/github/githubAppIdentity
 import { trustedGithubPageUrl } from "../../../shared/github/githubDirectStateCopy";
 import type { GithubConnectEntrySurface } from "../../../shared/githubConnectFunnel";
 import { connectGithubForCloud } from "../../lib/githubConnect";
+import { setGithubConnectMode, useGithubConnectMode } from "../../lib/githubConnectMode";
 import { openExternalUrl } from "../../lib/openExternal";
 import { refreshGithubAccountApp, useGithubAccountApp } from "../../lib/useGithubAccountApp";
+import { showToast } from "../app/toast/toastStore";
 import { cn } from "../ui/cn";
 
 /**
@@ -30,6 +32,12 @@ export type GithubAccessCardState =
   | "sso"
   | "rate_limited"
   | "connected";
+
+const ORG_APP_BLOCKED_STATES = new Set<GithubAccessCardState>([
+  "app_not_installed",
+  "needs_approval",
+  "repo_not_selected",
+]);
 
 export const GITHUB_APP_DISPLAY_NAME = `${BRAND.NAME} for GitHub`;
 
@@ -154,11 +162,35 @@ export function GitHubAccessCard({
   testId?: string;
 }) {
   const github = useGithubAccountApp();
+  const githubCliOnly = useGithubConnectMode().mode === "cli_only";
   const [checking, setChecking] = useState(false);
+  const [switchingCliOnly, setSwitchingCliOnly] = useState(false);
   if (state === "connected") return null;
   const copy = githubAccessCardCopy({ state, repo, owner });
   const ownerName = owner?.trim() || ownerOf(repo);
   const connecting = (state === "not_connected" || state === "cli_only") && github.connecting;
+  const showCliEscapeHatch = ORG_APP_BLOCKED_STATES.has(state) && (!githubCliOnly || Boolean(onUseCli));
+
+  const handleUseCliEscape = () => {
+    if (onUseCli) {
+      onUseCli();
+      return;
+    }
+    setSwitchingCliOnly(true);
+    void setGithubConnectMode("cli_only").then((err) => {
+      setSwitchingCliOnly(false);
+      if (err) {
+        showToast({ tone: "error", title: "Couldn't switch to GitHub CLI mode", message: err });
+        return;
+      }
+      showToast({
+        tone: "info",
+        title: "Switched to GitHub CLI only",
+        message: `${BRAND.NAME} will use your GitHub CLI sign-in instead of the GitHub App.`,
+      });
+      onDismiss?.();
+    });
+  };
 
   const checkAgain = () => {
     if (onCheckAgain) {
@@ -232,6 +264,17 @@ export function GitHubAccessCard({
           {checking ? "Checking…" : "Check again"}
         </button>
       ) : null}
+      {showCliEscapeHatch ? (
+        <button
+          type="button"
+          className="text-[11.5px] text-muted-fg underline-offset-2 transition-colors hover:text-fg hover:underline focus-visible:outline-none focus-visible:underline disabled:opacity-50"
+          data-testid={`${testId}-cli-escape`}
+          disabled={switchingCliOnly}
+          onClick={handleUseCliEscape}
+        >
+          {switchingCliOnly ? "Switching…" : "Work repo blocks GitHub Apps? Use GitHub CLI instead"}
+        </button>
+      ) : null}
       {onDismiss ? (
         <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={onDismiss}>
           Not now
@@ -278,7 +321,7 @@ export function GitHubAccessCard({
         {(description ?? copy.description) ? (
           <div className="mt-0.5 text-[12px] leading-snug text-muted-fg">{description ?? copy.description}</div>
         ) : null}
-        {primary || state === "needs_approval" || onUseCli || onDismiss ? (
+        {primary || state === "needs_approval" || (state === "not_connected" && onUseCli) || showCliEscapeHatch || onDismiss ? (
           <div className="mt-3 flex flex-wrap items-center gap-3">
             {primary}
             {secondary}

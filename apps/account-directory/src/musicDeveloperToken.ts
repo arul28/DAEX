@@ -3,6 +3,7 @@ import { importPKCS8, SignJWT } from "jose";
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { logMusicDeveloperTokenRequest } from "./logging";
 import { refuseSignedOutMachine } from "./machineGrants";
+import { sha256Hex } from "../../worker-common/src/crypto";
 
 /**
  * `GET /music/developer-token`: an Apple Music developer token for a signed-in
@@ -48,11 +49,6 @@ export function isMusicDeveloperTokenRequest(url: URL): boolean {
 }
 
 let cached: { fingerprint: string; token: string; exp: number } | null = null;
-
-async function sha256Hex(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
 
 function ttlSeconds(raw: string | undefined): number {
   const parsed = Number.parseInt(raw?.trim() ?? "", 10);

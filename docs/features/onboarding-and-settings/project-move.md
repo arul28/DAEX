@@ -116,7 +116,7 @@ does that on every platform:
   registration (`relocate`) and writes a finished move record, so a caller with
   the old folder or id follows it. From the old folder it looks only at the
   folders beside it; a project moved elsewhere on its drive is matched when the
-  person opens its new folder. Another drive needs Settings → Location.
+  person opens its new folder. Another drive needs Settings → This project.
 - `repairRenamedProject` runs as the brain opens the project: saved paths, lane
   links (`git worktree repair`), git settings, agent history. It also joins the
   second project row that an older DAEX made for the renamed folder, so the
@@ -125,7 +125,7 @@ does that on every platform:
 
 The desktop follows a rename at start, when a project opens and while it is open
 (`followRenamedFolder` in `main.ts`). Running chats of an open project stop, so
-Settings → Location stays the better way on a Mac.
+Settings → This project stays the better way on a Mac.
 
 ## A repository renamed on GitHub
 
@@ -136,9 +136,13 @@ repository by two addresses.
 - **Compare with `sameRepository`** (`shared/repositoryAliases.ts`), never with
   `===`. The renderer calls `sameRepositoryNow`, main and the brain call
   `sameRepositoryHere`. Both use the account's project list, which joins
-  addresses only by GitHub's repository id.
+  addresses only by GitHub's repository id. This computer asks GitHub for that id
+  itself (`accountProjectSync.ts`), also for the GitHub address of a project that
+  was published while the folder still has its DAEX address. "Not found" for an
+  address that the account lists is asked again after 1 minute, then more slowly,
+  up to once in 24 hours.
 - **Two folders of one repository:** pick with `pickLiveCheckout`. The main
-  folder (Settings › Location) wins.
+  folder (Settings › This project) wins.
 - **One CTO:** it lives in one folder (`pickCtoCheckout`, saved as `holdsCto` in
   `projects.json`). The other folder opens that CTO, starts none, and saves
   nothing over its account copy.

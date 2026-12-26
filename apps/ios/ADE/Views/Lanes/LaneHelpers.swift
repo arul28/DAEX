@@ -38,11 +38,53 @@ private func laneLinearIssueLinkRoleRank(_ role: String) -> Int {
   }
 }
 
+/// The lanes pinned in Lanes and Work, which share the saved list. A pin has the
+/// lane's computer and never its copy of the project, as Work's rows do: it
+/// stays when a second copy comes or goes, and counts for the lane in both.
+struct LanePins: Equatable, Hashable, Sendable, ExpressibleByArrayLiteral {
+  private(set) var ids: Set<String>
+
+  init(storage: String) {
+    ids = Set(
+      storage
+        .split(separator: ",")
+        .map(String.init)
+        .filter { !$0.isEmpty }
+        .map(Self.pinId)
+    )
+  }
+
+  init(_ ids: Set<String> = []) {
+    self.ids = Set(ids.filter { !$0.isEmpty }.map(Self.pinId))
+  }
+
+  init(arrayLiteral elements: String...) {
+    ids = Set(elements.filter { !$0.isEmpty }.map(Self.pinId))
+  }
+
+  var isEmpty: Bool { ids.isEmpty }
+  var storage: String { ids.sorted().joined(separator: ",") }
+
+  func contains(_ laneId: String) -> Bool { ids.contains(Self.pinId(laneId)) }
+
+  mutating func toggle(_ laneId: String) {
+    let id = Self.pinId(laneId)
+    if ids.remove(id) == nil { ids.insert(id) }
+  }
+
+  mutating func keep(where isStillHere: (String) -> Bool) { ids = ids.filter(isStillHere) }
+
+  private static func pinId(_ laneId: String) -> String {
+    guard let lane = workParseRemoteLaneId(laneId), lane.checkoutProjectId != nil else { return laneId }
+    return workRemoteLaneId(machineKey: lane.machineKey, laneId: lane.laneId)
+  }
+}
+
 func laneListFilteredSnapshots(
   _ snapshots: [LaneListSnapshot],
   scope: LaneListScope,
   searchText: String,
-  pinnedLaneIds: Set<String>
+  pinnedLaneIds: LanePins
 ) -> [LaneListSnapshot] {
   snapshots
     .filter { snapshot in
@@ -62,7 +104,7 @@ func laneListFilteredSnapshots(
 }
 
 func parseLaneTimestamp(_ rawValue: String) -> Date? {
-  cachedISO8601Formatter.date(from: rawValue) ?? cachedISO8601FormatterNoFractional.date(from: rawValue)
+  RemoteRosterTimestamp.parseDate(rawValue)
 }
 
 func laneListSortSnapshots(_ lhs: LaneListSnapshot, _ rhs: LaneListSnapshot) -> Bool {
@@ -253,6 +295,23 @@ struct LanePrTag: Equatable {
   var headBranch: String
   var updatedAt: String
   var stack: GitHubPrStackMembership? = nil
+}
+
+extension PrNavigationRequest {
+  /// The pull request a lane tag names: its row when the tag or the sender
+  /// (`prId`) knows one, and its GitHub address for a phone without that row.
+  init(tag: LanePrTag, prId: String? = nil, laneId: String?) {
+    guard let row = nonEmptyTrimmed(tag.prId) ?? nonEmptyTrimmed(prId) else {
+      self.init(prNumber: tag.githubPrNumber, githubUrl: tag.githubUrl)
+      return
+    }
+    self.init(
+      prId: row,
+      prNumber: tag.githubPrNumber,
+      laneId: nonEmptyTrimmed(laneId),
+      githubUrl: tag.githubUrl
+    )
+  }
 }
 
 /// Common ordering signal shared by both PR sources so a single comparator ranks
@@ -661,21 +720,9 @@ func devicePresenceSymbol(for devices: [DeviceMarker]) -> String {
   return "rectangle.on.rectangle"
 }
 
-private let cachedISO8601Formatter: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-  return f
-}()
-
 private let cachedRelativeDateFormatter: RelativeDateTimeFormatter = {
   let f = RelativeDateTimeFormatter()
   f.unitsStyle = .abbreviated
-  return f
-}()
-
-private let cachedISO8601FormatterNoFractional: ISO8601DateFormatter = {
-  let f = ISO8601DateFormatter()
-  f.formatOptions = [.withInternetDateTime]
   return f
 }()
 

@@ -460,9 +460,8 @@ async function removeWithRetry(
           { cause: error },
         );
       }
-      await new Promise((resolve) => {
-        const timer = setTimeout(resolve, delayMs);
-        timer.unref?.();
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, delayMs);
       });
     }
   }

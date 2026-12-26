@@ -5,6 +5,7 @@ import type {
   SyncPairingHostIdentity,
   SyncPairingQrPayload,
 } from "./types/sync";
+import { isRecord } from "./guards";
 
 /**
  * Smart pairing URL codec. The QR encodes a single https URL whose fragment
@@ -77,10 +78,6 @@ export function buildPairingQrPayload(args: {
 
 export function encodePairingQrUrl(payload: PairingQrPayload): string {
   return `${PAIRING_QR_URL_BASE}#${base64UrlEncodeUtf8(JSON.stringify(payload))}`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 function readString(source: Record<string, unknown>, key: string): string {

@@ -9,6 +9,7 @@ import {
 import { CLOUD_PLANS, FREE_INCLUDED_MILLI } from "./plans";
 import { keepPaidPromoComputer } from "./promoCodes";
 import { PAID_RULES_SQL, accountRules, isProduction, logCloud, reportCloudFailure, shownRulesOf, type AccountRow, type CloudEnv } from "./store";
+import { toHex } from "../../../worker-common/src/crypto";
 
 /**
  * One free plan per physical computer (README, "Referrals and the free plan").
@@ -124,7 +125,7 @@ function workerKey(env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">, label: string):
  */
 export async function workerKeyedHash(env: Pick<CloudEnv, "CLOUD_CHAT_MASTER_KEY">, label: string, value: string): Promise<string> {
   const signature = await crypto.subtle.sign("HMAC", await workerKey(env, label), encoder.encode(value));
-  return [...new Uint8Array(signature)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return toHex(signature);
 }
 
 /** The stored id of a computer: the HMAC of the client's hash. */
@@ -145,14 +146,14 @@ async function readClaims(env: CloudEnv, userId: string, hash: string): Promise<
 }
 
 /** SQL: the account runs on the free plan's rules (free, or a paid plan whose payment failed). */
-const FREE_RULES_SQL = `not ${PAID_RULES_SQL}`;
+const freeRulesSql = () => `not ${PAID_RULES_SQL}`;
 
 type Ctx = { now: number; waitUntil: CloudWaitUntil };
 
 /** Refuses the free plan to `userId`: its hours go to 0 now while it runs on the free plan's rules. Returns true when `cloud_accounts` changed. */
 async function refuse(env: CloudEnv, account: AccountRow, hash: string, platform: string | null, { now, waitUntil }: Ctx): Promise<boolean> {
   const result = await env.DB.prepare(`
-    update cloud_accounts set free_refused_at = ?, included_milli = case when ${FREE_RULES_SQL} then 0 else included_milli end, updated_at = ?
+    update cloud_accounts set free_refused_at = ?, included_milli = case when ${freeRulesSql()} then 0 else included_milli end, updated_at = ?
     where user_id = ? and free_refused_at is null
   `).bind(now, now, account.user_id).run();
   if ((result.meta.changes ?? 0) === 1) {
@@ -177,7 +178,7 @@ async function refuse(env: CloudEnv, account: AccountRow, hash: string, platform
 /** An account refused before now holds a computer of its own: the free plan's hours come back for this period. Returns true when `cloud_accounts` changed. */
 async function restore(env: CloudEnv, account: AccountRow, platform: string | null, { now, waitUntil }: Ctx): Promise<boolean> {
   const result = await env.DB.prepare(`
-    update cloud_accounts set free_refused_at = null, included_milli = case when ${FREE_RULES_SQL} and free_github_hold is null then ? else included_milli end,
+    update cloud_accounts set free_refused_at = null, included_milli = case when ${freeRulesSql()} and free_github_hold is null then ? else included_milli end,
       warned_zero_at = null, hours_restored_at = case when warned_zero_at is not null then ? else hours_restored_at end, updated_at = ?
     where user_id = ? and free_refused_at is not null
   `).bind(FREE_INCLUDED_MILLI, now, now, account.user_id).run();
@@ -278,7 +279,7 @@ async function settle(env: CloudEnv, account: AccountRow, signal: CloudComputerS
  * refuse, and apps that draw their own line from `refused` show none there. Read again on
  * every account read, so a move back to Free shows it.
  */
-export function freePlanOf(account: Pick<AccountRow, "plan" | "stripe_status" | "free_refused_at" | "test_plan">, hasClaim: boolean, creditScale: number): CloudFreePlan {
+export function freePlanOf(account: Pick<AccountRow, "plan" | "stripe_status" | "comp_plan" | "free_refused_at" | "test_plan">, hasClaim: boolean, creditScale: number): CloudFreePlan {
   if (account.free_refused_at != null && !hasClaim && shownRulesOf(account) === "free") {
     return { state: "refused", sentence: cloudFreePlanRefusedSentence(CLOUD_PLANS.plus.includedMilli, creditScale) };
   }

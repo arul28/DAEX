@@ -8,7 +8,9 @@ import { ArrowUpRight, CaretDown, Check } from "@phosphor-icons/react";
 import type { ProviderLoginProvider } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY, type WhereScope } from "../../../../../shared/whereScope";
 import { BRAND } from "../../../../../shared/brand";
+import { isProviderInstanceProvider } from "../../../../../shared/types/providerInstances";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
+import { captureError } from "../../../../../shared/sentry/capture";
 import { ipcErrorMessage } from "../../../../lib/format";
 import { showToast } from "../../../app/toast/toastStore";
 import { AnchoredMenu } from "../../../ui/AnchoredMenu";
@@ -17,10 +19,10 @@ import { computerLabel, computerWords, signsInOnEach, type ProviderAccount, type
 import { useAccountComputers } from "./useAccountComputers";
 
 /** Why a check can't sign a computer in by itself. */
-export const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
+const signInOnEachWords = (providerLabel: string) => `${providerLabel} can't be copied, so you sign in once on each computer.`;
 
 /** "Sign in on 5 computers": their sign-ins open one after another. */
-export function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {
+function SignInOnPicked({ computers, onClick }: { computers: readonly SignInComputer[]; onClick: () => void }) {
   if (!computers.length) return null;
   return (
     <div className="ade-acm-foot">
@@ -103,7 +105,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" remeasureKey={`${shown.length}:${Math.min(picked.length, 2)}`} role="dialog" aria-label={`Computers with ${name}`} className="ade-mpick-menu ade-acm-menu">
         <div className="ade-acm-head">
           <span className="ade-acm-title" data-ph-mask="">{name}</span>
-          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : ""}Uncheck one to sign out there.`)}</span>
+          <span className="ade-acm-sub">{copyOff ?? (claudePassKey ? CLAUDE_PASS_CARRY_WORDS : `${each ? `${signInOnEachWords(where.providerLabel)} ` : isProviderInstanceProvider(where.provider) ? "Check a computer to use it there too. " : "Check a computer to switch it to this account. "}Uncheck one to sign out there.`)}</span>
         </div>
         {shown.map((row) => {
           const { computer } = row;
@@ -128,7 +130,7 @@ export function AccountComputersMenu({ where, account, name, onSignIn }: {
                 </span>
               </button>
               {visit ? (
-                <button type="button" className="ade-acm-visit" title={`Open ${label}`} aria-label={`Open ${label}`} onClick={visit}>
+                <button type="button" className="ade-acm-visit" title={`${computer.kind === "cloud" ? "Open" : "Show"} ${label}`} aria-label={`${computer.kind === "cloud" ? "Open" : "Show"} ${label}`} onClick={visit}>
                   <ArrowUpRight size={13} />
                 </button>
               ) : null}
@@ -162,7 +164,7 @@ export function whereWithout(computers: readonly SignInComputer[], off: Readonly
 /**
  * "Use it on" under a provider's own sign-in: which computers get the account
  * that is about to be signed in. A choice lapses after a while, so the sign-in
- * above it sends it again (`resendRef`) when it is clicked.
+ * above it sends the shown one again (`resendRef`) when it is clicked.
  */
 export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resendRef: MutableRefObject<(() => void) | null> }) {
   const anchorRef = useRef<HTMLButtonElement | null>(null);
@@ -187,8 +189,22 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
       });
     });
   };
+  // "Every computer" is sent once: a choice an earlier drawer saved and never used must not carry over.
+  const clearedRef = useRef(false);
   useEffect(() => {
-    resendRef.current = off.size ? () => void send(off).catch(() => undefined) : null;
+    resendRef.current = () => {
+      if (!off.size && clearedRef.current) return;
+      // Marked only once it's saved: a failed clear is tried again on the next click.
+      void send(off).then(() => { clearedRef.current = !off.size; }, (error: unknown) => {
+        // An older DAEX there has no choice to keep: nothing to report.
+        if (isUnsupportedAdeActionError(error)) return;
+        captureError(error, {
+          tags: { feature: "provider_logins", action: "sign_in_where_resend" },
+          fingerprint: ["provider_logins", "sign_in_where_resend"],
+          handled: true,
+        });
+      });
+    };
     return () => { resendRef.current = null; };
   });
   return (
@@ -198,7 +214,11 @@ export function SignInUsedOn({ where, resendRef }: { where: AccountsWhere; resen
         <CaretDown size={11} weight="bold" className="ade-onpc-caret" aria-hidden />
       </button>
       <AnchoredMenu open={open} anchorRef={anchorRef} onClose={() => setOpen(false)} placement="bottom-start" role="dialog" aria-label="Use the new sign-in on" className="ade-mpick-menu ade-acm-menu">
-        <div className="ade-acm-head"><span className="ade-acm-title">Use the new sign-in on</span></div>
+        <div className="ade-acm-head">
+          <span className="ade-acm-title">Use the new sign-in on</span>
+          {/* With nothing unchecked no choice is sent: the runtime gives a known account the computers its copies have. */}
+          {off.size ? null : <span className="ade-acm-sub">An account you already limited to some computers keeps them.</span>}
+        </div>
         {computers.map((computer) => {
           const here = computer.id === where.computerId;
           const checked = here || !off.has(computer.id);

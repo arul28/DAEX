@@ -126,14 +126,15 @@ function AdeFreeModelsUnlockDialog({ onDone }: { onDone: (state: CloudFreeModels
   } else if (checking) {
     actions = [checkAgain, notNow];
   } else {
-    // No GitHub yet: connecting is the one click; a card is the other way.
+    // Give GitHub and payment card equal footing without auto-focusing a GitHub wall.
     const github = hold.reason === "no_github";
+    const both = github && hold.canUnlockWithCard;
     actions = [
       ...(github
-        ? [{ label: "Connect GitHub", variant: "primary" as const, icon: <GithubLogo />, autoFocus: true, onClick: connectGithub }]
+        ? [{ label: "Connect GitHub", variant: both ? "secondary" as const : "primary" as const, icon: <GithubLogo />, onClick: connectGithub }]
         : []),
       ...(hold.canUnlockWithCard
-        ? [{ label: "Add a card (no charge)", variant: github ? "secondary" as const : "primary" as const, icon: <CreditCard />, busy, autoFocus: !github, onClick: startCard }]
+        ? [{ label: "Add a card (no charge)", variant: both ? "secondary" as const : "primary" as const, icon: <CreditCard />, busy, onClick: startCard }]
         : []),
       notNow,
     ];

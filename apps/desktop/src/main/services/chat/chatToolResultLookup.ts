@@ -1,5 +1,5 @@
 import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/types/chat";
-import { parseAgentChatTranscript } from "../../../shared/chatTranscript";
+import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../../shared/chatTranscript";
 import { readTranscriptHistoryPage } from "./chatTranscriptHistoryPager";
 import { readHistoryFileRange, readHistoryFileSize } from "../storage/historyCompression";
 
@@ -113,6 +113,7 @@ export async function findStoredToolResult(options: {
     // one for that id, and an id can legitimately repeat after a retry.
     for (let index = read.envelopes.length - 1; index >= 0; index -= 1) {
       const envelope = read.envelopes[index]!;
+      if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
       const event = envelope.event;
       if (!event || event.type !== "tool_result") continue;
       if (chatToolResultRowId(event) !== wantedId) continue;
@@ -175,7 +176,7 @@ async function readHintedToolResult(args: {
     if (!envelope) return null;
     // The hint names a byte in THIS session's file, so a row for another
     // session means the offset is stale or came from somewhere else.
-    if (envelope.sessionId !== args.sessionId) return null;
+    if (envelope.sessionId !== args.sessionId || !isParentVisibleTranscriptEnvelope(envelope)) return null;
     const event = envelope.event;
     if (!event || event.type !== "tool_result") return null;
     if (chatToolResultRowId(event) !== args.wantedId) return null;
@@ -239,6 +240,7 @@ export async function findStoredToolOutputAtSequence(options: {
     });
     for (let index = read.envelopes.length - 1; index >= 0; index -= 1) {
       const envelope = read.envelopes[index]!;
+      if (!isParentVisibleTranscriptEnvelope(envelope)) continue;
       const event = envelope.event;
       if (!event) continue;
       const sequence = envelope.sequence;

@@ -295,6 +295,13 @@ export function createMcpRegistryAuthTokenResolver(args: {
   };
 }
 
+let activeHeadlessRenew: (() => Promise<void>) | null = null;
+
+/** Kick the brain's background MCP OAuth renewal loop now (e.g. right after waking from sleep). */
+export function triggerHeadlessMcpOAuthRenewal(): Promise<void> {
+  return activeHeadlessRenew ? activeHeadlessRenew() : Promise.resolve();
+}
+
 /**
  * Headless background OAuth token renewal loop for the long-lived brain
  * (`daex serve`, including DAEX Cloud Linux/macOS computers). Started once per
@@ -363,11 +370,13 @@ export function startHeadlessMcpOAuthRenewal(args: {
     inFlightPass = pass;
     return pass;
   };
+  activeHeadlessRenew = runPass;
   const timer = setInterval(() => void runPass(), RENEW_EVERY_MS);
   timer.unref?.();
   void runPass();
   return async (maxWaitMs = SHUTDOWN_RENEW_DRAIN_MS): Promise<void> => {
     stopped = true;
+    if (activeHeadlessRenew === runPass) activeHeadlessRenew = null;
     clearInterval(timer);
     if (!inFlightPass) return;
     let drainTimer: ReturnType<typeof setTimeout> | null = null;

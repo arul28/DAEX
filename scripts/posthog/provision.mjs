@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import {
   dashboardSpec,
   EVENTS,
+  POSTHOG_INTERNAL_EVENTS,
   SYSTEM_EVENTS,
   MANAGED_TAG,
   PROPERTIES,
@@ -123,6 +124,7 @@ export function validateDashboardSpec(spec = dashboardSpec) {
   assertUnique(spec.dashboards, "name", "Dashboard spec");
 
   const allowedEvents = new Set([...Object.values(EVENTS), ...SYSTEM_EVENTS]);
+  const allowedHogqlEvents = new Set([...allowedEvents, ...POSTHOG_INTERNAL_EVENTS]);
   const allowedProperties = new Set(Object.values(PROPERTIES));
   const insightKeys = [];
 
@@ -164,7 +166,7 @@ export function validateDashboardSpec(spec = dashboardSpec) {
             if (!allowedProperties.has(name)) fail(`Insight ${item.key} references unknown property ${JSON.stringify(name)} in ${where}.`);
           }
           for (const name of names.events) {
-            if (!allowedEvents.has(name)) fail(`Insight ${item.key} references unknown event ${JSON.stringify(name)} in ${where}.`);
+            if (!allowedHogqlEvents.has(name)) fail(`Insight ${item.key} references unknown event ${JSON.stringify(name)} in ${where}.`);
           }
         };
         if (node.type === "hogql") {

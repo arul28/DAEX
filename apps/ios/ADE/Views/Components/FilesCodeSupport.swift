@@ -319,6 +319,15 @@ struct SyntaxHighlighter {
     return attributed
   }
 
+  /// Highlights a finished block before its first draw, off the main thread.
+  /// It leaves the streaming prefix alone: a language has one, and it belongs
+  /// to the block that is still growing.
+  static func warm(_ text: String, as language: FilesLanguage) {
+    let cacheKey = "highlighted|\(language.rawValue)|\(workStableDigest(text))"
+    guard ADECodeRenderingCache.shared.highlightedString(for: cacheKey) == nil else { return }
+    ADECodeRenderingCache.shared.storeHighlightedString(highlightedSegment(text[...], as: language), for: cacheKey)
+  }
+
   private static func incrementallyHighlighted(
     _ text: String,
     as language: FilesLanguage

@@ -39,6 +39,10 @@ export type WorkToolsOpenBrowserTabResult = {
 const NO_DESKTOP_FOR_PAGE_MESSAGE =
   `No ${BRAND.NAME} desktop is open to show this page. Open ${BRAND.NAME} on a computer, or use the lane's Linux Desktop.`;
 
+/** The desktop is open on this machine and does not answer: a tap there would wait for nothing. */
+export const DESKTOP_NOT_ANSWERING_MESSAGE =
+  `${BRAND.NAME} on this computer isn't answering. Restart it there, then try again.`;
+
 const NOT_A_LANE_PAGE_MESSAGE = `${BRAND.NAME} only opens a lane's own dev servers from the phone`;
 
 /**
@@ -97,7 +101,8 @@ export async function openLaneDevServerInBrowser(input: {
   }
   // The page is already up in this lane: watch that tab rather than open a
   // second copy of the same server.
-  const state = await workTools.getLaneState({ laneId });
+  const state = await workTools.getLaneState({ laneId }, { askDesktopNow: true });
+  if (state.browserUnavailable === "error") throw new Error(DESKTOP_NOT_ANSWERING_MESSAGE);
   const existing = state.browser?.tabs.find((tab) => tab.url && parseLoopbackUrl(tab.url)?.port === port);
   if (existing) return { ok: true, tabId: existing.id, reused: true };
   let opened: unknown;

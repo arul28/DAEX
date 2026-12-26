@@ -33,6 +33,7 @@ import {
   type ScopeContext,
   type WhereScope,
 } from "./whereScope";
+import { isRecord } from "./guards";
 
 /** Account-scoped: the server list. */
 export const MCP_SERVERS_SETTING_KEY = "mcp.servers";
@@ -90,10 +91,6 @@ export type McpLaunchScope = ScopeContext;
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 /** Env variable and header names: what a shell and an HTTP header line accept. */
 const FIELD_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function boundedString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -336,6 +333,8 @@ export type McpOAuthToken = {
   clientSecret: string | null;
   tokenEndpoint: string;
   resource: string;
+  /** ISO time the person signed in; a renewal keeps it. Absent on an older sign-in. */
+  signedInAt?: string;
 };
 
 /** A stored sign-in, or null for anything that is not one. */
@@ -365,6 +364,7 @@ export function parseMcpOAuthToken(raw: string | null | undefined): McpOAuthToke
     clientSecret: text(value.clientSecret),
     tokenEndpoint,
     resource: text(value.resource) ?? url,
+    ...(text(value.signedInAt) ? { signedInAt: text(value.signedInAt)! } : {}),
   };
 }
 
@@ -377,6 +377,15 @@ export function mcpOAuthTokenState(
   if (!token || token.url !== server.url) return "none";
   if (token.expiresAt && Date.parse(token.expiresAt) <= now) return "expired";
   return "valid";
+}
+
+/** True when a stored OAuth sign-in for `server` has expired but carries a refresh token. */
+export function mcpOAuthTokenRenewable(
+  token: McpOAuthToken | null,
+  server: Pick<McpRegistryServer, "url">,
+  now: number = Date.now(),
+): boolean {
+  return Boolean(token?.refreshToken && mcpOAuthTokenState(token, server, now) === "expired");
 }
 
 /** Every vault key a server reads at launch, in the order its names are listed. */

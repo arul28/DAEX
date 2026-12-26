@@ -50,6 +50,11 @@ Cloudflare front refuses default library user agents (Python's urllib) with
    across every machine) or local `projectId` as `project`. If a machine has
    more than one checkout of the same `ap_…`, DAEX lists both local ids and
    paths so you can pick the right checkout.
+   With full access, set `clone: true` on a project tool to reuse or add a
+   missing GitHub or DAEX private project on one named computer. Set
+   `cloneDir` to a parent directory there, or use its default Projects folder.
+   The `daex` tool also accepts `--machine`, `--project`, `--clone` and
+   `--clone-dir` in its args. The result shows the target project path.
 3. A device there: `["devices","--text"]` through the `daex` tool with that
    `machine` lists them; device commands take `--lane <lane there>`.
    Passing `--machine <target>` inside `daex` args automatically routes through

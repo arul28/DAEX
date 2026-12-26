@@ -4,14 +4,15 @@
 // server and every viewer work unchanged: a loopback TCP socket carrying
 // 12-byte-header records (`apps/desktop/src/main/services/media/videoRecords.ts`):
 // u32 magic, u8 type, u8 flags, u16 reserved, u32 length, big-endian. Type 1 is
-// the config record (the bare codec string, e.g. `avc1.64002a`); type 2 is one
+// the config record (the bare codec string, e.g. `avc1.4d002a`); type 2 is one
 // Annex-B access unit, flag 1 on a keyframe. Parameter sets travel inline on
 // every keyframe, so a reader that attaches late decodes from its first
 // keyframe.
 //
-// Encoding is the Media Foundation H.264 encoder MFT (software, synchronous),
-// which every Windows 10/11 edition ships. Recordings go through the Media
-// Foundation sink writer to MP4.
+// Encoding prefers a low-latency Media Foundation hardware H.264 encoder MFT
+// when available, falling back automatically to the built-in software
+// CMSH264EncoderMFT (which every Windows 10/11 edition ships). Recordings go
+// through the Media Foundation sink writer to MP4.
 
 #pragma once
 
@@ -26,6 +27,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -44,8 +46,10 @@ inline int evenDown(int v) { return v & ~1; }
 
 class H264Encoder {
  public:
+  H264Encoder();
   ~H264Encoder();
   bool open(int width, int height, int fps, int bitrateKbps, std::string* error);
+  bool openSoftware(int width, int height, int fps, int bitrateKbps, std::string* error);
   void close();
   // Pre-capture frame admission when a bitrate cap is active. Always returns
   // true when uncapped or when a keyframe is forced/pending. `timestamp100ns`
@@ -54,21 +58,38 @@ class H264Encoder {
   // Encodes one NV12 frame. `onUnit(annexB, keyframe)` runs for each output.
   bool encode(const std::vector<uint8_t>& nv12, int64_t timestamp100ns,
               const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error);
+  // Idle suppression must keep pumping transforms that have delayed output.
+  bool canSkipUnchangedFrame() const;
   void forceKeyframe();
   // Sets a positive bitrate cap in kbps, or restores the uncapped default
   // bitrate when `bitrateKbps <= 0`.
   bool setBitrateKbps(int bitrateKbps);
   int capBitrateKbps() const;
+  bool isHardware() const;
+  std::string backendName() const;
   int width() const { return width_; }
   int height() const { return height_; }
 
  private:
-  bool drain(int64_t timestamp100ns, const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit,
-             std::string* error);
+  struct Session;
+  static std::unique_ptr<Session> configureMftSession(Microsoft::WRL::ComPtr<IMFTransform> mft,
+                                                      Microsoft::WRL::ComPtr<IMFActivate> activate,
+                                                      std::string backendName, bool isHardware, int encW, int encH,
+                                                      int fps, int bitrateKbps, std::string* error);
+  bool openInternal(int width, int height, int fps, int bitrateKbps, bool allowHardware, std::string* error);
+  std::unique_ptr<Session> openSessionLocked(int encW, int encH, int fps, int bitrateKbps, bool allowHardware,
+                                             std::string* error);
+  bool encodeWithSessionLocked(Session& session, const std::vector<uint8_t>& nv12, int64_t timestamp100ns,
+                               const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit,
+                               std::string* error);
+  bool emitOutputSampleLocked(Session& session, IMFSample* sample, int64_t timestamp100ns,
+                              const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit);
+  bool drainSyncLocked(Session& session, int64_t timestamp100ns,
+                       const std::function<void(const std::vector<uint8_t>&, bool)>& onUnit, std::string* error);
   void advancePacingLocked(int64_t timestamp100ns);
-  void accountEmittedBytesLocked(int64_t timestamp100ns, size_t bytes);
-  Microsoft::WRL::ComPtr<IMFTransform> mft_;
-  std::vector<uint8_t> sequenceHeader_;
+  void accountEmittedBytesLocked(int64_t timestamp100ns, size_t bytes, bool keyframe);
+  std::unique_ptr<Session> session_;
+  std::vector<uint8_t> outputUnit_;
   int width_ = 0;
   int height_ = 0;
   int fps_ = 30;
@@ -76,7 +97,9 @@ class H264Encoder {
   int capBitrateKbps_ = 0;
   int64_t encodedFrames_ = 0;
   bool halfSize_ = false;
+  bool hardwareDisabled_ = false;
   double pacingTokensBits_ = 0.0;
+  double keyframeDebtBits_ = 0.0;
   int64_t pacingLastTs100ns_ = -1;
   bool keyframeRequested_ = false;
   mutable std::mutex mutex_;

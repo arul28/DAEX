@@ -4,7 +4,7 @@ import SwiftUI
 // card's folders are: the computer each folder is on and the link a removal
 // is sent on. The sheet and the pure parts live in `HubRemoveProjects.swift`.
 
-extension HubScreen {
+extension HubRootView {
   /// The folders folded into a project's tile: the copies other computers
   /// show (the fleet merge's `projectLocations`), and for an account project
   /// its second folders (duplicate cards) with their own copies. The tile's
@@ -38,15 +38,10 @@ extension HubScreen {
     return folders
   }
 
-  /// The cards the list shows now, under the status filter: the projects,
-  /// then the local folders. Select mode ticks and acts on these only, never
-  /// on a card the filter hides.
-  var visibleSelectablePresentations: [HubProjectPresentation] {
-    filteredHubProjectPresentations + filteredLocalSections.flatMap(\.presentations)
-  }
-
+  /// The cards the list shows now, under the status filter. Select mode ticks
+  /// and acts on these only, never on a card the filter hides.
   var selectableIds: [String] {
-    visibleSelectablePresentations.map(\.project.id)
+    filteredHubProjectPresentations.map(\.project.id)
   }
 
   func toggleSelecting() {
@@ -69,16 +64,12 @@ extension HubScreen {
     selectedIds = all.isSubset(of: selectedIds) ? [] : all
   }
 
-  /// The header's count. With the account list, the account's count: a
-  /// project hidden on this phone still counts. Without it, what the
-  /// computers show, hidden folders included.
-  var hubListCount: Int {
-    if accountProjects.governsHub { return accountProjects.liveProjects.count }
-    return hubProjectPresentations.count + hiddenEntries.filter { $0.computerKey == nil }.count
-  }
+  /// The header's count: every project in the one list, the ones hidden on
+  /// this phone included.
+  var hubListCount: Int { hubProjectPresentations.count + hiddenEntries.count }
 
   var selectedPresentations: [HubProjectPresentation] {
-    visibleSelectablePresentations.filter { selectedIds.contains($0.project.id) }
+    filteredHubProjectPresentations.filter { selectedIds.contains($0.project.id) }
   }
 
   func removeSelected() {
@@ -137,28 +128,6 @@ extension HubScreen {
       ?? hubProjectPresentations.first { $0.project.id == cardId }?.project
       ?? MobileProjectSummary(id: cardId, displayName: "", laneCount: 0, isAvailable: false, isCached: false)
     return hubCardComputer(phoneKey: focused, project: project)
-  }
-
-  /// Match the first directory row for a device, as machine(forFleetKey:)
-  /// does. Address, site and name fallbacks have no account identity.
-  func hubComputerIndex(keys: Set<String>, directory: [AccountMachine]) -> [String: HubBuildComputer] {
-    var byDevice: [String: AccountMachine] = [:]
-    for machine in directory {
-      guard let id = machine.deviceId?.folding(options: .caseInsensitive, locale: nil),
-            byDevice[id] == nil else { continue }
-      byDevice[id] = machine
-    }
-    var index: [String: HubBuildComputer] = [:]
-    for key in keys {
-      let machine = HiddenMachineStore.identity(fromFleetKey: key).flatMap {
-        byDevice[$0.folding(options: .caseInsensitive, locale: nil)]
-      }
-      let name = machine?.displayName
-        ?? (key == syncService.focusedMachineKey ? syncService.focusedMachineDisplayName : machineFleet.machine(for: key)?.name)
-        ?? "Another computer"
-      index[key] = HubBuildComputer(accountKey: machine?.machineKey, name: name, reachable: syncService.startOnIsLive(key))
-    }
-    return index
   }
 
   /// The reachable computers that hold a card's folder: its owner first,
@@ -264,20 +233,6 @@ extension HubScreen {
       hasRepository: accountProject != nil || gitHubIdentityByCard[cardId] != nil,
       hideKeys: hideKeys
     )
-  }
-
-  /// The agent page's cards: the projects, the second folders of a project,
-  /// and the local folders, so every working chat shows there.
-  var hubOverviewPresentations: [HubProjectPresentation] {
-    hubProjectPresentations + shownDuplicateFolders + localSections.flatMap(\.presentations)
-  }
-
-  /// Whose hidden list loads: the account, else the machine. The account
-  /// list can show before Clerk restores the session, so its owner comes
-  /// first.
-  var hiddenListScope: String? {
-    if let userId = accountProjects.activeUserId ?? account.identity?.userId { return "account|\(userId)" }
-    return syncService.focusedMachineKey.map { "machine|\($0)" }
   }
 }
 

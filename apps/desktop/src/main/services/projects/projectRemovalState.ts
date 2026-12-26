@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type {
@@ -8,10 +7,11 @@ import type {
   ProjectCopyState,
 } from "../../../shared/projectRemoval";
 import { runGit, type GitRunResult } from "../git/git";
+import { GIT_PROJECT_ENV } from "../git/gitReadEnv";
 import { countChangedFilesOutsideAdeScaffold } from "../git/worktreeState";
 import { isPathInside, pathKey } from "../shared/pathCompare";
 import { listLaneWorktreeRoots } from "./projectDetailService";
-import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
+import { findIgnoredEnvFiles } from "../git/ignoredWorktreeFiles";
 
 /**
  * Reads what a delete of a project folder would lose, from git itself (never a
@@ -28,30 +28,12 @@ import { ADE_DIR_NAMES } from "../../../shared/adeDirNames";
 
 const CHECKOUT_CONCURRENCY = 4;
 const GIT_READ_TIMEOUT_MS = 15_000;
-const MAX_ENV_FILES = 20;
-/**
- * The ignored files people keep secrets in: `.env`, `.env.local`, `.envrc`,
- * keys and certificates, and credential or secret files.
- */
-const ENV_FILE = /(^|\/)(\.env(rc|\..+)?|[^/]+\.(pem|key|p12|pfx|jks|keystore)|id_(rsa|dsa|ecdsa|ed25519)|credentials(\.json)?|secrets?\.(json|ya?ml|toml))$/i;
-/** Entries one checkout's walk of its ignored folders reads, at most. */
-const MAX_IGNORED_WALK_ENTRIES = 5_000;
 /**
  * Changed and untracked paths whose size and time one checkout's fingerprint
  * reads, at most. Over it the fingerprint is unknown.
  */
 const MAX_FINGERPRINT_PATHS = 5_000;
 const FINGERPRINT_STAT_CONCURRENCY = 32;
-/**
- * Ignored folders the walk does not open: dependencies, build output and
- * caches, which are large and hold no secrets of the person. `.ade` holds the
- * lanes, which are checkouts of their own.
- */
-const SKIPPED_IGNORED_DIRS = new Set([
-  "node_modules", ".git", ...ADE_DIR_NAMES, "dist", "build", "out", "target", "vendor", "coverage",
-  ".next", ".nuxt", ".turbo", ".cache", ".parcel-cache", ".gradle", ".venv", "venv",
-  "__pycache__", ".pytest_cache", ".mypy_cache", "Pods", "DerivedData", "bower_components",
-]);
 
 async function folderState(rootPath: string): Promise<"present" | "missing"> {
   try {
@@ -181,7 +163,7 @@ async function readCheckout(args: {
   isMain: boolean;
 }): Promise<ProjectCopyCheckoutState> {
   const cwd = args.checkoutPath;
-  const opts = { cwd, timeoutMs: GIT_READ_TIMEOUT_MS };
+  const opts = { cwd, env: GIT_PROJECT_ENV, timeoutMs: GIT_READ_TIMEOUT_MS };
   const insideProject = args.isMain || isPathInside(cwd, args.projectRoot);
   const [branchRes, statusRes, unpushedRes, ignoredRes, hasSubmodules, headRes, workStatusRes] = await Promise.all([
     runGit(["rev-parse", "--abbrev-ref", "HEAD"], opts),
@@ -193,7 +175,7 @@ async function readCheckout(args: {
     // Only for folders a delete removes. `--directory` lists an ignored folder
     // (node_modules) as one line instead of every file in it.
     insideProject
-      ? runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], opts)
+      ? runGit(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], opts)
       : Promise.resolve(null),
     exists(path.join(cwd, ".gitmodules")),
     // For the fingerprint: every untracked file, not one line per folder.
@@ -202,7 +184,7 @@ async function readCheckout(args: {
   ]);
   const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() : "";
   const ignoredEnvFiles = ignoredRes && ignoredRes.exitCode === 0
-    ? await findIgnoredEnvFiles(cwd, ignoredRes.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))
+    ? await findIgnoredEnvFiles(cwd, ignoredRes.stdout.split("\0"))
     : [];
   // A repository with no commit yet has no HEAD: nothing to lose but its files.
   const noCommits = unpushedRes.exitCode !== 0 && /unknown revision|bad revision|ambiguous argument 'HEAD'/i.test(unpushedRes.stderr);
@@ -219,43 +201,6 @@ async function readCheckout(args: {
   };
 }
 
-/**
- * The secret-like files among the ignored paths of a checkout. `--directory`
- * lists an ignored folder as one line, so each ignored folder is walked for
- * the files in it (a `.env` in `config/`), except the dependency and build
- * folders. Links are not followed. The walk stops after
- * {@link MAX_IGNORED_WALK_ENTRIES} entries or {@link MAX_ENV_FILES} files.
- */
-async function findIgnoredEnvFiles(checkoutPath: string, ignoredLines: string[]): Promise<string[]> {
-  const found: string[] = [];
-  const folders: string[] = [];
-  for (const line of ignoredLines) {
-    if (line.endsWith("/")) folders.push(line.slice(0, -1));
-    else if (ENV_FILE.test(line)) found.push(line);
-  }
-  let budget = MAX_IGNORED_WALK_ENTRIES;
-  const queue = folders.filter((folder) => !SKIPPED_IGNORED_DIRS.has(path.posix.basename(folder)));
-  while (queue.length > 0 && budget > 0 && found.length < MAX_ENV_FILES) {
-    const folder = queue.shift()!;
-    let entries: Dirent[];
-    try {
-      entries = await fs.readdir(path.join(checkoutPath, ...folder.split("/")), { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (--budget < 0) break;
-      const relative = `${folder}/${entry.name}`;
-      if (entry.isDirectory()) {
-        if (!SKIPPED_IGNORED_DIRS.has(entry.name)) queue.push(relative);
-      } else if ((entry.isFile() || entry.isSymbolicLink()) && ENV_FILE.test(relative)) {
-        found.push(relative);
-      }
-    }
-  }
-  return found.slice(0, MAX_ENV_FILES);
-}
-
 /** A `.env` file people import to ADE secrets: not an example or a template. */
 const DOTENV_FILE = /(^|\/)\.env(\.[^/]+)?$/i;
 const DOTENV_EXAMPLE = /\.(example|sample|template|dist|defaults?)$/i;
@@ -270,12 +215,12 @@ export async function listIgnoredDotenvFiles(
   logger?: { warn: (event: string, meta?: Record<string, unknown>) => void },
 ): Promise<string[]> {
   try {
-    const ignored = await runGit(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory"], { cwd, timeoutMs: GIT_READ_TIMEOUT_MS });
+    const ignored = await runGit(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"], { cwd, env: GIT_PROJECT_ENV, timeoutMs: GIT_READ_TIMEOUT_MS });
     if (ignored.exitCode !== 0) {
       logger?.warn("projects.dotenv_list_failed", { reason: "git_exit", exitCode: ignored.exitCode });
       return [];
     }
-    const lines = ignored.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const lines = ignored.stdout.split("\0");
     // Git can list one path more than once; each file is named once.
     return [...new Set((await findIgnoredEnvFiles(cwd, lines))
       .filter((file) => DOTENV_FILE.test(file) && !DOTENV_EXAMPLE.test(file)))];

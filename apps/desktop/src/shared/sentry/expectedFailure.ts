@@ -19,6 +19,7 @@ import {
 } from "../codedError";
 import { CLOUD_COMPUTER_MOVING_CODE, CLOUD_COMPUTER_SLEEPING_CODE } from "../../../../account-directory/src/cloud/errorCodes";
 import { PRODUCT_NAME_PATTERN } from "../brandNames";
+import { isChatLaunchAlreadyStartedMessage } from "../chatLaunch";
 import { expectedErrorKind } from "../expectedError";
 import { REMOTE_SERVICE_PATTERN } from "../runtimeErrors";
 import { GITHUB_AUTOLINKS_NOT_ADMIN, GITHUB_AUTOLINKS_REFUSED, GITHUB_AUTOLINKS_SIGN_IN_LACKS_ADMIN } from "../githubAutolinks";
@@ -58,6 +59,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /is not sharing this project/,
   // The link to a paired machine dropping or lagging; the pool reconnects on its own.
   new RegExp(String.raw`${REMOTE_SERVICE_PATTERN} connection closed\b`),
+  new RegExp(String.raw`isn't connected to ${PRODUCT_NAME_PATTERN}'s relay\.`),
   /Runtime RPC channel fell behind the sync connection/,
   /^Sync WebSocket is not open\.$/,
   // streamEvents is a poll with its own 120 s answer; the 150 s IPC timer wins
@@ -76,7 +78,6 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /\bfatal: not a git repository\b/,
   /\bgit_untrusted_folder:/,
   /Refusing to register the user home directory or filesystem root/,
-  /This (chat|CLI session) already started\. Delete its lane|This lane is already set up\. Delete it/,
   // A screenshot or image attachment cleaned up while a chat still shows it.
   /\bPath does not exist: .+\.(png|jpe?g|gif|webp)$/i,
   // Answers to an agent driving a browser or a desktop: it fixes its call and retries.
@@ -86,7 +87,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /\bWINDOWS_DESKTOP_(SETUP_REQUIRED|HELD|LOCKED|NOT_CONSOLE_SESSION|WRONG_PASSWORD|CANCELLED|ELEVATED_WINDOW|WINDOW_ACTION_FAILED):/,
   /is not on this lane's display/,
   /already has an active writer/,
-  /^No matching element was found\.$/,
+  /^No matching element was found\b/,
   /Timed out waiting for the App Control condition after/,
   /\bAPP_CONTROL_RECORDING_NOT_RUNNING:/,
   /^Artifact file not found: /,
@@ -122,7 +123,13 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // A project whose folder or database moved or vanished; ADE tells the user where.
   /The project database is no longer available at its original location/,
   /\bproject_data_missing: /,
+  new RegExp(String.raw`${PRODUCT_NAME_PATTERN}'s data for this project is missing\b`),
+  /^The project folder .+ isn't there\. Plug its drive in or move it back;/,
   /\bProject folder not found: /,
+  /\bProject root is not a directory: /,
+  // Older hosts and Electron IPC can lose the typed stale-turn refusal.
+  /\bThis stalled Codex turn is no longer active\.$/,
+  /\bThis recovery turn does not belong to the active chat session\.$/,
   // A Mac with the Command Line Tools but no Xcode.
   SIMCTL_MISSING,
   // The machine itself is out of processes or disk.
@@ -178,6 +185,9 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   /^Nothing is accepting SSH connections at \S+\. /,
   // A peer (phone, web) holding a project id from another machine.
   new RegExp(String.raw`^This project is not on this ${PRODUCT_NAME_PATTERN} machine\b`),
+  // Web client: a deleted/pruned machine tab or a host that hasn't sent its lanes yet (ADE-WEB-J/1N/1Q).
+  /^That machine is no longer saved in this browser\.$/,
+  /^This machine didn't send this project's lanes\. Reconnect, or open the project again\.$/,
   // The ADE Cloud tab refusing an action that needs a lane's computer
   // (`ADE_CLOUD_NEEDS_LANE_SENTENCE`). Preload marks it "user", but the mark
   // does not survive contextBridge, so the window's report reads only the
@@ -243,6 +253,7 @@ export const EXPECTED_OUTCOME_PATTERNS: readonly RegExp[] = [
   // cover desktop IPC / older brains across RPC.
   new RegExp(String.raw`^Refusing to access ${PRODUCT_NAME_PATTERN} runtime paths$`),
   /(?:^|\bbots\.call(?: failed)?(?: \(code -?\d+\))?: )(?:no_session: )?This (?:scout|bot) has no chat yet\. Open it once to start one\.(?: Details: .*"code"\s*:\s*"no_session".*)?$/,
+  /(?:^|\b(?:bots|personalChats)\.call(?: failed)?(?: \(code -?\d+\))?: )(?:not_found: )?That picture is no longer on this computer\.(?: Details: .*"code"\s*:\s*"not_found".*)?$/,
 ];
 
 /**
@@ -341,7 +352,10 @@ function failureText(error: unknown): string {
 }
 
 export function isExpectedOutcomeText(text: string): boolean {
-  return Boolean(text) && EXPECTED_OUTCOME_PATTERNS.some((pattern) => pattern.test(text));
+  return Boolean(text) && (
+    isChatLaunchAlreadyStartedMessage(text)
+    || EXPECTED_OUTCOME_PATTERNS.some((pattern) => pattern.test(text))
+  );
 }
 
 /**
@@ -385,6 +399,19 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   // Lane sharing asked of a machine with no brain, or a brain without sync;
   // the Lanes screen shows the reason (`laneShareModel.ts`).
   "lane_share_no_runtime",
+  // DAEX Free Models account-server 4xx refusals: country eligibility,
+  // consent, unlock, viewer freshness, daily/minute limits, or model checks.
+  "free_models_country",
+  "free_models_locked",
+  "free_models_consent",
+  "free_models_not_watched",
+  "free_models_no_cards",
+  "free_models_no_ads",
+  "free_models_connect_github",
+  "free_models_limit",
+  "free_models_off",
+  "free_models_too_large",
+  "free_models_unknown_model",
 ]);
 
 /**

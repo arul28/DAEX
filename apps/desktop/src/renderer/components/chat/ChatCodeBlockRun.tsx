@@ -378,7 +378,7 @@ async function sendRunOutput(key: string): Promise<void> {
         output: resolvedOutput,
       });
       const clientSendId = newClientSendId();
-      await withChatPin(run.pin, (chatPin) => chatApi.send({ sessionId: run.sessionId, text, clientSendId }, chatPin));
+      await withChatPin(run.pin, (chatPin) => chatApi.send({ sessionId: run.sessionId, text, clientSendId, sentByUser: true }, chatPin));
       noteCloudAdsSentInChat(run.pin, run.sessionId, clientSendId);
       return resolvedOutput;
     });

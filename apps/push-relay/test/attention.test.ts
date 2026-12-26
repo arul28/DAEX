@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,24 +25,8 @@ import {
   type PushRelayEnv,
 } from "../src/relay";
 import { liveActivityTestInternals } from "../src/liveActivity";
-
-type NativeStatement = {
-  all: (...values: unknown[]) => Array<Record<string, unknown>>;
-  get: (...values: unknown[]) => Record<string, unknown> | undefined;
-  run: (...values: unknown[]) => unknown;
-};
-
-type NativeDatabase = {
-  close: () => void;
-  exec: (sql: string) => void;
-  prepare: (sql: string) => NativeStatement;
-};
-
-const require = createRequire(import.meta.url);
-
-const { DatabaseSync } = require("node:sqlite") as {
-  DatabaseSync: new (path: string) => NativeDatabase;
-};
+import { d1Over, openDbFile } from "../../worker-common/test/sqliteD1";
+import { openMigratedDb } from "./sqliteD1";
 
 describe("account authentication configuration", () => {
   const DB = {} as D1Database;
@@ -167,137 +150,43 @@ describe("account authentication configuration", () => {
   });
 });
 
-class SqliteD1Statement {
-  private values: unknown[] = [];
-
-  constructor(
-    private readonly database: NativeDatabase,
-    private readonly sql: string,
-  ) {}
-
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
-  }
-
-  async first<T>(): Promise<T | null> {
-    return (this.database.prepare(this.sql).get(...this.values) ?? null) as T | null;
-  }
-
-  async all<T>(): Promise<{ results: T[] }> {
-    return {
-      results: this.database.prepare(this.sql).all(...this.values) as T[],
-    };
-  }
-
-  async run(): Promise<{ success: boolean; meta: { changes: number } }> {
-    if (/\breturning\b/i.test(this.sql)) {
-      const rows = this.runSync();
-      return { success: true, meta: { changes: rows.length } };
-    }
-    // Real D1 reports affected rows in `meta.changes`; callers branch on it.
-    const result = this.database.prepare(this.sql).run(...this.values) as { changes?: number | bigint };
-    return { success: true, meta: { changes: Number(result.changes ?? 0) } };
-  }
-
-  isReadOnly(): boolean {
-    return /^\s*(select|with|pragma|explain)\b/i.test(this.sql);
-  }
-
-  runSync(): Array<Record<string, unknown>> {
-    if (this.isReadOnly() || /\breturning\b/i.test(this.sql)) {
-      return this.database.prepare(this.sql).all(...this.values);
-    }
-    this.database.prepare(this.sql).run(...this.values);
-    return [];
-  }
-}
-
+/**
+ * The relay's D1 on the real schema. `path` puts it on disk, and `migrate: false`
+ * opens another connection to a file that one already migrated.
+ */
 class SqliteD1Database {
-  readonly native: NativeDatabase;
-  private nextBatchFailureIndex: number | null = null;
-  private nextBatchObservation:
-    | { index: number; observe: () => Promise<void> }
-    | null = null;
+  private readonly data: ReturnType<typeof d1Over>;
 
-  constructor(path = ":memory:", migrate = true) {
-    this.native = new DatabaseSync(path);
-    if (migrate) {
-      for (const migration of [
-        "../migrations/0001_push_registrations.sql",
-        "../migrations/0002_rate_and_budget.sql",
-        "../migrations/0003_account_attention.sql",
-        "../migrations/0004_device_registration_generation.sql",
-        "../migrations/0005_activity_feed.sql",
-        "../migrations/0006_machine_revocation.sql",
-        "../migrations/0007_revoked_machine_key_index.sql",
-        "../migrations/0008_account_settings.sql",
-        "../migrations/0009_account_vault.sql",
-        "../migrations/0010_heartbeat_write_costs.sql",
-        "../migrations/0011_live_activity_token_retention.sql",
-        "../migrations/0012_attention_device_key.sql",
-        "../migrations/0013_passwords.sql",
-        "../migrations/0014_retention_prune_indexes.sql",
-        "../migrations/0015_machine_sign_out.sql",
-        "../migrations/0016_vault_where.sql",
-        "../migrations/0017_attention_perf_indexes.sql",
-        "../migrations/0018_machine_restore_timestamps.sql",
-      ]) {
-        this.native.exec(readFileSync(new URL(migration, import.meta.url), "utf8"));
-      }
-      this.native.exec(
-        readFileSync(
-          new URL("../schema/attention_triggers.sql", import.meta.url),
-          "utf8",
-        ),
-      );
-    }
+  constructor(path?: string, migrate = true) {
+    this.data = d1Over(path && !migrate ? openDbFile(path) : openMigratedDb(path));
   }
 
-  prepare(sql: string): SqliteD1Statement {
-    return new SqliteD1Statement(this.native, sql);
+  get native() {
+    return this.data.native;
   }
 
-  async batch(
-    statements: SqliteD1Statement[],
-  ): Promise<Array<{ success: boolean; results: Array<Record<string, unknown>> }>> {
-    const readOnly = statements.every((statement) => statement.isReadOnly());
-    this.native.exec(readOnly ? "begin deferred" : "begin immediate");
-    try {
-      const results: Array<{
-        success: boolean;
-        results: Array<Record<string, unknown>>;
-      }> = [];
-      for (const [index, statement] of statements.entries()) {
-        if (index === this.nextBatchFailureIndex) {
-          throw new Error(`injected batch failure at statement ${index}`);
-        }
-        results.push({ success: true, results: statement.runSync() });
-        if (index === this.nextBatchObservation?.index) {
-          await this.nextBatchObservation.observe();
-        }
-      }
-      this.native.exec("commit");
-      return results;
-    } catch (error) {
-      this.native.exec("rollback");
-      throw error;
-    } finally {
-      this.nextBatchFailureIndex = null;
-      this.nextBatchObservation = null;
-    }
+  prepare(sql: string) {
+    return this.data.DB.prepare(sql);
+  }
+
+  batch(statements: D1PreparedStatement[]) {
+    return this.data.DB.batch(statements);
   }
 
   failNextBatchAt(index: number): void {
-    this.nextBatchFailureIndex = index;
+    this.data.failNextBatchAt(index);
   }
 
   observeNextBatchAfter(index: number, observe: () => Promise<void>): void {
-    this.nextBatchObservation = { index, observe };
+    this.data.observeNextBatchAfter(index, observe);
+  }
+
+  beforeFirst(match: RegExp, times: number, act: () => void | Promise<void>): void {
+    this.data.beforeFirst(match, times, act);
   }
 
   close(): void {
-    this.native.close();
+    this.data.native.close();
   }
 }
 
@@ -3594,6 +3483,43 @@ describe("account Attention contract", () => {
     }
   });
 
+  it("gives live items at once, and skips no tombstone, however many came before", async () => {
+    const database = new SqliteD1Database();
+    const item = attentionTestInternals.parseAttentionItem(validAgentItem(), MACHINE_KEY);
+    if (!item) throw new Error("setup precondition: the Attention item must parse");
+    const deleted = 600;
+    try {
+      database.native.prepare("insert into attention_revisions (user_id, revision, updated_at) values (?, ?, ?)")
+        .run("account-a", deleted, "2026-07-28T07:00:00.000Z");
+      const bury = database.native.prepare(`
+        insert into attention_tombstones(user_id, item_id, source_revision, account_revision, deleted_at)
+        values (?, ?, 1, ?, '2026-07-28T07:00:00.000Z')
+      `);
+      for (let revision = 1; revision <= deleted; revision += 1) bury.run("account-a", `gone-${revision}`, revision);
+      const head = await attentionTestInternals.commitAttentionMachineChanges(makeAttentionEnv(database), {
+        userId: "account-a",
+        machineKey: MACHINE_KEY,
+        items: [item],
+        tombstones: [],
+        sealCapacityTombstones: false,
+        now: "2026-07-28T08:00:00.000Z",
+      });
+
+      const read = async (since: number) => await (
+        await accountRoute(database, "account-a", "GET", `/attention/account/snapshot?since=${since}&streamId=account-a`)
+      ).json() as { revision: number; items: Array<{ id: string }>; tombstones: Array<{ id: string }> };
+      const first = await read(0);
+      const second = await read(first.revision);
+      expect(first.items.map((entry) => entry.id)).toEqual([item.id]);
+      expect(second.revision).toBe(head);
+      // An iPhone with saved items also reads from 0, so it needs the oldest one too.
+      expect([...first.tombstones, ...second.tombstones].map((entry) => entry.id))
+        .toEqual(Array.from({ length: deleted }, (_unused, index) => `gone-${index + 1}`));
+    } finally {
+      database.close();
+    }
+  });
+
   it("revives capacity-displaced items but seals confirmed removals", async () => {
     const database = new SqliteD1Database();
     const env = makeAttentionEnv(database);
@@ -5140,6 +5066,66 @@ describe("account Attention contract", () => {
     }
   });
 
+  it("lets only the phone's own token take it off a machine that is off, and keeps every other route", async () => {
+    const database = new SqliteD1Database();
+    const kept = "b".repeat(32);
+    try {
+      for (const machineKey of [MACHINE_KEY, kept]) {
+        claimMachineForAccount(database, null, machineKey);
+        seedLegacyMachineDelivery(database, { deviceId: "phone-1", machineKey });
+      }
+      database.native.prepare(`
+        insert into device_registrations(
+          machine_key, device_id, apns_token, bundle_id, aps_environment, registered_at, updated_at
+        ) values (?, 'phone-2', ?, 'com.ade.ios', 'sandbox', ?, ?)
+      `).run(MACHINE_KEY, "12".repeat(32), "2026-07-28T08:00:00.000Z", "2026-07-28T08:00:00.000Z");
+      const env = makeLegacyRelayEnv(database, { APNS_KEY: await generateTestP8() });
+      const leave = (apnsToken: string) => handleRequest(
+        new Request(`https://push.example/machines/${MACHINE_KEY}/leave`, {
+          method: "POST",
+          body: JSON.stringify({ apnsToken }),
+        }),
+        env,
+      );
+      const routes = () => rows(database, `
+        select machine_key, device_id from device_registrations order by machine_key, device_id
+      `);
+      const everyRoute = [
+        { machine_key: MACHINE_KEY, device_id: "phone-1" },
+        { machine_key: MACHINE_KEY, device_id: "phone-2" },
+        { machine_key: kept, device_id: "phone-1" },
+      ];
+
+      // A caller without the phone's token changes nothing and learns nothing.
+      const guess = await leave("99".repeat(32));
+      expect(guess.status).toBe(200);
+      expect(await guess.json()).toEqual({ ok: true });
+      expect((await leave("not a token")).status).toBe(400);
+      expect(routes()).toEqual(everyRoute);
+
+      expect(await (await leave("ab".repeat(32))).json()).toEqual({ ok: true });
+      expect(routes()).toEqual(everyRoute.slice(1));
+      expect(rows(database, "select machine_key from live_activity_tokens")).toEqual([{ machine_key: kept }]);
+
+      // The machine never heard. It still names the phone, and gets one answer
+      // for each phone it named, so the phone after it does not look failed.
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 200 })));
+      const published = await legacyRelayRequest(env, "POST", `/machines/${MACHINE_KEY}/publish`, {
+        notifications: ["phone-1", "phone-2"].map((deviceId) => ({ title: "Done", deviceIds: [deviceId] })),
+      });
+      expect(await published.json()).toMatchObject({
+        delivered: 1,
+        failed: 0,
+        outcomes: [
+          { deviceId: "phone-1", delivered: false, suppressed: true, skipped: "not_registered" },
+          { deviceId: "phone-2", delivered: true },
+        ],
+      });
+    } finally {
+      database.close();
+    }
+  });
+
   it("imports legacy routes once without reclaiming a phone that changed accounts", async () => {
     const database = new SqliteD1Database();
     const env = makeAttentionEnv(database);
@@ -6231,19 +6217,8 @@ describe("account Attention contract", () => {
           await rename(call);
           // The move lands between the rename's read of the document and its
           // write, so the write misses, reads again, and tries once more.
-          const prepare = database.prepare.bind(database);
-          let moved = false;
-          database.prepare = (sql: string) => {
-            const statement = prepare(sql);
-            if (moved || !/^\s*update attention_preferences/i.test(sql)) return statement;
-            moved = true;
-            const first = statement.first.bind(statement);
-            statement.first = async <T,>() => {
-              await ok(accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 }));
-              return first<T>();
-            };
-            return statement;
-          };
+          database.beforeFirst(/^\s*update attention_preferences/i, 1, () =>
+            ok(accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 })));
           return call("PATCH", NAME, { customName: "Late name" });
         },
         status: 404,
@@ -6256,20 +6231,10 @@ describe("account Attention contract", () => {
           await rename(call);
           // The move's prune reads account A's document only after the phone
           // registered there again and got a new name, then tries to write.
-          const prepare = database.prepare.bind(database);
-          let returned = false;
-          database.prepare = (sql: string) => {
-            const statement = prepare(sql);
-            if (returned || !/^select payload_json, updated_at from attention_preferences/i.test(sql.trim())) return statement;
-            returned = true;
-            const first = statement.first.bind(statement);
-            statement.first = async <T,>() => {
-              await ok(call("PUT", PHONE, { ...registration, ownershipEpoch: 3 }));
-              await ok(call("PATCH", NAME, { customName: "Back home" }));
-              return first<T>();
-            };
-            return statement;
-          };
+          database.beforeFirst(/^\s*select payload_json, updated_at from attention_preferences/i, 1, async () => {
+            await ok(call("PUT", PHONE, { ...registration, ownershipEpoch: 3 }));
+            await ok(call("PATCH", NAME, { customName: "Back home" }));
+          });
           return accountRoute(database, "account-b", "PUT", PHONE, { ...registration, ownershipEpoch: 2 });
         },
         status: 200,

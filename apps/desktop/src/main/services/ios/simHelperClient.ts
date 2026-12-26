@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pathKey } from "../shared/pathCompare";
 import { signalProcessGroup, isRecord } from "../shared/utils";
 import {
   formatNativeHelperSearch,
@@ -77,12 +78,27 @@ export type SimHelperClient = SimHelperTransport & {
    * finger down for seconds: iOS read a long press, and a slow drag a tap.
    */
   sendGesture<T>(gesture: (send: SimHelperTransport["send"]) => Promise<T>): Promise<T>;
+  /**
+   * Write one command and forget it: no request id, no reply, no timeout, and
+   * no wait for a gesture in flight. For live input, where the next message
+   * replaces a lost one. False when no helper is there to read it; it never
+   * starts one.
+   */
+  post(payload: Record<string, unknown>): boolean;
   /** True once the child has spawned and announced `ready`. */
   isReady(): boolean;
+  /**
+   * Start the helper when needed and wait for its `ready` line, which carries
+   * the capabilities. Before that line `hasCapability` answers false for
+   * everything. Resolves false when no helper can start, or after `timeoutMs`.
+   */
+  waitUntilReady(timeoutMs?: number): Promise<boolean>;
   /** The running helper's pid, or null. */
   pid(): number | null;
   /** The protocol version the running helper announced, or null. */
   protocolVersion(): number | null;
+  /** Optional capability check from the helper's `ready` payload (e.g. `multiTap`, `clearType`). */
+  hasCapability?(name: string): boolean;
   /** The protocol of a helper this client refused (see `simHelperProtocolMessage`), or null. */
   refusedProtocol(): number | null;
   /** Whether a binary exists at `binaryPath` right now. */
@@ -110,6 +126,8 @@ const MAX_RESTART_ATTEMPTS = 3;
 const DEFAULT_RESTART_DELAY_MS = 500;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const GRACEFUL_SHUTDOWN_MS = 500;
+/** A helper that has not said `ready` by now is treated as one with no capabilities. */
+const DEFAULT_READY_TIMEOUT_MS = 8_000;
 /** How long a helper must stay up before its restart budget is forgiven. */
 const STABLE_AFTER_MS = 30_000;
 
@@ -295,6 +313,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
   let ready = false;
   let helperPid: number | null = null;
   let helperProtocol: number | null = null;
+  let helperCapabilities = new Set<string>();
   let stdoutBuffer = "";
   let stderrTail = "";
   let restartAttempts = 0;
@@ -302,6 +321,11 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
   let stableTimer: NodeJS.Timeout | null = null;
   let disposed = false;
   let nextRequestId = 1;
+  /** Callers of `waitUntilReady`, answered by the `ready` line or by a helper that cannot start. */
+  const readyWaiters = new Set<(isReady: boolean) => void>();
+  const settleReadyWaiters = (isReady: boolean): void => {
+    for (const settle of [...readyWaiters]) settle(isReady);
+  };
   /**
    * The protocol a refused helper announced, and the binary it came from. A
    * helper that speaks another protocol is stopped at its `ready` line and not
@@ -354,8 +378,15 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       }
       ready = true;
       helperProtocol = announced;
+      helperCapabilities = new Set(
+        Array.isArray(parsed.capabilities)
+          ? parsed.capabilities.filter((entry): entry is string => typeof entry === "string")
+          : [],
+      );
       helperPid = typeof parsed.pid === "number" ? parsed.pid : child?.pid ?? null;
       options.logger.info("sim_helper.ready", { pid: helperPid, protocol: helperProtocol });
+      // After the capabilities are read: a waiter asks for them next.
+      settleReadyWaiters(true);
       emit({ type, ...parsed });
       return;
     }
@@ -396,11 +427,13 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     ready = false;
     helperPid = null;
     helperProtocol = null;
+    helperCapabilities.clear();
     if (stableTimer) {
       clearTimeout(stableTimer);
       stableTimer = null;
     }
     failPending(new SimHelperError(APPLE_HELPER_UNAVAILABLE_CODE, message));
+    settleReadyWaiters(false);
     if (active) stopChild(active);
   };
 
@@ -529,6 +562,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       ready = false;
       helperPid = null;
       helperProtocol = null;
+      helperCapabilities.clear();
       if (stableTimer) {
         clearTimeout(stableTimer);
         stableTimer = null;
@@ -624,6 +658,39 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     });
   };
 
+  const post = (payload: Record<string, unknown>): boolean => {
+    const stdin = child?.stdin;
+    if (disposed || !stdin?.writable) return false;
+    try {
+      stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch (error) {
+      options.logger.debug("sim_helper.post_failed", { error: error instanceof Error ? error.message : String(error) });
+      return false;
+    }
+  };
+
+  const waitUntilReady = (timeoutMs = DEFAULT_READY_TIMEOUT_MS): Promise<boolean> => {
+    if (ready) return Promise.resolve(true);
+    if (disposed || platform !== "darwin") return Promise.resolve(false);
+    ensureStarted();
+    // No child: the binary is missing or refused, so no `ready` line can come.
+    if (!child) return Promise.resolve(false);
+    return new Promise<boolean>((resolve) => {
+      const settle = (isReady: boolean): void => {
+        clearTimeout(timer);
+        readyWaiters.delete(settle);
+        resolve(isReady);
+      };
+      const timer = setTimeout(() => {
+        options.logger.warn?.("sim_helper.ready_timeout", { timeoutMs });
+        settle(false);
+      }, timeoutMs);
+      timer.unref?.();
+      readyWaiters.add(settle);
+    });
+  };
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
@@ -641,6 +708,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     child = null;
     ready = false;
     failPending(new SimHelperError(APPLE_HELPER_UNAVAILABLE_CODE, "The simulator helper client has been disposed."));
+    settleReadyWaiters(false);
     if (!active) return;
     stopChild(active);
   };
@@ -666,6 +734,7 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
     },
     send,
     sendGesture,
+    post,
     onEvent(listener) {
       listeners.add(listener);
       return () => {
@@ -673,10 +742,114 @@ export function createSimHelperClient(options: SimHelperClientOptions): SimHelpe
       };
     },
     isReady: () => ready,
+    waitUntilReady,
     pid: () => helperPid,
     protocolVersion: () => helperProtocol,
+    hasCapability: (name: string) => helperCapabilities.has(name),
     refusedProtocol: () => incompatibleProtocol,
     exists: () => fileIsUsable(options.binaryPath),
     dispose,
+  };
+}
+
+export type SharedSimHelperClientLease = {
+  client: SimHelperClient;
+  /** Release this caller's claim; disposes the shared helper only when the last holder releases. */
+  release: () => void;
+  /** Current number of active leases sharing this helper instance (1 when unshared/isolated). */
+  holderCount: () => number;
+};
+
+type SharedSimHelperEntry = {
+  key: string;
+  client: SimHelperClient;
+  refCount: number;
+};
+
+const sharedSimHelperClients = new Map<string, SharedSimHelperEntry>();
+let sharedSimHelperFactory: (options: SimHelperClientOptions) => SimHelperClient = createSimHelperClient;
+
+export function sharedSimHelperPoolKey(options: Pick<SimHelperClientOptions, "binaryPath" | "platform">): string {
+  const platform = options.platform ?? process.platform;
+  const raw = options.binaryPath.trim();
+  const normalized = raw ? pathKey(path.resolve(raw), platform) : "";
+  return `${platform}:${normalized}`;
+}
+
+/**
+ * Acquire a refcounted process-wide `SimHelperClient` keyed by normalized
+ * `binaryPath` (and platform). ONE `ade-sim-helper` process drives every
+ * simulator on this Mac across all open projects; callers attach their own
+ * `onEvent` listeners, unsubscribe them on dispose, and call `release()`
+ * (calling `lease.client.dispose()` also delegates to `release()` so no single
+ * caller can poison the shared pool for other holders).
+ *
+ * When `options.spawnHelper` is injected (tests), returns an isolated unpooled
+ * lease so tests remain completely independent.
+ */
+export function acquireSharedSimHelperClient(options: SimHelperClientOptions): SharedSimHelperClientLease {
+  if (options.spawnHelper) {
+    const isolated = createSimHelperClient(options);
+    let released = false;
+    return {
+      client: isolated,
+      release: () => {
+        released = true;
+        isolated.dispose();
+      },
+      holderCount: () => (released ? 0 : 1),
+    };
+  }
+  const key = sharedSimHelperPoolKey(options);
+  let entry = sharedSimHelperClients.get(key);
+  if (entry) {
+    entry.refCount += 1;
+  } else {
+    entry = {
+      key,
+      client: sharedSimHelperFactory(options),
+      refCount: 1,
+    };
+    sharedSimHelperClients.set(key, entry);
+  }
+  const acquired = entry;
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    if (sharedSimHelperClients.get(acquired.key) !== acquired) return;
+    acquired.refCount -= 1;
+    if (acquired.refCount <= 0) {
+      sharedSimHelperClients.delete(acquired.key);
+      acquired.client.dispose();
+    }
+  };
+  return {
+    client: {
+      ...acquired.client,
+      dispose: release,
+    },
+    release,
+    holderCount: () => (released || sharedSimHelperClients.get(acquired.key) !== acquired ? 0 : acquired.refCount),
+  };
+}
+
+/** Dispose and clear every pooled `SimHelperClient` (tests only). */
+export function __testResetSharedSimHelperClients(): void {
+  for (const entry of sharedSimHelperClients.values()) {
+    entry.client.dispose();
+  }
+  sharedSimHelperClients.clear();
+}
+
+/** Swap the factory used by `acquireSharedSimHelperClient` (tests only). */
+export function __testSetSharedSimHelperFactory(
+  factory: (options: SimHelperClientOptions) => SimHelperClient,
+): () => void {
+  const previous = sharedSimHelperFactory;
+  sharedSimHelperFactory = factory;
+  return () => {
+    sharedSimHelperFactory = previous;
+    __testResetSharedSimHelperClients();
   };
 }

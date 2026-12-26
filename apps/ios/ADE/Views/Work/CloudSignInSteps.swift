@@ -40,6 +40,7 @@ func cloudSignInTimeLine(expiresAt: Double?, now: Date = Date()) -> String? {
 /// waits on (`CloudLaunchSignIn`). The same step on every client. A code or
 /// a link is never logged or kept: the field clears once the code is sent.
 struct CloudSignInStepDetail: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let signIn: CloudLaunchSignIn
   let instanceId: String?
   /// The launch this step belongs to: it enables "Start with … instead".
@@ -53,6 +54,7 @@ struct CloudSignInStepDetail: View {
     case idle
     case checking
     case refused(String)
+    case unavailable(String)
     case accepted
     case sent
   }
@@ -84,6 +86,15 @@ struct CloudSignInStepDetail: View {
     _consentOpen = State(initialValue: consentOpen)
   }
 
+  // Fixed instructions from the account service. Other reasons may include
+  // a provider's raw output, including a previous or reformatted code.
+  private static let restartMessages: Set<String> = [
+    "The sign-in page changed. Open it again.",
+    "The code expired. Open the page again and type the new code.",
+    "That code didn't work. Open sign-in again and paste the new code.",
+    CloudSignInCodeOutcome.refusalFallback
+  ]
+
   private var isKey: Bool { signIn.kind == "api_key" }
   private var needsInput: Bool { isKey || signIn.kind == "url_paste" || signIn.needsPastedCode }
   private var busy: Bool { codeState == .checking }
@@ -97,11 +108,11 @@ struct CloudSignInStepDetail: View {
           line(lead)
           if signIn.kind == "device", let code = signIn.userCode {
             HStack(spacing: 8) {
-              Text(code)
+              Text(streamerMode ? StreamerMode.hidden : code)
                 .font(.system(size: 17, weight: .semibold, design: .monospaced))
                 .foregroundStyle(ADEColor.textPrimary)
-                .textSelection(.enabled)
-                .accessibilityLabel("Sign-in code \(code)")
+                .streamerSelection(streamerMode, value: code, label: "Copy code")
+                .accessibilityLabel(streamerMode ? "Code hidden" : "Sign-in code \(code)")
               Button {
                 UIPasteboard.general.string = code
               } label: {
@@ -115,7 +126,11 @@ struct CloudSignInStepDetail: View {
         // url_paste and device: set only for a change of the link or the
         // code, or a start error. api_key: the instruction.
         if let reason = signIn.reason {
-          line(reason)
+          if streamerMode && (!isKey || signIn.userCode != nil) && !Self.restartMessages.contains(reason) {
+            line("Streamer mode hides the sign-in message.")
+          } else {
+            line(reason)
+          }
         }
         if let time = cloudSignInTimeLine(expiresAt: signIn.expiresAt) {
           line(time, muted: true)
@@ -148,7 +163,7 @@ struct CloudSignInStepDetail: View {
           codeLine
         }
         if let error {
-          line(error, tone: ADEColor.danger)
+          line(streamerMode ? "Sign-in failed. Check your details and try again." : error, tone: ADEColor.danger)
         }
         waysOut
       }
@@ -185,8 +200,11 @@ struct CloudSignInStepDetail: View {
         ProgressView().controlSize(.mini)
         line(isKey ? "Saving the key…" : "Checking the code…")
       }
+    case .unavailable(let instruction):
+      line(instruction, tone: ADEColor.danger)
     case .refused(let reason):
-      line(reason, tone: ADEColor.danger)
+      let hide = streamerMode && !Self.restartMessages.contains(reason)
+      line(hide ? "Check the code and try again." : reason, tone: ADEColor.danger)
     case .accepted:
       line("Code accepted. Starting the chat…")
     case .sent:
@@ -266,23 +284,20 @@ struct CloudSignInStepDetail: View {
     fieldFocused = false
     Task {
       guard let client = await syncService.cloudServerClient() else {
-        codeState = .idle
-        error = "Sign in to \(Brand.name) again, then try again."
+        codeState = .unavailable("Sign in to \(Brand.name) again, then try again.")
         return
       }
       do {
         if isKey {
           guard let signInId = signIn.signInId else {
-            codeState = .idle
-            error = "\(Brand.cloudName) didn't say which key to save."
+            codeState = .unavailable("\(Brand.cloudName) didn't say which key to save.")
             return
           }
           _ = try await client.saveAccountSignIn(signInId, key: text)
           codeState = .sent
         } else {
           guard let instanceId, let jobId = signIn.jobId else {
-            codeState = .idle
-            error = "The computer isn't ready for the code yet. Try again in a moment."
+            codeState = .unavailable("The computer isn't ready for the code yet. Try again in a moment.")
             return
           }
           switch try await client.sendSignInCode(instanceId: instanceId, jobId: jobId, code: text) {

@@ -18,6 +18,7 @@ import {
   resetRemoteTunnelOrigins,
 } from "./remoteTunnelOrigins";
 import { configureBuiltInBrowserAuthentication } from "./builtInBrowserAuthentication";
+import { startBrowserLocalPreview } from "./builtInBrowserLocalPreview";
 import { isAllowedNavigationUrl, normalizeBrowserUrl } from "./builtInBrowserNavigation";
 import {
   createBuiltInBrowserPermissionController,
@@ -296,6 +297,31 @@ describe("built-in browser navigation policy", () => {
     expect(isAllowedNavigationUrl("about:blank")).toBe(true);
     expect(isAllowedNavigationUrl("file:///tmp/test.html")).toBe(false);
     expect(isAllowedNavigationUrl("about:config")).toBe(false);
+  });
+
+  it("serves only preview assets inside the worktree and revokes the URL on close", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "browser-preview-"));
+    tempDirs.push(dir);
+    const root = path.join(dir, "project");
+    fs.mkdirSync(root);
+    const entry = path.join(root, "my page.html");
+    fs.writeFileSync(entry, "<title>preview</title>");
+    fs.writeFileSync(path.join(root, "style.css"), "body {}");
+    fs.writeFileSync(path.join(dir, "private.html"), "private");
+    fs.symlinkSync(dir, path.join(root, "outside"), "junction");
+    await expect(startBrowserLocalPreview(root, path.join(root, "outside", "private.html"))).rejects.toThrow();
+    const preview = await startBrowserLocalPreview(root, entry);
+    try {
+      expect(new URL(preview.url).hostname).toBe("127.0.0.1");
+      expect(await (await fetch(preview.url)).text()).toBe("<title>preview</title>");
+      expect(await (await fetch(new URL("style.css", preview.url))).text()).toBe("body {}");
+      for (const relative of [".", "/style.css", "..%2fprivate.html", "outside/private.html"]) {
+        expect((await fetch(new URL(relative, preview.url))).status).toBe(404);
+      }
+    } finally {
+      preview.close();
+    }
+    await expect(fetch(preview.url)).rejects.toThrow();
   });
 
   it("rejects unsupported normalized protocols", () => {
@@ -773,7 +799,8 @@ describe("built-in browser permissions", () => {
     }]);
     expect(controller.hasAllowedDecisionForOrigin("https://example.com/account")).toBe(true);
     expect(controller.hasAllowedDecisionForOrigin("https://other.example.com")).toBe(false);
-    expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
+    // NTFS exposes the read-only bit through stat, not POSIX access modes.
+    if (process.platform !== "win32") expect(fs.statSync(filePath).mode & 0o777).toBe(0o600);
 
     const restored = createBuiltInBrowserPermissionController({
       filePath,

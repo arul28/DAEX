@@ -10,6 +10,7 @@ import {
   piApprovalSummary,
   piUiOptionsFromLabels,
   withPiApproval,
+  withPiReadOnlyShell,
   type PiToolDefinitionLike,
 } from "./piSdkUiBridge";
 import { PI_APPROVAL_ALLOW, PI_APPROVAL_ALLOW_SESSION } from "./piSdkEventMapper";
@@ -234,6 +235,34 @@ describe("approval gating", () => {
     bridge.resolve(requests()[1]!.requestId, { ok: false });
     await expect(other).rejects.toThrow(/denied this bash call/iu);
     expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  // Pi's settings name the shell, and `cmd.exe` puts a value in the place of `%NAME%`.
+  it("in plan mode judges a command as the shell of Pi's settings reads it", async () => {
+    const execute = vi.fn().mockResolvedValue("ran");
+    const run = (shell: string) => withPiReadOnlyShell(definition(execute), shell, { cwd: process.cwd() })
+      .execute("call-1", { command: "echo %GITHUB_TOKEN%" }, undefined, undefined, {});
+    const { platform } = process;
+    Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+    try {
+      await expect(run("C:\\Windows\\System32\\cmd.exe")).rejects.toThrow("read-only");
+      expect(execute).not.toHaveBeenCalled();
+      await expect(run("C:\\Program Files\\Git\\bin\\bash.exe")).resolves.toBe("ran");
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform, configurable: true });
+    }
+  });
+
+  it("lets a plan set its own status, and a side chat only read", async () => {
+    const execute = vi.fn().mockResolvedValue("ran");
+    const run = (command: string, refuseOwnStatus: boolean) =>
+      withPiReadOnlyShell(definition(execute), null, { cwd: process.cwd(), refuseOwnStatus })
+        .execute("call-1", { command }, undefined, undefined, {});
+    const status = "daex chat note 'Reading the plan'";
+
+    await expect(run(status, false)).resolves.toBe("ran");
+    await expect(run(status, true)).rejects.toThrow("read-only");
+    await expect(run("git status", true)).resolves.toBe("ran");
   });
 
   it("stops asking about a non-shell tool after the user allows it for the session", async () => {

@@ -100,7 +100,11 @@ macOS watchdog reports `idle_exited`.
 
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
-who wrote what, so a vanished project can be traced.
+who wrote what, so a vanished project can be traced. A project whose id
+changed is an `id_changed` line (`failure` is null when the old id still finds
+it). Only a change that left the old id or the database record behind is a
+Sentry issue; while another program holds `project-aliases.json`, the next read
+tries again.
 
 ## Error tracking (Sentry)
 
@@ -112,7 +116,7 @@ Sentry runs on every surface, with no setting and no notice. Organization
 | `ade-desktop` | Electron main, renderer (over IPC to main), preload, native crashes | `apps/desktop/src/main/sentry/initMain.ts`; renderer `src/renderer/sentry/initRenderer.ts` |
 | `ade-brain` | the brain (`daex serve`: desktop-started, background service, remote machine) | `apps/ade-cli/src/sentry/initBrain.ts` |
 | `ade-web` | hosted web client | `apps/desktop/src/renderer/webclient/sentry.ts`, after first paint |
-| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker |
+| `ade-workers` | push-relay, tunnel-relay, webhook-relay, account-directory (tag `worker`) | each Worker's `src/sentry.ts`, on the shared `apps/worker-common/src/sentry.ts` |
 | `ade-ios` | the iOS app (not widgets or the App Clip) | `apps/ios/ADE/Services/CrashReporting.swift` |
 
 **When it runs.** Packaged builds only. Workers report only where their deployed
@@ -132,6 +136,15 @@ what the process did.
 **What is never sent** in the event itself: prompt and transcript text, model
 output, file contents and diffs, terminal output, clipboard, secrets.
 
+**Replay with an iOS error.** The iOS app attaches Sentry's masked on-error replay
+in 5% of launches (`LaunchRecorder.sentryOnErrorFraction`): to have the seconds
+before an error, the SDK must draw the screen on the main thread for the entire
+launch. In the other launches both replay rates are 0. Crashes, hangs and errors
+are reported in every launch, and the tag `launch_recorder` (`none`, `sentry`,
+`posthog`) says which recorder ran, so hang rates can be compared. A developer run
+picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
+`ADE_POSTHOG_REPLAY_DEV=1`.
+
 **What becomes an issue.**
 
 - Uncaught exceptions and unhandled rejections, error-boundary crashes, native
@@ -146,7 +159,10 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   restarting (`brainRestartLoop.ts`), a brain freeze with a named cause
   (`brainStallProfiler.ts`), the first `runtime-failed` health transition per
   provider and kind (`providerRuntimeHealth.ts`), DAEX Cloud server failures
-  (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`), failures
+  (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`; an outage
+  that ends by itself is only a log line until it lasts: three failed cron
+  ticks in a row (`readForTick`), or five failures close together, then one
+  event each 30 minutes (`reportOutage`: Gravity, GitHub's sign-in limit)), failures
   of the new-device sign-in email the account server sends itself
   (`cloud.new_device_email_*`, `apps/account-directory/src/newDeviceEmail.ts`;
   it never sends the address or the device), Traffic Cop failures
@@ -168,10 +184,20 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   `in_audience`, once per fingerprint an hour per isolate; never an account
   or machine), and
   feature-specific warnings
-  with a stable `fingerprint`. A refused Resend send (new-device, welcome and
+  with a stable `fingerprint` (for example
+  `ade_cli.terminal_windows_launcher_fallback`, fingerprinted
+  `["ade_cli", "terminal_windows_launcher_fallback", reason_code]` with tags
+  `area: ade_cli`, `platform: win32`, `reason_code`, when the Windows Terminal
+  install falls back to `.cmd` wrappers because `ade-cli-launcher.exe` is
+  missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
-  address in the message replaced by `<address>`.
+  address in the message replaced by `<address>`. A used-up Resend quota is one
+  warning a UTC day for every sender together, `cloud.email_quota_spent`
+  (`cloud/resendBudget.ts`). `directory.grant_revoke_misconfigured`, at most once
+  a day, means `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
+  app is unknown to Clerk or not the one whose client id is
+  `CLERK_OAUTH_CLIENT_ID` (`failure_code` says which).
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 
@@ -189,6 +215,16 @@ output, file contents and diffs, terminal output, clipboard, secrets.
   `cow_clone_rejected_strict`, `cow_clone_failed_fallback`, `recycle_rejected`,
   `warm_skipped_ineligible` via `forwardSignalToSentry`, carrying closed
   `reason` and `platform` only).
+- A DAEX Cloud computer that one busy reason kept awake for 3 hours
+  (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
+  and one with `ended: true` when the reason stops, with `reason`, `since`,
+  `minutes` and `otherReasons`. For `in_use` it adds `uses`: the three calls
+  that came most and how often (`chat.sendMessage 40`; `hold.<reason>` is DAEX's
+  own work there, such as a clone). Only DAEX's own names:
+  never a command, a path, an id or a call's arguments, and a reason it does
+  not know is written as `other`. A sleep
+  or a restart of the brain starts the count again; a restart writes no end
+  line.
 - Expected outcomes of an IPC call or brain action (`EXPECTED_OUTCOME_PATTERNS`,
   `EXPECTED_OUTCOME_CODES`), a failed agent `daex` call that is not a defect
   (`runtime_action.agent.<action>`), an IPC timeout that spanned a sleep, and
@@ -261,7 +297,7 @@ builds said `tui` for the CLI; `normalizeAdeUsageClientSurface` reads it as
 `ade_update_prompted`, `ade_tool_fetched`, `ade_brain_recovered`,
 `ade_renderer_recovered`, `ade_publish_failing`, `ade_relay_suppressed`,
 `ade_account_session_unreadable`, `ade_brain_action_failed`,
-`ade_resource_pressure`, `cua_observe`, `cua_action`, `cua_replay`,
+`ade_resource_pressure`, `ade_github_auth_resolved`, `cua_observe`, `cua_action`, `cua_replay`,
 `cua_jev_route`, `copilot_session`, `copilot_brake`, `copilot_annotation`.
 
 **Computer use** (`cuaProductAnalytics.ts`): the brain's `ade/actions/call`
@@ -324,6 +360,21 @@ sign-out rotates the anonymous id. The sign-in funnel is `ade_feature_used` with
 `feature: "account_sign_in"` (`accountSignInAnalytics.ts`): one start and one
 end per attempt.
 
+**GitHub auth method.** Desktop main and the headless brain emit
+`ade_github_auth_resolved` (`githubAuthTelemetry.ts`) with four closed enum
+properties (`auth_method`, `write_method`, `gh_expiring`, `connect_mode`) on
+first status resolution and only when one of those four values changes (with a
+5-minute service-level dedupe backstop; `interactive: false`). Never tokens,
+usernames, repositories, paths, or error text.
+
+**App banners.** `AppBannerHost` records banner impressions (`banner_shown`,
+`mode: "automatic"`, once per allowlisted banner family per session + 1-hour
+backstop), action clicks (`banner_clicked`, `mode: "manual"`), and dismissals
+(`banner_dismissed`, `mode: "manual"`) as `ade_feature_used` with
+`feature: "app_banner"` (`renderer/lib/bannerAnalytics.ts`), carrying only
+closed `banner_id`, `banner_action`, and `banner_tone` enums (dynamic suffixes
+collapse to family slugs or `"other"`). Never copy, paths, repos, or URLs.
+
 **Linear display changes.** A change in the Linear issue window's Display menu
 is `ade_feature_used` with `feature: "issues"`, `action:
 "issue_display_changed"` and the control that changed as `outcome`
@@ -342,6 +393,13 @@ prompt, file, project, computer, model, URL, layout or widget setting. A
 per-value 24-hour dedupe holds it to at most 19 events a day per installation,
 under the existing `ade_feature_used` budget.
 
+The desktop main process adds two facts about the Music tab
+(`main/services/music/registerMusicIpc.ts`): `music_connected`, how connecting
+Apple Music ended (`completed`, `cancelled`, `failed`), and
+`music_player_chosen`, which player the person switched to (`player_apple`,
+`player_spotify`). Never a song, a search, a playlist or an account. A one-hour
+dedupe per value bounds both.
+
 **New-chat page.** The Work tab's per-project new-chat page records two
 renderer facts as `ade_feature_used` with `feature: "work"`
 (`renderer/components/projectDashboard/projectDashboardAnalytics.ts`, at the
@@ -359,6 +417,22 @@ agent team) records `ade_feature_used` with `feature: "work"`, `action:
 the chat, a member or a post. A per-kind 24-hour dedupe holds it to at most 2 a
 day per installation, under the existing `ade_feature_used` budget.
 
+**T3 Code import.** Desktop main records one content-free fact when an import
+from T3 Code ends (`createT3Import` in `main/services/onboarding/t3Import.ts`,
+through `captureT3ImportAnalytics`): `ade_feature_used` with `feature:
+"projects"`, `action: "t3_import"`, `outcome` `completed`, `cancelled` (Stop)
+or `failed`, and how many chats it copied as `count_bucket` (`0`, `1`, `2_5`,
+`6_plus`). Never a project, folder, chat, model or preference; batches, reviews
+and polls are not counted. A one-hour dedupe per outcome and bucket holds it to
+at most 12 an hour, each a person's click, under the existing
+`ade_feature_used` budget. Continuing a copy is an ordinary new chat
+(`ade_work_session_started`). Chats left out are one warn line per import.
+Sentry issues are fingerprinted `["t3_import", "stopped", step]` (an import
+that paused), `["t3_import", "unknown_format"]` (T3 Code changed how it
+keeps chats, so a review offers none) and `["t3_import", "continue_cleanup"]`.
+An expired review, a wrong preferences file and a filename already taken are
+expected answers, never issues.
+
 **Popped-out chats.** A person who pops a chat or a Scout out into its own
 window records `ade_feature_used` with `feature: "work"`, `action:
 "chat_popped_out"` and `outcome` `popout_chat` or `popout_scout`, from the
@@ -368,14 +442,17 @@ installation, under the existing `ade_feature_used` budget. The screen control
 mode is in `copilot_session`, which also counts a Scout's window that opens by
 itself.
 
-**Scouts.** The brain records two content-free facts as `ade_feature_used`
+**Scouts.** The brain records three content-free facts as `ade_feature_used`
 with `feature: "cto"` (`ctoHomeProductAnalytics.ts`): `scout_hosted`
 (`started`, `mode: "automatic"`) when its bots scope makes a scout's chat ready
-on this computer, deduped to one a day, and `scout_ask` (`completed`) when a
+on this computer, deduped to one a day; `scout_ask` (`completed`) when a
 scout's home accepts an ask (`acceptBotAsk`), `mode` `automatic` from an agent
-and `manual` from a terminal, one an hour per mode. Never the scout, its name,
-project or model, the question, the asker or the machine. At most 49 a day per
-installation, under the existing `ade_feature_used` budget.
+and `manual` from a terminal, one an hour per mode; and `scout_purchase` when a
+scout's "Buy this?" card ends (`purchaseQuestions.ts`): the person said yes
+(`approved`) or no (`declined`), or it closed with no answer (`timeout`,
+automatic), one per outcome every four hours. Never the scout, its name,
+project or model, the question, the asker, the button, the site, the total or
+the machine. At most 67 a day per installation, under the existing `ade_feature_used` budget.
 
 **Take over and hand back.** The brain records one content-free fact per
 change to its machine-wide hold table as `ade_feature_used` with `feature:
@@ -399,7 +476,29 @@ desktop's Send to my iPhone; `iosSimulatorService.ts`), and AppDrop `appdrop_sha
 published or updated) and `appdrop_revoked` (a link deleted on AppDrop by
 `share revoke`; `appDropShareService.ts`). Never a project, app, bundle id, path or
 SDK. One event per outcome per installation per UTC day, under the existing
-`ade_feature_used` budget.
+`ade_feature_used` budget. DAEX Mobile sends `feature: "simulator_control"`,
+`outcome: "started"` when the person takes over a simulator, an emulator or the
+Cloud iPhone (`LiveStageTouch.takeControl`), once per foreground, and never says
+which.
+
+**Device picks.** `ade_feature_used` with `feature: "connections"`, `action:
+"device_pick_ios"`, `"device_pick_android"`, `"device_pick_mac"`, or
+`"device_pick_changed"` (`devicePickRuntime.ts`, from the brain): outcomes
+`started` (card asked, `mode: "automatic"`), `completed` (person picked or
+changed a place), `denied` (person said no), `dismissed` (card closed without an
+answer), and `blocked` (agent aimed at another place than the pick, `mode:
+"automatic"`). Never the place, computer name, machine key, price, scope, or
+reason. Low per-conversation volume, under the existing `ade_feature_used`
+budget.
+
+**Live view of an app or a browser tab.** `ade_feature_used` with `feature:
+"work"`, `action: "app_control"` or `"browser_live_view"`, and one of
+`viewed_video`, `viewed_pictures` (this machine had no video encoder) or
+`took_control` (`captureLiveSurfaceAnalytics`, called by the brain for every
+client). One event per outcome per installation per UTC day, six at most. Never
+the app, the page, the lane or the viewer. `live_video.stream_closed` in the
+desktop log carries each stream's fps and kbps; `surface_stream.live_input_failed`
+is one warning for each outage and not for each input.
 
 **Side chats.** `ade_feature_used` with `feature: "chat"`, `action:
 "side_chat"` (`captureChatSideChatAnalytics`, from `sideChatService.ts`):
@@ -418,6 +517,22 @@ day per installation, under the existing `ade_feature_used` budget.
 provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
+
+**DAEX Leads.** A chat promoted to a Lead, or started as one, is
+`ade_feature_used` with `feature: "chat"`, `action: "lead_mode_set"` and
+`outcome: "enabled"`; a demote is `disabled`. Captured in the chat service
+(`agentChatService.ts`, through `onLeadModeSet`) with the coarse provider family
+only, never the avatar, its prompt, the title or the crew. A one-hour dedupe key
+per outcome and provider bounds it, under the existing `ade_feature_used` budget.
+
+**Model fallback.** Claude Code answering on a chat's fallback model because
+the one asked for failed (Opus 5.6 for an organization with data retention off)
+is `ade_feature_used` with `feature: "chat"`, `action: "model_fallback"`,
+`automatic: true` and `outcome` `completed` (the chat moved to the fallback)
+or `kept` (it answered one turn and the chat kept its model). Captured in the
+chat service (`handleClaudeModelFallback`, through `onModelFallback`) with the
+coarse provider family only, never the models or the chat. The same one-hour
+dedupe allows at most two an hour.
 
 **Turn resume.** A user resuming an interrupted turn (`chat.recoverTurn`
 `resume_turn`, Cursor local chats) is `ade_feature_used` with `feature:
@@ -438,6 +553,18 @@ person's click, under the existing `ade_feature_used` daily budget.
 coarse provider family only, never the chat, the turn or the message; Resume
 reports as `turn_resumed` instead. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
+
+**Copilot session recovery.** A person answering the card shown when Copilot
+lost a chat's conversation is `ade_feature_used` with `feature: "chat"`,
+`action: "copilot_session_recovery"` and `outcome` `continued` (a new
+conversation with the recap), `refreshed` (a new one without it) or
+`cancelled` (the Cancel option, or the card dismissed). The first two are
+captured once the new conversation is open, so a start that fails is not
+counted; a Stop, a chat that closes and an unattended run are not either.
+Captured in the chat service (`openCopilotRuntimeForTurn`, through
+`onCopilotSessionRecovery`), never the chat, the recap, its size or the
+message. One event per answered card (a local-only per-attempt dedupe key),
+under the existing `ade_feature_used` daily budget.
 
 **Compaction.** A chat's compaction ending is `ade_feature_used` with
 `feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact
@@ -462,6 +589,40 @@ daily budget. `connections` / `cloud_lane_launch` and server-side
 `cold_queued` | `cold` | `none`) to measure warm per-repo snapshot hit rates and
 snapshot queue rates without paths, repo names, or IDs.
 
+**What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
+power change, a disk or any cost that day, so an account whose computers slept
+all day, or with only repository snapshots stored, is in it. What its DAEX Free
+Models cost is not: those run with no computer. A Mac's minutes are
+in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
+`phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
+on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
+(`cloud_account_days`) and the owner's daily report.
+
+**Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
+events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
+`ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,
+`ade_jev_bonus`, `ade_daex_voice`) carry closed boolean `comp: true` whenever
+the account is on an owner-gifted plan (omitted for normal free or Stripe-paying
+accounts) so PostHog separates gifted usage from paying customers. Granting,
+revoking, expiring, or replacing a gifted plan via Stripe emits
+`ade_cloud_action` (`action: "plan_change"`, `origin: "owner" | "system" | "person"`)
+with person property `$set: { cloud_comp: true | false }`; owner bonus credit
+grants emit `ade_cloud_action` (`action: "owner_bonus"`, `origin: "owner"`).
+No notes, emails, or free-form strings are ever sent.
+
+**Texting a scout.** The account server sends `ade_scout_texts` with a closed
+`step`: `set_up`, `on`, `active_day` (a day with at least one text, so weekly
+use and spots in use can be read), `offline`, `warned`, `off` (with a closed
+`reason`), `seats` (spots ran low or out) or `missed` (a day someone was not offered
+it because every spot was taken). Never a phone number, a name or a word of a text.
+
+**Upstream.** The account server sends `ade_upstream_task` with a closed `step`:
+`started`, `pull_open`, `merged` or `closed`, one event per task and step, so a
+task sends at most four. `github_connected` is one event per finished GitHub
+sign-in, before or in a task, and a sign-in starts at most 10 times in 10
+minutes for one account. Never the project, the issue, the pull request or a
+name. The chat and its computer are counted like any other.
+
 **App Store Connect.** The brain service that saves the account's App Store
 Connect key records `ade_feature_used` with `feature: "connections"`, `action`
 `app_store_connect_connected`, `app_store_connect_verified` or
@@ -477,7 +638,7 @@ existing `ade_feature_used` budget.
 (`autoUpdateService.ts`) or `install_on_quit_deferred` (`installOnQuit.ts`)
 records why a ready automatic update waited: closed `defer_*` outcomes only
 (`defer_os_active`, `defer_runtime_busy`, `defer_unsaved_editors`,
-`defer_voice_dictation`, `defer_recording`, `defer_remote_interaction`,
+`defer_voice_dictation`, `defer_recording`, `defer_music`, `defer_remote_interaction`,
 `defer_scheduled_work`, `defer_power_event`, `defer_safety_check`,
 `defer_agents_running`, `defer_work_unknown`). Never file paths, project names,
 versions, or error strings. A four-hour dedupe key per action and outcome bounds
@@ -587,7 +748,16 @@ in never resets the daily quota.
 
 Some facts happen on a server, so the account-directory Worker records them
 itself, on the account's `ade_user_…` distinct id with uuids derived from the
-account (so retries dedupe):
+account (so retries dedupe).
+
+Every event `src/cloud/analytics.ts` sends about an account carries
+`is_internal`: `true` when the account's Clerk private or public metadata holds
+`ade_internal: true` (the sign-up's rule, `hasInternalFlag`), else `false`. The
+Worker reads it from Clerk as it sends and keeps an answer up to 10 minutes. An
+event about the server itself, or one sent while Clerk gave no answer, goes
+without it, so the dashboards still count it.
+
+The events:
 
 - `ade_signed_up` and `ade_account_deleted` from Clerk's `user.created` /
   `user.deleted` webhook (`apps/account-directory/src/signupAnalytics.ts`,
@@ -603,20 +773,22 @@ account (so retries dedupe):
   (`src/lifecycleEmail/engine.ts`), at most one per account, campaign and
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
   for the campaign's ~10% holdout that gets no email; the one-time
-  `launch_live` letter has no holdout). Never the address.
+  `launch_live` and `no_github_unlocked` letters have no holdout). Never the
+  address.
 - `ade_free_models_refused` for a DAEX Free Models call refused with a 403,
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `unverified_daily`, `fleet_daily`, `no_ads`,
+  `network`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes
   50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
   `percent_used`, `plan` and `top_model` (the alias that used the most). Never
   money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
-  answer with no cost), `.record_unread` (a stopped answer counted at its guess)
-  and `.fallback_refused` (OpenRouter refused DAEX's key).
+  answer with no cost), `.record_unread` (OpenRouter can't say what stopped
+  answers cost; one event per outage) and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect
@@ -631,6 +803,14 @@ account (so retries dedupe):
   funnel on `ade_feature_used` (`free_plan_github_connect`: `entry_surface`,
   `return_status`, `repos_visible_count_bucket`; closed lists in
   `apps/desktop/src/shared/githubConnectFunnel.ts`).
+- `ade_artifacts` for private Cloudflare Artifacts repository events
+  (`apps/account-directory/src/artifacts/`, captured via `captureArtifactsEvent`
+  in `src/cloud/analytics.ts`): `repo_created`, `publish_started`,
+  `publish_frozen`, `publish_switched`, `publish_aborted`,
+  `storage_approaching_limit`, `storage_cap_hit`, `proxy_push_limit`, and
+  `proxy_upstream_error`, with closed `storage_kind`, `reason`, `http_status`,
+  and coarse `percent_used` only. Never repository slugs, names, branches,
+  commit SHAs, or file paths.
 - `ade_update_control` for every Traffic Cop change (`src/updates/`, through
   `src/daexUpdatesHost.ts`): `action` is one of the closed values in
   `UpdateControlAction` (`src/cloud/analytics.ts`), with `track`, `ring` and
@@ -638,7 +818,9 @@ account (so retries dedupe):
   ring-only signed JS layer offers (`POST /updates/admin/set-layer-offer`,
   `clear-layer-offer`, `sync-auto-ring`, or `pin-release` with `layerOffer`),
   one per changed ring pin; `sync-auto-ring` also sends `release_pinned` when
-  it moved a pin. `auto_brake_triggered` (with `track`, `platform`, `reason:
+  it moved a pin. `layer_rollout_percent_set` (with `track`, `ring: default`,
+  `reason: percent_<0..100>`) when the owner changes a track's
+  `layerRolloutPercent` (`POST /updates/admin/policy`). `auto_brake_triggered` (with `track`, `platform`, `reason:
   auto_brake`) when the Traffic Cop auto-brake revokes a version on one
   platform, and `auto_promoted` (with `track`, `ring` = the target ring) when
   staged auto-promotion moves a ring (`src/updates/rolloutGuard.ts`). One event
@@ -658,7 +840,11 @@ account (so retries dedupe):
 identity and the `ade_mobile_*` namespace so phone use never inflates desktop
 counts. It sends the same account hash in `$identify` after sign-in. Every event
 carries `client: "ios"`, `app_version`, `build_number`, `distribution`,
-`release_channel` and `environment`. Ceiling: 20 events per UTC day
+`release_channel` and `environment`. `distribution` comes from the receipt's
+name; the file itself is missing on testers' phones. `review_context` marks
+Apple's review farm: a model Apple does not sell (`iPhone99,…`), or DAEX Beta
+without TestFlight's receipt name on a phone where nobody signed in or connected
+a computer. Ceiling: 20 events per UTC day
 (`dailyEventLimit`), with tighter per-event limits. Host-recorded phone
 mutations appear in the `ade_*` namespace with `surface: mobile` under the
 machine's 200-event budget. `PrivacyInfo.xcprivacy` files declare the shipped
@@ -682,7 +868,8 @@ Only the production build receives the public `VITE_POSTHOG_*` values.
 Each settled agent turn sends one `$ai_generation`
 (`captureAgentTurnSettledAnalytics`, `agentTurnProductAnalytics.ts`, from
 desktop main and the brain): `$ai_provider` (the closed provider list),
-`$ai_model` (the model id only when it is in `MODEL_REGISTRY`, else `other`),
+`$ai_model` (the model id only when it is in `MODEL_REGISTRY` or
+`ADE_FREE_MODELS`, else `other`),
 token counts, `$ai_total_cost_usd`, `$ai_latency`, `$ai_is_error`, `feature`
 and `outcome`; a failed turn adds a closed `error_kind` (`turnFailureKind`).
 `$ai_trace_id` is the salted session hash. There is no field for a prompt,
@@ -713,8 +900,8 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
 - Every text node is masked except DAEX's own interface text in regions marked
   `data-ph-unmask` (sidebar tabs, settings titles, `Banner`, toasts, dialog
   headers, error notices); paths, emails, secrets and the names of the person's
-  projects, lanes and branches are starred out even there. Every input is
-  masked.
+  projects, lanes and branches are starred out even there, and a text over
+  4,000 characters is masked whole. Every input is masked.
 - Never recorded: images, video, canvases, frames, webviews, `.xterm`
   terminals, Monaco, and anything marked `data-ph-block`. Autocapture,
   pageviews, console and network capture are off. The page address is reduced
@@ -729,7 +916,23 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   events so recordings link to events; `$session_id` is omitted whenever replay is
   off or opted out, and cleared immediately on opt-out or sign-out.
 - iOS (`apps/ios/ADE/Services/SessionReplay.swift`, main app only) records
-  screenshot-based replay with every text, input and image masked.
+  screenshot-based replay with every text, input and image masked. It records
+  only while the app is active: recording stops inside `willResignActive` and
+  resumes on `didBecomeActive`, because SwiftUI traps when a late frame is drawn
+  in the background. One `/flags` answer serves 30 minutes of activations.
+- iOS records only some launches. Both recorders draw the masked window on the
+  main thread while the person scrolls and types, so `LaunchRecorder`
+  (`SessionReplay.swift`) makes one draw per launch, before either SDK installs
+  its recorder: 10% may record with PostHog (`postHogReplayFraction`; the flags
+  above still decide who), 5% keep Sentry's on-error replay
+  (`sentryOnErrorFraction`), and the rest run neither. No launch runs both. In a
+  launch PostHog was not picked for, its SDK is never set up: no run-loop
+  observer, no `/flags` request, and snapshots an earlier launch left unsent
+  wait for the next picked one. Do not add a third recorder or raise a fraction
+  without measuring scroll hitches on a phone.
+- To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
+  true. An iPhone reads it at its next activation once its last answer is
+  30 minutes old, or at the next launch. An absent or false flag changes nothing.
 - The marketing site (`marketingReplay.ts`) keeps public page text and records
   heatmaps while its analytics preference is on.
 - DAEX's own people are never recorded: the flag `session-replay-real-users` is
@@ -742,7 +945,7 @@ that are unmasked.
 ### Worker logs (PostHog Logs)
 
 The four Workers send sampled OTLP log records to PostHog Logs
-(`src/posthogLogs.ts` in each, `/i/v1/logs`, under `ctx.waitUntil` with a
+(`apps/worker-common/src/posthogLogs.ts`, `/i/v1/logs`, under `ctx.waitUntil` with a
 two-second timeout; a failure is swallowed). A record holds the Worker name and
 environment, the event name and closed fields only.
 
@@ -750,11 +953,11 @@ environment, the event name and closed fields only.
 
 Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 `geminiVoiceSession.ts`, `geminiVoiceTransport.ts`, and
-`apps/account-directory/src/daexVoice.ts`) follow the same privacy and noise
+`apps/account-directory/src/daexVoice.ts` / `daexVoiceLedger.ts`) follow the same privacy and noise
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
-  and all four Workers' `sentryScrub.ts` strip Google API keys (`AIza…`) and
+  and the Workers' `apps/worker-common/src/sentryScrub.ts` strip Google API keys (`AIza…`) and
   ephemeral Live Interactions tokens (`auth_tokens/<hex>` in both free text and
   `DELETE .../auth_tokens/<hex>` URLs). `CONTENT_KEY` and
   `ipcChannelRedaction.ts` redact `systemInstruction`, `transcriptLines`,
@@ -765,18 +968,33 @@ rules as the rest of DAEX:
   `AdeExpectedError("user" | "network")` so they stay in Sentry Logs, never
   issues. Real faults use explicit fingerprints:
   `["daex_voice", route, reason]` on the Worker (including `upstream_rejected`,
-  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps),
-  `["daex_voice", "worker_mint_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
-  on Desktop.
+  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps,
+  and `["daex_voice", "revoke_persist_failed"]` when D1 persistence fails after
+  Google confirms token deletion),
+  `["daex_voice", "worker_mint_failed" | "revoke_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
+  on Desktop, `web.voice_cleanup_failed` (via `forwardSignalToSentry`) on hosted
+  Web when `/voice/revoke` or `/voice/usage` exhausts retries, and
+  `CrashReporting.capture` (`area: "voice_call"`, `op: "revoke_token" | "report_usage"`)
+  on iOS.
 - **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
   `voice_conversation_started` (at mint time, with exact `mode`:
   `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
-  `voice_conversation_ended` (at hangup, with `mode`, closed `reason`,
+  `voice_conversation_ended` (at hangup or a failed connect, with `mode`, closed `reason`,
   optional fallback `cause`, `duration_ms`, lookup/handoff counts, and token
   totals). The Worker emits `ade_daex_voice` for `/voice/session` and
-  `/voice/usage` with hourly per-account refusal deduplication and deterministic
-  session UUIDs. Three managed insights in `dashboard-spec.mjs` track adoption
-  by engine, end reasons, and server mint/refusal outcomes.
+  `/voice/usage`, and for a failed `/voice/webrtc` connect, with hourly
+  per-account refusal deduplication and deterministic session UUIDs. Three
+  managed insights in `dashboard-spec.mjs` track adoption by engine, end
+  reasons, and server mint/refusal outcomes.
+- **Worker answers that hide a failure:** `/voice/webrtc` answers 200 with
+  Google's status inside, while `/voice/revoke` returns `503`/`502`/`429` on
+  transient D1 or upstream DELETE failures so desktop, web, and iOS clients
+  retry (and `400` on a token-hash mismatch); non-retryable upstream refusals
+  still pass a reason so they reach Sentry and the `daex_voice_request` log
+  line. A usage line also carries `elapsedSeconds` (mint to report): far more
+  than `durationSeconds` hints at an under-reported call. A call that never
+  reports — or never confirms token revocation — counts its $0.25 hold as spend
+  5 minutes after its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 
@@ -786,9 +1004,27 @@ upserts them. Install counts count machines
 (`count(distinct coalesce(properties.machine_id, distinct_id))`), not people.
 Insights leave out internal events and internal persons.
 
-The desktop shows PostHog API surveys in its own corner card
-(`main/services/analytics/surveyService.ts`), read at most once a day and only
-when this install qualifies locally.
+The desktop and hosted web clients show PostHog API surveys in the same corner
+card (`apps/desktop/src/shared/surveyPolicy.ts`,
+`main/services/analytics/surveyService.ts`,
+`renderer/webclient/adapter/surveys.ts`, and
+`apps/account-directory/src/surveys/`). Signed-in desktop and web clients share
+one account-level offer and delivery route (`/account/surveys/offer`,
+`/account/surveys/event`, `/account/surveys/reward`) with a shared 21-day
+global cooldown committed on delivery and keyed-fingerprint retry deduplication.
+Open-text answers are scrubbed and capped at 2,000 characters, forwarded only
+to PostHog (`survey shown`, `survey dismissed`, `survey sent`), and never
+persisted in D1.
+
+**Zero-GitHub onboarding, Publish to GitHub, and project copy.** Desktop and
+hosted web emit closed `ade_feature_used` events under `home`
+(`home_landing_seen`, `home_prompt_attempted`, `home_prompt_blocked`,
+`home_prompt_sent`, `instant_project_created`, `cloud_chat_auto_opened`),
+`projects` (`publish_started`, `publish_completed`, `publish_failed`,
+`project_copy`), and `artifacts` (`auto_save_skipped_file`,
+`auto_save_approaching_limit`, `auto_save_cap_hit`), all bounded by per-key
+deduplication under the existing daily ceiling, with closed enums only (never
+prompts, repository names, paths, or error strings).
 
 ## Diagnostic reports
 
@@ -799,7 +1035,9 @@ install (channel, packaged or not, hardware), machine health
 (`apps/ade-cli/src/services/diagnostics/machineHealth.ts`: memory, swap, load,
 DAEX processes, recent resource-pressure episodes), the last wedge if under
 seven days old, and trimmed log tails in which a line repeated five or more
-times keeps only its newest copy. The upload sends `machineId` beside
+times keeps only its newest copy. `redactDiagnosticText` removes every secret
+that `scrubDiagnosticText` removes from a Sentry log tail, and also home paths,
+names, emails and addresses. The upload sends `machineId` beside
 `installId`, so a report can be found from a Sentry event or a PostHog machine.
 
 ## Consent and kill switches
@@ -894,7 +1132,8 @@ Clients:
 Servers and operations:
 
 - `apps/account-directory/src/signupAnalytics.ts`, `src/welcomeEmail.ts`,
-  `src/cloud/analytics.ts`; `src/posthogLogs.ts` in each Worker.
+  `src/cloud/analytics.ts`, `src/cloud/adoptedActionAnalytics.ts`;
+  `apps/worker-common/src/posthogLogs.ts` for the Workers.
 - `scripts/posthog/dashboard-spec.mjs`, `provision.mjs`,
   `annotate-release.mjs`, `upload-sourcemaps.mjs`.
 - `scripts/analytics/reconcile-signups.mjs`, `data-health.mjs`.

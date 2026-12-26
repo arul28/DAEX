@@ -114,7 +114,6 @@
 .adecd-addon-price { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 7px; }
 .adecd-addon-price b { font-size: 20px; line-height: 24px; font-weight: 600; letter-spacing: -0.02em; }
 .adecd-addon-price span { font-size: 11.5px; color: var(--kit-text-3); }
-.adecd-addon-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .adecd-addon-state { font-size: 11.5px; color: var(--kit-text-3); }
 .adecd-addon[data-on] .adecd-addon-state { color: var(--kit-text-2); }
 /* What Small costs with this answer: one quiet line, the lamp's colour when it is free. */

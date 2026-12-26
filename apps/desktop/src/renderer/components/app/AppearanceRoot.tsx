@@ -1,4 +1,6 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, type ReactNode } from "react";
+import { installStreamerMasks, useStreamerMode } from "../../lib/streamerMode";
+import "../../styles/streamerMode.css";
 import { MotionConfig } from "motion/react";
 import { applyInterfacePreferences } from "../../theme/applyInterface";
 import { useAppearanceStore } from "../../state/appearanceStore";
@@ -11,6 +13,10 @@ import { ThemeDocumentSync } from "./ThemeDocumentSync";
  * sign-in screen both mount it, so a signed-out visitor sees the same look.
  */
 export function AppearanceRoot({ children }: { children: ReactNode }) {
+  const streamerMode = useStreamerMode();
+  useLayoutEffect(() => {
+    if (streamerMode) return installStreamerMasks();
+  }, [streamerMode]);
   const setSystemColorScheme = useAppearanceStore((s) => s.setSystemColorScheme);
   const interfacePreferences = useAppearanceStore((s) => s.interfacePreferences);
 

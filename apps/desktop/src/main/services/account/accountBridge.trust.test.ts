@@ -14,11 +14,11 @@ import {
   MAX_ACCOUNT_DIRECTORY_RESPONSE_BYTES,
   officialAccountDirectoryUrlForIssuer,
   parseAccountMachinesPayload,
+  parseTrustedAccountDirectoryBaseUrl,
   resolveTrustedAccountDirectoryBaseUrl,
   resolveAccountHelloPairing,
   selectAccountMachine,
 } from "../../../shared/accountDirectory";
-import { parseTrustedDirectoryBaseUrl } from "./accountBridge";
 
 const accountStatus = vi.hoisted(() => ({
   signedIn: false,
@@ -45,9 +45,6 @@ const deleteMachine = vi.hoisted(() => vi.fn());
 const listMachines = vi.hoisted(() => vi.fn());
 const pairMachine = vi.hoisted(() => vi.fn());
 const observedDirectoryBaseUrls = vi.hoisted(() => [] as Array<string | null>);
-const resolveOfficialAccountDirectoryBaseUrl = vi.hoisted(() => vi.fn(
-  () => "https://ade-account-directory-production.arulsharma1028.workers.dev",
-));
 const logMachineEvent = vi.hoisted(() => vi.fn());
 
 // Keeps pairing logs out of the real ~/.ade/runtime/desktop-main.jsonl.
@@ -58,7 +55,8 @@ vi.mock("../logging/machineLogger", async (importOriginal) => ({
 
 vi.mock(
   "../../../../../ade-cli/src/services/account/sharedAccountAuthService",
-  () => ({
+  async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../../../../ade-cli/src/services/account/sharedAccountAuthService")>()),
     getSharedAccountAuthService: () => ({
       getStatus: () => ({ ...accountStatus }),
       startLogin: vi.fn(),
@@ -67,12 +65,10 @@ vi.mock(
       signOut,
       getSessionReadState: () => sessionReadState.current,
     }),
-    registerAccountConfigProjectRoot: vi.fn(),
     resolveAccountOAuthConfig: () => ({
       issuer: "https://clerk.ade-app.dev",
       clientId: "prod-client",
     }),
-    resolveOfficialAccountDirectoryBaseUrl,
   }),
 );
 
@@ -145,7 +141,7 @@ function machine(overrides: Partial<AdeAccountMachine> = {}): AdeAccountMachine 
 // The bearer sent to the directory is the machine's account token, so the only
 // security-relevant unit is where that token is allowed to go: an https origin,
 // or http on a loopback host for local dev. Everything else must be rejected.
-describe("parseTrustedDirectoryBaseUrl", () => {
+describe("parseTrustedAccountDirectoryBaseUrl", () => {
   it("uses the hosted directory for absent or blank machine overrides", () => {
     expect(resolveTrustedAccountDirectoryBaseUrl(null)).toBe(
       DEFAULT_ADE_ACCOUNT_DIRECTORY_URL,
@@ -192,55 +188,55 @@ describe("parseTrustedDirectoryBaseUrl", () => {
   });
 
   it("accepts an https URL and normalizes trailing slashes", () => {
-    expect(parseTrustedDirectoryBaseUrl("https://directory.ade.dev/")).toBe(
+    expect(parseTrustedAccountDirectoryBaseUrl("https://directory.ade.dev/")).toBe(
       "https://directory.ade.dev",
     );
-    expect(parseTrustedDirectoryBaseUrl("https://h/base/")).toBe("https://h/base");
-    expect(parseTrustedDirectoryBaseUrl("https://h/")).toBe("https://h");
+    expect(parseTrustedAccountDirectoryBaseUrl("https://h/base/")).toBe("https://h/base");
+    expect(parseTrustedAccountDirectoryBaseUrl("https://h/")).toBe("https://h");
     expect(
-      parseTrustedDirectoryBaseUrl("https://directory.ade.dev/account//"),
+      parseTrustedAccountDirectoryBaseUrl("https://directory.ade.dev/account//"),
     ).toBe("https://directory.ade.dev/account");
   });
 
   it("accepts http on loopback hosts for local dev", () => {
-    expect(parseTrustedDirectoryBaseUrl("http://localhost:8787")).toBe(
+    expect(parseTrustedAccountDirectoryBaseUrl("http://localhost:8787")).toBe(
       "http://localhost:8787",
     );
-    expect(parseTrustedDirectoryBaseUrl("http://127.0.0.1:8787/")).toBe(
+    expect(parseTrustedAccountDirectoryBaseUrl("http://127.0.0.1:8787/")).toBe(
       "http://127.0.0.1:8787",
     );
-    expect(parseTrustedDirectoryBaseUrl("http://[::1]:8787")).toBe(
+    expect(parseTrustedAccountDirectoryBaseUrl("http://[::1]:8787")).toBe(
       "http://[::1]:8787",
     );
   });
 
   it("rejects http to a remote host", () => {
-    expect(parseTrustedDirectoryBaseUrl("http://evil.example.com")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("http://evil.example.com")).toBeNull();
     expect(
-      parseTrustedDirectoryBaseUrl("http://directory.ade.dev/account"),
+      parseTrustedAccountDirectoryBaseUrl("http://directory.ade.dev/account"),
     ).toBeNull();
   });
 
   it("rejects bare, relative, or non-URL strings", () => {
-    expect(parseTrustedDirectoryBaseUrl("directory.ade.dev")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("/account/machines")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("not a url")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("   ")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl(null)).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl(undefined)).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("directory.ade.dev")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("/account/machines")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("not a url")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("   ")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl(null)).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl(undefined)).toBeNull();
   });
 
   it("rejects non-http(s) schemes", () => {
-    expect(parseTrustedDirectoryBaseUrl("ftp://directory.ade.dev")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("ws://localhost:8787")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("file:///etc/passwd")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("ftp://directory.ade.dev")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("ws://localhost:8787")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("file:///etc/passwd")).toBeNull();
   });
 
   it("rejects credentials, query strings, and fragments", () => {
-    expect(parseTrustedDirectoryBaseUrl("https://h?x=1")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("https://h#f")).toBeNull();
-    expect(parseTrustedDirectoryBaseUrl("https://user:pass@h")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("https://h?x=1")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("https://h#f")).toBeNull();
+    expect(parseTrustedAccountDirectoryBaseUrl("https://user:pass@h")).toBeNull();
   });
 });
 
@@ -484,7 +480,6 @@ describe("desktop account machine lifecycle", () => {
     pairMachine.mockReset();
     logMachineEvent.mockClear();
     observedDirectoryBaseUrls.splice(0);
-    resolveOfficialAccountDirectoryBaseUrl.mockClear();
   });
 
   it("ignores the development directory environment override when packaged", async () => {
@@ -492,16 +487,11 @@ describe("desktop account machine lifecycle", () => {
     vi.stubEnv("ADE_ALLOW_DEVELOPMENT_CLERK", "");
     vi.stubEnv("ADE_ACCOUNT_DIRECTORY_URL", DEVELOPMENT_ADE_ACCOUNT_DIRECTORY_URL);
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     await bridge.listMachines();
 
     expect(observedDirectoryBaseUrls).toEqual([DEFAULT_ADE_ACCOUNT_DIRECTORY_URL]);
-    expect(resolveOfficialAccountDirectoryBaseUrl).toHaveBeenCalledWith({
-      env: process.env,
-      projectRoots: [],
-    });
-    expect(resolveOfficialAccountDirectoryBaseUrl).toHaveBeenCalledOnce();
   });
 
   it("keeps status pure and reconciles only authoritative auth transitions", async () => {
@@ -513,7 +503,6 @@ describe("desktop account machine lifecycle", () => {
     }));
     const { createAccountBridge } = await import("./accountBridge");
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       reconcileAccountOwnership,
     });
 
@@ -543,7 +532,7 @@ describe("desktop account machine lifecycle", () => {
   // perfectly valid session gets thrown away.
   it("reports the account session tri-state to the renderer", async () => {
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     accountStatus.sessionState = "signed_out";
     sessionReadState.current = "missing";
@@ -568,7 +557,7 @@ describe("desktop account machine lifecycle", () => {
 
   it("derives the session tri-state when the daemon only reports a read state", async () => {
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     sessionReadState.current = "unreadable";
     expect(bridge.status()).toMatchObject({ sessionState: "unreadable" });
@@ -588,7 +577,7 @@ describe("desktop account machine lifecycle", () => {
     accountStatus.imageUrl = "https://images.example/account-a.png";
     deleteMachine.mockResolvedValue({ ok: true, machineKey: "machine-a" });
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
 
     expect(bridge.status()).toMatchObject({
       provider: "github",
@@ -632,7 +621,7 @@ describe("desktop account machine lifecycle", () => {
       };
     });
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
     const listener = vi.fn();
     const onProgress = vi.fn();
     const unsubscribe = bridge.onPairMachineProgress(listener);
@@ -711,7 +700,7 @@ describe("desktop account machine lifecycle", () => {
       return new Promise<never>(() => {});
     });
     const { createAccountBridge } = await import("./accountBridge");
-    const bridge = createAccountBridge({ getProjectRoot: () => null });
+    const bridge = createAccountBridge({});
     await bridge.listMachines();
 
     vi.useFakeTimers();
@@ -754,7 +743,6 @@ describe("desktop account machine lifecycle", () => {
     }));
     const { createAccountBridge } = await import("./accountBridge");
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       reconcileAccountOwnership,
     });
 
@@ -780,7 +768,6 @@ describe("desktop account machine lifecycle", () => {
     });
     const { createAccountBridge } = await import("./accountBridge");
     const bridge = createAccountBridge({
-      getProjectRoot: () => null,
       onMachinesDropped: (dropped) => {
         droppedCalls.push([...dropped]);
       },

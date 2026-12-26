@@ -18,18 +18,6 @@ export type UpdateTrack = "stable" | "beta";
 export type HaltTrackScope = UpdateTrack | "*";
 export type CanonicalPlatform = "darwin" | "win32" | "linux-x64" | "linux-arm64" | "*";
 
-/**
- * Whether a ring's pins may carry fast signed-layer offers (and so follow the
- * release pipeline's automatic sync). Every named ring may; `default` only on
- * `beta`: Stable's default ring stays on full updates until Stable graduates.
- */
-export function ringTakesLayerOffers(track: string, ringName: string): boolean {
-  return ringName !== DEFAULT_RING_NAME || track === "beta";
-}
-
-export const STABLE_DEFAULT_LAYER_OFFER_REFUSAL =
-  "Fast layers (layer offers and automatic ring sync) are not enabled for the stable default ring yet; only beta's default ring and named rings take them.";
-
 export type FeedFileSpec = {
   filename: string;
   platform: CanonicalPlatform;
@@ -82,6 +70,16 @@ export type AccountRingAssignment = {
 export type AccountTrackRecord = {
   userId: string;
   track: UpdateTrack;
+  updatedAt: number;
+};
+
+export const INSTALL_TIMINGS = ["when-idle", "when-ready", "manual"] as const;
+/** When a downloaded update installs on the account's computers. */
+export type InstallTiming = (typeof INSTALL_TIMINGS)[number];
+
+export type AccountInstallTimingRecord = {
+  userId: string;
+  installTiming: InstallTiming;
   updatedAt: number;
 };
 
@@ -169,6 +167,9 @@ export type UpdatePolicyResponse = {
   track: UpdateTrack;
   trackSource: EffectiveAccountTrack["source"];
   trackUpdatedAt: number | null;
+  /** Null until the person picks one: each computer then keeps its own older setting. */
+  installTiming: InstallTiming | null;
+  installTimingUpdatedAt: number | null;
   ring: string;
   /** Whether the account's active track+ring is currently halted. */
   halted: boolean;
@@ -418,6 +419,7 @@ export type UpdateControlTelemetryAction =
   | "rollout_resumed"
   | "layer_offer_set"
   | "layer_offer_cleared"
+  | "layer_rollout_percent_set"
   | "auto_brake_triggered"
   | "auto_promoted";
 

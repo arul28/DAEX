@@ -1,4 +1,4 @@
-import { useCallback, type Dispatch, type SetStateAction } from "react";
+import { useCallback, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { BRAND } from "../../../shared/brand";
 import {
   botBadges,
@@ -33,6 +33,8 @@ import {
 import { showToast } from "../app/toast/toastStore";
 import { renameBot } from "../bots/avatar/botLookRegistry";
 import { deleteBotAsPerson, deleteBotConfirmCopy } from "../bots/botActions";
+import { borrowedLead } from "../cloudLane/borrowedLead";
+import { borrowedRunnersWarningForChats, readPersonalBorrowersOnce } from "../cloudLane/cloudRunnerDeleteNotice";
 import { confirmDialog, promptDialog } from "../ui/dialog/confirm";
 import type { PersonalChatRow } from "./personalChatMachines";
 import type { ChatItem, RailItem, RowMenuState, ScoutItem } from "./railModel";
@@ -55,15 +57,22 @@ function groupNamePromptError(value: string): string | null {
 /** The one confirm copy for deleting scouts and/or chats; every count is named. */
 function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly PersonalChatRow[]): {
   title: string;
-  message: string;
+  message: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
 } {
   if (scouts.length === 1 && chats.length === 0) return deleteBotConfirmCopy(scouts[0]!);
+  const borrowed = (subject: "chat" | "chats" | "items") => borrowedRunnersWarningForChats(
+    chats.map((chat) => chat.sessionId),
+    subject,
+    // No project list holds these rows, so their side chats are named here.
+    chats.map((chat) => ({ ...chat, id: chat.sessionId })),
+    scouts.map((bot) => bot.status?.sessionId),
+  );
   if (chats.length === 1 && scouts.length === 0) {
     return {
       title: `Delete "${sessionTitle(chats[0]!)}"?`,
-      message: "This permanently removes the chat and its history.",
+      message: borrowedLead(borrowed("chat"), "This permanently removes the chat and its history."),
       confirmLabel: "Delete",
       cancelLabel: "Keep it",
     };
@@ -76,7 +85,7 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
     ].filter(Boolean).join(" and ");
     return {
       title: `Delete ${parts}?`,
-      message: "Their chats and history go for good on every computer.",
+      message: borrowedLead(borrowed("items"), "Their chats and history go for good on every computer."),
       confirmLabel: `Delete ${total}`,
       cancelLabel: "Keep them",
     };
@@ -84,14 +93,14 @@ function deleteConfirmCopy(scouts: readonly BotSummary[], chats: readonly Person
   if (scouts.length > 0) {
     return {
       title: `Delete ${scouts.length} ${BRAND.BOTS_NOUN}?`,
-      message: "Their chats, memory, routines and local triggers go for good on every computer.",
+      message: borrowedLead(borrowed("items"), "Their chats, memory, routines and local triggers go for good on every computer."),
       confirmLabel: `Delete ${scouts.length}`,
       cancelLabel: "Keep them",
     };
   }
   return {
     title: `Delete ${chats.length} chats?`,
-    message: "This permanently removes the selected chats and their history.",
+    message: borrowedLead(borrowed("chats"), "This permanently removes the selected chats and their history."),
     confirmLabel: `Delete ${chats.length}`,
     cancelLabel: "Keep them",
   };
@@ -200,6 +209,7 @@ export function useRailActions({
     const scoutItemsToDelete = items.filter((item): item is ScoutItem => item.kind === "scout");
     const chatItemsToDelete = items.filter((item): item is ChatItem => item.kind === "chat");
     if (scoutItemsToDelete.length === 0 && chatItemsToDelete.length === 0) return;
+    if (chatItemsToDelete.length > 0 && !(await readPersonalBorrowersOnce(chatItemsToDelete.map((item) => item.session.machineId)))) return;
     const copy = deleteConfirmCopy(scoutItemsToDelete.map((item) => item.bot), chatItemsToDelete.map((item) => item.session));
     const confirmed = await confirmDialog({ ...copy, destructive: true });
     if (!confirmed) return;

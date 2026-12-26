@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useGatedReadEffect } from "../app/pageReadGate";
-import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
+import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import { CircleNotch, GearSix, Lightning } from "@phosphor-icons/react";
 import type { CloudGitSummaryCounts } from "../../../../../account-directory/src/cloud/contract";
@@ -15,6 +15,8 @@ import {
 } from "../../lib/cloudMachineWake";
 import { useAdeCloudLaneWake } from "../../state/adeCloudLaneWake";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
+import { useCloudLanePendingPower } from "../cloudLane/cloudLanePendingPower";
+import { signInCloudComputerAgain } from "../cloudLane/cloudSignInAgain";
 import { COLORS } from "./laneDesignTokens";
 import { BRAND } from "../../../shared/brand";
 
@@ -119,13 +121,19 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
   const listWaking = useCloudMachineWakeInFlight(restingCloudMachineKey(machine));
   // From the press to the wake's start: the person's proof goes first (at most 1.5 s).
   const [pressed, setPressed] = useState(false);
-  const waking = pressed || laneWake.state === "waking" || listWaking;
+  const signedOutId = lane?.signedOut ? lane.instanceId : null;
+  const signingIn = useCloudLanePendingPower(signedOutId) === "waking";
+  const waking = pressed || laneWake.state === "waking" || listWaking || signingIn;
   const read = useRestingLaneRead(machine);
   // The person's own Wake to run (Start to run): Pricing v3 counts it as use.
   const wake = async () => {
+    if (signedOutId) {
+      await signInCloudComputerAgain(signedOutId, `your ${noun}`);
+      return;
+    }
     setPressed(true);
     try {
-      await noteCloudPersonStart(lane?.instanceId);
+      await noteCloudPersonStart(lane?.instanceId).catch(() => undefined);
       if (!laneWake.wake()) wakeRestingCloudMachine({ ...machine, machineName: `your ${noun}` });
     } finally {
       setPressed(false);
@@ -146,9 +154,13 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
         <div className="min-w-0">
           <div className="truncate text-[13px] font-medium" style={{ color: COLORS.textPrimary }}>{laneName}</div>
           <div className="mt-0.5 text-[12px]" style={{ color: COLORS.textMuted }}>
-            {waking
+            {signingIn
+              ? `Signing in your ${noun}. This takes a few minutes.`
+              : waking
               ? `${mac ? "Starting" : "Waking"} your ${noun}. The lane opens when it is connected.`
-              : `Your ${noun} is ${mac ? "stopped" : "asleep"}. This is the lane as it was last saved.`}
+              : signedOutId
+                ? `Your ${noun} is signed out of ${BRAND.NAME}. This is the lane as it was last saved.`
+                : `Your ${noun} is ${mac ? "stopped" : "asleep"}. This is the lane as it was last saved.`}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
@@ -171,7 +183,7 @@ export function RestingCloudLaneDetail({ laneName, machine, onManage }: {
             data-testid="lane-detail-cloud-wake"
           >
             {waking ? <CircleNotch size={12} className="animate-spin" /> : <Lightning size={12} />}
-            {waking ? (mac ? "Starting…" : "Waking…") : mac ? "Start to run" : "Wake to run"}
+            {signingIn ? "Signing in…" : waking ? (mac ? "Starting…" : "Waking…") : signedOutId ? CLOUD_COMPUTER_SIGN_IN_LABEL : mac ? "Start to run" : "Wake to run"}
           </button>
         </div>
       </div>

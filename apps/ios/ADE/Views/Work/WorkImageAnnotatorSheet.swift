@@ -500,14 +500,13 @@ struct WorkImageAnnotatorSheet: View {
           }
         }
     }
-    .confirmationDialog("Discard your markup?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+    .alert("Discard your markup?", isPresented: $confirmingDiscard) {
       Button("Discard", role: .destructive) { dismiss() }
       Button("Keep editing", role: .cancel) {}
     }
-    .confirmationDialog(
+    .alert(
       "Go back to the original image?",
-      isPresented: $confirmingRevert,
-      titleVisibility: .visible
+      isPresented: $confirmingRevert
     ) {
       Button("Revert to original", role: .destructive) {
         onRevert()

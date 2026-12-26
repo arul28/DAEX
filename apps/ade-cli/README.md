@@ -25,7 +25,7 @@ Default routing: use the brain endpoint when it answers, start the brain when th
 | `\\.\pipe\ade-runtime` | ADE runtime named-pipe endpoint (Windows). |
 | `$ADE_HOME/projects.json` | Project catalog. |
 | `$ADE_HOME/personal-chats/` | Machine-owned projectless chat runtime state, hidden workspace, transcripts, and attachments. |
-| `~/.ade/secrets/` | Machine credential store (`credentials.safe.enc` for desktop safeStorage, `credentials.json.enc` plus `.machine-key` for headless fallback storage, per-store `*.lock` files, and the Ed25519 `machine-identity-signing.json` used by account adoption). |
+| `~/.ade/secrets/` | Machine credential store (`credentials.safe.enc` for desktop safeStorage, `credentials.json.enc` plus `.machine-key` for headless fallback storage, per-store `*.lock` files, `account-unsaved-session.v1.enc` for a refreshed account sign-in until the store has it, and the Ed25519 `machine-identity-signing.json` used by account adoption). |
 | `$ADE_HOME/account-settings.json` | Machine cache for account-scoped settings; settings survive sign-out. |
 | `$ADE_HOME/account-vault.json.enc` | Encrypted machine cache for account-scoped credentials; the cache is purged on deliberate sign-out. |
 | `~/.ade/bin/ade` | Bundled static runtime binary (release installs / remote uploads). |
@@ -172,9 +172,9 @@ ade init /path/to/project          # adds an explicit path
 
 - A folder on a drive that is not connected (an unplugged `/Volumes/…` disk, a missing drive letter or share, an unmounted `/mnt` point) is unknown, never gone, so `prune` keeps it.
 - `projects clone` without `--path` clones beside the other projects; a `--path` for another computer must be absolute there (a leading `~` is that computer's home).
-- The account's project list lives on the account server. A machine's copies join it after each heartbeat, but after the first fill a copy only links to a project already on the account: the server answers `not_on_account` for the rest. `projects add --account` (`projects.addToAccount`) asks the server to add the project (`POST /account/projects`, idempotent; a removed project comes back), then sends a heartbeat so this folder links as its copy. It needs a GitHub origin and `daex login`. `projects clone` does the same for what it clones, as the desktop's Add project does; signed out, the clone still succeeds with a note.
+- The account's project list lives on the account server. A machine's copies join it after each heartbeat, but after the first fill a copy only links to a project already on the account: the server answers `not_on_account` for the rest. `projects add --account` (`projects.addToAccount`) asks the server to add the project (`POST /account/projects`, idempotent; a removed project comes back), then sends a heartbeat so this folder links as its copy. It needs a GitHub or DAEX-hosted origin and `daex login`; a folder with no remote is only on this computer and never gets an account row. `projects clone` does the same for what it clones, as the desktop's Add project does; signed out, the clone still succeeds with a note.
 - `ade projects remove` removes only the entry. Deleting the folder is the person's act: the desktop **Remove project** dialog calls `projects.inspectRemoval` (changed files, unpushed commits, stashes, what runs), then `projects.removeCopy` with `deleteFolder` and the `stateToken` it saw. `projects.removeCopy` refuses agents and any role below cto, so no `ade` command wraps it.
-- A project with a git origin shows the account's shared name and icon (`project.name` / `project.icon` under `repo:<origin>` in account settings, or `.ade/project-record.json` with sync off) on every machine.
+- A project with a git origin shows the account's shared name and icon (`project.name` / `project.icon` under `repo:<origin>` in account settings, or `project-record.json` in the project's folder in DAEX's home with sync off) on every machine.
 
 ```text
 projects.list   { } -> ProjectRecord[]   # each record also carries a host-resolved icon
@@ -187,7 +187,7 @@ projects.checkOpen { projectId | rootPath } -> { ok: true }   # or the project_f
 
 **Too-slow folders.** A project whose open froze the brain until the freeze guard killed it (a folder on a drive too slow for its database) gets a strike in `$ADE_HOME/runtime/project-open-strikes.json`; the guard's breadcrumb names the projects that were opening (`openingProjects`). Two strikes within 15 minutes and every open of that project fails at once with `project_folder_too_slow`. The refusal lasts 15 minutes and doubles on each new refusal (up to 24 hours); a successful open or `ade projects retry` resets it. `projects.checkOpen` (follows a moved id; the desktop sends the path) throws the same refusal for a client about to read the folder. Log events: `project.open_freeze_killed`, `project.open_blocked`, `brain.project_open_stalled`.
 
-**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `.ade/local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
+**Icons.** `projects.list` adds `icon: { dataUrl, sourcePath, mimeType }` resolved on the host (`resolveRemoteProjectIcon`, `src/services/projects/projectIconResolver.ts`): a `local.yaml` override, conventional icon/logo files, or the `index.html` icon link, capped at 2 MB. A failure gives a null icon and is remembered for 60 s, so later lists skip the 750 ms icon budget.
 
 Adding a project creates `<rootPath>/.ade/` and runs no onboarding. The first project-scoped call builds its `AdeRuntime` through `ProjectScopeRegistry`.
 
@@ -411,7 +411,7 @@ ade chat wait --background --job <id>                        # wake me when my b
 ade chat events <id> --since <cursor> --json                 # turn starts/ends, input needed, errors since a cursor; answers at once
 ade chat notify <id> --url https://… --token-stdin           # POST there when it goes idle, needs input or fails (--list, --cancel)
 ade chat send <B> --after <A> "start the review"             # send B this once A is idle
-ade prs watch <pr> | ade prs ship <pr> | ade prs unwatch <pr>  # PR Watch / Ship for the calling chat
+ade prs watch <pr> | ade prs ship <pr> | ade prs unwatch [<pr>]  # PR Watch / Ship for the calling chat
 ade chat actions --personal --text
 ade chat action --personal modelCatalog --input-json '{"mode":"cached"}' --json
 ade issue list --tracker jira --scope PROJ --text     # tracker-neutral issue reads and writes for Linear, GitHub, or Jira
@@ -507,7 +507,7 @@ ade chat resume-now session-id --text                        # alias `resume`: s
 ade chat switch-account session-id --account work --text     # move a Claude/Codex chat to another account; same thread; refused while a turn runs
                                                              # exit 1 when the host refuses (no live usage limit, or a resume already in flight); --json carries { ok, reason, message }
 ade actions run chat.updateSession --input-json '{"sessionId":"session-id","autoContinueAtUsageLimit":true}'   # the desktop pill's "Turn on" / "Try again": re-arm auto-resume after it was paused or opted out (false turns it off)
-ade chat message session-id --kind auto --text-file - <<'EOF'  # long or multi-line text from a file or stdin; also --text-file on send, steer and side, and --prompt-file on create. On Windows `ade.cmd` cuts an argument at its first line break, so never pass multi-line text as an argument
+ade chat message session-id --kind auto --text-file - <<'EOF'  # long or multi-line text from a file or stdin; also on send, steer and side; --prompt-file is the same flag, and both work on create. On Windows `daex.cmd` cuts an argument at its first line break, so never pass multi-line text as an argument
 status/context
 EOF
 ade chat message session-id --kind auto --text "status/context"
@@ -604,7 +604,7 @@ ade secrets delete STRIPE_API_KEY
 ade secrets request WEBHOOK_SECRET --reason "Signs deliveries" --generate  # private secret card in the chat; prints the outcome, never the value
 ade integrations status --text                    # GitHub, Linear, Jira: connected here or not, and as whom; never a credential
 ade integrations connect linear --reason "…"      # connect card in the chat (browser sign-in or key); saved for the project on your machines, prints the outcome
-ade cloud status --text                         # the whole ADE Cloud account in one read: can a new lane start (the reason when not), plan, hours, disk, computers, each lane, sizes, default size, agent limits; `ade cloud` alone is the same
+ade cloud status --text                         # the whole ADE Cloud account in one read: can a new lane start (the reason when not), plan, hours, disk, computers, each lane, sizes, default size; `ade cloud` alone is the same
 ade chat create --machine cloud --size medium --prompt "…"  # a new lane on its own new ADE Cloud computer (small, medium, large, xlarge; default small); asks first; prints the launch id on stderr
 ade chat create --machine cloud --launch-id <id> --prompt "…"  # the same id again: follows that launch, or goes on from its failed step, never a second computer
 ade chat launch-status <id> --machine cloud        # an ADE Cloud lane launch: stages, the computer, the approval link while the join waits
@@ -619,6 +619,7 @@ ade cloud prepare-stop --for-delete --json        # ADE Cloud, before a server d
 ade cloud unfreeze --json                         # ADE Cloud, run by the server when it keeps a computer it prepared for a delete: new work is allowed again
 ade cloud save-for-rest --capsules --json         # ADE Cloud, run by the server's idle cleanup: saves shell and CLI copies, Git summaries, subagent copies and event wakes; --capsules adds the fork capsules a continue needs; prints ok, capsules, sessions, git, skipped, and error when the time ran out
 ade cloud messages drain --json                   # ADE Cloud, run by the server after a wake: sends the messages queued for this computer's chats and CLIs, in order, each once
+ade cloud adopt-scouts --from <instance id> --json # ADE Cloud, run by the server in a move: the scouts of the computer that moved here live here from now on; prints ok, scouts and warnings, or retry and error (--from-key, --from-device, --size, --own-scout, --source-gone)
 ade usage snapshot --text                          # live quota headroom per window, the account it belongs to, and the provider limits link
 ade usage stats --range 7d --text                  # tokens, cost, and activity for a range
 ade usage stats --scope account --text             # merged across every machine on the account
@@ -662,6 +663,8 @@ ade actions run git.stageFile --arg laneId=lane-id --arg path=src/index.ts
 ade actions run pty.resumeSession --arg sessionId=session-id
 ade actions run external-sessions.list --input-json '{"scope":"project","limit":20}' --text   # claude/codex/cursor/droid/opencode/pi/qwen/kimi/grok/copilot sessions on this machine; discovery that cannot run — `opencode` is not installed, say — fails the call when that provider is the only one asked for, rather than reporting an empty list; in a multi-provider scan it is skipped and logged
 ade actions run external-sessions.import --input-json '{"provider":"codex","sessionId":"thread-id","laneId":"lane-1","target":"cli","mode":"resume"}' --text
+ade actions run external-sessions.list --input-json '{"recover":true,"limit":50}' --text   # Claude, Codex and Antigravity sessions DAEX started in this project that no chat holds any more; reads only. Add "providers":["claude"],"parentSessionId":"<session-id>" for that session's subagents
+ade actions run external-sessions.import --input-json '{"recover":true,"provider":"claude","sessionId":"<session-id>","laneId":"lane-1","target":"chat","mode":"fork"}' --text   # bring one back as a chat; safe to repeat, and `fork` never changes the original log. A subagent of a chat in the same lane is filed under it (`recovery.spawnKind` is `subagent`) and reports its next turns there, never its old ones; under a terminal or a chat in another lane it is a `peer`. Run it from your own terminal (or as the CTO) for a session of a removed lane, and for `ade chat set-parent <child> --parent <chat>`, which links a child that ran on another provider: an agent in a chat sees only its own lane's sessions and cannot link other chats
 ade actions run external-sessions.getDetail --input-json '{"provider":"claude","sessionId":"session-id"}' --text   # one session's preview page; pass olderCursor back as before for the previous page
 ade actions run ai.getProviderContextInventory --input-json '{"provider":"claude"}' --json   # what a new chat on that provider gets before the first message: items, sizes, files and the measured total (a provider page's Initial context window)
 ade actions run ai.piLoginProviders --text                 # Pi providers that can be signed into, with the auth methods each accepts and whether it is already configured
@@ -701,6 +704,8 @@ ade link branch owner/repo my-branch --pr 42
 ade link pr owner/repo 42 --ade
 ade link lane <lane-uuid> --web                     # hosted web-client URL form (app.ade-app.dev/open), mutually exclusive with --ade
 ade link linear-issue ADE-123 --branch arul/ade-123-fix
+ade link call bot <scout-id>
+ade link call session <session-id> --lane <lane-uuid>
 ade linear install
 ade skill list --text                               # project, personal and ADE skills, each labelled with its source
 ade skill show ade-browser --text
@@ -774,7 +779,7 @@ Step 3 waits, it does not write. The brain's account-machine publisher posts to 
 - **Storage** — where this machine's ADE home and its most recently opened project actually live, and whether their bytes are on the disk. `fail` when a root cannot be read at all, or when sampled files are not downloaded *and* this computer's background service is not allowed to download them; `warn` when files are not downloaded but the service may fetch them, or when a root sits on cloud storage that the service may not download from. Both facts come from a bounded `fs` walk (at most 120 files, 24 directories, and 250 ms per root) plus one read of the installed launch agent, so this row — like **Credentials** — works on the machine where the brain will not start. That is the point of it: an evicted iCloud Drive project read by a background service macOS will not let hydrate returns `EDEADLK` ("Unknown system error -11") and leaves every other row green. The remedy the row names, `ade runtime install-service`, rewrites the launch agent with the `MaterializeDatalessFiles` key. The row reports locations and counts only, never a path or a file name. `ade report-issue` prints the same facts in full under "Storage environment".
 - **Diagnostics sharing** — whether ADE may send a redacted diagnostic report by itself when something fails, and how much of today's ceiling has been spent (`on · 1 of 3 automatic reports sent today` / `off`). Read straight from the ledger both senders account against (`$ADE_HOME/secrets/diagnostics-autosend.json`), which is why the count covers the whole computer rather than one process. Always `ok`: it is a preference, not a health check. An absent or unreadable ledger reports the default the next auto-send would act on — on, nothing spent. The setting itself is toggled in the desktop app; there is no CLI flag for it.
 
-`ade doctor --machine <name>` reads another machine instead (one at a time, read-only, no wake; `src/cliCloudHealth.ts`): for a DAEX Cloud computer its state and the provider's status (`cloud.health`), and for any machine whether its brain answers over sync (`machine.bootIdentity` through `machines.call`), with its build and whether it kept its memory through the last sleep or booted cold. It exits non-zero when that brain does not answer. `ade cloud health <machine>` is the same read (exit 0), and `ade cloud wake <machine> --wait [--timeout 5m]` wakes, then reads until the brain answers.
+`ade doctor --machine <name>` reads another machine instead (one at a time, read-only, no wake; `src/cliCloudHealth.ts`): for a DAEX Cloud computer its state and the provider's status (`cloud.health`), and for any machine whether its brain answers over sync (`machine.bootIdentity` through `machines.call`), with its build and whether it kept its memory through the last sleep or booted cold. It exits non-zero when that computer is not ready for work. `ade cloud health <machine>` is the same read (exit 0), and `ade cloud wake <machine> --wait [--timeout 5m]` wakes, then waits for a running computer whose brain accepts work. A sleep or deletion freeze keeps the check pending even when sync answers. `ade cloud sign-in <machine>` signs in a cloud computer that `ade cloud status` shows as "signed out"; it restarts DAEX there, so it ends the work that runs on it.
 
 Default doctor calls no provider, GitHub or Linear network. **Brain**, **Sync port**, **Publish health**, **Relay** and **Account** come from the brain's socket. **App**, **Wedge history**, **Credentials**, **Storage** and **Diagnostics sharing** read local files, so they answer while the brain is down (Wedge history reads the on-disk breadcrumb first). No row prints a secret or a project path. `--online` is the one network read.
 

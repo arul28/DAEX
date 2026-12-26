@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import React, { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowSquareOut,
@@ -491,17 +492,18 @@ export function ThisMacCard({
             editable
           />
           <div style={{ minWidth: 0, flex: 1, display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-              <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 8 }}>
+            {/* A long version ("1.2.153-beta.2 · brain 1.2.153-beta.3") takes its own line, so neither it nor the name is cut. */}
+            <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px 8px", minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, maxWidth: "100%" }}>
                 <MachineNameRow
                   name={machineName}
                   busy={busy}
                   accountSignedIn={accountSignedIn}
                   onSave={saveMachineName}
                 />
-                <span style={{ ...helperTextStyle, fontSize: 11, whiteSpace: "nowrap" }}>This computer</span>
-                {runningVersion ? <VersionChip version={runningVersion} /> : null}
+                <span style={{ ...helperTextStyle, fontSize: 11, whiteSpace: "nowrap", flexShrink: 0 }}>This computer</span>
               </div>
+              {runningVersion ? <VersionChip version={runningVersion} /> : null}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               {!hideDirectorySummary && accountSignedIn ? (
@@ -763,7 +765,7 @@ function connectionProblem(status: SyncRoleSnapshot, host: boolean): string | nu
     if (status.routeHealth?.accountDirectory?.state === "sync_not_started") {
       return `No ${BRAND.NAME} on this computer is hosting sync right now`;
     }
-    return `This machine connects through your main ${BRAND.NAME} host`;
+    return `This computer connects through your main ${BRAND.NAME} host`;
   }
   // The CRDT failure renders as its own alert block below, with the runtime's
   // full explanation — repeating a one-liner here would just duplicate it.
@@ -882,7 +884,7 @@ function MachineNameRow({
 
   return (
     <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-      <span style={nameStyle}>{name}</span>
+      <span style={nameStyle} title={name}>{name}</span>
       <button
         type="button"
         aria-label={`Rename ${name}`}
@@ -1062,9 +1064,10 @@ function PinManagerRemoteNote({
   pinConfigured: boolean;
   boundMachineName: string | null;
 }) {
+  const streamerMode = useStreamerMode();
   const stateLine = !pinConfigured
     ? "No pairing code set on this computer yet."
-    : pin
+    : pin && !streamerMode
       ? `${THIS_MACHINE_NAME}'s pairing code is ${pin}.`
       : `${THIS_MACHINE_NAME} has a pairing code set.`;
   return (
@@ -1098,6 +1101,41 @@ function ScopedListTitle({ title, sync }: { title: string; sync: SyncConnections
   );
 }
 
+function PhoneScreenAccess() {
+  const [access, setAccess] = useState<"off" | "view" | "control" | null>(null);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void window.ade.app.screenSharingStatus?.().then(
+        (value) => { if (active) setAccess(value); },
+        () => { if (active) setAccess(null); },
+      );
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", refresh);
+    };
+  }, [revision]);
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      <button type="button" style={outlineButton({ width: "fit-content", height: 30, padding: "0 11px" })}
+        onClick={async () => {
+          await window.ade.app.manageScreenSharing?.();
+          setRevision((value) => value + 1);
+        }}>
+        Screen Sharing…
+      </button>
+      {access && <span style={helperTextStyle}>
+        {{ off: "Off", view: "View only", control: "View and control" }[access]} on this computer
+      </span>}
+    </div>
+  );
+}
+
 export function PhoneConnectionsTab({
   sync,
   confirmRevoke,
@@ -1106,8 +1144,16 @@ export function PhoneConnectionsTab({
   confirmRevoke: RevokeConfirm;
 }) {
   const { status } = sync;
-  if (sync.loading) return <div style={helperTextStyle}>Getting connection details…</div>;
-  if (!status) return <div style={helperTextStyle}>Open a project in {BRAND.NAME} before connecting a phone.</div>;
+  const access = !sync.isRemoteBound && !isWebClientMode() && window.ade.app.manageScreenSharing &&
+    ["darwin", "win32"].includes(window.ade.app.runtimeTarget?.platform ?? "") ? <PhoneScreenAccess /> : null;
+  if (sync.loading || !status) return (
+    <div style={{ display: "grid", gap: 10 }}>
+      {access}
+      <div style={helperTextStyle}>
+        {sync.loading ? "Getting connection details…" : `Open a project in ${BRAND.NAME} before connecting a phone.`}
+      </div>
+    </div>
+  );
 
   const host = isSyncHost(status);
   const phones = sync.devices.filter((device) => !device.isLocal && device.deviceType === "phone");
@@ -1116,6 +1162,7 @@ export function PhoneConnectionsTab({
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "grid", gap: 10 }}>
         <ScopedListTitle title="Paired phones" sync={sync} />
+        {access}
         <DeviceList
           devices={phones}
           busy={sync.busy}
@@ -1138,6 +1185,7 @@ export function PhoneConnectionsTab({
 }
 
 function ConnectNewPhone({ status }: { status: SyncRoleSnapshot }) {
+  const streamerMode = useStreamerMode();
   const pinReadout = status.pairingPin
     ? status.pairingPin
     : status.pairingPinConfigured
@@ -1169,11 +1217,14 @@ function ConnectNewPhone({ status }: { status: SyncRoleSnapshot }) {
           />
           <div style={{ display: "grid", gap: 8, minWidth: 0 }}>
             <div style={helperTextStyle}>
-              Or scan this code with your iPhone camera, then enter this computer's pairing code.
+              {streamerMode
+                ? "To pair with a code, stop sharing your screen and turn off Streamer mode in Appearance."
+                : "Or scan this code with your iPhone camera, then enter this computer's pairing code."}
             </div>
             <div style={{ ...panelStyle, gap: 4 }}>
               <span style={LABEL_STYLE}>Pairing code</span>
               <span
+                data-streamer-private={status.pairingPin ? "" : undefined}
                 style={{
                   color: status.pairingPin ? COLORS.textPrimary : COLORS.textMuted,
                   fontFamily: MONO_FONT,
@@ -1275,6 +1326,13 @@ export function WebConnectionsTab({
 
 function QrCodeBox({ value, title }: { value: string; title: string }) {
   const [expanded, setExpanded] = useState(false);
+  if (useStreamerMode()) {
+    return (
+      <div style={{ ...panelStyle, gap: 0, padding: 12, placeItems: "center" }}>
+        <AdeQrCodeTile value={value} title={title} size={148} />
+      </div>
+    );
+  }
 
   return (
     <>
@@ -1409,7 +1467,7 @@ function PinDisplay({
 
   return (
     <div style={{ display: "grid", gap: 12 }}>
-      <div style={{ display: "flex", gap: 8, ...flashHighlightStyle(flash) }}>
+      <div data-streamer-private="" style={{ display: "flex", gap: 8, ...flashHighlightStyle(flash) }}>
         {digits.map((digit, index) => (
           <div
             key={index}
@@ -1607,6 +1665,7 @@ function PinEditor({
               inputMode="numeric"
               pattern="[0-9]*"
               maxLength={1}
+              data-streamer-private=""
               aria-label={`Pairing code digit ${index + 1}`}
               style={{
                 width: 40,

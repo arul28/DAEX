@@ -19,10 +19,11 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { LaneSummary, OpenProjectBinding, RemoteRuntimeConnectionSnapshot } from "../../shared/types";
 import { isRelayHostOfflineError, isRemoteMachineAwayError } from "../../shared/runtimeErrors";
 import { isProjectHostTransportDrop } from "../../shared/syncHostRecoveryUi";
-import { isPersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
+import { isPersonFixConnectionFailure, type PersonFixConnectionFailure, type RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { connectionPhaseKind, type RemoteConnectionPhase } from "../../shared/remoteConnectionPhase";
 import { connectionLinkSlow, machineReadTimeoutForConnection, type RemoteReadTier } from "./machineReadTimeout";
 import { FAR_RTT_ON_MS } from "../../shared/slowLinkMode";
+import { readWebAccountMachineKeys, subscribeWebAccountMachineKeys } from "./webAccountMachineKeys";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { isStructurallyEqual } from "../lib/stableIdentity";
 import { readLocalSyncStatus } from "../lib/localSyncStatusReader";
@@ -241,6 +242,36 @@ export function useRemoteTargetState(targetId: string | null): "online" | "offli
   );
 }
 
+/**
+ * The account machine key of a remote target, from the same shared feed (ADE
+ * Web: from the keys its workspace publishes). Null while it is not known.
+ */
+export function useRemoteTargetMachineKey(targetId: string | null): string | null {
+  const subscribe = useMemo(
+    () => (targetId
+      ? (listener: () => void) => {
+          const stopSnapshot = subscribeSharedSnapshot(listener);
+          const stopKeys = subscribeWebAccountMachineKeys(listener);
+          return () => {
+            stopSnapshot();
+            stopKeys();
+          };
+        }
+      : () => () => undefined),
+    [targetId],
+  );
+  return useSyncExternalStore(subscribe, () => remoteTargetMachineKeyNow(targetId), () => null);
+}
+
+/** `useRemoteTargetMachineKey` read once, outside render. */
+export function remoteTargetMachineKeyNow(targetId: string | null): string | null {
+  if (!targetId) return null;
+  const connection = sharedSnapshot?.connections.find((entry) => entry.target.id === targetId);
+  return connection?.target.pairedMachine?.machineKey?.trim()
+    || readWebAccountMachineKeys().get(targetId)?.trim()
+    || null;
+}
+
 export type ReadRetryOnReconnect = {
   /** Changes once after a read lost its link, when that machine's link is ready again. Put it in the read's effect deps. */
   retryKey: number;
@@ -327,12 +358,12 @@ export function useRemoteTargetReconnecting(targetId: string | null): boolean {
 
 /**
  * The target's last connect failed in a way only the person fixes (pair
- * again, sign in): that failure and its message, else null. The service then
+ * again, sign in, check the time): that failure and its message, else null. The service then
  * stops redialing it (`recovery` is not "reconnecting"). Same shared feed.
  */
 export function useRemoteTargetPersonFixFailure(
   targetId: string | null,
-): { failure: "pairing" | "authentication" | "identity"; message: string } | null {
+): { failure: PersonFixConnectionFailure; message: string } | null {
   const subscribe = useMemo(
     () => (targetId ? subscribeSharedSnapshot : () => () => undefined),
     [targetId],
@@ -353,7 +384,7 @@ export function useRemoteTargetPersonFixFailure(
     if (!key) return null;
     const split = key.indexOf("\u0000");
     return {
-      failure: key.slice(0, split) as "pairing" | "authentication" | "identity",
+      failure: key.slice(0, split) as PersonFixConnectionFailure,
       message: key.slice(split + 1),
     };
   }, [key]);
@@ -558,7 +589,7 @@ export function useProjectMachines(active = true, options: { ownOnly?: boolean }
   const ownOnly = options.ownOnly === true;
   useCrossMachineLaneSync(active);
   const projectBinding = useAppStore((state) => state.projectBinding);
-  const unionMachines = useRootAppStore((state) => state.crossMachineLanesByMachineId);
+  const unionMachines = useRootAppStore((state) => state.crossMachineMetaByMachineId);
   const { snapshot, loaded: snapshotLoaded } = useRemoteConnectionSnapshot(active);
   const local = useThisMachineIdentity(active);
   const cloudIndex = useAdeCloudLaneComputers();
@@ -607,13 +638,14 @@ export function useProjectMachines(active = true, options: { ownOnly?: boolean }
 
   // A snapshot kept from an earlier activation still counts as an answer.
   const listed = snapshotLoaded || snapshot != null;
-  return {
+  const settled = listed && local.loaded;
+  return useMemo(() => ({
     machines,
     thisMachineDeviceName: local.name,
     listed,
-    settled: listed && local.loaded,
+    settled,
     connectedRemoteCount,
-  };
+  }), [connectedRemoteCount, listed, local.name, machines, settled]);
 }
 
 

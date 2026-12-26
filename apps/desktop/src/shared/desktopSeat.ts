@@ -69,7 +69,7 @@ export const WINDOWS_DESKTOP_NEXT_STEP: Record<WindowsDesktopPrivateUnavailableR
   held:
     "Ask the user to take over the private screen (Take over in the Windows Desktop pane), or ask for their main desktop: ade screen start --shared --reason \"<what for>\" --text",
   not_console_session:
-    "The private screen needs DAEX's brain in the PC's console session, and it is running in another one (Remote Desktop or SSH). Ask the user to sign in at the PC, or ask for the main desktop instead: ade screen start --shared --reason \"<what for>\" --text",
+    "Ask the user to sign in directly at the PC and open DAEX in that session. Then retry. Both private and main desktop access require that session.",
   unsupported_platform:
     "This Windows edition has no private screens. Ask for the main desktop instead: ade screen start --shared --reason \"<what for>\" --text",
   consent:
@@ -89,7 +89,7 @@ export function windowsDesktopPrivateUnavailableMessage(
     case "unsupported_platform":
       return "Private Windows screens need Windows Pro, Enterprise, or Education.";
     case "not_console_session":
-      return `${BRAND.NAME} is running in a Remote Desktop or other session, not on this PC's console, so it cannot start a private screen.`;
+      return `Sign in on the PC itself and open ${BRAND.NAME} there. Both desktops are unavailable while ${BRAND.NAME} is running in a disconnected or remote session.`;
     case "setup_required":
       return "Private screens are not set up on this PC yet.";
     case "held":

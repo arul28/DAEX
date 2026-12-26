@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { supportsPullRequests } from "../../../shared/codeHost";
+import { codedError } from "../../../shared/codedError";
+import { inspectLocalProjectOrigin } from "../projects/projectRepoOrigin";
 import type {
   AgentChatSessionSummary,
   BranchPullRequest,
@@ -112,6 +115,8 @@ import type {
 	  PrUser,
 	  PrTeam,
   PrReviewThread,
+  PrHeadChecks,
+  PrReviewThreadState,
   PrReviewThreadComment,
   ReplyToPrReviewThreadArgs,
   ResolvePrReviewThreadArgs,
@@ -149,8 +154,9 @@ import { COMMIT_STATUS_APP_SLUG, rollupChecks, rollupPrChecks } from "../../../s
 import { describeAutoMergeFailure } from "../../../shared/prAutoMerge";
 import { classifyPrAuthor } from "../../../shared/prBotIdentity";
 import { isChatToolType } from "../../../shared/sessionSpawnNesting";
-import { resolvePrNextStepFromStatus } from "../../../shared/prNextStep";
+import { latestReviewOpinionByLogin, resolvePrNextStepFromStatus } from "../../../shared/prNextStep";
 import type { ChecksRollup, ChecksRollupCheckRun, ChecksRollupCommitStatus } from "../../../shared/prChecksRollup";
+import { createPrGraphqlReads, type HeadCheckRows, type HeadWorkflowRun } from "./prGraphqlReads";
 import { createRequiredChecksResolver } from "./requiredChecks";
 import { isPrNews } from "./prNews";
 import { spawn } from "node:child_process";
@@ -223,7 +229,8 @@ import {
   ensureGitHubPrReferences,
   type GitHubPrIssueReference,
 } from "../../../shared/githubMagicWords";
-import { ensureAdeDeeplinkFooter } from "../../../shared/adeDeeplinkFooter";
+import { preservePrBodyManagedBlocks } from "../../../shared/prBodyBotSections";
+import { ensureAdeDeeplinkFooter, isUpstreamPrText } from "../../../shared/adeDeeplinkFooter";
 import { createShellPrBodyRepair, type ShellPrBodyRepairArgs, type ShellPrBodyRepairResult } from "./prShellBodyRepair";
 import { ensureAdePrTranscriptGistLinks, hasAdePrTranscriptGistLinks, type AdePrTranscriptGistLink } from "../../../shared/adePrTranscriptGists";
 import { normalizeEscapedMarkdownNewlines } from "../../../shared/prMarkdownText";
@@ -247,7 +254,7 @@ import {
 import { redactGitOutput } from "../../utils/redaction";
 import { parseDirtyPorcelainZ, parseUntrackedPorcelainZ } from "../chat/turnDiffSummary";
 import { BRAND } from "../../../shared/brand";
-import { runWithCaller } from "../runtime/callerScope";
+import { callerSignal, runWithCaller } from "../runtime/callerScope";
 
 type CreatePrFromLaneInternalArgs = CreatePrFromLaneArgs & {
   skipBranchPush?: boolean;
@@ -306,6 +313,9 @@ type PrAutoLinkIgnoreRow = {
   head_branch: string | null;
   created_at: string;
 };
+
+/** `headRepoFullName`: `owner/name` of the head's repository, a fork's differs from the PR's; null when unknown. */
+export type LanePullRequest = PrSummary & { headRepoFullName: string | null };
 
 /** One open PR on the repo, lane-linked or not (`listOpenRepoPullRequests`). */
 export type OpenRepoPullRequest = {
@@ -800,17 +810,26 @@ function applyLinearPrLinkage(
   body: string,
   lane: LaneSummary,
   closePrimaryOnMerge: boolean,
+  includeAdeSections = true,
 ): string {
   const refs = collectLinearPrIssueReferences(lane, closePrimaryOnMerge);
-  if (!refs.length) return body;
+  if (!refs.length) return includeAdeSections ? body : ensureLinearPrIssueLinkSection(body, []);
   const withMagicWords = ensureLinearPrReferences(body, refs, { preserveExisting: false });
-  return ensureLinearPrIssueLinkSection(withMagicWords, refs);
+  return ensureLinearPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
-function applyGitHubPrLinkage(body: string, refs: GitHubPrIssueReference[]): string {
-  if (!refs.length) return body;
-  const withMagicWords = ensureGitHubPrReferences(body, refs, { preserveExisting: false });
-  return ensureGitHubPrIssueLinkSection(withMagicWords, refs);
+function applyGitHubPrLinkage(
+  body: string,
+  refs: GitHubPrIssueReference[],
+  includeAdeSections = true,
+  targetRepo?: GitHubRepoRef,
+): string {
+  if (!refs.length) return includeAdeSections ? body : ensureGitHubPrIssueLinkSection(body, []);
+  const withMagicWords = ensureGitHubPrReferences(body, refs, {
+    preserveExisting: false,
+    ...(targetRepo ? { targetRepo } : {}),
+  });
+  return ensureGitHubPrIssueLinkSection(withMagicWords, includeAdeSections ? refs : []);
 }
 
 function applyJiraPrLinkage(body: string, keys: string[]): string {
@@ -858,13 +877,6 @@ function isCancelledCheckRun(run: any): boolean {
 
 /** Only a pull_request run supersedes an earlier one of the same workflow. */
 const PR_RUN_EVENTS = new Set(["pull_request", "pull_request_target"]);
-
-type HeadWorkflowRun = {
-  check_suite_id?: unknown;
-  workflow_id?: unknown;
-  run_number?: unknown;
-  event?: unknown;
-};
 
 /** Later `completed_at`/`started_at` wins; the id breaks a tie. */
 function checkRunRecency(a: any, b: any): number {
@@ -1362,6 +1374,14 @@ function isGithubWideFailure(error: unknown): boolean {
 function isGithubRateLimitFailure(error: unknown): boolean {
   return githubAuthFailureKindOf(error) === "rate_limited";
 }
+
+/** Whether GitHub answered HTTP 404, typed rather than by substring matching. */
+function isGithubNotFoundFailure(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return (error as { status?: unknown }).status === 404;
+}
+
+const CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS = [250, 500] as const;
 
 /**
  * The reset instant GitHub named on a rate-limit rejection, or null.
@@ -2044,9 +2064,20 @@ export function createPrService({
     body: string,
     lane: LaneSummary,
     closePrimaryOnMerge: boolean,
+    options?: { includeAdeSections?: boolean; targetRepo?: GitHubRepoRef },
   ): string => {
-    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge);
-    const withGitHub = applyGitHubPrLinkage(withLinear, collectGitHubPrIssueReferencesForLaneSessions(lane.id));
+    const githubRefs = collectGitHubPrIssueReferencesForLaneSessions(lane.id);
+    const targetRepo = options?.targetRepo;
+    // An Upstream pull request goes to somebody else's project: only the words that close its issue.
+    if (isUpstreamPrText(body)) {
+      return ensureGitHubPrReferences(body, githubRefs, {
+        preserveExisting: false,
+        ...(targetRepo ? { targetRepo } : {}),
+      });
+    }
+    const includeAdeSections = options?.includeAdeSections !== false;
+    const withLinear = applyLinearPrLinkage(body, lane, closePrimaryOnMerge, includeAdeSections);
+    const withGitHub = applyGitHubPrLinkage(withLinear, githubRefs, includeAdeSections, targetRepo);
     return applyJiraPrLinkage(withGitHub, collectJiraIssueKeysForLaneSessions(lane.id));
   };
 
@@ -2479,7 +2510,8 @@ export function createPrService({
       reviewStatus: status?.reviewStatus ?? "none",
       additions: Number(raw?.additions ?? 0) || 0,
       deletions: Number(raw?.deletions ?? 0) || 0,
-      mergeConflicts: isActivePrState(state) ? status?.mergeConflicts ?? mergeConflictsFromPull(raw) : null,
+      // Not `status`, which says false while GitHub still computes: PR Watch would tell the same conflict again.
+      mergeConflicts: isActivePrState(state) ? mergeConflictsFromPull(raw) : null,
       behindBaseBy: status?.behindBaseBy ?? null,
       headSha,
       lastSyncedAt: nowIso(),
@@ -2623,11 +2655,20 @@ export function createPrService({
     return { sessionId, lane, repo, sameRepo };
   };
 
-  /** Why a PR is not the lane's own branch PR in this repository, or null when it is. */
-  const shellPullMismatch = (pull: any, lane: LaneSummary, sameRepo: (owner: unknown, name: unknown) => boolean): string | null => {
+  /**
+   * Why a PR is not the lane's own branch PR in this repository, or null when it
+   * is. Only a caller with other proof that the lane made the PR sets
+   * `forkHeadAllowed`: anyone can name a branch in their fork like the lane's.
+   */
+  const shellPullMismatch = (
+    pull: any,
+    lane: LaneSummary,
+    sameRepo: (owner: unknown, name: unknown) => boolean,
+    forkHeadAllowed = false,
+  ): string | null => {
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
     if (!sameRepo(pull?.base?.repo?.owner?.login, pull?.base?.repo?.name)) return "other_repo";
-    if (!sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
+    if (!forkHeadAllowed && !sameRepo(pull?.head?.repo?.owner?.login, pull?.head?.repo?.name)) return "fork_head";
     if (!headRef || headRef !== normalizeBranchName(branchNameFromRef(lane.branchRef))) return "head_not_lane_branch";
     if (headRef === normalizeBranchName(asString(pull?.base?.ref))) return "head_is_base";
     return null;
@@ -2652,7 +2693,9 @@ export function createPrService({
       logger.warn("prs.shell_link_github_read_failed", { prNumber: args.prNumber, error: getErrorMessage(error) });
       return { status: "skipped", reason: "github_unreadable" };
     }
-    const mismatch = shellPullMismatch(pull, lane, sameRepo);
+    // Who cannot push to the project opens the PR from a fork. The chat's own
+    // `gh pr create` is the proof that such a PR is this lane's.
+    const mismatch = shellPullMismatch(pull, lane, sameRepo, args.kind === "create");
     if (mismatch) return skip(mismatch);
     const headRef = normalizeBranchName(asString(pull?.head?.ref));
 
@@ -2716,12 +2759,16 @@ export function createPrService({
     logger,
     projectRoot,
     resolveChatLane: resolveShellChatLane,
-    pullMismatch: shellPullMismatch,
+    pullMismatch: (pull, lane, sameRepo) => shellPullMismatch(pull, lane, sameRepo),
     lanePrNumber: (lane) => getRowForLaneBranch(lane.id, normalizeBranchName(branchNameFromRef(lane.branchRef)))?.github_pr_number ?? null,
     fetchPull: (repo, prNumber) => fetchPr(repo, prNumber, { fresh: true }),
     stampBody: (text, lane, repo, prNumber) => {
-      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane));
-      if (!prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber)) return linked;
+      const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+      const linked = applyIssuePrLinkage(text, lane, primaryLinearLinkClosesOnMerge(lane), {
+        includeAdeSections: includeAdeLink,
+        targetRepo: repo,
+      });
+      if (!includeAdeLink) return linked;
       return ensureAdeDeeplinkFooter(linked, {
         repoOwner: repo.owner,
         repoName: repo.name,
@@ -2802,7 +2849,7 @@ export function createPrService({
       throw new AdeExpectedError("invalid_argument: prId is required.", "user");
     }
     const id = prId.trim();
-    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id)) return id;
+    if (!parseSyntheticGithubPrId(id) && !/^#?\d+$/.test(id) && !/^[a-z][\w+.-]*:\/\//i.test(id)) return id;
     const coords = await projectPrCoords(id);
     if (!coords) throw new AdeExpectedError("Cannot verify this PR against the project's GitHub repository.", "user");
     return syntheticGithubPrId(coords);
@@ -2819,6 +2866,13 @@ export function createPrService({
     repoName: target.repo.name,
     githubPrNumber: target.prNumber,
   });
+
+  // Validate locators before looking up rows: another repository can have
+  // the same PR number. A local row id still resolves without a GitHub call.
+  const resolveReadPrTarget = async (prId: string) => {
+    const target = await resolvePrTarget(prId);
+    return { ...target, coords: coordsFromTarget(target) };
+  };
 
   /**
    * Post-mutation bookkeeping. A mapped PR re-reads its row and opens a hot
@@ -2895,6 +2949,34 @@ export function createPrService({
     return target;
   };
 
+  // Parallel `addPullRequestReviewThreadReply` calls on the same PR can race
+  // inside GitHub's implicit single-comment review lifecycle and leave replies
+  // attached to an unsubmitted PENDING review draft. Serialize replies per PR.
+  const prReplyLocks = new Map<string, Promise<void>>();
+  const withPrReplyLock = async <T>(
+    repo: GitHubRepoRef,
+    prNumber: number,
+    run: () => Promise<T>,
+  ): Promise<T> => {
+    const key = `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
+    const previous = prReplyLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => gate, () => gate);
+    prReplyLocks.set(key, tail);
+    await previous.catch(() => {});
+    try {
+      return await run();
+    } finally {
+      release();
+      if (prReplyLocks.get(key) === tail) {
+        prReplyLocks.delete(key);
+      }
+    }
+  };
+
   /**
    * Replies in a review thread. The reply carries its REST `databaseId` as
    * `githubId`, because the comment edit endpoint takes only that number.
@@ -2902,63 +2984,231 @@ export function createPrService({
   const postReviewThreadReply = async (args: { prId: string; threadId: string; body: string }): Promise<PrReviewThreadComment> => {
     const target = await assertThreadBelongsToPr(args.prId, args.threadId);
     const { repo } = target;
-    const data = await graphqlRequest<{
-      addPullRequestReviewThreadReply?: {
-        comment?: {
-          id?: unknown;
-          databaseId?: unknown;
-          pullRequestReview?: { submittedAt?: string | null; author?: { login?: string | null } | null } | null;
-          body?: unknown;
-          url?: unknown;
-          createdAt?: unknown;
-          updatedAt?: unknown;
-          author?: { login?: unknown; avatarUrl?: unknown } | null;
+    return await withPrReplyLock(repo, target.prNumber, async () => {
+      const data = await graphqlRequest<{
+        addPullRequestReviewThreadReply?: {
+          comment?: {
+            id?: unknown;
+            databaseId?: unknown;
+            pullRequestReview?: {
+              id?: unknown;
+              state?: unknown;
+              submittedAt?: string | null;
+              body?: unknown;
+              comments?: { totalCount?: unknown } | null;
+              author?: { login?: string | null } | null;
+            } | null;
+            body?: unknown;
+            url?: unknown;
+            createdAt?: unknown;
+            updatedAt?: unknown;
+            author?: { login?: unknown; avatarUrl?: unknown } | null;
+          } | null;
         } | null;
-      } | null;
-    }>(
-      `
-        mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
-          addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
-            comment {
-              id
-              databaseId
-              pullRequestReview { submittedAt author { login } }
-              body
-              url
-              createdAt
-              updatedAt
-              author { login avatarUrl }
+      }>(
+        `
+          mutation AdeReplyToReviewThread($threadId: ID!, $body: String!) {
+            addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $threadId, body: $body }) {
+              comment {
+                id
+                databaseId
+                pullRequestReview {
+                  id
+                  state
+                  submittedAt
+                  body
+                  comments(first: 2) { totalCount }
+                  author { login }
+                }
+                body
+                url
+                createdAt
+                updatedAt
+                author { login avatarUrl }
+              }
             }
           }
+        `,
+        { threadId: args.threadId, body: args.body },
+        { repo },
+      );
+      const comment = data.addPullRequestReviewThreadReply?.comment;
+      if (!comment) {
+        throw new Error("GitHub did not return the review-thread reply.");
+      }
+      const commentId = asString(comment.id);
+      forgetActivityInputs(repo, target.prNumber);
+      // Record the created comment id immediately, before pending-review
+      // handling can throw: if a pending review is later submitted on GitHub,
+      // PR Watch must still recognize this reply as DAEX-authored.
+      if (commentId) {
+        recordAdeCommentForPr(target, commentId);
+      }
+      const deletePendingReply = async (): Promise<boolean> => {
+        if (!commentId) return false;
+        try {
+          await graphqlRequest(
+            `
+              mutation AdeDeletePendingReplyComment($commentId: ID!) {
+                deletePullRequestReviewComment(input: { id: $commentId }) {
+                  pullRequestReview { id }
+                }
+              }
+            `,
+            { commentId },
+            { repo },
+          );
+          return true;
+        } catch (deleteError) {
+          logger.warn("prs.reply_pending_cleanup_failed", {
+            prNumber: target.prNumber,
+            commentId,
+            error: getErrorMessage(deleteError),
+          });
+          return false;
         }
-      `,
-      { threadId: args.threadId, body: args.body },
-      { repo },
-    );
-    const comment = data.addPullRequestReviewThreadReply?.comment;
-    if (!comment) {
-      throw new Error("GitHub did not return the review-thread reply.");
-    }
-    forgetActivityInputs(repo, target.prNumber);
-    // ADE posted it for an agent: a PR watch must not wake that agent with
-    // its own reply.
-    recordAdeCommentForPr(target, asString(comment.id));
-    // GitHub can also emit an empty "commented" review for this reply.
-    // Match both its author and timestamp, never just the time of our post.
-    const review = comment.pullRequestReview;
-    if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
-      recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
-    }
-    return {
-      id: asString(comment.id) || String(randomUUID()),
-      author: asString(comment.author?.login) || "unknown",
-      authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
-      body: asString(comment.body) || null,
-      url: asString(comment.url) || null,
-      createdAt: asString(comment.createdAt) || null,
-      updatedAt: asString(comment.updatedAt) || null,
-      githubId: positiveGithubId(comment.databaseId),
-    };
+      };
+      let review = comment.pullRequestReview ?? null;
+      const reviewState = asString(review?.state).toUpperCase();
+      const reviewId = asString(review?.id);
+      const isPendingReview = reviewState === "PENDING"
+        || (!reviewState && Boolean(reviewId) && review?.submittedAt === null);
+      if (isPendingReview) {
+        const totalComments = typeof review?.comments?.totalCount === "number"
+          ? review.comments.totalCount
+          : null;
+        const hasReviewBody = Boolean(asString(review?.body).trim());
+        // Only auto-submit when the pending review contains exclusively this
+        // single reply and no draft review body, so we never publish a user's
+        // unfinished review draft.
+        if (reviewId && totalComments === 1 && !hasReviewBody) {
+          let submittedReview: {
+            id?: unknown;
+            state?: unknown;
+            submittedAt?: string | null;
+            author?: { login?: string | null } | null;
+          } | null = null;
+          let lastSubmitError: unknown = null;
+          // Retry submit once on transient failure so a single hiccup does not
+          // strand an orphaned PENDING review that blocks later replies.
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const submitted = await graphqlRequest<{
+                submitPullRequestReview?: {
+                  pullRequestReview?: {
+                    id?: unknown;
+                    state?: unknown;
+                    submittedAt?: string | null;
+                    author?: { login?: string | null } | null;
+                  } | null;
+                } | null;
+              }>(
+                `
+                  mutation AdeSubmitPendingReplyReview($reviewId: ID!) {
+                    submitPullRequestReview(input: { pullRequestReviewId: $reviewId, event: COMMENT }) {
+                      pullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const candidate = submitted.submitPullRequestReview?.pullRequestReview ?? null;
+              const candidateState = asString(candidate?.state).toUpperCase();
+              if (candidate && candidateState !== "PENDING" && candidate.submittedAt) {
+                submittedReview = candidate;
+                break;
+              }
+              lastSubmitError = new Error(`Review ${reviewId} remained ${candidateState || "unsubmitted"}`);
+            } catch (submitError) {
+              lastSubmitError = submitError;
+            }
+          }
+          if (!submittedReview) {
+            // Confirm the review's current state before deleting: if the first
+            // submit succeeded on GitHub but its response was lost, the second
+            // attempt can fail because the review is already submitted.
+            let confirmedPending = false;
+            try {
+              const check = await graphqlRequest<{
+                node?: {
+                  id?: unknown;
+                  state?: unknown;
+                  submittedAt?: string | null;
+                  author?: { login?: string | null } | null;
+                } | null;
+              }>(
+                `
+                  query AdeCheckPendingReplyReview($reviewId: ID!) {
+                    node(id: $reviewId) {
+                      ... on PullRequestReview { id state submittedAt author { login } }
+                    }
+                  }
+                `,
+                { reviewId },
+                { repo },
+              );
+              const current = check.node ?? null;
+              const currentState = asString(current?.state).toUpperCase();
+              if (current && currentState !== "PENDING" && current.submittedAt) {
+                submittedReview = current;
+              } else if (currentState === "PENDING") {
+                confirmedPending = true;
+              }
+            } catch (checkError) {
+              logger.warn("prs.reply_pending_state_check_failed", {
+                prNumber: target.prNumber,
+                reviewId,
+                error: getErrorMessage(checkError),
+              });
+            }
+            if (!submittedReview) {
+              const reason = lastSubmitError ? ` (${getErrorMessage(lastSubmitError)})` : "";
+              if (!confirmedPending) {
+                throw new Error(
+                  `GitHub left the reply in pending review (${reviewId}) on PR #${target.prNumber} and its final state could not be confirmed${reason}. Check PR #${target.prNumber} on GitHub before retrying.`,
+                );
+              }
+              const cleanedUp = await deletePendingReply();
+              if (cleanedUp) {
+                throw new Error(
+                  `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. The draft reply was removed; safe to retry.`,
+                );
+              }
+              throw new Error(
+                `GitHub left the reply in an unsubmitted pending review (${reviewId}) on PR #${target.prNumber} and failed to submit it${reason}. Submitting that pending review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+              );
+            }
+          }
+          review = submittedReview;
+        } else {
+          const cleanedUp = await deletePendingReply();
+          if (cleanedUp) {
+            throw new Error(
+              `Reply could not be published because you have an unsubmitted pending review on PR #${target.prNumber}. The temporary reply was removed from your draft; submit or discard your pending review on GitHub, then retry.`,
+            );
+          }
+          throw new Error(
+            `Reply was attached to your unsubmitted pending review on PR #${target.prNumber} and is not visible to reviewers yet. Submitting that review on GitHub will publish this reply (do not retry after submitting); retry only if you discard the draft.`,
+          );
+        }
+      }
+      // GitHub can also emit an empty "commented" review for this reply.
+      // Match both its author and timestamp, never just the time of our post.
+      if (review?.submittedAt && review.author?.login && review.author.login === comment.author?.login) {
+        recordAdeCommentForPr(target, `reply-review:${review.submittedAt}:${review.author.login}`);
+      }
+      return {
+        id: commentId || String(randomUUID()),
+        author: asString(comment.author?.login) || "unknown",
+        authorAvatarUrl: asString(comment.author?.avatarUrl) || null,
+        body: asString(comment.body) || null,
+        url: asString(comment.url) || null,
+        createdAt: asString(comment.createdAt) || null,
+        updatedAt: asString(comment.updatedAt) || null,
+        githubId: positiveGithubId(comment.databaseId),
+      };
+    });
   };
 
   /**
@@ -3245,6 +3495,13 @@ export function createPrService({
     const previousBranch = normalizeBranchName(branchNameFromRef(previous?.head_branch ?? ""));
     if (!previous || !previousBranch || previousBranch === laneBranch) return null;
     return withGithubStackMembership(rowToSummary(previous));
+  };
+
+  /** `getForLane` for many lanes, with one read of the GitHub PR list. */
+  const getForLanes = (laneIds: readonly string[]): Map<string, PrSummary | null> => {
+    let projectionRows: GitHubPrProjectionRow[] | null = null;
+    const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
+    return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
   };
 
   const getActiveRowForCurrentLaneBranch = (laneId: string): PullRequestRow | null => {
@@ -5526,7 +5783,15 @@ export function createPrService({
    * nothing: the memo did not send it. Keyed by PR, not by GitHub user, like
    * the 5 s shared reads (`prGithubReadCache.ts` says why that is accepted).
    */
-  const rawPullMemo = new Map<string, { fetchedAt: number; read: Promise<GithubWatchedRead<any>> }>();
+  type PullMemo = { repo: GitHubRepoRef; number: number; fetchedAt: number; read: Promise<GithubWatchedRead<any>>; pull?: unknown };
+  const rawPullMemo = new Map<string, PullMemo>();
+  // A check or show racing a push can receive the old head even after the
+  // first invalidation. Let it answer its caller, but do not cache that head.
+  const pushedHeads = new Map<string, { sha: string | null; expiresAt: number }>();
+  const canCachePull = (key: string, pull: any): boolean => {
+    const pushed = pushedHeads.get(key);
+    return !pushed || pushed.expiresAt <= Date.now() || !pushed.sha || pull?.head?.sha === pushed.sha;
+  };
 
   const rawPullMemoKey = (repo: GitHubRepoRef, prNumber: number): string =>
     `${repo.owner.toLowerCase()}/${repo.name.toLowerCase()}#${prNumber}`;
@@ -5545,9 +5810,13 @@ export function createPrService({
   };
 
   const rememberRawPull = (repo: GitHubRepoRef, prNumber: number, pull: any): void => {
+    const key = rawPullMemoKey(repo, prNumber);
+    if (!canCachePull(key, pull)) return;
     readCache.notePull(repo, prNumber, pull);
-    rawPullMemo.set(rawPullMemoKey(repo, prNumber), {
+    rawPullMemo.set(key, {
+      repo, number: prNumber,
       fetchedAt: Date.now(),
+      pull,
       read: Promise.resolve({ value: pull, seen: { refusals: [], answeredBy: [], refusedBy: [] } }),
     });
     pruneRawPullMemo();
@@ -5561,14 +5830,22 @@ export function createPrService({
       const read = start().then((watched) => {
         // Every pull record read names the PR's current version, which decides
         // whether a saved answer may stand in for a refused read.
-        readCache.notePull(repo, prNumber, watched.value);
+        const entry = rawPullMemo.get(key);
+        if (entry?.read === read) {
+          if (!canCachePull(key, watched.value)) {
+            rawPullMemo.delete(key);
+            return watched;
+          }
+          entry.pull = watched.value;
+          readCache.notePull(repo, prNumber, watched.value);
+        }
         return watched;
       });
       // A failed read must never be replayed to the next caller.
       void read.catch(() => {
         if (rawPullMemo.get(key)?.read === read) rawPullMemo.delete(key);
       });
-      rawPullMemo.set(key, { fetchedAt: Date.now(), read });
+      rawPullMemo.set(key, { repo, number: prNumber, fetchedAt: Date.now(), read });
       pruneRawPullMemo();
       return read;
     }, async () => (await githubService.apiRequest<any>({
@@ -5751,24 +6028,32 @@ export function createPrService({
     }
     // The mergeability poll is the one caller that must observe change, so it
     // always reads through — and publishes what it learns for everyone else.
-    const { data } = await githubService.apiRequest<any>({
-      method: "GET",
-      path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`
-    });
-    rememberRawPull(repo, prNumber, data);
-    if (isTerminalGithubPull(data) || !isMergeabilityPending(data)) {
-      return data;
-    }
-    let latest = data;
-    for (const delayMs of MERGEABILITY_POLL_DELAYS_MS) {
-      await delay(delayMs);
-      const next = await githubService.apiRequest<any>({
+    // One extra GET across the whole poll for a transient HTTP response.
+    // Socket errors already have their own single attempt in the transport.
+    let retried = false;
+    const read = async () => {
+      const request = () => githubService.apiRequest<any>({
         method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`
+        path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
       });
-      latest = next.data;
-      rememberRawPull(repo, prNumber, latest);
-      if (!isMergeabilityPending(latest)) break;
+      const { data } = await request().catch(async (error: unknown) => {
+        const status = isRecord(error) ? error.status : null;
+        if (retried || callerSignal()?.aborted || !(typeof status === "number"
+          ? [500, 502, 503, 504].includes(status)
+          : isGithubServiceUnavailable({ message: getErrorMessage(error) }))) throw error;
+        retried = true;
+        await delay(250);
+        callerSignal()?.throwIfAborted();
+        return request();
+      });
+      rememberRawPull(repo, prNumber, data);
+      return data;
+    };
+    let latest = await read();
+    for (const delayMs of MERGEABILITY_POLL_DELAYS_MS) {
+      if (isTerminalGithubPull(latest) || !isMergeabilityPending(latest)) return latest;
+      await delay(delayMs);
+      latest = await read();
     }
     if (isMergeabilityPending(latest)) {
       logger.warn("prs.mergeability_poll_exhausted", {
@@ -6370,6 +6655,27 @@ export function createPrService({
     }
   };
 
+  // Read fresh text before replacing it. A spent REST quota must still
+  // allow the same GraphQL path as the write. Preservation is best effort.
+  const readBodyForReplacement = async ({ repo, prNumber }: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
+    try {
+      const { data } = await githubService.apiRequest<{ body: string | null }>({
+        method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${prNumber}`,
+      });
+      return data.body ?? "";
+    } catch (error) {
+      if (isGithubRateLimitFailure(error) && isGithubPrimaryRateLimitError(error)) {
+        const data = await graphqlRequest<{ repository?: { pullRequest?: { body?: string | null } | null } | null }>(
+          `query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ body } } }`,
+          { owner: repo.owner, name: repo.name, number: prNumber },
+          { repo },
+        );
+        return data.repository?.pullRequest?.body ?? "";
+      }
+      throw error;
+    }
+  };
+
   /** Draft and auto-merge mutations take the PR's GraphQL node id, not its number. */
   const fetchPullRequestNodeId = async (target: { repo: GitHubRepoRef; prNumber: number }): Promise<string> => {
     const data = await graphqlRequest<{ repository?: { pullRequest?: { id?: unknown } | null } | null }>(
@@ -6921,34 +7227,47 @@ export function createPrService({
     });
   };
 
-  type CombinedStatus = {
-    state: string;
-    statuses: Array<{ context: string; state: string; description: string | null; target_url: string | null; created_at: string | null; updated_at: string | null }>;
+  const graphqlReads = createPrGraphqlReads({ graphqlRequest });
+
+  /**
+   * A GraphQL read the PR watch makes every minute: refused while the repo's
+   * brake cools, and a rate limit it meets arms the brake. It throws then, so
+   * the watch can tell "nothing there" from "not read".
+   */
+  const braked = async <T>(repo: GitHubRepoRef, read: () => Promise<T>): Promise<T> => {
+    const repoKey = githubRepoKey(repo);
+    if (mergeStateGraphqlBrake.isCooling(repoKey)) throw new Error("GitHub GraphQL is cooling down after a rate limit.");
+    try {
+      return await read();
+    } catch (error) {
+      if (isGithubRateLimitFailure(error)) mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
+      throw error;
+    }
   };
+
+  type CombinedStatus = { state: string; statuses: HeadCheckRows["statuses"] };
 
   const fetchCombinedStatus = async (repo: GitHubRepoRef, sha: string): Promise<CombinedStatus> => {
     const combined = await readCache.shared(repo, `status:${sha}`, async (): Promise<CombinedStatus> => {
-      const { data } = await githubService.apiRequest<any>({
-        method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/status`
+      let state = "";
+      const statuses = await fetchAllPages<CombinedStatus["statuses"][number]>({
+        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/status`,
+        select: (data) => {
+          state = asString(data?.state);
+          return Array.isArray(data?.statuses) ? data.statuses : [];
+        },
       });
-      return {
-        state: asString(data?.state),
-        statuses: Array.isArray(data?.statuses) ? data.statuses : []
-      };
+      return { state, statuses };
     });
     return { state: combined.state, statuses: [...combined.statuses] };
   };
 
+  /** Every page: in practice GitHub lists the newest first, so on a big head an early failure is on a later page. */
   const fetchCheckRuns = async (repo: GitHubRepoRef, sha: string): Promise<any[]> => {
-    const runs = await readCache.shared(repo, `checkRuns:${sha}`, async (): Promise<any[]> => {
-      const { data } = await githubService.apiRequest<any>({
-        method: "GET",
-        path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/check-runs`,
-        query: { per_page: 100 }
-      });
-      return Array.isArray(data?.check_runs) ? data.check_runs : [];
-    });
+    const runs = await readCache.shared(repo, `checkRuns:${sha}`, () => fetchAllPages<any>({
+      path: `/repos/${repo.owner}/${repo.name}/commits/${sha}/check-runs`,
+      select: (data) => (Array.isArray(data?.check_runs) ? data.check_runs : []),
+    }));
     return [...runs];
   };
 
@@ -7186,6 +7505,8 @@ export function createPrService({
       // Unknown mergeability is cached as null so list views show pending
       // instead of stale clean/dirty status after GitHub times out.
       mergeConflicts,
+      // The head this rollup is about. PR Watch reads a push from it.
+      headSha: (checkRunsFetchFailed ? null : headSha) || (row.head_sha ?? null),
       lastSyncedAt: nowIso(),
       createdAt: asString(pr?.created_at).trim() || row.created_at,
       updatedAt: asString(pr?.updated_at) || row.updated_at || nowIso(),
@@ -7573,14 +7894,24 @@ export function createPrService({
     });
     const checksStatus = checksRollup.status;
     const visibility = mergeState ? null : await fetchPrVisibility(repo, prNumber);
+    const reviewDecision = mergeState ? mergeState.reviewDecision : visibility?.reviewDecision;
     const reviewStatus = computeReviewStatus({
-      reviewDecision: mergeState ? mergeState.reviewDecision : visibility?.reviewDecision,
+      reviewDecision,
       ...(visibility?.verdictKnown === false ? { verdictUnavailable: { previousStatus: getRowById(prId)?.review_status } } : {}),
       reviewsUnavailable: reviewsFetchFailed,
       requestedReviewers,
       requestedTeams,
       reviewStatesByUser,
     });
+    // Read both facts together. In particular, the unmapped PR pane can have
+    // a fresh merge box and an old timeline. Never cache a viewer-specific "you".
+    const pendingReviewApprovers = nextState === "open" && reviewDecision === "review_required"
+      && reviewStatus === "requested" && !reviewsFetchFailed
+      && !(mergeState?.headSha && restHeadSha && mergeState.headSha !== restHeadSha)
+      ? [...latestReviewOpinionByLogin(reviews.filter((review) => !review.reviewerIsBot)).values()]
+        .filter(({ state }) => state === "approved")
+        .map(({ login }) => login)
+      : [];
     const behindBaseBy = compare.behindBy;
 
     const mergeStateStatus = mergeState?.mergeStateStatus ?? null;
@@ -7607,12 +7938,14 @@ export function createPrService({
         checksStatus,
         checksReason: checksRollup.reason,
         checksMissingRequired: checksRollup.missingRequiredContexts,
+        ...(checkRunsFetchFailed ? { checksUnread: true as const } : {}),
         reviewStatus,
         isMergeable,
         mergeConflicts: mergeConflicts === true,
         behindBaseBy,
         mergeStateStatus,
         reviewDecision: mergeState?.reviewDecision ?? undefined,
+        ...(pendingReviewApprovers.length ? { pendingReviewApprovers } : {}),
         approvalsCount: mergeState?.approvalsCount ?? null,
         requiredApprovals: mergeState?.requiredApprovals ?? null,
         mergeabilityComputing,
@@ -7677,26 +8010,29 @@ export function createPrService({
   };
 
   /**
-   * A commit's checks, as GitHub reports them right now.
-   *
-   * A total failure rejects, never returns `[]`. The two are indistinguishable
-   * to every caller — an empty array is also the honest answer for "no checks
-   * yet" — and the renderer's CI poll uses exactly that distinction to decide
-   * whether the pipeline has settled, so a swallowed failure reads as CI that
-   * has not started and holds the poll open indefinitely. Callers that would
-   * rather show stale checks than nothing catch this, which is now an explicit
-   * choice at each call site instead of a silent default here.
-   *
-   * A *partial* failure still returns: one working source beats nothing, and
-   * `computeStatus` — not this — owns the rollup verdict that must not be
-   * recomputed from an incomplete picture.
+   * Whether GraphQL may still answer what this REST read could not. Its hourly
+   * quota is its own, and an outage often takes only one of the two APIs. A
+   * secondary limit covers both, so asking again would only be refused too.
    */
-  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => {
-    const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
-    const prNumber = Number(coords.githubPrNumber);
+  const graphqlMayAnswerInstead = (restError: unknown): boolean => {
+    if (isGithubRateLimitFailure(restError)) return isGithubPrimaryRateLimitError(restError);
+    const status = (restError as { status?: unknown } | null)?.status;
+    return isGithubServiceUnavailable({
+      ...(typeof status === "number" ? { status } : {}),
+      message: getErrorMessage(restError),
+    });
+  };
+
+  const fetchHeadCheckRowsRest = async (
+    repo: GitHubRepoRef,
+    prNumber: number,
+  ): Promise<{ rows: HeadCheckRows; missed: unknown }> => {
     const pr = await fetchPr(repo, prNumber);
     const headSha = asString(pr?.head?.sha);
-    if (!headSha) return rememberActivityInput("checks", repo, prNumber, [] as PrCheck[]);
+    const rows: HeadCheckRows = {
+      headSha, baseBranch: asString(pr?.base?.ref), checkRuns: [], statuses: [], mergeConflicts: mergeConflictsFromPull(pr), complete: true,
+    };
+    if (!headSha) return { rows, missed: null };
     let combinedStatusError: unknown = null;
     let checkRunsError: unknown = null;
     const [combinedStatus, checkRuns] = await Promise.all([
@@ -7714,6 +8050,64 @@ export function createPrService({
       ),
     ]);
     if (combinedStatusError && checkRunsError) throw checkRunsError;
+    const missed = checkRunsError ?? combinedStatusError;
+    return { rows: { ...rows, checkRuns, statuses: combinedStatus.statuses, complete: !missed }, missed };
+  };
+
+  /** The Checks tab polls every few seconds: an outage logs the fallback this often at most, for all PRs together. */
+  const CHECKS_FALLBACK_LOG_EVERY_MS = 5 * 60_000;
+  let checksFallbackLoggedAtMs = 0;
+
+  /**
+   * One head's checks: REST, or GraphQL when REST is out of quota or down. If
+   * GraphQL cannot answer either, the caller gets what REST gave: half a list,
+   * or REST's own error.
+   *
+   * This read does not obey `mergeStateGraphqlBrake`: a REST limit arms that
+   * brake too, which is when this read is needed.
+   */
+  const fetchHeadCheckRows = async (repo: GitHubRepoRef, prNumber: number): Promise<{ rows: HeadCheckRows; source: PrHeadChecks["source"] }> => {
+    const rest = await fetchHeadCheckRowsRest(repo, prNumber).catch((error: unknown) => ({ rows: null, missed: error }));
+    if (rest.rows && !rest.missed) return { rows: rest.rows, source: "rest" };
+    if (graphqlMayAnswerInstead(rest.missed)) {
+      const about = { repo: `${repo.owner}/${repo.name}`, prNumber };
+      const logDue = Date.now() - checksFallbackLoggedAtMs >= CHECKS_FALLBACK_LOG_EVERY_MS;
+      if (logDue) checksFallbackLoggedAtMs = Date.now();
+      try {
+        const rows = await readCache.shared(repo, `graphqlHeadChecks:${prNumber}`, () => graphqlReads.headCheckRows(repo, prNumber));
+        if (logDue) logger.info("prs.checks_graphql_fallback", { ...about, error: getErrorMessage(rest.missed) });
+        return { rows, source: "graphql" };
+      } catch (error) {
+        if (logDue) logger.warn("prs.checks_graphql_fallback_failed", { ...about, error: getErrorMessage(error) });
+      }
+    }
+    if (rest.rows) return { rows: rest.rows, source: "rest" };
+    throw rest.missed;
+  };
+
+  /**
+   * A commit's checks, as GitHub reports them right now.
+   *
+   * A total failure rejects, never returns `[]`. The two are indistinguishable
+   * to every caller — an empty array is also the honest answer for "no checks
+   * yet" — and the renderer's CI poll uses exactly that distinction to decide
+   * whether the pipeline has settled, so a swallowed failure reads as CI that
+   * has not started and holds the poll open indefinitely. Callers that would
+   * rather show stale checks than nothing catch this, which is now an explicit
+   * choice at each call site instead of a silent default here.
+   *
+   * A *partial* failure still returns: one working source beats nothing, and
+   * `computeStatus` — not this — owns the rollup verdict that must not be
+   * recomputed from an incomplete picture.
+   */
+  const getHeadChecksByCoords = async (coords: PrGithubCoords): Promise<PrHeadChecks> => {
+    const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
+    const prNumber = Number(coords.githubPrNumber);
+    const { rows, source } = await fetchHeadCheckRows(repo, prNumber);
+    const { headSha, baseBranch, checkRuns, statuses, workflowRuns, complete, mergeConflicts } = rows;
+    if (!headSha) {
+      return { headSha: null, checks: rememberActivityInput("checks", repo, prNumber, [] as PrCheck[]), complete, source, mergeConflicts };
+    }
 
     // T3: the superseded run's cancelled rows must not surface here either.
     // This feeds the Checks tab, activity, the detail bundle and prWatch, so it
@@ -7728,11 +8122,11 @@ export function createPrService({
     // they came rather than inventing a different list.
     const currentRows = reduceCheckRunRows(checkRuns, null);
     let effectiveCheckRuns = currentRows;
-    if (checkRowsNeedWorkflowRuns(checkRuns) && checkRowsAreFailing(currentRows, combinedStatus.statuses)) {
+    if (checkRowsNeedWorkflowRuns(checkRuns) && checkRowsAreFailing(currentRows, statuses)) {
       const required = await requiredChecksResolver
-        .resolve(repo, asString(pr?.base?.ref), false)
+        .resolve(repo, baseBranch, false)
         .catch(() => ({ contexts: null, source: "unavailable" as const }));
-      const runs = await fetchHeadWorkflowRuns(repo, headSha).catch((error: unknown) => {
+      const runs = workflowRuns ?? await fetchHeadWorkflowRuns(repo, headSha).catch((error: unknown) => {
         logger.warn("prs.superseded_check_runs_failed", {
           repo: `${repo.owner}/${repo.name}`,
           prNumber,
@@ -7771,7 +8165,7 @@ export function createPrService({
       });
     }
 
-    for (const s of combinedStatus.statuses) {
+    for (const s of statuses) {
       const name = asString(s.context) || "status";
       if (seen.has(name)) continue;
       seen.add(name);
@@ -7791,8 +8185,10 @@ export function createPrService({
       });
     }
 
-    return rememberActivityInput("checks", repo, prNumber, out);
+    return { headSha, checks: rememberActivityInput("checks", repo, prNumber, out), complete, source, mergeConflicts };
   };
+
+  const getChecksByCoords = async (coords: PrGithubCoords): Promise<PrCheck[]> => (await getHeadChecksByCoords(coords)).checks;
 
   /** Resolve a row into the GitHub coordinates the byCoords helpers consume. */
   const coordsFromRow = (row: PullRequestRow): PrGithubCoords => ({
@@ -7801,29 +8197,21 @@ export function createPrService({
     githubPrNumber: Number(row.github_pr_number),
   });
 
-  const getChecks = async (prId: string): Promise<PrCheck[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getChecksByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getChecksByCoords(coordsFromRow(row));
-  };
-
   const getReviewsByCoords = async (coords: PrGithubCoords): Promise<PrReview[]> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
     return rememberActivityInput("reviews", repo, prNumber, await fetchReviews(repo, prNumber));
   };
 
-  const getReviews = async (prId: string): Promise<PrReview[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getReviewsByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getReviewsByCoords(coordsFromRow(row));
-  };
+  const getCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<PrComment[]> =>
+    (await readCommentsByCoords(coords, strict)).comments;
 
-  const getCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<PrComment[]> => {
+  /**
+   * The PR's comments. GitHub lists the inline ones apart from the rest:
+   * `complete` is false when only one of the two lists came back, which
+   * `strict` rejects instead.
+   */
+  const readCommentsByCoords = async (coords: PrGithubCoords, strict = false): Promise<{ comments: PrComment[]; complete: boolean }> => {
     const repo: GitHubRepoRef = { owner: coords.repoOwner, name: coords.repoName };
     const prNumber = Number(coords.githubPrNumber);
 
@@ -7855,17 +8243,9 @@ export function createPrService({
     });
     const hydrated = await applyHydratedReactions<PrComment>(merged, repo);
     if (issueError || reviewError) {
-      return hydrated;
+      return { comments: hydrated, complete: false };
     }
-    return rememberActivityInput("comments", repo, prNumber, hydrated);
-  };
-
-  const getComments = async (prId: string): Promise<PrComment[]> => {
-    const synthetic = parseSyntheticGithubPrId(prId);
-    if (synthetic) return await getCommentsByCoords(synthetic);
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-    return await getCommentsByCoords(coordsFromRow(row));
+    return { comments: rememberActivityInput("comments", repo, prNumber, hydrated), complete: true };
   };
 
   /**
@@ -7875,6 +8255,7 @@ export function createPrService({
    */
   const prDetailFromGithubPull = (data: any, prId: string): PrDetail => ({
     prId,
+    title: asString(data?.title) || undefined,
     baseBranch: asString(data?.base?.ref) || null,
     headBranch: asString(data?.head?.ref) || null,
     headSha: asString(data?.head?.sha) || null,
@@ -7886,6 +8267,7 @@ export function createPrService({
     requestedReviewers: Array.isArray(data?.requested_reviewers) ? data.requested_reviewers.map(toUser) : [],
     requestedTeams: Array.isArray(data?.requested_teams) ? data.requested_teams.map(toTeam) : [],
     author: toUser(data?.user),
+    state: toPrState({ state: asString(data?.state), draft: Boolean(data?.draft), mergedAt: asString(data?.merged_at) || null }),
     isDraft: Boolean(data?.draft),
     milestone: asString(data?.milestone?.title) || null,
     linkedIssues: [],
@@ -7905,9 +8287,9 @@ export function createPrService({
     return (await getGithubPullDetailByCoords(coords, prId)).detail;
   };
 
-  const getDetailSnapshot = async (prId: string): Promise<PrDetail> => {
-    const row = requireRow(prId);
-    const detail = await getDetailSnapshotByCoords(coordsFromRow(row), prId);
+  const getDetailSnapshot = async (coords: PrGithubCoords, row: PullRequestRow | null): Promise<PrDetail> => {
+    const detail = await getDetailSnapshotByCoords(coords, row?.id ?? syntheticGithubPrId(coords));
+    if (!row) return detail;
     return {
       ...detail,
       baseBranch: detail.baseBranch ?? row.base_branch,
@@ -7933,17 +8315,12 @@ export function createPrService({
     }));
   };
 
-  const getFilesSnapshot = async (prId: string): Promise<PrFile[]> => {
-    const row = requireRow(prId);
-    return await getFilesSnapshotByCoords(coordsFromRow(row));
-  };
-
   const getReviewSnapshot = async (prId: string): Promise<PrReviewSnapshot> => {
     const row = requireRow(prId);
     const repo = repoFromRow(row);
     const [pr, files] = await Promise.all([
       fetchPr(repo, Number(row.github_pr_number)),
-      getFilesSnapshot(prId),
+      getFilesSnapshotByCoords(coordsFromRow(row)),
     ]);
 
     return {
@@ -7990,7 +8367,7 @@ export function createPrService({
       throw new Error("PR head commit is unavailable for inline review comments.");
     }
 
-    const { data } = await githubService.apiRequest<any>({
+    const { data } = await withPrReplyLock(repo, target.prNumber, () => githubService.apiRequest<any>({
       method: "POST",
       path: `/repos/${repo.owner}/${repo.name}/pulls/${target.prNumber}/reviews`,
       body: {
@@ -8007,7 +8384,7 @@ export function createPrService({
             }
           : {}),
       },
-    });
+    }));
 
     await refreshAfterMutation(target);
     const submittedAt = asString(data?.submitted_at) || null;
@@ -8269,11 +8646,6 @@ export function createPrService({
       ...commit,
       checkStatus: results[i] ?? "none",
     }));
-  };
-
-  const getCommitsSnapshot = async (prId: string): Promise<PrCommit[]> => {
-    const row = requireRow(prId);
-    return await getCommitsSnapshotByCoords(coordsFromRow(row));
   };
 
   /**
@@ -8973,13 +9345,13 @@ export function createPrService({
     const row = requireRow(prId);
     const coords = coordsFromRow(row);
     const [detail, status, checks, reviews, comments, files, commits] = await Promise.allSettled([
-      getDetailSnapshot(prId),
+      getDetailSnapshot(coords, row),
       computeStatus(rowToSummary(row)),
-      getChecks(prId),
-      getReviews(prId),
+      getChecksByCoords(coords),
+      getReviewsByCoords(coords),
       getCommentsByCoords(coords, true),
-      getFilesSnapshot(prId),
-      getCommitsSnapshot(prId),
+      getFilesSnapshotByCoords(coords),
+      getCommitsSnapshotByCoords(coords),
     ]);
     // Only overwrite columns whose fetch succeeded so a transient GitHub
     // failure never wipes an existing cached description, files, or checks.
@@ -9194,6 +9566,15 @@ export function createPrService({
       body: { labels },
     });
 
+  const requirePrLabels = (input: string[]): string[] => {
+    if (!Array.isArray(input) || input.some((label) => typeof label !== "string")) {
+      throw new AdeExpectedError("Labels must be an array of names.", "user");
+    }
+    const labels = [...new Set(input.map((label) => label.trim()).filter(Boolean))];
+    if (!labels.length) throw new AdeExpectedError("At least one label is required.", "user");
+    return labels;
+  };
+
   /**
    * After GitHub took a label change. A label-only change is not a material
    * summary change, so the list snapshot is dropped and listeners told here
@@ -9212,6 +9593,25 @@ export function createPrService({
     const allLanes = await laneService.list({ includeArchived: true, includeStatus: false });
     const recorded = allLanes.find((entry) => entry.id === args.laneId);
     if (!recorded) throw new Error(`Lane not found: ${args.laneId}`);
+
+    // Deterministic refusal BEFORE pushing the branch for non-GitHub projects.
+    // Local-only, DAEX-hosted and non-GitHub remotes fail fast, before
+    // `adoptWorktreeBranch` or `git push`. Git itself answers when the config
+    // file alone can't (an include, a per-worktree config, an SSH alias). With no
+    // answer (a busy computer, a time limit) it goes on: the push says what is wrong.
+    if (recorded.worktreePath && fs.existsSync(path.join(recorded.worktreePath, ".git"))) {
+      const origin = await inspectLocalProjectOrigin(recorded.worktreePath, logger);
+      if (!origin.unknown && !supportsPullRequests(origin.url)) {
+        const currentBranch = branchNameFromRef(recorded.branchRef) || recorded.name;
+        throw markExpected(
+          codedError(
+            `This project has no pull requests. Your work is saved on branch ${currentBranch}. Stop here, or run \`daex lanes finish ${recorded.id}\` if the person asked to merge, or \`daex projects publish-github --reason "..."\` to move to GitHub.`,
+            "non_github_project",
+          ),
+          "user",
+        );
+      }
+    }
     if (!args.allowDirtyWorktree) {
       const targetWithStatus = typeof laneService.getSummary === "function"
         ? (await laneService.getSummary(recorded.id, { includeStatus: true })) ?? recorded
@@ -9240,7 +9640,10 @@ export function createPrService({
     const repo = await githubService.getRepoOrThrow();
     const closeLinearIssueOnMerge = args.closeLinearIssueOnMerge !== false;
     const includeAdeLink = args.includeAdeLink ?? prDeeplinkFooterEnabled();
-    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge);
+    const linearAdjustedBody = applyIssuePrLinkage(args.body ?? "", lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
     // Append the branded "Open in ADE" footer when enabled (branch link only at this point;
     // we'll PATCH the PR body with the PR-number-aware variant once we know it).
     const prBody = includeAdeLink
@@ -9261,13 +9664,16 @@ export function createPrService({
       const existingPrNumber = Number(existingPr?.number);
       if (Number.isFinite(existingPrNumber) && existingPrNumber > 0) {
         const existingBody = typeof existingPr?.body === "string" ? existingPr.body : "";
-        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge);
         // An adopted PR keeps a per-PR footer opt-out it already recorded.
         const adoptedFooterRow = getLiveRowForRepoPr(repo.owner, repo.name, existingPrNumber);
         const includeAdoptedLink = args.includeAdeLink
           ?? (adoptedFooterRow?.deeplink_footer_opted_out != null
             ? adoptedFooterRow.deeplink_footer_opted_out === 0
             : includeAdeLink);
+        let patchedBody = applyIssuePrLinkage(existingBody, lane, closeLinearIssueOnMerge, {
+          includeAdeSections: includeAdoptedLink,
+          targetRepo: repo,
+        });
         if (includeAdoptedLink) {
           patchedBody = ensureAdeDeeplinkFooter(patchedBody, {
             repoOwner: repo.owner,
@@ -9375,11 +9781,14 @@ export function createPrService({
     // link is present. The footer is idempotent: if the rendered output is
     // unchanged (rare — happens when prBody was rebuilt elsewhere), we skip.
     const currentBody = typeof pr?.body === "string" ? pr.body : prBody;
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge);
     // An explicit choice wins; otherwise an adopted row's per-PR choice, then
     // the effective setting (a brand-new PR has no row yet).
     const includeEnrichedLink = args.includeAdeLink
       ?? prDeeplinkFooterEnabledFor(repo.owner, repo.name, prNumber);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, closeLinearIssueOnMerge, {
+      includeAdeSections: includeEnrichedLink,
+      targetRepo: repo,
+    });
     const enrichedBody = includeEnrichedLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
@@ -9507,15 +9916,40 @@ export function createPrService({
       });
     });
 
-    // The PR exists on GitHub and its row is filed: a refresh refused by a
-    // spent REST quota (the GraphQL fallback above) answers with the row.
-    let refreshed: PrSummary;
-    try {
-      refreshed = await refreshOne(prId);
-    } catch (error) {
+    // The PR exists on GitHub and its row is filed: retry briefly on GitHub's
+    // read-after-write 404 lag, and fall back to the saved row if a spent REST
+    // quota, lingering 404, or transient GitHub outage blocks the immediate refresh.
+    let refreshed: PrSummary | null = null;
+    let lastRefreshError: unknown = null;
+    for (let attempt = 0; attempt <= CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS.length; attempt += 1) {
+      if (attempt > 0) {
+        await delay(CREATE_REFRESH_NOT_FOUND_RETRY_DELAYS_MS[attempt - 1]!);
+        if (callerSignal()?.aborted) break;
+      }
+      try {
+        refreshed = await refreshOne(prId);
+        break;
+      } catch (error) {
+        lastRefreshError = error;
+        if (!isGithubNotFoundFailure(error) || callerSignal()?.aborted) break;
+      }
+    }
+    if (!refreshed) {
       const row = getRow(prId);
-      if (!isGithubRateLimitFailure(error) || !row) throw error;
-      logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      const tolerable = isGithubRateLimitFailure(lastRefreshError)
+        || isGithubNotFoundFailure(lastRefreshError)
+        || isGithubWideFailure(lastRefreshError);
+      if (!tolerable || !row) throw lastRefreshError;
+      if (isGithubRateLimitFailure(lastRefreshError)) {
+        logger.warn("prs.create_refresh_rate_limited", { prId, prNumber });
+      } else {
+        logger.warn("prs.create_refresh_fallback", {
+          prId,
+          prNumber,
+          error: getErrorMessage(lastRefreshError),
+        });
+      }
+      markHotRefresh([prId]);
       refreshed = rowToSummary(row);
     }
     const withStack = withGithubStackMembership(refreshed) ?? refreshed;
@@ -9582,8 +10016,12 @@ export function createPrService({
       normalizePrCreationStrategy(existingRow?.creation_strategy) ?? "pr_target";
 
     const currentBody = typeof pr?.body === "string" ? pr.body : "";
-    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane));
-    const patchedBody = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number)
+    const includeAdeLink = prDeeplinkFooterEnabledFor(repo.owner, repo.name, locator.number);
+    const linkedBody = applyIssuePrLinkage(currentBody, lane, primaryLinearLinkClosesOnMerge(lane), {
+      includeAdeSections: includeAdeLink,
+      targetRepo: repo,
+    });
+    const patchedBody = includeAdeLink
       ? ensureAdeDeeplinkFooter(linkedBody, {
           repoOwner: repo.owner,
           repoName: repo.name,
@@ -9698,10 +10136,9 @@ export function createPrService({
   };
 
   const cleanupBranch = async (args: CleanupPrBranchArgs): Promise<CleanupPrBranchResult> => {
-    // Works without a local row: state and head branch come from GitHub when
-    // ADE has no row of its own. The local half of the cleanup is already
-    // guarded by a `show-ref` check, so a PR with no local branch simply
-    // deletes nothing locally.
+    // Works without a local row: state and head branch come from GitHub. The
+    // local half of the cleanup is already guarded by a `show-ref` check, so a
+    // PR with no local branch simply deletes nothing locally.
     const target = await resolvePrTarget(args.prId);
     const row = target.row;
     // Everything below runs `git` inside `projectRoot` and against its `origin`,
@@ -9712,17 +10149,18 @@ export function createPrService({
     if (!(await isSameRepoAfterRenames(target.repo, projectRepo))) {
       throw new Error("Branch cleanup only works on pull requests in this project's repository.");
     }
+    const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
+    if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
+    // A fork PR's head branch lives in someone else's repository. `target.repo`
+    // is the *base* repo, so deleting that branch name here would delete an
+    // unrelated same-named branch out of this repository instead. A lane's row
+    // has the branch name but not its repository, so it is asked about too.
+    if (!sameRepoHeadBranch(pull, target.repo)) {
+      throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
+    }
     let state = row?.state ?? "";
     let headBranchRef = row?.head_branch ?? "";
     if (!row) {
-      const pull = await fetchPr(target.repo, target.prNumber, { fresh: true }).catch(() => null);
-      if (!pull) throw new Error(`Couldn't read PR #${target.prNumber} from GitHub.`);
-      // A fork PR's head branch lives in someone else's repository. `target.repo`
-      // is the *base* repo, so deleting that branch name here would delete an
-      // unrelated same-named branch out of this repository instead.
-      if (!rawPullHasSameRepoHead(pull, target.repo)) {
-        throw new Error("This PR is from a fork, so its branch can't be cleaned up from here.");
-      }
       state = toPrState({
         state: asString(pull?.state) || "open",
         draft: Boolean(pull?.draft),
@@ -9822,6 +10260,8 @@ export function createPrService({
      * the caller now has to ask.
      */
     deleteRemoteBranch?: boolean;
+    /** The PR as GitHub gave it, when the caller has it; read here otherwise. */
+    latestPull?: unknown;
     operationId?: string | null;
   }): Promise<{
     branchDeleted: boolean;
@@ -9834,7 +10274,6 @@ export function createPrService({
     }
     const repo: GitHubRepoRef = { owner: row.repo_owner, name: row.repo_name };
     const baseBranch = args.baseBranch ?? row.base_branch;
-    const headBranch = row.head_branch;
     let branchDeleted = false;
     let laneArchived = false;
 
@@ -9868,22 +10307,7 @@ export function createPrService({
       }
 
       if (args.deleteRemoteBranch) {
-        try {
-          await githubService.apiRequest({
-            method: "DELETE",
-            path: `/repos/${repo.owner}/${repo.name}/git/refs/heads/${headBranch}`
-          });
-          branchDeleted = true;
-        } catch (error) {
-          // 404-tolerant: if the branch was already deleted (e.g. by gh pr
-          // merge --delete-branch on a previous attempt), treat as success.
-          const msg = getErrorMessage(error);
-          if (msg.includes("404") || msg.toLowerCase().includes("not found")) {
-            branchDeleted = true;
-          } else {
-            logger.warn("prs.delete_branch_failed", { prId: row.id, headBranch, error: msg });
-          }
-        }
+        branchDeleted = await deleteMergedHeadBranchByCoords(repo, Number(row.github_pr_number), args.latestPull);
       }
 
       if (args.archiveLane) {
@@ -10068,9 +10492,13 @@ export function createPrService({
     return { success: true, mergeCommitSha: null };
   };
 
-  /** A fetched PR's head branch when it lives in `repo` itself; null for a fork. */
+  /**
+   * The head branch of a PR read from `repo`, when it lives in that repository
+   * itself; null for a fork, and for a head GitHub no longer names. The PR's own
+   * base is compared, so an origin with a renamed repo's old name still matches.
+   */
   const sameRepoHeadBranch = (pull: any, repo: GitHubRepoRef): string | null => {
-    if (!pull || !rawPullHasSameRepoHead(pull, repo)) return null;
+    if (!pull || !rawPullHasSameRepoHead(pull, rawPullBaseRepo(pull, repo) ?? repo)) return null;
     const headBranch = branchNameFromRef(asString(pull?.head?.ref));
     return headBranch && headBranch !== "HEAD" ? headBranch : null;
   };
@@ -10093,18 +10521,21 @@ export function createPrService({
   };
 
   /**
-   * Delete a just-merged PR's head branch on the remote, for a PR ADE holds no
-   * row for. Guarded on a same-repo head: a fork PR's branch name belongs to
-   * someone else's repository, and deleting it here would delete an unrelated
-   * same-named branch out of the base repo.
+   * Delete a just-merged PR's head branch on the remote. Guarded on a same-repo
+   * head: a fork PR's branch name belongs to someone else's repository, and
+   * deleting it here would delete an unrelated same-named branch out of the
+   * base repo. A PR GitHub does not answer for keeps its branch.
    */
   const deleteMergedHeadBranchByCoords = async (
     repo: GitHubRepoRef,
     prNumber: number,
+    latestPull?: unknown,
   ): Promise<boolean> => {
-    const pull = await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
+    const pull = latestPull ?? await fetchPr(repo, prNumber, { fresh: true }).catch(() => null);
     const headBranch = sameRepoHeadBranch(pull, repo);
-    return headBranch ? await deleteRemoteHeadBranch(repo, prNumber, headBranch) : false;
+    if (headBranch) return await deleteRemoteHeadBranch(repo, prNumber, headBranch);
+    logger.info("prs.delete_branch_skipped", { prNumber, reason: pull ? "fork_head" : "github_unreadable" });
+    return false;
   };
 
   /**
@@ -10121,6 +10552,7 @@ export function createPrService({
     mergeCommitSha: string | null,
     operationId: string,
     baseBranch: string,
+    latestPull: unknown,
   ): Promise<{ branchDeleted: boolean; laneArchived: boolean }> => {
     if (!target.row) {
       forgetActivityInputs(target.repo, target.prNumber);
@@ -10139,7 +10571,7 @@ export function createPrService({
       // `branchDeleted: false` unconditionally made that opt-in a silent no-op
       // for exactly the PRs this branch exists to support.
       const branchDeleted = args.deleteRemoteBranch
-        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber)
+        ? await deleteMergedHeadBranchByCoords(target.repo, target.prNumber, latestPull)
         : false;
       try {
         operationService.finish({
@@ -10168,6 +10600,7 @@ export function createPrService({
       mergeCommitSha,
       archiveLane: Boolean(args.archiveLane),
       deleteRemoteBranch: Boolean(args.deleteRemoteBranch),
+      latestPull,
       operationId,
     });
     // GitHub merged the PR: this is the one point both merge paths reach.
@@ -10261,8 +10694,9 @@ export function createPrService({
     });
 
     let mergeBaseBranch = String(row?.base_branch ?? "").trim();
+    let latestPull: any = null;
     try {
-      const latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
+      latestPull = await fetchPr(repo, prNumber, { waitForKnownMergeability: true });
       const liveStackNumber = githubStackStore.parseMembership(latestPull?.stack)?.number ?? null;
       if (liveStackNumber) {
         return await githubStackMerge.land(target, args, liveStackNumber, op.operationId);
@@ -10319,7 +10753,7 @@ export function createPrService({
       });
 
       const mergeCommitSha = asString(merge.data?.sha) || null;
-      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch);
+      const cleanup = await finishSuccessfulMerge(target, args, mergeCommitSha, op.operationId, mergeBaseBranch, latestPull);
 
       return {
         prId: args.prId,
@@ -10351,6 +10785,7 @@ export function createPrService({
             adminAttempt.mergeCommitSha,
             op.operationId,
             mergeBaseBranch,
+            latestPull,
           );
           return {
             prId: args.prId,
@@ -12080,21 +12515,18 @@ export function createPrService({
   };
 
   const getPrHealth = async (prId: string): Promise<PrHealth> => {
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
-
-    const summary = rowToSummary(row);
-    const status = await computeStatus(summary);
-
-    let analysis: PrConflictAnalysis | null = null;
-    try { analysis = await getConflictAnalysis(prId); } catch { /* skip */ }
-
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const status = row ? await computeStatus(rowToSummary(row)) : await getStatusByCoords(coords);
+    const analysis = row ? await getConflictAnalysis(row.id).catch((error) => {
+      logger.warn("prs.health_conflict_analysis_failed", { prId: row.id, error: getErrorMessage(error) });
+      return null;
+    }) : null;
     return {
-      prId,
-      laneId: row.lane_id,
-      state: summary.state,
-      checksStatus: summary.checksStatus,
-      reviewStatus: summary.reviewStatus,
+      prId: status.prId,
+      laneId: row?.lane_id ?? "",
+      state: status.state,
+      checksStatus: status.checksStatus,
+      reviewStatus: status.reviewStatus,
       conflictAnalysis: analysis,
       rebaseNeeded: (status.behindBaseBy ?? 0) > 0,
       behindBy: status.behindBaseBy ?? 0,
@@ -12366,20 +12798,19 @@ export function createPrService({
   };
 
   const loadDetailBundle = async (prId: string): Promise<PrDetailBundle> => {
-    const row = getRow(prId);
-    if (!row) throw new Error(`PR not found: ${prId}`);
+    const { row, coords } = await resolveReadPrTarget(prId);
     const [statusResult, checksResult, reviewsResult, commentsResult] = await Promise.allSettled([
-      computeStatus(rowToSummary(row)),
-      getChecks(prId),
-      getReviews(prId),
-      getComments(prId),
+      row ? computeStatus(rowToSummary(row)) : getStatusByCoords(coords),
+      getChecksByCoords(coords),
+      getReviewsByCoords(coords),
+      getCommentsByCoords(coords),
     ]);
     const status = statusResult.status === "fulfilled" ? statusResult.value : null;
     const checks = checksResult.status === "fulfilled" ? checksResult.value : [];
     const reviews = reviewsResult.status === "fulfilled" ? reviewsResult.value : [];
     const comments = commentsResult.status === "fulfilled" ? commentsResult.value : [];
-    upsertSnapshotRow({
-      prId,
+    if (row) upsertSnapshotRow({
+      prId: row.id,
       ...(statusResult.status === "fulfilled" ? { status } : {}),
       ...(checksResult.status === "fulfilled" ? { checks } : {}),
       ...(reviewsResult.status === "fulfilled" ? { reviews } : {}),
@@ -12506,7 +12937,94 @@ export function createPrService({
     return summary;
   };
 
+  const getHeadChecks = async (prId: string): Promise<PrHeadChecks> => {
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const read = await getHeadChecksByCoords(coords);
+    if (row) {
+      upsertSnapshotRow({ prId: row.id, checks: read.checks });
+      // REST could not refresh the row's verdict, and it is about another commit.
+      // `pr_get_checks` shows the two side by side: an old "passing" must not stand beside a new push.
+      if (read.source === "graphql" && read.headSha && row.head_sha && read.headSha !== row.head_sha) {
+        db.run(
+          "update pull_requests set checks_status = 'pending', checks_reason = null, checks_missing_required = null, head_sha = ? where id = ? and project_id = ? and head_sha = ?",
+          [read.headSha, row.id, projectId, row.head_sha],
+        );
+      }
+    }
+    return read;
+  };
+
+  const readComments = async (prId: string): Promise<{ comments: PrComment[]; complete: boolean }> => {
+    const { row, coords } = await resolveReadPrTarget(prId);
+    const read = await readCommentsByCoords(coords);
+    if (row) upsertSnapshotRow({ prId: row.id, comments: read.comments });
+    return read;
+  };
+
   return {
+    /** Invalidate only PRs whose head lives at the actual push destination.
+     * The base coordinates key the cache, even when the head is on a fork. */
+    async refreshAfterPush(head: GitHubRepoRef, branch: string, sha: string | null): Promise<string | null> {
+      const targets = new Map<string, { repo: GitHubRepoRef; number: number }>();
+      const matches = (pull: any) => pull?.head?.ref === branch
+        && sameRepoName({ owner: asString(pull?.head?.repo?.owner?.login), name: rawPullHeadRepoName(pull) }, head);
+      for (const row of db.all<GitHubPrProjectionRow>(`
+        select repo_owner, repo_name, github_pr_number from github_pr_projections
+        where project_id = ? and state in ('open', 'draft') and head_branch = ?
+          and lower(head_repo_owner) = lower(?) and lower(head_repo_name) = lower(?)
+      `, [projectId, branch, head.owner, head.name])) {
+        const repo = { owner: row.repo_owner, name: row.repo_name };
+        targets.set(rawPullMemoKey(repo, row.github_pr_number), { repo, number: row.github_pr_number });
+      }
+      // A show by URL may be the only record, or fresher than a projection.
+      for (const [key, entry] of rawPullMemo) {
+        if (!entry.pull || Date.now() - entry.fetchedAt >= RAW_PULL_MEMO_TTL_MS) continue;
+        if (!matches(entry.pull)) {
+          targets.delete(key);
+          continue;
+        }
+        targets.set(key, { repo: entry.repo, number: entry.number });
+      }
+      if (!targets.size) return null;
+      const now = Date.now();
+      const pushed = { sha, expiresAt: now + RAW_PULL_MEMO_TTL_MS };
+      for (const [key, previous] of pushedHeads) {
+        if (previous.expiresAt <= now) pushedHeads.delete(key);
+      }
+      for (const [key, target] of targets) {
+        pushedHeads.set(key, pushed);
+        rawPullMemo.delete(key);
+        forgetActivityInputs(target.repo, target.number);
+      }
+      const caller = callerSignal();
+      const timeout = AbortSignal.timeout(2500);
+      const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+      signal.throwIfAborted();
+      const unavailable = "Push succeeded. GitHub PR freshness could not be verified.";
+      const check = runWithCaller({ signal }, () => Promise.all([...targets].slice(0, 3).map(async ([key, { repo, number }]) => {
+        try {
+          const { data } = await githubService.apiRequest<any>({
+            method: "GET", path: `/repos/${repo.owner}/${repo.name}/pulls/${number}`,
+          });
+          if (signal.aborted || pushedHeads.get(key) !== pushed || !matches(data)) return null;
+          if (sha && data?.head?.sha !== sha) {
+            return `GitHub propagation pending for ${repo.owner}/${repo.name}#${number}. The push succeeded. Check again shortly.`;
+          }
+          rememberRawPull(repo, number, data);
+          return null;
+        } catch {
+          return unavailable;
+        }
+      })));
+      // Credential resolution may not observe the transport signal.
+      const deadline = new Promise<string[]>((resolve) => {
+        if (signal.aborted) resolve([unavailable]);
+        else signal.addEventListener("abort", () => resolve([unavailable]), { once: true });
+      });
+      const results = await Promise.race([check, deadline]);
+      return results.find((note) => note && note !== unavailable) ?? results.find(Boolean) ?? null;
+    },
+
     setLinearPrPublishedHandler(handler: LinearPrPublishedHandler | null): void {
       linearPrPublishedHandler = handler;
     },
@@ -12537,11 +13055,36 @@ export function createPrService({
       return getForLane(laneId);
     },
 
-    /** `getForLane` for many lanes, with one read of the GitHub PR list. */
     getForLanes(laneIds: readonly string[]): Map<string, PrSummary | null> {
-      let projectionRows: GitHubPrProjectionRow[] | null = null;
-      const readOnce = () => (projectionRows ??= listUnmappedGithubProjectionRowsForDisplay());
-      return new Map(laneIds.map((laneId) => [laneId, getForLane(laneId, readOnce)] as const));
+      return getForLanes(laneIds);
+    },
+
+    /**
+     * Each lane's PRs with their chat links, for a computer that saves them
+     * before it rests: the PRs linked to the lane, and its current branch's PR
+     * when no lane holds that one. Stored rows only, no network.
+     */
+    listForLanes(laneIds: readonly string[]): Map<string, LanePullRequest[]> {
+      const lanes = new Map(laneIds.map((laneId) => [laneId, [] as PrSummary[]] as const));
+      for (const row of listRows()) {
+        if (!row.detached_at) lanes.get(row.lane_id)?.push(rowToSummary(row));
+      }
+      for (const [laneId, shown] of getForLanes(laneIds)) {
+        const prs = lanes.get(laneId);
+        if (shown && prs && !prs.some((pr) => pr.id === shown.id)) prs.push(shown);
+      }
+      // A seeded row copies the base repository as its head's, so it says nothing about a fork.
+      const headRepos = new Map(db.all<{ key: string; head: string | null }>(
+        `select ${GITHUB_PR_KEY_SQL} as key, head_repo_owner || '/' || head_repo_name as head
+           from github_pr_projections
+          where project_id = ? and coalesce(last_event_name, '') <> 'local_pull_request_row'
+            and github_pr_number in (select value from json_each(?))`,
+        [projectId, JSON.stringify([...lanes.values()].flat().map((pr) => pr.githubPrNumber))],
+      ).map((row) => [row.key, row.head]));
+      return new Map([...lanes].map(([laneId, prs]) => [laneId, withChatSessionLinks(prs).map((pr) => ({
+        ...pr,
+        headRepoFullName: headRepos.get(repoPrKey(pr.repoOwner, pr.repoName, pr.githubPrNumber)) ?? null,
+      }))]));
     },
 
     listAll(args: { laneId?: string } = {}): PrSummary[] {
@@ -12787,28 +13330,28 @@ export function createPrService({
     },
 
     async getStatus(prId: string): Promise<PrStatus> {
-      const row = getRow(prId);
-      if (!row) throw new Error(`PR not found: ${prId}`);
-      const status = await computeStatus(rowToSummary(row));
-      upsertSnapshotRow({ prId, status });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const status = row ? await computeStatus(rowToSummary(row)) : await getStatusByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, status });
       return status;
     },
 
     async getChecks(prId: string): Promise<PrCheck[]> {
-      const checks = await getChecks(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, checks });
-      return checks;
+      return (await getHeadChecks(prId)).checks;
     },
+
+    getHeadChecks,
 
     async getComments(prId: string): Promise<PrComment[]> {
-      const comments = await getComments(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, comments });
-      return comments;
+      return (await readComments(prId)).comments;
     },
 
+    readComments,
+
     async getReviews(prId: string): Promise<PrReview[]> {
-      const reviews = await getReviews(prId);
-      if (!parseSyntheticGithubPrId(prId)) upsertSnapshotRow({ prId, reviews });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const reviews = await getReviewsByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, reviews });
       return reviews;
     },
 
@@ -12817,9 +13360,14 @@ export function createPrService({
     },
 
     async getReviewThreads(prId: string): Promise<PrReviewThread[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      return await fetchReviewThreadsWhileQuiet(repo, Number(row.github_pr_number));
+      const { repo, prNumber } = await resolveReadPrTarget(prId);
+      return await fetchReviewThreadsWhileQuiet(repo, prNumber);
+    },
+
+    /** Never reused while the pull is quiet: resolving a thread may not move the pull's last update. */
+    async getReviewThreadStates(prId: string): Promise<PrReviewThreadState[]> {
+      const { repo, prNumber } = await resolveReadPrTarget(prId);
+      return await braked(repo, () => graphqlReads.reviewThreadStates(repo, prNumber));
     },
 
     async updateDescription(args: UpdatePrDescriptionArgs): Promise<void> {
@@ -12998,8 +13546,9 @@ export function createPrService({
      * action: the session id comes from the chat event, never from a caller.
      *
      * Nothing is linked on the command's word alone. GitHub must confirm the PR
-     * is in this project's repository, comes from that repository (no fork),
-     * and has the chat lane's current branch as its head. A PR the user
+     * is in this project's repository and has the chat lane's current branch as
+     * its head. A PR from a fork is linked only by the command that created it,
+     * never by a merge. A PR the user
      * unlinked from this chat, or unmapped from this lane, stays unlinked.
      * `github.autoMapByBranch` does not apply: that setting stops ADE guessing
      * a PR's lane from its branch, and this is the chat's own verified PR,
@@ -13350,28 +13899,29 @@ export function createPrService({
     // ------------------------------------------------------------------
 
     async getDetail(prId: string): Promise<PrDetail> {
-      const detail = await getDetailSnapshot(prId);
-      upsertSnapshotRow({ prId, detail });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const detail = await getDetailSnapshot(coords, row);
+      if (row) upsertSnapshotRow({ prId: row.id, detail });
       return detail;
     },
 
     async getFiles(prId: string): Promise<PrFile[]> {
-      const files = await getFilesSnapshot(prId);
-      upsertSnapshotRow({ prId, files });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const files = await getFilesSnapshotByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, files });
       return files;
     },
 
     async getCommits(prId: string): Promise<PrCommit[]> {
-      const commits = await getCommitsSnapshot(prId);
-      upsertSnapshotRow({ prId, commits });
+      const { row, coords } = await resolveReadPrTarget(prId);
+      const commits = await getCommitsSnapshotByCoords(coords);
+      if (row) upsertSnapshotRow({ prId: row.id, commits });
       return commits;
     },
 
     async getActionRuns(prId: string): Promise<PrActionRun[]> {
-      const synthetic = parseSyntheticGithubPrId(prId);
-      if (synthetic) return await getActionRunsByCoords(synthetic);
-      const row = requireRow(prId);
-      return await getActionRunsByCoords(coordsFromRow(row));
+      const { coords } = await resolveReadPrTarget(prId);
+      return await getActionRunsByCoords(coords);
     },
 
     /**
@@ -13383,9 +13933,8 @@ export function createPrService({
      */
     async getMergeQueueRemoval(prId: string): Promise<PrMergeQueueRemoval | null> {
       const target = resolveLocalOrSyntheticTarget(prId);
-      const repoKey = `${target.repo.owner.toLowerCase()}/${target.repo.name.toLowerCase()}`;
+      const repoKey = githubRepoKey(target.repo);
       if (mergeQueueUnsupportedRepos.has(repoKey)) return null;
-      if (mergeStateGraphqlBrake.isCooling(repoKey)) return null;
       type MergeQueueGraphqlData = {
         repository?: {
           pullRequest?: {
@@ -13397,7 +13946,7 @@ export function createPrService({
       const fetchUncached = async (): Promise<PrMergeQueueRemoval | null> => {
         let data: MergeQueueGraphqlData;
         try {
-          data = await graphqlRequest<MergeQueueGraphqlData>(
+          data = await braked(target.repo, () => graphqlRequest<MergeQueueGraphqlData>(
             `query($owner:String!,$name:String!,$number:Int!){
   repository(owner:$owner,name:$name){
     pullRequest(number:$number){
@@ -13409,11 +13958,8 @@ export function createPrService({
   }
 }`,
             { owner: target.repo.owner, name: target.repo.name, number: target.prNumber },
-          );
+          ));
         } catch (error) {
-          if (isGithubRateLimitFailure(error)) {
-            mergeStateGraphqlBrake.armRateLimitCooldown(repoKey, githubRateLimitResetAtMsOf(error));
-          }
           if (isGraphqlUndefinedFieldError(error) || /REMOVED_FROM_MERGE_QUEUE_EVENT|mergeQueueEntry|invalid value/i.test(getErrorMessage(error))) {
             mergeQueueUnsupportedRepos.add(repoKey);
             logger.info("prs.merge_queue_unsupported", { repo: repoKey, error: getErrorMessage(error) });
@@ -13489,25 +14035,8 @@ export function createPrService({
     },
 
     async getActivity(prId: string): Promise<PrActivityEvent[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      const prNumber = Number(row.github_pr_number);
-
-      // Same reuse as the coords path: the comments/reviews/checks RPCs this
-      // detail open already issued publish their results for the feed to read.
-      const [comments, reviews, checks, timelineEvents] = await Promise.all([
-        recallActivityInput<PrComment[]>("comments", repo, prNumber)
-          ?? getComments(prId).catch(() => [] as PrComment[]),
-        recallActivityInput<PrReview[]>("reviews", repo, prNumber)
-          ?? getReviews(prId).catch(() => [] as PrReview[]),
-        recallActivityInput<PrCheck[]>("checks", repo, prNumber)
-          ?? getChecks(prId).catch(() => [] as PrCheck[]),
-        fetchAllPages<any>({
-          path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/timeline`
-        }).catch(() => [] as any[])
-      ]);
-
-      return buildActivityEvents(comments, reviews, checks, timelineEvents);
+      const { coords } = await resolveReadPrTarget(prId);
+      return await getActivityByCoords(coords);
     },
 
     async getActivityByGithub(input: PrGithubCoords): Promise<PrActivityEvent[]> {
@@ -13651,9 +14180,8 @@ export function createPrService({
     },
 
     async getDeployments(prId: string): Promise<PrDeployment[]> {
-      const row = requireRow(prId);
-      const repo = repoFromRow(row);
-      const pr = await fetchPr(repo, Number(row.github_pr_number));
+      const { repo, prNumber } = await resolveReadPrTarget(prId);
+      const pr = await fetchPr(repo, prNumber);
       const headSha = asString(pr?.head?.sha);
       if (!headSha) return [];
       const { data } = await githubService.apiRequest<any[]>({
@@ -13715,7 +14243,15 @@ export function createPrService({
 
     async updateBody(args: UpdatePrBodyArgs): Promise<void> {
       const target = await resolvePrTarget(args.prId);
-      await patchPullRequestText(target, { body: args.body });
+      let body = args.body;
+      if (args.preserveManagedBlocks) {
+        const current = await readBodyForReplacement(target).catch((error) => {
+          logger.warn("prs.managed_blocks_read_failed", { prNumber: target.prNumber, error: getErrorMessage(error) });
+          return "";
+        });
+        body = preservePrBodyManagedBlocks(current, body);
+      }
+      await patchPullRequestText(target, { body });
       await refreshAfterSavedTextEdit(target);
     },
 
@@ -13731,11 +14267,36 @@ export function createPrService({
 
     /** Adds labels and keeps the ones already there (GitHub's add, not a read-then-replace). */
     async addLabels(args: SetPrLabelsArgs): Promise<void> {
-      const labels = [...new Set((Array.isArray(args.labels) ? args.labels : []).map((label) => String(label).trim()).filter(Boolean))];
-      if (!labels.length) throw new Error("At least one label is required.");
+      const labels = requirePrLabels(args.labels);
       const target = await resolvePrTarget(args.prId);
       await postPrLabels(target.repo, target.prNumber, labels);
       await afterLabelWrite(target);
+    },
+
+    async removeLabels(args: SetPrLabelsArgs): Promise<void> {
+      const labels = requirePrLabels(args.labels);
+      // URL parsers normalize dot segments, potentially deleting every label.
+      if (labels.some((label) => label === "." || label === "..")) {
+        throw new AdeExpectedError("Cannot remove a dot path segment as a label.", "user");
+      }
+      const target = await resolvePrTarget(args.prId);
+      const { repo, prNumber } = target;
+      // Each DELETE is independent. A later failure must not leave
+      // earlier removals hidden behind the cached snapshot.
+      try {
+        for (const label of labels) {
+          try {
+            await githubService.apiRequest({
+              method: "DELETE",
+              path: `/repos/${repo.owner}/${repo.name}/issues/${prNumber}/labels/${encodeURIComponent(label)}`,
+            });
+          } catch (error) {
+            if ((error as { status?: number } | null)?.status !== 404) throw error;
+          }
+        }
+      } finally {
+        await afterLabelWrite(target);
+      }
     },
 
     async requestReviewers(args: RequestPrReviewersArgs): Promise<void> {

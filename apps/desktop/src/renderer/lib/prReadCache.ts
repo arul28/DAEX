@@ -190,13 +190,19 @@ function readPrListConditional(
   });
 }
 
+/** The list in memory while it is fresh; null when only a read can answer. */
+export function freshPrList(options: PrListCacheOptions): PrSummary[] | null {
+  const settled = prListSettled.get(prListKey(options));
+  return settled && !settled.stale && Date.now() - settled.at < PR_LIST_TTL_MS ? settled.value : null;
+}
+
 export function listPrsCached(options: PrListCacheOptions): Promise<PrSummary[]> {
-  const key = prListKey(options);
-  const settled = prListSettled.get(key);
-  if (settled && !settled.stale && Date.now() - settled.at < PR_LIST_TTL_MS) return Promise.resolve(settled.value);
+  const fresh = freshPrList(options);
+  if (fresh) return Promise.resolve(fresh);
   // Past its time (or dropped by a PR event): ask whether it changed. An
   // unchanged list costs a signature, not the whole list again.
-  return readPrListConditional(key, settled, options.pin);
+  const key = prListKey(options);
+  return readPrListConditional(key, prListSettled.get(key), options.pin);
 }
 
 export function invalidatePrListCache(options: PrListCacheOptions): void {

@@ -5,25 +5,26 @@ import {
   asRecord,
   asString,
   cleanSessionTitle,
+  createBatchYielder,
   cwdIsInScope,
   normalizeExternalSessionLimit,
   normalizeProviderCwd,
+  parseJsonlTextRecords,
   readFilePrefix,
   resolveHomeDir,
   safeReadDir,
-  safeStat,
+  sessionFileCandidate,
   type ExternalSessionDiscoveryArgs,
   type ExternalSessionDiscoveryRecord,
 } from "./discoveryUtils";
 import {
-  acpDiscoveryRecord,
   collectNewestSessions,
   compact,
+  createSessionReader,
   neutralRecord,
-  readJsonlWindow,
   safeLookupId,
-  summarizeNeutralRecords,
   type NeutralSessionRecord,
+  type SessionHistoryFile,
 } from "./discoverAcpShared";
 import { ADE_AGENT_PROMPT_OPENING, LEGACY_ADE_AGENT_PROMPT_OPENING } from "../ai/tools/systemPrompt";
 
@@ -79,7 +80,10 @@ export function parseFlatYaml(text: string): Record<string, string> {
     const match = /^([A-Za-z_][A-Za-z0-9_.-]*):(?:\s+(.*))?$/u.exec(line);
     if (!match) continue;
     const key = match[1]!;
-    const rawValue = (match[2] ?? "").replace(/\s+#.*$/u, "").trim();
+    const written = (match[2] ?? "").trim();
+    // In quotes, "#" is text: a name such as "Fix issue #12". A comment starts after them.
+    const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')(?:\s+#.*)?$/u.exec(written);
+    const rawValue = quoted?.[1] ?? written.replace(/\s+#.*$/u, "").trim();
     const block = /^([|>])([+-]?)$/u.exec(rawValue);
     if (block) {
       const body: string[] = [];
@@ -109,9 +113,10 @@ export function parseFlatYaml(text: string): Record<string, string> {
  * prompt ADE appends (`ADE_AGENT_PROMPT_OPENING`, or the pre-rename
  * `LEGACY_ADE_AGENT_PROMPT_OPENING` that older and side-by-side installs wrote).
  */
-function isUnnamedAdeSdkSession(workspace: Record<string, string>, head: readonly Record<string, unknown>[]): boolean {
+function isUnnamedAdeSdkSession({ workspace, filePath }: CopilotCandidate): boolean {
   if (workspace.client_name !== "sdk") return false;
-  const system = head.find((record) => record.type === "system.message");
+  // Copilot writes this message after the first prompt, so the head window can end before it.
+  const system = parseJsonlTextRecords(readFilePrefix(filePath) ?? "").find((record) => record.type === "system.message");
   const content = asString(asRecord(system?.data)?.content);
   if (!content) return false;
   return content.includes(ADE_AGENT_PROMPT_OPENING) || content.includes(LEGACY_ADE_AGENT_PROMPT_OPENING);
@@ -132,7 +137,7 @@ export function isCopilotPrompt(record: Record<string, unknown>): boolean {
   return source == null || source === "user";
 }
 
-function neutralCopilotRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
+export function neutralCopilotRecord(record: Record<string, unknown>): NeutralSessionRecord | null {
   if (isCopilotPrompt(record)) return neutralRecord("user", copilotEventText(record), asString(record.timestamp));
   if (record.type === "assistant.message") {
     return neutralRecord("assistant", copilotEventText(record), asString(record.timestamp));
@@ -140,101 +145,65 @@ function neutralCopilotRecord(record: Record<string, unknown>): NeutralSessionRe
   return null;
 }
 
-type CopilotCandidate = {
-  id: string;
+type CopilotCandidate = SessionHistoryFile & {
   workspace: Record<string, string>;
-  eventsPath: string;
-  mtimeMs: number;
-  size: number;
+  workspacePath: string;
 };
 
-function listCopilotCandidates(args: ExternalSessionDiscoveryArgs, lookupId: string | null): CopilotCandidate[] {
+async function listCopilotCandidates(
+  args: ExternalSessionDiscoveryArgs,
+  lookupId: string | null,
+  yielder: ReturnType<typeof createBatchYielder>,
+): Promise<CopilotCandidate[]> {
   const stateDir = copilotSessionStateDir(args);
   const ids = lookupId
     ? [lookupId]
     : safeReadDir(stateDir).filter((entry) => entry.isDirectory()).map((entry) => entry.name);
   const candidates: CopilotCandidate[] = [];
   for (const id of ids) {
+    const y = yielder.maybeYield();
+    if (y) await y;
     const sessionDir = path.join(stateDir, id);
-    const eventsPath = path.join(sessionDir, "events.jsonl");
-    const stat = safeStat(eventsPath);
-    if (!stat?.isFile() || stat.size === 0) continue;
-    const workspace = parseFlatYaml(readFilePrefix(path.join(sessionDir, "workspace.yaml"), 64 * 1024) ?? "");
-    // DAEX's own sessions stay out of listings, but a DAEX chat's own session
-    // (`client_name: ade`) is found by id when DAEX asks for its own (a
-    // reopen from Recently deleted). Its probes never are.
+    const workspacePath = path.join(sessionDir, "workspace.yaml");
+    const events = sessionFileCandidate(path.join(sessionDir, "events.jsonl"), { id });
+    if (!events?.size) continue;
+    const workspace = parseFlatYaml(readFilePrefix(workspacePath, 64 * 1024) ?? "");
     const clientName = workspace.client_name?.toLowerCase();
     const ownChatLookup = Boolean(lookupId) && args.includeAdeOwned === true && clientName === "ade";
     if (clientName?.startsWith("ade") && !ownChatLookup) continue;
-    // `workspace.yaml` names the cwd, so an out-of-scope session is dropped
-    // before its (often multi-megabyte) event log is opened.
     const yamlCwd = normalizeProviderCwd(workspace.cwd);
     if (yamlCwd && !cwdIsInScope(yamlCwd, args.scopeRoots)) continue;
-    candidates.push({ id, workspace, eventsPath, mtimeMs: Math.floor(stat.mtimeMs), size: stat.size });
+    candidates.push({ ...events, workspace, workspacePath });
   }
   return candidates;
 }
 
-function copilotRecordFromCandidate(
-  candidate: CopilotCandidate,
-  scopeRoots: readonly string[] | null | undefined,
-  includeAdeOwned = false,
-): ExternalSessionDiscoveryRecord | null {
-  const window = readJsonlWindow(candidate.eventsPath, candidate.size);
-  const start = window.head.find((record) => record.type === "session.start");
-  const startData = asRecord(start?.data);
-  const cwd = normalizeProviderCwd(
-    candidate.workspace.cwd ?? asString(asRecord(startData?.context)?.cwd),
-  );
-  if (!cwdIsInScope(cwd, scopeRoots)) return null;
-  if (!includeAdeOwned && isUnnamedAdeSdkSession(candidate.workspace, window.head)) return null;
-
-  const summary = summarizeNeutralRecords("copilot", {
-    head: compact(window.head.map(neutralCopilotRecord)),
-    tail: compact(window.tail.map(neutralCopilotRecord)),
-    all: window.all ? compact(window.all.map(neutralCopilotRecord)) : null,
-  });
-  if (!summary.hasPrompt) return null;
-
-  const everything = window.all ?? [...window.head, ...window.tail];
-  // The user's own pick (start, resume or /model) wins. `shutdown.currentModel`
-  // is only a fallback: under "auto" it names the router's choice, which
-  // `copilot --model` rejects (1.0.88 prints "not available" and uses auto).
-  const selectedModel = everything
-    .map((record) => {
+const readCopilotSession = createSessionReader<CopilotCandidate>({
+  provider: "copilot",
+  turns: (records) => compact(records.map(neutralCopilotRecord)),
+  sidecars: (file) => [file.workspacePath],
+  describe: (file, { head, records }) => {
+    const { workspace } = file;
+    const start = asRecord(head.find((record) => record.type === "session.start")?.data);
+    const lastOf = (read: (record: Record<string, unknown>) => string | null) => compact(records.map(read)).at(-1) ?? null;
+    const model = lastOf((record) => {
       const data = asRecord(record.data);
       if (record.type === "session.start" || record.type === "session.resume") return asString(data?.selectedModel);
-      if (record.type === "session.model_change") return asString(data?.newModel);
-      return null;
-    })
-    .filter((value): value is string => Boolean(value))
-    .at(-1);
-  const shutdownModel = everything
-    .map((record) => (record.type === "session.shutdown" ? asString(asRecord(record.data)?.currentModel) : null))
-    .filter((value): value is string => Boolean(value))
-    .at(-1);
-  // "auto" is Copilot's router, not a model; leaving it out lets the resumed
-  // CLI apply its own default rather than pinning a `--model auto` flag.
-  const recorded = selectedModel ?? shutdownModel ?? null;
-  const model = recorded === "auto" ? null : recorded;
-  const updatedAt = asEpochMs(candidate.workspace.updated_at);
-
-  return acpDiscoveryRecord({
-    provider: "copilot",
-    id: candidate.workspace.id?.trim() || asString(startData?.sessionId) || candidate.id,
-    cwd,
-    title: cleanSessionTitle(candidate.workspace.name) ?? cleanSessionTitle(candidate.workspace.summary),
-    preview: summary.preview,
-    messages: summary.messages,
-    createdAt: asEpochMs(candidate.workspace.created_at) ?? asEpochMs(startData?.startTime),
-    updatedAt: Math.max(updatedAt ?? 0, candidate.mtimeMs) || null,
-    messageCount: summary.messageCount,
-    launch: model ? { model } : null,
-    filePath: candidate.eventsPath,
-    sourceMtimeMs: candidate.mtimeMs,
-    sizeBytes: candidate.size,
-  });
-}
+      return record.type === "session.model_change" ? asString(data?.newModel) : null;
+    }) ?? lastOf((record) => (
+      record.type === "session.shutdown" ? asString(asRecord(record.data)?.currentModel) : null
+    ));
+    return {
+      id: workspace.id?.trim() || asString(start?.sessionId),
+      cwd: workspace.cwd ?? asString(asRecord(start?.context)?.cwd),
+      title: cleanSessionTitle(workspace.name) ?? cleanSessionTitle(workspace.summary),
+      createdAt: asEpochMs(workspace.created_at) ?? asEpochMs(start?.startTime),
+      updatedAt: asEpochMs(workspace.updated_at),
+      launch: model && model !== "auto" ? { model } : null,
+      ownChat: isUnnamedAdeSdkSession(file),
+    };
+  },
+});
 
 /** Lists Copilot sessions from the provider's own on-disk store. */
 export async function discoverCopilotSessions(
@@ -242,10 +211,14 @@ export async function discoverCopilotSessions(
 ): Promise<ExternalSessionDiscoveryRecord[]> {
   const lookupId = safeLookupId(args.sessionId);
   if (lookupId === false) return [];
+  const yielder = createBatchYielder(args.scanStats);
+  const candidates = await listCopilotCandidates(args, lookupId, yielder);
+  yielder.finish();
   return collectNewestSessions({
-    candidates: listCopilotCandidates(args, lookupId),
+    candidates,
     limit: normalizeExternalSessionLimit(args.limit),
     lookupId,
-    read: (candidate) => copilotRecordFromCandidate(candidate, args.scopeRoots, args.includeAdeOwned === true),
+    scanStats: args.scanStats,
+    read: (candidate) => readCopilotSession(candidate, args),
   });
 }

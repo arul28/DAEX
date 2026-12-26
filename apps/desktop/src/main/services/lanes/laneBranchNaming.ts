@@ -3,6 +3,7 @@ import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeDb } from "../state/kvDb";
 import { runGit } from "../git/git";
 import { runGitWithGithubAuthFallback } from "../git/gitTransportAuth";
+import { GIT_ORIGIN_READ_ENV, gitSaysNoOrigin } from "../github/gitConfigOrigin";
 import type { Logger } from "../logging/logger";
 import { branchNameFromLaneRef } from "../../../shared/laneBaseResolution";
 import { resolveLinearIssueBranchName } from "../../../shared/linearIssueBranch";
@@ -51,6 +52,7 @@ import type { NewLaneSettingsStore } from "./newLaneSettingsStore";
 import { assertLaneIdArg } from "./laneIdArg";
 import { slugify } from "./laneWorktreeNaming";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 /** The lane row columns branch naming reads. */
 type LaneBranchRow = {
@@ -61,10 +63,6 @@ type LaneBranchRow = {
   worktree_path: string;
   color: string | null;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
 
 function readNaming(value: unknown): LaneBranchNaming {
   const naming = (isRecord(value) ? value : {}) as Partial<LaneBranchNaming>;
@@ -104,8 +102,83 @@ function readBranchNames(value: unknown, current: LaneBranchNames | null): SetCo
   return { everywhere: readNaming(raw.everywhere), computers: raw.computers.map(readComputerNaming), projects: raw.projects };
 }
 
+/** Throws when the pattern itself can't be used. */
+export function assertUsableBranchPattern(pattern: string): void {
+  const problem = laneBranchPatternProblem(pattern);
+  if (problem) throw new AdeExpectedError(problem, "user");
+}
+
+/**
+ * Merges a change to a project's new-lane defaults into what is saved; fields
+ * left out keep their value. The checks are the caller's: a computer with the
+ * project also knows its branches and templates.
+ */
+export async function mergeNewLaneDefaults(
+  settings: NewLaneSettingsStore,
+  defaults: NewLaneDefaultsPatch | undefined,
+  check: { branchPattern: (pattern: string) => void | Promise<void>; templateId?: ((templateId: string) => void) | null },
+): Promise<void> {
+  // Caller input over RPC: a call with no arguments at all changes nothing
+  // instead of throwing a TypeError (ADE-BRAIN-6X).
+  const patch = defaults ?? {};
+  // What every computer shares, never this computer's own branch names:
+  // saving the start would give them to everyone.
+  const next: NewLaneDefaults = { ...settings.getDefaults() };
+  if (patch.start !== undefined) {
+    const start = normalizeLaneStart(patch.start);
+    if (!start) throw new Error("Invalid lane start.");
+    // Any branch can be the default now. Copying uncommitted changes is a
+    // per-lane pick, so a saved `uncommitted` (an older client) is `local`.
+    next.start = savedDefaultLaneStart(start);
+  }
+  if (patch.startProjects !== undefined && patch.startProjects !== "all" && patch.startProjects !== "this") {
+    throw new AdeExpectedError('startProjects must be "all" or "this".', "user");
+  }
+  if (patch.startProjects === "all" && next.start.from === "branch") {
+    throw new AdeExpectedError("A branch belongs to one project, so other projects can't start from it.", "user");
+  }
+  if (patch.templateId !== undefined) {
+    const templateId = typeof patch.templateId === "string" ? patch.templateId.trim() : "";
+    if (templateId) check.templateId?.(templateId);
+    next.templateId = templateId || null;
+  }
+  if (patch.branchPattern !== undefined) {
+    const pattern = typeof patch.branchPattern === "string" ? patch.branchPattern.trim() : "";
+    await check.branchPattern(pattern);
+    next.branchPattern = pattern;
+  }
+  if (patch.branchVars !== undefined) {
+    const problem = laneBranchVarsProblem(patch.branchVars);
+    if (problem) throw new AdeExpectedError(problem, "user");
+  }
+  if (patch.branchFallback !== undefined) {
+    const problem = laneBranchFallbackProblem(patch.branchFallback);
+    if (problem) throw new AdeExpectedError(problem, "user");
+  }
+  settings.setDefaults(next, {
+    patternPicked: patch.branchPattern !== undefined,
+    ...(patch.branchVars !== undefined ? { branchVars: patch.branchVars } : {}),
+    ...(patch.branchFallback !== undefined ? { branchFallback: patch.branchFallback } : {}),
+    ...(patch.startProjects ? { startProjects: patch.startProjects } : {}),
+  });
+}
+
+/** Replaces the branch names of every computer. `checkPattern`: see {@link mergeNewLaneDefaults}. */
+export async function replaceBranchNames(
+  settings: NewLaneSettingsStore,
+  names: unknown,
+  checkPattern: (pattern: string) => void | Promise<void>,
+): Promise<void> {
+  const next = readBranchNames(names, settings.getBranchNames());
+  if (next.everywhere.branchPattern !== settings.getDefaults().branchPattern) {
+    await checkPattern(next.everywhere.branchPattern);
+  }
+  settings.setBranchNames(next);
+}
+
 type BranchMoveOutcome =
   | "renamed"
+  | "lane_being_deleted"
   | "git_rename_failed"
   | "persistence_failed_git_rolled_back"
   | "persist_reconciled_after_rollback_failure";
@@ -137,6 +210,10 @@ export function createLaneBranchNaming(deps: {
   normalizeBranchKey: (ref: string) => string;
   /** One branch mutation per lane at a time; shared with the lane service. */
   autoLaneIdentityInFlight: Set<string>;
+  /** Runs a rename that a delete starting now waits for; null, and no rename, while a delete runs. */
+  moveUnlessDeleting: <T>(laneId: string, move: () => Promise<T>) => Promise<T> | null;
+  /** Settles when no delete runs for the lane any more, whatever its outcome. */
+  laneDeleteEnded: (laneId: string) => Promise<void>;
   renameLane: (args: { laneId: string; name: string }) => void;
   /** Waits for a new lane's background upstream push, so "never pushed" is read after it. */
   settleUpstreamPush: (laneId: string) => Promise<void>;
@@ -369,8 +446,12 @@ export function createLaneBranchNaming(deps: {
     const origin = await runGit(["remote", "get-url", "origin"], {
       cwd: lane.worktree_path,
       timeoutMs: 8_000,
+      env: GIT_ORIGIN_READ_ENV,
     });
     hasOrigin = origin.exitCode === 0 && origin.stdout.trim().length > 0;
+    if (!hasOrigin && !gitSaysNoOrigin(origin, lane.worktree_path)) {
+      return blocked("remote_state_unavailable", `${BRAND.NAME} couldn't read this project's Git address to check that the branch was never pushed. Try again.`);
+    }
     if (hasOrigin) {
       const remote = await runGitWithGithubAuthFallback(
         ["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`],
@@ -415,7 +496,7 @@ export function createLaneBranchNaming(deps: {
    * row can't be written the git rename is rolled back; when that fails too
    * the row is forced to match git, so the two never disagree.
    */
-  const moveLaneBranch = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> => {
+  const moveLaneBranchNow = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> => {
     // A rename that only changes case (`foo` → `Foo`): on a case-insensitive
     // file system `-m` sees `Foo` as already there and refuses. `-M` only then.
     const moveFlag = from !== to && from.toLowerCase() === to.toLowerCase() ? "-M" : "-m";
@@ -486,6 +567,9 @@ export function createLaneBranchNaming(deps: {
       return "persistence_failed_git_rolled_back";
     }
   };
+
+  const moveLaneBranch = async (lane: LaneBranchRow, from: string, to: string): Promise<BranchMoveOutcome> =>
+    (await deps.moveUnlessDeleting(lane.id, () => moveLaneBranchNow(lane, from, to))) ?? "lane_being_deleted";
 
   const applyAutoLaneIdentityNow = async (args: {
     laneId: string;
@@ -638,6 +722,7 @@ export function createLaneBranchNaming(deps: {
     }
 
     const moved = await moveLaneBranch(lane, temporaryBranch, targetRef);
+    if (moved === "lane_being_deleted") return skipBranch(moved);
     if (moved === "git_rename_failed" || moved === "persistence_failed_git_rolled_back") {
       return {
         laneRenameOutcome,
@@ -661,20 +746,22 @@ export function createLaneBranchNaming(deps: {
     };
   };
 
+  const requireNewLaneSettings = (): NewLaneSettingsStore => {
+    const settings = deps.getNewLaneSettings();
+    if (!settings) throw new Error("New-lane settings aren't available on this computer.");
+    return settings;
+  };
+
   const accountChoices = (): Pick<NewLaneDefaultsSnapshot, "branchNames" | "computer" | "startProjects"> => {
     const settings = deps.getNewLaneSettings();
     const branchNames = settings?.getBranchNames();
     if (!settings || !branchNames) return {};
-    const computer = settings.computer() ?? undefined;
-    return settings.canShareWithProjects()
-      ? { branchNames, computer, startProjects: settings.startProjects() }
-      : { branchNames: { ...branchNames, projects: "this" }, computer };
+    return { branchNames, computer: settings.computer() ?? undefined, startProjects: settings.startProjects() };
   };
 
   /** Throws when the pattern is invalid, or a branch on this machine is in its way. */
   const assertBranchPattern = async (pattern: string): Promise<void> => {
-    const problem = laneBranchPatternProblem(pattern);
-    if (problem) throw new AdeExpectedError(problem, "user");
+    assertUsableBranchPattern(pattern);
     // `arul/` while a branch `arul` exists: git can't make `arul/<slug>`
     // ("cannot lock ref"), so every new lane would fail. Checked on this
     // machine with its own `{user}`. Branches already under the folder are
@@ -738,7 +825,13 @@ export function createLaneBranchNaming(deps: {
       }
       autoLaneIdentityInFlight.add(args.laneId);
       try {
-        return await applyAutoLaneIdentityNow(args);
+        // A refused or cancelled delete keeps the lane, so its naming waits for the end and then checks everything
+        // again. The delete never waits for a naming, only for `moveLaneBranch`.
+        for (;;) {
+          await deps.laneDeleteEnded(args.laneId);
+          const result = await applyAutoLaneIdentityNow(args);
+          if (result.reason !== "lane_being_deleted") return result;
+        }
       } finally {
         autoLaneIdentityInFlight.delete(args.laneId);
       }
@@ -778,6 +871,7 @@ export function createLaneBranchNaming(deps: {
       autoLaneIdentityInFlight.add(args.laneId);
       try {
         const moved = await moveLaneBranch(lane, current, target);
+        if (moved === "lane_being_deleted") return blockedResult("This lane is being deleted.");
         if (moved === "git_rename_failed") throw new Error(`git couldn't rename ${current} to ${target}.`);
         if (moved === "persistence_failed_git_rolled_back") throw new Error(`${BRAND.NAME} couldn't save the new branch name, so ${current} was kept.`);
         return { branchRef: target, renamed: true, blocked: null };
@@ -790,50 +884,9 @@ export function createLaneBranchNaming(deps: {
 
     /** Merges the given fields into the saved defaults; fields left out keep their value. */
     async setNewLaneDefaults(args: { defaults: NewLaneDefaultsPatch }): Promise<NewLaneDefaultsSnapshot> {
-      const newLaneSettings = deps.getNewLaneSettings();
-      if (!newLaneSettings) throw new Error("New-lane settings aren't available on this computer.");
-      // Caller input over RPC: a call with no arguments at all changes nothing
-      // instead of throwing a TypeError (ADE-BRAIN-6X).
-      const patch = args?.defaults ?? {};
-      // What every computer shares, never this computer's own branch names:
-      // saving the start would give them to everyone.
-      const next: NewLaneDefaults = { ...newLaneSettings.getDefaults() };
-      if (patch.start !== undefined) {
-        const start = normalizeLaneStart(patch.start);
-        if (!start) throw new Error("Invalid lane start.");
-        // Any branch can be the default now. Copying uncommitted changes is a
-        // per-lane pick, so a saved `uncommitted` (an older client) is `local`.
-        next.start = savedDefaultLaneStart(start);
-      }
-      if (patch.startProjects !== undefined && patch.startProjects !== "all" && patch.startProjects !== "this") {
-        throw new AdeExpectedError('startProjects must be "all" or "this".', "user");
-      }
-      if (patch.startProjects === "all" && next.start.from === "branch") {
-        throw new AdeExpectedError("A branch belongs to one project, so other projects can't start from it.", "user");
-      }
-      if (patch.templateId !== undefined) {
-        const templateId = typeof patch.templateId === "string" ? patch.templateId.trim() : "";
-        if (templateId) deps.getValidateNewLaneTemplateId()?.(templateId);
-        next.templateId = templateId || null;
-      }
-      if (patch.branchPattern !== undefined) {
-        const pattern = typeof patch.branchPattern === "string" ? patch.branchPattern.trim() : "";
-        await assertBranchPattern(pattern);
-        next.branchPattern = pattern;
-      }
-      if (patch.branchVars !== undefined) {
-        const problem = laneBranchVarsProblem(patch.branchVars);
-        if (problem) throw new AdeExpectedError(problem, "user");
-      }
-      if (patch.branchFallback !== undefined) {
-        const problem = laneBranchFallbackProblem(patch.branchFallback);
-        if (problem) throw new AdeExpectedError(problem, "user");
-      }
-      newLaneSettings.setDefaults(next, {
-        patternPicked: patch.branchPattern !== undefined,
-        ...(patch.branchVars !== undefined ? { branchVars: patch.branchVars } : {}),
-        ...(patch.branchFallback !== undefined ? { branchFallback: patch.branchFallback } : {}),
-        ...(patch.startProjects ? { startProjects: patch.startProjects } : {}),
+      await mergeNewLaneDefaults(requireNewLaneSettings(), args?.defaults, {
+        branchPattern: assertBranchPattern,
+        templateId: deps.getValidateNewLaneTemplateId(),
       });
       return getNewLaneDefaults();
     },
@@ -844,13 +897,7 @@ export function createLaneBranchNaming(deps: {
      * is checked when that computer makes a lane.
      */
     async setComputerBranchNames(args: SetComputerBranchNamesArgs): Promise<NewLaneDefaultsSnapshot> {
-      const newLaneSettings = deps.getNewLaneSettings();
-      if (!newLaneSettings) throw new Error("New-lane settings aren't available on this computer.");
-      const next = readBranchNames(args, newLaneSettings.getBranchNames());
-      if (next.everywhere.branchPattern !== newLaneSettings.getDefaults().branchPattern) {
-        await assertBranchPattern(next.everywhere.branchPattern);
-      }
-      newLaneSettings.setBranchNames(next);
+      await replaceBranchNames(requireNewLaneSettings(), args, assertBranchPattern);
       return getNewLaneDefaults();
     },
 

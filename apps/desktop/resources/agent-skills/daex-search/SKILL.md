@@ -1,6 +1,6 @@
 ---
 name: daex-search
-description: "Search DAEX chats across projects or project terminals, PRs, commits, branches, lanes, files, Linear issues and proof via `daex search`, instead of grepping .ade/."
+description: "Search DAEX chats across projects or project terminals, PRs, commits, branches, lanes, files, Linear issues, proof and automations via `daex search`, instead of grepping .ade/."
 ---
 
 # DAEX search
@@ -12,9 +12,9 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (olde
 `daex search` queries deterministic full-text indexes maintained by DAEX. Chat
 queries include project-backed chats from every project registered with the
 machine brain. Other kinds — terminal/CLI scrollback, PRs, commits, branches,
-lanes, workspace files, Linear issues, and proof artifacts — come from the
-active project. Personal/no-project chats are intentionally excluded and stay
-on the separate personal-chat surface.
+lanes, workspace files, Linear issues, proof and automations — come from the
+active project. Automations require `--kind automation` or `kind:automation`.
+Personal chats stay on the separate personal-chat surface.
 
 It searches this machine only (other machines' chats: `daex chat list
 --all-machines --text`). Run from inside a chat, `--text` marks that chat's own
@@ -23,8 +23,7 @@ not a grep over `.ade/`: the runtime keeps each project index fresh and the
 machine router combines bounded chat result pages. Each project contributes at
 most its first 200 matches to one aggregate query; `resultsTruncated: true` (and
 the text-mode `bounded:` line) means you should narrow the query rather than
-assuming the tail was exhaustive. Every hit carries a deep
-link back to the exact DAEX surface.
+assuming the tail was exhaustive. Use a result’s deep link when present.
 
 Use it instead of poking at `.ade/ade.db`, replaying `git log`, or asking the
 user "which chat was that in". It answers "where did this happen in DAEX" across
@@ -63,8 +62,9 @@ Inline `kind:` / `lane:` filters and the `--kind` / `--lane` flags can be mixed;
 the flags are the scriptable form and validate their input.
 
 Kind values: `lane`, `chat`, `terminal`, `pr`, `commit`, `branch`, `file`,
-`linear`, `artifact`. `--kind` takes a comma-separated list and rejects unknown
-kinds with a usage error (exit 2).
+`linear`, `artifact`, `automation`. `--kind` takes a comma-separated list and rejects unknown
+kinds with a usage error (exit 2). For the project catalogue use `daex projects list`.
+The desktop palette supports `kind:project` and `kind:tab` for navigation.
 
 ## Result kinds and where they deep-link
 
@@ -79,8 +79,13 @@ kinds with a usage error (exit 2).
 | `file`     | the workspace file                                        |
 | `linear`   | the Linear pane for the issue                            |
 | `artifact` | the proof/artifact in the proof drawer                    |
+| `automation` | a recent run (rules have no deep link)                   |
 
-Each result also carries `laneId`/`laneName`, `sessionId`, and `updatedAt`; the
+For a rule, remove the `automation:` prefix from the result's `id` before
+using it with `daex automations`. For example, inspect `automation:abc` with
+`daex automations show abc`.
+
+Each result also carries `laneId`/`laneName`, `sessionId`, and `updatedAt`; a nonempty
 `deepLink` is an `ade://…` URL you can hand to `daex open`. Machine-routed
 results additionally carry `projectId`, `projectName`, and `projectRoot` so
 same-named lanes and chats remain distinguishable.

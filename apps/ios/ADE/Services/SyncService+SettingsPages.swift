@@ -17,7 +17,7 @@ enum SettingsWriteOutcome: Equatable {
 
 // MARK: - Project chat settings (`projectConfig.get` / `ai.updateConfig`)
 
-/// One boolean of `ai.chat` in the project's `.ade/local.yaml`, with the same
+/// One boolean of `ai.chat` in the project's `local.yaml`, with the same
 /// default the desktop's `useChatConfigToggle` gives it.
 enum SettingsChatKey: String, CaseIterable {
   case codexPromptSuggestionsEnabled
@@ -45,7 +45,7 @@ enum SettingsChatKey: String, CaseIterable {
     }
   }
 
-  /// Read from this machine's own `.ade/local.yaml` only, as the brain does.
+  /// Read from this machine's own `local.yaml` only, as the brain does.
   var localOnly: Bool { self == .jevZenCreditEnabled }
 }
 
@@ -384,6 +384,13 @@ extension SyncService {
   }
 
   // Chat
+
+  /// `getFastModeEnabled` with a failed read (nil) told apart from "off".
+  func readFastModeEnabled() async -> Bool? {
+    guard supportsRemoteAction("chat.getFastModeEnabled") else { return false }
+    let raw = try? await sendCommand(action: "chat.getFastModeEnabled", args: [:])
+    return (raw as? [String: Any])?["enabled"] as? Bool
+  }
 
   func fetchProjectChatConfig() async throws -> SettingsProjectChatConfig {
     let raw = try await sendCommand(action: "projectConfig.get", args: [:], disconnectOnTimeout: false)

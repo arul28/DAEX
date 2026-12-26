@@ -76,10 +76,15 @@ public enum WindowLayerPolicy {
     /// `kCGModalPanelWindowLevel`: an app-modal alert or panel.
     public static let modalPanel = 8
 
+    /// More than the height of the menu bar, beside a camera too: an entry of an
+    /// app from the menu band up that is no higher is its icon there.
+    public static let menuBarMaxHeight: CGFloat = 44
+
     /// Whether an entry at `layer` may be listed.
     ///
     /// A panel layer (1 up to the menu band) is kept only for an app a lane
-    /// watches (it launched it or holds one of its windows), for a lookup that
+    /// watches (it launched it or holds one of its windows; in a lane's own
+    /// listing, only that lane counts), for a lookup that
     /// named the window by id, or for the system Open/Save panel service in a
     /// lane's own listing. Other apps' floating panels never fill the claim
     /// picker.
@@ -97,7 +102,8 @@ public enum WindowLayerPolicy {
     /// How an on-screen entry above layer 0 is admitted, once its app was
     /// asked through Accessibility.
     public enum PanelAdmission: Equatable, Sendable {
-        /// One of the app's Accessibility windows: a panel, a palette, an alert.
+        /// One of the app's Accessibility windows that is no sheet: a panel, a palette,
+        /// an alert.
         case window
         /// A sheet attached to one of the app's windows ("Replace?" on a Save
         /// panel). It is no Accessibility window of its own, only a child of
@@ -126,8 +132,9 @@ public enum WindowLayerPolicy {
         ownerIsLaneApp: Bool,
         isPanelSized: Bool
     ) -> PanelAdmission {
-        if isAXWindow { return .window }
+        // Some apps list a sheet among their windows too.
         if let sheetParent { return .sheet(parent: sheetParent) }
+        if isAXWindow { return .window }
         if layer == modalPanel, ownerIsLaneApp, !axKnown || isPanelSized { return .window }
         return .none
     }

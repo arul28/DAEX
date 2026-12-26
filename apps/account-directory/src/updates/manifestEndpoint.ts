@@ -23,6 +23,7 @@ import { handleUpdatesAdminRequest, type UpdatesAdminOptions } from "./adminRout
 import {
   accountHashFor,
   accountOverReportLimit,
+  getLayerRolloutPercent,
   machineHashFor,
   parseHealthReportBody,
   recordHealthReport,
@@ -32,16 +33,20 @@ import {
 import { findRevocation } from "./killSwitch";
 import { evaluateAutoBrake } from "./rolloutGuard";
 import {
+  getAccountInstallTiming,
   getAccountRing,
+  normalizeInstallTiming,
   resolveEffectiveAccountTrack,
   resolveRingEntry,
   resolveRingTracks,
+  setAccountInstallTiming,
   setAccountUpdateTrack,
   type RingResolution,
 } from "./rolloutRings";
 import {
   ALL_PLATFORMS,
   DEFAULT_RING_NAME,
+  INSTALL_TIMINGS,
   absolutizeElectronBuilderYml,
   defaultFeedFileSpecFor,
   extractVersionFromJson,
@@ -53,7 +58,6 @@ import {
   normalizeVersion,
   parseStoredLayerOffer,
   RingValidationError,
-  ringTakesLayerOffers,
   safeParseJson,
   type EffectiveTrackTarget,
   type LayerOffer,
@@ -123,10 +127,10 @@ export type UpdateFailureReport = Omit<UpdateHealthReportInput, "appId"> & { rin
  * (`upstreamFeedCache.ts`). The kept copy is public data only: callers check
  * revocations, halts and the account's ring on every read.
  */
-function readUpstream(url: string, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
+function readUpstream(url: string, db: D1Database, options: UpdatesRequestOptions): Promise<UpstreamFeedRead | null> {
   const fetchUpstream = options.fetchUpstream ?? fetchUpstreamOnce;
   const cache = options.upstreamCache ?? (options.fetchUpstream ? null : sharedUpstreamFeedCache);
-  if (cache) return cache.read(url, fetchUpstream, options.onFailure);
+  if (cache) return cache.read(url, fetchUpstream, options.onFailure, db);
   return fetchUpstream(url).then((answer) => (answer ? upstreamAnswer(answer) : null));
 }
 
@@ -188,13 +192,13 @@ async function authenticateOptional(request: Request, env: UpdatesEnv): Promise<
 
 /**
  * The answering ring pin's layer offer: an account's own named-ring pin, or
- * on `beta` the `default` pin (an unassigned account, or a named ring that
- * falls back to `default` for this platform). Stable's `default`, the
- * upstream feed and signed-out callers (the caller gates on auth) never get
- * one. Halts and revocations already ended resolution before `kind: "ring"`;
- * a revocation of the offered layer version itself suppresses the offer too.
+ * the `default` pin (an unassigned account, or a named ring that falls back
+ * to `default` for this platform). The upstream feed never has one. Halts and
+ * revocations already ended resolution before `kind: "ring"`; a revocation of
+ * the offered layer version itself suppresses the offer too. A `default` pin's
+ * offer is further gated per account by `servedLayerOffer`.
  */
-export function ringLayerOffer(
+function ringLayerOffer(
   resolution: RingResolution,
   platform: string,
   onFailure?: UpdatesRequestOptions["onFailure"],
@@ -203,7 +207,6 @@ export function ringLayerOffer(
   const { row } = resolution;
   const answeredByOwnOrDefaultPin = row.ring_name === resolution.requestedRing || row.ring_name === DEFAULT_RING_NAME;
   if (resolution.resolvedRing !== row.ring_name || !answeredByOwnOrDefaultPin) return null;
-  if (!ringTakesLayerOffers(row.track, row.ring_name)) return null;
   const offer = parseStoredLayerOffer(row.layer_offer_json, () => {
     const payload = { ring: row.ring_name, track: row.track, platform: row.platform };
     reportUpdatesFailure(onFailure, "updates.layer_offer_invalid", payload);
@@ -213,6 +216,38 @@ export function ringLayerOffer(
     matchAnyPlatform: platform === ALL_PLATFORMS,
   });
   return revoked ? null : offer;
+}
+
+/**
+ * Stable bucket 0..99 for one account's place in a track's fast-layer
+ * rollout: the first 4 bytes (big-endian) of SHA-256 over
+ * `<appId>:<track>:layer-rollout:<userId>`, mod 100. An account is in the
+ * rollout when `bucket < percent`, so raising the percentage only adds accounts.
+ */
+async function layerRolloutBucket(appId: string, track: UpdateTrack, userId: string): Promise<number> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${appId}:${track}:layer-rollout:${userId}`));
+  return new DataView(digest).getUint32(0, false) % 100;
+}
+
+/**
+ * The layer offer this caller is served: none when signed out; an account's
+ * own named-ring pin's offer as is; a `default` pin's offer (direct or by
+ * fallback) only when the account's bucket is under the track's
+ * `layerRolloutPercent` (default 100 on beta, 0 on stable).
+ */
+async function servedLayerOffer(
+  db: D1Database,
+  resolution: RingResolution,
+  args: { appId: string; platform: string; userId: string | null; onFailure?: UpdatesRequestOptions["onFailure"] },
+): Promise<LayerOffer | null> {
+  if (!args.userId) return null;
+  const offer = ringLayerOffer(resolution, args.platform, args.onFailure);
+  if (!offer || resolution.kind !== "ring" || resolution.row.ring_name !== DEFAULT_RING_NAME) return offer;
+  const { track } = resolution.row;
+  const percent = await getLayerRolloutPercent(db, args.appId, track);
+  if (percent <= 0) return null;
+  if (percent >= 100) return offer;
+  return (await layerRolloutBucket(args.appId, track, args.userId)) < percent ? offer : null;
 }
 
 function feedBaseHeaders(args: {
@@ -374,7 +409,7 @@ async function handleFeedRequest(
   if (!upstreamUrl) {
     return withNoStoreCorsHeaders(fail("not_found", "No release pinned for this app.", 404), auth.authenticated, corsOrigin);
   }
-  const upstream = await readUpstream(upstreamUrl, options);
+  const upstream = await readUpstream(upstreamUrl, env.DB, options);
   if (!upstream) {
     return withNoStoreCorsHeaders(fail("upstream_unavailable", "Release feed is temporarily unavailable.", 502), auth.authenticated, corsOrigin);
   }
@@ -597,13 +632,15 @@ async function handleManifestRequest(
       manifestYml: resolution.row.manifest_yml,
       manifestJson: safeParseJson(resolution.row.manifest_json),
       updatedAt: resolution.row.updated_at,
-      layerOffer: auth.authenticated ? ringLayerOffer(resolution, platform, options.onFailure) : null,
+      layerOffer: await servedLayerOffer(env.DB, resolution, {
+        appId, platform, userId: auth.authenticated ? auth.userId : null, onFailure: options.onFailure,
+      }),
     });
   }
 
   const spec = defaultFeedFileSpecFor(track, platform);
   const upstreamUrl = options.resolveUpstreamUrl?.(appId, track, spec.filename) ?? null;
-  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, options) : null;
+  const upstream = upstreamUrl ? await readUpstream(upstreamUrl, env.DB, options) : null;
   if (!upstream || upstream.kind === "resting" || upstream.status < 200 || upstream.status >= 300) {
     if (upstream?.kind === "answer" && upstream.status !== 404) {
       reportUpstreamStatus(options, "updates.upstream_manifest_status", upstream, { appId, track, filename: spec.filename });
@@ -714,10 +751,11 @@ async function handlePolicyRequest(
     if (!auth.ok) return auth.response;
 
     const now = options.now ?? Date.now();
-    const [accountTrack, ringName] = await Promise.all([
+    const [accountTrack, installTiming, ringName] = await Promise.all([
       resolveEffectiveAccountTrack(env.DB, auth.userId, {
         fallbackTrack: options.resolveFallbackTrack ? () => options.resolveFallbackTrack!(auth.userId, now) : undefined,
       }),
+      getAccountInstallTiming(env.DB, auth.userId),
       getAccountRing(env.DB, auth.userId, appId),
     ]);
     const { stable: stableResolution, beta: betaResolution, revokedList } = await resolveRingTracks(env.DB, {
@@ -727,8 +765,13 @@ async function handlePolicyRequest(
       matchAnyPlatformRevocation: platform === ALL_PLATFORMS,
     });
 
-    const stableTarget = summarizeTrackTarget(stableResolution, ringLayerOffer(stableResolution, platform, options.onFailure));
-    const betaTarget = summarizeTrackTarget(betaResolution, ringLayerOffer(betaResolution, platform, options.onFailure));
+    const offerArgs = { appId, platform, userId: auth.userId, onFailure: options.onFailure };
+    const [stableOffer, betaOffer] = await Promise.all([
+      servedLayerOffer(env.DB, stableResolution, offerArgs),
+      servedLayerOffer(env.DB, betaResolution, offerArgs),
+    ]);
+    const stableTarget = summarizeTrackTarget(stableResolution, stableOffer);
+    const betaTarget = summarizeTrackTarget(betaResolution, betaOffer);
     const activeTarget = accountTrack.track === "beta" ? betaTarget : stableTarget;
 
     const response: UpdatePolicyResponse = {
@@ -737,6 +780,8 @@ async function handlePolicyRequest(
       track: accountTrack.track,
       trackSource: accountTrack.source,
       trackUpdatedAt: accountTrack.updatedAt,
+      installTiming: installTiming?.installTiming ?? null,
+      installTimingUpdatedAt: installTiming?.updatedAt ?? null,
       ring: ringName,
       halted: activeTarget.halted,
       haltReason: activeTarget.haltReason,
@@ -772,6 +817,24 @@ async function handleSetTrackRequest(
     const saved = await setAccountUpdateTrack(env.DB, auth.userId, track, now);
     options.onControlEvent?.(auth.userId, { action: "track_changed", track: saved.track }, saved.track, now);
     return json({ ok: true, track: saved.track, updatedAt: saved.updatedAt });
+  };
+  return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
+}
+
+async function handleSetInstallTimingRequest(
+  request: Request,
+  env: UpdatesEnv,
+  corsOrigin: string | null,
+  options: UpdatesRequestOptions,
+): Promise<Response> {
+  const inner = async (): Promise<Response> => {
+    if (request.method !== "PUT") return fail("bad_request", "That method isn't allowed here.", 405);
+    const auth = await authenticateRequired(request, env);
+    if (!auth.ok) return auth.response;
+    const installTiming = normalizeInstallTiming((await readJson(request))?.installTiming);
+    if (!installTiming) return fail("bad_request", `installTiming must be one of: ${INSTALL_TIMINGS.join(", ")}.`, 400);
+    const saved = await setAccountInstallTiming(env.DB, auth.userId, installTiming, options.now ?? Date.now());
+    return json({ ok: true, installTiming: saved.installTiming, updatedAt: saved.updatedAt });
   };
   return withNoStoreCorsHeaders(await inner(), true, corsOrigin);
 }
@@ -901,6 +964,9 @@ export async function handleUpdatesRequest(
   }
   if (section === "track" && third === undefined) {
     return handleSetTrackRequest(request, env, corsOrigin, options);
+  }
+  if (section === "install-timing" && third === undefined) {
+    return handleSetInstallTimingRequest(request, env, corsOrigin, options);
   }
   if (section === "health" && third === undefined) {
     return handleHealthReportRequest(request, env, corsOrigin, options);

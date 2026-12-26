@@ -7,7 +7,7 @@ import {
 } from "../../../shared/types";
 import { isRuntimeUpdateInProgressError } from "../../../shared/runtimeErrors";
 import { extractError } from "../../lib/format";
-import { isRecoveryScreenError, useAppStore } from "../../state/appStore";
+import { isRecoveryScreenError, useAppStore, type ProjectTransitionError } from "../../state/appStore";
 import { APP_BANNER_PRIORITY, useAppBanner, type BannerModel, type NoticeAction } from "../ui/notice";
 import { showToast } from "./toast/toastStore";
 import { ReportIssueButton } from "./ReportIssueButton";
@@ -38,6 +38,11 @@ export function brainDownCause(
   if (!failed || failed === "swap") return null;
   if (status && isBackgroundItemBlocked(status)) return "background_blocked";
   return failed;
+}
+
+/** A project open refused because an update owns the service, or null. */
+function refusedByUpdate(error: ProjectTransitionError | null): ProjectTransitionError | null {
+  return error && !isRecoveryScreenError(error) && isRuntimeUpdateInProgressError(error.message) ? error : null;
 }
 
 // The owner publishes whether it is speaking for "the background service is
@@ -151,19 +156,18 @@ export function BrainDownNotice({ result }: { result: UpdateTransactionResult | 
 
   // A project open refused because the update owns the service. Not a project
   // problem, so the project banner never shows it; this notice does.
-  const pendingOpen = projectTransitionError
-    && !isRecoveryScreenError(projectTransitionError)
-    && isRuntimeUpdateInProgressError(projectTransitionError.message)
-    ? projectTransitionError
-    : null;
+  const pendingOpen = refusedByUpdate(projectTransitionError);
   const recoveryScreenUp = !projectTransition && isRecoveryScreenError(projectTransitionError);
 
   const reopenPending = useCallback(() => {
-    if (!pendingOpen) return;
-    const target = pendingOpen.retryRootPath ?? null;
+    // What waits now: a fix takes a while, and the person may have picked another project since the press.
+    const waiting = refusedByUpdate(useAppStore.getState().projectTransitionError);
+    if (!waiting) return;
+    const target = waiting.retryRootPath ?? null;
     clearProjectTransitionError();
-    if (target) void switchProjectToPath(target).catch(() => {});
-  }, [pendingOpen, clearProjectTransitionError, switchProjectToPath]);
+    // Behind a New Tab the person opened during the wait, not over it.
+    if (target) void switchProjectToPath(target, { behindHome: useAppStore.getState().isNewTabOpen }).catch(() => {});
+  }, [clearProjectTransitionError, switchProjectToPath]);
 
   const markRecovered = useCallback(() => {
     if (failedResult) setSettledResult(failedResult);

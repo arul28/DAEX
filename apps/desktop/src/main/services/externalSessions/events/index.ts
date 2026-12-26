@@ -3,13 +3,18 @@ import path from "node:path";
 import type {
   AgentChatEvent,
   AgentChatEventEnvelope,
+  ExternalSessionHistoryLoss,
   ExternalSessionProvider,
 } from "../../../../shared/types";
+import { BRAND } from "../../../../shared/brand";
 import {
+  externalImportEnvelope,
   finalizeExternalImportEvents,
   MAX_IMPORT_TRANSCRIPT_BYTES,
   type ExternalChatHistoryImportOptions,
 } from "../../chat/externalChatHistoryImport";
+import { claudeSessionTree } from "../../chat/claudeImportRecords";
+import { dropLeftBranches, type SessionRecordTree } from "../../chat/sessionEntryChain";
 import type { ExternalSessionDiscoveryRecord } from "../discoveryUtils";
 import { loadAntigravityStorePage } from "./antigravity";
 import { claudeRecordsToEvents } from "./claude";
@@ -21,9 +26,9 @@ import { grokRecordsToEvents } from "./grok";
 import { kimiRecordsToEvents } from "./kimi";
 import { museRecordsToEvents } from "./muse";
 import { loadOpenCodeStoreEvents } from "./opencode";
-import { cutPage, decodeEventsCursor, readJsonlWindow, type EventsCursor } from "./paging";
-import { piRecordsToEvents } from "./pi";
-import { qwenRecordsToEvents } from "./qwen";
+import { cutPage, decodeEventsCursor, openByteSource, readJsonlWindow, type ByteSource, type EventsCursor } from "./paging";
+import { piRecordsToEvents, piSessionTree } from "./pi";
+import { qwenRecordsToEvents, qwenSessionTree } from "./qwen";
 import { discoverExternalSessionRecord } from "./records";
 
 export { discoverExternalSessionRecord } from "./records";
@@ -62,6 +67,16 @@ export type ExternalSessionEventsPage = {
   olderCursor: string | null;
   /** True when the source was cut (byte or event caps). */
   truncated: boolean;
+  /** Set when the store could not be read, so a page without events does not mean the history ends here. */
+  unreadable?: true;
+  /** A record of this page was too long to read, so it is left out. */
+  skippedRecord?: true;
+  /** A message or tool result of this page shows only its start. */
+  shortened?: true;
+  /** Source session start timestamp (epoch ms) from discovery, when available. */
+  sourceCreatedAt?: number | null;
+  /** Source session last-activity timestamp (epoch ms) from discovery, when available. */
+  sourceLastActivityAt?: number | null;
 };
 
 /** Content events per preview page. */
@@ -75,6 +90,10 @@ export const EXTERNAL_SESSION_PREVIEW_WINDOW_BYTES = 2 * 1024 * 1024;
  * this size. Older bytes stay reachable through `olderCursor`.
  */
 export const EXTERNAL_SESSION_PREVIEW_MAX_WINDOW_BYTES = 16 * 1024 * 1024;
+/** Decoded history (UTF-8 bytes of its events) a recovery keeps at most, newest first. One more page is read at most. */
+const WHOLE_HISTORY_MAX_BYTES = 64 * 1024 * 1024;
+/** Content events per page of a recovery: a page ends at its byte window, not here. */
+const WHOLE_HISTORY_PAGE_EVENTS = 100_000;
 /** Consecutive empty windows skipped before a page gives up. */
 const MAX_EMPTY_WINDOWS = 4;
 
@@ -89,6 +108,13 @@ const JSONL_CONVERTERS: Partial<Record<ExternalSessionProvider, JsonlConverter>>
   copilot: copilotRecordsToEvents,
   kimi: kimiRecordsToEvents,
   muse: museRecordsToEvents,
+};
+
+/** The providers that keep the turns of a rewind or a left branch in the file. */
+const JSONL_TREES: Partial<Record<ExternalSessionProvider, SessionRecordTree>> = {
+  claude: claudeSessionTree,
+  pi: piSessionTree,
+  qwen: qwenSessionTree,
 };
 
 /**
@@ -112,8 +138,14 @@ export function jsonlSourceFor(provider: ExternalSessionProvider, record: Extern
     return fs.existsSync(candidate) ? candidate : null;
   };
   switch (provider) {
-    case "grok":
-      return inSessionFolder("chat_history.jsonl");
+    case "grok": {
+      const history = inSessionFolder("chat_history.jsonl");
+      if (!history) return null;
+      // Grok rewrites its history when it compacts; its update log keeps every turn.
+      const updates = path.join(path.dirname(history), "updates.jsonl");
+      const compacted = fs.existsSync(path.join(path.dirname(history), "compaction_checkpoints"));
+      return compacted && fs.existsSync(updates) ? updates : history;
+    }
     case "copilot":
       return inSessionFolder("events.jsonl");
     case "kimi":
@@ -121,7 +153,7 @@ export function jsonlSourceFor(provider: ExternalSessionProvider, record: Extern
     default:
       // Cursor sessions known only through `store.db` have no JSONL; see
       // `cursorStoreSourceFor`.
-      return sourcePath.toLowerCase().endsWith(".jsonl") ? sourcePath : null;
+      return /\.jsonl(?:\.zst)?$/iu.test(sourcePath) ? sourcePath : null;
   }
 }
 
@@ -136,11 +168,14 @@ type RawPage = {
   earlier: AgentChatEventEnvelope[];
   olderCursor: string | null;
   bytesTruncated: boolean;
+  skippedRecord?: true;
+  shortened?: true;
 };
 
-async function loadJsonlPage(args: {
+type JsonlPageArgs = {
   filePath: string;
   convert: JsonlConverter;
+  tree: SessionRecordTree | null;
   options: ExternalChatHistoryImportOptions;
   cursor: EventsCursor | null;
   maxEvents: number;
@@ -149,15 +184,33 @@ async function loadJsonlPage(args: {
   /** Whole windows with no conversation to skip before giving up (0 for import). */
   maxEmptyWindows: number;
   fallbackBaseMs: number;
-}): Promise<RawPage | null> {
+};
+
+async function loadJsonlPage(args: JsonlPageArgs): Promise<RawPage | null> {
+  // One source for all the windows a page tries: a compressed log is inflated whole each time it is opened.
+  const source = await openByteSource(args.filePath).catch(() => null);
+  if (!source) return null;
+  try {
+    return await readJsonlPage(source, args);
+  } finally {
+    await source.close().catch(() => undefined);
+  }
+}
+
+async function readJsonlPage(source: ByteSource, args: JsonlPageArgs): Promise<RawPage | null> {
   let end = args.cursor?.end ?? null;
   const index = args.cursor?.index ?? null;
   let bytes = Math.min(args.maxBytes, args.cursor?.bytes ?? args.initialBytes);
+  let leaf = args.cursor?.leaf;
   let emptyWindows = 0;
+  let skippedRecord = false;
   for (;;) {
-    const window = await readJsonlWindow(args.filePath, { end, maxBytes: bytes });
+    const window = await readJsonlWindow(source, { end, maxBytes: bytes });
     if (!window) return null;
-    const events = args.convert(window.records, {
+    const { records, olderLeafId } = args.tree
+      ? dropLeftBranches(window.records, args.tree, leaf, window.start > 0)
+      : { records: window.records, olderLeafId: undefined };
+    const events = args.convert(records, {
       options: args.options,
       lineKeys: window.offsets.map(String),
       // Offsets are absolute, so undated rows stay ordered across windows.
@@ -169,10 +222,12 @@ async function loadJsonlPage(args: {
         bytes = Math.min(args.maxBytes, bytes * 2);
         continue;
       }
+      skippedRecord ||= window.skippedLine === true;
       // Nothing conversational in a whole window: step back a window.
       if (events.length === 0 && emptyWindows < args.maxEmptyWindows) {
         emptyWindows += 1;
         end = window.start;
+        leaf = olderLeafId;
         bytes = args.initialBytes;
         continue;
       }
@@ -183,8 +238,10 @@ async function loadJsonlPage(args: {
       windowStart: window.start,
       windowEnd: window.readEnd,
       windowBytes: bytes,
+      leaf,
+      olderLeaf: olderLeafId,
     });
-    return { ...cut, bytesTruncated: window.start > 0 };
+    return { ...cut, bytesTruncated: window.start > 0, ...(skippedRecord ? { skippedRecord: true } : {}) };
   }
 }
 
@@ -301,6 +358,7 @@ export async function loadExternalSessionEvents(
         raw = await loadJsonlPage({
           filePath,
           convert,
+          tree: JSONL_TREES[args.provider] ?? null,
           options,
           cursor,
           maxEvents,
@@ -317,13 +375,24 @@ export async function loadExternalSessionEvents(
     raw = null;
   }
 
+  const losses = {
+    ...(raw?.skippedRecord ? { skippedRecord: true as const } : {}),
+    ...(raw?.shortened ? { shortened: true as const } : {}),
+  };
+  const sourceMetadata = {
+    ...(record?.createdAt != null ? { sourceCreatedAt: record.createdAt } : {}),
+    ...((record?.updatedAt ?? record?.sourceMtimeMs) != null
+      ? { sourceLastActivityAt: record?.updatedAt ?? record?.sourceMtimeMs ?? null }
+      : {}),
+  };
+
   // Nothing convertible: the sampled messages, on the first page only.
   // A preview whose first page found only bookkeeping keeps its older cursor,
   // so the person can still page back to the conversation.
   const emptyFirstPage = Boolean(raw) && !cursor && raw!.page.length === 0 && raw!.earlier.length === 0
     && (isImport || raw!.olderCursor === null);
   if (!raw || emptyFirstPage) {
-    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false };
+    if (cursor) return { events: [], hasOlder: false, olderCursor: null, truncated: false, ...losses, ...sourceMetadata, ...(raw ? {} : { unreadable: true }) };
     const sampled = sampledContentEvents(record, options);
     // A source read that left history unread says so here too.
     const sourceTruncated = raw?.bytesTruncated === true;
@@ -334,6 +403,9 @@ export async function loadExternalSessionEvents(
       hasOlder: false,
       olderCursor: null,
       truncated: sampled.length > maxEvents || sourceTruncated,
+      ...losses,
+      ...(raw ? {} : { unreadable: true }),
+      ...sourceMetadata,
     };
   }
 
@@ -351,5 +423,81 @@ export async function loadExternalSessionEvents(
     hasOlder,
     olderCursor: raw.olderCursor,
     truncated: hasOlder,
+    ...losses,
+    ...sourceMetadata,
+  };
+}
+
+/**
+ * A session's whole history for a recovery, read page by page as the preview
+ * reads it, so a large store is never in memory at once. `partial` comes from
+ * what was decoded, never from the size of the store. A page that cannot be
+ * read throws, so the caller creates nothing and can try again.
+ */
+export async function loadWholeExternalSessionHistory(
+  args: Pick<LoadExternalSessionEventsArgs, "provider" | "sessionId" | "chatSessionId" | "laneId"> & {
+    record: ExternalSessionDiscoveryRecord;
+  },
+): Promise<{ events: AgentChatEventEnvelope[]; partial: ExternalSessionHistoryLoss | null }> {
+  const notices: ExternalChatHistoryImportOptions = {
+    sessionId: args.chatSessionId,
+    provider: args.provider,
+    externalSessionId: args.sessionId,
+    laneId: args.laneId ?? null,
+  };
+  const pages: AgentChatEventEnvelope[][] = [];
+  let decodedBytes = 0;
+  let capped = false;
+  let skipped = false;
+  let shortened = false;
+  let before: string | null = null;
+  do {
+    const page: ExternalSessionEventsPage = await loadExternalSessionEvents({
+      ...args,
+      // A sample of the messages must not pass for the history.
+      record: { ...args.record, messages: null },
+      purpose: "preview",
+      maxEvents: WHOLE_HISTORY_PAGE_EVENTS,
+      before,
+    });
+    if (page.unreadable || (page.olderCursor !== null && page.olderCursor === before)) {
+      throw new Error(`The ${args.provider} log of session '${args.sessionId}' could not be read to its start. Nothing was created. Try again.`);
+    }
+    // Newest first, so the page that reaches the cap keeps its newest part only.
+    let from = page.events.length;
+    while (from > 0) {
+      const envelope = page.events[from - 1]!;
+      const size = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+      if (decodedBytes + size > WHOLE_HISTORY_MAX_BYTES) {
+        capped = true;
+        break;
+      }
+      decodedBytes += size;
+      from -= 1;
+    }
+    const kept = page.events.slice(from);
+    shortened ||= page.shortened === true;
+    if (page.skippedRecord) {
+      skipped = true;
+      // The skipped record came after everything on its page.
+      kept.push(externalImportEnvelope({
+        type: "system_notice",
+        noticeKind: "info",
+        severity: "info",
+        message: `A record here was longer than ${BRAND.NAME} reads from this log, so the copy leaves it out.`,
+      }, notices, kept.at(-1)?.timestamp ?? new Date(args.record.createdAt ?? Date.now()).toISOString(), `skipped:${pages.length}`));
+    }
+    pages.push(kept);
+    before = page.olderCursor;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } while (before !== null && !capped);
+  return {
+    events: finalizeExternalImportEvents(pages.reverse().flat(), {
+      ...notices,
+      maxEvents: Number.MAX_SAFE_INTEGER,
+      transcriptBytesTruncated: capped,
+      transcriptByteLimit: WHOLE_HISTORY_MAX_BYTES,
+    }),
+    partial: capped || skipped ? "missing" : shortened ? "shortened" : null,
   };
 }

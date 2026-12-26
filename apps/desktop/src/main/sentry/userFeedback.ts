@@ -13,7 +13,7 @@
  * and the user set here, to the same pseudonymous id every other event carries.
  */
 import { captureUserFeedback, isSentryActive, resolveSentryUserId, SENTRY_FEEDBACK_MAX_CHARS } from "../../shared/sentry/capture";
-import { scrubFreeText, scrubString } from "../../shared/sentry/scrub";
+import { scrubFreeTextThenCut, scrubString } from "../../shared/sentry/scrub";
 
 /** Longest note sent. */
 export const USER_FEEDBACK_MAX_CHARS = SENTRY_FEEDBACK_MAX_CHARS;
@@ -35,14 +35,13 @@ export function sendSentryUserFeedback(args: {
   onError?: (error: unknown) => void;
 }): string | null {
   if (!isSentryActive() || typeof args.message !== "string") return null;
-  const message = scrubFreeText(args.message.trim().slice(0, USER_FEEDBACK_MAX_CHARS), {
-    maxLength: USER_FEEDBACK_MAX_CHARS,
-  });
+  // Scrubbed whole, then cut: cut first, half a secret no longer matches its pattern.
+  const message = scrubFreeTextThenCut(args.message.trim(), USER_FEEDBACK_MAX_CHARS).slice(0, USER_FEEDBACK_MAX_CHARS);
   if (!message) return null;
   const tags: Record<string, string> = {};
   for (const [key, value] of Object.entries(args.tags ?? {})) {
     // Feedback skips `beforeSend`, so the renderer-supplied labels are scrubbed here too.
-    if (typeof value === "string" && value.trim()) tags[key] = scrubString(value.trim().slice(0, 200));
+    if (typeof value === "string" && value.trim()) tags[key] = scrubString(value.trim()).slice(0, 200);
   }
   // "Try again" sends the report again, not the note, unless the note went
   // out without a report reference and this attempt has one: then it goes

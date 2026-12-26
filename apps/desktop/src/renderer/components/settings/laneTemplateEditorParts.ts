@@ -76,6 +76,11 @@ export const codeStyle: React.CSSProperties = {
   borderRadius: 3,
 };
 
+/** A command list as editor lines. An old template can hold one command as plain text. */
+export function commandLines(commands: readonly string[] | string | undefined): string {
+  return [commands ?? []].flat().join("\n");
+}
+
 export function parseLines(text: string): string[] {
   return text.split("\n").map((s) => s.trim()).filter(Boolean);
 }

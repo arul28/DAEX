@@ -15,6 +15,7 @@
  * title an issue. It goes into a prompt only as quoted data (`promptData`).
  */
 import { parseStructuredOutput } from "../ai/utils";
+import { HELPER_PROMPT_OPENINGS } from "../shared/helperPrompts";
 import {
   acceptBranchVarValue,
   branchVarIssueContext,
@@ -160,7 +161,7 @@ export function autoLaneIdentityWithBranchVarsJsonSchema(
   };
 }
 
-export const BRANCH_VARS_SYSTEM_PROMPT = `Fill the variables of a git branch name pattern for new work.
+export const BRANCH_VARS_SYSTEM_PROMPT = `${HELPER_PROMPT_OPENINGS.branchVars} for new work.
 Return strict JSON only: {"values":{"<name>":"<value>"},"notes":"..."}.
 - Give each variable a short value, the way it appears in a branch name (for example v1.6.0, eng-123, sarah-jenkins).
 - Follow each variable's instruction. When it lists allowed values, answer with one of them exactly.

@@ -124,7 +124,7 @@ struct WorkDraftScheduleSheet: View {
       machineKey: nil,
       name: name,
       symbol: machineSymbol(machineKey: syncService.focusedMachineKey, name: name),
-      isLive: syncService.connectionState == .connected
+      isLive: syncService.presentedLink.showsLive
     )]
   }
 
@@ -189,6 +189,7 @@ struct WorkDraftScheduleSheet: View {
         summarySection
       }
       .listStyle(.insetGrouped)
+      .scrollIndicators(.hidden)
       .navigationTitle("Schedule send")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

@@ -27,17 +27,18 @@ const FAILED = 7;
 const WAITING = 9;
 const RUN_COMMAND = 132;
 
+function varint(value: number): number[] {
+  const out: number[] = [];
+  while (value >= 0x80) {
+    out.push((value & 0x7f) | 0x80);
+    value >>>= 7;
+  }
+  out.push(value);
+  return out;
+}
+
 /** A length-delimited protobuf field. */
 function field(number: number, body: Uint8Array): Uint8Array {
-  const varint = (value: number) => {
-    const out: number[] = [];
-    while (value >= 0x80) {
-      out.push((value & 0x7f) | 0x80);
-      value >>>= 7;
-    }
-    out.push(value);
-    return out;
-  };
   return Uint8Array.from([...varint((number << 3) | 2), ...varint(body.length), ...body]);
 }
 
@@ -72,6 +73,12 @@ const VIEW_FILE = 8;
 function toolPayload(id: string, name: string, args: object): Uint8Array {
   const call = Uint8Array.from([...field(1, utf8(id)), ...field(2, utf8(name)), ...field(3, utf8(JSON.stringify(args)))]);
   return field(5, field(4, call));
+}
+
+/** The same step stamped with its own time (5.6.1, seconds), as agy stamps every tool step. */
+function toolPayloadAt(atMs: number, id: string, name: string, args: object): Uint8Array {
+  const stamp = field(6, Uint8Array.from([1 << 3, ...varint(Math.floor(atMs / 1000))]));
+  return field(5, join(field(4, callBytes(id, name, args)), stamp));
 }
 
 let dir = "";
@@ -260,7 +267,10 @@ describe("antigravityChildWork", () => {
     expect(await readAntigravitySubagentTranscript("../escape", dir)).toEqual([]);
   });
 
-  it("tracks native /swarm workers from members.json, ignores inbox notices while working, releases idle when parked, and serves worker transcripts", async () => {
+  // The roster's own words for a worker never change while it waits: every one
+  // of six parked workers read RUNNING for 11 hours, and each new Antigravity
+  // process announced all six again as started (agy 1.5.32).
+  it("reads a /swarm worker's own log for whether it works, and never announces a parked one again", async () => {
     const sessionId = crypto.randomUUID();
     const workerId = crypto.randomUUID();
     dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
@@ -268,70 +278,89 @@ describe("antigravityChildWork", () => {
     const swarmDir = path.join(dir, "brain", sessionId, ".system_generated", "swarm");
     fs.mkdirSync(swarmDir, { recursive: true });
     const membersFile = path.join(swarmDir, "members.json");
-    const writeMembers = (workerState: Record<string, unknown>, bumpMs = 1_000) => {
+    const writeMembers = (workerState: Record<string, unknown> = {}) => {
       fs.writeFileSync(membersFile, JSON.stringify({
         title: "Parallel audit",
         members: {
           coordinator: { conversation_id: sessionId, role: "coordinator", phase: "WAITING" },
-          auditor: { conversation_id: workerId, role: "worker", model: "gemini-4-neon", ...workerState },
+          auditor: { conversation_id: workerId, role: "worker", phase: "RUNNING", desired_state: "RUNNING", wake_mode: "mentions", killed: false, ...workerState },
         },
       }));
-      const at = new Date(Date.now() + bumpMs);
+      const at = new Date(Date.now() + 1_000);
       fs.utimesSync(membersFile, at, at);
     };
 
     const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
     const worker = openLog(path.join(dir, "conversations", `${workerId}.db`));
     worker.insert(0, 14, DONE, field(19, field(2, utf8("Audit src/auth.ts"))));
-    worker.insert(1, REPLY, DONE, replyPayload("Auditing auth module."));
+    worker.insert(1, REPLY, DONE, replyPayload("Auditing auth module.", "", [callBytes("v1", "view_file", { AbsolutePath: "/repo/auth.ts" })]));
 
     const events: AcpBackgroundEvent[] = [];
-    const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
-    disposeWork = () => work.dispose();
+    const open = () => {
+      const work = createAntigravityBackgroundWork({ sessionId, emit: (batch) => events.push(...batch), cliDir: dir });
+      disposeWork = () => work.dispose();
+      return work;
+    };
+    let work = open();
 
     work.turnStarting();
     parent.insert(0, RUN_COMMAND, DONE, toolResultPayload("sw-1", "swarm", { action: "add", name: "auditor" }, "added"));
-    writeMembers({ phase: "WORKING", wake_mode: "none", killed: false });
+    worker.insert(2, VIEW_FILE, DONE, toolPayloadAt(Date.now(), "v1", "view_file", { AbsolutePath: "/repo/auth.ts" }));
+    writeMembers();
     work.turnEnded();
-
-    expect(events).toEqual([
-      expect.objectContaining({ kind: "subagent_started", taskId: workerId, label: "@auditor", agentType: "swarm", parentToolUseId: "sw-1" }),
-    ]);
+    expect(events[0]).toMatchObject({ kind: "subagent_started", taskId: workerId, label: "@auditor", agentType: "swarm", parentToolUseId: "sw-1" });
+    expect(events[0]).not.toHaveProperty("resumed");
     expect(work.hasOpenWork()).toBe(true);
     expect(work.runningCount()).toBe(1);
 
-    // Worker posts a board notice into coordinator inbox while still working: must stay active.
+    // A post it makes on the board is not its end.
     parent.insert(1, MESSAGE, DONE, messagePayload(workerId, "[swarm] posted #2"));
     parent.touch();
     vi.advanceTimersByTime(4 * 60_000);
     expect(work.hasOpenWork()).toBe(true);
     expect(events.some((event) => event.kind === "subagent_result")).toBe(false);
 
-    // Swarm worker transcript is authorized via parentSessionId even when step 0 is type 14.
+    // Its transcript is this chat's to read, though its log starts like a chat of its own.
     const transcript = await readAntigravitySubagentTranscript(workerId, dir, undefined, sessionId);
-    expect(transcript.map((row) => row.message)).toEqual([
+    expect(transcript.slice(0, 2).map((row) => row.message)).toEqual([
       { type: "user_message", text: "Audit src/auth.ts", messageId: `${workerId}:0` },
       { type: "text", text: "Auditing auth module.", messageId: `${workerId}:1:text` },
     ]);
 
-    // Worker parks on the board: no longer pins the session open past idle.
-    writeMembers({ phase: "WAITING", wake_mode: "mentions", killed: false }, 2_000);
+    // It parks in `swarm_wait`. The roster still says RUNNING.
+    worker.insert(3, RUN_COMMAND, DONE, toolPayloadAt(Date.now(), "w1", "swarm_wait", {}));
+    worker.touch();
     vi.advanceTimersByTime(2_000);
     expect(work.hasOpenWork()).toBe(false);
     expect(work.runningCount()).toBe(0);
-    expect(events.at(-1)).toMatchObject({ kind: "subagent_progress", taskId: workerId, summary: "Standing by on swarm board" });
+    expect(events.at(-1)).toMatchObject({ kind: "subagent_progress", taskId: workerId, standby: true });
 
-    // Past the 90s reply grace window, a parked worker waking from a mention
-    // (even while keeping wake_mode: "mentions") must still be observed and hold
-    // `hasOpenWork()` true so idle cleanup does not kill it.
-    vi.advanceTimersByTime(120_000);
-    writeMembers({ phase: "WORKING", wake_mode: "mentions", killed: false }, 3_000);
+    // The process closes and another opens the same chat hours later: nothing is news.
+    work.dispose();
+    expect(events.at(-1)).toMatchObject({ kind: "subagent_result", taskId: workerId, status: "completed" });
+    vi.advanceTimersByTime(3 * 60 * 60_000);
+    events.length = 0;
+    work = open();
+    work.turnStarting();
+    writeMembers();
+    expect(work.hasOpenWork()).toBe(false);
+    work.turnEnded();
+    vi.advanceTimersByTime(10 * 60_000);
+    expect(events).toEqual([]);
+    expect(work.hasOpenWork()).toBe(false);
+    expect(work.runningCount()).toBe(0);
+
+    // A mention wakes it: the same worker goes on.
+    worker.insert(4, REPLY, DONE, replyPayload("", "", [callBytes("v2", "view_file", { AbsolutePath: "/repo/b.ts" })]));
+    worker.insert(5, VIEW_FILE, DONE, toolPayloadAt(Date.now(), "v2", "view_file", { AbsolutePath: "/repo/b.ts" }));
+    worker.touch();
+    work.turnStarting();
+    work.turnEnded();
     vi.advanceTimersByTime(2_000);
+    expect(events[0]).toMatchObject({ kind: "subagent_started", taskId: workerId, resumed: true });
     expect(work.hasOpenWork()).toBe(true);
-    expect(work.runningCount()).toBe(1);
 
-    // Worker is killed: card settles as stopped.
-    writeMembers({ phase: "KILLED", desired_state: "KILLED", killed: true }, 4_000);
+    writeMembers({ phase: "KILLED", desired_state: "KILLED", killed: true });
     vi.advanceTimersByTime(2_000);
     expect(events.at(-1)).toMatchObject({ kind: "subagent_result", taskId: workerId, status: "stopped" });
   });
@@ -378,6 +407,40 @@ describe("antigravityChildWork", () => {
     child.touch();
     vi.advanceTimersByTime(2_000);
     expect(events).toContainEqual(expect.objectContaining({ kind: "subagent_result", taskId: grandchildId, status: "completed", summary: "Approved" }));
+    expect(work.runningCount()).toBe(0);
+  });
+
+  it("fails closed on unknown step status, ignores non-command running tools, and clears settled daemon commands on turnEnded", () => {
+    const sessionId = crypto.randomUUID();
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-agy-child-work-"));
+    fs.mkdirSync(path.join(dir, "conversations"));
+    const parent = openLog(path.join(dir, "conversations", `${sessionId}.db`));
+    parent.insert(0, 14, DONE, utf8("earlier turn"));
+
+    const work = createAntigravityBackgroundWork({ sessionId, emit: () => {}, cliDir: dir });
+    disposeWork = () => work.dispose();
+
+    // Unknown status code (e.g. 99) on run_command + non-command tool left at RUNNING must NOT pin hasOpenWork().
+    work.turnStarting();
+    parent.insert(1, RUN_COMMAND, 99, toolPayload("call-unknown", "run_command", { CommandLine: "echo hi" }));
+    parent.insert(2, VIEW_FILE, RUNNING, toolPayload("call-view", "view_file", { AbsolutePath: "/repo/a.ts" }));
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(false);
+    expect(work.runningCount()).toBe(0);
+
+    // Documented active QUEUED (11) and RUNNING (2) daemon run_commands pin open work, then clear immediately on turnEnded once settled.
+    work.turnStarting();
+    parent.insert(3, RUN_COMMAND, 11, toolPayload("call-queued", "run_command", { CommandLine: "sleep 30" }));
+    parent.touch();
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(true);
+    expect(work.runningCount()).toBe(1);
+
+    work.turnStarting();
+    parent.db.prepare("UPDATE steps SET status = ? WHERE idx = 3").run(DONE);
+    parent.touch();
+    work.turnEnded();
+    expect(work.hasOpenWork()).toBe(false);
     expect(work.runningCount()).toBe(0);
   });
 });

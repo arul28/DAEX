@@ -27,8 +27,26 @@ describe("cliApplePlan", () => {
       "apple",
       "plan",
       "preview",
+      "--target",
+      "cloud",
       "--ask",
     ]);
+    const command = ["apple", "plan", "test", "--machine", "Mac Studio"];
+    expect(isApplePlanCommand(command)).toBe(true);
+    const local = extractMachineTargeting(parseCliArgs(stripApplePlanMachineFlags(command)));
+    expect(local.options.machine).toBeFalsy();
+    const plan = buildCliPlan(local.command, local.options);
+    if (plan.kind !== "execute") throw new Error("Expected a local plan action");
+    expect(plan.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { targetPreference: "Mac Studio", ask: true } } });
+    expect(() => plan.exitCodeFromResult?.({ result: { planId: "legacy", mode: "auto" } })).toThrow(/did not confirm/);
+    expect(plan.exitCodeFromResult?.({ result: { planId: "current", targetPreference: "Mac Studio" } })).toBe(0);
+    // An older planning machine ignores the scheme: its answer would release another build.
+    const release = parseCliArgs(["apple", "plan", "ship", "--scheme", "Demo Beta", "--configuration=Beta", "--ask"]);
+    const ship = buildCliPlan(release.command, release.options);
+    if (ship.kind !== "execute") throw new Error("Expected a ship plan action");
+    expect(ship.steps[0]?.params).toMatchObject({ arguments: { action: "plan", args: { intent: "ship", scheme: "Demo Beta", configuration: "Beta" } } });
+    expect(() => ship.exitCodeFromResult?.({ result: { planId: "legacy", mode: "ask" } })).toThrow(/did not confirm/);
+    expect(ship.exitCodeFromResult?.({ result: { planId: "current", build: { scheme: "Demo Beta", configuration: "Beta" } } })).toBe(0);
     expect(extractApplePlanSubArgs(["--lane", "lane-1", "plan", "test", "--ask"])).toEqual([
       "--lane",
       "lane-1",
@@ -46,11 +64,13 @@ describe("cliApplePlan", () => {
       planId: "ap_1234",
       timeoutMs: null,
       change: false,
+      why: null,
       help: false,
     });
-    expect(parseApplePlanArgs(["preview", "--ask", "--change"]).change).toBe(true);
+    expect(parseApplePlanArgs(["preview", "--ask", "--change", "--why", "Check sign-in"])).toMatchObject({ change: true, why: "Check sign-in" });
     expect(() => parseApplePlanArgs(["preview", "--path", "--ask"])).toThrow(/requires a value/i);
     expect(() => parseApplePlanArgs(["bogus-intent"])).toThrow(/Unknown plan intent/i);
+    expect(() => parseApplePlanArgs(["preview", "--scheme", "Demo Beta"])).toThrow(/plan ship/);
   });
 });
 
@@ -61,7 +81,12 @@ describe("Apple plan execution contracts", () => {
     try {
       const native = path.join(dir, "native", "Demo.xcodeproj");
       fs.mkdirSync(native, { recursive: true });
-      fs.writeFileSync(path.join(native, "project.pbxproj"), 'productType = "com.apple.product-type.bundle.ui-testing"; SDKROOT = iphoneos;');
+      fs.writeFileSync(path.join(native, "project.pbxproj"), `{ objects = {
+        APP = { isa = PBXNativeTarget; name = Demo; productType = "com.apple.product-type.application"; buildConfigurationList = LIST; };
+        TESTS = { isa = PBXNativeTarget; name = DemoUITests; productType = "com.apple.product-type.bundle.ui-testing"; buildConfigurationList = LIST; };
+        LIST = { isa = XCConfigurationList; buildConfigurations = (RELEASE); };
+        RELEASE = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; }; };
+      }; }`);
       fs.mkdirSync(path.join(dir, "mobile"));
       fs.writeFileSync(path.join(dir, "mobile", "package.json"), JSON.stringify({ dependencies: { expo: "^54.0.0" } }));
       const seen = new Set<string>();
@@ -80,7 +105,10 @@ describe("Apple plan execution contracts", () => {
         });
         for (const app of [null, "native", "mobile"]) {
           for (const intent of ["preview", "my-iphone", "share", "ship", "test"] as const) {
-            const plan = await resolver.plan({ intent, path: app, laneId: "lane-a" });
+            // A scheme the person named is on each upload, or that route releases another build.
+            const build = intent === "ship" ? { scheme: "Demo Beta", configuration: "Beta" } : undefined;
+            const plan = await resolver.plan({ intent, path: app, laneId: "lane-a", build });
+            expect(plan.build).toEqual(build);
             for (const option of plan.options) {
               seen.add(option.id);
               // No builder for an install link here: listed, not ready.
@@ -93,12 +121,15 @@ describe("Apple plan execution contracts", () => {
                 if (cloud) {
                   const command = parsed.command[0] === "expo" ? expoArgsAsApple(cloud) : cloud;
                   const call = cloudAppleCall(command[0]!, command.slice(1), () => dir);
-                  if (intent === "ship") expect(call.action).toBe("release");
+                  if (intent === "ship") expect(call).toMatchObject({ action: "release", args: build });
                   if (intent === "test") expect(call.action).toBe("runTests");
                 } else {
                   const target = extractMachineTargeting(parsed);
                   const execution = buildCliPlan(target.command, target.options);
                   expect(execution.kind, step.argv.join(" ")).toBe("execute");
+                  if (option.id.startsWith("release-") && execution.kind === "execute") {
+                    expect(execution.steps[0]?.params).toMatchObject({ arguments: { args: build } });
+                  }
                   if (option.id.startsWith("physical-iphone:") && execution.kind === "execute") {
                     expect(execution.steps[0]?.params).toMatchObject({ arguments: { action: "runOnPhysicalDevice", args: { target: "phone", path: app, rememberDevice: false } } });
                   }

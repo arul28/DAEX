@@ -582,7 +582,7 @@ describe("apiKeyStore", () => {
     expect(credentialStore.values.has(`ai.api_key.openai#${credentialId}.v1`)).toBe(false);
   });
 
-  // A key found in plain text (.ade/local.yaml) leaves the file only on
+  // A key found in plain text (`local.yaml`) leaves the file only on
   // `stored` or `already_stored`, so those two must mean the provider's
   // default credential holds that very key.
   it.each([

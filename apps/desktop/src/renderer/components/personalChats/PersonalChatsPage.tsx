@@ -56,6 +56,7 @@ import { PersonalChatsShell } from "./PersonalChatsShell";
 import { machineScopedId, parseMachineScopedId } from "../../state/foreignMachineReads";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
 import { ChatToolHoldStrip } from "../terminals/ToolHoldBar";
+import { useAgentBrowserOpens } from "../../lib/agentBrowserOpens";
 import { useWorkToolShowHandler } from "../../lib/workToolShowRequests";
 import { useToolHoldFeed } from "../../state/toolHoldStore";
 import { BRAND } from "../../../shared/brand";
@@ -65,6 +66,7 @@ import { botsSnapshot, refreshBots, updateBotGroups, updateBotPins, useBotPins, 
 import type { BotId } from "../../../shared/types/bots";
 
 /** A hand-off card's Take over opens the browser beside a personal chat. */
+const PERSONAL_BROWSER_SCOPE = { tabCollection: "personal" } as const;
 const PERSONAL_SHOW_SURFACES = ["browser"] as const;
 
 /** A plain chat the person asked to turn into a scout: where it lives and what it's called. */
@@ -227,6 +229,14 @@ export function PersonalChatsPage({
     setToolPanel("browser");
     return "opened";
   });
+  useAgentBrowserOpens({
+    // A scout's page in place of the chat shows no browser: the request waits.
+    enabled: holdChatId != null && !hasContent,
+    sessionId: holdChatId,
+    laneId: null,
+    scope: PERSONAL_BROWSER_SCOPE,
+    onOpen: () => setToolPanel("browser"),
+  });
   const latestPersonalSession = showArchived ? null : sessions.find((session) => session.machineId === paneMachineId) ?? null;
   const terminalBridge = useMemo(
     () => (paneMachineId ? personalChatsBridgeFor(paneMachineId) : window.ade.personalChats),
@@ -270,7 +280,7 @@ export function PersonalChatsPage({
   useEffect(() => {
     const openPersonalBrowser = (rawEvent: Event) => {
       const event = rawEvent as CustomEvent<OpenBuiltInBrowserDetail>;
-      if (!event.detail?.url || isWebClientMode()) return;
+      if (event.defaultPrevented || !event.detail?.url || isWebClientMode()) return;
       event.preventDefault();
       const toBrowserTab = hasContentRef.current || (toolPanelRef.current !== "browser" && browserTabOpenRef.current);
       if (toBrowserTab && event.detail.keepChatVisible) {

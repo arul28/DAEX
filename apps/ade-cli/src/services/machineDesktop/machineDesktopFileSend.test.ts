@@ -60,12 +60,14 @@ function harness(options: { freeBytes?: number; markDownloaded?: (file: string) 
     dispose: vi.fn(),
   };
   const physical = {
+    allowsPairing: () => true,
     listen: () => {},
     capability: async () => ({ supported: false }),
     stream: { releaseConnection: () => {}, unsubscribe: () => ({ ok: true }) },
     start: async () => ({ width: 1440, height: 900, scale: 2, locked: false, name: "Display" }),
     isLive: () => true,
     viewOnly: () => false,
+    displayMode: () => undefined,
     takeControl,
   };
   const realInbox = createMachineDesktopInbox({

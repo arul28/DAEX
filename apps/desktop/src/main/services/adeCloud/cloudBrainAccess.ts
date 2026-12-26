@@ -4,14 +4,85 @@
  * with the desktop's own copy of the same rules.
  */
 
+import { BRAND } from "../../../shared/brand";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
-import { cloudServerFor, getCloudProvider, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
+import { cloudServerFor, getCloudProvider, readCloudAccess, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
 const ASLEEP_READ_TIMEOUT_MS = 5_000;
+/** Bounded retry settings for fail-closed remote-work target verification (`shell-start-parallel-verify`). */
+const REMOTE_WORK_VERIFY_MAX_ATTEMPTS = 2;
+const REMOTE_WORK_VERIFY_RETRY_DELAY_MS = 250;
+/** Opt-in in-memory TTL for remote-work `listInstances` bursts; misses for directory-marked cloud boxes always force a fresh uncached read. */
+const REMOTE_WORK_LIST_CACHE_MAX_AGE_MS = 15_000;
+
+/** One read with a time limit. `overdue` aborts at the limit: nothing that starts later may join that read. */
+async function readBoundedOnce<T>(
+  read: (overdue: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  onError?: (error: unknown) => void,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const limit = new AbortController();
+  try {
+    return await Promise.race([
+      read(limit.signal).catch((error: unknown) => {
+        if (!limit.signal.aborted) onError?.(error);
+        return null;
+      }),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          limit.abort();
+          onError?.(new Error(`Timed out after ${timeoutMs}ms`));
+          resolve(null);
+        }, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Each attempt sends one more read and takes the first answer of any of them, so a slow read still counts. */
+async function readWithBoundedRetry<T>(
+  read: (overdue: AbortSignal) => Promise<T>,
+  options: {
+    timeoutMs: number;
+    maxAttempts: number;
+    retryDelayMs: number;
+    onError: (error: unknown, attempt: number) => void;
+  },
+): Promise<T | null> {
+  const reads: Promise<T>[] = [];
+  for (let attempt = 1; attempt <= options.maxAttempts; attempt += 1) {
+    const value = await readBoundedOnce(
+      (overdue) => {
+        reads.push(read(overdue).catch((error: unknown) => {
+          if (!overdue.aborted) options.onError(error, attempt);
+          throw error;
+        }));
+        return Promise.any(reads);
+      },
+      options.timeoutMs,
+      // Each read reports its own failure above; only the time limit is left.
+      (error) => { if (!(error instanceof AggregateError)) options.onError(error, attempt); },
+    );
+    if (value !== null) return value;
+    if (attempt < options.maxAttempts && options.retryDelayMs > 0) {
+      const delay = new Promise<null>((resolve) => {
+        const delayTimer = setTimeout(() => resolve(null), options.retryDelayMs);
+        delayTimer.unref?.();
+      });
+      const late = await Promise.race([Promise.any(reads).catch(() => delay), delay]);
+      if (late !== null) return late;
+    }
+  }
+  return null;
+}
 
 export function createCloudBrainAccess(credentials: CloudAccessDeps) {
   // The brain owns this account here, so its chats' skill listings follow it.
@@ -44,12 +115,110 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
     async asleep(machine: Pick<AdeAccountMachine, "machineKey" | "name">): Promise<boolean | null> {
       const cloud = await client().catch(() => null);
       if (!cloud) return null;
-      const instances = await Promise.race([
-        cloud.listInstances().catch(() => null),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), ASLEEP_READ_TIMEOUT_MS).unref?.()),
-      ]);
+      const instances = await readBoundedOnce((overdue) => cloud.listInstances({ overdue }), ASLEEP_READ_TIMEOUT_MS);
       const instance = instances ? cloudInstanceForMachine(instances, machine.machineKey, machine.name) : null;
       return instance ? instance.status !== "running" : null;
+    },
+    /**
+     * Brain-side guard for remote work calls (`shell`, `screen`, `app-control`,
+     * `apple`, `android`, `files`): refuses borrowing another DAEX Cloud lane's
+     * computer (failing closed if the cloud list cannot be verified), while
+     * allowing this chat's own borrowed runner (with automatic `--clone`).
+     */
+    async checkRemoteWorkTarget(
+      machine: Pick<AdeAccountMachine, "machineKey" | "name" | "cloud">,
+      callerChatSessionId: string | null,
+    ): Promise<{ allowAutoClone: boolean; forbidWake?: boolean }> {
+      const label = machine.name?.trim() || machine.machineKey;
+      const unverifiableError = () => new AdeExpectedError(
+        `Couldn't verify whether "${label}" is a private ${BRAND.CLOUD_NAME} lane computer right now. Try again in a moment.`,
+        "user",
+      );
+      const privateLaneError = (instanceName?: string | null) => new AdeExpectedError(
+        `${machine.name?.trim() || instanceName?.trim() || machine.machineKey} is a private ${BRAND.CLOUD_NAME} computer: it belongs to one lane, or to the chat that borrowed it. Remote shells, screens, App Control, simulators, emulators and file sync run on your own machines or via --machine cloud (the computer this chat borrows).`,
+        "user",
+      );
+      const access = await readCloudAccess(credentials).catch((error: unknown) => {
+        credentials.logger?.warn("cloud.remote_work_check_access_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return { state: "unreadable" as const };
+      });
+      if (access.state === "signed_out") return { allowAutoClone: false };
+      if (access.state === "no_access") {
+        // `no_access` includes blocked accounts that still retain DAEX Cloud
+        // computers (read-only). Never skip the guard: check directory cloud
+        // truth first, then verify via `/cloud/bootstrap?instances=0` (allowed
+        // for blocked accounts), failing closed if unreadable.
+        if (machine.cloud != null) throw privateLaneError();
+        const direct = server();
+        const listCloudMachineKeys = direct?.listCloudMachineKeys;
+        if (!listCloudMachineKeys) throw unverifiableError();
+        const cloudKeys = await readWithBoundedRetry(
+          (overdue) => listCloudMachineKeys({ overdue }),
+          {
+            timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+            maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+            retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+            onError: (error, attempt) => {
+              credentials.logger?.warn("cloud.remote_work_check_blocked_keys_failed", {
+                attempt,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            },
+          },
+        );
+        if (!cloudKeys) throw unverifiableError();
+        if (cloudKeys.has(machine.machineKey.trim().toLowerCase())) throw privateLaneError();
+        return { allowAutoClone: false };
+      }
+      if (access.state !== "ready") {
+        throw unverifiableError();
+      }
+      const cloud = access.provider;
+      const readInstances = (maxAgeMs: number) => readWithBoundedRetry(
+        (overdue) => cloud.listInstances({ maxAgeMs, overdue }),
+        {
+          timeoutMs: ASLEEP_READ_TIMEOUT_MS,
+          maxAttempts: REMOTE_WORK_VERIFY_MAX_ATTEMPTS,
+          retryDelayMs: REMOTE_WORK_VERIFY_RETRY_DELAY_MS,
+          onError: (error, attempt) => {
+            credentials.logger?.warn("cloud.remote_work_check_list_failed", {
+              attempt,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          },
+        },
+      );
+      const instances = await readInstances(REMOTE_WORK_LIST_CACHE_MAX_AGE_MS);
+      if (!instances) {
+        throw unverifiableError();
+      }
+      let instance = cloudInstanceForMachine(instances, machine.machineKey, machine.name);
+      if (!instance && machine.cloud != null) {
+        // The Account Directory marks this machine as a DAEX Cloud computer, so
+        // a miss in the short TTL cache may mean another process just created it
+        // (for instance a freshly provisioned runner for this chat). Force an
+        // uncached read and fail closed if the instance still cannot be found.
+        const freshInstances = await readInstances(0);
+        if (!freshInstances) {
+          throw unverifiableError();
+        }
+        instance = cloudInstanceForMachine(freshInstances, machine.machineKey, machine.name);
+        if (!instance) {
+          throw privateLaneError();
+        }
+      }
+      if (!instance) return { allowAutoClone: false };
+      // Require the authoritative server-side runner link (`cloud_chat_runners`),
+      // never untrusted provider metadata.
+      const runnerChat = instance.runnerChatId?.trim() || null;
+      if (runnerChat && callerChatSessionId && runnerChat === callerChatSessionId) {
+        // Borrowed runner wakes must go through approval-gated `cloud.runner_ensure`,
+        // never silently via the generic `machines.call` wake fallback.
+        return { allowAutoClone: true, forbidWake: true };
+      }
+      throw privateLaneError(instance.name);
     },
   };
 }

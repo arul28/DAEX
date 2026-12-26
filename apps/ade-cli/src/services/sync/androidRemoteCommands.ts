@@ -1,4 +1,6 @@
 import fs from "node:fs/promises";
+import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import type { SyncRemoteCommandAction, SyncRemoteCommandPolicy } from "../../../../desktop/src/shared/types/sync";
 import { isAllowedAdeAction, isSecretBearingAdeAction } from "../../../../desktop/src/main/services/adeActions/actionPolicy";
 import { buildAndroidDomainService } from "../../../../desktop/src/main/services/android/androidActionDomain";
@@ -8,6 +10,7 @@ import type {
   AndroidTouchEvent,
 } from "../../../../desktop/src/shared/types/androidEmulator";
 import type { AppleStreamTicketIssuer } from "./appleRemoteCommands";
+import { controlGrantCommand, offersLiveInput } from "./deviceControlGrant";
 import { externalChatContext } from "../../../../desktop/src/main/services/chat/externalChats";
 import {
   parseForeignCallerSessionId,
@@ -33,9 +36,13 @@ import {
  * - **Status carries no secret.** The stream token stays out of every answer
  *   here. A remote viewer gets the picture through `android.streamTicket`, a
  *   single-use relay ticket, as `apple.streamTicket`.
- * - **No licence from afar.** `android.invoke` refuses the SDK install, its
- *   cancel and the SDK folder: the setup card on the machine is where a
- *   person reads and accepts Google's licences.
+ * - **A ticket never allows input.** A viewer may hold one. Its socket takes
+ *   live touch and hinge messages only while `android.controlGrant`, a
+ *   controller's command, holds for that viewer: 30 s at a time, for the
+ *   lane's own device, and not while another chat holds the device lease.
+ *   Every message is checked again (`appleStreamLiveInput.ts`).
+ * - SDK setup stays local on personal computers. Only a Cloud host accepts
+ *   setup from a controller, with explicit licence consent on each install.
  */
 
 /**
@@ -49,7 +56,7 @@ export type AndroidDeviceRemoteService = AndroidEmulatorServiceApi;
 export type AndroidStatusPayload = {
   laneId: string;
   unavailable: string | null;
-  sdkFound: boolean;
+  canSetupSdkRemotely: boolean;
   device: {
     avdName: string;
     origin: string | null;
@@ -103,7 +110,6 @@ function requireFiniteNumber(value: unknown, field: string): number {
 /** `AndroidEmulatorStatus` reduced to what a viewer draws: no SDK paths, no tool list. */
 export function buildAndroidStatusPayload(laneId: string, status: unknown, liveView = false): AndroidStatusPayload {
   const source = isRecord(status) ? status : {};
-  const sdk = isRecord(source.sdk) ? source.sdk : {};
   const lane = isRecord(source.lane) ? source.lane : null;
   const device = lane && isRecord(lane.device) ? lane.device : null;
   const avd = lane && isRecord(lane.avd) ? lane.avd : null;
@@ -117,7 +123,7 @@ export function buildAndroidStatusPayload(laneId: string, status: unknown, liveV
     unavailable: source.platformSupported === false
       ? asString(source.unsupportedReason) ?? "This machine cannot run the Android emulator."
       : null,
-    sdkFound: sdk.found === true,
+    canSetupSdkRemotely: isAdeCloudComputer(),
     device: avdName
       ? {
         avdName,
@@ -145,7 +151,7 @@ async function readAndroidActivity(
   resolveChatTitle: ((chatSessionId: string) => Promise<string | null>) | undefined,
 ): Promise<Pick<AndroidStatusPayload, "recording" | "owner">> {
   const [records, lease] = await Promise.all([
-    service.recordList({ laneId }).catch(() => null),
+    service.recordList({ laneId, activeOnly: true }).catch(() => null),
     service.deviceLeaseStatus({ laneId }).catch(() => null),
   ]);
   const active = records?.recordings.find((recording) => recording.active) ?? null;
@@ -171,12 +177,8 @@ async function readAndroidActivity(
   return { recording, owner: { holder, chatSessionId, chatTitle, expiresAt: asString(current.expiresAt) } };
 }
 
-/**
- * `android.invoke` methods a remote person may not reach: the ones whose
- * answer carries a secret (the stream token), and the SDK setup writes.
- */
+const SDK_SETUP: ReadonlySet<string> = new Set(ANDROID_SDK_PERSON_ONLY_ACTIONS);
 const ANDROID_INVOKE_REFUSED: ReadonlySet<string> = new Set([
-  ...ANDROID_SDK_PERSON_ONLY_ACTIONS,
   // The remote live view goes through a relay ticket, never the local token,
   // and its finger through `android.input` kind `touch`.
   "startStream",
@@ -189,7 +191,11 @@ const ANDROID_INVOKE_LANE_FREE: ReadonlySet<string> = new Set(ANDROID_LANE_FREE_
 
 const ANDROID_BUTTONS: ReadonlySet<string> = new Set(ANDROID_HARDWARE_KEYS);
 
-export type AndroidRemoteCommandHandler = (payload: Record<string, unknown>) => Promise<unknown>;
+export type AndroidRemoteCommandHandler = (
+  payload: Record<string, unknown>,
+  /** The asking device as the connection knows it, never as the payload says. */
+  context?: { peerId?: string | null },
+) => Promise<unknown>;
 
 export type AndroidRemoteCommandEntry = {
   action: SyncRemoteCommandAction;
@@ -243,7 +249,11 @@ export function createAndroidRemoteCommandHandlers(deps: {
       policy: { viewerAllowed: true },
       handler: async (payload) => {
         const laneId = laneOf(payload, "android.status");
-        const raw = await service.getStatus({ laneId });
+        // Only `full` (the web client's Android pane) shows the SDK. A phone asks
+        // every few seconds for its chips and its viewer, from the lane alone.
+        const raw = payload.full === true && payload.known !== true
+          ? await service.getStatus({ laneId })
+          : await service.getStatus({ laneId, known: true });
         const base = buildAndroidStatusPayload(laneId, raw, streamRelay !== null);
         // The recording dot and the owner ribbon, as on the simulator viewer.
         const status = base.device?.state === "booted"
@@ -255,13 +265,13 @@ export function createAndroidRemoteCommandHandlers(deps: {
     {
       action: "android.streamTicket",
       policy: { viewerAllowed: true },
-      handler: async (payload) => {
+      handler: async (payload, context) => {
         const laneId = laneOf(payload, "android.streamTicket");
         if (!streamRelay) throw new Error("The Android stream relay is not available in this runtime.");
         // The relay starts the stream when the viewer's socket attaches; a
         // start here would mark a viewer on this machine and keep the stream
         // up after the phone leaves. Watching never boots the emulator.
-        const status = await service.getStatus({ laneId });
+        const status = await service.getStatus({ laneId, known: true });
         const lane = isRecord(status.lane) ? status.lane : null;
         const state = asString(lane?.state) ?? "none";
         if (state !== "booted") {
@@ -279,11 +289,29 @@ export function createAndroidRemoteCommandHandlers(deps: {
           codec: "h264",
           pointWidth: sized ? Math.min(lcdWidth, lcdHeight) : null,
           pointHeight: sized ? Math.max(lcdWidth, lcdHeight) : null,
+          peerId: context?.peerId ?? null,
         });
-        // The viewer may send a live finger (`android.input` kind `touch`).
-        return { ...ticket, liveTouch: true };
+        return {
+          ...ticket,
+          // The viewer may send a live finger (`android.input` kind `touch`).
+          liveTouch: true,
+          multiTouch: true,
+          // The socket can take live input. This viewer may send it only after
+          // `android.controlGrant`.
+          liveInput: offersLiveInput(ticket, streamRelay),
+        };
       },
     },
+    controlGrantCommand({
+      action: "android.controlGrant",
+      streamRelay,
+      target: (payload) => ({
+        laneId: laneOf(payload, "android.controlGrant"),
+        chatSessionId: asString(payload.chatSessionId),
+        // The AVD name. The relay takes it only while it is the lane's own.
+        deviceUdid: requireString(payload.deviceUdid, "android.controlGrant requires deviceUdid."),
+      }),
+    }),
     {
       action: "android.input",
       policy: { viewerAllowed: false, controllerAllowed: true },
@@ -393,6 +421,13 @@ export function createAndroidRemoteCommandHandlers(deps: {
           : requireString(payload.laneId, `android.invoke '${method}' requires laneId.`);
         const chatSessionId = asString(payload.chatSessionId);
         const methodArgs = isRecord(payload.args) ? payload.args : {};
+        if (SDK_SETUP.has(method)) {
+          if (!isAdeCloudComputer()) throw new Error(`Set up Android in the ${BRAND.NAME} desktop app on that computer.`);
+          // The domain still requires the specific licence IDs the person reviewed.
+          if ((method === "installSdk" || method === "installSystemImage") && methodArgs.acceptedLicense !== true) {
+            throw new Error("Review and accept Google's licences in the Android tool before installing (acceptedLicense must be true).");
+          }
+        }
         return call({
           ...methodArgs,
           ...(laneId ? { laneId } : {}),

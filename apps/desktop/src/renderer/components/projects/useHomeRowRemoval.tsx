@@ -3,8 +3,8 @@ import { ArrowCounterClockwise, Trash } from "@phosphor-icons/react";
 import type { RecentProjectSummary } from "../../../shared/types";
 import { dismissToast, showToast } from "../app/toast/toastStore";
 import { recentProjectLocationKey, type RecentProjectGroup } from "../app/projectTabGrouping";
-import { hideFromHome, hideManyFromHome, showManyOnHome } from "./homeHiddenProjects";
-import { removeTargetForRow, type HomeLocalGroup, type HomeProjectRow } from "./homeProjectRows";
+import { hideFromHome, showManyOnHome } from "./homeHiddenProjects";
+import { removeTargetForRow, type HomeProjectRow } from "./homeProjectRows";
 import { requestRemoveProject } from "./removeProjectRequest";
 
 const UNDO_WINDOW_MS = 5_000;
@@ -37,8 +37,6 @@ export function useHomeRowRemoval(args: {
   handleRemoveRow: (row: HomeProjectRow) => void;
   /** A row hidden from this list: list it again. */
   handleShowAgain: (row: HomeProjectRow) => void;
-  /** "Hide all" on an "Only on <computer>" line: every folder of the group leaves this list, with Undo. */
-  handleHideGroup: (group: HomeLocalGroup) => void;
 } {
   const { recentProjects, setRecentProjects, setRowError } = args;
   const [pendingForgetKeys, setPendingForgetKeys] = useState<Set<string>>(() => new Set());
@@ -144,7 +142,7 @@ export function useHomeRowRemoval(args: {
   useEffect(() => () => dismissToast(FORGET_TOAST_ID), []);
 
   // "From this list": the row leaves this computer's Home list at once, with
-  // Undo. "Hide all" on a group does the same for each of its folders.
+  // Undo.
   const [hiddenToast, setHiddenToast] = useState<{ ids: string[]; title: string } | null>(null);
   useEffect(() => {
     if (!hiddenToast) {
@@ -194,15 +192,5 @@ export function useHomeRowRemoval(args: {
     setHiddenToast((current) => (current?.ids.some((id) => ids.includes(id)) ? null : current));
   }, []);
 
-  const handleHideGroup = useCallback((group: HomeLocalGroup) => {
-    // Each folder by its location key: this computer's folders and the
-    // connected computers' alike. Opening one again lists it again.
-    const ids = [...new Set(group.rows.flatMap(locationKeysOf))];
-    if (ids.length === 0) return;
-    hideManyFromHome(ids);
-    const count = group.rows.length;
-    setHiddenToast({ ids, title: `Hid ${count} ${count === 1 ? "folder" : "folders"} only on ${group.computerName}` });
-  }, []);
-
-  return { pendingForgetKeys, handleRemoveRow, handleShowAgain, handleHideGroup };
+  return { pendingForgetKeys, handleRemoveRow, handleShowAgain };
 }

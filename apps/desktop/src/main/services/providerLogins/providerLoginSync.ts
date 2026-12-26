@@ -191,26 +191,8 @@ export function createProviderLoginSync(deps: ProviderLoginSyncDeps) {
     chooseComputers: whereActions.chooseComputers,
     signOutEverywhere: whereActions.signOutEverywhere,
     allowKeychain: allow.allowKeychain,
-    /**
-     * The Google address of the Antigravity sign-in the person last copied
-     * from this computer's keyring into the account, and when (the Allow's
-     * time). From the marks file and the vault's row only: no keyring read,
-     * no process, none of `status()`'s work. Null on a cloud computer, with
-     * the account off, or when that copy left the account or names no address.
-     */
-    antigravityAllowedAccount(): { email: string; allowedAt: number } | null {
-      if (deps.staticOff || deps.cloudComputer) return null;
-      const accountUserId = deps.accountUserId();
-      const vault = deps.vault();
-      if (!accountUserId || !vault) return null;
-      const allowed = s.loadState(accountUserId).keychain?.antigravity;
-      if (!allowed?.key || !Number.isFinite(allowed.allowedAt)) return null;
-      const row = vault.list(ACCOUNT_SCOPE_ALL).find((candidate) =>
-        candidate.kind === PROVIDER_LOGIN_VAULT_KIND && candidate.key === allowed.key && !candidate.deleted);
-      if (!row) return null;
-      const email = row.account?.email?.trim() || (row.readable ? s.metaFor(vault, row)?.account?.email?.trim() : null) || null;
-      return email ? { email, allowedAt: allowed.allowedAt } : null;
-    },
+    antigravityAllowedAccount: allow.antigravityAllowedAccount,
+    onLocalSignIn: allow.onLocalSignIn,
     pass,
     status,
     /**

@@ -83,7 +83,8 @@ export function WorkToolPanelBar({
   // A hands-on tool offers Take over while it is open, idle or not: the
   // person may want it before the agent reaches for it.
   const holdable = holdKindForWorkTool(tile.tool) != null && onTakeOver != null;
-  const idleLine = mode === "free" ? `not using the ${noun} now` : null;
+  // Idle, the person can just use it: Take over is not needed for that.
+  const idleLine = mode === "free" ? `not using the ${noun}. You can use it now.` : null;
   const head = !hold && mode === "free" && !holdable ? null : (
     <ToolHoldBar
       noun={noun}

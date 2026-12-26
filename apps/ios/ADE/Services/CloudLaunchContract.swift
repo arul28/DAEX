@@ -125,8 +125,10 @@ struct CloudLaunchSignIn: Decodable, Equatable {
 struct CloudLaunchRecord: Decodable, Equatable {
   let launchId: String
   var state: String
-  /// `chat`, `lane` or `machine`; nil from an older server.
+  /// `chat`, `lane`, `bot` or `machine`; nil from an older server.
   let kind: String?
+  /// The scout id for a `kind == "bot"` launch; nil for other launches or older servers.
+  let botId: String?
   let projectOrigin: String?
   let laneId: String?
   let laneName: String?
@@ -164,15 +166,20 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
+  /// The size's own id when it has no tier (`c-4x16`); `sizeId` is then only the nearest tier.
+  let shapeId: String?
   /// Why the computer is bigger than the size the start asked for; nil when it isn't.
   let autoSize: CloudLaunchAutoSize?
+  /// The same for a computer moved up to a size with no tier; `autoSize` is then nil.
+  let autoSizeShape: CloudLaunchAutoSizeShape?
   /// Per-repo warm snapshot status from the account server (warm hit vs cold eligible first launch).
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
-    case os, mac, sizeId, autoSize, snapshot
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
+    case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
   }
+  private struct BotRef: Decodable { let botId: String? }
   private struct Approval: Decodable { let url: String? }
   private struct Request: Decodable {
     struct Chat: Decodable {
@@ -190,6 +197,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
     launchId = try c.decode(String.self, forKey: .launchId)
     state = c.lenient(String.self, forKey: .state) ?? "making"
     kind = c.lenient(String.self, forKey: .kind)
+    botId = c.lenient(BotRef.self, forKey: .bot)?.botId.flatMap { nonEmptyTrimmed($0) }
     projectOrigin = c.lenient(String.self, forKey: .projectOrigin)
     laneId = c.lenient(String.self, forKey: .laneId)
     laneName = c.lenient(String.self, forKey: .laneName)
@@ -215,9 +223,16 @@ struct CloudLaunchRecord: Decodable, Equatable {
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
+    shapeId = c.lenient(String.self, forKey: .shapeId).flatMap { nonEmptyTrimmed($0) }
     autoSize = c.lenient(CloudLaunchAutoSize.self, forKey: .autoSize)
+    autoSizeShape = c.lenient(CloudLaunchAutoSizeShape.self, forKey: .autoSizeShape)
     snapshot = c.lenient(CloudLaunchSnapshotInfo.self, forKey: .snapshot)
   }
+
+  /// The key of the size its computer is (`cloudSizeKey`).
+  var sizeKey: String? { cloudSizeKey(shapeId: shapeId ?? autoSizeShape?.shapeId, sizeId: sizeId) }
+  /// Why the computer is bigger than the size asked for, in the server's words; nil when it isn't.
+  var autoSizeNote: String? { autoSizeShape.flatMap { nonEmptyTrimmed($0.note) } ?? autoSize?.sentence }
 
   /// Still on its way to a running chat.
   var inProgress: Bool {
@@ -274,7 +289,15 @@ struct CloudLaunchAutoSize: Decodable, Equatable {
   var sentence: String { cloudAutoSizeSentence(why) }
 }
 
-/// `CLOUD_AUTO_SIZE`: the one step a default-size launch takes on its own.
+/// Why a launch's computer is a size with no tier (`autoSizeShape`): setup
+/// needed more than 8 GB, so the server started or moved it at 16 GB.
+struct CloudLaunchAutoSizeShape: Decodable, Equatable {
+  let shapeId: String
+  /// The server's sentence, ready to show.
+  let note: String
+}
+
+/// `CLOUD_AUTO_SIZE`: the first step a default-size launch takes on its own.
 private let cloudAutoSizeFromMemoryGb = 4
 private let cloudAutoSizeToLabel = "Medium"
 
@@ -303,6 +326,15 @@ struct CloudCatalogModel: Decodable, Equatable, Hashable {
   let free: CloudCatalogFree?
 
   private enum CodingKeys: String, CodingKey { case id, displayName, reasoningTiers, defaultReasoningEffort, fast, free }
+
+  init(id: String, displayName: String, reasoningTiers: [String], defaultReasoningEffort: String?, fast: Bool, free: CloudCatalogFree?) {
+    self.id = id
+    self.displayName = displayName
+    self.reasoningTiers = reasoningTiers
+    self.defaultReasoningEffort = defaultReasoningEffort
+    self.fast = fast
+    self.free = free
+  }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -336,6 +368,14 @@ struct CloudCatalogProvider: Decodable, Equatable {
 
   private enum CodingKeys: String, CodingKey { case provider, label, remoteSignIn, defaultModelId, models }
 
+  init(provider: String, label: String, remoteSignIn: String, defaultModelId: String?, models: [CloudCatalogModel]) {
+    self.provider = provider
+    self.label = label
+    self.remoteSignIn = remoteSignIn
+    self.defaultModelId = defaultModelId
+    self.models = models
+  }
+
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     provider = try c.decode(String.self, forKey: .provider)
@@ -363,8 +403,10 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
   let keyName: String
   let keyUrl: String?
   let saved: Bool
+  /// When the account saved it (ms); nil when it has none, or the server doesn't know.
+  let savedAt: Double?
 
-  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved }
+  private enum CodingKeys: String, CodingKey { case id, label, providers, keyName, keyUrl, saved, savedAt }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -374,6 +416,7 @@ struct CloudAccountSignIn: Decodable, Equatable, Identifiable {
     keyName = c.lenient(String.self, forKey: .keyName) ?? "API key"
     keyUrl = c.lenient(String.self, forKey: .keyUrl)
     saved = c.lenient(Bool.self, forKey: .saved) ?? false
+    savedAt = c.lenient(Double.self, forKey: .savedAt)
   }
 }
 
@@ -427,6 +470,8 @@ private struct CloudSignInCodeStatus: Decodable {
 
 /// What came of a code sent for a sign-in on the computer.
 enum CloudSignInCodeOutcome: Equatable {
+  static let refusalFallback = "The code didn't work. Open the page again for a new one."
+
   /// The provider refused it: the sentence to show.
   case refused(String)
   /// The provider took it and DAEX finishes the sign-in, or it is done.
@@ -517,6 +562,18 @@ extension CloudServerClient {
     try decode(LaunchList.self, from: try await send("GET", "cloud/launches", query: Self.launchQuery(URLQueryItem(name: "active", value: "1")))).launches
   }
 
+  /// One scout's newest live or recently failed `kind: "bot"` launch.
+  /// Filters to `kind == "bot"` so an older server that ignores `botId` never
+  /// leaks unrelated chat or lane launches onto the scout's screen.
+  func activeBotLaunches(botId: String) async throws -> [CloudLaunchRecord] {
+    let query = Self.launchQuery(
+      URLQueryItem(name: "active", value: "1"),
+      URLQueryItem(name: "botId", value: botId)
+    )
+    let launches = try decode(LaunchList.self, from: try await send("GET", "cloud/launches", query: query)).launches
+    return launches.filter { $0.kind == "bot" && ($0.botId == nil || $0.botId == botId) }
+  }
+
   func accountSignIns() async throws -> CloudAccountSignIns {
     try decode(CloudAccountSignIns.self, from: try await send("GET", "cloud/sign-ins"))
   }
@@ -540,7 +597,7 @@ extension CloudServerClient {
       from: try await send("POST", "cloud/instances/\(segment(instanceId))/sign-ins/\(segment(jobId))/code", body: data, timeout: 100)
     )
     if status.state == "failed" || status.verdict == "refused" {
-      return .refused(status.reason.flatMap { nonEmptyTrimmed($0) } ?? "The code didn't work. Open the page again for a new one.")
+      return .refused(status.reason.flatMap { nonEmptyTrimmed($0) } ?? CloudSignInCodeOutcome.refusalFallback)
     }
     return status.state == "done" || status.verdict == "accepted" ? .accepted : .sent
   }
@@ -561,10 +618,13 @@ func cloudServerFailureMessage(_ error: Error) -> String {
   switch error as? CloudServerClient.Failure {
   case .noAccess: return "\(Brand.cloudName) isn't open for this account."
   case .unauthorized: return "Sign in to \(Brand.name) again, then try again."
-  case .refused(let code, let message, _): return cloudFreeGithubHoldRefusal(code: code) ?? message
+  case .refused(let code, let message, _):
+    return cloudFreeGithubHoldRefusal(code: code) ?? cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
   case .computerLimit(let limit): return limit.headline
-  case .inviteRefused(_, let message): return message
-  case .server(_, let message?): return message
+  case .inviteRefused(_, let message):
+    return cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
+  case .server(_, let message?):
+    return cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now."
   case .server(let status, nil): return "\(Brand.cloudName) answered with an error (\(status)). Try again soon."
   case .transport: return "\(Brand.cloudName) didn't answer. Check the connection, then try again."
   case .unreadable: return "\(Brand.cloudName) sent an answer this app can't read. Update \(Brand.name), then try again."

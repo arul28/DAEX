@@ -91,9 +91,8 @@ export function BrowserHandoffBar({
             ) : (
               <>
                 <Hand size={13} weight="duotone" className="shrink-0" aria-hidden />
-                <span className="min-w-0 break-words">
-                  Agent needs you to sign in · &ldquo;{handoff.reason}&rdquo;
-                </span>
+                {/* One line, so the bar never takes a second row from the page. The chat's card has it in full. */}
+                <span className="min-w-0 truncate" title={handoff.reason}>{handoff.reason}</span>
                 <button
                   type="button"
                   onClick={() => onHandBack("human")}

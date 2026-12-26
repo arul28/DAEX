@@ -68,12 +68,13 @@ function impactNote(impact: UpdateImpact): string | null {
   return [cliReopen ? "CLI sessions reopen after the update." : null, closeLine].filter(Boolean).join(" ");
 }
 
-/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation. */
+/** What the update discards or cuts off in the desktop windows: unsaved edits, dictation, a voice call. */
 function windowLossLines(impact: UpdateImpact): string[] {
   const unsaved = impact.unsavedEditors ?? 0;
   return [
     ...(unsaved > 0 ? [`${counted(unsaved, "file has", "files have")} unsaved edits that may be lost`] : []),
     ...(impact.voiceDictationActive ? ["Voice dictation stops"] : []),
+    ...(impact.voiceCallActive ? ["Your voice call ends"] : []),
   ];
 }
 
@@ -84,6 +85,7 @@ export function hasNoActiveWork(impact: UpdateImpact): boolean {
     && impact.cliSessions + impact.terminals === 0
     && (impact.unsavedEditors ?? 0) === 0
     && impact.voiceDictationActive !== true
+    && impact.voiceCallActive !== true
     && impact.busyWithoutDetail !== true;
 }
 
@@ -248,36 +250,6 @@ export function PhonesLine({ phones }: { phones: ReadonlyArray<{ deviceId: strin
 /** Whether any row needs its track named. */
 export function rowsShowTracks(rows: readonly MachineUpdateRowModel[]): boolean {
   return rows.some((row) => row.fromTrack !== row.toTrack || row.fromTrack === "beta" || row.toTrack === "beta");
-}
-
-/**
- * Asks before another machine moves to the other update track. Its ADE
- * checks its own projects, installs the newest build on that track and
- * restarts, so the row names what is running there. Resolves true on yes.
- */
-export async function confirmMachineTrackSwitch(machine: MachineWithImpact, track: UpdateTrack): Promise<boolean> {
-  const label = updateTrackLabel(track);
-  const row: MachineUpdateRowModel = {
-    ...remoteMachineRowModel({ ...machine, targetVersion: null }),
-    toVersion: null,
-    toTrack: track,
-  };
-  return await confirmDialog({
-    title: `Switch ${machine.name} to ${label}?`,
-    message: track === "beta"
-      ? `${BRAND.NAME} there checks that the newest Beta build can open its projects, installs it and restarts. Projects and chats stay, and Beta can have bugs Stable doesn't.`
-      : `${BRAND.NAME} there checks that the newest Stable build can open its projects, installs it and restarts. Projects and chats stay.`,
-    icon: <ArrowClockwise size={16} weight="bold" />,
-    tone: track === "beta" ? "warning" : "accent",
-    size: "md",
-    children: (
-      <div className="ade-upd-list">
-        <MachineUpdateRow row={row} showTracks />
-      </div>
-    ),
-    confirmLabel: `Switch to ${label}`,
-    cancelLabel: "Not now",
-  });
 }
 
 /**

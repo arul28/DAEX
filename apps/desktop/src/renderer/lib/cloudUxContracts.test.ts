@@ -2,11 +2,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { CloudMachine } from "../../shared/adeCloud";
 import type { RemoteRuntimeConnectionStatus } from "../../shared/types/remoteRuntime";
 import { describeAppleError, makeAppleWakeRefusalError } from "../components/apple/appleErrors";
+import { resolveCloudTurnCutShort } from "../components/chat/chatTurnState";
 import { inlineCodeWorkspacePath, looksLikeWorkspacePath } from "../components/chat/chatWorkspacePaths";
 import { shouldGateCloudTool } from "../components/terminals/cloudToolGate";
 import type { AdeCloudLaneComputer } from "../state/adeCloudLaneIndex";
 import { selectUnpairedRunningCloudLaneKeys } from "../state/crossMachineLanes";
-import { connectOnlineUnconnectedMachinesForTarget } from "./otherMachineNavigation";
+import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, type OtherMachines } from "./otherMachineNavigation";
 
 describe("Bug B4: sleeping cloud simulator gating and backoff error routing", () => {
   const linuxCloudBox = { instanceId: "box-1", os: "linux", state: "stopped" } as unknown as CloudMachine;
@@ -266,5 +267,77 @@ describe("Bug B10: chat link routing accepts ~/ harness artifacts while rejectin
     expect(looksLikeWorkspacePath("~/.ssh/id_rsa")).toBe(false);
     expect(inlineCodeWorkspacePath("~/.ssh/id_rsa")).toBeNull();
     expect(inlineCodeWorkspacePath("~/.gemini/antigravity-cli/brain/conv-1/.system_generated/a.md")).toBeNull();
+  });
+});
+
+describe("Cloud open UX: cut-short suppression while awaiting live history & 0 ms allowedMachineIds miss", () => {
+  it("suppresses false 'stopped' cut-short banner while awake cloud chat awaits live history, while keeping 'slept' immediate", () => {
+    const base = {
+      hasSession: true,
+      renderedMatchesSelected: true,
+      subagentView: false,
+      turnActive: false,
+      usageLimitLive: false,
+      cloudBackgroundWorking: false,
+      sendStarting: false,
+      launchStartingFirstTurn: false,
+      cloudWaking: false,
+      cloudQueueWait: false,
+      awaitingInput: false,
+      closingInput: false,
+      computerGone: false,
+      chatCold: false,
+      detachedFromTail: false,
+      cloudConversationPending: false,
+      sending: false,
+      optimisticOutgoing: false,
+      isCloudChat: true,
+      events: [
+        { sessionId: "c1", timestamp: "2026-12-23T00:00:00.000Z", event: { type: "user_message" as const, text: "hi", turnId: "t1" } },
+        { sessionId: "c1", timestamp: "2026-12-23T00:00:01.000Z", event: { type: "reasoning" as const, text: "thinking...", turnId: "t1" } },
+      ],
+    };
+
+    // Awake + stale cache ahead of live openBundle -> suppress false "stopped".
+    expect(resolveCloudTurnCutShort({ ...base, computerResting: false, awaitingLiveHistory: true })).toBeNull();
+    // Once live history settles and confirms an interrupted turn -> show "stopped".
+    expect(resolveCloudTurnCutShort({ ...base, computerResting: false, awaitingLiveHistory: false })).toBe("stopped");
+    // Resting cloud computer -> show "slept" immediately even without live history.
+    expect(resolveCloudTurnCutShort({ ...base, computerResting: true, awaitingLiveHistory: true })).toBe("slept");
+  });
+
+  it("returns null immediately from findOnOtherMachines when allowedMachineIds is not among online connections", async () => {
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = {
+      ade: {
+        remoteRuntime: {
+          getConnectionSnapshot: vi.fn(async () => ({
+            connections: [
+              { state: "connected", target: { id: "t-unrelated", pairedMachine: { machineKey: "mk-unrelated" } } },
+            ],
+          })),
+        },
+      },
+    };
+    try {
+      const other: OtherMachines = {
+        machineIdForLane: () => null,
+        hasSession: () => false,
+        hasLiveSession: () => false,
+        isActiveMachine: () => false,
+      };
+      const onWaitChange = vi.fn();
+      const hit = await findOnOtherMachines(
+        () => other,
+        () => null,
+        onWaitChange,
+        { allowedMachineIds: ["mk-cloud-target"] },
+      );
+      expect(hit).toBeNull();
+      // Never enters the 3 s wait because the explicit target machine is not online yet.
+      expect(onWaitChange).not.toHaveBeenCalled();
+    } finally {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
   });
 });

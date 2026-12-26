@@ -3,7 +3,7 @@ import SwiftUI
 // A model, level or Fast picked while a chat's turn runs waits on the phone
 // for the next send (the desktop's `turnActive` guard).
 
-extension WorkSessionDestinationView {
+extension WorkSessionDestinationContent {
   /// A model pick waits on the phone while a turn runs, as on the desktop
   /// (`AgentChatPane`'s `turnActive` guard): on most providers the machine
   /// restarts the chat's runtime on a model change, which stops the turn. A

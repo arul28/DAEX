@@ -53,6 +53,12 @@ export type PushDeliveryStatus = {
   /** Whether push publishing is enabled on this machine at all. */
   publisherEnabled: boolean;
   relayUrl: string | null;
+  /**
+   * This computer's key on the push relay. The phone keeps it to take itself
+   * off this computer's alerts later, when the computer may be off. Absent
+   * from an older brain.
+   */
+  relayMachineKey?: string;
   /** Whether the relay reports its APNs signing key configured. */
   relayApnsConfigured: boolean | null;
   /** Whether this device has a registration on the brain. */

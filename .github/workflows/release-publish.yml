@@ -66,17 +66,17 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 
       - name: Download per-arch macOS release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ade-mac-release-${{ inputs.release_tag }}-*
           path: release-assets/mac
@@ -104,7 +104,7 @@ jobs:
           rm -f release-assets/mac/latest-mac-arm64.yml release-assets/mac/latest-mac-x64.yml
 
       - name: Download Linux release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ade-linux-release-${{ inputs.release_tag }}-*
           path: release-assets/linux
@@ -112,13 +112,13 @@ jobs:
 
       - name: Download Windows release artifacts
         if: ${{ vars.ADE_WINDOWS_PUBLIC_RELEASE_ENABLED == '1' }}
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-win-release-${{ inputs.release_tag }}
           path: release-assets/win
 
       - name: Download ADE runtime binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ade-runtime-*
           path: release-assets/runtime
@@ -134,7 +134,7 @@ jobs:
       # SHA256SUMS; layer-release.json carries their own SHA-256s and is
       # Ed25519-signed, so they stay out of SHA256SUMS.
       - name: Download the JS layer assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ade-js-layers-${{ inputs.release_tag }}
           path: release-assets/layers
@@ -552,12 +552,12 @@ jobs:
     continue-on-error: true
     steps:
       # One commit; the script deepens the history itself (500 commits).
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.target_ref }}
           fetch-depth: 1
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
 

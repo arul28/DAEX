@@ -78,7 +78,9 @@ export function sideChatReadOnlySettings(provider: AgentChatProvider): Partial<A
     case "claude":
       return { claudePermissionMode: "default", interactionMode: "default" };
     case "codex":
-      return { codexApprovalPolicy: "never", codexSandbox: "read-only", codexConfigSource: "flags" };
+      // `on-request`, so a read the sandbox blocks (`daex`, `gh`) is asked for;
+      // DAEX answers it itself and refuses the rest (`handleCodexServerRequest`).
+      return { codexApprovalPolicy: "on-request", codexSandbox: "read-only", codexConfigSource: "flags" };
     case "opencode":
       return { opencodePermissionMode: "plan" };
     case "droid":

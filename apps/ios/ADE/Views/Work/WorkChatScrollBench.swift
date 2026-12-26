@@ -226,6 +226,9 @@ struct WorkChatScrollBenchOptions {
   var chips: Bool = false
   /// Render the composer the way the CTO session does (`compactComposer`).
   var compactComposer: Bool = false
+  /// The open composer's row with all it can hold: an effort, Fast and the
+  /// chat's computer.
+  var fullControls: Bool = false
   /// Synthetic proof: one screenshot artifact inside each of the last N
   /// finished turns, with a generated thumbnail, so the "N proof filed" links
   /// can be seen without a brain.
@@ -253,6 +256,7 @@ struct WorkChatScrollBenchOptions {
     options.streamIntervalMs = value("-adeBenchStreamIntervalMs").flatMap(Int.init) ?? 120
     options.chips = value("-adeBenchChips") == "1"
     options.compactComposer = arguments.contains("-adeBenchCompactComposer")
+    options.fullControls = arguments.contains("-adeBenchFullControls")
     options.proofTurns = value("-adeBenchProof").flatMap(Int.init) ?? 0
     options.openLastTurn = value("-adeBenchOpenLastTurn")
     options.expandCardId = value("-adeBenchExpandCard")
@@ -351,9 +355,39 @@ struct WorkChatScrollBenchScreen: View {
   }
 
   private func chatView(_ thread: ChatThreadModel) -> some View {
+    let actions = WorkChatSessionActions(
+      onOpenLane: {},
+      onSend: { _, _, _ in true },
+      onInterrupt: { _ in },
+      onRestoreCancelledQueue: nil,
+      onApproveRequest: { _, _, _ in },
+      onRespondToQuestion: { _, _, _, _ in },
+      onSubmitQuestionAnswers: { _, _, _ in },
+      onDeclineQuestion: { _ in },
+      onRespondToPermission: { _, _ in },
+      onRetryLoad: {},
+      onOpenFile: { _ in },
+      onOpenPr: { _ in },
+      onLoadArtifact: { _, _ in },
+      onRefreshArtifacts: {},
+      onCancelSteer: { _ in },
+      onEditSteer: { _, _ in },
+      onDispatchSteerInline: nil,
+      onDispatchSteerInterrupt: nil,
+      onMoveSteer: nil,
+      onSelectModel: { _, _ in true },
+      onSelectRuntimeMode: { _ in true },
+      onSelectEffort: { _ in },
+      onSelectCodexFastMode: { _ in true },
+      onSelectCopilotTiers: { _, _ in true },
+      onOpenChatInfo: options.chips ? {} : nil,
+      onOpenPrDetails: options.chips ? {} : nil
+    )
     var view = WorkChatSessionView(
       session: WorkChatSessionRenderContext(benchTerminalSession(sessionId: sessionId)),
-      chatSummaryContext: WorkChatSummaryRenderContext(benchChatSummary(sessionId: sessionId)),
+      chatSummaryContext: WorkChatSummaryRenderContext(
+        benchChatSummary(sessionId: sessionId, effort: options.fullControls ? "high" : nil, fast: options.fullControls)
+      ),
       thread: thread,
       artifacts: benchArtifacts,
       cardExpansionSnapshot: cardExpansion,
@@ -380,44 +414,21 @@ struct WorkChatScrollBenchScreen: View {
       queueAwareStopAvailable: true,
       transportHealth: .connected,
       composerDraftRestore: nil,
-      transitionNamespace: nil,
-      onOpenLane: {},
-      onSend: { _, _, _ in true },
-      onInterrupt: { _ in },
-      onRestoreCancelledQueue: nil,
-      onApproveRequest: { _, _, _ in },
-      onRespondToQuestion: { _, _, _, _ in },
-      onSubmitQuestionAnswers: { _, _, _ in },
-      onDeclineQuestion: { _ in },
-      onRespondToPermission: { _, _ in },
-      onRetryLoad: {},
-      onOpenFile: { _ in },
-      onOpenPr: { _ in },
-      onLoadArtifact: { _, _ in },
-      onRefreshArtifacts: {},
-      onCancelSteer: { _ in },
-      onEditSteer: { _, _ in },
-      onDispatchSteerInline: nil,
-      onDispatchSteerInterrupt: nil,
-      onMoveSteer: nil,
-      onSelectModel: { _, _ in true },
-      onSelectRuntimeMode: { _ in true },
-      onSelectEffort: { _ in },
-      onSelectCodexFastMode: { _ in true },
-      onSelectCopilotTiers: { _, _ in true },
+      actions: actions,
+      actionsAvailabilityMask: actions.availabilityMask,
       lanesRenderSignature: workLaneListRenderSignature([]),
       subagentSnapshotsRenderSignature: workSubagentSnapshotsRenderSignature([]),
       scheduledWorkSnapshots: benchScheduledWork,
       scheduledWorkSnapshotsRenderSignature: workScheduledWorkSnapshotsRenderSignature(benchScheduledWork),
-      onOpenChatInfo: options.chips ? {} : nil,
-      prBadge: options.chips ? benchPrBadge : nil,
-      onOpenPrDetails: options.chips ? {} : nil
+      prBadge: options.chips ? benchPrBadge : nil
     )
     // `-adeBenchCompactComposer`: the CTO's composer configuration.
     view.compactComposer = options.compactComposer
     // The real thread header, so the bench measures the transcript under the
     // same top chrome the app draws.
-    return view.workSessionNavigationChrome(
+    return view
+      .environment(\.workChatComposerMachineName, options.fullControls ? "MacBook Pro" : nil)
+      .workSessionNavigationChrome(
       mode: .pushedDetail,
       title: "Scroll bench",
       subtitle: workChatHeaderSubtitle(machineName: "MacBook Pro")
@@ -604,7 +615,7 @@ private func benchProofArtifacts(
 /// (which is `private`) so the bench owns its own file and does not collide
 /// with edits to the preview fixtures.
 @MainActor
-func benchChatSummary(sessionId: String) -> AgentChatSessionSummary {
+func benchChatSummary(sessionId: String, effort: String? = nil, fast: Bool = false) -> AgentChatSessionSummary {
   let now = ISO8601DateFormatter().string(from: Date())
   return AgentChatSessionSummary(
     sessionId: sessionId,
@@ -615,9 +626,9 @@ func benchChatSummary(sessionId: String) -> AgentChatSessionSummary {
     sessionProfile: nil,
     title: "Scroll bench",
     goal: "Reproduce transcript scroll jumps",
-    reasoningEffort: nil,
+    reasoningEffort: effort,
     codexFastMode: nil,
-    fastMode: nil,
+    fastMode: fast ? true : nil,
     executionMode: nil,
     permissionMode: "edit",
     interactionMode: "default",

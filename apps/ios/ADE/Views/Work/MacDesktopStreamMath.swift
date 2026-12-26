@@ -122,6 +122,11 @@ struct MacDesktopZoom: Equatable {
     return Self.identity.magnified(by: Self.doubleTapScale, around: point, in: size, viewport: viewport)
   }
 
+  /// Small errors as the fingers lift should still return to the fitted picture.
+  func afterPinch(in size: CGSize, viewport: CGSize? = nil) -> MacDesktopZoom {
+    scale <= 1.08 ? .identity : settled(in: size, viewport: viewport)
+  }
+
   /// The same zoom with its scale and offset back inside their limits.
   func settled(in size: CGSize, viewport: CGSize? = nil) -> MacDesktopZoom {
     let nextScale = Self.clampScale(scale)

@@ -43,6 +43,7 @@ import {
   readValue,
   type JsonObject,
 } from "./cli";
+import { canonicalizeChatProvider } from "./chatProviderAlias";
 import { DEFAULT_PARENT_FLAGS, NO_REPORT_FLAGS, SPAWN_TYPE_FLAGS } from "./launchFlagNames";
 import { launchModelMissing, launchModelRequiredMessage } from "../../desktop/src/shared/launchModelRule";
 import type { AgentChatPermissionMode } from "../../desktop/src/shared/types";
@@ -241,12 +242,12 @@ export function readAgentSpawnLineage(
  * The one usage error every launch surface answers an unusable `provider` with:
  * an unknown spelling, or a value that is not even a string.
  */
-function launchProfileUsageError(allowShell: boolean): CliUsageError {
+function launchProfileUsageError(allowShell: boolean, value?: string): CliUsageError {
   const allowed = LAUNCH_PROFILES.filter((profile) => allowShell || profile !== "shell");
   const list = allowed
     .map((profile, index) => (index === allowed.length - 1 ? `or ${profile}` : profile))
     .join(", ");
-  return new CliUsageError(`provider must be one of ${list}.`);
+  return new CliUsageError(`provider must be one of ${list}.${providerHint(value)}`);
 }
 
 /**
@@ -268,12 +269,12 @@ export function requireLaunchProfile(
   const { allowShell } = opts;
   if (raw == null) return null;
   if (typeof raw !== "string") throw launchProfileUsageError(allowShell);
-  const value = raw.trim().toLowerCase();
-  if (!value) return null;
-  if (!isLaunchProfile(value) || (!allowShell && value === "shell")) {
-    throw launchProfileUsageError(allowShell);
+  const resolved = canonicalizeChatProvider(raw);
+  if (!resolved) return null;
+  if (!isLaunchProfile(resolved) || (!allowShell && resolved === "shell")) {
+    throw launchProfileUsageError(allowShell, resolved);
   }
-  return value;
+  return resolved;
 }
 
 /**
@@ -572,18 +573,28 @@ export function normalizeLaunchArgs(
   return merged;
 }
 
-/** Validate a persistent chat provider, including chat-only providers. */
+/** Validate a persistent chat provider, including chat-only providers and approved aliases. */
 export function requireChatProvider(raw: unknown): ChatProviderId | null {
   if (raw == null) return null;
   if (typeof raw !== "string") throw chatProviderUsageError();
-  const value = raw.trim().toLowerCase();
-  if (!value) return null;
-  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(value)) throw chatProviderUsageError();
-  return value as ChatProviderId;
+  const resolved = canonicalizeChatProvider(raw);
+  if (!resolved) return null;
+  if (!(CHAT_PROVIDER_IDS as readonly string[]).includes(resolved)) throw chatProviderUsageError(resolved);
+  return resolved as ChatProviderId;
 }
 
-function chatProviderUsageError(): CliUsageError {
-  return new CliUsageError(`provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}.`);
+const PROVIDER_HINTS = new Map<string, ChatProviderId>([
+  ["google", "antigravity"], ["anthropic", "claude"],
+  ["openai", "codex"], ["xai", "grok"], ["github", "copilot"],
+]);
+
+export function providerHint(value?: string): string {
+  const provider = value && PROVIDER_HINTS.get(value.trim().toLowerCase());
+  return provider ? ` Try --provider ${provider}.` : "";
+}
+
+function chatProviderUsageError(value?: string): CliUsageError {
+  return new CliUsageError(`provider must be one of: ${CHAT_PROVIDER_IDS.join(", ")}.${providerHint(value)}`);
 }
 
 /**

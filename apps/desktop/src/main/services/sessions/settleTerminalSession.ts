@@ -56,6 +56,8 @@ export async function dismissPendingInputBeforeSettle(args: {
 }): Promise<boolean> {
   const session = args.sessionService.get(args.sessionId);
   if (!session) return false;
+  // A T3 Code copy asks nothing; the settle itself clears a flag set by hand.
+  if (session.toolType === "t3-chat") return true;
   if (isChatToolType(session.toolType)) {
     if (!args.agentChatService) {
       throw new Error("Agent chat service is unavailable; pending input could not be dismissed.");

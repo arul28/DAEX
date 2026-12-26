@@ -875,9 +875,9 @@ function SessionCardInner({
   // where the row is filed and what it says can never disagree.
   const snoozed = isSessionSnoozed(session);
   const wokeMarker = sessionWokeMarker(session);
-  // A live turn can go quiet, and a scheduled wake can come due, with no new
-  // data at all, so the card re-renders exactly when this session crosses the
-  // stall bar or its wake turns overdue.
+  // Status deadlines (stall, wake, stale) can elapse with no new data at all,
+  // so the card re-renders right when this session crosses the stall bar,
+  // turns stale, or its wake becomes overdue.
   const statusClockSessions = React.useMemo(() => [session], [session]);
   const statusClockMs = useTurnStallClock(statusClockSessions);
   // Subscribe to the cloud computer's live power state ONLY while this row is
@@ -887,7 +887,7 @@ function SessionCardInner({
   const wakingCloudComputer = useCloudLaneComputerWhen(session.laneId, Boolean(wakingSince));
   const wakingCloudOs = wakingCloudComputer?.os ?? (wakingSince ? adeCloudLaneForBinding(runtimePin)?.os : undefined);
   const presentation = wakingSince
-    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs, wakingCloudComputer?.updating)
+    ? wakingStatusPresentation(wakingCloudComputer?.state, wakingCloudOs, wakingCloudComputer?.restart)
     : sessionStatusDisplay(sessionAttentionInput, {
     snoozed,
     woke: !snoozed && Boolean(wokeMarker),

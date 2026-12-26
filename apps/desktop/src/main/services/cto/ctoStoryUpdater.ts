@@ -32,6 +32,7 @@ import {
   type CtoStoryRecord,
   type CtoStoryToolEntry,
 } from "./ctoStory";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 type Logger = {
   info: (event: string, meta?: Record<string, unknown>) => void;
@@ -74,8 +75,6 @@ export type CtoStoryUpdateRequest = { force?: boolean; reason: string };
 
 /** A rejected answer is asked for once more before the story waits. */
 const CTO_STORY_ATTEMPTS_PER_BATCH = 2;
-
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
   const { logger } = args;
@@ -142,7 +141,7 @@ export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
           answer = await session.runPrompt({ modelId, systemPrompt: CTO_STORY_SYSTEM_PROMPT, prompt, timeoutMs: CTO_STORY_TIMEOUT_MS });
         } catch (error) {
           backOff(sessionId);
-          logger.warn("cto.story_update_failed", { sessionId, modelId, reason: request.reason, error: errorText(error) });
+          logger.warn("cto.story_update_failed", { sessionId, modelId, reason: request.reason, error: errorMessage(error) });
           return;
         }
         split = splitCtoStoryAnswer(answer.text, sources);
@@ -165,7 +164,7 @@ export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
         try {
           saved = args.recordFacts(split.facts, { sessionId });
         } catch (error) {
-          logger.warn("cto.story_facts_failed", { sessionId, error: errorText(error) });
+          logger.warn("cto.story_facts_failed", { sessionId, error: errorMessage(error) });
         }
         if (!saved) {
           backOff(sessionId);
@@ -218,7 +217,7 @@ export function createCtoStoryUpdater(args: CtoStoryUpdaterArgs) {
       try {
         await run(session, wanted);
       } catch (error) {
-        logger.warn("cto.story_update_failed", { sessionId, reason: wanted.reason, error: errorText(error) });
+        logger.warn("cto.story_update_failed", { sessionId, reason: wanted.reason, error: errorMessage(error) });
       } finally {
         jobs.delete(sessionId);
         const next = again.get(sessionId);

@@ -13,7 +13,7 @@ import { Plus, Ticket } from "@phosphor-icons/react";
 import { COLORS, SANS_FONT, outlineButton } from "../../../lanes/laneDesignTokens";
 import { confirmDialog } from "../../../ui/dialog/confirm";
 import { showToast } from "../../../app/toast/toastStore";
-import { RoutingSwitch, SMART_BALANCE_HINT } from "../accounts/ProviderAccountsPanel";
+import { RoutingSwitch, SMART_BALANCE_HINT } from "../accounts/routingSwitches";
 import { ProviderHero } from "../ProviderHero";
 import { providerBrand, providerThemeVars } from "../providerBrand";
 import type { ProviderDescriptor } from "../types";

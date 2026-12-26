@@ -15,6 +15,8 @@ import { captureError } from "../../shared/sentry/capture";
 export type AccountProjectListState = {
   /** `unknown` until something publishes; `signed_out` when there is no account. */
   state: "unknown" | "signed_out" | "ready";
+  /** With `unknown`: the first read failed more than once, so a view offers Retry instead of waiting. */
+  loadFailed?: boolean;
   /** Live projects (removed and merged rows left out), with their copies on every machine. */
   projects: readonly AccountProjectView[];
   /** Machine names by account machine key, for copies on machines with no saved connection. */

@@ -18,6 +18,7 @@
  */
 
 import { markExpected } from "../../../shared/expectedError";
+import { createTimedAbortSignal } from "../../../shared/timedAbortSignal";
 
 const CLERK_API_VERSION = "2025-11-10";
 const DEV_BROWSER_KEY = "ade-web:clerk-dev-browser";
@@ -51,6 +52,7 @@ export type ClerkSignUp = {
   id: string;
   status: string | null;
   missingFields: string[];
+  unverifiedFields: string[];
   externalAccountVerification: ClerkVerification;
   createdSessionId: string | null;
 };
@@ -151,6 +153,9 @@ function parseSignUp(value: unknown): ClerkSignUp | null {
     status: str(value.status),
     missingFields: Array.isArray(value.missing_fields)
       ? value.missing_fields.filter((field): field is string => typeof field === "string")
+      : [],
+    unverifiedFields: Array.isArray(value.unverified_fields)
+      ? value.unverified_fields.filter((field): field is string => typeof field === "string")
       : [],
     externalAccountVerification: parseVerification(verifications.external_account),
     createdSessionId: str(value.created_session_id),
@@ -339,6 +344,7 @@ export class ClerkFrontendApi {
     path: string,
     body: Record<string, string | boolean | undefined> | undefined,
     devBrowser: string | null,
+    callerSignal?: AbortSignal,
   ): Promise<unknown> {
     const url = new URL(`${this.fapiBase}${path}`);
     url.searchParams.set("__clerk_api_version", CLERK_API_VERSION);
@@ -349,21 +355,65 @@ export class ClerkFrontendApi {
       if (value !== undefined) form.set(key, String(value));
     }
     const fetchImpl = this.options.fetchImpl ?? fetch;
-    const response = await fetchImpl(url.toString(), {
-      method: method === "GET" ? "GET" : "POST",
-      credentials: "include",
-      ...(method === "GET" ? {} : {
-        headers: { "content-type": "application/x-www-form-urlencoded" },
-        body: form.toString(),
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
+    const isTransientFetchError = (cause: unknown): boolean => {
+      if (callerSignal?.aborted) return false;
+      if (cause instanceof Error) {
+        if (cause.name === "TimeoutError" || cause.name === "AbortError") return true;
+        if (cause.name === "TypeError") return true;
+      }
+      return false;
+    };
+    const runOnce = async (): Promise<{ response: Response; payload: unknown }> => {
+      const timed = createTimedAbortSignal(REQUEST_TIMEOUT_MS, callerSignal);
+      try {
+        const response = await fetchImpl(url.toString(), {
+          method: method === "GET" ? "GET" : "POST",
+          credentials: "include",
+          ...(method === "GET" ? {} : {
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: form.toString(),
+          }),
+          signal: timed.signal,
+        });
+        let payload: unknown = null;
+        try {
+          payload = await response.json();
+        } catch (parseError) {
+          // Keep timeout/abort active through body read so a stalled partial
+          // response propagates and retries instead of hanging forever.
+          if (timed.signal.aborted) throw parseError;
+          payload = null;
+        }
+        return { response, payload };
+      } finally {
+        timed.cleanup();
+      }
+    };
+    // Retry idempotent GET bootstrap calls (`/v1/environment`, `/v1/client`) once
+    // on transient timeout/network error before degrading to hosted sign-in (ADE-WEB-N).
+    const maxAttempts = method === "GET" ? 2 : 1;
+    let result: { response: Response; payload: unknown } | null = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        result = await runOnce();
+        if (attempt < maxAttempts && result.response.status >= 500) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
+        break;
+      } catch (cause) {
+        if (attempt < maxAttempts && isTransientFetchError(cause)) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          continue;
+        }
+        if (cause instanceof Error && isTransientFetchError(cause)) {
+          throw markExpected(cause, "network");
+        }
+        throw cause;
+      }
     }
+    if (!result) throw markExpected(new Error("Sign-in request did not complete."), "network");
+    const { response, payload } = result;
     if (!response.ok) {
       const errors = isRecord(payload) && Array.isArray(payload.errors) ? payload.errors.filter(isRecord) : [];
       const first = errors[0] ?? {};
@@ -381,8 +431,9 @@ export class ClerkFrontendApi {
     method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     body?: Record<string, string | boolean | undefined>,
+    signal?: AbortSignal,
   ): Promise<{ response: unknown; client: ClerkClientState | null }> {
-    const payload = await this.fetchJson(method, path, body, await this.devBrowser());
+    const payload = await this.fetchJson(method, path, body, await this.devBrowser(), signal);
     const wrapped = isRecord(payload) ? payload : {};
     const response = "response" in wrapped ? wrapped.response : payload;
     // `client` rides along on most calls; `/v1/client` returns it as the response.
@@ -392,13 +443,13 @@ export class ClerkFrontendApi {
     return { response, client: rawClient ? parseClerkClient(rawClient) : null };
   }
 
-  async environment(): Promise<ClerkEnvironment> {
-    const { response } = await this.call("GET", "/v1/environment");
+  async environment(signal?: AbortSignal): Promise<ClerkEnvironment> {
+    const { response } = await this.call("GET", "/v1/environment", undefined, signal);
     return parseEnvironment(response);
   }
 
-  async client(): Promise<ClerkClientState> {
-    const { client } = await this.call("GET", "/v1/client");
+  async client(signal?: AbortSignal): Promise<ClerkClientState> {
+    const { client } = await this.call("GET", "/v1/client", undefined, signal);
     return client ?? parseClerkClient(null);
   }
 

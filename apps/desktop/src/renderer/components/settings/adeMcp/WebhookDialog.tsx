@@ -1,8 +1,7 @@
 /**
- * Configure a push webhook once per connected app (Settings → DAEX MCP).
- * Any `follow` the app creates then pushes turn ends, questions, proof and PR
- * changes directly to this URL with zero cron polling and no secret exposed to
- * the model.
+ * Set one connected app's webhook (Settings → DAEX MCP). Each chat the app
+ * follows then sends its finished turns, questions, proof and pull request
+ * changes to this address. The model never sees the secret.
  */
 import { useRef, useState } from "react";
 import { BellRinging } from "@phosphor-icons/react";
@@ -15,9 +14,9 @@ import { ADE_MCP_DIALOG_VARS } from "./adeMcpApps";
 import { BRAND } from "../../../../shared/brand";
 
 const AUTH_OPTIONS: readonly { value: RemoteMcpWebhookAuthMode; label: string }[] = [
-  { value: "bearer", label: "Bearer key" },
-  { value: "standard_webhooks", label: "Signed (whsec_)" },
-  { value: "none", label: "No header" },
+  { value: "bearer", label: "Key" },
+  { value: "standard_webhooks", label: "Signed" },
+  { value: "none", label: "No key" },
 ];
 
 export function WebhookDialog({
@@ -36,26 +35,30 @@ export function WebhookDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; reportable: boolean } | null>(null);
   const urlRef = useRef<HTMLInputElement | null>(null);
-  const keepingSavedSecret = Boolean(existing?.hasSecret && url.trim() === existing.url);
+  const keepingSavedSecret = Boolean(
+    existing?.hasSecret
+    && url.trim() === existing.url
+    && authMode === existing.authMode,
+  );
 
   const submit = async () => {
     if (busy) return;
     const trimmedUrl = url.trim();
     if (!trimmedUrl) {
-      setError({ message: "Enter a public https webhook URL, or click Remove webhook.", reportable: false });
+      setError({ message: "Enter a web address that starts with https.", reportable: false });
       return;
     }
     if (!/^https:\/\//i.test(trimmedUrl)) {
-      setError({ message: "Webhook URL must use https.", reportable: false });
+      setError({ message: "The address must start with https.", reportable: false });
       return;
     }
     const trimmedSecret = secret.trim();
     if (authMode === "bearer" && !trimmedSecret && !keepingSavedSecret) {
-      setError({ message: "Enter the Bearer token/secret, or choose No header.", reportable: false });
+      setError({ message: "Enter the key, or choose No key.", reportable: false });
       return;
     }
     if (authMode === "standard_webhooks" && !trimmedSecret && !keepingSavedSecret) {
-      setError({ message: "Enter a `whsec_…` signing secret, or choose Bearer key / No header.", reportable: false });
+      setError({ message: "Enter the signing secret that starts with whsec_, or choose another option.", reportable: false });
       return;
     }
     setBusy(true);
@@ -92,8 +95,8 @@ export function WebhookDialog({
     <Dialog
       open
       onOpenChange={(open) => { if (!open && !busy) onClose(); }}
-      title={`Push webhook for ${connection.label}`}
-      description={`When ${connection.label} follows a chat, ${BRAND.NAME} immediately POSTs turn ends, questions, proof and PR changes to this URL — no polling needed.`}
+      title={`Webhook for ${connection.label}`}
+      description={`${BRAND.NAME} tells this address right away when something happens in a chat that ${connection.label} follows: a finished turn, a question, new proof or a pull request change.`}
       icon={<BellRinging size={16} weight="duotone" />}
       tone="accent"
       size="md"
@@ -104,7 +107,7 @@ export function WebhookDialog({
       footerStart={existing ? (
         <button
           type="button"
-          className="ade-modern-btn ade-amcp-remove"
+          className="ade-modern-btn"
           data-size="sm"
           data-variant="ghost"
           disabled={busy}
@@ -126,7 +129,7 @@ export function WebhookDialog({
         }}
       >
         <label className="ade-amcp-field">
-          <span>Webhook URL</span>
+          <span>Web address</span>
           <input
             ref={urlRef}
             className="kit-input"
@@ -139,24 +142,24 @@ export function WebhookDialog({
         </label>
 
         <div className="ade-amcp-field">
-          <span>Authentication</span>
+          <span>How the app knows it is {BRAND.NAME}</span>
           <SettingsSegmented
             value={authMode}
             options={AUTH_OPTIONS}
             onChange={setAuthMode}
-            ariaLabel="Webhook authentication"
+            ariaLabel={`How the app knows it is ${BRAND.NAME}`}
             disabled={busy}
           />
         </div>
 
         {authMode !== "none" ? (
           <label className="ade-amcp-field">
-            <span>{authMode === "standard_webhooks" ? "Signing secret (whsec_…)" : "Secret / Bearer token"}</span>
+            <span>{authMode === "standard_webhooks" ? "Signing secret" : "Key"}</span>
             <input
               className="kit-input"
               type="password"
               value={secret}
-              placeholder={keepingSavedSecret ? "Leave blank to keep saved secret" : authMode === "standard_webhooks" ? "whsec_…" : "Paste your bot's webhook secret"}
+              placeholder={keepingSavedSecret ? "Leave empty to keep the saved one" : authMode === "standard_webhooks" ? "whsec_…" : "Paste the key the app gave you"}
               onChange={(event) => setSecret(event.target.value)}
               disabled={busy}
             />

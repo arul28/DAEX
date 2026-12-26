@@ -8,9 +8,9 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { remarkBareLinkSuffix } from "./remarkBareLinkSuffix";
 import { keepWindowsPathBackslashes } from "./chatMath";
-import { openLinkFromUi } from "../../lib/openExternal";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
+import { useChatLinkOpener } from "./useChatLinkOpener";
 import { useSelectionSafeOpen } from "./useSelectionSafeOpen";
 import { parseProofCitationUrl } from "../../../shared/proofCitation";
 import { hasAdeDeeplinkScheme, parseDeeplink } from "../../../shared/deeplinks";
@@ -171,7 +171,8 @@ function ChatMarkdownAnchor({
   const openWorkspacePath = useChatWorkspacePathOpener();
   const workspacePath = resolveWorkspacePathFromHref(href);
   // A `localhost` link means the chat's machine, not necessarily this one.
-  const runtimePin = useChatRuntimeScope().pin;
+  const runtimePin = useChatRuntimeScope().homePin;
+  const openChatLink = useChatLinkOpener();
   // Right-click on a link: copy it, or open it in a browser of your choosing.
   const { onContextMenu: onLinkContextMenu, menu: linkContextMenu } = useChatLinkContextMenu(runtimePin);
   // A drag or double-click that selects the label keeps the selection; only a plain click opens Files.
@@ -213,7 +214,7 @@ function ChatMarkdownAnchor({
         className={className}
         onClick={(event) => {
           event.preventDefault();
-          openLinkFromUi(href, event, { runtimePin });
+          openChatLink(href, event);
         }}
         onContextMenu={(event) => onLinkContextMenu(event, href)}
       >

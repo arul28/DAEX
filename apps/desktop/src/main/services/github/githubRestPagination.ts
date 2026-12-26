@@ -1,10 +1,9 @@
 /**
  * Shared GitHub REST Link-pagination budget.
  *
- * Historical issue/PR lists on a busy repo are thousands of pages. Both GitHub
- * service owners (desktop `githubService` and the runtime
- * `createHeadlessGitHubService`) must stop at the same cap, or a background
- * indexer / automation poller can spend the hourly quota on one walk.
+ * Historical issue/PR lists on a busy repo are thousands of pages. Without a
+ * cap, a background indexer / automation poller can spend the hourly quota on
+ * one walk.
  */
 
 export const GITHUB_REST_LIST_MAX_PAGES = 10;

@@ -7,7 +7,7 @@ import {
   type RepositoryLookupFact,
 } from "../../../../desktop/src/shared/repositoryAliases";
 import { ACCOUNT_PROJECT_FRESH_PROOF_MS, accountProjectStatePath, readAccountProjectState } from "./accountProjectSync";
-import { resolveMachineAdeLayout } from "./machineLayout";
+import { resolveMachineAdeDir } from "./machineLayout";
 
 /**
  * This computer's side of `shared/repositoryAliases.ts`: the account's
@@ -40,7 +40,7 @@ let factsCache: AccountProjectFactsCache | null = null;
  * write, whatever its size.
  */
 function factsOnThisComputer(): AccountProjectFacts | null {
-  const adeDir = resolveMachineAdeLayout().adeDir;
+  const adeDir = resolveMachineAdeDir();
   const file = accountProjectStatePath(adeDir);
   let stat: fs.Stats;
   try {
@@ -72,6 +72,13 @@ function factsFor(accountUserId: string | null | undefined): AccountProjectFacts
 /** The signed-in account's project list on this computer, or null (signed out, not read, another account's). */
 export function accountProjectsOnThisComputer(accountUserId: string | null | undefined): AccountProjectView[] | null {
   return factsFor(accountUserId)?.projects ?? null;
+}
+
+const isLive = (project: AccountProjectView): boolean => project.mergedInto === null && project.removedAt === null;
+
+/** `accountProjectsOnThisComputer` without the projects that were removed or joined to another one. */
+export function liveAccountProjectsOnThisComputer(accountUserId: string | null | undefined): AccountProjectView[] | null {
+  return accountProjectsOnThisComputer(accountUserId)?.filter(isLive) ?? null;
 }
 
 /**
@@ -129,8 +136,7 @@ function liveAccountProjectForKey(key: string): AccountProjectView | undefined {
   const normalized = key.toLowerCase();
   return factsOnThisComputer()?.projects?.find((row) =>
     row.repoId != null
-    && row.mergedInto === null
-    && row.removedAt === null
+    && isLive(row)
     && (row.repoKey.toLowerCase() === normalized || row.aliases.some((alias) => alias.toLowerCase() === normalized)));
 }
 
@@ -158,6 +164,11 @@ function repositoryKeysHere(own: string): { keys: RepositoryKeys; projects: Acco
   return { keys, projects: facts?.projects ?? null };
 }
 
+/** The keys of the repository at `own` this computer proved, the current address first (`repositoryKeys`), for the account this computer's project list belongs to. */
+export function provedRepositoryKeysHere(own: string): readonly string[] {
+  return repositoryKeysHere(own).keys.read;
+}
+
 function canonicalCasingForKey(
   key: string,
   projects: readonly AccountProjectView[] | null,
@@ -165,8 +176,7 @@ function canonicalCasingForKey(
   const normalized = key.toLowerCase();
   const project = projects?.find((row) =>
     row.repoId != null
-    && row.mergedInto === null
-    && row.removedAt === null
+    && isLive(row)
     && row.repoKey.toLowerCase() === normalized);
   if (project && project.host.toLowerCase() === "github.com" && project.owner && project.name) {
     return { owner: project.owner, name: project.name };

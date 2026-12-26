@@ -37,6 +37,16 @@ export function windowsTaskkillCommand(): string {
   }
 }
 
+/**
+ * Resolve `reg.exe` through the kernel's SystemRoot alias rather than `PATH`,
+ * matching {@link windowsTaskkillCommand}. Throws when trusted resolution fails
+ * on Windows so callers fail safe instead of running a PATH-relative binary.
+ */
+export function windowsRegCommand(platform: NodeJS.Platform = process.platform): string {
+  if (platform !== "win32") return "reg.exe";
+  return resolveTrustedWindowsTool("reg");
+}
+
 export type SpawnInvocation = {
   command: string;
   args: string[];

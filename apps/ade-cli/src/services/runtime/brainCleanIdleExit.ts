@@ -176,6 +176,8 @@ export type BrainCleanIdleExitFacts = {
   laneShares: number | null;
   /** Enabled automation rules that run here, in any booted project, personal chats or the scouts scope. */
   automations: number | null;
+  /** Unlike a saved rule, a chat wait can expire without a client reconnecting. */
+  eventWaits?: number | null;
   /** A booted project's Linear rules or Linear agent want events. */
   linearIngress: boolean | null;
   scouts: number | null;
@@ -292,6 +294,7 @@ export function decideBrainCleanIdleExit(facts: BrainCleanIdleExitFacts): BrainC
   if (facts.syncPeersConnected !== false) return hold("sync_peer_connected");
   // What would stop running.
   if (facts.automations !== 0) return hold("automations", facts.automations == null);
+  if (facts.eventWaits !== undefined && facts.eventWaits !== 0) return hold("scheduled_wake");
   if (facts.linearIngress !== false) return hold("linear_ingress", facts.linearIngress == null);
   if (facts.scouts !== 0) return hold("scouts", facts.scouts == null);
   if (facts.activityIdle !== true || facts.activeAgentCliSessions !== 0) return hold("work_running");
@@ -385,6 +388,7 @@ export async function readBrainCleanIdleExitFacts(sources: BrainCleanIdleExitFac
     accountOtherMachines: 0,
     // Filled in below, and only when it decides the exit.
     laneShares: 0,
+    eventWaits: perRuntime("event_waits", (runtime) => Number(runtime.automationService?.eventWaits?.hasActive() ?? false)),
     automations: perRuntime("automations", (runtime) => (runtime.automationService?.list() ?? [])
       .filter((rule) => rule.enabled !== false && rule.runsHere !== false).length),
     linearIngress: linear == null ? null : linear > 0,

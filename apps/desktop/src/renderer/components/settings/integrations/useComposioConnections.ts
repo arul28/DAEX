@@ -6,6 +6,8 @@ import type {
   ComposioConnectionRecord,
 } from "../../../../shared/composioConnections";
 import { captureError } from "../../../../shared/sentry/capture";
+import { isExpectedOutcome } from "../../../../shared/sentry/expectedFailure";
+import { isTransientNetworkError } from "../../../../shared/fetchTransportFailure";
 import { subscribeAccountStatus } from "../../../lib/account";
 import { ipcErrorMessage } from "../../../lib/format";
 import { notifyScopeUpdated } from "./integrationAppShared";
@@ -58,6 +60,7 @@ export function useComposioConnections(): ComposioConnectionsState {
         void api.catalog().then((res) => {
           if (active && Array.isArray(res.items)) setRemoteCatalog(res.items);
         }).catch((err: unknown) => {
+          if (isTransientNetworkError(err) || isExpectedOutcome(err)) return;
           captureError(err, {
             tags: { feature: "composio_connections", action: "catalog" },
             fingerprint: ["composio_connections", "catalog"],

@@ -7,7 +7,8 @@
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudStatusAwake, type CloudStatus } from "../../../shared/adeCloud";
 import { clearCloudApiEtagCache } from "../../../shared/cloudApiClient";
-import { setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
+import { lastKnownWithheldAgentSkills, setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
+import { adePromptAgentSkillRoots, warmFilteredAgentSkillRootsAsync } from "../skills/agentSkillRuntimeService";
 import type { AccountVaultResult } from "../../../shared/types/accountVault";
 import {
   getSignedInAccountAccessToken,
@@ -56,7 +57,7 @@ export type CloudAccessDeps = {
 /** The access deps every process builds from its account service and its directory URL. */
 export function cloudAccessDepsFor(args: {
   account: () => Pick<AccountAuthService, "getStatus" | "getAccessToken"> | null | undefined;
-  directoryBaseUrl: () => string;
+  directoryBaseUrl: () => string | null;
   deviceName?: () => string | null;
   /** The ADE version this process runs, for its update track when none was saved. Default: `ADE_CLI_VERSION`. */
   runningVersion?: () => string | null;
@@ -244,6 +245,9 @@ function setAccessCache(next: { key: string; enabled: boolean; at: number } | nu
   const switchedOrSignedOut = accessCache !== null && next?.key !== accessCache.key;
   const changed = next?.key !== accessCache?.key || next?.enabled !== accessCache?.enabled;
   accessCache = next;
+  if (switchedOrSignedOut || next === null) {
+    cachedDefaultProviders.clear();
+  }
   if (switchedOrSignedOut) clearCloudApiEtagCache();
   if (!changed) return;
   for (const listener of [...accessAnswerListeners]) {
@@ -303,18 +307,39 @@ export async function readCloudAccessView(deps: CloudAccessDeps): Promise<CloudA
   return { state: "blocked", reason: accessReason?.key === key ? accessReason.reason : null, account: key };
 }
 
+let lastWarmedWithheldSkillsKey: string | null = null;
+
+function warmWithheldSkillMirrors(): void {
+  // This runs on each answer, so it must not ask for the next one.
+  const withheld = lastKnownWithheldAgentSkills();
+  if (!withheld.length) return;
+  const key = [...withheld].sort().join(",");
+  if (lastWarmedWithheldSkillsKey === key) return;
+  lastWarmedWithheldSkillsKey = key;
+  // A test run must not copy skills into this computer's own DAEX home.
+  if (process.env.VITEST) return;
+  void warmFilteredAgentSkillRootsAsync(adePromptAgentSkillRoots({ includeWithheld: true }), withheld);
+}
+
 /**
  * Hands the skill roots the account this process serves, so a chat launched
  * after the answer went stale (or the account changed) asks again on its own.
  * Installed once by whatever owns the account here: the brain, the desktop main.
  */
 export function watchCloudAccessForSkills(deps: CloudAccessDeps): void {
+  warmWithheldSkillMirrors();
+  // One ask at a time, until all that its answer starts has run. Signed out, or
+  // soon after a failed ask, the answer comes at once with no server question.
+  let asking = false;
   setAgentSkillAccessRefresh(() => {
     const fresh = accessCache?.key === accessKey(deps) && Date.now() - accessCache.at < ACCESS_TTL_MS;
-    if (fresh || accessAsking) return;
-    void cloudAccessEnabled(deps).catch((error: unknown) => {
-      deps.logger?.warn("cloud.skill_access_read_failed", { error: getErrorMessage(error) });
-    });
+    if (fresh || asking) return;
+    asking = true;
+    void cloudAccessEnabled(deps)
+      .catch((error: unknown) => {
+        deps.logger?.warn("cloud.skill_access_read_failed", { error: getErrorMessage(error) });
+      })
+      .finally(() => { asking = false; });
   });
 }
 
@@ -356,7 +381,7 @@ async function readAccessFlag(
   }
 }
 
-async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOptions): Promise<CloudAccess> {
+export async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOptions): Promise<CloudAccess> {
   const access = await askCloudAccess(deps, options);
   // A check that failed is no answer: the skills keep the yes this brain last
   // had for the account, as a cached yes rides out a failure above. Only the
@@ -365,6 +390,7 @@ async function readCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadO
     access.state === "ready" || (access.state === "unreadable" && rememberedCloudAccess(accessKey(deps)) === true),
   );
   refreshIphoneSkill(deps, access);
+  warmWithheldSkillMirrors();
   return access;
 }
 
@@ -383,12 +409,14 @@ function refreshIphoneSkill(deps: CloudAccessDeps, access: CloudAccess): void {
   if (access.state === "signed_out" || access.state === "no_access") {
     iphoneCache = null;
     setAdeCloudIphoneSkillVisible(false);
+    warmWithheldSkillMirrors();
     return;
   }
   if (access.state !== "ready") return;
   const key = accessKey(deps);
   if (iphoneCache?.key === key && Date.now() - iphoneCache.at < ACCESS_TTL_MS) {
     setAdeCloudIphoneSkillVisible(iphoneCache.on);
+    warmWithheldSkillMirrors();
     return;
   }
   const phoneState = access.provider.phoneState?.bind(access.provider);
@@ -405,6 +433,7 @@ function refreshIphoneSkill(deps: CloudAccessDeps, access: CloudAccess): void {
       if (!deps.signedIn() || accessKey(deps) !== key) return;
       iphoneCache = { key, on: (state as { access: string }).access === "on", at: Date.now() };
       setAdeCloudIphoneSkillVisible(iphoneCache.on);
+      warmWithheldSkillMirrors();
     })
     .catch((error: unknown) => deps.logger?.warn("cloud.iphone_skill_read_failed", { error: getErrorMessage(error) }))
     .finally(() => {
@@ -427,18 +456,68 @@ async function askCloudAccess(deps: CloudAccessDeps, options?: CloudAccessReadOp
   return enabled ? { state: "ready", provider } : { state: "no_access" };
 }
 
+type CachedServerProvider = {
+  deps: CloudAccessDeps;
+  provider: CloudProvider;
+};
+
+/**
+ * Reuses one `CloudServerProvider` (and its `InFlightGetCoalescer`) per
+ * `(directoryBaseUrl, accountId)` so concurrent `GET /cloud/instances` and
+ * `GET /cloud/account` calls across separate `savedClient()` lookups coalesce
+ * into a single HTTP request. Custom `deps.fetch` callers (unit tests) get
+ * their own WeakMap bucket so isolated mocks never collide.
+ */
+const MAX_CACHED_DEFAULT_PROVIDERS = 4;
+const cachedDefaultProviders = new Map<string, CachedServerProvider>();
+const cachedCustomFetchProviders = new WeakMap<FetchLike, Map<string, CachedServerProvider>>();
+
+function serverProviderCacheFor(fetchImpl: FetchLike | undefined): Map<string, CachedServerProvider> {
+  if (!fetchImpl) return cachedDefaultProviders;
+  let bucket = cachedCustomFetchProviders.get(fetchImpl);
+  if (!bucket) {
+    bucket = new Map<string, CachedServerProvider>();
+    cachedCustomFetchProviders.set(fetchImpl, bucket);
+  }
+  return bucket;
+}
+
 function serverProviderFor(deps: CloudAccessDeps): CloudProvider {
-  return createCloudServerProvider({
-    accessToken: deps.accessToken,
-    baseUrl: deps.directoryBaseUrl,
-    deviceName: deps.deviceName,
-    updateChannel: deps.updateChannel,
-    computer: deps.computer,
+  const key = accessKey(deps);
+  const cache = serverProviderCacheFor(deps.fetch);
+  const existing = cache.get(key);
+  if (existing) {
+    // Preserve optional hooks registered by richer callers if a later
+    // lightweight caller (e.g. cloudServerFor) omits them.
+    existing.deps = {
+      ...deps,
+      deviceName: deps.deviceName ?? existing.deps.deviceName,
+      updateChannel: deps.updateChannel ?? existing.deps.updateChannel,
+      computer: deps.computer ?? existing.deps.computer,
+      logger: deps.logger ?? existing.deps.logger,
+    };
+    return existing.provider;
+  }
+  if (cache === cachedDefaultProviders && cache.size >= MAX_CACHED_DEFAULT_PROVIDERS) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const entry: CachedServerProvider = { deps, provider: null as unknown as CloudProvider };
+  entry.provider = createCloudServerProvider({
+    accessToken: () => entry.deps.accessToken(),
+    baseUrl: () => entry.deps.directoryBaseUrl(),
+    deviceName: () => entry.deps.deviceName?.() ?? null,
+    updateChannel: () => entry.deps.updateChannel?.() ?? null,
+    computer: () => (entry.deps.computer ? entry.deps.computer() : Promise.resolve(null)),
     fetch: deps.fetch,
-    logger: deps.logger,
-    account: accessKey(deps),
-    signedInAccount: () => accessKey(deps),
+    logger: {
+      warn: (event, meta) => entry.deps.logger?.warn(event, meta),
+    },
+    account: key,
+    signedInAccount: () => accessKey(entry.deps),
   });
+  cache.set(key, entry);
+  return entry.provider;
 }
 
 /** ADE Cloud for this account, or null when it can't be used from here right now. */

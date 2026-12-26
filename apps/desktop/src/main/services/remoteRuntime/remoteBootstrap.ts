@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import type { Client, ConnectConfig, SFTPWrapper } from "ssh2";
 import type { ProjectIcon } from "../../../shared/types/core";
+import { worktreeParentOf } from "../../../shared/linkedWorktree";
+import { folderPresenceOf } from "../../../shared/projectFolderState";
 import { DESKTOP_CLIENT_NAMES } from "../../../shared/runtimeClientNames";
 import { compareTextInsensitive } from "../../../shared/formatting";
 import type {
@@ -40,6 +42,7 @@ import { markExpected } from "../../../shared/expectedError";
 import { captureError } from "../../../shared/sentry/capture";
 import { RUNTIME_SERVICE_START_WAIT_MS } from "../../../../../ade-cli/src/serviceManager/runtimeServiceBudgets";
 import { connectSshWithRoute, execSsh, execSshWithInput, openSshRuntimeTransport, type ConnectedSshRoute, type OpenSshResolvedConfig } from "./sshTransport";
+import { IOS_SIMULATOR_RUN_TESTS_TIMEOUT_MS } from "../localRuntime/localRuntimeTimeoutPolicy";
 import { routeKey } from "./routeUtils";
 import { ACCOUNT_PROJECT_ID_PATTERN } from "../../../shared/accountProject";
 import { syncEndpointForHost } from "./pairedRuntimeRoutes";
@@ -55,8 +58,10 @@ import {
   type RemoteSidecarDeps,
 } from "./remoteSidecarCache";
 import { BRAND } from "../../../shared/brand";
+import { readHostUpdateReady, type HostUpdateReady } from "../../../shared/updateInstallTiming";
 import { dataFolderNames } from "../../../shared/adeDirNames";
 import { stripCliNamePrefix } from "../../../shared/cliCommandNames";
+import { isRecord } from "../../../shared/guards";
 
 export function normalizeRemoteArch(raw: string): {
   platform: "darwin" | "linux";
@@ -126,10 +131,6 @@ export function shouldUploadBundledRuntime(args: {
   return false;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 const MACHINE_PROJECT_CAPABILITIES = [
   "browseDirectories",
   "getDetail",
@@ -170,6 +171,8 @@ type RemoteRuntimeInitializeInfo = {
   hostUpdateBlock: RemoteRuntimeUpdateBlock | null;
   updateInstallMode?: RemoteRuntimeUpdateInstallMode;
   automaticInstall?: boolean;
+  /** See `RemoteRuntimeConnectResult.updateReadyVersion`. */
+  updateReady: HostUpdateReady;
   downloadUrl?: string | null;
   packageChannel: string | null;
   capabilities: RemoteRuntimeCapabilities;
@@ -244,6 +247,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
     hostUpdateBlock: readHostUpdateBlock(runtimeInfo.lastUpdateBlock),
     updateInstallMode,
     ...(automaticInstall !== undefined ? { automaticInstall } : {}),
+    updateReady: readHostUpdateReady(runtimeInfo),
     downloadUrl,
     packageChannel,
     capabilities: {
@@ -253,6 +257,7 @@ export function validateRemoteRuntimeInitializeResult(args: {
       ...(capabilities.threadCommentClientDedupe === true ? { threadCommentClientDedupe: true } : {}),
       ...(capabilities.agentCliTypeNow === true ? { agentCliTypeNow: true } : {}),
       ...(capabilities.ptyDataFilter === true ? { ptyDataFilter: true } : {}),
+      ...(capabilities.chatEventFilter === true ? { chatEventFilter: true } : {}),
       ...(capabilities.chatAttachmentParts === true ? { chatAttachmentParts: true } : {}),
       ...(capabilities.backgroundActionJobs === true ? { backgroundActionJobs: true } : {}),
       ...(capabilities.chatCreateAndSend === true ? { chatCreateAndSend: true } : {}),
@@ -1961,10 +1966,17 @@ function runtimeAttemptDetail(args: {
   return `${args.layout.homeDirName} [${args.phase}]: ${runtimeErrorMessage(args.error)}`;
 }
 
+/**
+ * The relay on the other computer waits as long as this side's longest call
+ * (`xcodebuild test`). On its 10-minute default it gave up first, and the
+ * cancel it sends then stopped the test run.
+ */
+const RELAY_REQUEST_TIMEOUT_MS = IOS_SIMULATOR_RUN_TESTS_TIMEOUT_MS;
+
 function remoteRuntimeRpcCommand(layout: RemoteRuntimeLayout, runtimeEnvPrefix: string, binaryExpr: string): string {
   // Use the channel's explicit socket so a freshly uploaded helper CLI does not
   // treat the desktop-owned brain as a build-hash mismatch and recycle it.
-  return `${runtimeEnvPrefix}${binaryExpr} --socket ${layout.socketExpr} rpc --stdio`;
+  return `${runtimeEnvPrefix}${binaryExpr} --socket ${layout.socketExpr} --timeout-ms ${RELAY_REQUEST_TIMEOUT_MS} rpc --stdio`;
 }
 
 function platformDeviceName(): string {
@@ -2166,6 +2178,7 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
     const projectId = typeof record.projectId === "string" ? record.projectId : "";
     const rootPath = typeof record.rootPath === "string" ? record.rootPath : "";
     if (!projectId || !rootPath) return [];
+    const worktreeOf = worktreeParentOf({ rootPath, worktreeOf: record.worktreeOf });
     return [{
       projectId,
       rootPath,
@@ -2185,7 +2198,9 @@ export function coerceProjects(value: unknown): RemoteRuntimeProjectRecord[] {
         record.registrationSource === "test"
           ? record.registrationSource
           : undefined,
-      ...(typeof record.exists === "boolean" ? { exists: record.exists } : {}),
+      ...folderPresenceOf(record),
+      // The host's own "no" is kept: a list is read through here more than once.
+      ...(worktreeOf || record.worktreeOf === null ? { worktreeOf } : {}),
       ...(record.isMain === true ? { isMain: true } : {}),
       ...(record.holdsCto === true ? { holdsCto: true } : {}),
       ...(typeof record.accountProjectId === "string" && ACCOUNT_PROJECT_ID_PATTERN.test(record.accountProjectId)
@@ -2491,7 +2506,7 @@ export function windowsRuntimeRpcCommand(args: {
 }): string {
   const commandArgs = args.pairDevice
     ? "'--json', 'sync', 'pair-device', '--json-stdin'"
-    : "'rpc', '--stdio'";
+    : `'--timeout-ms', '${RELAY_REQUEST_TIMEOUT_MS}', 'rpc', '--stdio'`;
   return windowsPowerShellCommand(String.raw`
 $ErrorActionPreference = 'Stop'
 ${windowsRuntimeEnvironmentScript(args)}
@@ -2709,7 +2724,6 @@ async function bootstrapWindowsRemoteRuntime(args: {
       runtimeErrorMessage(error),
       error,
       null,
-      false,
     );
   }
   const projects = coerceProjects(await opened.client.call("projects.list", {}, { timeoutMs: SSH_RUNTIME_HANDSHAKE_TIMEOUT_MS }));
@@ -2758,6 +2772,7 @@ async function bootstrapWindowsRemoteRuntime(args: {
       hostUpdateBlock: opened.initializeInfo.hostUpdateBlock,
       updateInstallMode: opened.initializeInfo.updateInstallMode,
       automaticInstall: opened.initializeInfo.automaticInstall,
+      ...opened.initializeInfo.updateReady,
       downloadUrl: opened.initializeInfo.downloadUrl,
       route: { kind: "ssh", endpoint: `${host}:${connectedRoute.port ?? request.target.port ?? 22}` },
       capabilities: opened.initializeInfo.capabilities,
@@ -3194,7 +3209,6 @@ export async function bootstrapRemoteRuntime(rawArgs: {
             detail,
             error,
             brainStart,
-            !runtimeLayoutFallbackReason && !serviceInstallDisabled,
           );
         }
         throw new RemoteRuntimeConnectError({
@@ -3271,6 +3285,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         appVersion: initializeInfo.desktopAppVersion,
         updateInstallMode: initializeInfo.updateInstallMode,
         automaticInstall: initializeInfo.automaticInstall,
+        ...initializeInfo.updateReady,
         downloadUrl: initializeInfo.downloadUrl,
         route: {
           kind: "ssh",

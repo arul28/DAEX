@@ -10,6 +10,10 @@ struct DuoAgentList: View {
   let filter: HubRosterFilter
   let items: [DuoNeedsYouItem]
   let onOpen: (DuoNeedsYouItem) -> Void
+  /// Reads these chats from the phone's own copy before a tap opens one: the
+  /// first rows, and at once the row under a finger.
+  var onWarm: ([DuoNeedsYouItem], TaskPriority) -> Void = { _, _ in }
+  @Environment(\.hubAwayMachines) private var awayMachines
 
   var body: some View {
     Group {
@@ -21,11 +25,17 @@ struct DuoAgentList: View {
           tint: filter == .needsYou ? ADEColor.success : (filter.tone.map(activityToneColor) ?? ADEColor.textMuted)
         )
       } else {
+        let computers = hubAgentRowComputers(items, away: awayMachines)
         DuoWidgetList {
           LazyVStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
               VStack(spacing: 0) {
-                DuoWidgetChatRow(item: item) { onOpen(item) }
+                DuoWidgetChatRow(
+                  item: item,
+                  computer: computers[item.id],
+                  action: { onOpen(item) },
+                  onTouchDown: { onWarm([item], .userInitiated) }
+                )
                 if index < items.count - 1 {
                   Divider()
                     .padding(.leading, DuoWidgetRowMetrics.textInset)
@@ -39,6 +49,9 @@ struct DuoAgentList: View {
         .id(filter)
       }
     }
+    .onChange(of: items.prefix(6).map(\.id), initial: true) { _, _ in
+      onWarm(Array(items.prefix(6)), .utility)
+    }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .adeKitCard(padding: nil, radius: 22)
   }
@@ -46,7 +59,8 @@ struct DuoAgentList: View {
 
 /// A widget's scrolling body. While rows continue below the card's edge the
 /// last visible one fades out instead of being cut mid-line; at the end of
-/// the list (or when everything fits) nothing fades.
+/// the list (or when everything fits) nothing fades. The fade is the card's own
+/// colour over the rows: a mask draws the whole list twice on every frame.
 struct DuoWidgetList<Content: View>: View {
   @ViewBuilder var content: () -> Content
   @State private var hasMoreBelow = false
@@ -63,16 +77,11 @@ struct DuoWidgetList<Content: View>: View {
     } action: { _, more in
       hasMoreBelow = more
     }
-    .mask {
-      VStack(spacing: 0) {
-        Rectangle()
-        LinearGradient(
-          colors: [.black, .black.opacity(hasMoreBelow ? 0 : 1)],
-          startPoint: .top,
-          endPoint: .bottom
-        )
+    .overlay(alignment: .bottom) {
+      LinearGradient(colors: [ADEKit.surface.opacity(0), ADEKit.surface], startPoint: .top, endPoint: .bottom)
         .frame(height: 36)
-      }
+        .opacity(hasMoreBelow ? 1 : 0)
+        .allowsHitTesting(false)
     }
   }
 }
@@ -129,6 +138,9 @@ struct DuoHomeWidgetEmptyState: View {
 /// The Duo's page grammar for a screen with two parts: side by side held
 /// landscape, stacked held portrait. A fold makes each part exactly one page;
 /// flat, the parts split the screen evenly with a hairline seam.
+///
+/// One layout for both, not two stacks: a fold or a turn moves the parts and
+/// keeps their scroll, what they have open and what is typed in them.
 struct DuoTwoPages<First: View, Second: View>: View {
   enum Arrangement {
     /// Side by side when wider than tall, stacked otherwise.
@@ -143,7 +155,7 @@ struct DuoTwoPages<First: View, Second: View>: View {
   /// (or an iPad) is the same two columns, just narrower.
   var sideBySideWhenUpright = false
   /// In laptop mode the keyboard can cover the lower page. Give that page
-  /// the available height without rebuilding its navigation stack.
+  /// the available height; the first part waits out of view.
   var collapseTop = false
   @ViewBuilder var first: () -> First
   @ViewBuilder var second: () -> Second
@@ -156,28 +168,80 @@ struct DuoTwoPages<First: View, Second: View>: View {
       case .stacked: false
       case .none: !collapseTop && (landscape || sideBySideWhenUpright)
       }
-      if sideBySide {
-        let lead = fold.frame.map { max(0, min($0.minX, size.width)) } ?? floor(size.width * flatShare)
-        HStack(spacing: 0) {
-          first().frame(width: lead)
-          DuoSeam(axis: .vertical, foldRect: fold.frame)
-            .ignoresSafeArea(.container, edges: .vertical)
-          second().frame(maxWidth: .infinity)
+      let length = sideBySide ? size.width : size.height
+      let edge = sideBySide ? fold.frame?.minX : fold.frame?.minY
+      let firstHidden = collapseTop && !sideBySide
+      DuoPanesLayout(
+        sideBySide: sideBySide,
+        firstLength: edge.map { max(0, min($0, length)) } ?? floor(length * flatShare),
+        firstHidden: firstHidden
+      ) {
+        ZStack { first() }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .opacity(firstHidden ? 0 : 1)
+          .allowsHitTesting(!firstHidden)
+          .accessibilityHidden(firstHidden)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .first)
+        if !firstHidden {
+          DuoPaneSeam(sideBySide: sideBySide, foldRect: fold.frame)
+            .layoutValue(key: DuoPanesLayout.Slot.self, value: .seam)
         }
-      } else {
-        let top = fold.frame.map { max(0, min($0.minY, size.height)) } ?? floor(size.height * flatShare)
-        VStack(spacing: 0) {
-          first()
-            .frame(height: collapseTop ? 0 : top)
-            .opacity(collapseTop ? 0 : 1)
-            .allowsHitTesting(!collapseTop)
-            .accessibilityHidden(collapseTop)
-          if !collapseTop {
-            DuoSeam(axis: .horizontal, foldRect: fold.frame)
-              .ignoresSafeArea(.container, edges: .horizontal)
-          }
-          second().frame(maxHeight: .infinity)
-        }
+        ZStack { second() }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .layoutValue(key: DuoPanesLayout.Slot.self, value: .second)
+      }
+    }
+  }
+}
+
+/// Two parts beside each other, or one above the other, with a seam between
+/// them. A layout, not two stacks, so neither part is built again when the
+/// display changes shape. On a phone (`isWide` false) each part fills the page.
+struct DuoPanesLayout: Layout {
+  struct Slot: LayoutValueKey {
+    enum Value { case first, seam, second }
+    static let defaultValue = Value.first
+  }
+
+  var isWide = true
+  let sideBySide: Bool
+  /// The first part's width beside the second, or its height above it.
+  let firstLength: CGFloat
+  /// Put away: it keeps its size (its rows and scroll with it), off to the side.
+  let firstHidden: Bool
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    proposal.replacingUnspecifiedDimensions()
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    var used: CGFloat = 0
+    func place(_ subview: LayoutSubview, at offset: CGFloat, length: CGFloat?) {
+      subview.place(
+        at: CGPoint(x: bounds.minX + (sideBySide ? offset : 0), y: bounds.minY + (sideBySide ? 0 : offset)),
+        proposal: ProposedViewSize(
+          width: sideBySide ? length : bounds.width,
+          height: sideBySide ? bounds.height : length
+        )
+      )
+    }
+    for subview in subviews {
+      guard isWide else {
+        subview.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+        continue
+      }
+      switch subview[Slot.self] {
+      case .first:
+        place(subview, at: firstHidden ? -firstLength : 0, length: firstLength)
+        if !firstHidden { used = firstLength }
+      case .seam:
+        let size = subview.sizeThatFits(ProposedViewSize(
+          width: sideBySide ? nil : bounds.width, height: sideBySide ? bounds.height : nil
+        ))
+        place(subview, at: used, length: nil)
+        used += sideBySide ? size.width : size.height
+      case .second:
+        place(subview, at: used, length: max(0, (sideBySide ? bounds.width : bounds.height) - used))
       }
     }
   }
@@ -246,7 +310,10 @@ enum DuoWidgetRowMetrics {
 /// red triangle is a failure); the row speaks the word. Taps open the chat.
 struct DuoWidgetChatRow: View {
   let item: DuoNeedsYouItem
+  /// Its computer does not answer (`hubAgentRowComputers`).
+  var computer: WorkRowComputer?
   let action: () -> Void
+  var onTouchDown: () -> Void = {}
 
   private var context: String {
     let project = item.project.displayName
@@ -282,17 +349,19 @@ struct DuoWidgetChatRow: View {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
             .lineLimit(1)
+          if let note = computer?.note { WorkComputerNoteText(note: note) }
         }
       }
       .padding(.leading, 16)
       .padding(.trailing, 16)
       .padding(.vertical, 9)
       .frame(minHeight: 44)
+      .opacity(computer?.rowOpacity ?? 1)
       .contentShape(Rectangle())
     }
-    .buttonStyle(DuoWidgetRowButtonStyle())
+    .buttonStyle(DuoWidgetRowButtonStyle(onTouchDown: onTouchDown))
     .accessibilityLabel("\(item.row.title), \(item.stateLabel ?? item.boardState.accessibilityLabel), \(context)")
-    .accessibilityHint("Opens the chat.")
+    .accessibilityHint(computer?.hint ?? "Opens the chat.")
   }
 }
 
@@ -353,8 +422,13 @@ struct DuoWidgetMachineRow: View {
 
 /// A widget row's pressed state: the row's own band, briefly tinted.
 private struct DuoWidgetRowButtonStyle: ButtonStyle {
+  var onTouchDown: () -> Void = {}
+
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .background(Color.primary.opacity(configuration.isPressed ? 0.06 : 0))
+      .onChange(of: configuration.isPressed) { _, pressed in
+        if pressed { onTouchDown() }
+      }
   }
 }

@@ -46,6 +46,8 @@ export const Z_LAYERS = {
   sheet: 120,
   /** The command palette's backdrop; it shares the sheets' level. */
   commandPalette: 120,
+  commandPalettePanel: 125,
+  commandPaletteMenu: 126,
   /**
    * The Quick slots HUD. Above the sheets and the palette so the nine cells are
    * readable over Work chrome, below every dialog: a confirm raised by a slot

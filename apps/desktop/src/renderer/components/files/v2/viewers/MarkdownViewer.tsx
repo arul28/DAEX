@@ -1,17 +1,18 @@
-import React, { Suspense, lazy, useState } from "react";
+import React, { useState } from "react";
 import { Code, Eye } from "@phosphor-icons/react";
 import { COLORS } from "../../../lanes/laneDesignTokens";
-import { CodeViewer } from "./CodeViewer";
+import { SourceCodeViewer } from "./CodeViewer";
 import type { ViewerProps } from "./types";
 import { ViewerModeToggleButton } from "./ViewerModeToggle";
 import { readViewerMode, rememberViewerMode } from "./viewerModeMemory";
+import { retryableLazy } from "../../../../lib/retryableLoad";
 
 // Document-grade markdown renderer (react-markdown + remark-gfm
 // + rehype-raw/sanitize, styled headings/tables/code, shiki, mermaid). Lazy-loaded
-// so its mermaid dependency stays out of the main bundle.
-const RichMarkdown = lazy(() =>
-  import("./RichMarkdown").then((m) => ({ default: m.RichMarkdown })),
-);
+// so its mermaid dependency stays out of the main bundle; a failed load is
+// tried again by the viewer boundary's "Try again".
+const RENDERING = <div className="px-6 py-4 text-xs" style={{ color: COLORS.textDim }}>Rendering markdown…</div>;
+const RichMarkdown = retryableLazy(() => import("./RichMarkdown").then((m) => m.RichMarkdown), RENDERING);
 
 type Mode = "preview" | "source";
 
@@ -40,20 +41,18 @@ export function MarkdownViewer(props: ViewerProps) {
       </div>
       <div className="min-h-0 min-w-0 flex-1 overflow-auto">
         {mode === "source" ? (
-          <CodeViewer {...props} />
+          <SourceCodeViewer {...props} />
         ) : (
-          <Suspense fallback={<div className="px-6 py-4 text-xs" style={{ color: COLORS.textDim }}>Rendering markdown…</div>}>
-            {/* break-words so long inline code / URLs wrap to the pane instead of clipping */}
-            <div className="min-w-0 break-words [&_pre]:overflow-x-auto" style={{ maxWidth: "100%" }}>
-              <RichMarkdown
-                source={previewText}
-                className="px-6 py-4"
-                workspaceId={props.workspaceId}
-                filePath={tab.path}
-                files={props.files}
-              />
-            </div>
-          </Suspense>
+          // break-words so long inline code / URLs wrap to the pane instead of clipping
+          <div className="min-w-0 break-words [&_pre]:overflow-x-auto" style={{ maxWidth: "100%" }}>
+            <RichMarkdown
+              source={previewText}
+              className="px-6 py-4"
+              workspaceId={props.workspaceId}
+              filePath={tab.path}
+              files={props.files}
+            />
+          </div>
         )}
       </div>
     </div>

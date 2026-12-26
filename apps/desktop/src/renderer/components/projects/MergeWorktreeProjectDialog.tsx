@@ -295,8 +295,9 @@ export function MergeWorktreeProjectDialog({
                       padding: "8px 10px",
                     }}
                   >
-                    Couldn't resolve the owning project for this worktree — it may
-                    have moved or been removed. Open the folder directly instead.
+                    Couldn't resolve the owning project for this worktree. It may
+                    have moved, been removed, or be on a drive that is not plugged
+                    in. Open the folder directly instead.
                   </div>
                 ) : null}
 

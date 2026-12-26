@@ -65,7 +65,8 @@
     "validate:win:release": "node ./scripts/validate-win-artifacts.mjs --mode=release",
     "validate:win:release:signed": "node ./scripts/validate-win-artifacts.mjs --mode=release --require-signed",
     "release:mac:local": "node ./scripts/release-mac-local.mjs",
-    "typecheck": "node ../../scripts/run-node-sized.mjs ./node_modules/typescript/bin/tsc -p tsconfig.json --noEmit",
+    "types:phosphor": "node ./scripts/phosphor-types.mjs",
+    "typecheck": "node ./scripts/phosphor-types.mjs --check && node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:unit": "vitest run",
     "test:integration": "vitest run .integration.test --passWithNoTests",
@@ -98,19 +99,20 @@
   },
   "//dependencies": "Only packages the PACKAGED runtime resolves from node_modules belong here: electron-builder ships every production dependency into app.asar. main/preload are bundled by tsup (dependencies stay external, so a bare require() in dist/main or dist/preload means the package must ship), the packaged ade-cli resolves its own externals through NODE_PATH into app.asar[.unpacked]/node_modules (see src/main/services/runtime/packagedNodePath.ts), and a few binaries are located by path. Everything the renderer uses is inlined into dist/renderer by Vite and belongs in devDependencies.",
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.346",
-    "@cursor/sdk": "1.6.0",
+    "@anthropic-ai/claude-agent-sdk": "0.3.358",
+    "@cursor/sdk": "1.7.0",
     "@factory/droid-sdk": "0.11.0",
-    "@microsoft/copilot-sdk": "2.0.12",
+    "@microsoft/copilot-sdk": "2.0.16",
     "@modelcontextprotocol/sdk": "^1.29.0",
-    "@openai/codex": "0.177.4",
-    "@opencode/cli": "2.5.1",
+    "@openai/codex": "0.180.0",
+    "@opencode/cli": "2.6.7",
     "@xterm/addon-serialize": "^0.14.0",
     "@xterm/headless": "^6.0.0",
     "bonjour-service": "^1.4.4",
     "chokidar": "^4.0.3",
     "electron-updater": "^6.8.11",
     "graceful-fs": "^4.2.12",
+    "koffi": "3.3.8",
     "mp4-muxer": "^5.2.2",
     "node-cron": "^3.0.3",
     "node-pty": "^1.1.0",
@@ -127,8 +129,7 @@
     "@electron/rebuild": "^4.0.1",
     "@floating-ui/react": "^0.27.20",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
-    "@fontsource-variable/space-grotesk": "^5.3.1",
-    "@google/genai": "3.11.1",
+    "@google/genai": "3.12.0",
     "@gravity-ai/ui": "0.7.8",
     "@linear/sdk": "^104.2.0",
     "@lobehub/emojilib": "^1.0.0",
@@ -136,22 +137,20 @@
     "@lobehub/icons": "^5.2.0",
     "@lobehub/icons-static-svg": "^1.107.0",
     "@lobehub/ui": "^5.6.3",
-    "@muse-code/sdk": "1.4.28",
-    "@opencode/client": "2.5.1",
+    "@muse-code/sdk": "1.5.5",
+    "@opencode/client": "2.6.7",
     "@phosphor-icons/react": "^2.1.10",
     "@pierre/diffs": "^1.7.3",
     "@radix-ui/react-context-menu": "^2.4.4",
     "@radix-ui/react-dialog": "^1.3.4",
     "@radix-ui/react-dropdown-menu": "^2.2.4",
     "@radix-ui/react-popover": "^1.3.4",
-    "@radix-ui/react-tabs": "^1.2.4",
     "@sentry/electron": "8.5.0",
     "@sentry/react": "11.25.0",
     "@tailwindcss/postcss": "^4.3.5",
     "@tanstack/react-virtual": "^3.14.33",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
-    "@testing-library/user-event": "^14.6.14",
     "@types/bonjour": "^3.5.13",
     "@types/node": "^24.19.2",
     "@types/node-cron": "^3.0.11",
@@ -173,16 +172,12 @@
     "antd": "^6.7.3",
     "autoprefixer": "^10.7.1",
     "babel-plugin-react-compiler": "^1.0.0",
-    "border-beam": "^1.4.1",
     "clsx": "^2.1.1",
-    "concurrently": "^9.1.0",
-    "cross-env": "^7.0.3",
     "electron": "^44.10.1",
     "electron-builder": "^26.18.0",
     "eslint": "^8.57.1",
     "eslint-plugin-react-hooks": "^7.1.1",
     "fflate": "^0.8.4",
-    "framer-motion": "^12.34.2",
     "geist": "^1.9.2",
     "jpeg-js": "^0.4.4",
     "jsdom": "^22.1.0",
@@ -191,6 +186,8 @@
     "mermaid": "^11.15.0",
     "monaco-editor": "^0.55.1",
     "motion": "^12.34.2",
+    "open-bot-avatar": "^0.5.2",
+    "oxlint": "1.99.0",
     "papaparse": "^5.7.1",
     "pdfjs-dist": "^4.10.38",
     "pngjs": "^7.0.0",
@@ -215,10 +212,10 @@
     "three": "^0.187.0",
     "tsup": "^8.3.5",
     "typescript": "^5.7.3",
+    "typescript-native": "npm:typescript@7.1.2",
     "unified": "^11.0.5",
     "vite": "^8.0.3",
     "vitest": "^0.34.6",
-    "wait-on": "^7.2.0",
     "zustand": "^5.1.0"
   },
   "build": {
@@ -466,6 +463,7 @@
       "publishAutoUpdate": true
     },
     "npmRebuild": false,
+    "allowMissingDependencies": false,
     "win": {
       "target": [
         {
@@ -478,6 +476,10 @@
       "icon": "build/icon.ico",
       "artifactName": "DAEX-${version}-win-${arch}.${ext}",
       "extraResources": [
+        {
+          "from": "scripts/windows-cli-launcher-install.ps1",
+          "to": "ade-cli/windows-cli-launcher-install.ps1"
+        },
         {
           "from": "scripts/windows-install-setup.ps1",
           "to": "ade-cli/windows-install-setup.ps1"
@@ -534,7 +536,7 @@
       "extendInfo": {
         "LSHasLocalizedDisplayName": true,
         "NSAppSleepDisabled": true,
-        "NSAppleEventsUsageDescription": "DAEX launches agent terminals that can use local app automation through Codex Computer Use.",
+        "NSAppleEventsUsageDescription": "DAEX controls the apps you connect, such as Spotify, Music and Messages, and lets your agents use Mac apps when you ask them to.",
         "NSMicrophoneUsageDescription": "DAEX uses your microphone for on-device voice-to-text dictation, and — when you start a voice conversation in a chat — to send your speech to OpenAI.",
         "NSCameraUsageDescription": "DAEX's built-in browser shows a site's camera prompt; if you allow camera auto-approval in Settings, a site an agent opens can use the camera.",
         "NSScreenCaptureUsageDescription": "DAEX captures the window in front when you press both Command keys, so you can ask the CTO about what you are looking at.",
@@ -588,8 +590,7 @@
           "to": "native/ade-music-host",
           "filter": [
             "ade-music-host",
-            "page/**/*",
-            "page-spotify/**/*"
+            "page/**/*"
           ]
         },
         {

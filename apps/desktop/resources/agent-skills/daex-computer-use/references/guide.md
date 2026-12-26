@@ -14,5 +14,5 @@ DAEX was called ADE (`ade …` still works; always invoke `"$DAEX_CLI_PATH"`, or
 | Windows Desktop (private vs shared seats, user prompts, Notepad/browsers, proof) | `references/windows-desktop.md` |
 | Linux Desktop (private X display, packages, browsers, Electron, stalled apps) | `references/linux-desktop.md` |
 | Live Screen control on the person's computer (Scouts only: `daex screen-control` / `copilot`) | `references/copilot.md` |
-| Driving devices on other machines (`daex devices`, `--machine`, remote sync & limits) | `references/other-machines.md` |
+| Driving devices on other machines (`daex devices`, `--machine`, remote sync & limits), read-only desktop capabilities (`daex machines list --capabilities`, `daex devices --kind screen`) | `references/other-machines.md` |
 | Proof staging per surface, demo videos, `daex proof step`, `--plain` | `references/proof-staging-and-demos.md` |

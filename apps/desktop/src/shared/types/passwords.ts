@@ -159,8 +159,8 @@ export type PasswordSecretCopies = {
 };
 
 /**
- * A project on this computer a secret can be for, by the key its secrets are
- * saved under. `aliases`: the other keys its secrets are read from (its
+ * A project a secret can be for, by the key its secrets are saved under.
+ * `rootPath` is empty for one with no folder on this computer. `aliases`: the other keys its secrets are read from (its
  * repository's earlier addresses, from the account's project list).
  */
 export type PasswordsProject = { scope: string; name: string; rootPath: string; aliases?: string[] };
@@ -209,9 +209,9 @@ export const SECRET_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
 export const SECRET_NAME_RULE = "A secret's name is letters, digits, _, . or -, starting with a letter or _ (like STRIPE_API_KEY).";
 
 /**
- * The secrets that say which account server this computer signs in to (a
- * development Clerk project, a private account directory). They are read
- * before anyone is signed in, so they are always this-computer-only.
+ * Names that always stay on this computer. DAEX's own sign-in takes them from
+ * this computer's environment only, never from a saved secret; here they are
+ * secrets like any other, for the project's own programs.
  */
 export const SIGN_IN_CONFIG_SECRET_NAMES: ReadonlySet<string> = new Set([
   "CLERK_ISSUER",

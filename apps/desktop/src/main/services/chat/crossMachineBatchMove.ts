@@ -54,6 +54,7 @@ import type {
   CrossMachineSourceInspection,
 } from "./crossMachineHandoffOrchestrator";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export type CrossMachineBatchChat = {
   sessionId: string;
@@ -213,10 +214,6 @@ type BatchItemPatch = {
   warning?: string | null;
 };
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 const laneItemId = (laneId: string): string => `lane:${laneId}`;
 const chatItemId = (sessionId: string): string => `chat:${sessionId}`;
 
@@ -349,7 +346,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
       batchId,
       itemId,
       operation,
-      error: errorText(error),
+      error: errorMessage(error),
     });
   };
 
@@ -745,7 +742,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
       warnBatchItemFailure(batchId, item.id, "lane_import_transport", error);
       updateBatchItem(batchId, item.id, {
         state: moves.isLostAnswer(transport, error) ? "unknown" : "failed",
-        error: errorText(error),
+        error: errorMessage(error),
       });
       return;
     }
@@ -759,7 +756,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
       warnBatchItemFailure(batchId, item.id, "lane_import_response", error);
       updateBatchItem(batchId, item.id, {
         state: "unknown",
-        error: `${batch.machineName} answered without readable lane import details (${errorText(error)}). Retry the batch to check again.`,
+        error: `${batch.machineName} answered without readable lane import details (${errorMessage(error)}). Retry the batch to check again.`,
       });
       return;
     }
@@ -815,7 +812,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
       await startChatItemMove(batchId, item, batch);
     } catch (error) {
       warnBatchItemFailure(batchId, item.id, "chat_move_start", error);
-      updateBatchItem(batchId, item.id, { state: "failed", error: errorText(error) });
+      updateBatchItem(batchId, item.id, { state: "failed", error: errorMessage(error) });
     }
   };
 
@@ -888,7 +885,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
           await deps.interruptBatchChat(item.sourceSessionId);
         } catch (error) {
           warnBatchItemFailure(batchId, item.id, "chat_interrupt", error);
-          updateBatchItem(batchId, item.id, { state: "failed", error: errorText(error) });
+          updateBatchItem(batchId, item.id, { state: "failed", error: errorMessage(error) });
         }
       }
     }
@@ -911,7 +908,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         await importLaneItem(batchId, item, batch);
       } catch (error) {
         warnBatchItemFailure(batchId, item.id, "lane_import_prepare", error);
-        updateBatchItem(batchId, item.id, { state: "failed", error: errorText(error) });
+        updateBatchItem(batchId, item.id, { state: "failed", error: errorMessage(error) });
       }
     }
     const latest = deps.readBatch(batchId);
@@ -1010,7 +1007,7 @@ export function createCrossMachineBatchMoves({ batch: deps, moves }: {
         await moves.retry(item.sourceSessionId);
       } catch (error) {
         warnBatchItemFailure(batchId, item.id, "chat_move_retry", error);
-        updateBatchItem(batchId, item.id, { state: move.state, error: errorText(error) });
+        updateBatchItem(batchId, item.id, { state: move.state, error: errorMessage(error) });
       }
     }
     const next = deps.readBatch(batchId) ?? batch;

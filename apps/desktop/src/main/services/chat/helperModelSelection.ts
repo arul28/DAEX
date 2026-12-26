@@ -110,9 +110,11 @@ const hasTokens = (...wanted: string[]): LighterTierMatcher => ({ tokens }) => w
  */
 const LIGHTER_TIER_MATCHERS: Partial<Record<ModelProviderGroup, LighterTierMatcher[]>> = {
   devin: [({ id }) => id === "swe-2-flash-medium"],
-  // Gemini 4 orders lightest→heaviest as Hydrogen → Carbon → Neon; keep legacy
-  // Flash Lite / Flash behind them, then Haiku / Sonnet.
+  // Gemini orders lightest→heaviest as Helium → Hydrogen → Carbon → Neon
+  // (Helium has Hydrogen's API price and spends fewer output tokens); keep
+  // legacy Flash Lite / Flash behind them, then Haiku / Sonnet.
   antigravity: [
+    hasTokens("helium"),
     hasTokens("hydrogen"),
     hasTokens("flash", "lite"),
     hasTokens("carbon"),

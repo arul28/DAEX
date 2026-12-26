@@ -1,8 +1,8 @@
 import { Component, Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { X } from "@phosphor-icons/react";
+import { ThumbsDown, ThumbsUp, X } from "@phosphor-icons/react";
 import type { GravityAdData } from "@gravity-ai/ui";
 import type * as GravityUi from "@gravity-ai/ui";
-import { isGravityUrl, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
+import { isGravityUrl, type CloudSponsoredFeedback, type CloudSponsoredGravityAd } from "../../../../shared/adeCloud";
 import { captureError } from "../../../../shared/sentry/capture";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModal";
@@ -12,7 +12,7 @@ import { SponsoredWhyButton, type SponsoredWhyContext } from "./SponsoredWhyModa
  * Gravity recommends: the design comes from Gravity's server
  * (`renderer_spec`), and the renderer sends the view link and its
  * measured/viewable beacons itself. ADE keeps what is ADE's: where the card
- * sits, the hide button, ADE's colors, and opening links in the browser
+ * sits, the hide button, the thumbs up and down, ADE's colors, and opening links in the browser
  * (Gravity's own links only). Loaded once a chat that can show a card opens
  * (`preloadGravityRenderer`), or when a card shows, so the renderer never
  * weighs on start-up and the first card doesn't wait for it.
@@ -45,9 +45,11 @@ type Props = {
   brand: string;
   onHide: () => void;
   whyContext?: SponsoredWhyContext;
+  /** The card as a hide names it: with it, the thumbs up and down show (on hover, or always without a pointer that hovers). */
+  feedback?: SponsoredFeedbackTarget;
 };
 
-export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext }: Props) {
+export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext, feedback }: Props) {
   const ref = useRef<HTMLElement | null>(null);
   const theme = useGravityTheme(ref);
   const viewedBefore = useMemo(() => Boolean(ad.impUrl && viewedImpressions.has(ad.impUrl)), [ad.impUrl]);
@@ -61,7 +63,7 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext }: P
   // windows: a click (or a middle click) on the card opens Gravity's tracked link in the browser.
   const onClickCapture = (event: React.MouseEvent<HTMLElement>) => {
     const target = event.target as Element;
-    if (event.button > 1 || target.closest(".ade-sponsored-gravity-hide, .ade-sponsored-gravity-why")) return;
+    if (event.button > 1 || target.closest(".ade-sponsored-gravity-corner")) return;
     event.preventDefault();
     event.stopPropagation();
     const href = target.closest("a[href]")?.getAttribute("href");
@@ -82,11 +84,59 @@ export function SponsoredGravityCard({ ad, place, brand, onHide, whyContext }: P
           <GravityAdOnce ad={data} place={place} impUrl={viewedBefore ? undefined : ad.impUrl} />
         </Suspense>
       </GravityAdBoundary>
-      {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
-      <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
-        <X size={10} weight="bold" />
-      </button>
+      <div className="ade-sponsored-gravity-corner">
+        {/* Keyed by its card: a docked card replaced in place starts with no reaction of the last one. */}
+        {feedback ? <SponsoredFeedbackButtons key={`${feedback.chatId}\0${feedback.turnId}`} target={feedback} onHide={onHide} /> : null}
+        {whyContext ? <SponsoredWhyButton context={whyContext} className="ade-sponsored-gravity-why" /> : null}
+        <button type="button" className="ade-sponsored-gravity-hide" aria-label="Hide this sponsored card" title="Hide" onClick={onHide}>
+          <X size={10} weight="bold" />
+        </button>
+      </div>
     </section>
+  );
+}
+
+/** A kept card, as its hide names it: the chat it is kept under and the reply's turn (or the server's card key). */
+export type SponsoredFeedbackTarget = { chatId: string; turnId: string };
+
+/** The reaction given to each card in this window, so a card that remounts keeps it (one per card). */
+const reactions = new Map<string, CloudSponsoredFeedback>();
+const REACTIONS_LIMIT = 500;
+
+/**
+ * Thumbs up and down, one tap, one per card. A thumbs down hides the card at
+ * once (as the hide does, and counts as one); a thumbs up stays as a quiet
+ * filled thumb. The account server reads the card from what it kept and
+ * forwards the reaction to Gravity; a failure is never the person's.
+ */
+function SponsoredFeedbackButtons({ target, onHide }: { target: SponsoredFeedbackTarget; onHide: () => void }) {
+  const key = `${target.chatId}\0${target.turnId}`;
+  const [given, setGiven] = useState(() => reactions.get(key) ?? null);
+  const react = (sentiment: CloudSponsoredFeedback) => {
+    if (reactions.has(key)) return;
+    reactions.set(key, sentiment);
+    if (reactions.size > REACTIONS_LIMIT) reactions.delete(reactions.keys().next().value as string);
+    setGiven(sentiment);
+    void window.ade?.cloud?.sponsoredFeedback?.({ ...target, sentiment }).catch(() => undefined);
+    if (sentiment === "thumbs_down") onHide();
+  };
+  if (given === "thumbs_up") {
+    return (
+      <span className="ade-sponsored-gravity-badge ade-sponsored-gravity-liked" role="img" aria-label="You liked this ad" title="Thanks">
+        <ThumbsUp size={10} weight="fill" />
+      </span>
+    );
+  }
+  if (given) return null;
+  return (
+    <>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Good ad" title="Good ad" onClick={() => react("thumbs_up")}>
+        <ThumbsUp size={10} weight="bold" />
+      </button>
+      <button type="button" className="ade-sponsored-gravity-badge ade-sponsored-gravity-react" aria-label="Not for me: hide this ad" title="Not for me" onClick={() => react("thumbs_down")}>
+        <ThumbsDown size={10} weight="bold" />
+      </button>
+    </>
   );
 }
 

@@ -142,6 +142,12 @@ export type IosSimulatorStatus = {
 export type IosSimulatorStatusArgs = {
   laneId?: string | null;
   chatSessionId?: string | null;
+  /**
+   * For what shows with a chat (cards, pills, the tool's place in a menu): a
+   * lane that uses no simulator is answered with no `simctl` run, and with no
+   * `activeDevice`. An older brain ignores it and answers in full.
+   */
+  known?: boolean | null;
 };
 
 /**
@@ -503,6 +509,12 @@ export type IosSimulatorLaunchArgs = {
    */
   openDrawer?: boolean | null;
   /**
+   * After a successful start, post a "Watch on this iPhone" card in the
+   * calling chat: DAEX Mobile opens the chat's live simulator from it (the
+   * plan's "Stream to DAEX Mobile" pick).
+   */
+  watchOnPhone?: boolean | null;
+  /**
    * With `appBundlePath`: skip `simctl install` when the device already has
    * this exact build (same bundle id, version and build number). Expo Go uses
    * it so a warm preview starts in seconds.
@@ -588,6 +600,12 @@ export type AppleExpoPreviewArgs = {
    * this computer and nothing is reachable from the internet.
    */
   physicalPreview?: boolean | null;
+  /**
+   * After a successful start, post a "Watch on this iPhone" card in the
+   * calling chat: DAEX Mobile opens the chat's live simulator from it (the
+   * plan's "Stream to DAEX Mobile" pick).
+   */
+  watchOnPhone?: boolean | null;
   agentCaller?: boolean | null;
 };
 
@@ -786,6 +804,7 @@ export type AppleReleasePreflightCheck = {
     | "appRecord"
     | "version"
     | "developmentTeam"
+    | "signingKeychain"
     | "infoPlist"
     | "appIcon"
     | "exportCompliance";
@@ -898,6 +917,11 @@ export type IosSimulatorStreamStatus = {
   /** Where a viewer connects, and with what token. Minted by `startStream`. */
   transport?: IosSimulatorStreamTransport | null;
   /**
+   * The web client only: names this viewer to `controlGrant`, when its stream
+   * socket can carry live input. The name alone allows nothing.
+   */
+  liveViewerId?: string | null;
+  /**
    * The screen in points, the plane `tap`, `drag` and `swipe` take: the
    * transport's numbers, lifted to the top for `stream-status`. Null while
    * no stream runs.
@@ -906,6 +930,12 @@ export type IosSimulatorStreamStatus = {
   pointHeight?: number | null;
   /** Measured by the helper's encoder. */
   bitrateKbps?: number | null;
+  /**
+   * The encoder this start used. `remote` is the isolated one for phones and
+   * web tabs; absent or `local` is the shared one, also when a caller asked for
+   * `remote` and the helper has no profiles. The caller stops the one it got.
+   */
+  profile?: "local" | "remote" | null;
 };
 
 /**
@@ -1079,6 +1109,16 @@ export type IosSimulatorStartStreamArgs = {
   /** Caps the encoder's bitrate. Defaults to the `apple.remoteBitrateKbpsCap` setting. */
   bitrateKbps?: number | null;
   /**
+   * Stream encoder profile (`local` for on-Mac viewers, `remote` for phones/web).
+   * When the helper supports isolated profiles, remote bitrate/scaling/HEVC
+   * adjustments never disturb local desktop viewers.
+   */
+  profile?: "local" | "remote" | null;
+  /** Preferred hardware video codec for this stream profile (`hevc` falls back to `h264`). */
+  preferredCodec?: "h264" | "hevc" | null;
+  /** Optional cap on the encoded frame's long edge in pixels (e.g. 1600 for remote phones). */
+  maxLongEdge?: number | null;
+  /**
    * Set by the desktop preload when a renderer on this machine is the caller.
    *
    * The relay consults it before stopping a capture for its last remote viewer:
@@ -1167,6 +1207,16 @@ export type IosSimulatorDragArgs = {
   source?: AppleInputSource;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
+};
+
+/** One phase of a finger that is down now, in device points on the raw frame. */
+export type IosSimulatorTouchArgs = {
+  laneId?: string | null;
+  chatSessionId?: string | null;
+  deviceUdid?: string | null;
+  phase: "begin" | "move" | "end";
+  x: number;
+  y: number;
 };
 
 /**
@@ -1301,6 +1351,14 @@ export type IosWebDiagnostics = {
   errorText?: string | null;
 };
 
+export type IosSnapshotAppHealth = {
+  bundleId: string | null;
+  state: "running" | "stopped" | "unknown";
+  pid: number | null;
+  frontmostBundleId: string | null;
+  hint: string;
+};
+
 export type IosScreenSnapshot = {
   deviceUdid: string;
   capturedAt: string;
@@ -1312,6 +1370,8 @@ export type IosScreenSnapshot = {
   inspectorSnapshot: IosInspectorSnapshot | null;
   truncated?: boolean;
   webDiagnostics?: IosWebDiagnostics | null;
+  /** Process-health diagnostic & recovery hint populated when a snapshot returns 0 elements. */
+  appHealth?: IosSnapshotAppHealth | null;
   /** Monotonic content frame sequence from IOSurface, when available. */
   frameSeq?: number;
   /** Status-bar-masked frame hash from IOSurface, when available. */
@@ -1473,6 +1533,12 @@ export type AppleSetPostureArgs = {
    * the stream's posture notes say where each one landed.
    */
   follow?: boolean | null;
+  /**
+   * Optional physical orientation to apply atomically alongside the fold,
+   * avoiding a separate multi-second `rotate` poll when a phone mirrors both
+   * hinge and rotation at once.
+   */
+  orientation?: AppleDeviceOrientation | null;
 };
 
 /**
@@ -1495,6 +1561,8 @@ export type AppleSetPostureResult = {
    * when the fold did not wait (`follow`).
    */
   settled?: boolean;
+  /** True when an atomic `orientation` passed alongside the fold was applied in the same helper turn. */
+  orientationApplied?: boolean;
 };
 
 /**
@@ -2029,6 +2097,8 @@ export type IosSimulatorFindElementArgs = IosSimulatorDeviceArgs & {
 export type IosSimulatorTapElementArgs = IosSimulatorFindElementArgs & {
   /** Hold the finger down this long: a long press on the element (context menus). */
   holdMs?: number | null;
+  /** Number of rapid taps in one helper gesture (1–3; use 2 for double-tap). */
+  count?: number | null;
   /** `--no-record`: this input never STARTS an automatic recording (one already running still shows it). */
   noRecord?: boolean | null;
 };
@@ -2212,7 +2282,10 @@ export type AppleLaneDeviceFamily = "iphone" | "ipad" | "watch";
 export type AppleInstalledSimulator = {
   udid: string;
   name: string;
+  /** Display name (`iOS 27.1`); two installed runtimes can share it. */
   runtime: string;
+  /** The exact CoreSimulator runtime key (`com.apple.CoreSimulator.SimRuntime.iOS-27-1`), when known. */
+  runtimeIdentifier?: string | null;
   state: string;
   isAvailable: boolean;
   family: AppleLaneDeviceFamily;
@@ -2293,8 +2366,10 @@ export const APPLE_DEVICE_IS_EXTRA_CODE = "APPLE_DEVICE_IS_EXTRA";
  *
  * Nothing is copied. `runtime` and `deviceType` choose what the device runs;
  * `from` is a short way to say "the same model and runtime as this installed
- * simulator". Defaults: the newest installed iOS runtime, and the device type
- * this project used last, else the newest iPhone that runtime supports.
+ * simulator". Defaults: the model chosen for this project (Settings or the
+ * plan card), else the device type it used last, on the newest installed iOS
+ * runtime that runs it; else the newest iOS runtime and the newest iPhone it
+ * supports. See `pickAppleDeviceSpec`.
  */
 export type AppleDeviceCreateArgs = {
   laneId?: string | null;
@@ -2682,6 +2757,8 @@ export type AppleRunTestsResult = {
   reason?: string | null;
   /** One entry per failing test (XCTest and Swift Testing), in log order. Absent from an older brain. */
   failures?: AppleTestFailure[];
+  /** Last started test case that had no matching completion line (useful when a run stalls or times out). */
+  lastActiveTest?: string | null;
   durationMs: number;
   /** Folders whose `project.yml` XcodeGen turned into the Xcode project (or refreshed it) before this build. */
   generatedXcodeProjects?: string[];
@@ -2832,6 +2909,8 @@ export type AppleDeviceListArgs = {
   laneId?: string | null;
   chatSessionId?: string | null;
   installed?: boolean | null;
+  /** The caller wants this lane's device only: `installed` stays empty for a lane that uses none (`IosSimulatorStatusArgs.known`). */
+  known?: boolean | null;
   /**
    * Also measure what CoreSimulator's device store costs on disk.
    *
@@ -2943,6 +3022,8 @@ export type AppleDeviceListResult = {
   runtimes?: AppleInstalledRuntime[] | null;
   /** Where the Create control starts: the service's own default runtime and model. With `runtimes`. */
   defaultNewDevice?: AppleNewDeviceSpec | null;
+  /** The device type this project made its last lane device from (`apple:last-device-type`). With `runtimes`. */
+  lastDeviceType?: string | null;
   /**
    * Who each installed simulator belongs to, from lane rows and ADE's marker
    * files. Present with `disk`, because the storage view is what reads it.
@@ -3035,8 +3116,10 @@ export type AppleDeviceDetachArgs = {
  *
  * The lane's old device is kept installed: an ADE device becomes an extra in
  * the promoted one's place, and an attached simulator is detached back to the
- * user. Refused with `APPLE_LANE_DEVICE_BUSY` while the old device streams,
- * records, runs tests or a launch, or another holder has the lane's lease.
+ * user. It ends the old device's live view and the caller's own automatic
+ * recording itself. Refused with `APPLE_LANE_DEVICE_BUSY` while the old device
+ * runs tests, a launch or an install, makes a manual recording or another
+ * chat's recording, or another chat has the lane's lease.
  */
 export type AppleDevicePromoteArgs = {
   laneId?: string | null;
@@ -3195,7 +3278,7 @@ export type AppleDeviceStopResult = {
 /**
  * How `deviceStart` came by the lane's device: `created` (a new simulator ADE
  * made, or a copy of one), `attached` (an installed simulator ADE did not
- * make, named with `udid` or borrowed for a chat on another machine), or
+ * make, named with `udid`), or
  * `reused` (the lane had its device already).
  */
 export type AppleDeviceStartDeviceAction = "created" | "attached" | "reused";

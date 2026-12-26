@@ -1,25 +1,33 @@
-import { readBoundedBody, sha256Hex } from "../sinkUtils";
-import { scrubString } from "../sentryScrub";
+import { readBoundedBody } from "../sinkUtils";
+import { sha256Hex } from "../../../worker-common/src/crypto";
+import { scrubString } from "../../../worker-common/src/sentryScrub";
 import { unsettledPhoneMilli, unsettledPhoneMilliByUser } from "./credits";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import { captureCloudAction, captureCloudFreePlan, type CloudActionOrigin, type CloudWaitUntil } from "./analytics";
 import { CLOUD_WEB_BILLING_RETURN_PARAM, type CloudBillingReturnOutcome, type CloudCheckoutResult, type CloudFreeUnlockResult, type CloudPlanCleanupPick } from "./contract";
 import { freeModelsHoldOf, unlockFreePlanWithCard } from "./freePlanGithub";
 import { claimCardForFreeUnlock, isCloudBlocked, sendOwnerAlert } from "./blocks";
+import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { accountEmail, sendCloudEmail } from "./email";
 import { json } from "./http";
 import { cloudReturnPageHtml } from "./returnPage";
 import { checkPlanCleanupPick, planCleanupFor, planCleanupTargetOf, recordPlanCleanupPick, waitingPlanOf, warnPlanCleanupAhead } from "./planCleanup";
-import { CLOUD_PLANS, type CloudPaidPlanId } from "./plans";
+import { CLOUD_PLANS, PAID_PLAN_RANK, type CloudPaidPlanId } from "./plans";
 import { reportGravityConversion } from "./gravityAdvertiser";
+import { ownerLogStatement } from "./settings";
 import {
   accountRules,
   applyCloudPlanChange,
   boughtPlanIdOf,
+  compPlanOf,
   groupByUser,
   hasAccountTest,
+  hydrateUpstreamCredits,
+  isCompAccount,
   isPaidDowngrade,
   paidPlanOf,
+  stripePlanIdOf,
+  stripeRules,
   extraActive,
   extraOwedMilli,
   extraUsedMilli,
@@ -29,6 +37,7 @@ import {
   isProduction,
   logCloud,
   reportCloudFailure,
+  withBotLinks,
   type AccountRow,
   type CloudEnv,
   type CloudPlanChange,
@@ -235,6 +244,12 @@ async function expireOpenCheckouts(env: CloudEnv, customer: string): Promise<voi
   }
 }
 
+/** The account, for what Stripe is asked for it. A deleted one's sign-in token works for up to an hour more: refused before Stripe is asked anything. */
+async function loadLiveAccount(env: CloudEnv, userId: string, now: number): Promise<AccountRow> {
+  if (await deletionRecorded(env, userId)) throw new CloudBillingError("not_found", ACCOUNT_DELETED_MESSAGE, 404);
+  return loadAccount(env, userId, now);
+}
+
 /**
  * Checkout for a plan. A paid account asking for its other plan changes it in
  * place (`changePaidPlan`); a downgrade carries the person's pick (`cleanup`).
@@ -250,7 +265,7 @@ export async function createCheckoutUrl(
 ): Promise<CloudCheckoutResult> {
   const plan = requested ?? "plus";
   const { planPrice } = billingConfig(env, plan);
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   // The apps show the test plan (`ownerAccounts.ts`), so a change picked from
   // them could charge something other than what it says: none while a test runs.
   if (hasAccountTest(account)) {
@@ -259,6 +274,12 @@ export async function createCheckoutUrl(
   if (account.plan === "paid") {
     // A build that knows one paid plan names none: it only ever buys, never switches.
     if (!requested) throw new CloudBillingError("already_paid", "You already have a paid plan.", 409);
+    // A stacked `--force` gift on an active Stripe sub: upgrading above the gift works normally;
+    // selecting the gifted tier or lower would misrepresent a Stripe upgrade as a downgrade.
+    const activeComp = compPlanOf(account);
+    if (activeComp && PAID_PLAN_RANK[plan] <= PAID_PLAN_RANK[activeComp]) {
+      throw new CloudBillingError("already_paid", "Your current plan already includes this tier. Cancel your subscription in Manage billing if you'd like to switch.", 409);
+    }
     const current = paidPlanOf(account);
     const pending = account.paid_plan_next;
     if (current === plan && pending == null) throw new CloudBillingError("already_paid", "You're already on that plan.", 409);
@@ -369,7 +390,7 @@ const CARD_REFUSED_MESSAGE = "This card can't unlock free credits. Pick a plan, 
  */
 export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, ctx: { now: number; waitUntil?: CloudWaitUntil }): Promise<CloudFreeUnlockResult> {
   const waitUntil: CloudWaitUntil = ctx.waitUntil ?? ((promise) => { void promise; });
-  const account = await loadAccount(env, userId, ctx.now);
+  const account = await loadLiveAccount(env, userId, ctx.now);
   if (account.free_card_unlocked_at != null) return { url: null, unlocked: true };
   // `freeModelsHoldOf`: on a Free account with no card on file; a check still running clears on its own.
   const hold = freeModelsHoldOf(account);
@@ -391,7 +412,8 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
         captureCloudFreePlan(env, waitUntil, userId, "card_refused", null, ctx.now);
         throw new CloudBillingError("card_refused", claim === "taken" ? CARD_USED_MESSAGE : CARD_REFUSED_MESSAGE, 409);
       }
-      await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil });
+      // Nothing changed: another request unlocked it, or the account was deleted meanwhile, which this refuses.
+      if (!await unlockFreePlanWithCard(env, account, "card_on_file", { now: ctx.now, waitUntil })) await loadLiveAccount(env, userId, ctx.now);
       return { url: null, unlocked: true };
     }
     const customer = await ensureCustomer(env, account, ctx.now);
@@ -410,6 +432,7 @@ export async function createFreeUnlockUrl(env: CloudEnv, userId: string, back: B
       // Stripe 2026-09-30.endive replaced `payment_method_types` with `allowed_payment_method_types`.
       "allowed_payment_method_types[0]": "card",
       "payment_method_options[card][request_three_d_secure]": "any",
+      "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours.",
       success_url: back("card"),
       cancel_url: back("card_cancelled"),
     });
@@ -473,13 +496,21 @@ export async function freeUnlockSessionsOf(env: CloudEnv, customerId: string, us
  * the backstop both call it, so it may run again for one session: the unlock
  * and the card's claim are once-only in SQL, an account already unlocked
  * claims no second card, and a refused session is kept (`refusedUnlockKey`, a
- * row that alerts nobody) so the person hears it once.
+ * row that alerts nobody) so the person hears it once. Stripe sends an event
+ * again for days: nothing is claimed, written or sent for an account deleted
+ * by then, or with no row (its Checkout made one, `createFreeUnlockUrl`).
  * True when this call unlocked the account.
  */
 export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject, now: number, waitUntil: CloudWaitUntil): Promise<boolean> {
   const metadata = objectOf(session.metadata);
   const userId = textOf(session.client_reference_id) ?? textOf(metadata?.ade_user_id);
   if (!userId) return false;
+  const live = await env.DB.prepare(`select free_card_unlocked_at from cloud_accounts where user_id = ?1 and deleted_at is null
+    and not exists (select 1 from account_erasures where user_id = ?1)`).bind(userId).first<{ free_card_unlocked_at: number | null }>();
+  if (!live) {
+    logCloud("cloud.free_unlock_no_account", { status: textOf(session.status) });
+    return false;
+  }
   // Dated when the page opened, so a later look at the same page counts nothing more.
   const openedAt = typeof session.created === "number" ? session.created * 1000 : now;
   if (session.status !== "complete") {
@@ -492,13 +523,11 @@ export async function onFreeUnlockCompleted(env: CloudEnv, session: StripeObject
     reportCloudFailure("cloud.free_unlock_no_setup_intent", { userId });
     return false;
   }
+  if (live.free_card_unlocked_at != null) return false;
   const refusedKey = await refusedUnlockKey(textOf(session.id) ?? setupIntentId);
-  const known = await env.DB.prepare(`
-    select (select kind from cloud_owner_alerts where alert_key = ?) as refused, (select free_card_unlocked_at from cloud_accounts where user_id = ?) as unlocked_at
-  `).bind(refusedKey, userId).first<{ refused: string | null; unlocked_at: number | null }>();
-  if (known?.unlocked_at != null) return false;
-  if (known?.refused != null) {
-    if (known.refused !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, known.refused.endsWith(":taken"));
+  const refused = await env.DB.prepare("select kind from cloud_owner_alerts where alert_key = ?").bind(refusedKey).first<{ kind: string }>();
+  if (refused) {
+    if (refused.kind !== REFUSED_TOLD) await tellCardRefused(env, userId, refusedKey, refused.kind.endsWith(":taken"));
     return false;
   }
   const intent = await stripeRequest(env, "GET", `/setup_intents/${encodeURIComponent(setupIntentId)}?expand[]=payment_method`);
@@ -730,7 +759,7 @@ async function changePaidPlan(
   }
   try {
     // A pick answers the over-the-limits email's question already: it isn't sent.
-    await applyAndAnnounce(env, account, { paidPlan: to }, now, waitUntil, { pickMade: picked != null });
+    await applyAndAnnounce(env, account, { paidPlan: to, ...(isCompAccount(account) ? { clearComp: true } : {}) }, now, waitUntil, { pickMade: picked != null });
   } catch (error) {
     // Stripe switched; the webhook that follows saves the same change.
     reportCloudFailure("cloud.plan_change_unsaved", { userId: account.user_id, to, message: error instanceof Error ? error.message : "unknown" });
@@ -774,7 +803,7 @@ export async function pickPlanCleanup(env: CloudEnv, userId: string, planId: unk
 }
 
 export async function createPortalUrl(env: CloudEnv, userId: string, back: BillingReturnUrlFor, now: number): Promise<{ url: string }> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (!account.stripe_customer_id) throw new CloudBillingError("no_billing", "There's nothing to manage until you've bought a plan.", 409);
   try {
     const session = await stripeRequest(env, "POST", "/billing_portal/sessions", {
@@ -854,8 +883,11 @@ async function holdsExtraHoursItem(env: CloudEnv, subscriptionId: string): Promi
 }
 
 export async function setExtraHours(env: CloudEnv, userId: string, enabled: boolean, now: number): Promise<void> {
-  const account = await loadAccount(env, userId, now);
+  const account = await loadLiveAccount(env, userId, now);
   if (accountRules(account) !== "paid") throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid plan.", 403);
+  if (enabled && (!account.stripe_subscription_id || stripeRules(account) !== "paid")) {
+    throw new CloudBillingError("needs_paid_plan", "Extra credits need a paid subscription on file. Pick a plan in Settings › DAEX Cloud to subscribe first.", 403);
+  }
   // Before the switch goes on: an extra hour with nothing on the subscription to bill it would be free.
   if (enabled) await ensureExtraHoursItem(env, account, now);
   // Turning them off stops new use; what was already used is still reported.
@@ -932,7 +964,7 @@ export async function cancelAccountSubscription(
       if (!(error instanceof StripeRequestError && error.status === 404)) throw error;
     }
   }
-  await env.DB.prepare("update cloud_accounts set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0, cancel_at_period_end = 0, updated_at = ? where user_id = ?")
+  await env.DB.prepare("update cloud_accounts set plan = 'free', stripe_subscription_id = null, stripe_status = null, extra_enabled = 0, extra_owed_milli = 0, cancel_at_period_end = 0, comp_plan = null, comp_until = null, comp_note = null, comp_granted_at = null, updated_at = ? where user_id = ?")
     .bind(now, account.user_id).run();
   logCloud(reason === "blocked_account" ? "cloud.subscription_cancelled_for_blocked_account" : "cloud.subscription_cancelled_for_deleted_account", { userId: account.user_id, cancelled: ids.size });
   return ids.size;
@@ -1120,7 +1152,8 @@ export function subscriptionFactsOf(env: CloudEnv, id: string, subscription: Str
 async function reconcileExtraHoursPrice(env: CloudEnv, userId: string, subscription: SubscriptionFacts, now: number): Promise<void> {
   const item = subscription.hoursItem;
   if (!item) return;
-  const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(userId).first<AccountRow>();
+  const account = await env.DB.prepare("select plan, paid_plan, stripe_status from cloud_accounts where user_id = ?")
+    .bind(userId).first<Pick<AccountRow, "plan" | "paid_plan" | "stripe_status">>();
   if (!account || account.plan !== "paid" || account.stripe_status === "past_due") return;
   const plan = paidPlanOf(account);
   const target = extraHoursPriceFor(env, plan);
@@ -1196,22 +1229,49 @@ async function announceChange(env: CloudEnv, before: AccountRow, after: AccountR
 async function applyAndAnnounce(env: CloudEnv, before: AccountRow, change: CloudPlanChange, now: number, waitUntil?: CloudWaitUntil, options: { pickMade?: boolean; origin?: CloudActionOrigin } = {}): Promise<void> {
   const after = await applyCloudPlanChange(env, before.user_id, change, now);
   await announceChange(env, before, after, options);
+  const beforeComp = compPlanOf(before);
+  const afterComp = compPlanOf(after);
+  const beforePlan = boughtPlanIdOf(before);
   const plan = boughtPlanIdOf(after);
-  if (plan !== boughtPlanIdOf(before)) {
-    logCloud("cloud.plan_changed", { userId: after.user_id, from: boughtPlanIdOf(before), to: plan });
-    captureCloudAction(env, waitUntil, after.user_id, { action: "plan_change", plan, origin: options.origin ?? "person" }, `plan:${plan}`, now);
-    // A first paid plan bought by an account a Gravity ad brought (`gravityAdvertiser.ts`; nothing for any other).
-    if (boughtPlanIdOf(before) === "free" && plan !== "free") {
-      await reportGravityConversion(env, waitUntil, {
-        userId: after.user_id,
-        eventName: "Subscribe",
-        eventKey: "first-paid-plan",
-        eventTimeMs: now,
-        value: CLOUD_PLANS[plan].priceUsd,
-        currency: "USD",
-        contentName: `DAEX Cloud ${CLOUD_PLANS[plan].label}`,
-      }, now);
+  const beforeStripe = stripePlanIdOf(before);
+  const afterStripe = stripePlanIdOf(after);
+  if (beforeComp != null && afterComp == null && after.plan === "paid") {
+    logCloud("cloud.comp_replaced_by_stripe", { userId: after.user_id, fromComp: beforeComp, toPlan: afterStripe });
+    try {
+      await ownerLogStatement(env, now, "comp_replaced_by_stripe", after.user_id, { fromComp: beforeComp, toPlan: afterStripe }).run();
+    } catch (error) {
+      reportCloudFailure("cloud.comp_replaced_log_failed", { userId: after.user_id, message: error instanceof Error ? error.message : "unknown" });
     }
+  }
+  if (plan !== beforePlan || beforeComp !== afterComp) {
+    logCloud("cloud.plan_changed", { userId: after.user_id, from: beforePlan, to: plan });
+    captureCloudAction(
+      env,
+      waitUntil,
+      after.user_id,
+      {
+        action: "plan_change",
+        plan,
+        origin: options.origin ?? "person",
+        ...(afterComp ? { comp: true } : {}),
+        ...(beforeComp !== afterComp ? { setCompPerson: afterComp != null } : {}),
+      },
+      `plan:${plan}`,
+      now,
+    );
+  }
+  // A first paid plan bought by an account a Gravity ad brought (`gravityAdvertiser.ts`; nothing for any other).
+  // Reads Stripe's plan only so a gifted plan never reports a fake conversion, while subscribing later still counts.
+  if (beforeStripe === "free" && afterStripe !== "free") {
+    await reportGravityConversion(env, waitUntil, {
+      userId: after.user_id,
+      eventName: "Subscribe",
+      eventKey: "first-paid-plan",
+      eventTimeMs: now,
+      value: CLOUD_PLANS[afterStripe].priceUsd,
+      currency: "USD",
+      contentName: `DAEX Cloud ${CLOUD_PLANS[afterStripe].label}`,
+    }, now);
   }
 }
 
@@ -1259,7 +1319,7 @@ export async function syncSubscription(env: CloudEnv, subscriptionId: string | n
     && (account.stripe_status === "incomplete" || account.stripe_status === "checkout_claiming");
   const movesPeriod = starting || isRenewal || account.stripe_status === "past_due";
   await applyAndAnnounce(env, account, {
-    ...(starting ? { plan: "paid" as const } : {}),
+    ...(starting ? { plan: "paid" as const, clearComp: true } : {}),
     // An upgrade or back: the plan's hours change now, the hours used stay.
     ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
     stripeStatus: status,
@@ -1367,6 +1427,7 @@ export async function applyCheckout(env: CloudEnv, userId: string, subscription:
     }
     await applyAndAnnounce(env, { ...account, stripe_subscription_id: subscription.id }, {
       plan: "paid",
+      clearComp: true,
       ...(subscription.paidPlan ? { paidPlan: subscription.paidPlan } : {}),
       ...periodChange(subscription),
       stripeCustomerId: subscription.customer ?? sessionCustomer,
@@ -1642,8 +1703,10 @@ export async function reportExtraHours(env: CloudEnv, now = Date.now()): Promise
     env.DB.prepare("select * from cloud_computers where deleted_at is null and awake_since is not null and user_id in (select value from json_each(?))")
       .bind(JSON.stringify(accounts.map((account) => account.user_id))).all<ComputerRow>(),
     unsettledPhoneMilliByUser(env, accounts, now),
+    hydrateUpstreamCredits(env, accounts),
   ]);
-  const awakeByUser = groupByUser(awake.results ?? []);
+  const awakeRows = await withBotLinks(env, awake.results ?? []);
+  const awakeByUser = groupByUser(awakeRows);
 
   for (const account of accounts) {
     const live = liveUsedMilli(account, awakeByUser.get(account.user_id) ?? [], now) + (phoneMilliByUser.get(account.user_id) ?? 0);

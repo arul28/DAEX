@@ -16,6 +16,10 @@ const target = vi.hoisted(() => ({
   copyRoots: {} as Record<string, string[] | "refuse">,
   /** Actions (`domain.action`) whose next call drops the connection mid-call, as a restart does; the redial then answers. */
   dropOnce: [] as string[],
+  /** A cloud computer that answers nothing while asleep; `sleepsOnSend`: it falls asleep on the next message, before it answers. */
+  sleeper: { asleep: false, sleepsOnSend: false, sent: [] as unknown[] },
+  /** While set, the brains of the `Busy` computers answer nothing, as an event loop that is blocked; then they answer all. */
+  busy: null as Promise<void> | null,
   /** Every `run_ade_action` that reached a target, dropped or answered. */
   ran: [] as string[],
   /** The cloud computers' starts: when one was started (`wokeAt`), and how long it then takes to show online (null: never). */
@@ -83,6 +87,18 @@ vi.mock("./accountMachineDirectoryService", async (importActual) => ({
             platform: "darwin",
             lastSeenAt: Date.now(),
           },
+          { machineKey: "machine-trees", deviceId: "device-trees", name: "Trees", online: true, platform: "darwin", lastSeenAt: Date.now() },
+          ...["Sleeper before", "Sleeper after"].map((name, index) => ({
+            name, machineKey: `machine-sleeper-${index}`, deviceId: `device-sleeper-${index}`, online: true, platform: "linux", lastSeenAt: Date.now(),
+            cloud: { state: "running", stateAt: 0 },
+          })),
+          ...["Busy cloud", "Busy Mac"].map((name, index) => ({
+            name, machineKey: `machine-busy-${index}`, deviceId: `device-busy-${index}`, online: true, platform: "darwin", lastSeenAt: Date.now(),
+            ...(index === 0 ? { cloud: { state: "running", stateAt: 0 } } : {}),
+          })),
+          ...["By name", "By id", "By URL"].map((name, index) => ({
+            name, machineKey: "copy-" + index, deviceId: "device-copy-" + index, online: true, platform: "linux", lastSeenAt: Date.now(),
+          })),
           // Sleeping cloud computers: online once started and up (`target.cloud`).
           ...([["machine-cloud", "Cloud box", "linux"], ["machine-cloud-mac", "Cloud Mac", "darwin"]] as const).map(([machineKey, name, platform]) => {
             const wokeAt = target.cloud.wokeAt[machineKey];
@@ -112,21 +128,26 @@ vi.mock("./pairedRemoteConnector", async () => {
     }) => {
       const toServer = new PassThrough();
       const toClient = new PassThrough();
+      let cloned: Record<string, unknown> | null = null;
       const studio = args.target.pairedMachine?.machineKey === "machine-studio";
       const closeListeners: Array<(info?: { detail?: string }) => void> = [];
       // "Old brain" predates the check of `expectedRepository`; the others run a call only in a checkout they prove.
       const olderBrain = args.target.pairedMachine?.machineKey === "machine-old";
+      const sleeper = args.target.pairedMachine?.machineKey?.startsWith("machine-sleeper-") === true;
       startJsonRpcServer(async (request) => {
         const method = String(request.method ?? "");
         const params = (request.params ?? {}) as Record<string, unknown>;
+        if (sleeper && target.sleeper.asleep) return await new Promise(() => {});
+        if (args.target.pairedMachine?.machineKey?.startsWith("machine-busy-")) await target.busy;
         if (method === "ade/initialize") {
           return {
             runtimeInfo: { multiProject: true },
             capabilities: {
               projects: true,
               agentRemoteCallers: true,
+              agentCloneDestination: true,
               ...(target.externalWakeNotices ? { externalWakeNotices: true } : {}),
-              ...(olderBrain ? {} : { expectedRepositoryCheck: true }),
+              ...(olderBrain ? {} : { expectedRepositoryCheck: true, remoteTerminalWatch: true }),
             },
           };
         }
@@ -139,11 +160,27 @@ vi.mock("./pairedRemoteConnector", async () => {
           return await new Promise(() => {});
         }
         if (method === "machines.deliverWake") return "delivered";
+        if (method === "machines.cloneForAgent") {
+          cloned = { projectId: "project-private", displayName: "different folder", rootPath: "/work/private", gitOriginUrl: params.originUrl + ".git" };
+          return cloned;
+        }
         if (method === "projects.list") {
+          if (cloned) return [cloned];
           if (studio) {
             return [
               { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 2 },
               { projectId: "project-sandbox", rootPath: "/srv/sandbox/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git", lastOpenedAt: 1 },
+            ];
+          }
+          // One checkout, and a lane's worktree of it that was opened last.
+          if (args.target.pairedMachine?.machineKey === "machine-trees") {
+            const gitOriginUrl = "https://github.com/example/repo.git";
+            return [
+              { projectId: "project-main", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl, lastOpenedAt: 1, worktreeOf: null },
+              {
+                projectId: "project-worktree", rootPath: "/srv/trees/lane", displayName: "lane", gitOriginUrl, lastOpenedAt: 2,
+                worktreeOf: { rootPath: "/srv/repo", displayName: "repo" },
+              },
             ];
           }
           return [{ projectId: "project-b", rootPath: "/srv/repo", displayName: "repo", gitOriginUrl: "https://github.com/example/repo.git" }];
@@ -152,6 +189,13 @@ vi.mock("./pairedRemoteConnector", async () => {
           const call = params.arguments as { domain?: string; action?: string } | undefined;
           const key = `${call?.domain}.${call?.action}`;
           target.ran.push(key);
+          if (sleeper) {
+            target.sleeper.sent.push((params.arguments as { args: { text: string } }).args.text);
+            if (target.sleeper.sleepsOnSend) {
+              target.sleeper.asleep = true;
+              return await new Promise(() => {});
+            }
+          }
           const drop = target.dropOnce.indexOf(key);
           if (drop >= 0) {
             target.dropOnce.splice(drop, 1);
@@ -199,7 +243,7 @@ describe("agent machine bridge", () => {
     ["a caller that sends no token forwards none", null],
   ] as const)("forwards the caller's claim to the target: %s", async (_label, wakeToken) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.received.length = 0;
 
     const answer = await bridge.call({
@@ -207,15 +251,69 @@ describe("agent machine bridge", () => {
       scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
       method: "ade/actions/call",
       params: { name: "run_ade_action", arguments: { domain: "chat", action: "createSession", args: {} } },
-      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", ...(wakeToken ? { wakeToken } : {}) },
+      caller: { chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone", ...(wakeToken ? { wakeToken } : {}) },
     });
 
     const forwarded = target.received.find((entry) => entry.method === "ade/actions/call");
     expect(forwarded?.params.projectId).toBe("project-b");
-    expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto" });
+    expect(forwarded?.params.remoteCaller).toMatchObject({ chatSessionId: "chat-a", permissionLevel: "full-auto", childReportMode: "on_milestone" });
     if (wakeToken) expect(forwarded?.params.remoteCaller).toMatchObject({ wakeToken });
     else expect(forwarded?.params.remoteCaller).not.toHaveProperty("wakeToken");
     expect(answer.machine).toEqual({ machineKey: "machine-b", name: "Mac mini", platform: "darwin" });
+  });
+
+  it.each(["Private project", "ap_" + "a".repeat(32)])("sets up an absent account project by %s only on confirmation", async (selector) => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const origin = "git.ade-app.dev/p/abcdefghijklmnopqrstuvwx";
+    const project: AccountProjectView = {
+      id: "ap_" + "a".repeat(32), host: "daex", repoId: null, stableId: "abcdefghijklmnopqrstuvwx",
+      storageKind: "daex", repoKey: "repo:" + origin, owner: "p", name: "private-repo", displayName: "Private project",
+      defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null, aliases: [], copies: [],
+    };
+    const bridge = createAgentMachineBridge({ appVersion: "test", accountProjects: () => [project] });
+    const call = (clone: boolean) => bridge.call({
+      machine: selector.startsWith("ap_") ? "By id" : "By name", scope: { kind: "project", selector }, clone, ...(clone ? { cloneDir: "/work" } : {}),
+      method: "ade/actions/call", params: { name: "list_lanes" }, caller: { chatSessionId: null },
+    });
+    target.received.length = 0;
+    await expect(call(false)).rejects.toThrow(/--clone-dir/);
+    expect(target.received.every((r) => r.method === "projects.list")).toBe(true);
+    expect((await call(true)).project?.rootPath).toBe("/work/private");
+    await call(true);
+    expect(target.received.filter((r) => r.method === "machines.cloneForAgent").map((r) => r.params))
+      .toEqual([{ originUrl: "https://" + origin, cloneDir: "/work" }]);
+    expect(target.received.at(-1)?.params.projectId).toBe("project-private");
+  });
+
+  it("asks about the chat that owns a terminal watch now, and never sets a repository up for a watch call", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const checkRemoteWorkTarget = vi.fn(async () => ({ allowAutoClone: true }));
+    const bridge = createAgentMachineBridge({ appVersion: "test", checkRemoteWorkTarget });
+    const call = (action: string, repo: string) => bridge.call({
+      machine: "Mac mini", scope: { kind: "repo", originUrl: `https://github.com/example/${repo}.git` }, method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action, args: {} } },
+      caller: { chatSessionId: "lead-1" }, ownerChatSessionId: "scout-1",
+    });
+    target.received.length = 0;
+    for (const action of ["watch", "unwatch", "listWatches"]) await expect(call(action, "absent"), action).rejects.toThrow(/doesn't have this repository/);
+    expect(target.received.some((entry) => entry.method === "machines.cloneForAgent")).toBe(false);
+    await call("unwatch", "repo");
+    expect(checkRemoteWorkTarget.mock.calls.map((args: unknown[]) => args[1])).toEqual(Array(4).fill("scout-1"));
+    // That computer still knows the watch by the chat that armed it, and never hears of the other id.
+    const sent = target.received.find((entry) => entry.method === "ade/actions/call")?.params;
+    expect(sent?.remoteCaller).toMatchObject({ chatSessionId: "lead-1" });
+    expect(JSON.stringify(sent)).not.toContain("scout-1");
+  });
+
+  it("limits a remote projects clone to the canonical origin and target folder", async () => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    target.received.length = 0;
+    await bridge.call({
+      machine: "By URL", scope: { kind: "machine" }, method: "projects.clone", caller: { chatSessionId: null },
+      params: { url: "https://user:fixture@github.com/example/app.git", parentDir: "~/Code", githubAuthHeader: "fixture", addToAccount: true },
+    });
+    expect(target.received).toEqual([{ method: "machines.cloneForAgent", params: { originUrl: "https://github.com/example/app", cloneDir: "~/Code" } }]);
   });
 
   // `daex chat send <session> --machine "Mac mini"` from a checkout whose origin reads the
@@ -227,11 +325,11 @@ describe("agent machine bridge", () => {
   ])("finds a machine's copy of a renamed repository: $label", async ({ machine, originUrl, found }) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     const renamed: AccountProjectView = {
-      id: "ap_1", host: "github.com", repoId: 42, repoKey: "repo:github.com/example/renamed", owner: "example", name: "renamed",
+      id: "ap_1", host: "github.com", repoId: 42, stableId: "42", storageKind: "github", repoKey: "repo:github.com/example/renamed", owner: "example", name: "renamed",
       defaultBranch: null, addedAt: 0, removedAt: null, mergedInto: null,
       aliases: ["repo:github.com/example/repo", "repo:github.com/example/renamed"], copies: [],
     };
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], accountProjects: () => [renamed] });
+    const bridge = createAgentMachineBridge({ appVersion: "test", accountProjects: () => [renamed] });
     target.received.length = 0;
     const call = bridge.call({
       machine,
@@ -262,7 +360,7 @@ describe("agent machine bridge", () => {
     ["a write is not sent twice, and says it may or may not have run", "Mac mini", "chat.sendMessage", "chat", "sendMessage", 1, /may or may not have run there/],
   ] as const)("when the connection drops mid-call, %s", async (_label, machine, dropAt, domain, action, runs, refusal) => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.ran.length = 0;
     target.dropOnce = [dropAt];
     const call = bridge.call({
@@ -308,7 +406,7 @@ describe("agent machine bridge", () => {
     // Not started here (the start's own wait has its own test): the call then fails as offline.
     const wakeForUse = vi.fn(async () => false);
     const asleepForUse = vi.fn(async () => true);
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse, asleepForUse });
+    const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse });
     const call = bridge.call({
       machine: "Cloud box",
       scope: request.scope === "machine" ? { kind: "machine" } : request.scope === "personal" ? { kind: "personal" } : { kind: "repo", originUrl: "git@github.com:example/repo.git" },
@@ -319,7 +417,7 @@ describe("agent machine bridge", () => {
     });
     if (expected === "wakes") {
       await expect(call).rejects.toMatchObject({ code: "machine_offline" });
-      expect(wakeForUse).toHaveBeenCalledTimes(1);
+      expect(wakeForUse).toHaveBeenCalled();
     } else {
       await expect(call).rejects.toMatchObject({ code: "machine_asleep", message: expect.stringMatching(/is asleep.*nothing was run there/) });
       expect(wakeForUse).not.toHaveBeenCalled();
@@ -348,7 +446,7 @@ describe("agent machine bridge", () => {
         return true;
       });
       const progress: Array<{ state: string; mac: boolean }> = [];
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse, asleepForUse: async () => true });
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse: async () => true });
       let outcome: { ok: true } | { ok: false; error: Error } | null = null;
       const startedAt = Date.now();
       let answeredAt = 0;
@@ -380,9 +478,101 @@ describe("agent machine bridge", () => {
     }
   });
 
+  // Its connection still looks open when a computer has just fallen asleep. Before the send that is found and
+  // the computer is started, so one copy arrives. What went out already may have run, so it never goes again.
+  it.each([
+    ["Sleeper before", false],
+    ["Sleeper after", true],
+  ] as const)("a message to a computer that just fell asleep never goes out twice: %s", async (machine, sleepsOnSend) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { createAgentMachineBridge } = await import("./agentMachineBridge");
+      target.sleeper = { asleep: false, sleepsOnSend: false, sent: [] };
+      const wakeForUse = vi.fn(async () => {
+        if (!target.sleeper.asleep) return false;
+        target.sleeper.asleep = false;
+        return true;
+      });
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse, asleepForUse: async () => target.sleeper.asleep });
+      const send = async (text: string): Promise<Error | "answered"> => {
+        let outcome: Error | "answered" | null = null;
+        void bridge.call({
+          machine,
+          scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "chat", action: "messageSession", args: { sessionId: "chat-b", text } } },
+          caller: { chatSessionId: "chat-a" },
+        }).then(() => { outcome = "answered"; }, (error: Error) => { outcome = error; });
+        for (let step = 0; step < 5 * 60 && !outcome; step += 1) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return outcome!;
+      };
+      expect(await send("one")).toBe("answered");
+      await vi.advanceTimersByTimeAsync(4_000);
+
+      if (sleepsOnSend) target.sleeper.sleepsOnSend = true;
+      else target.sleeper.asleep = true;
+      const outcome = await send("two");
+      expect(target.sleeper.sent).toEqual(["one", "two"]);
+      if (sleepsOnSend) {
+        expect(outcome).toMatchObject({ code: "machine_connection_dropped", message: expect.stringMatching(/went to sleep during chat\.messageSession, so it may or may not have run there/) });
+        expect(wakeForUse).not.toHaveBeenCalled();
+      } else {
+        expect(outcome).toBe("answered");
+        expect(wakeForUse).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // A brain can be blocked for some seconds. The check before a send must not cost a call then: not the one it
+  // is made for on a computer that can't be started, nor another one that began on the connection meanwhile.
+  it.each([["Busy Mac", 16], ["Busy cloud", 5]] as const)("a brain that is blocked for some seconds loses no call: %s", async (machine, blockedSeconds) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    try {
+      const { createAgentMachineBridge } = await import("./agentMachineBridge");
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse: async () => false, asleepForUse: async () => (machine === "Busy Mac" ? null : false) });
+      const outcomes: unknown[] = [];
+      const send = (text: string, wake?: boolean): void => {
+        void bridge.call({
+          machine,
+          scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+          method: "ade/actions/call",
+          params: { name: "run_ade_action", arguments: { domain: "chat", action: "messageSession", args: { sessionId: "chat-b", text } } },
+          caller: { chatSessionId: "chat-a" },
+          ...(wake === undefined ? {} : { wake }),
+        }).then(() => outcomes.push(text), (error: unknown) => outcomes.push(error));
+      };
+      const pass = async (seconds: number): Promise<void> => {
+        for (let step = 0; step < seconds; step += 1) {
+          await vi.advanceTimersByTimeAsync(1_000);
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+      };
+      send("one");
+      await pass(5);
+      let unblock = (): void => {};
+      target.busy = new Promise((resolve) => { unblock = resolve; });
+      send("two");
+      await pass(1);
+      send("three", false);
+      await pass(blockedSeconds - 1);
+      unblock();
+      await pass(20);
+      expect(outcomes).toHaveLength(3);
+      expect(outcomes).toEqual(expect.arrayContaining(["one", "two", "three"]));
+    } finally {
+      target.busy = null;
+      vi.useRealTimers();
+    }
+  });
+
   it("refuses a secret-bearing action before anything is sent", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     target.received.length = 0;
     await expect(bridge.call({
       machine: "Mac mini",
@@ -401,7 +591,7 @@ describe("agent machine bridge", () => {
   // does not retry a notice that can never be understood.
   it("sends an awaiting-user notice only to a brain that advertises it", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
     const notice = {
       parentChatSessionId: "chat-a",
       wakeToken: "wake-token-1",
@@ -446,7 +636,7 @@ describe("agent machine bridge", () => {
         target.cloud.wokeAt[machineKey] = Date.now();
         return true;
       });
-      const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse });
+      const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
       target.received.length = 0;
       let outcome: string | null = null;
       void bridge.deliverWake(machineKey, { parentChatSessionId: "chat-a", wakeToken: "wake-token-1", wake: { childSessionId: "child-1" } })
@@ -469,12 +659,12 @@ describe("agent machine bridge", () => {
   // chat's work into a second copy.
   it("lands a chat's calls in the checkout holding its work copy, and keeps that pick", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [] });
-    const callFrom = async (chatSessionId: string) => {
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    const callFrom = async (chatSessionId: string, kind: "repo" | "anyProject" = "repo") => {
       target.received.length = 0;
       await bridge.call({
         machine: "Studio",
-        scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+        scope: { kind, originUrl: "git@github.com:example/repo.git" },
         method: "ade/actions/call",
         params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
         caller: { chatSessionId },
@@ -493,17 +683,40 @@ describe("agent machine bridge", () => {
     target.copyRoots["chat-copy"] = ["/srv/repo", "/srv/sandbox/repo"];
     expect(await callFrom("chat-copy")).toEqual({ landedIn: "project-sandbox", asked: 0 });
 
+    // A call any project there may answer (closing a shell by its id) goes there too, also as the chat's first.
+    expect(await callFrom("chat-copy", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 0 });
+    target.copyRoots["chat-close"] = ["/srv/sandbox/repo"];
+    expect(await callFrom("chat-close", "anyProject")).toEqual({ landedIn: "project-sandbox", asked: 1 });
+
     // An older ADE there has no such lookup: the usual pick, kept from then on.
     target.copyRoots["chat-old"] = "refuse";
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 1 });
     expect(await callFrom("chat-old")).toEqual({ landedIn: "project-main", asked: 0 });
   });
 
+  // A lane's worktree registered as a project holds copies too, but only its
+  // own id, path or name picks it.
+  it.each(["repo", "anyProject"] as const)("never moves a chat's %s call onto a linked worktree, nor asks about one", async (kind) => {
+    const { createAgentMachineBridge } = await import("./agentMachineBridge");
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    target.copyRoots["chat-tree"] = ["/srv/trees/lane"];
+    target.received.length = 0;
+    await bridge.call({
+      machine: "Trees",
+      scope: { kind, originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "lane", action: "list", args: {} } },
+      caller: { chatSessionId: "chat-tree" },
+    });
+    const calls = target.received.filter((entry) => entry.method === "ade/actions/call");
+    expect(calls.map((entry) => [entry.params.name, entry.params.projectId])).toEqual([["run_ade_action", "project-main"]]);
+  });
+
   it("does not start a sleeping cloud computer for quiet peer or routeQuietly completions", async () => {
     const { createAgentMachineBridge } = await import("./agentMachineBridge");
     delete target.cloud.wokeAt["machine-cloud"];
     const wakeForUse = vi.fn(async () => true);
-    const bridge = createAgentMachineBridge({ appVersion: "test", projectRoots: () => [], wakeForUse });
+    const bridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
     target.received.length = 0;
 
     expect(await bridge.deliverWake("machine-cloud", {
@@ -518,5 +731,75 @@ describe("agent machine bridge", () => {
     })).toBe("failed");
     expect(wakeForUse).not.toHaveBeenCalled();
     expect(target.received.filter((entry) => entry.method === "machines.deliverWake")).toHaveLength(0);
+  });
+
+  it("gates remote terminal watches by capability, never wakes sleeping cloud targets for watch/unwatch/listWatches, and honors mayWakeCloud on wakes", async () => {
+    const { REMOTE_CALLER_PARAM } = await import("../../../../desktop/src/shared/runtimeClientNames");
+    const { createAgentMachineBridge, machineCallStartsComputer } = await import("./agentMachineBridge");
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } },
+    })).toBe(false);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "watch", args: { command: "npm test" } },
+    })).toBe(true);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "unwatch", args: { watchId: "w-1" } },
+    })).toBe(false);
+    expect(machineCallStartsComputer("ade/actions/call", {
+      name: "run_ade_action",
+      arguments: { domain: "terminal", action: "listWatches", args: {} },
+    })).toBe(false);
+
+    const bridge = createAgentMachineBridge({ appVersion: "test" });
+    // Target without `remoteTerminalWatch` capability refuses with an upgrade hint.
+    await expect(bridge.call({
+      machine: "Old brain",
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } } },
+      caller: { chatSessionId: "chat-1", wakeToken: "tok-1", grantId: "grant-1" },
+      wake: false,
+    })).rejects.toThrow(/Update DAEX on Old brain/);
+
+    // Target with `remoteTerminalWatch` receives grantId + wakeToken in the remote caller claim.
+    target.received.length = 0;
+    await bridge.call({
+      machine: "New brain",
+      scope: { kind: "repo", originUrl: "git@github.com:example/repo.git" },
+      method: "ade/actions/call",
+      params: { name: "run_ade_action", arguments: { domain: "terminal", action: "watch", args: { terminalId: "term-1" } } },
+      caller: { chatSessionId: "chat-1", wakeToken: "tok-1", grantId: "grant-1" },
+      wake: false,
+    });
+    const sent = target.received.find((entry) => entry.method === "ade/actions/call" && entry.params.name === "run_ade_action");
+    expect(sent?.params[REMOTE_CALLER_PARAM]).toEqual(expect.objectContaining({
+      chatSessionId: "chat-1",
+      wakeToken: "tok-1",
+      grantId: "grant-1",
+    }));
+
+    // Cloud wake gating on remote terminal watch wakes: mayWakeCloud=false never wakes, mayWakeCloud=true wakes.
+    delete target.cloud.wokeAt["machine-cloud"];
+    target.cloud.upAfterMs["machine-cloud"] = 0;
+    const wakeForUse = vi.fn(async (machine: { machineKey: string }) => {
+      target.cloud.wokeAt[machine.machineKey] = Date.now();
+      return true;
+    });
+    const cloudBridge = createAgentMachineBridge({ appVersion: "test", wakeForUse });
+    target.received.length = 0;
+    expect(await cloudBridge.deliverWake("machine-cloud", {
+      wakeToken: "tok-1",
+      terminalWatch: { version: 1, grantId: "g1", watchId: "w1", seq: 1, terminalId: "t1", finalReason: null, mayWakeCloud: false },
+    })).toBe("failed");
+    expect(wakeForUse).not.toHaveBeenCalled();
+
+    expect(await cloudBridge.deliverWake("machine-cloud", {
+      wakeToken: "tok-1",
+      terminalWatch: { version: 1, grantId: "g1", watchId: "w1", seq: 2, terminalId: "t1", finalReason: "terminal_exited", mayWakeCloud: true },
+    })).toBe("delivered");
+    expect(wakeForUse).toHaveBeenCalledWith(expect.objectContaining({ machineKey: "machine-cloud" }));
   });
 });

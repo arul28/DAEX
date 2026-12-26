@@ -32,14 +32,19 @@ import {
   Trash,
   UploadSimple,
 } from "@phosphor-icons/react";
+import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import type { PasswordEnvFile, PasswordItemSummary, PasswordLaneEnvPreview, PasswordsProject, PasswordsStatus, PasswordUseRecord } from "../../../../shared/types/passwords";
 import { useAppStore } from "../../../state/appStore";
 import { showToast } from "../../app/toast/toastStore";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
+import { originUrlForBinding } from "../../lanes/laneMachines";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
 import { relativeWhen } from "../../../lib/format";
-import { ModernPage } from "../primitives";
+import { SafeArt } from "../../chat/promptCardArt";
+import "../../chat/promptCard.css";
+import { SkyWindow } from "../art/SettingsSky";
+import { ModernPage, SettingsLead } from "../primitives";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { WEB_PASSWORDS_SENTENCE } from "../../../../shared/adeCloud/accountCalls";
 import {
@@ -176,6 +181,10 @@ function PasswordsSectionBody() {
   const location = useLocation();
   const openProjectRoot = useAppStore((state) => state.project?.rootPath ?? null);
   const openProjectBindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
+  // A tab on another computer or DAEX Cloud: its folder is not on this
+  // computer, so its repository says which project it is.
+  const remoteProjectKey = useAppStore((state) => (state.projectBinding?.kind === "remote" ? accountRepoScopeKey(originUrlForBinding(state.projectBinding)) : null));
+  const remoteProjectName = useAppStore((state) => (state.projectBinding?.kind === "remote" ? state.projectBinding.displayName : null));
 
   const [status, setStatus] = useState<PasswordsStatus | null>(null);
   const [items, setItems] = useState<PasswordItemSummary[]>([]);
@@ -211,7 +220,7 @@ function PasswordsSectionBody() {
     void load();
     void window.ade.passwords.projects().then(setProjects).catch((err: unknown) => {
       setProjects([]);
-      showToast({ tone: "error", title: "Couldn't list this computer's projects", message: errorText(err, "Secrets can still be saved for every project.") });
+      showToast({ tone: "error", title: "Couldn't list your projects", message: errorText(err, "Secrets can still be saved for every project.") });
     });
   }, [load]);
 
@@ -269,17 +278,22 @@ function PasswordsSectionBody() {
     [items],
   );
   const rows = useMemo(() => secretRows(secrets), [secrets]);
-  const openProjectScope = projects.find((project) => project.rootPath === openProjectRoot)?.scope ?? null;
-  // Projects to offer: this computer's, then any a saved secret is for.
+  const openProjectScope = remoteProjectKey
+    ? groupScope(remoteProjectKey, projects)
+    : projects.find((project) => project.rootPath && project.rootPath === openProjectRoot)?.scope ?? null;
+  // Projects to offer: this computer's and the account's, the open one, then any a saved secret is for.
   const knownProjects = useMemo(() => {
     const out = [...projects];
+    if (remoteProjectKey && remoteProjectName && !projectForScope(remoteProjectKey, out)) {
+      out.push({ scope: remoteProjectKey, name: remoteProjectName, rootPath: "" });
+    }
     for (const secret of secrets) {
       if (secret.projectScope && !projectForScope(secret.projectScope, out)) {
         out.push({ scope: secret.projectScope, name: scopeLabel(secret.projectScope, []), rootPath: "" });
       }
     }
     return out;
-  }, [projects, secrets]);
+  }, [projects, remoteProjectKey, remoteProjectName, secrets]);
 
   const setEnabledHere = async (next: boolean) => {
     if (!next) {
@@ -448,24 +462,17 @@ function PasswordsSectionBody() {
         ) : null}
 
         <div className="ade-pw-stack">
-        <section className="ade-pw-bar" id="passwords-settings" data-settings-anchor="passwords-settings" data-settings-group="Passwords & Secrets">
-          <div className="ade-pw-bar-status">
-            <span className="ade-pw-bar-icon" data-on={enabled ? "true" : undefined} aria-hidden>
-              {enabled ? <ShieldCheck size={16} weight="fill" /> : <ShieldWarning size={16} weight="fill" />}
-            </span>
-            <div className="ade-pw-bar-text">
-              <span className="ade-pw-bar-title">{statusText}</span>
-              <span className="ade-pw-bar-sub">
-                {signedIn && enabled
-                  ? "Encrypted, and synced to every computer you sign in to."
-                  : signedIn && !enabled && !isCloud
-                    ? "Turn it on to save logins and secrets here, and let agents here use them."
-                    : "Agents use what's saved here, but never see it."}
-              </span>
-            </div>
-          </div>
-          {signedIn ? (
-            <div className="ade-pw-bar-actions">
+        <div id="passwords-settings" data-settings-anchor="passwords-settings" data-settings-group="Passwords & Secrets">
+        <SettingsLead
+          window={<SkyWindow><Vault state={!status ? null : enabled ? "ok" : "warn"} /></SkyWindow>}
+          fact={statusText}
+          sub={signedIn && enabled
+            ? "Encrypted, and synced to every computer you sign in to."
+            : signedIn && !enabled && !isCloud
+              ? "Turn it on to save logins and secrets here, and let agents here use them."
+              : "Agents use what's saved here, but never see it."}
+          action={signedIn ? (
+            <>
               {enabled ? (
                 <>
                   <MenuButton label={busy === "import" ? "Importing…" : "Import"} icon={<UploadSimple size={13} />} ariaLabel="Import">
@@ -520,9 +527,10 @@ function PasswordsSectionBody() {
                   </>
                 )}
               </MenuButton>
-            </div>
-          ) : null}
-        </section>
+            </>
+          ) : undefined}
+        />
+        </div>
 
         {signedIn && enabled ? (
           <section className="ade-pw-body" id={`passwords-${tab}`} data-settings-anchor={`passwords-${tab}`} data-settings-group="Passwords & Secrets">
@@ -1022,5 +1030,18 @@ function RevealValue({ itemId, field, label }: { itemId: string; field: "passwor
       )}
       <button type="button" className="ade-pw-shown-btn" disabled={busy} onClick={() => void run(true)}>Copy</button>
     </span>
+  );
+}
+
+/** The vault as a safe, with a mark that says if this computer can open it. */
+function Vault({ state }: { state: "ok" | "warn" | null }) {
+  return (
+    <SafeArt
+      app={state ? (
+        <span className="ade-art-badge" data-state={state}>
+          {state === "ok" ? <ShieldCheck size={19} weight="fill" /> : <ShieldWarning size={19} weight="fill" />}
+        </span>
+      ) : undefined}
+    />
   );
 }

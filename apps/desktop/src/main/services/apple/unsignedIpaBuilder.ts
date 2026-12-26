@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { BRAND } from "../../../shared/brand";
 import { markExpected } from "../../../shared/expectedError";
 import { detectExpoProject } from "../expo/expoProjectDetect";
+import { sharedXcodeBuildGate, type XcodeBuildGateOwner } from "../ios/xcodeBuildGate";
+import { runCommandWithLimit } from "../ios/xcodebuildProcess";
 import { appleWorkspacePath } from "./appleWorkspace";
 import { parseAppDropLink } from "./appDropShareProvider";
 import { parseApplicationBuildSettings } from "./applePhysicalDevice";
@@ -57,7 +59,7 @@ export type UnsignedIpaBuildResult = {
 export type ExecLocalFn = (
   file: string,
   args: string[],
-  options?: { cwd?: string; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv },
+  options?: { cwd?: string; timeout?: number; maxBuffer?: number; env?: NodeJS.ProcessEnv; signal?: AbortSignal },
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type CloudUnsignedIpaFn = (args: {
@@ -82,6 +84,10 @@ export type UnsignedIpaBuilderOptions = {
   execCommand?: ExecLocalFn;
   cloudBuild?: CloudUnsignedIpaFn;
   timeoutMs?: number;
+  /** Ends a local build that waits for the Xcode gate or runs (the project closed). */
+  signal?: AbortSignal;
+  /** The local build waits behind another `xcodebuild`. */
+  onBuildWaiting?: (active: XcodeBuildGateOwner) => void;
 };
 
 const DEFAULT_MAX_BUFFER = 32 * 1024 * 1024;
@@ -304,7 +310,7 @@ export async function planUnsignedIpaBuild(
  */
 export async function buildUnsignedIpaLocally(
   input: UnsignedIpaBuildInput,
-  options: Pick<UnsignedIpaBuilderOptions, "platform" | "execCommand" | "timeoutMs"> = {},
+  options: Pick<UnsignedIpaBuilderOptions, "platform" | "execCommand" | "timeoutMs" | "signal" | "onBuildWaiting"> = {},
 ): Promise<UnsignedIpaBuildResult> {
   const platform = options.platform ?? process.platform;
   if (platform !== "darwin") {
@@ -413,11 +419,22 @@ export async function buildUnsignedIpaLocally(
     "build",
   ];
 
-  await execCommand("xcodebuild", xcodeArgs, {
-    cwd: buildDir,
-    timeout: options.timeoutMs ?? LOCAL_BUILD_TIMEOUT_MS,
-    env: xcodeEnv,
+  const releaseGate = await sharedXcodeBuildGate.acquire({
+    kind: "build",
+    label: `unsigned-ipa ${scheme} (${container.containerPath})`,
+    signal: options.signal,
+    onWaiting: options.onBuildWaiting,
   });
+  try {
+    await (options.execCommand ?? runCommandWithLimit)("xcodebuild", xcodeArgs, {
+      cwd: buildDir,
+      timeout: options.timeoutMs ?? LOCAL_BUILD_TIMEOUT_MS,
+      signal: options.signal,
+      env: xcodeEnv,
+    });
+  } finally {
+    releaseGate();
+  }
 
   // Resolve exact TARGET_BUILD_DIR and FULL_PRODUCT_NAME from Xcode build settings
   // so multi-scheme DerivedData never packages the wrong `.app`.

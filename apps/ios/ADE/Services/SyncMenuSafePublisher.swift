@@ -98,7 +98,7 @@ final class SyncMenuSafePublisher: ObservableObject {
   /// the waiting task runs still ends the wait.
   static func menuClosed(holding held: ObjectIdentifier) async {
     let started = ContinuousClock.now
-    while presentedMenu() == held, ContinuousClock.now - started < maxHold {
+    while !Task.isCancelled, presentedMenu() == held, ContinuousClock.now - started < maxHold {
       try? await Task.sleep(for: .milliseconds(150))
     }
   }

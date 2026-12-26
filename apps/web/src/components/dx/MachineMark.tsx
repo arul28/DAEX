@@ -3,16 +3,16 @@ import { cn } from "../../lib/cn";
 import type { Machine } from "../../lib/pricingView";
 import { AppleMark, LinuxMark } from "../home/marks";
 
-/** Linux deepens with its size, so the rate rows read as a ladder. */
-const LINUX_TINT: Record<string, string> = {
-  small: "bg-white text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/25 shadow-[0_1px_2px_rgba(20,17,31,0.06)]",
-  medium: "bg-[#d6c9ff] text-[color:var(--dx-violet-ink)]",
-  large: "bg-[color:var(--dx-violet)] text-white",
-  xlarge: "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
-};
+/** Linux deepens with each step up, so the rate rows read as a ladder. */
+const LINUX_TINTS = [
+  "bg-white text-[color:var(--dx-violet-ink)] ring-1 ring-[color:var(--dx-violet)]/25 shadow-[0_1px_2px_rgba(20,17,31,0.06)]",
+  "bg-[#d6c9ff] text-[color:var(--dx-violet-ink)]",
+  "bg-[color:var(--dx-violet)] text-white",
+  "bg-[linear-gradient(160deg,#7c5cff,#c2449f)] text-white",
+];
 
-/** A cloud machine's mark on `/pricing`: Linux, the Mac, the iPhone. */
-export function MachineMark({ kind, size, className }: { kind: Machine["kind"]; size?: string; className?: string }) {
+/** A cloud machine's mark on `/pricing`: Linux (`step` counts up from its list's smallest size), the Mac, the iPhone. */
+export function MachineMark({ kind, step = 0, className }: { kind: Machine["kind"]; step?: number; className?: string }) {
   const tile = cn("grid h-9 w-9 shrink-0 place-items-center rounded-[11px]", className);
   if (kind === "mac")
     return (
@@ -27,7 +27,7 @@ export function MachineMark({ kind, size, className }: { kind: Machine["kind"]; 
       </span>
     );
   return (
-    <span className={cn(tile, LINUX_TINT[size ?? "small"] ?? LINUX_TINT.small)}>
+    <span className={cn(tile, LINUX_TINTS[Math.min(step, LINUX_TINTS.length - 1)])}>
       <LinuxMark className="h-[17px] w-[17px]" />
     </span>
   );

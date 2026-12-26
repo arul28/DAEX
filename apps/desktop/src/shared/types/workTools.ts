@@ -154,13 +154,14 @@ export type WorkToolsBrowserTab = {
   /** True while this tab is capturing a video recording. */
   recording: boolean;
   active: boolean;
-  /**
-   * Set while the agent has handed this tab to a human to sign in on the
-   * desktop. Read-only everywhere this state travels: the phone cannot hand a
-   * tab back any more than it can click one, but it must be able to explain why
-   * the lane looks stalled.
-   */
+  /** Why the agent handed this tab to a person (a sign-in), while they have it. */
   handoffReason: string | null;
+  /**
+   * That hand-off's name: a person's device sends both back as the tab's
+   * `handBack` input when they are done. Absent when no chat asked for it,
+   * and on an older host.
+   */
+  handoff?: { chatSessionId: string; startedAt: string };
   /**
    * An HTTP sign-in the page waits on, so a list can say "Sign-in needed".
    * The sign-in form itself comes with the tab's frame

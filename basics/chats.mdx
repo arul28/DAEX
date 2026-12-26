@@ -1,0 +1,67 @@
+---
+title: "Chats"
+description: "Talk to a coding agent, steer it while it works, and keep long chats on track."
+icon: "comments"
+---
+
+A chat is a conversation with one coding agent. You describe a task, and the agent reads your code, edits files and runs commands. Every step shows in the chat, so you can check it before you trust it.
+
+## Start a chat
+
+1. Open a project and go to **Work**, or use the prompt box on Home.
+2. Choose where the chat runs and which lane it uses. **New lane** gives the task its own branch. See [Lanes](/basics/lanes).
+3. Type your request and select the send arrow.
+
+Above the prompt box in **Work**, the switch offers **Chat** and **CLI**. **CLI** starts the agent's own terminal app, with DAEX tracking it. Most work is easier in **Chat**.
+
+![The prompt box with its permission, model and effort controls and the computer and lane menus below](/media/current/chats-composer.jpg)
+
+## Choose the agent and model
+
+The model name under the prompt box opens the picker. Pick a model for the task: a fast one for a small fix, a stronger one for a hard change. The control next to it sets how much the model thinks. You can switch models in the middle of a chat. See [Pick an agent](/agents/pick-an-agent).
+
+## Decide what the agent can do alone
+
+The shield chip at the left sets how much the agent may do without asking. **Plan** lets it read and propose, but not change anything. Other modes, such as **Bypass** or **Full auto**, let it edit files and run commands. The modes differ a little by agent. See [Permissions](/settings/permissions).
+
+## Steer a chat while it works
+
+- Type a new message and open the caret next to the send arrow. Choose **Send during turn** to give it a hint after the current step, or **Send after turn** to wait until it finishes.
+- Select **Stop active turn** (`Ctrl+.`, or `Cmd+.` on Mac) to interrupt. The chat stays, and you can keep going.
+- When the agent needs a decision, it asks. The prompt box locks until you answer or decline.
+
+## Attach screenshots and files
+
+Select the paperclip, or drop a file on the prompt box. Screenshots and mockups help most when you want the agent to match a design or fix a visible bug. If the model cannot read a file type, the agent gets the file's path and opens it itself.
+
+## Run a command from a reply
+
+A shell command in a reply has a **Run** button. DAEX first shows the exact command, the computer and the lane folder. Nothing runs until you confirm. When it ends, select **Send output to the agent** to share the result.
+
+## Keep a long chat on track
+
+Once a chat has started, the ring by the send button shows how much of the model's memory the chat uses. Select it to see the numbers. **Compact now** shrinks older messages into a summary, and the chat keeps going. Your visible chat does not change. If an agent loses the thread, start a new chat in the same lane and paste a short summary.
+
+## Hand work to other agents
+
+An agent can start other agents for side jobs, such as running tests or reviewing a change. They appear as cards in the chat and in a **Subagents** panel, and report back when done. Each can use a different model.
+
+![A finished chat with three subagent cards and the Subagents panel on the right](/media/current/chats-subagents.jpg)
+
+## Find and tidy your chats
+
+- Press `Cmd+K` on Mac (`Ctrl+K` on Windows and Linux) to search across all your DAEX projects and windows.
+- The **Work** sidebar lists chats by lane. **Focus** hides busy lanes until they need you.
+- Right-click a chat and choose **Name & status** to rename it, or **Delete chat** to remove it. A deleted chat can return from **Settings › Deleted & Archived**, under **Recently deleted**.
+- **History** reopens past chats, including their tool calls.
+
+A chat belongs to the computer it runs on, not to one window. Open the same chat in the web app or on your [iPhone](/devices/iphone-app) and it is the same conversation.
+
+<CardGroup cols={2}>
+  <Card title="Lanes" icon="code-branch" href="/basics/lanes">
+    Give each task its own branch.
+  </Card>
+  <Card title="Review and ship" icon="code-pull-request" href="/basics/review-and-ship">
+    Check the diff and open a pull request.
+  </Card>
+</CardGroup>

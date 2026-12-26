@@ -381,14 +381,17 @@ export function useAgentCliSignInSheet({
   return { open, element };
 }
 
+/** A computer to sign in on; `switchAccount` when it is signed in with another account now. */
+export type SignInEachTarget = SignInMachine & { id: string; switchAccount?: boolean };
+
 /** Signs in on several computers, one after another. */
 export function useCliSignInOnEach({ provider, providerLabel, onChanged }: {
   /** Null: not a provider DAEX signs in itself. */
   provider: AgentCliLoginProvider | null;
   providerLabel: string;
   onChanged: (computerId: string) => void;
-}): { openEach: (targets: ReadonlyArray<SignInMachine & { id: string }>) => void; element: React.ReactNode } {
-  const { current, open, end, frame } = useSignInQueue<SignInMachine & { id: string }>();
+}): { openEach: (targets: ReadonlyArray<SignInEachTarget>) => void; element: React.ReactNode } {
+  const { current, open, end, frame } = useSignInQueue<SignInEachTarget>();
   const element = current && provider ? frame(
     <CliSignInSheet
       key={current.id}
@@ -397,6 +400,7 @@ export function useCliSignInOnEach({ provider, providerLabel, onChanged }: {
       pin={current.pin}
       isThisMachine={current.isThisMachine}
       machineName={current.machineName}
+      switchAccount={current.switchAccount === true}
       onClose={(changed, signedIn) => {
         end(signedIn === true);
         if (changed) onChanged(current.id);

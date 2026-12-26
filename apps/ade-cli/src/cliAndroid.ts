@@ -97,6 +97,7 @@ export const ANDROID_VALUE_FLAGS: readonly string[] = [
   // `test --class <fqcn>`.
   "--class",
   "--color",
+  "--count",
   "--data",
   // `--device <avd>`: one of the lane's extra devices (start, stop, install, launch, device-detach, device-promote).
   "--device",
@@ -218,7 +219,7 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   // One of the lane's extras becomes its device (`ade apple device-promote`).
   "device-promote": ["--device"],
   screenshot: ["--out", "--caption", "--no-proof"],
-  tap: ["--x", "--y"],
+  tap: ["--x", "--y", "--count"],
   swipe: ["--duration-ms"],
   "touch-path": ["--points", "--duration-ms"],
   button: ["--name"],
@@ -250,7 +251,7 @@ const ANDROID_VERB_FLAGS: Readonly<Record<string, readonly string[]>> = {
   snapshot: ["--fresh", "--diff", "--no-screenshot", "--screenshot", "--include-screenshot"],
   settle: ["--quiet-ms", "--require-settled-ms", "--timeout-ms", "--timeout", "--poll-ms"],
   "find-element": [...ANDROID_QUERY_FLAGS],
-  "tap-element": [...ANDROID_QUERY_FLAGS, "--hold-ms"],
+  "tap-element": [...ANDROID_QUERY_FLAGS, "--hold-ms", "--count"],
   "fill-element": [...ANDROID_QUERY_FLAGS, "--value", "--no-focus"],
   "scroll-to": [...ANDROID_QUERY_FLAGS, "--direction", "--max-scrolls", "--max-steps"],
   "wait-for-element": [...ANDROID_QUERY_FLAGS, "--timeout-ms", "--gone"],
@@ -405,13 +406,13 @@ const ANDROID_ERROR_HINTS: Record<AndroidErrorCode, string> = {
   ANDROID_TESTS_RUNNING: "hint: this lane's instrumentation tests already run. Wait for that run to finish, then try again.",
 };
 
-/** A cloud box has no KVM: the agent starts a lane on a full computer (agents never make a bare one). */
+/** A cloud box has no KVM: the agent starts a lane on a full computer. */
 const CLOUD_BOX_ANDROID_HINT =
   "hint: tell the user the message above in plain words. Push this lane's branch, then start a lane on a full computer on it: "
   + "`daex lanes create --machine cloud --size large --existing-branch <branch> --name <name>` "
-  + `(${BRAND.NAME} asks the user, or the agent limits answer), then start a chat there: `
+  + `(${BRAND.NAME} asks the user first), then start a chat there: `
   + "`daex chat create --machine <its computer> --lane <its lane id> --provider <p> --model <id> --prompt \"<the task>\"`. "
-  + "Never make a computer (`daex cloud create`): agents start lanes. The `ade-cloud` skill has the steps.";
+  + "The `daex-cloud` skill has the steps.";
 
 const ANDROID_ERROR_HINT_ENTRIES = Object.entries(ANDROID_ERROR_HINTS) as Array<[AndroidErrorCode, string]>;
 
@@ -436,12 +437,12 @@ export function androidEmulatorErrorHint(message: string): string | null {
     }
     if (personOnly[1] === "setMachinePreferences") {
       return "Only the user changes this machine's Android preferences (tap rings, key badges, auto-record, the storage warning, the remote bitrate), "
-        + `in the ${BRAND.NAME} desktop app: Settings › Android devices. Ask the user. To stop auto-record in this lane: daex android auto-record off.`;
+        + `in the ${BRAND.NAME} desktop app: Settings › Simulators › Android emulators. Ask the user. To stop auto-record in this lane: daex android auto-record off.`;
     }
     return personOnly[1] === "setSdkPath"
-      ? `Only the user picks this machine's Android SDK folder, in the ${BRAND.NAME} desktop app: Settings › Android devices. Ask the user.`
+      ? `Only the user picks this machine's Android SDK folder, in the ${BRAND.NAME} desktop app: Settings › Simulators › Android emulators. Ask the user.`
       : `Only the user installs the Android SDK and accepts Google's licences, in the ${BRAND.NAME} desktop app: `
-        + "the setup card in the Android tool, or Settings › Android devices. Ask the user.";
+        + "the setup card in the Android tool, or Settings › Simulators › Android emulators. Ask the user.";
   }
   if (message.includes("ANDROID_NO_ACCELERATION:") && ANDROID_CLOUD_BOX_REFUSAL.test(message)) return CLOUD_BOX_ANDROID_HINT;
   return ANDROID_ERROR_HINT_ENTRIES.find(([code]) => message.includes(`${code}:`))?.[1] ?? null;
@@ -513,12 +514,16 @@ export function requireAndroidExtrasSupport(plan: CliPlan & { kind: "execute" },
   const [call, ...rest] = plan.steps;
   if (!call) return plan;
   const params = call.params;
+  // The check below throws without its answer, so the step names its call for `commandStartsComputer`.
+  const { name, arguments: target } = record(typeof params === "function" ? null : params);
+  const { domain, action } = record(target);
   return {
     ...plan,
     steps: [
       listActionsStep("extrasSupport", ANDROID_EMULATOR_DOMAIN),
       {
         ...call,
+        ...(typeof name === "string" ? { calls: { name, ...(typeof domain === "string" ? { domain } : {}), ...(typeof action === "string" ? { action } : {}) } } : {}),
         params: (values: JsonObject) => {
           const known = records(record(values.extrasSupport).actions).some((entry) => entry.action === ANDROID_EXTRAS_ACTION);
           if (!known) {
@@ -754,8 +759,9 @@ export function buildAndroidPlan(args: string[], options: { remote?: boolean } =
   }
   if (sub === "tap") {
     const { x, y } = readPoint(args, positionals(), "tap");
-    return androidAction("android tap", "tap", { ...laneClaim(), x, y }, "android-action", {
-      shapeResult: withAsked({ ...laneClaim(), action: "tap", x, y }),
+    const count = readNumberOption(args, ["--count"]);
+    return androidAction("android tap", "tap", { ...laneClaim(), x, y, ...(count == null ? {} : { count }) }, "android-action", {
+      shapeResult: withAsked({ ...laneClaim(), action: "tap", x, y, ...(count == null ? {} : { count }) }),
     });
   }
   if (sub === "swipe") {

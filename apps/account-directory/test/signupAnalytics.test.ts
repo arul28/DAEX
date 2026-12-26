@@ -1,5 +1,7 @@
 import { createHash, createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { captureCloudAction, captureCloudSafety } from "../src/cloud/analytics";
+import type { CloudEnv } from "../src/cloud/store";
 import { handleSignupAnalyticsRequest, type SignupAnalyticsEnv } from "../src/signupAnalytics";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -40,7 +42,7 @@ describe("Clerk sign-up webhook", () => {
     vi.setSystemTime(NOW_SECONDS * 1000);
     captures = [];
     vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
-      captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      if (init.body) captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
       return new Response("{}", { status: 200 });
     }));
   });
@@ -69,6 +71,49 @@ describe("Clerk sign-up webhook", () => {
     expect(JSON.stringify(captures)).not.toContain("person@example.com");
   });
 
+  it("writes nothing under the ID of an account that is deleted, also for a delivery that comes after the list of deletions forgot it", async () => {
+    const data = sqliteD1();
+    const background: Promise<unknown>[] = [];
+    const now = NOW_SECONDS * 1000;
+    let clerk = 404;
+    let key: string | undefined = "sk_test_clerk";
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (String(url).includes("api.clerk.com")) return Response.json({}, { status: clerk });
+      captures.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({});
+    });
+    const send = async (type: "user.created" | "user.updated", id: string, at: number) => (await handleSignupAnalyticsRequest(delivery({
+      type, timestamp: at, event_attributes: { http_request: { client_ip: "203.0.113.90" } },
+      data: { ...userCreated.data, id, created_at: id === "user_undated" ? undefined : at, first_name: "Ada", unsafe_metadata: { daex_signup_code: "SHIPIOS", daex_signup_campaign: "launch" } },
+    }), { ...ENV, CLERK_SECRET_KEY: key, CLOUD_CHAT_MASTER_KEY: "key", DB: data.DB } as SignupAnalyticsEnv, (work) => background.push(work))).status;
+    const tables = data.rows("select name from sqlite_master where type = 'table'").map((row) => String(row.name));
+    const naming = (id: string) => tables.filter((table) => JSON.stringify(data.rows(`select * from "${table}"`)).includes(id));
+    const late = now - 25 * 3_600_000;
+
+    // Deleted a moment ago; deleted days ago, so that only Clerk still knows; and one Clerk can't answer for, which is delivered again.
+    data.exec("insert into account_erasures (user_id, deleted_at) values ('user_just_gone', ?)", now);
+    for (const type of ["user.created", "user.updated"] as const) {
+      expect([await send(type, "user_just_gone", now), await send(type, "user_long_gone", late)]).toEqual([200, 200]);
+    }
+    expect([naming("user_just_gone"), naming("user_long_gone")]).toEqual([["account_erasures"], []]);
+    expect([await send("user.created", "user_undated", late), naming("user_undated")]).toEqual([200, []]);
+    // Each still counts as a sign-up, on the id its deletion counts under.
+    expect(captures).toHaveLength(3);
+    expect(JSON.stringify(captures)).not.toMatch(/user_(just_gone|long_gone|undated)/);
+    for (const unanswered of [() => { clerk = 503; }, () => { key = undefined; }]) {
+      unanswered();
+      for (const type of ["user.created", "user.updated"] as const) expect(await send(type, "user_unsure", late)).toBe(502);
+    }
+    expect(naming("user_unsure")).toEqual([]);
+
+    // As late, but the account is there: written as ever.
+    [clerk, key] = [200, "sk_test_clerk"];
+    expect(await send("user.created", "user_here", late)).toBe(200);
+    // The live account's promo capture must finish before the next test replaces fetch.
+    await Promise.all(background);
+    expect(naming("user_here")).toEqual(expect.arrayContaining(["lane_share_clerk_cache", "welcome_emails", "cloud_promo_redemptions"]));
+  });
+
   it("records one ade_signed_up per account, on the id ADE clients identify with, without the email", async () => {
     expect((await handleSignupAnalyticsRequest(delivery(userCreated), ENV)).status).toBe(200);
     // Svix retries a delivery under the same id: same uuid, so PostHog keeps one.
@@ -83,6 +128,35 @@ describe("Clerk sign-up webhook", () => {
       properties: { signup_method: "github", $set_once: { clerk_user_id: "user_2abc" } },
     });
     expect(JSON.stringify(captures[0])).not.toContain("person@example.com");
+  });
+
+  it("reads 1-step GitHub signup_method from server-set private_metadata when external_accounts is empty, and ignores unsafe_metadata", async () => {
+    const oneStepGithub = {
+      type: "user.created",
+      data: {
+        id: "user_1step_gh",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        private_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(oneStepGithub), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "github" } });
+
+    captures.length = 0;
+    const spoofed = {
+      type: "user.created",
+      data: {
+        id: "user_spoof",
+        created_at: 1_789_999_990_000,
+        email_addresses: [{ email_address: "person@example.com" }],
+        external_accounts: [],
+        unsafe_metadata: { daex_signup_method: "github" },
+      },
+    };
+    expect((await handleSignupAnalyticsRequest(delivery(spoofed), ENV)).status).toBe(200);
+    expect(captures[0]).toMatchObject({ event: "ade_signed_up", properties: { signup_method: "email" } });
   });
 
   // The client writes unsafe_metadata, so only closed-list values pass.
@@ -156,5 +230,91 @@ describe("Clerk sign-up webhook", () => {
     const response = await handleSignupAnalyticsRequest(delivery(userCreated), { ...ENV, POSTHOG_PROJECT_TOKEN: "" });
     expect(response.status).toBe(503);
     expect(captures).toHaveLength(0);
+  });
+});
+
+describe("DAEX's own accounts on the server's cloud events", () => {
+  const env = { POSTHOG_PROJECT_TOKEN: "phc_public_project_token", CLERK_SECRET_KEY: "sk_test_clerk" } as CloudEnv;
+  let events: Array<{ distinct_id: string; properties: Record<string, unknown> }>;
+  let reads: string[];
+  /** Clerk's answer for an account; `null` is a refusal. */
+  let clerk: (userId: string) => Promise<Record<string, unknown> | null>;
+
+  beforeEach(() => {
+    events = [];
+    reads = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (!url.startsWith("https://api.clerk.com/v1/users/")) {
+        events.push(JSON.parse(String(init.body)) as typeof events[number]);
+        return new Response("{}");
+      }
+      const id = url.split("/").pop()!;
+      reads.push(id);
+      const metadata = await clerk(id);
+      return metadata ? Response.json({ id, email_addresses: [{ email_address: "person@example.com" }], ...metadata }) : new Response("busy", { status: 429 });
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  /** What one capture sent, once the work it left for after the answer is done. */
+  const sent = async (capture: (waitUntil: (work: Promise<unknown>) => void) => void) => {
+    const work: Promise<unknown>[] = [];
+    capture((promise) => work.push(promise));
+    await Promise.all(work);
+    return events.at(-1)!.properties;
+  };
+  const create = (userId: string) => sent((waitUntil) =>
+    captureCloudAction(env, waitUntil, userId, { action: "create", plan: "free", origin: "person" }, "computer-1", NOW_SECONDS * 1000));
+
+  it("marks them is_internal by the sign-up's rule, and never loses an event or marks a person when Clerk can't say", async () => {
+    // `unsafe_metadata` is the person's own to write, so it marks nobody.
+    const accounts: Record<string, Record<string, unknown> | null> = {
+      user_team: { private_metadata: { ade_internal: true } },
+      user_reviewer: { public_metadata: { ade_internal: true } },
+      user_person: { private_metadata: {}, unsafe_metadata: { ade_internal: true } },
+      user_unread: null,
+    };
+    clerk = async (id) => accounts[id]!;
+
+    expect(await create("user_team")).toMatchObject({ action: "create", is_internal: true });
+    expect(await create("user_reviewer")).toMatchObject({ action: "create", is_internal: true });
+    expect(await create("user_person")).toMatchObject({ action: "create", is_internal: false });
+    expect(await create("user_unread")).not.toHaveProperty("is_internal");
+    // An event about the server itself has no account to ask for.
+    expect(await sent((waitUntil) => captureCloudSafety(env, waitUntil, null, "free_cap_50", "cap", NOW_SECONDS * 1000))).not.toHaveProperty("is_internal");
+    // A client that retries in a loop costs Clerk one read, answered or not.
+    for (const id of Object.keys(accounts)) await create(id);
+    expect(reads).toEqual(Object.keys(accounts));
+
+    expect(events).toHaveLength(9);
+    expect(events.map((event) => event.distinct_id).slice(0, 5)).toEqual([...Array(4).fill(expect.stringMatching(/^ade_user_[0-9a-f]{32}$/)), "ade-cloud-server"]);
+    for (const secret of ["person@example.com", "user_team", "ade_internal"]) expect(JSON.stringify(events)).not.toContain(secret);
+  });
+
+  it("keeps the answer when an overlapping read gets none", async () => {
+    let overlap = () => {};
+    const overlapping = new Promise<void>((resolve) => { overlap = resolve; });
+    let refuse = () => {};
+    const refused = new Promise<null>((resolve) => { refuse = () => resolve(null); });
+    clerk = async () => {
+      if (reads.length > 1) {
+        overlap();
+        return refused;
+      }
+      // Clerk answers the first read once the second one is under way.
+      await overlapping;
+      return { private_metadata: { ade_internal: true } };
+    };
+
+    const both = [create("user_overlap"), create("user_overlap")];
+    expect(await Promise.race(both)).toMatchObject({ is_internal: true });
+    refuse();
+    await Promise.all(both);
+    await create("user_overlap");
+    expect(events.map((event) => event.properties.is_internal)).toEqual([true, true, true]);
+    expect(reads).toHaveLength(2);
   });
 });

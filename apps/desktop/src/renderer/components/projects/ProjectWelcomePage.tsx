@@ -1,3 +1,4 @@
+import { useStreamerMode } from "../../lib/streamerMode";
 import { sameRepositoryNow } from "../../state/accountProjectListStore";
 import { isRestingAdeCloudMachine } from "../../state/adeCloudLaneIndex";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -11,6 +12,7 @@ import {
   ArrowUpRight,
   ChatCenteredText,
   ChatCircleDots,
+  Desktop,
   Eye,
   FolderOpen,
   GitMerge,
@@ -32,13 +34,14 @@ import {
 import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
-import { useAddProjectRequest } from "../../state/addProjectRequest";
+import { refreshAccountProjectList } from "../../state/accountProjectListClient";
+import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { webStoppedTabCopies } from "../app/webResumeOwnedTabs";
-import { Banner } from "../ui/notice";
+import { Banner, type NoticeAction } from "../ui/notice";
 import {
   ACCOUNT_MACHINE_TARGET_PREFIX,
   recentProjectLocationKey,
@@ -59,13 +62,16 @@ import { HomeDataContext, HomeRenderWidgetContext } from "../home/homeData";
 import { layoutCells, useHomeComposerDraftStore, useHomeLayoutStore } from "../home/homeLayout";
 import { useHomePageWiring } from "../home/useHomePageWiring";
 import {
-  buildHomeProjectPickerGroups,
+  buildHomeProjectPickerItems,
+  DEFAULT_HOME_NEW_PROJECT_SELECTION,
   defaultHomePickerSelection,
   sameProjectRow,
+  type HomePickerNewItem,
   type HomePickerSelection,
 } from "../home/homeProjectPickerModel";
-import type { HomeProjectAction } from "../home/HomeProjectPicker";
-import { subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
+import { isHomeSendKey } from "../home/homeSendKey";
+import { useAppearanceStore } from "../../state/appearanceStore";
+import { scheduleAfterIdleAndTyping, subscribeComposerTypingActivity } from "../../lib/composerTypingActivity";
 import {
   clearFirstRunPreferredProject,
   FIRST_RUN_PREFERRED_PROJECT_EVENT,
@@ -78,6 +84,7 @@ import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
+  useDirectoryUnavailableAutoRetry,
   WebZeroMachines,
   webZeroMachinesNotice,
 } from "./ProjectWelcomeWebNotices";
@@ -94,7 +101,6 @@ import {
   ADE_DOWNLOAD_PAGE_URL,
   DesktopDownloadCard,
   GetStartedCard,
-  GithubCloudReadyCard,
   InstallAdeChip,
   useGetStartedState,
 } from "./GetStartedCard";
@@ -102,10 +108,21 @@ import { useHasOwnComputer, useOwnWebComputers } from "../../state/ownComputers"
 import { homeRowRecordScope, withHomeDisplayNames, type HomeWebComputer } from "./homeProjectRows";
 import { useProjectRecords } from "../../lib/useProjectRecords";
 import { useHomeRowRemoval } from "./useHomeRowRemoval";
+import { requestCopiesMenu } from "./removeProjectRequest";
 import { plainErrorText } from "../../lib/plainError";
 import { notifyDesktopWindowReady } from "../../lib/windowReady";
 import { BRAND } from "../../../shared/brand";
+import { useUpstreamReaches } from "../../state/cloudAccountStore";
+import { UPSTREAM_ROUTE } from "../../../shared/upstreamRoutes";
 import { ADE_CLOUD_MACHINE_ID } from "../../../shared/adeCloudMachine";
+import { useCloudAccount } from "../../state/cloudAccountStore";
+import {
+  captureHomeLandingSeen,
+  captureWebNoMachineCtaClicked,
+  captureWebNoMachineHomeSeen,
+  type WebNoMachineHomeSurface,
+} from "../home/homeAnalytics";
+import { UpstreamMark } from "../upstream/UpstreamMark";
 
 // Edit mode's toolbar, gallery and appearance sliders: loaded the first time
 // someone customizes the page, never on the boot path.
@@ -124,6 +141,51 @@ const MergeWorktreeProjectDialog = lazy(() =>
   import("./MergeWorktreeProjectDialog").then((m) => ({ default: m.MergeWorktreeProjectDialog })),
 );
 
+/** The web default stays plain outside Home. Do not even assign an image
+ * source until the composer is ready, the catalog is empty and input is idle. */
+function TwilightPicture() {
+  const [requested, setRequested] = useState(false);
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const wide = window.matchMedia("(min-width: 1024px)");
+    const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean } }).connection;
+    let cancel: (() => void) | undefined;
+    const update = () => {
+      cancel?.();
+      if (!wide.matches || connection?.saveData) {
+        setRequested(false);
+        setReady(false);
+        return;
+      }
+      // A parked tab can run timers before it has painted a single frame.
+      const frame = requestAnimationFrame(() => {
+        cancel = scheduleAfterIdleAndTyping(() => setRequested(true));
+      });
+      cancel = () => cancelAnimationFrame(frame);
+    };
+    update();
+    wide.addEventListener("change", update);
+    connection?.addEventListener?.("change", update);
+    return () => {
+      cancel?.();
+      wide.removeEventListener("change", update);
+      connection?.removeEventListener?.("change", update);
+    };
+  }, []);
+  if (!requested) return null;
+  return (
+    <img
+      className="ade-home-twilight-picture"
+      data-ready={ready}
+      alt=""
+      draggable={false}
+      decoding="async"
+      src={`${import.meta.env.BASE_URL}scenes/1920/twilight-sky.webp`}
+      onLoad={() => setReady(true)}
+    />
+  );
+}
+
 function recentKey(rp: RecentProjectSummary): string {
   return recentProjectLocationKey(rp);
 }
@@ -138,6 +200,7 @@ export function ProjectWelcomePage() {
     notifyDesktopWindowReady();
   }, []);
   const navigate = useNavigate();
+  const upstreamReaches = useUpstreamReaches();
   const workspace = useOptionalWebWorkspace();
   const webMode = isWebClientMode() && workspace != null;
   const switchProjectToPath = useAppStore((s) => s.switchProjectToPath);
@@ -151,9 +214,12 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<"project-add" | HomeProjectAction | null>(null);
-  const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
-  useAddProjectRequest(openAddProject);
+  const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
+  const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
+  const [composerReady, setComposerReady] = useState(false);
+  const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
+  const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
+  useAddProjectRequest(setProjectRequest);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -176,8 +242,11 @@ export function ProjectWelcomePage() {
    * reporting, and only the row knows that.
    */
   const [openingRowKey, setOpeningRowKey] = useState<string | null>(null);
-  // A row action's failure (open, pin, forget).
-  const [rowError, setRowError] = useState<string | null>(null);
+  // A row action's failure (open, pin, forget) or a send's, with the way on when there is one.
+  const [rowError, setRowErrorState] = useState<{ message: string; action?: NoticeAction } | null>(null);
+  const setRowError = useCallback((message: string | null, action?: NoticeAction) => {
+    setRowErrorState(message == null ? null : { message, ...(action ? { action } : {}) });
+  }, []);
   // A failed recents read must not look like "no projects yet".
   const [recentListError, setRecentListError] = useState<string | null>(null);
   // Kept apart from both: a hosted directory retry fails precisely when the
@@ -245,8 +314,9 @@ export function ProjectWelcomePage() {
       clearTypingQuiet();
     };
   }, [clearTypingQuiet, editingHome, homeMode]);
-  const { status: accountStatus } = useAccountStatus();
-  const firstName = accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
+  const { status: accountStatus, loading: accountStatusLoading } = useAccountStatus();
+  const cloudAccount = useCloudAccount(true);
+  const firstName = !useStreamerMode() && accountStatus.signedIn ? accountStatus.name?.trim().split(/\s+/)[0] || null : null;
   useEffect(() => {
     if (!editingHome) return undefined;
     const onKey = (event: KeyboardEvent) => {
@@ -377,9 +447,9 @@ export function ProjectWelcomePage() {
 
   // One source: the account's projects decide the rows and the count, on
   // every client; a project with no computer online opens as its repository
-  // tab with no machine (0M). This computer's other folders follow.
-  const { pendingForgetKeys, handleRemoveRow, handleShowAgain, handleHideGroup } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
-  const { list: listedHomeRows, openNoMachineTab } = useHomeAccountProjects({
+  // tab with no machine (0M). Folders kept on one computer are in the same list.
+  const { pendingForgetKeys, handleRemoveRow, handleShowAgain } = useHomeRowRemoval({ recentProjects, setRecentProjects, setRowError });
+  const { list: listedHomeRows, accountListState, accountListFailed, openNoMachineTab } = useHomeAccountProjects({
     webMode,
     recentProjects,
     recentsLoaded,
@@ -392,7 +462,7 @@ export function ProjectWelcomePage() {
   // Each row named as its project tab is (the account's display name, else
   // this computer's own name for its folder here).
   const { recordScopes: homeRecordScopes, localRoots: homeLocalRoots } = useMemo(() => {
-    const rows = [...listedHomeRows.accountRows, ...listedHomeRows.hiddenRows, ...listedHomeRows.localGroups.flatMap((group) => group.rows)];
+    const rows = [...listedHomeRows.rows, ...listedHomeRows.hiddenRows];
     return {
       recordScopes: rows.flatMap((row) => homeRowRecordScope(row) ?? []),
       localRoots: rows.flatMap((row) => (row.rp.kind !== "remote" && row.rp.rootPath ? [row.rp.rootPath] : [])),
@@ -400,10 +470,7 @@ export function ProjectWelcomePage() {
   }, [listedHomeRows]);
   const homeRecordNames = useProjectRecords(homeRecordScopes, null, homeLocalRoots);
   const homeList = useMemo(() => withHomeDisplayNames(listedHomeRows, homeRecordNames), [homeRecordNames, listedHomeRows]);
-  const homeRows = useMemo(
-    () => [...homeList.accountRows, ...homeList.localGroups.flatMap((group) => group.rows)],
-    [homeList],
-  );
+  const homeRows = homeList.rows;
   const visibleProjectGroups = useMemo(() => homeRows.map((row) => row.group), [homeRows]);
 
   // Selecting anything on the hosted client connects its machine first — a
@@ -449,6 +516,27 @@ export function ProjectWelcomePage() {
 
   // Lanes shared with this account: they need no computer of its own.
   const sharedRows = useLaneShareHomeRows();
+  const retryWebDirectory = useCallback(() => {
+    if (!workspace) return;
+    setDirectoryRetryError(null);
+    void workspace.retryDirectory().catch((error) => {
+      setDirectoryRetryError(
+        plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
+      );
+    });
+  }, [workspace]);
+
+  const { resetAttempts: resetDirectoryAutoRetry } = useDirectoryUnavailableAutoRetry({
+    active: Boolean(
+      webMode
+      && workspace
+      && webMachines.length === 0
+      && workspace.account.state === "directory_unavailable",
+    ),
+    busy: Boolean(workspace?.directoryLoading),
+    onRetry: retryWebDirectory,
+  });
+
   // Why the hosted client is showing no machines, in the account's own words.
   // Only computed when there is nothing to list — a populated list speaks for
   // itself even when the last directory read failed.
@@ -459,12 +547,8 @@ export function ProjectWelcomePage() {
           directoryLoading: workspace.directoryLoading,
           retryError: directoryRetryError,
           onRetry: () => {
-            setDirectoryRetryError(null);
-            void workspace.retryDirectory().catch((error) => {
-              setDirectoryRetryError(
-                plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
-              );
-            });
+            resetDirectoryAutoRetry();
+            retryWebDirectory();
           },
           onSignIn: () => {
             setDirectoryRetryError(null);
@@ -472,7 +556,7 @@ export function ProjectWelcomePage() {
           },
         })
       : null
-  ), [directoryRetryError, webMachines.length, webMode, workspace]);
+  ), [directoryRetryError, resetDirectoryAutoRetry, retryWebDirectory, webMachines.length, webMode, workspace]);
 
   const openWebChats = useCallback(() => {
     if (!workspace || !activeWebMachine) return;
@@ -581,7 +665,7 @@ export function ProjectWelcomePage() {
         cancelNewTab();
         return;
       }
-      void switchProjectToPath(rp.rootPath);
+      void switchProjectToPath(rp.rootPath).catch(() => undefined);
     },
     [
       cancelNewTab,
@@ -623,7 +707,7 @@ export function ProjectWelcomePage() {
         const path = window.ade.project.getDroppedPath(file);
         if (path) {
           setRowError(null);
-          void switchProjectToPath(path);
+          void switchProjectToPath(path).catch(() => undefined);
         }
       } catch (error) {
         setRowError(plainErrorText(error, `${BRAND.NAME} couldn't open that folder.`));
@@ -632,7 +716,7 @@ export function ProjectWelcomePage() {
     [switchProjectToPath],
   );
 
-  const [rowMenu, setRowMenu] = useState<(NonNullable<ContextMenuState> & { key: string }) | null>(null);
+  const [rowMenu, setRowMenu] = useState<(NonNullable<ContextMenuState> & { key: string; closeDialog?: () => void }) | null>(null);
   const closeRowMenu = useCallback(() => setRowMenu(null), []);
   const [iconDialogTarget, setIconDialogTarget] = useState<ProjectIconDialogTarget | null>(null);
   const closeIconDialog = useCallback(() => setIconDialogTarget(null), []);
@@ -664,6 +748,7 @@ export function ProjectWelcomePage() {
           gitOriginUrl: rp.gitOriginUrl ?? rp.remote?.gitOriginUrl,
         }),
         gitOriginUrl: rp.gitOriginUrl ?? rp.remote?.gitOriginUrl ?? null,
+        accountProjectId: row.kind === "account" ? row.key : null,
       },
       { webMode },
       {
@@ -700,6 +785,18 @@ export function ProjectWelcomePage() {
             label: `Merge into ${rp.worktreeOf.displayName} as a lane…`,
             icon: GitMerge,
             onSelect: () => setMergeTarget(rp),
+          }
+        : null,
+      row.kind === "account" && row.copies.length > 0
+        ? {
+            kind: "item",
+            key: "computers-with-copy",
+            label: "Computers with a copy\u2026",
+            icon: Desktop,
+            onSelect: () => {
+              rowMenu.closeDialog?.();
+              requestCopiesMenu({ x: rowMenu.x, y: rowMenu.y, projectId: row.key });
+            },
           }
         : null,
       { kind: "separator", key: "sep-copy" },
@@ -751,8 +848,8 @@ export function ProjectWelcomePage() {
   useDesktopFirstAccountTab({ enabled: !webMode && recentsLoaded, hasLocalProjects: recentProjects.length > 0 });
 
   // Home Composer's Project Picker state (shared HomeProjectList source of truth).
-  const pickerGroups = useMemo(
-    () => buildHomeProjectPickerGroups({
+  const pickerItems = useMemo(
+    () => buildHomeProjectPickerItems({
       list: homeList,
       webMode,
       webMachine: (targetId) => {
@@ -792,8 +889,12 @@ export function ProjectWelcomePage() {
         else navigate("/bots");
         return;
       }
+      if (target.kind === "new") {
+        setProjectRequest({ intent: "project-create" });
+        return;
+      }
       if (target.kind === "local-folder") {
-        void switchProjectToPath(target.rootPath);
+        void switchProjectToPath(target.rootPath).catch(() => undefined);
         return;
       }
       handleOpen(target.row.rp);
@@ -805,29 +906,71 @@ export function ProjectWelcomePage() {
     setManualSelection(next);
   }, []);
 
+  const destinationsHydrated = webMode
+    ? accountListState !== "unknown"
+    : (recentsLoaded && !accountStatusLoading && (!accountStatus.signedIn || accountListState !== "unknown"));
+
+  const emptyHome = !homeRows.length && !homeList.hiddenRows.length && !recentListError;
+  const firstPrompt = homeMode === "chat" && emptyHome && !editingHome;
+
   const selectedComposerTarget = useMemo<HomePickerSelection | null>(() => {
     if (manualSelection) {
       if (manualSelection.kind === "personal") {
         return showChatWithoutProject ? manualSelection : null;
       }
+      if (manualSelection.kind === "new") {
+        return manualSelection;
+      }
       if (manualSelection.kind === "local-folder") {
         // Once the folder is a saved project, its real row takes over.
-        const saved = pickerGroups.allProjectItems.find(
+        const saved = pickerItems.find(
           (item) => item.isLocal && arePathsEqual(item.row.rp.rootPath, manualSelection.rootPath),
         );
         return saved ?? manualSelection;
       }
       // The same project under a new row (the account list took it in) stays picked.
-      const updated = pickerGroups.allProjectItems.find((item) => item.id === manualSelection.id)
-        ?? pickerGroups.allProjectItems.find((item) => sameProjectRow(item, manualSelection));
+      const updated = pickerItems.find((item) => item.id === manualSelection.id)
+        ?? pickerItems.find((item) => sameProjectRow(item, manualSelection));
       // A pick that left the list (removed, renamed key) falls back to the usual default, not to nothing.
       if (updated) return updated;
     }
-    return defaultHomePickerSelection({
-      allProjectItems: pickerGroups.allProjectItems,
+    const existingDefault = defaultHomePickerSelection({
+      items: pickerItems,
       preferredRootPath: preferredFirstRunRoot,
     });
-  }, [manualSelection, pickerGroups.allProjectItems, preferredFirstRunRoot, showChatWithoutProject]);
+    if (existingDefault) return existingDefault;
+    // Only default to New project after hydration confirms 0 live projects
+    // (including hidden/offline account rows) so existing projects never get bypassed.
+    if (destinationsHydrated && emptyHome) {
+      return DEFAULT_HOME_NEW_PROJECT_SELECTION;
+    }
+    return null;
+  }, [
+    destinationsHydrated,
+    emptyHome,
+    manualSelection,
+    pickerItems,
+    preferredFirstRunRoot,
+    showChatWithoutProject,
+  ]);
+  const accountListError = accountListFailed && (webMode || accountStatus.signedIn)
+    ? `${BRAND.NAME} couldn't load your projects. Your draft is safe.`
+    : null;
+  // A list that failed to load no longer holds the box: it says so and offers Retry.
+  const composerDestinationsLoading = !destinationsHydrated && !accountListError && selectedComposerTarget == null;
+  const [accountListRetrying, setAccountListRetrying] = useState(false);
+  const retryAccountList = useCallback(() => {
+    setAccountListRetrying(true);
+    void refreshAccountProjectList({ force: true }).finally(() => setAccountListRetrying(false));
+  }, []);
+  const composerDestinationsError = recentListError ?? accountListError;
+  const retryDestinations = useCallback(() => {
+    if (recentListError) loadRecentProjects();
+    if (accountListError) retryAccountList();
+  }, [accountListError, loadRecentProjects, recentListError, retryAccountList]);
+  // A send the box takes up itself: Enter pressed before it loaded, or "Continue locally".
+  const [composerSendRequested, setComposerSendRequested] = useState(false);
+  const takeComposerSendRequest = useCallback(() => setComposerSendRequested(false), []);
 
   useEffect(() => {
     if (!preferredFirstRunRoot || !selectedComposerTarget || selectedComposerTarget.kind !== "project") return;
@@ -838,10 +981,33 @@ export function ProjectWelcomePage() {
     }
   }, [preferredFirstRunRoot, selectedComposerTarget]);
 
+  const homeHydrated = webMode ? accountListState === "ready" : recentsLoaded;
+  const homeProjectCount = homeRows.length + homeList.hiddenRows.length;
+  const freeGithubGateRaw = (cloudAccount as { freeGithubGate?: "on" | "open" } | null)?.freeGithubGate;
+  const freeGithubGateMode = freeGithubGateRaw === "open" || freeGithubGateRaw === "on" ? freeGithubGateRaw : "unknown";
+  const landingSeenReportedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (homeMode !== "chat" || !homeHydrated) return;
+    const key = `${homeProjectCount > 0 ? "1" : "0"}:${homeProjectCount}:${freeGithubGateMode}`;
+    if (landingSeenReportedRef.current === key) return;
+    landingSeenReportedRef.current = key;
+    captureHomeLandingSeen({
+      hasProjects: homeProjectCount > 0,
+      projectCount: homeProjectCount,
+      freeGithubGateMode,
+    });
+  }, [freeGithubGateMode, homeHydrated, homeMode, homeProjectCount]);
+
   const clearComposerAfterWorktreeSend = useCallback(() => {
     setComposerDraft("");
     setComposerAttachments([]);
   }, [setComposerAttachments, setComposerDraft]);
+  // The account couldn't make the synced project: the same prompt, as typed now, on this computer alone.
+  const continueNewProjectLocally = useCallback((target: HomePickerNewItem) => {
+    setRowError(null);
+    setManualSelection({ ...target, keepLocalOnly: true, publishToGithub: false });
+    setComposerSendRequested(true);
+  }, [setRowError]);
   const {
     submit: handleHomeComposerSubmit,
     openShelfAction: handleHomeShelfAction,
@@ -854,6 +1020,7 @@ export function ProjectWelcomePage() {
     webMachineByAccountKey,
     projectRootPath: project?.rootPath ?? null,
     setRowError,
+    onContinueLocally: continueNewProjectLocally,
     onWorktreeSendConsumed: clearComposerAfterWorktreeSend,
   });
 
@@ -873,11 +1040,8 @@ export function ProjectWelcomePage() {
   const projectsCard = useCallback((preview: boolean) => (
     <ProjectsCard
       preview={preview}
-      rows={homeList.accountRows}
+      rows={homeList.rows}
       hiddenRows={homeList.hiddenRows}
-      localGroups={homeList.localGroups}
-      // The account's count, hidden rows included; this computer's recents when there is no account list.
-      count={homeList.accountCount ?? homeRows.length}
       webMode={webMode}
       listRef={listRef}
       onListKeyDown={handleListKeyDown}
@@ -894,7 +1058,6 @@ export function ProjectWelcomePage() {
       onTogglePin={handleTogglePin}
       onRemove={handleRemoveRow}
       onShowAgain={handleShowAgain}
-      onHideGroup={handleHideGroup}
       onMerge={setMergeTarget}
       onRowMenu={setRowMenu}
     />
@@ -903,7 +1066,6 @@ export function ProjectWelcomePage() {
     connectionByTarget,
     handleRemoveRow,
     handleShowAgain,
-    handleHideGroup,
     handleListKeyDown,
     handleOpen,
     handleTogglePin,
@@ -912,7 +1074,6 @@ export function ProjectWelcomePage() {
     project?.rootPath,
     projectBinding,
     homeList,
-    homeRows.length,
     sharedRows,
     webMachineByAccountKey,
     webMachineByKey,
@@ -939,7 +1100,38 @@ export function ProjectWelcomePage() {
       : (homeData.stats.summary.chatSessions ?? 0) > 0;
   const getStarted = useGetStartedState({
     priorWork: webMode ? hasOwnComputer && webRecents.length > 0 : desktopPriorChats,
+    localProjectCount: homeRows.length,
   });
+
+  // Web "no machine" Home surface impression tracking: distinguish Focus vs
+  // Dashboard surfaces so silent bounces on zero-machine accounts are measurable.
+  useEffect(() => {
+    if (!webMode || hasOwnComputer || !homeHydrated) return;
+    let surface: WebNoMachineHomeSurface | null = null;
+    if (homeMode === "chat") {
+      surface = homeRows.length === 0 ? "focus_install_pill" : "focus_composer_only";
+    } else if (homeMode === "dashboard" && !editingHome && webMachines.length === 0) {
+      surface = getStarted.show ? "dashboard_get_started" : "dashboard_install_card";
+    }
+    if (!surface) return;
+    captureWebNoMachineHomeSeen({
+      surface,
+      hasProjects: homeProjectCount > 0,
+      projectCount: homeProjectCount,
+      freeGithubGateMode,
+    });
+  }, [
+    editingHome,
+    freeGithubGateMode,
+    getStarted.show,
+    hasOwnComputer,
+    homeHydrated,
+    homeMode,
+    homeProjectCount,
+    homeRows.length,
+    webMachines.length,
+    webMode,
+  ]);
 
   const backgroundPageEntries = useMemo((): ContextMenuEntry[] => {
     const entries: ContextMenuEntry[] = [
@@ -1028,9 +1220,10 @@ export function ProjectWelcomePage() {
         transition: "outline-color 0.15s ease",
       }}
     >
-      {/* The welcome screen is one field with the top bar's gradient. */}
-      <div aria-hidden style={{ position: "absolute", inset: 0, zIndex: -1, pointerEvents: "none" }}>
-        <WorkToolPickerBackdrop theme={theme} field="window" />
+      <div aria-hidden className={webTwilight ? "ade-home-backdrop ade-twilight" : "ade-home-backdrop"}>
+        {webTwilight
+          ? firstPrompt && destinationsHydrated && composerReady && <TwilightPicture />
+          : <WorkToolPickerBackdrop theme={theme} field="window" />}
       </div>
       {isDragOver ? (
         <div
@@ -1068,13 +1261,25 @@ export function ProjectWelcomePage() {
             </Suspense>
           ) : (
             <>
+              {/* Focus view has no row of actions, so DAEX Upstream's button is here. */}
+              {upstreamReaches && homeMode === "chat" ? (
+                <button type="button" className="ade-home-action ade-home-customize ade-home-corner-link" onClick={() => navigate(UPSTREAM_ROUTE)}>
+                  <UpstreamMark size={16} />
+                  {BRAND.UPSTREAM_TAB_LABEL}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="ade-home-action ade-home-customize"
                 data-testid="home-mode-toggle"
                 aria-label={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
                 title={homeMode === "dashboard" ? "Switch to Focus view" : "Switch to Dashboard"}
-                onClick={() => switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard")}
+                onClick={() => {
+                  if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                    captureWebNoMachineCtaClicked("switch_home_mode");
+                  }
+                  switchChatDashboard(homeMode === "dashboard" ? "chat" : "dashboard");
+                }}
               >
                 <span key={homeMode} className="ade-home-toggle-icon">
                   {homeMode === "dashboard" ? <ChatCenteredText size={16} aria-hidden /> : <SquaresFour size={16} aria-hidden />}
@@ -1108,21 +1313,22 @@ export function ProjectWelcomePage() {
         } as CSSProperties}
       >
         {homeMode === "chat" ? (
-          <div className="ade-home-chat-stage">
+          <div className="ade-home-chat-stage" data-first-prompt={firstPrompt || undefined}>
             <div className="ade-home-chat-column">
-              <div className="ade-home-chat-brand">
-                <div className="ade-home-chat-wordmark">
-                  <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
+              {firstPrompt ? (
+                <h1 className="ade-home-question">What do you want to build?</h1>
+              ) : (
+                <div className="ade-home-chat-brand">
+                  <div className="ade-home-chat-wordmark">
+                    <AdeWordmark alt={BRAND.NAME} className="h-full w-full object-contain" draggable={false} />
+                  </div>
+                  <h1 className="ade-home-chat-greeting">
+                    {greetingFor(new Date().getHours())}
+                    {firstName ? `, ${firstName}` : ""}.
+                  </h1>
                 </div>
-                <h1 className="ade-home-chat-greeting">
-                  {greetingFor(new Date().getHours())}
-                  {firstName ? `, ${firstName}` : ""}.
-                </h1>
-              </div>
+              )}
 
-              {!editingHome ? (
-                <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
-              ) : null}
               {rowError ? (
                 <Banner
                   layout="inline"
@@ -1130,8 +1336,23 @@ export function ProjectWelcomePage() {
                   model={{
                     id: "welcome-row-error",
                     tone: "error",
-                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-                    ariaLabel: rowError,
+                    title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError.message}</span>,
+                    ...(rowError.action ? { actions: [rowError.action] } : {}),
+                    ariaLabel: rowError.message,
+                  }}
+                />
+              ) : null}
+              {accountListError ? (
+                <Banner
+                  layout="inline"
+                  style={{ maxWidth: 560, width: "100%" }}
+                  model={{
+                    id: "welcome-account-projects-load-error",
+                    tone: "warning",
+                    report: false,
+                    title: accountListError,
+                    detail: "Check your connection, then try again.",
+                    actions: [{ label: "Retry", onClick: retryAccountList, busy: accountListRetrying }],
                   }}
                 />
               ) : null}
@@ -1149,11 +1370,36 @@ export function ProjectWelcomePage() {
                   }}
                 />
               ) : null}
-              {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+              {webZeroMachines ? (
+                <WebZeroMachines
+                  notice={webZeroMachines}
+                  projectCount={homeProjectCount}
+                  freeGithubGateMode={freeGithubGateMode}
+                />
+              ) : null}
 
-              <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
+              <Suspense fallback={firstPrompt ? (
+                <textarea
+                  autoFocus
+                  aria-label="Message"
+                  className="ade-home-first-draft"
+                  placeholder="Describe your idea..."
+                  value={composerDraft}
+                  readOnly={composerSendRequested}
+                  aria-busy={composerSendRequested}
+                  onChange={(event) => setComposerDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (!isHomeSendKey(event)) return;
+                    event.preventDefault();
+                    // The box sends it as soon as it is here.
+                    if (composerDraft.trim()) setComposerSendRequested(true);
+                  }}
+                />
+              ) : <div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                 <HomeComposer
-                  groups={pickerGroups}
+                  firstPrompt={firstPrompt}
+                  onReady={webTwilight ? setComposerReady : undefined}
+                  projectItems={pickerItems}
                   selected={selectedComposerTarget}
                   onSelectTarget={handleSelectComposerTarget}
                   onOpenTarget={handleOpenComposerTarget}
@@ -1161,13 +1407,18 @@ export function ProjectWelcomePage() {
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
-                  onProjectAction={setProjectIntent}
+                  onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
                   onDraftChange={setComposerDraft}
                   attachments={composerAttachments}
                   onAttachmentsChange={setComposerAttachments}
                   submitting={composerSubmitting}
+                  destinationsLoading={composerDestinationsLoading}
+                  destinationsError={composerDestinationsError}
+                  onRetryDestinations={retryDestinations}
+                  sendRequested={composerSendRequested}
+                  onSendRequestTaken={takeComposerSendRequest}
                   autoFocus
                 />
               </Suspense>
@@ -1190,7 +1441,10 @@ export function ProjectWelcomePage() {
                   type="button"
                   className="ade-home-install-link"
                   data-testid="home-install-desktop-pill"
-                  onClick={() => openExternalUrl(ADE_DOWNLOAD_PAGE_URL)}
+                  onClick={() => {
+                    captureWebNoMachineCtaClicked("download_desktop_focus_pill");
+                    openExternalUrl(ADE_DOWNLOAD_PAGE_URL);
+                  }}
                 >
                   <Laptop size={13} aria-hidden />
                   <span>Download {BRAND.NAME} Desktop</span>
@@ -1223,7 +1477,12 @@ export function ProjectWelcomePage() {
                       label="Add project"
                       tour="project.welcomeAddButton"
                       onboardingAnchor="add-project"
-                      onClick={openAddProject}
+                      onClick={() => {
+                        if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                          captureWebNoMachineCtaClicked("add_project_hero");
+                        }
+                        openAddProject();
+                      }}
                     />
                     {showChatWithoutProject ? (
                       <HomeAction
@@ -1238,12 +1497,29 @@ export function ProjectWelcomePage() {
                       className="ade-home-action"
                       title={BRAND.BOTS_NAME}
                       data-testid="home-scouts-button"
-                      onClick={() => (webMode && activeWebMachine ? openWebChats() : navigate("/bots"))}
+                      onClick={() => {
+                        if (webMode && !hasOwnComputer && webMachines.length === 0) {
+                          captureWebNoMachineCtaClicked("open_scouts");
+                        }
+                        if (webMode && activeWebMachine) openWebChats();
+                        else navigate("/bots");
+                      }}
                     >
                       <BotsCluster size={16} />
                       <span className="ade-home-action-label">{BRAND.BOTS_NAME}</span>
                       <BotsTabBadge needsYouOnly />
                     </button>
+                    {upstreamReaches ? (
+                      <button
+                        type="button"
+                        className="ade-home-action ade-home-icon-action"
+                        aria-label={BRAND.UPSTREAM_TAB_LABEL}
+                        title={BRAND.UPSTREAM_TAB_LABEL}
+                        onClick={() => navigate(UPSTREAM_ROUTE)}
+                      >
+                        <UpstreamMark size={18} />
+                      </button>
+                    ) : null}
                     {/* The desktop's own browser and Apple Music, each a tab of its
                         own, as square app-icon buttons beside the text actions. */}
                     {browserAvailable ? (
@@ -1264,14 +1540,17 @@ export function ProjectWelcomePage() {
               />
             )}
 
-            {!editingHome ? (
-              <GithubCloudReadyCard state={getStarted} onAddProject={openAddProject} />
-            ) : null}
             {homeMode === "dashboard" && getStarted.show && !editingHome ? (
-              <GetStartedCard state={getStarted} onAddProject={openAddProject} />
+              <GetStartedCard
+                state={getStarted}
+                onAddProject={openAddProject}
+                trackNoMachine={webMode && !hasOwnComputer && webMachines.length === 0}
+              />
             ) : null}
             {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length === 0 && !editingHome ? <DesktopDownloadCard /> : null}
-            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? <InstallAdeChip /> : null}
+            {homeMode === "dashboard" && webMode && !hasOwnComputer && webMachines.length > 0 && getStarted.finished && !editingHome ? (
+              <InstallAdeChip projectCount={homeProjectCount} freeGithubGateMode={freeGithubGateMode} />
+            ) : null}
             {/* Above the recents list, not inside it: "Chat without a project"
                 reports its failures here too, and that button works with zero
                 recents — where a banner scoped to the list rendered nothing. */}
@@ -1282,8 +1561,23 @@ export function ProjectWelcomePage() {
                 model={{
                   id: "welcome-row-error",
                   tone: "error",
-                  title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError}</span>,
-                  ariaLabel: rowError,
+                  title: <span style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{rowError.message}</span>,
+                    ...(rowError.action ? { actions: [rowError.action] } : {}),
+                  ariaLabel: rowError.message,
+                }}
+              />
+            ) : null}
+            {accountListError ? (
+              <Banner
+                layout="inline"
+                style={{ maxWidth: 520, width: "100%" }}
+                model={{
+                  id: "welcome-account-projects-load-error",
+                  tone: "warning",
+                  report: false,
+                  title: accountListError,
+                  detail: "Check your connection, then try again.",
+                  actions: [{ label: "Retry", onClick: retryAccountList, busy: accountListRetrying }],
                 }}
               />
             ) : null}
@@ -1301,13 +1595,19 @@ export function ProjectWelcomePage() {
                 }}
               />
             ) : null}
-            {webZeroMachines ? <WebZeroMachines notice={webZeroMachines} /> : null}
+            {webZeroMachines ? (
+              <WebZeroMachines
+                notice={webZeroMachines}
+                projectCount={homeProjectCount}
+                freeGithubGateMode={freeGithubGateMode}
+              />
+            ) : null}
 
             {homeMode === "hybrid" ? (
               <div className="ade-home-hybrid-prompt" onBlurCapture={clearTypingQuiet}>
                 <Suspense fallback={<div className="ade-liquid-glass ade-liquid-glass-strong h-[153px] w-full rounded-[var(--chat-radius-shell)]" />}>
                   <HomeComposer
-                    groups={pickerGroups}
+                    projectItems={pickerItems}
                     selected={selectedComposerTarget}
                     onSelectTarget={handleSelectComposerTarget}
                     onOpenTarget={handleOpenComposerTarget}
@@ -1315,13 +1615,18 @@ export function ProjectWelcomePage() {
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
-                      onProjectAction={setProjectIntent}
+                      onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}
                     attachments={composerAttachments}
                     onAttachmentsChange={setComposerAttachments}
                     submitting={composerSubmitting}
+                    destinationsLoading={composerDestinationsLoading}
+                    destinationsError={composerDestinationsError}
+                    onRetryDestinations={retryDestinations}
+                    sendRequested={composerSendRequested}
+                    onSendRequestTaken={takeComposerSendRequest}
                   />
                 </Suspense>
               </div>
@@ -1373,12 +1678,13 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
 
-      {projectIntent ? (
+      {projectRequest ? (
         <Suspense fallback={null}>
           <CommandPalette
             open
-            onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
-            intent={projectIntent}
+            onOpenChange={(open) => { if (!open) setProjectRequest(null); }}
+            intent={projectRequest.intent}
+            repoUrl={projectRequest.repoUrl}
           />
         </Suspense>
       ) : null}

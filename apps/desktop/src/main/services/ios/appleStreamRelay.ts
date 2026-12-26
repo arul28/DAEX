@@ -4,6 +4,7 @@ import {
   type AppleDevicePosture,
 } from "../../../shared/types/iosSimulator";
 import {
+  VIDEO_RECORD_HEADER_BYTES,
   VIDEO_RECORD_TYPE_ACCESS_UNIT,
   VIDEO_RECORD_TYPE_CONFIG,
 } from "../../../shared/types/videoRecords";
@@ -23,6 +24,11 @@ import {
   type AppleStreamBitrateCapResult,
   type AppleStreamViewerPacer,
 } from "./appleStreamPacing";
+import {
+  createAppleStreamLiveInput,
+  type AppleControlGrantArgs,
+  type AppleStreamLiveInputDeps,
+} from "./appleStreamLiveInput";
 
 /**
  * Brain-side forwarder for the Apple device video stream.
@@ -62,7 +68,11 @@ import {
  * **A viewer that acks is paced** (`appleStreamPacing.ts`): one that falls
  * behind skips delta frames and resumes at a keyframe, and the lane's encoder
  * cap follows the slowest paced link. A viewer that never acks (the web
- * client, older phones) is forwarded everything.
+ * client, older phones) is paced by its socket's send buffer alone.
+ *
+ * **Watching is not control.** The ticket is a viewer's. Touch and hinge
+ * messages on the socket count only while a controller's grant for that viewer
+ * holds (`appleStreamLiveInput.ts`).
  */
 
 export { splitAppleStreamRecords, type AppleStreamRecord, type AppleStreamBitrateCapResult, type AppleStreamSource, type AppleStreamUpstream };
@@ -71,19 +81,21 @@ export const APPLE_STREAM_PATH_PREFIX = "/apple/stream/";
 export const APPLE_STREAM_TICKET_TTL_MS = 60_000;
 export const APPLE_STREAM_NOT_RUNNING_CODE = "APPLE_STREAM_NOT_RUNNING" as const;
 
-/** Keyframe probes per lane, at most one this often. */
-const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 1_000;
-/** How long a new capture waits for the device's pose before its first frame. */
-const FIRST_POSTURE_WAIT_MS = 400;
-
-/** A keyframe probe that never sees a byte is abandoned after this. */
-const KEYFRAME_PROBE_TIMEOUT_MS = 3_000;
+/** Keyframe requests per lane, and per viewer that asks, at most one this often. */
+const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 250;
+/** A keyframe that has not come this long after the request is asked for again. */
+const KEYFRAME_ANSWER_TIMEOUT_MS = 400;
 /**
- * Grace window after a recovery `applyBitrateCap` request before assuming no
- * IDR will arrive on upstream and falling back to a keyframe probe.
+ * A source that rebuilds its encoder for a new cap (Android, an older helper)
+ * starts the rebuild with a keyframe. Wait this long for it before asking for
+ * another.
  */
 const CAP_KEYFRAME_FALLBACK_MS = 100;
-/** Capped backoff (ms) when probes finish or time out without delivering an upstream IDR. */
+/** How often a skipping viewer that does not ack has its send buffer read. */
+const BACKLOG_POLL_MS = 50;
+/** No message a viewer sends is longer; a longer one is dropped before it is parsed. */
+const MAX_VIEWER_MESSAGE_BYTES = 2_048;
+/** Capped backoff (ms) when requests end without delivering an upstream IDR. */
 const KEYFRAME_RECOVERY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 30_000] as const;
 
 /**
@@ -116,6 +128,8 @@ export type AppleStreamTicket = {
   /** Device POINTS, so a viewer can turn a touch on the picture into a tap. */
   pointWidth: number | null;
   pointHeight: number | null;
+  /** Names this viewer to `apple.controlGrant`. It opens nothing by itself. */
+  viewerId: string;
   expiresAt: string;
 };
 
@@ -124,27 +138,37 @@ export type AppleStreamViewerSocket = {
   /** Binary for a record, text for the relay's own `{t:"stats"}` notes. */
   send(data: Uint8Array | string): void;
   close(code?: number, reason?: string): void;
+  /** Bytes sent and still held here, as `ws` reports it. Absent when the transport cannot say. */
+  readonly bufferedAmount?: number;
   on(event: "message", listener: (data: unknown, isBinary?: boolean) => void): void;
   on(event: "close" | "error", listener: (...args: unknown[]) => void): void;
 };
 
-export type AppleStreamRelayDeps = {
+export type AppleStreamRelayDeps = AppleStreamLiveInputDeps & {
   /**
    * Start (or restart) capture for this lane at the remote-viewer bitrate cap
    * and hand back the loopback body. Called for the FIRST remote viewer of a
    * lane only — later viewers share the one upstream.
    */
-  openSource(args: { laneId: string }): Promise<AppleStreamSource>;
+  openSource(args: {
+    laneId: string;
+    preferredCodec?: "h264" | "hevc" | null;
+    maxLongEdge?: number | null;
+  }): Promise<AppleStreamSource>;
   /**
    * The last remote viewer went away. `localViewers` says whether someone on
    * this Mac is still watching, so the implementation can leave capture up.
    */
   closeSource(args: { laneId: string; localViewers: boolean }): Promise<void>;
   /**
+   * Non-destructive IDR request sent directly to the helper (`force-keyframe`)
+   * so recovery never opens a throwaway loopback socket or rebuilds VTCompressionSession.
+   * When absent or returning `{ applied: false }`, falls back to the loopback probe.
+   */
+  requestKeyframe?: (args: { laneId: string }) => Promise<{ applied?: boolean } | boolean | void> | { applied?: boolean } | boolean | void;
+  /**
    * Read the device's pose for a capture just opened (`notePosture` it). The
-   * relay waits up to `FIRST_POSTURE_WAIT_MS` before it reads frames, so the
-   * first viewer is primed with the pose and draws its first frame the right
-   * way up; a slower read still lands as a note.
+   * frames do not wait for it: the viewers hear the pose as soon as it is read.
    */
   readPosture?: (args: { laneId: string }) => Promise<void>;
   /** Whether a viewer on the owning machine is watching right now. */
@@ -158,8 +182,12 @@ export type AppleStreamRelayDeps = {
    * touches the encoder.
    */
   bitrateCapKbps?: () => number | null;
-  /** Re-cap the lane's live encoder. The helper rebuilds it, starting with a keyframe. */
+  /** Re-cap the lane's live encoder. It may answer without a keyframe, so recovery asks for one itself. */
   applyBitrateCap?: (args: { laneId: string; bitrateKbps: number }) => Promise<unknown> | unknown;
+  /** A cap change restarts the encoder, at most once in this time, and the restart starts with a keyframe. */
+  capRestartIntervalMs?: number;
+  /** Whether the lane's machine can take live input at all. Absent: it can when the callbacks are there. */
+  supportsLiveInput?: () => boolean;
   now?: () => number;
   logger?: {
     debug?: (event: string, data?: Record<string, unknown>) => void;
@@ -171,15 +199,27 @@ export type AppleStreamRelay = {
   issue(args: {
     laneId: string;
     codec?: string | null;
+    preferredCodec?: "h264" | "hevc" | null;
+    maxLongEdge?: number | null;
     width?: number | null;
     height?: number | null;
     pointWidth?: number | null;
     pointHeight?: number | null;
+    /** The device that asks, as the host knows it. Only it may be granted control of this viewer. */
+    peerId?: string | null;
+    /** The encoder the ticket's own `startStream` brought up, so a ticket nobody uses does not leave it running. */
+    startedProfile?: "local" | "remote" | null;
   }): AppleStreamTicket;
   /** The ticket id in `/apple/stream/<id>`, or null when the url is not ours. */
   ticketFromUrl(url: string | null | undefined): string | null;
   /** True while this relay holds the unexpired, unused ticket. */
   hasTicket(ticket: string): boolean;
+  /**
+   * Effective remote codec for a lane when minting a ticket: `"hevc"` only when
+   * `requestedCodec === "hevc"` and no attached viewer or pending ticket on the
+   * lane requires H.264 (web client or legacy iOS).
+   */
+  resolveRemoteCodec(laneId: string, requestedCodec?: "h264" | "hevc" | null): "h264" | "hevc";
   /**
    * Take over a freshly upgraded socket. Resolves false when the ticket is
    * unknown, expired, already used, or the token does not match — the caller
@@ -193,6 +233,16 @@ export type AppleStreamRelay = {
    * guest says it sits, as the desktop does.
    */
   notePosture(laneId: string | null | undefined, posture: AppleDevicePosture): void;
+  /** Whether this relay can take touch and hinge messages from a granted viewer. */
+  liveInputAvailable(): boolean;
+  /**
+   * Allow live input from one viewer for a short time, or renew it. The caller
+   * has already checked that the asker is a controller. Throws when the viewer
+   * is not this lane's and this asker's, or this chat may not drive the device.
+   */
+  grantControl(args: AppleControlGrantArgs): { ok: true; expiresInMs: number };
+  /** End a viewer's live input now and lift a finger it holds. */
+  revokeControl(args: { viewerId: string; laneId: string; peerId?: string | null }): { ok: true; expiresInMs: number };
   /** Remote viewers currently attached (visible or hidden). */
   viewerCount(laneId?: string): number;
   /** Remote viewers currently asking for frames. */
@@ -206,19 +256,30 @@ type PendingTicket = {
   token: string;
   laneId: string;
   codec: string | null;
+  preferredCodec: "h264" | "hevc" | null;
+  maxLongEdge: number | null;
   width: number | null;
   height: number | null;
+  viewerId: string;
   expiresAtMs: number;
+  timer: ReturnType<typeof setTimeout>;
 };
 
 type Viewer = {
+  viewerId: string;
   socket: AppleStreamViewerSocket;
   laneId: string;
+  preferredCodec: "h264" | "hevc" | null;
+  maxLongEdge: number | null;
   visible: boolean;
   closed: boolean;
   pacer: AppleStreamViewerPacer;
   /** Joined a running stream: deltas wait for the next keyframe. */
   awaitingKeyframe: boolean;
+  /** Its decoder asked for a keyframe. The deltas still go out until one comes. */
+  keyframeWanted: boolean;
+  lastKeyframeAskAt: number | null;
+  backlogTimer: ReturnType<typeof setTimeout> | null;
 };
 
 type LaneStream = {
@@ -228,6 +289,12 @@ type LaneStream = {
   opening: Promise<void> | null;
   /** The loopback body the upstream reads, kept for keyframe probes. */
   source: AppleStreamSource | null;
+  /** Codec the currently open upstream encoder is producing. */
+  activeCodec: "h264" | "hevc" | null;
+  /** Codec declared by `configRecord`'s JSON payload, when present. */
+  configCodec: "h264" | "hevc" | null;
+  /** True while switching an HEVC upstream down to H.264 until an H.264 config lands. */
+  downgradingToH264: boolean;
   /** Whole framed records, kept so a late joiner can decode immediately. */
   configRecord: AppleStreamRecord | null;
   keyframeRecord: AppleStreamRecord | null;
@@ -235,12 +302,33 @@ type LaneStream = {
   keyframeSeq: number;
   keyframeRecoveryAttempts: number;
   nextKeyframeAllowedAt: number;
-  capKeyframeFallbackTimer: ReturnType<typeof setTimeout> | null;
+  keyframeRetryTimer: ReturnType<typeof setTimeout> | null;
   buffer: Uint8Array;
   lastKeyframeRequestAt: number;
   keyframeProbe: AppleStreamUpstream | null;
   bitrate: AppleStreamBitrateAdapter;
 };
+
+function configRecordCodec(record: AppleStreamRecord): "h264" | "hevc" | null {
+  if (record.type !== VIDEO_RECORD_TYPE_CONFIG || record.bytes.byteLength <= VIDEO_RECORD_HEADER_BYTES) {
+    return null;
+  }
+  try {
+    const text = Buffer.from(
+      record.bytes.buffer,
+      record.bytes.byteOffset + VIDEO_RECORD_HEADER_BYTES,
+      record.bytes.byteLength - VIDEO_RECORD_HEADER_BYTES,
+    ).toString("utf8");
+    const parsed = JSON.parse(text) as { codec?: unknown };
+    if (typeof parsed.codec !== "string") return null;
+    const lower = parsed.codec.trim().toLowerCase();
+    if (lower.startsWith("hvc1") || lower.startsWith("hev1") || lower === "hevc" || lower === "h265") return "hevc";
+    if (lower.startsWith("avc1") || lower.startsWith("avc3") || lower === "h264") return "h264";
+  } catch {
+    // Non-JSON or unrecognized config payload: treat as unknown.
+  }
+  return null;
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
   const left = Buffer.from(a, "utf8");
@@ -281,10 +369,87 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     }
   };
 
+  const hasVisibleViewer = (stream: LaneStream): boolean =>
+    [...stream.viewers].some((viewer) => viewer.visible && !viewer.closed);
+
+  /** True when any attached viewer or pending ticket on `laneId` requires H.264. */
+  const hasNonHevcParticipant = (laneId: string): boolean => {
+    const stream = lanes.get(laneId);
+    if (stream) {
+      for (const viewer of stream.viewers) {
+        if (!viewer.closed && viewer.preferredCodec !== "hevc") return true;
+      }
+    }
+    for (const pending of tickets.values()) {
+      if (pending.laneId === laneId && pending.preferredCodec !== "hevc") return true;
+    }
+    return false;
+  };
+
+  /**
+   * Effective codec for a lane's shared remote encoder: `"hevc"` only when every
+   * attached viewer explicitly requested `"hevc"`, `"h264"` when any viewer
+   * requested `"h264"` or mixes with an HEVC viewer, and `null` when no viewer
+   * specified a codec (preserving omitted-field payloads for Android / legacy callers).
+   */
+  const desiredCodec = (stream: LaneStream): "h264" | "hevc" | null => {
+    let any = false;
+    let anyExplicit = false;
+    let allHevc = true;
+    for (const viewer of stream.viewers) {
+      if (viewer.closed) continue;
+      any = true;
+      if (viewer.preferredCodec != null) anyExplicit = true;
+      if (viewer.preferredCodec !== "hevc") allHevc = false;
+    }
+    if (!any || !anyExplicit) return null;
+    return allHevc ? "hevc" : "h264";
+  };
+
+  /** Max requested long-edge cap across attached viewers, or null when any wants unscaled. */
+  const desiredMaxLongEdge = (stream: LaneStream): number | null => {
+    let maxEdge: number | null = null;
+    for (const viewer of stream.viewers) {
+      if (viewer.closed) continue;
+      if (viewer.maxLongEdge == null) return null;
+      maxEdge = maxEdge == null ? viewer.maxLongEdge : Math.max(maxEdge, viewer.maxLongEdge);
+    }
+    return maxEdge;
+  };
+
+  /** No small step is worth a restart, and the restart brings the keyframe. */
+  const capRestartsEncoder = deps.capRestartIntervalMs != null || !deps.requestKeyframe;
+
+  const liveInput = createAppleStreamLiveInput({
+    now,
+    warn,
+    liveInputAllowed: deps.liveInputAllowed,
+    onLiveHinge: deps.onLiveHinge,
+    onLiveTouch: deps.onLiveTouch,
+    onLiveTouchDisconnect: deps.onLiveTouchDisconnect,
+  });
+
+  /**
+   * Nobody used the ticket. The command that minted it started a capture, and
+   * without a viewer nothing else would stop that.
+   */
+  const expireTicket = (pending: PendingTicket): void => {
+    if (!tickets.delete(pending.ticket)) return;
+    clearTimeout(pending.timer);
+    liveInput.forget(pending.viewerId);
+    if (disposed) return;
+    for (const other of tickets.values()) {
+      if (other.laneId === pending.laneId) return;
+    }
+    const stream = lanes.get(pending.laneId);
+    if (stream && hasVisibleViewer(stream)) return;
+    closeSource(pending.laneId);
+  };
+
   const pruneTickets = (): void => {
     const nowMs = now();
-    for (const [id, ticket] of tickets) {
-      if (ticket.expiresAtMs <= nowMs) tickets.delete(id);
+    for (const ticket of [...tickets.values()]) {
+      if (ticket.expiresAtMs <= nowMs) expireTicket(ticket);
     }
   };
 
@@ -297,22 +462,26 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       upstream: null,
       opening: null,
       source: null,
+      activeCodec: null,
+      configCodec: null,
+      downgradingToH264: false,
       configRecord: null,
       keyframeRecord: null,
       keyframeSeq: 0,
       keyframeRecoveryAttempts: 0,
       nextKeyframeAllowedAt: 0,
-      capKeyframeFallbackTimer: null,
+      keyframeRetryTimer: null,
       buffer: new Uint8Array(0),
       lastKeyframeRequestAt: 0,
       keyframeProbe: null,
       bitrate: createAppleStreamBitrateAdapter({
         now,
-        // Without `applyBitrateCap` the relay cannot rebuild the encoder, so
-        // report no ceiling — otherwise `adaptToThroughput` would claim a
-        // rebuild happened and skip `requestKeyframe`, stranding the viewer.
+        // Without `applyBitrateCap` the relay cannot change the encoder, so
+        // report no ceiling: otherwise `adaptToThroughput` would claim a
+        // change that never happened.
         ceilingKbps: () => (deps.applyBitrateCap ? (deps.bitrateCapKbps?.() ?? null) : null),
         apply: (kbps, generation) => applyBitrateCap(created, kbps, generation),
+        lowerIntervalMs: deps.capRestartIntervalMs,
       }),
     };
     lanes.set(laneId, created);
@@ -333,24 +502,25 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     }
   };
 
-  const clearCapKeyframeFallbackTimer = (stream: LaneStream): void => {
-    if (stream.capKeyframeFallbackTimer) {
-      clearTimeout(stream.capKeyframeFallbackTimer);
-      stream.capKeyframeFallbackTimer = null;
+  const clearKeyframeRetryTimer = (stream: LaneStream): void => {
+    if (stream.keyframeRetryTimer) {
+      clearTimeout(stream.keyframeRetryTimer);
+      stream.keyframeRetryTimer = null;
     }
   };
 
   const clearKeyframeRecovery = (stream: LaneStream): void => {
     stream.keyframeRecoveryAttempts = 0;
     stream.nextKeyframeAllowedAt = 0;
-    clearCapKeyframeFallbackTimer(stream);
+    clearKeyframeRetryTimer(stream);
   };
 
   const anyViewerNeedsKeyframe = (stream: LaneStream): boolean => {
     for (const candidate of stream.viewers) {
-      if (candidate.visible && !candidate.closed && (candidate.pacer.wantsKeyframe || candidate.awaitingKeyframe)) {
-        return true;
-      }
+      if (!candidate.visible || candidate.closed) continue;
+      if (candidate.pacer.wantsKeyframe || candidate.awaitingKeyframe) return true;
+      // A viewer that is still behind would only drop the keyframe it asked for.
+      if (candidate.keyframeWanted && !candidate.pacer.skipping) return true;
     }
     return false;
   };
@@ -362,15 +532,15 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     return Math.max(0, Math.max(cooldownEnd, stream.nextKeyframeAllowedAt) - at);
   };
 
-  const scheduleCapKeyframeFallback = (
+  const scheduleKeyframeRetry = (
     stream: LaneStream,
     upstreamAtRequest: AppleStreamUpstream,
     keyframeSeqAtRequest: number,
-    delayMs = CAP_KEYFRAME_FALLBACK_MS,
+    delayMs: number,
   ): void => {
-    clearCapKeyframeFallbackTimer(stream);
+    clearKeyframeRetryTimer(stream);
     const timer = setTimeout(() => {
-      if (stream.capKeyframeFallbackTimer === timer) stream.capKeyframeFallbackTimer = null;
+      if (stream.keyframeRetryTimer === timer) stream.keyframeRetryTimer = null;
       if (disposed || stream.upstream !== upstreamAtRequest) return;
       if (stream.keyframeSeq !== keyframeSeqAtRequest) return;
       if (!anyViewerNeedsKeyframe(stream)) {
@@ -380,7 +550,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       requestKeyframe(stream);
     }, delayMs);
     timer.unref?.();
-    stream.capKeyframeFallbackTimer = timer;
+    stream.keyframeRetryTimer = timer;
   };
 
   const scheduleKeyframeRecoveryRetry = (
@@ -400,39 +570,17 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     const at = now();
     const delayMs = Math.max(backoffMs, nextKeyframeWaitMs(stream, at));
     stream.nextKeyframeAllowedAt = Math.max(stream.nextKeyframeAllowedAt, at + delayMs);
-    scheduleCapKeyframeFallback(stream, upstreamAtProbe, keyframeSeqAtProbe, delayMs);
+    scheduleKeyframeRetry(stream, upstreamAtProbe, keyframeSeqAtProbe, delayMs);
   };
 
-  /**
-   * Ask the helper for a keyframe by attaching a second loopback reader.
-   *
-   * The helper rebuilds its encoder for every reader that attaches, and a new
-   * encoder opens with an IDR that every reader receives — this one included,
-   * which is all the relay wanted. There is no "send a keyframe" command, and
-   * this needs none.
-   */
-  const requestKeyframe = (stream: LaneStream): void => {
-    const source = stream.source;
-    const upstreamAtRequest = stream.upstream;
-    if (!source || !upstreamAtRequest || disposed) return;
-    if (!anyViewerNeedsKeyframe(stream)) {
-      clearKeyframeRecovery(stream);
-      return;
-    }
+  const openKeyframeProbe = (
+    stream: LaneStream,
+    source: AppleStreamSource,
+    upstreamAtRequest: AppleStreamUpstream,
+    keyframeSeqAtProbe: number,
+  ): void => {
+    if (disposed || stream.upstream !== upstreamAtRequest || stream.keyframeSeq !== keyframeSeqAtProbe) return;
     if (stream.keyframeProbe) return;
-    const at = now();
-    const remainingMs = nextKeyframeWaitMs(stream, at);
-    if (remainingMs > 0) {
-      // A still simulator may never send another delta. Keep one wake-up
-      // for a viewer waiting across the cooldown or retry backoff window.
-      if (!stream.capKeyframeFallbackTimer) {
-        scheduleCapKeyframeFallback(stream, upstreamAtRequest, stream.keyframeSeq, remainingMs);
-      }
-      return;
-    }
-    const keyframeSeqAtProbe = stream.keyframeSeq;
-    stream.lastKeyframeRequestAt = at;
-    clearCapKeyframeFallbackTimer(stream);
     let probe: AppleStreamUpstream;
     try {
       probe = connect(source);
@@ -461,11 +609,77 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       // or timed out before an actual IDR arrived on `stream.upstream`.
       scheduleKeyframeRecoveryRetry(stream, upstreamAtRequest, keyframeSeqAtProbe);
     };
-    const timer = setTimeout(() => finish(), KEYFRAME_PROBE_TIMEOUT_MS);
+    const timer = setTimeout(() => finish(), KEYFRAME_ANSWER_TIMEOUT_MS);
     timer.unref?.();
     probe.onData(() => finish());
     probe.onEnd(finish);
-    debug("apple.stream_keyframe_requested", { laneId: stream.laneId });
+    debug("apple.stream_keyframe_requested", { laneId: stream.laneId, mode: "probe" });
+  };
+
+  /**
+   * Ask the helper for an immediate keyframe. Prefers the non-destructive
+   * `deps.requestKeyframe` (`force-keyframe` NDJSON command) when supported,
+   * falling back to a loopback probe for older helpers.
+   */
+  const requestKeyframe = (stream: LaneStream): void => {
+    const source = stream.source;
+    const upstreamAtRequest = stream.upstream;
+    if (!source || !upstreamAtRequest || disposed) return;
+    if (!anyViewerNeedsKeyframe(stream)) {
+      clearKeyframeRecovery(stream);
+      return;
+    }
+    if (stream.keyframeProbe) return;
+    const at = now();
+    const remainingMs = nextKeyframeWaitMs(stream, at);
+    if (remainingMs > 0) {
+      // A still simulator may never send another delta. Keep one wake-up
+      // for a viewer waiting across the cooldown or retry backoff window.
+      if (!stream.keyframeRetryTimer) {
+        scheduleKeyframeRetry(stream, upstreamAtRequest, stream.keyframeSeq, remainingMs);
+      }
+      return;
+    }
+    const keyframeSeqAtProbe = stream.keyframeSeq;
+    stream.lastKeyframeRequestAt = at;
+    clearKeyframeRetryTimer(stream);
+    if (deps.requestKeyframe) {
+      debug("apple.stream_keyframe_requested", { laneId: stream.laneId, mode: "command" });
+      // The answer is the keyframe itself, not the reply. Ask again when it
+      // does not come, and less often each time.
+      const attempts = stream.keyframeRecoveryAttempts;
+      const lastDelayIndex = KEYFRAME_RECOVERY_RETRY_DELAYS_MS.length - 1;
+      const answerMs = attempts === 0
+        ? KEYFRAME_ANSWER_TIMEOUT_MS
+        : KEYFRAME_RECOVERY_RETRY_DELAYS_MS[Math.min(attempts - 1, lastDelayIndex)]
+          ?? KEYFRAME_RECOVERY_RETRY_DELAYS_MS[lastDelayIndex];
+      stream.keyframeRecoveryAttempts = Math.min(attempts + 1, KEYFRAME_RECOVERY_RETRY_DELAYS_MS.length);
+      stream.nextKeyframeAllowedAt = at + answerMs;
+      scheduleKeyframeRetry(stream, upstreamAtRequest, keyframeSeqAtProbe, answerMs);
+      const probeInstead = (): void => {
+        if (stream.upstream !== upstreamAtRequest || stream.keyframeSeq !== keyframeSeqAtProbe) return;
+        stream.keyframeRecoveryAttempts = attempts;
+        stream.nextKeyframeAllowedAt = 0;
+        openKeyframeProbe(stream, source, upstreamAtRequest, keyframeSeqAtProbe);
+      };
+      void Promise.resolve()
+        .then(() => deps.requestKeyframe?.({ laneId: stream.laneId }))
+        .then((result) => {
+          const applied = result === true
+            || (typeof result === "object" && result !== null && "applied" in result && result.applied === true);
+          // Helper does not support `force-keyframe`: fall back to loopback probe.
+          if (!applied) probeInstead();
+        })
+        .catch((error: unknown) => {
+          warn("apple.stream_keyframe_command_failed", {
+            laneId: stream.laneId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          probeInstead();
+        });
+      return;
+    }
+    openKeyframeProbe(stream, source, upstreamAtRequest, keyframeSeqAtProbe);
   };
 
   /**
@@ -545,38 +759,56 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   };
 
   const recoverSkippingViewer = (stream: LaneStream, viewer: Viewer): void => {
-    // If we measured the link's true delivery rate while the stall drained and
-    // the lane's cap is still well above it, align the cap directly: rebuilding
-    // the encoder at the sustainable bitrate emits a fresh keyframe at the new
-    // rate instead of sending an oversized keyframe that stalls again.
-    const upstreamAtRequest = stream.upstream;
-    const keyframeSeqAtRequest = stream.keyframeSeq;
-    if (stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps)) {
-      // Arm the short keyframe fallback immediately without waiting on any
-      // pending or queued cap RPC; if a probe is already open, its completion
-      // re-arms recovery with capped backoff if no upstream IDR arrives.
-      if (
-        upstreamAtRequest
-        && stream.upstream === upstreamAtRequest
-        && stream.keyframeSeq === keyframeSeqAtRequest
-        && !stream.keyframeProbe
-        && !stream.capKeyframeFallbackTimer
-        && anyViewerNeedsKeyframe(stream)
-      ) {
-        scheduleCapKeyframeFallback(
-          stream,
-          upstreamAtRequest,
-          keyframeSeqAtRequest,
-          Math.max(CAP_KEYFRAME_FALLBACK_MS, nextKeyframeWaitMs(stream, now())),
-        );
-      }
+    // The stall measured what the link really carries. When the cap is well
+    // above that, bring it down first, so the resume keyframe is not one that
+    // stalls again.
+    const capChanged = stream.bitrate.adaptToThroughput(viewer.pacer.estimatedKbps);
+    const upstream = stream.upstream;
+    if (!capChanged || !capRestartsEncoder || !upstream) {
+      requestKeyframe(stream);
       return;
     }
-    requestKeyframe(stream);
+    if (stream.keyframeProbe || stream.keyframeRetryTimer) return;
+    scheduleKeyframeRetry(
+      stream,
+      upstream,
+      stream.keyframeSeq,
+      Math.max(CAP_KEYFRAME_FALLBACK_MS, nextKeyframeWaitMs(stream, now())),
+    );
+  };
+
+  /**
+   * A viewer that does not ack says nothing when it catches up, and a still
+   * simulator sends no next frame to notice it on. Read its send buffer until
+   * it has drained.
+   */
+  const watchBacklog = (stream: LaneStream, viewer: Viewer): void => {
+    if (viewer.backlogTimer || viewer.pacer.acking) return;
+    viewer.backlogTimer = setTimeout(() => {
+      viewer.backlogTimer = null;
+      if (viewer.closed || !viewer.visible || !stream.upstream || !viewer.pacer.skipping) return;
+      if (viewer.pacer.wantsKeyframe) recoverSkippingViewer(stream, viewer);
+      else watchBacklog(stream, viewer);
+    }, BACKLOG_POLL_MS);
+    viewer.backlogTimer.unref?.();
+  };
+
+  /**
+   * H.264-only viewers (web or legacy iOS) must never receive HEVC config or
+   * access-unit records, including in-flight HEVC records while a downgrade to
+   * H.264 is pending.
+   */
+  const viewerCanDecodeStream = (stream: LaneStream, viewer: Viewer): boolean => {
+    if (viewer.preferredCodec === "hevc") return true;
+    if (stream.downgradingToH264) return false;
+    if (stream.configCodec === "hevc") return false;
+    if (stream.configCodec === null && stream.activeCodec === "hevc") return false;
+    return true;
   };
 
   const sendTo = (stream: LaneStream, viewer: Viewer, record: AppleStreamRecord): void => {
     if (viewer.closed || !viewer.visible) return;
+    if (!viewerCanDecodeStream(stream, viewer)) return;
     if (record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT) {
       if (viewer.awaitingKeyframe) {
         if (!record.keyframe) {
@@ -595,11 +827,27 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       }
       if (!admission.send) {
         if (viewer.pacer.wantsKeyframe) recoverSkippingViewer(stream, viewer);
+        else watchBacklog(stream, viewer);
         return;
+      }
+      if (admission.lagging && !capRestartsEncoder) {
+        stream.bitrate.lagging(viewer.pacer.estimatedKbps);
       }
     }
     if (!sendRaw(viewer, record.bytes)) return;
     viewer.pacer.recordSent(record.bytes.byteLength);
+    if (record.keyframe) viewer.keyframeWanted = false;
+    // An acking viewer earns the cap back in `onAck`.
+    if (!viewer.pacer.acking && !anyViewerSkipping(stream)) stream.bitrate.maybeRaise();
+  };
+
+  /** `{t:"keyframe"}`: the viewer's decoder lost the picture. */
+  const onKeyframeAsked = (stream: LaneStream, viewer: Viewer): void => {
+    const at = now();
+    if (viewer.lastKeyframeAskAt != null && at - viewer.lastKeyframeAskAt < KEYFRAME_REQUEST_MIN_INTERVAL_MS) return;
+    viewer.lastKeyframeAskAt = at;
+    viewer.keyframeWanted = true;
+    requestKeyframe(stream);
   };
 
   /** `{t:"ack",n}`: the viewer has received `n` records on this socket. */
@@ -632,11 +880,25 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     stream.buffer = split.rest;
     for (const record of split.records) {
       if (record.type === VIDEO_RECORD_TYPE_CONFIG) {
+        const parsedCodec = configRecordCodec(record);
+        const prevConfigCodec = stream.configCodec;
         stream.configRecord = record;
+        stream.configCodec = parsedCodec;
+        if (parsedCodec && prevConfigCodec && parsedCodec !== prevConfigCodec) {
+          stream.keyframeRecord = null;
+        }
+        if (parsedCodec === "h264") {
+          stream.activeCodec = "h264";
+        }
+        if (stream.downgradingToH264 && parsedCodec !== "hevc") {
+          stream.downgradingToH264 = false;
+        }
       } else if (record.type === VIDEO_RECORD_TYPE_ACCESS_UNIT && record.keyframe) {
-        stream.keyframeRecord = record;
-        stream.keyframeSeq += 1;
-        clearKeyframeRecovery(stream);
+        if (!stream.downgradingToH264) {
+          stream.keyframeRecord = record;
+          stream.keyframeSeq += 1;
+          clearKeyframeRecovery(stream);
+        }
       }
       for (const viewer of [...stream.viewers]) sendTo(stream, viewer, record);
     }
@@ -647,6 +909,9 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     const probe = stream.keyframeProbe;
     stream.upstream = null;
     stream.keyframeProbe = null;
+    stream.activeCodec = null;
+    stream.configCodec = null;
+    stream.downgradingToH264 = false;
     clearKeyframeRecovery(stream);
     stream.buffer = new Uint8Array(0);
     // The next upstream is a new capture, opened on its own keyframe: the old
@@ -668,25 +933,65 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     }
   };
 
-  /** The pose read for a new capture, but never longer than the cap. */
-  const waitForFirstPosture = async (laneId: string): Promise<void> => {
-    const read = deps.readPosture?.({ laneId }).catch((error: unknown) => {
-      // The watcher's next change still reaches the viewers; only the first
-      // frame may be drawn the old way up.
+  /** Read the pose for a new capture. The frames do not wait for it. */
+  const readFirstPosture = (laneId: string): void => {
+    const read = async (): Promise<void> => deps.readPosture?.({ laneId });
+    void read().catch((error: unknown) => {
+      // The watcher's next change still reaches the viewers.
       warn("apple.stream_relay.posture_read_failed", {
         laneId,
         error: error instanceof Error ? error.message : String(error),
       });
     });
-    if (!read) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      read,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, FIRST_POSTURE_WAIT_MS);
-      }),
-    ]);
-    clearTimeout(timer);
+  };
+
+  /**
+   * Downgrade an active HEVC remote upstream to H.264 in place when an H.264-only
+   * viewer (Web or legacy iOS) joins the lane. Drops cached HEVC config and
+   * keyframe records, withholds in-flight HEVC records from H.264 viewers until
+   * an H.264 config arrives, and disconnects H.264 viewers if downgrade fails.
+   */
+  const downgradeToH264IfNeeded = async (stream: LaneStream): Promise<void> => {
+    if (disposed || !stream.upstream || stream.activeCodec !== "hevc" || desiredCodec(stream) === "hevc") return;
+    // `apple.streamTicket` may have already switched the helper to H.264 before
+    // this viewer's WebSocket attached; keep that fresh H.264 config so the
+    // joining viewer does not block waiting for a config that will not resend.
+    if (stream.configCodec === "h264" && stream.configRecord) {
+      stream.activeCodec = "h264";
+      stream.downgradingToH264 = false;
+      return;
+    }
+    stream.activeCodec = "h264";
+    stream.downgradingToH264 = true;
+    stream.configRecord = null;
+    stream.configCodec = null;
+    stream.keyframeRecord = null;
+    for (const candidate of stream.viewers) {
+      if (!candidate.closed) candidate.awaitingKeyframe = true;
+    }
+    const maxEdge = desiredMaxLongEdge(stream);
+    try {
+      await deps.openSource({
+        laneId: stream.laneId,
+        preferredCodec: "h264",
+        ...(maxEdge != null ? { maxLongEdge: maxEdge } : {}),
+      });
+      if (!disposed && stream.upstream && !stream.keyframeRecord) {
+        requestKeyframe(stream);
+      }
+    } catch (error: unknown) {
+      if (stream.upstream && stream.activeCodec === "h264") stream.activeCodec = "hevc";
+      stream.downgradingToH264 = false;
+      warn("apple.stream_codec_downgrade_failed", {
+        laneId: stream.laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      for (const candidate of [...stream.viewers]) {
+        if (!candidate.closed && candidate.preferredCodec !== "hevc") {
+          dropViewer(candidate, 1012, "codec downgrade failed");
+        }
+      }
+    }
   };
 
   /**
@@ -700,19 +1005,37 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   const ensureUpstream = async (stream: LaneStream): Promise<void> => {
     if (disposed || stream.upstream || stream.opening) {
       if (stream.opening) await stream.opening;
+      await downgradeToH264IfNeeded(stream);
       return;
     }
+    const codec = desiredCodec(stream);
+    const maxEdge = desiredMaxLongEdge(stream);
     const open = (async () => {
-      const source = await deps.openSource({ laneId: stream.laneId });
-      await waitForFirstPosture(stream.laneId);
-      if (disposed || stream.viewers.size === 0) return;
+      const source = await deps.openSource({
+        laneId: stream.laneId,
+        ...(codec ? { preferredCodec: codec } : {}),
+        ...(maxEdge != null ? { maxLongEdge: maxEdge } : {}),
+      });
+      if (disposed) return;
+      if (!hasVisibleViewer(stream)) {
+        // Everyone left while it opened, and their close went out before the
+        // capture was up. A newer stream of the lane may read it by now.
+        const current = lanes.get(stream.laneId);
+        if (!current || !hasVisibleViewer(current)) closeSource(stream.laneId);
+        return;
+      }
+      readFirstPosture(stream.laneId);
       stream.source = source;
+      stream.activeCodec = codec;
       const upstream = connect(source);
       stream.upstream = upstream;
       upstream.onData((chunk) => onUpstreamChunk(stream, chunk));
       upstream.onEnd((error) => {
         if (stream.upstream !== upstream) return;
         stream.upstream = null;
+        stream.activeCodec = null;
+        stream.configCodec = null;
+        stream.downgradingToH264 = false;
         stream.buffer = new Uint8Array(0);
         stream.configRecord = null;
         stream.keyframeRecord = null;
@@ -732,27 +1055,35 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     });
     stream.opening = open;
     await open;
+    await downgradeToH264IfNeeded(stream);
+  };
+
+  const closeSource = (laneId: string): void => {
+    const close = async (): Promise<void> =>
+      deps.closeSource({ laneId, localViewers: deps.hasLocalViewer?.(laneId) ?? false });
+    void close().catch((error: unknown) => {
+      warn("apple.stream_close_failed", {
+        laneId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   };
 
   /** Nobody remote wants frames any more: drop the body, maybe stop capture. */
   const releaseIfIdle = (stream: LaneStream): void => {
-    const wanted = [...stream.viewers].some((viewer) => viewer.visible && !viewer.closed);
-    if (wanted) return;
+    if (hasVisibleViewer(stream)) return;
     closeUpstream(stream);
     if (stream.viewers.size === 0) lanes.delete(stream.laneId);
-    const localViewers = deps.hasLocalViewer?.(stream.laneId) ?? false;
-    void Promise.resolve(deps.closeSource({ laneId: stream.laneId, localViewers })).catch((error: unknown) => {
-      warn("apple.stream_close_failed", {
-        laneId: stream.laneId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    });
+    closeSource(stream.laneId);
   };
 
   function dropViewer(viewer: Viewer, code: number, reason: string): void {
     if (viewer.closed) return;
     viewer.closed = true;
     viewer.visible = false;
+    // First, whatever fails below: the finger comes up and the grant ends.
+    liveInput.forget(viewer.viewerId);
+    if (viewer.backlogTimer) clearTimeout(viewer.backlogTimer);
     const stream = lanes.get(viewer.laneId);
     stream?.viewers.delete(viewer);
     try {
@@ -790,22 +1121,40 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
   };
 
   return {
-    issue({ laneId, codec = null, width = null, height = null, pointWidth = null, pointHeight = null }) {
+    issue({
+      laneId,
+      codec = null,
+      preferredCodec = null,
+      maxLongEdge = null,
+      width = null,
+      height = null,
+      pointWidth = null,
+      pointHeight = null,
+      peerId = null,
+    }) {
       pruneTickets();
       const trimmed = laneId.trim();
       if (!trimmed) throw new Error("apple.streamTicket requires a laneId.");
       const ticket = randomBytes(24).toString("base64url");
       const token = randomBytes(32).toString("base64url");
+      const viewerId = liveInput.register({ laneId: trimmed, peerId });
       const expiresAtMs = now() + APPLE_STREAM_TICKET_TTL_MS;
-      tickets.set(ticket, {
+      const timer = setTimeout(() => expireTicket(pending), APPLE_STREAM_TICKET_TTL_MS);
+      timer.unref?.();
+      const pending: PendingTicket = {
         ticket,
         token,
         laneId: trimmed,
         codec,
+        preferredCodec,
+        maxLongEdge,
         width,
         height,
+        viewerId,
         expiresAtMs,
-      });
+        timer,
+      };
+      tickets.set(ticket, pending);
       const path = `${APPLE_STREAM_PATH_PREFIX}${ticket}`;
       const origin = deps.publicOrigin?.() ?? null;
       return {
@@ -818,6 +1167,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         height,
         pointWidth,
         pointHeight,
+        viewerId,
         expiresAt: new Date(expiresAtMs).toISOString(),
       };
     },
@@ -825,6 +1175,13 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
     hasTicket(ticket) {
       pruneTickets();
       return tickets.has(ticket);
+    },
+
+    resolveRemoteCodec(laneId, requestedCodec = null) {
+      pruneTickets();
+      const trimmed = laneId.trim();
+      if (!trimmed || requestedCodec !== "hevc") return "h264";
+      return hasNonHevcParticipant(trimmed) ? "h264" : "hevc";
     },
 
     ticketFromUrl(url) {
@@ -852,14 +1209,28 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       }
       // Single use: a replayed ticket must not resume someone else's view.
       tickets.delete(ticket);
+      clearTimeout(pending.timer);
       const stream = laneStream(pending.laneId);
       const viewer: Viewer = {
+        viewerId: pending.viewerId,
         socket,
         laneId: pending.laneId,
+        preferredCodec: pending.preferredCodec === "hevc"
+          ? "hevc"
+          : pending.preferredCodec === "h264"
+            ? "h264"
+            : null,
+        maxLongEdge: pending.maxLongEdge,
         visible: true,
         closed: false,
-        pacer: createAppleStreamViewerPacer(now),
-        awaitingKeyframe: false,
+        pacer: createAppleStreamViewerPacer(now, () => {
+          const bytes = socket.bufferedAmount;
+          return typeof bytes === "number" && bytes > 0 ? bytes : 0;
+        }),
+        awaitingKeyframe: stream.upstream != null || stream.opening != null,
+        keyframeWanted: false,
+        lastKeyframeAskAt: null,
+        backlogTimer: null,
       };
       stream.viewers.add(viewer);
 
@@ -872,11 +1243,22 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
             : data instanceof Uint8Array
               ? Buffer.from(data).toString("utf8")
               : null;
-        if (!text) return;
-        let parsed: { t?: unknown; n?: unknown };
+        if (!text || Buffer.byteLength(text) > MAX_VIEWER_MESSAGE_BYTES) return;
+        let parsed: Record<string, unknown>;
         try {
-          parsed = JSON.parse(text) as { t?: unknown; n?: unknown };
+          const value = JSON.parse(text) as unknown;
+          if (!value || typeof value !== "object") return;
+          parsed = value as Record<string, unknown>;
         } catch {
+          return;
+        }
+        if (parsed.t === "touch" || parsed.t === "hinge") {
+          // A viewer that is hidden shows no picture to touch.
+          if (viewer.visible && !viewer.closed) liveInput.onMessage(viewer.viewerId, parsed);
+          return;
+        }
+        if (parsed.t === "keyframe") {
+          if (viewer.visible && !viewer.closed) onKeyframeAsked(stream, viewer);
           return;
         }
         if (parsed.t === "ack") {
@@ -886,6 +1268,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
         if (parsed.t === "hidden") {
           if (!viewer.visible) return;
           viewer.visible = false;
+          liveInput.release(viewer.viewerId);
           if (!anyViewerNeedsKeyframe(stream)) clearKeyframeRecovery(stream);
           releaseIfIdle(stream);
           restoreCapIfUnpaced(stream);
@@ -896,6 +1279,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
           viewer.visible = true;
           // What was out while hidden says nothing about the link now.
           viewer.pacer.reset();
+          viewer.keyframeWanted = false;
           void ensureUpstream(stream).then(() => primeViewer(stream, viewer));
         }
       });
@@ -904,7 +1288,7 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
       socket.on("error", onGone);
 
       await ensureUpstream(stream);
-      primeViewer(stream, viewer);
+      if (!viewer.closed) primeViewer(stream, viewer);
       return true;
     },
 
@@ -930,6 +1314,19 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
           // The close handler drops it.
         }
       }
+    },
+
+    liveInputAvailable() {
+      return deps.onLiveTouch != null && deps.liveInputAllowed != null && (deps.supportsLiveInput?.() ?? true);
+    },
+
+    grantControl(args) {
+      pruneTickets();
+      return liveInput.grant(args);
+    },
+
+    revokeControl(args) {
+      return liveInput.revoke(args);
     },
 
     viewerCount(laneId) {
@@ -958,12 +1355,15 @@ export function createAppleStreamRelay(deps: AppleStreamRelayDeps): AppleStreamR
 
     dispose() {
       disposed = true;
+      liveInput.dispose();
+      for (const pending of tickets.values()) clearTimeout(pending.timer);
       tickets.clear();
       postureNotes.clear();
       for (const stream of [...lanes.values()]) {
         closeUpstream(stream);
         for (const viewer of [...stream.viewers]) {
           viewer.closed = true;
+          if (viewer.backlogTimer) clearTimeout(viewer.backlogTimer);
           try {
             viewer.socket.close(1001, "going away");
           } catch {

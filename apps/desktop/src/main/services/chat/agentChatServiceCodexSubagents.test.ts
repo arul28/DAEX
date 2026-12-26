@@ -629,6 +629,15 @@ describe("createAgentChatService", () => {
       });
       mockState.emitCodexPayload({
         jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          threadId: "agent-thread-live-capture",
+          turnId: "sub-turn-1",
+          item: { type: "agentMessage", id: "sub-message-1", text: "Partial child output before completion." },
+        },
+      });
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
         method: "item/agentMessage/delta",
         params: {
           threadId: "agent-thread-live-capture",
@@ -664,6 +673,43 @@ describe("createAgentChatService", () => {
         && event.event.text === "Live child output."
       )).toBe(false);
       expect(transcript!.map((message) => (message.message as { type: string }).type)).toContain("text");
+      const command = { type: "commandExecution", id: "sub-command", command: "git status" };
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/started",
+        params: {
+          threadId: "agent-thread-live-capture", turnId: "sub-turn-1",
+          item: { ...command, status: "inProgress" },
+        },
+      });
+      mockState.codexResponseOverrides.set("thread/turns/list", () => ({
+        data: [{ id: "sub-turn-1", status: "inProgress", items: [
+          { ...command, status: "declined" },
+          { type: "agentMessage", id: "sub-message-1", text: "Live child" },
+        ] }],
+        nextCursor: null,
+      }));
+      const streaming = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-thread-live-capture" });
+      expect(streaming?.some((message) => message.text === "Live child output.")).toBe(true);
+      expect(streaming?.some((message) => message.text === "Live child")).toBe(false);
+      expect(streaming?.filter((message) => message.text === command.command).map((message) => message.message))
+        .toMatchObject([{ type: "command", status: "failed" }]);
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0",
+        method: "item/completed",
+        params: {
+          threadId: "agent-thread-live-capture",
+          turnId: "sub-turn-1",
+          item: { type: "agentMessage", id: "sub-message-1", text: "Complete child output." },
+        },
+      });
+      await vi.waitFor(async () => {
+        const child = await service.getSubagentTranscript({ sessionId: session.id, agentId: "agent-thread-live-capture" });
+        expect(child?.filter((message) => message.type === "assistant").map((message) => message.text))
+          .toEqual(["Complete child output."]);
+      });
+      const parent = await service.getChatTranscript({ sessionId: session.id });
+      expect(parent.entries.some((entry) => entry.text.includes("child output."))).toBe(false);
     });
 
     it("falls back to event-history filter when codex app-server fails on thread/turns/list", async () => {
@@ -1308,18 +1354,17 @@ describe("createAgentChatService", () => {
       await vi.waitFor(() => {
         expect(replyTo("parent-cmd-1")).toMatchObject({ result: { decision: "acceptForSession" } });
       });
-      expect(events.some((event) =>
-        event.event.type === "approval_request" && event.event.itemId === "parent-cmd-1"
-      )).toBe(false);
+      expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === "parent-cmd-1")).toBe(false);
 
-      // The same command in another folder is a different request: it asks again.
-      mockState.emitCodexPayload(commandRequest("parent-cmd-2", "thread-1", { cwd: path.join(tmpHomeRoot, "elsewhere") }));
-      await waitForEvent(
-        events,
-        (event): event is AgentChatEventEnvelope =>
-          event.event.type === "approval_request" && event.event.itemId === "parent-cmd-2",
-      );
-      expect(replyTo("parent-cmd-2")).toBeUndefined();
+      // The same command in another folder, or its retry without the sandbox (same item id), asks again on its own card.
+      for (const [id, card, extra] of [
+        ["parent-cmd-2", "parent-cmd-2", { cwd: path.join(tmpHomeRoot, "elsewhere") }],
+        ["retry", "parent-cmd-2:sandbox-retry:1", { itemId: "parent-cmd-2", approvalId: "sandbox-retry:1" }],
+      ] as const) {
+        mockState.emitCodexPayload(commandRequest(id, "thread-1", extra));
+        await vi.waitFor(() => expect(events.some(({ event }) => event.type === "approval_request" && event.itemId === card)).toBe(true));
+        expect(replyTo(id)).toBeUndefined();
+      }
 
       // The child asks again, then ends: only its own card closes.
       mockState.emitCodexPayload(commandRequest("child-cmd-2", "agent-thread-1", { command: "npm run lint" }));
@@ -1339,7 +1384,7 @@ describe("createAgentChatService", () => {
           event.event.type === "pending_input_resolved" && event.event.itemId === "child-cmd-2",
       );
       expect(service.listPendingInputs({ sessionId: session.id }).requests.map((request) => request.itemId))
-        .toEqual(["parent-cmd-2"]);
+        .toEqual(["parent-cmd-2", "parent-cmd-2:sandbox-retry:1"]);
       await service.respondToInput({ sessionId: session.id, itemId: "parent-cmd-2", decision: "decline" });
     });
 

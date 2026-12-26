@@ -13,6 +13,7 @@ import {
   type IosSimulatorScreenshot,
 } from "../../../shared/types/iosSimulator";
 import { createIosDeviceHub, type IosDeviceHubDeps } from "./iosDeviceHub";
+import { isLaunchedAppInFront } from "./iosDeviceTools";
 import { createSimulatorPower } from "./simulatorPower";
 import type { IosEventLogProcess } from "./iosEventLog";
 import {
@@ -122,6 +123,9 @@ function createHarness(options: {
   appSessionDeviceUdid?: string | null;
   /** Sees every helper reset the power module sends. */
   resetHelperDevice?: (udid: string) => Promise<void>;
+  /** What a `simctl` call prints; nothing when it answers undefined. */
+  simctlOutput?: (args: string[]) => string | undefined;
+  waitForForeground?: IosDeviceHubDeps["waitForForeground"];
 } = {}): Harness {
   const runs: RecordedRun[] = [];
   /** One entry per spawned log stream, so a test can see what it filters on. */
@@ -158,7 +162,7 @@ function createHarness(options: {
       const target = catalog.find((entry) => entry.udid === args[2]);
       if (target) target.state = args[1] === "boot" ? "Booted" : "Shutdown";
     }
-    return { stdout: "", stderr: "" };
+    return { stdout: options.simctlOutput?.(args) ?? "", stderr: "" };
   };
   // The real power module over the fake `run`, so boot and shutdown land in
   // `runs` the way the service's would.
@@ -218,6 +222,7 @@ function createHarness(options: {
       interactions.push({ kind: "type", detail: text, ...(secure !== undefined ? { secure } : {}) });
     },
     readElementAt: async () => null,
+    ...(options.waitForForeground ? { waitForForeground: options.waitForForeground } : {}),
     resolveBuildRoot: async () => BUILD_ROOT,
     emit: (payload) => events.push(payload),
     logger: { info: () => {}, debug: () => {} },
@@ -265,6 +270,63 @@ afterEach(() => {
 /* ------------------------------------------------------------------------- *
  * Device sessions
  * ------------------------------------------------------------------------- */
+
+describe("iosDeviceHub relaunch", () => {
+  const app = "com.example.demo";
+  /** A simulator where the app runs as pid 41, and as 42 once launched again. */
+  const simulator = (launchPrints: string) => {
+    let pid: number | null = 41;
+    return (args: string[]) => {
+      if (args[1] === "terminate") pid = null;
+      if (args[1] === "launch") {
+        pid = 42;
+        return launchPrints;
+      }
+      return args.includes("launchctl") && pid ? `${pid}\t0\tUIKitApplication:${app}[ab12][rb-legacy]\n` : undefined;
+    };
+  };
+
+  it.each([`${app}: 42\n`, ""])("answers once the new process is in front, not the one it replaced (launch printed %j)", async (launchPrints) => {
+    // Accessibility still names the old process, then nothing, then the new one.
+    const front = [{ bundleId: app, pid: 41 }, null, { bundleId: "com.example.other", pid: 7 }, { bundleId: app, pid: 42 }];
+    const { hub } = createHarness({
+      device: { state: "Booted" },
+      simctlOutput: simulator(launchPrints),
+      waitForForeground: async (_udid, bundleId, pids) => {
+        while (front.length && !isLaunchedAppInFront(front.shift()!, bundleId, pids));
+      },
+    });
+    expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    expect(front).toEqual([]);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: 41 })).toBe(false);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: 42, previousPid: null })).toBe(true);
+    expect(isLaunchedAppInFront({ bundleId: app, pid: null }, app, { expectedPid: null, previousPid: 41 })).toBe(false);
+  });
+
+  it("still reports the relaunched app when the helper is missing or fails", async () => {
+    for (const waitForForeground of [undefined, async () => { throw new Error("The helper timed out."); }]) {
+      const { hub } = createHarness({ device: { state: "Booted" }, simctlOutput: simulator(`${app}: 42\n`), waitForForeground });
+      expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    }
+  });
+
+  it("gives up early on the old pid, and relaunches without it", async () => {
+    const prints = simulator("");
+    let lookups = 0;
+    const waited: unknown[] = [];
+    const { hub, runs } = createHarness({
+      device: { state: "Booted" },
+      simctlOutput: (args) => {
+        if (args.includes("launchctl") && lookups++ === 0) throw new Error("simctl timed out.");
+        return prints(args);
+      },
+      waitForForeground: async (_udid, _bundleId, pids) => { waited.push(pids); },
+    });
+    expect(await hub.relaunchApp({ bundleId: app })).toMatchObject({ running: true, pid: 42 });
+    expect(waited).toEqual([{ expectedPid: null, previousPid: null }]);
+    expect(runs.find((run) => run.args.includes("launchctl"))!.timeoutMs).toBeLessThanOrEqual(2_000);
+  });
+});
 
 describe("iosDeviceHub device sessions", () => {
   it("boots a shut-down device and records that ADE booted it", async () => {
@@ -1090,5 +1152,250 @@ describe("IosDeviceHub CUA contracts (N-07, O-15, L-09)", () => {
     expect(tapRes.ok).toBe(true);
     expect(scrolled).toBe(1);
     expect(tapped).toEqual([{ x: 170, y: 522 }]);
+  });
+
+  it("scrolls a bottom-edge target clear of a bar that covers it, and never for the app's full-screen container", async () => {
+    const messageBox = makeElement({
+      role: "TextView",
+      label: "Message",
+      frame: { x: 20, y: 780, width: 300, height: 40 },
+    });
+    const clearedBox = { ...messageBox, frame: { ...messageBox.frame, y: 400 } };
+    const tapWith = async (covering: IosScreenElement) => {
+      let scrolled = 0;
+      const tapped: Array<{ x: number; y: number }> = [];
+      const hub = createIosDeviceHub({
+        run: vi.fn(async () => ({ stdout: "", stderr: "" })),
+        spawnLogStream: () => { throw new Error("unused"); },
+        openSimulatorApp: () => {},
+        resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
+        resolveControlDeviceUdid: async () => UDID,
+        getScreenSnapshot: async () => makeSnapshot([scrolled > 0 ? clearedBox : messageBox]),
+        screenshot: async () => SCREENSHOT,
+        tap: async (args) => { tapped.push({ x: args.x, y: args.y }); return { ok: true }; },
+        longPress: async () => ({ ok: true }),
+        scroll: async () => { scrolled += 1; return { ok: true }; },
+        typeText: async () => ({ ok: true }),
+        readElementAt: async () => [covering],
+        resolveBuildRoot: async () => BUILD_ROOT,
+        getAppSessionOwner: () => null,
+        getAppSessionDeviceUdid: () => null,
+        emit: () => {},
+        bootDevice: async () => false,
+        powerOffDevice: async () => false,
+        logger: { info: () => {}, debug: () => {} },
+        now: () => FIXED_NOW,
+      });
+      const result = await hub.tapElement({ query: { label: "Message" } });
+      return { scrolled, tapped, message: result.message };
+    };
+
+    const container = await tapWith(makeElement({
+      role: "Group", label: null, frame: { x: 0, y: 0, width: 390, height: 844 },
+    }));
+    expect(container).toMatchObject({ scrolled: 0, tapped: [{ x: 170, y: 800 }] });
+
+    const bar = await tapWith(makeElement({
+      role: "Group", label: "Cookie notice", frame: { x: 0, y: 744, width: 390, height: 100 },
+    }));
+    expect(bar).toMatchObject({ scrolled: 1, tapped: [{ x: 170, y: 420 }] });
+    expect(bar.message).toMatch(/scrolled first/i);
+  });
+
+  // `ax-hit` answers with the topmost element at the point, never its parents.
+  it("refuses a tap that another control covers at any height, and no tap on the target's own parts", async () => {
+    const at = (y: number, height: number) => ({ x: 16, y, width: 358, height });
+    const row = makeElement({ id: "accessibility:0.4", role: "Button", label: "Item 5", frame: { x: 0, y: 380, width: 390, height: 80 } });
+    const pinned = makeElement({ id: "accessibility:0.9", role: "Button", label: "Continue", frame: at(396, 50) });
+    const run = async (target: IosScreenElement, over: IosScreenElement, scrolls: boolean, { answers = Infinity, others = [] as IosScreenElement[], othersLeave = false, index = 0, act = "tap" as "tap" | "press" | "fill" } = {}) => {
+      let reads = 0;
+      let offset = 0;
+      let scrolled = 0;
+      const tapped: number[] = [];
+      const typed: string[] = [];
+      const now = () => ({ ...target, frame: { ...target.frame, y: target.frame.y - offset } });
+      const hub = createIosDeviceHub({
+        run: async () => ({ stdout: "", stderr: "" }),
+        spawnLogStream: () => { throw new Error("unused"); },
+        openSimulatorApp: () => {},
+        resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 26.0", isAvailable: true }),
+        resolveControlDeviceUdid: async () => UDID,
+        getScreenSnapshot: async () => makeSnapshot([...(othersLeave && scrolled ? [] : others), now(), over]),
+        screenshot: async () => SCREENSHOT,
+        tap: async ({ y }) => { tapped.push(y); return { ok: true }; },
+        longPress: async ({ y }) => { tapped.push(y); return { ok: true }; },
+        scroll: async ({ direction }) => { scrolled += 1; if (scrolls) offset += direction === "down" ? 160 : -160; return { ok: true }; },
+        typeText: async ({ text }) => { typed.push(text); return { ok: true }; },
+        readElementAt: async (_udid, _x, y) => (reads += 1) > answers ? null : [y >= over.frame.y && y <= over.frame.y + over.frame.height ? over : now()],
+        resolveBuildRoot: async () => BUILD_ROOT,
+        getAppSessionOwner: () => null,
+        getAppSessionDeviceUdid: () => null,
+        emit: () => {},
+        bootDevice: async () => false,
+        powerOffDevice: async () => false,
+        logger: { info: () => {}, debug: () => {} },
+        now: () => FIXED_NOW,
+      });
+      const query = { label: target.label!, index };
+      const answer = act === "fill"
+        ? hub.fillElement({ query, text: "ada@example.com" })
+        : hub.tapElement({ query, ...(act === "press" ? { holdMs: 600 } : {}) });
+      await vi.runAllTimersAsync();
+      const { ok, message } = await answer;
+      return { ok, message, tapped, typed, scrolled };
+    };
+
+    vi.useFakeTimers();
+    try {
+      const stuck = await run(row, pinned, false);
+      expect(stuck).toMatchObject({ ok: false, tapped: [] });
+      expect(stuck.message).toMatch(/"Continue".* covers .*"Item 5".*target was not tapped/);
+      // A long press and a fill touch the same point, and a fill would type into what covers it.
+      expect(await run(row, pinned, false, { act: "press" })).toMatchObject({ ok: false, tapped: [] });
+      const field = makeElement({ id: "accessibility:0.4", role: "TextField", label: "Email", value: "", frame: at(410, 60) });
+      expect(await run(field, pinned, false, { act: "fill" })).toMatchObject({ ok: false, tapped: [], typed: [] });
+      expect(await run(field, pinned, true, { act: "fill" })).toMatchObject({ scrolled: 1, typed: ["ada@example.com"] });
+      // A button over the whole field, in its place or larger, that the tree keeps apart from it.
+      for (const frame of [at(412, 56), at(380, 120)]) {
+        expect(await run(field, { ...pinned, frame }, false, { act: "fill" })).toMatchObject({ ok: false, tapped: [], typed: [] });
+      }
+      const cleared = await run(row, pinned, true);
+      expect(cleared).toMatchObject({ ok: true, scrolled: 1 });
+      expect(cleared.tapped).toHaveLength(1);
+      // Rows that share one identifier: the row that was asked for, not the first one.
+      const shared = { ...row, identifier: "item-row" };
+      const first = makeElement({ ...shared, id: "accessibility:0.1", label: "Item 1", frame: { ...row.frame, y: 100 } });
+      expect((await run(shared, pinned, true, { others: [first] })).tapped).toEqual(cleared.tapped);
+      // The row above leaves the list in the scroll, so the index no longer counts to the target.
+      const above = { ...row, id: "accessibility:0.2", value: "sold", frame: { ...row.frame, y: 200 } };
+      expect((await run(row, pinned, true, { index: 1, others: [above], othersLeave: true })).tapped).toEqual(cleared.tapped);
+      // Two of the same: after a scroll nothing tells them apart, so none is tapped.
+      expect(await run(row, pinned, true, { index: 1, others: [{ ...above, value: row.value }] }))
+        .toMatchObject({ ok: false, tapped: [], scrolled: 0 });
+      // The second look gets no answer: the cover it just saw still counts.
+      expect(await run(row, pinned, false, { answers: 1 })).toMatchObject({ ok: false, tapped: [] });
+      // Another control with the same name, partly over the target.
+      expect(await run({ ...row, label: "Continue" }, { ...pinned, frame: at(410, 60) }, false)).toMatchObject({ ok: false, tapped: [] });
+      // Text the pinned button only partly hides.
+      expect(await run(makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Total", frame: at(430, 40) }), { ...pinned, frame: at(410, 50) }, false))
+        .toMatchObject({ ok: false, tapped: [] });
+      // Text wholly behind a bar that is not its parent, and behind a key.
+      const total = makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Total", frame: at(410, 20) });
+      expect(await run(total, { ...pinned, role: "Toolbar" }, false)).toMatchObject({ ok: false, tapped: [] });
+      expect(await run(total, { ...pinned, role: "Key", label: "t" }, false)).toMatchObject({ ok: false, tapped: [] });
+
+      for (const [target, over] of [
+        // A row's own button, a text inside its button, a child in the tree, a button named after its text, a title in its own bar.
+        [{ ...row, role: "Cell" }, pinned],
+        [makeElement({ id: "accessibility:0.4", role: "StaticText", label: "Pay now", frame: at(410, 20) }), pinned],
+        [row, { ...pinned, id: "accessibility:0.4.1", frame: at(440, 40) }],
+        [row, { ...pinned, label: "Item 5, details" }],
+        [row, { ...pinned, role: "Group" }],
+        [{ ...total, id: "accessibility:0.9.1" }, { ...pinned, role: "Toolbar" }],
+      ] as Array<[IosScreenElement, IosScreenElement]>) {
+        expect(await run(target, over, false), `${target.role} under ${over.label}`).toMatchObject({ ok: true, scrolled: 0 });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sends nothing for an element that is not there, and says when a tap closed the keyboard", async () => {
+    const heading = makeElement({ role: "StaticText", label: "Profile", frame: { x: 20, y: 100, width: 200, height: 30 } });
+    const keyboard = makeElement({ role: "Keyboard", label: null, frame: { x: 0, y: 500, width: 390, height: 344 } });
+    const save = makeElement({ role: "Button", label: "Save", frame: { x: 20, y: 700, width: 300, height: 44 } });
+    const { hub, interactions, queueSnapshots } = createHarness({ device: { state: "Booted" }, elements: [heading, keyboard] });
+
+    // The keyboard can hide a target, but a guess tapped another control.
+    const missed = await hub.tapElement({ query: { label: "Missing Control" } });
+    expect(interactions).toEqual([]);
+    expect(missed).toMatchObject({ ok: false, effect: { reason: "nothing was sent" } });
+    expect(missed.message).toMatch(/keyboard is open/i);
+
+    // The target was there, and it left after the tap that closed the keyboard.
+    queueSnapshots([makeSnapshot([heading, keyboard, save]), makeSnapshot([heading])]);
+    expect(await hub.tapElement({ query: { label: "Save" } }))
+      .toMatchObject({ ok: false, effect: { reason: "the keyboard was closed, and nothing else was sent" } });
+    expect(interactions).toEqual([{ kind: "tap", detail: "120,115" }]);
+
+    // No free point to close it at: the app can use the tap itself for that.
+    const row = makeElement({ role: "Button", label: "Row 2", frame: { x: 0, y: 0, width: 390, height: 400 } });
+    queueSnapshots([makeSnapshot([row, keyboard])]);
+    expect(await hub.tapElement({ query: { label: "Row 2" } })).toMatchObject({ ok: true, message: expect.stringMatching(/keyboard was open/i) });
+  });
+
+  // Shapes captured from SwiftUI on iOS 27: a Toggle is one CheckBox the width
+  // of its row, and only the switch at one end of it answers a touch.
+  describe("switch rows and placeholder fields", () => {
+    const row = makeElement({
+      role: "CheckBox", elementType: "CheckBox", label: "Wi-Fi", value: "0", frame: { x: 16, y: 102, width: 370, height: 52 },
+    });
+    /** A screen whose switch flips only for a tap inside `[from, to]`; `onMiss` is what any other tap brings up. */
+    const switchHub = (from: number, to: number, onMiss: IosScreenElement[] = []) => {
+      let value = "0";
+      let extra: IosScreenElement[] = [];
+      const taps: number[] = [];
+      const typed: string[] = [];
+      const now = () => ({ ...row, value });
+      const hub = createIosDeviceHub({
+        run: async () => ({ stdout: "", stderr: "" }),
+        spawnLogStream: () => { throw new Error("unused"); },
+        openSimulatorApp: () => {},
+        resolveDevice: async () => ({ udid: UDID, name: "iPhone 17", state: "Booted", runtime: "iOS 27.0", isAvailable: true }),
+        resolveControlDeviceUdid: async () => UDID,
+        getScreenSnapshot: async () => makeSnapshot([now(), PLACEHOLDER_FIELD, ...extra]),
+        screenshot: async () => SCREENSHOT,
+        tap: async () => ({ ok: true }),
+        // The pixels move on every tap (another switch still animating): that alone says nothing.
+        tapWithEffect: async ({ x }) => {
+          taps.push(x);
+          if (x >= from && x <= to) value = value === "0" ? "1" : "0";
+          else extra = onMiss;
+          return from < 0 ? { status: "unconfirmed", reason: "no change" } : { status: "observed", reason: "the screen image changed" };
+        },
+        longPress: async () => ({ ok: true }),
+        typeText: async ({ text }) => { typed.push(text); return { ok: true }; },
+        readElementAt: async () => [now()],
+        resolveBuildRoot: async () => BUILD_ROOT,
+        getAppSessionOwner: () => null,
+        getAppSessionDeviceUdid: () => null,
+        emit: () => {},
+        bootDevice: async () => false,
+        powerOffDevice: async () => false,
+        logger: { info: () => {}, debug: () => {} },
+        now: () => FIXED_NOW,
+      });
+      return { hub, taps, typed };
+    };
+    const PLACEHOLDER_FIELD = makeElement({
+      role: "TextField", elementType: "TextField", label: null, value: "Email address", frame: { x: 32, y: 468, width: 338, height: 22 },
+    });
+
+    it("flips the switch at either end of its row, and never taps again once something new is on screen", async () => {
+      const trailing = switchHub(309, 370);
+      expect(await trailing.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: true, effect: { status: "observed", reason: "the switch is now on" } });
+      expect(trailing.taps).toHaveLength(1);
+
+      // Right to left: the switch is at the other end, and nothing on the screen says so.
+      const leading = switchHub(32, 93);
+      expect(await leading.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: true, effect: { reason: "the switch is now on" } });
+      expect(leading.taps).toHaveLength(2);
+
+      const dead = switchHub(-1, -1);
+      expect(await dead.hub.tapElement({ query: { label: "Wi-Fi" } })).toMatchObject({ ok: false, effect: { status: "unconfirmed" } });
+
+      const asks = switchHub(-1, -1, [makeElement({ role: "Button", label: "Turn On", frame: { x: 200, y: 500, width: 100, height: 44 } })]);
+      expect((await asks.hub.tapElement({ query: { label: "Wi-Fi" } })).ok).toBe(true);
+      expect(asks.taps).toHaveLength(1);
+    });
+
+    it("lets a fill, and only a fill, name an unlabelled field by the placeholder it shows", async () => {
+      const { hub, taps, typed } = switchHub(0, 0);
+      await hub.fillElement({ query: { label: "Email address" }, text: "ada@example.com" });
+      expect(typed).toEqual(["ada@example.com"]);
+      expect((await hub.tapElement({ query: { label: "Email address" } })).ok).toBe(false);
+      expect((await hub.findElement({ query: { label: "Email address" } })).ok).toBe(false);
+      expect(taps).toEqual([]);
+    });
   });
 });

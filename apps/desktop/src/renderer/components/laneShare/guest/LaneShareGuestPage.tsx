@@ -1,15 +1,14 @@
 import React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeft, UsersThree } from "@phosphor-icons/react";
+import { ArrowLeft, ArrowSquareOut, UsersThree } from "@phosphor-icons/react";
 import type { LaneShareOpenResult, LaneShareReceivedEntry } from "../../../../shared/types/laneShare";
 import { LANE_SHARE_GRANT_ID_PATTERN, LANE_SHARING_UNAVAILABLE, LANE_SHARING_UNAVAILABLE_MESSAGE, laneShareLinkTokenOf } from "../../../../shared/laneShareDirectory";
 import { Banner } from "../../ui/notice";
-import { cn } from "../../ui/cn";
 import { showToast } from "../../app/toast/toastStore";
 import { formatLaneShareEnd, laneShareInviteExpired, laneSharePresetText } from "../laneShareModel";
 import { useLaneShareList } from "../laneShareStore";
 import { settingsRouteFor } from "../../../../shared/settingsManifest";
-import { LaneShareGuestLaneTree } from "./LaneShareGuestShelf";
+import { LaneShareGuestLaneTree, LaneShareWaitingRows } from "./LaneShareGuestShelf";
 import {
   acceptLaneShare,
   closeLaneShareTab,
@@ -21,11 +20,15 @@ import {
   type LaneShareGuestProblem,
 } from "./laneShareGuestStore";
 import { LaneShareGuestView } from "./LaneShareGuestView";
-import { LaneShareMeta, LaneShareState } from "../laneShareUi";
-import { LANE_SHARE_GUEST_ROUTE, laneShareGuestPath } from "./laneShareGuestRoute";
+import { LaneShareState } from "../laneShareUi";
+import { LaneShareAvatar, laneShareRoleOf } from "../laneShareIdentity";
+import { LaneShareRoleChip } from "../laneShareRoleSeg";
+import { LANE_SHARE_GUEST_ROUTE, laneShareGuestPath, useShellLaneShareLink } from "./laneShareGuestRoute";
 import { openLaneShare } from "./laneShareOpen";
-import { LaneShareLinkLanding, LaneShareRequestAsThisAccount } from "./LaneShareLinkLanding";
+import { LaneShareLinkDialog, LaneShareRequestAsThisAccount } from "./LaneShareLinkLanding";
 import { BRAND } from "../../../../shared/brand";
+import { buildDeeplink } from "../../../../shared/deeplinks";
+import { isWebClientMode } from "../../../lib/webClientMode";
 
 /**
  * Lanes shared with me (`/shared`), a page of this machine, not of a project:
@@ -71,27 +74,36 @@ function InviteStrip({
   };
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col" data-testid="lane-share-invite">
-      <div className="flex min-w-0 shrink-0 flex-col border-b border-fg/[0.06] px-4 py-2">
-        <span className="min-w-0 truncate text-[13px] font-medium text-fg/90">{entry.laneLabel ?? "Shared lane"}</span>
-        <LaneShareMeta parts={[`Shared by ${owner}`, entry.projectLabel, entry.endsAt != null ? formatLaneShareEnd(entry.endsAt) : null]} />
+      <div className="ade-ls-guest-bar">
+        <div className="ade-ls-guest-who">
+          <LaneShareAvatar person={{ name: owner, seed: owner.toLowerCase() }} size={28} pending />
+          <div className="ade-ls-guest-text">
+            <span className="ade-ls-guest-title">{entry.laneLabel ?? "Shared lane"}</span>
+            <span className="ade-ls-guest-line">
+              <LaneShareRoleChip role={laneShareRoleOf(entry.preset)} label={laneSharePresetText(entry.preset)} />
+              <span>From <strong>{owner}</strong>{entry.projectLabel ? ` in ${entry.projectLabel}` : null}</span>
+              {entry.endsAt != null ? <span>{formatLaneShareEnd(entry.endsAt)}</span> : null}
+            </span>
+          </div>
+        </div>
       </div>
       <div className="mx-auto flex w-full max-w-[640px] flex-col gap-3 px-4 pt-6">
         <div className="ade-ls-invite-strip" data-testid="lane-share-accept-strip">
           <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-            <span className="text-[13px] text-fg/90">
+            <span className="text-[13.5px] font-semibold tracking-[-0.01em] text-fg">
               {expired ? "This invite expired" : `${owner} invited you to this lane`}
             </span>
-            <span className="text-[12px] text-fg/60">
+            <span className="text-[12px] leading-[1.5] text-fg/65">
               {expired
-                ? `Ask ${owner} to send it again.`
-                : `${laneSharePresetText(entry.preset)} access. The lane stays on ${owner}'s computer, and ${owner} can stop sharing at any time.`}
+                ? `Ask ${owner} to send a new invite.`
+                : `${laneSharePresetText(entry.preset)} access on ${owner}'s computer. They can end sharing anytime.`}
             </span>
           </div>
           {!expired ? (
             <div className="flex shrink-0 items-center gap-2">
               <button type="button" className="kit-btn" data-size="sm" disabled={busy != null} onClick={() => { void decline(); }}>Decline</button>
               <button type="button" className="kit-btn kit-btn-primary" data-size="sm" disabled={busy != null} onClick={() => { void accept(); }}>
-                {busy === "accept" ? "Opening…" : "Accept and open"}
+                {busy === "accept" ? "Opening…" : "Accept & open"}
               </button>
             </div>
           ) : null}
@@ -128,8 +140,8 @@ function OwnShareRedirect({ grantId }: { grantId: string }) {
       tone: "info",
       title: "This is your own share link",
       message: share
-        ? `The people you invite use it to open this lane. ${share.receiverEmail ? `It is shared with ${share.receiverEmail}.` : ""}`.trim()
-        : "The people you invite use it. Manage it here.",
+        ? (share.receiverEmail ? `Shared with ${share.receiverEmail}.` : "Send this link to your invited guest.")
+        : "Manage shared lanes in Settings.",
     });
     navigate(share ? `/work?laneId=${encodeURIComponent(share.laneId)}` : settingsRouteFor("sharing.by-me"), { replace: true });
   }, [entry, grantId, key, navigate, waitedLong]);
@@ -153,10 +165,13 @@ export function LaneShareGuestPage() {
   /** `link=<token>`: a share link (`daex://lane-share-link/<token>`): ask to join, or take a one-time link. */
   const linkToken = grantId ? null : laneShareLinkTokenOf(params.get("link"));
   const received = useLaneShareGuestStore((state) => state.received);
+  const waitingCount = useLaneShareGuestStore((state) => state.outgoingRequests.length);
   const receivedStatus = useLaneShareGuestStore((state) => state.receivedStatus);
   const receivedProblem = useLaneShareGuestStore((state) => state.receivedProblem);
   const [link, setLink] = React.useState<LinkState | null>(null);
   const [retries, setRetries] = React.useState(0);
+  /** The shell shows this link over the workspace: this route only lasts until the URL goes back. */
+  const shellLink = useShellLaneShareLink();
 
   React.useEffect(() => {
     void loadLaneShareReceived();
@@ -234,10 +249,13 @@ export function LaneShareGuestPage() {
   const centered = (child: React.ReactNode) => <div className="mx-auto mt-8 w-full max-w-[560px] px-4">{child}</div>;
   const pendingListed = listed && (listed.state === "pending" || listed.state === "expired") ? listed : null;
 
+  // A share link opened cold (a browser tab, nothing behind it): the link
+  // dialog over a quiet page. Opened from inside the app, the shell shows the
+  // same dialog over the workspace instead and this route shows nothing.
+  if (linkToken) return shellLink === linkToken ? null : <LaneShareLinkPage key={linkToken} token={linkToken} />;
+
   let main: React.ReactNode;
-  if (linkToken) {
-    main = <LaneShareLinkLanding key={linkToken} token={linkToken} />;
-  } else if (unavailable) {
+  if (unavailable) {
     main = centered(
       <Banner
         layout="inline"
@@ -263,8 +281,8 @@ export function LaneShareGuestPage() {
         model={{
           id: "lane-share-sign-in",
           tone: "info",
-          title: `Sign in to your ${BRAND.NAME} account first`,
-          detail: "Lanes shared with you are tied to your account. After you sign in, open the link again.",
+          title: `Sign in to ${BRAND.NAME}`,
+          detail: "Sign in to your account, then open this link again.",
           report: false,
           actions: [{ label: "Sign in", onClick: () => navigate("/account") }],
         }}
@@ -297,8 +315,8 @@ export function LaneShareGuestPage() {
             model={{
               id: "lane-share-not-yours",
               tone: "warning",
-              title: "This invite is for another account",
-              detail: "Sign in with the account the invite went to, or ask the owner to let this account in.",
+              title: "Invite is for another account",
+              detail: "Sign in with the invited account, or request access with this one.",
               report: false,
               actions: [{ label: "Switch account", onClick: () => navigate("/account") }],
             }}
@@ -320,9 +338,13 @@ export function LaneShareGuestPage() {
     main = (
       <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
         <UsersThree size={22} className="text-fg/30" />
-        <div className="text-[13px] text-fg/75">{receivedStatus === "loading" ? "Loading…" : "No shared lanes yet"}</div>
+        <div className="text-[13px] text-fg/75">{receivedStatus === "loading" ? "Loading…" : waitingCount > 0 ? "Waiting for approval" : "No shared lanes yet"}</div>
         {receivedStatus !== "loading" ? (
-          <div className="max-w-[340px] text-[12px] text-fg/50">When someone shares a lane with you, {BRAND.NAME} emails you a link. It opens the lane here.</div>
+          <div className="max-w-[340px] text-[12px] text-fg/50">
+            {waitingCount > 0
+              ? "Your request is listed under Waiting. You'll be notified when approved."
+              : <>Lanes shared with your {BRAND.NAME} account appear here.</>}
+          </div>
         ) : null}
       </div>
     );
@@ -330,19 +352,6 @@ export function LaneShareGuestPage() {
 
   const selectedTree = grantId ? { grantId, sessionId } : null;
   const goBack = () => (window.history.length > 1 ? navigate(-1) : navigate("/"));
-  // A share link opened with nothing shared yet: no empty "Shared with me"
-  // list beside it, the landing gets the page, and Back sits above it.
-  if (linkToken && invites.length === 0 && active.length === 0) {
-    return (
-      <div className="relative h-full min-h-0 w-full overflow-y-auto" data-testid="lane-share-guest-page">
-        <button type="button" className="ade-lsl-back" onClick={goBack}>
-          <ArrowLeft size={13} aria-hidden />
-          Back
-        </button>
-        {main}
-      </div>
-    );
-  }
   return (
     <div className="flex h-full min-h-0 w-full" data-testid="lane-share-guest-page">
       <aside className="flex w-[260px] shrink-0 flex-col border-r border-fg/[0.06] max-md:hidden">
@@ -364,7 +373,7 @@ export function LaneShareGuestPage() {
         <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-1 pb-3">
           {invites.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="px-2 pb-0.5 text-[11px] text-fg/45">Invites</span>
+              <span className="ade-ls-shelf-label">Invites</span>
               {invites.map((entry) => (
                 <InviteRow key={entry.grantId} entry={entry} selected={entry.grantId === grantId} onSelect={() => select(entry.grantId)} />
               ))}
@@ -372,7 +381,7 @@ export function LaneShareGuestPage() {
           ) : null}
           {active.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-0.5">
-              {invites.length > 0 ? <span className="px-2 pb-0.5 text-[11px] text-fg/45">Lanes</span> : null}
+              {invites.length > 0 ? <span className="ade-ls-shelf-label">Lanes</span> : null}
               {active.map((entry) => (
                 <LaneShareGuestLaneTree
                   key={entry.grantId}
@@ -384,6 +393,7 @@ export function LaneShareGuestPage() {
               ))}
             </div>
           ) : null}
+          <LaneShareWaitingRows />
         </div>
       </aside>
       <main className="min-h-0 min-w-0 flex-1">{main}</main>
@@ -396,17 +406,57 @@ function InviteRow({ entry, selected, onSelect }: { entry: LaneShareReceivedEntr
   return (
     <button
       type="button"
-      className={cn(
-        "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left hover:bg-fg/[0.05]",
-        selected && "bg-fg/[0.07]",
-      )}
+      className="ade-ls-shelf-row"
+      data-selected={selected || undefined}
       onClick={onSelect}
     >
-      <span className="flex min-w-0 flex-1 flex-col">
-        <span className="min-w-0 truncate text-[12px] text-fg/85" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Shared lane"}</span>
-        <span className="min-w-0 truncate text-[10.5px] text-fg/45">From {entry.giverLabel ?? "another account"}</span>
+      <LaneShareAvatar person={{ name: entry.giverLabel ?? "Guest", seed: (entry.giverLabel ?? entry.grantId).toLowerCase() }} size={22} pending />
+      <span className="ade-ls-shelf-text">
+        <span className="ade-ls-shelf-title" title={entry.laneLabel ?? undefined}>{entry.laneLabel ?? "Shared lane"}</span>
+        <span className="ade-ls-shelf-sub">From {entry.giverLabel ?? "another account"}</span>
       </span>
       <LaneShareState label={laneShareInviteExpired(entry) ? "Expired" : "New"} tone={laneShareInviteExpired(entry) ? null : "ok"} />
     </button>
+  );
+}
+
+/**
+ * A share link opened with nothing behind it (a cold browser tab on the web
+ * client): the same centred link dialog the app shows over a workspace, at
+ * the same place, over a quiet page. The app's own top bar stays above it;
+ * a small Back to workspace sits top left. Every way out (✕, Esc, the scrim,
+ * Back) goes to the workspace.
+ */
+function LaneShareLinkPage({ token }: { token: string }) {
+  const navigate = useNavigate();
+  const web = isWebClientMode();
+  const leave = React.useCallback(() => {
+    navigate("/", { replace: true });
+  }, [navigate]);
+  const openInApp = React.useMemo(() => {
+    if (!web) return null;
+    try {
+      return buildDeeplink({ kind: "lane-share-link", token });
+    } catch {
+      return null;
+    }
+  }, [token, web]);
+  return (
+    <div className="ade-lsl-page" data-testid="lane-share-guest-page">
+      <div className="ade-lsl-page-actions">
+        <button type="button" className="kit-btn kit-btn-ghost ade-lsl-btn" onClick={leave} data-testid="lane-share-link-go-workspace">
+          <ArrowLeft size={13} aria-hidden />
+          Back to workspace
+        </button>
+        <span className="ade-lsl-foot-spacer" />
+        {openInApp ? (
+          <a className="kit-btn kit-btn-ghost ade-lsl-btn" href={openInApp}>
+            <ArrowSquareOut size={13} aria-hidden />
+            Open in {BRAND.NAME}
+          </a>
+        ) : null}
+      </div>
+      <LaneShareLinkDialog token={token} presentation="page" onClose={leave} />
+    </div>
   );
 }

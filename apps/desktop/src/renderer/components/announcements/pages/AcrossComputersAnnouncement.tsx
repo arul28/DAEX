@@ -1,24 +1,33 @@
-import { AppleLogo, DesktopTower, LinuxLogo, WindowsLogo } from "@phosphor-icons/react";
+import { AppleLogo, DesktopTower, FileZip, LinuxLogo, WindowsLogo } from "@phosphor-icons/react";
 import type { AnnouncementPageProps } from "../announcementPages";
 import { TINT, WhatsNewFeature } from "./WhatsNewFeature";
-import picture from "./assets/across-computers.webp";
-import deer from "../../../assets/bots/stills-192/deer.webp";
+import { MachinesScene } from "./whatsNewScenes";
+import { BRAND } from "../../../../shared/brand";
 
+/**
+ * One chat working on several of the person's computers: commands on another
+ * machine (`other-machine-commands`), and copying or downloading files and
+ * folders between computers.
+ */
 export default function AcrossComputersAnnouncement({ close }: AnnouncementPageProps) {
   return (
     <WhatsNewFeature
       close={close}
       place={{ icon: <DesktopTower weight="fill" />, name: "Your computers" }}
       headline="One chat, *every computer* you own."
-      sentence="Sitting at a Windows PC? Ask your agent to run the Xcode tests on your Mac. It works on any computer you connect."
-      scout={deer}
-      callouts={[
-        { spot: "top-left", icon: <AppleLogo weight="fill" />, tint: "#64748b", title: "Studio Mac", detail: "48 iPhone tests in Xcode" },
-        { spot: "right", icon: <LinuxLogo weight="fill" />, tint: TINT.amber, title: "Build box", detail: "131 tests on Linux" },
-        { spot: "bottom-left", icon: <WindowsLogo weight="fill" />, tint: TINT.sky, title: "This PC", detail: "Where you asked from" },
-      ]}
+      sentence="Sitting at a Windows PC? Ask your agent to run the Xcode tests on your Mac. Copy any file or folder between your computers, or download it to the one you're on."
+      scene={(
+        <MachinesScene
+          ask="Run the tests on my Mac, my Linux box and here."
+          machines={[
+            { icon: <AppleLogo weight="fill" />, tint: "#64748b", name: "Studio Mac", detail: "Over Tailscale", ran: "48 iPhone tests in Xcode", passed: 48, total: 48 },
+            { icon: <LinuxLogo weight="fill" />, tint: TINT.amber, name: "Build box", detail: `Over the ${BRAND.NAME} relay`, ran: "131 tests on Linux", passed: 131, total: 131 },
+            { icon: <WindowsLogo weight="fill" />, tint: TINT.sky, name: "This PC", detail: "Where you asked from", ran: "131 tests on Windows", passed: 131, total: 131 },
+          ]}
+          copy={{ icon: <FileZip weight="fill" />, name: "simulator-logs.zip", route: "Studio Mac to This PC", size: "18 MB", share: 0.72 }}
+        />
+      )}
       action={{ tipId: "other-machine-commands", label: "Try it in a new chat" }}
-      picture={{ src: picture, width: 1600, height: 944, alt: "One chat that ran its tests on a Mac, a Linux computer and a Windows PC" }}
     />
   );
 }

@@ -1,10 +1,22 @@
 import React, { useMemo } from "react";
-import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
-import { isMachineScopePin } from "../../../shared/machineScope";
+import { ADE_CLOUD_MACHINE_ID, ADE_CLOUD_NAME, adeCloudBinding, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { THIS_MACHINE_ID, THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
+import { isMachineScopePin, machineScopePin } from "../../../shared/machineScope";
 import type { OpenProjectBinding } from "../../../shared/types";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
+import { useAppStore } from "../../state/appStore";
 import type { ProjectMachine } from "../../state/projectMachines";
-import { copyMachineName, useActiveRepositoryCopies, useCopyPick, useOnlineCopyPins, useTabCopyPin, type CopyPick } from "../../state/repositoryScope";
-import { Banner } from "../ui/notice";
+import {
+  copyMachineName,
+  useActiveRepositoryCopies,
+  useActiveRepositoryTab,
+  useCopyPick,
+  useTabCopyPin,
+  type CopyPick,
+} from "../../state/repositoryScope";
+import { useAccountProjectList } from "../../state/useRepositoryCopies";
+import { NoProjectCopyNotice } from "./ProjectComputersNotice";
 import { MachinePicker } from "./ProvidersMachinePicker";
 import { settingsMachineScope, SettingsMachineScopeProvider, useSettingsMachineScope } from "./SettingsMachineScope";
 import { MachineUnavailableNotice, settingsMachinePageFor, type SettingsMachinePage } from "./SettingsMachinesNav";
@@ -23,12 +35,13 @@ import "./machines/machinesPage.css";
  */
 
 /**
- * This computer's copy of the open project, for a setting that only matters
- * where this desktop runs (how it opens links). Null when this computer has
- * no copy online, and always in the hosted web client.
+ * Who answers for the GitHub sign-in of a page on `pin`. A GitHub sign-in is
+ * each computer's own: with no copy of the project online, this computer
+ * answers for itself. Undefined for a browser, which has no sign-in.
  */
-export function useThisComputerCopyPin(active = true): OpenProjectBinding | null {
-  return useOnlineCopyPins(active).find((pin) => pin.kind === "local") ?? null;
+export function githubStatusPin<Pin extends OpenProjectBinding | null>(pin: Pin): Pin | OpenProjectBinding | undefined {
+  if (!isAdeCloudBinding(pin)) return pin;
+  return isWebClientMode() ? undefined : machineScopePin({ kind: "this", name: THIS_MACHINE_NAME });
 }
 
 /**
@@ -99,6 +112,8 @@ export function settingsCopyScope(page: string): string {
   return `settings.${page}`;
 }
 
+const INTEGRATIONS_COPY_SCOPE = settingsCopyScope("integrations");
+
 function machineForPin(machines: readonly ProjectMachine[], pin: OpenProjectBinding): ProjectMachine | null {
   return machines.find((machine) => machine.pin?.key === pin.key)
     ?? machines.find((machine) => machine.binding?.key === pin.key)
@@ -146,9 +161,12 @@ export type ProjectCopyPage = {
   thisMachineName: string | null;
 };
 
-/** The copy a Settings page reads, picked per project and page. */
+/**
+ * The copy a Settings page reads, picked per project and page. Integrations
+ * has no picker, so it reads this computer's copy when there is one.
+ */
 export function useProjectCopyPage(scope: string, active = true): ProjectCopyPage {
-  const pick = useCopyPick(scope, active);
+  const pick = useCopyPick(scope, active, scope === INTEGRATIONS_COPY_SCOPE);
   const tabPin = useTabCopyPin();
   const copies = useActiveRepositoryCopies(active);
   const { machines, thisMachineName } = useSettingsMachines();
@@ -179,6 +197,27 @@ export function useProjectCopyPage(scope: string, active = true): ProjectCopyPag
   }, [machines, pick.pins]);
 
   return { pick, page, choices, thisMachineName };
+}
+
+/**
+ * The project as the account holds it, as a page scope: DAEX Cloud answers the
+ * calls on its pin. For the parts of a project page that need no computer,
+ * while no computer with a copy is online. It is not a copy, so a section keeps
+ * whatever a computer does off (`isAdeCloudBinding(pin)`). Null when signed
+ * out, with no project open, and for a folder with no repository.
+ */
+export function useAccountProjectPage(active = true): SettingsMachinePage | null {
+  const tab = useActiveRepositoryTab();
+  const tabBinding = useAppStore((state) => state.projectBinding);
+  const list = useAccountProjectList();
+  return useMemo(() => {
+    if (!active || tab?.kind !== "account" || list.state === "signed_out") return null;
+    const pin = isAdeCloudBinding(tabBinding) && tabBinding.gitOriginUrl
+      ? tabBinding
+      // Reads the account's list, so a new list makes a new pin.
+      : adeCloudBinding(adeCloudProjectForTabId(tab.id, tab.displayName, tab.repoKeys[0]?.slice("repo:".length)));
+    return copyPageFor(pin, null, { machineId: ADE_CLOUD_MACHINE_ID, machineName: ADE_CLOUD_NAME, isThisMachine: false }, tabBinding?.key ?? null);
+  }, [active, list, tab, tabBinding]);
 }
 
 /**
@@ -220,22 +259,6 @@ export function ProjectCopyBar({ copy, subject = "settings" }: {
   );
 }
 
-/** What a project page shows when no computer with a copy of the project is online. */
-export function NoProjectCopyNotice() {
-  return (
-    <Banner
-      layout="inline"
-      testId="settings-no-project-copy"
-      model={{
-        id: "settings-no-project-copy",
-        tone: "neutral",
-        title: "No computer with this project is online",
-        detail: "These settings live in a copy of the project. They come back when a computer with a copy connects.",
-      }}
-    />
-  );
-}
-
 /** The pin a project block calls through: the picked copy, only while its computer is online. */
 export function onlineCopyPin(copy: ProjectCopyPage): OpenProjectBinding | null {
   return copy.page?.online ? copy.page.pin : null;
@@ -257,18 +280,34 @@ export function ProjectCopyUnavailable({ copy }: { copy: ProjectCopyPage }) {
 }
 
 /**
+ * A name for the open project that stays while its computers come and go: its
+ * repository's address. A project with no Git remote is one folder on one
+ * computer, so there it is that copy's key. Null with no project open.
+ */
+export function useOpenProjectKey(): string | null {
+  const tab = useActiveRepositoryTab();
+  const bindingKey = useAppStore((state) => state.projectBinding?.key ?? null);
+  if (tab?.kind === "account") return tab.repoKeys[0] ?? tab.id;
+  return bindingKey ?? tab?.id ?? null;
+}
+
+/**
  * Hands a project page the picked copy as its machine scope. Keyed by the
  * copy, so nothing one copy loaded lingers into, or is saved onto, another.
+ * `project` keys it by the project instead (`useOpenProjectKey`), for a page
+ * whose settings are the project's on every copy.
  */
 export function ProjectCopyScopeProvider({
   page,
+  project,
   children,
 }: {
   page: SettingsMachinePage;
+  project?: string | null;
   children: React.ReactNode;
 }) {
   return (
-    <SettingsMachineScopeProvider key={page.pin?.key ?? page.machineId} scope={page}>
+    <SettingsMachineScopeProvider key={project ?? page.pin?.key ?? page.machineId} scope={page}>
       {children}
     </SettingsMachineScopeProvider>
   );

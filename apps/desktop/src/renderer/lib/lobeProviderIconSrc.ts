@@ -12,7 +12,11 @@ import cerebrasColor from "@lobehub/icons-static-svg/icons/cerebras-color.svg";
 import cloudflareColor from "@lobehub/icons-static-svg/icons/cloudflare-color.svg";
 import cohereColor from "@lobehub/icons-static-svg/icons/cohere-color.svg";
 import deepseekColor from "@lobehub/icons-static-svg/icons/deepseek-color.svg";
+import deepinfraColor from "@lobehub/icons-static-svg/icons/deepinfra-color.svg";
+import digitalocean from "@lobehub/icons-static-svg/icons/digitalocean.svg";
 import fireworksColor from "@lobehub/icons-static-svg/icons/fireworks-color.svg";
+import friendli from "@lobehub/icons-static-svg/icons/friendli.svg";
+import github from "@lobehub/icons-static-svg/icons/github.svg";
 import googleColor from "@lobehub/icons-static-svg/icons/google-color.svg";
 import groq from "@lobehub/icons-static-svg/icons/groq.svg";
 import huggingfaceColor from "@lobehub/icons-static-svg/icons/huggingface-color.svg";
@@ -22,13 +26,17 @@ import metaColor from "@lobehub/icons-static-svg/icons/meta-color.svg";
 import minimaxColor from "@lobehub/icons-static-svg/icons/minimax-color.svg";
 import mistralColor from "@lobehub/icons-static-svg/icons/mistral-color.svg";
 import moonshot from "@lobehub/icons-static-svg/icons/moonshot.svg";
+import nebius from "@lobehub/icons-static-svg/icons/nebius.svg";
 import nvidiaColor from "@lobehub/icons-static-svg/icons/nvidia-color.svg";
 import ollama from "@lobehub/icons-static-svg/icons/ollama.svg";
 import openai from "@lobehub/icons-static-svg/icons/openai.svg";
 import openrouter from "@lobehub/icons-static-svg/icons/openrouter.svg";
 import perplexityColor from "@lobehub/icons-static-svg/icons/perplexity-color.svg";
+import poeColor from "@lobehub/icons-static-svg/icons/poe-color.svg";
 import qwenColor from "@lobehub/icons-static-svg/icons/qwen-color.svg";
+import snowflakeColor from "@lobehub/icons-static-svg/icons/snowflake-color.svg";
 import togetherColor from "@lobehub/icons-static-svg/icons/together-color.svg";
+import veniceColor from "@lobehub/icons-static-svg/icons/venice-color.svg";
 import vercel from "@lobehub/icons-static-svg/icons/vercel.svg";
 import xai from "@lobehub/icons-static-svg/icons/xai.svg";
 import xiaomimimo from "@lobehub/icons-static-svg/icons/xiaomimimo.svg";
@@ -92,7 +100,31 @@ export const LOBE_PROVIDER_ICON_SRC: Record<string, string> = {
   cloudflare: cloudflareColor,
   "vercel-ai-gateway": vercel,
   vercel,
+  // Makers that OpenCode signs in to.
+  digitalocean,
+  github,
+  "github-models": github,
+  poe: poeColor,
+  "snowflake-cortex": snowflakeColor,
+  snowflake: snowflakeColor,
+  deepinfra: deepinfraColor,
+  venice: veniceColor,
+  nebius,
+  friendli,
 };
+
+/**
+ * Marks drawn in one ink (`currentColor`). As an `<img>` they are always
+ * black, which is no logo at all on a dark theme: draw them as a mask.
+ */
+const ONE_INK: ReadonlySet<string> = new Set([
+  anthropic, baseten, digitalocean, friendli, github, groq, lmstudio, moonshot, nebius,
+  ollama, openai, openrouter, vercel, xai, xiaomimimo, zai,
+]);
+
+export function isOneInkProviderIcon(src: string): boolean {
+  return ONE_INK.has(src);
+}
 
 export function lobeProviderIconSrc(family: string): string | undefined {
   return LOBE_PROVIDER_ICON_SRC[family.trim().toLowerCase()];

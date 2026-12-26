@@ -30,6 +30,8 @@ export const SNAPSHOT_GATE_WAIT_SECONDS = 12;
 export const SNAPSHOT_GATE_OK_MARKER = "scrub: gate ok: ~/.ade holds only brain.snapshot-hold, no brain running";
 
 export type ScrubCommandOptions = {
+  /** Canonical credential-free clone URL from the snapshot job. */
+  expectedOrigin?: string;
   /** Override home directory (tests only; production always uses `/home/node`). */
   homeDir?: string;
   /** Override entrypoint path checked for `brain.snapshot-hold` support (tests only). */
@@ -42,14 +44,51 @@ export type ScrubCommandOptions = {
   repoDirs?: readonly string[];
 };
 
-export type ParsedScrubOutput = {
-  gateOk: boolean;
-  commitSha: string | null;
-  lockfileFingerprint: string | null;
-  branch: string | null;
-  leanPrimary: boolean;
-  reason: string | null;
-};
+export type SnapshotScrubGateCategory =
+  | "ade_dir"
+  | "brain_running"
+  | "home_secret"
+  | "machine_id"
+  | "repo_node_modules_env"
+  | "repo_ade_state"
+  | "repo_env"
+  | "unknown_leak";
+
+export type SnapshotScrubGateReason = SnapshotScrubGateCategory | "multiple";
+
+export type SnapshotScrubFailureCode =
+  | "gate_failed"
+  | "missing_snapshot_hold"
+  | "no_repo_found"
+  | "git_scrub_failed"
+  | "restore_failed"
+  | "scrub_error";
+
+export type ParsedScrubOutput =
+  | {
+      gateOk: true;
+      commitSha: string | null;
+      lockfileFingerprint: string | null;
+      branch: string | null;
+      leanPrimary: boolean;
+      failureCode: null;
+      reason: null;
+      gateReason: null;
+      gateCategories: [];
+    }
+  | {
+      gateOk: false;
+      commitSha: string | null;
+      lockfileFingerprint: string | null;
+      branch: string | null;
+      leanPrimary: boolean;
+      failureCode: SnapshotScrubFailureCode;
+      reason: string;
+      /** Closed leak-class tag for Sentry `failure_reason` (exit 3 / gate failures only). */
+      gateReason: SnapshotScrubGateReason | null;
+      /** Ordered unique closed leak categories detected by the clean-room gate (no raw paths or secrets). */
+      gateCategories: SnapshotScrubGateCategory[];
+    };
 
 /** Single-quote one shell argument safely. */
 function shellQuote(value: string): string {
@@ -203,7 +242,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     '  [ -n "$DEF" ] && [ "$DEF" != "HEAD" ] || DEF=main',
     '  LEAN=$(g config --local --get daex.leanPrimary 2>/dev/null || true)',
     '  if [ "$LEAN" = "true" ]; then',
-    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     "      # Only advance to origin/$DEF if every kept top-level/.daex blob is already present locally (never lazy-fetch).",
@@ -217,11 +256,11 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    # Keep top-level files and .daex/ on disk; mark everything deeper skip-worktree.",
     "    g ls-files -z | tr '\\0' '\\n' | awk 'index($0, \"/\") > 0 && $0 !~ /^\\.(daex|ade)\\//' | tr '\\n' '\\0' | g update-index -z --skip-worktree --stdin || { say \"ABORT: skip-worktree failed in $R\"; exit 6; }",
     '    g checkout-index --all --force || { say "ABORT: checkout-index failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e node_modules 2>/dev/null || true",
+    "    g clean -ffdxq -e /node_modules 2>/dev/null || true",
     "    g config --local daex.leanPrimary true",
     "  else",
     '    g reset -q --hard || { say "ABORT: git reset failed in $R"; exit 6; }',
-    "    g clean -ffdxq -e node_modules",
+    "    g clean -ffdxq -e /node_modules",
     '    if g rev-parse --verify --quiet "refs/remotes/origin/$DEF^{commit}" >/dev/null 2>&1; then',
     '      TARGET=$(g rev-parse "refs/remotes/origin/$DEF")',
     '      MISSING=$(g ls-tree -r "$TARGET" | awk \'$2 == "blob" { print $3 }\' | g cat-file --batch-check="%(objectname) %(objecttype)" 2>/dev/null | grep -c " missing$" || true)',
@@ -234,7 +273,7 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "    else",
     '      g checkout -q "$DEF" 2>/dev/null || true',
     "    fi",
-    "    g clean -ffdxq -e node_modules",
+    "    g clean -ffdxq -e /node_modules",
     "  fi",
     '  for b in $(g for-each-ref --format=\'%(refname:short)\' refs/heads 2>/dev/null || true); do',
     '    [ "$b" = "$DEF" ] || g branch -q -D "$b" 2>/dev/null || true',
@@ -302,8 +341,8 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     "",
     "# 4. Mandatory clean-room verification gate: wait past entrypoint poll & brain start, then verify.",
     'sleep "$GATE_WAIT"',
-    'left=$(ls -A "$A" 2>/dev/null || true)',
-    ...(skipSystem ? ['procs=""'] : ['procs=$(pgrep -fa -- \'[-]-role cto serve\' 2>/dev/null || true)']),
+    'left=$(ls -A "$A" 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)',
+    ...(skipSystem ? ['procs=""'] : ['procs=$(pgrep -fa -- \'[-]-role cto serve\' 2>/dev/null | tr \'\\n\' \' \' | sed \'s/ *$//\' || true)']),
     "leak=''",
     'for f in .gitconfig .git-credentials .npmrc .ssh .config .claude .codex .opencode .aws .netrc .env; do',
     '  [ -e "$H/$f" ] && leak="${leak}home/$f "',
@@ -334,12 +373,76 @@ export function buildSnapshotScrubScript(options: ScrubCommandOptions = {}): str
     '  say "GATE FAILED: ade=[$left] brain=[$procs] leak=[$leak]"',
     "  exit 3",
     "fi",
+    // Only mint provenance after every leak check. Never follow a checkout's
+    // symlink or overwrite tracked content, even on a disposable fork.
+    `EXPECTED=${shellQuote(options.expectedOrigin ?? "")}`,
+    'for R in "$@"; do',
+    '  [ ! -L "$R" ] && [ ! -L "$R/.git" ] && [ ! -L "$R/.git/config" ] && [ ! -L "$R/.git/info" ] && [ ! -L "$R/.git/info/exclude" ] && [ ! -L "$R/.daex" ] || exit 6',
+    '  SHA=$(g rev-parse --verify HEAD) || exit 6',
+    '  printf "%s" "$SHA" | grep -Eq "^[0-9a-f]{40}$" || exit 6',
+    "  ORIGIN=$(g remote get-url origin | tr '[:upper:]' '[:lower:]' | sed -E 's#/$##;s#[.]git$##')",
+    '  ORIGIN="$ORIGIN.git"',
+    '  printf "%s" "$ORIGIN" | grep -Eq "^https://(github[.]com|git(-dev)?[.]ade-app[.]dev)/[a-z0-9_.-]+/[a-z0-9_.-]+[.]git$" || exit 6',
+    '  [ -z "$EXPECTED" ] || [ "$ORIGIN" = "$EXPECTED" ] || exit 6',
+    '  g config --local --replace-all remote.origin.url "$ORIGIN" || exit 6',
+    '  MARKER=.daex/snapshot-provenance.json',
+    '  [ ! -L "$R/$MARKER" ] && [ ! -e "$R/$MARKER" ] && [ -z "$(g ls-files -- "$MARKER")" ] || exit 6',
+    '  mkdir -p "$R/.daex" "$R/.git/info" || exit 6',
+    '  printf "\\n/%s\\n" "$MARKER" >> "$R/.git/info/exclude" || exit 6',
+    '  (set -C; printf \'{"commitSha":"%s","originUrl":"%s"}\\n\' "$SHA" "$ORIGIN" > "$R/$MARKER") || exit 6',
+    '  g check-ignore -q -- "$MARKER" || exit 6',
+    ...(skipSystem ? [] : ['  chown node:node "$R/.daex" "$R/$MARKER" "$R/.git/config" "$R/.git/info" "$R/.git/info/exclude" || exit 6']),
+    "done",
     'say "meta sha=$META_SHA lockfile=$META_LOCK branch=$META_BRANCH lean=$META_LEAN"',
     `say "gate ok: ~/.ade holds only ${SNAPSHOT_HOLD_MARKER}, no brain running"`,
     'say "done"',
   );
 
   return lines.join("\n");
+}
+
+const SCRUB_EXIT_FAILURES: Readonly<Record<number, { code: SnapshotScrubFailureCode; reason: string }>> = {
+  4: { code: "missing_snapshot_hold", reason: "Image entrypoint lacks brain.snapshot-hold support." },
+  5: { code: "no_repo_found", reason: "No git repository found under home Projects directory." },
+  6: { code: "git_scrub_failed", reason: "Git repository scrub failed." },
+  7: { code: "restore_failed", reason: "Failed to restore scrubbed entries during snapshot cleanup." },
+};
+
+/** Maps raw gate stdout into a closed set of leak categories, never returning raw paths, repo names, cmdlines, or secrets. */
+function classifySnapshotGateCategories(stdout: string): [SnapshotScrubGateCategory, ...SnapshotScrubGateCategory[]] {
+  const match = /^scrub: GATE FAILED: ade=\[([^\r\n]*?)\] brain=\[([^\r\n]*?)\] leak=\[([^\r\n]*)\]\r?$/m.exec(stdout);
+  if (!match) return ["unknown_leak"];
+  const categories = new Set<SnapshotScrubGateCategory>();
+  const ade = (match[1] ?? "").trim();
+  const brain = (match[2] ?? "").trim();
+  const leak = (match[3] ?? "").trim();
+  if (ade !== SNAPSHOT_HOLD_MARKER) categories.add("ade_dir");
+  if (brain.length > 0) categories.add("brain_running");
+  if (leak.length > 0) {
+    for (const token of leak.split(/\s+(?=(?:home|etc|dbus|repo)\/)/)) {
+      if (!token) continue;
+      if (/^home\/\./.test(token)) {
+        categories.add("home_secret");
+      } else if (token === "etc/machine-id" || token === "dbus/machine-id") {
+        categories.add("machine_id");
+      } else if (token === "repo/node_modules/.env") {
+        categories.add("repo_node_modules_env");
+      } else if (
+        token === "repo/.ade"
+        || token === "repo/.daex"
+        || token.startsWith("repo/.ade/")
+        || token.startsWith("repo/.daex/")
+      ) {
+        categories.add("repo_ade_state");
+      } else if (token.startsWith("repo/")) {
+        categories.add("repo_env");
+      } else {
+        categories.add("unknown_leak");
+      }
+    }
+  }
+  const list = [...categories];
+  return list.length > 0 ? [list[0]!, ...list.slice(1)] : ["unknown_leak"];
 }
 
 /** Parses stdout/exitCode from a scrub exec run and verifies the clean-room gate passed. */
@@ -352,15 +455,51 @@ export function parseSnapshotScrubResult(result: { exitCode: number; stdout: str
   const branch = metaMatch?.[3]?.trim() || null;
   const leanPrimary = metaMatch?.[4] === "true";
 
-  let reason: string | null = null;
-  if (!gateOk) {
-    const failedLine = stdout
-      .split("\n")
-      .map((line) => line.trim())
-      .find((line) => line.startsWith("scrub: GATE FAILED:") || line.startsWith("scrub: ABORT:"));
-    reason = failedLine
-      ? failedLine.slice("scrub: ".length).slice(0, 240)
-      : `Scrub exited with code ${result.exitCode}${result.stderr.trim() ? `: ${result.stderr.trim().slice(0, 180)}` : ""}`;
+  if (gateOk) {
+    return {
+      gateOk: true,
+      commitSha: sha,
+      lockfileFingerprint: lockfile,
+      branch,
+      leanPrimary,
+      failureCode: null,
+      reason: null,
+      gateReason: null,
+      gateCategories: [],
+    };
   }
-  return { gateOk, commitSha: sha, lockfileFingerprint: lockfile, branch, leanPrimary, reason };
+
+  if (result.exitCode === 3 || /^scrub: GATE FAILED:/m.test(stdout)) {
+    const gateCategories = classifySnapshotGateCategories(stdout);
+    const gateReason: SnapshotScrubGateReason = gateCategories.length === 1 ? gateCategories[0] : "multiple";
+    return {
+      gateOk: false,
+      commitSha: sha,
+      lockfileFingerprint: lockfile,
+      branch,
+      leanPrimary,
+      failureCode: "gate_failed",
+      reason: `Clean-room verification gate failed (${gateCategories.join(", ")}).`,
+      gateReason,
+      gateCategories,
+    };
+  }
+
+  const mapped = SCRUB_EXIT_FAILURES[result.exitCode];
+  const failureCode: SnapshotScrubFailureCode = mapped?.code ?? "scrub_error";
+  const reason = mapped?.reason
+    ?? (result.exitCode === 0
+      ? "Clean-room verification gate marker missing."
+      : `Scrub exited with code ${result.exitCode}.`);
+  return {
+    gateOk: false,
+    commitSha: sha,
+    lockfileFingerprint: lockfile,
+    branch,
+    leanPrimary,
+    failureCode,
+    reason,
+    gateReason: null,
+    gateCategories: [],
+  };
 }

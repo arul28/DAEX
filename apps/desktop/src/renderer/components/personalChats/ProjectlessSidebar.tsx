@@ -30,6 +30,7 @@ import { BRAND } from "../../../shared/brand";
 import type { BotGroup, BotSummary } from "../../../shared/types/bots";
 import {
   isBotSendQueued,
+  isBotStartFailed,
   refreshBots,
   useBotGroups,
   useBotsById,
@@ -37,7 +38,8 @@ import {
   useBotPins,
 } from "../../state/botsStore";
 import { useProjectSidebarOverlayActive } from "../app/projectSidebar/ProjectSidebarSlot";
-import { useBotHomeResolver } from "../bots/botHome";
+import { awakeHomeMachine, useBotHomeResolver } from "../bots/botHome";
+import { useAccountMachines } from "../../lib/account";
 import { botMatchesQuery } from "../bots/botRail";
 import { SponsoredSidebarCard } from "../chat/sponsored/SponsoredSidebarCard";
 import { ContextMenu } from "../ui/ContextMenu";
@@ -186,6 +188,8 @@ export function ProjectlessSidebar({
     [allScoutItems, query, searching],
   );
   const scouts = useMemo(() => scoutItems.map((item) => item.bot), [scoutItems]);
+  // A home not connected here can still be on: the account's list says which.
+  const { machines: accountMachines } = useAccountMachines(scouts.some((bot) => resolveHome(bot).offline));
   const allChatItems = useMemo<ChatItem[]>(
     () => rows.map((session) => ({ id: session.rowId, kind: "chat", session })),
     [rows],
@@ -622,7 +626,9 @@ export function ProjectlessSidebar({
         pinned={pinnedPinSet.has(item.id)}
         homeLabel={home.label}
         offline={home.offline}
+        awake={awakeHomeMachine(item.bot, home, accountMachines) != null}
         queued={isBotSendQueued(item.id)}
+        startFailed={isBotStartFailed(item.id)}
         menuOpen={menu?.kind === "row" && menu.anchorId === item.id}
         onClick={handleItemClick}
         onMenu={openRowMenu}

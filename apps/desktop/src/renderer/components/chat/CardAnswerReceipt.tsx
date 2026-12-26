@@ -11,7 +11,7 @@ import {
   peekClosingPendingInputs,
   subscribeClosingPendingInputs,
 } from "./closingPendingInputs";
-import "./agentCardFrame.css";
+import "./cardReceipt.css";
 
 type PendingInputResolution = Extract<AgentChatEvent, { type: "pending_input_resolved" }>["resolution"];
 

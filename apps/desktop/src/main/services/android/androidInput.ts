@@ -259,7 +259,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
 
       let droppedMoves = 0;
       const serial = await deps.inputSerial(laneId);
-      if (!serial || !streams.hasDisplaySize(serial)) {
+      if (!serial || !(await streams.touchReady(serial))) {
         const adbStarted = performance.now();
         const booted = await requireBooted(laneId);
         const first = scheduled[0]!;
@@ -332,14 +332,23 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const laneId = requireLaneId(args.laneId);
       const x = finiteNumber(args.x, "x");
       const y = finiteNumber(args.y, "y");
+      const count = typeof args.count === "number" && Number.isFinite(args.count)
+        ? Math.min(3, Math.max(1, Math.round(args.count)))
+        : 1;
       const serial = await deps.inputSerial(laneId);
       // Without device geometry a reduced video would clamp device pixels.
-      if (serial && streams.hasDisplaySize(serial)) {
-        await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
+      if (serial && await streams.touchReady(serial)) {
+        for (let i = 0; i < count; i += 1) {
+          if (i > 0) await sleep(50);
+          await touch(serial, [{ action: "down", x, y }, { action: "up", x, y }]);
+        }
         return;
       }
       const booted = await requireBooted(laneId);
-      await adbInput(booted.adbPath, booted.serial, ["tap", String(Math.round(x)), String(Math.round(y))]);
+      for (let i = 0; i < count; i += 1) {
+        if (i > 0) await sleep(50);
+        await adbInput(booted.adbPath, booted.serial, ["tap", String(Math.round(x)), String(Math.round(y))]);
+      }
     },
 
     async swipe(args) {
@@ -350,7 +359,7 @@ export function createAndroidInput(deps: AndroidInputDeps): AndroidInputApi {
       const toY = finiteNumber(args.toY, "toY");
       const durationMs = Math.min(10_000, Math.max(48, typeof args.durationMs === "number" && Number.isFinite(args.durationMs) ? args.durationMs : SWIPE_DEFAULT_MS));
       const serial = await deps.inputSerial(laneId);
-      if (!serial || !streams.hasDisplaySize(serial)) {
+      if (!serial || !(await streams.touchReady(serial))) {
         const booted = await requireBooted(laneId);
         await adbInput(booted.adbPath, booted.serial, [
           "swipe",

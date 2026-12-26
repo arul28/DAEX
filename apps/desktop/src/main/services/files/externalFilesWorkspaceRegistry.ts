@@ -7,7 +7,7 @@ import type {
   FilesWorkspace,
 } from "../../../shared/types";
 import { EXTERNAL_FILES_WORKSPACE_ID_PREFIX as EXTERNAL_WORKSPACE_PREFIX } from "../../../shared/types/files";
-import { normalizeRelative } from "../shared/utils";
+import { normalizeNativeRelative } from "../shared/utils";
 import { pathKeyAcrossDataFolderMove } from "../../../shared/adeDirNames";
 
 export type ExternalFilesWorkspaceRegistry = {
@@ -50,8 +50,8 @@ export function createExternalFilesWorkspaceRegistry(maxWorkspaces = 100): Exter
       }
     },
     openPath: async (args: FilesOpenExternalPathArgs): Promise<FilesOpenExternalPathResult> => {
-      const requestedPath = args.path.trim();
-      if (!requestedPath || requestedPath.includes("\0")) {
+      const requestedPath = args.path;
+      if (!requestedPath.trim() || requestedPath.includes("\0")) {
         throw new Error("Invalid external path.");
       }
       if (!path.isAbsolute(requestedPath)) {
@@ -78,7 +78,7 @@ export function createExternalFilesWorkspaceRegistry(maxWorkspaces = 100): Exter
 
       return {
         workspace,
-        openPath: stat.isFile() ? normalizeRelative(path.relative(rootPath, realPath)) : null,
+        openPath: stat.isFile() ? normalizeNativeRelative(path.relative(rootPath, realPath)) : null,
         pathType: stat.isDirectory() ? "directory" : "file",
       };
     },

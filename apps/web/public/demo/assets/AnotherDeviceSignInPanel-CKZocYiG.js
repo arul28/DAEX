@@ -1,1 +1,0 @@
-import{r2 as e}from"./demo-shared-BiFPCTjW.js";export{e as AnotherDeviceSignInPanel};

@@ -9,6 +9,7 @@ import { createRelayWakeSocket, type RelayWakeSocket, type RelayWakeTarget } fro
 import { lowerCaseHeaders, queryRecord } from "./webhookRequest";
 import type { WebhookIncomingRequest } from "./customWebhookService";
 import { BRAND } from "../../../shared/brand";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 const RELAY_SAFETY_POLL_MS = 5 * 60_000;
 const RELAY_PAGE_LIMIT = 100;
@@ -26,10 +27,6 @@ type HeldRequest = {
   bodyEncoding: string;
   receivedAt: string;
 };
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 export function createWebhookRelayDrain(deps: {
   /** Hooks registered with the relay, the only ones it holds requests for. */

@@ -10,6 +10,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import { isRecord } from "../../../shared/guards";
 
 const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
 const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
@@ -26,10 +27,6 @@ const ACCOUNT_SETTINGS_OWNER_FILE = "account-settings-owner.json";
 const ACCOUNT_SETTINGS_ROWS_FIELD = "settings";
 /** The settings cache keys `<scope>` and `<key>` with a NUL, which neither can contain. */
 const ACCOUNT_SETTINGS_KEY_SEPARATOR = "\u0000";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /**
  * Active signed-in account owner in the current process (`undefined` when not

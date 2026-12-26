@@ -43,6 +43,7 @@ import {
   type WhereScope,
 } from "../../../../shared/whereScope";
 import { useAppStore } from "../../../state/appStore";
+import { originUrlForBinding } from "../../lanes/laneMachines";
 import { isAdeAvailable } from "../../../lib/adeAvailability";
 import { plainErrorText } from "../../../lib/plainError";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
@@ -125,6 +126,9 @@ function sameProjectsScope(left: ProjectsScope | undefined, right: ProjectsScope
   return sortedA.every((value, idx) => value === sortedB[idx]);
 }
 
+/** Where one "switched off here" list is saved, and what it holds before its first save there. */
+type OffTarget = { scope: string; key: string; inherited: string[] };
+
 const NO_BRIDGE = "MCP servers can't be changed from here.";
 
 const EMPTY: McpRegistryView = {
@@ -138,6 +142,15 @@ const EMPTY: McpRegistryView = {
   skipped: [],
 };
 
+/**
+ * The project's off list while its current address holds none: the one saved
+ * under an address the project had before (a rename, a publish to GitHub).
+ * Chats still obey it, so the page shows it and a change starts from it.
+ */
+function inheritedProjectOff(context: McpRegistryContext): string[] {
+  return context.cached?.off.project ?? [];
+}
+
 /** Build the canonical machine/project `McpLaunchScope` from a registry context. */
 export function launchScopeFromContext(context: McpRegistryContext): McpLaunchScope {
   return {
@@ -148,10 +161,12 @@ export function launchScopeFromContext(context: McpRegistryContext): McpLaunchSc
 }
 
 export function useMcpRegistry(): McpRegistryApi {
-  // A project tab bound to another computer has no checkout here to read a
-  // remote from, so "this project" has nothing to file a row under.
+  // A project tab bound to another computer has no folder here to scan or to
+  // read a remote from. Its git address says which project's row to read.
   const projectRoot = useAppStore((state) =>
     state.projectBinding?.kind === "remote" ? null : state.project?.rootPath?.trim() || null);
+  const remoteOrigin = useAppStore((state) =>
+    state.projectBinding?.kind === "remote" ? originUrlForBinding(state.projectBinding) : null);
   const [view, setView] = useState<McpRegistryView>(EMPTY);
   const [reloading, setReloading] = useState(false);
   const [connections, setConnections] = useState<ReadonlyMap<string, McpServerConnection>>(new Map());
@@ -173,7 +188,7 @@ export function useMcpRegistry(): McpRegistryApi {
     // The scan and the context read files on this computer and need no brain,
     // so the "found here" list still shows when the registry itself cannot.
     const [context, scan] = await Promise.all([
-      registry.context({ projectRoot }),
+      registry.context({ projectRoot, remoteOrigin }),
       registry.scan({ projectRoot }),
     ]);
     const getServers = () => settings.get({ scope: ACCOUNT_SCOPE_ALL, key: MCP_SERVERS_SETTING_KEY });
@@ -218,7 +233,7 @@ export function useMcpRegistry(): McpRegistryApi {
       servers,
       off: {
         machine: machineRow?.ok ? normalizeMcpOffList(machineRow.value) : [],
-        project: projectRow?.ok ? normalizeMcpOffList(projectRow.value) : [],
+        project: normalizeMcpOffList((projectRow?.ok ? projectRow.value : null) ?? inheritedProjectOff(context)),
       },
       context,
       check: check.ok
@@ -231,7 +246,7 @@ export function useMcpRegistry(): McpRegistryApi {
       found: scan.servers.filter((server) => !known.has(server.name)),
       skipped: scan.skipped,
     };
-  }, [projectRoot]);
+  }, [projectRoot, remoteOrigin]);
 
   /**
    * The handshake with each remote server that is on (all of `servers`, or
@@ -370,7 +385,7 @@ export function useMcpRegistry(): McpRegistryApi {
 
   /** Adds a name to, or takes it out of, one "switched off here" list. */
   const writeOff = useCallback(async (
-    target: { scope: string; key: string },
+    { inherited, ...target }: OffTarget,
     name: string,
     off: boolean,
   ): Promise<string | null> => {
@@ -378,7 +393,7 @@ export function useMcpRegistry(): McpRegistryApi {
     if (!settings) return NO_BRIDGE;
     const row = await settings.get(target);
     if (!row.ok) return row.message;
-    const current = normalizeMcpOffList(row.value);
+    const current = normalizeMcpOffList(row.value ?? inherited);
     if (current.includes(name) === off) return null;
     const next = off ? [...current, name] : current.filter((entry) => entry !== name);
     const written = await settings.set({ ...target, value: next });
@@ -398,11 +413,13 @@ export function useMcpRegistry(): McpRegistryApi {
     return outcome == null ? null : plainErrorText(outcome, `${BRAND.NAME} couldn't save the MCP server change.`);
   }, [reload]);
 
-  const offTarget = useCallback((level: "machine" | "project"): { scope: string; key: string } | null => {
+  const offTarget = useCallback((level: "machine" | "project"): OffTarget | null => {
     if (level === "machine") {
-      return view.context.deviceOffKey ? { scope: ACCOUNT_SCOPE_ALL, key: view.context.deviceOffKey } : null;
+      return view.context.deviceOffKey ? { scope: ACCOUNT_SCOPE_ALL, key: view.context.deviceOffKey, inherited: [] } : null;
     }
-    return view.context.repoScope ? { scope: view.context.repoScope, key: MCP_OFF_SETTING_KEY } : null;
+    return view.context.repoScope
+      ? { scope: view.context.repoScope, key: MCP_OFF_SETTING_KEY, inherited: inheritedProjectOff(view.context) }
+      : null;
   }, [view.context]);
 
   const saveServer = useCallback((

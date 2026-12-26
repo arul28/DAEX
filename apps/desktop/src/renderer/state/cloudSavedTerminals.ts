@@ -1,5 +1,6 @@
 import type { CloudSessionRow } from "../../../../account-directory/src/cloud/contract";
 import type { TerminalSessionSummary } from "../../shared/types";
+import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 
 /**
  * Saved CLI and shell copies of an ADE Cloud computer that is not on, as Work
@@ -19,11 +20,13 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     laneName: row.laneName ?? "Saved terminals",
     ptyId: null,
     tracked: row.kind === "cli",
-    pinned: false,
+    pinned: row.pinned === true,
     goal: null,
     toolType: (row.kind === "shell" ? "shell" : row.toolType ?? "shell") as TerminalSessionSummary["toolType"],
     title: row.title ?? (row.kind === "shell" ? "Shell" : "CLI"),
-    status: "completed",
+    // A CLI or shell that was still running when its cloud computer slept did
+    // not finish: mark it disposed so nesting and status pills read Stopped.
+    status: row.status === "running" ? "disposed" : "completed",
     startedAt: activity,
     endedAt: activity,
     exitCode: null,
@@ -36,7 +39,12 @@ export function savedTerminalSession(row: CloudSessionRow): TerminalSessionSumma
     resumeCommand: null,
     runtimeState: "idle",
     cloudSavedCopy: true,
-    ...(row.parentChatId ? { orchestrationParentSessionId: row.parentChatId } : {}),
+    ...(row.settledAt ? { settledAt: row.settledAt } : {}),
+    ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
+    workGroup: normalizeSessionWorkGroup(row.workGroup),
+    ...(row.parentChatId && row.parentChatId !== row.sessionId ? { orchestrationParentSessionId: row.parentChatId } : {}),
+    ...(row.spawnKind === "subagent" || row.spawnKind === "peer" ? { spawnKind: row.spawnKind } : {}),
+    ...(row.chatSessionId ? { chatSessionId: row.chatSessionId } : {}),
   };
 }
 

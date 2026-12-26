@@ -172,10 +172,9 @@ struct SettingsMcpDetailPage: View {
           ADESettingsActionRow(title: "Remove server", destructive: true) {
             confirmsRemove = true
           }
-          .confirmationDialog(
+          .alert(
             "Remove \(server.displayName)?",
-            isPresented: $confirmsRemove,
-            titleVisibility: .visible
+            isPresented: $confirmsRemove
           ) {
             Button("Remove", role: .destructive) {
               Task {
@@ -184,6 +183,7 @@ struct SettingsMcpDetailPage: View {
                 }
               }
             }
+            Button("Cancel", role: .cancel) {}
           } message: {
             Text("Removes \(server.displayName) and deletes all saved sign-ins and keys from your account.")
           }
@@ -235,14 +235,14 @@ struct SettingsMcpDetailPage: View {
             ADESettingsActionRow(title: "Sign out", destructive: true) {
               confirmsSignOut = true
             }
-            .confirmationDialog(
+            .alert(
               "Sign out of \(server.displayName)?",
-              isPresented: $confirmsSignOut,
-              titleVisibility: .visible
+              isPresented: $confirmsSignOut
             ) {
               Button("Sign out", role: .destructive) {
                 Task { await store.signOut(name: server.name) }
               }
+              Button("Cancel", role: .cancel) {}
             } message: {
               Text("Agents on all computers and \(Brand.cloudName) will stop using this sign-in.")
             }

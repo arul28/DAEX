@@ -204,10 +204,12 @@ function normalizeThreadItem(item: JsonRecord): JsonRecord[] {
         status: "completed",
       }];
     }
+    case "ContextCompaction":
+      return [{ type: "contextCompaction", id }];
     case "ImageView":
       return [{ type: "imageView", id, path: item.path, status: "completed" }];
     default:
-      // CollabAgentToolCall / SubAgentActivity / ContextCompaction: the
+      // CollabAgentToolCall / SubAgentActivity: the
       // matching `function_call` (spawn_agent, …) is kept instead.
       return [];
   }

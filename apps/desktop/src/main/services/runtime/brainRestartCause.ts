@@ -22,6 +22,8 @@ import type { BrainStopIntent } from "./liveTurnProjects";
  * Pure: the caller reads the files (`brainUnplannedRestart.ts`, `cli.ts`).
  */
 
+/** How often the brain refreshes its heartbeat (`brainHeartbeat.ts`). */
+export const BRAIN_HEARTBEAT_INTERVAL_MS = 15_000;
 /** A memory breach this long before the previous brain's last sign of life still explains its end. */
 export const RESTART_MEMORY_CONTEXT_WINDOW_MS = 15 * 60_000;
 /**
@@ -75,8 +77,11 @@ export type BrainRestartCauseFacts = {
  * `recordBrainRunStart`. The heartbeat counts only when the previous brain
  * wrote it.
  */
-export type BrainStartFacts = Pick<BrainRestartCauseFacts, "currentVersion" | "wedge" | "memoryPressure" | "updateRequest" | "diskGrow"> & {
-  lastHeartbeat: { pid: number; ts: number } | null;
+export type BrainStartFacts = Pick<BrainRestartCauseFacts, "currentVersion" | "memoryPressure" | "updateRequest" | "diskGrow"> & {
+  /** `startedAt`: when its writer began to write beats, a moment before that brain's run record. */
+  lastHeartbeat: { pid: number; ts: number; startedAt: number } | null;
+  /** `pid`: the brain that froze, which any brain of this home can be; null when a watchdog outside it wrote the breadcrumb. */
+  wedge: (NonNullable<BrainRestartCauseFacts["wedge"]> & { pid: number | null }) | null;
 };
 
 function finite(value: number | null | undefined): value is number {

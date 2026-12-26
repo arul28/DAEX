@@ -11,7 +11,7 @@
  */
 import { useEffect, useRef, useState } from "react";
 import type { OpenProjectBinding } from "../../../../../shared/types";
-import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
+import { isClaudePassAccountId, isClaudePassKey, type ProviderLoginChange, type ProviderLoginKeyringStore, type ProviderLoginProvider, type ProviderLoginSignIn } from "../../../../../shared/types/providerLogins";
 import { DAEX_CLOUD_WHERE_KEY } from "../../../../../shared/whereScope";
 import { isUnsupportedAdeActionError } from "../../../../../shared/codedError";
 import { isProviderInstanceProvider, type ProviderInstance } from "../../../../../shared/types/providerInstances";
@@ -22,8 +22,10 @@ import { catalogRefreshProviderOf, refreshRuntimeCatalogsForMachine } from "../.
 import { showToast } from "../../../app/toast/toastStore";
 import { checkboxConfirmDialog, confirmDialog } from "../../../ui/dialog";
 import { pinnedProviderInstances } from "../accounts/useProviderInstances";
+import { keyringWords } from "../cloud/adeCloudSignInModel";
+import { confirmKeyringPrompt, keyringAskLine, keyringAsks } from "../cloud/keychainPrompt";
 import type { AccountsWhere } from "./AccountPlaces";
-import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
+import { accountOfInstance, chosenFor, computerLabel, computerWords, isLocalOnlyAccount, signInsOf, UNKNOWN_ACCOUNT, signsInOnEach, type ProviderAccount, type SignInComputer } from "./computerSignInsModel";
 
 /** A switched login file follows within a pass or two. */
 const FINISHING_MS = 6_000;
@@ -90,7 +92,7 @@ function rivalStatus(rival: ProviderAccount | undefined): string | null {
   if (!rival) return null;
   if (rival.named) return `Signed in as ${rival.title}`;
   if (rival.kind === "key") return "Using saved API key";
-  return isLocalOnlyAccount(rival) ? "Local login · click to replace" : "Signed in with another account";
+  return isLocalOnlyAccount(rival) ? UNKNOWN_ACCOUNT : "Signed in with another account";
 }
 
 /** Asks the person what the change needs, and makes it. Null: the person said no. */
@@ -105,26 +107,40 @@ export async function answerChange(
   send: (more: { replace?: boolean; evenIfInUse?: boolean }) => Promise<{ change?: ProviderLoginChange }>,
 ): Promise<ProviderLoginChange | null> {
   const more: { replace?: boolean; evenIfInUse?: boolean } = {};
+  const targetAccount = Who === "This account" ? "this account" : Who;
   for (;;) {
     const answer = (await send(more)).change;
     if (!answer) throw new Error(`Update ${BRAND.NAME} on ${where} to change this.`);
     if (answer.result === "in_use" && !more.evenIfInUse) {
-      const ok = await confirmDialog({
-        title,
-        message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. They stop working until it is signed in again.`,
-        confirmLabel: inUseConfirmLabel,
-        destructive: true,
-      });
+      const switching = more.replace === true;
+      const ok = await confirmDialog(
+        switching
+          ? {
+              title: `Switch ${providerLabel} on ${where}?`,
+              message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. Running turns finish on the current account, then continue with ${targetAccount}.`,
+              confirmLabel: "Switch anyway",
+              destructive: false,
+            }
+          : {
+              title,
+              message: `${chatsWords(answer.chats ?? 1)} using ${providerLabel} there now. They stop working until it is signed in again.`,
+              confirmLabel: inUseConfirmLabel,
+              destructive: true,
+            },
+      );
       if (!ok) return null;
       more.evenIfInUse = true;
     } else if (answer.result === "other_account" && !more.replace) {
       const hasNamed = Boolean(answer.otherAccount?.trim());
+      const untrackedLocal = answer.otherAccountUntracked ?? (!hasNamed && /isn't in your account/i.test(answer.message));
+      const current = hasNamed ? answer.otherAccount : "another account";
+      const message = untrackedLocal
+        ? `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`
+        : `It uses ${current} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`;
       const ok = await confirmDialog({
         title: `Switch ${providerLabel} on ${where}?`,
-        message: hasNamed
-          ? `It uses ${answer.otherAccount} now, and ${providerLabel} holds one account at a time. ${Who} takes its place.`
-          : `It has a local login that isn't synced to your account, and ${providerLabel} holds one account at a time. ${Who} replaces it.`,
-        confirmLabel: hasNamed ? "Switch account" : "Replace login",
+        message,
+        confirmLabel: untrackedLocal ? "Replace login" : "Switch account",
       });
       if (!ok) return null;
       more.replace = true;
@@ -271,14 +287,30 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
   const change = (computer: SignInComputer, title: string, send: Parameters<typeof answerChange>[1], inUseConfirmLabel?: string) =>
     answerChange({ title, providerLabel, where: computerWords(computer), Who, ...(inUseConfirmLabel ? { inUseConfirmLabel } : {}) }, send);
 
+  /**
+   * Antigravity signed in on that computer with a login of its own the account
+   * has no copy of (an OS-store login agy named, so it shares this account's
+   * row): removing a copy doesn't touch it, only signing out there ends it.
+   */
+  const ownUncopied = (computer: SignInComputer): boolean => {
+    if (provider !== "antigravity" || !placeOf.get(computer.id)?.own) return false;
+    const read = signIns.reads.get(computer.id);
+    const local = read?.state === "ok" ? read.status.providers.find((entry) => entry.provider === provider)?.local : undefined;
+    return local != null && (local.key == null || !account.keys.includes(local.key));
+  };
+
   /** `pass`: the Claude pass to start or stop there, in place of a copy of the account. */
   const write = async (computer: SignInComputer, on: boolean, pass: string | null = null): Promise<ProviderLoginChange | null> => {
     const bridge = window.ade?.providerLogins;
-    const best = pass ? { key: pass, slot: null } : bestKey(copies, account);
+    // No key: the computer signs its own login out (`setOnComputer` with no copy named).
+    const best = pass ? { key: pass, slot: null } : !on && ownUncopied(computer) ? null : bestKey(copies, account);
     // A computer that answers changes itself; any other is told through the account, from one that answers.
     const direct = computer.kind !== "cloud" && signIns.reads.get(computer.id)?.state === "ok" ? signIns.reach(computer.id) : null;
     const via = direct ?? (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
     if (!via || !bridge?.setOnComputer) throw new Error(`${BRAND.NAME} couldn't reach a computer to make this change. Try again.`);
+    // Only the computer itself can sign out a login the account has no copy of: never relayed (another
+    // computer would fill in a key of its own and change that account instead).
+    if (!best && !direct) throw new Error(`${computerLabel(computer)} can't be reached now. Try again when it's online.`);
     const machineKey = computer.kind === "cloud" ? DAEX_CLOUD_WHERE_KEY : direct ? null : computer.machineKey;
     const rival = on && computer.kind === "cloud" ? rivalOn(computer) : undefined;
     if (rival) {
@@ -399,17 +431,47 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
     }
   };
 
+  /**
+   * Antigravity: the person's computers that are off now. One may hold a
+   * sign-in of its own (in its Keychain, Credential Manager or keyring), which
+   * this page can't see while it is off and only that computer can end.
+   */
+  const offOwnLine = (): string | null => {
+    if (provider !== "antigravity") return null;
+    const off = computers.filter((computer) => computer.kind === "own" && !computer.online).map((computer) => computerLabel(computer));
+    if (!off.length) return null;
+    return off.length === 1
+      ? `${off[0]} is off now. A sign-in made on it stays until you sign out there.`
+      : `${off.join(", ")} are off now. A sign-in made on one of them stays until you sign out there.`;
+  };
+
   const endEverywhere = async () => {
     const bridge = window.ade?.providerLogins;
     const best = bestKey(copies, account);
     const via = (here ? signIns.reach(here.id) : null) ?? computers.map((other) => signIns.reach(other.id)).find(Boolean);
+    // Read before the copies go: a computer with a login of its own ends it there, after them.
+    // One that is off keeps it, and the result says so.
+    const ownOnly = computers.filter(ownUncopied);
     try {
       if (!via || !best || !here || !bridge?.signOutEverywhere) throw new Error(`${BRAND.NAME} couldn't reach a computer to make this change. Try again.`);
       const done = await change(here, "Sign out everywhere?", ({ evenIfInUse }) =>
         bridge.signOutEverywhere({ provider, key: best.key, evenIfInUse }, via.pin));
       if (!done) return;
       if (done.result !== "done" && done.result !== "finishing") throw new Error(done.message);
-      showToast({ tone: "success", title: `Signed out of ${who}`, message: done.message });
+      const ended = new Set<string>();
+      for (const computer of ownOnly) {
+        if (!signIns.reach(computer.id)) continue;
+        await run(computer, false, async () => {
+          const own = await write(computer, false);
+          if (own?.result === "done" || own?.result === "finishing") ended.add(computer.id);
+          return own;
+        });
+      }
+      const kept = ownOnly.filter((computer) => !ended.has(computer.id));
+      const offLine = offOwnLine();
+      showToast(kept.length
+        ? { tone: "warning", title: `${Who} is still signed in on ${kept.map((computer) => computerLabel(computer)).join(", ")}`, message: `${done.message} Sign out there to end it.` }
+        : { tone: "success", title: `Signed out of ${who}`, message: offLine ? `${done.message} ${offLine}` : done.message });
       signIns.refresh();
     } catch (error) {
       showToast({
@@ -418,6 +480,21 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         message: isUnsupportedAdeActionError(error) ? `Update ${BRAND.NAME} on this computer to change this.` : ipcErrorMessage(error) || "Try again.",
       });
     }
+  };
+
+  /**
+   * This Mac's store, when signing this account out here reads Antigravity's
+   * login from it first (a copy the person allowed from the Keychain: DAEX
+   * checks it is this account before it signs agy out). Null otherwise.
+   */
+  const keyringReadOnSignOut = (): ProviderLoginKeyringStore | null => {
+    const thisComputer = computers.find((entry) => entry.kind === "this");
+    if (provider !== "antigravity" || !thisComputer) return null;
+    const read = signIns.reads.get(thisComputer.id);
+    const entry = read?.state === "ok" ? read.status.providers.find((candidate) => candidate.provider === "antigravity") : null;
+    const fromKeychain = entry?.keychain?.allowedAt != null && entry.local.key != null && account.keys.includes(entry.local.key);
+    const store = entry?.keychain?.store;
+    return fromKeychain && keyringAsks(store) ? store : null;
   };
 
   const toggle = (row: AccountComputerRow) => {
@@ -452,10 +529,15 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
         await run(computer, on, async () => (await signOutClaude(computer) ? { result: "done", message: "" } : null));
         return;
       }
+      // Signing out here can first read this Mac's Keychain: warn once, in whichever confirm comes first.
+      const store = !on && computer.kind === "this" ? keyringReadOnSignOut() : null;
       if (!on && copied && rows.filter((other) => other.on).length === 1) {
         const { confirmed, checked } = await checkboxConfirmDialog({
           title: `Sign out of ${who}?`,
-          message: `${computerLabel(computer)} is the last computer with this account. ${BRAND.NAME} keeps a saved copy, so you can check a computer again later.`,
+          message: [
+            `${computerLabel(computer)} is the last computer with this account. ${BRAND.NAME} keeps a saved copy, so you can check a computer again later.`,
+            keyringAskLine(store),
+          ].filter(Boolean).join(" "),
           checkboxes: [{ key: "everywhere", label: "Remove the saved copy too", defaultChecked: false }],
           confirmLabel: "Sign out",
         });
@@ -464,14 +546,18 @@ export function useAccountComputers({ where, account, providerLabel, shown, onSi
           await endEverywhere();
           return;
         }
-      }
+      } else if (store && !(await confirmKeyringPrompt(store, `Before signing ${who} out here, ${BRAND.NAME} reads Antigravity's sign-in from this computer's ${keyringWords(store).name} to check it's this account.`))) return;
       await run(computer, on, () => write(computer, on));
     })();
   };
 
   const askSignOutEverywhere = () => void confirmDialog({
     title: "Sign out everywhere?",
-    message: `${Who} is signed out of ${providerLabel} on all your computers. A computer that is off signs out when it's back online.`,
+    message: [
+      `${Who} is signed out of ${providerLabel} on all your computers. A computer that is off signs out when it's back online.`,
+      offOwnLine(),
+      keyringAskLine(keyringReadOnSignOut()),
+    ].filter(Boolean).join(" "),
     confirmLabel: "Sign out everywhere",
     destructive: true,
   }).then((ok) => (ok ? endEverywhere() : undefined));

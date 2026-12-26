@@ -14,7 +14,7 @@ import {
   verifySignedQuery,
   type TunnelRelayEnv,
 } from "../src/relay";
-import { sealGuestRelayToken } from "../src/guestToken";
+import { sealGuestRelayToken } from "../../worker-common/src/guestRelayToken";
 import { GUEST_ADMISSION_HEADER } from "../src/relayShared";
 import {
   CLOSE_BRIDGE_REJECTED,
@@ -1603,6 +1603,35 @@ describe("durable socket lifecycle", () => {
     }
     expect(storage.setAlarmCalls).toBe(1);
     expect(storage.getAlarmCalls).toBe(1);
+  });
+
+  it("evicts an unresponsive zombie control socket after two stalled ready-v2 opens with zero extra alarms", async () => {
+    const { durable, state, storage } = makeDoHarness();
+    const control = state.addSocket("control", undefined, Date.now(), { epoch: CONTROL_EPOCH });
+    installAcceptSocketStub(durable, state);
+
+    const openAndStall = async (withErrorFirst = false) => {
+      await durable.fetch(
+        new Request(`https://relay.test/connect/${MACHINE_KEY}?ready=2`, {
+          headers: { Upgrade: "websocket" },
+        }),
+      );
+      const client = state.sockets.filter((s) => (s.deserializeAttachment() as { role?: string })?.role === "client").at(-1)!;
+      const att = client.deserializeAttachment() as Record<string, unknown>;
+      client.serializeAttachment({ ...att, openedAt: Date.now() - 4_000 });
+      if (withErrorFirst) {
+        await durable.webSocketError(client as unknown as WebSocket, new Error("reset"));
+      }
+      await durable.webSocketClose(client as unknown as WebSocket, 1000, "Relay ready timed out.", true);
+    };
+
+    // One client firing both webSocketError + webSocketClose must only count once.
+    await openAndStall(true);
+    expect(control.closes).toEqual([]);
+    await openAndStall();
+    expect(control.closes).toEqual([{ code: CLOSE_HOST_OFFLINE, reason: "host control unresponsive" }]);
+    // Must not schedule any extra per-connect or watchdog alarms.
+    expect(storage.setAlarmCalls).toBe(1);
   });
 
   it("verifies sealed /connect/g1.<token> at the edge, strips client-forged headers, and isolates guest tunnel quotas from the owner", async () => {

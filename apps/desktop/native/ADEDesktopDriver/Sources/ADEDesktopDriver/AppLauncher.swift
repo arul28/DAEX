@@ -26,7 +26,14 @@ extension WindowControl {
     ///
     /// The window the app opens usually does not exist yet when this returns,
     /// which is why the pid is watched rather than the result being awaited.
-    func launch(laneId: String, target: String, arguments: [String], newInstance: Bool = false) throws -> LaunchResult {
+    /// `started` gets the pid as soon as the app is the lane's, before its first window.
+    func launch(
+        laneId: String,
+        target: String,
+        arguments: [String],
+        newInstance: Bool = false,
+        started: (pid_t) -> Void = { _ in }
+    ) throws -> LaunchResult {
         if let refusal = stopGate.refusal(laneId: laneId, action: "open an app") { throw refusal }
         guard placement(forLane: laneId) != nil else {
             throw DriverError(
@@ -202,6 +209,7 @@ extension WindowControl {
             log("launch of \"\(target)\" handed back pid \(pid), which was already running; only its new windows are parked, and stop does not quit it")
         }
         startWatching(pid: pid, laneId: laneId, launched: isLanes)
+        if isLanes { started(pid) }
         // Park whatever already exists; the watcher catches the rest. An
         // instance the user started keeps the windows it already had.
         var parked: [DesktopWindow] = []
@@ -215,7 +223,8 @@ extension WindowControl {
                 && !self.stopGate.isStopping(laneId)
         }
         while isLanes, stillLanes(), Date() < windowDeadline, parked.isEmpty {
-            for window in listWindows(pid: pid) where window.laneId == nil {
+            // A sheet is parked with its window.
+            for window in listWindows(pid: pid) where window.laneId == nil && window.sheetOf == nil {
                 // Checked per window as well: each park that is not ready yet
                 // waits about 1.5 s, and a dozen restored windows would have
                 // run this past the dispatcher's watchdog.
@@ -599,7 +608,8 @@ extension WindowControl {
         }
         let wanted = Set(recorded.map(\.id))
         var parked: [DesktopWindow] = []
-        for window in listWindows(pid: pid) where window.laneId == nil && (launched || wanted.contains(window.id)) {
+        for window in listWindows(pid: pid)
+        where window.laneId == nil && window.sheetOf == nil && (launched || wanted.contains(window.id)) {
             guard !stopGate.isStopping(laneId),
                   !launched || launchedApps.isLaunched(pid: pid, byLane: laneId)
             else { break }

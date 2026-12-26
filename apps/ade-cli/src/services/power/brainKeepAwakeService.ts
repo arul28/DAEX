@@ -6,6 +6,7 @@ import type {
   KeepAwakeFixResult,
   KeepAwakeLevel,
   KeepAwakePreferences,
+  KeepAwakeSetLevelOptions,
   KeepAwakeSnapshot,
 } from "../../../../desktop/src/shared/types/keepAwake";
 import {
@@ -13,12 +14,15 @@ import {
   isKeepAwakeLevel,
   normalizeKeepAwakePreferences,
 } from "../../../../desktop/src/shared/types/keepAwake";
+import type { MachinePower } from "../../../../desktop/src/shared/types/power";
 import type { ProductAnalyticsService } from "../../../../desktop/src/main/services/analytics/productAnalyticsService";
 import { disableSystemSleepOnAc, execSystemText, readSystemSleepConfig } from "../../../../desktop/src/main/services/power/systemSleepConfig";
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { offThreadSpawnEnabled, spawnOffThread } from "../../../../desktop/src/main/services/shared/offThreadSpawn";
 import { resolveTrustedWindowsTool } from "../../lib/trustedWindowsTools";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import type { MachinePowerSource } from "./machinePowerMonitor";
+import { borrowSharedMachinePowerSource, refreshSharedMachinePower } from "./sharedMachinePowerMonitor";
 
 const DEFAULT_POLL_MS = 5_000;
 const KEEP_AWAKE_PREFERENCE_ANALYTICS_DEDUPE_MS = 24 * 60 * 60_000;
@@ -40,11 +44,15 @@ type KeepAwakeChild = EventEmitter & {
   unref?(): void;
 };
 
+export type BrainKeepAwakePowerSource = Pick<MachinePowerSource, "getPower" | "subscribe"> & {
+  refreshPower?: () => Promise<MachinePower | null>;
+};
+
 export type BrainKeepAwakeService = {
   start(): void;
   dispose(): void;
   getSnapshot(): Promise<KeepAwakeSnapshot>;
-  setLevel(level: unknown): Promise<KeepAwakeSnapshot>;
+  setLevel(level: unknown, options?: KeepAwakeSetLevelOptions | { allowOnBattery?: unknown }): Promise<KeepAwakeSnapshot>;
   migrateLegacyPreference(level: unknown): Promise<{
     snapshot: KeepAwakeSnapshot;
     handled: boolean;
@@ -58,12 +66,27 @@ export type BrainKeepAwakeServiceOptions = {
   pollMs?: number;
   /** Chat turns and tracked agent CLIs currently working on this machine. */
   readActiveAgentWork: () => Promise<boolean | number>;
+  /**
+   * Optional power source for battery detection (defaults to the brain's shared
+   * `sharedMachinePowerMonitor`, borrowed lazily once keep-awake is enabled).
+   */
+  powerSource?: BrainKeepAwakePowerSource | null;
   logger?: {
     info(event: string, data?: unknown): void;
     warn(event: string, data?: unknown): void;
   };
   productAnalyticsService?: Pick<ProductAnalyticsService, "captureInternal">;
 };
+
+/**
+ * True only when the machine is confirmed to have battery hardware AND is
+ * currently discharging / off external power. Desktops, servers, VMs, and
+ * unreadable Linux hosts without `/sys/class/power_supply` return `false` so
+ * AC-powered hosts are never falsely paused.
+ */
+function isRunningOnBattery(power: MachinePower | null): boolean {
+  return Boolean(power?.battery && power.onExternalPower === false);
+}
 
 function defaultStoredState(): StoredKeepAwakeState {
   return {
@@ -178,7 +201,13 @@ export function createBrainKeepAwakeService(
   let migrationBlocked = stored.migrationBlocked;
   let timer: ReturnType<typeof setInterval> | null = null;
   let child: KeepAwakeChild | null = null;
+  let holdingSince: string | null = null;
+  let pausedForBattery = false;
+  let lastActiveWorkCount = 0;
+  let powerSource: BrainKeepAwakePowerSource | null = options.powerSource ?? null;
+  let unsubscribePower: (() => void) | null = null;
   let polling = false;
+  let refreshQueued = false;
   let disposed = false;
   let attemptedThisActivePeriod = false;
   /** Activity reads that failed in a row; a held lock survives a short run of them. */
@@ -187,6 +216,46 @@ export function createBrainKeepAwakeService(
   /** Counts `setLevel` calls, so a probe that outlives a newer choice is dropped. */
   let levelRequests = 0;
   const supportsWakeLock = platform === "darwin" || platform === "win32" || platform === "linux";
+
+  const ensurePowerSource = (): BrainKeepAwakePowerSource | null => {
+    if (disposed || options.powerSource === null) return null;
+    if (!powerSource) {
+      const borrowed = borrowSharedMachinePowerSource(
+        () => !disposed && state.preferences.level !== "never" && !state.preferences.allowOnBattery,
+      );
+      powerSource = {
+        getPower: () => borrowed.getPower(),
+        subscribe: (listener) => borrowed.subscribe(listener),
+        refreshPower: () => refreshSharedMachinePower(),
+      };
+    }
+    if (!unsubscribePower) {
+      unsubscribePower = powerSource.subscribe((event) => {
+        if (event.kind === "power-change" || event.kind === "resume") {
+          // Drop any held wake lock immediately on battery transition rather
+          // than waiting behind an in-flight activity read.
+          const reading = event.kind === "power-change" ? event.power : (powerSource?.getPower() ?? null);
+          if (
+            state.preferences.level !== "never"
+            && !state.preferences.allowOnBattery
+            && isRunningOnBattery(reading)
+          ) {
+            if (lastActiveWorkCount > 0 || child !== null) pausedForBattery = true;
+            releaseBlocker();
+          }
+          void refreshBlocker();
+        }
+      });
+    }
+    return powerSource;
+  };
+
+  const releasePowerSubscription = (): void => {
+    unsubscribePower?.();
+    unsubscribePower = null;
+  };
+
+  const currentOnBattery = (): boolean => isRunningOnBattery(powerSource?.getPower() ?? null);
 
   const persist = (next: StoredKeepAwakeState): void => {
     fs.mkdirSync(path.dirname(options.statePath), { recursive: true });
@@ -198,6 +267,7 @@ export function createBrainKeepAwakeService(
 
   const releaseBlocker = (): void => {
     attemptedThisActivePeriod = false;
+    holdingSince = null;
     const current = child;
     child = null;
     if (!current) return;
@@ -224,6 +294,23 @@ export function createBrainKeepAwakeService(
     if (disposed || timer || state.preferences.level === "never" || !supportsWakeLock) return;
     timer = setInterval(() => void refreshBlocker(), pollMs);
     timer.unref?.();
+    if (!state.preferences.allowOnBattery) {
+      const source = ensurePowerSource();
+      if (source && source.getPower() === null && source.refreshPower) {
+        // Read initial battery state before the first wake-lock decision so a
+        // laptop starting on battery never briefly spawns caffeinate / sleep lock.
+        void source.refreshPower()
+          .catch((error: unknown) => {
+            options.logger?.warn("keepAwake.power_refresh_failed", {
+              error: error instanceof Error ? error.message : String(error),
+            });
+          })
+          .finally(() => {
+            if (!disposed) void refreshBlocker();
+          });
+        return;
+      }
+    }
     void refreshBlocker();
   };
 
@@ -306,12 +393,14 @@ export function createBrainKeepAwakeService(
     }
 
     child = spawned;
+    holdingSince = new Date().toISOString();
     spawned.unref?.();
     blockerError = null;
     options.logger?.info("keepAwake.lock_started", { platform });
     spawned.once("error", (error) => {
       if (child !== spawned) return;
       child = null;
+      holdingSince = null;
       blockerError = `This machine wouldn't let ${BRAND.NAME} stay awake.`;
       options.logger?.warn("keepAwake.lock_start_failed", {
         error: error instanceof Error ? error.message : String(error),
@@ -320,6 +409,7 @@ export function createBrainKeepAwakeService(
     spawned.once("exit", (code, signal) => {
       if (child !== spawned) return;
       child = null;
+      holdingSince = null;
       if (!disposed && state.preferences.level !== "never") {
         blockerError = `This machine wouldn't let ${BRAND.NAME} stay awake.`;
         options.logger?.warn("keepAwake.lock_exited_while_active", { code, signal });
@@ -327,41 +417,79 @@ export function createBrainKeepAwakeService(
     });
   };
 
+  const runRefreshPass = async (): Promise<void> => {
+    if (!supportsWakeLock) {
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
+      releaseBlocker();
+      stopPolling();
+      return;
+    }
+    if (state.preferences.level === "never") {
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
+      releaseBlocker();
+      stopPolling();
+      return;
+    }
+    if (!state.preferences.allowOnBattery) ensurePowerSource();
+    let active = false;
+    let activeCount = 0;
+    try {
+      const value = await options.readActiveAgentWork();
+      activeCount = typeof value === "number" ? Math.max(0, Math.floor(value)) : value ? 1 : 0;
+      active = activeCount > 0;
+      failedActivityReads = 0;
+    } catch (error) {
+      // One failed read in the middle of a turn must not let the machine
+      // sleep, so a held lock rides out a short run of them. A run longer
+      // than that releases it: an unreadable brain is not a reason to pin
+      // the machine awake indefinitely.
+      failedActivityReads += 1;
+      if (failedActivityReads === 1) {
+        options.logger?.warn("keepAwake.activity_read_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (child && failedActivityReads < MAX_FAILED_ACTIVITY_READS) {
+        if (!state.preferences.allowOnBattery && currentOnBattery()) {
+          pausedForBattery = true;
+          releaseBlocker();
+        }
+        return;
+      }
+    }
+    if (disposed) return;
+    lastActiveWorkCount = activeCount;
+    if (isNeverSelected() || !active) {
+      pausedForBattery = false;
+      releaseBlocker();
+    } else if (!state.preferences.allowOnBattery && currentOnBattery()) {
+      if (!pausedForBattery) {
+        options.logger?.info("keepAwake.paused_for_battery");
+      }
+      pausedForBattery = true;
+      releaseBlocker();
+    } else {
+      pausedForBattery = false;
+      spawnBlocker();
+    }
+  };
+
   const refreshBlocker = async (): Promise<void> => {
-    if (disposed || polling) return;
+    if (disposed) return;
+    if (polling) {
+      // Queue one follow-up pass once the in-flight activity read finishes,
+      // without blocking `setLevel()` callers behind a slow RPC.
+      refreshQueued = true;
+      return;
+    }
     polling = true;
     try {
-      if (!supportsWakeLock) {
-        releaseBlocker();
-        stopPolling();
-        return;
-      }
-      if (state.preferences.level === "never") {
-        releaseBlocker();
-        stopPolling();
-        return;
-      }
-      let active = false;
-      try {
-        const value = await options.readActiveAgentWork();
-        active = typeof value === "number" ? value > 0 : value;
-        failedActivityReads = 0;
-      } catch (error) {
-        // One failed read in the middle of a turn must not let the machine
-        // sleep, so a held lock rides out a short run of them. A run longer
-        // than that releases it: an unreadable brain is not a reason to pin
-        // the machine awake indefinitely.
-        failedActivityReads += 1;
-        if (failedActivityReads === 1) {
-          options.logger?.warn("keepAwake.activity_read_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        if (child && failedActivityReads < MAX_FAILED_ACTIVITY_READS) return;
-      }
-      if (disposed) return;
-      if (isNeverSelected() || !active) releaseBlocker();
-      else spawnBlocker();
+      do {
+        refreshQueued = false;
+        await runRefreshPass();
+      } while (!disposed && refreshQueued);
     } finally {
       polling = false;
     }
@@ -389,34 +517,60 @@ export function createBrainKeepAwakeService(
       readLidClosedActive(platform).catch((error: unknown) => warnProbeFailed("lid_closed", error)),
       readSystemSleepConfig({ platform }).catch((error: unknown) => warnProbeFailed("system_sleep", error)),
     ]);
+    const lidClosed = lidClosedActive === true;
+    const holdingLock = child !== null;
+    const onBattery = currentOnBattery();
+    // macOS `pmset -a disablesleep 1` keeps sleep disabled on battery too, so
+    // never report "Paused on battery" while lid-closed mode is active.
+    const effectivePausedForBattery = pausedForBattery && !lidClosed;
+    const holdingSummary = lidClosed
+      ? "Keeping awake (lid-closed on AC and battery)"
+      : holdingLock
+        ? (lastActiveWorkCount > 1
+          ? `Keeping awake (${lastActiveWorkCount} active)`
+          : "Keeping awake while agents work")
+        : effectivePausedForBattery
+          ? "Paused on battery"
+          : null;
     return {
       preferences: { ...state.preferences },
       platform: platform === "darwin" ? "mac" : platform === "win32" ? "windows" : platform === "linux" ? "linux" : "other",
       lidClosedSupported: platform === "darwin",
-      lidClosedActive: lidClosedActive === true,
+      lidClosedActive: lidClosed,
       levelError: blockerError ?? levelUnsupportedError(),
       systemSleep,
+      holdingLock,
+      holdingSince: holdingLock ? holdingSince : null,
+      pausedForBattery: effectivePausedForBattery,
+      holdingSummary,
+      onBattery,
     };
   };
 
-  const commitLevel = (level: KeepAwakeLevel, captureAnalytics: boolean): void => {
+  const commitPreferences = (
+    nextPreferences: KeepAwakePreferences,
+    captureAnalytics: boolean,
+  ): void => {
     const previous = state.preferences.level;
     persist({
       version: 1,
-      preferences: { level },
+      preferences: nextPreferences,
       legacyMigrationComplete: true,
     });
-    options.logger?.info("keepAwake.level_changed", { level });
-    if (captureAnalytics && previous !== level) {
+    options.logger?.info("keepAwake.level_changed", {
+      level: nextPreferences.level,
+      allowOnBattery: nextPreferences.allowOnBattery,
+    });
+    if (captureAnalytics && previous !== nextPreferences.level) {
       options.productAnalyticsService?.captureInternal({
         event: "ade_feature_used",
         surface: "desktop",
         properties: {
           feature: "connections",
           action: "preferences_changed",
-          outcome: KEEP_AWAKE_ANALYTICS_OUTCOME[level],
+          outcome: KEEP_AWAKE_ANALYTICS_OUTCOME[nextPreferences.level],
         },
-        dedupeKey: `keep_awake_level:${level}`,
+        dedupeKey: `keep_awake_level:${nextPreferences.level}`,
         minimumIntervalMs: KEEP_AWAKE_PREFERENCE_ANALYTICS_DEDUPE_MS,
       });
     }
@@ -424,9 +578,29 @@ export function createBrainKeepAwakeService(
 
   const reconcileAfterPreferenceWrite = async (): Promise<void> => {
     if (state.preferences.level === "never") {
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
       releaseBlocker();
       stopPolling();
+      releasePowerSubscription();
       return;
+    }
+    if (state.preferences.allowOnBattery) {
+      pausedForBattery = false;
+      releasePowerSubscription();
+    } else {
+      const source = ensurePowerSource();
+      if (source && source.getPower() === null) {
+        await source.refreshPower?.().catch((error: unknown) => {
+          options.logger?.warn("keepAwake.power_refresh_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return null;
+        });
+      }
+      if (currentOnBattery()) {
+        releaseBlocker();
+      }
     }
     startPolling();
     await refreshBlocker();
@@ -441,13 +615,19 @@ export function createBrainKeepAwakeService(
     dispose(): void {
       if (disposed) return;
       disposed = true;
+      pausedForBattery = false;
+      lastActiveWorkCount = 0;
       stopPolling();
+      releasePowerSubscription();
       releaseBlocker();
     },
 
     getSnapshot: snapshot,
 
-    async setLevel(level: unknown): Promise<KeepAwakeSnapshot> {
+    async setLevel(
+      level: unknown,
+      setOptions?: KeepAwakeSetLevelOptions | { allowOnBattery?: unknown },
+    ): Promise<KeepAwakeSnapshot> {
       const request = ++levelRequests;
       if (migrationBlocked) {
         blockerError = stateReadError ?? `${BRAND.NAME} can't read the saved keep-awake setting.`;
@@ -455,6 +635,9 @@ export function createBrainKeepAwakeService(
       }
       if (!isKeepAwakeLevel(level)) level = "never";
       const nextLevel = level as KeepAwakeLevel;
+      const nextAllowOnBattery = typeof setOptions?.allowOnBattery === "boolean"
+        ? setOptions.allowOnBattery
+        : state.preferences.allowOnBattery;
       const currentLevel = state.preferences.level;
       if (nextLevel !== "never" && !supportsWakeLock) {
         blockerError = "This machine doesn't support a keep-awake lock.";
@@ -488,7 +671,7 @@ export function createBrainKeepAwakeService(
       }
 
       blockerError = null;
-      commitLevel(nextLevel, true);
+      commitPreferences({ level: nextLevel, allowOnBattery: nextAllowOnBattery }, true);
       await reconcileAfterPreferenceWrite();
       return snapshot();
     },
@@ -500,7 +683,7 @@ export function createBrainKeepAwakeService(
       if (migrationBlocked) return { snapshot: await snapshot(), handled: false };
       if (!state.legacyMigrationComplete) {
         if (!hasStoredPreference && isKeepAwakeLevel(level)) {
-          commitLevel(level, false);
+          commitPreferences({ level, allowOnBattery: state.preferences.allowOnBattery }, false);
           options.logger?.info("keepAwake.legacy_preference_migrated", { level });
         } else {
           persist({ ...state, legacyMigrationComplete: true });

@@ -311,32 +311,32 @@ extension LaneShareRights {
   var risk: LaneShareRisk {
     var high: [String] = []
     var medium: [String] = []
-    if run.typeInCliSessions { high.append("Typing into a CLI session gives the same reach as a shell on this computer.") }
-    if run.startCliSessions { high.append("Can start CLI sessions on this computer.") }
-    if decide.approvals { high.append("Can approve the agent's actions, such as commands and file edits.") }
-    if tool("terminal") { high.append("The terminal tools switch is on.") }
+    if run.typeInCliSessions { high.append("CLI typing has the same access as a local shell.") }
+    if run.startCliSessions { high.append("Can start CLI sessions.") }
+    if decide.approvals { high.append("Can approve agent commands and file edits.") }
+    if tool("terminal") { high.append("Terminal tools are enabled.") }
     let turns = speak.send || speak.steer || run.startChats
     if turns {
       let askFirstOnly = !run.permissionModes.isEmpty && run.permissionModes.allSatisfy { $0 == "default" || $0 == "plan" }
       if !askFirstOnly {
-        high.append("Can start agent turns that run tools without your approval. Lock the permission mode to ask first to lower this.")
+        high.append("Can run tools without your approval. Set permission mode to Ask first to lower risk.")
       }
-      medium.append("Can start agent turns on this computer, with your provider sign-ins.")
+      medium.append("Can run agent turns using your provider sign-ins.")
     }
-    if speak.interruptAnyTurn { medium.append("Can stop or steer turns that you or other guests started.") }
-    if run.startChats { medium.append("Can start new chats in this lane.") }
-    if decide.questions { medium.append("Can answer the agent's questions.") }
-    if see.historyBeforeShare { medium.append("Can read the lane's history from before the share.") }
+    if speak.interruptAnyTurn { medium.append("Can stop or steer anyone's turns.") }
+    if run.startChats { medium.append("Can start new chats.") }
+    if decide.questions { medium.append("Can answer agent questions.") }
+    if see.historyBeforeShare { medium.append("Can read history from before the share.") }
     for domain in laneShareToolDomains where domain != "terminal" && tool(domain) {
       let label = laneShareToolLabels[domain] ?? domain
       medium.append((laneShareToolReads[domain]?.isEmpty == false)
-        ? "Can read the lane's \(label)."
-        : "The \(label) switch is on. It gives no access yet.")
+        ? "Can read \(label)."
+        : "\(label.prefix(1).uppercased())\(label.dropFirst()) switch is on (no access yet).")
     }
     let level: LaneShareRiskLevel = !high.isEmpty ? .high : (!medium.isEmpty ? .medium : .low)
     var notes: [String] = []
     if speak.send || speak.steer || run.startChats || run.startCliSessions || run.typeInCliSessions {
-      notes.append("The agent can read files on this computer that the guest cannot open directly.")
+      notes.append("The agent can read files the guest cannot open directly.")
       if limits.messagesPerDay == nil && limits.messagesTotal == nil {
         notes.append("No message limit. Each guest turn uses your provider sign-ins.")
       }
@@ -349,20 +349,20 @@ extension LaneShareRights {
     var seen: [String] = []
     if see.chats { seen.append(see.subagentChats ? "chats and subagent chats" : "chats") }
     if see.cliSessions { seen.append("CLI sessions") }
-    if see.shells { seen.append("shells (read only)") }
+    if see.shells { seen.append("read-only shells") }
     let seeText: String
     if seen.isEmpty {
-      seeText = "This person sees nothing in the lane yet."
+      seeText = "Cannot see chats or terminals yet."
     } else if seen.count == 1 {
-      seeText = "This person can see the lane's \(seen[0])."
+      seeText = "Can see \(seen[0])."
     } else {
-      seeText = "This person can see the lane's \(seen.dropLast().joined(separator: ", ")) and \(seen[seen.count - 1])."
+      seeText = "Can see \(seen.dropLast().joined(separator: ", ")) and \(seen[seen.count - 1])."
     }
-    if !speak.comment && !speak.drafts { return "Watch only. \(seeText)" }
+    if !speak.comment && !speak.drafts { return "Read-only. \(seeText)" }
     let act = speak.comment && speak.drafts
-      ? "They can comment on replies and write drafts. Only you send a draft."
-      : speak.comment ? "They can comment on replies." : "They can write drafts. Only you send a draft."
-    return "\(seeText) \(act) Nothing they do starts a turn."
+      ? "Can comment and draft messages for you to send."
+      : speak.comment ? "Can comment on replies." : "Can draft messages for you to send."
+    return "\(seeText) \(act) Cannot start agent turns."
   }
 
   /// The risk line under the access level: the reasons, or the low-risk summary.
@@ -499,8 +499,12 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
   var receiverLabel: String? = nil
   /// A GitHub-bound invite's handle.
   var receiverGithubLogin: String? = nil
+  /// How the share was made: `email`, `github`, `link` or `request`.
+  var origin: String? = nil
   /// When they were last connected (ms), for "Last seen".
   var lastSeenAt: Double? = nil
+  /// The share ends once the lane's pull request merges.
+  var endsWhenPrMerges: Bool? = nil
   /// `pending`, `active`, `revoked`, `left`, `expired`, `ended`.
   var state: String
   var endsAt: Double?
@@ -541,12 +545,17 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     link: String? = nil, repoKey: String? = nil, projectLabel: String? = nil, laneLabel: String? = nil,
     preset: String? = nil, directoryRisk: LaneShareRiskLevel? = nil, machineKey: String? = nil,
     local: Bool = true, rights: LaneShareRights? = nil, needsRights: Bool = false, risk: LaneShareRisk? = nil,
-    usage: LaneShareUsage? = nil, connectedDevices: Int = 0, laneState: String? = "active", createdBy: String? = "person"
+    usage: LaneShareUsage? = nil, connectedDevices: Int = 0, laneState: String? = "active", createdBy: String? = "person",
+    receiverGithubLogin: String? = nil, origin: String? = nil, lastSeenAt: Double? = nil, endsWhenPrMerges: Bool? = nil
   ) {
     self.grantId = grantId
     self.laneId = laneId
     self.receiverEmail = receiverEmail
     self.receiverLabel = receiverLabel
+    self.receiverGithubLogin = receiverGithubLogin
+    self.origin = origin
+    self.lastSeenAt = lastSeenAt
+    self.endsWhenPrMerges = endsWhenPrMerges
     self.state = state
     self.endsAt = endsAt
     self.createdAt = createdAt
@@ -577,7 +586,7 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     func number(_ key: String) -> Double? {
       (try? c.decodeIfPresent(Double.self, forKey: LaneShareKey(key))).flatMap { $0 }
     }
-    guard let grantId = string("grantId"), !grantId.isEmpty else {
+    guard let grantId = string("grantId") ?? string("id"), !grantId.isEmpty else {
       throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "A lane share needs a grant id."))
     }
     self.grantId = grantId
@@ -585,7 +594,9 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     receiverEmail = string("receiverEmail")
     receiverLabel = string("receiverLabel")
     receiverGithubLogin = string("receiverGithubLogin")
+    origin = string("origin")
     lastSeenAt = number("lastSeenAt")
+    endsWhenPrMerges = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("endsWhenPrMerges"))).flatMap { $0 }
     state = string("state") ?? "unknown"
     endsAt = number("endsAt")
     createdAt = number("createdAt")
@@ -596,7 +607,9 @@ struct LaneShareGivenEntry: Decodable, Equatable, Identifiable {
     projectLabel = string("projectLabel")
     laneLabel = string("laneLabel")
     preset = string("preset")
+    // Directory rows send `risk` as a string (`low`|`medium`|`high`); host rows send `directoryRisk` + `risk` object.
     directoryRisk = string("directoryRisk").flatMap(LaneShareRiskLevel.init(rawValue:))
+      ?? string("risk").flatMap(LaneShareRiskLevel.init(rawValue:))
     machineKey = string("machineKey")
     local = c.flag("local")
     rights = (try? c.decodeIfPresent(LaneShareRights.self, forKey: LaneShareKey("rights"))).flatMap { $0 }
@@ -766,11 +779,11 @@ func laneShareEmailNote(_ directory: LaneShareInviteDirectoryBody?) -> String? {
   guard let directory, directory.emailSent == false, let reason = directory.emailNotSentReason else { return nil }
   switch reason {
   case "not_configured":
-    return "No email went out: invite emails are not set up yet. Copy the link and send it yourself."
+    return "Invite emails aren't set up yet. Copy the link to share it."
   case "rate_limited":
-    return "No email went out: an invite can be sent again 10 minutes after the last one. The link still works."
+    return "Email rate-limited (10 min cooldown). The link still works."
   default:
-    return "The invite email could not be sent. Copy the link and send it yourself."
+    return "Couldn't send the invite email. Copy the link to share it."
   }
 }
 
@@ -779,20 +792,147 @@ func laneShareEmailNote(_ directory: LaneShareInviteDirectoryBody?) -> String? {
 func laneShareErrorText(code: String?) -> String? {
   switch code {
   case "signed_out", "unauthorized":
-    return "Sign in to your \(Brand.name) account on the lane's computer to share lanes."
+    return "Sign in to \(Brand.name) on the lane's computer to share."
   case "no_directory":
-    return "Shared lanes need your \(Brand.name) account on the lane's computer. Sign in there, then try again."
+    return "Sign in to \(Brand.name) on the lane's computer, then try again."
   case "unavailable":
-    return "The \(Brand.name) account directory can't be reached right now. Try again in a moment."
+    return "Can't reach \(Brand.name) right now. Try again in a moment."
   case "rate_limited":
-    return "Too many tries. Wait a moment, then try again."
+    return "Too many attempts. Wait a moment and try again."
   case "guest_limit":
-    return "This lane already has the most guests it can have."
+    return "This lane is at its guest limit (\(laneShareMaxGuests))."
   case "share_closed":
     return "This share has ended."
   case "lane_sharing_unavailable":
-    return "Lane sharing is not available yet."
+    return "Lane sharing isn't available yet."
   default:
     return nil
   }
 }
+
+// MARK: - GitHub collaborator invite, lane settings, and default rights
+
+/// A GitHub account picked from repository collaborators (`LaneShareGithubReceiver`).
+struct LaneShareGithubReceiver: Equatable, Hashable, Sendable {
+  /// GitHub's numeric user id as a decimal string.
+  var id: String
+  /// Display handle without leading `@`.
+  var login: String
+
+  var commandArgs: [String: Any] {
+    ["id": id, "login": login]
+  }
+}
+
+/// A repository collaborator suggestion for `@github` invites.
+struct LaneShareCollaborator: Identifiable, Equatable, Hashable, Sendable, Decodable {
+  var id: String
+  var login: String
+  var avatarUrl: String?
+
+  var receiver: LaneShareGithubReceiver {
+    LaneShareGithubReceiver(id: id, login: login)
+  }
+
+  init(id: String, login: String, avatarUrl: String? = nil) {
+    self.id = id
+    self.login = login
+    self.avatarUrl = avatarUrl
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: LaneShareKey.self)
+    let idString: String? = {
+      if let s = try? c.decodeIfPresent(String.self, forKey: LaneShareKey("id")), !s.isEmpty { return s }
+      if let n = try? c.decodeIfPresent(Int64.self, forKey: LaneShareKey("id")), n > 0 { return String(n) }
+      return nil
+    }()
+    guard let id = idString,
+          let login = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("login"))).flatMap({ $0 }),
+          !login.isEmpty else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "A collaborator needs an id and login."))
+    }
+    self.id = id
+    self.login = login
+    avatarUrl = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("avatar_url"))).flatMap { $0 }
+      ?? (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("avatarUrl"))).flatMap { $0 }
+  }
+}
+
+/// Per-lane cloud guest-wake settings (`laneShare.laneSettings` / `laneShare.setLaneSettings`).
+struct LaneShareLaneSettings: Decodable, Equatable, Sendable {
+  var laneId: String
+  var guestWake: Bool
+  var guestWakeMinutes: Int
+  var usedMinutesToday: Int
+
+  init(laneId: String, guestWake: Bool = false, guestWakeMinutes: Int = 120, usedMinutesToday: Int = 0) {
+    self.laneId = laneId
+    self.guestWake = guestWake
+    self.guestWakeMinutes = guestWakeMinutes
+    self.usedMinutesToday = usedMinutesToday
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: LaneShareKey.self)
+    laneId = (try? c.decodeIfPresent(String.self, forKey: LaneShareKey("laneId"))).flatMap { $0 } ?? ""
+    guestWake = (try? c.decodeIfPresent(Bool.self, forKey: LaneShareKey("guestWake"))) == true
+    guestWakeMinutes = (try? c.decodeIfPresent(Int.self, forKey: LaneShareKey("guestWakeMinutes"))) ?? 120
+    usedMinutesToday = (try? c.decodeIfPresent(Int.self, forKey: LaneShareKey("usedMinutesToday"))) ?? 0
+  }
+}
+
+/// The account's default rights for new shares (`laneShare.defaultRights`, scope `all`).
+struct LaneShareDefaults: Equatable, Sendable {
+  /// `"watch"`, `"comment"`, `"suggest"`, `"collaborate"`, or `"custom"`.
+  var preset: String
+  var rights: LaneShareRights
+
+  static let fallback = LaneShareDefaults(preset: "comment", rights: LaneSharePreset.comment.rights)
+
+  init(preset: String, rights: LaneShareRights) {
+    self.preset = preset
+    var clean = rights
+    clean.limits.endsAt = nil
+    self.rights = clean
+  }
+
+  static func parse(raw: Any?) -> LaneShareDefaults {
+    guard let dict = raw as? [String: Any],
+          let rightsObj = dict["rights"],
+          let data = try? JSONSerialization.data(withJSONObject: rightsObj),
+          var parsedRights = try? JSONDecoder().decode(LaneShareRights.self, from: data) else {
+      return .fallback
+    }
+    parsedRights.limits.endsAt = nil
+    let rawPreset = dict["preset"] as? String
+    let validPresets = Set(["watch", "comment", "suggest", "collaborate"])
+    let preset = rawPreset.flatMap { validPresets.contains($0) ? $0 : nil } ?? "custom"
+    return LaneShareDefaults(preset: preset, rights: parsedRights)
+  }
+
+  var settingsValue: [String: Any] {
+    var clean = rights
+    clean.limits.endsAt = nil
+    return [
+      "preset": preset,
+      "rights": clean.commandArgs,
+    ]
+  }
+}
+
+extension LaneShareRights: Sendable {}
+extension LaneShareRights.See: Sendable {}
+extension LaneShareRights.Speak: Sendable {}
+extension LaneShareRights.Run: Sendable {}
+extension LaneShareRights.Decide: Sendable {}
+extension LaneShareRights.Limits: Sendable {}
+extension LaneShareRights.Privacy: Sendable {}
+extension LaneSharePreset: Sendable {}
+extension LaneShareRiskLevel: Sendable {}
+extension LaneShareRisk: Sendable {}
+extension LaneShareCliTyping: Sendable {}
+extension LaneShareUsage: Sendable {}
+extension LaneShareGivenEntry: Sendable {}
+extension LaneShareListResult: Sendable {}
+extension LaneShareTone: Sendable {}

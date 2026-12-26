@@ -40,6 +40,7 @@ export function openCodeFormQuestions(fields: readonly OpenCodeFormField[]): Pen
       : field.type === "string" || field.type === "multiselect" ? mapOptions(field.options) : [];
     const external = field.type === "external" ? field.url : null;
     const custom = field.type === "string" || field.type === "multiselect" ? field.custom : undefined;
+    const placeholder = field.type === "string" ? trimmedOrNull(field.placeholder) : null;
     questions.push({
       id: field.key,
       header: title ?? `Question ${index + 1}`,
@@ -49,6 +50,7 @@ export function openCodeFormQuestions(fields: readonly OpenCodeFormField[]): Pen
       ...(field.type === "multiselect" ? { multiSelect: true } : {}),
       allowsFreeform: custom !== false || options.length === 0,
       ...(options.length ? { options } : {}),
+      ...(placeholder ? { placeholder } : {}),
     });
   });
   return questions;

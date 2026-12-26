@@ -243,14 +243,14 @@ describe("startBrainHeartbeat", () => {
     expect(readBrainHeartbeat(runtimeDir)).toBeNull();
   });
 
-  it("records the suspension a late beat closes", () => {
+  it("records the suspension a late beat closes", async () => {
     const runtimeDir = tempRuntimeDir();
     let clock = 1_000_000;
-    const timers: Array<() => void> = [];
+    const timers: Array<() => Promise<void> | void> = [];
     const realSetInterval = globalThis.setInterval;
     // The brain's interval fires once, twelve minutes late: the shape of a
     // process the OS stopped scheduling.
-    globalThis.setInterval = ((handler: () => void) => {
+    globalThis.setInterval = ((handler: () => Promise<void> | void) => {
       timers.push(handler);
       return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
     }) as typeof globalThis.setInterval;
@@ -264,7 +264,7 @@ describe("startBrainHeartbeat", () => {
       });
       expect(readBrainHeartbeat(runtimeDir)?.suspendGapMs).toBeUndefined();
       clock += 12 * 60_000;
-      timers[0]?.();
+      await timers[0]?.();
       expect(readBrainHeartbeat(runtimeDir)?.suspendGapMs).toBe(12 * 60_000);
       stop();
     } finally {
@@ -272,12 +272,12 @@ describe("startBrainHeartbeat", () => {
     }
   });
 
-  it("reports the suspension through warn when no info sink is wired", () => {
+  it("reports the suspension through warn when no info sink is wired", async () => {
     const runtimeDir = tempRuntimeDir();
     let clock = 1_000_000;
-    const timers: Array<() => void> = [];
+    const timers: Array<() => Promise<void> | void> = [];
     const realSetInterval = globalThis.setInterval;
-    globalThis.setInterval = ((handler: () => void) => {
+    globalThis.setInterval = ((handler: () => Promise<void> | void) => {
       timers.push(handler);
       return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
     }) as typeof globalThis.setInterval;
@@ -292,7 +292,7 @@ describe("startBrainHeartbeat", () => {
         warn: (event, meta) => warned.push([event, meta]),
       });
       clock += 12 * 60_000;
-      timers[0]?.();
+      await timers[0]?.();
       stop();
     } finally {
       globalThis.setInterval = realSetInterval;
@@ -302,12 +302,12 @@ describe("startBrainHeartbeat", () => {
     ]);
   });
 
-  it("prefers the info sink over warn for the suspension", () => {
+  it("prefers the info sink over warn for the suspension", async () => {
     const runtimeDir = tempRuntimeDir();
     let clock = 1_000_000;
-    const timers: Array<() => void> = [];
+    const timers: Array<() => Promise<void> | void> = [];
     const realSetInterval = globalThis.setInterval;
-    globalThis.setInterval = ((handler: () => void) => {
+    globalThis.setInterval = ((handler: () => Promise<void> | void) => {
       timers.push(handler);
       return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
     }) as typeof globalThis.setInterval;
@@ -324,13 +324,41 @@ describe("startBrainHeartbeat", () => {
         warn: (event) => warned.push(event),
       });
       clock += 12 * 60_000;
-      timers[0]?.();
+      await timers[0]?.();
       stop();
     } finally {
       globalThis.setInterval = realSetInterval;
     }
     expect(infos).toEqual(["brain.suspend_gap"]);
     expect(warned).toEqual([]);
+  });
+
+  it("cancels an in-flight async beat cleanly on stop without leaving a zombie heartbeat or temp files", async () => {
+    const runtimeDir = tempRuntimeDir();
+    let clock = 1_000_000;
+    const timers: Array<() => Promise<void> | void> = [];
+    const realSetInterval = globalThis.setInterval;
+    globalThis.setInterval = ((handler: () => Promise<void> | void) => {
+      timers.push(handler);
+      return { unref: () => {} } as unknown as ReturnType<typeof setInterval>;
+    }) as typeof globalThis.setInterval;
+    try {
+      const stop = startBrainHeartbeat({
+        runtimeDir,
+        pid: 777,
+        intervalMs: 15_000,
+        now: () => clock,
+        env: {},
+      });
+      clock += 15_000;
+      const inFlight = timers[0]?.();
+      stop();
+      await inFlight;
+      expect(readBrainHeartbeat(runtimeDir)).toBeNull();
+      expect(fs.readdirSync(runtimeDir).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+    } finally {
+      globalThis.setInterval = realSetInterval;
+    }
   });
 
   it("sizes the suspension floor above any ordinary check cadence", () => {

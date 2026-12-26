@@ -1,8 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import path from "node:path";
-import { execFileOffThread, offThreadSpawnEnabled } from "./offThreadSpawn";
+import { KILLED_OUTPUT_WAIT_MS, watchCommandEnd } from "./commandEnd";
+import { offThreadSpawnEnabled, spawnOffThread } from "./offThreadSpawn";
 import { terminateProcessTree } from "./processExecution";
 import { signalProcessGroup } from "./utils";
+
+/** A helper that left the group (or, on Windows, outlived the command) can hold the output open: this long without a new line ends the command. */
+const LEFT_OUTPUT_QUIET_MS = 2_000;
 
 export type ReapedCommandResult = {
   /** The exit code, or null when the command never ran, timed out, or overran maxBuffer. */
@@ -27,7 +31,9 @@ export type ReapedCommandResult = {
  * On POSIX the command leads its own process group, and the group is killed
  * when the command exits or times out, so a helper it left behind goes with
  * it. On Windows a timeout kills the tree with taskkill; gh reads Credential
- * Manager in-process there, so a normal exit leaves nothing behind.
+ * Manager in-process there, so a normal exit leaves nothing behind. A process
+ * out of reach (its own group; on Windows, any left after a normal exit) is
+ * not waited for: the command's own result comes after 2 quiet seconds.
  */
 export function runReapedCommand(
   command: string,
@@ -39,31 +45,40 @@ export function runReapedCommand(
     maxBuffer?: number;
     /** A `cmd.exe /d /s /c "…"` line (`resolveWindowsCmdLineInvocation`). */
     windowsVerbatimArguments?: boolean;
+    /**
+     * Signal sent when `timeoutMs` elapses. Default `"SIGKILL"` reaps the
+     * process group immediately. Pass `"SIGTERM"` for commands (like
+     * `gh auth token`) that deliberately trap SIGTERM while rotating a
+     * single-use refresh token so a timeout never kills them mid-exchange;
+     * normal exit still reaps any helper left in the process group.
+     */
+    timeoutSignal?: "SIGKILL" | "SIGTERM";
   },
 ): Promise<ReapedCommandResult> {
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  if (offThreadSpawnEnabled()) {
-    return execFileOffThread(command, args, {
-      cwd: options.cwd,
-      env: options.env ?? process.env,
-      windowsVerbatimArguments: options.windowsVerbatimArguments,
-      timeoutMs: options.timeoutMs,
-      maxBuffer,
-    }).then((result) => ({ ...result, timedOut: result.timedOut === true }));
-  }
+  // On Windows the spawn itself runs off the event loop. Not when
+  // `timeoutSignal === "SIGTERM"` (e.g. `gh auth token` v2.108+): the worker
+  // runs `taskkill /T /F` immediately on timeout, which can destroy an
+  // in-flight rotating refresh exchange.
+  const offThread = offThreadSpawnEnabled() && options.timeoutSignal !== "SIGTERM";
   return new Promise((resolve) => {
     let child: ChildProcess;
     try {
-      child = spawn(command, [...args], {
+      const spawnOptions = {
         cwd: options.cwd,
         env: options.env ?? process.env,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
         ...(options.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
-        // Its own process group, so the group kill below reaches its helpers.
-        // Never on Windows: there it would start the command with no console.
-        detached: process.platform !== "win32",
-      });
+      };
+      child = offThread
+        ? (spawnOffThread(command, args, spawnOptions) as unknown as ChildProcess)
+        : spawn(command, [...args], {
+            ...spawnOptions,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+            // Its own process group, so the group kill below reaches its helpers.
+            // Never on Windows: there it would start the command with no console.
+            detached: process.platform !== "win32",
+          });
     } catch (error) {
       resolve({
         exitCode: null,
@@ -78,10 +93,18 @@ export function runReapedCommand(
     const stderr: Buffer[] = [];
     let failure: Error | null = null;
     let timedOut = false;
-    let settled = false;
     let reaped = false;
+    let hardReapTimer: ReturnType<typeof setTimeout> | null = null;
+    let overrunTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearHardReapTimer = () => {
+      if (!hardReapTimer) return;
+      clearTimeout(hardReapTimer);
+      hardReapTimer = null;
+    };
 
     const reap = () => {
+      clearHardReapTimer();
       if (reaped) return;
       reaped = true;
       if (process.platform === "win32") {
@@ -99,9 +122,8 @@ export function runReapedCommand(
       }
     };
     const finish = (exitCode: number | null, error: Error | null) => {
-      if (settled) return;
-      settled = true;
       clearTimeout(timer);
+      clearTimeout(overrunTimer);
       resolve({
         exitCode,
         stdout: Buffer.concat(stdout).toString("utf8"),
@@ -110,18 +132,40 @@ export function runReapedCommand(
         error,
       });
     };
-    const fail = (error: Error) => {
+    const fail = (error: Error, graceful = false) => {
       failure ??= error;
+      if (graceful) {
+        // Polite SIGTERM on POSIX lets commands like `gh auth token` finish an
+        // in-flight refresh exchange instead of losing a single-use refresh
+        // token. On Windows, `child.kill()` / `taskkill /F` is untrappable
+        // `TerminateProcess`, so we let the process settle on its own up to the
+        // 130 s safety-net reap (cancelled immediately on normal exit).
+        if (process.platform !== "win32" && typeof child.pid === "number") {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // Already exited.
+          }
+        }
+        if (!reaped && !hardReapTimer) {
+          hardReapTimer = setTimeout(reap, 130_000);
+          hardReapTimer.unref?.();
+        }
+        return;
+      }
       reap();
     };
     const timer = setTimeout(() => {
-      timedOut = true;
-      fail(new Error(`${command} timed out after ${options.timeoutMs} ms`));
+      // The command itself is done, only a helper still prints: its own result counts.
+      if (watch.stopWaiting()) return;
+      // An output overrun came first: that is the failure, and its kill is already sent.
+      timedOut = failure === null;
+      if (timedOut) fail(new Error(`${command} timed out after ${options.timeoutMs} ms`), options.timeoutSignal === "SIGTERM");
       // Settle now: a helper that moved to another group could hold the pipes
       // open, and the caller's deadline is the deadline.
+      watch.endNow();
       child.stdout?.destroy();
       child.stderr?.destroy();
-      finish(null, failure);
     }, options.timeoutMs);
     timer.unref?.();
 
@@ -133,16 +177,22 @@ export function runReapedCommand(
         bytes += data.length;
         if (bytes > maxBuffer) {
           fail(new Error(`${command} output exceeded maxBuffer (${maxBuffer} bytes)`));
+          // Killed, so what still prints is not waited for, nor an exit that does not come.
+          if (!watch.stopWaiting()) overrunTimer = setTimeout(() => watch.endNow(), KILLED_OUTPUT_WAIT_MS);
           return;
         }
         sink.push(data);
       };
     };
-    child.stdout?.on("data", collect(stdout));
-    child.stderr?.on("data", collect(stderr));
-    child.on("exit", reap);
-    child.on("error", (error: Error) => finish(null, error));
-    child.on("close", (code: number | null) => finish(failure ? null : code, failure));
+    // Once: a process left behind keeps the child object, and all this closure holds, in memory.
+    child.once("exit", reap);
+    const watch = watchCommandEnd(child, {
+      quietMs: LEFT_OUTPUT_QUIET_MS,
+      onStdout: collect(stdout),
+      onStderr: collect(stderr),
+      onError: (error) => finish(null, error),
+      onEnd: ({ code }) => finish(failure ? null : code, failure),
+    });
   });
 }
 

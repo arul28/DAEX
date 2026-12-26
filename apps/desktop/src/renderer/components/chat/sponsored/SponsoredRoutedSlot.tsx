@@ -227,7 +227,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
     <div className="ade-sponsored-routed">
       {label ? <p className="ade-sponsored-routed-label">{label}</p> : null}
       {gravityAd && isGravityUrl(gravityAd.clickUrl)
-        ? <SponsoredGravityCard ad={gravityAd} place="bottom_page" brand={card.ad.brand} onHide={hide} whyContext={routedWhy} />
+        ? <SponsoredGravityCard ad={gravityAd} place="bottom_page" brand={card.ad.brand} onHide={hide} whyContext={routedWhy} feedback={{ chatId: card.routed.chatId, turnId: card.key }} />
         : <SponsoredDockCard ad={card.ad} test={test} onHide={hide} whyContext={routedWhy} />}
     </div>,
     dock,

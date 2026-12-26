@@ -660,6 +660,10 @@ function useStartedLaunch(started: Started): { phase: StartedPhase | "gone"; err
   if (snapshot) seenRef.current = true;
   const cloudPinRef = useRef<OpenProjectBinding | null>(null);
   if (started.pinFromCloudLaunch && snapshot?.cloud?.binding) cloudPinRef.current = snapshot.cloud.binding;
+  // A launch that copied the project to a computer first runs there, once the copy is done.
+  else if (started.pinFromCloudLaunch && snapshot && !snapshot.cloud && snapshot.stages.some((stage) => stage.id === "clone" && stage.status === "done")) {
+    cloudPinRef.current = getChatLaunchEntry(started.launchId)?.binding ?? null;
+  }
   const pin = started.pinFromCloudLaunch ? cloudPinRef.current : started.pin;
   if (!started.launchId) return { phase: "started", error: null, pin };
   if (!snapshot) return { phase: seenRef.current ? "gone" : "starting", error: null, pin };

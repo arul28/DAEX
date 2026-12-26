@@ -27,7 +27,9 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+let pipeCounter = 0;
 function shortSocketPath(label: string): string {
+  if (process.platform === "win32") return `\\\\.\\pipe\\ade-bridge-test-${label}-${process.pid}-${++pipeCounter}`;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "adb-"));
   tempDirs.push(dir);
   return path.join(dir, `${label}.sock`);
@@ -189,16 +191,8 @@ describe("bridgeListenFailureOutcome", () => {
 });
 
 describe("app update over the desktop bridge", () => {
-  let pipeCounter = 0;
-  function bridgePath(label: string): string {
-    pipeCounter += 1;
-    return process.platform === "win32"
-      ? `\\\\.\\pipe\\ade-bridge-test-${label}-${process.pid}-${pipeCounter}`
-      : shortSocketPath(label);
-  }
-
   async function startBridge(installer: RemoteUpdateInstaller | null) {
-    const socketPath = bridgePath("update");
+    const socketPath = shortSocketPath("update");
     const { logger, waitForEvent } = createLoggerHarness();
     const bridge = startBuiltInBrowserDesktopBridgeServer({
       socketPath,
@@ -241,7 +235,7 @@ describe("app update over the desktop bridge", () => {
         empty.bridge.dispose();
       }
     }
-    expect(await readDesktopAppUpdateStatus({ socketPath: bridgePath("absent-status") })).toEqual({ state: "none" });
+    expect(await readDesktopAppUpdateStatus({ socketPath: shortSocketPath("absent-status") })).toEqual({ state: "none" });
   });
 
   it("asks this app to install its update and hands back its answer", async () => {
@@ -275,7 +269,7 @@ describe("app update over the desktop bridge", () => {
 
   it("treats a bridge nobody listens on as no app attached", async () => {
     const routing = await requestDesktopAppUpdate({
-      socketPath: bridgePath("absent"),
+      socketPath: shortSocketPath("absent"),
       targetVersion: "1.2.91",
       connectTimeoutMs: 1_000,
     });

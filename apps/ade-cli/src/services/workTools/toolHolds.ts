@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { Logger } from "../../../../desktop/src/main/services/logging/logger";
 import type { AdeCardPayload } from "../../../../desktop/src/shared/adeCard";
+import type { AgentChatSteerArgs } from "../../../../desktop/src/shared/types/chat";
 import {
   DEFAULT_AGENT_TOOL_HANDOFF_MS,
   DEFAULT_PERSON_TOOL_HOLD_MS,
@@ -35,10 +36,12 @@ import {
  * stop, not a polite note: the RPC server asks {@link ToolHolds.blocking}
  * before dispatch and refuses the call with `human_hold_active`.
  *
- * Nothing here starts a turn or polls. A hold is a map entry with one timer
- * (its expiry); an agent waiting on one is a promise; the chat hears about it
- * through {@link createToolHoldChatEffects}, which only joins a turn that is
- * already running, and otherwise leaves the note for the chat's next turn.
+ * Nothing here polls. A hold is a map entry with one timer (its expiry); an
+ * agent waiting on one is a promise; the chat hears about it through
+ * {@link createToolHoldChatEffects}, which joins a turn that is already
+ * running, and otherwise leaves the note for the chat's next turn. The chat
+ * service starts that turn itself for a scout the person hands a tool back to
+ * (`noteHandBack`); no other end, and no other chat, starts one.
  */
 
 type Waiter = (ended: ToolHoldEnded | null) => void;
@@ -468,16 +471,28 @@ function connectionSignalOf(record: Record<string, unknown>): AbortSignal | null
 
 export type ToolHoldActions = ReturnType<typeof createToolHoldActions>;
 
-/** Take over and hand back as the runtime's `workTools` actions, over the machine's hold table. */
+/**
+ * Take over and hand back as the runtime's `workTools` actions, over the machine's hold table.
+ *
+ * `seatOwnerOfChat` is the bots scope's: every scout's chat has the scope's one
+ * lane, so a hold there goes by the scout, whatever lane the call names. By the
+ * shared lane, taking one scout's screen would stop every scout on the computer.
+ */
 export function createToolHoldActions(
   holds: ToolHolds,
   toolOpenForHandoff: ToolOpenForHandoff | null,
   logger?: Logger | null,
+  seatOwnerOfChat?: ((chatSessionId: string) => string | null) | null,
 ) {
+  const bySeat = (input: unknown): Record<string, unknown> => {
+    const record = argsRecord(input);
+    const chatSessionId = seatOwnerOfChat ? trimmed(record.chatSessionId) : null;
+    return chatSessionId ? { ...record, laneId: seatOwnerOfChat!(chatSessionId) } : record;
+  };
   return {
     /** The holds on a chat's tools (its own, and its lane's screen and devices). */
     listHolds(input: unknown): ToolHoldListResult {
-      const record = argsRecord(input);
+      const record = bySeat(input);
       return {
         holds: holds.list({
           chatSessionId: typeof record.chatSessionId === "string" ? record.chatSessionId : null,
@@ -489,7 +504,7 @@ export function createToolHoldActions(
 
     /** A person takes a chat's tool. User clients only (adeRpcServer). */
     takeOver(input: unknown): { hold: ToolHold } {
-      return { hold: holds.takeOver(argsRecord(input)) };
+      return { hold: holds.takeOver(bySeat(input)) };
     },
 
     /** A person hands it back, with an optional one-line note. User clients only. */
@@ -499,7 +514,7 @@ export function createToolHoldActions(
 
     /** The agent hands its tool to the person, and by default waits for the hand back. */
     async handoff(input: unknown): Promise<ToolHoldHandoffResult> {
-      const record = argsRecord(input);
+      const record = bySeat(input);
       const chatSessionId = trimmed(record.chatSessionId);
       if (isToolHoldKind(record.kind) && record.kind !== "browser" && chatSessionId && toolOpenForHandoff) {
         const laneId = trimmed(record.laneId);
@@ -537,7 +552,7 @@ export function createToolHoldActions(
 
     /** The agent waits until nothing holds its tool. */
     waitForHandBack(input: unknown): Promise<ToolHoldWaitResult> {
-      const record = argsRecord(input);
+      const record = bySeat(input);
       return holds.wait({
         chatSessionId: record.chatSessionId,
         laneId: record.laneId,
@@ -574,8 +589,10 @@ export type ToolHoldChatServices = {
     emitAdeCard(args: { sessionId: string; card: AdeCardPayload }): Promise<void>;
     getSessionSummary(sessionId: string): Promise<{ provider: string; status: string } | null>;
     getTurnId(sessionId: string): string | null;
-    steer(args: { sessionId: string; text: string; dispatchMode?: "inline"; expectedTurnId?: string | null }): Promise<unknown>;
+    steer(args: Pick<AgentChatSteerArgs, "sessionId" | "text" | "dispatchMode" | "expectedTurnId" | "metadata">): Promise<unknown>;
     queueAgentNote(args: { sessionId: string; note: string }): void;
+    /** The person pressed Hand back and no running turn heard it: a scout goes on at once. */
+    noteHandBack(args: { sessionId: string; note: string }): void;
   } | null;
   /** Raise the chat's hand (the Work row's "Needs you", and the phone push). */
   requestAttention(args: { sessionId: string; message: string; alertTitle: string; alertBody: string }): void;
@@ -672,8 +689,9 @@ function buildToolHoldCard(input: { hold: ToolHold; ended?: ToolHoldEnded | null
  * - The agent: a person's take-over is told to a turn that is running and
  *   takes notes mid-turn, never anyone else (the refusal tells the rest). A
  *   hand back goes to the agent's `daex ui wait` when one waits; else into the
- *   running turn when it takes notes; else it is left for the chat's next turn.
- *   No path here starts a turn: the inline note names the turn it may join.
+ *   running turn when it takes notes; else it is left for the chat's next turn,
+ *   which starts at once for a scout (`noteHandBack`). The inline note names
+ *   the turn it may join, so it never starts one.
  */
 export function createToolHoldChatEffects(
   services: () => ToolHoldChatServices,
@@ -719,7 +737,14 @@ function createRoutedToolHoldEffects(args: {
       const turnId = chat.getTurnId(sessionId);
       if (!turnId) return false;
       // Named: a turn that ended since the read refuses the note instead of starting a new one.
-      await chat.steer({ sessionId, text, dispatchMode: "inline", expectedTurnId: turnId });
+      await chat.steer({
+        sessionId,
+        text,
+        dispatchMode: "inline",
+        expectedTurnId: turnId,
+        // DAEX's words, not the person's: never their bubble, and never a message to answer.
+        metadata: { hostContinuation: { reason: "tool_hold" } },
+      });
       return true;
     } catch {
       return false;
@@ -809,9 +834,10 @@ function createRoutedToolHoldEffects(args: {
     void tellRunningTurn(svc, sessionId, text).then((joined) => {
       if (joined) return;
       // Idle, or a provider that only takes notes between turns: the note
-      // rides along with the chat's next turn, whenever the person starts one.
+      // rides along with the chat's next turn. A scout's starts at once.
       try {
-        svc.agentChat?.queueAgentNote({ sessionId, note: text });
+        if (ended.endedBy === "hand-back") svc.agentChat?.noteHandBack({ sessionId, note: text });
+        else svc.agentChat?.queueAgentNote({ sessionId, note: text });
       } catch (error) {
         warn("note_failed", error, sessionId);
       }

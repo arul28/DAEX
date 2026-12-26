@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { SyncPeerMetadata } from "../../../../desktop/src/shared/types";
+import type { SyncPairingCommitResultPayload, SyncPeerMetadata } from "../../../../desktop/src/shared/types";
 import { nowIso, safeJsonParse, writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
 import { markFeatureFound } from "../../../../desktop/src/main/services/onboarding/featureFound";
 import {
@@ -214,6 +214,30 @@ function pairingError(code: "pin_not_set" | "invalid_pin" | "account_not_verifie
 function markPairingFeatureFound(peer: SyncPeerMetadata): void {
   if (peer.deviceType === "phone") markFeatureFound("phone");
   else if (peer.deviceType === "desktop") markFeatureFound("connect-machine");
+}
+
+const pairingRevokedListeners = new Set<(deviceIds: string[]) => void>();
+
+/**
+ * Told the ids of every device whose pairing any store in this process drops.
+ * Process-wide because several stores work on the one machine-level file, and
+ * what a pairing granted elsewhere (alerts to the phone) has to end with it,
+ * whichever of them ended it.
+ */
+export function onSyncPairingsRevoked(listener: (deviceIds: string[]) => void): () => void {
+  pairingRevokedListeners.add(listener);
+  return () => pairingRevokedListeners.delete(listener);
+}
+
+function announcePairingsRevoked(deviceIds: string[]): void {
+  if (deviceIds.length === 0) return;
+  for (const listener of pairingRevokedListeners) {
+    try {
+      listener(deviceIds);
+    } catch {
+      // The pairing is gone already; a listener cannot undo or block that.
+    }
+  }
 }
 
 export function createSyncPairingStore(args: SyncPairingStoreArgs) {
@@ -832,6 +856,7 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
       if (!(normalized in records)) return;
       delete records[normalized];
       writeRecords(records);
+      announcePairingsRevoked([normalized]);
     },
 
     revokeAccountOwnedExcept(currentOwnerUserId: string | null): string[] {
@@ -873,9 +898,47 @@ export function createSyncPairingStore(args: SyncPairingStoreArgs) {
       // A demotion is a real mutation even when nothing was deleted, so the
       // write cannot be gated on `removed` alone.
       if (removed.length > 0 || demoted) writeRecords(records);
+      announcePairingsRevoked(removed);
       return removed;
     },
   };
 }
 
 export type SyncPairingStore = ReturnType<typeof createSyncPairingStore>;
+
+export type SyncPairingCommitState = {
+  /** Commit negotiation belongs to the socket that requested this re-pair. */
+  pairingCommitOfferedForDeviceId: string | null;
+  /** Set only after this socket authenticates with that staged replacement. */
+  pendingPairingCommitDeviceId: string | null;
+  /** Binds a later commit to the exact rotation this socket authenticated. */
+  pendingPairingCommitSecret: string | null;
+};
+
+/** Both the project host and the projectless brain must answer the phone's final
+ * pairing request. Only promote the rotation proven by this authenticated socket. */
+export function commitPeerPairing(
+  store: SyncPairingStore,
+  peer: SyncPairingCommitState & { pairingRecord: SyncPairingRecord | null },
+  deviceId: string | null,
+): SyncPairingCommitResultPayload {
+  if (!deviceId || peer.pendingPairingCommitDeviceId !== deviceId) {
+    return {
+      ok: false,
+      error: { code: "no_pending_rotation", message: "This connection has no staged pairing to commit." },
+    };
+  }
+  const secret = peer.pendingPairingCommitSecret;
+  peer.pendingPairingCommitDeviceId = null;
+  peer.pendingPairingCommitSecret = null;
+  peer.pairingCommitOfferedForDeviceId = null;
+  const committed = secret ? store.commitPendingRotation(deviceId, secret) : null;
+  if (!committed) {
+    return {
+      ok: false,
+      error: { code: "pairing_commit_failed", message: "The staged pairing expired. Pair this device again." },
+    };
+  }
+  peer.pairingRecord = committed;
+  return { ok: true };
+}

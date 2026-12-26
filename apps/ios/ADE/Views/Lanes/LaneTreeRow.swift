@@ -10,30 +10,35 @@ struct LaneTreeRow: View {
   let isPinned: Bool
   let isOpen: Bool
   let transitionNamespace: Namespace.ID?
-  let isSelectedTransitionSource: Bool
   /// The lane's ADE Cloud computer was deleted: a quiet "Computer deleted" in its facts line.
   var computerDeleted = false
+  var computer = LaneRowComputer()
   let onContextMenu: (LaneListSnapshot) -> AnyView
-  let onSelectLane: (String) -> Void
   /// Pushes the lane's detail through the list's navigation path.
   let onOpen: () -> Void
 
   var body: some View {
     HStack(alignment: .top, spacing: 0) {
-      Button {
-        onSelectLane(snapshot.lane.id)
-        onOpen()
-      } label: {
-        card
-      }
-      .buttonStyle(ADEKitRowButtonStyle())
-      .adeContextMenu {
-        onContextMenu(snapshot)
-      } preview: {
-        LanePeekPreview(snapshot: snapshot, pullRequest: pullRequest, machineName: machineName)
+      if computer.showsMenu {
+        button
+          .adeContextMenu {
+            onContextMenu(snapshot)
+          } preview: {
+            LanePeekPreview(snapshot: snapshot, pullRequest: pullRequest, machineName: machineName)
+          }
+      } else {
+        button
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .opacity(computer.rowOpacity)
+  }
+
+  private var button: some View {
+    Button(action: onOpen) {
+      card
+    }
+    .buttonStyle(ADEKitRowButtonStyle())
   }
 
   private var card: some View {
@@ -43,8 +48,8 @@ struct LaneTreeRow: View {
       isOpen: isOpen,
       pullRequest: pullRequest,
       transitionNamespace: transitionNamespace,
-      isSelectedTransitionSource: isSelectedTransitionSource,
-      computerDeleted: computerDeleted
+      computerDeleted: computerDeleted,
+      computer: computer
     )
     .equatable()
   }

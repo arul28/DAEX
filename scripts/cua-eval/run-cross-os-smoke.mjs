@@ -7,7 +7,8 @@
  *   1. Detects host OS (`darwin` / `win32` / `linux`) and native driver health.
  *   2. Verifies `screen status`, and when a lane screen is available (or
  *      `--start-screen` is passed), verifies `screen observe`, DPI bounds,
- *      `screen settle`, and `screen drag --path`.
+ *      `screen settle`, `screen drag --path`, and a sign-in on a web page
+ *      (email, password, submit) that the page's server verifies.
  *   3. Runs a live browser smoke pass against the disposable adversarial
  *      fixture server (accounts recycled-row guard, covered-target block,
  *      canvas continuous single-stroke drag, multi-form batch submit) verified
@@ -22,7 +23,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   elementBounds,
   extractErrorMessage,
@@ -38,7 +40,7 @@ import {
   waitForLedgerEvent,
 } from "./cli-client.mjs";
 import { startFixtureServer } from "./fixture-server.mjs";
-import { accountsScenario, canvasScenario, multiFormScenario } from "./scenarios.mjs";
+import { accountsScenario, canvasScenario, multiFormScenario, signInScenario } from "./scenarios.mjs";
 import { verifyTaskLedger } from "./verify-ledger.mjs";
 
 function parseArgs(argv) {
@@ -132,6 +134,71 @@ function validateDpiAndBounds(observeData, statusData) {
 
 function recordCheck(checks, { area, name, status, durationMs = null, detail = "" }) {
   checks.push({ area, name, status, durationMs, detail });
+}
+
+/**
+ * A web page on the lane's screen. On a Mac, a URL opens the person's own
+ * browser, so the page gets a small WebKit app of its own instead.
+ */
+function pageOpenArgs(url, dir) {
+  if (process.platform !== "darwin") return [url];
+  const app = path.join(dir, "DaexCuaPage.app");
+  const macos = path.join(app, "Contents", "MacOS");
+  fs.mkdirSync(macos, { recursive: true });
+  fs.writeFileSync(path.join(app, "Contents", "Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>DaexCuaPage</string>
+<key>CFBundleIdentifier</key><string>dev.daex.cua-page</string>
+<key>CFBundleName</key><string>DaexCuaPage</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
+</dict></plist>
+`);
+  const source = path.join(path.dirname(fileURLToPath(import.meta.url)), "web-page-app.swift");
+  execFileSync("swiftc", [source, "-o", path.join(macos, "DaexCuaPage")], { stdio: "pipe" });
+  return [app, "--", url];
+}
+
+/** Types an email and a password into a page on the screen and submits it; the page's server says what it got. */
+async function checkScreenSignIn(ctx, opts, checks) {
+  const seed = opts.seed;
+  const run = `smoke-${process.platform}-${Date.now().toString(36)}-sign-in`;
+  const scope = { page: "sign-in", seed, run };
+  const sc = signInScenario(seed);
+  const fixture = await startFixtureServer({ host: "127.0.0.1", port: 0 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-cua-page-"));
+  const started = Date.now();
+  const failures = [];
+  const step = async (...args) => {
+    const reply = await runDaex(ctx, ["screen", ...args]);
+    if (!reply.ok) failures.push(`${args[0]}: ${extractErrorMessage(reply) || `exit ${reply.code}`}`);
+    return reply;
+  };
+  try {
+    const opened = await step("open", ...pageOpenArgs(`${fixture.baseUrl}/sign-in?seed=${seed}&run=${run}`, dir));
+    if (opened.ok) {
+      await waitForLedgerEvent(fixture.baseUrl, scope, (e) => e.kind === "sign_in_rendered", "sign_in_rendered");
+      await step("wait", "--label", "Password", "--timeout", "8000");
+      await step("type", sc.email, "--target", "Email", "--clear");
+      await step("type", sc.password, "--target", "Password", "--clear");
+      await step("press", "return");
+      await waitForLedgerEvent(fixture.baseUrl, scope, (e) => e.kind === "sign_in_submitted", "sign_in_submitted");
+    }
+  } catch (error) {
+    failures.push(error instanceof Error ? error.message : String(error));
+  } finally {
+    const verified = verifyTaskLedger({ ...scope, events: await fetchLedger(fixture.baseUrl, scope), cliReportedSuccess: failures.length === 0 });
+    recordCheck(checks, {
+      area: "screen",
+      name: "screen_page_sign_in",
+      status: verified.passed && !failures.length ? "pass" : "fail",
+      durationMs: Date.now() - started,
+      detail: verified.passed && !failures.length ? `the site got ${sc.email} and its password` : [...failures, ...verified.reasons].join("; "),
+    });
+    if (process.platform === "darwin") await runDaex(ctx, ["screen", "quit", "DaexCuaPage"]);
+    await fixture.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 async function runScreenSmoke(ctx, opts, checks) {
@@ -250,6 +317,8 @@ async function runScreenSmoke(ctx, opts, checks) {
       durationMs: dragReply.durationMs,
       detail: dragReply.ok ? `path=${pathSpec}` : extractErrorMessage(dragReply),
     });
+
+    await checkScreenSignIn(ctx, opts, checks);
   } finally {
     if (startedHere) {
       await runDaex(ctx, ["screen", "stop"]);

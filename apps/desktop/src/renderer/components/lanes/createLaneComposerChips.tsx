@@ -6,9 +6,13 @@ import { Z_LAYERS } from "../ui/zLayers";
 import { formatBytes } from "../../lib/format";
 import type { LaneTemplate } from "../../../shared/types";
 import { capitalizeCloudPhrase } from "../../../shared/adeCloud";
-import { cloudTierRateLabel, cloudTierShapeLabel, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, cloudTierRateLabel, cloudTierShapeLabel, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudMacRateText, cloudMacShapeText, type CloudComputerOs, type CloudMacOffer } from "../../../shared/cloudMac";
+import { cloudMacKind } from "../cloudLane/CloudMacKindFacts";
+import { CloudSizeStepper, type CloudSizesByKind } from "../cloudLane/CloudSizeStepper";
+import { CloudSizePreviewActions } from "../cloudLane/CloudSizePreviewActions";
+import { useCloudSizePreview } from "../cloudLane/useCloudSizePreview";
 import { ADE_CLOUD_NAME, CloudMark, CloudSizeIcon } from "../remoteTargets/cloudBrand";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CreateLaneMode } from "./CreateLaneDialog";
@@ -44,6 +48,7 @@ export function ComposerPopover({
   children,
   fit,
   restoreFocus = false,
+  contentRef,
 }: ComposerPopoverState & {
   trigger: React.ReactNode;
   children: React.ReactNode;
@@ -51,6 +56,7 @@ export function ComposerPopover({
   fit?: "content";
   /** Return keyboard focus to the trigger after choosing or dismissing. */
   restoreFocus?: boolean;
+  contentRef?: React.Ref<HTMLDivElement>;
 }) {
   // Inside the dialog, portal into it: a modal dialog blocks pointer events
   // and focus everywhere outside its own content.
@@ -60,6 +66,7 @@ export function ComposerPopover({
       <Popover.Trigger asChild>{trigger}</Popover.Trigger>
       <Popover.Portal container={portalContainer ?? undefined}>
         <Popover.Content
+          ref={contentRef}
           side="bottom"
           align="start"
           sideOffset={6}
@@ -252,7 +259,7 @@ export function LaneMachineChip({
             <PopItem
               icon={<span className="cl-tile" data-tone="cloud"><CloudMark size={14} bold /></span>}
               title={ADE_CLOUD_NAME}
-              sub={adeCloud.unavailableReason ? (adeCloud.onPublish ? "Publish to GitHub first" : adeCloud.unavailableReason) : adeCloud.detail}
+              sub={adeCloud.unavailableReason ? (adeCloud.onPublish ? "Publish to GitHub to use Cloud" : adeCloud.unavailableReason) : adeCloud.detail}
               subTone={adeCloud.unavailableReason ? "warn" : undefined}
               selected={cloudSelected}
               disabled={Boolean(adeCloud.unavailableReason) && !adeCloud.onPublish}
@@ -375,10 +382,11 @@ function cloudTierDetail(tier: CloudTier, words?: CloudUnitWords): string {
 }
 
 /**
- * The size of a lane's new ADE Cloud computer, in the dialog's own field
+ * The size of a lane's new DAEX Cloud computer, in the dialog's own field
  * look: the cloud mark filled to the size, its name, and its shape and rate.
- * The list is the catalog's sizes. Outside batch work a pick is also the
- * saved size (`useAdeCloudDraft`).
+ * It opens the size picker (`CloudSizeStepper`): "Use …" (or Enter) picks the
+ * size it shows, and any other close keeps the one before. Outside batch work
+ * a pick is also the saved size (`useAdeCloudDraft`).
  */
 export function LaneCloudSizeChip({
   popover,
@@ -392,62 +400,79 @@ export function LaneCloudSizeChip({
 }: {
   popover: ComposerPopoverState;
   tiers: readonly CloudTier[];
-  tierId: CloudTierId;
-  onChoose: (tier: CloudTierId) => void;
+  tierId: CloudSizeId;
+  onChoose: (tier: CloudSizeId) => void;
   /** The account's words for each size's rate. */
   words: CloudUnitWords;
-  /** The DAEX Cloud Mac offer: listed under the Linux sizes, and the chip says Linux or Mac. */
+  /** The DAEX Cloud Mac offer: the picker's third kind, and the chip says Linux or Mac. */
   macOffer?: CloudMacOffer | null;
   os?: CloudComputerOs;
   onChooseOs?: (os: CloudComputerOs) => void;
 }) {
-  const close = () => popover.onOpenChange(false);
-  const current = tiers.find((tier) => tier.id === tierId) ?? null;
+  const [byKind] = React.useState<CloudSizesByKind>(() => new Map());
   const macShown = Boolean(macOffer && onChooseOs);
-  const mac = macShown && os === "mac" ? macOffer : null;
+  const onMac = macShown && os === "mac";
+  const preview = useCloudSizePreview({ sizeId: tierId, mac: onMac }, (pick) => {
+    if (pick.mac !== onMac) onChooseOs?.(pick.mac ? "mac" : "linux");
+    if (!pick.mac && pick.sizeId) onChoose(pick.sizeId);
+  }, popover.open);
+  const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
+  const mac = preview.shown.mac ? macOffer : null;
   const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words)}` : "";
-  const linuxLabel = `${macShown ? "Linux · " : ""}${current?.label ?? "Small"}`;
+  const shownLabel = current ? cloudSizeShortLabel(current) : "Small";
+  const linuxLabel = `${macShown ? "Linux · " : ""}${shownLabel}`;
+  const kept = tiers.find((tier) => tier.id === tierId) ?? null;
+  const pickShown = () => {
+    preview.commit();
+    popover.onOpenChange(false);
+  };
   return (
     <ComposerPopover
       {...popover}
+      contentRef={preview.popoverRef}
       trigger={(
         <button type="button" className="cl-field" data-mac={mac ? "" : undefined} aria-label={mac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
-          <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={tierId} size={16} />}</span>
+          <span className="cl-tile" data-tone="cloud">{mac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={current?.id ?? "small"} size={16} />}</span>
           <span className="cl-field-text">{mac ? "Mac" : linuxLabel}</span>
           {mac ? <span className="cl-field-meta">{macDetail}</span> : current ? <span className="cl-field-meta">{cloudTierDetail(current, words)}</span> : null}
           <CaretUpDown size={12} className="cl-field-caret" />
         </button>
       )}
     >
-      <div role="group" aria-label="Computer">
-        {tiers.map((tier) => (
-          <PopItem
-            key={tier.id}
-            icon={<span className="cl-tile" data-tone="cloud"><CloudSizeIcon tier={tier.id} size={15} /></span>}
-            title={tier.label}
-            sub={tier.type === "vm" ? `${cloudTierDetail(tier, words)} · Android and Docker` : cloudTierDetail(tier, words)}
-            selected={!mac && tier.id === tierId}
-            onSelect={() => {
-              onChooseOs?.("linux");
-              onChoose(tier.id);
-              close();
+      <div
+        role="group"
+        aria-label="Computer"
+        className="cl-pop-size"
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && (event.target as HTMLElement).getAttribute("role") === "spinbutton") pickShown();
+        }}
+      >
+        <CloudSizeStepper
+          tiers={tiers}
+          value={preview.shown.sizeId}
+          byKind={byKind}
+          onPick={(id) => preview.show({ sizeId: id, mac: false })}
+          leftMilli={null}
+          words={words}
+          extraKind={macShown && macOffer ? cloudMacKind({
+            offer: macOffer,
+            on: mac != null,
+            onPick: () => preview.show({ ...preview.shown, mac: true }),
+            leftMilli: null,
+            words,
+            view: null,
+          }) : null}
+        />
+        {preview.changed ? (
+          <CloudSizePreviewActions
+            use={mac ? "the Mac" : shownLabel}
+            keep={onMac ? "the Mac" : kept ? cloudSizeShortLabel(kept) : "Small"}
+            onUse={pickShown}
+            onKeep={() => {
+              preview.discard();
+              popover.onOpenChange(false);
             }}
           />
-        ))}
-        {macShown && macOffer ? (
-          <>
-            <div className="cl-pop-rule" />
-            <PopItem
-              icon={<span className="cl-tile" data-tone="cloud"><AppleLogo size={14} weight="fill" /></span>}
-              title={macOffer.label || "Mac"}
-              sub={`${macDetail}. ${macOffer.keeps}`}
-              selected={Boolean(mac)}
-              onSelect={() => {
-                onChooseOs?.("mac");
-                close();
-              }}
-            />
-          </>
         ) : null}
       </div>
     </ComposerPopover>

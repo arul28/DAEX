@@ -22,11 +22,36 @@ export type InvalidationEvents = {
   invalidation: InvalidationEvent;
 };
 
+export type InvalidationSchedulerHandle = (() => void) & {
+  /** Drops any queued debounce timer and pending table names (e.g. superseded by a reconnect full invalidation). */
+  clearPending: () => void;
+};
+
+/** Coarse table names emitted by `SyncConnection` on `hello_ok` (`FULL_INVALIDATION_TABLES`). */
+const FULL_INVALIDATION_COARSE_TABLES: ReadonlySet<string> = new Set([
+  "lanes",
+  "sessions",
+  "agent_chats",
+  "pull_requests",
+  "files",
+  "github",
+  "rebase",
+]);
+
+/** True when `tables` is the exact synthetic full-invalidation marker set emitted on `hello_ok`. */
+export function isFullInvalidationTableSet(tables: ReadonlySet<string>): boolean {
+  if (tables.size !== FULL_INVALIDATION_COARSE_TABLES.size) return false;
+  for (const name of FULL_INVALIDATION_COARSE_TABLES) {
+    if (!tables.has(name)) return false;
+  }
+  return true;
+}
+
 export function createInvalidationScheduler(
   onTablesChanged: (listener: (tables: Set<string>) => void) => () => void,
   bus: EventBus<InvalidationEvents>,
   debounceMs = 250
-): () => void {
+): InvalidationSchedulerHandle {
   let pendingTables = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -43,6 +68,14 @@ export function createInvalidationScheduler(
     });
   }
 
+  function clearPending(): void {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (pendingTables.size > 0) pendingTables = new Set();
+  }
+
   const unsubscribe = onTablesChanged((tables) => {
     for (const table of tables) pendingTables.add(table);
     // Bound invalidation latency from the first pending table. Resetting this
@@ -52,10 +85,12 @@ export function createInvalidationScheduler(
     if (!timer) timer = setTimeout(flush, debounceMs);
   });
 
-  return () => {
+  const dispose = (() => {
     unsubscribe();
-    if (timer) clearTimeout(timer);
-  };
+    clearPending();
+  }) as InvalidationSchedulerHandle;
+  dispose.clearPending = clearPending;
+  return dispose;
 }
 
 /**
@@ -105,6 +140,8 @@ const TABLE_DOMAINS: Readonly<Record<string, readonly InvalidationDomain[]>> = {
   terminal_sessions: ["sessions", "chats"],
   session_deltas: ["sessions"],
   session_linear_issues: ["sessions"],
+  session_github_issues: ["sessions"],
+  session_jira_issues: ["sessions"],
   claude_sessions: ["sessions"],
   runtime_processes: ["sessions"],
   __ade_runtime_processes_v2: ["sessions"],
@@ -112,6 +149,8 @@ const TABLE_DOMAINS: Readonly<Record<string, readonly InvalidationDomain[]>> = {
 
   // ── PRs ──────────────────────────────────────────────────────────────────
   pull_request_snapshots: ["prs"],
+  pull_request_chat_sessions: ["prs"],
+  pull_request_chat_session_dismissals: ["prs"],
   github_pr_projections: ["prs"],
   github_pr_stacks: ["prs"],
   github_pr_stack_entries: ["prs"],
@@ -146,10 +185,14 @@ const SILENT_TABLES: ReadonlySet<string> = new Set([
   "local_worktree_residual_cleanups",
   "ai_usage_log",
   "usage_events",
+  "usage_machine_rollups",
+  "usage_machine_rollup_meta",
+  "lane_usage_tombstones",
   "budget_usage_records",
   "devices",
   "kv",
   "operations",
+  "projects",
   "sync_cluster_state",
   "checkpoints",
   "agent_identities",
@@ -157,6 +200,15 @@ const SILENT_TABLES: ReadonlySet<string> = new Set([
   "cto_flow_policy_revisions",
   "cto_identity_state",
   "cto_session_logs",
+  "model_picker_favorites",
+  "model_picker_recents",
+  "prompt_stashes",
+  "computer_use_artifacts",
+  "computer_use_artifact_links",
+  "cursor_cloud_ingress_events",
+  "apple_plan_preferences",
+  "apple_spend_consents",
+  "test_runs",
   // The `worker_agent*` family is covered by the prefix rule in `tableDomains`.
 ]);
 

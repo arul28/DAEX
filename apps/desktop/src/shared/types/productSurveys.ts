@@ -60,6 +60,7 @@ export type ProductSurveyQuestion =
   | (QuestionBase & { type: "link"; link: string | null });
 
 export type ProductSurvey = {
+  offerExpiresAt?: number;
   id: string;
   name: string;
   key: AdeSurveyKey;
@@ -86,7 +87,7 @@ export type ProductSurveyEventResult = {
   reward?: ProductSurveyRewardOutcome;
 };
 
-/** Desktop-only preload bridge. Absent on the hosted web client, which shows no surveys. */
+/** Shared desktop and web bridge. */
 export type ProductSurveyBridge = {
   getEligible: () => Promise<ProductSurvey | null>;
   record: (input: ProductSurveyEventInput) => Promise<ProductSurveyEventResult>;

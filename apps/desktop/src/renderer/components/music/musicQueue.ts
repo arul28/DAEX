@@ -1,5 +1,5 @@
-import type { MusicItem } from "../../../shared/types/music";
-import { currentMusicProvider, musicActions } from "./musicStore";
+import { queueableId, type MusicItem, type MusicQueue, type MusicQueueEdit, type MusicSongList } from "../../../shared/types/music";
+import { musicActions } from "./musicStore";
 
 /**
  * Every song the Music page plays goes through here.
@@ -10,49 +10,43 @@ import { currentMusicProvider, musicActions } from "./musicStore";
  * reports catalog ids, so "is this row playing" compares catalog ids as well.
  */
 
-/** Songs handed to MusicKit at once: hours of music, still quick to load. */
-const QUEUE_WINDOW = 300;
-/** Songs kept before the chosen one, so previous works. */
-const QUEUE_BACK = 50;
-
-/** The id MusicKit can queue for this song, or null (a library song with no catalog match). */
-export function queueableId(item: MusicItem): string | null {
-  return item.library ? item.catalogId : item.id;
-}
-
 /** Whether this row is the song the player reports as now playing. */
 export function isNowPlayingItem(item: MusicItem, nowPlayingId: string | null): boolean {
   return nowPlayingId !== null && (item.catalogId ?? item.id) === nowPlayingId;
 }
 
 /**
- * Queue songs from a list the page already loaded, starting at `index`.
- * Songs with no queueable id are skipped (the chosen one still plays on its
- * own). Shuffle mixes the whole list before taking a window, so it reaches
- * every song.
+ * Play a list the page shows, from the song at `index`, or without one from the
+ * start (from any song when shuffle is on). The whole list goes along: the main
+ * process gives the player the part it needs, and mixes all of it for shuffle.
+ * Songs with no queueable id are left out (the chosen one still plays on its own).
+ *
+ * `source`: the list as Apple has it, in the same order, and in `more` where the
+ * songs start that the page has not read yet.
  */
-export function queueFromList(items: readonly MusicItem[], index: number, shuffle?: boolean): void {
-  const chosen = items[index];
-  const playable = items
-    .map((item, at) => ({ id: queueableId(item), at }))
-    .filter((entry): entry is { id: string; at: number } => Boolean(entry.id));
-  if (!shuffle && chosen && !playable.some((entry) => entry.at === index)) {
-    void musicActions.playItems([chosen.id], 0);
+export function queueFromList(
+  items: readonly MusicItem[],
+  index?: number,
+  shuffle?: boolean,
+  source?: { list: MusicSongList; more: number | null },
+): void {
+  const chosen = index === undefined ? undefined : items[index];
+  const chosenId = chosen && queueableId(chosen);
+  if (chosen && !chosenId) {
+    void musicActions.playItems({ ids: [chosen.id], index: 0 });
     return;
   }
-  if (!playable.length) return;
-  if (shuffle) {
-    const ids = playable.map((entry) => entry.id);
-    for (let i = ids.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [ids[i], ids[j]] = [ids[j], ids[i]];
-    }
-    void musicActions.playItems(ids.slice(0, QUEUE_WINDOW), 0, true);
-    return;
-  }
-  const position = Math.max(0, playable.findIndex((entry) => entry.at === index));
-  const start = Math.max(0, Math.min(position - QUEUE_BACK, playable.length - QUEUE_WINDOW));
-  void musicActions.playItems(playable.slice(start, start + QUEUE_WINDOW).map((entry) => entry.id), position - start);
+  const ids: string[] = [];
+  const artists: string[] = [];
+  let at: number | undefined;
+  items.forEach((item, i) => {
+    const id = queueableId(item);
+    if (!id) return;
+    if (i === index) at = ids.length;
+    ids.push(id);
+    artists.push(item.subtitle);
+  });
+  if (ids.length) void musicActions.playItems({ ids, artists, index: at, shuffle, source: source?.list, more: source?.more ?? undefined });
 }
 
 /**
@@ -63,7 +57,16 @@ export function queueActions(item: MusicItem): { onPlayNext?: () => void; onPlay
   const id = queueableId(item);
   if (!id) return {};
   return {
-    onPlayNext: currentMusicProvider() === "spotify" ? undefined : () => void musicActions.playNext([id]),
+    onPlayNext: () => void musicActions.playNext([id]),
     onPlayLater: () => void musicActions.playLater([id]),
   };
+}
+
+/** The list as it will be after an edit, so the page does not wait for the player to say so. */
+export function withQueueEdit(queue: MusicQueue, edit: MusicQueueEdit): MusicQueue {
+  if (edit.op === "clear") return { ...queue, items: queue.items.slice(0, queue.position + 1) };
+  const items = [...queue.items];
+  const [song] = items.splice(edit.index, 1);
+  if (song && edit.op === "move") items.splice(edit.to, 0, song);
+  return { ...queue, items };
 }

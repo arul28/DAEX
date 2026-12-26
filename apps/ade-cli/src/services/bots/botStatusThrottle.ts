@@ -54,6 +54,8 @@ export type BotStatusThrottle = {
   note(botId: BotId, status: BotStatus): void;
   /** The scout whose last told status names this chat, or null. */
   botOfSession(sessionId: string): BotId | null;
+  /** A status of this scout went out since this start. */
+  hasTold(botId: BotId): boolean;
   /** Keeps a notify-tool line and tells it at once on the last status; a scout with no status told yet keeps none. */
   setNotice(botId: BotId, line: string, at: string): void;
   dispose(): void;
@@ -152,6 +154,7 @@ export function createBotStatusThrottle(args: {
     noticeOf: (botId) => slotOf(botId).notice ?? null,
     note,
     botOfSession: (sessionId) => [...slots.entries()].find(([, slot]) => slot.lastSent?.sessionId === sessionId)?.[0] ?? null,
+    hasTold: (botId) => Boolean(slots.get(botId)?.lastSent),
     setNotice(botId, line, at) {
       const slot = slots.get(botId);
       if (!slot?.lastSent) return;

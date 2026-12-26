@@ -1,0 +1,74 @@
+---
+title: "Settings"
+description: "Find and change how DAEX looks, what it tells you, which agents and accounts it uses, and what it spends."
+icon: "sliders"
+---
+
+Settings holds your account, your agents' sign-ins, notifications, spending limits and how DAEX looks. Most people change a few things once and never come back.
+
+## Open Settings and search
+
+1. Click the gear icon at the bottom of the left sidebar.
+2. Type in **Search settings** at the top. Results show which page each setting is on.
+3. Click **Back** to return to where you were.
+
+On the iPhone app, tap the gear icon in the top corner.
+
+<img src="/media/current/settings-overview.jpg" alt="The Settings page list: General, DAEX Cloud, Account, Providers, Integrations, Lanes, Your computers and more" width="300" />
+
+## The pages
+
+| Group | Pages | What is there |
+|---|---|---|
+| Top | **General**, **DAEX Cloud**, **DAEX MCP** | Updates, your cloud plan and credits, and letting AI apps like claude.ai or Cursor use DAEX. |
+| You | **Account**, **Usage**, **Notifications**, **Appearance**, **Keyboard** | Sign in and out, spend, alerts, theme, shortcuts. |
+| Agents | **Chat**, **Voice**, **Providers**, **Integrations**, **Passwords & Secrets**, **Browser** | Agent sign-ins, connected apps, saved logins. |
+| Projects | **Your projects**, **Lanes**, **Sharing**, **Deleted & Archived** | Where projects live, how new lanes start, shared lanes. |
+| Computers | **Your computers**, **Disk space**, **Simulators**, **Advanced** | Each computer, its disk, simulators and the background service. |
+
+## Common changes
+
+### Connect an agent
+
+Open **Providers** to manage every agent across all your computers on one page, with per-computer details. A green status means it is ready. See [Pick an agent](/agents/pick-an-agent).
+
+### Limit what agents spend
+
+1. Open **Usage**.
+2. Find **Spend cap**.
+3. Set a limit in dollars per day or per week, or as a percent of a plan's limit.
+
+### Choose what you hear about
+
+1. Open **Notifications**.
+2. Pick which events notify you, such as an agent finishing or a pull request needing review.
+3. Turn on **Phone notifications** to get them on your iPhone.
+
+### Change the look
+
+Open **Appearance** for **Theme**, fonts, **Zoom**, **Reduce motion** and **Streamer mode** (which masks account details, home folders and pairing codes when sharing your screen).
+
+### Keep logins and keys safe
+
+**Passwords & Secrets** stores logins, 2FA codes, passkeys and API keys. It follows your account to every computer. Agents use these values but never see them. To show or copy one, DAEX asks you to confirm on your computer. To bring logins over, choose **Import a CSV**.
+
+### Use the `daex` command in a terminal
+
+Open **Advanced**, find **Command line**, and click **Install for Terminal**. See [The daex command](/help/cli).
+
+### Sign out or delete your account
+
+Open **Account**. Choose **Sign out of this computer**, or open the menu and choose **Delete account**. Deleting removes your account and your DAEX Cloud data.
+
+## Where settings are saved
+
+Your settings follow your account to every computer you sign in on. A few are per computer, such as the command line and the background service. Secrets never go into your repository. Agents can change some settings too. See [Permissions](/settings/permissions).
+
+<CardGroup cols={2}>
+  <Card title="Permissions" icon="shield-check" href="/settings/permissions">
+    What agents can do on your computer.
+  </Card>
+  <Card title="Pick an agent" icon="brain" href="/agents/pick-an-agent">
+    Sign in to Claude, Codex and more.
+  </Card>
+</CardGroup>

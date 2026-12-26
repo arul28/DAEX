@@ -143,19 +143,25 @@ struct WorkStreamGroupSectionHeader: View {
   }
 
   private var detailTint: Color {
-    if bucket.needsYouCount > 0 { return ADEColor.warning }
-    if bucket.failedCount > 0 { return ADEColor.danger }
-    return ADEColor.info
+    if bucket.needsYouCount > 0 { return ADEColor.warningText }
+    if bucket.failedCount > 0 { return ADEColor.dangerText }
+    if bucket.workingCount > 0 { return ADEColor.workingText }
+    return ADEColor.textSecondary
   }
 
   private var accessibilityLabel: String {
     var parts = [bucket.group.name, "\(bucket.displayCount) chat\(bucket.displayCount == 1 ? "" : "s")"]
     if bucket.needsYouCount > 0 {
       parts.append("\(bucket.needsYouCount) need\(bucket.needsYouCount == 1 ? "s" : "") you")
-    } else if bucket.failedCount > 0 {
+    }
+    if bucket.failedCount > 0 {
       parts.append("\(bucket.failedCount) failed")
-    } else if bucket.workingCount > 0 {
+    }
+    if bucket.workingCount > 0 {
       parts.append("\(bucket.workingCount) working")
+    }
+    if bucket.doneCount > 0 && (bucket.shelf == .working || bucket.workingCount > 0) {
+      parts.append("\(bucket.doneCount) done")
     }
     parts.append(collapsed ? "collapsed" : "expanded")
     return parts.joined(separator: ", ")
@@ -415,7 +421,8 @@ func buildWorkStreamGroupItems(
   _ bucket: WorkStreamGroupBucket,
   shownSessionIds: Set<String>,
   openMarkers: Set<String>,
-  lanesById: [String: LaneSummary]
+  lanesById: [String: LaneSummary],
+  isTailOpen: ((String) -> Bool)? = nil
 ) -> [WorkStreamGroupItem] {
   var items: [WorkStreamGroupItem] = []
 
@@ -456,7 +463,8 @@ func buildWorkStreamGroupItems(
     let members = (kind == .snoozed ? bucket.snoozedMembers : bucket.settledMembers)
       .filter { shownSessionIds.contains($0.id) }
     guard !members.isEmpty else { continue }
-    let open = openMarkers.contains(workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey))
+    let marker = workStreamTailOpenMarker(kind, groupKey: bucket.canonicalKey)
+    let open = isTailOpen?(marker) ?? openMarkers.contains(marker)
     items.append(.tail(kind: kind, count: members.count, open: open))
     if open {
       for session in members {
@@ -481,6 +489,7 @@ struct WorkStreamGroupRowLayout {
 /// One cell of an expanded Workstream Group, shared by the Work list and its
 /// preview so the two cannot drift. The caller draws session rows (it owns
 /// their actions); lane headings and the quiet tails are drawn here.
+/// Goes in a `ListCell` that carries the list's row traits.
 struct WorkStreamGroupItemCell<Row: View>: View {
   let item: WorkStreamGroupItem
   let groupKey: String
@@ -490,9 +499,10 @@ struct WorkStreamGroupItemCell<Row: View>: View {
   let nextIsRow: Bool
   /// The Duo/iPad sessions column.
   let wide: Bool
-  let rowInsets: EdgeInsets
   /// Flip a persisted open marker (a quiet tail's).
   let onToggleMarker: (String) -> Void
+  /// How a lane's computer draws its heading: dimmed while it does not answer.
+  var laneComputer: (String) -> WorkRowComputer = { _ in WorkRowComputer() }
   @ViewBuilder let row: (TerminalSessionSummary, WorkStreamGroupRowLayout) -> Row
 
   var body: some View {
@@ -513,16 +523,13 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         count: count,
         cardPadding: WorkSessionRow.cardHorizontalPadding(wide: wide)
       )
+      .opacity(laneComputer(laneId).headerOpacity)
       .workStreamClusterSurface(.top)
       .workLaneAccentRail(
         railColor,
         gutter: WorkRootListScreen.workRailGutter(wide: wide, compact: false),
         isFirst: isFirst
       )
-      .id("work-group-lane:\(groupKey):\(laneId)")
-      .listRowInsets(rowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
     case .tail(let kind, let count, let open):
       WorkStreamGroupTailHeader(kind: kind, count: count, open: open) {
         onToggleMarker(workStreamTailOpenMarker(kind, groupKey: groupKey))
@@ -534,9 +541,6 @@ struct WorkStreamGroupItemCell<Row: View>: View {
         isFirst: isFirst,
         isLast: isLast
       )
-      .listRowInsets(rowInsets)
-      .listRowBackground(Color.clear)
-      .listRowSeparator(.hidden)
     }
   }
 }
@@ -646,5 +650,41 @@ struct WorkStreamGroupTailHeader: View {
     .buttonStyle(.plain)
     .accessibilityLabel("\(label), \(count) chat\(count == 1 ? "" : "s")")
     .accessibilityHint(open ? "Double tap to collapse." : "Double tap to expand.")
+  }
+}
+
+/// Visual boundary between shelved Workstream Groups and trailing ungrouped
+/// rows inside an expanded Snoozed or Settled shelf, so ungrouped chats never
+/// visually read as members of the preceding Workstream Group.
+struct WorkShelfUngroupedHeader: View {
+  let count: Int
+  var wide = false
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text("UNGROUPED")
+        .font(.system(size: 10, weight: .semibold))
+        .tracking(0.8)
+        .foregroundStyle(ADEColor.textMuted)
+      Rectangle()
+        .fill(ADEColor.textMuted.opacity(0.16))
+        .frame(height: 1)
+        .frame(maxWidth: .infinity)
+        .accessibilityHidden(true)
+      if count > 0 {
+        Text("\(count)")
+          .font(.caption2.monospacedDigit().weight(.medium))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(minWidth: 14, alignment: .trailing)
+          .accessibilityHidden(true)
+      }
+    }
+    .padding(.leading, 4)
+    .padding(.trailing, WorkSessionRow.cardHorizontalPadding(wide: wide))
+    .padding(.top, 10)
+    .padding(.bottom, 4)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(count > 0 ? "Ungrouped, \(count) chat\(count == 1 ? "" : "s")" : "Ungrouped")
+    .accessibilityAddTraits(.isHeader)
   }
 }

@@ -1,20 +1,31 @@
 import {
   AGENT_CHAT_WORKFLOW_TEXT_MAX_CHARS,
+  CHAT_STOP_REASON_BRAIN_RESTARTED,
+  CHAT_STOP_REASON_FOREIGN_BRAIN,
+  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
+  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
   type AgentChatEvent,
   type AgentChatEventEnvelope,
-  type AgentChatSubagentTranscriptMessage,
   type AgentChatWorkflowProgress,
 } from "./types/chat";
 import { modelMentionEffortLabel } from "./modelMentions";
 import { resolveModelDescriptor } from "./modelRegistry";
 import { humanizeAgentIdentity } from "./agentIdentity";
+import { isRecord } from "./guards";
 
 export type SubagentSnapshot = {
   id: string;
   name: string;
   kind: "subagent" | "teammate";
   status: "running" | "completed" | "failed" | "stopped";
+  /** True when a persistent worker (swarm/team) is parked idle waiting for messages. */
+  standby?: boolean;
   summary: string;
+  agentType?: string | null;
+  /** The DAEX chat this row stands for, when it was spawned as one. */
+  childSessionId?: string | null;
+  /** The other machine that chat runs on. This machine's restarts do not stop it. */
+  childMachineName?: string | null;
   parentToolUseId?: string | null;
   parentAgentId?: string | null;
   provider?: string | null;
@@ -67,13 +78,85 @@ function normalizeSubagentTaskType(value: unknown): SubagentSnapshot["taskType"]
 export const SUBAGENTS_ACTIVE_CAP = 12;
 export const BACKGROUND_ACTIVE_CAP = 8;
 export const SCHEDULE_ACTIVE_CAP = 10;
+
+/** Canonical progress summary emitted when a persistent swarm/team worker parks idle. */
+export const SUBAGENT_STANDBY_SUMMARY = "Standing by on swarm board";
+
+/**
+ * True when a `subagent_progress` summary (or explicit `standby` flag) indicates
+ * a persistent worker has finished its turn and parked waiting for new messages
+ * rather than actively executing work.
+ */
+export function isSubagentStandbySummary(summary: string | null | undefined): boolean {
+  const normalized = summary?.trim().toLowerCase();
+  return normalized === "standing by on swarm board"
+    || normalized === "standing by"
+    || normalized === "swarm worker standing by."
+    || normalized === "idle";
+}
+
+/**
+ * True when a progress event says its helper waits rather than works. Hosts
+ * before 2026-12-23 reported a parked `/swarm` worker as "Running swarm_wait",
+ * the tool it waits in.
+ */
+export function isSubagentStandbyProgress(event: {
+  standby?: unknown;
+  summary?: unknown;
+  lastToolName?: unknown;
+}): boolean {
+  return event.standby === true
+    || event.lastToolName === "swarm_wait"
+    || (typeof event.summary === "string" && isSubagentStandbySummary(event.summary));
+}
+
+/** Stop reasons the orphan sweep stamps when the process that owned a row is gone. */
+const RESTART_STOP_REASONS: ReadonlySet<string> = new Set([
+  CHAT_STOP_REASON_BRAIN_RESTARTED,
+  CHAT_STOP_REASON_FOREIGN_BRAIN,
+  LEGACY_CHAT_STOP_REASON_BRAIN_RESTARTED,
+  LEGACY_CHAT_STOP_REASON_FOREIGN_BRAIN,
+]);
+
+export function isRestartStopReason(reason: string | null | undefined): boolean {
+  return Boolean(reason && RESTART_STOP_REASONS.has(reason));
+}
+
+/** A stop DAEX wrote for a helper nothing was heard from: its sentence is DAEX's own, not a report. */
+export function isSweepStop(event: { status?: unknown; stopSource?: unknown }): boolean {
+  return event.status === "stopped" && (event.stopSource === "system" || event.stopSource === "foreign-brain");
+}
+
+/**
+ * True for a saved lifecycle event that says something untrue about its
+ * helper. Every reader of these events (the cards, the Subagents panel, the
+ * host's own sweep) asks here first and skips it, so they cannot disagree, and
+ * a chat saved with such an event opens right:
+ *
+ * - Progress after the end: a late echo. A helper that goes on gets a start.
+ * - Anything after a `/swarm` worker's end but a `resumed` start: hosts before
+ *   2026-12-23 announced the whole roster again with every new Antigravity
+ *   process, and then ended those workers a second time as "stopped". A worker
+ *   that really goes back to work starts with `resumed`.
+ * - A sweep's stop after the end: the helper was already done.
+ * - "The brain restarted" for a helper on another machine: that restart was
+ *   not its own, and its report still comes.
+ */
+export function isUntrueSubagentEvent(
+  event: { type: string; resumed?: unknown; status?: unknown; stopSource?: unknown; stopReason?: unknown },
+  row: { settled: boolean; agentType?: string | null; childMachineName?: string | null },
+): boolean {
+  const started = event.type === "subagent_started" || event.type === "subagent.started";
+  if (row.settled && row.agentType === "swarm") return !started || event.resumed !== true;
+  if (event.type === "subagent_result" || event.type === "subagent.completed") {
+    return isSweepStop(event) && (row.settled
+      || Boolean(row.childMachineName && typeof event.stopReason === "string" && isRestartStopReason(event.stopReason)));
+  }
+  return row.settled && !started;
+}
+
 const MAX_WORKFLOW_AGENT_ENTRIES = 300;
 const MAX_WORKFLOW_PHASE_ENTRIES = 50;
-// The main-process preview clip keeps 240 source characters and appends one
-// ellipsis character, so the stored boundary is one character wider.
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function isFiniteNonNegativeNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
@@ -463,60 +546,6 @@ export function isNonAgentTaskRun(input: {
   return taskType === "other" && !hasAgentMetadata;
 }
 
-type SubagentTimelineStatus = "running" | "completed" | "stopped" | "failed";
-type SubagentTimelineTerminalStatus = Exclude<SubagentTimelineStatus, "running">;
-
-export type SubagentTimelineRow =
-  | {
-      kind: "spawn";
-      agentKey: string;
-      description: string;
-      agentType: string | null;
-      background: boolean;
-      status: SubagentTimelineStatus;
-      statusLine: string | null;
-      lastToolName: string | null;
-      toolCount: number | null;
-      startedAtEventIndex: number;
-    }
-  | {
-      kind: "result";
-      agentKey: string;
-      status: SubagentTimelineTerminalStatus;
-      summary: string | null;
-      resultAtEventIndex: number;
-    }
-  | {
-      kind: "background_chip";
-      agentKey: string;
-      label: string;
-      status: SubagentTimelineTerminalStatus;
-      settledAtEventIndex: number;
-    };
-
-type SubagentTimelineSpawnRow = Extract<SubagentTimelineRow, { kind: "spawn" }>;
-type SubagentTimelineResultRow = Extract<SubagentTimelineRow, { kind: "result" }>;
-type SubagentTimelineBackgroundRow = Extract<SubagentTimelineRow, { kind: "background_chip" }>;
-
-type SubagentTimelineState = {
-  agentKey: string;
-  aliases: Set<string>;
-  firstSeenEventIndex: number;
-  firstLifecycleEventIndex: number | null;
-  description: string | null;
-  agentType: string | null;
-  taskType: string | null;
-  command: string | null;
-  background: boolean;
-  progressSummary: string | null;
-  lastProgressEventIndex: number;
-  lastResultEventIndex: number;
-  lastSettledEventIndex: number;
-  spawn: SubagentTimelineSpawnRow | null;
-  result: SubagentTimelineResultRow | null;
-  backgroundChip: SubagentTimelineBackgroundRow | null;
-};
-
 export function longerSubagentText(existing: string | null, incoming: string | null): string | null {
   if (!existing) return incoming;
   if (!incoming) return existing;
@@ -615,252 +644,6 @@ export function deriveSubagentCardName(input: SubagentCardNameInput): string {
     ?? subagentNameCandidate(input.label)
     ?? subagentNameCandidate(input.agentType)
     ?? "Subagent";
-}
-
-function removeTimelineRow(rows: SubagentTimelineRow[], row: SubagentTimelineRow | null): void {
-  if (!row) return;
-  const index = rows.indexOf(row);
-  if (index >= 0) rows.splice(index, 1);
-}
-
-export function deriveSubagentTimelineRows(rawEvents: AgentChatEvent[]): SubagentTimelineRow[] {
-  const events = collapseLegacySubagentEndEvents(rawEvents, (event) => event);
-  const rows: SubagentTimelineRow[] = [];
-  const statesByAlias = new Map<string, SubagentTimelineState>();
-
-  const setAgentKey = (state: SubagentTimelineState, agentKey: string): void => {
-    state.agentKey = agentKey;
-    if (state.spawn) state.spawn.agentKey = agentKey;
-    if (state.result) state.result.agentKey = agentKey;
-    if (state.backgroundChip) state.backgroundChip.agentKey = agentKey;
-  };
-
-  const mergeStates = (
-    left: SubagentTimelineState,
-    right: SubagentTimelineState,
-  ): SubagentTimelineState => {
-    if (left === right) return left;
-    const primary = left.firstSeenEventIndex <= right.firstSeenEventIndex ? left : right;
-    const secondary = primary === left ? right : left;
-    primary.firstSeenEventIndex = Math.min(primary.firstSeenEventIndex, secondary.firstSeenEventIndex);
-    if (secondary.firstLifecycleEventIndex != null) {
-      primary.firstLifecycleEventIndex = primary.firstLifecycleEventIndex == null
-        ? secondary.firstLifecycleEventIndex
-        : Math.min(primary.firstLifecycleEventIndex, secondary.firstLifecycleEventIndex);
-    }
-    primary.description = longerSubagentText(primary.description, secondary.description);
-    primary.agentType = preferredSubagentAgentType(primary.agentType, secondary.agentType);
-    primary.taskType = primary.taskType ?? secondary.taskType;
-    primary.command = longerSubagentText(primary.command, secondary.command);
-    primary.background = primary.background || secondary.background;
-    primary.progressSummary = preferSubagentSummary(primary.progressSummary, secondary.progressSummary);
-
-    if (!primary.spawn && secondary.spawn) {
-      primary.spawn = secondary.spawn;
-    } else if (primary.spawn && secondary.spawn) {
-      primary.spawn.description = longerSubagentText(primary.spawn.description, secondary.spawn.description) ?? "Subagent task";
-      primary.spawn.agentType = preferredSubagentAgentType(primary.spawn.agentType, secondary.spawn.agentType);
-      primary.spawn.background = primary.spawn.background || secondary.spawn.background;
-      primary.spawn.startedAtEventIndex = Math.min(
-        primary.spawn.startedAtEventIndex,
-        secondary.spawn.startedAtEventIndex,
-      );
-      if (secondary.lastProgressEventIndex > primary.lastProgressEventIndex) {
-        primary.spawn.lastToolName = secondary.spawn.lastToolName;
-        primary.spawn.toolCount = secondary.spawn.toolCount;
-      }
-      removeTimelineRow(rows, secondary.spawn);
-    }
-    if (!primary.result && secondary.result) {
-      primary.result = secondary.result;
-    } else if (primary.result && secondary.result) {
-      primary.result.summary = preferSubagentSummary(primary.result.summary, secondary.result.summary);
-      primary.result.resultAtEventIndex = Math.min(
-        primary.result.resultAtEventIndex,
-        secondary.result.resultAtEventIndex,
-      );
-      if (secondary.lastResultEventIndex > primary.lastResultEventIndex) {
-        primary.result.status = secondary.result.status;
-      }
-      removeTimelineRow(rows, secondary.result);
-    }
-    if (!primary.backgroundChip && secondary.backgroundChip) {
-      primary.backgroundChip = secondary.backgroundChip;
-    } else if (primary.backgroundChip && secondary.backgroundChip) {
-      primary.backgroundChip.label = longerSubagentText(
-        primary.backgroundChip.label,
-        secondary.backgroundChip.label,
-      ) ?? "Background command";
-      primary.backgroundChip.settledAtEventIndex = Math.min(
-        primary.backgroundChip.settledAtEventIndex,
-        secondary.backgroundChip.settledAtEventIndex,
-      );
-      if (secondary.lastSettledEventIndex > primary.lastSettledEventIndex) {
-        primary.backgroundChip.status = secondary.backgroundChip.status;
-      }
-      removeTimelineRow(rows, secondary.backgroundChip);
-    }
-
-    primary.lastProgressEventIndex = Math.max(primary.lastProgressEventIndex, secondary.lastProgressEventIndex);
-    primary.lastResultEventIndex = Math.max(primary.lastResultEventIndex, secondary.lastResultEventIndex);
-    primary.lastSettledEventIndex = Math.max(primary.lastSettledEventIndex, secondary.lastSettledEventIndex);
-    for (const alias of secondary.aliases) {
-      primary.aliases.add(alias);
-      statesByAlias.set(alias, primary);
-    }
-    setAgentKey(primary, primary.agentKey);
-    return primary;
-  };
-
-  for (let eventIndex = 0; eventIndex < events.length; eventIndex += 1) {
-    const originalEvent = events[eventIndex]!;
-    const event = normalizeSubagentLifecycleEvent(originalEvent);
-    if (!event) continue;
-
-    const taskId = textField(event.taskId);
-    const agentId = textField(event.agentId);
-    const initialKey = subagentAgentKey(event);
-    if (!initialKey) continue;
-
-    const taskState = taskId ? statesByAlias.get(taskId) : undefined;
-    const agentState = agentId ? statesByAlias.get(agentId) : undefined;
-    let state = taskState && agentState && taskState !== agentState
-      ? mergeStates(taskState, agentState)
-      : agentState ?? taskState;
-    if (!state) {
-      state = {
-        agentKey: initialKey,
-        aliases: new Set(),
-        firstSeenEventIndex: eventIndex,
-        firstLifecycleEventIndex: null,
-        description: null,
-        agentType: null,
-        taskType: null,
-        command: null,
-        background: false,
-        progressSummary: null,
-        lastProgressEventIndex: -1,
-        lastResultEventIndex: -1,
-        lastSettledEventIndex: -1,
-        spawn: null,
-        result: null,
-        backgroundChip: null,
-      };
-    }
-
-    for (const alias of [taskId, agentId]) {
-      if (!alias) continue;
-      state.aliases.add(alias);
-      statesByAlias.set(alias, state);
-    }
-    if (agentId) setAgentKey(state, agentId);
-
-    const lifecycleRecord = event as NormalizedSubagentLifecycleEvent & {
-      background?: unknown;
-      description?: unknown;
-    };
-    const eventRecord = originalEvent as AgentChatEvent & { command?: unknown; description?: unknown };
-    state.description = longerSubagentText(
-      state.description,
-      textField(lifecycleRecord.description ?? eventRecord.description),
-    );
-    state.agentType = preferredSubagentAgentType(state.agentType, textField(event.agentType));
-    state.taskType = textField(event.taskType) ?? state.taskType;
-    state.command = longerSubagentText(state.command, textField(eventRecord.command));
-    state.background = state.background || lifecycleRecord.background === true;
-
-    const backgroundShell = isBackgroundShellCommand(state);
-    const realSubagent = isRealSubagent(state);
-    if (backgroundShell) {
-      removeTimelineRow(rows, state.spawn);
-      removeTimelineRow(rows, state.result);
-      state.spawn = null;
-      state.result = null;
-    }
-
-    if (event.type === "subagent_started" || event.type === "subagent_progress") {
-      state.firstLifecycleEventIndex ??= eventIndex;
-      if (!realSubagent) continue;
-      if (event.type === "subagent_progress" && state.lastResultEventIndex >= 0) continue;
-      if (!state.spawn) {
-        state.spawn = {
-          kind: "spawn",
-          agentKey: state.agentKey,
-          description: state.description ?? "Subagent task",
-          agentType: state.agentType,
-          background: state.background,
-          status: state.result?.status ?? "running",
-          statusLine: state.description ?? null,
-          lastToolName: null,
-          toolCount: null,
-          startedAtEventIndex: state.firstLifecycleEventIndex,
-        };
-        rows.push(state.spawn);
-      } else {
-        state.spawn.description = state.description ?? state.spawn.description;
-        state.spawn.agentType = state.agentType ?? state.spawn.agentType;
-        state.spawn.background = state.spawn.background || state.background;
-      }
-
-      if (event.type === "subagent_progress") {
-        state.lastProgressEventIndex = eventIndex;
-        state.spawn.status = "running";
-        state.progressSummary = preferSubagentSummary(state.progressSummary, event.summary);
-        const lastToolName = textField(event.lastToolName);
-        if (lastToolName) state.spawn.lastToolName = lastToolName;
-        if (typeof event.usage?.toolUses === "number") state.spawn.toolCount = event.usage.toolUses;
-        const meaningfulSummary = state.progressSummary
-          && !SUBAGENT_PLACEHOLDER_SUMMARY.test(state.progressSummary)
-          ? state.progressSummary
-          : null;
-        state.spawn.statusLine = meaningfulSummary
-          ?? state.spawn.lastToolName
-          ?? state.spawn.description;
-      } else if (!state.progressSummary) {
-        state.spawn.statusLine = state.spawn.lastToolName ?? state.spawn.description;
-      }
-      continue;
-    }
-
-    const incomingSummary = preferSubagentSummary(event.summary, event.finalSummary);
-    if (backgroundShell) {
-      const label = state.command ?? state.description ?? "Background command";
-      if (!state.backgroundChip) {
-        state.backgroundChip = {
-          kind: "background_chip",
-          agentKey: state.agentKey,
-          label,
-          status: event.status,
-          settledAtEventIndex: eventIndex,
-        };
-        rows.push(state.backgroundChip);
-      } else {
-        state.backgroundChip.label = longerSubagentText(state.backgroundChip.label, label) ?? "Background command";
-        state.backgroundChip.status = event.status;
-      }
-      state.lastSettledEventIndex = eventIndex;
-      continue;
-    }
-    if (!realSubagent) continue;
-
-    if (!state.result) {
-      state.result = {
-        kind: "result",
-        agentKey: state.agentKey,
-        status: event.status,
-        summary: incomingSummary,
-        resultAtEventIndex: eventIndex,
-      };
-      rows.push(state.result);
-    } else {
-      state.result.summary = preferSubagentSummary(state.result.summary, incomingSummary);
-      state.result.status = event.status;
-    }
-    state.lastResultEventIndex = eventIndex;
-    if (state.spawn) state.spawn.status = event.status;
-  }
-
-  return rows;
 }
 
 export type NormalizedSubagentLifecycleEvent = Extract<
@@ -986,16 +769,17 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
         name: teamName ? `${teamName}/${teammateName}` : teammateName,
         kind: "teammate",
         status: "running",
-        summary: existing?.summary ?? "idle",
+        standby: true,
+        summary: existing?.summary ?? "Standing by",
         turnId: typeof event.turnId === "string" ? event.turnId : existing?.turnId,
         startedAt: existing?.startedAt ?? envelope.timestamp,
         tokens: existing?.tokens,
-      durationMs: existing?.durationMs,
-      lastToolName: existing?.lastToolName,
-      label: existing?.label,
-      model: existing?.model,
-      reasoningEffort: existing?.reasoningEffort,
-    });
+        durationMs: existing?.durationMs,
+        lastToolName: existing?.lastToolName,
+        label: existing?.label,
+        model: existing?.model,
+        reasoningEffort: existing?.reasoningEffort,
+      });
       continue;
     }
 
@@ -1055,12 +839,11 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     const usage = event.usage && typeof event.usage === "object" ? event.usage as Record<string, unknown> : {};
     const parentToolUseId = incomingParentToolUseId ?? existing?.parentToolUseId ?? null;
     const isTerminalEvent = type === "subagent_result" || type === "subagent.completed";
-    // A progress tick after the agent's terminal result is a late echo (Codex
-    // re-announces the child's `subAgentActivity` item on item/completed), not
-    // a resumption: it must not reopen the row, move its end, or overwrite the
-    // report. Only a fresh `subagent_started` reopens a settled agent.
     const settled = existing != null && existing.status !== "running";
-    if (settled && !isTerminalEvent && !type.includes("started")) {
+    if (existing && isUntrueSubagentEvent(
+      { type, resumed: event.resumed, status: event.status, stopSource: event.stopSource, stopReason: event.stopReason },
+      { settled, agentType: existing.agentType, childMachineName: existing.childMachineName },
+    )) {
       // The alias/placeholder entries above are already gone; keep the row
       // under its canonical id unchanged.
       snapshots.set(id, existing);
@@ -1086,12 +869,17 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     const existingWorkflowProgress = isAgentChatWorkflowProgress(existing?.workflowProgress)
       ? existing.workflowProgress
       : undefined;
+    const childSessionId = (taskId?.startsWith("chat:") ? taskId.slice("chat:".length).trim() : "") || existing?.childSessionId;
+    const childMachineName = textField(event.childMachineName) ?? existing?.childMachineName;
     const base: SubagentSnapshot = {
       id,
       name: typeof event.description === "string" ? event.description : existing?.name ?? agentType,
       kind: "subagent",
       status: existing?.status ?? "running",
       summary,
+      ...(textField(event.agentType) ?? existing?.agentType ? { agentType: textField(event.agentType) ?? existing?.agentType } : {}),
+      ...(childSessionId ? { childSessionId } : {}),
+      ...(childMachineName ? { childMachineName } : {}),
       parentToolUseId,
       parentAgentId: incomingParentAgentId ?? existing?.parentAgentId ?? null,
       ...(textField(event.provider) ?? existing?.provider
@@ -1121,9 +909,12 @@ export function subagentSnapshotsFromEvents(rawEvents: AgentChatEventEnvelope[])
     };
     if (type === "subagent_result" || type === "subagent.completed") {
       const status = event.status === "failed" || event.status === "stopped" || event.status === "completed" ? event.status : "completed";
-      snapshots.set(id, { ...base, status });
+      snapshots.set(id, { ...base, status, standby: undefined });
+    } else if (type === "subagent_progress" || type === "subagent.progress") {
+      const isStandby = isSubagentStandbyProgress({ standby: event.standby, lastToolName: event.lastToolName, summary: summaryFromEvent });
+      snapshots.set(id, { ...base, status: "running", ...(isStandby ? { standby: true } : { standby: undefined }) });
     } else {
-      snapshots.set(id, { ...base, status: "running" });
+      snapshots.set(id, { ...base, status: "running", standby: undefined });
     }
   }
 

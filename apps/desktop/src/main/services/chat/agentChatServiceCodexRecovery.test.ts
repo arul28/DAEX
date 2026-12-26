@@ -31,6 +31,7 @@ describe("createAgentChatService", () => {
         const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.6-sol" });
         await service.sendMessage({ sessionId: session.id, text: "Keep working." }, { awaitDispatch: true });
 
+        expect((await service.getSessionSummary(session.id))?.currentTurnId).toBe("turn-1");
         const result = await service.recoverCodexTurn({
           sessionId: session.id,
           turnId: "turn-1",
@@ -2164,6 +2165,37 @@ describe("createAgentChatService", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+
+    it("retires persisted direct and mirrored quiet cards after restart without reusing child sequences", async () => {
+      installRealTranscriptParser();
+      const { service, sessionService } = createService();
+      const parent = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
+      const child = await service.createSession({
+        laneId: "lane-1", provider: "codex", model: "gpt-5.5", orchestrationParentSessionId: parent.id, spawnKind: "subagent",
+      });
+      const timestamp = "2026-07-09T00:00:00.000Z";
+      for (const sessionId of [parent.id, child.id]) {
+        writeTestTranscriptEnvelopes(sessionId, [
+          { sessionId, timestamp, sequence: 1, event: {
+            type: "turn_health", sourceSessionId: child.id, turnId: "old-turn", provider: "codex", state: "stalled",
+            supportedActions: ["wait"], reason: "no_output", message: "Quiet", detectedAt: timestamp,
+            lastProgressAt: timestamp, turnStartedAt: timestamp, recoveryCount: 0, automaticRecoveryAttempted: false,
+          } },
+          { sessionId, timestamp, sequence: 40, provenance: { targetKind: "codex_subagent" },
+            event: { type: "text", text: "private" } },
+        ]);
+      }
+      const restarted = createService({ sessionService }).service;
+      for (const id of [parent.id, child.id]) {
+        const history = await restarted.getChatEventHistory(id);
+        const receipts = history.events.filter(({ event }) => event.type === "turn_recovery");
+        expect(receipts).toHaveLength(1);
+        expect(receipts[0]?.sequence).toBeGreaterThan(40);
+        expect(receipts[0]?.event).toMatchObject({ state: "recovered", provider: "codex", sourceSessionId: child.id, turnId: "old-turn" });
+      }
+      await expect(restarted.recoverTurn({ sessionId: child.id, turnId: "old-turn", action: "wait" }))
+        .rejects.toMatchObject({ adeExpected: "user", code: "stale_turn" });
     });
 
     it("routes structured Codex stall notices to a spawn parent without auto-handoff", async () => {

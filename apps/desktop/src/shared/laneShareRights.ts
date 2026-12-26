@@ -352,27 +352,54 @@ const TOOL_LABELS: Record<LaneShareToolDomain, string> = {
  * lane (the agent's own tools are not limited to the lane's worktree).
  */
 /**
- * One sentence on what a low-risk share lets the person do, read from the
- * rights (what they see, and whether they comment or write drafts). Shown when
- * `laneShareRiskLevel` gives no reasons.
+ * One crisp sentence summarizing a rights object's risk level, without
+ * multi-line walls of text.
  */
-export function laneShareLowRiskSummary(rights: LaneShareRights): string {
-  const seen: string[] = [];
-  if (rights.see.chats) seen.push(rights.see.subagentChats ? "chats and subagent chats" : "chats");
-  if (rights.see.cliSessions) seen.push("CLI sessions");
-  if (rights.see.shells) seen.push("shells (read only)");
-  const see = seen.length === 0
-    ? "This person sees nothing in the lane yet."
-    : `This person can see the lane's ${seen.length === 1 ? seen[0] : `${seen.slice(0, -1).join(", ")} and ${seen[seen.length - 1]}`}.`;
-  const comment = rights.speak.comment;
-  const drafts = rights.speak.drafts;
-  if (!comment && !drafts) return `Watch only. ${see}`;
-  const act = comment && drafts
-    ? "They can comment on replies and write drafts. Only you send a draft."
-    : comment
-      ? "They can comment on replies."
-      : "They can write drafts. Only you send a draft.";
-  return `${see} ${act} Nothing they do starts a turn.`;
+export function laneShareRiskSummary(
+  rights: LaneShareRights,
+  level: LaneShareRiskLevel = laneShareRiskLevel(rights).level,
+): string {
+  if (level === "low") {
+    if (rights.speak.comment && rights.speak.drafts) {
+      return "Comments and drafts only. Nothing they do starts a turn.";
+    }
+    if (rights.speak.comment) {
+      return "Comments only. Nothing they do starts a turn.";
+    }
+    if (rights.speak.drafts) {
+      return "Drafts only. Nothing they do starts a turn.";
+    }
+    return "Read-only access. Nothing they do starts a turn.";
+  }
+  if (level === "medium") {
+    if (rights.speak.send || rights.speak.steer || rights.run.startChats) {
+      return rights.run.startChats
+        ? "Can run agent turns and start chats using your sign-ins."
+        : "Can run agent turns using your sign-ins.";
+    }
+    if (rights.speak.interruptAnyTurn) return "Can stop or steer active turns in this lane.";
+    if (rights.decide.questions) return "Can answer agent questions in this lane.";
+    if (rights.see.historyBeforeShare) return "Can read lane history from before the share.";
+    const hasActiveToolReads = LANE_SHARE_TOOL_DOMAINS.some(
+      (domain) => domain !== "terminal" && rights.tools[domain] && LANE_SHARE_TOOL_READS[domain].length > 0,
+    );
+    if (hasActiveToolReads) return "Can read additional lane tools and data.";
+    const inactiveToolSwitches = LANE_SHARE_TOOL_DOMAINS.filter(
+      (domain) => domain !== "terminal" && rights.tools[domain] && LANE_SHARE_TOOL_READS[domain].length === 0,
+    );
+    if (inactiveToolSwitches.length === 1) {
+      return `The ${TOOL_LABELS[inactiveToolSwitches[0]!]} switch is on. It gives no access yet.`;
+    }
+    if (inactiveToolSwitches.length > 1) {
+      return "Tool switches are on, but they give no access yet.";
+    }
+    return "Medium-risk access configured.";
+  }
+  if (rights.run.typeInCliSessions || rights.run.startCliSessions || rights.tools.terminal) {
+    return "Can run shell/CLI commands or tools on your computer.";
+  }
+  if (rights.decide.approvals) return "Can approve agent commands and file edits on your computer.";
+  return "Can run agent turns without your approval.";
 }
 
 export function laneShareRiskLevel(rights: LaneShareRights): { level: LaneShareRiskLevel; reasons: string[] } {

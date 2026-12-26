@@ -260,8 +260,13 @@ export function adeCloudNavigationForCopy(
   if (!project) return null;
   return {
     ...request,
-    target: { kind: "account-project", accountProjectId: project.id, name: project.name, reason: "no-copy" },
+    target: { kind: "account-project", accountProjectId: project.id, name: project.name, reason: "no-copy", ...callWish(request.target) },
   };
+}
+
+/** A call link's flag, kept on the page a link falls back to, which says why no call starts. */
+function callWish(target: AppNavigationTarget): { startVoiceCall?: true } {
+  return "startVoiceCall" in target && target.startVoiceCall === true ? { startVoiceCall: true } : {};
 }
 
 /** The account project a link names: its own `accountProjectId`, else its ownership's (L33). */
@@ -316,7 +321,7 @@ export async function resolveAccountProjectNavigation(
   // projects and copies by it, so the old id would show no copies.
   const tell = (reason: "no-copy" | "removed" | "unknown", name: string | null, projectId: string = id): AppNavigationRequest => ({
     ...request,
-    target: { kind: "account-project", accountProjectId: projectId, name, reason },
+    target: { kind: "account-project", accountProjectId: projectId, name, reason, ...callWish(target) },
   });
   switch (resolved.kind) {
     case "removed":

@@ -5,6 +5,7 @@ import {
   createCtoMemoryService,
   createCtoStateService,
   createLogger,
+  createScheduledWorkDb,
   createService,
   flushAllQueuedTranscriptWrites,
   fs,
@@ -23,6 +24,7 @@ import {
 } from "./agentChatService.testHarness";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as harnessLaunch from "./harnessPresetLaunch";
 
 // These tests poll the real filesystem for a write the service performs
 // asynchronously with no completion receipt to await. vitest's default
@@ -231,6 +233,71 @@ describe("durable chat metadata and transcript continuity", () => {
   });
 });
 
+describe("DAEX Cloud computers a chat borrowed", () => {
+  it("releases what an ended chat, side chat or lane borrowed, and never what a moved chat did", async () => {
+    const ended: Array<{ sessionId: string; ended: string }> = [];
+    const { db } = createScheduledWorkDb();
+    const { service, sessionService } = createService({
+      db,
+      cloudRunnerChats: {
+        ended: (event: { sessionIds: readonly string[]; ended: string }) =>
+          ended.push(...event.sessionIds.map((sessionId) => ({ sessionId, ended: event.ended }))),
+        reopened: () => {},
+        moved: () => {},
+      },
+    });
+    const create = async () => (await service.createSession({ laneId: "lane-1", provider: "claude", model: "sonnet" })).id;
+    const moveAway = (sessionId: string, state: string) => db.setJson(`agent-chat-cross-machine-move:v1:${sessionId}`, {
+      record: { handoffId: `handoff-${state}`, state, targetMachineKey: "mk_dest", targetMachineName: "Mac Studio", targetSessionId: "dest-chat" },
+      request: { targetMachineKey: "mk_dest" },
+    });
+
+    const normal = await create();
+    await service.deleteSession({ sessionId: normal });
+    const moved = await create();
+    moveAway(moved, "continued");
+    await service.deleteSession({ sessionId: moved });
+    // A Lead deleted without its threads still gives back its own; a chat a scout takes over hands it on.
+    const lead = await create();
+    await service.deleteSession({ sessionId: lead, keepSubagents: true });
+    const adopted = await create();
+    await service.deleteSession({ sessionId: adopted, keepSubagents: true, keepCloudRunners: true });
+    expect(ended).toEqual([normal, lead].map((sessionId) => ({ sessionId, ended: "deleted" })));
+
+    const parent = await create();
+    const side = await create();
+    await service.dispose({ sessionId: side });
+    writePersistedChatState(side, { ...(readPersistedChatState(side) ?? {}), sideChatParentSessionId: parent });
+    ended.length = 0;
+    await service.endSideChat({ sessionId: side });
+    expect(ended).toEqual([{ sessionId: side, ended: "deleted" }]);
+
+    // A lane: its open and archived chats and its CLIs, read before their rows go.
+    const archived = await create();
+    await service.archiveSession({ sessionId: archived });
+    const movedInLane = await create();
+    moveAway(movedInLane, "sending");
+    sessionService.create({
+      sessionId: "cli-in-lane",
+      laneId: "lane-1",
+      ptyId: null,
+      tracked: true,
+      title: "Claude Code",
+      startedAt: new Date().toISOString(),
+      transcriptPath: "",
+      toolType: "claude",
+    });
+    ended.length = 0;
+    const release = service.prepareCloudRunnerRelease("lane-1", "deleted");
+    expect(ended).toEqual([]);
+    release();
+    const releasedIds = ended.map((event) => event.sessionId);
+    expect(releasedIds).toEqual(expect.arrayContaining([parent, archived, "cli-in-lane"]));
+    expect(releasedIds).not.toContain(movedInLane);
+    await service.disposeAll();
+  });
+});
+
 describe("once-per-thread sections across a brain restart", () => {
   async function createCtoServices() {
     const adeDir = path.join(tmpRoot, ".ade");
@@ -309,6 +376,45 @@ describe("once-per-thread sections across a brain restart", () => {
 
     fourth.service.forceDisposeAll();
     db.close();
+  });
+
+  // Settings saved the same model without its key. The switch stops the provider, so it must not run in a reconnect.
+  it("drops a scout's saved key only after its chat has reconnected", async () => {
+    const launch = vi.spyOn(harnessLaunch, "resolveLaunchBrain").mockReturnValue({
+      status: "ready", provider: "codex", presetId: null, model: "gpt-5.4", passthroughModelId: true, env: {},
+    });
+    try {
+      const { db, ctoStateService, ctoMemoryService } = await createCtoServices();
+      ctoStateService.updateIdentity({ modelPreferences: { provider: "codex", model: "gpt-5.4", modelId: "openai/gpt-5.4" } });
+      const first = createService({ ctoStateService, ctoMemoryService });
+      const { id: sessionId } = await first.service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+      await ctoTurn(first.service, sessionId, "What is on fire?");
+      await restart(first.service);
+      const saved = readPersistedChatState(sessionId);
+      writePersistedChatState(sessionId, {
+        ...saved,
+        credentialId: "key-1",
+        continuityRecovery: { state: "required", reason: "unknown", provider: "codex", originalThreadId: saved.threadId!, at: new Date().toISOString() },
+      });
+
+      const { service } = createService({ ctoStateService, ctoMemoryService });
+      const reconcile = async () => {
+        await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" });
+        return readPersistedChatState(sessionId).credentialId;
+      };
+      mockState.delayedCodexMethods.add("thread/resume");
+      const reconnect = service.recoverContinuity({ sessionId, mode: "retry_original" });
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      expect(await reconcile()).toBe("key-1");
+      mockState.delayedCodexMethods.clear();
+      mockState.pendingCodexResponses.splice(0).forEach((answer) => answer());
+      expect(await reconnect).toMatchObject({ ok: true });
+      expect(await reconcile()).toBeUndefined();
+      service.forceDisposeAll();
+      db.close();
+    } finally {
+      launch.mockRestore();
+    }
   });
 
   it("hydrates a state file from before the markers as nothing staged", async () => {

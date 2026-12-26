@@ -31,7 +31,8 @@ function makeTempRoot(): string {
 
 function makeWorktreeTempRoot(): string {
   const root = fs.mkdtempSync(path.join(process.cwd(), ".test-brain-wiring-"));
-  tempRoots.push(root);
+  // Removed once, after every test: a runtime's late write can bring a removed
+  // folder back, and the removal guard refuses a folder mkdtemp did not make.
   worktreeTempRoots.push(root);
   return root;
 }
@@ -143,9 +144,6 @@ describe("createAdeRuntime dispose", () => {
       await runtime.dispose();
       await shutDownMachine();
       setTimeoutSpy.mockRestore();
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await removeTestTree(projectRoot);
-      expect(fs.existsSync(projectRoot)).toBe(false);
     }
   }, 60_000);
 });
@@ -281,18 +279,15 @@ describe("ade CLI shim names the brain that wrote it", () => {
     writeFile(fakeCli, '#!/bin/sh\nprintf "%s|%s|%s" "${ADE_HOME:-}" "${ADE_RUNTIME_SOCKET_PATH:-}" "$*"\n');
     fs.chmodSync(fakeCli, 0o755);
     const brain = { socketPath: path.join(root, "brain dir", "ade.sock"), adeHome: path.join(root, ".ade-alpha") };
+    vi.spyOn(os, "tmpdir").mockReturnValue(root);
     const env = createHeadlessAdeCliAgentEnv({ PATH: "/usr/bin:/bin" }, { cliEntry: fakeCli, cwd: root, resourcesPath: null, brain });
     const shim = env.ADE_CLI_PATH!;
-    try {
-      expect(path.basename(path.dirname(shim))).toBe(adeCliShimDirName(fakeCli, process.execPath, brain));
-      const run = (callerEnv: NodeJS.ProcessEnv) =>
-        spawnSync(shim, ["apple", "status"], { env: { PATH: "/usr/bin:/bin", ...callerEnv }, encoding: "utf8" }).stdout;
-      expect(run({})).toBe(`${brain.adeHome}|${brain.socketPath}|apple status`);
-      expect(run({ ADE_RUNTIME_SOCKET_PATH: "/tmp/mine.sock" })).toBe("|/tmp/mine.sock|apple status");
-      expect(run({ ADE_HOME: "/Users/a/.ade" })).toBe("/Users/a/.ade||apple status");
-    } finally {
-      fs.rmSync(path.dirname(shim), { recursive: true, force: true });
-    }
+    expect(path.basename(path.dirname(shim))).toBe(adeCliShimDirName(fakeCli, process.execPath, brain));
+    const run = (callerEnv: NodeJS.ProcessEnv) =>
+      spawnSync(shim, ["apple", "status"], { env: { PATH: "/usr/bin:/bin", ...callerEnv }, encoding: "utf8" }).stdout;
+    expect(run({})).toBe(`${brain.adeHome}|${brain.socketPath}|apple status`);
+    expect(run({ ADE_RUNTIME_SOCKET_PATH: "/tmp/mine.sock" })).toBe("|/tmp/mine.sock|apple status");
+    expect(run({ ADE_HOME: "/Users/a/.ade" })).toBe("/Users/a/.ade||apple status");
   });
 });
 

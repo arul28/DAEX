@@ -289,7 +289,17 @@ struct WorkDrawerGitTabView: View {
         stateSnapshot: nil
       )
     }
-    return (all.first(where: { $0.lane.id == laneId }), all)
+    return (all.first(where: { $0.lane.id == laneId }) ?? otherCheckoutSnapshot, all)
+  }
+
+  /// A lane of another checkout that `lanes` does not list: a chat opened from
+  /// the Hub shows with the open project's lanes.
+  private var otherCheckoutSnapshot: LaneListSnapshot? {
+    guard let lane = workParseRemoteLaneId(laneId), let repo = SyncService.shared?.remoteLaneRepo(laneId: laneId),
+          var snapshot = laneRemoteRosterSnapshots(repo)
+            .first(where: { workParseRemoteLaneId($0.lane.id)?.laneId == lane.laneId }) else { return nil }
+    snapshot.lane.id = laneId
+    return snapshot
   }
 
   var body: some View {
@@ -299,7 +309,6 @@ struct WorkDrawerGitTabView: View {
         laneId: laneId,
         initialSnapshot: snapshot,
         allLaneSnapshots: resolved.all,
-        initialSection: .git,
         showsBackButton: false,
         embedded: true,
         machineName: machineName.isEmpty ? nil : machineName,
@@ -762,7 +771,7 @@ struct WorkToolsPickerGridView: View {
       case .macDesktop(_, let remote, _):
         return externalHost(remote)
       case .appControl:
-        return nil
+        return externalHost(stream.chip?.remote?.machineName)
       }
     }
     switch tab {

@@ -95,7 +95,8 @@ describe("createPushPublisherService flush", () => {
       clearMachineRevoked: () => {
         machineRevokedAt = null;
       },
-      listDevices: () => devices,
+      // The real store returns a new list each time, and stamps every write.
+      listDevices: () => [...devices],
       getDevice: (deviceId: string) => devices.find((entry) => entry.deviceId === deviceId) ?? null,
       upsertDevice: (registration: PushDeviceRegistration) => {
         const existingIndex = devices.findIndex((entry) => entry.deviceId === registration.deviceId);
@@ -109,7 +110,7 @@ describe("createPushPublisherService flush", () => {
             ? null
             : registration.pushToStartToken ?? existing?.pushToStartToken ?? null,
           prefs: registration.prefs ?? existing?.prefs ?? device.prefs,
-          updatedAt: "",
+          updatedAt: new Date().toISOString(),
         } as typeof device;
         if (existingIndex >= 0) devices[existingIndex] = updated;
         else devices.push(updated);
@@ -452,6 +453,31 @@ describe("createPushPublisherService flush", () => {
     await vi.advanceTimersByTimeAsync(30_000);
     expect(publish).toHaveBeenCalledTimes(2);
 
+    publisher.dispose();
+  });
+
+  it("stops naming a phone that left through the relay, and keeps one that registered again meanwhile", async () => {
+    const back = { ...device, deviceId: "dev-2", apnsToken: "c".repeat(64) };
+    const { publisher, publish, emit, store } = makeHarness([{ ...device }, back]);
+    publish.mockImplementation(async (payload) => {
+      // dev-2 pairs again while this publish is on its way.
+      store.upsertDevice(back);
+      return {
+        ok: true,
+        delivered: 0,
+        suppressed: 2,
+        failed: 0,
+        outcomes: (payload.notifications ?? []).map((item: { deviceIds?: string[] }) => ({
+          deviceId: item.deviceIds?.[0], kind: "alert", delivered: false, suppressed: true, skipped: "not_registered",
+        })),
+      };
+    });
+
+    await publisher.start();
+    emit(approval);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(store.listDevices().map((entry) => entry.deviceId)).toEqual(["dev-2"]);
     publisher.dispose();
   });
 
@@ -859,6 +885,47 @@ describe("createPushPublisherService flush", () => {
     expect(items.map((item) => item.destination)).toContainEqual(
       expect.objectContaining({ sessionId: "s-1" }),
     );
+    publisher.dispose();
+  });
+
+  it("never publishes a failed turn as completed when its chat is at rest before it says so", async () => {
+    const { publisher, publishAttention, emit, agentChatService } = makeHarness(device, undefined, {
+      activityProtocol: 2,
+    });
+    const work = { turnActive: true, helpersWorking: false };
+    Object.assign(agentChatService, { getLiveWork: () => ({ ...work }) });
+    const publishedPhases = () => publishAttention.mock.calls
+      .flatMap(([payload]) => payload.items as Array<{ phase: string }>)
+      .map((item) => item.phase);
+
+    await publisher.start();
+    emit({ sessionId: "s-1", timestamp: "", event: { type: "text", text: "working", turnId: "t-1" } });
+    // Silent for longer than any grace counted from the turn's last event.
+    await vi.advanceTimersByTimeAsync(60_000);
+    work.turnActive = false;
+    // Both ways the chat is asked: a reader, and the flushes in between.
+    expect((await publisher.getMachineAttentionSnapshot()).items.map((item) => item.phase)).toEqual(["running"]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    emit({ sessionId: "s-1", timestamp: "", event: { type: "done", status: "failed", turnId: "t-1" } });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(publishedPhases()).toContain("running");
+    expect(publishedPhases()).not.toContain("completed");
+    expect(publishedPhases().at(-1)).toBe("failed");
+
+    // A turn whose end never comes is still over once the chat rests.
+    work.turnActive = true;
+    emit({ sessionId: "s-1", timestamp: "", event: { type: "status", turnStatus: "started", turnId: "t-2" } });
+    emit({ sessionId: "s-1", timestamp: "", event: { type: "text", text: "again", turnId: "t-2" } });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(publishedPhases().at(-1)).toBe("running");
+    // One long tool can say nothing for hours, and the turn still runs.
+    await vi.advanceTimersByTimeAsync(3 * 60 * 60_000);
+    const [silent] = (await publisher.getMachineAttentionSnapshot()).items;
+    expect(silent).toMatchObject({ phase: "running" });
+    expect(Date.parse(silent!.expiresAt!)).toBeGreaterThan(Date.now());
+    work.turnActive = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(publishedPhases().at(-1)).toBe("completed");
     publisher.dispose();
   });
 });

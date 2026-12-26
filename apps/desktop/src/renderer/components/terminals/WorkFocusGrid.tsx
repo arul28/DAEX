@@ -122,6 +122,27 @@ export function focusEvenPages<T>(items: readonly T[], capacity: number): T[][] 
   return pages;
 }
 
+/** Keep the active page's shape. Only the other pages need rebalancing. */
+export function focusPagesAroundTile(
+  order: readonly string[],
+  capacity: number,
+  tile: { id: string; page: number; index: number; size: number },
+): string[][] {
+  const rest = order.filter((id) => id !== tile.id);
+  const size = Math.min(tile.size, order.length);
+  // Reserve the other slots on this page, then distribute the rest as usual.
+  const remaining = order.length - size;
+  const otherPages = Math.ceil(remaining / capacity);
+  const page = Math.min(tile.page, otherPages);
+  const offset = otherPages === 0 ? 0
+    : page * Math.floor(remaining / otherPages) + Math.min(page, remaining % otherPages);
+  const here = rest.splice(offset, size - 1);
+  here.splice(Math.min(tile.index, here.length), 0, tile.id);
+  const pages = focusEvenPages(rest, capacity);
+  pages.splice(page, 0, here);
+  return pages;
+}
+
 /**
  * Tiles per row for a page of `count` chats. Side by side first, because a
  * chat reads better tall than wide: as few rows as the width allows, then the

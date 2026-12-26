@@ -22,6 +22,15 @@ public actor SimHelperRuntime {
         let captured = ContinuousClock.now
     }
     private var trees: [String: CachedTree] = [:]
+    private var lastScreenHash: [String: Int] = [:]
+    private var lastScreenChangeAt: [String: ContinuousClock.Instant] = [:]
+
+    private func noteScreenHash(udid: String, hash: Int) {
+        if let prev = lastScreenHash[udid], prev != hash {
+            lastScreenChangeAt[udid] = ContinuousClock.now
+        }
+        lastScreenHash[udid] = hash
+    }
     private struct CachedDisplayContext {
         let isFoldable: Bool
         let displays: [DevicePosture.Display]
@@ -32,6 +41,9 @@ public actor SimHelperRuntime {
     private static let displayContextHeadlessTTL: Duration = .milliseconds(150)
     private static let treeCacheTTL: Duration = .milliseconds(1500)
     private let postureWatchers = DevicePostureWatchers()
+    private nonisolated let live = LiveInput()
+    /// The panels as last read, per device.
+    private var newestPanels: [String: (displays: [DevicePosture.Display], readAt: ContinuousClock.Instant)] = [:]
     private let emit: @Sendable (SimHelperEvent) -> Void
     /// How a new session learns its device's geometry. Injected so a test can
     /// build sessions without CoreSimulator; production always asks it.
@@ -74,6 +86,65 @@ public actor SimHelperRuntime {
         }
     }
 
+    // MARK: - Live input
+
+    /// Hand a live hinge or finger to its device. Called on the control
+    /// channel's thread: it returns at once and keeps the order of its calls.
+    public nonisolated func submitLive(_ command: SimHelperCommand) {
+        switch command {
+        case let .hingeLive(id, udid, angle, orientationValue, pose):
+            servo(for: udid).submit(angle: angle, orientationValue: orientationValue, pose: pose)
+            if !id.isEmpty { emit(.ok(id: id, payload: [:])) }
+        case let .touchLive(id, udid, batch):
+            player(for: udid).submit(batch)
+            if !id.isEmpty { emit(.ok(id: id, payload: [:])) }
+        default:
+            break
+        }
+    }
+
+    private nonisolated func servo(for udid: String) -> HingeServo {
+        live.servo(for: udid) {
+            HingeServo(driver: CoreDeviceHingeDriver(udid: udid)) { [weak self] state in
+                await self?.hingeMoved(udid: udid, state: state)
+            }
+        }
+    }
+
+    private nonisolated func player(for udid: String) -> LiveTouchPlayer {
+        live.player(for: udid) {
+            LiveTouchPlayer { [weak self] screenID in
+                guard let self else { return nil }
+                if let fast = self.live.session(for: udid)?.fastLiveTouchTarget(screenID: screenID) {
+                    Task { await self.clearCachedTree(udid: udid) }
+                    return fast
+                }
+                return await self.liveTouchTarget(udid: udid, screenID: screenID)
+            }
+        }
+    }
+
+    private func clearCachedTree(udid: String) {
+        trees[udid] = nil
+    }
+
+    /// The servo saw the panels change while it moved the hinge.
+    private func hingeMoved(udid: String, state: DevicePosture.State) async {
+        await postureChanged(udid: udid, state: state)
+        // Beside the servo, whose next panel read waits for this to return.
+        Task { await watchPostureIfStreaming(udid: udid) }
+    }
+
+    private func liveTouchTarget(udid: String, screenID: UInt32?) async -> LiveTouchTarget? {
+        trees[udid] = nil
+        do {
+            return try await session(for: udid).liveTouchTarget(screenID: screenID)
+        } catch {
+            fputs("[hid] Live touch has no target: \(message(for: error))\n", stderr)
+            return nil
+        }
+    }
+
     /// Follow a foldable's pose: the session's capture and input track the
     /// active panel, and ADE hears every change (with the panel's new size when
     /// it changed) as `posture-changed`. A no-op for a device with no hinge.
@@ -83,6 +154,7 @@ public actor SimHelperRuntime {
             guard let self else { return }
             Task { await self.postureChanged(udid: udid, state: state) }
         }
+        if started { await session?.followPosture() }
         // Always apply the current pose, also when the watcher already ran: a
         // capture that restarted (the last viewer left and one came back) has
         // a fresh engine that knows nothing about the active panel.
@@ -102,6 +174,23 @@ public actor SimHelperRuntime {
     }
 
     private func postureChanged(udid: String, state: DevicePosture.State) async {
+        // The watcher and the servo both read the panels. A slow read that began
+        // before the fold must not put the old panel back; its angle still counts.
+        var state = state
+        let effectivePanelReadAt: ContinuousClock.Instant
+        if let newest = newestPanels[udid], state.readAt < newest.readAt {
+            state.displays = newest.displays
+            effectivePanelReadAt = newest.readAt
+        } else {
+            newestPanels[udid] = (state.displays, state.readAt)
+            effectivePanelReadAt = state.readAt
+        }
+        let isSuperseded: () -> Bool = {
+            guard let newest = self.newestPanels[udid] else { return true }
+            return newest.readAt > effectivePanelReadAt
+        }
+        await live.existingServo(for: udid)?.note(state)
+        guard !isSuperseded() else { return }
         displayContexts[udid] = CachedDisplayContext(
             isFoldable: state.supported,
             displays: state.displays,
@@ -110,11 +199,16 @@ public actor SimHelperRuntime {
         trees[udid] = nil
         var payload = state.payload
         if let session = sessions[udid] {
+            await session.updateDisplayPosture(displays: state.displays, readAt: effectivePanelReadAt)
+            guard !isSuperseded(), sessions[udid] === session else { return }
             _ = await session.applyActiveScreen(state.activeScreenID)
+            guard !isSuperseded(), sessions[udid] === session else { return }
             // After the panel, the turn: a recording follows both, and a
             // device turned without folding changes only the second.
             await session.refreshRecordingScreenTurns()
+            guard !isSuperseded(), sessions[udid] === session else { return }
             let metrics = await session.metrics
+            guard !isSuperseded(), sessions[udid] === session else { return }
             payload["pointWidth"] = metrics.pointWidth
             payload["pointHeight"] = metrics.pointHeight
             payload["pixelWidth"] = metrics.pixelWidth
@@ -124,6 +218,7 @@ public actor SimHelperRuntime {
     }
 
     public func shutdown() async {
+        await live.removeAll()
         await postureWatchers.stopAll()
         let all = Array(sessions.values)
         sessions.removeAll()
@@ -147,6 +242,9 @@ public actor SimHelperRuntime {
         // CoreDevice's capability handles (the Duo's digitizer and keyboard
         // services) belong to one boot too; the next session must look them up
         // again rather than reuse a dead boot's.
+        // The live finger first: it is lifted through those handles.
+        await live.remove(udid: udid)
+        newestPanels[udid] = nil
         await CoreDeviceBridge.shared.resetForNewCapture(udid: udid)
         // A new boot numbers its windows anew.
         WindowPlacement.forget(udid: udid)
@@ -201,8 +299,9 @@ public actor SimHelperRuntime {
         guard let metrics = metricsLookup(udid) else {
             throw RuntimeError.unknownDevice(udid)
         }
-        let session = DeviceSession(udid: udid, metrics: metrics)
+        let session = DeviceSession(udid: udid, metrics: metrics, livePlayer: player(for: udid))
         sessions[udid] = session
+        live.registerSession(session, for: udid)
         return session
     }
 
@@ -213,10 +312,17 @@ public actor SimHelperRuntime {
             case .listDevices:
                 emit(.ok(id: id, payload: ["devices": SimDeviceLookup.list().map(\.payload)]))
 
-            case let .captureStart(_, udid, fps, scale, bitrateKbps):
+            case let .captureStart(_, udid, fps, scale, bitrateKbps, profile, codec, maxLongEdge):
                 displayContexts[udid] = nil
                 let session = try session(for: udid)
-                let started = try await session.startCapture(fps: fps, scale: scale, bitrateKbps: bitrateKbps)
+                let started = try await session.startCapture(
+                    fps: fps,
+                    scale: scale,
+                    bitrateKbps: bitrateKbps,
+                    profile: profile,
+                    codec: codec,
+                    maxLongEdge: maxLongEdge
+                )
                 // A foldable streams its active panel, so pick it before the
                 // first metrics go out and keep following it after.
                 if await session.isFoldable() { _ = await watchPosture(udid: udid) }
@@ -233,16 +339,23 @@ public actor SimHelperRuntime {
                     scale: metrics.scale
                 ))
 
-            case let .captureStop(_, udid):
+            case let .captureStop(_, udid, profile):
                 trees[udid] = nil
                 var stopped = true
                 if let session = sessions[udid] {
-                    stopped = await session.stopCaptureUnlessRecording()
+                    stopped = await session.stopCaptureUnlessRecording(profile: profile)
                 }
                 emit(.ok(id: id, payload: ["stopped": stopped]))
                 if stopped {
                     emit(.captureStopped(udid: udid, reason: "requested"))
                 }
+
+            case let .forceKeyframe(_, udid, profile):
+                var applied = false
+                if let session = sessions[udid] {
+                    applied = await session.forceKeyframe(profile: profile)
+                }
+                emit(.ok(id: id, payload: ["applied": applied]))
 
             case let .touch(_, udid, phase, point):
                 if phase == .end { trees[udid] = nil }
@@ -309,12 +422,13 @@ public actor SimHelperRuntime {
                 try await session(for: udid).key(phase: phase, usage: usage)
                 emit(.ok(id: id, payload: [:]))
 
-            case let .type(_, udid, text, paceMs):
+            case let .type(_, udid, text, paceMs, clear):
                 trees[udid] = nil
-                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs)
+                let unsupported = try await session(for: udid).type(text: text, paceMs: paceMs, clear: clear)
                 emit(.ok(id: id, payload: [
                     "typed": text.count - unsupported.count,
                     "unsupported": unsupported.map(String.init),
+                    "cleared": clear,
                 ]))
 
             case let .scroll(_, udid, deltaX, deltaY, anchor, space, checkEffect):
@@ -322,6 +436,7 @@ public actor SimHelperRuntime {
                 let session = try session(for: udid)
                 let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
                 try await session.scroll(deltaX: deltaX, deltaY: deltaY, anchor: anchor, space: space)
+                lastScreenChangeAt[udid] = ContinuousClock.now
                 var payload: [String: Any] = ["scrolled": true]
                 if let before = beforeStamp?.hash {
                     let effect = await pollEffect(
@@ -343,7 +458,7 @@ public actor SimHelperRuntime {
                 let applied: Bool
                 // The session caches the answer, a "no" included.
                 if try await session(for: udid).isFoldable() {
-                    applied = await DevicePosture.setOrientation(udid: udid, value: value)
+                    applied = await servo(for: udid).turn(orientationValue: value)
                     if applied { await watchPostureIfStreaming(udid: udid) }
                 } else {
                     applied = try await session(for: udid).orientation(value)
@@ -353,13 +468,25 @@ public actor SimHelperRuntime {
                 // state ADE should show, not an error it should retry.
                 emit(.ok(id: id, payload: ["applied": applied]))
 
-            case let .posture(_, udid, pose, angle):
+            case let .posture(_, udid, pose, angle, orientationValue):
                 trees[udid] = nil
                 displayContexts[udid] = nil
-                let applied = await DevicePosture.apply(udid: udid, pose: pose, angle: angle)
+                let result = await servo(for: udid).apply(
+                    pose: pose,
+                    angle: angle,
+                    orientationValue: orientationValue
+                )
                 // Reported, not thrown: "this device has no hinge" is a state.
-                emit(.ok(id: id, payload: ["applied": applied]))
-                if applied { await watchPostureIfStreaming(udid: udid) }
+                emit(.ok(id: id, payload: [
+                    "applied": result.applied,
+                    "orientationApplied": result.orientationApplied,
+                ]))
+                if result.applied { await watchPostureIfStreaming(udid: udid) }
+
+            case .hingeLive, .touchLive:
+                // From a caller without the fast path; the helper's own reader
+                // submits these before a command reaches here.
+                submitLive(command)
 
             case let .postureGet(_, udid):
                 let state = await DevicePosture.read(udid: udid)
@@ -395,11 +522,11 @@ public actor SimHelperRuntime {
                 }
                 emit(.ok(id: id, payload: payload))
 
-            case let .tap(_, udid, point, checkEffect):
-                try await performTap(id: id, udid: udid, point: point, checkEffect: checkEffect)
+            case let .tap(_, udid, point, checkEffect, count):
+                try await performTap(id: id, udid: udid, point: point, checkEffect: checkEffect, count: count)
 
             case let .checkedTap(_, udid, point):
-                try await performTap(id: id, udid: udid, point: point, checkEffect: true)
+                try await performTap(id: id, udid: udid, point: point, checkEffect: true, count: 1)
 
             case let .settle(_, udid, quietMs, timeoutMs, waitForChange):
                 let session = try session(for: udid)
@@ -493,7 +620,7 @@ public actor SimHelperRuntime {
                 }
                 trees[udid] = nil
                 let metrics = await displayMetrics(udid)
-                let displaySize = metrics.map { CGSize(width: $0.pointWidth, height: $0.pointHeight) }
+                let displaySize = Self.displayPointSize(metrics: metrics, stamp: ctx.isFoldable ? stamp : nil, orientation: display.orientation)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let description = try await offMainThread {
                     SimFrameworks.load()
@@ -516,35 +643,17 @@ public actor SimHelperRuntime {
                     "unplaced": description.unplaced,
                 ]
                 if let stamp {
+                    noteScreenHash(udid: udid, hash: stamp.hash)
                     payload["frameSeq"] = stamp.frameSeq
                     payload["frameHash"] = String(stamp.hash)
                 }
                 // Populate screen geometry for BOTH rigid and foldable devices so
                 // `apple snapshot` never triggers a fallback `simctl io screenshot`
                 // just to learn screen dimensions.
-                let resolvedScreen: (width: Double, height: Double, scale: Double)?
-                if let size = screenTurn?.screen, let metrics, metrics.scale > 0 {
-                    resolvedScreen = (Double(size.width), Double(size.height), metrics.scale)
-                } else if let metrics, metrics.scale > 0 {
-                    if let stamp, stamp.width > 0, stamp.height > 0 {
-                        let rawW = Double(stamp.width) / metrics.scale
-                        let rawH = Double(stamp.height) / metrics.scale
-                        let turns = Self.rotationTurns(orientation: display.orientation, width: stamp.width, height: stamp.height)
-                        let w = turns % 2 == 1 ? rawH : rawW
-                        let h = turns % 2 == 1 ? rawW : rawH
-                        resolvedScreen = (w, h, metrics.scale)
-                    } else if metrics.pointWidth > 0, metrics.pointHeight > 0 {
-                        resolvedScreen = (metrics.pointWidth, metrics.pointHeight, metrics.scale)
-                    } else {
-                        resolvedScreen = nil
-                    }
-                } else {
-                    resolvedScreen = nil
-                }
-                if let screen = resolvedScreen {
-                    payload["pointWidth"] = screen.width
-                    payload["pointHeight"] = screen.height
-                    payload["scale"] = screen.scale
+                if let screen = screenTurn?.screen ?? displaySize, let metrics, metrics.scale > 0 {
+                    payload["pointWidth"] = Double(screen.width)
+                    payload["pointHeight"] = Double(screen.height)
+                    payload["scale"] = metrics.scale
                     // A walk across a transition belongs to neither frame.
                     if let stamp, description.populated, description.truncatedBy.isEmpty,
                        !description.unplaced,
@@ -566,7 +675,7 @@ public actor SimHelperRuntime {
             case let .axHit(_, udid, x, y):
                 let ctx = await displayContext(udid: udid)
                 let display = Self.accessibilityDisplay(from: ctx)
-                let displaySize = await displayPointSize(udid)
+                let displaySize = await displayPointSize(udid, context: ctx)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let json = try await offMainThread {
                     SimFrameworks.load()
@@ -590,13 +699,14 @@ public actor SimHelperRuntime {
             case let .axFocused(_, udid):
                 let ctx = await displayContext(udid: udid)
                 let display = Self.accessibilityDisplay(from: ctx)
-                let displaySize = await displayPointSize(udid)
+                let displaySize = await displayPointSize(udid, context: ctx)
                 let screenTurn = Self.rigidScreenTurn(from: ctx, displaySize: displaySize)
                 let focus = try await offMainThread {
                     SimFrameworks.load()
                     return try AccessibilityBridge.shared.focusedElement(
                         udid: udid,
                         displayId: display.id,
+                        displayOrientation: display.orientation,
                         displaySize: displaySize,
                         screenTurn: screenTurn
                     )
@@ -607,9 +717,10 @@ public actor SimHelperRuntime {
                 ]))
 
             case let .axFrontmost(_, udid):
+                let display = Self.accessibilityDisplay(from: await displayContext(udid: udid))
                 let info = try await offMainThread {
                     SimFrameworks.load()
-                    return try AccessibilityBridge.shared.frontmostApp(udid: udid)
+                    return try AccessibilityBridge.shared.frontmostApp(udid: udid, displayId: display.id)
                 }
                 emit(.ok(id: id, payload: ["app": info]))
 
@@ -749,14 +860,24 @@ public actor SimHelperRuntime {
     /// changes), read once per device.
     private var knownMetrics: [String: DeviceMetrics] = [:]
 
-    /// The device's screen in points: how the accessibility reads tell a
-    /// window from a full-screen app. A running session's metrics follow a
-    /// foldable's live panel; with none, the device type's, without making a
-    /// session just to ask. Nil when neither is known, and then no window
-    /// placement runs.
-    private func displayPointSize(_ udid: String) async -> CGSize? {
-        guard let metrics = await displayMetrics(udid) else { return nil }
+    /// Device-type metrics can still describe the cover panel after unfolding.
+    /// Use the same live, oriented point size for placement and the snapshot.
+    private static func displayPointSize(metrics: DeviceMetrics?, stamp: FrameCapture.FrameStamp?, orientation: String?) -> CGSize? {
+        guard let metrics else { return nil }
+        if let stamp, stamp.width > 0, stamp.height > 0, metrics.scale > 0 {
+            let w = Double(stamp.width) / metrics.scale
+            let h = Double(stamp.height) / metrics.scale
+            let turns = rotationTurns(orientation: orientation, width: stamp.width, height: stamp.height)
+            return turns % 2 == 1 ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+        }
+        guard metrics.pointWidth > 0, metrics.pointHeight > 0 else { return nil }
         return CGSize(width: metrics.pointWidth, height: metrics.pointHeight)
+    }
+
+    private func displayPointSize(_ udid: String, context: CachedDisplayContext) async -> CGSize? {
+        let display = Self.accessibilityDisplay(from: context)
+        let stamp = context.isFoldable ? await sessions[udid]?.currentFrameStamp(preferredScreenID: display.id) : nil
+        return Self.displayPointSize(metrics: await displayMetrics(udid), stamp: stamp, orientation: display.orientation)
     }
 
     private func displayMetrics(_ udid: String) async -> DeviceMetrics? {
@@ -802,32 +923,83 @@ public actor SimHelperRuntime {
         return needStamp ? stamp : nil
     }
 
-    private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool) async throws {
+    private func preferredDisplayScreenID(udid: String) async -> UInt32? {
+        let ctx = await displayContext(udid: udid)
+        guard ctx.isFoldable else { return nil }
+        let live = ctx.displays.first(where: \.active)
+            ?? ctx.displays.first(where: { $0.screenID == 1 })
+            ?? ctx.displays.first
+        return live?.screenID
+    }
+
+    private func performTap(id: String, udid: String, point: DevicePoint, checkEffect: Bool, count: Int = 1) async throws {
         trees[udid] = nil
         let session = try session(for: udid)
-        let beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
-        try await session.touch(phase: .begin, point: point)
-        try await session.touch(phase: .end, point: point)
+        let preferredScreenID = await preferredDisplayScreenID(udid: udid)
+        var beforeStamp = await prepareInputSession(session, udid: udid, needStamp: checkEffect)
+        let tapCount = max(1, min(3, count))
+        // Failure class #2 (e2e #1682 / agent-device #4388): if the screen
+        // changed within the last 500ms (e.g. a UIKit modal/sheet fade-in or
+        // scroll deceleration is still running while touches are suppressed),
+        // wait briefly for two consecutive matching frames (max 450ms) before
+        // dispatching the tap. Cost on an idle screen is 0ms.
+        if checkEffect, tapCount == 1, let initial = beforeStamp {
+            noteScreenHash(udid: udid, hash: initial.hash)
+            if let changedAt = lastScreenChangeAt[udid], ContinuousClock.now - changedAt < .milliseconds(500) {
+                var lastHash = initial.hash
+                var stableCount = 0
+                let deadline = ContinuousClock.now + .milliseconds(450)
+                while ContinuousClock.now < deadline {
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard let next = await session.currentFrameStamp(preferredScreenID: preferredScreenID) else { break }
+                    if next.hash == lastHash {
+                        stableCount += 1
+                        beforeStamp = next
+                        if stableCount >= 2 { break }
+                    } else {
+                        lastHash = next.hash
+                        stableCount = 0
+                        beforeStamp = next
+                        lastScreenChangeAt[udid] = ContinuousClock.now
+                    }
+                }
+            }
+        }
+        for index in 0..<tapCount {
+            try await session.touch(phase: .begin, point: point)
+            // Brief touch-hold (~30ms) so iOS 26/27 controls (especially UISwitch
+            // and React Native Pressables) never drop a 0ms same-frame down+up tap.
+            try? await Task.sleep(for: .milliseconds(30))
+            try await session.touch(phase: .end, point: point)
+            if index + 1 < tapCount {
+                try? await Task.sleep(for: .milliseconds(70))
+            }
+        }
         // Adaptive early-exit settle: exits as soon as 2 consecutive
         // post-change frames stabilize (~50–100 ms for snappy taps) or
         // 3 distinct post-change frames confirm an active push animation,
-        // while still allowing up to 400 ms for delayed transitions.
-        var payload: [String: Any] = ["tapped": true]
+        // while still allowing up to 800 ms for an app that answers late.
+        var payload: [String: Any] = ["tapped": true, "tapsPerformed": tapCount]
         if let before = beforeStamp?.hash {
             let effect = await pollEffect(
                 session: session,
                 before: before,
-                budgetMs: InputEffectPoller.defaultBudgetMs,
+                budgetMs: InputEffectPoller.defaultTapBudgetMs,
                 settleMs: 0,
                 adaptiveSettleMs: InputEffectPoller.defaultTapMinSettleMs,
-                allowActiveTransitionExit: true
+                allowActiveTransitionExit: false,
+                preferredScreenID: preferredScreenID
             )
             payload["changed"] = effect.changed
             payload["elapsedMs"] = effect.elapsedMs
-            if let finalHash = effect.finalHash { payload["hash"] = String(finalHash) }
+            if let finalHash = effect.finalHash {
+                payload["hash"] = String(finalHash)
+                noteScreenHash(udid: udid, hash: finalHash)
+            }
         }
-        if let stamp = await session.currentFrameStamp() {
+        if let stamp = await session.currentFrameStamp(preferredScreenID: preferredScreenID) {
             payload["frameSeq"] = stamp.frameSeq
+            noteScreenHash(udid: udid, hash: stamp.hash)
         }
         emit(.ok(id: id, payload: payload))
     }

@@ -57,6 +57,10 @@ export const BRAND = Object.freeze({
   BOTS_NAME: `${NAME} Scouts`,
   /** The top-bar tab and the iPhone tab. */
   BOTS_TAB_LABEL: "Scouts",
+  /** People use their own AI plan on the issues of open source projects that joined. */
+  UPSTREAM_NAME: `${NAME} Upstream`,
+  /** The top-bar tab and the sidebar item. */
+  UPSTREAM_TAB_LABEL: "Upstream",
   /** One of them, in running text: "a scout". Capitalise at a sentence start. */
   BOT_NOUN: "scout",
   BOTS_NOUN: "scouts",

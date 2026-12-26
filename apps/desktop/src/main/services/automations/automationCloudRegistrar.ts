@@ -281,17 +281,6 @@ export function createAutomationCloudRegistrar(deps: AutomationCloudRegistrarDep
     },
 
     /**
-     * Every cloud-homed rule is sent again on the next pass, so the server
-     * reads the account's vault facts (agent limits, GitHub sign-in) again
-     * for rules that didn't change. The server writes nothing else when the
-     * rule is the same.
-     */
-    async resendAll(): Promise<void> {
-      sent.forEach((record, accountId) => sent.set(accountId, { ...record, key: "" }));
-      await this.reconcile();
-    },
-
-    /**
      * What the server says about a cloud-homed rule, from the last read. A
      * read older than a minute starts a new one in the background (only while
      * someone lists rules), and `onStateChanged` says when it brought news.

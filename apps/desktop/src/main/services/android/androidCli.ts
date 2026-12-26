@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { BootedDevice } from "./androidDeviceShell";
-import type { AndroidEnv } from "./androidSdk";
+import { isFile, type AndroidEnv } from "./androidSdk";
 import { parseAndroidCliLayout, type ParsedUiTree } from "./androidUiTree";
 
 /*
@@ -35,14 +35,6 @@ export function androidCliArgs(sdkRoot: string | null, args: readonly string[]):
   return ["--no-metrics", ...(sdkRoot ? [`--sdk=${sdkRoot}`] : []), ...args];
 }
 
-function isExecutableFile(target: string): boolean {
-  try {
-    return fs.statSync(target).isFile();
-  } catch {
-    return false;
-  }
-}
-
 function pathCandidates(env: AndroidEnv, platform: NodeJS.Platform): string[] {
   const raw = env.PATH ?? env.Path ?? "";
   const names = platform === "win32" ? ["android.exe"] : ["android"];
@@ -65,13 +57,8 @@ const VERSION_TTL_MS = 10 * 60_000;
 const VERSION_TIMEOUT_MS = 120_000;
 
 /** The binary's cache key (mtime + size), or null when it is not there. */
-function versionKey(binary: string): string | null {
-  try {
-    const stat = fs.statSync(binary);
-    return `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    return null;
-  }
+function versionKey(binary: string): Promise<string | null> {
+  return fs.promises.stat(binary).then((stat) => `${stat.mtimeMs}:${stat.size}`, () => null);
 }
 
 /** Runs `--version` once per binary and key; a second caller joins the run. */
@@ -103,7 +90,7 @@ function startVersionRead(binary: string, key: string): Promise<string | null> {
  * share one run.
  */
 export async function readAndroidCliVersion(binary: string): Promise<string | null> {
-  const key = versionKey(binary);
+  const key = await versionKey(binary);
   if (!key) return null;
   const cached = versionCache.get(binary);
   if (cached && cached.key === key && Date.now() - cached.at < VERSION_TTL_MS) return cached.value;
@@ -116,8 +103,8 @@ export async function readAndroidCliVersion(binary: string): Promise<string | nu
  * background, so a later read has it. For the status path, which must answer
  * in seconds.
  */
-function peekAndroidCliVersion(binary: string): string | null | undefined {
-  const key = versionKey(binary);
+async function peekAndroidCliVersion(binary: string): Promise<string | null | undefined> {
+  const key = await versionKey(binary);
   if (!key) return null;
   const cached = versionCache.get(binary);
   const known = cached && cached.key === key ? cached : null;
@@ -150,12 +137,12 @@ export async function locateAndroidCli(options: {
     wait ? readAndroidCliVersion(binary) : peekAndroidCliVersion(binary);
   if (options.sdkRoot) {
     const own = androidCliInstallPath(options.sdkRoot, platform);
-    if (isExecutableFile(own)) {
+    if (await isFile(own)) {
       return { path: own, source: "ade", version: options.forLayout ? null : (await versionOf(own)) ?? null };
     }
   }
   for (const candidate of pathCandidates(env, platform)) {
-    if (!isExecutableFile(candidate)) continue;
+    if (!await isFile(candidate)) continue;
     // The old SDK `tools/android` lives in `<sdk>/tools`; skip it without running it.
     if (path.basename(path.dirname(candidate)) === "tools") continue;
     const version = await versionOf(candidate);

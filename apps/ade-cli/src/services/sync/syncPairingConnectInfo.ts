@@ -4,6 +4,7 @@ import type {
   SyncPairingConnectInfo,
 } from "../../../../desktop/src/shared/types";
 import { DEFAULT_SYNC_HOST_PORT } from "./syncProtocol";
+import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
 
 function normalizeHost(host: string | null | undefined): string | null {
   if (!host) return null;
@@ -65,11 +66,14 @@ export function buildAddressCandidates(
         || tailscaleDnsNameFromDevice(device) === preferredSavedHost
         ? "tailscale"
         : "saved";
-  if (preferredSavedHostKind && preferredSavedHostKind !== "saved") {
+  const skipCloudLan = options.isLocalDevice && isAdeCloudComputer();
+  if (preferredSavedHostKind && preferredSavedHostKind !== "saved" && !(skipCloudLan && preferredSavedHostKind === "lan")) {
     append(device.lastHost, preferredSavedHostKind);
   }
-  for (const lanAddress of device.ipAddresses) {
-    append(lanAddress, "lan");
+  if (!skipCloudLan) {
+    for (const lanAddress of device.ipAddresses) {
+      append(lanAddress, "lan");
+    }
   }
   if (preferredSavedHostKind === "saved") {
     append(device.lastHost, "saved");

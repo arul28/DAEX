@@ -91,7 +91,7 @@ struct HubStateGlyph: View {
 }
 
 /// One clause of a header summary: a state and how many rows are in it.
-struct HubStateCount: Equatable, Identifiable {
+struct HubStateCount: Codable, Hashable, Identifiable {
   let column: ActivityBoardColumn
   let count: Int
 

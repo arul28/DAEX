@@ -3,6 +3,7 @@ import type { OpenProjectBinding } from "../../../shared/types/core";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isWebClientMode } from "../../lib/webClientMode";
 
 /**
  * Path actions that only this computer can do: open a file in Finder or in an
@@ -12,6 +13,15 @@ import { BRAND } from "../../../shared/brand";
  * with that computer's name, and no call goes out: a local path of the same
  * name must never open in its place.
  */
+
+/**
+ * Whether path actions (open externally, reveal) can run for this pin: never
+ * in the web client, and never for a file on another computer. Controls for
+ * them are hidden rather than shown to refuse.
+ */
+export function canRunPathActionsHere(pin: OpenProjectBinding): boolean {
+  return !isWebClientMode() && pin.kind !== "remote";
+}
 
 /** The refusal for a path on another computer, or null when the path is here. */
 export function pathElsewhereMessage(pin: OpenProjectBinding, what = "This file"): string | null {

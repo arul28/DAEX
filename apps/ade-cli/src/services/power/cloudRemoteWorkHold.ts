@@ -14,17 +14,16 @@
  */
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { CloudBusyReason, HoldCloudWork } from "./cloudKeepAwake";
 
 /** The hold's reason, as the busy list shows it (`cloudBusyHolds`). */
-export const REMOTE_WORK_HOLD_REASON = "remote_action";
+export const REMOTE_WORK_HOLD_REASON = "remote_action" satisfies CloudBusyReason;
 const REMOTE_WORK_HOLD_AFTER_MS = 10_000;
 const REMOTE_WORK_HOLD_TTL_MS = 30 * 60_000;
 
-export type CloudWorkHolder = <T>(reason: string, ttlMs: number, run: () => Promise<T>) => Promise<T>;
-
 export function createCloudRemoteWorkHold(deps: {
   /** Holds the computer awake while `run` runs (`holdCloudWork`); null on a computer with no keep-awake. */
-  hold: () => CloudWorkHolder | null;
+  hold: () => HoldCloudWork | null;
   holdAfterMs?: number;
 }) {
   const holdAfterMs = deps.holdAfterMs ?? REMOTE_WORK_HOLD_AFTER_MS;

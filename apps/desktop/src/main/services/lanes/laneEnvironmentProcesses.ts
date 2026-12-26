@@ -22,8 +22,10 @@ export function createLaneEnvironmentProcesses({
 
   // Setup commands still running, by working directory, so an aborted launch
   // can stop an `npm install` or setup script inside the lane it is deleting
-  // instead of letting it outlive the worktree.
-  const activeChildren = new Map<ChildProcess, string>();
+  // instead of letting it outlive the worktree. `stop` ends the wait for the
+  // output of a command whose shell has already exited: there is nothing left
+  // to signal then, and the teardown must not wait for it.
+  const activeChildren = new Map<ChildProcess, { cwd: string; stop: () => void }>();
 
   /**
    * Lanes whose cleanup is waiting behind an in-flight init.
@@ -70,19 +72,22 @@ export function createLaneEnvironmentProcesses({
       };
     },
 
-    /** Track a spawned setup command until it closes or errors. */
-    trackChild(child: ChildProcess, cwd: string): void {
+    /** Track a spawned setup command until it is done (`untrackChild`). `stop` runs after a teardown's kill. */
+    trackChild(child: ChildProcess, cwd: string, stop: () => void): void {
       if (disposed) {
         try {
           signalChildProcessTree(child, "SIGKILL");
         } catch {
           // Best-effort cleanup if a setup command races service dispose.
         }
+        stop();
         return;
       }
-      activeChildren.set(child, cwd);
-      child.once("close", () => activeChildren.delete(child));
-      child.once("error", () => activeChildren.delete(child));
+      activeChildren.set(child, { cwd, stop });
+    },
+
+    untrackChild(child: ChildProcess): void {
+      activeChildren.delete(child);
     },
 
     noteInitStarted(laneId: string): void {
@@ -119,31 +124,35 @@ export function createLaneEnvironmentProcesses({
      * Stop a lane's environment setup now: the running init stops at its next
      * step boundary and every setup command still running inside the lane's
      * worktree is killed. Used when a launch that owns the lane is cancelled —
-     * the lane is about to be deleted, so there is nothing to wait for.
+     * the lane is about to be deleted, so there is nothing to wait for. A
+     * process left behind by a shell that already exited is not killed, only
+     * no longer waited for. Returns how many commands it stopped.
      */
     abortLaneEnvironment(laneId: string, worktreePath: string | null | undefined): number {
       if (inFlightInits.has(laneId)) cleanupRequested.add(laneId);
       if (!worktreePath) return 0;
-      let killed = 0;
-      for (const [child, cwd] of activeChildren) {
+      let stopped = 0;
+      for (const [child, { cwd, stop }] of activeChildren) {
         if (!isPathInside(cwd, worktreePath)) continue;
         signalChildProcessTree(child, "SIGKILL");
         activeChildren.delete(child);
-        killed += 1;
+        stop();
+        stopped += 1;
       }
-      if (killed > 0) logger.info("lane_env_init.aborted", { laneId, killed });
-      return killed;
+      if (stopped > 0) logger.info("lane_env_init.aborted", { laneId, stopped });
+      return stopped;
     },
 
     /** Drop cancellation bookkeeping and kill any still-running setup commands on service dispose. */
     reset(): void {
       disposed = true;
-      for (const [child] of [...activeChildren]) {
+      for (const [child, { stop }] of [...activeChildren]) {
         try {
           signalChildProcessTree(child, "SIGKILL");
         } catch {
           // Best-effort cleanup on dispose.
         }
+        stop();
       }
       activeChildren.clear();
       cleanupRequested.clear();

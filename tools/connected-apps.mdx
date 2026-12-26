@@ -1,0 +1,147 @@
+---
+title: "Connected apps"
+description: "Connect Gmail, Slack, GitHub, Linear and more once, then ask any chat to use them."
+icon: "plug"
+---
+
+Every connection works the same way. Open **Settings > Integrations**, sign in or connect the app, then ask for what you want in any chat. You never paste a key into a chat.
+
+![Settings, Integrations page with the Connect apps list](/media/current/integrations-home.jpg)
+
+<Steps>
+  <Step title="Open Integrations">
+    Click the gear in the sidebar, then **Integrations**.
+  </Step>
+  <Step title="Connect the app">
+    Find it with **Search apps** or the category tabs, then click **Connect**. The sections below give the exact clicks for each app.
+  </Step>
+  <Step title="Ask in a chat">
+    Open any chat and ask. The agent finds the app by itself. If it is not connected yet, the chat shows a **Connect** card.
+  </Step>
+</Steps>
+
+## Gmail, Slack and other apps
+
+An agent can read, write and delete in about 65 apps, including Gmail, Google Calendar, Google Drive, Slack, Notion and many more.
+
+1. In **Settings > Integrations**, find the app. Use **Search apps** or a tab such as **Communication** or **Productivity**.
+2. Click the **Connect** button on its page. Your browser opens the app's own sign-in page.
+3. Sign in and approve. The status changes from **Waiting for sign-in…** to **Connected**.
+
+You can click **Add another account** to connect a second Gmail, for example. If a sign-in runs out, the app shows **Sign-in expired**. Click **Sign in again**. **Disconnect** removes it.
+
+Each app page has a **What agents can do** list. You choose what each kind of action does:
+
+| Action | Choices | Default |
+| --- | --- | --- |
+| **Read** | Run automatically, Off | Run automatically |
+| **Write & send** | Ask first, Run automatically, Off | Ask first |
+| **Delete** | Ask first, Run automatically, Off | Ask first |
+
+Changes apply from the chat's next message.
+
+When an action is set to ask, the chat shows a card with **Allow once**, **Always allow this action** and **Deny**. Nothing is sent until you choose.
+
+Try typing: `Find the email from Sam about the invoice and draft a reply.`
+
+On a Mac, a tab called **Apple apps** connects Messages, Contacts, Notes, Reminders, Calendar, Mail and Location on that computer.
+
+## GitHub
+
+Lets an agent read issues, open pull requests, check CI and comment on reviews.
+
+1. Open **Settings > Integrations > GitHub**.
+2. Click **Connect GitHub**. Your browser opens. Sign in, then install the DAEX app on the repositories you want. Come back and click **Check again**.
+3. The page shows **Connected as** and your username.
+
+You can use the GitHub command line instead (`gh auth login`, marked **Recommended**), or click **Add token** and paste a personal access token.
+
+Try typing: `Open a pull request for this lane and wait for CI.` See [Review and ship](/basics/review-and-ship).
+
+## Linear
+
+Lets an agent read an issue, post a comment and move it to a new state. Linear connects per project.
+
+1. Open **Settings > Integrations > Linear**.
+2. Click **Sign in with Linear**, or paste an API key that starts with `lin_api_`.
+
+Try typing: `Start work on ENG-142 and move it to In Progress.`
+
+Click **Disconnect Linear** to remove it.
+
+## Jira
+
+Lets an agent read and update Jira Cloud issues.
+
+1. Open **Settings > Integrations > Jira Cloud** and click **Connect Jira Cloud**.
+2. Enter your site URL, such as `https://your-team.atlassian.net`, your Atlassian email and an API token from your Atlassian account.
+3. Click **Connect**, then choose which Jira projects this repository uses.
+
+Try typing: `List the open bugs assigned to me in the WEB project.`
+
+## App Store Connect
+
+Lets an agent upload TestFlight builds and manage your app listing. You need a paid Apple Developer account. See [iOS apps](/build/ios-apps).
+
+1. Open **Settings > Integrations > App Store Connect** and click **Connect App Store Connect**.
+2. Sign in with your Apple ID, enter the verification code and choose your team. Or use a `.p8` team key from App Store Connect, under **Users and Access > Integrations > Team Keys**. Make it an Admin key.
+3. If you have several computers, choose which ones get the key.
+
+The agent never sees the key or your Apple password. Try typing: `Ship this build to TestFlight.`
+
+## MCP servers
+
+An MCP server gives agents extra tools, such as a database or an error tracker. DAEX has about 100 ready-made ones in the **Integrations** list, including Sentry, Supabase and Stripe. Click one and follow its **Connect** button.
+
+For your own server:
+
+1. In **Settings > Integrations**, click **Manage MCP servers** at the bottom.
+2. Click **Add an MCP server**.
+3. Enter a name. Then enter a command and arguments, or a URL. Add any environment variables or headers it needs. Or use **Paste JSON instead**.
+
+A new server reaches chats you start after adding it. In a running chat, click **Refresh chat** above the message box.
+
+Try typing: `Add the Sentry MCP server, then list this week's new errors.`
+
+## Saved secrets
+
+Secrets keep API keys and logins out of your chats. Agents use saved secrets but never see them. Passwords & Secrets is in the desktop app.
+
+1. Open **Settings > Passwords & Secrets**.
+2. Click **New**, then **Secret** (or **Login**).
+3. Give it a name such as `OPENAI_API_KEY`, paste the value and save. **Import** reads a CSV or a `.env` file. Turn on **This computer only** to keep a secret off your other computers.
+
+You can also click **Add secret…** from the message box menu. If an agent needs a key you have not saved, it shows a secret card. Choose **Save**, **Replace** or **Not now**. Delivery is either **Save to Passwords & Secrets** or **Temporary private file**. The file stays out of the chat and logs, but the agent's commands can read it, so never use a personal password there. It is deleted after 24 hours or when you archive the chat.
+
+Try typing: `Run the tests with my OPENAI_API_KEY secret.`
+
+## Cards in a chat
+
+When an agent needs you, the chat shows a card in the conversation. It waits until you answer. A finished card shrinks to one line, such as Sent, Done or Declined.
+
+| Card | What you can do |
+| --- | --- |
+| **Allow** a tool? | **Allow**, allow for this chat, or **Deny**. Add a reason when you deny. Not shown in Full access. |
+| **Needs your input** | Type an answer and click **Send**, or **Not now**. |
+| **Plan ready for review** | **Implement**, **Keep planning**, or copy the plan. |
+| **Has gone quiet** | **Keep waiting**, **Restart** or **Send nudge**. |
+| **Wants you to sign in** | **Open** the site, sign in, then **I've signed in** to continue. |
+| **Connect** an app | **Connect** or **Not now**. |
+| **Allow this action?** | **Allow once**, **Always allow this action** or **Deny**. |
+| **Secret** | **Save**, **Replace**, **Keep existing** or **Not now**. |
+| **MCP server** | **Add server**. |
+
+Pull request cards also appear when CI fails, a review arrives or a PR is merged. Passing results stay to one line. Problems show in amber.
+
+<Note>
+Settings > **DAEX MCP** works the other way round. It lets claude.ai, ChatGPT or Cursor use DAEX.
+</Note>
+
+<CardGroup cols={2}>
+  <Card title="Permissions" icon="shield" href="/settings/permissions">
+    Choose when agents must ask first.
+  </Card>
+  <Card title="Chats" icon="comments" href="/basics/chats">
+    Where cards and approvals appear.
+  </Card>
+</CardGroup>

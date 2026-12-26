@@ -39,17 +39,16 @@ struct AccountConnectionsSection: View {
     .sheet(isPresented: $signInPresented) {
       AccountSignInView(onConnect: onConnectMachine)
     }
-    .confirmationDialog(
+    .alert(
       "Sign out of \(Brand.name)?",
-      isPresented: $confirmSignOut,
-      titleVisibility: .visible
+      isPresented: $confirmSignOut
     ) {
       Button("Sign out", role: .destructive) {
         Task { await account.signOut() }
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text("Signing out removes this iPhone's access to your account and forgets every computer it connects to, including ones paired with a code. Sign in again to connect your account's computers.")
+      Text("This \(UIDevice.current.model) forgets every computer, including ones paired with a code.")
     }
   }
 }
@@ -95,6 +94,7 @@ struct AccountSignInPromptCard: View {
 // MARK: - Identity card (signed in)
 
 struct AccountIdentityCard: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
   var onSignOut: (() -> Void)?
 
@@ -104,11 +104,11 @@ struct AccountIdentityCard: View {
         AccountAvatar(identity: identity)
 
         VStack(alignment: .leading, spacing: 3) {
-          Text(identity.displayName)
+          Text(streamerMode ? "Your account" : identity.displayName)
             .font(.system(.body, design: .rounded).weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
             .lineLimit(1)
-          if let email = identity.email {
+          if !streamerMode, let email = identity.email {
             Text(email)
               .font(.caption)
               .foregroundStyle(ADEColor.textSecondary)
@@ -144,6 +144,7 @@ struct AccountIdentityCard: View {
 }
 
 struct AccountAvatar: View {
+  @SavedSetting(StreamerMode.key) private var streamerMode = false
   let identity: AccountIdentity
 
   private var initials: String {
@@ -156,16 +157,10 @@ struct AccountAvatar: View {
     ZStack {
       Circle()
         .fill(identity.accent.opacity(0.18))
-      if let url = identity.imageURL {
-        AsyncImage(url: url) { phase in
-          if let image = phase.image {
-            image.resizable().aspectRatio(contentMode: .fill)
-          } else {
-            initialsView
-          }
-        }
+      if streamerMode {
+        Image(systemName: "person.fill").foregroundStyle(identity.accent)
       } else {
-        initialsView
+        ADEAvatarImage(url: identity.imageURL) { initialsView }
       }
     }
     .frame(width: 44, height: 44)

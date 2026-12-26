@@ -1,23 +1,34 @@
+export { ProjectChanges } from "./accountProjects/changes";
+import { waitUntil as runtimeWaitUntil } from "cloudflare:workers";
+import { gitProxy, isGitProxyRequest } from "./artifacts/gitProxy";
+import { runHostedRepoCleanupCron } from "./artifacts/cleanup";
+import { pruneUnverifiedSpend } from "./cloud/unverifiedBackstop";
+import { handleSurveyRequest } from "./surveys/routes";
 import { runCloudWakes } from "./cloudWake";
 import { createComputerSettled, forkComputerSettled, handleCloudRequest, isCloudRequest, laneShareGuestWake, linuxTimedWakeCheck, macTimedWake, prWakeComputer } from "./cloud/routes";
 import { runCloudPrWakes } from "./cloud/prWakes";
+import { BlockLookupUnavailable } from "./cloud/blocks";
 import { noteAutomationLaunchProgress, runCloudAutomations } from "./cloud/automations";
 import { handleInviteLookup, isInviteLookupRequest } from "./cloud/referrals";
 import { runCloudMinuteCron } from "./cloud/cron";
+import { holdAnalyticsWith } from "./cloud/analytics";
 import { sweepRepoSnapshots } from "./cloud/repoSnapshots";
 import { handlePublicPricing, isPublicPricingRequest } from "./cloud/adPrice";
+import { lookForRules } from "./cloud/upstream";
+import { handlePublicUpstream, isPublicUpstreamRequest, tellOwnerAboutJoins } from "./cloud/upstreamPublic";
 import { handlePublicPrProofRequest, isPublicPrProofRequest } from "./cloud/prProof";
 import { runAccountErasureRepeats } from "./accountErasure";
 import { settleStoppedCalls } from "./cloud/freeModelsFallback";
 import { pruneSponsored } from "./cloud/sponsoredReport";
 import { syncAllSmallRates } from "./cloud/sponsoredSmall";
-import { expireAccountTests } from "./cloud/ownerAccounts";
+import { expireAccountComps, expireAccountTests } from "./cloud/ownerAccounts";
 import { expireCloudLaunches, failUnjoinedLaunches } from "./cloud/launches";
 import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
 import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
 import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExtraHours } from "./cloud/billing";
@@ -25,10 +36,11 @@ import type { CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
 import { logScheduledCleanupFailure } from "./logging";
-import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "./cloudflareTransient";
-import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "./posthogLogs";
-import { sentryOptions, type SentryEnv } from "./sentry";
-import { scrubString } from "./sentryScrub";
+import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
+import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
+import { sentryOptions } from "./sentry";
+import type { SentryEnv } from "../../worker-common/src/sentry";
+import { scrubString } from "../../worker-common/src/sentryScrub";
 import { cleanupExpiredPairingGrants } from "./pairingGrants";
 import { signOutRelayMachine } from "./activityRelay";
 import { checkGrantSessions, runMachineGrantRevokes, type MachineGrantEnv, type PendingRelaySignOut } from "./machineGrants";
@@ -51,7 +63,7 @@ import {
   type MusicDeveloperTokenEnv,
 } from "./musicDeveloperToken";
 import { cleanupJevBonusDays, handleJevBonusRequest, isJevBonusRequest, type JevBonusEnv } from "./jevBonus";
-import { cleanupVoiceUsageDays, handleDaexVoiceRequest, isDaexVoiceRequest, type DaexVoiceEnv } from "./daexVoice";
+import { cleanupVoiceUsageDays, handleDaexVoiceRequest, isDaexVoiceRequest, voiceResponse, type DaexVoiceEnv } from "./daexVoice";
 import { handleSignupAnalyticsRequest, isSignupAnalyticsRequest, type SignupAnalyticsEnv } from "./signupAnalytics";
 import { cleanupLaneShares, handleLaneShareRequest, isLaneShareRequest, type LaneShareEnv } from "./laneShares/routes";
 import { handleAccountProjectRequest, isAccountProjectRequest, type AccountProjectEnv } from "./accountProjects/routes";
@@ -88,6 +100,8 @@ type WorkerEnv = DiagnosticsEnv & UsageResearchEnv & ModelRegistryEnv & MusicDev
 
 const WORKER_NAME = "ade-account-directory";
 
+holdAnalyticsWith(runtimeWaitUntil);
+
 const CLEANUP_MONITOR_SLUG = "account-directory-cleanup";
 const CLEANUP_MONITOR_CONFIG = {
   // Keep in step with `triggers.crons` in wrangler.jsonc.
@@ -108,6 +122,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   // exact-origin CORS rule, neither of which fits a write-only sink that an
   // unauthenticated client has to be able to reach.
   const url = new URL(request.url);
+  if (isGitProxyRequest(url, env)) return gitProxy(request, env, ctx);
   const held = ctx ? { waitUntil: (promise: Promise<unknown>) => ctx.waitUntil(promise) } : {};
   if (isDiagnosticsRequest(url)) return handleDiagnosticsRequest(request, env, held);
   if (isUsageResearchRequest(url)) return handleUsageResearchRequest(request, env, held);
@@ -123,7 +138,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isJevBonusRequest(url)) return handleJevBonusRequest(request, env, Date.now(), held.waitUntil);
   // DAEX Voice (`gemini-live-1`): account bearer, no CORS — desktop main & iOS
   // mint ephemeral Live Interactions tokens and settle call usage here.
-  if (isDaexVoiceRequest(url)) return handleDaexVoiceRequest(request, env, Date.now(), held.waitUntil);
+  if (isDaexVoiceRequest(url)) return handleDaexVoiceRequest(request, env, Date.now, held.waitUntil);
   // The newest ADE build on each track, for the phone's and the web's
   // "Update & restart" on other machines: account bearer, GET only, the
   // directory's exact-origin CORS for the web client.
@@ -133,6 +148,8 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isUpdatesRequest(url)) return handleUpdatesRequest(request, env, daexUpdatesOptions(env, { waitUntil: held.waitUntil }));
   // DAEX Cloud's prices for the website (Pricing v3): public, no auth, CORS `*`.
   if (isPublicPricingRequest(url)) return handlePublicPricing(request, env);
+  // DAEX Upstream on the website: the open issues, and a project's wish to join. Public, no auth, CORS `*`.
+  if (isPublicUpstreamRequest(url)) return handlePublicUpstream(request, env, held.waitUntil);
   // Hosted PR proof media (`prProof.ts`): public unguessable read for GitHub camo and browsers.
   if (isPublicPrProofRequest(url)) return handlePublicPrProofRequest(request, url, env);
   // The oldest build each kind of install may run (the update gate). Public
@@ -164,12 +181,13 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isInviteLookupRequest(url)) return handleInviteLookup(request, env);
   // Lane sharing (src/laneShares): account bearer, the directory's exact-origin
   // CORS for the web client, none for the host read (machines only).
-  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env, { wakeComputer: laneShareGuestWake(env) });
+  if (isLaneShareRequest(url)) return handleLaneShareRequest(request, env, { wakeComputer: laneShareGuestWake(env), waitUntil: held.waitUntil });
   // The account's project list (src/accountProjects): account bearer, the
   // directory's exact-origin CORS for the web client, none for the copies
   // route (machines only). Matched before the directory, which owns only
   // `/account/machines`.
-  if (isAccountProjectRequest(url)) return handleAccountProjectRequest(request, env);
+  if (url.pathname.startsWith("/account/surveys/")) return handleSurveyRequest(request, env);
+  if (isAccountProjectRequest(url)) return handleAccountProjectRequest(request, env, ctx);
   // The account lane index (src/accountLanes): account bearer, exact-origin
   // CORS for the read only; brains publish. Matched before the directory.
   if (isAccountLanesRequest(url)) return handleAccountLanesRequest(request, env);
@@ -188,7 +206,7 @@ function route(request: Request, env: WorkerEnv, ctx?: ExecutionContext): Promis
   if (isGithubAppRequest(url)) return handleGithubAppRequest(request, env, held.waitUntil);
   // Composio Platform app connections, 3-tier approvals, and MCP gateway (src/composio).
   if (isComposioRequest(url)) return handleComposioRequest(request, env);
-  return handleRequest(request, env);
+  return handleRequest(request, env, held);
 }
 
 export default Sentry.withSentry(sentryOptions, {
@@ -201,9 +219,22 @@ export default Sentry.withSentry(sentryOptions, {
       reportRequest(workerEnv, ctx, WORKER_NAME, request, response.status, startedAt);
       return response;
     } catch (error) {
+      if (error instanceof BlockLookupUnavailable) {
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 503, startedAt);
+        return Response.json({ error: { code: "identity_unavailable", message: error.message } }, {
+          status: 503, headers: { "retry-after": "5", "cache-control": "no-store" },
+        });
+      }
       // A route outside the directory hit D1 restarting under Cloudflare: the
       // caller retries a 503, so answer that and keep it out of Sentry.
       const transient = cloudflareTransientKind(error);
+      const voice = isDaexVoiceRequest(new URL(request.url));
+      if (!transient && voice) {
+        // Answered here, not rethrown: the web client needs the CORS headers.
+        Sentry.captureException(error, { tags: { "voice.route": new URL(request.url).pathname.split("/")[2] } });
+        reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
+        return voiceResponse(request, env, Response.json({ error: "voice_unavailable" }, { status: 500 }));
+      }
       if (!transient) {
         reportRequest(workerEnv, ctx, WORKER_NAME, request, 500, startedAt, error);
         throw error;
@@ -211,11 +242,17 @@ export default Sentry.withSentry(sentryOptions, {
       const pathname = new URL(request.url).pathname;
       logCloudflareTransient("ade-account-directory", transient, scrubString(pathname), error);
       const base = transientUnavailableResponse();
-      const corsOrigin = (isUpdatesRequest(new URL(request.url)) || isLatestReleasesRequest(new URL(request.url)))
+      const url = new URL(request.url);
+      const project = isAccountProjectRequest(url);
+      // Not every route: the web app gives a cloud launch 6 minutes after a
+      // network error, and 45 s after a 503 that it can read.
+      const corsOrigin = project || isUpdatesRequest(url) || isLatestReleasesRequest(url)
         ? matchTrustedWebClientOrigin(request.headers.get("origin"), env)
         : null;
-      const response = corsOrigin
-        ? new Response(base.body, {
+      // The web app shows a project error's own words.
+      const body = project ? JSON.stringify({ error: { code: "unavailable", message: "DAEX couldn't reach your account. Try again." } }) : base.body;
+      const response = voice ? voiceResponse(request, env, base) : corsOrigin
+        ? new Response(body, {
           status: base.status,
           headers: {
             ...Object.fromEntries(base.headers.entries()),
@@ -304,6 +341,16 @@ export default Sentry.withSentry(sentryOptions, {
         settle("account_erasures", () => runAccountErasureRepeats(env, Date.now())),
         // Lane shares: clock-derived states written, rows closed 90 days ago
         // deleted, invite budget rows past a week. Bounded per tick.
+        settle("hosted_repos", () => runHostedRepoCleanupCron(env, event.scheduledTime)),
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 19 ? [settle("unverified_prune", () => pruneUnverifiedSpend(env, event.scheduledTime))] : []),
+        // Projects that ask to join DAEX Upstream: looks for their rules files, then one email to the owner, at most once a day.
+        ...(new Date(event.scheduledTime).getUTCMinutes() === 23 ? [settle("upstream_joins", async () => {
+          try {
+            await lookForRules(env, event.scheduledTime);
+          } finally {
+            await tellOwnerAboutJoins(env, event.scheduledTime);
+          }
+        })] : []),
         settle("lane_shares", () => cleanupLaneShares(env)),
         // Timed wakes: requests each due Linux machine's wake URL (after full wake checks), and starts
         // each due Mac through the provider (`macTimedWake`).
@@ -323,6 +370,7 @@ export default Sentry.withSentry(sentryOptions, {
         //   Small runs at the wrong rate after a switch flipped. One read when
         //   none is wrong.
         settle("cloud_account", async () => {
+          await settle("cloud_account_comps", () => expireAccountComps(env, event.scheduledTime, (promise) => ctx.waitUntil(promise)));
           await settle("cloud_account_tests", () => expireAccountTests(env, event.scheduledTime));
           await settle("cloud_small_rates", () => syncAllSmallRates(env, Date.now(), { waitUntil: (promise) => ctx.waitUntil(promise) }));
           await runCloudMinuteCron(env, { waitUntil: (promise) => ctx.waitUntil(promise) });
@@ -433,6 +481,9 @@ export default Sentry.withSentry(sentryOptions, {
           const provider = createComputerProvider(env);
           if (provider) await runBotComputerReleases(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));
         }),
+        // Texting a scout: unfinished setups, unanswered texts and quiet
+        // numbers. One small read; nothing when nobody texts.
+        settle("cloud_scout_texts", () => runScoutTextsCron(env, Date.now(), (promise) => ctx.waitUntil(promise))),
         settle("cloud_idle_cleanup", async () => {
           const provider = createComputerProvider(env);
           if (provider) await runIdleCleanup(env, provider, Date.now(), (promise) => ctx.waitUntil(promise));

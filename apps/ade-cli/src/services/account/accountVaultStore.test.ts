@@ -8,6 +8,7 @@ import {
 } from "./accountVaultStore";
 import { PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
+import { isAccountVaultItemUploaded } from "../../../../desktop/src/shared/types/accountVault";
 
 /**
  * The vault cache is the settings cache with one extra duty: what it holds is a
@@ -88,10 +89,12 @@ describe("account vault store", () => {
     relay.putAccountVault.mockResolvedValueOnce(null);
 
     await store.sync();
+    expect(store.list().map(isAccountVaultItemUploaded)).toEqual([false]);
 
     relay.putAccountVault.mockClear();
     await store.sync();
     expect(relay.putAccountVault).toHaveBeenCalledTimes(1);
+    expect(store.list().map(isAccountVaultItemUploaded)).toEqual([true]);
   });
 
   it("uploads before pulling so a local edit is never reverted", async () => {

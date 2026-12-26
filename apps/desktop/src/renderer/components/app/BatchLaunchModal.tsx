@@ -6,7 +6,7 @@ import { useLaneMachineChoice } from "../lanes/useLaneMachineChoice";
 import { ADE_CLOUD_MACHINE_ID, type AdeCloudLaneChoice } from "../lanes/useAdeCloudLaneTarget";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { adeCloudCapacityProblem } from "../chat/launch/adeCloudLaunch";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeShortLabel, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudMacProviderRefusal, cloudMacRateText } from "../../../shared/cloudMac";
 import { providerDisplayName } from "../../../shared/pendingInputLabels";
 import {
@@ -210,7 +210,7 @@ export type BatchLaunchMachine = {
   /** Null for the tab's machine (the unpinned path), and for ADE Cloud. */
   pin: OpenProjectBinding | null;
   /** The batch goes to ADE Cloud: a new computer of this size for each lane. */
-  adeCloud?: { sizeId: CloudTierId; os?: "linux" | "mac"; originUrl: string | null } | null;
+  adeCloud?: { sizeId: CloudSizeId; os?: "linux" | "mac"; originUrl: string | null } | null;
 };
 
 /** A batch of CLI sessions can't start on ADE Cloud: the composer starts that one. */
@@ -529,6 +529,7 @@ export function BatchLaunchModal({
     const state = perIssue[launchIssueIdentity(issue)];
     return (multiIssue ? state?.sessionType : defaultConfig.sessionType) === "cli";
   });
+  const adeCloudTier = adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId) ?? null;
   // On a Mac, each chat's provider as the catalog lists it: one the Mac can't run holds the whole batch, in the server's words.
   const macProviderRefusal = adeCloudPicked && !laneOnly && adeCloud.os === "mac" && adeCloud.macOffer
     ? includedIssues.map((issue) => {
@@ -878,7 +879,7 @@ export function BatchLaunchModal({
                       creditMilliPerMinute: adeCloud.macOffer.creditMilliPerMinute * launchCount,
                       adCreditMilliPerMinute: adeCloud.macOffer.adCreditMilliPerMinute != null ? adeCloud.macOffer.adCreditMilliPerMinute * launchCount : undefined,
                     }, adeCloud.words, adeCloud.priced?.view ?? null)} together.`
-                  : `A new ${adeCloud.tiers.find((tier) => tier.id === adeCloud.tierId)?.label ?? "Small"} computer for each lane.`}
+                  : `A new ${adeCloudTier ? cloudSizeShortLabel(adeCloudTier) : "Small"} computer for each lane.`}
               </span>
             </div>
           ) : null}

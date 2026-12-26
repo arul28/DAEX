@@ -107,6 +107,14 @@ func prActionJob(for check: PrCheck, in runs: [PrActionRun]) -> (run: PrActionRu
 
 // MARK: - Tab rows
 
+/// Every check's id in the order the Checks tab lists them.
+func prChecksInListOrder(_ checks: [PrCheck]) -> [String] {
+  func ids(_ kinds: [PrCheckConclusionKind]) -> [String] {
+    checks.filter { kinds.contains(prCheckConclusionKind($0)) }.map(\.id)
+  }
+  return ids([.failure]) + ids([.pending]) + ids([.success, .neutral])
+}
+
 /// The Checks tab's sections, emitted as List sections.
 struct PrChecksSections: View {
   let checks: [PrCheck]
@@ -123,8 +131,8 @@ struct PrChecksSections: View {
   /// The Duo's check list beside the check: a row selects its check instead
   /// of pushing the check page.
   var selection: Binding<String?>? = nil
-
-  @State private var passedExpanded = false
+  @ObservedObject var place: PrChecksPlace
+  let onScreen: ListRowsOnScreen
 
   private var isNotRun: Bool { overallChecksStatus?.lowercased() == "not_run" }
 
@@ -184,12 +192,12 @@ struct PrChecksSections: View {
 
       if !failing.isEmpty {
         Section {
-          ForEach(failing) { row($0) }
+          ForEach(failing) { row($0).listPlaceRow($0.id, in: onScreen) }
         } header: { ADEFlatSectionHeader("Failing", detail: "\(failing.count)") }
       }
       if !running.isEmpty {
         Section {
-          ForEach(running) { row($0) }
+          ForEach(running) { row($0).listPlaceRow($0.id, in: onScreen) }
         } header: { ADEFlatSectionHeader("Running", detail: "\(running.count)") }
       }
       if !finished.isEmpty {
@@ -198,7 +206,7 @@ struct PrChecksSections: View {
           // 16pt horizontal insets and trailing chevron align pixel-perfectly
           // with every check row above (and never drift under a split edge rail).
           Button {
-            withAnimation(.snappy(duration: 0.2)) { passedExpanded.toggle() }
+            withAnimation(.snappy(duration: 0.2)) { place.passedExpanded.toggle() }
           } label: {
             HStack(spacing: 8) {
               Text((isNotRun ? "Reported" : finishedTitle).uppercased())
@@ -215,19 +223,19 @@ struct PrChecksSections: View {
               Image(systemName: "chevron.right")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(ADEColor.textMuted)
-                .rotationEffect(.degrees(passedExpanded ? 90 : 0))
+                .rotationEffect(.degrees(place.passedExpanded ? 90 : 0))
             }
             .frame(minHeight: 28)
             .contentShape(Rectangle())
           }
           .buttonStyle(.plain)
-          .accessibilityValue(passedExpanded ? "Expanded" : "Collapsed")
+          .accessibilityValue(place.passedExpanded ? "Expanded" : "Collapsed")
           .adeFlatRow(
             insets: EdgeInsets(top: 10, leading: 16, bottom: 6, trailing: 16),
-            separator: passedExpanded ? .automatic : .hidden
+            separator: place.passedExpanded ? .automatic : .hidden
           )
-          if passedExpanded {
-            ForEach(finished) { row($0) }
+          if place.passedExpanded {
+            ForEach(finished) { row($0).listPlaceRow($0.id, in: onScreen) }
           }
         }
       }
@@ -258,24 +266,26 @@ struct PrChecksSections: View {
 
   @ViewBuilder
   private func row(_ check: PrCheck) -> some View {
-    if let selection {
-      Button {
-        selection.wrappedValue = check.id
-      } label: {
-        PrCheckRow(check: check)
-          .contentShape(Rectangle())
+    ListCell {
+      if let selection {
+        Button {
+          selection.wrappedValue = check.id
+        } label: {
+          PrCheckRow(check: check)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      } else {
+        NavigationLink {
+          PrCheckPage(check: check, match: prActionJob(for: check, in: actionRuns))
+        } label: {
+          PrCheckRow(check: check)
+        }
       }
-      .buttonStyle(.plain)
-      .adeFlatRow()
-      .listRowBackground(selection.wrappedValue == check.id ? ADEColor.accent.opacity(0.12) : Color.clear)
-    } else {
-      NavigationLink {
-        PrCheckPage(check: check, match: prActionJob(for: check, in: actionRuns))
-      } label: {
-        PrCheckRow(check: check)
-      }
-      .adeFlatRow()
     }
+    // Before `adeFlatRow`: the innermost row background wins.
+    .listRowBackground(selection?.wrappedValue == check.id ? ADEColor.accent.opacity(0.12) : Color.clear)
+    .adeFlatRow()
   }
 }
 

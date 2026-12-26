@@ -82,7 +82,8 @@ Operations live in the brain of the machine that owns the lane's worktree.
   browser and downloads it.
 - **Every machine with the repository**: the lane picker groups lanes by machine;
   Activity reads are paged per machine so one slow brain does not hold the rest.
-  Mutating git actions are disabled for a lane on another machine.
+  Git actions and an export of a lane on another machine go to that machine
+  through the lane's pin, and a link to the lane or its commit names the machine.
 - **With no computer awake**, a resting DAEX Cloud lane (`isAccountAnsweredPin`)
   shows its pushed commits from GitHub through the account reader, with
   `CloudGitAsOf` ("As of 3:12 PM, saved by its computer at rest", from

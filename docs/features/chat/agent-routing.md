@@ -43,9 +43,6 @@ Paths are under `apps/desktop/src/`.
 - **Cursor discovery is per surface** (`cursorSource`: `"sdk" | "cli" | "all"`).
   Chat uses the SDK (fast); Work CLI drafts use `cursor-agent` (slow). The other
   source is served from last-known-good (`runtimeCatalogCache.ts`).
-- **Claude runtime probe** (`claudeRuntimeProbe.ts`) is fully isolated
-  (`settingSources: []`, no MCP, `persistSession: false`); a new probe option
-  must not be able to fail the health answer.
 - **Claude account skills download first.** A claude.ai account syncs skills and
   plugins into `<config>/skills/synced` on its first session, which changes the
   skill list (and prompt cache) of a chat started meanwhile.
@@ -126,7 +123,11 @@ running installs within minutes.
 - Catalog responses carry `modelManifest`; pickers adopt newer ones
   (`adoptHostModelManifest`).
 - Add a model to the manifest first, to `MODEL_REGISTRY` later if code depends on
-  it. Check the wire id against the real runtime.
+  it. Check the wire id against the real runtime. A default without a `models`
+  entry is not enough: a build that lacks the row can't run it (Claude builds up
+  to 1.2.151 ran an older Claude model instead). When a new model takes a short
+  name (`opus`), give the row that had it its new `shortId` and `aliases` in the
+  same change, and gate both to releases that have that row.
 
 ### Codex thread behavior
 
@@ -356,7 +357,21 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   DAEX's word for Auto: it goes out as `on-request` plus
   `approvalsReviewer: "auto_review"`. Leaving Auto sets the thread's reviewer
   back to `user`, unless the person's Codex config chose `auto_review`
-  (`codexTurnReviewerArgs`).
+  (`codexTurnReviewerArgs`). Codex 0.180 makes that reviewer its default for
+  `on-request` + `workspace-write`, so outside Auto (in `config-toml` too) DAEX
+  also names `user` on `thread/start`, and passes `-c approvals_reviewer=user`
+  to terminals and background `codex exec` runs (`codexPersonReviewerArgs`),
+  again unless the config names another reviewer. Those two read only the
+  person's own `config.toml`: DAEX trusts every lane for a terminal, so a
+  repository's `.codex/config.toml` must not hand approvals away there.
+- Codex starts a goal's turns and its queued messages itself, so DAEX puts the
+  mode on the thread (`thread/settings/update`, `syncCodexThreadPolicy`) after
+  each resume and each mode change, and before it sets or resumes a goal. When
+  Codex refuses it, a running goal pauses. A turn in `config-toml` names no
+  mode, so the same update carries what Codex picks from the config: a
+  throwaway thread says it (`readCodexConfigModePolicy`), because `config/read`
+  answers null for a key nobody set. A `[permissions]` profile goes back by its
+  name (`permissions`), never as the `sandbox` next to it: that is a wider copy.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.
@@ -405,13 +420,14 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   `FAST_MODE_DISABLED_MESSAGE` (automations run Standard); a live chat loses
   Fast at its next turn start.
 - The chip shows when `modelSupportsFastMode(descriptor)`. A model switch keeps
-  Fast only if the new model has a tier (`sessionModelSupportsFastMode`).
+  Fast only if the new model has a tier (`sessionModelSupportsFastMode`); the
+  newer-version strip ends "without Fast" when switching would drop it.
 
 | Provider | How Fast is sent |
 |---|---|
 | Codex | `serviceTier: "fast"` / `"ultrafast"` on every turn and thread start; explicit `null` when off (beats `config.toml`). `/fast` handled inline. |
 | Cursor | `fastMode: false` whenever off (the catalog default can be Fast); CLI uses `*-fast` aliases. |
-| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`. |
+| Claude | `settings.fastMode`; CLI `--settings '{"fastMode":…}'`. Only models advertising `["fast"]`; Opus 5.6 has none (Anthropic runs it fast only on Google Cloud, and Claude Code 2.1.354 sends it at standard speed). |
 | OpenCode | A models.dev fast mode becomes a `<id>-fast` sibling (`resolveOpenCodeFastEffortSelection`); if no route keeps both effort and Fast, effort wins and the chip says why. |
 | Droid | Factory's fast model ids; fast-capable Anthropic rows get the toggle. |
 
@@ -438,7 +454,7 @@ Built-ins: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls` (and
 
 | Mode | `tools` | Behind an approval card | MCP | `readOnly` |
 |---|---|---|---|:-:|
-| `plan` | `read`, `grep`, `find`, `ls` | — | off | yes |
+| `plan`, side chats | `read`, `grep`, `find`, `ls`, `bash` for commands that only read | — | off | yes |
 | `edit` | + `edit`, `write` | MCP tools | ask | no |
 | `full-auto` | + `bash`, `edit`, `write` | — | allow | no |
 | `default` (also `auto`, `config-toml`) | + `bash`, `edit`, `write` | `bash`, `edit`, `write`, MCP | ask | no |
@@ -483,9 +499,43 @@ With `mcp` on, the worker adds `createMcpExtension()`,
   outside the lane, with read-only exceptions for this lane's
   `~/.cursor/projects/<slug>/` folders and the project's `.ade/attachments`.
   `fullAuto` only partitions the pool; it is not the SDK's `local.force`.
+  Links count by where they lead, also when the target does not exist yet. A
+  command may name a link outside the lane only as the folder to run in (`cd`,
+  `git -C`), only when the link leads into the lane, and only when the command
+  has no `..` (a git range such as `@{u}..` is no `..`). With a second `cd` or a
+  `popd`, the link must lead to the lane's own folder, or the `cd` must have
+  `-P`. A command that a shell can read as text (`shellTextMarks.ts`: quotes,
+  `${…}`, comments, here-documents) gets no exception, and neither does one that
+  can name the link again (`$_`, or `$PWD` after a `cd` without `-P`). The guard
+  judges each command twice, as written and as the programs get it (joined lines,
+  no quotes, no escapes): a path must pass in both.
+- A worker answers calls by the access it starts with. When the chat's access or
+  model changes while a worker starts, `ensureCursorSdkRuntime` releases it and
+  starts again; a chat that left Cursor opens none. A chat has one start at a
+  time, which all callers join. A Stop ends that start only: a Stop of an idle
+  chat does not end its next message.
 - Hook timeout: the gate entry states `timeout: 86400`, the script denies 15 s
   earlier; an abandoned hook retires the card
   (`agent_chat.cursor_permission_hook_abandoned`).
+- **Cursor's own question** (`cursorSdkToolApproval.ts`): in Agent mode Cursor
+  checks each call after the hook allowed it (Auto-review, team and project
+  rules, protected files such as `.vscode/`). A call it wants a person for comes
+  through `local.onToolApproval` and gets its own card, "Cursor asks before …",
+  with Cursor's reason, Allow and Deny. Without a handler Cursor refuses the call.
+  - **Agent mode only.** With Auto-review off the SDK reads a handler as "ask
+    about every call", so Full access, Ask and Plan pass none. A chat switched to
+    Full access in the middle of a run answers the rest of its questions itself.
+  - **A flagged call has two cards**, DAEX's and then Cursor's. DAEX must answer
+    its hook before Cursor checks, so the first card cannot hold Cursor's reason,
+    and "allow for this chat" on the first never answers the second.
+  - **A delete has one.** Cursor asks about every delete and gives no reason, so
+    an Allow on DAEX's card answers Cursor too, for that call and that file, once
+    (`sdkAllowedDeletes`).
+  - The end of the run, a Stop, or the worker's death closes an open card.
+- **Cursor's rules** (SDK 1.7.0): Auto-review reads `autoRun` in
+  `.cursor/permissions.json` (project and user); the team's dashboard
+  instructions replace them. A team that turns Auto-review off gets the first
+  mode it leaves on: Allowlist, Run Everything, or ask before every call.
 - **Fork is a replay** (no SDK fork); `providerForkReplaysTranscript` marks it
   and cross-machine fork excludes it.
 - **Sending during a turn:** inline via `Run.steer`, local or Cursor Cloud
@@ -535,7 +585,31 @@ These rules live in `sessionPermissionControls.ts` and run on every create
 path: a launch, the phone, a DAEX Cloud computer and the renderer's direct
 create.
 
-#### Muse rewind (1.4.25 and 1.4.28)
+#### Muse approvals and session end (1.5.5)
+
+- Muse's reviewer can take back an approval it already handed over
+  (`approval/reviewing` for an open card). DAEX closes that card and keeps the
+  approval open. When Muse asks again, with a reason, the card gets a new id
+  (`muse-approval:<id>:2`), because clients keep the first request and the
+  first receipt of an id. The `approval/request` server request can arrive
+  before the older `approval/reviewing` event; that event takes nothing back.
+- `session/start` can warn `approval_mode_ceiling`: the permission profile in
+  the person's Muse settings does not allow the mode DAEX asked for. The chat
+  takes the mode Muse runs, says so once, and does not ask for the refused one
+  again. A refused `session/setApprovalMode` with that reason does the same.
+- `session/closed` ends every turn still open, because no `turn/completed`
+  follows. `journalError` means Muse could not save its log. The next turn
+  starts a fresh host, which resumes the session.
+- Since 1.5.4 every tool call also streams a `toolCallArguments` item, a draft
+  of its arguments. The event mapper hides it.
+- More actions reach Muse's reviewer in auto-edit and auto: forced
+  `git checkout`/`git switch`, `git push --mirror`/`--prune`, and commands that
+  print a credential. The reviewer allows, refuses or asks. No Muse setting
+  turns these checks off one by one. Full access never asks. Muse's "Always
+  allow in this workspace: git checkout ..." choice, DAEX's "Allow bash for
+  this chat" button, saves a rule that covers the forced form too.
+
+#### Muse rewind (1.4.25, 1.4.28 and 1.5.5)
 
 - Muse's rewind is MSP-experimental, so the chat host's `initialize` sends
   `experimentalApi: true`; without it every `session/rewind*` call answers
@@ -546,10 +620,13 @@ create.
   DAEX-minted `childSessionId`, a `session/rewindRead` poll to phase `ready`,
   then `session/rewindAttach`. The chat moves to the child session on the same
   host; a failure after admission restarts the host on the old session.
+- 1.5.x would rewind past an image that is gone and put a marker in its place.
+  DAEX sends `missingInputAssets: "fail"`, so the rewind is refused, as on
+  1.4.x.
 - Muse rewinds the conversation only; files go back through DAEX's Git restore,
   as for Codex. Muse's experimental `skillProvider` needs its internal
   `MUSE_EXPERIMENTAL_SKILL_PROVIDER` gate, so DAEX does not offer it.
-- On resume or rewind, 1.4.28 can include a checkpoint summary of older
+- On resume or rewind, Muse (since 1.4.28) can include a checkpoint summary of older
   subagents. DAEX fills gaps in the roster from terminal records and ended
   workflows, without starting tasks or granting control of those children.
 
@@ -617,7 +694,7 @@ every call.
 | Codex | `approvalPolicy: never`, `danger-full-access` (thread and turn) | `--dangerously-bypass-approvals-and-sandbox` |
 | Cursor | approval `never`, no lane path guard or `.ade/secrets` fence (`hardGuards: false`) | `--force --sandbox disabled --approve-mcps` |
 | Droid | `autonomyLevel: high`; DAEX allows each request Droid still raises, once (not plan or mission reviews) | `--auto high` through `--settings` |
-| OpenCode | `ade-full-auto` = `* allow`, no lane guard | same agent and session rules |
+| OpenCode | `ade-full-auto` = `* allow`, no lane guard; only OpenCode's tools for other chats are off | same agent and session rules |
 | Pi | every tool, MCP allowed, nothing gated | `--tools read,bash,edit,write,grep,find,ls` |
 | Muse | `allowAll` on a host started with `--disable-sandbox` | `--approval-mode never --disable-sandbox` |
 | Qwen | `mode` = `yolo`, `--sandbox false`; DAEX allows any request | `--approval-mode yolo --sandbox false` |
@@ -685,30 +762,167 @@ command only reads (`claudeToolCallAllowedInPlanMode`). An approved `ExitPlanMod
 `{ behavior: "allow", updatedInput }` and DAEX also calls `setPermissionMode`.
 The stale-session auto-approve branch must not be widened.
 
+The CLI runs a call that a user's allow rule covers without `canUseTool`, in plan
+mode too. So every Claude query, SDK and lightweight chats included, also has the
+fence in its `PreToolUse` and `PreSkillShellCommand` hooks
+(`buildClaudeFenceHooks`, `claudePlanModeFence`), with `onFailure: "block"`. It is
+read on every call, holds when either the session or the CLI's own
+`permission_mode` says plan, and never reads the allow rules. It leaves one kind
+of call to the CLI: the main agent's file edit while the CLI itself is in plan
+mode, which writes the plan file and sends any other edit to `canUseTool`. It
+also refuses `ExitPlanMode` and `AskUserQuestion` while the CLI is still in
+bypass (it would answer them itself), a subagent started with a `mode` that makes
+changes or with an `isolation` (its own worktree or a remote machine, where plan mode
+would not hold it), and `EnterPlanMode` from a pinned identity. A side chat's stricter
+hooks come first.
+
 **Plan still reads, on every provider.** One check, `shellCommandIsReadOnly`
 (`readOnlyShellCommand.ts`), decides whether a shell command only reads: known
 readers, git and `gh` reads, and DAEX's own reads (`daex linear issue`, `daex prs
-show`, `daex help`, any `--help`; the `ade` alias too), joined by pipes or `&&`,
-with output only to the null device. `sed` reads only with a script of
+show`, `daex help`, any `--help`; the `ade` alias too), plus a chat's own status
+(`daex chat note`, `ask`, `no-reply`; not in a side chat), joined by pipes or `&&`,
+with output only to the null device. A status report may carry only the options in
+`ADE_OWN_STATUS_OPTIONS`: anything that names another chat or wakes the Lead is
+refused, and the brain checks it again (`assertOwnStatusReport`). `sed` reads only with a script of
 print-only commands (`sed -n '1,50p' f`, `s///` with flags among `gpiImM`):
 `-i`, `-f`, `w`, `W`, `r`, `R`, `e` and the `w`/`e` flags of `s` are refused.
 Anything else is refused, so a wrong
 answer refuses a read rather than letting a write through. A read that names
 the data folder (`.daex`, `.ade`) is refused, and so is a recursive read that
-can walk into it without naming it: `grep -r` unless `--exclude-dir` skips both
-`.daex` and `.ade` (or `.*`), any `grep -R` (it follows links), `rg --hidden`,
-`-.`, `-uu` or a glob that matches the folder (`-g '*'`), `git grep --no-index`,
-and a PowerShell listing piped into `Select-String`. Long options match by any
-prefix the program accepts (`--recur`). Claude applies it in
+can walk into it without naming it: `grep -r` unless `--exclude-dir` skips every
+name of the folder (`.*`, or `.daex*` and `.ade*`), any `grep -R` (it follows
+links), `rg --hidden`, `-.`, `-uu` or a glob whose last part can match the folder
+(`-g '*'`, `-g 'src/**'`), `git grep --no-index`, a `git diff` that can compare
+two folders, and a PowerShell listing piped into `Select-String`. Where git sees
+no repository, `git diff a b` compares the folders and prints their files, also
+with `--` and without `--no-index`. Git needs both to exist, so two operands pass
+when one of them is not on the disk. No operand, `-C` or earlier `cd` may leave the
+folder.
+
+The folder a command runs in counts too: a lane's checkout is inside the data
+folder, and a link or a repository in the project changes what a command does. So
+the check needs that folder (`cwd`), and an earlier `cd` can move a shell that stays
+open:
+
+- Claude's shell stays open. Its `PreToolUse` hook says where the shell is, and
+  `canUseTool` finds the folder by the call's tool use id. Without it, a command is
+  refused.
+- Cursor's shell stays open, and its hook does not say where the shell is. In plan
+  and ask, the answer sets the call's `cwd` to the folder that DAEX judged
+  (`allowCursorCall`).
+- Copilot, Kimi, Qwen, Antigravity, OpenCode, Pi and Grok's `Bash` tool start a new
+  shell in the chat's folder for each command, or in the folder that the call names.
+- A Devin call, or a call of another Grok tool, that names no absolute folder gets a
+  card.
+
+From inside the data folder a `..` path is refused, and so is a `cd` from the main
+checkout into a lane. `reachesPastItsText` then looks at the disk: it refuses a link
+that leads into the data folder (also as `~/x`, or straight after an option's letter),
+`~+` and `~name`, and a `cd`, `git -C` or start folder that git takes for a repository
+although it is an ordinary folder of the project (its `config` can name a program that
+`git status` runs). For git it looks from each `-C` folder and from the top of the
+checkout, where `git blame` opens the files that its options name. An unquoted `^` or `#`
+(`HEAD^`) is refused when a file exists that zsh can put there (option `EXTENDED_GLOB`).
+A `cd` in a POSIX shell must name a real folder from where the shell then is, because
+`CDPATH` can name another one. When a `CDPATH` that DAEX passes on
+does not start with the shell's own folder, only a place that starts with `/`, `./` or `../`
+passes. A `CDPATH` that only a shell profile sets is not seen. After `ls && cd a; cd b` the shell can be in two folders, and
+`b` must be in both.
+`rg` opens `.ignore`, `.rgignore` and `.gitignore` on its own and prints each line that is
+no pattern, so `rg` is refused when such a file is a link into the data folder: in or above
+the searched folder, or tracked by git in the checkout. An untracked link below the searched
+folder is not seen, for example one from a separate clone in the project or from an unpacked
+archive. To find it, the check must read each folder, and the brain does not answer in that
+time. A `!` pattern in an ignore file shows a hidden folder to `rg`. It also cancels an
+`--exclude-dir` in `ugrep`, which is the `grep` of Claude's shell. So `rg` and a `grep` that skips
+folders are refused when one can match the data folder itself (`ignorePatterns.ts`): `!.ade`, but
+also `*` with `!*/`. For `rg` the check reads the ignore files in and above the folder that has the data
+folder, and the ones of git (`info/exclude`, `core.excludesFile`). `ugrep` reads only the
+`.gitignore` files from the searched folder down, but it compares a pattern with the path as the
+command line writes it. So only the last part of a pattern counts there (`ugrepPatternMayMatch`),
+and a line such as `!src/lib/**` or `!pro**` refuses the `grep`. An ignore file in UTF-16 refuses both. It looks for a data folder in the searched
+folder, and from there down to the chat's folder, but not in other folders below the searched
+one. `git blame` does the same with the file of the setting `blame.ignoreRevsFile`, so it is
+refused when a tracked link, or the file that the setting names, leads to a file there. `gitIndexLinks.ts` reads the tracked links
+from git's index file, and `gitPathSettings.ts` reads the settings from the config files of
+the checkout and the person (not from the system's file). Git is refused when its folder of hooks (`core.hooksPath`,
+or its own) has a `post-index-change` hook, because `git status` runs that one. Only the exact name
+counts (on Windows also with `.exe` or an ending of `PATHEXT`): git puts `post-index-change.sample` in new
+repositories and never runs it. Other settings
+of the person can also name a program that a read runs, for example `core.fsmonitor`,
+`filter.<name>.clean` and `diff.external`. The check does not judge these, also when the
+program is a file of the project. The check starts no program: that
+would hold up the brain, and Windows would start a `git.exe` of the project.
+The services behind `daex files read`, `daex diff file` and `daex skill show` refuse such
+a link themselves, because they do not start in the shell's folder. For a link, the
+file and diff services refuse the whole data folder except the folders that a project shares
+(`linkLeadsToAdeState`), also the logs that a direct path can open. A skill's second file
+(`daex skill show <name> <file>`) has the same rule as its `SKILL.md`, in project folders and
+in bundled ones. Only a link is judged there, because a remote computer keeps the bundled
+skills in its own data folder (`~/.daex/agent-skills`).
+It looks at 2,000 places at most and refuses a command with more. On Windows a path to
+another computer (`\\host\share`), another name of a file (`x::$DATA`) and a start folder
+whose name ends in a dot or a space are refused.
+
+A `jq` or `gh --jq` filter that
+reads the environment or another file is refused (`modulemeta` prints the first line of a file
+in its error), and so are the `jq` options that name one (`-f`, `-L`, `--library-path`),
+`/proc/<process>` and `gh auth status -t`. `gh` passes only when each address and each
+repository in the line is on github.com (`ghMayAskOtherHost`), because the request takes the
+text of the line with it. A chat for GitHub Enterprise gets a card for these. `find`, `rg`, `grep`, `uniq`, `sort`,
+`tree`, `date` and `git grep` pass only with the options in `READING_OPTIONS`,
+each word judged on its own; add a harmless option there when a read needs it.
+Claude applies it in
 the `canUseTool` fence; Codex's plan guard accepts a read once when its
 programs are only the CLI, `gh` and `cd` (on Windows the sandbox user cannot
 open the brain's pipe, so every CLI command must leave the sandbox); Cursor's
-plan/ask gets `shell` behind the read-only hook; Pi gets `bash` (and
-`powershell` on Windows) behind `withPiReadOnlyShell`; OpenCode and Copilot
-answer a plan's shell ask `once` when it reads; Grok, Kimi, Qwen, Devin and
+plan/ask gets `shell` behind the read-only hook, which refuses a call that names two
+folders (`cwd`, `workingDirectory`, `working_directory`) and answers with only the
+`cwd` that it judged; Pi gets `bash` (and
+`powershell` on Windows) behind `withPiReadOnlyShell`, where a shell that DAEX does not
+know must read in every dialect of the computer (`shellCommandIsReadOnlyInShell`); OpenCode and Copilot
+answer a plan's shell ask `once` when it reads, but not when a host policy says
+`ask` (on OpenCode, any host policy); Grok, Kimi, Qwen, Devin and
 Antigravity allow an `execute` request once when it reads. Droid and Muse keep
-their own read-only modes. On Windows a Cursor or OpenCode command must read
-under both PowerShell and a POSIX shell (`shellCommandIsReadOnlyOnPlatform`).
+their own read-only modes. On Windows DAEX does not know which shell runs a
+Cursor or OpenCode command, so it must read under PowerShell, a POSIX shell and
+`cmd.exe` (`shellCommandIsReadOnlyOnPlatform`). A command inside a shell call
+(`powershell -Command "…"`, `bash -lc '…'`) is read only when every shell that can
+run the outer line sees one call with the same words
+(`shellInvocationIsReadOnly`). Text that a shell or a program can split again is
+refused: a PowerShell word with a `"` inside, a comma list with quotes or spaces
+for a program (`a,"b --output=x"` is two arguments), a word with `'`, `{`, `}` or a
+first `@` for a program that Git for Windows may bring (it reads its arguments
+again), `%NAME%` in `cmd.exe`, and
+`&`, `|`, `<`, `>`, `^`, `%` in the words of a `.cmd` file, which `daex` is on
+Windows. PowerShell also refuses a cmdlet option that stores its output in a
+variable, and a line that starts with a variable without `&`. After `&`, the CLI's
+variable counts only when PowerShell expands it: `& '$env:DAEX_CLI_PATH'` names a file of
+the project. In `$env:DAEX_CLI_BIN"_DIR/daex"` the name ends at the quote, so this is another
+variable. `$null` as a target counts only without quotes, because `> '$null'` writes a
+file with that name. `shellWords.ts`
+splits the line, `shellFolders.ts` looks at the disk.
+To `cmd.exe` a `'` is a part of a name. It starts `'git'.cmd` of the project for `'git' status`,
+so a program's name with a `'` is refused on Windows. It also runs what follows the `|` in
+`'a|b'`, and takes the one in `^|` for a letter. So a word with `&`, `|`, `<`, `>` or a `"` in
+it is refused there, also in a read such as `rg "a|b" src`. `argumentsFromCmd` reads the
+names that a program can get, and the disk is looked at for all of them. Codex starts the
+shell itself and only shows its arguments, so its call can have an operator in `'…'`
+(`joinedArguments`). In a POSIX shell the CLI's
+variable counts only by its exact name, with no quote or `\` in the name, and when the shell
+expands it (`posixShellRunsCli`):
+`$daex_cli_path` disappears there, and the next word is the program. That also happens to
+`$DAEX_CLI_PATH` without quotes when it is not set, and a value with a space starts the part
+before the space. So a POSIX shell line needs the quotes: `"$DAEX_CLI_PATH" lanes list` or
+`"$DAEX_CLI_BIN_DIR/daex" lanes list`. `cmd.exe` looks for a program in its own folder before `PATH`, so a line is
+refused when a folder where the shell can be has a file such as `git.cmd` for one of its
+programs. The `bash.exe` of Git for Windows reads two `\` as one in the line that another
+program gives it, so on Windows a bash line must read as written and in that form
+(`lineForGitBash`). `bash` can also be the one of WSL, so the script of a `bash -lc` call
+has no quotes and no `\` there, except from Codex. `node-pty`, which Qwen uses, adds no
+quotes around a line that starts and ends with a `"`, so such a line is refused when it has
+an operator, a tab or a `$` after its first word, also around a PowerShell call. An example is
+`"$DAEX_CLI_PATH" linear issue X | rg "foo"`.
 
 
 ## Model selection flow
@@ -727,6 +941,10 @@ The renderer resolves a `ModelDescriptor`; `createSession` stores `shortId` as
 | Copilot | `session.setModel` live | live | live |
 | ACP | coordinator after every entry ([acp spec](acp-providers-spec.md#model-and-effort-selection)) | teardown + rejoin | config option |
 
+- An ACP agent runs an unknown model on its own default with no error. So a start and
+  a switch refuse a name that is not on the account's list (`resolveAcpModelByName`).
+  `default`, a saved key's model and the model that the chat already runs pass. That
+  last one is checked again when the switch drops the key or the preset that brought it.
 - Live ACP model reports merge into curated rows
   (`replaceDynamicAcpModelDescriptors`, `resolveAcpModelDescriptor`).
 - **Served-model mismatch** (`servedModelMismatch.ts`): spellings, context tiers,
@@ -792,8 +1010,15 @@ picker, `daex chat update --model`, a fallback chain move):
 ### Replay budget and the handoff notice
 
 `crossProviderReplayFork.ts`: 3 chars per token, hold back max(32k tokens, 15%
-of window), cap at 60%. Dropped turns produce a notice; the first user message
-always stays ahead of the newest turns. A streamed answer replays as one entry,
+of window), cap at 60%. Providers with their own input limit get less
+(`replayMaxCharsForProvider`): Codex 1,000,000 characters, Antigravity 120,000
+UTF-8 bytes, because agy keeps the first 192,000 bytes of a prompt and silently
+drops the end, where the new message is. A newest turn over that limit by
+itself keeps its message (or the start of one that is too long) and its last
+lines, with a warning in the chat. A send that needs more of the 192,000 bytes
+trims the replay again (see
+[Antigravity › Prompt size](antigravity-provider.md#prompt-size)). Dropped turns
+produce a notice; the first user message always stays ahead of the newest turns. A streamed answer replays as one entry,
 a command as its settled row, and tool calls (a call's last row before its
 result), file changes and attachments as one line each. Every replay DAEX
 stages now is compact: no tool output, a `#n` on each tool or command line
@@ -838,7 +1063,9 @@ vendor that provider serves may name the chat:
   the agent's own `daex chat note`; the automatic status line, the auto title,
   and CLI auto titles are skipped. A rename the user asks for still runs.
 - DAEX chats wait ~8 s for a native title, then name a still-default one. Cursor
-  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles.
+  Cloud names stay Cursor's. `manuallyNamed: true` stops auto-titles. A CTO's
+  or scout's chat is never named from a message, its runtime or
+  `generate-names`; only a rename sets its title.
   `daex chat generate-names` regenerates.
 
 ## One-shot utility tasks

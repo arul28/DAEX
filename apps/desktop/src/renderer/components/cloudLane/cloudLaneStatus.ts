@@ -4,6 +4,7 @@ import {
   type CloudComputerStatus,
   type CloudMachineState,
 } from "../../../shared/adeCloud";
+import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import type { CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import { cloudLaneJobIsLive, type CloudLaneJobSnapshot } from "../../../shared/cloudLaneLife";
 import {
@@ -18,6 +19,7 @@ import {
 } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import {
+  CLOUD_COMPUTER_SIGNED_OUT_SENTENCE,
   CLOUD_MAC_DRIVE_FILLING_NEXT,
   CLOUD_MAC_PHASE_LABEL,
   CLOUD_MAC_START_WORDS,
@@ -26,12 +28,13 @@ import {
   cloudMacPhaseOf,
   cloudMacIdlePriceText,
   cloudMacPricePerMinute,
-  cloudMacRateText,
+  cloudMacRatePair,
   cloudMacSentence,
   isCloudMacMachine,
   type CloudMacPhase,
 } from "../../../shared/cloudMac";
-import { cloudTierOfMachine, cloudTiers } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfMachine } from "../../../shared/cloudTiers";
+import { BRAND } from "../../../shared/brand";
 import { formatAgo } from "../../lib/format";
 import { usageLeftLevel } from "../usage/usageDesign";
 import { cloudLaneJobPresentation } from "./cloudLaneJobPresentation";
@@ -106,8 +109,8 @@ export function cloudLanePowerOfState(state: CloudMachineState): CloudLanePower 
  * The mark's words. A DAEX Cloud Mac never sleeps: it stops (only its drive is
  * kept) and starts again, or waits in the queue for a free Mac.
  */
-export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null, updating?: boolean): string {
-  if (power === "waking" && updating) return "Updating";
+export function cloudLanePowerText(power: CloudLanePower, macPhase?: CloudMacPhase | null, restart?: CloudComputerRestart | null): string {
+  if (power === "waking" && restart) return restart === "size_change" ? "Restarting" : "Updating";
   if (!macPhase) return CLOUD_LANE_POWER_TEXT[power];
   switch (power) {
     case "awake":
@@ -189,6 +192,8 @@ export function cloudLaneStatusModel(input: {
   status: CloudComputerStatus | null;
   account: CloudAccountState | null;
   now: number;
+  /** The computer lost its DAEX sign-in, as the header's pill says it: a chat online there is newer than the list read. */
+  signedOut?: boolean;
   /** The lane's newest size change or move (`cloudLaneJobFor`), or null. */
   job?: CloudLaneJobSnapshot | null;
   /** The lane's setup line while its launch still runs (`useLaneSetupStatusLine`). */
@@ -197,6 +202,8 @@ export function cloudLaneStatusModel(input: {
   timeText: (ms: number) => string;
   /** The menu sits in a chat (not a CLI session): a next message there can bring the price with ads. */
   inChat?: boolean;
+  /** True when this computer is a borrowed runner owned by a chat on another DAEX Cloud computer. */
+  cloudChatRunner?: boolean;
 }): CloudLaneStatusModel {
   const { power, box, status, account, now } = input;
   const mac = isCloudMacMachine(box) ? box : null;
@@ -213,7 +220,7 @@ export function cloudLaneStatusModel(input: {
   const job: CloudLaneStatusLine | null = presented
     ? { key: "job", text: presented.title, detail: presented.stepLine, tone: failed ? "warn" : null, hint: presented.stepLine ?? undefined }
     : null;
-  const tier = !isMac && box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const tier = !isMac && box?.resources ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account))) : null;
 
   // The setup: a computer that is on but still cloning is not ready yet.
   const setup = input.setup && (power === "awake" || power === "waking") ? input.setup : null;
@@ -221,6 +228,7 @@ export function cloudLaneStatusModel(input: {
   const alerts: CloudLaneStatusLine[] = [];
   // The server's sentence for a computer it can't wake now; nothing here can start it.
   if (box?.unavailable) alerts.push({ key: "unavailable", text: box.unavailable, tone: "warn" });
+  else if (input.signedOut) alerts.push({ key: "signed-out", text: `Signed out of ${BRAND.NAME}`, tone: "warn", hint: CLOUD_COMPUTER_SIGNED_OUT_SENTENCE });
   if (mac && macPhase && macPhase !== "running" && macPhase !== "stopped") {
     // Where the Mac is (waiting, starting, saving its drive), or why its start failed: the server's sentence.
     const sentence = cloudMacSentence(mac.mac);
@@ -258,11 +266,16 @@ export function cloudLaneStatusModel(input: {
 
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
-  const rateWhenOn = isMac
-    ? (macOffer ? cloudMacRateText(macOffer, words, priced ? view : null) : null)
-    : tier
-    ? cloudRateText(cloudTierRatePair(tier), priced ? view : null, words)
-    : box?.hoursRate != null ? cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words) : null;
+  const pricedView = priced ? view : null;
+  const leadAd = input.cloudChatRunner ? false : pricedView?.on === true;
+  let rateWhenOn: string | null = null;
+  if (isMac) {
+    if (macOffer) rateWhenOn = cloudRateText(cloudMacRatePair(macOffer), pricedView, words, "minute", leadAd);
+  } else if (tier) {
+    rateWhenOn = cloudRateText(cloudTierRatePair(tier), pricedView, words, "hour", leadAd);
+  } else if (box?.hoursRate != null) {
+    rateWhenOn = cloudRateText({ fullMilli: Math.round(box.hoursRate * 1000), adMilli: null }, null, words);
+  }
 
   // Stopped or asleep with nothing wrong: four short lines at most.
   const resting = power === "asleep" && !box?.unavailable;
@@ -275,12 +288,13 @@ export function cloudLaneStatusModel(input: {
         text: !isMac ? "Its disk and files are kept." : driveGb ? `Its ${driveGb} GB drive is kept: the lane, its chats and build caches.` : "Its drive is kept: the lane, its chats and build caches.",
         tone: null,
       },
-      {
+      // A signed-out computer takes no message: its alert says what to do.
+      ...(input.signedOut ? [] : [{
         key: "start",
         text: isMac ? `Your next message starts it ${CLOUD_MAC_START_WORDS}.` : "Your next message wakes it.",
         detail: rateWhenOn ? whenOnText(rateWhenOn) : null,
         tone: null,
-      },
+      }]),
     ];
     const unpushed = alerts.findIndex((line) => line.key === "work");
     if (unpushed >= 0) restingLines.push(alerts.splice(unpushed, 1)[0]!);
@@ -302,7 +316,7 @@ export function cloudLaneStatusModel(input: {
         other: two
           ? `${now.otherRateMilli <= 0 ? "Free" : now.rateMilli <= 0 ? cloudPriceNowRate({ rateMilli: now.otherRateMilli }, words, unit) : cloudRateNumber(now.otherRateMilli, words)} ${now.now === "ad" ? "with no ads" : "with ads"}`
           : null,
-        why: cloudPriceWhyLine(now, view, input.timeText, input.inChat ? { words, unit } : null),
+        why: cloudPriceWhyLine(now, view, input.timeText, input.inChat ? { words, unit } : null, input.cloudChatRunner ? { cloudChatRunner: true } : undefined),
         reduced: two ? now.now === "ad" : null,
       };
     } else if (!priced && rateWhenOn) {

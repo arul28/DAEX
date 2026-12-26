@@ -2,15 +2,12 @@ import { laneDisplayName, PRIMARY_LANE_DISPLAY_NAME } from "../../../../shared/l
 import React from "react";
 import { Archive, ArrowClockwise, ArrowSquareOut, CaretDown, CheckCircle, PushPin } from "@phosphor-icons/react";
 import type { ProjectLaneHealth } from "../../../../shared/types/projectHealth";
-import type { StorageItem } from "../../../../shared/types/storage";
 import type { OpenProjectBinding } from "../../../../shared/types";
-import { confirmDialog } from "../../ui/dialog";
-import { READABLE_TOAST_DURATION_MS, showToast } from "../../app/toast/toastStore";
 import { relativeWhen } from "../../../lib/format";
 import { useStorageBytes } from "../storage/useStorageBytes";
 import { useLaneReclaim } from "./useLaneReclaim";
+import type { BulkLaneArchive, LaneSize, LaneSizeOf } from "./useBulkLaneArchive";
 import {
-  laneBulkArchiveSkipReason,
   LANE_FILTERS,
   laneFilterMatches,
   laneNotSelectableReason,
@@ -19,30 +16,13 @@ import {
   sortLanes,
   type LaneFilter,
 } from "./laneListModel";
-import { requirePin } from "../../../state/repositoryScope";
-import { plainErrorText } from "../../../lib/plainError";
 
-const ARCHIVE_TOAST_ID = "settings-lanes-archive";
 /** Rows shown before "Show N more". */
 const INITIAL_ROWS = 12;
 
-type LaneSize = { bytes: number; partial: boolean; measuredAt?: string };
-
-/** Each lane's folder size from the storage snapshot, by lane id or folder. */
-function sizeIndex(items: readonly StorageItem[]): { byId: Map<string, LaneSize>; byPath: Map<string, LaneSize> } {
-  const byId = new Map<string, LaneSize>();
-  const byPath = new Map<string, LaneSize>();
-  for (const item of items) {
-    const size = { bytes: item.bytes, partial: Boolean(item.partial), ...(item.measuredAt ? { measuredAt: item.measuredAt } : {}) };
-    if (item.laneId) byId.set(item.laneId, size);
-    if (item.path) byPath.set(item.path, size);
-  }
-  return { byId, byPath };
-}
-
 /**
- * Project → Lanes, the list: every lane with its status, PR, last activity and
- * size, stale lanes first. Stale lanes that lose nothing when archived can be
+ * Lanes & pull requests › Your lanes: every lane with its status, PR, last
+ * activity and size, stale lanes first. Stale lanes that lose nothing when archived can be
  * selected and archived together; the rest go one at a time through the
  * existing archive confirm, which shows what would be lost.
  *
@@ -51,13 +31,15 @@ function sizeIndex(items: readonly StorageItem[]): { byId: Map<string, LaneSize>
 export function LaneList({
   lanes,
   staleAfterDays,
-  laneItems,
+  sizeOf,
+  archive,
   pin,
   onChanged,
 }: {
   lanes: readonly ProjectLaneHealth[];
   staleAfterDays: number;
-  laneItems: readonly StorageItem[];
+  sizeOf: LaneSizeOf;
+  archive: BulkLaneArchive;
   pin: OpenProjectBinding | null;
   onChanged: () => void;
 }) {
@@ -65,15 +47,9 @@ export function LaneList({
   const [selected, setSelected] = React.useState<ReadonlySet<string>>(() => new Set());
   const [expanded, setExpanded] = React.useState<string | null>(null);
   const [showAll, setShowAll] = React.useState(false);
-  const [archiving, setArchiving] = React.useState(false);
   const reclaim = useLaneReclaim(pin, onChanged);
   const { bytes: storageBytes } = useStorageBytes();
 
-  const sizes = React.useMemo(() => sizeIndex(laneItems), [laneItems]);
-  const sizeOf = React.useCallback(
-    (lane: ProjectLaneHealth): LaneSize | null => sizes.byId.get(lane.laneId) ?? sizes.byPath.get(lane.worktreePath) ?? null,
-    [sizes],
-  );
   const sorted = React.useMemo(() => sortLanes(lanes), [lanes]);
   // Each tile counts exactly the lanes its filter shows.
   const counts = React.useMemo(
@@ -107,63 +83,7 @@ export function LaneList({
     });
   };
 
-  const archiveSelected = async () => {
-    if (selectedLanes.length === 0 || archiving) return;
-    const count = selectedLanes.length;
-    const confirmed = await confirmDialog({
-      title: count === 1 ? `Archive ${selectedLanes[0]!.name}?` : `Archive ${count} lanes?`,
-      message: `${selectedBytes > 0 ? `Frees about ${storageBytes(selectedBytes)}. ` : ""}Their folders are removed; branches, chats and history are kept. You can restore any of them from the archive below.`,
-      confirmLabel: count === 1 ? "Archive lane" : `Archive ${count} lanes`,
-    });
-    if (!confirmed) return;
-    setArchiving(true);
-    const archived: string[] = [];
-    const skipped: string[] = [];
-    const failed: string[] = [];
-    let freed = 0;
-    try {
-      // The merged-PR exception reads the lane's git state, so read it again
-      // now: a lane can have picked up commits since the list was drawn. When
-      // the fresh read fails, no lane gets the exception.
-      const fresh = await (pin ? window.ade.projectHealth.getReport({ forceRefresh: true }, pin) : Promise.reject(new Error("no copy")))
-        .then((report) => new Map((report.lanes ?? []).map((lane) => [lane.laneId, lane])))
-        .catch(() => null);
-      // One at a time, each checked again right before it goes: a lane may
-      // have picked up changes or a running chat since the list was read.
-      for (const lane of selectedLanes) {
-        try {
-          const risk = await window.ade.lanes.getReclaimRisk({ laneId: lane.laneId }, requirePin(pin));
-          const skipReason = laneBulkArchiveSkipReason(fresh?.get(lane.laneId) ?? { ...lane, pr: null }, risk);
-          if (skipReason) {
-            skipped.push(`${lane.name}: ${skipReason}`);
-            continue;
-          }
-          const result = await window.ade.lanes.archiveAndReclaim({ laneId: lane.laneId, confirmation: "RECLAIM" }, requirePin(pin));
-          freed += result.reclaimedBytes;
-          archived.push(laneDisplayName(lane));
-        } catch (err) {
-          failed.push(`${laneDisplayName(lane)}: ${plainErrorText(err, "the archive did not finish.")}`);
-        }
-      }
-    } finally {
-      setArchiving(false);
-      setSelected(new Set());
-    }
-    const lines = [
-      ...skipped.map((line) => `Skipped ${line}`),
-      ...failed.map((line) => `Failed ${line}`),
-    ];
-    showToast({
-      id: ARCHIVE_TOAST_ID,
-      tone: archived.length === 0 ? (failed.length > 0 ? "error" : "warning") : lines.length > 0 ? "warning" : "success",
-      title: archived.length === 0
-        ? "No lanes were archived"
-        : `Archived ${archived.length === 1 ? archived[0] : `${archived.length} lanes`}${freed > 0 ? `, freed ${storageBytes(freed)}` : ""}`,
-      message: lines.length > 0 ? lines.join("\n") : "Branches and chats were kept.",
-      durationMs: lines.length > 0 ? READABLE_TOAST_DURATION_MS : undefined,
-    });
-    onChanged();
-  };
+  const archiveSelected = () => void archive.run(selectedLanes, sizeOf).then((ran) => { if (ran) setSelected(new Set()); });
 
   if (lanes.length === 0) {
     return <div className="ade-modern-muted">No lanes yet.</div>;
@@ -211,10 +131,10 @@ export function LaneList({
                 type="button"
                 className="ade-modern-btn"
                 data-tone="primary"
-                disabled={archiving}
-                onClick={() => void archiveSelected()}
+                disabled={archive.running}
+                onClick={archiveSelected}
               >
-                {archiving ? <ArrowClockwise size={13} className="animate-spin" /> : <Archive size={13} />}
+                {archive.running ? <ArrowClockwise size={13} className="animate-spin" /> : <Archive size={13} />}
                 {`Archive ${selected.size === 1 ? "1 lane" : `${selected.size} lanes`}${selectedBytes > 0 ? ` · frees ${storageBytes(selectedBytes)}` : ""}`}
               </button>
             </>

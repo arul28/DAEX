@@ -3,7 +3,7 @@ import React, { createContext, useContext, useMemo } from "react";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import type { LaneSummary } from "../../../shared/types/lanes";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
-import { machineLabelForBinding, useAdeCloudLaneComputers, useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import { machineLabelForBinding, useAdeCloudLaneComputers, useMachineLabelForBinding, type AdeCloudMachineRef } from "../../state/adeCloudLaneIndex";
 import {
   useForeignSessionLaneId,
   useLanesForPin,
@@ -79,6 +79,23 @@ export type ChatRuntimeScope = ChatMachineScope & {
    * writing never wakes the computer. False outside a chat pane.
    */
   machineRests: boolean;
+  /** True when the chat's cloud computer has been deleted/replaced (`chatComputerGone`). */
+  computerGone: boolean;
+  /** `false` when the host reports no live provider runtime for this chat; `undefined` when unknown. */
+  runtimeAlive: boolean | undefined;
+  /**
+   * The computer a card in this chat acts on: a sign-in, a saved value, a
+   * settings page. `pin`, except in a scout's chat, whose calls go through its
+   * home's API and which has no pin: its page names the home here
+   * (`ChatPaneScope.home`), null while that home is not connected.
+   */
+  homePin: OpenProjectBinding | null;
+  /** The computer a fact in this chat is about (its size, its link): `binding`, or a scout's home. */
+  homeBinding: OpenProjectBinding | null;
+  /** A scout's cloud machine ref (`ChatPaneScope.cloudMachine`); null for every other chat. */
+  cloudMachine: AdeCloudMachineRef | null;
+  /** Whether a scout's cloud computer rests (`chatScope.resting === true`). Undefined for non-scout chats. */
+  scoutRests: boolean | undefined;
 };
 
 const FALLBACK_SCOPE: ChatRuntimeScope = {
@@ -88,6 +105,12 @@ const FALLBACK_SCOPE: ChatRuntimeScope = {
   laneId: null,
   sessionId: null,
   machineRests: false,
+  computerGone: false,
+  runtimeAlive: undefined,
+  homePin: null,
+  homeBinding: null,
+  cloudMachine: null,
+  scoutRests: undefined,
   lane: null,
   laneWorktreePath: null,
   rootPath: null,
@@ -328,6 +351,16 @@ export type ChatRuntimeScopeProviderProps = {
   sessionId: string | null;
   /** The chat's ADE Cloud computer rests, as the pane reads it (`machineIsCloudResting`). */
   machineRests?: boolean;
+  /** The chat's ADE Cloud computer is gone/deleted (`chatComputerGone`). */
+  computerGone?: boolean;
+  /** Host runtime liveness for this chat (`selectedSession?.runtimeAlive`). */
+  runtimeAlive?: boolean;
+  /** A scout's home (null: not connected). Absent for every chat that has a pin of its own. */
+  home?: OpenProjectBinding | null;
+  /** A scout's cloud machine ref (`ChatPaneScope.cloudMachine`). Absent for every other chat. */
+  cloudMachine?: AdeCloudMachineRef | null;
+  /** Whether a scout's cloud computer rests (`chatScope.resting === true`). Absent for every other chat. */
+  scoutRests?: boolean;
   children: React.ReactNode;
 };
 
@@ -337,10 +370,28 @@ export function ChatRuntimeScopeProvider({
   laneId,
   sessionId,
   machineRests = false,
+  computerGone = false,
+  runtimeAlive,
+  home,
+  cloudMachine = null,
+  scoutRests,
   children,
 }: ChatRuntimeScopeProviderProps) {
   const machineScope = useChatRuntimeScopeForPin(pin, laneId, binding);
-  const scope = useMemo(() => ({ ...machineScope, sessionId, machineRests }), [machineRests, machineScope, sessionId]);
+  const scope = useMemo(
+    () => ({
+      ...machineScope,
+      sessionId,
+      machineRests,
+      computerGone,
+      runtimeAlive,
+      homePin: home === undefined ? machineScope.pin : home,
+      homeBinding: home === undefined ? machineScope.binding : home,
+      cloudMachine,
+      scoutRests,
+    }),
+    [cloudMachine, computerGone, home, machineRests, machineScope, runtimeAlive, scoutRests, sessionId],
+  );
   return (
     <ChatRuntimeScopeContext.Provider value={scope}>
       {children}

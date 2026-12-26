@@ -52,6 +52,9 @@ import {
  * keys and times are stored.
  */
 
+/** See `main.ts`: written out at each use, or the bundler keeps the code. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
 export const SUGGESTIONS_STORAGE_KEY = "ade.suggestions.v1";
 /** Before suggestions shared their rules, the lane template kept its own answers here (scope → snoozed-until or "never"). */
 export const LEGACY_LANE_TEMPLATE_KEY = "ade.laneTemplateSuggestion.v1";
@@ -284,6 +287,8 @@ export function setSuggestionsTestMode(on: boolean): void {
 
 /** Whether this signal may show now, as a new suggestion. */
 function canClaim(id: AdeSuggestionId, signalKey: string, scopeKey: string | null, now: number): boolean {
+  // The budget does not hold a suggestion back, so the test harness is asked about here too.
+  if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) return false;
   const current = state();
   if (current.kinds[id]?.off) return false;
   if (scopeKey !== null && current.neverScopes.includes(shownKey(id, scopeKey))) return false;
@@ -458,6 +463,7 @@ export function subscribeTipProgress(listener: () => void): () => void {
  * The caller waits that long before asking.
  */
 export function nextTipCardAt(now = Date.now()): number | null {
+  if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) return null;
   if (suggestionsTestMode()) return 0;
   const { tips, lastShownAt } = state();
   if (tips.off) return null;

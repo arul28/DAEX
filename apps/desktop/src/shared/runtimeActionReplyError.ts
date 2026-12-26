@@ -1,4 +1,4 @@
-import { isErrnoLikeCode } from "./codedError";
+import { isErrnoLikeCode, withRefusalCode } from "./codedError";
 import { markExpectedFromWire } from "./expectedError";
 
 /**
@@ -11,7 +11,8 @@ import { markExpectedFromWire } from "./expectedError";
  * - `code` a string: ADE's own code (`storage_read_failed`), set as `.code`
  *   so `parseCodedErrorMessage`, the expected-outcome codes and grouping read
  *   it. A platform errno never crosses (the brain leaves those behind), and one
- *   that did is not kept.
+ *   that did is not kept. A code the window acts on is also put in front of
+ *   the message (`withRefusalCode`): Electron IPC drops `.code`.
  * - `code` a number: the JSON-RPC code the brain answered with, as `.rpcCode`
  *   (`brainActionErrorCode` names it), never as `.code`, which is a string
  *   everywhere else.
@@ -33,11 +34,11 @@ export function runtimeActionReplyError(errorRecord: unknown, fallbackMessage: s
   const record = errorRecord && typeof errorRecord === "object" && !Array.isArray(errorRecord)
     ? errorRecord as Record<string, unknown>
     : {};
-  const error: RuntimeActionReplyError = new Error(
-    typeof record.message === "string" ? record.message : fallbackMessage,
-  );
   const code = record.code;
-  if (typeof code === "string" && code.trim() && !isErrnoLikeCode(code)) error.code = code.trim();
+  const adeCode = typeof code === "string" && code.trim() && !isErrnoLikeCode(code) ? code.trim() : null;
+  const message = typeof record.message === "string" ? record.message : fallbackMessage;
+  const error: RuntimeActionReplyError = new Error(adeCode ? withRefusalCode(adeCode, message) : message);
+  if (adeCode) error.code = adeCode;
   else if (typeof code === "number" && Number.isInteger(code)) error.rpcCode = code;
   const frames = wireBrainFrames(record.frames);
   if (frames.length) error.brainFrames = frames;

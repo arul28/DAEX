@@ -35,6 +35,7 @@ import { ensurePrivateDirectory, writePrivateFile } from "../../../../../ade-cli
 import { resolveMachineAdeLayout } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { captureError } from "../../../shared/sentry/capture";
 import { parseJsonc } from "../../../shared/theme/jsonc";
+import { parseDevinConfig, withoutDevinComputerTool } from "../ai/devinAskFirstConfig";
 import {
   devinConfigDir,
   factoryConfigHome,
@@ -206,17 +207,20 @@ function providerFolder(provider: ProviderTaskMcpProvider, env: NodeJS.ProcessEn
       // Always: Devin imports other tools' servers unless `read_config_from` says not to.
       const devinDir = devinConfigDir({ env });
       const configText = readText(path.join(devinDir, "config.json"));
-      const userConfig = jsonObject(configText);
-      const userImports = userConfig?.read_config_from;
-      const config = withoutMcpServers(configText, {
+      const userConfig = configText == null ? {} : parseDevinConfig(configText);
+      if (!userConfig) return null;
+      const { mcpServers: _dropped, read_config_from: userImports, ...userSettings } = userConfig;
+      // No one can answer a background job, so it has no tool to control the computer with.
+      const config = `${JSON.stringify(withoutDevinComputerTool({
+        ...userSettings,
         read_config_from: { ...(userImports && typeof userImports === "object" ? userImports : {}), ...DEVIN_IMPORTS_OFF },
-      });
+      }), null, 2)}\n`;
       // Older Devins keep servers in `config.local.json` too, and newer ones
       // move them from there into the dedicated files at startup.
       const localPath = path.join(devinDir, "config.local.json");
       const localText = readText(localPath);
       const local = localText == null ? null : withoutMcpServers(localText);
-      if (config == null || (localText != null && local == null)) return null;
+      if (localText != null && local == null) return null;
       if (localText == null && fs.existsSync(localPath)) return null;
       return {
         envKey: process.platform === "win32" ? "APPDATA" : "XDG_CONFIG_HOME",
@@ -254,9 +258,30 @@ function linkEntry(real: string, copy: string, isDir: boolean): void {
   }
 }
 
+function assertTargetNotLinked(targetPath: string): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw error;
+  }
+  if (stat.isSymbolicLink()) {
+    throw new Error(`Refusing to write or recurse through symlink/junction at ${targetPath}`);
+  }
+  if (stat.isFile() && stat.nlink > 1) {
+    throw new Error(`Refusing to overwrite hard-linked file at ${targetPath}`);
+  }
+}
+
 function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links: string[]): void {
+  assertTargetNotLinked(target);
   fs.mkdirSync(target, { recursive: true, mode: 0o700 });
   if (folder.source) {
+    const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+    const entryKeysLower = caseInsensitive
+      ? new Set(Object.keys(folder.entries).map((key) => key.toLowerCase()))
+      : null;
     let real: fs.Dirent[] = [];
     try {
       real = fs.readdirSync(folder.source, { withFileTypes: true });
@@ -264,7 +289,7 @@ function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links
       if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     }
     for (const dirent of real) {
-      if (dirent.name in folder.entries) continue;
+      if (entryKeysLower ? entryKeysLower.has(dirent.name.toLowerCase()) : dirent.name in folder.entries) continue;
       const realPath = path.join(folder.source, dirent.name);
       const copyPath = path.join(target, dirent.name);
       let stat: fs.BigIntStats;
@@ -288,8 +313,13 @@ function buildFolder(target: string, folder: Folder, linked: LinkedFile[], links
   }
   for (const [name, entry] of Object.entries(folder.entries)) {
     if ("omit" in entry) continue;
-    if ("text" in entry) writePrivateFile(path.join(target, name), entry.text);
-    else buildFolder(path.join(target, name), entry.dir, linked, links);
+    const entryPath = path.join(target, name);
+    if ("text" in entry) {
+      assertTargetNotLinked(entryPath);
+      writePrivateFile(entryPath, entry.text);
+    } else {
+      buildFolder(entryPath, entry.dir, linked, links);
+    }
   }
 }
 

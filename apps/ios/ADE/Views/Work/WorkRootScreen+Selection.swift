@@ -12,6 +12,14 @@ extension WorkRootListScreen {
     }.count
   }
 
+  /// Deleting a Lead takes its threads along, so the question says so.
+  var bulkDeleteMessage: String {
+    let base = "This permanently removes the saved chat history from \(Brand.name)."
+    let threads = bulkSelectedSessions.compactMap { leadDeletePlan(for: $0)?.threadCount }.reduce(0, +)
+    guard threads > 0 else { return base }
+    return "\(base) The \(threads) thread\(threads == 1 ? "" : "s") your selected Leads manage go too."
+  }
+
   var bulkSelectedDeletableCount: Int {
     bulkSelectedSessions.filter { session in
       isChatSession(session)
@@ -199,7 +207,8 @@ extension WorkRootListScreen {
       for session in targets {
         group.addTask {
           do {
-            try await syncService.deleteChatSession(sessionId: session.id)
+            // The question before this said it is permanent.
+            try await syncService.deleteChatSession(sessionId: session.id, permanent: true)
             return (session.id, true)
           } catch {
             return (session.id, false)

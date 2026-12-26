@@ -1,6 +1,7 @@
 import React from "react";
 import { CaretUp, Queue } from "@phosphor-icons/react";
 
+import { ArtistName } from "./musicArtistLink";
 import { MusicArt } from "./musicParts";
 import { MusicArtBackdrop, MusicLikeButton, MusicSeek, MusicTransport, MusicVolume, PlayerIconButton } from "./MusicPlayer";
 import { useMusicState } from "./musicStore";
@@ -27,7 +28,7 @@ export function MusicNowPlayingBar({
 
   return (
     <footer className="ade-music-bar ade-chat-scene-plane" data-testid="music-now-playing-bar" data-onboarding-anchor="music-player">
-      <MusicArtBackdrop artwork={nowPlaying?.artwork} className="is-bar" />
+      <MusicArtBackdrop artwork={nowPlaying?.artwork} in="bar" />
       <div className="ade-music-bar-now">
         <button
           type="button"
@@ -42,9 +43,14 @@ export function MusicNowPlayingBar({
           <div className="ade-music-bar-title" title={nowPlaying?.title}>
             {nowPlaying?.title ?? (hostStarting ? "Starting the player" : "Not playing")}
           </div>
-          <div className="ade-music-bar-artist" title={nowPlaying ? `${nowPlaying.artist} — ${nowPlaying.album}` : undefined}>
-            {nowPlaying ? `${nowPlaying.artist}${nowPlaying.album ? ` — ${nowPlaying.album}` : ""}` : "Pick something to play"}
-          </div>
+          {nowPlaying ? (
+            <div className="ade-music-bar-line">
+              <ArtistName item={nowPlaying} name={nowPlaying.artist} className="ade-music-bar-artist" />
+              {nowPlaying.album ? <span className="ade-music-bar-artist" title={nowPlaying.album}>— {nowPlaying.album}</span> : null}
+            </div>
+          ) : (
+            <div className="ade-music-bar-artist">Pick something to play</div>
+          )}
         </div>
         <MusicLikeButton size="sm" />
       </div>

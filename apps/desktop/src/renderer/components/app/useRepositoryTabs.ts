@@ -136,6 +136,8 @@ export type WindowStripMemory = {
    * two computers, and the one-copy rule closes one.
    */
   ownTabKeys: string[];
+  /** The folder in front that an update keeps from opening: no binding tells main of it. */
+  waitingFrontRoot: string | null;
 };
 
 function coerceRemoteTab(value: unknown): RemoteOpenProjectBinding | null {
@@ -178,7 +180,8 @@ export function readWindowStripMemory(): WindowStripMemory | null {
     }
     const tabOrder = Array.isArray(row.tabOrder) ? row.tabOrder.filter((key): key is string => typeof key === "string") : [];
     const ownTabKeys = Array.isArray(row.ownTabKeys) ? row.ownTabKeys.filter((key): key is string => typeof key === "string" && key.length > 0) : [];
-    return { remoteTabs, preferredBindingKeyByGroup: preferred, tabOrder, ownTabKeys };
+    const waitingFrontRoot = typeof row.waitingFrontRoot === "string" && row.waitingFrontRoot ? row.waitingFrontRoot : null;
+    return { remoteTabs, preferredBindingKeyByGroup: preferred, tabOrder, ownTabKeys, waitingFrontRoot };
   } catch {
     return null;
   }
@@ -186,7 +189,7 @@ export function readWindowStripMemory(): WindowStripMemory | null {
 
 /** Writes the strip once the window session is restored (an earlier write would replace it with the empty first paint). */
 export function useWindowStripMemory(args: WindowStripMemory & { enabled: boolean }): void {
-  const { enabled, remoteTabs, preferredBindingKeyByGroup, tabOrder, ownTabKeys } = args;
+  const { enabled, remoteTabs, preferredBindingKeyByGroup, tabOrder, ownTabKeys, waitingFrontRoot } = args;
   useEffect(() => {
     if (!enabled) return;
     try {
@@ -195,11 +198,12 @@ export function useWindowStripMemory(args: WindowStripMemory & { enabled: boolea
         preferredBindingKeyByGroup,
         tabOrder,
         ownTabKeys,
+        waitingFrontRoot,
       }));
     } catch {
       // Storage full or unavailable: a reload then keeps what the main process keeps.
     }
-  }, [enabled, ownTabKeys, preferredBindingKeyByGroup, remoteTabs, tabOrder]);
+  }, [enabled, ownTabKeys, preferredBindingKeyByGroup, remoteTabs, tabOrder, waitingFrontRoot]);
 }
 
 /**
@@ -403,6 +407,8 @@ export function useRepositoryTabStrip(args: {
   recordNameFor: (group: ProjectTabGroup) => string | null | undefined;
   /** The open copies in a tab of their own, kept across a reload. */
   ownTabKeys: string[];
+  /** The folder in front that an update keeps from opening, kept across a reload. */
+  waitingFrontRoot: string | null;
 }): void {
   const {
     windowSessionRestored,
@@ -435,6 +441,7 @@ export function useRepositoryTabStrip(args: {
     preferredBindingKeyByGroup,
     tabOrder,
     ownTabKeys: args.ownTabKeys,
+    waitingFrontRoot: args.waitingFrontRoot,
   });
   // Main saves the strip by repository and reopens it on the next launch (S5).
   const savedRepositoryTabs = useMemo(

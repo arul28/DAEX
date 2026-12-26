@@ -36,10 +36,10 @@ export type ProviderImportRules = {
  * The provider table. Dynamic capabilities from the host can only narrow it
  * (see `effectiveImportRules`).
  *
- * Chat continue for Droid, OpenCode and Pi seeds the provider's own session
- * pointer — the same restore path ADE's own chats use after a restart. The
- * ACP providers and Cursor stay `none` until a live run proves their CLI can
- * load a session the CLI itself created; chat mode offers the replay copy.
+ * Chat continue seeds the provider's own session pointer: the restore path
+ * DAEX's own chats use after a restart. Cursor stays `none` because its chats
+ * run on the Cursor SDK, which keeps its agents in a store of its own and
+ * cannot open a `cursor-agent` chat; chat mode offers the replay copy.
  */
 export const PROVIDER_IMPORT_RULES: Record<ExternalSessionProvider, ProviderImportRules> = {
   claude: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "any" },
@@ -50,11 +50,11 @@ export const PROVIDER_IMPORT_RULES: Record<ExternalSessionProvider, ProviderImpo
   pi: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
   // Chat continue resumes the same Muse session over MSP (`museSessionId`).
   muse: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
-  qwen: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
-  kimi: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
-  grok: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
+  qwen: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
+  kimi: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
+  grok: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "home" },
   copilot: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
-  antigravity: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
+  antigravity: { chatContinue: "root", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
   // Recently deleted only: a reopened Devin chat is a copy of DAEX's kept transcript.
   devin: { chatContinue: "none", chatCopy: "any", cliContinue: "home", cliCopy: "none" },
 };

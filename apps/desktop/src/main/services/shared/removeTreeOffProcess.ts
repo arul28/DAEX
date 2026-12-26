@@ -40,11 +40,13 @@ const CHILD_SCRIPT = [
   "const fail = (code, message) => { process.stderr.write(JSON.stringify({ code, message })); process.exit(1); };",
   "if (!target) fail(null, 'No target.');",
   // The caller checked this path. If a folder on the way was swapped for a
-  // link since, it now leads somewhere else: refuse rather than remove that.
+  // link since — including between retry passes — refuse rather than remove that.
   `const expected = process.env.${EXPECTED_REAL_PATH_ENV};`,
-  "let real;",
-  "try { real = fs.realpathSync.native(target); } catch (error) { if (error && error.code === 'ENOENT') process.exit(0); fail((error && error.code) || null, String((error && error.message) || error)); }",
-  "if (expected && real !== expected) fail('ECHANGED', 'The folder moved after it was checked.');",
+  "const assertExpected = () => {",
+  "  let real;",
+  "  try { real = fs.realpathSync.native(target); } catch (error) { if (error && error.code === 'ENOENT') process.exit(0); fail((error && error.code) || null, String((error && error.message) || error)); }",
+  "  if (expected && real !== expected) fail('ECHANGED', 'The folder moved after it was checked.');",
+  "};",
   // Retried here, around the whole tree, and never by `rm` itself: its
   // `maxRetries` retries each folder on the way down, so a held folder three
   // levels deep (a process's working directory on Windows) is retried 10^3
@@ -53,6 +55,7 @@ const CHILD_SCRIPT = [
   `const retryable = new Set(${JSON.stringify(RETRYABLE_REMOVE_CODES)});`,
   "(async () => {",
   "  for (let attempt = 1; ; attempt += 1) {",
+  "    assertExpected();",
   "    try {",
   "      await fs.promises.rm(target, { recursive: true, force: true, maxRetries: 0 });",
   "      process.exit(0);",
@@ -78,13 +81,29 @@ function isSingleExecutable(): boolean {
   }
 }
 
+function assertExpectedRealPath(targetPath: string, expectedRealPath: string | undefined): "ok" | "missing" {
+  if (!expectedRealPath) return "ok";
+  let real: string;
+  try {
+    real = nonAsarFs.realpathSync.native(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return "missing";
+    throw error;
+  }
+  if (real !== expectedRealPath) {
+    throw Object.assign(new Error(`Could not remove ${targetPath}: The folder moved after it was checked.`), { code: "ECHANGED" });
+  }
+  return "ok";
+}
+
 /**
  * The in-process removal, retried around the whole tree like the child's (see
  * CHILD_SCRIPT for why `rm`'s own `maxRetries` must stay 0).
  */
-async function removeInProcess(targetPath: string): Promise<void> {
+async function removeInProcess(targetPath: string, expectedRealPath?: string): Promise<void> {
   const retryable: ReadonlySet<string> = new Set(RETRYABLE_REMOVE_CODES);
   for (let attempt = 1; ; attempt += 1) {
+    if (assertExpectedRealPath(targetPath, expectedRealPath) === "missing") return;
     try {
       await nonAsarFs.promises.rm(targetPath, { recursive: true, force: true, maxRetries: 0 });
       return;
@@ -141,8 +160,13 @@ async function removeInChild(targetPath: string, expectedRealPath: string): Prom
  * `code` of what stopped it (a file another process holds open on Windows is
  * EBUSY or EPERM). Whatever was removed stays removed.
  */
-export async function removeTreeOffProcess(targetPath: string): Promise<void> {
+export async function removeTreeOffProcess(
+  targetPath: string,
+  options?: { expectedRealPath?: string },
+): Promise<void> {
   const resolved = path.resolve(targetPath);
+  const pinnedRealPath = options?.expectedRealPath;
+  if (assertExpectedRealPath(resolved, pinnedRealPath) === "missing") return;
   let isDirectory: boolean;
   try {
     isDirectory = (await nonAsarFs.promises.lstat(resolved)).isDirectory();
@@ -151,15 +175,20 @@ export async function removeTreeOffProcess(targetPath: string): Promise<void> {
     throw error;
   }
   if (!isDirectory || isSingleExecutable()) {
-    await removeInProcess(resolved);
+    await removeInProcess(resolved, pinnedRealPath);
     return;
   }
   let realPath: string;
-  try {
-    realPath = await nonAsarFs.promises.realpath(resolved);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
-    throw error;
+  if (pinnedRealPath) {
+    if (assertExpectedRealPath(resolved, pinnedRealPath) === "missing") return;
+    realPath = pinnedRealPath;
+  } else {
+    try {
+      realPath = nonAsarFs.realpathSync.native(resolved);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return;
+      throw error;
+    }
   }
   try {
     await removeInChild(resolved, realPath);
@@ -170,6 +199,6 @@ export async function removeTreeOffProcess(targetPath: string): Promise<void> {
       extra: { reason: error.message },
       fingerprint: ["remove-tree", "child-unavailable"],
     });
-    await removeInProcess(resolved);
+    await removeInProcess(resolved, realPath);
   }
 }

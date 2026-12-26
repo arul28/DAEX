@@ -376,7 +376,7 @@ struct WorkChatPrDetailsSheet: View {
     return VStack(alignment: .leading, spacing: 12) {
       if let stackOffer {
         VStack(alignment: .leading, spacing: 8) {
-          Label("Also in GitHub Stack #\(stackOffer.stackNumber)", systemImage: "square.stack.3d.up.fill")
+          Label(String("Also in GitHub Stack #\(stackOffer.stackNumber)"), systemImage: "square.stack.3d.up.fill")
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(ADEColor.textPrimary)
           Text(stackOffer.siblings.map { "#\($0.githubPrNumber)" }.joined(separator: ", "))
@@ -397,7 +397,8 @@ struct WorkChatPrDetailsSheet: View {
       }
 
       WorkChatPrSummaryHeader(
-        title: tag.title,
+        // A resting lane's index can know the number alone.
+        title: nonEmptyTrimmed(tag.title) ?? "Pull request #\(tag.githubPrNumber)",
         updatedText: "Updated \(prRelativeTime(tag.updatedAt))",
         symbol: workChatPrStateSymbol(tag.state),
         tint: stateTint
@@ -467,7 +468,7 @@ struct WorkChatPrDetailsSheet: View {
                   onLinkPr(candidate.id, candidate.laneId != (pr?.laneId ?? ""))
                 } label: {
                   HStack {
-                    Text("#\(candidate.githubPrNumber)")
+                    Text(verbatim: "#\(candidate.githubPrNumber)")
                       .font(.caption.monospacedDigit())
                       .foregroundStyle(ADEColor.textSecondary)
                     Text(candidate.title)
@@ -949,7 +950,7 @@ struct WorkChatPrWatchChip: View {
       if !opensDownward {
         statusSections
       }
-      Section("PR #\(model.prNumber)") {
+      Section(String("PR #\(model.prNumber)")) {
         ForEach(opensDownward ? Self.choices : Self.choices.reversed(), id: \.label) { choice in
           Button {
             guard choice.mode != model.mode || model.unknown else { return }

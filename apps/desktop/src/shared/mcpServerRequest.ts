@@ -125,6 +125,11 @@ export type McpRegistryChatStatus = {
    * back 401). The chat offers DAEX's own Sign in. Absent from an older brain.
    */
   needsSignIn?: string[];
+  /**
+   * Which sign-in of each `needsSignIn` server is missing, as an opaque key: it
+   * changes once the server gets signed in. Absent from an older brain.
+   */
+  signInKeys?: Record<string, string>;
 };
 
 export function mcpServerSecretQuestionId(field: McpSecretField, name: string): string {
@@ -133,7 +138,8 @@ export function mcpServerSecretQuestionId(field: McpSecretField, name: string): 
 
 /** One argument as a person would type it in a shell. */
 function shellWord(word: string): string {
-  if (word.length && /^[A-Za-z0-9_@%+=:,./~-]+$/.test(word)) return word;
+  // zsh reads a leading `=` as a program to look up.
+  if (word.length && /^(?!=)[A-Za-z0-9_@%+=:,./~-]+$/.test(word)) return word;
   return `'${word.replace(/'/g, `'\\''`)}'`;
 }
 

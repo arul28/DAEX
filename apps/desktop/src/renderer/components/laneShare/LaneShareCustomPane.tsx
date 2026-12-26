@@ -15,7 +15,9 @@ import { LaneShareRightsPanel, LaneShareRiskSummary } from "./LaneShareRightsPan
 import { confirmHighRiskShare, useLaneShareDefaults } from "./laneShareDefaults";
 import { useLaneShareDefaultModels } from "./laneShareDefaultModels";
 import { laneShareProblem, laneShareRightsPreset, sameLaneShareRights, withLaneSharePreset } from "./laneShareModel";
-import { LANE_SHARE_ROLES, LaneShareAvatar, laneSharePerson, laneSharePresenceText, laneShareRoleOf } from "./laneShareIdentity";
+import { LaneShareAvatar, requireVisibleRecipient, laneSharePerson, laneSharePresenceText, laneSharePresetOf, laneShareRoleOf } from "./laneShareIdentity";
+import { LaneSharePrimaryWarning, laneShareStartsAgentWork } from "./laneShareUi";
+import { LaneShareReveal, LaneShareRoleSeg } from "./laneShareRoleSeg";
 
 /**
  * One person's exact rights, over the Share panel (it slides in from the
@@ -27,6 +29,7 @@ export function LaneShareCustomPane({
   laneId,
   pin,
   cliTyping,
+  isPrimary = false,
   now,
   onBack,
   onSaved,
@@ -35,6 +38,8 @@ export function LaneShareCustomPane({
   laneId: string;
   pin: OpenProjectBinding | null;
   cliTyping: LaneShareCliTyping | null;
+  /** The lane is the main checkout: rights that start agent work get the amber note. */
+  isPrimary?: boolean;
   now: number;
   onBack: () => void;
   onSaved: () => void;
@@ -66,6 +71,7 @@ export function LaneShareCustomPane({
   }, [laneId, pinKey]);
 
   const save = async () => {
+    if (!requireVisibleRecipient(person.name)) return;
     const next = forHost({ ...rights, limits: { ...rights.limits, endsAt } });
     const level = laneShareRiskLevel(next).level;
     const wasHigh = entry.rights ? laneShareRiskLevel(entry.rights).level === "high" : false;
@@ -94,29 +100,26 @@ export function LaneShareCustomPane({
         <button type="button" className="ade-ls-icon-btn" aria-label="Back to people" title="Back" onClick={onBack}>
           <ArrowLeft size={14} />
         </button>
-        <LaneShareAvatar person={person} here={entry.connectedDevices > 0} size={22} />
+        <LaneShareAvatar person={person} here={entry.connectedDevices > 0} size={26} />
         <div className="ade-ls-custom-who">
-          <h2 className="ade-ls-custom-name" title={person.handle ? `${person.name} · ${person.handle}` : person.name}>{person.name}</h2>
+          <h2 className="ade-ls-custom-name" title={person.handle ? `${person.name} (${person.handle})` : person.name}>{person.name}</h2>
           <p className="ade-ls-custom-sub">{laneSharePresenceText(entry, now)}</p>
         </div>
       </header>
 
-      <div className="kit-seg ade-ls-preset ade-ls-level-seg" data-case="sentence" role="group" aria-label={`Start from a role for ${person.name}`}>
-        {LANE_SHARE_ROLES.map((option) => (
-          <button
-            key={option.role}
-            type="button"
-            aria-pressed={role === option.role}
-            title={option.hint}
-            disabled={busy}
-            onClick={() => setRights(forHost(withLaneSharePreset(rights, option.preset, defaultModels)))}
-          >
-            {option.label}
-          </button>
-        ))}
-        {role === "custom" ? <button type="button" aria-pressed disabled>Custom</button> : null}
-      </div>
+      <LaneShareRoleSeg
+        value={role}
+        showCustom
+        disabled={busy}
+        ariaLabel={`Start from a role for ${person.name}`}
+        onPick={(next) => setRights(forHost(withLaneSharePreset(rights, laneSharePresetOf(next), defaultModels)))}
+      />
       <LaneShareRiskSummary rights={rights} />
+      {isPrimary ? (
+        <LaneShareReveal open={laneShareStartsAgentWork(rights)} className="ade-ls-reveal-wide">
+          <LaneSharePrimaryWarning />
+        </LaneShareReveal>
+      ) : null}
 
       <div className="ade-ls-custom-scroll">
         <LaneShareRightsPanel
@@ -131,14 +134,14 @@ export function LaneShareCustomPane({
           onEndsAtChange={setEndsAt}
           afterEnd={(
             <ModernRow
-              title="Or when the pull request merges"
-              hint={pr === "loading" ? "Checking for a pull request…"
-                : pr ? `Ends when #${pr.number ?? "?"} merges, at this computer's next check.`
-                : endsOnMerge ? "The pull request is no longer open. The share ends at the next check."
-                : "No open pull request for this lane yet."}
+              title="End when PR merges"
+              hint={pr === "loading" ? "Checking for open PR…"
+                : pr ? `Revokes access once #${pr.number ?? "?"} merges.`
+                : endsOnMerge ? "PR is closed. Access will end shortly."
+                : "No open PR for this lane."}
               control={(
                 <SettingsToggle
-                  label="End when the pull request merges"
+                  label="End when PR merges"
                   checked={endsOnMerge}
                   disabled={busy || (!pr && !endsOnMerge) || pr === "loading"}
                   onChange={setEndsOnMerge}

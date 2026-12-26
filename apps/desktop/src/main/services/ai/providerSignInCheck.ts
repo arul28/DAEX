@@ -19,6 +19,7 @@ import { inspectMuseCredentials } from "./museAuth";
 import { resolvePiInstallation, withPiSignInRefusals, type PiInstallation, type PiProfileInventory } from "./piInstallation";
 import type { CopilotSdkAuthProbe } from "./providerConnectionStatus";
 import { isRuntimeHealthProvider, noteProviderLoginChanged, noteProviderModelsChanged } from "./providerLoginChanged";
+import { restartProviderRuntimesWhenIdle } from "../providerLogins/providerLoginHooks";
 import { getProviderRuntimeHealth, reportProviderRuntimeAuthFailure, reportProviderRuntimeReady } from "./providerRuntimeHealth";
 import { BRAND } from "../../../shared/brand";
 
@@ -173,7 +174,7 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
     // did not see (a terminal). Either way the login may have changed: drop
     // every cached answer about it, an old chat's verdict included, before
     // asking again. The model lists stay until the answer says it changed.
-    if (provider) noteProviderLoginChanged(provider, { refreshModels: false });
+    if (provider) noteProviderLoginChanged(provider, { refreshModels: false, restart: false });
     let verdict: SignInVerdict;
     let limitTimer: ReturnType<typeof setTimeout> | null = null;
     try {
@@ -197,8 +198,9 @@ export function createProviderSignInCheck(deps: ProviderSignInCheckDeps) {
     // Newly signed in: possibly another account, so list its models again.
     // Pi's check is its inventory read, and OpenCode's is its provider list,
     // so both already hold the new answer.
-    if (verdict.state === "signed-in" && !signedInBefore && provider !== "pi" && provider !== "opencode") {
-      noteProviderModelsChanged(provider);
+    if (verdict.state === "signed-in" && !signedInBefore) {
+      if (provider !== "pi" && provider !== "opencode") noteProviderModelsChanged(provider);
+      restartProviderRuntimesWhenIdle(provider, provider === "claude" || provider === "codex" ? { instanceIds: [provider] } : undefined);
     }
     // Droid keeps its model list on disk; a login found dead drops it too.
     if (provider === "droid" && verdict.state === "signed-out" && signedInBefore) {

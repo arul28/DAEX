@@ -5,7 +5,8 @@
  * `manifest.json`): per animal, a 48 px still for 24 px and under, a 192 px
  * still that is frame 0 of every sheet, and five sheets (idle, signature,
  * thinking, done, failed) in two sizes, 96 px frames (8 x 4, 16 fps) and
- * 160 px frames (6 x 6, 18 fps), each 2 s.
+ * 160 px frames (6 x 6, 18 fps), each 2 s. The otter, which Upstream draws
+ * large, has a third size, 320 px frames, and a 384 px still.
  *
  * What this module keeps cheap:
  * - The first bundle holds only the 24 still URLs (strings). The 120 sheet
@@ -20,13 +21,28 @@
 
 import { stills as MANIFEST_STILLS, states as MANIFEST_STATES, tiers as MANIFEST_TIERS } from "../../../assets/bots/manifest.json";
 import type { BotAnimal, BotAvatarState } from "../../../../shared/types/bots";
+import type * as BotSheetUrls from "./botSheetUrls";
+
+/**
+ * The faces with art: a scout's animals, and the otter that speaks for the
+ * agents of DAEX Upstream. The otter has files like theirs and is not in
+ * `BOT_ANIMALS`: no scout can pick it, and the iPhone does not have it.
+ */
+export type BotAvatarAnimal = BotAnimal | "otter";
 
 /** At this size and under the avatar is the 48 px still and never moves. */
 export const BOT_AVATAR_STILL_MAX_SIZE = 24;
 
 /** The states that have a sheet. */
 export type BotClip = Exclude<BotAvatarState, "still">;
-export type BotSheetTier = 96 | 160;
+export type BotSheetTier = 96 | 160 | 320;
+
+/** The faces with art for a large size. */
+const LARGE_ART: ReadonlySet<BotAvatarAnimal> = new Set(["otter"]);
+
+function devicePixels(size: number, devicePixelRatio: number): number {
+  return size * (Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1);
+}
 
 export function isBotLoopClip(clip: BotClip): boolean {
   return MANIFEST_STATES[clip].loop;
@@ -48,6 +64,11 @@ const STILL_192 = import.meta.glob<string>("../../../assets/bots/stills-192/*.we
   import: "default",
   eager: true,
 });
+const STILL_384 = import.meta.glob<string>("../../../assets/bots/stills-384/*.webp", {
+  query: "?no-inline",
+  import: "default",
+  eager: true,
+});
 
 function byAnimal(urls: Record<string, string>): Map<string, string> {
   const map = new Map<string, string>();
@@ -60,9 +81,12 @@ function byAnimal(urls: Record<string, string>): Map<string, string> {
 
 const STILL_48_BY_ANIMAL = byAnimal(STILL_48);
 const STILL_192_BY_ANIMAL = byAnimal(STILL_192);
+const STILL_384_BY_ANIMAL = byAnimal(STILL_384);
 
-/** The resting picture: the 48 px crop for 24 px and under, else the aligned 192 px frame 0. */
-export function botStillUrl(animal: BotAnimal, size: number): string {
+/** The resting picture: the 48 px crop for 24 px and under, else the aligned frame 0, at 384 px where a large face has it. */
+export function botStillUrl(animal: BotAvatarAnimal, size: number, devicePixelRatio = 1): string {
+  const large = devicePixels(size, devicePixelRatio) > MANIFEST_STILLS.still192.size ? STILL_384_BY_ANIMAL.get(animal) : undefined;
+  if (large) return large;
   const table = size <= BOT_AVATAR_STILL_MAX_SIZE ? STILL_48_BY_ANIMAL : STILL_192_BY_ANIMAL;
   return table.get(animal) ?? table.get("lion") ?? "";
 }
@@ -89,16 +113,17 @@ export type BotSheet = {
 /**
  * The sheet size for an avatar drawn `size` CSS px wide: the 96 px frames
  * while they cover the device pixels (40 px on a 2x screen is 80 device px),
- * else the 160 px frames, the sharpest there is.
+ * else the 160 px frames, or the 320 px ones of a face that has them.
  */
-export function botSheetTierFor(size: number, devicePixelRatio: number): BotSheetTier {
-  const ratio = Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? devicePixelRatio : 1;
-  return size * ratio <= MANIFEST_TIERS["96"].frameSize ? 96 : 160;
+export function botSheetTierFor(size: number, devicePixelRatio: number, animal: BotAvatarAnimal): BotSheetTier {
+  const pixels = devicePixels(size, devicePixelRatio);
+  if (pixels <= MANIFEST_TIERS["96"].frameSize) return 96;
+  return pixels > MANIFEST_TIERS["160"].frameSize && LARGE_ART.has(animal) ? 320 : 160;
 }
 
-let sheetUrlsModule: Promise<typeof import("./botSheetUrls")> | null = null;
+let sheetUrlsModule: Promise<typeof BotSheetUrls> | null = null;
 
-function sheetUrls(): Promise<typeof import("./botSheetUrls")> {
+function sheetUrls(): Promise<typeof BotSheetUrls> {
   sheetUrlsModule ??= import("./botSheetUrls").catch((error: unknown) => {
     // A failed chunk load (an update swapped the files) is retried next time.
     sheetUrlsModule = null;
@@ -108,10 +133,10 @@ function sheetUrls(): Promise<typeof import("./botSheetUrls")> {
 }
 
 /** Where one sheet is and how to step it. Loads the sheet URL table on first use; never the sheet itself. */
-export async function loadBotSheet(animal: BotAnimal, clip: BotClip, tier: BotSheetTier): Promise<BotSheet | null> {
+export async function loadBotSheet(animal: BotAvatarAnimal, clip: BotClip, tier: BotSheetTier): Promise<BotSheet | null> {
   const { botSheetUrl } = await sheetUrls();
   const state = MANIFEST_STATES[clip];
-  const grid = MANIFEST_TIERS[String(tier) as "96" | "160"];
+  const grid = MANIFEST_TIERS[String(tier) as "96" | "160" | "320"];
   const url = botSheetUrl(grid.folder, animal, state.file);
   if (!url) return null;
   return {
@@ -125,6 +150,23 @@ export async function loadBotSheet(animal: BotAnimal, clip: BotClip, tier: BotSh
     loop: state.loop,
     decodedBytes: grid.decodedRgbaBytes,
   };
+}
+
+const warmedSheets = new Set<string>();
+
+/** Fetches and decodes a clip before somebody asks for it, so it starts at once. */
+export async function warmBotSheet(animal: BotAvatarAnimal, clip: BotClip, size: number): Promise<void> {
+  if (typeof window === "undefined" || botMotionReduced()) return;
+  try {
+    const sheet = await loadBotSheet(animal, clip, botSheetTierFor(size, window.devicePixelRatio, animal));
+    if (!sheet || warmedSheets.has(sheet.url)) return;
+    warmedSheets.add(sheet.url);
+    const image = new Image();
+    image.src = sheet.url;
+    await image.decode();
+  } catch {
+    // It loads when it plays.
+  }
 }
 
 /* ── One playback at a time ── */

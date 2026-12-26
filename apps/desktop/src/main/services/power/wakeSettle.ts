@@ -37,6 +37,16 @@ export const WAKE_SETTLE_MAX_MS = 90_000;
 export const WAKE_SETTLE_TICK_MS = 1_000;
 /** Wall time past monotonic time since the last look that reads as a sleep. */
 export const WAKE_CLOCK_JUMP_MS = 60_000;
+
+/**
+ * How long the machine slept between two ticks of a timer, by the wall clock:
+ * 0 unless the second came more than {@link WAKE_CLOCK_JUMP_MS} late. Whoever
+ * counts silence in wall time takes it off, since nothing could report then.
+ */
+export function sleptBetweenTicks(lastTickAt: number, now: number, intervalMs: number): number {
+  const late = now - lastTickAt - intervalMs;
+  return late >= WAKE_CLOCK_JUMP_MS ? late : 0;
+}
 /**
  * A main thread busy less than this share of a window is calm: catch-up work
  * and the brain's full idle collection (`brainIdleMemory.ts`) wait for it.

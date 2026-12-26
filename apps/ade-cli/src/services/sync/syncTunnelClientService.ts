@@ -29,10 +29,13 @@ import {
   type TunnelExpoMetroHost,
 } from "./expoMetroTunnelHost";
 import type { MachinePowerSource } from "../power/machinePowerMonitor";
+import { sliceUtf8 } from "../../../../desktop/src/shared/utf8Text";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { captureProblem } from "../../../../desktop/src/shared/sentry/capture";
 import { createRelayOutageReporter } from "./relayOutageReport";
 import { isAdeCloudComputer } from "../../../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { prewarmClerkAccountAttestationJwks } from "../account/accountAttestationVerifier";
+import { getSharedAccountAttestationConfig } from "../account/sharedAccountAuthService";
 
 declare const __ADE_VERSION__: string | undefined;
 
@@ -218,7 +221,7 @@ type SyncTunnelClientArgs = {
   reconnectBackoffMs?: (attempt: number) => number;
   createWebSocket?: (
     url: string,
-    options?: { headers?: Record<string, string>; maxPayload?: number },
+    options?: { headers?: Record<string, string>; maxPayload?: number; perMessageDeflate?: boolean },
   ) => WebSocket;
   /** Wake signals: the control socket is checked at once when this machine resumes. */
   powerSource?: Pick<MachinePowerSource, "subscribe">;
@@ -612,9 +615,7 @@ function applicationCloseCode(code: unknown, fallback = RELAY_CLOSE_PARTNER_CLOS
 function sanitizedCloseReason(reason: unknown, fallback: string): string {
   const raw = typeof reason === "string" ? reason : Buffer.isBuffer(reason) ? reason.toString("utf8") : "";
   const clean = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim() || fallback;
-  const encoded = Buffer.from(clean, "utf8");
-  if (encoded.byteLength <= MAX_CLOSE_REASON_BYTES) return clean;
-  return encoded.subarray(0, MAX_CLOSE_REASON_BYTES).toString("utf8").replace(/\uFFFD$/, "").trimEnd();
+  return sliceUtf8(clean, MAX_CLOSE_REASON_BYTES, "start").trimEnd();
 }
 
 /**
@@ -907,7 +908,8 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
 
   const relayHttpUrl = (): string => args.configStore.getRelayUrl() || defaultRelayUrl();
   const createWebSocket = args.createWebSocket
-    ?? ((url: string, options?: { headers?: Record<string, string>; maxPayload?: number }) => new WebSocket(url, options));
+    ?? ((url: string, options?: { headers?: Record<string, string>; maxPayload?: number; perMessageDeflate?: boolean }) =>
+      new WebSocket(url, options));
   // The owner's setting for this computer, read from the identity store's
   // sibling file. Off closes the control socket and every tunnel within a
   // second (on the setting's event, or else within one lease poll), and keeps
@@ -1396,6 +1398,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
         };
         probeControl = socketProbe;
         sendExpoMetroTokens(socket);
+        if (process.env.VITEST !== "true") {
+          void prewarmClerkAccountAttestationJwks(getSharedAccountAttestationConfig());
+        }
         log.info?.("sync_tunnel.control_open", {
           machineKey: id.machineKey,
           openedAt: lastControlOpenAt,
@@ -2206,9 +2211,13 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
      * Dial the relay pipe both legs start from. Null means the open was
      * rejected here.
      */
-    const dialPipe = (options?: { maxPayload: number }): WebSocket | null => {
+    const isAppleStreamPipe = relayPipeLocalPath(message).startsWith("/apple/stream/");
+    const dialPipe = (options?: { maxPayload?: number; perMessageDeflate?: boolean }): WebSocket | null => {
       try {
-        return createWebSocket(relayPipeUrl(id, connectionId, epoch), options);
+        const merged = isAppleStreamPipe
+          ? { ...options, perMessageDeflate: false }
+          : options;
+        return createWebSocket(relayPipeUrl(id, connectionId, epoch), merged);
       } catch (error) {
         recordBridgeOpenFailure(
           error instanceof Error ? error.message : String(error),
@@ -2649,6 +2658,9 @@ export function createSyncTunnelClientService(args: SyncTunnelClientArgs): SyncT
 
   const notifyHostResumed = (): void => {
     if (!started || stopped || pausedForSleep != null) return;
+    if (process.env.VITEST !== "true") {
+      void prewarmClerkAccountAttestationJwks(getSharedAccountAttestationConfig());
+    }
     if (probeControl) {
       log.info?.("sync_tunnel.resume_probe", { deadlineMs: CONTROL_RESUME_PONG_DEADLINE_MS });
       probeControl(CONTROL_RESUME_PONG_DEADLINE_MS);

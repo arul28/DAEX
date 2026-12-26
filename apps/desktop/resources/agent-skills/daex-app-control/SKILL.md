@@ -23,7 +23,7 @@ daex app-control fill --selector "#name" --value "Ada" --text
 daex app-control wait --text-match "Saved" --text
 ```
 
-Use `logs` for terminal output, `terminal write --data "y" --submit` for ordinary prompts, and `show` (`--floating`) to display the app. Respect holds (`human_hold_active` → `daex ui wait --text`). `screenshot --out shot.png` is scratch; dismiss distractions only with controls that hide them before `proof` or `record start`. `stop` kills a launched process tree or detaches a connected app.
+Use `logs` for terminal output, `terminal write --data "y" --submit` for ordinary prompts, and `show` (`--floating`) to display the app. Respect holds (`human_hold_active` → `daex ui wait --text`). `screenshot --out shot.png` is scratch; dismiss distractions only with controls that hide them before `proof` or `record start`. `stop` kills a launched process tree or detaches a connected app. To offload a heavy local Electron app to a borrowed DAEX Cloud runner while keeping the agent local, use `daex devices use app@cloud [--os linux|mac] [--size ...]` or `--machine cloud` (only when the person asks or tags `@DAEX Cloud`; if the local machine is busy, offer in the thread first — see **daex-cloud**).
 
 ## Read on demand (`references/`)
 

@@ -54,10 +54,10 @@ struct PrOverviewSections: View {
   var onReact: (_ subjectId: String, _ content: String) async throws -> Void = { _, _ in }
   var onReactionError: (Error) -> Void = { _ in }
   var onEditComment: (PrDigestEntry) -> Void = { _ in }
+  @ObservedObject var place: PrOverviewPlace
+  let onScreen: ListRowsOnScreen
 
-  @State private var expandedBots: Set<String> = []
-  @State private var expandedEntries: Set<String> = []
-  @State private var descriptionExpanded = false
+  static let descriptionRowId = "description"
 
   /// Long bodies open folded so the activity below is one scroll away.
   private static let foldedDescriptionHeight: CGFloat = 300
@@ -92,7 +92,7 @@ struct PrOverviewSections: View {
             .adeFlatRow(separator: .hidden)
         case .loaded(let bodyText):
           let isLong = bodyText.count > 700
-          let folded = isLong && !descriptionExpanded
+          let folded = isLong && !place.descriptionExpanded
           VStack(alignment: .leading, spacing: 6) {
             PrFlatDescription(text: bodyText)
               .frame(maxHeight: folded ? Self.foldedDescriptionHeight : nil, alignment: .top)
@@ -110,7 +110,7 @@ struct PrOverviewSections: View {
               }
             if isLong {
               Button {
-                withAnimation(.snappy(duration: 0.25)) { descriptionExpanded.toggle() }
+                withAnimation(.snappy(duration: 0.25)) { place.descriptionExpanded.toggle() }
               } label: {
                 HStack(spacing: 4) {
                   Text(folded ? "Show more" : "Show less")
@@ -126,6 +126,7 @@ struct PrOverviewSections: View {
             }
           }
           .adeFlatRow(insets: EdgeInsets(top: 4, leading: 16, bottom: 14, trailing: 16), separator: .hidden)
+          .listPlaceRow(Self.descriptionRowId, in: onScreen)
         }
         if case .loaded = resolvedState, let subjectId = conversation.descriptionSubjectId {
           PrReactionBar(
@@ -147,6 +148,7 @@ struct PrOverviewSections: View {
             threadLink(item.entry) {
               PrOpenThreadRow(entry: item.entry, identity: item.identity)
             }
+            .listPlaceRow(item.id, in: onScreen)
           }
         } header: {
           ADEFlatSectionHeader("Open threads", detail: "\(digest.openThreads.count)")
@@ -160,13 +162,16 @@ struct PrOverviewSections: View {
             case .push(let push):
               PrPushDividerRow(push: push)
                 .adeFlatRow(insets: EdgeInsets(top: 10, leading: 16, bottom: 4, trailing: 16), separator: .hidden)
+                .listPlaceRow(item.id, in: onScreen)
             case .bot(let group):
               botRows(group)
             case .entry(let entry, let identity):
               entryRow(entry, identity: identity)
+                .listPlaceRow(item.id, in: onScreen)
             case .story(let event):
               PrStoryRow(event: event)
                 .adeFlatRow(insets: EdgeInsets(top: 5, leading: 16, bottom: 5, trailing: 16), separator: .hidden)
+                .listPlaceRow(item.id, in: onScreen)
             }
           }
         } header: {
@@ -188,16 +193,17 @@ struct PrOverviewSections: View {
 
   @ViewBuilder
   private func botRows(_ group: PrDigestBotGroup) -> some View {
-    let expanded = expandedBots.contains(group.id)
+    let expanded = place.expandedBots.contains(group.id)
     Button {
       withAnimation(.snappy(duration: 0.2)) {
-        if expanded { expandedBots.remove(group.id) } else { expandedBots.insert(group.id) }
+        if expanded { place.expandedBots.remove(group.id) } else { place.expandedBots.insert(group.id) }
       }
     } label: {
       PrBotDigestRow(group: group, expanded: expanded)
     }
     .buttonStyle(.plain)
     .adeFlatRow(insets: EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16), separator: .hidden)
+    .listPlaceRow(group.id, in: onScreen)
     if expanded {
       ForEach(group.entries) { entry in
         if entry.kind == .thread {
@@ -206,11 +212,11 @@ struct PrOverviewSections: View {
           }
           .listRowInsets(EdgeInsets(top: 5, leading: 46, bottom: 5, trailing: 16))
         } else {
-          let open = expandedEntries.contains(entry.id)
+          let open = place.expandedEntries.contains(entry.id)
           VStack(alignment: .leading, spacing: 6) {
             Button {
               withAnimation(.snappy(duration: 0.2)) {
-                if open { expandedEntries.remove(entry.id) } else { expandedEntries.insert(entry.id) }
+                if open { place.expandedEntries.remove(entry.id) } else { place.expandedEntries.insert(entry.id) }
               }
             } label: {
               PrDigestEntryLine(entry: entry)

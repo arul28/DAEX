@@ -8,7 +8,7 @@ import { appleDeviceSupportsDuo, createAppleDuoState, reduceAppleDuoState } from
 import { laneDeviceBooted } from "./appleDeviceState";
 import { isAppleDeviceOffError } from "./appleErrors";
 import { useAppleDeviceStream } from "./useAppleDeviceStream";
-import { appleDuoDisplayOrientation, useAppleDuoPosture } from "./useAppleDuoPosture";
+import { appleDuoDisplayOrientation, appleDuoScreenOn, useAppleDuoPosture } from "./useAppleDuoPosture";
 import { useAppleDuoModel } from "./useAppleDuoModel";
 import { completeAppleRenderRequest, renderAppleDeviceToProof, type AppleRenderFiled, type AppleRenderJob } from "./appleRenderProof";
 
@@ -180,7 +180,7 @@ export default function AppleRenderHostJob({
       family={device.family}
       deviceTypeName={device.name}
       deviceTypeIdentifier={device.deviceTypeIdentifier}
-      orientation={appleDuoDisplayOrientation("portrait", posture)}
+      orientation={appleDuoDisplayOrientation("portrait", posture, stream.frameMeta)}
       devicePointSize={stream.devicePointSize}
       interactive={false}
       duo={duoCapable
@@ -188,7 +188,7 @@ export default function AppleRenderHostJob({
             enabled: true,
             angle: duoState.pose.angle,
             model: duoModel,
-            activeScreenId: posture?.activeScreenId ?? null,
+            activeScreenId: appleDuoScreenOn(posture, stream.frameMeta),
             physicalOrientation: posture?.orientation ?? null,
             tableMode: appleDuoInTent(posture),
           }
@@ -198,6 +198,7 @@ export default function AppleRenderHostJob({
       onReaderStatus={stream.handleReaderStatus}
       onDimensions={stream.handleDimensions}
       onFrame={stream.noteFrame}
+      onFrameMeta={stream.handleFrameMeta}
       frames={stream.frames}
       onThreeReady={() => setBodyReady(true)}
       onThreeUnavailable={fail}

@@ -23,9 +23,9 @@ enum LaneShareRole: String, CaseIterable, Identifiable {
 
   var hint: String {
     switch self {
-    case .view: return "Sees the chats and terminals. Can't type."
-    case .feedback: return "Comments and drafts messages for you to send."
-    case .collaborate: return "Sends messages and starts chats, within your limits."
+    case .view: return "Watch chats and terminals. Read-only."
+    case .feedback: return "Comment and draft messages."
+    case .collaborate: return "Run agent turns and start chats."
     }
   }
 
@@ -119,11 +119,22 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
   var requesterEmail: String?
   var requesterGithubLogin: String?
   var note: String?
+  /// The computer that holds the lane (present on directory-backed requests).
+  var machineKey: String? = nil
+  var repoKey: String? = nil
+  var grantId: String? = nil
+  var linkId: String? = nil
+  var giverLabel: String? = nil
+  var requesterUserId: String? = nil
+  var decidedAt: Double? = nil
+  var resultGrantId: String? = nil
 
   init(
     id: String, kind: String = "join", state: String = "pending", laneId: String, laneLabel: String? = nil,
     projectLabel: String? = nil, wantedPreset: String? = nil, createdAt: Double? = nil, requesterLabel: String? = nil,
-    requesterEmail: String? = nil, requesterGithubLogin: String? = nil, note: String? = nil
+    requesterEmail: String? = nil, requesterGithubLogin: String? = nil, note: String? = nil,
+    machineKey: String? = nil, repoKey: String? = nil, grantId: String? = nil, linkId: String? = nil,
+    giverLabel: String? = nil, requesterUserId: String? = nil, decidedAt: Double? = nil, resultGrantId: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -137,6 +148,14 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
     self.requesterEmail = requesterEmail
     self.requesterGithubLogin = requesterGithubLogin
     self.note = note
+    self.machineKey = machineKey
+    self.repoKey = repoKey
+    self.grantId = grantId
+    self.linkId = linkId
+    self.giverLabel = giverLabel
+    self.requesterUserId = requesterUserId
+    self.decidedAt = decidedAt
+    self.resultGrantId = resultGrantId
   }
 
   init(from decoder: Decoder) throws {
@@ -159,6 +178,14 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
     requesterEmail = string("requesterEmail")
     requesterGithubLogin = string("requesterGithubLogin")
     note = string("note")
+    machineKey = string("machineKey")
+    repoKey = string("repoKey")
+    grantId = string("grantId")
+    linkId = string("linkId")
+    giverLabel = string("giverLabel")
+    requesterUserId = string("requesterUserId")
+    decidedAt = (try? c.decodeIfPresent(Double.self, forKey: LaneShareKey("decidedAt"))).flatMap { $0 }
+    resultGrantId = string("resultGrantId")
   }
 
   /// The name to show: their account name, else their GitHub handle or address.
@@ -179,7 +206,7 @@ struct LaneShareRequest: Decodable, Equatable, Identifiable {
 
   var ask: String {
     switch kind {
-    case "wake": return "Asks you to wake the lane's computer"
+    case "wake": return "Asks to wake the computer"
     case "upgrade":
       let wanted = "Asks for \(LaneShareRole(preset: wantedPreset)?.title ?? "more access")"
       guard let createdAt else { return wanted }
@@ -249,3 +276,9 @@ extension LaneShareGivenEntry {
     return LaneShareRole(preset: preset)
   }
 }
+
+extension LaneShareRole: Sendable {}
+extension LaneShareLink: Sendable {}
+extension LaneShareLinks: Sendable {}
+extension LaneShareRequest: Sendable {}
+extension LaneShareMonogram: Sendable {}

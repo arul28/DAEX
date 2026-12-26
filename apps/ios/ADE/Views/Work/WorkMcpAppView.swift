@@ -515,7 +515,7 @@ final class WorkMcpAppController: NSObject, ObservableObject {
     lastOpenAt = now
     // One link for one tap.
     lastTapAt = 0
-    UIApplication.shared.open(url)
+    workOpenWebLink(url)
     post(["id": id, "result": [String: Any]()])
   }
 

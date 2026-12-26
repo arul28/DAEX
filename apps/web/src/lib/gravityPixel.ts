@@ -34,11 +34,12 @@ import {
   GRAVITY_LINK_TIME_PARAM,
   GRAVITY_MEASURE_PARAM,
   gravityClickFromSearch,
+  isGravityAttributionFresh,
   sanitizeGravityAttribution,
   type GravityAttribution,
   type GravityClick,
 } from "../../../desktop/src/shared/gravityAttribution";
-import { isMarketingAnalyticsEnabled } from "./marketingAnalyticsBrowser";
+import { isMarketingAnalyticsEnabled, isMarketingVisitorVerified, onMarketingVisitorVerified } from "./marketingAnalyticsBrowser";
 
 /** DAEX's advertiser pixel (Gravity Events Manager). Public: it can only record page views. */
 export const GRAVITY_PIXEL_ID = "04ab3f30-e2fd-4e3b-9106-c07e9762f27f";
@@ -61,7 +62,7 @@ declare global {
     gravity?: GravityQueue;
     GravityPixelObject?: string;
     GRAVITY_PIXEL_CONFIG?: Record<string, unknown>;
-    gravityPixel?: { getCAPIData?: () => GravityCapiData };
+    gravityPixel?: { getCAPIData?: () => GravityCapiData; track?: (eventType: string, metadata?: Record<string, unknown>) => void };
   }
   interface Navigator {
     globalPrivacyControl?: boolean;
@@ -118,25 +119,98 @@ export function resolveGravityRegion(): Promise<GravityRegion> {
 }
 
 /**
+ * Whether ad attribution and measurement are allowed by this browser's privacy
+ * settings (website analytics on and Global Privacy Control off).
+ */
+export function isAdAnalyticsAllowed(): boolean {
+  if (typeof window === "undefined") return false;
+  if (navigator.globalPrivacyControl === true) return false;
+  return isMarketingAnalyticsEnabled();
+}
+
+/**
  * Ad measurement runs only with website analytics on, no Global Privacy
  * Control signal, and a country that needs no yes first (known once
  * `resolveGravityRegion` has answered; until then, off).
  */
 export function gravityMeasurementAllowed(): boolean {
-  if (typeof window === "undefined") return false;
-  if (navigator.globalPrivacyControl === true) return false;
-  if (region !== "ok") return false;
-  return isMarketingAnalyticsEnabled();
+  return region === "ok" && isAdAnalyticsAllowed();
 }
 
 type StoredAttribution = { v: string; at: number };
 
+const attributionListeners = new Set<() => void>();
+let cachedStoredRaw: string | null | undefined;
+let cachedStoredAttribution: GravityAttribution | null = null;
+
+function notifyAttributionListeners(): void {
+  for (const listener of attributionListeners) listener();
+}
+
+function onAttributionStorage(event: StorageEvent): void {
+  if (event.key !== GRAVITY_ATTRIBUTION_STORAGE_NAME && event.key !== null) return;
+  cachedStoredRaw = undefined;
+  cachedStoredAttribution = null;
+  notifyAttributionListeners();
+}
+
+function decodeStoredAttribution(raw: string, nowMs: number): GravityAttribution | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || !("v" in parsed) || typeof parsed.v !== "string") return null;
+    return decodeGravityAttribution(parsed.v, nowMs);
+  } catch {
+    return null;
+  }
+}
+
+/** Subscribes to writes, removals, and cross-tab storage updates for `daex.gravity.attribution.v1`. */
+export function subscribeGravityAttribution(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  if (attributionListeners.size === 0) window.addEventListener("storage", onAttributionStorage);
+  attributionListeners.add(listener);
+  return () => {
+    attributionListeners.delete(listener);
+    if (attributionListeners.size === 0) window.removeEventListener("storage", onAttributionStorage);
+  };
+}
+
+/**
+ * Whether this browser currently holds a fresh Gravity ad click in `localStorage`.
+ * Strictly read-only (never writes storage or cookies) and always false when website
+ * analytics is off or Global Privacy Control is set.
+ */
+export function hasStoredGravityAttribution(nowMs = Date.now()): boolean {
+  if (!isAdAnalyticsAllowed()) return false;
+  try {
+    const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    if (!raw) {
+      cachedStoredRaw = null;
+      cachedStoredAttribution = null;
+      return false;
+    }
+    if (raw !== cachedStoredRaw) {
+      cachedStoredRaw = raw;
+      cachedStoredAttribution = decodeStoredAttribution(raw, nowMs);
+    }
+    const kept = cachedStoredAttribution;
+    return kept !== null && isGravityAttributionFresh(kept.capturedAt, nowMs);
+  } catch {
+    return false;
+  }
+}
+
 function readStored(nowMs: number): GravityAttribution | null {
   try {
-    const parsed = JSON.parse(window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME) ?? "null") as Partial<StoredAttribution> | null;
-    if (!parsed || typeof parsed.v !== "string") return null;
-    const attribution = decodeGravityAttribution(parsed.v, nowMs);
-    if (!attribution) window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    const raw = window.localStorage.getItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+    if (!raw) return null;
+    const attribution = decodeStoredAttribution(raw, nowMs);
+    if (!attribution) {
+      window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
+      cachedStoredRaw = null;
+      cachedStoredAttribution = null;
+      notifyAttributionListeners();
+    }
     return attribution;
   } catch {
     return null;
@@ -146,7 +220,11 @@ function readStored(nowMs: number): GravityAttribution | null {
 function writeStored(attribution: GravityAttribution): void {
   try {
     const stored: StoredAttribution = { v: encodeGravityAttribution(attribution), at: attribution.capturedAt };
-    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, JSON.stringify(stored));
+    const raw = JSON.stringify(stored);
+    window.localStorage.setItem(GRAVITY_ATTRIBUTION_STORAGE_NAME, raw);
+    cachedStoredRaw = raw;
+    cachedStoredAttribution = attribution;
+    notifyAttributionListeners();
   } catch {
     // Without storage the click lives only as long as this page's links carry it.
   }
@@ -166,6 +244,8 @@ export const GRAVITY_OFF_COOKIE = "daex_gr_off";
  * earlier "no" holds for a Pixel on a tab opened before it.
  */
 export function stopGravityMeasurement(): void {
+  cachedStoredRaw = null;
+  cachedStoredAttribution = null;
   try {
     window.localStorage.removeItem(GRAVITY_ATTRIBUTION_STORAGE_NAME);
   } catch {
@@ -176,6 +256,7 @@ export function stopGravityMeasurement(): void {
   } catch {
     // Cookies blocked: the Pixel's own cookies are blocked too.
   }
+  notifyAttributionListeners();
 }
 
 /** Website analytics turned back on: `/gr/` forwards again. The Pixel still loads only where `loadGravityPixel` allows. */
@@ -189,7 +270,7 @@ export function resumeGravityMeasurement(): void {
 
 /** At page load: the cookie follows the person's current choice. */
 export function syncGravityMeasurementChoice(): void {
-  if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) stopGravityMeasurement();
+  if (!isAdAnalyticsAllowed()) stopGravityMeasurement();
   else if (document.cookie.split(";").some((part) => part.trim().startsWith(`${GRAVITY_OFF_COOKIE}=`))) resumeGravityMeasurement();
 }
 
@@ -259,11 +340,26 @@ function refreshFromPixel(nowMs: number): GravityAttribution | null {
  */
 const NO_PIXEL_PATH = /^\/(?:open|pair|invite|device|_og)(?:\/|$)/i;
 
+/**
+ * Pixel extras that are on unless turned off, and that this site neither needs nor describes in its
+ * privacy policy: hashing contact fields typed into forms (and `identify`), copying `window.dataLayer`
+ * and other ad tags' conversion calls, and Chrome's Topics interests. Page views, engagement events and the ad click are unaffected; sign-ups reach Gravity from the account
+ * server. The Pixel's browser fingerprint (`enableFingerprinting`) stays on, by the owner's choice, for
+ * better matching; the privacy policy describes it. Names from Gravity's docs ("Automatic events and capture") and gr-pix.js's own defaults.
+ */
+const PIXEL_EXTRAS_OFF = {
+  autoCaptureIdentity: false,
+  hashIdentityFields: false,
+  autoMirrorDataLayer: false,
+  autoMirrorTags: false,
+  enablePrivacySandbox: false,
+} as const;
+
 /** Loads the Pixel once, only while ad measurement is allowed and not on a link page. */
 export function loadGravityPixel(): void {
   if (!gravityMeasurementAllowed() || NO_PIXEL_PATH.test(window.location.pathname)) return;
   if (document.getElementById(PIXEL_SCRIPT_ID)) return;
-  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH };
+  window.GRAVITY_PIXEL_CONFIG = { ...(window.GRAVITY_PIXEL_CONFIG ?? {}), proxyEndpoint: PIXEL_PROXY_PATH, ...PIXEL_EXTRAS_OFF };
   // Gravity's own snippet, unminified: a queue stub first, so the `init` below waits for the async script.
   window.GravityPixelObject = "gravity";
   window.gravity =
@@ -278,6 +374,7 @@ export function loadGravityPixel(): void {
   script.id = PIXEL_SCRIPT_ID;
   script.async = true;
   script.src = PIXEL_SCRIPT_SRC;
+  script.addEventListener("load", flushDownloadsBeforePixel, { once: true });
   document.head.appendChild(script);
   window.gravity("init", GRAVITY_PIXEL_ID);
 }
@@ -299,7 +396,7 @@ export function decorateWebClientLinkWithGravity(target: Element, webClientOrigi
     // keep a click after the person turns analytics off, nor keep their old "no" after they turn it on.
     let measure: string | null = null;
     let carried: string | null = null;
-    if (navigator.globalPrivacyControl === true || !isMarketingAnalyticsEnabled()) {
+    if (!isAdAnalyticsAllowed()) {
       // The person's own "no" here goes along, so the web app doesn't mark the sign-up for Gravity either.
       measure = "0";
     } else if (gravityMeasurementAllowed()) {
@@ -329,4 +426,45 @@ export function refreshGravityAttributionSoon(): () => void {
     if (gravityMeasurementAllowed()) refreshFromPixel(Date.now());
   }, 4_000);
   return () => window.clearTimeout(id);
+}
+
+/**
+ * A click on a download button, as the Pixel's own `file_download` engagement event (the Pixel only
+ * finds one itself on a link that ends in a file name, and the site's are `/download/<platform>`).
+ * Like X's "Download", it waits for the site's check that the visitor is a person (clicks before it
+ * count once), and asks again whether ad measurement is allowed just before sending.
+ */
+let downloadWaiting = false;
+
+/** Download clicks made before the Pixel script has loaded, sent when it loads (a few at most). */
+const downloadsBeforePixel: string[] = [];
+
+function sendGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  const track = window.gravityPixel?.track;
+  if (!track) {
+    if (downloadsBeforePixel.length < 5) downloadsBeforePixel.push(cta);
+    return;
+  }
+  try {
+    track("file_download", { cta, file_name: cta });
+  } catch {
+    // The Pixel's own failure never breaks the click.
+  }
+}
+
+function flushDownloadsBeforePixel(): void {
+  for (const cta of downloadsBeforePixel.splice(0)) sendGravityDownload(cta);
+}
+
+export function trackGravityDownload(cta: string): void {
+  if (!gravityMeasurementAllowed()) return;
+  if (isMarketingVisitorVerified()) return sendGravityDownload(cta);
+  if (downloadWaiting) return;
+  downloadWaiting = true;
+  const off = onMarketingVisitorVerified(() => {
+    off();
+    downloadWaiting = false;
+    sendGravityDownload(cta);
+  });
 }

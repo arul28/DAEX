@@ -10,6 +10,7 @@ import {
   isPersonalChatActionViewerAllowed,
 } from "../../../../desktop/src/shared/types/personalChats";
 import { PersonalChatScope } from "./personalChatScope";
+import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import {
   validatePersonalAttachmentRoots,
   validatePersonalHostCwd,
@@ -272,7 +273,8 @@ describe("PersonalChatScope", () => {
   it("validates a host cwd, creates it, and forwards it to the chat service", async () => {
     const { service, createRuntime } = fixture();
     const scope = new PersonalChatScope({ createRuntime });
-    const hostCwd = path.join(os.tmpdir(), `ade-host-cwd-${process.pid}-${Date.now()}`, "Music");
+    const hostRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-host-cwd-"));
+    const hostCwd = path.join(hostRoot, "Music");
 
     await scope.call("create", {
       provider: "claude",
@@ -293,7 +295,7 @@ describe("PersonalChatScope", () => {
     if (process.platform !== "win32") {
       expect(fs.statSync(hostCwd).mode & 0o777).toBe(0o755);
     }
-    fs.rmSync(path.dirname(hostCwd), { recursive: true, force: true });
+    fs.rmSync(hostRoot, { recursive: true, force: true });
     await scope.dispose();
   });
 
@@ -990,8 +992,22 @@ describe("PersonalChatScope", () => {
       action: "getImageDataUrl",
       result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
     });
-    await expect(scope.call("getImageDataUrl", { path: __filename }))
-      .rejects.toThrow(/outside the attachment store/);
+    // Codex names files with Windows' long-path prefix, and Windows and macOS
+    // open a path in any letter case. Neither spelling opens anything else.
+    const otherSpellings = (file: string) => [
+      ...(process.platform === "win32" ? [`\\\\?\\${file}`, `\\\\?\\${file.toUpperCase()}`] : []),
+      ...(process.platform === "linux" ? [] : [file.toUpperCase()]),
+    ];
+    for (const spelling of otherSpellings(savedPath)) {
+      await expect(scope.call("getImageDataUrl", { path: spelling })).resolves.toMatchObject({
+        result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
+      });
+    }
+    const climbing = `${path.dirname(savedPath)}${`${path.sep}..`.repeat(4)}${path.sep}secret.png`;
+    for (const outside of [__filename, climbing, ...otherSpellings(__filename), ...otherSpellings(climbing)]) {
+      await expect(scope.call("getImageDataUrl", { path: outside }))
+        .rejects.toThrow(/outside the attachment store/);
+    }
     // A picture the agent saved in its own workspace is the chat's too.
     const viewed = path.join(adeHome, "personal-chats", "workspaces", "chart.png");
     fs.mkdirSync(path.dirname(viewed), { recursive: true });
@@ -999,12 +1015,43 @@ describe("PersonalChatScope", () => {
     await expect(scope.call("getImageDataUrl", { path: viewed })).resolves.toMatchObject({
       result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
     });
+    fs.unlinkSync(viewed);
+    const missingErr = await scope.call("getImageDataUrl", { path: viewed }).catch((error: unknown) => error);
+    expect(missingErr).toBeInstanceOf(Error);
+    expect((missingErr as Error).message).toBe("That picture is no longer on this computer.");
+    expect(expectedErrorKind(missingErr)).toBe("user");
 
     await expect(scope.call("saveTempAttachment", {
       filename: "fake.png",
       mimeType: "image/png",
       base64: Buffer.from("not an image").toString("base64"),
     })).rejects.toThrow(/MIME type does not match/);
+  });
+
+  // Only a Linux disk can hold both folders on every machine that runs this.
+  it.skipIf(process.platform !== "linux")("tells folders apart by letter case on a case-sensitive Mac disk", async () => {
+    const { createRuntime } = fixture();
+    const scope = new PersonalChatScope({ createRuntime });
+    const saved = await scope.call("saveTempAttachment", {
+      filename: "photo.png",
+      mimeType: "image/png",
+      base64: "iVBORw0KGgo=",
+    });
+    const savedPath = (saved.result as { path: string }).path;
+    const sibling = path.join(path.dirname(path.dirname(savedPath)), "ATTACHMENTS", "photo.png");
+    fs.mkdirSync(path.dirname(sibling));
+    fs.copyFileSync(savedPath, sibling);
+    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      await expect(scope.call("getImageDataUrl", { path: savedPath })).resolves.toMatchObject({
+        result: { dataUrl: expect.stringMatching(/^data:image\/png;base64,/) },
+      });
+      for (const outside of [sibling, `${sibling}.missing.png`]) {
+        await expect(scope.call("getImageDataUrl", { path: outside })).rejects.toThrow(/outside the attachment store/);
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("stages any non-image file as bytes under a fresh name in hidden state", async () => {
@@ -1188,6 +1235,13 @@ describe("PersonalChatScope", () => {
       statusNote: "Drafting",
       attentionMessage: "Which file?",
     })]);
+
+    // An agent's report is held to the chat its connection runs in.
+    await scope.call("setSessionStatusNote", { sessionId: "chat-1", note: "Mine" }, { callerSessionId: "chat-1" });
+    for (const [action, more] of [["setSessionStatusNote", { note: "Theirs" }], ["requestSessionAttention", { message: "Theirs" }], ["clearAsk", {}]] as const) {
+      await expect(scope.call(action, { sessionId: "chat-1", ...more }, { callerSessionId: "chat-2" }), action).rejects.toThrow(/only report on itself/);
+    }
+    expect(row).toMatchObject({ statusNote: "Mine", attentionMessage: "Which file?" });
 
     // Every row action is refused for a chat that is not this scope's.
     await expect(scope.call("setPinned", { sessionId: "other", pinned: true })).rejects.toThrow();

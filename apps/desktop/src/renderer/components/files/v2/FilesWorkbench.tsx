@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "../../ui/notice";
-import { ArrowSquareOut, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, Clipboard, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
 import type { FileChangeEvent, FileContent, FilesWorkspace } from "../../../../shared/types";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { localProjectBindingForRoot, useAppStore, useRootAppStore } from "../../../state/appStore";
@@ -17,7 +17,9 @@ import {
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { openCopyToResourceDialog } from "./copyToResourceStore";
 import {
+  canCopyFile,
   formatTransferSourceLabel,
+  runFileCopy,
   runWorkspaceDownload,
 } from "./fileTransfer";
 import {
@@ -60,6 +62,7 @@ import { resolveViewerKind } from "./viewerRegistry";
 import { getCachedFileContent, invalidateFileContent, primeFileContent, sameFileContent } from "./useFileContent";
 import { forgetRecentFilesUnder, getRecentFiles, isNestedFilePath, pruneMissingRootRecentFiles, recordRecentFile } from "./recentFiles";
 import { EditorGroups } from "./EditorGroups";
+import { EditorSaveProvider } from "./EditorSaveProvider";
 import { StatusBar } from "./StatusBar";
 import { WarmEmptyState } from "./WarmEmptyState";
 import { WorkspacePicker, type WorkspacePickerMachineGroup } from "./WorkspacePicker";
@@ -91,6 +94,7 @@ import {
   WorkToolChromeButton,
 } from "../../terminals/workToolChrome";
 import { COLORS } from "../../lanes/laneDesignTokens";
+import { bindingComparisonKey, sameBindingKey } from "../../../lib/pathUtils";
 import { revealLabel } from "../../../lib/platform";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import type { EditorThemeMode } from "./viewers/types";
@@ -105,6 +109,7 @@ import { isAccountAnsweredPin, isAdeCloudBinding } from "../../../../shared/adeC
 import { BRAND } from "../../../../shared/brand";
 import { isReadStillOwned } from "../../../state/accountOwnedCaches";
 import { accountReadStamp } from "../../../state/accountScopedStorage";
+import { useRowsWithoutUpstream } from "../../../state/upstreamLanes";
 
 /**
  * Below this pane width the embedded workbench shows ONE surface at a time.
@@ -122,7 +127,7 @@ const MAX_REMEMBERED_OPEN_REQUEST_KEYS = 64;
 const WORKSPACE_LIST_RETRY_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 const FILES_REFRESH_DEBOUNCE_MS = 200;
 /** Why New file and New folder do nothing on a lane read from the account. */
-const FILES_AT_REST_READ_ONLY = "Read-only: these are the files on GitHub. Wake the lane's computer to change them.";
+const FILES_AT_REST_READ_ONLY = "Read-only: these are the files saved for this lane. Wake its computer to change them.";
 // Ceiling for unscoped ("something changed") refreshes: they cost a workspace
 // list + root listing + git status, and arrive as bursts.
 const FULL_REFRESH_MIN_INTERVAL_MS = 5_000;
@@ -180,7 +185,12 @@ function mergeExternalWorkspaces(next: FilesWorkspace[], previous: FilesWorkspac
 
 /** The pin when it names another copy than the tab's own; null otherwise. */
 function otherCopyPin(pin: OpenProjectBinding | null | undefined, boundKey: string | null): OpenProjectBinding | null {
-  return pin && pin.key !== boundKey ? pin : null;
+  return pin && !sameBindingKey(pin.key, boundKey) ? pin : null;
+}
+
+/** True when both pins name one copy; no pin is the tab's own. */
+function samePinKey(left: string | null | undefined, right: string | null | undefined): boolean {
+  return (left ?? null) === (right ?? null) || sameBindingKey(left, right);
 }
 
 function pathIsAtOrUnder(path: string, target: string): boolean {
@@ -311,7 +321,8 @@ function FilesWorkbenchOnCopy({
   // Seed from the cross-mount cache so a repeat visit renders immediately.
   const cachedWorkspaces = readCachedWorkspaces(projectCacheKey);
   const initialWorkspaceId = defaultFilesWorkspaceId(cachedWorkspaces, globalLaneId);
-  const [workspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
+  const [listedWorkspaces, setWorkspaces] = useState<FilesWorkspace[]>(cachedWorkspaces);
+  const workspaces = useRowsWithoutUpstream(listedWorkspaces);
   const [workspacesLoaded, setWorkspacesLoaded] = useState<boolean>(cachedWorkspaces.length > 0);
   const [workspacesLoadError, setWorkspacesLoadError] = useState<string | null>(null);
   const [workspacesListedCacheKey, setWorkspacesListedCacheKey] = useState<string | null>(null);
@@ -455,6 +466,11 @@ function FilesWorkbenchOnCopy({
   rootPathRef.current = rootPath;
   const dirtyTabIdsRef = useRef(dirtyTabIds);
   dirtyTabIdsRef.current = dirtyTabIds;
+  // Save, close and filesystem events can all arrive before the next render.
+  const isTabDirty = useCallback((tabId: string) => {
+    const registry = registryRef.current;
+    return registry.has(tabId) ? registry.isDirty(tabId) : dirtyTabIdsRef.current.has(tabId);
+  }, []);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
@@ -646,11 +662,10 @@ function FilesWorkbenchOnCopy({
 
   const dirtyTabsUnder = useCallback(
     (wsId: string, target: string): string[] =>
-      [...dirtyTabIds].filter((tabId) => {
-        const candidate = allOpenTabs.find((entry) => entry.id === tabId);
-        return candidate?.workspaceId === wsId && pathIsAtOrUnder(candidate.path, target);
-      }),
-    [allOpenTabs, dirtyTabIds],
+      [...new Set(allOpenTabs
+        .filter((tab) => tab.workspaceId === wsId && pathIsAtOrUnder(tab.path, target) && isTabDirty(tab.id))
+        .map((tab) => tab.id))],
+    [allOpenTabs, isTabDirty],
   );
 
   const confirmDiscardDirtyTabIds = useCallback(async (tabIds: readonly string[], action: string): Promise<boolean> => {
@@ -714,7 +729,7 @@ function FilesWorkbenchOnCopy({
   const hasOtherUnderlyingMachines = allMachineLanes.machines.length > 1;
   const currentMachine = useMemo(
     () => (machinePin
-      ? allMachineLanes.machines.find((candidate) => candidate.binding?.key === machinePin.key) ?? null
+      ? allMachineLanes.machines.find((candidate) => sameBindingKey(candidate.binding?.key, machinePin.key)) ?? null
       : allMachineLanes.machines[0] ?? null),
     [allMachineLanes.machines, machinePin],
   );
@@ -724,7 +739,8 @@ function FilesWorkbenchOnCopy({
       const chip = machineChipFor(currentMachine);
       return currentMachine.isAdeCloud
         ? { ...chip, machineId: ADE_CLOUD_MACHINE_ID, machineName: ADE_CLOUD_NAME }
-        : chip;
+        // A computer can hold two checkouts: the chip says which one this is.
+        : { ...chip, machineName: currentMachine.checkoutLabel };
     }
     if (!machinePin) return null;
     if (isAdeCloudBinding(machinePin)) {
@@ -755,7 +771,7 @@ function FilesWorkbenchOnCopy({
     let cloudGroup: WorkspacePickerMachineGroup | null = null;
     const asleepCloudLanes: WorkspacePickerMachineGroup["lanes"] = [];
     for (const machine of allMachineLanes.machines) {
-      if (machine.machineId === currentMachineId) continue;
+      if (machine.machineId === currentMachineId || sameBindingKey(machine.binding?.key, projectBinding.key)) continue;
       const lanes = allMachineLanes.lanes.filter(
         (row) => row.machineId === machine.machineId && !listedLaneIds?.has(row.lane.id),
       );
@@ -763,7 +779,7 @@ function FilesWorkbenchOnCopy({
       const options = () => lanes.map((row) => {
         const value = `lane-on-machine:${targets.size}`;
         targets.set(value, { machineId: machine.machineId, laneId: row.lane.id });
-        return { value, name: row.lane.name, branchRef: row.lane.branchRef ?? null };
+        return { value, name: row.lane.name, laneType: row.lane.laneType, branchRef: row.lane.branchRef ?? null };
       });
       if (machine.isAdeCloud) {
         if (!machine.online || !machine.routable) {
@@ -778,7 +794,7 @@ function FilesWorkbenchOnCopy({
         continue;
       }
       groups.push({
-        machine: machineChipFor(machine),
+        machine: { ...machineChipFor(machine), machineName: machine.checkoutLabel },
         disabledReason: machineBlockedReason(machine),
         lanes: options(),
       });
@@ -811,7 +827,7 @@ function FilesWorkbenchOnCopy({
     const nextPin = machine.isActiveBinding ? null : machine.pin;
     if (!machine.isActiveBinding && !nextPin) return;
     setError(null);
-    setMachinePin((current) => (current?.key === nextPin?.key ? current : nextPin));
+    setMachinePin((current) => (samePinKey(current?.key, nextPin?.key) ? current : nextPin));
     setPendingLaneTarget({ pinKey: nextPin?.key ?? null, laneId: target.laneId });
   }, [allMachineLanes.machinesById, otherMachineLanes.targets]);
 
@@ -856,7 +872,7 @@ function FilesWorkbenchOnCopy({
   // same rule as every other tab. It never compares with the tab's copy.
   const pinnedMachineOnline = useRootAppStore((state) => {
     if (projectBinding.kind !== "remote") return true;
-    return state.crossMachineLanesByMachineId[projectBinding.targetId]?.online ?? true;
+    return state.crossMachineMetaByMachineId[projectBinding.targetId]?.online ?? true;
   });
   const pinnedMachineMarker = useMemo<CrossMachineLaneMarker | null>(() => {
     if (projectBinding.kind !== "remote") return null;
@@ -1037,7 +1053,7 @@ function FilesWorkbenchOnCopy({
   // global-lane effect so its selection wins in the same commit.
   useEffect(() => {
     if (!pendingLaneTarget) return;
-    if (machinePinKey !== pendingLaneTarget.pinKey) return;
+    if (!samePinKey(machinePinKey, pendingLaneTarget.pinKey)) return;
     if (workspacesListedCacheKey !== projectCacheKey) return;
     const target = workspaces.find((candidate) => candidate.kind !== "primary" && candidate.laneId === pendingLaneTarget.laneId)
       ?? workspaces.find((candidate) => candidate.laneId === pendingLaneTarget.laneId)
@@ -1225,7 +1241,7 @@ function FilesWorkbenchOnCopy({
             for (const tab of matchingTabs) {
               invalidateFileContent(files, tab.workspaceId, tab.path);
             }
-            const cleanTabs = matchingTabs.filter((tab) => !dirtyTabIdsRef.current.has(tab.id));
+            const cleanTabs = matchingTabs.filter((tab) => !isTabDirty(tab.id));
             if (cleanTabs.length > 0) {
               setReloadTokensByTabId((prev) => {
                 const next = { ...prev };
@@ -1249,10 +1265,10 @@ function FilesWorkbenchOnCopy({
           : undefined;
         invalidateFileContent(files, ev.workspaceId, ev.path);
         if (ev.oldPath) invalidateFileContent(files, ev.workspaceId, ev.oldPath);
-        if (openTab && !dirtyTabIdsRef.current.has(openTab.id)) {
+        if (openTab && !isTabDirty(openTab.id)) {
           setReloadTokensByTabId((prev) => ({ ...prev, [openTab.id]: (prev[openTab.id] ?? 0) + 1 }));
         }
-        if (openTabOld && !dirtyTabIdsRef.current.has(openTabOld.id)) {
+        if (openTabOld && !isTabDirty(openTabOld.id)) {
           setReloadTokensByTabId((prev) => ({ ...prev, [openTabOld.id]: (prev[openTabOld.id] ?? 0) + 1 }));
         }
       }
@@ -1279,7 +1295,7 @@ function FilesWorkbenchOnCopy({
         void files.stopWatching({ workspaceId: watchedId, includeIgnored: true }).catch(() => {});
       }
     };
-  }, [active, files, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
+  }, [active, files, isTabDirty, refreshLoadedDirectory, refreshRoot, refreshTreeGitDecorations, treeRef, watchedWorkspaceIdsKey]);
 
   /* ---- Open file ---- */
   const revalidateOpenedFile = useCallback(
@@ -1287,7 +1303,7 @@ function FilesWorkbenchOnCopy({
       // Never discard unsaved edits, and never overwrite the cached payload
       // behind them — this runs before the read so a dirty tab costs nothing.
       const tabId = editorTabId(revalidateWorkspaceId, path);
-      if (dirtyTabIdsRef.current.has(tabId)) return;
+      if (isTabDirty(tabId)) return;
       const readStamp = accountReadStamp();
       const copyKey = files.pin?.key ?? null;
       let fresh: FileContent;
@@ -1300,11 +1316,11 @@ function FilesWorkbenchOnCopy({
       }
       if (!isReadStillOwned(copyKey, readStamp)) return;
       if (sameFileContent(painted, fresh)) return;
+      if (isTabDirty(tabId)) return; // Dirtied while we waited.
       primeFileContent(files, revalidateWorkspaceId, path, fresh);
-      if (dirtyTabIdsRef.current.has(tabId)) return; // Dirtied while we waited.
       setReloadTokensByTabId((prev) => ({ ...prev, [tabId]: (prev[tabId] ?? 0) + 1 }));
     },
-    [files],
+    [files, isTabDirty],
   );
 
   const openFile = useCallback(
@@ -1450,10 +1466,11 @@ function FilesWorkbenchOnCopy({
   // A host-supplied pin (the Work tools pane following its chat's machine)
   // wins whenever it changes. Identity is compared by key so an equal binding
   // rebuilt each render does not thrash the roster.
-  const seedPinKey = otherCopyPin(seedPin, boundBindingKey)?.key ?? null;
+  const seedPinRawKey = otherCopyPin(seedPin, boundBindingKey)?.key ?? null;
+  const seedPinKey = seedPinRawKey && bindingComparisonKey(seedPinRawKey);
   useEffect(() => {
     const next = otherCopyPin(seedPin, boundBindingKey);
-    setMachinePin((current) => (current?.key === seedPinKey ? current : next));
+    setMachinePin((current) => (samePinKey(current?.key, next?.key) ? current : next));
     // Only the machine identity should retrigger this, not a new object.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seedPinKey]);
@@ -1465,7 +1482,7 @@ function FilesWorkbenchOnCopy({
     if (!active || !navigationOpenRequest || appliedNavigationPinRef.current === navigationOpenRequest.nonce) return;
     appliedNavigationPinRef.current = navigationOpenRequest.nonce;
     const requestedPin = otherCopyPin(navigationOpenRequest.pin, boundBindingKey);
-    setMachinePin((current) => (current?.key === requestedPin?.key ? current : requestedPin));
+    setMachinePin((current) => (samePinKey(current?.key, requestedPin?.key) ? current : requestedPin));
   }, [active, boundBindingKey, navigationOpenRequest]);
 
   // A request that names only a lane (and its machine): select that lane's
@@ -1482,7 +1499,7 @@ function FilesWorkbenchOnCopy({
 
   useEffect(() => {
     if (!active || !navigationOpenRequest?.searchQuery || !workspacesLoaded) return;
-    if ((otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key ?? null) !== (machinePin?.key ?? null)) return;
+    if (!samePinKey(otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key, machinePin?.key)) return;
     const key = `navigation-search:${navigationOpenRequest.nonce}:${navigationOpenRequest.searchQuery}`;
     if (handledOpenKeysRef.current.has(key)) return;
     // The search runs against ONE workspace, so it has to be the lane/workspace the click
@@ -1506,7 +1523,7 @@ function FilesWorkbenchOnCopy({
     if (!active || !navigationOpenRequest?.path || navigationOpenRequest.searchQuery || !workspacesLoaded) return;
     // Still on the previous machine's roster; the pin effect above re-runs this
     // once the switch has landed.
-    if ((otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key ?? null) !== (machinePin?.key ?? null)) return;
+    if (!samePinKey(otherCopyPin(navigationOpenRequest.pin, boundBindingKey)?.key, machinePin?.key)) return;
     const key = `navigation:${navigationOpenRequest.nonce}:${navigationOpenRequest.workspaceId ?? ""}:${navigationOpenRequest.laneId ?? ""}:${navigationOpenRequest.path}:${navigationOpenRequest.line ?? ""}:${navigationOpenRequest.column ?? ""}`;
     if (handledOpenKeysRef.current.has(key)) return;
 
@@ -1557,9 +1574,8 @@ function FilesWorkbenchOnCopy({
     const surfaceScopeKey = boundBindingKey?.trim() || boundProjectRootPath?.trim() || null;
     const matchesSurface = (request: FilesOpenRequest): boolean => {
       const targetScope = request.projectScopeKey?.trim() || null;
-      if (targetScope && surfaceScopeKey && targetScope !== surfaceScopeKey) return false;
-      const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
-      return requestPinKey === (machinePin?.key ?? null);
+      if (targetScope && surfaceScopeKey && !sameBindingKey(targetScope, surfaceScopeKey)) return false;
+      return samePinKey(otherCopyPin(request.pin, boundBindingKey)?.key, machinePin?.key);
     };
     const apply = (request: FilesOpenRequest) => {
       if (!matchesSurface(request)) return;
@@ -1577,8 +1593,7 @@ function FilesWorkbenchOnCopy({
     if (!embedded || !pendingToolsOpen || !workspacesLoaded) return;
     const request = pendingToolsOpen;
     // Only consume a request aimed at the machine this embedded pane reads.
-    const requestPinKey = otherCopyPin(request.pin, boundBindingKey)?.key ?? null;
-    if (requestPinKey !== (machinePin?.key ?? null)) {
+    if (!samePinKey(otherCopyPin(request.pin, boundBindingKey)?.key, machinePin?.key)) {
       return;
     }
     const resolved = resolveOpenTargetWorkspace(request.laneId);
@@ -1647,7 +1662,7 @@ function FilesWorkbenchOnCopy({
     async (groupId: string, tabId: string) => {
       const tab = allOpenTabs.find((candidate) => candidate.id === tabId);
       let baseState = groupsState;
-      if (dirtyTabIds.has(tabId)) {
+      if (isTabDirty(tabId)) {
         const label = tab?.path ?? tabId;
         const ok = await confirmDialog({
           title: `"${label}" has unsaved changes.`,
@@ -1665,7 +1680,7 @@ function FilesWorkbenchOnCopy({
       }
       applyGroups(() => nextState);
     },
-    [allOpenTabs, applyGroups, dirtyTabIds, groupsState, pruneClosedTabState, readLatestGroupsState],
+    [allOpenTabs, applyGroups, groupsState, isTabDirty, pruneClosedTabState, readLatestGroupsState],
   );
 
   const handleDirtyChange = useCallback((tabId: string, dirty: boolean) => {
@@ -1754,7 +1769,7 @@ function FilesWorkbenchOnCopy({
       const closing = group.tabs
         .filter((tab) => tab.id !== keepTabId && !tab.pinned)
         .map((tab) => tab.id);
-      const dirtyClosing = closing.filter((tabId) => dirtyTabIds.has(tabId));
+      const dirtyClosing = closing.filter((tabId) => isTabDirty(tabId));
       let baseState = groupsState;
       if (dirtyClosing.length > 0) {
         if (!(await confirmDiscardDirtyTabIds(dirtyClosing, "Close them"))) return;
@@ -1772,7 +1787,7 @@ function FilesWorkbenchOnCopy({
       }
       applyGroups(() => nextState);
     },
-    [applyGroups, confirmDiscardDirtyTabIds, dirtyTabIds, groupsState, pruneClosedTabState, readLatestGroupsState],
+    [applyGroups, confirmDiscardDirtyTabIds, groupsState, isTabDirty, pruneClosedTabState, readLatestGroupsState],
   );
 
   const renamePath = useCallback(
@@ -1855,6 +1870,14 @@ function FilesWorkbenchOnCopy({
       onClick: () => void downloadTreeNode(path, treeMenu.nodeType, name),
       disabled: !workspaceId,
     });
+    if (!isDir && workspaceId && canCopyFile()) {
+      items.push({
+        type: "item",
+        label: "Copy file",
+        icon: <Clipboard size={14} />,
+        onClick: () => void runFileCopy({ files, workspaceId, path }),
+      });
+    }
     items.push({
       type: "item",
       label: isDir ? "Copy folder to…" : "Copy to…",
@@ -2269,39 +2292,41 @@ function FilesWorkbenchOnCopy({
               onSearch={() => setOverlay({ kind: "search" })}
             />
           ) : (
-          <EditorGroups
-            files={files}
-            sessionKey={sessionKey}
-            state={groupsState}
-            explorerWorkspaceId={workspaceId}
-            explorerLaneId={workspace?.laneId ?? null}
-            lanes={lanes}
-            tabScope={tabScope}
-            onTabScopeChange={() => {
-              const next = toggleFilesTabScope(projectRootPath);
-              setTabScope(next);
-            }}
-            resolveTabContext={resolveTabContext}
-            theme={theme}
-            registry={registryRef.current}
-            dirtyTabIds={dirtyTabIds}
-            reloadTokensByTabId={reloadTokensByTabId}
-            onActivateTab={handleActivateTab}
-            onCloseTab={handleCloseTab}
-            onCloseOthers={handleCloseOthers}
-            onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
-            onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
-            onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
-            onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
-            onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
-            onDirtyChange={handleDirtyChange}
-            onError={setError}
-            onTabDragStart={handleTabDragStart}
-            onTabDragEnd={handleTabDragEnd}
-            onTabDrop={handleTabDrop}
-            isTabDragging={draggingTab}
-            onBodyDrop={handleBodyDrop}
-          />
+            <EditorSaveProvider files={files} workspaces={workspaces} registry={registryRef.current} onDirtyChange={handleDirtyChange} online={pinnedMachineOnline}>
+              <EditorGroups
+                files={files}
+                sessionKey={sessionKey}
+                state={groupsState}
+                explorerWorkspaceId={workspaceId}
+                explorerLaneId={workspace?.laneId ?? null}
+                lanes={lanes}
+                tabScope={tabScope}
+                onTabScopeChange={() => {
+                  const next = toggleFilesTabScope(projectRootPath);
+                  setTabScope(next);
+                }}
+                resolveTabContext={resolveTabContext}
+                theme={theme}
+                registry={registryRef.current}
+                dirtyTabIds={dirtyTabIds}
+                reloadTokensByTabId={reloadTokensByTabId}
+                onActivateTab={handleActivateTab}
+                onCloseTab={handleCloseTab}
+                onCloseOthers={handleCloseOthers}
+                onPinTab={(groupId, tabId) => applyGroups((s) => pinTab(s, groupId, tabId))}
+                onSplitTab={(groupId, tabId) => applyGroups((s) => splitTabToNewGroup(s, groupId, tabId, groupId, "right"))}
+                onPromoteTab={(groupId, tabId) => applyGroups((s) => promoteFromPreview(s, groupId, tabId))}
+                onFocusGroup={(groupId) => applyGroups((s) => ({ ...s, activeGroupId: groupId }))}
+                onSplit={(groupId) => applyGroups((s) => splitGroup(s, groupId))}
+                onDirtyChange={handleDirtyChange}
+                onError={setError}
+                onTabDragStart={handleTabDragStart}
+                onTabDragEnd={handleTabDragEnd}
+                onTabDrop={handleTabDrop}
+                isTabDragging={draggingTab}
+                onBodyDrop={handleBodyDrop}
+              />
+            </EditorSaveProvider>
           )}
         </div>
       </div>

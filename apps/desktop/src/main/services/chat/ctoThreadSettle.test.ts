@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatSendArgs, AgentChatSession } from "../../../shared/types/chat";
 import type { CtoRefreshContextResult } from "../../../shared/types/cto";
-import { createCtoThreadSettle, type CtoSettleSession } from "./ctoThreadSettle";
+import { createCtoThreadSettle, type CtoSettleSession, type CtoWakeAhead } from "./ctoThreadSettle";
 
 type Done = Extract<AgentChatEvent, { type: "done" }>;
 
@@ -34,6 +34,7 @@ describe("CTO overflow resend", () => {
     const settle = createCtoThreadSettle<CtoSettleSession>({
       logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
       ctoThreadIsBusy: () => busy,
+      ctoWakeAhead: () => null,
       refreshCtoProviderThread,
       persistChatState: () => undefined,
       readRecentTranscriptEnvelopes: () => transcript,
@@ -66,5 +67,70 @@ describe("CTO overflow resend", () => {
     expect(sent.map((args) => args.text)).toEqual(["second ask"]);
     expect(sent[0]?.metadata?.ctoResend).toEqual({ reason: "overflow" });
     expect(managed.ctoPendingSettledAction).toBeNull();
+  });
+});
+
+describe("CTO refresh and a background job", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** One completed turn past the refresh limit, on a thread whose state the test drives. */
+  function harness(state: { busy: boolean; wake: CtoWakeAhead | null }) {
+    const managed: CtoSettleSession = {
+      session: { id: "cto-1" } as AgentChatSession,
+      closed: false,
+      deleted: false,
+      lastTurnFailure: null,
+    };
+    const refresh = vi.fn((): CtoRefreshContextResult => ({ refreshed: true }));
+    const settle = createCtoThreadSettle<CtoSettleSession>({
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never,
+      ctoThreadIsBusy: () => state.busy,
+      ctoWakeAhead: () => state.wake,
+      refreshCtoProviderThread: refresh,
+      persistChatState: () => undefined,
+      readRecentTranscriptEnvelopes: () => [],
+      switchAccount: vi.fn() as never,
+      sendMessage: vi.fn() as never,
+    });
+    const done = (turnId: string) =>
+      settle.onCtoTurnSettled(managed, { type: "done", turnId, status: "completed" } as Done, { occupancyPct: 60 });
+    return { done, refresh };
+  }
+
+  it("never refreshes between a job's end and the turn it wakes, and refreshes once after that turn", async () => {
+    const state: { busy: boolean; wake: CtoWakeAhead | null } = { busy: false, wake: "job-ended" };
+    const { done, refresh } = harness(state);
+    done("t1");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(refresh, "the wake would be lost").not.toHaveBeenCalled();
+
+    // The woken turn runs and settles. The job's end is still recent then.
+    state.busy = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    state.busy = false;
+    done("woken");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(refresh).not.toHaveBeenCalled();
+    state.wake = null;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the refresh to a later turn while a job runs", async () => {
+    const state: { busy: boolean; wake: CtoWakeAhead | null } = { busy: true, wake: "job-runs" };
+    const { done, refresh } = harness(state);
+    done("t1");
+    await vi.advanceTimersByTimeAsync(500);
+    Object.assign(state, { busy: false, wake: null });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refresh).not.toHaveBeenCalled();
+    done("woken");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(refresh).toHaveBeenCalledTimes(1);
   });
 });

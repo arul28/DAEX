@@ -7,7 +7,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AccountAttestationConfig } from "../account/sharedAccountAuthService";
 import type { VerifiedAccountAttestation } from "../account/accountAttestationVerifier";
 import { isValidDpopPublicKey, type SyncPairingRecord, type SyncPairingStore } from "./syncPairingStore";
-import { evaluatePairedHelloDpop, syncDpopFailureMessage, type SyncDpopNonceCache } from "./syncDpop";
+import { evaluatePairedHelloDpop, syncDpopFailureCode, syncDpopFailureMessage, type SyncDpopNonceCache } from "./syncDpop";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 /**
@@ -239,7 +239,7 @@ export async function authenticateSyncAccountHello(
           deviceId: auth.deviceId,
           reason: dpopFailure,
         });
-        return reject(syncDpopFailureMessage(dpopFailure));
+        return reject(syncDpopFailureMessage(dpopFailure), syncDpopFailureCode(dpopFailure));
       }
       const existingAccountOwner = existingPairingRecord?.accountOwnerUserId?.trim() || null;
       if (existingAccountOwner && existingAccountOwner !== authorization.userId) {

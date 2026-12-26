@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AdeDb } from "../state/kvDb";
 import type { Logger } from "../logging/logger";
+import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import { HOT_SPARE_POOL_DIR_NAME } from "./hotSparePool";
 
 type ResidualCleanupGitWorktreeInfo = {
@@ -89,6 +90,7 @@ export function createWorktreeResidualCleanup({
   const protectedDirs = new Set([normalizedProjectRoot, ...managedWorktreesDirs]);
   let lastSweepAt = 0;
   let activeSweep: Promise<void> | null = null;
+  let linkedFolderLogged = false;
 
   const isDirectManagedWorktreePath = (worktreePath: string): boolean => {
     const normalized = normAbs(worktreePath);
@@ -243,6 +245,15 @@ export function createWorktreeResidualCleanup({
     activeSweep = (async () => {
       lastSweepAt = Date.now();
       if (!fs.existsSync(normalizedWorktreesDir)) return;
+      // Only folders in the project's own worktrees folder. One that is a link
+      // to another place keeps its leftover folders, and their records stay.
+      if (!isAtOwnPlace(normalizedProjectRoot, normalizedWorktreesDir)) {
+        if (!linkedFolderLogged) {
+          linkedFolderLogged = true;
+          logger.info("lane.residual_worktree_cleanup.skipped_linked_folder", { projectRoot });
+        }
+        return;
+      }
 
       let gitWorktrees: ResidualCleanupGitWorktreeInfo[];
       try {

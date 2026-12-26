@@ -278,7 +278,8 @@ export async function findRecentFiles(
         } else if (suffixes.some((suffix) => entry.name.endsWith(suffix))) {
           fileStatPromises.push(
             fs.promises.stat(fullPath).then((stat) => {
-              if (stat.mtimeMs >= cutoff && stat.size <= maxFileBytes) {
+              // A matching name can be a FIFO or a link to a directory. Never open it as a transcript.
+              if (stat.isFile() && stat.mtimeMs >= cutoff && stat.size <= maxFileBytes) {
                 files.push({ path: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
               }
             }).catch((error: unknown) => {

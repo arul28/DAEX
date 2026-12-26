@@ -47,6 +47,17 @@ export function cloudComputerComingUp(
     && now - computer.awakeSince < wokenMachineConnectWaitMs(isCloudMacInstanceId(computer.id));
 }
 
+/**
+ * How long a write to a DAEX Cloud computer in its idle sleep's freeze waits
+ * for the freeze to end. The brain there closes its link just before it asks
+ * for the sleep, while the account still reads the computer running: a Mac's
+ * stop holds it up to 5 minutes, a Linux sleep takes seconds (capped at 45 s
+ * so a crashed or restarting Linux brain never holds a caller for 5 minutes).
+ */
+export const CLOUD_FREEZE_MAC_CALL_WAIT_MS = 5 * 60_000;
+export const CLOUD_FREEZE_LINUX_CALL_WAIT_MS = 45_000;
+export const CLOUD_FREEZE_RETRY_MS = 4_000;
+
 /** A cloud computer's start (or other lifecycle) request: it answers once the computer reached its new state. */
 export const CLOUD_LIFECYCLE_REQUEST_MS = 3 * 60_000;
 /** How long a wake retries through the provider's "still changing state" answers before its last start request. */

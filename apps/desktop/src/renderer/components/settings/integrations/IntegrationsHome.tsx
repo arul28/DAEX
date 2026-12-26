@@ -21,7 +21,9 @@ import {
   Plus,
 } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
+import { BRAND } from "../../../../shared/brand";
 import { captureError } from "../../../../shared/sentry/capture";
+import { isUnsupportedRemoteCommandError } from "../../../webclient/adapter/infra/commandCaller";
 import {
   matchMcpCatalogue,
   mcpCatalogueEntry,
@@ -47,6 +49,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { requirePin } from "../../../state/repositoryScope";
 import { MachineIntegrationWarning } from "./MachineIntegrationWarning";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { githubStatusPin } from "../ProjectCopyScope";
 import { Banner } from "../../ui/notice";
 import { AnchoredMenu } from "../../ui/AnchoredMenu";
 import { useAnchoredActionMenu } from "../../remoteTargets/MachineActionsMenu";
@@ -83,6 +86,7 @@ export type IntegrationsPageId =
 const CHECKING: IntegrationSummary = { tone: "checking", label: "Checking…" };
 const UNKNOWN: IntegrationSummary = { tone: "neutral", label: "Couldn't check" };
 const OFFLINE: IntegrationSummary = { tone: "neutral", label: "Offline" };
+const UPDATE_REQUIRED: IntegrationSummary = { tone: "neutral", label: `Update ${BRAND.NAME}` };
 const TAB_GAP = 6;
 
 async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): Promise<IntegrationSummary> {
@@ -92,7 +96,9 @@ async function readSummary(id: IntegrationId, pin: OpenProjectBinding | null): P
     return asc ? appStoreConnectSummary(await asc.getStatus()) : UNKNOWN;
   }
   if (id === "github") {
-    const status = await window.ade.github.getStatus(undefined, pin);
+    const answers = githubStatusPin(pin);
+    if (answers === undefined) return OFFLINE;
+    const status = await window.ade.github.getStatus(undefined, answers);
     if (status.authFailure || status.credentialStoreUnreadable) return { tone: "warn", label: "Needs attention" };
     if (status.connected) {
       return {
@@ -144,6 +150,10 @@ function useIntegrationSummaries(
       readSummary(id, pin)
         .then((summary) => { if (!cancelled) setSummaries((prev) => ({ ...prev, [id]: summary })); })
         .catch((error: unknown) => {
+          if (isUnsupportedRemoteCommandError(error)) {
+            if (!cancelled) setSummaries((prev) => ({ ...prev, [id]: UPDATE_REQUIRED }));
+            return;
+          }
           captureError(error, {
             tags: { feature: "integrations_settings", action: "read_status", integration: id },
             fingerprint: ["integrations_settings", "read_status", id],
@@ -439,6 +449,9 @@ export function IntegrationsHome({
     () => allRows.filter((row) => row.statusKind !== "idle" && row.statusKind !== "unavailable"),
     [allRows],
   );
+  // The tab lists every app that is set up; only the ones that answer count as connected.
+  const readyCount = connectedRows.filter((row) => row.statusKind === "connected" || row.statusKind === "on").length;
+  const attentionCount = connectedRows.filter((row) => row.statusKind === "attention").length;
   const showHereFilter = Boolean(scopes.thisMachineKey) && (scopes.machines.length > 2 || connectedRows.length >= 6);
   const visibleConnectedRows = useMemo(
     () => (connectedFilter === "here" && showHereFilter ? connectedRows.filter((row) => row.activeHere) : connectedRows),
@@ -513,7 +526,10 @@ export function IntegrationsHome({
               {connectedPreview.map((item) => <span key={item.key}><RowIcon icon={item.icon} size={24} /></span>)}
             </span>
           ) : null}
-          <span>{connectedRows.length} connected</span>
+          <span>
+            {readyCount} connected
+            {attentionCount > 0 ? <span className="ade-ca-attention">, {attentionCount} {attentionCount === 1 ? "needs" : "need"} you</span> : null}
+          </span>
         </button>
       </div>
 

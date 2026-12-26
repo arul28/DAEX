@@ -1,7 +1,7 @@
 import type { AgentChatUsageLimitResume, SessionSettleOverride, TerminalRuntimeState, TerminalSessionStatus, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
 import {
   backgroundWorkFromSummary,
-  canonicalSessionState,
+  canonicalStateFromSummary,
   canonicalStatusBucket,
   isSessionFiledAsSnoozed,
   type CanonicalSessionState,
@@ -17,7 +17,9 @@ import {
   type SessionStatusPresentation,
 } from "../../shared/sessionStatusPresentation";
 import type { CanonicalSessionPhase } from "../../shared/sessionCanonicalState";
-import { isChatToolType } from "./sessions";
+import { cutTextAtCodePoint } from "../../shared/codePointText";
+import { isLeadSession } from "../../shared/lead";
+import { isChatToolType, stripTerminalLabelControls } from "./sessions";
 
 export type TerminalRunIndicatorState = "none" | "running-active" | "running-needs-attention";
 export type SessionStatusFilter = "all" | "running" | "awaiting-input" | "ended" | "settled";
@@ -41,16 +43,6 @@ export type TerminalAttentionSummary = {
   needsAttentionCount: number;
   indicator: TerminalRunIndicatorState;
 };
-
-// The OSC body stops at ESC, so it ends at the first ST: a greedy body ran
-// to the last one and ate the text between OSC 8 hyperlinks.
-const OSC_REGEX = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\|(?=\u001b))/g;
-const APC_REGEX = /\u001b_[\s\S]*?(?:\u0007|\u001b\\)/g;
-const DCS_REGEX = /\u001bP[\s\S]*?(?:\u0007|\u001b\\)/g;
-const PM_REGEX = /\u001b\^[\s\S]*?(?:\u0007|\u001b\\)/g;
-const CSI_REGEX = /\u001b\[[0-?]*[ -/]*[@-~]/g;
-const CHARSET_REGEX = /\u001b[\(\)][0-9A-Za-z]/g;
-const TWO_CHAR_ESC_REGEX = /\u001b(?:[@-Z\\-_]|[0-9=>])/g;
 
 const IDLE_ATTENTION_TOOL_TYPES = new Set<TerminalToolType>([
   "claude",
@@ -98,18 +90,10 @@ function collapseRuleRuns(raw: string): string {
 
 export function sanitizeTerminalInlineText(raw: string | null | undefined, maxChars = 220): string {
   if (!raw) return "";
-  const stripped = raw
-    .replace(OSC_REGEX, "")
-    .replace(APC_REGEX, "")
-    .replace(DCS_REGEX, "")
-    .replace(PM_REGEX, "")
-    .replace(CSI_REGEX, "")
-    .replace(CHARSET_REGEX, "")
-    .replace(TWO_CHAR_ESC_REGEX, "")
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+  const stripped = stripTerminalLabelControls(raw);
   const normalized = normalizeInlineWhitespace(collapseRuleRuns(stripped));
   if (normalized.length <= maxChars) return normalized;
-  return `${normalized.slice(0, Math.max(0, maxChars - 1)).trimEnd()}…`;
+  return `${cutTextAtCodePoint(normalized, maxChars - 1).trimEnd()}…`;
 }
 
 function indicatorFromCounts(runningCount: number, needsAttentionCount: number): TerminalRunIndicatorState {
@@ -161,7 +145,10 @@ export type SessionCanonicalUiInput = {
  * that knows which summary fields feed the state machine, so call sites can't
  * drift as fields are added.
  */
-export function canonicalInputFromSummary(session: TerminalSessionSummary): SessionCanonicalUiInput {
+export function canonicalInputFromSummary(
+  session: TerminalSessionSummary,
+  nowMs?: number,
+): SessionCanonicalUiInput {
   return {
     status: session.status,
     lastOutputPreview: session.lastOutputPreview,
@@ -187,28 +174,12 @@ export function canonicalInputFromSummary(session: TerminalSessionSummary): Sess
     signInNeeded: session.signInNeeded ?? null,
     awaitingFirstPrompt: session.awaitingFirstPrompt === true,
     ...(session.lastTurnInterrupted ? { lastTurnInterrupted: true } : {}),
+    ...(nowMs !== undefined ? { nowMs } : {}),
   };
 }
 
 export function sessionCanonicalUiState(session: SessionCanonicalUiInput): CanonicalSessionState {
-  return canonicalSessionState({
-    status: session.status,
-    runtimeState: session.runtimeState ?? null,
-    toolType: session.toolType ?? null,
-    pendingInputItemId: session.pendingInputItemId ?? null,
-    attentionSource: session.attentionSource ?? null,
-    lastOutputPreview: session.lastOutputPreview,
-    lastActivityAt: session.lastActivityAt ?? null,
-    exitCode: session.exitCode ?? null,
-    settledAt: session.settledAt ?? null,
-    settleOverride: session.settleOverride ?? null,
-    attentionRequestedAt: session.attentionRequestedAt ?? null,
-    lastTurnFailedAt: session.lastTurnFailedAt ?? null,
-    backgroundWork: backgroundWorkFromSummary(session),
-    prWatchActive: Boolean(session.activePrWatch),
-    nowMs: session.nowMs,
-    isChatTool: isChatToolType,
-  });
+  return canonicalStateFromSummary(session, session.nowMs);
 }
 
 /**
@@ -318,13 +289,13 @@ export function sessionStatusDisplay(
  */
 export function sessionStalledPresentation(
   session: SessionCanonicalUiInput,
-  nowMs: number = Date.now(),
+  nowMs: number = session.nowMs ?? Date.now(),
 ): SessionStatusPresentation | null {
   // The cheap timestamp check first: most rows have no live turn at all, and
   // this runs for every sidebar row on every render.
   if (session.toolType === "shell") return null;
   if (sessionTurnStallMs(session, nowMs) === null) return null;
-  const state = sessionCanonicalUiState(session);
+  const state = sessionCanonicalUiState({ ...session, nowMs });
   if (state.phase !== "running" || (state.liveness && state.liveness !== "turn")) return null;
   const silentSinceMs = turnSilenceAnchorMs(session);
   return {
@@ -362,7 +333,7 @@ export function sessionFilingBucket(
   session: TerminalSessionSummary,
   nowMs: number = Date.now(),
 ): SessionFilingBucket {
-  const input = canonicalInputFromSummary(session);
+  const input = canonicalInputFromSummary(session, nowMs);
   const phase = sessionCanonicalUiState(input).phase;
   return isSessionFiledAsSnoozed(session, phase, nowMs)
     ? "snoozed"
@@ -370,34 +341,77 @@ export function sessionFilingBucket(
 }
 
 /**
+ * Whether a row files on the Settled shelf. A pin outranks settling, as it
+ * does for a lane: a pinned chat stays up in the active run.
+ */
+export function filesAsSettled(
+  bucket: SessionFilingBucket | null | undefined,
+  session: Pick<TerminalSessionSummary, "pinned">,
+): boolean {
+  return bucket === "settled" && !session.pinned;
+}
+
+/**
  * Resolve relationship-aware filing without changing a child session's real
- * runtime state. A non-chat helper attached to a settled chat files with its
- * parent unless it currently needs the user's attention.
+ * runtime state. A non-chat helper attached to a settled or snoozed chat files
+ * with its parent unless it currently needs the user's attention.
  */
 export function effectiveSessionFilingBuckets(
   sessions: readonly TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  isLead: (session: TerminalSessionSummary) => boolean = isLeadSession,
 ): Map<string, SessionFilingBucket> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const buckets = new Map<string, SessionFilingBucket>();
+  const phases = new Map<string, CanonicalSessionPhase>();
 
   for (const session of sessions) {
-    buckets.set(session.id, sessionFilingBucket(session, nowMs));
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
+    phases.set(session.id, phase);
+    buckets.set(
+      session.id,
+      isSessionFiledAsSnoozed(session, phase, nowMs) ? "snoozed" : canonicalStatusBucket(phase),
+    );
   }
 
   for (const session of sessions) {
     const parentId = session.chatSessionId;
     if (!parentId || parentId === session.id || isChatToolType(session.toolType)) continue;
-    const parent = byId.get(parentId);
-    if (
-      !parent
-      || parent.laneId !== session.laneId
-      || !isChatToolType(parent.toolType)
-      || buckets.get(session.id) === "snoozed"
-      || buckets.get(parent.id) !== "settled"
-      || sessionNeedsYou(canonicalInputFromSummary(session))
-    ) continue;
-    buckets.set(session.id, "settled");
+    const ownBucket = buckets.get(session.id);
+    if (ownBucket === "snoozed" || ownBucket === "settled") continue;
+    if (phases.get(session.id) === "needs_you") continue;
+    // Walk up same-lane ended subagent chat parents so a shell attached to an
+    // ended nested subagent inherits its snoozed/settled root chat's quietness
+    // too. Stop at Leads, pinned parents, or live/asking/failed/stale
+    // intermediates so an active parent's shell never inherits a quiet ancestor.
+    let parent = byId.get(parentId);
+    const seen = new Set<string>([session.id]);
+    let inheritedBucket: "settled" | "snoozed" | null = null;
+    while (parent && !seen.has(parent.id)) {
+      seen.add(parent.id);
+      if (parent.laneId !== session.laneId || !isChatToolType(parent.toolType)) break;
+      const parentBucket = buckets.get(parent.id);
+      if (parentBucket === "snoozed" || filesAsSettled(parentBucket, parent)) {
+        inheritedBucket = parentBucket === "snoozed" ? "snoozed" : "settled";
+        break;
+      }
+      const parentPhase = phases.get(parent.id);
+      if (
+        parent.spawnKind !== "subagent"
+        || isLead(parent)
+        || Boolean(parent.pinned)
+        || parentPhase === "starting"
+        || parentPhase === "running"
+        || parentPhase === "needs_you"
+        || parentPhase === "failed"
+        || parentPhase === "stale"
+      ) {
+        break;
+      }
+      const nextParentId = parent.orchestrationParentSessionId?.trim() ?? "";
+      parent = nextParentId ? byId.get(nextParentId) : undefined;
+    }
+    if (inheritedBucket) buckets.set(session.id, inheritedBucket);
   }
 
   return buckets;
@@ -510,13 +524,16 @@ function legacySessionStatusDot(phase: CanonicalSessionPhase): SessionStatusDot 
  * special case — which is the whole point of promoting background work into
  * the phase rather than only into the row's label.
  */
-export function summarizeTerminalAttention(sessions: TerminalSessionSummary[]): TerminalAttentionSummary {
+export function summarizeTerminalAttention(
+  sessions: TerminalSessionSummary[],
+  nowMs: number = Date.now(),
+): TerminalAttentionSummary {
   let runningCount = 0;
   let activeCount = 0;
   let needsAttentionCount = 0;
 
   for (const session of sessions) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     const isLoud = phase === "needs_you";
     const isWorking = phase === "starting" || phase === "running" || phase === "stale";
     if (!isLoud && !isWorking) continue;

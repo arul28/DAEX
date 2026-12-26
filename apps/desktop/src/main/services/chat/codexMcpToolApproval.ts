@@ -1,4 +1,4 @@
-import { readRecord } from "../../../shared/readRecord";
+import { readRecord } from "../../../shared/guards";
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length ? value.trim() : null;

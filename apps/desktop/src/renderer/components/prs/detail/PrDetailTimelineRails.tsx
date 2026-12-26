@@ -155,6 +155,7 @@ type Props = {
   onToggleDescriptionTask?: (slice: string, index: number, nextChecked: boolean) => void;
   /** Open the Merge card by itself on a new PR (the PRs tab). Off in a chat's PR view. */
   autoOpenMergeCard?: boolean;
+  readOnly?: boolean;
 };
 
 function shortenSha(sha: string): string {
@@ -717,6 +718,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
       onSubmitReview,
       onHandPrompt,
       autoOpenMergeCard = true,
+      readOnly = false,
       onAddToChat,
       onToggleDescriptionTask,
       onPrStateAction,
@@ -1227,18 +1229,18 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
         >
           {/* Right gutter clears the dock's bubble column (36px at right 26px),
               so the bubbles never sit on the thread's timestamps. */}
-          <div className="relative flex min-h-0 flex-1 flex-col" data-testid="pr-detail-thread-panel" style={{ paddingRight: 64 }}>
+          <div className="relative flex min-h-0 flex-1 flex-col" data-testid="pr-detail-thread-panel" style={{ paddingRight: readOnly ? 0 : 64 }}>
             <PrMarkdownEnvContext.Provider value={markdownEnv}>
             <PrTimeline
               ref={timelineRef}
               events={events}
               digest={digestModel}
-              prId={pr.id}
+              prId={readOnly ? "" : pr.id}
               laneId={pr.laneId}
               repoOwner={pr.repoOwner}
               repoName={pr.repoName}
               viewerLogin={viewerLogin}
-              writeViewerLogin={writeViewerLogin}
+              writeViewerLogin={readOnly ? null : writeViewerLogin}
               onVisibleEventChange={handleVisible}
               onFixInChat={onHandPrompt ? handleFixInChat : undefined}
               onFixChecksInChat={onHandPrompt ? handleFixChecksInChat : undefined}
@@ -1248,7 +1250,7 @@ export const PrDetailTimelineRails = forwardRef<PrDetailTimelineRailsRef, Props>
             </PrMarkdownEnvContext.Provider>
           </div>
           <PrPushTickRail ticks={digestModel.ticks} activeId={activeTickId} onSelect={handleSelectTick} />
-          <PrFloatingDock items={dockItems} openId={dockOpen} onOpenChange={setDockOpen} />
+          {!readOnly ? <PrFloatingDock items={dockItems} openId={dockOpen} onOpenChange={setDockOpen} /> : null}
         </div>
         {commandPalettes}
       </>

@@ -75,7 +75,7 @@ function StepMark({ status }: { status: SyncHostRecoveryStepStatus }) {
 
 /** One sentence for the conflicts this browser is not allowed to end itself. */
 const BLOCKED_COPY = {
-  unauthorized: "This browser can't stop the other runtime — retry, switch machines, or stop it on that computer.",
+  unauthorized: "This browser can't stop the other runtime. Retry, switch computers, or stop it on that computer.",
   unidentified: `${BRAND.NAME} can't safely stop the other runtime from here, so stop it on that computer.`,
 } as const;
 
@@ -84,7 +84,7 @@ const BLOCKED_COPY = {
  * serve it. ADE Cloud needs no computer of the person's own (the account
  * server starts its lanes), so the project opens there, on its Work page.
  * Null when ADE Cloud can't take it: signed out or blocked, no sign-in in
- * this browser, a folder with no GitHub repository, or ADE Cloud already.
+ * this browser, a project that is not on GitHub or DAEX, or ADE Cloud already.
  */
 function useContinueOnAdeCloud(): (() => void) | null {
   const navigate = useNavigate();
@@ -183,7 +183,7 @@ export function ProjectHostRecoveryScreen() {
             </ol>
           ) : null}
           {recovering ? (
-            <p className="mt-4 text-[12.5px] text-fg/45">You can switch machines.</p>
+            <p className="mt-4 text-[12.5px] text-fg/45">You can switch computers.</p>
           ) : null}
           <div className="mt-5 flex flex-wrap items-center gap-2">
             {canFix ? (
@@ -203,7 +203,7 @@ export function ProjectHostRecoveryScreen() {
               onClick={() => navigate("/account")}
             >
               <Desktop size={14} weight="bold" />
-              Switch Mac
+              Switch computer
             </button>
             {/* ADE Cloud needs no computer of the person's own: work goes on there. */}
             {continueOnAdeCloud ? (

@@ -113,7 +113,8 @@ project window, as the Dock icon does, instead of a pop-up with no project.
 **The project.** The menu (`QuickPromptProjectMenu.tsx`) lists the projects as
 Home does (`useHomeAccountProjects`), read only while it is open. A pick calls
 main's own "open project" calls for this computer, another machine or DAEX
-Cloud. Main sees that the caller is the pop-up and binds only the pop-up's
+Cloud. A folder that is gone from this computer is no copy: an account project
+then opens on DAEX Cloud (`picksFor`). Main sees that the caller is the pop-up and binds only the pop-up's
 session (`bindQuickPromptPopup` in `main.ts`): no DAEX window changes. The
 controller keeps the pick for the next presses (`picked`, `pressTarget`) while
 the DAEX window still shows the project it was picked over, until the pop-up is

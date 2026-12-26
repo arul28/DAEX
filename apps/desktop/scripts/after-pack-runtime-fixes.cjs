@@ -678,6 +678,7 @@ module.exports = async function afterPack(context) {
     // Git Bash runs this one (install-path.cmd puts an `ade` next to `ade.cmd`).
     requireFile(path.join(resourcesRoot, "ade-cli", "bin", "ade"), "bundled ADE CLI POSIX wrapper for Git Bash");
     requireFile(path.join(resourcesRoot, "ade-cli", "install-path.cmd"), "bundled ADE CLI Windows PATH installer");
+    requireFile(path.join(resourcesRoot, "ade-cli", "windows-cli-launcher-install.ps1"), "bundled Windows CLI launcher install script");
     requireFile(path.join(resourcesRoot, "ade-cli", "windows-uninstall-cleanup.ps1"), "bundled Windows uninstall cleanup script");
     requireFile(path.join(resourcesRoot, "ade-cli", "windows-install-setup.ps1"), "bundled Windows install setup script");
     requireFile(path.join(resourcesRoot, "ade-cli", "windows-firewall-rules.ps1"), "bundled Windows firewall rule script");

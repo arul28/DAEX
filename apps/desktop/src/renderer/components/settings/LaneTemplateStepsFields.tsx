@@ -2,7 +2,7 @@ import { LANE_SETUP_PLATFORM_FIELDS } from "../../../shared/laneSetupPlatform";
 import { laneSetupStepHasWork, type LaneSetupStep } from "../../../shared/types";
 import { COLORS } from "../lanes/laneDesignTokens";
 import { SettingsDisclosure, SettingsTextField, SettingsToggle } from "./primitives";
-import { codeStyle, compact, generateId, hintStyle, parseLines, removeAt, removeBtn, textareaStyle, updateAt } from "./laneTemplateEditorParts";
+import { codeStyle, commandLines, compact, generateId, hintStyle, parseLines, removeAt, removeBtn, textareaStyle, updateAt } from "./laneTemplateEditorParts";
 
 /**
  * One structured step in the editor. Only the any-OS commands are edited here;
@@ -23,7 +23,7 @@ export function setupStepFormFrom(step: LaneSetupStep): SetupStepForm {
     key: generateId(),
     original: step,
     label: step.label ?? "",
-    commands: (step.commands ?? []).join("\n"),
+    commands: commandLines(step.commands),
     background: step.phase === "background",
     group: step.group ?? "",
   };
