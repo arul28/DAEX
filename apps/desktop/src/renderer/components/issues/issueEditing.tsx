@@ -6,6 +6,8 @@ import { cn } from "../ui/cn";
 import { IssueMarkdown } from "./issueMarkdown";
 import { IssueTitleText } from "./IssueTitleText";
 import { isImeComposing } from "../../lib/imeComposition";
+import { BRAND } from "../../../shared/brand";
+import { isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 
 /**
  * Inline editing shared by every issue provider: the title, the description,
@@ -23,16 +25,26 @@ function isSubmitKey(event: React.KeyboardEvent): boolean {
   return event.key === "Enter" && (isMacRuntimeTarget() ? event.metaKey : event.ctrlKey);
 }
 
+/**
+ * What to say about a save that failed. With no answer from the computer the
+ * comment or issue may exist, and a second try would add it again.
+ */
+export function issueSaveFailure(error: unknown, what: string): { title: string; message: string } {
+  if (isRemoteOutcomeUnknownError(error)) {
+    return {
+      title: `Couldn't confirm the ${what}`,
+      message: `${BRAND.NAME} got no answer. The ${what} may be saved: check before you try again.`,
+    };
+  }
+  return { title: `Couldn't save the ${what}`, message: error instanceof Error ? error.message : "The change was rejected." };
+}
+
 async function run(save: () => Promise<void>, what: string): Promise<boolean> {
   try {
     await save();
     return true;
   } catch (error) {
-    showToast({
-      tone: "error",
-      title: `Couldn't save the ${what}`,
-      message: error instanceof Error ? error.message : "The change was rejected.",
-    });
+    showToast({ tone: "error", ...issueSaveFailure(error, what) });
     return false;
   }
 }
@@ -118,9 +130,11 @@ export function EditableIssueTitle({
 export function EditableIssueBody({
   value,
   onSave,
+  readOnlyReason,
 }: {
   value: string;
   onSave?: (body: string) => Promise<void>;
+  readOnlyReason?: string | null;
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -179,10 +193,12 @@ export function EditableIssueBody({
       ) : (
         <p className="text-[12.5px] italic text-[color:var(--kit-text-3)]">No description.</p>
       )}
-      {onSave ? (
+      {onSave || readOnlyReason ? (
         <button
           type="button"
-          className="mt-1.5 inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-[color:var(--kit-text-3)] hover:bg-[color:var(--kit-hover)] hover:text-fg"
+          disabled={!onSave}
+          title={onSave ? undefined : readOnlyReason ?? undefined}
+          className="mt-1.5 inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] text-[color:var(--kit-text-3)] enabled:hover:bg-[color:var(--kit-hover)] enabled:hover:text-fg disabled:cursor-default disabled:opacity-60"
           onClick={() => setDraft(value)}
         >
           <PencilSimple size={11} />

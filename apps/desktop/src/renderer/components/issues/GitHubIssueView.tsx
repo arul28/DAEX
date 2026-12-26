@@ -326,7 +326,7 @@ export function GitHubIssueView({
           />
         </div>
         <div className="ade-issue-view-body">
-          <EditableIssueBody value={issue.body} onSave={editable ? editing?.onSaveBody : undefined} />
+          <EditableIssueBody value={issue.body} onSave={editable ? editing?.onSaveBody : undefined} readOnlyReason={readOnlyReason} />
           <Activity
             issue={issue}
             defaultOpen={activityDefaultOpen}
