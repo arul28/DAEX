@@ -664,6 +664,32 @@ describe("createAgentChatService", () => {
         ]);
       });
 
+      it("refuses to cancel an auto-resume that replaced the one the person saw", async () => {
+        const id = "auto-resume:test-uuid-1";
+        const fireAt = Date.now() + 3_600_000;
+        const scheduledWork = createScheduledWorkDb({
+          version: 1,
+          schedules: [{
+            id, sessionId: "test-uuid-1", kind: "wakeup", prompt: "Continue.", fireAt, createdAt: Date.now(),
+            status: "scheduled", pausedFlag: false, lateFlag: false, durable: true, source: "auto_resume_limit",
+          }],
+          pausedSessionIds: [],
+        });
+        const { service } = createService({ db: scheduledWork.db });
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4-codex" });
+        const [current] = await service.listScheduledWork({ sessionId: session.id });
+        expect(current?.id).toBe(id);
+        const cancel = (seenFireAt: number) => service.cancelScheduledWork({
+          sessionId: session.id,
+          scheduleId: id,
+          ifUnchanged: { kind: "wakeup", createdAt: current!.createdAt, nextRunAt: new Date(seenFireAt).toISOString() },
+        });
+
+        await expect(cancel(fireAt - 60_000)).rejects.toThrow("changed while the computer slept");
+        expect(await service.listScheduledWork({ sessionId: session.id })).toEqual([current]);
+        await expect(cancel(fireAt)).resolves.toMatchObject({ schedule: { status: "cancelled" } });
+      });
+
       it("an empty send leaves a pending auto-resume armed", async () => {
         const scheduledWork = createScheduledWorkDb();
         const { service } = createService({ db: scheduledWork.db });

@@ -11746,6 +11746,7 @@ const adeBridge = {
     getOwnerSnapshot: async (
       args: ComputerUseOwnerSnapshotArgs,
       pin?: OpenProjectBinding | null,
+      options?: { fresh?: boolean },
     ): Promise<ComputerUseOwnerSnapshot> =>
       pin && !isBoundCopyPin(pin)
         ? callPinnedRuntimeAction<ComputerUseOwnerSnapshot>(
@@ -11756,7 +11757,10 @@ const adeBridge = {
           )
         : computerUseOwnerSnapshotCache.get(
             serializeIpcCacheArgs(args),
-            boundCopyCacheLoad(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+            {
+              ...boundCopyCacheLoad<ComputerUseOwnerSnapshot>(pin, "computer_use_artifacts", "getOwnerSnapshot", { args }),
+              force: options?.fresh === true,
+            },
           ),
     deleteArtifacts: async (
       args: ComputerUseArtifactDeleteArgs,

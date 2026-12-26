@@ -176,6 +176,7 @@ import type {
 } from "../../../shared/types/chat";
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
+import { readScheduledWorkIdentity } from "../../../shared/chatActionsGuard";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
 import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
 import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
@@ -2023,6 +2024,7 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
       return agentChatService.cancelScheduledWork({
         sessionId: requireNonEmptyString(record.sessionId, "sessionId"),
         scheduleId: requireNonEmptyString(record.scheduleId, "scheduleId"),
+        ifUnchanged: readScheduledWorkIdentity(record.ifUnchanged),
       });
     };
   }

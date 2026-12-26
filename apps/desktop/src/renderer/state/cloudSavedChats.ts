@@ -174,8 +174,24 @@ export function cloudConnectionMachineKey(machineId: string): string | null {
 
 /** `pinKey\0sessionId` → the saved copy, filled by the sidebar's list read. */
 const locations = new Map<string, SavedChatLocation>();
+/** O(1) index of deleted machine target IDs → account machineKey (`goneSavedChatsMachineKey`). */
+const goneMachineKeyByMachineId = new Map<string, string>();
+/** Index of the first saved copy of each chat (`savedChatLocationForSession`). */
+const locationBySession = new Map<string, SavedChatLocation>();
 const locationKey = (pinKey: string, sessionId: string) => `${pinKey}\0${sessionId}`;
 const locationListeners = new Set<() => void>();
+
+/** Runs after each change of `locations`. */
+function rebuildLocationIndexes(): void {
+  goneMachineKeyByMachineId.clear();
+  locationBySession.clear();
+  for (const location of locations.values()) {
+    if (!locationBySession.has(location.chatId)) locationBySession.set(location.chatId, location);
+    if (location.computerGone && !goneMachineKeyByMachineId.has(location.machineId)) {
+      goneMachineKeyByMachineId.set(location.machineId, location.machineKey);
+    }
+  }
+}
 
 /** Calls the listener after each change of where the saved copies are: an open chat can be older than its copy's row. */
 export function subscribeSavedChatLocations(listener: () => void): () => void {
@@ -192,6 +208,7 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
   for (const { pinKey, location } of next) {
     locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
   }
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -207,6 +224,7 @@ export function registerSavedChatLocation(pinKey: string, location: SavedChatLoc
     }
   }
   locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
+  rebuildLocationIndexes();
   for (const listener of locationListeners) listener();
 }
 
@@ -221,6 +239,7 @@ export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: 
       });
     }
   }
+  rebuildLocationIndexes();
 }
 
 /** The saved copy for this chat on this pin, while its machine isn't connected. */
@@ -247,6 +266,7 @@ const MAX_ANSWERED_SAVED_COPIES = 200;
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
   replaceCloudConnectionTargets([]);
   locations.clear();
+  rebuildLocationIndexes();
   answeredSavedCopies.clear();
   queuedChatPicks.clear();
   sentChatPicks.clear();
@@ -275,18 +295,12 @@ export function savedChatIdsForLanes(laneIds: ReadonlySet<string>): string[] {
  * not found"): the chat is the same on any machine that saved it.
  */
 export function savedChatLocationForSession(sessionId: string): SavedChatLocation | null {
-  for (const location of locations.values()) {
-    if (location.chatId === sessionId) return location;
-  }
-  return null;
+  return locationBySession.get(sessionId) ?? null;
 }
 
 /** The account key of a deleted computer whose saved chats show under a connection this window still has. */
 export function goneSavedChatsMachineKey(machineId: string): string | null {
-  for (const location of locations.values()) {
-    if (location.computerGone && location.machineId === machineId) return location.machineKey;
-  }
-  return null;
+  return goneMachineKeyByMachineId.get(machineId) ?? null;
 }
 
 /** The main process's refusal for a pin whose connection this window no longer has. */
@@ -746,6 +760,12 @@ function notePicks(chatId: string, args: AgentChatUpdateSessionArgs): QueuedChat
 function sessionControlsOf(controls: Pick<QueuedChatPicks, ControlField>): Omit<Pick<QueuedChatPicks, ControlField>, "cursorConfigValues"> & { cursorConfigValues?: NonNullable<QueuedChatPicks["cursorConfigValues"]> } {
   const { cursorConfigValues, ...rest } = controls;
   return { ...rest, ...(cursorConfigValues ? { cursorConfigValues } : {}) };
+}
+
+const savedCopySummaries = new WeakSet<AgentChatSessionSummary>();
+/** Whether a `getSummary` answer came from the saved copy: the chat's computer did not say it. */
+export function isSavedCopySummary(summary: AgentChatSessionSummary): boolean {
+  return savedCopySummaries.has(summary);
 }
 
 /** The chat as its saved copy knows it, with the picks the next send carries (`notePicks` stored them). */
@@ -1278,6 +1298,11 @@ export function withSavedChatReads(
     },
     getSummary: async (args, pin) => {
       const savedOrCachedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
+        const summary = newestSavedSummary(location);
+        savedCopySummaries.add(summary);
+        return summary;
+      };
+      const newestSavedSummary = (location: SavedChatLocation): AgentChatSessionSummary => {
         // A row the account never saved (`updatedAt` 0) knows at most the launch: this device's copy is newer.
         if (location.row.updatedAt > 0 && (location.row.model || location.row.provider || location.row.title)) {
           return savedChatSummary(location);
