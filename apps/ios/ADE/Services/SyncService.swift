@@ -35625,7 +35625,7 @@ extension SyncService {
     // Settled at rest (unless pinned active).
     let override = SessionSettleOverride(persisted: chat.settleOverride)
     let atRest = statusLower != "running" || runtimeLower == "idle"
-    if override != .active && atRest {
+    if chat.lead == nil && override != .active && atRest {
       if override == .settled { return true }
       if let settled = chat.settledAt, !settled.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
         return true

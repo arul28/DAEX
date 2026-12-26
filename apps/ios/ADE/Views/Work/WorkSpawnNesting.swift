@@ -2,7 +2,9 @@ import Foundation
 
 /// Same-lane `spawnKind == .subagent` chats nest under their parent in the
 /// by-lane Work list: they leave the list and live only in the parent's Chat
-/// Info, while the parent row shows one mark for them. Mirrors
+/// Info, while the parent row shows one mark for them. In a Lead's crew every
+/// chat the crew started stays under the Lead, at any depth, in any lane and on
+/// any computer (`workCrewLeadId`). Mirrors
 /// `apps/desktop/src/shared/sessionSpawnNesting.ts` so a demote, a
 /// quiet-parent pull-up, or a grandchild flatten cannot disagree with desktop.
 
@@ -156,27 +158,79 @@ func workIsNestedDrawerCollapsed(sectionId: String, collapsedSectionIds: Set<Str
 }
 
 /// Whether `session` is an active DAEX Lead that renders on the top Leads
-/// shelf and owns its own subtree instead of tucking under its spawner.
-/// Mirrors desktop `isActiveEffectiveLead` in `sessionSpawnNesting.ts`:
-/// unarchived, unsnoozed, and either not settled or pinned.
+/// shelf and owns its own subtree instead of tucking under its spawner. A Lead
+/// is never settled or snoozed, so only the archive takes it off the shelf.
+/// Mirrors desktop `isActiveEffectiveLead` in `sessionSpawnNesting.ts`.
 func workIsActiveEffectiveLead(
   _ session: TerminalSessionSummary,
-  summary: AgentChatSessionSummary?,
-  archivedSessionIds: Set<String> = [],
-  now: Date
+  archivedSessionIds: Set<String> = []
 ) -> Bool {
-  guard session.isLead else { return false }
+  session.isLead && !workIsArchivedSession(session, archivedSessionIds: archivedSessionIds)
+}
+
+private func workIsArchivedSession(_ session: TerminalSessionSummary, archivedSessionIds: Set<String>) -> Bool {
+  if archivedSessionIds.contains(session.id) { return true }
   let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-  guard archivedAt.isEmpty,
-        !archivedSessionIds.contains(session.id),
-        !session.isFiledAsSnoozed(summary: summary, now: now)
-  else { return false }
-  let phase = workCanonicalSessionState(
-    session: session,
-    summary: summary,
-    now: now
-  ).phase
-  return phase != .settled || session.pinned
+  return !archivedAt.isEmpty
+}
+
+/// Whether a session still belongs with the chat that started it, for display
+/// only: a subagent, or a peer that nobody took out by hand. A host that does
+/// not say (an older one) leaves the peer a row of its own. Mirrors desktop
+/// `staysWithSpawner` and `spawnTakeoverMark`.
+private func workStaysWithSpawner(
+  _ session: TerminalSessionSummary,
+  summary: AgentChatSessionSummary?
+) -> Bool {
+  switch workSpawnKind(session, summary: summary) {
+  case .subagent: return true
+  case .peer:
+    if let takenOver = session.reportingTakenOver { return !takenOver }
+    // A summary made from a roster row knows no more than that row.
+    guard let summary, summary.spawnKind == .peer, summary.rosterDerived != true else { return false }
+    if let takenOver = summary.reportingTakenOver { return !takenOver }
+    return summary.takeoverUnknown != true && summary.subagentTakeoverPromptShownAt == nil
+  default: return false
+  }
+}
+
+/// The Lead whose crew `session` belongs to: the first Lead up its chain of
+/// parents, across lanes and computers, at any depth. Nil when a person took a
+/// chat on the way out, or when the chain leaves the listed sessions: the row
+/// then stands on its own, never hidden. Mirrors desktop `crewLeadIdOf`.
+private func workCrewLeadId(
+  _ session: TerminalSessionSummary,
+  byId: [String: TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary],
+  archivedSessionIds: Set<String>
+) -> String? {
+  var seen: Set<String> = [session.id]
+  var current = session
+  while workStaysWithSpawner(current, summary: chatSummaries[current.id]) {
+    guard let parent = workListedParent(current, byId: byId, chatSummaries: chatSummaries),
+          seen.insert(parent.id).inserted,
+          !workIsArchivedSession(parent, archivedSessionIds: archivedSessionIds)
+    else { return nil }
+    if parent.isLead, isWorkChatToolType(parent.toolType) { return parent.id }
+    current = parent
+  }
+  return nil
+}
+
+/// The listed session that `session` names as its parent. A parent id of
+/// another computer names it (`remote:<device>:<chat>`); a plain one is a chat
+/// of the row's own copy of the project, never the chat with the same id in
+/// another one.
+private func workListedParent(
+  _ session: TerminalSessionSummary,
+  byId: [String: TerminalSessionSummary],
+  chatSummaries: [String: AgentChatSessionSummary]
+) -> TerminalSessionSummary? {
+  let rawParentId = workOrchestrationParentId(session, summary: chatSummaries[session.id])
+  guard let parentId = workParentChatRowId(rawParentId), parentId != session.id, let parent = byId[parentId] else { return nil }
+  let isForeign = workParseForeignCallerSessionId(rawParentId) != nil
+  return isForeign || workSessionCopy(parent, focusedMachineKey: nil).mayBe(workSessionCopy(session, focusedMachineKey: nil))
+    ? parent : nil
 }
 
 func workIndexNestedSubagents(
@@ -199,22 +253,28 @@ func workIndexNestedSubagents(
   }
   var nestUnderImmediate: [String: String] = [:]
   for session in sessions {
-    // Active Leads render on the top Leads shelf and own their own subtree, so
-    // they must not tuck under their spawner.
-    if workIsActiveEffectiveLead(
-      session,
-      summary: chatSummaries[session.id],
-      archivedSessionIds: archivedSessionIds,
-      now: now
-    ) {
-      continue
+    guard workStaysWithSpawner(session, summary: chatSummaries[session.id]),
+          // Active Leads render on the top Leads shelf and own their own subtree,
+          // so they must not tuck under their spawner.
+          !workIsActiveEffectiveLead(session, archivedSessionIds: archivedSessionIds)
+    else { continue }
+    func holds(_ parentId: String) -> Bool {
+      guard let parent = byId[parentId] else { return false }
+      // An archived row leaves the list: what it started must not leave with it.
+      if workIsArchivedSession(parent, archivedSessionIds: archivedSessionIds),
+         !workIsArchivedSession(session, archivedSessionIds: archivedSessionIds) { return false }
+      return !pullsUp(session.id, from: parentId)
     }
-    guard let parentId = workImmediateSubagentParentId(
-      session: session,
-      byId: byId,
-      chatSummaries: chatSummaries
-    ), !pullsUp(session.id, from: parentId) else { continue }
-    nestUnderImmediate[session.id] = parentId
+    if let spawnerId = workImmediateSubagentParentId(session: session, byId: byId, chatSummaries: chatSummaries),
+       holds(spawnerId) {
+      nestUnderImmediate[session.id] = spawnerId
+    } else if let leadId = workCrewLeadId(
+      session, byId: byId, chatSummaries: chatSummaries, archivedSessionIds: archivedSessionIds
+    ), holds(leadId) {
+      // Its own spawner does not file it (a peer, another lane, or a quiet
+      // spawner): the Lead above does.
+      nestUnderImmediate[session.id] = leadId
+    }
   }
 
   // The same rule against the ROOT parent (or nearest effective Lead ancestor):
@@ -263,7 +323,7 @@ func workIndexNestedSubagents(
 }
 
 /// The chat an attached shell (`chatSessionId`) files under: its own chat when
-/// that chat is a DAEX Lead (even if quiet/nested), else that chat's root
+/// that chat is a DAEX Lead (even if nested), else that chat's root
 /// parent when the chat is itself a filed subagent. A chat is never a shell,
 /// whatever `chatSessionId` it carries.
 func workAttachedShellNestParentId(
@@ -460,10 +520,6 @@ private func workIsQuietParent(
   now: Date
 ) -> Bool {
   if session.isFiledAsSnoozed(summary: summary, now: now) { return true }
-  // A pinned, unsnoozed Lead stays active on the top Leads shelf instead of
-  // filing into Settled (`workIsActiveEffectiveLead`), so it keeps owning its
-  // active subagents instead of ejecting them back into its host lane.
-  if session.isLead, session.pinned { return false }
   return workCanonicalSessionState(session: session, summary: summary, now: now).phase == .settled
 }
 
@@ -585,7 +641,7 @@ func workAttachedShellGroupsByParentId(
 }
 
 /// Re-keys any shell drawer whose owning parent is itself nested (for example,
-/// a settled subagent Lead tucked under its spawner) onto the nearest rendered
+/// an archived subagent Lead under its archived spawner) onto the nearest rendered
 /// ancestor so non-asking attached CLIs remain reachable in the by-lane list
 /// while preserving the Lead boundary for pull-up and ownership checks.
 func workRemapHiddenShellDrawers(
@@ -678,7 +734,8 @@ func workNestedSubagentMarks(
         status = .none
       }
       if status == .running {
-        runningCount += 1
+        // A child that only watches a pull request is not at work.
+        if !row.restingOnPrWatch { runningCount += 1 }
       } else if status == .needsYou {
         needsYouCount += 1
       }
@@ -801,8 +858,8 @@ struct WorkChatChildRoster: Equatable {
   /// included), in filing order. The Work list leaves them out, so Chat Info
   /// is where they are reached. Mirrors desktop `filedSubagentsOf`.
   var filed: [TerminalSessionSummary]
-  /// Chats in another lane that report back to this chat, oldest first. Chat
-  /// Info lists them under Managing. Mirrors desktop `buildChatChildRoster`.
+  /// Chats in another lane that report back to this chat, and for a Lead its
+  /// whole crew there, oldest first. Chat Info lists them under Managing. Mirrors desktop `buildChatChildRoster`.
   var managed: [TerminalSessionSummary] = []
   /// The filed children plus every row of the chat's copy of the project that
   /// names it as its parent (any lane, any spawn kind), for the rows the
@@ -882,15 +939,23 @@ func workChatChildRoster(
     }
   }
   func isArchived(_ session: TerminalSessionSummary) -> Bool {
-    if archivedSessionIds.contains(session.id) { return true }
-    let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return !archivedAt.isEmpty
+    workIsArchivedSession(session, archivedSessionIds: archivedSessionIds)
+  }
+  // A Lead lists its whole crew, at any depth and on any computer. The chat's
+  // own copy goes first: it wins over a row with the same id elsewhere.
+  var crewIds: Set<String> = []
+  if parent.isLead {
+    let byId = Dictionary((copySessions + otherMachineSessions).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for session in byId.values where session.id != parentId
+      && workCrewLeadId(session, byId: byId, chatSummaries: chatSummaries, archivedSessionIds: archivedSessionIds) == parentId {
+      crewIds.insert(session.id)
+    }
   }
   let parentLaneId = parent.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
   func reportsFromOtherLane(_ session: TerminalSessionSummary) -> Bool {
     let laneId = session.laneId.trimmingCharacters(in: .whitespacesAndNewlines)
     return !parentLaneId.isEmpty && !laneId.isEmpty && laneId != parentLaneId
-      && workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent
+      && (crewIds.contains(session.id) || workSpawnKind(session, summary: chatSummaries[session.id]) == .subagent)
   }
   var filed = workIndexNestedSubagents(
     sessions: copySessions,
@@ -940,14 +1005,15 @@ func workChatChildRoster(
   var childrenById = Dictionary(filed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   for session in copySessions where session.id != parentId && childrenById[session.id] == nil {
     let launchedBy = session.launchedBySessionId?.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard workOrchestrationParentId(session, summary: chatSummaries[session.id]) == parentId
+    guard crewIds.contains(session.id)
+      || workOrchestrationParentId(session, summary: chatSummaries[session.id]) == parentId
       || launchedBy == parentId
     else { continue }
     childrenById[session.id] = session
   }
   for session in otherMachineSessions where session.id != parentId && childrenById[session.id] == nil {
     let rawParent = workOrchestrationParentId(session, summary: chatSummaries[session.id])
-    guard workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }
+    guard crewIds.contains(session.id) || workParseForeignCallerSessionId(rawParent)?.chatSessionId == parentId else { continue }
     childrenById[session.id] = session
   }
   var summaries: [String: AgentChatSessionSummary] = [:]
@@ -962,7 +1028,8 @@ func workChatChildRoster(
     // A child on another machine stores `remote:<device>:<chat>`; resolve it the
     // way `childrenById` did so one row's parent test matches both shapes.
     .filter { managedIds.contains($0.id) && !isArchived($0)
-      && workParentChatRowId(workOrchestrationParentId($0, summary: chatSummaries[$0.id])) == parentId }
+      && (crewIds.contains($0.id)
+        || workParentChatRowId(workOrchestrationParentId($0, summary: chatSummaries[$0.id])) == parentId) }
     .sorted { $0.startedAt == $1.startedAt ? $0.id < $1.id : $0.startedAt < $1.startedAt }
   return WorkChatChildRoster(
     filed: filed,
@@ -1044,6 +1111,11 @@ func workChatInfoSubagentsWithChildChats(
   func phase(_ child: TerminalSessionSummary) -> CanonicalSessionPhase {
     workCanonicalSessionState(session: child, summary: summary(child.id), now: now).phase
   }
+  func waitsLine(_ child: TerminalSessionSummary) -> String? {
+    let state = workCanonicalSessionState(session: child, summary: summary(child.id), now: now)
+    guard state.restingOnPrWatch || state.phase == .idle || state.phase == .ready else { return nil }
+    return workSessionWaitsLine(session: child, summary: summary(child.id), now: now)
+  }
   var named: Set<String> = []
   var result = snapshots.map { snapshot -> WorkSubagentSnapshot in
     named.formUnion(workChatInfoRowCandidateIds(snapshot))
@@ -1060,6 +1132,7 @@ func workChatInfoSubagentsWithChildChats(
     let childPhase = phase(child)
     next.needsInput = childPhase == .needsYou
     next.childStatusNote = child.statusNote
+    next.childWaitsLine = waitsLine(child)
     // The row says what the child chat's card and Work row say. A row the
     // transcript left "running" (a child that never got a prompt, or whose
     // turn ended without a report) follows the child, which is idle. A child
@@ -1096,7 +1169,8 @@ func workChatInfoSubagentsWithChildChats(
       updatedAt: child.lastActivityAt,
       spawnKind: .subagent,
       needsInput: childPhase == .needsYou,
-      childStatusNote: child.statusNote
+      childStatusNote: child.statusNote,
+      childWaitsLine: waitsLine(child)
     ))
   }
   return result

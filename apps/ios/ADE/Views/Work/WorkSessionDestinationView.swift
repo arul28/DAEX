@@ -4898,7 +4898,11 @@ struct WorkSessionDestinationContent: View {
     chatView.composerSync = syncInputs.composer
     chatView.ctoLive = ctoLiveModel
     chatView.leadConfig = chatLead
-    chatView.leadStatusNote = chatView.leadConfig == nil ? nil : session.statusNote
+    if chatView.leadConfig != nil {
+      chatView.leadStatusNote = session.statusNote
+      chatView.leadWaitsLine = workSessionWaitsLine(session: session, summary: composerChatSummary, now: Date())
+      chatView.leadComputerAway = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
+    }
     chatView.leadPromotion = leadPromotion
     chatView.canPageOlderHistoryWhileOffline = syncService.chatSendsThroughCloudAccount(sessionId: sessionId)
     chatView.livePillStore = livePillStore

@@ -943,6 +943,14 @@ drift).
   (`Database.updateSessionSnoozeOverlay`), never a phase.
 - **Add each new `terminal_sessions` column to both** `DatabaseBootstrap.sql`
   and the `ensureColumn` migrations.
+- **A Lead never settles or snoozes.** The phone offers neither action for it
+  and ignores a settle or snooze that an older host sent (`snoozeState`,
+  `workIsActiveEffectiveLead`): only the archive takes a Lead off its shelf. At
+  rest its line follows `shared/leadRestLine.ts` (`workLeadLineAtRest`).
+- **A Lead keeps its crew** at any depth, in any lane and on any computer
+  (`workCrewLeadId`, the copy of `crewLeadIdOf`). A peer leaves only when the
+  host says `reportingTakenOver: true`. A host that does not send the field
+  leaves its peers as rows of their own.
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows
@@ -1205,6 +1213,9 @@ dropped in `WorkTimelineHelpers.swift`).
   it, `List` builds every element on every update to count its rows (1,000 chats
   to show 13). `ListCell` (`Views/Components/ListCell.swift`) is always one row.
   `LazyVStack` does not need it.
+- **One `adeContextMenu` for each `List` row.** A row with several targets (the
+  Leads shelf, the open-lane chips) opens the first menu in it, whichever target
+  the person pressed: give each target an `ADEMenu(content:label:primaryAction:)`.
 - **Every menu is an `ADEMenu`.** A screen also re-renders for its other stores
   (the machine fleet, the cloud stores), and each re-render rebuilt an open
   menu: it flickered and a scrolled one snapped to its top. `ADEMenu`,

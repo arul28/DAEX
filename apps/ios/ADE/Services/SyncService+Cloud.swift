@@ -2650,11 +2650,14 @@ extension SyncService {
         let computerResting = !computerExists || (computer != nil && computer?.status != "running")
         // A subagent chat files under its parent chat, as on the computer.
         let parent = nonEmptyTrimmed(row.parentChatId)
+        let spawnKind = parent == nil ? nil : AgentChatSpawnKind(wireValue: row.spawnKind ?? "")
+        let leadRests = row.lead != nil && (row.status != "active" || computerResting)
         projects[entry].chats.append(RemoteRosterChat(
           id: row.chatId,
           laneId: laneId,
-          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: row.spawnKind ?? ""),
+          spawnKind: spawnKind,
           orchestrationParentSessionId: parent,
+          reportingTakenOver: spawnKind == .peer ? row.reportingTakenOver : nil,
           title: nonEmptyTrimmed(row.title) ?? "Saved chat",
           provider: row.provider,
           model: row.model,
@@ -2663,6 +2666,7 @@ extension SyncService {
           pinned: row.pinned ? true : nil,
           lastActivityAt: activity,
           settledAt: nonEmptyTrimmed(row.settledAt),
+          statusNote: nonEmptyTrimmed(row.statusNote),
           // As on desktop: a chat that waits on the person reads Needs you, a
           // turn its computer's sleep or delete cut reads Stopped, and a turn
           // that died on an error reads Failed.
@@ -2672,7 +2676,11 @@ extension SyncService {
           lead: row.lead,
           stoppedForRest: row.status == "interrupted" || (row.status == "active" && computerResting) || (waiting && !computerExists) ? true : nil,
           snoozedUntil: nonEmptyTrimmed(row.snoozedUntil),
-          savedSettings: row.settings
+          savedSettings: row.settings,
+          savedLeadLine: leadRests
+            ? workLeadLineAtRest(restLine: row.restLine, statusNote: row.statusNote, asleep: computerResting && computerExists)
+            : nil,
+          startedAt: nonEmptyTrimmed(row.startedAt)
         ))
       }
     }
@@ -2704,12 +2712,15 @@ extension SyncService {
       let rowId = cloudSessionCopyRowId(machineKey: copy.machineKey, sessionId: copy.sessionId)
       if listedIds[entry].insert(rowId).inserted {
         let parent = nonEmptyTrimmed(copy.parentChatId)
+        let spawnKind = parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? "")
         projects[entry].chats.append(RemoteRosterChat(
           id: rowId,
           laneId: laneId,
           chatSessionId: nonEmptyTrimmed(copy.chatSessionId),
-          spawnKind: parent == nil ? nil : AgentChatSpawnKind(wireValue: copy.spawnKind ?? ""),
+          spawnKind: spawnKind,
           orchestrationParentSessionId: parent,
+          // A CLI session has no takeover of its own.
+          reportingTakenOver: spawnKind == .peer ? false : nil,
           title: nonEmptyTrimmed(copy.title) ?? (copy.isShell ? "Shell" : "CLI session"),
           provider: nil,
           model: nil,

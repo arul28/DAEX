@@ -87,16 +87,7 @@ extension LanesTabView {
           ForEach(openLaneSnapshots) { snapshot in
             let pinned = pinnedLaneIds.contains(snapshot.lane.id)
             let tint = openLaneChipTint(snapshot)
-            Button {
-              openLane(snapshot.lane.id)
-            } label: {
-              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
-                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ADEPressableCardStyle())
-            .adeContextMenu {
+            ADEMenu {
               manageLaneButton(snapshot)
               Button {
                 togglePin(snapshot.lane.id)
@@ -113,7 +104,16 @@ extension LanesTabView {
               } label: {
                 Label("Close others", systemImage: "rectangle.on.rectangle.slash")
               }
+            } label: {
+              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
+                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            } primaryAction: {
+              openLane(snapshot.lane.id)
             }
+            .menuStyle(.button)
+            .buttonStyle(ADEPressableCardStyle())
           }
         }
       }

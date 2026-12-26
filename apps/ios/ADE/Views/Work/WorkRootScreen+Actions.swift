@@ -144,10 +144,8 @@ extension WorkRootListScreen {
       for: session,
       sessions: syncService.leadDeleteCandidateSessions(of: session, additional: mergedSessions),
       chatSummaries: chatSummaries,
-      listedCount: max(
-        sessionPresentation.subagentMarkByParentId[session.id]?.count ?? 0,
-        session.settledSubagentCount ?? 0
-      )
+      // Not the row's mark: that also counts the crew this delete leaves alone.
+      listedCount: session.settledSubagentCount ?? 0
     )
   }
 

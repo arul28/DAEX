@@ -3647,7 +3647,8 @@ func workLeadStatusLine(
   guard isLeadRunning || !crew.isEmpty else { return nil }
   let step = isLeadRunning ? step : nil
   if let step, !workLeadVagueSteps.contains(step) { return step }
-  if let note = workLeadUsableNote(statusNote) { return note }
+  // The Lead's note tells of its own turn: while only the crew works, it is from before.
+  if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
   if crew.count > 1 { return "Working on \(crew.count) threads" }
   if let only = crew.first {
     if let note = workLeadUsableNote(only.childStatusNote) { return note }
@@ -3671,6 +3672,8 @@ struct WorkLeadWorkingFooter: View {
   let status: String
   /// How many threads need the person; `status` names the first.
   let waitingCount: Int
+  /// Neither the Lead nor its crew works: `status` says what it waits for.
+  var atRest = false
   let hint: String
   var onOpen: (() -> Void)? = nil
 
@@ -3701,7 +3704,7 @@ struct WorkLeadWorkingFooter: View {
         LeadAvatarView(
           lead: lead,
           seed: seed,
-          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : atRest ? LeadAvatarAppearance(state: .waiting) : .working,
           size: 30
         )
         textLayout {

@@ -7,7 +7,7 @@ import XCTest
 /// - `SvgPathParser` (`open-bot-avatar` v1 SVG `d` command & elliptical arc coverage + fallback)
 /// - `SessionLeadConfig`, `TerminalSessionSummary`, `RemoteRosterChat`, `AgentChatEventEnvelope` wire decoding & equality
 /// - `WorkSpawnNesting` cross-lane Lead child hiding, `remote:` parent unwrapping, grandchild flattening,
-///   `peer` pop-out, quiet-parent pull-up, and `workChatChildRoster` `managed` routing.
+///   `peer` hand-over, a settled Lead that keeps its crew, and `workChatChildRoster` `managed` routing.
 final class LeadAvatarAndNestingTests: XCTestCase {
 
   // MARK: - SvgPathParser
@@ -181,6 +181,14 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(projected.lead?.avatar.color, "#3ecf8e")
     XCTAssertEqual(projected.lead?.avatar.material, .fluffy)
     XCTAssertEqual(projected.lead?.quietBackgroundWakes, false)
+
+    // A peer's hand-over mark reaches the row; an older host's silence stays silence.
+    for (field, expected) in [(#","reportingTakenOver":false"#, false), (#","reportingTakenOver":true"#, true), ("", nil)] as [(String, Bool?)] {
+      let peer = try JSONDecoder().decode(RemoteRosterChat.self, from: Data(
+        #"{"id":"p","laneId":"l","title":"P","toolType":"claude-chat","status":"running","spawnKind":"peer","orchestrationParentSessionId":"s-roster"\#(field)}"#.utf8
+      ))
+      XCTAssertEqual(peer.asTerminalSessionSummary(laneName: "Main").reportingTakenOver, expected, field)
+    }
   }
 
   func testAgentChatEventEnvelopeDecodesLeadMetadataFlags() throws {
@@ -264,7 +272,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(index.nestedChildIds.contains("child-reg-cross"))
   }
 
-  func testLeadGrandchildFlatteningAndPeerPopOut() {
+  func testLeadCrewStaysAtAnyDepthUntilAPersonTakesAPeerOver() {
     let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
 
@@ -288,7 +296,13 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       parentId: "lead-1"
     )
 
-    let all = [lead, child, grandchild, peer]
+    // A host that says nothing about a hand-over is an older one.
+    var crewPeer = makeSession(id: "peer-2", laneId: "lane-other", spawnKind: .peer, parentId: "child-1")
+    crewPeer.reportingTakenOver = false
+    var takenPeer = makeSession(id: "peer-3", laneId: "lane-other", spawnKind: .peer, parentId: "lead-1")
+    takenPeer.reportingTakenOver = true
+
+    let all = [lead, child, grandchild, peer, crewPeer, takenPeer]
     let index = workIndexNestedSubagents(
       sessions: all,
       chatSummaries: [:],
@@ -300,9 +314,11 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertTrue(index.nestedChildIds.contains("grandchild-1"))
     XCTAssertEqual(index.nestedChildToRootParentId["grandchild-1"], "lead-1")
     XCTAssertFalse(index.nestedChildIds.contains("peer-1"))
+    XCTAssertEqual(index.nestedChildToRootParentId["peer-2"], "lead-1")
+    XCTAssertFalse(index.nestedChildIds.contains("peer-3"))
   }
 
-  func testQuietLeadPullsUpActiveChildrenWhileKeepingDoneChildrenFiled() {
+  func testLeadThatAnOlderHostSettledKeepsItsWholeCrew() {
     let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-1", promotedAt: "2026-12-24T09:00:00Z")
 
@@ -349,12 +365,9 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       visibleParentIds: Set(all.map(\.id))
     )
 
-    // Quiet Lead pulls up active and needs-you children so they stay visible at top level
-    XCTAssertFalse(index.nestedChildIds.contains("child-running"))
-    XCTAssertFalse(index.nestedChildIds.contains("child-needs-you"))
-    // Done child stays filed under the settled Lead
-    XCTAssertTrue(index.nestedChildIds.contains("child-done"))
-    XCTAssertEqual(index.nestedChildToRootParentId["child-done"], "lead-settled")
+    for childId in ["child-running", "child-needs-you", "child-done"] {
+      XCTAssertEqual(index.nestedChildToRootParentId[childId], "lead-settled")
+    }
   }
 
   func testWorkChatChildRosterRoutesCrossLaneLeadChildrenIntoManagedWithoutDuplication() {
@@ -1248,8 +1261,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertFalse(activeIndex.nestedChildIds.contains("lead-pinned-settled"))
     XCTAssertEqual(activeIndex.nestedChildToRootParentId["child-active-lead"], "lead-active")
 
-    // 2. Settled unpinned nested Lead tucks under `outer`, yet stops flattening
-    //    for its own managed subtree and preserves asking-CLI pull-up.
+    // 2. A nested Lead that an older host settled stays top-level too, and keeps
+    //    its own subtree and shells.
     let settledLead = makeSession(
       id: "lead-settled",
       laneId: "lane-1",
@@ -1293,7 +1306,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       now: now,
       visibleParentIds: Set(settledSessions.map(\.id))
     )
-    XCTAssertEqual(settledIndex.nestedChildToRootParentId["lead-settled"], "outer")
+    XCTAssertFalse(settledIndex.nestedChildIds.contains("lead-settled"))
     XCTAssertEqual(settledIndex.nestedChildToRootParentId["done-sub-of-lead"], "lead-settled")
     let shellFiling = workAttachedShellGroupsByParentId(
       sessions: settledSessions,
@@ -1301,14 +1314,12 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       chatSummaries: [:],
       now: now
     )
-    // Asking CLI on settled nested Lead pulls up (not filed under busy `outer`).
-    XCTAssertFalse(shellFiling.filedShellIds.contains("cli-asking"))
-    // Non-asking shell stays bound to `lead-settled`, never hopping to `outer`.
-    XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["shell-idle"])
+    // Its shells stay bound to `lead-settled`, never hopping to `outer`.
+    XCTAssertEqual(shellFiling.groupsByParentId["lead-settled"]?.children.map(\.id), ["cli-asking", "shell-idle"])
     XCTAssertNil(shellFiling.groupsByParentId["outer"])
 
-    // 3. Cycle detection still walks past a Lead stop so corrupted cycles refuse to nest.
-    let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b", lead: leadConfig)
+    // 3. A corrupted parent loop refuses to nest.
+    let cycA = makeSession(id: "cyc-a", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-b")
     let cycB = makeSession(id: "cyc-b", laneId: "lane-1", status: "ended", runtimeState: "ended", settledAt: "2026-12-24T09:10:00Z", spawnKind: .subagent, parentId: "cyc-a")
     let cycIndex = workIndexNestedSubagents(sessions: [cycA, cycB], chatSummaries: [:], now: now, visibleParentIds: ["cyc-a", "cyc-b"])
     XCTAssertTrue(cycIndex.nestedChildIds.isEmpty)

@@ -22,7 +22,7 @@ func workChatLaunchOptimisticSession(_ entry: ChatLaunchEntry) -> TerminalSessio
     toolType: snapshot.kind == .cli ? workCliToolType(provider: entry.resolvedProvider) : toolTypeForProvider(entry.resolvedProvider),
     title: workChatLaunchRowTitle(snapshot),
     status: "running",
-    startedAt: activity,
+    startedAt: snapshot.startedAt.isEmpty ? activity : snapshot.startedAt,
     endedAt: nil,
     exitCode: nil,
     transcriptPath: "",
@@ -38,13 +38,40 @@ func workChatLaunchOptimisticSession(_ entry: ChatLaunchEntry) -> TerminalSessio
   session.statusNote = chatLaunchStatusLine(snapshot)
   session.launchRail = chatLaunchRailSegments(snapshot.stages)
   session.workGroup = snapshot.workGroup
+  session.lead = snapshot.lead
+  if let parentId = snapshot.orchestrationParentSessionId {
+    session.orchestrationParentSessionId = parentId
+    session.spawnKind = snapshot.spawnKind
+    // Nobody can have taken over a chat that is not there yet.
+    session.reportingTakenOver = snapshot.spawnKind == .peer ? false : nil
+  }
   if failed {
     // A failed setup has no live turn: "running" would read as a turn in
     // flight and hold the row under Working while it says "Setup failed".
     session.runtimeState = "idle"
     session.lastTurnFailedAt = activity
   }
+  workRaiseStoppedChatLaunch(&session, snapshot)
   return session
+}
+
+/// Folded under its Lead, a setup that stopped shows only through the Lead, so
+/// it asks for the person there. Mirrors `buildChatLaunchSessionRow` in
+/// `chatLaunchSynthetic.ts`.
+private func workRaiseStoppedChatLaunch(_ session: inout TerminalSessionSummary, _ snapshot: ChatLaunchSnapshot) {
+  guard snapshot.orchestrationParentSessionId != nil else { return }
+  let ask: String
+  if snapshot.phase == .failed {
+    ask = "Setup failed. Open the chat to try again."
+  } else if snapshot.cloud?.waitsForSignIn == true {
+    ask = "Setup waits for a sign-in. Open the chat to finish it."
+  } else if snapshot.cloud?.waitsForApproval == true {
+    ask = "Setup waits for your approval. Open the chat to approve it."
+  } else {
+    return
+  }
+  session.attentionRequestedAt = snapshot.endedAt ?? (snapshot.updatedAt.isEmpty ? snapshot.startedAt : snapshot.updatedAt)
+  session.attentionMessage = ask
 }
 
 /// Row title before the host names the chat: its title, else the prompt's first line.
@@ -87,6 +114,7 @@ func workOverlayChatLaunches(
         nextSessions[index].runtimeState = "idle"
         nextSessions[index].lastTurnFailedAt = snapshot.updatedAt.isEmpty ? snapshot.startedAt : snapshot.updatedAt
       }
+      workRaiseStoppedChatLaunch(&nextSessions[index], snapshot)
     } else {
       indexById[sessionId] = nextSessions.count
       nextSessions.append(workChatLaunchOptimisticSession(entry))
@@ -146,6 +174,8 @@ func hubRosterOverlayingChatLaunches(
           id: sessionId,
           laneId: snapshot.laneId,
           chatSessionId: nil,
+          spawnKind: snapshot.orchestrationParentSessionId == nil ? nil : snapshot.spawnKind,
+          orchestrationParentSessionId: snapshot.orchestrationParentSessionId,
           title: workChatLaunchRowTitle(snapshot),
           provider: provider,
           model: snapshot.modelId,
@@ -157,7 +187,9 @@ func hubRosterOverlayingChatLaunches(
           lastActivityAt: activity,
           preview: chatLaunchStatusLine(snapshot),
           workGroup: snapshot.workGroup,
-          launchRail: chatLaunchRailSegments(snapshot.stages)
+          lead: snapshot.lead,
+          launchRail: chatLaunchRailSegments(snapshot.stages),
+          startedAt: snapshot.startedAt.isEmpty ? nil : snapshot.startedAt
         ),
         at: 0
       )

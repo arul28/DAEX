@@ -951,7 +951,7 @@ struct HubClockBoundValue<Value> {
     var earliest: Date?
     for chat in chats {
       // Matching `isSessionSnoozed` and `workScheduledWakeIsPending`.
-      let snoozeEnds = chat.snoozedUntil.flatMap { workParsedDate($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+      let snoozeEnds = chat.snoozeState.snoozedUntil.flatMap { workParsedDate($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
       let wakeLapses = workParsedDate(chat.nextWakeAt)?.addingTimeInterval(120)
       for edge in [snoozeEnds, wakeLapses].compactMap({ $0 }) where edge > now {
         earliest = min(earliest ?? edge, edge)

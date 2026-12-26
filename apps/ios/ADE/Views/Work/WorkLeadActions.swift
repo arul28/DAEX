@@ -188,7 +188,7 @@ extension SyncService {
   }
 
   /// The threads a Lead's delete is about, or nil when it manages none.
-  /// `listedCount` is the Lead's mark, which also counts settled threads the
+  /// `listedCount` is the host's count of settled threads, which the compact
   /// list leaves out.
   func leadDeletePlan(
     for lead: TerminalSessionSummary,

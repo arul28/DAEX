@@ -1068,8 +1068,13 @@ struct WorkSessionListRow: View {
       || session.attentionRequestedAt != nil
   }
 
+  /// A Lead stays open until the person archives or deletes it: no settle, no
+  /// snooze (desktop `LEAD_STAYS_OPEN_MESSAGE`).
+  private var offersSettle: Bool { lifecycleAvailable && !session.isLead }
+  fileprivate var offersSnooze: Bool { snoozeAvailable && !session.isLead }
+
   fileprivate var canSettle: Bool {
-    lifecycleAvailable
+    offersSettle
       && canonicalPhase != .settled
       && !isActivelyRunning
       && canDismissNeedsYou
@@ -1086,11 +1091,11 @@ struct WorkSessionListRow: View {
   /// here rather than nothing: an item that silently disappears reads as a bug,
   /// while "Resolve input to settle" states the precondition.
   fileprivate var settleBlockedOnInput: Bool {
-    lifecycleAvailable && canonicalPhase == .needsYou && !canDismissNeedsYou
+    offersSettle && canonicalPhase == .needsYou && !canDismissNeedsYou
   }
 
   fileprivate var canUnsettle: Bool {
-    lifecycleAvailable && canonicalPhase == .settled
+    offersSettle && canonicalPhase == .settled
   }
 
   /// "Keep active" only means something against a DECLARED settle — one an
@@ -1098,7 +1103,7 @@ struct WorkSessionListRow: View {
   /// UI merely derived has no column for the pin to hold down, so desktop
   /// restricts the item the same way (`SessionContextMenu.tsx:209`, `:250`).
   fileprivate var canKeepActive: Bool {
-    lifecycleAvailable && cloudRest == nil
+    offersSettle && cloudRest == nil
       && session.settledAt != nil
       && session.resolvedSettleOverride != .active
       && canonicalPhase == .settled
@@ -1288,7 +1293,7 @@ struct WorkSessionListRow: View {
           }
           .tint(ADEColor.accent)
         }
-        if snoozeAvailable {
+        if offersSnooze {
           if isSnoozed {
             Button {
               onWake(session)
@@ -1561,7 +1566,7 @@ struct WorkSessionListRow: View {
           Label("Keep active", systemImage: "pin.circle")
         }
       }
-      if snoozeAvailable {
+      if offersSnooze {
         if isSnoozed {
           Button {
             onWake(session)
@@ -1848,11 +1853,17 @@ struct WorkSessionActionsMenuContent: View {
       row.blockedMenu(blockedLine, saysWhy: !includesSelect)
     } else {
       let status = normalizedWorkChatSessionStatus(session: row.session, summary: row.chatSummary)
-      if let machineName = row.machineName {
-        // Not an action: where the session runs, at the top of its menu.
+      // A Lead's tile has room for its name only; the desktop says this in the
+      // tile's tooltip.
+      let leadLine = row.session.isLead ? workLeadRowLine(session: row.session, summary: row.chatSummary) : nil
+      if row.machineName != nil || leadLine != nil {
+        // Not actions: what a Lead does or waits for, and where the session runs.
         Section {
-          Label("On \(machineName)", systemImage: "desktopcomputer")
-            .accessibilityLabel("Runs on \(machineName)")
+          if let leadLine { Text(leadLine) }
+          if let machineName = row.machineName {
+            Label("On \(machineName)", systemImage: "desktopcomputer")
+              .accessibilityLabel("Runs on \(machineName)")
+          }
         }
       }
       if let lane = row.lane, let laneMenu = row.laneMenu {

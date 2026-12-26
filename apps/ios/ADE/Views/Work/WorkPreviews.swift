@@ -2431,6 +2431,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   case turnErrorReconnecting = "turn-error-reconnecting"
   /// The offer to make a chat a Lead. Make Lead stays busy, to see the ring.
   case leadPromotion = "lead-promotion"
+  /// A Lead's thread at rest: the line above the composer says what it waits for.
+  case leadAtRest = "lead-at-rest"
   /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
   case turnErrorFreeModels = "turn-error-free-models"
   /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
@@ -3115,6 +3117,7 @@ struct ADEPreviewScreenHost: View {
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
+    case .leadAtRest: NavigationStack { workLeadAtRestPreview() }
     case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
     case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
     }
@@ -4123,6 +4126,7 @@ enum WorkListPreviewData {
   static let projectId = "ade-work-list-preview"
   static let parentChatId = "wl-parent-chat"
   static let needsYouChatId = "wl-needs-you"
+  static let restingLeadId = "wl-lead-bugs"
 
   private static func iso(_ minutesAgo: Int) -> String { WorkPreviewData.iso(minutesAgo: minutesAgo) }
 
@@ -4177,10 +4181,16 @@ enum WorkListPreviewData {
     /// The shared goal record on the chat's summary (`chatGoal`).
     var goal: ChatGoal? = nil
     var lead: SessionLeadConfig? = nil
+    var statusNote: String? = nil
+    /// A peer that nobody took over: it stays with the Lead that started it.
+    var isCrewPeer = false
+    /// The settle and snooze an older host still sends.
+    var isQuietOnHost = false
   }
 
   /// `work-list-leads`: a working Lead with a running, a waiting and a finished
-  /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  /// managed chat and a peer, two Leads at rest (an older host settled one and
+  /// snoozed it), and a plain chat below the shelf.
   static func leadsFixture() -> WorkRootPreviewFixture {
     let rows: [Row] = [
       Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
@@ -4191,8 +4201,15 @@ enum WorkListPreviewData {
           preview: "Which empty state do you want?", parentId: "wl-lead-release"),
       Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
           preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
-      Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
-          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+      Row(id: restingLeadId, lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
+          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B"), statusNote: "All four fixes are merged"),
+      Row(id: "wl-lead-5", lane: perf, title: "Fix the login loop", state: "done", minutesAgo: 25,
+          preview: "The fix is merged.", parentId: restingLeadId),
+      Row(id: "wl-lead-docs", lane: docs, title: "Keep the guides current", state: "done", minutesAgo: 90,
+          preview: "The guides match the last release.", lead: createDefaultLeadConfig(seed: "guides", color: "#3ecf8e"),
+          statusNote: "The guides match the last release", isQuietOnHost: true),
+      Row(id: "wl-lead-4", lane: docs, title: "Check the store listing", state: "running", minutesAgo: 2,
+          preview: "Comparing the screenshots.", parentId: "wl-lead-1", isCrewPeer: true),
       Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
           preview: "Updating the screenshots for the new lane header."),
     ]
@@ -4352,7 +4369,9 @@ enum WorkListPreviewData {
       )
       session.lastActivityAt = at
       session.lead = row.lead
-      if snoozed {
+      session.statusNote = row.statusNote
+      if row.isQuietOnHost { session.settledAt = at }
+      if snoozed || row.isQuietOnHost {
         session.snoozedAt = at
         session.snoozedUntil = iso(-180)
       }
@@ -4366,7 +4385,8 @@ enum WorkListPreviewData {
       default: break
       }
       if let parentId = row.parentId {
-        session.spawnKind = .subagent
+        session.spawnKind = row.isCrewPeer ? .peer : .subagent
+        session.reportingTakenOver = row.isCrewPeer ? false : nil
         session.orchestrationParentSessionId = parentId
       }
       sessions.append(session)
@@ -4392,7 +4412,8 @@ enum WorkListPreviewData {
         summary.lastOutputPreview = nil
       }
       if let parentId = row.parentId {
-        summary.spawnKind = .subagent
+        summary.spawnKind = row.isCrewPeer ? .peer : .subagent
+        summary.reportingTakenOver = row.isCrewPeer ? false : nil
         summary.orchestrationParentSessionId = parentId
       }
       summaries[row.id] = summary
@@ -6343,6 +6364,28 @@ struct WorkFreeModelErrorPreviewHarness: View {
 /// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
 /// CLI error, expanded `Details`, and GitHub auth action).
+@MainActor
+private func workLeadAtRestPreview() -> some View {
+  let fixture = WorkListPreviewData.leadsFixture()
+  let now = Date()
+  var view = workPreviewChatSessionView()
+  view.leadConfig = fixture.sessions.first { $0.id == WorkListPreviewData.restingLeadId }?.lead
+  view.resolvedSessionStatus = "idle"
+  view.subagentSnapshots = workChatInfoSubagentsWithChildChats(
+    [],
+    roster: workChatChildRoster(
+      parentId: WorkListPreviewData.restingLeadId,
+      sessions: fixture.sessions,
+      chatSummaries: fixture.chatSummaries,
+      focusedMachineKey: nil,
+      now: now
+    ),
+    summary: { fixture.chatSummaries[$0] },
+    now: now
+  )
+  return view
+}
+
 private struct WorkLeadPromotionPreview: View {
   private let titles = ["Fix checkout and write tests", "Speed up product search", "Plan the 1.4 release"]
   /// New on each launch, so a saved "Not now" never hides a card here.

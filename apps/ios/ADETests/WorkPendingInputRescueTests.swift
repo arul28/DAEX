@@ -891,7 +891,7 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
     XCTAssertThrowsError(try db.updateSessionLeadIfNonNil(sessionId: "demoted-local-lead", to: rosterLead))
   }
 
-  func testHiddenNestedLeadShellDrawersRemapAndChatInfoKeepsActiveSameLaneLead() {
+  func testLeadThatAnOlderHostSettledKeepsItsShellsAndChatInfoKeepsActiveSameLaneLead() {
     let leadConfig = SessionLeadConfig(promotedAt: "2026-12-25T09:00:00Z", avatar: LeadAvatarConfig(manuallyCustomized: false))
     let now = Date(timeIntervalSince1970: 1_798_192_800) // 2026-12-25T10:00:00Z
     let laneA = RemoteRosterLane(id: "lane-a", name: "Lane A", color: nil, icon: nil, laneType: "worktree", branchRef: "a").asLaneSummary()
@@ -955,13 +955,10 @@ final class WorkMultiCheckoutAndManageLaneTests: XCTestCase {
       foldBusyLanes: true,
       now: now
     )
-    // Non-asking shell filed under hidden nested `lead-settled` remaps to rendered `outer`
-    // and merges with `outer`'s existing shell drawer.
-    XCTAssertNil(presentation.shellDrawerByParentId["lead-settled"])
-    XCTAssertEqual(
-      presentation.shellDrawerByParentId["outer"]?.children.map(\.id),
-      ["shell-outer", "shell-on-lead"]
-    )
+    // The Lead stays on the shelf with its own shell, not under its spawner.
+    XCTAssertEqual(presentation.leadSessions.map(\.id), ["lead-settled"])
+    XCTAssertEqual(presentation.shellDrawerByParentId["lead-settled"]?.children.map(\.id), ["shell-on-lead"])
+    XCTAssertEqual(presentation.shellDrawerByParentId["outer"]?.children.map(\.id), ["shell-outer"])
     // Running shell and nested subagent owned by `lead-settled` are excluded from
     // `laneQuietReferenceSessions` so unrelated `lane-b` stays on the Settled shelf.
     let quietRefIds = Set(presentation.laneQuietReferenceSessions.map(\.id))

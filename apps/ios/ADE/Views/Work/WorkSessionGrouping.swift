@@ -606,17 +606,12 @@ func buildWorkRootSessionPresentation(
   let topLevelDisplaySessionIds = displaySessionIds.subtracting(childSessionIds)
 
   // Active Leads render in the dedicated top Leads shelf and are excluded from
-  // regular lane/group rows below so they never duplicate. Archived, snoozed, or
-  // unpinned settled Leads stay in their normal quiet/archived buckets. Computed
+  // regular lane/group rows below so they never duplicate. An archived Lead stays in
+  // its archived bucket. Computed
   // from the unfiltered roster independently of `selectedStatus == .archived` so
   // switching to Archived does not pollute `laneQuietReferenceSessions`.
   let activeShelfLeadIds = Set(mergedSessions.compactMap { session -> String? in
-    workIsActiveEffectiveLead(
-      session,
-      summary: chatSummaries[session.id],
-      archivedSessionIds: archivedSessionIds,
-      now: now
-    ) ? session.id : nil
+    workIsActiveEffectiveLead(session, archivedSessionIds: archivedSessionIds) ? session.id : nil
   })
   let shelfLeadIds: Set<String> = selectedStatus == .archived ? [] : activeShelfLeadIds
   let leadSessions = workSortedLeadShelf(displaySessions.filter {
@@ -710,18 +705,11 @@ func buildWorkRootSessionPresentation(
       )
       : []
     let rootOwnedIds = topLevelGroupedIds.union(workStreamGroupedIds).union(activeShelfLeadIds)
-    // Any unarchived Lead owns its nested descendants and attached CLIs outside
-    // their host lanes (matching desktop's lane-shape ownership intent across
-    // both same-roster and cross-machine nested Leads), while a top-level quiet
-    // Lead itself stays in `laneQuietReferenceSessions` so its own lane retains
-    // its settled/snoozed placement.
-    let visibleLeadIds = Set(mergedSessions.compactMap { session -> String? in
-      guard session.isLead, !archivedSessionIds.contains(session.id) else { return nil }
-      let archivedAt = session.archivedAt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      return archivedAt.isEmpty ? session.id : nil
-    })
+    // A Lead owns its nested descendants and attached CLIs outside their host
+    // lanes (matching desktop's lane-shape ownership intent across both
+    // same-roster and cross-machine nested Leads).
     var ownedIds = rootOwnedIds
-    var ownedChildParents = rootOwnedIds.union(visibleLeadIds)
+    var ownedChildParents = rootOwnedIds
     if !ownedChildParents.isEmpty {
       var changed = true
       while changed {
@@ -913,9 +901,11 @@ private func workRootSessionPresentationRenderSignature(
     hasher.combine(session.settledSubagentCount)
     hasher.combine(session.launchedBySessionId)
     hasher.combine(session.spawnKind)
+    hasher.combine(session.reportingTakenOver)
     hasher.combine(session.archivedAt)
     hasher.combine(session.settledAt)
     hasher.combine(session.statusNote)
+    hasher.combine(session.savedLeadLine)
     hasher.combine(session.launchRail)
     hasher.combine(session.attentionRequestedAt)
     hasher.combine(session.attentionMessage)
@@ -981,6 +971,9 @@ private func workRootSessionPresentationRenderSignature(
       // behind the equatable short-circuit.
       hasher.combine(summary.spawnKind)
       hasher.combine(summary.orchestrationParentSessionId)
+      hasher.combine(summary.reportingTakenOver)
+      hasher.combine(summary.takeoverUnknown)
+      hasher.combine(summary.subagentTakeoverPromptShownAt)
     }
   }
   hasher.combine(displaySessions.map(\.id))

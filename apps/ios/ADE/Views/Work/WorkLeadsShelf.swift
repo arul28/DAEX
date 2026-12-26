@@ -159,9 +159,8 @@ private struct WorkLeadShelfTile: View {
   }
 
   var body: some View {
-    Button {
-      ADEHaptics.light()
-      onOpen()
+    ADEMenu {
+      WorkSessionActionsMenuContent(row: menuRow(), includesSelect: false)
     } label: {
       VStack(spacing: 4) {
         LeadAvatarView(
@@ -193,12 +192,12 @@ private struct WorkLeadShelfTile: View {
       .frame(width: 92)
       .padding(.vertical, 4)
       .contentShape(Rectangle())
+    } primaryAction: {
+      ADEHaptics.light()
+      onOpen()
     }
+    .menuStyle(.button)
     .buttonStyle(.plain)
-    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .adeContextMenu {
-      WorkSessionActionsMenuContent(row: menuRow(), includesSelect: false)
-    }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(accessibilityLabel)
     .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -218,6 +217,7 @@ private struct WorkLeadShelfTile: View {
     if let mark = subagentMark, mark.count > 0 {
       parts.append(mark.accessibilityLabel)
     }
+    if let line = workLeadRowLine(session: session, summary: chatSummary) { parts.append(line) }
     return parts.joined(separator: ", ")
   }
 }
