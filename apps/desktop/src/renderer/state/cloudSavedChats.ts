@@ -45,6 +45,7 @@ import { getModelById, resolveProviderGroupForModel } from "../../shared/modelRe
 import { capPermissionsForProviderSwitch, sessionPermissionLevel, SESSION_PERMISSION_FIELDS, type SessionPermissionFields } from "../../shared/permissionLadder";
 import { resolveModelDescriptorWithRuntimeCatalog } from "../components/shared/ModelPicker/modelCatalog";
 import {
+  cachedActionsSummaryFields,
   cachedModelFromSessionSummary,
   fallbackSessionSummaryFromDiskCache,
   peekCachedChatActions,
@@ -472,24 +473,9 @@ export function savedChatSummary(location: SavedChatLocation): AgentChatSessionS
     ?? (cached?.spawnKind === "subagent" || cached?.spawnKind === "peer" ? cached.spawnKind : null);
   return {
     ...fields,
+    ...cachedActionsSummaryFields(cached),
     ...(parentId ? { orchestrationParentSessionId: parentId } : {}),
-    ...(typeof cached?.orchestrationParentReachable === "boolean"
-      ? { orchestrationParentReachable: cached.orchestrationParentReachable }
-      : {}),
     ...(spawnKind ? { spawnKind } : {}),
-    ...(cached?.parentIdentityKey ? { parentIdentityKey: cached.parentIdentityKey } : {}),
-    ...(cached?.parentBotId ? { parentBotId: cached.parentBotId } : {}),
-    ...(cached?.fallbackChain !== undefined ? { fallbackChain: cached.fallbackChain } : {}),
-    ...(cached?.fallbackChainState !== undefined ? { fallbackChainState: cached.fallbackChainState } : {}),
-    ...(cached?.sideChatSessionId ? { sideChatSessionId: cached.sideChatSessionId } : {}),
-    ...(typeof cached?.sideChatTurnsBehind === "number" ? { sideChatTurnsBehind: cached.sideChatTurnsBehind } : {}),
-    ...(cached?.instanceId ? { instanceId: cached.instanceId } : {}),
-    ...(cached?.credentialId ? { credentialId: cached.credentialId } : {}),
-    ...(cached?.codexGoal !== undefined ? { codexGoal: cached.codexGoal } : {}),
-    ...(cached?.claudeGoal !== undefined ? { claudeGoal: cached.claudeGoal } : {}),
-    ...(cached?.chatGoal !== undefined ? { chatGoal: cached.chatGoal } : {}),
-    ...(cached?.scheduledWork ? { scheduledWork: cached.scheduledWork } : {}),
-    ...(typeof cached?.scheduledWorkPaused === "boolean" ? { scheduledWorkPaused: cached.scheduledWorkPaused } : {}),
     sessionId: location.chatId,
     laneId: row.laneId ?? "unknown",
     // A picked model of another agent moves the chat there (the computer

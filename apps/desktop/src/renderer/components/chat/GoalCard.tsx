@@ -6,8 +6,11 @@ import { BRAND } from "../../../shared/brand";
 import { isImeComposing } from "../../lib/imeComposition";
 import { cn } from "../ui/cn";
 import { ChatActionsFooterRow } from "./ChatActionsDrawerPanel";
-import { useChatRuntimeScope } from "./ChatRuntimeScope";
-import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
+import {
+  awayRunningWorkLabel,
+  useChatActionsAvailabilityContext,
+  type ChatMachineReachState,
+} from "./chatActionsCloudState";
 
 const OBJECTIVE_MAX_CHARS = 4000;
 
@@ -57,7 +60,10 @@ function formatElapsed(seconds: number): string {
   return remMinutes ? `${hours}h ${remMinutes}m` : `${hours}h`;
 }
 
-function statusTag(goal: ChatGoal, computerResting = false): { label: string; tone?: "ok" | "warn" | "crit" | "accent" } {
+function statusTag(
+  goal: ChatGoal,
+  reachState: ChatMachineReachState = "awake",
+): { label: string; tone?: "ok" | "warn" | "crit" | "accent" } {
   const providerWord = goal.providerStatus?.replace(/_/g, " ").trim();
   switch (goal.status) {
     case "reached":
@@ -66,10 +72,12 @@ function statusTag(goal: ChatGoal, computerResting = false): { label: string; to
       return { label: "blocked", tone: "crit" };
     case "paused":
       return { label: providerWord && /limit/i.test(providerWord) ? providerWord : "paused" };
-    default:
-      if (computerResting) return { label: "paused" };
+    default: {
+      const awayLabel = awayRunningWorkLabel(reachState);
+      if (awayLabel) return { label: awayLabel };
       // A provider that reports nothing back: the goal was sent, not confirmed.
       return goal.statusReported ? { label: "active", tone: "warn" } : { label: "sent" };
+    }
   }
 }
 
@@ -198,7 +206,7 @@ export function GoalFooterRow({
 }) {
   const availability = useChatActionsAvailabilityContext();
   const [editing, setEditing] = useState(false);
-  const waking = availability.wakingRow === "goal";
+  const waking = availability.isRowWaking("goal");
   const blockedReason = availability.blockedReason;
   const busy = locked || pending || waking || Boolean(blockedReason);
   useEffect(() => {
@@ -263,10 +271,8 @@ export function GoalCard({
   onClear,
   onMarkOutcome,
 }: GoalCardProps) {
-  const scope = useChatRuntimeScope();
   const availability = useChatActionsAvailabilityContext();
-  const computerResting = scope.computerGone || scope.machineRests || !scope.online;
-  const waking = availability.wakingRow === "goal";
+  const waking = availability.isRowWaking("goal");
   const blockedReason = availability.blockedReason;
   const objective = goal?.objective.trim() ?? "";
   const [editing, setEditing] = useState(false);
@@ -325,7 +331,7 @@ export function GoalCard({
     );
   }
 
-  const tag = statusTag(goal, computerResting);
+  const tag = statusTag(goal, availability.reachState);
   const facts = goalFacts(goal);
   const detail = goal.currentWork?.trim() || goal.lastReason?.trim() || null;
   const canEdit = Boolean(controls?.edit && onEdit);

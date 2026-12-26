@@ -20,6 +20,8 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS, MENU_LABEL_CLASS } from "../ui/pan
 import { useAgentChatApi } from "./agentChatApi";
 import { isAdeAvailable } from "../../lib/adeAvailability";
 import { extractError } from "../../lib/format";
+import { registerAccountOwnedCache, useAccountOwnedDropEpoch } from "../../state/accountOwnedCaches";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { usePinTargetsTab } from "../../state/crossMachineLanes";
 import { peekCachedChatActions, updateCloudTranscriptDiskCacheActions } from "../../state/cloudTranscriptDiskCache";
 import { withChatPin } from "./chatMachinePin";
@@ -209,41 +211,41 @@ function roomLeft(snapshot: UsageSnapshot | null, provider: string, instanceId: 
  */
 const readCache = new Map<string, unknown>();
 
+registerAccountOwnedCache("chatAccountNoteReads", () => {
+  readCache.clear();
+});
+
 function pinScopeKey(pin: OpenProjectBinding | null): string {
   return pin?.key ?? "bound";
 }
 
-/**
- * One cached read for the note. It runs when `cacheKey` or `rereadToken`
- * changes; `once` skips the read when the cache already holds an answer.
- * Nothing here emits change events, so nothing is polled. A failed read
- * leaves the last answer (or nothing) on screen: the note is decoration on a
- * working chat.
- */
 function useCachedRead<T>(
   cacheKey: string | null,
   read: () => Promise<T> | null,
   options: { rereadToken?: string | null; once?: boolean; enabled?: boolean } = {},
 ): T | null {
-  const [answer, setAnswer] = useState<{ key: string; value: T } | null>(null);
+  const accountEpoch = useAccountOwnedDropEpoch();
+  const [answer, setAnswer] = useState<{ epoch: number; key: string; value: T } | null>(null);
   const enabled = options.enabled !== false;
   useEffect(() => {
     if (!cacheKey || !enabled || (options.once && readCache.has(cacheKey))) return;
+    const stamp = accountReadStamp();
     const pending = read();
     if (!pending) return;
     let cancelled = false;
     pending.then((value) => {
+      if (cancelled || !isAccountReadCurrent(stamp)) return;
       readCache.set(cacheKey, value);
-      if (!cancelled) setAnswer({ key: cacheKey, value });
+      setAnswer({ epoch: accountEpoch, key: cacheKey, value });
     }).catch(() => undefined);
     return () => {
       cancelled = true;
     };
-    // `read` is rebuilt each render; the key, enabled flag and token say when to call it.
+    // `read` is rebuilt each render; the key, account epoch, enabled flag and token say when to call it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, enabled, options.rereadToken]);
+  }, [accountEpoch, cacheKey, enabled, options.rereadToken]);
   if (!cacheKey) return null;
-  if (answer?.key === cacheKey) return answer.value;
+  if (answer?.epoch === accountEpoch && answer.key === cacheKey) return answer.value;
   return (readCache.get(cacheKey) as T | undefined) ?? null;
 }
 
@@ -281,13 +283,23 @@ export function ChatAccountNote({
   const turnAccount = useMemo(() => latestTurnAccount(events), [events]);
   const multi = isProviderInstanceProvider(provider) ? provider : null;
   const boundInstanceId = multi ? (clean(instanceId) ?? multi) : null;
-  // The registry is read only while live (never wakes a sleeping computer),
-  // and re-read automatically when the computer wakes or the bound account changes.
-  const instances = useCachedRead<ProviderInstance[]>(
+  const accountEpoch = useAccountOwnedDropEpoch();
+  const [wokenRegistry, setWokenRegistry] = useState<{
+    epoch: number;
+    sessionId: string;
+    pin: OpenProjectBinding | null;
+    instances: ProviderInstance[];
+  } | null>(null);
+  const liveInstances = useCachedRead<ProviderInstance[]>(
     multi ? `accounts|${pinScopeKey(runtimePin)}|${multi}` : null,
     () => (multi ? window.ade?.providerInstances?.list({ provider: multi }, runtimePin) ?? null : null),
     { rereadToken: `${boundInstanceId ?? ""}|${computerAway ? "away" : "live"}`, enabled: !computerAway },
   );
+  const instances = liveInstances
+    ?? (wokenRegistry?.epoch === accountEpoch && wokenRegistry.sessionId === sessionId ? wokenRegistry.instances : null);
+  const activeSwitchPin = liveInstances
+    ? runtimePin
+    : (wokenRegistry?.epoch === accountEpoch && wokenRegistry.sessionId === sessionId ? wokenRegistry.pin : runtimePin);
   const keyId = !preset ? clean(credentialId) : null;
   const credentialLabel = useCachedRead<string | null>(
     keyId ? `key|${pinScopeKey(runtimePin)}|${keyId}` : null,
@@ -311,7 +323,7 @@ export function ChatAccountNote({
     [provider, instanceId, credentialId, turnAccount, instances, preset, credentialLabel, subject],
   );
   useEffect(() => {
-    if (!sessionId || computerAway || !liveModel) return;
+    if (!scope.isRemote || !sessionId || computerAway || !liveModel) return;
     updateCloudTranscriptDiskCacheActions(sessionId, {
       account: {
         provider,
@@ -321,13 +333,13 @@ export function ChatAccountNote({
         detail: liveModel.detail,
       },
     });
-  }, [computerAway, credentialId, instanceId, liveModel, provider, sessionId]);
+  }, [computerAway, credentialId, instanceId, liveModel, provider, scope.isRemote, sessionId]);
   const cachedFallbackModel = useMemo<ChatAccountNoteModel | null>(() => {
-    if (liveModel) return null;
+    if (liveModel || !computerAway) return null;
     const cached = peekCachedChatActions(sessionId)?.account ?? null;
     if (!cached || (clean(provider) && cached.provider !== clean(provider))) return null;
     return { family: cached.provider, primary: cached.primary, detail: cached.detail };
-  }, [liveModel, provider, sessionId]);
+  }, [computerAway, liveModel, provider, sessionId]);
   const model = liveModel ?? cachedFallbackModel;
   const current = multi && boundInstanceId ? findInstance(instances, multi, boundInstanceId) : null;
   const targets = useMemo(
@@ -335,19 +347,10 @@ export function ChatAccountNote({
     [instances, multi, current?.id],
   );
   const [open, setOpen] = useState(false);
-  const [openAfterWake, setOpenAfterWake] = useState(false);
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [usage, setUsage] = useState<UsageSnapshot | null>(null);
-  const wakingAccount = availability.wakingRow === "account";
-
-  // After waking a sleeping computer to switch accounts, open the switcher
-  // automatically once the live account registry answers (if alternatives exist).
-  useEffect(() => {
-    if (!openAfterWake || computerAway || instances === null) return;
-    setOpenAfterWake(false);
-    if (current && targets.length > 0) setOpen(true);
-  }, [computerAway, current, instances, openAfterWake, targets.length]);
+  const wakingAccount = availability.isRowWaking("account");
 
   if (!model) return null;
   const row = (
@@ -391,15 +394,27 @@ export function ChatAccountNote({
         data-testid="chat-account-note"
         disabled={wakingAccount}
         onClick={() => {
-          void availability.runOnAwakeComputer("account", () => {
-            setOpenAfterWake(true);
-          }, { errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake" });
+          const stamp = accountReadStamp();
+          void availability.runOnAwakeComputer("account", async ({ livePin }) => {
+            const targetPin = livePin ?? runtimePin;
+            if (multi && window.ade?.providerInstances?.list) {
+              const list = await window.ade.providerInstances.list({ provider: multi }, targetPin).catch(() => null);
+              if (list && isAccountReadCurrent(stamp)) {
+                readCache.set(`accounts|${pinScopeKey(targetPin)}|${multi}`, list);
+                setWokenRegistry({ epoch: accountEpoch, sessionId, pin: targetPin, instances: list });
+                const nextCurrent = boundInstanceId ? findInstance(list, multi, boundInstanceId) : null;
+                if (nextCurrent && switchTargets(list, multi, nextCurrent.id).length > 0) {
+                  setOpen(true);
+                }
+              }
+            }
+          }, { itemId: "load", errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake" });
         }}
         className={cn(
           rowClass,
           "group cursor-pointer text-left outline-none transition-colors hover:bg-fg/[0.03] focus-visible:bg-fg/[0.05] disabled:cursor-default disabled:opacity-60",
         )}
-        title={model.detail}
+        title={`${model.detail}\n${availability.isMac ? "Start computer to switch accounts." : "Wake computer to switch accounts."}`}
       >
         {row}
         {!wakingAccount ? (
@@ -438,8 +453,8 @@ export function ChatAccountNote({
       onSwitched?.();
     };
     const task = computerAway
-      ? availability.runOnAwakeComputer("account", runSwitch, { onError: setError })
-      : runSwitch(runtimePin);
+      ? availability.runOnAwakeComputer("account", ({ livePin }) => runSwitch(livePin), { itemId: target.id, onError: setError })
+      : runSwitch(activeSwitchPin);
     void task
       .catch((cause: unknown) => setError(extractError(cause)))
       .finally(() => setPendingId(null));

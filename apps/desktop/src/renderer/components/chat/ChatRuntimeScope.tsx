@@ -161,6 +161,9 @@ export function chatRunsOnThisComputer(scope: Pick<ChatMachineScope, "isActiveBi
   return !scope.isRemote && scope.isActiveBinding;
 }
 
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ALWAYS_TRUE = () => true;
+
 export function useChatRuntimeScopeForPin(
   pin: OpenProjectBinding | null,
   laneId: string | null,
@@ -178,9 +181,9 @@ export function useChatRuntimeScopeForPin(
   const resolvedBinding = bindingOverride !== undefined ? bindingOverride : (pin ?? boundBinding ?? null);
   const remoteTargetId = resolvedBinding?.kind === "remote" ? resolvedBinding.targetId : null;
   const syncedOnline = useSyncExternalStore(
-    subscribeCloudConnectionOnline,
-    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
-    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
   );
 
   return useMemo<ChatMachineScope>(() => {

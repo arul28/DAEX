@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { AgentChatSessionStatus } from "../../../shared/types";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
 import { runningSubagentRowCount, useChatSubagentRows } from "./chatSubagentRoster";
-import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 
 /**
  * The small count on the chat progress toggle: proof first, then subagents
@@ -31,12 +31,16 @@ export function ChatActionsToggleBadge({
   runtimeAlive: boolean | undefined;
   taskProgress: { done: number; total: number } | null | undefined;
 }) {
-  const { machineRests, online, computerGone } = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const { rows, childById } = useChatSubagentRows(sessionId, snapshots, childChatStatuses, runtimeAlive, parentLaneId);
-  const resting = !computerGone && (machineRests || !online);
   const runningCount = useMemo(
-    () => runningSubagentRowCount(rows, { machineRests: resting, computerGone, childById }),
-    [childById, computerGone, resting, rows],
+    () => runningSubagentRowCount(rows, {
+      machineRests: availability.asleep,
+      machineDisconnected: availability.disconnected,
+      computerGone: availability.gone,
+      childById,
+    }),
+    [availability.asleep, availability.disconnected, availability.gone, childById, rows],
   );
   if (proofArtifactCount > 0) {
     return (

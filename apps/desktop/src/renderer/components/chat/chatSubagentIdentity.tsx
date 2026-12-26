@@ -214,7 +214,7 @@ export function ChatSubagentGlyph({
 }) {
   const ink = toneText(color);
   const isRunning = status === "running";
-  const dimmed = status === "completed" || status === "stopped" || status === "standby" || status === "paused";
+  const dimmed = status === "completed" || status === "stopped" || status === "standby" || status === "paused" || status === "last_seen_running";
   const resolvedBotId = resolveSubagentBotId(botId, id);
   const RoleIcon = !resolvedBotId && !spawnedChat ? subagentRoleIcon(agentType) : null;
   const knownProvider = resolveKnownSubagentProvider(provider);

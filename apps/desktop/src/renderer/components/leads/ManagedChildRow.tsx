@@ -25,6 +25,7 @@ import { ChatSubagentGlyph, chatSubagentColor, resolveKnownSubagentProvider } fr
 import type { ChatSubagentSnapshot } from "../chat/chatExecutionSummary";
 import { resolveSubagentDisplayStatus } from "../chat/chatPaneSelfHeal";
 import { useChatRuntimeScope } from "../chat/ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "../chat/chatActionsCloudState";
 import type { ChildChat } from "../chat/chatSubagentRoster";
 import { withChatPin } from "../chat/chatMachinePin";
 import { cloudLaneComputerOfLane } from "../cloudLane/cloudLaneActions";
@@ -71,6 +72,7 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
 }: ManagedChildRowProps) {
   const navigate = useNavigate();
   const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   const { computers: cloudComputers } = useAdeCloudLaneComputers();
   const prsByLaneId = useLanePrsByLaneId();
   const [menu, setMenu] = useState<ContextMenuState>(null);
@@ -89,13 +91,16 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     childSessionId: session.id,
     childMachineName: child.machineName ?? snapshot.childMachineName,
     childMachineRests: child.machineRests,
+    childMachineDisconnected: child.machineDisconnected,
     childComputerGone: child.computerGone,
     runtimeAlive: scope.runtimeAlive,
-    machineRests: !scope.computerGone && (scope.machineRests || !scope.online),
-    computerGone: scope.computerGone,
+    machineRests: availability.asleep,
+    machineDisconnected: availability.disconnected,
+    computerGone: availability.gone,
   });
   const isRunning = displayStatus === "running";
   const isPaused = displayStatus === "paused";
+  const isLastSeenRunning = displayStatus === "last_seen_running";
   const isFailed = displayStatus === "failed";
   const isDone = displayStatus === "completed" || displayStatus === "stopped";
 
@@ -110,17 +115,19 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
     const cloudRef = cloudLaneComputerOfLane(childBinding, session.laneId, cloudComputers);
     if (!cloudRef) {
       if (child.session.cloudSavedCopy === true && child.machineRests) {
-        return { instanceId: null as string | null, awake: false, mac: false };
+        return { instanceId: null as string | null, awake: false, disconnected: false, mac: false };
       }
       return null;
     }
     const cloudComputer = cloudComputers.find((c) => c.instanceId === cloudRef.instanceId) ?? null;
+    const awake = cloudComputer?.state === "running" && child.machineRests !== true && child.machineDisconnected !== true;
     return {
       instanceId: cloudRef.instanceId,
-      awake: cloudComputer?.state === "running" && child.machineRests !== true,
+      awake,
+      disconnected: child.machineDisconnected === true,
       mac: cloudComputer?.os === "mac",
     };
-  }, [child.machineRests, child.session.cloudSavedCopy, childBinding, cloudComputers, session.laneId]);
+  }, [child.machineDisconnected, child.machineRests, child.session.cloudSavedCopy, childBinding, cloudComputers, session.laneId]);
 
   const statusNote = session.statusNote?.trim() || null;
 
@@ -267,7 +274,11 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
             <span
               data-subagent-status={needsYou ? "needs_you" : displayStatus}
               className="shrink-0 font-mono text-[10px] tabular-nums"
-              title={isPaused ? "Paused while computer is asleep" : undefined}
+              title={isPaused
+                ? "Paused while computer is asleep"
+                : isLastSeenRunning
+                  ? "Last seen running before connection dropped"
+                  : undefined}
             >
               {needsYou ? (
                 <span className="text-amber-300/90">needs you</span>
@@ -275,6 +286,8 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
                 <span className="text-rose-300/85">failed</span>
               ) : isPaused ? (
                 <span className="text-amber-300/75">paused</span>
+              ) : isLastSeenRunning ? (
+                <span className="text-fg/50">last seen running</span>
               ) : elapsed ? (
                 <span className={cn(isRunning ? "text-[color:var(--color-accent,#A78BFA)]/85" : "text-fg/35")}>
                   {elapsed}
@@ -310,7 +323,7 @@ export const ManagedChildRow = React.memo(function ManagedChildRow({
                   )}
                 >
                   <Cloud size={9} weight="fill" aria-hidden />
-                  {cloud.awake ? "Cloud · Awake" : "Cloud · Asleep"}
+                  {cloud.awake ? "Cloud · Awake" : cloud.disconnected ? "Cloud · Offline" : "Cloud · Asleep"}
                 </span>
               ) : child.machineName ? (
                 <span className="inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-fg/[0.06] px-1 py-px text-[9.5px] text-fg/50">

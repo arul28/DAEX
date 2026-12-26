@@ -105,17 +105,20 @@ export function SideChatDrawerRow({
   rowStatus?: SideChatRowStatus | null;
   onOpen: () => void;
 }) {
-  const scope = useChatRuntimeScope();
   const availability = useChatActionsAvailabilityContext();
   const view = useSideChatView(mainSessionId, rowSideChatSessionId);
   const { answering, turnsBehind } = useSideChatStatus(mainSessionId, rowStatus);
-  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
-  const waking = availability.wakingRow === "side-chat";
+  const computerAway = availability.away;
+  const waking = availability.isRowWaking("side-chat");
   const blockedReason = availability.blockedReason;
   const exists = view.kind !== "none";
   const liveAnswering = exists && answering && !computerAway;
   let status = exists && answering && computerAway
-    ? "Paused"
+    ? (availability.asleep
+        ? "Paused"
+        : availability.disconnected
+          ? "Last seen running"
+          : sideChatMenuStatus({ exists, answering: false, turnsBehind }))
     : sideChatMenuStatus({ exists, answering: liveAnswering, turnsBehind });
   if (view.kind === "starting") status = view.error ? "Couldn't open" : "Opening…";
   if (waking) status = availability.wakingLabel;

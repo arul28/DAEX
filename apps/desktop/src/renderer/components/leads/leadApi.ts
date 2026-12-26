@@ -24,7 +24,11 @@ import {
   sessionNeedsYou,
   sessionStatusBucket,
 } from "../../lib/terminalAttention";
-import { useMachineLabelForBinding } from "../../state/adeCloudLaneIndex";
+import {
+  subscribeAdeCloudLaneComputers,
+  adeCloudLaneComputersNow,
+  useMachineLabelForBinding,
+} from "../../state/adeCloudLaneIndex";
 import {
   localProjectBindingForRoot,
   projectStateKeyForBinding,
@@ -404,6 +408,11 @@ export function crewOf(leadId: string | null | undefined, indexes: readonly Chil
   return crew.length > 0 ? crew : NO_CHILDREN;
 }
 
+const NOOP_SUBSCRIBE = () => () => undefined;
+const ALWAYS_TRUE = () => true;
+const ALWAYS_FALSE = () => false;
+const ALWAYS_NULL = () => null;
+
 const NO_CHILDREN: readonly TerminalSessionSummary[] = [];
 const NO_LANES: readonly LaneSummary[] = [];
 const childrenBySessions = new WeakMap<readonly TerminalSessionSummary[], ChildIndex>();
@@ -469,14 +478,19 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
   const machineName = useMachineLabelForBinding(binding);
   const remoteTargetId = enabled && binding?.kind === "remote" ? binding.targetId : null;
   const syncedOnline = useSyncExternalStore(
-    subscribeCloudConnectionOnline,
-    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
-    () => (remoteTargetId ? machineOnline(remoteTargetId) : true),
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
+    remoteTargetId ? () => machineOnline(remoteTargetId) : ALWAYS_TRUE,
   );
   const syncedGone = useSyncExternalStore(
-    subscribeCloudConnectionOnline,
-    () => (enabled && binding?.kind === "remote" ? cloudComputerGone(binding) : false),
-    () => (enabled && binding?.kind === "remote" ? cloudComputerGone(binding) : false),
+    remoteTargetId ? subscribeCloudConnectionOnline : NOOP_SUBSCRIBE,
+    remoteTargetId && binding ? () => cloudComputerGone(binding) : ALWAYS_FALSE,
+    remoteTargetId && binding ? () => cloudComputerGone(binding) : ALWAYS_FALSE,
+  );
+  const cloudComputers = useSyncExternalStore(
+    remoteTargetId ? subscribeAdeCloudLaneComputers : NOOP_SUBSCRIBE,
+    remoteTargetId ? adeCloudLaneComputersNow : ALWAYS_NULL,
+    ALWAYS_NULL,
   );
   return useMemo<LeadCrossMachineSlice | null>(() => {
     if (!enabled || !sessions?.length) return null;
@@ -494,7 +508,7 @@ export function useActiveTabBoundMachineSlice(enabled: boolean): LeadCrossMachin
       lanes,
       sessions,
     };
-  }, [binding, enabled, lanes, machineName, sessions, syncedGone, syncedOnline]);
+  }, [binding, cloudComputers, enabled, lanes, machineName, sessions, syncedGone, syncedOnline]);
 }
 
 const NO_INDEX: ChildIndex = new Map();

@@ -9,6 +9,7 @@ import { focusWorkSession, openWorkSessionMenu } from "../../lib/workSessionRequ
 import { cn } from "../ui/cn";
 import { SessionStatusLabel } from "../terminals/SessionStatusLabel";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { useChatActionsAvailabilityContext } from "./chatActionsCloudState";
 
 /** Rows the section shows before it folds the rest behind "N more". */
 export const SHELLS_ACTIVE_CAP = 6;
@@ -161,8 +162,11 @@ export function ChatTerminalsReadNotice({
  * still answers "what is this?" on hover.
  */
 function ShellRow({ shell, pin }: { shell: TerminalSessionSummary; pin: OpenProjectBinding | null }) {
-  const scope = useChatRuntimeScope();
-  const computerAway = scope.computerGone || scope.machineRests || !scope.online;
+  const availability = useChatActionsAvailabilityContext();
+  const computerGone = availability.gone;
+  const computerAsleep = availability.asleep;
+  const computerDisconnected = availability.disconnected;
+  const computerAway = computerGone || computerAsleep || computerDisconnected;
   const attentionInput = useMemo(() => canonicalInputFromSummary(shell), [shell]);
   const presentation = sessionStatusDisplay(attentionInput);
   const canonical = useMemo(() => sessionCanonicalUiState(attentionInput), [attentionInput]);
@@ -191,13 +195,13 @@ function ShellRow({ shell, pin }: { shell: TerminalSessionSummary; pin: OpenProj
         <span className="min-w-0 truncate font-sans text-[12.5px] leading-5 text-fg/75">{label}</span>
         {shellPausedByAway ? (
           <span
-            data-shell-status={scope.computerGone ? "ended" : "paused"}
+            data-shell-status={computerGone ? "ended" : computerAsleep ? "paused" : "last_seen_running"}
             className={cn(
               "shrink-0 font-sans text-[10.5px] leading-4",
-              scope.computerGone ? "text-fg/40" : "text-amber-300/75",
+              computerGone ? "text-fg/40" : computerAsleep ? "text-amber-300/75" : "text-fg/50",
             )}
           >
-            {scope.computerGone ? "Ended" : "Paused"}
+            {computerGone ? "Ended" : computerAsleep ? "Paused" : "Last seen running"}
           </span>
         ) : (
           <SessionStatusLabel

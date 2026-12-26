@@ -97,7 +97,7 @@ export function FallbackChainRow({
     : model.onBackup
       ? `On backup ${model.label}`
       : `${count} backup${count === 1 ? "" : "s"}`;
-  const waking = availability.wakingRow === "fallback-chain";
+  const waking = availability.isRowWaking("fallback-chain");
   const blockedReason = availability.blockedReason;
   const side = waking
     ? availability.wakingLabel

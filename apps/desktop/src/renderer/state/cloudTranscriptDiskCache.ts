@@ -2,11 +2,8 @@ import type {
   AgentChatEventEnvelope,
   AgentChatScheduledWorkItem,
   AgentChatSessionSummary,
-  ClaudeActiveGoal,
-  CodexThreadGoal,
 } from "../../shared/types/chat";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState } from "../../shared/chatFallbackChain";
-import type { ChatGoal } from "../../shared/chatGoals";
 import type {
   ComputerUseArtifactLink,
   ComputerUseArtifactView,
@@ -85,28 +82,17 @@ export type CloudTranscriptCachedAccount = {
   detail: string;
 };
 
-/**
- * Compact, last-known Chat Actions state persisted alongside a cached
- * transcript so the Chat Actions drawer paints truthfully right away while the
- * chat's computer is asleep or unreachable (without waking it).
- */
-export type CloudTranscriptCachedActions = {
-  orchestrationParentSessionId?: string | null;
-  orchestrationParentReachable?: boolean | null;
-  spawnKind?: "subagent" | "peer" | null;
-  parentIdentityKey?: string | null;
-  parentBotId?: string | null;
-  fallbackChain?: AgentChatFallbackChain | null;
-  fallbackChainState?: AgentChatFallbackChainState | null;
-  sideChatSessionId?: string | null;
-  sideChatTurnsBehind?: number | null;
-  instanceId?: string | null;
-  credentialId?: string | null;
-  codexGoal?: CodexThreadGoal | null;
-  claudeGoal?: ClaudeActiveGoal | null;
-  chatGoal?: ChatGoal | null;
-  scheduledWork?: AgentChatScheduledWorkItem[] | null;
-  scheduledWorkPaused?: boolean | null;
+type NullableSummaryActions = {
+  [K in
+    | "orchestrationParentSessionId" | "orchestrationParentReachable" | "spawnKind"
+    | "parentIdentityKey" | "parentBotId" | "fallbackChain" | "fallbackChainState"
+    | "sideChatSessionId" | "sideChatTurnsBehind" | "instanceId" | "credentialId"
+    | "codexGoal" | "claudeGoal" | "chatGoal" | "scheduledWork" | "scheduledWorkPaused"
+  ]?: AgentChatSessionSummary[K] | null;
+};
+
+/** Compact last-known Chat Actions metadata stored beside a cached transcript. */
+export type CloudTranscriptCachedActions = NullableSummaryActions & {
   account?: CloudTranscriptCachedAccount | null;
   proofArtifacts?: ComputerUseArtifactView[] | null;
 };
@@ -172,22 +158,26 @@ const hotCache = new Map<string, CloudTranscriptDiskCacheEntry>();
 /** Maintained incrementally in O(1) across every hotCache mutation. */
 let hotCacheTotalBytes = 0;
 
-/**
- * In-memory mirror of last-known Chat Actions metadata for sessions whose
- * transcript is not yet in `hotCache` (e.g. paired remote computers before a
- * drop, or active sessions before their first disk flush). Cleared on sign-out
- * or account switch alongside `hotCache`.
- */
 const MAX_IN_MEMORY_ACTIONS_SESSIONS = 120;
-const inMemoryActionsCache = new Map<string, { accountId: string | null; actions: CloudTranscriptCachedActions }>();
+const MAX_IN_MEMORY_ACTIONS_BYTES = 512 * 1024;
+const inMemoryActionsCache = new Map<string, { accountId: string | null; actions: CloudTranscriptCachedActions; bytes: number }>();
+let inMemoryActionsTotalBytes = 0;
 
-function setInMemoryActions(sessionId: string, accountId: string | null, actions: CloudTranscriptCachedActions): void {
+function deleteInMemoryActions(sessionId: string): void {
+  const prev = inMemoryActionsCache.get(sessionId);
+  if (!prev) return;
   inMemoryActionsCache.delete(sessionId);
-  inMemoryActionsCache.set(sessionId, { accountId, actions });
-  while (inMemoryActionsCache.size > MAX_IN_MEMORY_ACTIONS_SESSIONS) {
+  inMemoryActionsTotalBytes = Math.max(0, inMemoryActionsTotalBytes - prev.bytes);
+}
+
+function setInMemoryActions(sessionId: string, accountId: string | null, actions: CloudTranscriptCachedActions, bytes: number): void {
+  deleteInMemoryActions(sessionId);
+  inMemoryActionsCache.set(sessionId, { accountId, actions, bytes });
+  inMemoryActionsTotalBytes += bytes;
+  while (inMemoryActionsCache.size > MAX_IN_MEMORY_ACTIONS_SESSIONS || inMemoryActionsTotalBytes > MAX_IN_MEMORY_ACTIONS_BYTES) {
     const oldest = inMemoryActionsCache.keys().next().value as string | undefined;
-    if (oldest === undefined) break;
-    inMemoryActionsCache.delete(oldest);
+    if (!oldest || oldest === sessionId) break;
+    deleteInMemoryActions(oldest);
   }
 }
 
@@ -487,125 +477,164 @@ export function cachedModelFromSessionSummary(
 
 const MAX_CACHED_PROOF_ARTIFACTS = 40;
 const MAX_CACHED_SCHEDULED_WORK = 30;
+const MAX_CACHED_ACTIONS_BYTES = 32 * 1024;
+const MAX_ACTION_TEXT_CHARS = 512;
+const MAX_ACTION_SHORT_CHARS = 256;
+const MAX_ACTION_PROOF_META_BYTES = 1_024;
+
+function clipActionText(value: unknown, maxChars = MAX_ACTION_TEXT_CHARS): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? (trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed) : null;
+}
+
+function estimateJsonBytes(value: unknown): number {
+  if (value == null) return 0;
+  try { return new TextEncoder().encode(JSON.stringify(value)).byteLength; } catch { return 0; }
+}
+
+function compactProofMeta(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== "object") return {};
+  const src = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of ["turnId", "kind", "provenance", "sourcePath", "sourceUri", "absolutePath"]) {
+    if (!(key in src)) continue;
+    const scrubbed = scrubSensitiveValue(src[key], 3);
+    const val = typeof scrubbed === "string" ? clipActionText(scrubbed) : scrubbed;
+    if (val != null && estimateJsonBytes({ ...out, [key]: val }) <= MAX_ACTION_PROOF_META_BYTES) out[key] = val;
+  }
+  return out;
+}
 
 function compactCachedProofArtifacts(
   artifacts: readonly ComputerUseArtifactView[] | null | undefined,
 ): ComputerUseArtifactView[] | null {
-  if (!Array.isArray(artifacts) || artifacts.length === 0) return null;
-  // Snapshots list artifacts newest-first (`created_at desc`), so keep the head.
-  const sliced = artifacts.slice(0, MAX_CACHED_PROOF_ARTIFACTS);
-  return sliced.map((artifact) => {
-    const rawMeta = artifact.metadata && typeof artifact.metadata === "object" ? artifact.metadata : {};
-    const compactMeta: Record<string, unknown> = {};
-    for (const key of ["turnId", "kind", "provenance", "chapters", "sourcePath", "sourceUri", "absolutePath"]) {
-      if (key in rawMeta) compactMeta[key] = scrubSensitiveValue(rawMeta[key], 4);
-    }
-    return {
-      id: artifact.id,
-      kind: artifact.kind,
-      backendStyle: artifact.backendStyle,
-      backendName: artifact.backendName,
-      sourceToolName: artifact.sourceToolName ?? null,
-      originalType: artifact.originalType ?? null,
-      title: artifact.title,
-      description: artifact.description ?? null,
-      uri: artifact.uri,
-      storageKind: artifact.storageKind,
-      mimeType: artifact.mimeType ?? null,
-      metadata: compactMeta,
-      ...(artifact.laneId !== undefined ? { laneId: artifact.laneId } : {}),
-      createdAt: artifact.createdAt,
-      links: Array.isArray(artifact.links)
-        ? artifact.links.slice(0, 8).map((link: ComputerUseArtifactLink) => ({
-            ...link,
-            metadata: link.metadata ? (scrubSensitiveValue(link.metadata, 3) as Record<string, unknown>) : null,
-          }))
-        : [],
-      reviewState: artifact.reviewState,
-      workflowState: artifact.workflowState,
-      reviewNote: artifact.reviewNote ?? null,
-      ...(artifact.availability !== undefined ? { availability: artifact.availability } : {}),
-    };
-  });
+  if (!Array.isArray(artifacts) || !artifacts.length) return null;
+  return artifacts.slice(0, MAX_CACHED_PROOF_ARTIFACTS).map((a) => ({
+    ...a,
+    backendName: clipActionText(a.backendName, 64) ?? a.backendName,
+    sourceToolName: clipActionText(a.sourceToolName, 64),
+    originalType: clipActionText(a.originalType, 64),
+    title: clipActionText(a.title, MAX_ACTION_SHORT_CHARS) ?? "Proof",
+    description: clipActionText(a.description, MAX_ACTION_SHORT_CHARS),
+    uri: clipActionText(a.uri) ?? "",
+    mimeType: clipActionText(a.mimeType, 64),
+    metadata: compactProofMeta(a.metadata),
+    links: Array.isArray(a.links) ? a.links.slice(0, 4).map((l: ComputerUseArtifactLink) => ({ ...l, metadata: null })) : [],
+    reviewNote: clipActionText(a.reviewNote, MAX_ACTION_SHORT_CHARS),
+  }));
 }
 
-function normalizeCachedActions(
-  actions: CloudTranscriptCachedActions | null | undefined,
-): CloudTranscriptCachedActions | null {
+function clipRecordStrings<T extends Record<string, unknown>>(
+  raw: T,
+  fieldLimits: Partial<Record<keyof T, number>>,
+): T {
+  const out = { ...(scrubSensitiveValue(raw, 4) as T) };
+  for (const [key, max] of Object.entries(fieldLimits)) {
+    const val = out[key as keyof T];
+    if (typeof val === "string") {
+      (out as Record<string, unknown>)[key] = clipActionText(val, max) ?? "";
+    }
+  }
+  return out;
+}
+
+function compactScheduledWork(
+  items: readonly AgentChatScheduledWorkItem[] | null | undefined,
+): AgentChatScheduledWorkItem[] | null {
+  if (!Array.isArray(items) || !items.length) return null;
+  return items.slice(-MAX_CACHED_SCHEDULED_WORK).map((item) => clipRecordStrings(item, {
+    title: MAX_ACTION_SHORT_CHARS,
+    prompt: MAX_ACTION_TEXT_CHARS,
+    reason: MAX_ACTION_SHORT_CHARS,
+    outcomeSummary: MAX_ACTION_SHORT_CHARS,
+    cron: 128,
+  }));
+}
+
+function fitCachedActionsToCap(
+  actions: CloudTranscriptCachedActions | null,
+): { actions: CloudTranscriptCachedActions | null; bytes: number } {
+  if (!actions) return { actions: null, bytes: 0 };
+  const current: CloudTranscriptCachedActions = { ...actions };
+  let bytes = estimateJsonBytes(current);
+  const trimList = (key: "proofArtifacts" | "scheduledWork", fromEnd: boolean) => {
+    while (bytes > MAX_CACHED_ACTIONS_BYTES && current[key]?.length) {
+      const next = Math.floor(current[key]!.length / 2);
+      if (next === 0) delete current[key];
+      else current[key] = (fromEnd ? current[key]!.slice(-next) : current[key]!.slice(0, next)) as never;
+      bytes = estimateJsonBytes(current);
+    }
+  };
+  trimList("proofArtifacts", false);
+  trimList("scheduledWork", true);
+  if (bytes > MAX_CACHED_ACTIONS_BYTES) {
+    delete current.proofArtifacts;
+    delete current.scheduledWork;
+    bytes = estimateJsonBytes(current);
+  }
+  return Object.keys(current).length > 0 ? { actions: current, bytes } : { actions: null, bytes: 0 };
+}
+
+const ACTION_ID_KEYS = [
+  "orchestrationParentSessionId", "parentIdentityKey", "parentBotId", "sideChatSessionId", "instanceId", "credentialId",
+] as const;
+
+const ACTION_SUMMARY_KEYS = [
+  ...ACTION_ID_KEYS, "orchestrationParentReachable", "spawnKind", "fallbackChain", "fallbackChainState",
+  "sideChatTurnsBehind", "codexGoal", "claudeGoal", "chatGoal", "scheduledWork", "scheduledWorkPaused",
+] as const;
+
+function normalizeCachedActions(actions: CloudTranscriptCachedActions | null | undefined): CloudTranscriptCachedActions | null {
   if (!actions || typeof actions !== "object") return null;
-  const cleaned: CloudTranscriptCachedActions = {};
-  if (typeof actions.orchestrationParentSessionId === "string" && actions.orchestrationParentSessionId.trim()) {
-    cleaned.orchestrationParentSessionId = actions.orchestrationParentSessionId.trim();
+  const out: CloudTranscriptCachedActions = {};
+  for (const key of ACTION_ID_KEYS) {
+    const v = clipActionText(actions[key], 128);
+    if (v) out[key] = v;
   }
-  if (typeof actions.orchestrationParentReachable === "boolean") {
-    cleaned.orchestrationParentReachable = actions.orchestrationParentReachable;
-  }
-  if (actions.spawnKind === "subagent" || actions.spawnKind === "peer") {
-    cleaned.spawnKind = actions.spawnKind;
-  }
-  if (typeof actions.parentIdentityKey === "string" && actions.parentIdentityKey.trim()) {
-    cleaned.parentIdentityKey = actions.parentIdentityKey.trim();
-  }
-  if (typeof actions.parentBotId === "string" && actions.parentBotId.trim()) {
-    cleaned.parentBotId = actions.parentBotId.trim();
-  }
-  if (actions.fallbackChain) {
-    cleaned.fallbackChain = scrubSensitiveValue(actions.fallbackChain, 4) as AgentChatFallbackChain;
-  }
-  if (actions.fallbackChainState) {
-    cleaned.fallbackChainState = scrubSensitiveValue(actions.fallbackChainState, 4) as AgentChatFallbackChainState;
-  }
-  if (typeof actions.sideChatSessionId === "string" && actions.sideChatSessionId.trim()) {
-    cleaned.sideChatSessionId = actions.sideChatSessionId.trim();
-  }
+  if (typeof actions.orchestrationParentReachable === "boolean") out.orchestrationParentReachable = actions.orchestrationParentReachable;
+  if (actions.spawnKind === "subagent" || actions.spawnKind === "peer") out.spawnKind = actions.spawnKind;
+  if (actions.fallbackChain) out.fallbackChain = scrubSensitiveValue(actions.fallbackChain, 4) as AgentChatFallbackChain;
+  if (actions.fallbackChainState) out.fallbackChainState = scrubSensitiveValue(actions.fallbackChainState, 4) as AgentChatFallbackChainState;
   if (typeof actions.sideChatTurnsBehind === "number" && Number.isFinite(actions.sideChatTurnsBehind)) {
-    cleaned.sideChatTurnsBehind = Math.max(0, Math.floor(actions.sideChatTurnsBehind));
+    out.sideChatTurnsBehind = Math.max(0, Math.floor(actions.sideChatTurnsBehind));
   }
-  if (typeof actions.instanceId === "string" && actions.instanceId.trim()) {
-    cleaned.instanceId = actions.instanceId.trim();
+  if (actions.codexGoal) out.codexGoal = clipRecordStrings(actions.codexGoal, { objective: MAX_ACTION_TEXT_CHARS });
+  if (actions.claudeGoal) out.claudeGoal = clipRecordStrings(actions.claudeGoal, { condition: MAX_ACTION_TEXT_CHARS, lastReason: MAX_ACTION_SHORT_CHARS });
+  if (actions.chatGoal) out.chatGoal = clipRecordStrings(actions.chatGoal, { objective: MAX_ACTION_TEXT_CHARS, currentWork: MAX_ACTION_SHORT_CHARS, lastReason: MAX_ACTION_SHORT_CHARS });
+  const scheduled = compactScheduledWork(actions.scheduledWork);
+  if (scheduled) out.scheduledWork = scheduled;
+  if (typeof actions.scheduledWorkPaused === "boolean") out.scheduledWorkPaused = actions.scheduledWorkPaused;
+  if (actions.account) {
+    const primary = clipActionText(actions.account.primary, MAX_ACTION_SHORT_CHARS);
+    const provider = clipActionText(actions.account.provider, 64);
+    if (primary && provider) {
+      const inst = clipActionText(actions.account.instanceId, 128);
+      const cred = clipActionText(actions.account.credentialId, 128);
+      out.account = { provider, ...(inst ? { instanceId: inst } : {}), ...(cred ? { credentialId: cred } : {}), primary, detail: clipActionText(actions.account.detail) ?? "" };
+    }
   }
-  if (typeof actions.credentialId === "string" && actions.credentialId.trim()) {
-    cleaned.credentialId = actions.credentialId.trim();
+  const proof = compactCachedProofArtifacts(actions.proofArtifacts);
+  if (proof) out.proofArtifacts = proof;
+  return fitCachedActionsToCap(Object.keys(out).length > 0 ? out : null).actions;
+}
+
+/** Project cached Chat Actions onto `AgentChatSessionSummary` fields (one shared helper). */
+export function cachedActionsSummaryFields(
+  actions: CloudTranscriptCachedActions | null | undefined,
+): Partial<AgentChatSessionSummary> {
+  if (!actions) return {};
+  const out: Record<string, unknown> = {};
+  for (const key of ACTION_SUMMARY_KEYS) {
+    const value = actions[key];
+    if (value !== undefined && value !== null) out[key] = value;
   }
-  if (actions.codexGoal) {
-    cleaned.codexGoal = scrubSensitiveValue(actions.codexGoal, 4) as CodexThreadGoal;
-  }
-  if (actions.claudeGoal) {
-    cleaned.claudeGoal = scrubSensitiveValue(actions.claudeGoal, 4) as ClaudeActiveGoal;
-  }
-  if (actions.chatGoal) {
-    cleaned.chatGoal = scrubSensitiveValue(actions.chatGoal, 4) as ChatGoal;
-  }
-  if (Array.isArray(actions.scheduledWork) && actions.scheduledWork.length > 0) {
-    cleaned.scheduledWork = scrubSensitiveValue(
-      actions.scheduledWork.slice(-MAX_CACHED_SCHEDULED_WORK),
-      4,
-    ) as AgentChatScheduledWorkItem[];
-  }
-  if (typeof actions.scheduledWorkPaused === "boolean") {
-    cleaned.scheduledWorkPaused = actions.scheduledWorkPaused;
-  }
-  if (actions.account && typeof actions.account.primary === "string" && actions.account.primary.trim()) {
-    cleaned.account = {
-      provider: actions.account.provider.trim(),
-      ...(actions.account.instanceId ? { instanceId: actions.account.instanceId.trim() } : {}),
-      ...(actions.account.credentialId ? { credentialId: actions.account.credentialId.trim() } : {}),
-      primary: actions.account.primary.trim(),
-      detail: typeof actions.account.detail === "string" ? actions.account.detail : "",
-    };
-  }
-  const compactProof = compactCachedProofArtifacts(actions.proofArtifacts);
-  if (compactProof) {
-    cleaned.proofArtifacts = compactProof;
-  }
-  return Object.keys(cleaned).length > 0 ? cleaned : null;
+  return out as Partial<AgentChatSessionSummary>;
 }
 
 /**
  * Extract compact Chat Actions metadata from a live session summary for offline
- * fallback. Pass `authoritative: true` for a full live summary so omitted
- * fields (such as a cleared fallback chain or cleared goal) overwrite stale
- * cached values with `null` rather than sticking around after sleep.
+ * fallback. Pass `authoritative: true` so omitted fields clear stale cached values.
  */
 export function cachedActionsFromSessionSummary(
   summary: Partial<AgentChatSessionSummary> | null | undefined,
@@ -613,40 +642,13 @@ export function cachedActionsFromSessionSummary(
 ): CloudTranscriptCachedActions | null {
   if (!summary) return null;
   const authoritative = options?.authoritative === true;
-  const patch: CloudTranscriptCachedActions = {};
-  if (authoritative || summary.orchestrationParentSessionId !== undefined) {
-    patch.orchestrationParentSessionId = summary.orchestrationParentSessionId ?? null;
+  const patch: Record<string, unknown> = {};
+  for (const key of ACTION_SUMMARY_KEYS) {
+    const raw = (summary as Record<string, unknown>)[key];
+    if (raw !== undefined) patch[key] = raw;
+    else if (authoritative) patch[key] = null;
   }
-  if (typeof summary.orchestrationParentReachable === "boolean") {
-    patch.orchestrationParentReachable = summary.orchestrationParentReachable;
-  } else if (authoritative) {
-    patch.orchestrationParentReachable = null;
-  }
-  if (summary.spawnKind === "subagent" || summary.spawnKind === "peer") {
-    patch.spawnKind = summary.spawnKind;
-  } else if (authoritative) {
-    patch.spawnKind = null;
-  }
-  if (summary.parentIdentityKey) patch.parentIdentityKey = summary.parentIdentityKey;
-  else if (authoritative) patch.parentIdentityKey = null;
-  if (summary.parentBotId) patch.parentBotId = summary.parentBotId;
-  else if (authoritative) patch.parentBotId = null;
-  if (authoritative || summary.fallbackChain !== undefined) patch.fallbackChain = summary.fallbackChain ?? null;
-  if (authoritative || summary.fallbackChainState !== undefined) patch.fallbackChainState = summary.fallbackChainState ?? null;
-  if (authoritative || summary.sideChatSessionId !== undefined) patch.sideChatSessionId = summary.sideChatSessionId ?? null;
-  if (typeof summary.sideChatTurnsBehind === "number") patch.sideChatTurnsBehind = summary.sideChatTurnsBehind;
-  else if (authoritative) patch.sideChatTurnsBehind = null;
-  if (summary.instanceId) patch.instanceId = summary.instanceId;
-  else if (authoritative) patch.instanceId = null;
-  if (summary.credentialId) patch.credentialId = summary.credentialId;
-  else if (authoritative) patch.credentialId = null;
-  if (authoritative || summary.codexGoal !== undefined) patch.codexGoal = summary.codexGoal ?? null;
-  if (authoritative || summary.claudeGoal !== undefined) patch.claudeGoal = summary.claudeGoal ?? null;
-  if (authoritative || summary.chatGoal !== undefined) patch.chatGoal = summary.chatGoal ?? null;
-  if (authoritative || summary.scheduledWork !== undefined) patch.scheduledWork = summary.scheduledWork ?? null;
-  if (typeof summary.scheduledWorkPaused === "boolean") patch.scheduledWorkPaused = summary.scheduledWorkPaused;
-  else if (authoritative) patch.scheduledWorkPaused = null;
-  return authoritative ? patch : normalizeCachedActions(patch);
+  return authoritative ? (patch as CloudTranscriptCachedActions) : normalizeCachedActions(patch as CloudTranscriptCachedActions);
 }
 
 /** Extract compact proof artifact metadata from a live computer-use snapshot. */
@@ -690,22 +692,7 @@ export function fallbackSessionSummaryFromDiskCache(
     ...(model.permissionMode ? { permissionMode: model.permissionMode as AgentChatSessionSummary["permissionMode"] } : {}),
     ...(typeof model.fastMode === "boolean" ? { fastMode: model.fastMode } : {}),
     ...(model.fastTier ? { fastTier: model.fastTier as AgentChatSessionSummary["fastTier"] } : {}),
-    ...(actions?.orchestrationParentSessionId ? { orchestrationParentSessionId: actions.orchestrationParentSessionId } : {}),
-    ...(typeof actions?.orchestrationParentReachable === "boolean" ? { orchestrationParentReachable: actions.orchestrationParentReachable } : {}),
-    ...(actions?.spawnKind ? { spawnKind: actions.spawnKind } : {}),
-    ...(actions?.parentIdentityKey ? { parentIdentityKey: actions.parentIdentityKey } : {}),
-    ...(actions?.parentBotId ? { parentBotId: actions.parentBotId } : {}),
-    ...(actions?.fallbackChain !== undefined ? { fallbackChain: actions.fallbackChain } : {}),
-    ...(actions?.fallbackChainState !== undefined ? { fallbackChainState: actions.fallbackChainState } : {}),
-    ...(actions?.sideChatSessionId ? { sideChatSessionId: actions.sideChatSessionId } : {}),
-    ...(typeof actions?.sideChatTurnsBehind === "number" ? { sideChatTurnsBehind: actions.sideChatTurnsBehind } : {}),
-    ...(actions?.instanceId ? { instanceId: actions.instanceId } : {}),
-    ...(actions?.credentialId ? { credentialId: actions.credentialId } : {}),
-    ...(actions?.codexGoal !== undefined ? { codexGoal: actions.codexGoal } : {}),
-    ...(actions?.claudeGoal !== undefined ? { claudeGoal: actions.claudeGoal } : {}),
-    ...(actions?.chatGoal !== undefined ? { chatGoal: actions.chatGoal } : {}),
-    ...(actions?.scheduledWork ? { scheduledWork: actions.scheduledWork } : {}),
-    ...(typeof actions?.scheduledWorkPaused === "boolean" ? { scheduledWorkPaused: actions.scheduledWorkPaused } : {}),
+    ...cachedActionsSummaryFields(actions),
     title: model.title ?? null,
     status: entry.turnActive ? "active" : "idle",
     startedAt: iso,
@@ -721,7 +708,9 @@ function fitEventsToCaps(
   rawEvents: readonly AgentChatEventEnvelope[],
   historyCursor: number | null,
   headTrimmed: boolean,
+  actionsBytes = 0,
 ): { events: AgentChatEventEnvelope[]; historyCursor: number | null; headTrimmed: boolean; estimatedBytes: number } {
+  const metadataOverhead = MODEL_METADATA_OVERHEAD_BYTES + Math.max(0, actionsBytes);
   let start = rawEvents.length > limits.maxEvents
     ? rawEvents.length - limits.maxEvents
     : 0;
@@ -764,7 +753,7 @@ function fitEventsToCaps(
   ): { cards: AgentChatEventEnvelope[]; bytes: number } => {
     const cards = missingUnresolvedFor(windowEvents);
     const cardBytes = cards.length > 0 ? estimateSanitizedEventsBytes(cards) : 0;
-    if (cardBytes + MODEL_METADATA_OVERHEAD_BYTES > limits.maxBytesPerSession) {
+    if (cardBytes + metadataOverhead > limits.maxBytesPerSession) {
       return { cards: [], bytes: 0 };
     }
     return { cards, bytes: cardBytes };
@@ -772,7 +761,7 @@ function fitEventsToCaps(
   let { cards: reservedCards, bytes: reservedBytes } = sliced.length < rawEvents.length
     ? computeReservedCards(sliced)
     : { cards: [], bytes: 0 };
-  let bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+  let bytes = estimateSanitizedEventsBytes(sliced) + metadataOverhead;
   // If a single session exceeds the per-session byte ceiling (e.g. giant tool
   // output in an older event), keep the newest message-aligned tail that fits
   // (reserving space for any unresolved cards outside the tail).
@@ -781,10 +770,10 @@ function fitEventsToCaps(
     // byte cut itself will also be pinned ahead of the window.
     const allUnresolvedSanitized = unresolvedFromRaw.length > 0 ? sanitizeEventsForDisk(unresolvedFromRaw) : [];
     const maxCardReserve = allUnresolvedSanitized.length > 0 ? estimateSanitizedEventsBytes(allUnresolvedSanitized) : 0;
-    const effectiveReserve = maxCardReserve + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession
+    const effectiveReserve = maxCardReserve + metadataOverhead <= limits.maxBytesPerSession
       ? maxCardReserve
       : 0;
-    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - MODEL_METADATA_OVERHEAD_BYTES - effectiveReserve);
+    const budgetForEvents = Math.max(0, limits.maxBytesPerSession - metadataOverhead - effectiveReserve);
     let keptBytes = 0;
     let byteStart = sliced.length;
     for (let index = sliced.length - 1; index >= 0; index -= 1) {
@@ -816,7 +805,7 @@ function fitEventsToCaps(
       }
       sliced = sliced.slice(aligned);
       trimmed = true;
-      bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+      bytes = estimateSanitizedEventsBytes(sliced) + metadataOverhead;
     }
     ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
   }
@@ -824,22 +813,22 @@ function fitEventsToCaps(
     sliced = sliced.slice(Math.max(1, Math.floor(sliced.length / 2)));
     trimmed = true;
     ({ cards: reservedCards, bytes: reservedBytes } = computeReservedCards(sliced));
-    bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+    bytes = estimateSanitizedEventsBytes(sliced) + metadataOverhead;
   }
   if (bytes + reservedBytes > limits.maxBytesPerSession && sliced.length === 1) {
-    if (reservedCards.length > 0 && reservedBytes + MODEL_METADATA_OVERHEAD_BYTES <= limits.maxBytesPerSession) {
+    if (reservedCards.length > 0 && reservedBytes + metadataOverhead <= limits.maxBytesPerSession) {
       return {
         events: reservedCards,
         historyCursor: null,
         headTrimmed: true,
-        estimatedBytes: reservedBytes + MODEL_METADATA_OVERHEAD_BYTES,
+        estimatedBytes: reservedBytes + metadataOverhead,
       };
     }
     return { events: [], historyCursor: null, headTrimmed: true, estimatedBytes: 0 };
   }
   if (reservedCards.length > 0) {
     sliced = [...reservedCards, ...sliced];
-    bytes = estimateSanitizedEventsBytes(sliced) + MODEL_METADATA_OVERHEAD_BYTES;
+    bytes = estimateSanitizedEventsBytes(sliced) + metadataOverhead;
   }
   // If we dropped events off the head of the caller's window, clear any `0`
   // ("head reached") cursor so scrolling up knows older history exists.
@@ -1046,7 +1035,17 @@ function adoptHydratedEntries(entries: readonly CloudTranscriptDiskCacheEntry[],
   for (const entry of matching) {
     // Live writes since boot always win over older disk records.
     if (hotCache.has(entry.sessionId)) continue;
-    hotCacheSet(entry.sessionId, entry, false);
+    let normalized = entry;
+    if (entry.actions) {
+      const capped = fitCachedActionsToCap(normalizeCachedActions(entry.actions));
+      const eventsBytes = estimateSanitizedEventsBytes(entry.events) + MODEL_METADATA_OVERHEAD_BYTES;
+      normalized = {
+        ...entry,
+        ...(capped.actions ? { actions: capped.actions } : { actions: null }),
+        estimatedBytes: Math.max(entry.estimatedBytes, eventsBytes + capped.bytes),
+      };
+    }
+    hotCacheSet(normalized.sessionId, normalized, false);
     adopted = true;
   }
   const evicted = enforceHotCacheLru();
@@ -1190,19 +1189,21 @@ export function writeCloudTranscriptDiskCache(
   if (owner.kind === "signed-out") return false;
 
   const existing = hotCache.get(sessionId);
+  const previousActions = existing?.actions ?? inMemoryActionsCache.get(sessionId)?.actions ?? null;
+  const mergedActions = input.actions !== undefined
+    ? normalizeCachedActions({ ...(previousActions ?? {}), ...(input.actions ?? {}) })
+    : previousActions;
+  const actionsBytes = estimateJsonBytes(mergedActions);
   const fitted = fitEventsToCaps(
     input.events,
     input.historyCursor ?? null,
     input.headTrimmed === true,
+    actionsBytes,
   );
   if (fitted.events.length === 0) return false;
 
   const now = Date.now();
   const mergedModel = normalizeModel(input.model ?? existing?.model ?? null);
-  const previousActions = existing?.actions ?? inMemoryActionsCache.get(sessionId)?.actions ?? null;
-  const mergedActions = input.actions !== undefined
-    ? normalizeCachedActions({ ...(previousActions ?? {}), ...(input.actions ?? {}) })
-    : previousActions;
   const rawTailEndOffset = input.tailEndOffset === undefined ? existing?.tailEndOffset : input.tailEndOffset;
   const rawHistoryGeneration = input.historyGeneration === undefined ? existing?.historyGeneration : input.historyGeneration;
   const rawRouteKey = input.routeKey === undefined ? existing?.routeKey : input.routeKey;
@@ -1292,25 +1293,41 @@ export function updateCloudTranscriptDiskCacheActions(
   const previous = existing?.actions ?? inMemoryActionsCache.get(sessionId)?.actions ?? null;
   const merged = normalizeCachedActions({ ...(previous ?? {}), ...patch });
   if (!merged && !previous) return;
+  const prevJson = previous ? JSON.stringify(previous) : "";
+  const nextJson = merged ? JSON.stringify(merged) : "";
+  // Avoid rewriting memory or scheduling IndexedDB flushes when nothing changed.
+  if (prevJson === nextJson) return;
+  const oldBytes = prevJson ? new TextEncoder().encode(prevJson).byteLength : 0;
+  const newBytes = nextJson ? new TextEncoder().encode(nextJson).byteLength : 0;
   const accountId = owner.kind === "user" ? owner.userId : null;
   if (merged) {
-    setInMemoryActions(sessionId, accountId, merged);
+    setInMemoryActions(sessionId, accountId, merged, newBytes);
   } else {
-    inMemoryActionsCache.delete(sessionId);
+    deleteInMemoryActions(sessionId);
   }
   if (!existing) return;
   const pendingStreaming = pendingStreamingWrites.get(sessionId);
   if (pendingStreaming) {
     pendingStreamingWrites.set(sessionId, { ...pendingStreaming, actions: merged });
   }
+  const nextEstimatedBytes = Math.max(0, existing.estimatedBytes - oldBytes + newBytes);
+  const refitted = nextEstimatedBytes > limits.maxBytesPerSession
+    ? fitEventsToCaps(existing.events, existing.historyCursor, existing.headTrimmed, newBytes)
+    : null;
   const updated: CloudTranscriptDiskCacheEntry = {
     ...existing,
+    ...(refitted ? { events: refitted.events, historyCursor: refitted.historyCursor, headTrimmed: refitted.headTrimmed } : {}),
     actions: merged,
+    estimatedBytes: refitted ? refitted.estimatedBytes : nextEstimatedBytes,
     updatedAtMs: Date.now(),
   };
   hotCacheSet(sessionId, updated, false);
-  if (owner.kind === "user") {
+  const evicted = enforceHotCacheLru();
+  for (const id of evicted) { pendingWrites.delete(id); pendingDeletes.add(id); }
+  if (hotCache.has(sessionId) && owner.kind === "user") {
     pendingWrites.set(sessionId, updated);
+    scheduleFlush();
+  } else if (evicted.length > 0) {
     scheduleFlush();
   }
 }
@@ -1320,7 +1337,7 @@ export function deleteCloudTranscriptDiskCache(sessionId: string | null | undefi
   if (!sessionId) return;
   pendingStreamingWrites.delete(sessionId);
   if (pendingStreamingWrites.size === 0) clearStreamingWriteTimer();
-  inMemoryActionsCache.delete(sessionId);
+  deleteInMemoryActions(sessionId);
   hotCacheDelete(sessionId);
   pendingWrites.delete(sessionId);
   pendingDeletes.add(sessionId);
@@ -1353,6 +1370,7 @@ export function clearCloudTranscriptDiskCache(): void {
   }
   hotCacheClear();
   inMemoryActionsCache.clear();
+  inMemoryActionsTotalBytes = 0;
   pendingHydratedEntries = null;
   pendingWrites.clear();
   pendingDeletes.clear();
@@ -1387,7 +1405,7 @@ onAccountScope((next, previous) => {
       }
       for (const [sessionId, entry] of inMemoryActionsCache) {
         if (entry.accountId === null) {
-          inMemoryActionsCache.set(sessionId, { accountId: owner.userId, actions: entry.actions });
+          inMemoryActionsCache.set(sessionId, { accountId: owner.userId, actions: entry.actions, bytes: entry.bytes });
         }
       }
       if (queued) scheduleFlush();
