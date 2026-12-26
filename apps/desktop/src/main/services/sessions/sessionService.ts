@@ -7,7 +7,7 @@ import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
 import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
-import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
+import { createSettleLifecycleWriter, isLeadSql, settledAtSql } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
   normalizeSettledCursor,
@@ -186,7 +186,7 @@ const SESSION_COLUMNS = `
   s.started_at as startedAt,
   s.ended_at as endedAt,
   s.archived_at as archivedAt,
-  s.settled_at as settledAt,
+  ${settledAtSql("s")} as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
   s.lead_json as leadJson,
@@ -1362,8 +1362,9 @@ export function createSessionService({
             s.id,
             s.lane_id,
             1,
-            case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("s")} then 1 else 0 end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1375,6 +1376,7 @@ export function createSessionService({
               else 0
             end,
             case
+              when ${isLeadSql("s")} then 0
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
@@ -1404,9 +1406,10 @@ export function createSessionService({
               then 1
               else 0
             end,
-            case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            case when ${isLeadSql("c")} then 1 else 0 end,
             d.root_quiet,
             case
+              when ${isLeadSql("c")} then 0
               when (
                 c.settled_at is not null
                 and coalesce(c.settle_override, '') != 'active'
@@ -1422,7 +1425,7 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
-                and not (coalesce(c.pinned, 0) = 1 and trim(coalesce(c.lead_json, '')) != '')
+                and not (${isLeadSql("c")})
               then 1
               else 0
             end,
@@ -1445,6 +1448,7 @@ export function createSessionService({
               (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
+                or ${isLeadSql("c")}
                 or coalesce(c.settle_override, '') = 'active'
                 or c.attention_requested_at is not null
                 or coalesce(c.attention_source, '') = 'provider_structured'
@@ -1482,7 +1486,7 @@ export function createSessionService({
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
     and coalesce(s.attention_source, '') != 'provider_structured'
-    and not (coalesce(s.pinned, 0) = 1 and trim(coalesce(s.lead_json, '')) != '')
+    and not (${isLeadSql("s")})
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -1612,7 +1616,7 @@ export function createSessionService({
     };
     const settledExtraWhere = (extraWhere: string[]): string[] => [
       ...extraWhere,
-      "s.settled_at is not null",
+      `s.settled_at is not null and not (${isLeadSql("s")})`,
       ...(rollUpSettledSubagents ? [SETTLED_NESTED_SUBAGENT_EXCLUSION_SQL] : []),
       ...settledCursorFilter.clauses,
     ];
@@ -1653,7 +1657,7 @@ export function createSessionService({
       // entire Work page. Select by activity before LIMIT, then present the
       // chosen rows in the usual newest-created order.
       const unsettled = queryRows(
-        [...extraWhere, "s.settled_at is null"], extraParams, effectiveLimit,
+        [...extraWhere, `(s.settled_at is null or ${isLeadSql("s")})`], extraParams, effectiveLimit,
         effectiveSettledLimit === null ? undefined : ACTIVITY_ORDER_BY_SQL,
       );
       const settledRoom = effectiveSettledLimit === null

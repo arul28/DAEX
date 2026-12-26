@@ -149,8 +149,10 @@ describe("a Lead an agent makes over RPC", () => {
     expect((await runAction(agent, { domain: "session", action: "generateLeadAvatar", args: { sessionId: "chat-1" } }))?.isError).toBe(true);
     expect(setSessionLead).not.toHaveBeenCalled();
 
-    // Its own chat, and nothing that spends: no drawing asked for now or later.
-    const made = await setLead(agent, { lead, generateAvatar: true, avatarPrompt: "a storm cloud" });
+    // Its own chat, and only the role: no drawing now or later, no own geometry, the default report and wake rules.
+    const drawn = { ...lead.avatar.definition!, body: { path: "M0 0 L9 9 Z" } };
+    const asked = { ...lead, avatar: { ...lead.avatar, definition: drawn }, childReportMode: "immediate", quietBackgroundWakes: false };
+    const made = await setLead(agent, { lead: asked, generateAvatar: true, avatarPrompt: "a storm cloud" });
     expect(made?.isError, JSON.stringify(made)).toBeFalsy();
     const { prompt: _prompt, generating: _generating, ...look } = lead.avatar;
     expect(setSessionLead.mock.calls).toEqual([[

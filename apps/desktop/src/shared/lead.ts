@@ -8,7 +8,7 @@
  */
 
 import { AdeExpectedError } from "./expectedError";
-import { fallbackLeadAvatarPreset, stableSeedHash } from "./leadAvatarCatalog";
+import { LEAD_AVATAR_CATALOG, fallbackLeadAvatarPreset, stableSeedHash } from "./leadAvatarCatalog";
 
 export {
   DEFAULT_LEAD_DRAFT_AVATAR,
@@ -457,20 +457,24 @@ export function withoutLeadSettleAndSnooze<T extends {
 }
 
 /**
- * The Lead an agent makes, of its own chat or of one it starts: a plain look
- * it did not draw, and none owed later, so it spends no helper turn. The role
- * is all it says. What the chat may do is held to its maker like any chat's.
+ * The Lead an agent makes, of its own chat or of one it starts: a look from the
+ * catalog, and no drawing owed later, so it spends no helper turn. The role is
+ * all it says: how reports and background wakes reach a Lead stays the default.
+ * What the chat may do is held to its maker like any chat's.
  */
 export function leadMadeByAgent(raw: unknown): SessionLeadConfig | null {
   const lead = normalizeSessionLeadConfig(raw);
   if (!lead) return null;
-  const { prompt: _prompt, generating: _generating, manuallyCustomized: _customized, ...look } = lead.avatar;
+  const { definition, color, eyeColor, material, autoUpgradedAt } = lead.avatar;
   return {
-    ...lead,
+    ...createDefaultLeadConfig({ promotedAt: lead.promotedAt }),
     avatar: {
-      ...look,
-      definition: look.definition ?? fallbackLeadAvatarPreset(lead.promotedAt),
-      autoUpgradedAt: look.autoUpgradedAt ?? new Date().toISOString(),
+      definition: LEAD_AVATAR_CATALOG.find((item) => item.spec.id === definition?.id)?.spec
+        ?? fallbackLeadAvatarPreset(lead.promotedAt),
+      color,
+      ...(eyeColor ? { eyeColor } : {}),
+      material,
+      autoUpgradedAt: autoUpgradedAt ?? new Date().toISOString(),
     },
   };
 }

@@ -522,6 +522,19 @@ describe("settle race matrix", () => {
     // An older app still writes both: hidden at once, cleared by the Lead's own computer only.
     db.run("update terminal_sessions set settled_at = ?, snoozed_until = ? where id = 'session-1'", [later, later]);
     expect(service.get("session-1")).toMatchObject({ settledAt: null, snoozedUntil: null });
+    // The Work list keeps it, also as a subagent its parent would fold away, and past a full settled page.
+    create("parent");
+    service.upsertSpawnLineage([
+      { sessionId: "parent", orchestrationParentSessionId: null, spawnKind: null, isHidden: false },
+      { sessionId: "session-1", orchestrationParentSessionId: "parent", spawnKind: "subagent", isHidden: false },
+      { sessionId: "other", orchestrationParentSessionId: "parent", spawnKind: "subagent", isHidden: false },
+    ]);
+    const work = { includeArchived: false, excludeSettledSubagents: true } as const;
+    for (const page of [{ limit: 50, settledLimit: 0 }, { limit: 50, workPage: {} }]) {
+      expect(service.list({ ...work, ...page }).map((row) => row.id).sort()).toEqual(["parent", "session-1"]);
+    }
+    expect(service.get("parent")?.settledSubagentCount).toBe(1);
+    expect(service.list({ includeArchived: false, settledOnly: true, settledLimit: 10 }).map((row) => row.id)).toEqual(["other"]);
     expect(service.reopenSettledLeads(() => false)).toBe(0);
     expect(service.reopenSettledLeads(() => true)).toBe(1);
     expect(raw()).toEqual({ settled_at: null, snoozed_until: null });
