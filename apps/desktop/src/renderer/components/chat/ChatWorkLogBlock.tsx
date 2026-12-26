@@ -799,9 +799,10 @@ function ToolCallsPanel({
   );
 }
 
-/** The running turn's calls, under its working line. */
+/** One turn's calls: under the working line while it runs (`live`), or under the ended turn's summary. */
 export function ChatToolActivityDetails({
   entries,
+  live = false,
   className,
   onNavigateSuggestion,
   onInsertDraft,
@@ -809,6 +810,7 @@ export function ChatToolActivityDetails({
   sessionId,
 }: {
   entries: ChatWorkLogEntry[];
+  live?: boolean;
   className?: string;
   onNavigateSuggestion?: (suggestion: OperatorNavigationSuggestion) => void;
   onInsertDraft?: (text: string) => void;
@@ -855,7 +857,7 @@ export function ChatToolActivityDetails({
       ) : null}
       <div className="max-h-72 min-w-0 max-w-full space-y-0.5 overflow-x-hidden overflow-y-auto overscroll-contain pr-1">
         {visibleEntries.map((entry) => (
-          <ToolCallRow key={entry.id} entry={entry} live onNavigateSuggestion={onNavigateSuggestion} />
+          <ToolCallRow key={entry.id} entry={entry} live={live} onNavigateSuggestion={onNavigateSuggestion} />
         ))}
       </div>
     </div>
