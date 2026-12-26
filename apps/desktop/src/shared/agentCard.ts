@@ -774,3 +774,15 @@ export function agentCardForRequest(
   }
   return { ...card, body, headline, detail, ...(asker ? { asker } : {}) };
 }
+
+/**
+ * Where the keyboard starts on an approval. On Allow, Enter allows. On a
+ * delete it starts on the card itself, where Enter does nothing: the person
+ * clicks Allow, or moves to it on purpose. Null: it stays where it was, for a
+ * Claude ask whose own choices do not recommend yes, also from an older host.
+ */
+export function approvalKeyboardStart(request: Pick<PendingInputRequest, "source" | "questions">, card: AgentCardV1): "allow" | "card" | null {
+  if (card.body.kind !== "approve") return null;
+  if (request.source === "claude" && !request.questions[0]?.options?.some((option) => option.value === "allow" && option.recommended === true)) return null;
+  return card.body.about?.kind === "delete" ? "card" : "allow";
+}

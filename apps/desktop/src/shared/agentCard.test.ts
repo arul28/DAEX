@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildMcpElicitationCard } from "../main/services/chat/mcpElicitation";
-import { agentCardForRequest, readAgentCard } from "./agentCard";
+import { agentCardForRequest, approvalKeyboardStart, readAgentCard } from "./agentCard";
 import { readPendingInputRequest } from "./pendingInputRequest";
 
 /**
@@ -87,5 +87,24 @@ describe("agentCard wire compatibility", () => {
     // Over the wire too, so every client hides it.
     expect(readAgentCard(overTheWire({ ...{ requestId: "x", source: "droid", kind: "permissions", questions: [], providerMetadata: { agentCard: card } } }))?.body)
       .toMatchObject({ kind: "approve", allow: false });
+  });
+
+  // A stray Enter must never delete, whichever provider asks and also from a
+  // host too old to say what the ask is about.
+  it("starts the keyboard on Allow for a command, and never for one that deletes", () => {
+    const start = (source: string, command: string, recommended = true) => {
+      const request = overTheWire({
+        requestId: "r1", source, kind: "approval", description: command,
+        questions: [{ id: "decision", question: command, options: [{ label: "Allow", value: "allow", recommended }] }],
+        providerMetadata: { tool: "Bash", input: { command } },
+      })!;
+      return approvalKeyboardStart(request, agentCardForRequest(request)!);
+    };
+    for (const source of ["claude", "codex", "cursor", "acp"]) {
+      expect(start(source, "npm test")).toBe("allow");
+      expect(start(source, "rm -rf build")).toBe("card");
+    }
+    expect(start("claude", "npm test", false)).toBeNull();
+    expect(start("claude", "rm -rf build", false)).toBeNull();
   });
 });

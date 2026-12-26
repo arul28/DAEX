@@ -87,6 +87,10 @@ only; nothing is allowed, denied or remembered from it.
   `Remove-Item`, `find … -delete`, `git clean` and the like, also inside
   `bash -lc "…"`. The list is not complete, so a command without the red is
   not promised to be safe: the full command stays on the card.
+- **Enter never allows a delete.** On other approvals the keyboard starts on
+  Allow, so Enter allows. On a delete it starts on the card itself
+  (`approvalKeyboardStart`), where Enter does nothing and Esc still says no:
+  the person clicks Allow, or moves to it with Tab.
 - **Room:** the words come first. In a pane of 480 px or less the picture goes
   away. On the iPhone the title stands on the strip itself, and the strip goes
   away at accessibility text sizes and while the person types a reason.
