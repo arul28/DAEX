@@ -1170,6 +1170,12 @@ behind it declines it like any card.
 
 ### Private secret card
 
+In the composer, **Add secret** checks the name again on the computer saving
+the secret. **Save** can only create a new entry. For a name already in use,
+**Use existing** inserts just the name into the draft. **Replace value** needs
+an explicit click. If the computer cannot check the name, retry the check or
+choose **Save or replace** to allow an overwrite.
+
 Agents never ask for a secret in chat. `daex secrets request NAME --reason "…"
 [--generate] [--timeout 30m]` (`project_secret.request`) shows a card with a
 password field; the value saves to the project's secrets and the agent sees only

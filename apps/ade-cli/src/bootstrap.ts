@@ -308,6 +308,7 @@ import {
   captureModelFallbackAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
+  captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   capturePendingInputDismissedAnalytics,
   captureSessionImportAnalytics,
@@ -4580,6 +4581,11 @@ export async function createAdeRuntime(args: {
           surface: "api",
           outcome,
           provider,
+        }),
+        onCopilotSessionRecovery: ({ outcome }) => captureCopilotSessionRecoveryAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          outcome,
         }),
         onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
           analytics: productAnalyticsService,

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Banner } from "../../ui/notice";
-import { ArrowSquareOut, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
+import { ArrowSquareOut, Clipboard, Copy, CopySimple, DownloadSimple, File as FileIcon, FilePlus, FolderPlus, Path, PencilSimple, TextT, Trash } from "@phosphor-icons/react";
 import type { FileChangeEvent, FileContent, FilesWorkspace } from "../../../../shared/types";
 import type { OpenProjectBinding } from "../../../../shared/types/core";
 import { localProjectBindingForRoot, useAppStore, useRootAppStore } from "../../../state/appStore";
@@ -17,7 +17,9 @@ import {
 import { ContextMenu, type ContextMenuItem } from "./ContextMenu";
 import { openCopyToResourceDialog } from "./copyToResourceStore";
 import {
+  canCopyFile,
   formatTransferSourceLabel,
+  runFileCopy,
   runWorkspaceDownload,
 } from "./fileTransfer";
 import {
@@ -1868,6 +1870,14 @@ function FilesWorkbenchOnCopy({
       onClick: () => void downloadTreeNode(path, treeMenu.nodeType, name),
       disabled: !workspaceId,
     });
+    if (!isDir && workspaceId && canCopyFile()) {
+      items.push({
+        type: "item",
+        label: "Copy file",
+        icon: <Clipboard size={14} />,
+        onClick: () => void runFileCopy({ files, workspaceId, path }),
+      });
+    }
     items.push({
       type: "item",
       label: isDir ? "Copy folder to…" : "Copy to…",

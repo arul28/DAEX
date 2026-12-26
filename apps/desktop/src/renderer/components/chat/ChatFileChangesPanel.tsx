@@ -3,6 +3,7 @@ import {
   ArrowSquareOut,
   CaretRight,
   CircleNotch,
+  Clipboard,
   DownloadSimple,
   FileCode,
   FilePlus,
@@ -25,6 +26,8 @@ import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { resolveChatTransferTarget, useChatWorkspacePaths } from "./chatWorkspacePaths";
 import {
   basenameOfPath,
+  canCopyFile,
+  runFileCopy,
   runWorkspaceDownload,
   showDownloadErrorToast,
 } from "../files/v2/fileTransfer";
@@ -241,6 +244,24 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
     },
     [downloadingPath, workspacePaths],
   );
+
+  const copyFileAvailable = canCopyFile();
+  const handleCopyChangedFile = (filePath: string) => {
+    const resolveWorkspacePath = workspacePaths?.resolveWorkspacePath;
+    if (!resolveWorkspacePath) return;
+    const fallbackPin = scopeBindingRef.current;
+    void runFileCopy(async () => {
+      const target = await resolveChatTransferTarget({ target: filePath, resolveWorkspacePath, fallbackPin });
+      if (!target) return null;
+      return {
+        files: target.files,
+        workspaceId: target.resolved.workspaceId,
+        path: target.resolved.path,
+        isDirectory: target.resolved.pathType === "directory",
+        fileName: basenameOfPath(filePath),
+      };
+    });
+  };
   // The pane's chat API. A scope without turn diffs (a personal chat) lists
   // the changed files but offers no diff.
   const agentChatApi = useAgentChatApi();
@@ -324,6 +345,8 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
       <div className="w-[220px] shrink-0 overflow-y-auto border-r border-fg/[0.04] max-sm:w-[150px]">
         {shownFiles.map((file) => {
           const isSelected = selectedPath === file.path;
+          const canTransfer = file.status !== "D" && Boolean(workspacePaths?.resolveWorkspacePath);
+          const canCopy = canTransfer && copyFileAvailable;
           return (
             <div key={file.path} className="group/file relative">
             <button
@@ -331,7 +354,11 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
               disabled={!diffAvailable}
               className={cn(
                 "flex w-full items-center gap-2 px-3 py-2 text-left transition-colors",
-                openWorkspacePath ? "group-hover/file:pr-14 group-focus-within/file:pr-14" : null,
+                openWorkspacePath
+                  ? canCopy
+                    ? "group-hover/file:pr-18 group-focus-within/file:pr-18"
+                    : "group-hover/file:pr-14 group-focus-within/file:pr-14"
+                  : null,
                 isSelected ? "bg-fg/[0.05]" : diffAvailable ? "hover:bg-fg/[0.03]" : "cursor-default",
               )}
               onClick={() => void handleSelectFile(file.path)}
@@ -361,7 +388,7 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
                   downloadingPath === file.path ? "opacity-100" : "opacity-0",
                 )}
               >
-                {file.status !== "D" && workspacePaths?.resolveWorkspacePath ? (
+                {canTransfer ? (
                   <button
                     type="button"
                     disabled={downloadingPath !== null}
@@ -371,6 +398,17 @@ const FileChangesBrowser = React.memo(function FileChangesBrowser({
                     className="rounded p-1 text-fg/40 hover:text-accent disabled:opacity-45"
                   >
                     {downloadingPath === file.path ? <CircleNotch size={12} className="animate-spin" /> : <DownloadSimple size={12} />}
+                  </button>
+                ) : null}
+                {canCopy ? (
+                  <button
+                    type="button"
+                    aria-label={`Copy file ${file.path}`}
+                    title={`Copy file ${file.path}`}
+                    onClick={() => handleCopyChangedFile(file.path)}
+                    className="rounded p-1 text-fg/40 hover:text-accent"
+                  >
+                    <Clipboard size={12} />
                   </button>
                 ) : null}
                 <button

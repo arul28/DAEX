@@ -3,6 +3,7 @@ import {
   ArrowSquareOut,
   Checks,
   CircleNotch,
+  Clipboard,
   CopySimple,
   DownloadSimple,
   FileCode,
@@ -16,7 +17,7 @@ import { BRAND } from "../../../shared/brand";
 import { isLikelyHarnessArtifactPath } from "../../../shared/harnessArtifactPaths";
 import { showToast } from "../app/toast/toastStore";
 import { openCopyToResourceDialog } from "../files/v2/copyToResourceStore";
-import { formatTransferSourceLabel, runWorkspaceDownload } from "../files/v2/fileTransfer";
+import { canCopyFile, formatTransferSourceLabel, runFileCopy, runWorkspaceDownload } from "../files/v2/fileTransfer";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import {
   resolveChatTransferTarget,
@@ -130,22 +131,28 @@ export function WorkspacePathLink({
     && isLikelyHarnessArtifactPath(rawActionPath);
   const canTransfer = Boolean(actionTarget && !isHomeHarnessArtifact && chatWorkspacePaths?.resolveWorkspacePath && !lineRef);
 
+  const resolveTransfer = useCallback(async () => {
+    if (!actionTarget || !chatWorkspacePaths?.resolveWorkspacePath) return null;
+    const target = await resolveChatTransferTarget({
+      target: actionTarget,
+      resolveWorkspacePath: chatWorkspacePaths.resolveWorkspacePath,
+      fallbackPin: chatBindingRef.current,
+    });
+    return target && {
+      files: target.files,
+      workspaceId: target.resolved.workspaceId,
+      path: target.resolved.path,
+      isDirectory: target.resolved.pathType === "directory",
+      sourceLabel: formatTransferSourceLabel(target.pin, target.resolved.workspaceName),
+    };
+  }, [actionTarget, chatWorkspacePaths]);
+
   const handleDownload = useCallback(async () => {
-    if (downloading || !actionTarget || !chatWorkspacePaths?.resolveWorkspacePath) return;
+    if (downloading) return;
     setDownloading(true);
     try {
-      const target = await resolveChatTransferTarget({
-        target: actionTarget,
-        resolveWorkspacePath: chatWorkspacePaths.resolveWorkspacePath,
-        fallbackPin: chatBindingRef.current,
-      });
-      if (!target) return;
-      await runWorkspaceDownload({
-        files: target.files,
-        workspaceId: target.resolved.workspaceId,
-        path: target.resolved.path,
-        isDirectory: target.resolved.pathType === "directory",
-      });
+      const target = await resolveTransfer();
+      if (target) await runWorkspaceDownload(target);
     } catch (err) {
       showToast({
         tone: "error",
@@ -155,23 +162,18 @@ export function WorkspacePathLink({
     } finally {
       setDownloading(false);
     }
-  }, [actionTarget, chatWorkspacePaths, downloading]);
+  }, [downloading, resolveTransfer]);
 
   const handleCopyTo = useCallback(async () => {
-    if (!actionTarget || !chatWorkspacePaths?.resolveWorkspacePath) return;
     try {
-      const target = await resolveChatTransferTarget({
-        target: actionTarget,
-        resolveWorkspacePath: chatWorkspacePaths.resolveWorkspacePath,
-        fallbackPin: chatBindingRef.current,
-      });
+      const target = await resolveTransfer();
       if (!target) return;
       openCopyToResourceDialog({
-        sourcePin: target.pin,
-        sourceWorkspaceId: target.resolved.workspaceId,
-        sourcePath: target.resolved.path,
-        isDirectory: target.resolved.pathType === "directory",
-        sourceLabel: formatTransferSourceLabel(target.pin, target.resolved.workspaceName),
+        sourcePin: target.files.pin,
+        sourceWorkspaceId: target.workspaceId,
+        sourcePath: target.path,
+        isDirectory: target.isDirectory,
+        sourceLabel: target.sourceLabel,
       });
     } catch (err) {
       showToast({
@@ -180,13 +182,16 @@ export function WorkspacePathLink({
         message: plainErrorText(err, `${BRAND.NAME} couldn't resolve that file.`),
       });
     }
-  }, [actionTarget, chatWorkspacePaths]);
+  }, [resolveTransfer]);
 
   const menuEntries = useMemo<ContextMenuEntry[]>(() => {
     const entries: ContextMenuEntry[] = [
       { kind: "item", key: "open", label: "Open in Files", icon: ArrowSquareOut, onSelect: onOpen },
     ];
     if (canTransfer) {
+      if (canCopyFile()) {
+        entries.push({ kind: "item", key: "copy-file", label: "Copy file", icon: Clipboard, onSelect: () => void runFileCopy(resolveTransfer) });
+      }
       entries.push(
         { kind: "item", key: "download", label: "Download…", icon: DownloadSimple, onSelect: () => void handleDownload(), disabled: downloading },
         { kind: "item", key: "copy-to", label: "Copy to…", icon: CopySimple, onSelect: () => void handleCopyTo() },
@@ -209,7 +214,7 @@ export function WorkspacePathLink({
       );
     }
     return entries;
-  }, [canTransfer, copy, copyText, downloading, handleCopyTo, handleDownload, onOpen]);
+  }, [canTransfer, copy, copyText, downloading, handleCopyTo, handleDownload, onOpen, resolveTransfer]);
 
   const className = cn(
     PATH_LINK_BASE,

@@ -62,6 +62,7 @@ import { COLORS, MONO_FONT, SANS_FONT, LABEL_STYLE, cardStyle } from "../../lane
 import { LazyAdeDiffViewer as AdeDiffViewer } from "../../shared/LazyAdeDiffViewer";
 import { DiffFileTree, type DiffFileTreeEntry } from "../../shared/DiffFileTree";
 import { readPersistedFlag, writePersistedFlag } from "../../shared/persistedFlag";
+import { PrHeadFileCopy, type PrHeadCommit } from "../shared/PrHeadFileCopy";
 import { usePrsDetail, usePrsList } from "../state/PrsContext";
 import {
   buildUnifiedChecks,
@@ -658,6 +659,8 @@ function PrDetailPaneOnMachine({
     && status?.prId === pr.id && status.state === "open" && status.reviewStatus === "requested"
     && !(pr.headSha && status.headSha && status.headSha !== pr.headSha)
     && Boolean(reviewerLogin && status.pendingReviewApprovers?.some((login) => login.toLowerCase() === reviewerLogin));
+
+  const headSha = (status?.prId === pr.id ? status.headSha : null) ?? pr.headSha ?? null;
 
   // One unified check set for the tab header, the CI rollup, and the adaptive
   // refresh cadence below.
@@ -2064,6 +2067,7 @@ function PrDetailPaneOnMachine({
             files={files}
             expandedFile={expandedFile}
             setExpandedFile={setExpandedFile}
+            head={headSha ? { owner: pr.repoOwner, name: pr.repoName, sha: headSha } : null}
             persistKey="pr-code-tab"
           />
         )}
@@ -2107,11 +2111,14 @@ function FilesTab({
   files,
   expandedFile,
   setExpandedFile,
+  head,
   persistKey,
 }: {
   files: PrFile[];
   expandedFile: string | null;
   setExpandedFile: (f: string | null) => void;
+  /** The commit Copy file reads from; null until it is known. */
+  head: PrHeadCommit | null;
   /** Stable per-view id so the tree toggle is remembered across mounts. */
   persistKey?: string;
 }) {
@@ -2265,6 +2272,7 @@ function FilesTab({
                   <span style={{ fontFamily: MONO_FONT, fontSize: 11, color: COLORS.success, fontWeight: 600 }}>+{file.additions}</span>
                   <span style={{ fontFamily: MONO_FONT, fontSize: 11, color: COLORS.danger, fontWeight: 600 }}>-{file.deletions}</span>
                 </button>
+                {isExpanded ? <PrHeadFileCopy file={file} head={head} /> : null}
                 {isExpanded && filePatch ? (
                   <div style={{ borderBottom: `1px solid ${COLORS.border}`, height: 500 }}>
                     <AdeDiffViewer patch={filePatch} editable={false} className="h-full rounded-none border-0" persistKey="pr-code-tab" />

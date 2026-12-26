@@ -8,6 +8,7 @@ import { useActivityStore } from "../../../state/activityStore";
 import { ShareImageDialog } from "../../shared/ShareImageDialog";
 import { showToast } from "../../app/toast/toastStore";
 import { useHomeData } from "../homeData";
+import { homePrKey } from "../homeFeed";
 import { useWidgetPreview, useWidgetSpan } from "../HomeWidgetGrid";
 import type { HomeWidgetProps } from "../homeWidgetRegistry";
 import { FitList } from "../HomeFitList";
@@ -39,24 +40,41 @@ export default function ShippedWidget({ item }: HomeWidgetProps) {
   const [drawing, setDrawing] = useState(false);
 
   // Every merge this week, once: the snapshot's copy and Activity's copy of
-  // the same PR share a repo#number key.
+  // the same PR share an owner/repo#number key.
   const merges = useMemo((): Merge[] => {
     const byKey = new Map<string, Merge>();
+    const names = new Map<string, string>();
+    const owners = new Map<string, Set<string>>();
+    const repoLabel = (owner: string | null | undefined, repo: string) => {
+      const fullName = repo.includes("/") || !owner ? repo : `${owner}/${repo}`;
+      const normalized = fullName.toLowerCase();
+      const short = normalized.split("/").at(-1)!;
+      if (!names.has(normalized)) names.set(normalized, fullName);
+      if (!owners.has(short)) owners.set(short, new Set());
+      owners.get(short)!.add(normalized);
+      return names.get(normalized)!;
+    };
     const since = weekStart.getTime();
     for (const pr of prs.recent) {
       const at = Date.parse(pr.mergedAt ?? "");
       if (!Number.isFinite(at) || at < since) continue;
-      const repo = pr.repo.split("/").at(-1) ?? pr.repo;
-      byKey.set(`${repo.toLowerCase()}#${pr.number}`, { key: pr.id, title: pr.title, number: pr.number, repo, at, open: openPrs });
+      const repo = repoLabel(pr.repoOwner, pr.repo);
+      const key = homePrKey(pr.repoOwner, pr.repo, pr.number, pr.tracked?.id ?? pr.id);
+      byKey.set(key, { key, title: pr.title, number: pr.number, repo, at, open: openPrs });
     }
     for (const entry of Object.values(itemsById)) {
       if (entry.kind !== "pull_request" || entry.phase !== "merged" || entry.dismissedAt) continue;
       const at = Date.parse(entry.statusSince ?? entry.updatedAt);
       if (!Number.isFinite(at) || at < since) continue;
       const destination = entry.destination.kind === "pull_request" ? entry.destination : null;
-      const repo = destination?.repoName ?? entry.project.name;
-      const key = `${repo.toLowerCase()}#${destination?.number ?? entry.id}`;
-      if (!byKey.has(key)) byKey.set(key, { key: entry.id, title: entry.preview?.trim() || entry.title, number: destination?.number ?? null, repo, at });
+      const repo = repoLabel(destination?.repoOwner, destination?.repoName ?? entry.project.name);
+      const key = homePrKey(destination?.repoOwner, destination?.repoName, destination?.number, destination?.prId ?? entry.id);
+      if (!byKey.has(key)) byKey.set(key, { key, title: entry.preview?.trim() || entry.title, number: destination?.number ?? null, repo, at });
+    }
+    // Keep names short unless that would combine two repositories in the breakdown.
+    for (const merge of byKey.values()) {
+      const short = merge.repo.split("/").at(-1)!;
+      if (owners.get(short.toLowerCase())?.size === 1) merge.repo = short;
     }
     return [...byKey.values()].sort((a, b) => b.at - a.at);
   }, [itemsById, openPrs, prs.recent, weekStart]);

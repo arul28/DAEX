@@ -11781,6 +11781,13 @@ const adeBridge = {
         { args },
         () => ipcRenderer.invoke(IPC.computerUseReadArtifactPreview, args),
       ),
+    // One bounded slice of a stored proof's original file. The computer the pin
+    // names keeps the read inside its own artifacts folder. There is no unpinned route.
+    readArtifactRange: (
+      args: { uri: string; offset: number; length: number },
+      pin: OpenProjectBinding,
+    ): Promise<{ totalSize: number; offset: number; data: string }> =>
+      callPinnedRuntimeAction(pin, "computer_use_artifacts", "readArtifactRange", { args }),
     // The loopback server proof videos play from. One per app launch, so the
     // first answer is kept; a failed ask is not, so the next one retries.
     mediaBaseUrl: (): Promise<string | null> => {
