@@ -24,7 +24,7 @@ const MAX_MODEL_ID_CHARS = 200;
 export type ProviderModelListDeps = {
   /** The key saved for a provider id, or null. */
   getSavedKey: (provider: string) => string | null;
-  /** The addresses that key is already used with. */
+  /** The addresses that key belongs to. */
   savedEndpoints: (provider: string) => readonly (string | null | undefined)[];
   fetch?: typeof fetch;
   timeoutMs?: number;
@@ -42,7 +42,7 @@ function parseEndpoint(value: unknown): URL | null {
   }
 }
 
-function modelsUrl(endpoint: URL, protocol: AiProviderModelListArgs["protocol"]): URL {
+function modelsUrl(endpoint: URL, protocol?: AiProviderModelListArgs["protocol"]): URL {
   const url = new URL(endpoint);
   url.hash = "";
   url.pathname = `${url.pathname.replace(/\/+$/, "")}/models`;
@@ -106,7 +106,11 @@ export async function loadProviderModelList(
   if (!key && provider) {
     const saved = deps.getSavedKey(provider)?.trim() ?? "";
     if (saved) {
-      const known = deps.savedEndpoints(provider).some((entry) => parseEndpoint(entry)?.origin === endpoint.origin);
+      // The whole address, not only the host: a gateway can serve one tenant per path.
+      const known = deps.savedEndpoints(provider).some((entry) => {
+        const saved = parseEndpoint(entry);
+        return saved && modelsUrl(saved).href === modelsUrl(endpoint).href;
+      });
       if (!known) return refuse(`The saved key was added for another address. Type the key to load models from ${host}.`);
       key = saved;
     }

@@ -1448,12 +1448,15 @@ export function createAiIntegrationService(args: {
   const loadProviderModels = (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> =>
     loadProviderModelList(args, {
       getSavedKey: getStoredApiKey,
-      savedEndpoints: (provider) => [
-        getApiCredentialSummary(provider)?.baseUrl,
-        ...(projectConfigService.get().effective.ai?.customProviders ?? [])
+      // The address stored with the key decides. A key that came through the
+      // account has none here, so the project's own entry for it stands in.
+      savedEndpoints: (provider) => {
+        const stored = getApiCredentialSummary(provider)?.baseUrl;
+        if (stored) return [stored];
+        return (projectConfigService.get().effective.ai?.customProviders ?? [])
           .filter((entry) => entry.id === provider)
-          .map((entry) => entry.baseURL),
-      ],
+          .map((entry) => entry.baseURL);
+      },
     });
 
   const verifyApiKeyConnection = async (provider: string): Promise<AiApiKeyVerificationResult> => {

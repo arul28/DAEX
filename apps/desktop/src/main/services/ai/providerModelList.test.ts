@@ -38,11 +38,11 @@ describe("loadProviderModelList keeps the key at the address it belongs to", () 
     expect(own.requests).toEqual([`/v1/models Bearer ${KEY}`]);
   });
 
-  it("asks nothing of another address with the saved key", async () => {
+  it("asks nothing of another host or path with the saved key", async () => {
     const other = await startServer(listModels);
     const result = await loadProviderModelList({ baseUrl: other.baseUrl, provider: "gw" }, {
       getSavedKey: () => KEY,
-      savedEndpoints: () => ["https://gateway.example.com/v1", undefined],
+      savedEndpoints: () => ["https://gateway.example.com/v1", other.baseUrl.replace("/v1", "/tenant-b/v1"), undefined],
     });
     expect(result.ok).toBe(false);
     expect(other.requests).toEqual([]);
