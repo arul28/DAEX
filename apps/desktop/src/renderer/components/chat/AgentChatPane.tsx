@@ -130,6 +130,7 @@ import {
   type AgentChatDevinPermissionMode,
   type ChatReactionEmoji,
   type ChatReactionPart,
+  type PendingInputRequest,
 } from "../../../shared/types/chat";
 import {
   devinPermissionModeFromAcpPermissionMode,
@@ -407,12 +408,15 @@ import {
   MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES,
   MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
   appendNewerChatHistoryPage,
+  chatHistoryPageAfterSequence,
   detachedLiveBufferSeed,
   isChatHistoryWindowPage,
   type ChatHistoryWindowPage,
   liveTranscriptTurnId,
   mergeChatHistoryRead,
   mergeOlderChatHistoryPageWithCap,
+  newestWindowSequence,
+  fitChatEventHistory,
   olderHistoryCursorAfterTrim,
   olderPageMayDrop,
   planChatHistoryWindowJump,
@@ -515,6 +519,9 @@ import { hasAttachedTerminalShell, useAttachedTerminalShells } from "../terminal
 import { WORK_HEADER_ICON_BUTTON_CLASS } from "../work/WorkHeaderPaneToggles";
 import { deriveMissionSnapshot, missionHasContent } from "./chatMission";
 import { resolvePendingInputs, type DerivedPendingInput } from "./pendingInput";
+import { useTimedOutCard } from "./timedOutCard";
+import { noteHostTime } from "./hostClock";
+import { agentCardForRequest, askToRetryMessage } from "../../../shared/agentCard";
 import { deriveRuntimeState, userMessageVisibleText, type PendingSteerEntry } from "./chatRuntimeState";
 export { deriveRuntimeState, type PendingSteerEntry } from "./chatRuntimeState";
 import { AskQuestionComposer } from "./AskQuestionComposer";
@@ -549,6 +556,7 @@ import {
   subscribeClosingPendingInputs,
   type AskQuestionDraftState,
 } from "./closingPendingInputs";
+import { rememberPendingInputAnswered } from "./closedPendingInputs";
 import { useComposerSendStart } from "./useComposerSendStart";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
@@ -667,7 +675,7 @@ import { useChatCloudLaneJob } from "../cloudLane/cloudLaneStores";
 import { cloudSizeLabel } from "../cloudLane/cloudLaneJobPresentation";
 import { cloudLaneJobIsLive, cloudLaneJobSizes } from "../../../shared/cloudLaneLife";
 import { chatAccountQueueRoute } from "./chatAccountQueueRoute";
-import { CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
+import { assertSendTaken, CHAT_QUEUE_FULL_MESSAGE } from "../../../shared/chatQueueFull";
 import { CloudLaneHeaderButton } from "../cloudLane/CloudLaneHeaderButton";
 import { CloudLaneDeletingSoonBand } from "../cloudLane/CloudLaneDeletingSoonBand";
 import { newerLaunchDefaults, publishLaunchDefaults, readAccountLaunchDefaults } from "./accountLaunchDefaults";
@@ -2720,6 +2728,7 @@ function sameDerivedPendingInputs(
       a.sessionId !== b.sessionId
       || a.itemId !== b.itemId
       || a.sweptWithoutReceipt !== b.sweptWithoutReceipt
+      || a.timedOut !== b.timedOut
       || a.request.kind !== b.request.kind
       || a.request.blocking !== b.request.blocking
       || a.request.description !== b.request.description
@@ -3979,17 +3988,16 @@ function appendRetainedChatSessionEvents(
   if (!cached) return;
   const combined = mergeAgentChatLiveEvents(cached.events, transcript);
   if (combined === cached.events) return;
-  const merged = trimChatEventHistory(
+  const { events: merged, trimmedHead } = fitChatEventHistory(
     combined,
     MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
     MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES,
   );
-  const trimmedHead = merged.length < combined.length;
   writeAgentChatSessionViewCache(
     sessionId,
     merged,
     deriveRuntimeState(merged),
-    olderHistoryCursorAfterTrim(combined, merged, cached.historyCursor),
+    olderHistoryCursorAfterTrim(trimmedHead, cached.historyCursor),
     MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS,
     false,
     trimmedHead || cached.headTrimmed === true,
@@ -7210,6 +7218,8 @@ function AgentChatPaneContent({
   const olderHistoryCursorRef = useRef<Record<string, number>>({});
   /** Mirror of `newerHistoryCursorBySession` for the async paths. */
   const newerHistoryCursorRef = useRef<Record<string, number>>({});
+  /** The host's history generation when each newer cursor was read. */
+  const newerHistoryGenerationRef = useRef<Record<string, number | undefined>>({});
   const newerHistoryInFlightRef = useRef<Map<string, number>>(new Map());
   /**
    * Chats, by route (pin key, or the tab's binding) and id, whose host
@@ -9224,6 +9234,8 @@ function AgentChatPaneContent({
     ?? null;
   const pendingInputQueue = blockingPendingInputs.length > 1 ? blockingPendingInputs : undefined;
   const composerPendingInput = pendingInput ? pendingInput.request : null;
+  // A card whose agent stopped waiting, until the person sends a message or the turn ends.
+  const timedOut = useTimedOutCard(composerSessionId, composerSessionId ? pendingInputsBySession[composerSessionId] : undefined);
   const selectedSessionHasUnresolvedBrainWait = selectedSessionId != null
     && selectedSessionId.length > 0
     && selectedSession?.awaitingInput === true
@@ -9648,7 +9660,12 @@ function AgentChatPaneContent({
     return ids;
   }, [resolvedPendingInputsBySession, selectedSessionId]), sameSetContents);
   // Steers wait for a turn; an asleep computer runs none.
-  const pendingSteers = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? NO_PENDING_STEERS) : NO_PENDING_STEERS;
+  const queuedMessages = selectedSessionId && selectedSessionId !== restingChatSessionId ? (pendingSteersBySession[selectedSessionId] ?? NO_PENDING_STEERS) : NO_PENDING_STEERS;
+  // The composer lists what the person queued, not DAEX's own updates.
+  const pendingSteers = useMemo(
+    () => queuedMessages.some((steer) => steer.automatic) ? queuedMessages.filter((steer) => !steer.automatic) : queuedMessages,
+    [queuedMessages],
+  );
   /* The exact preset the composer is showing: a running chat's own preset (or
      the pick still waiting for Send), or the draft's. The launch must read its
      source-model ladder, not the harness's ladder, or a picked level is lost
@@ -11876,7 +11893,8 @@ function AgentChatPaneContent({
     ));
   }, []);
 
-  const applyNewerHistoryCursor = useCallback((sessionId: string, cursor: number | null) => {
+  const applyNewerHistoryCursor = useCallback((sessionId: string, cursor: number | null, generation?: number) => {
+    newerHistoryGenerationRef.current[sessionId] = generation;
     if (cursor == null) {
       if (sessionId in newerHistoryCursorRef.current) {
         const next = { ...newerHistoryCursorRef.current };
@@ -12260,6 +12278,7 @@ function AgentChatPaneContent({
             bundledSummaryValue = result.summary;
           }
           let snapshot: AgentChatEventHistorySnapshot = result.snapshot;
+          noteHostTime(sessionId, snapshot?.capturedAt);
           if (resume && snapshot?.sessionId === sessionId && snapshot.resumedFromOffset === resume.offset) {
             // The delta opens with the last event this pane already had; if that
             // seam is gone (the view was trimmed or replaced meanwhile), read
@@ -12518,6 +12537,8 @@ function AgentChatPaneContent({
     options?: {
       interactive?: boolean;
       backfill?: boolean;
+      /** The page's size, when it is not the usual one. */
+      pageBytes?: number;
       whenScrollQuiet?: () => Promise<void> | null;
       /** See `olderPageMayDrop`. Left out for a jump the reader asked for, which may leave the latest messages. */
       roomFrom?: () => number | null;
@@ -12545,12 +12566,12 @@ function AgentChatPaneContent({
         !trimmedHeadSessionsRef.current.has(sessionId)
         && !residentHeadHasOlderEvents(eventsBySessionRef.current[sessionId])
       ) return;
-      // A running turn trims a full window again and again, and each trim drops
-      // the position. With the end on screen, reading it back each time gains nothing.
+      // A full window is trimmed again and again, by a running turn or by a
+      // crew's reports to a resting chat, and each trim drops the position.
+      // With the end on screen, reading it back each time gains nothing.
       if (
         roomFrom
         && !options?.interactive
-        && turnActiveBySessionRef.current[sessionId]
         && backfillCappedSessionsRef.current.has(sessionId)
         && !detachedHistorySessionsRef.current.has(sessionId)
         && roomFrom() == null
@@ -12625,7 +12646,7 @@ function AgentChatPaneContent({
         readPage: (beforeOffset) => withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.getEventHistoryPage({
           sessionId,
           beforeOffset,
-          maxBytes: options?.backfill ? CHAT_HISTORY_BACKFILL_PAGE_MAX_BYTES : CHAT_HISTORY_PAGE_MAX_BYTES,
+          maxBytes: options?.pageBytes ?? (options?.backfill ? CHAT_HISTORY_BACKFILL_PAGE_MAX_BYTES : CHAT_HISTORY_PAGE_MAX_BYTES),
           supersessionScope: paneHistorySupersessionScope,
         }, chatPin)),
       });
@@ -12666,7 +12687,8 @@ function AgentChatPaneContent({
           // detached keeps the rows it buffered (its way back to the tail).
           if (!detachedHistorySessionsRef.current.has(sessionId)) detachHistoryView(sessionId, existing);
           // The dropped newest rows: paged back down when their place is known.
-          applyNewerHistoryCursor(sessionId, droppedNewerCursor);
+          // They came from several reads, so no generation vouches for it (0).
+          applyNewerHistoryCursor(sessionId, droppedNewerCursor, 0);
         }
         const isDetached = detachedHistorySessionsRef.current.has(sessionId);
         if (merged !== existing) {
@@ -12859,7 +12881,7 @@ function AgentChatPaneContent({
       const detaches = plan.kind === "detach" || plan.hitResidentCap;
       if (detaches && !wasDetached) detachHistoryView(sessionId, held);
       applyOlderHistoryCursor(sessionId, plan.olderCursor, false);
-      applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null);
+      applyNewerHistoryCursor(sessionId, detaches ? plan.newerCursor : null, page.historyGeneration);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: plan.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: plan.events }));
       const derived = !detaches ? deriveRuntimeState(plan.events) : undefined;
@@ -12940,15 +12962,29 @@ function AgentChatPaneContent({
     setNewerHistoryLoadingBySession((prev) => ({ ...prev, [sessionId]: true }));
     setNewerHistoryErrorBySession((prev) => (prev[sessionId] ? { ...prev, [sessionId]: null } : prev));
     try {
-      const page = await withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), (chatPin) => api.getEventHistoryPage({
-        sessionId,
-        // An older host ignores `afterOffset` and answers an empty page here.
-        beforeOffset: 0,
-        afterOffset: cursor,
-        maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
-        supersessionScope: paneHistorySupersessionScope,
-      }, chatPin));
+      const readPage = async (place: { afterOffset: number } | { aroundSequence: number }) => (
+        await withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), (chatPin) => api.getEventHistoryPage({
+          sessionId,
+          // An older host ignores `afterOffset` and answers an empty page here.
+          beforeOffset: 0,
+          ...place,
+          maxBytes: CHAT_HISTORY_PAGE_MAX_BYTES,
+          supersessionScope: paneHistorySupersessionScope,
+        }, chatPin))
+      );
+      let page = await readPage({ afterOffset: cursor });
       if (!isCurrentRequest()) return;
+      const cursorGeneration = newerHistoryGenerationRef.current[sessionId];
+      const from = cursorGeneration !== undefined && page.historyGeneration !== undefined && page.historyGeneration !== cursorGeneration
+        ? newestWindowSequence(eventsBySessionRef.current[sessionId] ?? [])
+        : null;
+      if (from != null) {
+        // The host rewrote the file, and the cursor is no place in it any more: go on after the newest row held.
+        // (Rows without a sequence come from before that rewrite existed: their cursor holds.)
+        page = await readPage({ aroundSequence: from });
+        if (!isCurrentRequest()) return;
+        if (isChatHistoryWindowPage(page)) page = { ...page, ...chatHistoryPageAfterSequence(page, from) };
+      }
       if (page.unavailable === true) throw new Error("Chat runtime is temporarily unavailable.");
       if (page.sessionId !== sessionId) throw new Error("Newer-message page did not match this chat.");
       if (!isChatHistoryWindowPage(page)) {
@@ -12957,7 +12993,7 @@ function AgentChatPaneContent({
         void loadHistory(sessionId, { force: true, pin });
         return;
       }
-      if (page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
+      if (from == null && page.hasNewer && page.endOffset <= cursor) throw new Error("Newer-message cursor did not advance.");
       const { maxEvents, maxBytes } = residentCapsFor(sessionId);
       const next = appendNewerChatHistoryPage({
         page,
@@ -12979,7 +13015,7 @@ function AgentChatPaneContent({
         return;
       }
       if (next.trimmedHead) applyOlderHistoryCursor(sessionId, next.olderCursor, next.olderCursor == null);
-      applyNewerHistoryCursor(sessionId, next.newerCursor);
+      applyNewerHistoryCursor(sessionId, next.newerCursor, page.historyGeneration);
       eventsBySessionRef.current = { ...eventsBySessionRef.current, [sessionId]: next.events };
       setEventsBySession((prev) => ({ ...prev, [sessionId]: next.events }));
     } catch (error) {
@@ -14604,6 +14640,8 @@ function AgentChatPaneContent({
     }
 
     for (const [sessionId, sessionQueue] of queuedBySession) {
+      // Only a card reads the host's clock, and it needs it when it comes.
+      if (sessionQueue.some(({ event }) => event.type === "approval_request")) noteHostTime(sessionId, sessionQueue.at(-1)?.timestamp);
       const sessionEvents = eventsBySessionRef.current[sessionId] ?? [];
       if (quiet) {
         const kind = classifyLiveEventBatch(sessionEvents, sessionQueue);
@@ -14649,12 +14687,12 @@ function AgentChatPaneContent({
       const combined = mergeAgentChatLiveEvents(sessionEvents, sessionQueue);
       if (combined === sessionEvents) continue;
       const keepsSelectedWindow = keepsSelectedResidentWindow(sessionId);
-      const updated = trimChatEventHistory(
+      const { events: updated, trimmedHead } = fitChatEventHistory(
         combined,
         keepsSelectedWindow ? MAX_SELECTED_CHAT_SESSION_RESIDENT_EVENTS : MAX_BACKGROUND_CHAT_SESSION_EVENTS,
         keepsSelectedWindow ? MAX_SELECTED_CHAT_SESSION_RESIDENT_BYTES : MAX_BACKGROUND_CHAT_SESSION_RESIDENT_BYTES,
       );
-      if (updated.length < combined.length) {
+      if (trimmedHead) {
         // The trim dropped the head (noteOlderHistoryHeadTrim). A trimmed
         // selected window is full: no backfill page may re-read it.
         noteOlderHistoryHeadTrim(sessionId);
@@ -20982,6 +21020,16 @@ function AgentChatPaneContent({
         ...prev,
         [selectedSessionId]: (prev[selectedSessionId] ?? []).filter((entry) => entry.itemId !== itemId)
       }));
+      // The host took it: this card never opens again, also when the row that
+      // records the answer never reaches this window.
+      if (targetEntry) {
+        rememberPendingInputAnswered(selectedSessionId, targetEntry.raisedAt, {
+          type: "pending_input_resolved",
+          itemId,
+          resolution: decision === "cancel" ? "cancelled" : decision === "decline" ? "declined" : "accepted",
+          ...(answers && !targetHasSecretQuestion ? { answers } : {}),
+        });
+      }
       answered = true;
       // A retry that went through clears the banner its own failure raised.
       const staleApprovalError = approvalErrorRef.current;
@@ -21033,6 +21081,37 @@ function AgentChatPaneContent({
     if (!planAction) await refreshSessions().catch(() => {});
     return true;
   }, [cardIsOpen, chatScopeLaneId, completePlanHandoff, raiseCardError, refreshSessions, selectedSessionId, touchSession]);
+
+  /**
+   * "Ask to retry" on a timed-out card: the person's own short message, into the
+   * running turn when the agent takes one, else as the next turn. Null once it
+   * went out, or why it did not.
+   */
+  const sendAskToRetry = useLatestCallback(async (request: PendingInputRequest): Promise<string | null> => {
+    const sessionId = composerSessionId;
+    if (!sessionId) return null;
+    const provider = selectedSession?.provider;
+    const text = askToRetryMessage(request, agentCardForRequest(request, provider));
+    const pin = chatRuntimePinRef.current;
+    const proofTargetAtSend = cloudAdsProofRef.current;
+    const clientSendId = newClientSendId();
+    const message = { sessionId, text, displayText: text, sentByUser: true, clientSendId };
+    const steers = turnActive;
+    try {
+      touchSession(sessionId);
+      assertSendTaken(await sendWithCloudWakeMark(sessionId, pin, () => withChatPin(chatApiPin(pin, isBoundScopePaneRef.current), async (chatPin) => {
+        if (!steers) return await agentChatApiRef.current.send(message, chatPin);
+        return await agentChatApiRef.current.steer({
+          ...message,
+          ...(supportsActiveTurnDispatchMode(provider, "inline") ? { dispatchMode: "inline" as const } : {}),
+        }, chatPin);
+      })));
+      noteCloudAdsSent(proofTargetAtSend, sessionId, clientSendId);
+      return null;
+    } catch (sendError) {
+      return plainErrorText(sendError, `${BRAND.NAME} couldn't send your message.`);
+    }
+  });
 
   /**
    * Throw a dismissible card away.
@@ -26771,9 +26850,10 @@ function AgentChatPaneContent({
   // mounted transcript row each time.
   const listLoadOlderHistory = useLatestCallback(
     !subagentView && renderedSessionId
-      ? (options?: { backfill?: boolean; whenScrollQuiet?: () => Promise<void> | null; roomFrom?: () => number | null }) => {
+      ? (options?: { backfill?: boolean; pageBytes?: number; whenScrollQuiet?: () => Promise<void> | null; roomFrom?: () => number | null }) => {
           void loadOlderHistory(renderedSessionId, renderedChatRuntimePin, {
             backfill: options?.backfill,
+            pageBytes: options?.pageBytes,
             whenScrollQuiet: options?.whenScrollQuiet,
             roomFrom: options?.roomFrom,
           });
@@ -28866,7 +28946,7 @@ function AgentChatPaneContent({
   // The CTO never offers: its brain starts it on a fresh thread on its own
   // (notes, open work and recent turns carried over) when a cold send would
   // re-read a big chat.
-  const idleCompactOffer = compactionOfferable && !isPersistentIdentitySurface && compactFirst.idleWindowOpen && !turnActive && !pendingInput && pendingSteers.length === 0 && selectedUsageViewModel?.state === "measured" && selectedUsageViewModel.usedTokens != null
+  const idleCompactOffer = compactionOfferable && !isPersistentIdentitySurface && compactFirst.idleWindowOpen && !turnActive && !pendingInput && queuedMessages.length === 0 && selectedUsageViewModel?.state === "measured" && selectedUsageViewModel.usedTokens != null
     ? compactFirstOffer({ provider: selectedProvider, model: selectedSession?.model, events: selectedEvents, cache: selectedSession?.promptCache, idleMs: selectedSession?.compactFirstIdleMs, minTokens: selectedSession?.compactFirstMinTokens, mode: compactionIdleMode, now: compactFirst.now })
     : null;
   const compactFirstChoice = compactFirst.choice?.sessionId === selectedSessionId ? compactFirst.choice : null;
@@ -29265,6 +29345,10 @@ function AgentChatPaneContent({
             }
             pinnedLinearIssue={pinnedLinearIssue}
             pendingInput={composerPendingInput}
+            timedOutInput={timedOut.card?.request ?? null}
+            timedOutError={timedOut.card?.error ?? null}
+            onDismissTimedOut={timedOut.dismiss}
+            onRetryTimedOut={() => timedOut.retry(sendAskToRetry)}
             pendingInputQueue={pendingInputQueue}
             onSelectPendingInput={setFocusedPendingItemId}
             pendingInputLoading={composerSessionId == null ? null
@@ -29508,9 +29592,12 @@ function AgentChatPaneContent({
               });
             }}
             onMoveSteer={selectedSessionId && queuedSteersCanReorder(selectedSession?.provider)
-              ? async (steerId, toIndex) => {
+              ? async (steerId, listIndex) => {
+                // The host's queue also has the automatic messages, and some that this window did not load.
+                const inPlaceOfSteerId = pendingSteers[listIndex]?.steerId;
+                const toIndex = inPlaceOfSteerId ? queuedMessages.findIndex((steer) => steer.steerId === inPlaceOfSteerId) : listIndex;
                 try {
-                  await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.moveSteer({ sessionId: selectedSessionId, steerId, toIndex }, chatPin));
+                  await withChatPin(chatApiPin(chatRuntimePinRef.current, isBoundScopePaneRef.current), (chatPin) => agentChatApiRef.current.moveSteer({ sessionId: selectedSessionId, steerId, toIndex, ...(inPlaceOfSteerId ? { inPlaceOfSteerId } : {}) }, chatPin));
                 } catch (error) {
                   if (isSteerNoLongerQueuedError(error)) {
                     showToast({ tone: "info", title: "That message is no longer queued." });

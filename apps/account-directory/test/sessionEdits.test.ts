@@ -520,9 +520,15 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       parentChatId: "main",
       spawnKind: "subagent",
       workGroup: { id: "wg-1", name: "Group" },
+      startedAt: "2026-07-01T00:00:00.000Z",
+      statusNote: "Reading",
     });
-    // An older version saves it again, with no word of its group.
+    // An older version saves it again, with no word of its group, its start or its note.
     await putSession("cli-sub-1", { kind: "cli", title: "impl:fix", toolType: "codex", parentChatId: "main", spawnKind: "subagent" });
+    // A newer one says there is no note any more.
+    const noted = { kind: "shell", title: "Noted", toolType: null, parentChatId: null };
+    await putSession("shell-note-cleared", { ...noted, statusNote: "Reading" });
+    await putSession("shell-note-cleared", { ...noted, statusNote: null });
     await putSession("shell-attached-1", {
       kind: "shell",
       title: "Shell",
@@ -557,7 +563,10 @@ describe("changes to a chat whose cloud computer is not awake", () => {
       parentChatId: "main",
       spawnKind: "subagent",
       workGroup: { id: "wg-1", name: "Group" },
+      startedAt: "2026-07-01T00:00:00.000Z",
+      statusNote: "Reading",
     });
+    expect(byId.get("shell-note-cleared")).not.toHaveProperty("statusNote");
     expect(byId.get("shell-attached-1")).not.toHaveProperty("workGroup");
     expect(byId.get("cli-sub-1")?.chatSessionId).toBeUndefined();
     expect(byId.get("shell-attached-1")).toMatchObject({

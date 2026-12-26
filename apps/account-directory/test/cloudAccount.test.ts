@@ -17,7 +17,7 @@ import { CLOUD_MENTION_SNAPSHOT_MAX_BYTES } from "../../desktop/src/shared/cloud
 import { settleStoppedCalls } from "../src/cloud/freeModelsFallback";
 import { pruneSponsored } from "../src/cloud/sponsoredReport";
 import { STALE_CLAIM_MS } from "../src/cloud/sponsoredTurns";
-import { PROOFS_A_DAY, handlePublicPricing, settlePhoneAtEnd } from "../src/cloud/adPrice";
+import { PROOFS_A_DAY, handlePublicPricing, rateMoveStatements, settlePhoneAtEnd } from "../src/cloud/adPrice";
 import { phoneCreditMilliOf } from "../src/cloud/credits";
 import { smallCloudLookAlarms, syncAllSmallRates } from "../src/cloud/sponsoredSmall";
 import { expireAccountTests } from "../src/cloud/ownerAccounts";
@@ -25,6 +25,7 @@ import { sweepStaleBackupUploads } from "../src/cloud/laneBackups";
 import { sweepLeftovers } from "../src/cloud/storageSweeps";
 import { runIdleCleanup } from "../src/cloud/idleCleanup";
 import { runBotComputerReleases } from "../src/cloud/botComputerRelease";
+import { cleanupBusy } from "../src/cloud/jobs";
 import { runPlanCleanupPicks } from "../src/cloud/planCleanup";
 import { CloudProviderError, createCloudProvider } from "../src/cloud/provider";
 import { startCloudUpdate } from "../src/cloud/updates";
@@ -36,7 +37,6 @@ import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
 import { ACCOUNT_BLOCKED_MESSAGE } from "../src/cloud/blocks";
 import { spendStatements, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
-import { rateMoveStatements } from "../src/cloud/adPrice";
 import { runCloudMoves } from "../src/cloud/moves";
 import { handleOwnerPromo } from "../src/cloud/promoCodes";
 import { handleInviteLookup, rewardReferralIfDue } from "../src/cloud/referrals";
@@ -51,7 +51,7 @@ import { retryGithubChecks } from "../src/cloud/freePlanGithub";
 import { runStripeBackstop } from "../src/cloud/stripeBackstop";
 import { handleAccountSelfDeleteRequest, type AccountSelfDeleteEnv } from "../src/accountSelfDelete";
 import { handleRequest as handleDirectoryRequest, type Env as DirectoryEnv } from "../src/directory";
-import { applyCloudPlanChange, liveUsedMilli, type CloudEnv, type ComputerRow } from "../src/cloud/store";
+import { applyCloudPlanChange, liveUsedMilli, takeFromDeletes, type CloudEnv, type ComputerRow } from "../src/cloud/store";
 import { MAC_MILLI_PER_MINUTE } from "../src/cloud/plans";
 import { runDailyCostReport } from "../src/cloud/costReport";
 import { grantAad, seal, tokenKey } from "../src/githubApp/seal";
@@ -9111,6 +9111,8 @@ describe("ADE Cloud iPhone", () => {
       if (path === "/apps/remote/upload-url") return reply(200, { upload_url: "https://uploads.example/put", upload_fields: { key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } });
       if (path === "/apps/remote" && method === "POST") {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
+        // Revyl refuses a build that names no artifact (seen 2026-12-26).
+        if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
         return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
       }
       if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
@@ -9201,15 +9203,19 @@ describe("ADE Cloud iPhone", () => {
     expect(sent("/builds/multipart-upload/start")).toHaveLength(1);
   });
 
-  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. */
-  function appStoreVault(key: Record<string, string> | null): void {
+  /** The account's App Store Connect key in its vault (`{ scope: all, kind: integration, key: appstore }`), or none. Like the relay, a key limited to some computers opens only for one of them. */
+  function appStoreVault(key: Record<string, string> | null, where: "everywhere" | "cloud" | "one_mac" = "everywhere"): void {
     Object.assign(harness.env, {
       PUSH_RELAY_URL: "https://relay.test",
       ACTIVITY_RELAY: {
-        fetch: async (input: RequestInfo | URL) => {
+        fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
           const url = new URL(String(input instanceof Request ? input.url : input));
+          const headers = new Headers(init?.headers);
+          const allowed = where === "everywhere" || (where === "cloud" && headers.get("x-ade-machine-kind") === "cloud");
+          const row = { scope: "all", kind: "integration", key: "appstore", updatedAt: "2026-12-10T00:00:00.000Z" };
           if (url.pathname !== "/attention/account/vault/item" || url.searchParams.get("scope") !== "all" || url.searchParams.get("kind") !== "integration" || url.searchParams.get("key") !== "appstore") return new Response("{}", { status: 404 });
-          return new Response(JSON.stringify({ item: key ? { scope: "all", kind: "integration", key: "appstore", value: JSON.stringify(key), updatedAt: "2026-12-10T00:00:00.000Z" } : null }), { status: 200 });
+          if (key && !allowed) return new Response(JSON.stringify({ item: { ...row, value: null, ...(headers.get("x-ade-vault-where") === "1" ? { withheld: true } : { deleted: true }) } }), { status: 200 });
+          return new Response(JSON.stringify({ item: key ? { ...row, value: JSON.stringify(key) } : null }), { status: 200 });
         },
       },
     });
@@ -9222,10 +9228,11 @@ describe("ADE Cloud iPhone", () => {
   it.each([
     { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
     { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
+    { name: "a key that is off for DAEX Cloud says so", free: false, key: ASC_KEY, where: "one_mac" as const, status: 409, code: "appstore_off_in_cloud" },
     { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
-  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code, source }) => {
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, where, status, code, source }) => {
     seedPhoneTester("auto", "on", { free });
-    appStoreVault(key);
+    appStoreVault(key, where);
     const secrets = new Map<string, { key: string; value: string }>();
     const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
     const answer = await release(source ? { source_key: source } : {});
@@ -9238,7 +9245,8 @@ describe("ADE Cloud iPhone", () => {
   it("a signed release: the key reaches Revyl only as a build secret, deleted when the build ends or is refused, and its time counts in the plan's Revyl limit", async () => {
     // A paid plan whose phones start on NoMac: a release still runs on Revyl's runners, with no phone.
     seedPhoneTester("auto", "on");
-    appStoreVault(ASC_KEY);
+    // Limited to chosen computers, DAEX Cloud among them: the call names no computer, and still gets the key.
+    appStoreVault(ASC_KEY, "cloud");
     const secrets = new Map<string, { key: string; value: string }>();
     const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets };
     const calls = revylBuildNetwork(state);
@@ -9254,7 +9262,7 @@ describe("ADE Cloud iPhone", () => {
     const recipe = state.recipe as { secret_refs: string[]; env?: unknown; build_steps: Array<{ command: string }>; artifacts?: unknown };
     expect(recipe.secret_refs).toEqual([secret!.key]);
     expect(recipe.env).toBeUndefined();
-    expect(recipe.artifacts).toBeUndefined();
+    expect(recipe.artifacts).toEqual([{ name: "ipa", path: "build/App.ipa", type: "ipa" }]);
     expect(JSON.stringify(recipe)).not.toMatch(/PRIVATE KEY|ABC123DEF4|6a1b2c3d/);
     expect(recipe.build_steps[0]!.command.length).toBeLessThanOrEqual(8192);
     expect(harness.row("select phone_id, secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ phone_id: null, secret_ref: secretId });
@@ -9271,6 +9279,18 @@ describe("ADE Cloud iPhone", () => {
     expect(calls).toContain(`DELETE /variables/org_launch_env/${secretId}`);
     expect(harness.row("select secret_ref from cloud_phone_builds where job = ?", BUILD_JOB)).toEqual({ secret_ref: null });
     expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(600 * 1_000);
+
+    // An Expo app's packages install in a step of their own, which drops the key first: every step fits Revyl's limit.
+    expect((await release({ expo: true, path: "apps/mobile" })).status).toBe(200);
+    const [expoSecret] = [...secrets.values()];
+    const steps = (state.recipe as { build_steps: Array<{ command: string }> }).build_steps.map(({ command }) => command);
+    expect(steps).toHaveLength(2);
+    expect(Math.max(...steps.map((command) => command.length))).toBeLessThanOrEqual(8192);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeGreaterThan(-1);
+    expect(steps[0]!.indexOf(`unset ${expoSecret!.key}`)).toBeLessThan(steps[0]!.indexOf("ade_install"));
+    expect(steps[1]).not.toContain("ade_install");
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(secrets.size).toBe(0);
 
     // A start Revyl refuses runs nothing: its secret goes at once, with its claim.
     state.start = 400;
@@ -15249,10 +15269,12 @@ describe("Pricing v3's ad price", () => {
         ["its drive still uploads", { status: 409, code: "label_busy" }, { status: 200 }, true],
         ["NoMac is down", { status: 503 }, { status: 200 }, true],
         ["NoMac asks to slow down", { status: 429 }, { status: 200 }, true],
+        ["deleted now, but its row couldn't be closed", { status: 204 }, { status: 200 }, true],
         ["NoMac refuses DAEX's key", { status: 403, code: "forbidden" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
         ["NoMac refuses the request", { status: 400, code: "invalid_label" }, { status: 502, code: "mac_delete_failed", message: "DAEX Cloud couldn't delete the Mac. DAEX has been told. Try again later." }, false],
       ])("NoMac answers the label's delete: %s", async (_label, answer, expected, waits) => {
         label = answer;
+        if (waits && answer.status === 204) harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
         const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
         expect(response.status).toBe(expected.status);
         if (expected.code) expect(await response.json()).toMatchObject({ error: { code: expected.code, message: expected.message } });
@@ -15270,17 +15292,12 @@ describe("Pricing v3's ad price", () => {
         harness.env.CLOUD_CHATS = memoryBucket();
         expect((await harness.send(OWNER, "PUT", "/cloud/chats/mk-mac/chat-mac-del/parts/1", {
           instanceId: MAC,
-          text: "{}\n",
-          row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
+          text: "{}\n", row: { lastSeq: 1, title: "Mac chat", laneId: "lane-mac", laneName: "Mac Lane", projectKey: "github.com/acme/web", provider: "claude" },
         })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", {
-          instanceId: MAC, format: "text", text: "$ done\n",
-          row: { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" },
-        })).status).toBe(200);
-        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", {
-          instanceId: MAC, projectKey: "github.com/acme/web",
-          summary: { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock },
-        })).status).toBe(200);
+        const shellRow = { kind: "shell", toolType: "shell", laneId: "lane-mac", projectKey: "github.com/acme/web" };
+        expect((await harness.send(OWNER, "PUT", "/cloud/sessions/mk-mac/shell-mac-del", { instanceId: MAC, format: "text", text: "$ done\n", row: shellRow })).status).toBe(200);
+        const summary = { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock };
+        expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", { instanceId: MAC, projectKey: "github.com/acme/web", summary })).status).toBe(200);
         label = { status: 409, code: "label_in_use" };
         expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
         expect(session.state).toBe("ready");
@@ -15291,6 +15308,9 @@ describe("Pricing v3's ad price", () => {
         expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select session_id from cloud_session_copies where machine_key = 'mk-mac'")).toEqual([]);
         expect(harness.rows("select lane_id from cloud_git_summaries where machine_key = 'mk-mac'")).toEqual([]);
+        // The delete's own claim ends after 20 minutes. The delete that waits still holds off every clean-up and wake.
+        expect(await cleanupBusy(harness.env, MAC, clock + 21 * MINUTE)).toMatchObject({ code: "computer_deleting" });
+        expect(await takeFromDeletes(harness.env, MAC, clock + 21 * MINUTE)).toBe(false);
         // Still refused at the sweep: kept, the saved work with it.
         await tickAt(clock + MINUTE);
         await sweep();

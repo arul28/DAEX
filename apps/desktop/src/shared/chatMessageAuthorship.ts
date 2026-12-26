@@ -16,6 +16,7 @@ import type { AgentChatEventMetadata } from "./types/chat";
  */
 const HOST_AUTHORED_NON_USER_ACTIVITY_KEYS = [
   "scheduledWake",
+  "queuedWake",
   "spawnCompletion",
   "hostContinuation",
   "agentRelay",

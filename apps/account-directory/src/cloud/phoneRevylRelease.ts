@@ -17,6 +17,7 @@ import {
   buildRunning,
   claimBuild,
   deleteReleaseSecret,
+  expoPackagesCommand,
   parseSourceBuild,
   projectSteps,
   revylBuildWorkspace,
@@ -53,11 +54,12 @@ function releaseBuildNumberAt(now: number): string {
 }
 
 /**
- * The ExportOptions.plist a release exports with (`%s`: the team): App Store
- * Connect, signed automatically, sent there by Xcode itself (`destination:
- * upload`), with the build number the archive has.
+ * The ExportOptions.plist a release exports with (`%s`: the destination,
+ * then the team): App Store Connect, signed automatically, with the build
+ * number the archive has. `export` writes the `.ipa` Revyl collects;
+ * `upload` has Xcode send the app to App Store Connect itself.
  */
-const RELEASE_EXPORT_OPTIONS = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>signingStyle</key><string>automatic</string><key>teamID</key><string>%s</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>";
+const RELEASE_EXPORT_OPTIONS = "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>teamID</key><string>%s</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>";
 
 /** Revyl's longest step command (`RecipeStep.command` in its API): a release over it (a very long `path`) is refused before it claims anything. */
 const REVYL_STEP_COMMAND_MAX = 8192;
@@ -75,7 +77,9 @@ const REVYL_STEP_COMMAND_MAX = 8192;
  *   environment (`ps -E`) and, during the archive, the `.p8` file, as on any
  *   CI machine that signs. The runner and its secret last one build.
  * - The project is found and its packages installed as a build's are
- *   (`projectSteps`; an Expo app's iOS project generated when absent).
+ *   (`projectSteps`; an Expo app's iOS project generated when absent). An
+ *   Expo app's packages go in a step before this one (`releaseSteps`): with
+ *   them, this one is longer than Revyl takes.
  * - The app target's settings say its Info.plist, bundle id and team: a
  *   literal CFBundleVersion there is set to the build number (Expo's
  *   prebuild writes one); `CURRENT_PROJECT_VERSION` covers a generated one.
@@ -83,7 +87,9 @@ const REVYL_STEP_COMMAND_MAX = 8192;
  *   automatic signing through the key (`-allowProvisioningUpdates`): Xcode
  *   makes or fetches the profiles and its cloud-managed distribution
  *   certificate, so no `.p12` or profile is ever asked for (an Admin key), and
- *   the export uploads the build to App Store Connect itself.
+ *   the second export uploads the build to App Store Connect itself. The
+ *   first writes the same signed app to `build/App.ipa`: Revyl refuses a
+ *   build that names no artifact.
  * Every failure Apple's tools name (a build number used before, a key
  * without the rights to sign) ends with one line that says what to do.
  */
@@ -93,7 +99,7 @@ function releaseCommand(input: RevylReleaseInput): string {
     `ADE_ASC="\${${input.secret}:-}"`,
     `unset ${input.secret}`,
     "if [ -z \"$ADE_ASC\" ]; then echo 'error: The App Store Connect key did not reach the build. Run the release again.' >&2; exit 78; fi",
-    ...projectSteps(input),
+    ...projectSteps(input, { installed: true }),
     `BN=${shellQuote(input.buildNumber)}`,
     "OUT=\"$ROOT/build/release\"",
     "mkdir -p \"$OUT\"",
@@ -128,29 +134,46 @@ function releaseCommand(input: RevylReleaseInput): string {
     `CLEAN=${input.clean ? "clean" : ""}`,
     `ade_xcodebuild() { if ade_auth "$@" -scheme "$SCHEME" -configuration ${input.configuration} -destination generic/platform=iOS -archivePath "$OUT/App.xcarchive" -derivedDataPath "$ROOT/build" CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY='Apple Development' PROVISIONING_PROFILE_SPECIFIER= DEVELOPMENT_TEAM="$TEAM" CURRENT_PROJECT_VERSION="$BN" $CLEAN archive; then echo 0 > "$CODE_FILE"; else echo $? > "$CODE_FILE"; fi; }`,
     ...xcodebuildWithMetalSteps("archiving"),
-    `printf '${RELEASE_EXPORT_OPTIONS}\\n' "$TEAM" > "$OUT/export.plist"`,
-    "echo \"DAEX: signing build $BN and sending it to App Store Connect.\"",
-    "if ade_auth -exportArchive -archivePath \"$OUT/App.xcarchive\" -exportOptionsPlist \"$OUT/export.plist\" -exportPath \"$OUT/export\" > \"$OUT/export.log\" 2>&1; then CODE=0; else CODE=$?; fi",
-    "cat \"$OUT/export.log\"",
-    "if [ \"$CODE\" != 0 ]; then",
+    "ade_export() {",
+    `  printf '${RELEASE_EXPORT_OPTIONS}\\n' "$1" "$TEAM" > "$OUT/$1.plist"`,
+    "  if ade_auth -exportArchive -archivePath \"$OUT/App.xcarchive\" -exportOptionsPlist \"$OUT/$1.plist\" -exportPath \"$OUT/$1\" > \"$OUT/export.log\" 2>&1; then CODE=0; else CODE=$?; fi",
+    "  cat \"$OUT/export.log\"",
+    "  if [ \"$CODE\" = 0 ]; then return 0; fi",
     "  if grep -Eqi 'bundle version must be higher|already been uploaded|DUPLICATE|Redundant Binary' \"$OUT/export.log\"; then echo \"error: App Store Connect already has build $BN of this version. Run the release again with a higher --build-number.\" >&2;",
     "  elif grep -Eqi 'cloud signing|cloud-managed|not been given access|permission|FORBIDDEN' \"$OUT/export.log\"; then echo 'error: The App Store Connect key cannot sign for the App Store: connect an Admin key (daex integrations connect appstore).' >&2; fi",
     "  exit \"$CODE\"",
-    "fi",
+    "}",
+    "echo \"DAEX: signing build $BN.\"",
+    "ade_export export",
+    "IPA=$(find \"$OUT/export\" -maxdepth 1 -name '*.ipa' | head -n 1)",
+    "if [ -z \"$IPA\" ]; then echo 'error: Xcode signed the app but wrote no .ipa.' >&2; exit 65; fi",
+    "cp \"$IPA\" \"$ROOT/build/App.ipa\"",
+    "echo \"DAEX: sending build $BN to App Store Connect.\"",
+    "ade_export upload",
     "echo \"DAEX: uploaded build $BN of $APP_ID to App Store Connect. TestFlight shows it once Apple has processed it.\"",
   ].join("\n");
+}
+
+/** A release's steps, in order: an Expo app's packages, then the release itself. */
+function releaseSteps(input: RevylReleaseInput): Array<{ name: string; command: string; type: "run" }> {
+  return [
+    ...(input.expo ? [{ name: "Install packages", command: expoPackagesCommand(input.sub, input.secret), type: "run" as const }] : []),
+    { name: "Sign the app and send it to App Store Connect", command: releaseCommand(input), type: "run" },
+  ];
 }
 
 /**
  * The recipe Revyl runs for a release (`POST /apps/remote`): ADE's release
  * step, the build's dependency caches (packages and pods only, never a build
- * result), and the key's build secret by name (`secret_refs`). No artifact
- * goes back: the export sends the app to App Store Connect itself.
+ * result), and the key's build secret by name (`secret_refs`). The signed
+ * `.ipa` is its artifact, because Revyl starts no build without one; the step
+ * has already sent the app to App Store Connect by then.
  */
 function revylReleaseRecipe(app: string, input: RevylReleaseInput): Record<string, unknown> {
   return {
     app_id: app,
-    build_steps: [{ name: "Sign the app and send it to App Store Connect", command: releaseCommand(input), type: "run" }],
+    artifacts: [{ name: "ipa", path: "build/App.ipa", type: "ipa" }],
+    build_steps: releaseSteps(input),
     framework: "ios",
     platform: "ios",
     profile: "ade-release",
@@ -194,11 +217,16 @@ async function sweepReleaseSecrets(env: CloudEnv, workspace: WorkspaceRow): Prom
  * appstore }`: `{ keyId, issuerId, privateKeyPem }`, written by `daex
  * integrations connect appstore`). Held in memory for the one call: never
  * stored here or logged. A missing key says how to connect one (409
- * `appstore_not_connected`); an unread vault says to try again.
+ * `appstore_not_connected`); an unread vault says to try again. The key is
+ * used on a cloud runner, so its Computers choice must include DAEX Cloud,
+ * whichever computer asks (apps don't name theirs on a phone call).
  */
 async function appStoreKeyOf(env: RelayEnv, authorization: string | null): Promise<AppStoreConnectKey | Response> {
-  const read = authorization ? await readVaultItem(env, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }) : null;
+  const read = authorization ? await readVaultItem(env, authorization, { scope: ACCOUNT_SCOPE_ALL, kind: "integration", key: "appstore" }, { forCloud: true }) : null;
   if (!read?.ok) return fail("vault_unavailable", "DAEX couldn't read this account's App Store Connect key right now. Try again in a moment.", 503);
+  if (read.value?.withheld) {
+    return fail("appstore_off_in_cloud", "This account's App Store Connect key is turned off for DAEX Cloud. Turn it on for DAEX Cloud in Settings › Integrations › App Store Connect, then run the release again.", 409);
+  }
   let parsed: Record<string, unknown> | null = null;
   try {
     const value = read.value?.value ? JSON.parse(read.value.value) as unknown : null;
@@ -263,8 +291,8 @@ export async function routeRevylRelease(
   const choices = releaseChoicesOf(args, now);
   if (choices instanceof Response) return choices;
   const input = (secret: string): RevylReleaseInput => ({ ...build, configuration: build.configuration ?? "Release", ...choices, secret });
-  // The step's length depends on the folder and names only: checked with a secret name as long as the real one.
-  if (new TextEncoder().encode(releaseCommand(input(releaseSecretName(crypto.randomUUID())))).length > REVYL_STEP_COMMAND_MAX) {
+  // A step's length depends on the folder and names only: checked with a secret name as long as the real one.
+  if (releaseSteps(input(releaseSecretName(crypto.randomUUID()))).some(({ command }) => new TextEncoder().encode(command).length > REVYL_STEP_COMMAND_MAX)) {
     return fail("bad_request", "The folder, scheme or bundle id is too long for a cloud release build.", 400);
   }
   const key = await appStoreKeyOf(env, authorization);

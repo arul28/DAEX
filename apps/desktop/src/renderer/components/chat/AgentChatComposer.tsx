@@ -2673,6 +2673,10 @@ function AgentChatComposerImpl({
   allowAttachmentOnlySubmit = false,
   pinnedLinearIssue = null,
   pendingInput,
+  timedOutInput,
+  timedOutError,
+  onRetryTimedOut,
+  onDismissTimedOut,
   pendingInputQueue,
   onSelectPendingInput,
   pendingInputLoading = null,
@@ -3019,6 +3023,15 @@ function AgentChatComposerImpl({
    * its history ("partial").
    */
   pendingInputLoading?: "unread" | "partial" | null;
+  /**
+   * A card whose agent stopped waiting before anyone answered (`timedOutCard.ts`).
+   * It only says so: nothing waits on it, and the prompt box stays free. An open
+   * card is shown first.
+   */
+  timedOutInput?: PendingInputRequest | null;
+  timedOutError?: string | null;
+  onRetryTimedOut?: () => void;
+  onDismissTimedOut?: () => void;
   approvalResponding?: boolean;
   /**
    * Why the open card's last answer did not go through, when the card shows
@@ -9508,7 +9521,9 @@ function AgentChatComposerImpl({
    */
   const askQuestionRequest = askQuestionActive && pendingInput ? pendingInput : null;
   // With its chat: two chats can have a card of one id (`openAnswersKey`), and one pane shows both in turn.
-  const pendingCardKey = pendingInput ? `${sessionId ?? ""}:${pendingInput.itemId ?? pendingInput.requestId}` : undefined;
+  // The open card, or the one just timed out: the same key, so it changes in place.
+  const shownCard = pendingInput ?? timedOutInput ?? null;
+  const pendingCardKey = shownCard ? `${sessionId ?? ""}:${shownCard.itemId ?? shownCard.requestId}` : undefined;
   const selectedIosContext = iosElementContextItems.find((item) => item.id === selectedIosContextId) ?? null;
   const selectedAppControlContext = appControlContextItems.find((item) => item.id === selectedAppControlContextId) ?? null;
   const selectedBuiltInBrowserContext = builtInBrowserContextItems.find((item) => item.id === selectedBuiltInBrowserContextId) ?? null;
@@ -9783,9 +9798,9 @@ function AgentChatComposerImpl({
   )?.issue ?? null;
   // The provider's ask on the agent card frame: the host's descriptor, or
   // the same one derived here for a host too old to send it.
-  const pendingAgentCard = !pendingInput || pendingInput.kind === "plan_approval"
+  const pendingAgentCard = !shownCard || shownCard.kind === "plan_approval"
     ? null
-    : agentCardForRequest(pendingInput, sessionProvider) ?? fallbackAgentCard(pendingInput);
+    : agentCardForRequest(shownCard, sessionProvider) ?? fallbackAgentCard(shownCard);
 
   // The composer renders on every keystroke (the draft is a prop). Everything
   // below reads no draft text, or only a fact about it, so each block keeps its
@@ -10701,16 +10716,16 @@ function AgentChatComposerImpl({
           ? "border-0 bg-transparent shadow-none"
           : "mx-auto w-full max-w-[var(--chat-column,52rem)]",
       )}
-      pendingBanner={pendingInput && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
+      pendingBanner={shownCard && (!askQuestionRequest || (pendingInputQueue?.length ?? 0) > 1) ? (
         <>
-        {pendingInputQueue && onSelectPendingInput ? (
+        {pendingInput && pendingInputQueue && onSelectPendingInput ? (
           <PendingInputStack
             entries={pendingInputQueue}
             activeItemId={pendingInput.itemId ?? pendingInput.requestId}
             onSelect={onSelectPendingInput}
           />
         ) : null}
-        {askQuestionRequest ? null : pendingInput.kind === "plan_approval" ? (
+        {askQuestionRequest ? null : pendingInput?.kind === "plan_approval" ? (
           <ChatProposedPlanCard
             key={pendingCardKey}
             source={pendingInput.source}
@@ -10742,14 +10757,16 @@ function AgentChatComposerImpl({
           // derived here (`agentCardForRequest`).
           <AgentCardComposer
             key={pendingCardKey}
-            request={pendingInput}
+            request={shownCard}
+            sessionId={sessionId}
+            timedOut={pendingInput ? null : { onRetry: () => onRetryTimedOut?.(), onDismiss: () => onDismissTimedOut?.() }}
             card={pendingAgentCard}
             chatProvider={sessionProvider}
             runtimePin={chatRuntimePin ?? null}
             responding={approvalResponding ?? false}
-            error={pendingInputError ?? null}
+            error={(pendingInput ? pendingInputError : timedOutError) ?? null}
             restoredNote={pendingInputRestoredDraft?.decision === "decline" ? pendingInputRestoredDraft.responseText ?? null : null}
-            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, pendingInput.itemId ?? pendingInput.requestId)}
+            onAnswer={(decision, answers, note) => onApproval(decision, note ?? null, answers, undefined, shownCard.itemId ?? shownCard.requestId)}
           />
         ) : null}
         </>

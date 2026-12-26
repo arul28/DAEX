@@ -507,6 +507,8 @@ export type AcpBackgroundWork = {
   runningCount(): number;
   /** What it says of one swarm worker, for the Team panel; null for one it does not watch. */
   swarmWorkerState?(conversationId: string): "working" | "parked" | "stopped" | null;
+  /** What a subagent is called, also before its row is in the chat; null for one it does not know. */
+  subagentName?(conversationId: string): string | null;
   /**
    * What the agent's own records say about a turn that has shown nothing since
    * `sinceMs`. Read when the quiet watch fires, and while its card is up.
@@ -526,6 +528,20 @@ export type AcpAsyncQuestion = {
 
 /** Reads one turn's real outcome after `session/prompt` answers. Never throws. */
 export type AcpTurnOutcomeCheck = (response: AcpPromptResponse | null) => Promise<AcpTurnFailure | null>;
+
+/** See `AcpDialect.childQuestions`. */
+export type AcpChildQuestions = {
+  /** The subagent's own session id, or null when the main agent asks. */
+  askedBy(toolCallId: string, sessionId: string): string | null;
+  /** How long the agent keeps a subagent's question open. */
+  waitsMs: number;
+  /**
+   * What an update of a subagent's tool call says of its open question: the
+   * agent stopped waiting for an answer, or the call ended some other way.
+   * Null while it still waits.
+   */
+  readEnd(update: AcpSessionUpdate): "timed_out" | "dropped" | null;
+};
 
 /** See `AcpDialect.ownPlanMode`. */
 export type AcpOwnPlanMode = {
@@ -934,6 +950,13 @@ export type AcpDialectBase = {
     meta?: Readonly<Record<string, unknown>>;
     toolCall: AcpToolCallUpdate;
   }) => { reason: string; metadata?: Record<string, unknown> } | null;
+
+  /**
+   * Permission questions of a subagent that arrive on the chat's own session,
+   * for an agent that stops waiting on them after a while. The card then names
+   * the subagent and shows the time (`providerMetadata.timeLimit`).
+   */
+  readonly childQuestions?: AcpChildQuestions;
 
   /**
    * The agent's own Plan mode, for an agent that enters it by itself and asks

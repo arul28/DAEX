@@ -9,20 +9,21 @@ import {
   useRootAppStore,
 } from "../../state/appStore";
 import { useTurnStallClock } from "../../lib/useTurnStallClock";
-import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import { LeadAvatar, deriveLeadAvatarState, useFreshlyDone } from "./LeadAvatar";
 import { LeadCustomizePopover } from "./LeadCustomizePopover";
+import { useLaunchingLeadChildren } from "./leadLaunches";
 import {
-  managedChildrenInSessions,
-  managedChildrenOnOtherMachines,
+  childIndexOfMachines,
+  childIndexOfSessions,
+  crewOf,
   summarizeLeadCrew,
   useActiveTabBinding,
   useEffectiveSessionLead,
   type LeadCrewSummary,
 } from "./leadApi";
 
-const NO_CLOCK_SESSIONS: readonly TerminalSessionSummary[] = [];
+const NO_SESSIONS: readonly TerminalSessionSummary[] = [];
 
 export type LeadHeaderStatus = LeadCrewSummary & {
   lead: SessionLeadConfig | null;
@@ -68,90 +69,67 @@ export function useChatLeadStatus(args: {
   const isLeadOnBoundMachine = !binding
     || (tabBindingInfo.binding != null && binding.key === tabBindingInfo.binding.key)
     || (tabBindingInfo.stateKey != null && projectStateKeyForBinding(binding) === tabBindingInfo.stateKey);
-  // Only subscribe to this session's managed children on the active tab's machine
-  // so unrelated local updates never re-render remote/Cloud chat panes.
-  const boundForeign = useAppStore(useShallow((state) => {
-    if (isLeadOnBoundMachine || !sessionId) return managedChildrenInSessions(null, null);
+  const isLead = lead != null;
+  // Of the active tab's machine, only the chats an agent started: unrelated
+  // local updates never re-render remote/Cloud chat panes.
+  const boundChildren = useAppStore(useShallow((state) => {
+    if (isLeadOnBoundMachine || !sessionId) return NO_SESSIONS;
     const key = projectStateKeyForBinding(state.projectBinding, state.project?.rootPath ?? rootPath ?? null);
-    return managedChildrenInSessions(key ? state.sessionsCacheByProject[key] : null, sessionId);
+    const byParent = childIndexOfSessions(key ? state.sessionsCacheByProject[key] : null);
+    return isLead ? [...byParent.values()].flat() : byParent.get(sessionId) ?? NO_SESSIONS;
   }));
+  // Its lanes still in setup are in no list yet. Last, so a listed chat wins over its stand-in.
+  const launching = useLaunchingLeadChildren(sessionId, isLead);
   // Before promotion too: a crew on other machines counts toward offering it.
-  const foreignChildren = useRootAppStore(useShallow((state) =>
-    managedChildrenOnOtherMachines(state.crossMachineLanesByMachineId, sessionId)));
+  const crew = useRootAppStore(useShallow((state) => crewOf(sessionId, [
+    childIndexOfSessions(localSessions),
+    childIndexOfSessions(boundChildren),
+    childIndexOfMachines(state.crossMachineLanesByMachineId),
+    childIndexOfSessions(launching),
+  ], isLead)));
 
   // A wake that comes due or a run that goes stale changes the status with no new data.
-  const clockSessions = useMemo(() => (lead && sessionSummary
-    ? [sessionSummary, ...managedChildrenInSessions(localSessions, sessionId), ...boundForeign, ...foreignChildren]
-    : NO_CLOCK_SESSIONS), [boundForeign, foreignChildren, lead, localSessions, sessionId, sessionSummary]);
+  const clockSessions = useMemo(
+    () => (lead && sessionSummary ? [sessionSummary, ...crew] : NO_SESSIONS),
+    [crew, lead, sessionSummary],
+  );
   const nowMs = useTurnStallClock(clockSessions);
+  const localIds = useMemo(() => new Set(localSessions?.map((session) => session.id)), [localSessions]);
 
   return useMemo<LeadHeaderStatus>(() => {
-    const local = managedChildrenInSessions(localSessions, sessionId);
-    const seenIds = new Set<string>();
-    const localIds = new Set<string>();
-    for (const child of local) {
-      seenIds.add(child.id);
-      localIds.add(child.id);
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (rawId) {
-        seenIds.add(rawId);
-        localIds.add(rawId);
-      }
-    }
-    const boundForeignIds = new Set<string>();
-    const foreign: TerminalSessionSummary[] = [];
-    for (const child of boundForeign) {
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
-      seenIds.add(child.id);
-      boundForeignIds.add(child.id);
-      if (rawId) {
-        seenIds.add(rawId);
-        boundForeignIds.add(rawId);
-      }
-      foreign.push(child);
-    }
-    for (const child of foreignChildren) {
-      const rawId = savedTerminalAddress(child.id)?.sessionId;
-      if (seenIds.has(child.id) || (rawId && seenIds.has(rawId))) continue;
-      seenIds.add(child.id);
-      if (rawId) seenIds.add(rawId);
-      foreign.push(child);
-    }
-    const crew = summarizeLeadCrew(sessionSummary, [...local, ...foreign], nowMs, {
+    const summary = summarizeLeadCrew(sessionSummary, crew, nowMs, {
       isTurnRunning: isLeadTurnRunning,
       needsInput: leadNeedsInput,
       nativeSubagentCount,
     });
-    const waitingId = crew.waitingThread?.id ?? null;
+    const waitingId = summary.waitingThread?.id ?? null;
     const waitingThreadBinding = waitingId
       ? localIds.has(waitingId)
         ? (binding ?? tabBindingInfo.binding)
-        : boundForeignIds.has(waitingId)
+        : boundChildren.some((child) => child.id === waitingId)
           ? tabBindingInfo.binding
           : null
       : null;
     return {
-      ...crew,
+      ...summary,
       lead,
       sessionSummary,
-      activeManagedTitles: crew.activeThreads.map(primarySessionLabel),
-      onlyThreadNote: crew.activeCrewCount === 1 ? crew.activeThreads[0]?.statusNote ?? null : null,
-      managedCount: foreign.length
-        + local.filter((child) => sessionSummary?.laneId && child.laneId !== sessionSummary.laneId).length,
+      activeManagedTitles: summary.activeThreads.map(primarySessionLabel),
+      onlyThreadNote: summary.activeCrewCount === 1 ? summary.activeThreads[0]?.statusNote ?? null : null,
+      managedCount: crew.filter((child) => !localIds.has(child.id)
+        || (sessionSummary?.laneId && child.laneId !== sessionSummary.laneId)).length,
       waitingThreadBinding,
     };
   }, [
     binding,
-    boundForeign,
-    foreignChildren,
+    boundChildren,
+    crew,
     isLeadTurnRunning,
     lead,
     leadNeedsInput,
-    localSessions,
+    localIds,
     nativeSubagentCount,
     nowMs,
-    sessionId,
     sessionSummary,
     tabBindingInfo.binding,
   ]);
