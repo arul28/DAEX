@@ -5882,6 +5882,22 @@ private struct WorkAgentCardPreviewGallery: View {
     subjectLabel: "npm test -- --watch=false rm -rf build"
   )
 
+  /// Copilot explains a long command itself (`commandSummary`).
+  private let copilotSummary = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Copilot shell permission",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete",
+    allowForChatLabel: "Allow these commands for this chat",
+    choices: [],
+    denyNote: true,
+    summary: WorkAgentCardCommandSummary(
+      label: "Copilot's summary",
+      text: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket."
+    )
+  )
+
   /// Claude's approval: Deny takes a typed reason.
   private let claudeDeny = WorkAgentCardModel(
     kind: .approve,
@@ -5911,6 +5927,14 @@ private struct WorkAgentCardPreviewGallery: View {
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        WorkAgentCardStrip(
+          itemId: "copilot-summary",
+          card: copilotSummary,
+          prose: "Allow Copilot to run:\n\(copilotSummary.subjectVerbatim ?? "")",
+          busy: false,
+          fallbackProvider: "copilot",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
         WorkAgentCardStrip(
           itemId: "claude-deny",
           card: claudeDeny,

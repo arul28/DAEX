@@ -2217,7 +2217,7 @@ import type { CopilotSdkQueueRequest, CopilotSdkQueueResult, CopilotSdkTaskContr
 import { copilotAssistedAnswer, copilotPersonAnswer } from "./copilotSdkProtocol";
 import { copilotBreadcrumb, reportCopilotProblem } from "./copilotSentry";
 import { classifyCopilotError, createCopilotSdkEventMapperState, nextCopilotTurnMapperState, mapCopilotSdkEvent, mapCopilotSubagentEventsToTranscript, copilotGoalBlockedDetail, copilotSdkDoneUsage, copilotTurnOwnPaths, isCopilotFusionPassEvent, takeCopilotFusionTurnNotice, type CopilotSdkEventMapperState } from "./copilotSdkEventMapper";
-import { copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
+import { copilotCommandCardMetadata, copilotParentDomainApproval, copilotSessionApproval, copilotSessionApprovalLabel, copilotShellRequestReadsOnly, copilotUserInputReply, evaluateCopilotPermissionPolicy } from "./copilotSdkPermissions";
 import {
   copilotLoginKey,
   copilotModelCatalogGeneration,
@@ -85682,6 +85682,7 @@ export function createAgentChatService(args: {
         const assistedReason = mode === "assisted" && assisted?.recommendation === "requireApproval" && typeof assisted.reason === "string"
           ? assisted.reason.trim().slice(0, 600)
           : "";
+        const assistedNote = assistedReason ? `Copilot's Assisted reviewer asked for you: ${assistedReason}` : null;
         const permissionQuestion = kind === "exit_plan_mode"
           ? "Approve this plan and let Copilot continue?"
           : copilotPermissionQuestion(kind, request, commandText);
@@ -85700,12 +85701,17 @@ export function createAgentChatService(args: {
           body: summary,
           source: "copilot",
           kind: kind === "exit_plan_mode" ? "plan_approval" : "approval",
-          providerMetadata: { copilotSdk: true, request },
+          providerMetadata: {
+            copilotSdk: true,
+            request,
+            ...copilotCommandCardMetadata(request),
+            ...(assistedNote ? { decisionReason: assistedNote } : {}),
+          },
           eventDescription: summary,
           eventDetail: { copilotSdk: true, request },
           questions: [{
             id: "copilot-permission",
-            question: assistedReason ? `${permissionQuestion}\n\nCopilot's Assisted reviewer asked for you: ${assistedReason}` : permissionQuestion,
+            question: assistedNote ? `${permissionQuestion}\n\n${assistedNote}` : permissionQuestion,
             options: [
               { label: "Allow once", value: "approve-once" },
               // Only when Copilot can remember it (see copilotSessionApproval).
