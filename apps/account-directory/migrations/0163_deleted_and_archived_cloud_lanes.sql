@@ -1,7 +1,7 @@
 -- The 30-day undo of a deleted cloud lane (src/cloud/deletedLanes.ts), and
 -- the computer of an archived lane that goes once it rests with everything
--- saved (src/cloud/laneArchive.ts). Additive only: apply before the Worker
--- that reads it.
+-- saved (src/cloud/laneArchive.ts). Apply before the Worker that reads it.
+-- Additive, but for the last two updates, which remove stored file names.
 
 -- A lane the person deleted while DAEX held a saved copy of its work: what a
 -- restore needs to list it again as a lane without a computer. Nothing here
@@ -70,6 +70,8 @@ alter table cloud_lanes_without_computer add column archived_at integer;
 
 -- The names of files git ignores that computers sent so far. From here on the row says only how many there are
 -- (`ignoredFilesOf` in src/cloud/idleCleanup.ts): a name can say what the work is.
+-- The Worker before this one can still write names until it is replaced: run these two again after the deploy. A
+-- second run changes no count.
 update cloud_computers set ignored_files_json = json_remove(
   json_set(ignored_files_json,
     '$.more', coalesce(json_extract(ignored_files_json, '$.more'), 0) + coalesce(json_array_length(ignored_files_json, '$.paths'), 0),
