@@ -12,7 +12,6 @@ import { laneWorkOfRow } from "./diskUsage";
 import { deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
 import { laneFactsOfRow } from "./lanesWithoutComputer";
-import { saveBeforeDelete } from "./planCleanup";
 import { cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
@@ -21,7 +20,7 @@ import { listComputers, logCloud, ownedComputer, reportCloudFailure, type CloudE
  * Delete the cloud computers of one project (C10, plan-final decision 5):
  * Lane L's Delete project window calls it. Every computer of this account
  * whose lane facts name the origin. Each goes only when every lane's work is
- * saved as a lane backup (`saveBeforeDelete`, as the plan cleanup): a
+ * saved as a lane backup (`deleteGate.ts`, as the plan cleanup): a
  * resting computer is never woken for it and nothing is pushed. A computer
  * whose lanes are not all saved stays, with why, and the caller offers
  * "Delete anyway".
@@ -154,15 +153,13 @@ async function runOne(env: CloudEnv, provider: CloudProvider, row: JobRow): Prom
     // A move or a copy works on it: deleting one end while the other holds half the files could lose both. Nor does it cut a resize or an update.
     const busy = await cleanupBusy(env, computer.instance_id);
     if (busy) return await (busy.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", busy.message));
-    const work = await saveBeforeDelete(env, provider, computer, "project_delete");
-    if (!work.ok) {
-      logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: work.code });
-      return settle(env, row, "kept", work.reason);
+    const gone = await deleteThroughGate(env, provider, computer, { who: "project_delete", reason: "project_delete" }, { ask: { at: Date.now(), waits: true, save: "make" } });
+    if (!gone.ok) {
+      if (gone.code === "computer_deleting") return await wait(env, row);
+      logCloud("cloud.project_delete_computer_kept", { instanceId: computer.instance_id, code: gone.code });
+      return settle(env, row, "kept", gone.reason);
     }
-    // The save took minutes, so a move may have begun meanwhile, or someone may have used it.
-    const gone = await deleteThroughGate(env, provider, computer, { who: "project_delete", reason: "project_delete" },
-      { ground: { kind: "saved", saved: work.saved }, claim: { at: Date.now(), waits: true }, frozen: !work.resting });
-    if (!gone.ok) return await (gone.code === "computer_deleting" ? wait(env, row) : settle(env, row, "kept", gone.reason));
+    if (gone.proof === "gone") return settle(env, row, "gone", null);
     logCloud("cloud.project_delete_computer_deleted", { instanceId: computer.instance_id });
     return settle(env, row, "deleted", null);
   } catch (error) {

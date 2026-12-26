@@ -693,7 +693,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         tellMoved(record);
       }
       setStage(record, "remove", result.ok ? "done" : "warning", {
-        detail: result.ok ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+        detail: result.ok ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
       });
     }
     await nameMovedComputer(record, null);
@@ -836,7 +836,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     tellMoved(record);
     if (stageOf(record, "start")?.status !== "done") setStage(record, "start", "done");
     setStage(record, "remove", result.sourceDeleted ? "done" : "warning", {
-      detail: result.sourceDeleted ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+      detail: result.sourceDeleted ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
     });
     await nameMovedComputer(record, result.name);
     deps.changed();

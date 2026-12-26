@@ -1356,7 +1356,7 @@ const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `oweDelete` in owedDeletes.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
@@ -1818,10 +1818,11 @@ export class ComputerCloseError extends Error {
 export async function deleteComputer(
   env: CloudDb,
   provider: Pick<CloudProvider, "instanceEvents" | "deleteInstance">,
-  { computer }: DeletePass,
+  pass: DeletePass,
   args: DeleteArgs,
   now: number,
 ): Promise<void> {
+  const computer = pass.computer;
   const events = await provider.instanceEvents(computer.instance_id).catch((error: unknown) => {
     reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return null;

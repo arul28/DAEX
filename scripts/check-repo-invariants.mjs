@@ -1949,20 +1949,31 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   return findUncalledUnderscoreFunctions(declared, mentionLines);
 }
 
-/** The files that ask a provider to delete, with how many times: `store.ts` behind the gate, a snapshot's own fork, and the last step of a free and of a move, both after the gate. */
-const PROVIDER_DELETE_CALLS = { "store.ts": 1, "repoSnapshotJob.ts": 1, "frees.ts": 1, "moves.ts": 1, "computerProvider.ts": 1 };
+/**
+ * Everything that deletes a cloud computer or a Mac's drive for good, and the files that may do it, with how many times.
+ * `deleteComputer` (store.ts) needs a `DeletePass`, which only `deleteGate.ts` can make: the type sees to
+ * that, so a cast to it is refused as well. The rest:
+ * a snapshot's own fork, the last step of a free and of a move (both ask again for a computer that passed), and the Macs
+ * of an account that is deleted (`forgetAccountMacs`).
+ */
+const CLOUD_DELETE_ENTRIES = [
+  [/\.deleteInstance\(/g, { "store.ts": 1, "repoSnapshotJob.ts": 1, "frees.ts": 1, "moves.ts": 1, "computerProvider.ts": 1 }],
+  [/"DELETE", instancePath\(/g, { "provider.ts": 1 }],
+  [/(?<!function )\bdeleteMac\(/g, { "computerProvider.ts": 1, "macProvider.ts": 1 }],
+  [/"DELETE", `\/labels\//g, { "macProvider.ts": 2 }],
+  [/\bas DeletePass\b/g, {}],
+];
 
 export function checkCloudDeletesPassTheGate(root = DEFAULT_ROOT, { cache = null } = {}) {
   const dir = path.join(root, "apps/account-directory/src");
   if (!fs.existsSync(dir)) return [];
-  return readSources(dir, cache).flatMap(({ file, text }) => {
-    const calls = text.match(/\.deleteInstance\(/g)?.length ?? 0;
-    const allowed = PROVIDER_DELETE_CALLS[path.basename(file)] ?? 0;
-    return calls <= allowed ? [] : [
-      `${path.relative(root, file).split(path.sep).join("/")}: \`deleteInstance\` is called outside the delete gate. ` +
+  return readSources(dir, cache).flatMap(({ file, text }) => CLOUD_DELETE_ENTRIES.flatMap(([entry, allowed]) => {
+    const calls = text.match(entry)?.length ?? 0;
+    return calls <= (allowed[path.basename(file)] ?? 0) ? [] : [
+      `${path.relative(root, file).split(path.sep).join("/")}: a cloud computer is deleted outside the delete gate (${entry.source}). ` +
         "Use `deleteThroughGate` (`cloud/deleteGate.ts`), which checks that the computer's work is saved.",
     ];
-  });
+  }));
 }
 
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {

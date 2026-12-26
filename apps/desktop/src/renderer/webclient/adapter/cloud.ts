@@ -554,7 +554,7 @@ export function createWebCloudNamespace(
       const instanceId = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
       if (!api) return { ok: false, blocker: null, message: `Sign in to your ${BRAND.NAME} account here to change this computer.` };
       if (!isCloudInstanceId(instanceId)) return { ok: false, blocker: null, message: `${BRAND.NAME} doesn't know that computer.` };
-      return await life.deleteComputer(instanceId);
+      return await life.deleteComputer(instanceId, args.withoutCopy === true);
     }
     if (!api) {
       if (args.action !== "sleep" && args.action !== "wake") {

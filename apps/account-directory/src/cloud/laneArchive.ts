@@ -15,6 +15,8 @@
  *   same there.
  * - A computer that an archived chat borrowed goes too (`archiveRunners`), but
  *   only with no saved work at all: it has no lane that could get it back.
+ * - A computer whose chat was deleted goes too, once its work is saved
+ *   (`deleteReleased`): its saved work is kept for the undo.
  * - Nothing goes while anything is in doubt: a save that failed or didn't fit,
  *   or that left out a chat or the files git ignores, another lane in use there,
  *   a start since the save, a message or a timed wake-up that waits for this
@@ -25,10 +27,11 @@
 import { isCloudBlocked } from "./blocks";
 import { fail, json, readJson, UNREADABLE_REQUEST_MESSAGE } from "./http";
 import { CLOUD_PATHS, type CloudLaneArchiveAsks } from "./contract";
-import { deleteThroughGate, lastSave, readInstance } from "./deleteGate";
+import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { cleanupBusy } from "./jobs";
-import { laneArchiveStatement, laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
+import { laneArchiveStatement } from "./lanesWithoutComputer";
+import { runAfterSteps } from "./computerDeleteAfter";
+import { RELEASED, SAVED_RUNNER_OWNERS_SQL } from "./runnerComputers";
 import { callingComputer } from "./sessionCopies";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import { logCloud, reportCloudFailure, type CloudEnv, type ComputerRow } from "./store";
@@ -72,16 +75,12 @@ async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, inst
   if (await isCloudBlocked(env, computer.user_id)) return "blocked";
   if (await cleanupBusy(env, instanceId)) return "busy";
   try {
-    const save = await lastSave(env, instanceId, { chats: true, restingOnly: true });
-    if (!save.ok) return "not_resting";
     const borrowed = await env.DB.prepare("select 1 from cloud_chat_runners where instance_id = ?").bind(instanceId).first() != null;
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await readInstance(provider, instanceId))?.metadata));
-    // Without a name the lane could not be listed, and would be lost.
-    if (!borrowed && !namesLane(lane)) return "failed";
     // `stands`: what else an archive asks (no other lane in use there, no message or wake that waits), read again under the claim.
+    // Without a name the lane could not be listed, and would be lost: it needs one.
     const gone = await deleteThroughGate(env, provider, computer, { who: "archive", reason: borrowed ? "chat_archived" : "lane_archived" },
-      { ground: { kind: "saved", saved: save.saved, stands: async () => await freeable() != null }, claim: { at: Date.now(), waits: true }, keepLane: borrowed ? null : { lane, reason: "freed" } });
-    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : "not_resting";
+      { ask: { at: Date.now(), waits: true, save: "rest", stands: async () => await freeable() != null }, keepLane: borrowed ? null : { reason: "freed", required: true } });
+    if (!gone.ok) return gone.code === "computer_busy" || gone.code === "computer_deleting" ? "busy" : gone.code === NO_LANE_CODE ? "failed" : "not_resting";
     logCloud("cloud.lane_archive_freed", { userId: computer.user_id, instanceId });
     return "freed";
   } catch (error) {
@@ -91,12 +90,47 @@ async function freeArchivedComputer(env: CloudEnv, provider: CloudProvider, inst
   }
 }
 
-/** From the minute cron: the archived lanes whose computers rest with everything saved. One indexed read when there are none. */
+/**
+ * The computers whose chat was deleted (`releaseBorrowedComputersForChats`): saved now when awake, then deleted, while
+ * that chat still has them. Asleep, one goes only with the save it rests with, and never wakes for it.
+ */
+async function deleteReleased(env: CloudEnv, provider: CloudProvider, now: number): Promise<number> {
+  const released = "select c.*, a.report_id as released_by from cloud_lane_archives a join cloud_computers c on c.instance_id = a.instance_id join cloud_chat_runners r on r.instance_id = c.instance_id and r.chat_id = a.report_id where a.asked = ? and c.deleted_at is null and c.mac_delete_after_save_at is null";
+  const due = (await env.DB.prepare(`${released} and a.next_at <= ? order by a.next_at limit ?`).bind(RELEASED, now, FREE_PER_TICK).all<ComputerRow>()).results ?? [];
+  const ended = await Promise.all(due.map(async (computer): Promise<number> => {
+    const instanceId = computer.instance_id;
+    // Written first, so overlapping ticks try it once.
+    const taken = await env.DB.prepare("update cloud_lane_archives set next_at = ? where instance_id = ? and next_at <= ?").bind(now + RETRY_MS, instanceId, now).run();
+    if ((taken.meta?.changes ?? 0) !== 1) return 0;
+    try {
+      const gone = await deleteThroughGate(env, provider, computer, { who: "system", reason: "chat_deleted" }, {
+        // What its own brain saved (shells, Git summaries, `@` menus) goes with it, and its work is kept for the undo.
+        ask: { at: Date.now(), waits: true, save: "make", chatsGo: true, stands: async () => await env.DB.prepare(`${released} and c.instance_id = ?`).bind(RELEASED, instanceId).first() != null },
+        after: releasedAfter(computer), owe: true,
+      });
+      if (!gone.ok) {
+        logCloud("cloud.released_computer_waits", { instanceId, code: gone.code });
+        return 0;
+      }
+      if (gone.state === "deleted") await runAfterSteps(env, provider, computer, releasedAfter(computer), now, "chat_deleted");
+      return 1;
+    } catch (error) {
+      reportCloudFailure("cloud.released_computer_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
+      return 0;
+    }
+  }));
+  return ended.reduce((sum, one) => sum + one, 0);
+}
+
+const releasedAfter = (computer: ComputerRow) => ({ personDeletedLane: false, laneId: computer.lane_id ?? null, machineKey: computer.machine_key ?? null });
+
+/** From the minute cron: the archived lanes whose computers rest with everything saved, and the computers of deleted chats. Indexed reads when there are none. */
 export async function runLaneArchives(env: CloudEnv, provider: CloudProvider, now: number): Promise<number> {
   // A row outlives its computer when something else deleted it.
   await env.DB.prepare("delete from cloud_lane_archives where next_at <= ? and not exists (select 1 from cloud_computers c where c.instance_id = cloud_lane_archives.instance_id and c.deleted_at is null)").bind(now).run();
-  const due = (await env.DB.prepare(`${FREEABLE} and a.next_at <= ? order by a.next_at limit ?`).bind(now, FREE_PER_TICK).all<ComputerRow>()).results ?? [];
-  let freed = 0;
+  const released = await deleteReleased(env, provider, now);
+  const due = (await env.DB.prepare(`${FREEABLE} and a.asked <> ${RELEASED} and a.next_at <= ? order by a.next_at limit ?`).bind(now, FREE_PER_TICK).all<ComputerRow>()).results ?? [];
+  let freed = released;
   for (const { instance_id: instanceId } of due) {
     // Written first, so overlapping ticks try it once.
     const taken = await env.DB.prepare("update cloud_lane_archives set next_at = ? where instance_id = ? and next_at <= ?").bind(now + RETRY_MS, instanceId, now).run();

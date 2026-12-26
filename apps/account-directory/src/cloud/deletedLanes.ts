@@ -20,8 +20,8 @@
 
 import { CLOUD_DELETED_LANE_KEEP_MS, CLOUD_PATHS, type CloudDeletedLane } from "./contract";
 import { fail, json } from "./http";
-import { deleteBackupsOfDeletedLane, keepBackupsOfDeletedLane, workOfDeletedLanes } from "./laneBackups";
-import type { CloudLaneFacts } from "./lanesWithoutComputer";
+import { deleteBackupsOfDeletedLane, workOfDeletedLanes } from "./laneBackups";
+import { NO_COMPUTER_SQL, type CloudLaneFacts } from "./lanesWithoutComputer";
 import { logCloud, reportCloudFailure, type CloudEnv } from "./store";
 
 const LANE_ID = /^[A-Za-z0-9._:-]{1,160}$/;
@@ -48,8 +48,9 @@ const notFound = () => fail("not_found", "DAEX Cloud has no such deleted lane.",
  * names are the deleted lane's from here on, and the lane is listed only when
  * there is such a copy. A copy with nothing committed is not one. `deletedAt`
  * names the delete: a later try of an older one changes nothing of a newer
- * one. `unless` (over ?1 user, ?2 lane, ?3 its computer): the lane is there
- * after all, read in the write itself, so a restore a moment before keeps its copies.
+ * one. `unless` (over ?1 user, ?2 lane, ?3 its computer) is read in the write
+ * itself, and then nothing is written: the lane is there after all, so a
+ * restore a moment before keeps its copies, or there is nothing left to delete.
  */
 export function keepDeletedLaneStatements(env: Pick<CloudEnv, "DB">, lane: DeletedLaneFrom & { laneId: string }, where: { sql: string; binds: unknown[] }, deletedAt: number, unless = "0"): D1PreparedStatement[] {
   // The numbered binds first: those of `where` go on after them.
@@ -59,32 +60,39 @@ export function keepDeletedLaneStatements(env: Pick<CloudEnv, "DB">, lane: Delet
     env.DB.prepare(`update cloud_lane_backups set deleted_lane_id = ?2 where user_id = ?1 and upload_id is not null and deleted_lane_id is null and not ${unless} and ${named}`)
       .bind(lane.userId, lane.laneId, lane.instanceId, ...where.binds),
     env.DB.prepare(`
-      insert into cloud_deleted_lanes (user_id, lane_id, lane_name, project_origin, branch_ref, type, cpu, memory_gb, former_instance_id, former_machine_key, deleted_at)
+      insert into cloud_deleted_lanes (user_id, lane_id, former_instance_id, lane_name, project_origin, branch_ref, type, cpu, memory_gb, former_machine_key, deleted_at)
       select ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
-      where exists (select 1 from cloud_lane_backups where user_id = ?1 and deleted_lane_id = ?2)
+      where not ${unless} and exists (select 1 from cloud_lane_backups where user_id = ?1 and deleted_lane_id = ?2)
       on conflict (user_id, lane_id) do update set
         lane_name = excluded.lane_name, project_origin = excluded.project_origin, branch_ref = excluded.branch_ref, type = excluded.type, cpu = excluded.cpu,
         memory_gb = excluded.memory_gb, former_instance_id = excluded.former_instance_id, former_machine_key = excluded.former_machine_key, deleted_at = excluded.deleted_at, removing_at = null
         where excluded.deleted_at > cloud_deleted_lanes.deleted_at
-    `).bind(lane.userId, lane.laneId, lane.laneName ?? lane.branch ?? "Lane", lane.projectOrigin, lane.branch, lane.type, lane.cpu, lane.memoryGb, lane.instanceId, lane.machineKey, deletedAt),
+    `).bind(lane.userId, lane.laneId, lane.instanceId, lane.laneName ?? lane.branch ?? "Lane", lane.projectOrigin, lane.branch, lane.type, lane.cpu, lane.memoryGb, lane.machineKey, deletedAt),
   ];
 }
 
-/** What a deleted lane is listed with, from the row of a lane that had no computer any more. Its old machine key only while no computer has it. */
-export async function laneWithoutComputerFacts(env: Pick<CloudEnv, "DB">, userId: string, laneId: string): Promise<DeletedLaneFrom & { laneId: string }> {
+/**
+ * A lane without a computer goes to the deleted lanes, with the copies that `where` names: the statements for the one
+ * write that also takes its row out of the list. In between, a restore would find the lane in both places, or in none.
+ */
+export async function deleteLaneWithoutComputerStatements(env: Pick<CloudEnv, "DB">, userId: string, laneId: string, where: (machineKey: string | null) => Promise<{ sql: string; binds: unknown[] }>, now: number): Promise<D1PreparedStatement[]> {
+  // Its old machine key only while no computer has it.
   const row = await env.DB.prepare(`
     select l.*, exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.machine_key = l.former_machine_key and c.deleted_at is null and c.mac_delete_after_save_at is null) as key_lives
-    from cloud_lanes_without_computer l where l.user_id = ? and l.lane_id = ?
+    from (
+      select user_id, lane_id, lane_name, project_origin, branch_ref, type, cpu, memory_gb, former_instance_id, former_machine_key from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
+      union all
+      select user_id, lane_id, lane_name, lane_project_origin, lane_branch, type, cpu, memory_gb, instance_id, machine_key from cloud_computers
+        where user_id = ?1 and lane_id = ?2 and deleted_at is null and mac_delete_after_save_at is not null and lane_keep_reason is not null
+    ) l limit 1
   `).bind(userId, laneId).first<DeletedRow & { type: string; cpu: number; memory_gb: number; former_instance_id: string; former_machine_key: string | null; key_lives: number }>();
-  return {
-    userId, laneId, laneName: row?.lane_name ?? null, projectOrigin: row?.project_origin ?? null, branch: row?.branch_ref ?? null,
-    type: row?.type ?? "default", cpu: row?.cpu ?? 0, memoryGb: row?.memory_gb ?? 0, instanceId: row?.former_instance_id ?? "", machineKey: row && !row.key_lives ? row.former_machine_key : null,
-  };
+  if (!row) return [];
+  const machineKey = row.key_lives ? null : row.former_machine_key;
+  return keepDeletedLaneStatements(env, {
+    userId, laneId, laneName: row.lane_name, projectOrigin: row.project_origin, branch: row.branch_ref,
+    type: row.type, cpu: row.cpu, memoryGb: row.memory_gb, instanceId: row.former_instance_id, machineKey,
+  }, await where(machineKey), now, `(not ${NO_COMPUTER_SQL})`);
 }
-
-/** The person deleted a lane that had no computer any more: its saved work is kept as for one that had, from what its row says. */
-export const keepForgottenLaneBackups = async (env: CloudEnv, userId: string, laneId: string, now: number): Promise<void> =>
-  await keepBackupsOfDeletedLane(env, await laneWithoutComputerFacts(env, userId, laneId), now);
 
 /**
  * Removes the lane's delete at `deletedAt` for good: the claim, the copies, then the row, so a removal that fails part way

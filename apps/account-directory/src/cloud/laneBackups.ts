@@ -17,13 +17,13 @@ import {
   type CloudLaneBackupFacts,
 } from "./contract";
 import { runWithConcurrency } from "./concurrency";
-import { dropOldestDeletedLane, keepDeletedLaneStatements, laneWithoutComputerFacts, type DeletedLaneFrom } from "./deletedLanes";
+import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } from "./seal";
 import { callingComputer, segmentsAfter } from "./sessionCopies";
 import { sweep, sweepStatement, type SweepTarget } from "./storageSweeps";
-import { logCloud, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
+import { logCloud, reportCloudFailure, type CloudDb, type CloudEnv, type ComputerRow } from "./store";
 import { sha256Hex } from "../../../worker-common/src/crypto";
 import { readBoundedBytes } from "../sinkUtils";
 
@@ -128,23 +128,27 @@ async function readLiveRow(env: CloudDb, userId: string, machineKey: string, lan
 }
 
 /**
- * Whether `bytes` more fit in the account, except this lane's own. Copies of
- * deleted lanes make room, the lane deleted first before the others.
+ * Whether `bytes` more fit in the account, except this lane's own. The copies of deleted lanes don't count: they make
+ * room, but only once the new upload is whole (`makeRoom`). One that is too large or stops part way takes no undo.
  */
 async function fitsAccount(env: CloudEnv, userId: string, bytes: number, except: { machineKey: string; laneId: string }): Promise<boolean> {
-  while (await accountBytes(env, userId, except) + bytes > CLOUD_BACKUP_MAX_ACCOUNT_BYTES) {
-    if (!await dropOldestDeletedLane(env, userId)) return false;
-  }
-  return true;
-}
-
-/** The account's committed backup bytes, and the bytes uploads in progress hold, except this lane's own. */
-async function accountBytes(env: CloudDb, userId: string, except: { machineKey: string; laneId: string }): Promise<number> {
   const row = await env.DB.prepare(`
-    select coalesce(sum(bundle_bytes + patch_bytes), 0) + coalesce(sum(case when pending_upload_id is not null then pending_bytes else 0 end), 0) as total
+    select coalesce(sum(case when deleted_lane_id is null then bundle_bytes + patch_bytes else 0 end), 0) + coalesce(sum(case when pending_upload_id is not null then pending_bytes else 0 end), 0) as total
     from cloud_lane_backups where user_id = ? and not (machine_key = ? and lane_id = ?)
   `).bind(userId, except.machineKey, except.laneId).first<{ total: number }>();
-  return row?.total ?? 0;
+  return (row?.total ?? 0) + bytes <= CLOUD_BACKUP_MAX_ACCOUNT_BYTES;
+}
+
+/** After a commit: over the account's limit, the lane deleted first loses its copies first. A failure leaves it to the next commit. */
+async function makeRoom(env: CloudEnv, userId: string): Promise<void> {
+  try {
+    for (;;) {
+      const row = await env.DB.prepare("select coalesce(sum(bundle_bytes + patch_bytes), 0) as total from cloud_lane_backups where user_id = ?").bind(userId).first<{ total: number }>();
+      if ((row?.total ?? 0) <= CLOUD_BACKUP_MAX_ACCOUNT_BYTES || !await dropOldestDeletedLane(env, userId)) return;
+    }
+  } catch (error) {
+    reportCloudFailure("cloud.backup_make_room_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+  }
 }
 
 function clip(value: unknown, max: number): string | null {
@@ -397,6 +401,7 @@ async function handleCommit(request: Request, env: CloudEnv, userId: string, mac
   ]);
   const replaced = replacedResult.results ?? [];
   for (const old of replaced) await deleteBackupAsRead(env, old, machineKey);
+  await makeRoom(env, userId);
   logCloud("cloud.backup_saved", { userId, instanceId: computer.instance_id, bytes: bundleBytes + patchBytes, bundleParts, patchParts });
   const manifest = await manifestOf(keys, committedRow);
   return manifest ? json(manifest) : unavailable();
@@ -768,36 +773,63 @@ export type DeletedComputer = Pick<ComputerRow, "user_id" | "instance_id" | "mac
 export type DeletedComputerFacts = Partial<Pick<ComputerRow, "deleted_at" | "lane_name" | "lane_project_origin" | "lane_branch" | "type" | "cpu" | "memory_gb">>;
 
 /**
- * After a delete that keeps no lane: which backups go with the computer.
- * A backup can be a lane's only copy of its work, so this deletes less when in doubt:
- * - The computer's own backups go only when no other live computer holds its
- *   machine key (a copy or a move forks the disk, and the fork keeps the key).
- * - The lane's backups on every machine key go only when the person deleted the
- *   lane (`personDeletedLane`) and no other live computer holds the lane. A
- *   failed create, a cancelled launch, a move or a cleanup keeps them: the lane's
- *   earlier computer may be gone, and its backup is then the only copy.
- * - When the person deleted the lane, both are kept for its undo
- *   (`deletedLanes.ts`), the copies of files that git ignores too, and nothing
- *   else goes: a restore can come right after, and then they are live again.
- * A computer whose own delete is owed (`owedDeletes.ts`) is no live one.
+ * After a delete that keeps no lane: what becomes of the backups. A backup can
+ * be a lane's only copy of its work, so nothing goes for good here, but for a
+ * computer that another one replaced.
+ * - The person deleted the lane (`personDeletedLane`) and no other live
+ *   computer holds it: the lane's copies on every machine key, and all that
+ *   the computer saved, are kept for its undo (`deletedLanes.ts`), the files
+ *   that git ignores too.
+ * - Any other computer (one without a lane, a deleted scout's, one that a
+ *   deleted chat borrowed): each lane it saved is kept the same way.
+ * - `replaced`: the computer that took this one's place has its files, so its
+ *   own copies go.
+ * What a computer saved counts as its own only when no other live one holds
+ * its machine key (a copy or a move forks the disk, and the fork keeps the
+ * key). A computer whose own delete is owed (`owedDeletes.ts`) is no live one.
  */
-export async function deleteBackupsWithComputer(env: CloudEnv, computer: DeletedComputer & DeletedComputerFacts, personDeletedLane: boolean): Promise<void> {
+export async function deleteBackupsWithComputer(env: CloudEnv, computer: DeletedComputer & DeletedComputerFacts, { personDeletedLane = false, replaced = false }: { personDeletedLane?: boolean; replaced?: boolean }): Promise<void> {
   const liveOther = async (column: "machine_key" | "lane_id", value: string) => Boolean(await env.DB.prepare(
     `select 1 from cloud_computers where user_id = ? and ${column} = ? and instance_id <> ? and deleted_at is null and mac_delete_after_save_at is null limit 1`,
   ).bind(computer.user_id, value, computer.instance_id).first());
   const machineKey = computer.machine_key && !(await liveOther("machine_key", computer.machine_key)) ? computer.machine_key : null;
-  const laneId = personDeletedLane && computer.lane_id && !(await liveOther("lane_id", computer.lane_id)) ? computer.lane_id : null;
-  if (laneId) {
-    await keepBackupsOfDeletedLane(env, {
-      userId: computer.user_id, laneId, laneName: computer.lane_name ?? null, projectOrigin: computer.lane_project_origin ?? null, branch: computer.lane_branch ?? null,
-      type: computer.type ?? "default", cpu: computer.cpu ?? 0, memoryGb: computer.memory_gb ?? 0, instanceId: computer.instance_id, machineKey,
-    }, computer.deleted_at ?? Date.now(), LANE_IS_BACK);
+  const deletedAt = computer.deleted_at ?? Date.now();
+  const lane = {
+    userId: computer.user_id, laneName: computer.lane_name ?? null, projectOrigin: computer.lane_project_origin ?? null, branch: computer.lane_branch ?? null,
+    type: computer.type ?? "default", cpu: computer.cpu ?? 0, memoryGb: computer.memory_gb ?? 0, instanceId: computer.instance_id, machineKey,
+  };
+  if (personDeletedLane && computer.lane_id) {
+    // With the lane on another computer by now (restored, and used again, before a later try of this delete), the copies are not this delete's.
+    if (await liveOther("lane_id", computer.lane_id)) return;
+    await env.DB.batch(keepDeletedLaneStatements(env, { ...lane, laneId: computer.lane_id }, await copiesOfLane(computer.lane_id, machineKey), deletedAt, LANE_IS_BACK));
+    return;
   }
-  // An upload that never ended is on the way to no copy, and the sweep takes it. With the lane on another computer by now
-  // (restored, and used again, before a later try of this delete), the copies are not this delete's either.
-  if (personDeletedLane && computer.lane_id) return;
-  // No lane was deleted: the work is on the computer that took this one's place, or its scout was deleted.
-  if (machineKey) await removeCopies(env, computer.user_id, { why: "computer", sql: "machine_key = ? and deleted_lane_id is null", binds: [machineKey] });
+  if (!machineKey) return;
+  if (replaced) await removeCopies(env, computer.user_id, { why: "replaced", sql: "machine_key = ? and deleted_lane_id is null", binds: [machineKey] });
+  else await keepCopiesOfComputer(env, { ...lane, laneId: computer.lane_id ?? computer.instance_id, machineKey }, deletedAt);
+}
+
+/** Each lane that a computer saved is a deleted lane of its own from here on, named as its copy names it. What no lane names goes with the first of them. */
+async function keepCopiesOfComputer(env: CloudEnv, computer: DeletedLaneFrom & { laneId: string; machineKey: string }, deletedAt: number): Promise<void> {
+  const [rows, keys] = await Promise.all([
+    env.DB.prepare("select * from cloud_lane_backups where user_id = ? and machine_key = ? and upload_id is not null and deleted_lane_id is null order by lane_id = ? desc, lane_id like 'branch:%', saved_at desc")
+      .bind(computer.userId, computer.machineKey, computer.laneId).all<BackupRow>(),
+    userKeys(env, computer.userId, deletedAt),
+  ]);
+  if (!rows.results?.length) return;
+  const lanes: Array<DeletedLaneFrom & { laneId: string }> = [];
+  for (const row of rows.results) {
+    if (row.lane_id.startsWith("staged:") || row.lane_id.startsWith(IGNORED_FILES_ID_PREFIX)) continue;
+    const facts = await manifestOf(keys, row);
+    lanes.push({
+      ...computer, laneId: row.lane_id,
+      laneName: facts?.laneName ?? facts?.branchRef?.replace(/^refs\/heads\//, "") ?? computer.laneName, projectOrigin: facts?.projectKey ?? computer.projectOrigin, branch: facts?.branchRef ?? null,
+    });
+  }
+  const [first = computer, ...others] = lanes;
+  for (const lane of others) await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "machine_key = ? and lane_id in (?, ?, ?)", binds: [computer.machineKey, ...Object.values(await copyIdsOf(lane.laneId))] }, deletedAt, LANE_IS_BACK));
+  // Last: it takes all that is left.
+  await env.DB.batch(keepDeletedLaneStatements(env, first, { sql: "machine_key = ?", binds: [computer.machineKey] }, deletedAt, LANE_IS_BACK));
 }
 
 /** A lane that is there: listed without a computer, or on one. A later try of its delete takes nothing of a lane that was restored since. */
@@ -806,14 +838,13 @@ const LANE_IS_BACK = `(exists (select 1 from cloud_lanes_without_computer l wher
 
 /**
  * Why saved copies may go for good. `person`: the person deleted them, the
- * undo's 30 days ended, or the account needs their space. `computer`: the
- * computer that made them is gone, and what took its place has its files, or
- * its scout was deleted. `confirmed`: an app says that a lane's Git work is on
+ * undo's 30 days ended, or the account needs their space. `replaced`: the
+ * computer that took the place of theirs has its files. `confirmed`: an app says that a lane's Git work is on
  * the person's machine. That word is never about the files git ignores: an
  * older app doesn't know of them, and a newer one names that copy by its own
  * id once they are back (`handleForget`). So `removeCopies` leaves them out.
  */
-type CopiesToRemove = BackupWhere & { why: "person" | "computer" | "confirmed" };
+type CopiesToRemove = BackupWhere & { why: "person" | "replaced" | "confirmed" };
 
 /** The one way that saved copies go in number: each only while `sql` still names it. Throws when one stays, so the caller's next try finishes it. */
 async function removeCopies(env: CloudEnv, userId: string, { why, ...named }: CopiesToRemove): Promise<void> {
@@ -840,15 +871,19 @@ async function copyIdsOf(laneId: string): Promise<{ lane: string; staged: string
 }
 
 /**
- * The person deleted the lane. The copies of its work are kept for the undo:
- * the lane's own on every machine key, and, when `machineKey` is no live
- * computer's, all that its computer saved (branches no lane names, stashes, the
- * main folder). The files git ignores are in it too: an undo without the
- * lane's `.env` would not bring the lane back. `deletedAt` names this delete.
+ * The copies a deleted lane keeps for its undo: the lane's own on every machine
+ * key, and, when `machineKey` is no live computer's, all that its computer
+ * saved (branches no lane names, stashes, the main folder). The files git
+ * ignores are in it too: an undo without the lane's `.env` would not bring the
+ * lane back.
  */
-export async function keepBackupsOfDeletedLane(env: CloudEnv, lane: DeletedLaneFrom & { laneId: string }, deletedAt: number, unless?: string): Promise<void> {
-  const ids = await copyIdsOf(lane.laneId);
-  await env.DB.batch(keepDeletedLaneStatements(env, lane, { sql: "(lane_id in (?, ?, ?) or machine_key = ?)", binds: [ids.lane, ids.staged, ids.ignored, lane.machineKey ?? ""] }, deletedAt, unless));
+async function copiesOfLane(laneId: string, machineKey: string | null): Promise<BackupWhere> {
+  return { sql: "(lane_id in (?, ?, ?) or machine_key = ?)", binds: [...Object.values(await copyIdsOf(laneId)), machineKey ?? ""] };
+}
+
+/** The person deleted a lane that had no computer any more: its saved work is kept as for one that had, from what its row says. */
+export async function keepForgottenLaneStatements(env: CloudEnv, userId: string, laneId: string, now: number): Promise<D1PreparedStatement[]> {
+  return deleteLaneWithoutComputerStatements(env, userId, laneId, (machineKey) => copiesOfLane(laneId, machineKey), now);
 }
 
 /**
@@ -859,15 +894,15 @@ export async function keepBackupsOfDeletedLane(env: CloudEnv, lane: DeletedLaneF
  * that is still here never arrived. No list shows it, so it is kept as a
  * deleted lane's is: the person can bring it back for 30 days.
  */
-export async function removeCopiesOfMovedLane(env: CloudEnv, userId: string, laneId: string, now: number): Promise<void> {
+export async function removeCopiesOfMovedLane(env: CloudEnv, userId: string, laneId: string, now: number): Promise<D1PreparedStatement[]> {
   const ids = await copyIdsOf(laneId);
   const keys = (await env.DB.prepare(`
     select machine_key from cloud_lane_backups where user_id = ?1 and lane_id in (?2, ?3)
     union select former_machine_key from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2 and former_machine_key is not null
   `).bind(userId, ids.lane, ids.ignored).all<{ machine_key: string }>()).results ?? [];
   const main = ignoredCopiesOnly(laneId, keys.map((row) => row.machine_key));
-  await env.DB.batch(keepDeletedLaneStatements(env, await laneWithoutComputerFacts(env, userId, laneId), { sql: `(lane_id = ? or (${main.sql}))`, binds: [ids.ignored, ...main.binds] }, now));
   await removeCopies(env, userId, { why: "confirmed", sql: "lane_id = ? and deleted_lane_id is null", binds: [ids.lane] });
+  return deleteLaneWithoutComputerStatements(env, userId, laneId, async () => ({ sql: `(lane_id = ? or (${main.sql}))`, binds: [ids.ignored, ...main.binds] }), now);
 }
 
 /**

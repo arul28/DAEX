@@ -161,6 +161,8 @@ async function wakeThroughTransition(api: CloudApiClient, instanceId: string): P
   }
 }
 
+const isWorkNotSaved = (error: unknown): boolean => error instanceof CloudApiError && error.code === CLOUD_WORK_NOT_SAVED_CODE;
+
 /** Deletes a computer and waits until the server says it is gone (a 404 or `deleted`). False when it isn't yet. */
 async function deleteComputerConfirmed(
   api: CloudApiClient,
@@ -299,13 +301,13 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
     },
 
     /** Deletes the computer, and so the lane on it; then its saved chats unless `keepChats`. */
-    deleteComputer: async (instanceId: string): Promise<CloudMachineActionResult> => {
+    deleteComputer: async (instanceId: string, withoutCopy = false): Promise<CloudMachineActionResult> => {
       const api = need();
       try {
-        if (!(await deleteComputerConfirmed(api, instanceId))) return { ok: false, blocker: null, message: DELETE_UNCONFIRMED };
+        if (!(await deleteComputerConfirmed(api, instanceId, false, undefined, false, withoutCopy))) return { ok: false, blocker: null, message: DELETE_UNCONFIRMED };
         return { ok: true, blocker: null, message: `Deleted on ${BRAND.CLOUD_NAME} and removed from ${BRAND.NAME}.` };
       } catch (error) {
-        return { ok: false, blocker: null, message: errorText(error) };
+        return { ok: false, blocker: null, message: errorText(error), ...(isWorkNotSaved(error) ? { notSaved: true } : {}) };
       }
     },
 
@@ -342,7 +344,7 @@ export function createWebCloudLaneLife(deps: WebCloudLaneLifeDeps) {
         // A Mac still saving its drive (`try_again`), or a computer used since the check: a wait, not a failure.
         return {
           ...refuse(errorText(error), state, error instanceof CloudApiError && DELETE_WAIT_CODES.has(error.code)),
-          ...(error instanceof CloudApiError && error.code === CLOUD_WORK_NOT_SAVED_CODE ? { notSaved: true } : {}),
+          ...(isWorkNotSaved(error) ? { notSaved: true } : {}),
         };
       }
       if (!gone) return refuse(DELETE_UNCONFIRMED, state);

@@ -95,18 +95,18 @@ function restoreWork(work: CloudKeptLaneRestorePreview["work"]): string | null {
 }
 
 /**
- * The files git ignores on the ADE Cloud computer, which no move carries and
- * which go with the computer: named when the computer said which.
+ * The files git ignores on the DAEX Cloud computer, which no move carries. The
+ * computer goes only with a saved copy of them, which stays for 30 days.
  */
 function ignoredFilesNote(ignored: CloudIgnoredFiles | null | undefined, asleep: boolean): string | null {
   // The saved copy has them, and the move from it puts them back.
   if (asleep && ignored?.copied) return null;
-  const after = asleep ? " To copy them first, wake the computer and move the lane from there." : " Copy them yourself first if you need them.";
-  if (!ignored) return `Files git ignores (such as .env) don't move, and they go with the computer.${after}`;
-  const list = ignoredFilesList(ignored);
+  const list = ignored ? ignoredFilesList(ignored) : null;
   // A scan that stopped early and named nothing still can't promise there are none.
-  if (!list) return ignored.incomplete ? `Files git ignores (such as .env) may not move, and they go with the computer.${after}` : null;
-  return `Files git ignores don't move, and they go with the computer: ${list}.${ignored.incomplete ? " There may be more." : ""}${after}`;
+  if (ignored && !list && !ignored.incomplete) return null;
+  const what = `Files git ignores${list ? "" : " (such as .env)"} don't move${list ? `: ${list}` : ""}.${list && ignored?.incomplete ? " There may be more." : ""}`;
+  // Asleep with them not saved, the server keeps the computer.
+  return `${what} ${BRAND.NAME} ${asleep ? "keeps the computer until it has saved them" : "keeps a saved copy of them for 30 days, in Recently deleted"}.`;
 }
 
 function itemRow(item: LaneMoveItem): Row {

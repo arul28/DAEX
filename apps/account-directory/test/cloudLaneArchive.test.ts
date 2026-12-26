@@ -1,5 +1,8 @@
 import { beforeEach, expect, it } from "vitest";
+import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
+import { deleteThroughGate } from "../src/cloud/deleteGate";
+import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived, runLaneArchives } from "../src/cloud/laneArchive";
 import { markRestedWithBackups, routeLaneBackups } from "../src/cloud/laneBackups";
 import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
@@ -146,19 +149,23 @@ it("tells the computer at its next wake what the person did to its lane while it
 });
 
 /** A person's delete of the lane, as an app sends it: an older one sends no word about a save. */
-const deleteLane = async ({ status, box: other, ...saves }: Told & { status?: string; box?: Partial<CloudProvider> }, body: Record<string, unknown> = {}) => {
+const deleteLane = async ({ status, box: other, held = true, stays = null, duringSave, ...saves }: Told & { stays?: number | null; status?: string; box?: Partial<CloudProvider>; held?: boolean; duringSave?: () => void }, body: Record<string, unknown> = {}, gone = ["abcde12345"]) => {
   const commands: string[] = [];
   providerStatus = status ?? "running";
   const box = { ...provider, exec: async (_id: string, command: string) => {
     commands.push(command.includes("save-for-rest") ? "save" : command.includes("unfreeze") ? "unfreeze" : "other");
+    if (command === MOVE_STILL_HELD_COMMAND) return { exitCode: 0, stdout: held ? '{"entries":3,"code":0}' : "", stderr: "" };
+    // The claim comes before the freeze and the save: two deletes never share one freeze.
+    expect((await env.DB.prepare("select idle_deleting_at from cloud_computers").first<{ idle_deleting_at: number | null }>())?.idle_deleting_at).not.toBeNull();
     if (command.includes("save-for-rest")) await report(REPORT, null, saves);
+    if (command.includes("save-for-rest")) duringSave?.();
     return { exitCode: 0, stdout: JSON.stringify({ result: { stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true, backups: { reportId: REPORT } } }), stderr: "" };
   }, ...other } as unknown as CloudProvider;
   const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
   const response = await deleteComputerAsAsked(env, computer, box, body, { now: NOW, waitUntil: undefined });
   const code = ((await response.json()) as { error?: { code: string } }).error?.code ?? "deleted";
-  expect(deleted, code).toEqual(code === "deleted" ? ["abcde12345"] : []);
-  if (code !== "deleted") expect((await env.DB.prepare("select idle_deleting_at from cloud_computers").first<{ idle_deleting_at: number | null }>())?.idle_deleting_at).toBeNull();
+  expect(deleted, code).toEqual(code === "deleted" ? gone : []);
+  if (code !== "deleted") expect((await env.DB.prepare("select idle_deleting_at from cloud_computers").first<{ idle_deleting_at: number | null }>())?.idle_deleting_at).toBe(stays);
   return { code, commands };
 };
 
@@ -190,17 +197,19 @@ it("never takes an older report's count of ignored files, or a command's 404, fo
 });
 
 // An older app reserves the new computer first and copies later; another device can delete the old one in between.
-it.each<[string, { machine_key: string | null }, Record<string, unknown>, boolean]>([
-  ["a person's delete while the new one may still lack the files", { machine_key: "key-b" }, {}, true],
-  ["the app's word, and the new one never started", { machine_key: null }, { reason: "moved" }, true],
-  ["the app's word, and the new one is there", { machine_key: "key-b" }, { reason: "moved" }, false],
-])("saves the old computer of an app's size change unless its copy is confirmed: %s", async (_label, { machine_key }, body, saves) => {
+it.each<[string, { machine_key: string | null; held?: boolean }, Record<string, unknown>, string]>([
+  ["a person's delete while the new one may still lack the files", { machine_key: "key-b" }, {}, "work_not_saved"],
+  ["the app's word, and the new one never started", { machine_key: null }, { reason: "moved" }, "work_not_saved"],
+  ["the app's word, and the new one is there", { machine_key: "key-b" }, { reason: "moved" }, "deleted"],
+  // The app went on after a restart: the old one's hold ran out, and agents worked there since.
+  ["the app's word, and the old one worked again after its copy", { machine_key: "key-b", held: false }, { reason: "moved" }, "work_changed"],
+])("saves the old computer of an app's size change unless its copy is confirmed: %s", async (_label, { machine_key, held }, body, outcome) => {
   exec(
     `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, moving_from, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
      values ('fghij67890', 'user-1', ?, 'lane-1', 'abcde12345', 'New box', 'default', 2, 4, 20, 1000, 'running', ?, ?)`,
     machine_key, NOW, NOW,
   );
-  expect((await deleteLane({ ignoredSaved: false }, body)).code).toBe(saves ? "work_not_saved" : "deleted");
+  expect((await deleteLane({ ignoredSaved: false, held }, body)).code).toBe(outcome);
 });
 
 it("takes an older app's \"Delete anyway\" for the person's word only on a computer DAEX says it couldn't save", async () => {
@@ -230,16 +239,38 @@ it("deletes a sleeping lane only from the very rest its save was found with", as
   expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
   await report(REPORT, null);
   await rest(REPORT);
-  // Another device wakes it after the save was read, and it rests again.
-  beforeClaim(() => exec("update cloud_computers set backup_rest_at = ?", NOW + 5));
-  expect((await deleteLane({ status: "sleeping" })).code).toBe("work_changed");
+  // Another device wakes it in between, and it stops with no save.
+  beforeClaim(() => exec("update cloud_computers set backup_rest_at = null"));
+  expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
+  await rest(REPORT);
+  // It rests again since the person read what is on it.
+  expect((await deleteLane({ status: "sleeping" }, { onlyIfRestedAt: NOW - 1 })).code).toBe("work_changed");
   expect((await deleteLane({ status: "sleeping" })).code).toBe("deleted");
 });
 
-it("deletes an awake lane only while the delete's own save is the last one", async () => {
-  beforeClaim(() => exec("update cloud_computers set backup_report_id = ?", NEXT_REPORT));
-  const { code, commands } = await deleteLane({});
-  expect([code, commands.includes("unfreeze")]).toEqual(["work_changed", true]);
+it("deletes an awake lane only with its own save and claim, and ends no other delete's freeze", async () => {
+  const later = await deleteLane({ duringSave: () => exec("update cloud_computers set backup_report_id = ?", NEXT_REPORT) });
+  expect([later.code, later.commands.includes("unfreeze")]).toEqual(["work_not_saved", true]);
+  // The save took so long that another delete took over.
+  const other = NOW + 1;
+  const { code, commands } = await deleteLane({ stays: other, duringSave: () => exec("update cloud_computers set idle_deleting_at = ?", other) });
+  expect([code, commands.includes("unfreeze")]).toEqual(["work_changed", false]);
+});
+
+it("takes a missing launch record for no proof that nobody used a computer", async () => {
+  exec("update cloud_computers set machine_key = null, request_id = 'launch-1'");
+  const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
+  const gone = await deleteThroughGate(env, provider, computer, { who: "launch_join", reason: "launch_never_joined" }, { ask: { at: NOW, save: "none" } });
+  expect([gone.ok, deleted]).toEqual([false, []]);
+});
+
+it("a delete the provider never answered holds the computer, gone for the person, until the provider confirms", async () => {
+  const noAnswer = async () => { throw new CloudProviderError("network", "No answer.", 504); };
+  expect((await deleteLane({ box: { deleteInstance: noAnswer, stopInstance: noAnswer } as Partial<CloudProvider> }, {}, [])).code).toBe("deleted");
+  const row = async () => (await env.DB.prepare("select idle_deleting_at, mac_delete_after_save_at is not null as owed, deleted_at is not null as gone from cloud_computers").first())!;
+  expect(await row()).toEqual({ idle_deleting_at: NOW, owed: 1, gone: 0 });
+  await failUnjoinedLaunches(env, { provider: { ...provider, getInstance: async () => { throw new CloudProviderError("not_found", "Gone.", 404); } } as CloudProvider, now: NOW + 60_000 });
+  expect(await row()).toMatchObject({ gone: 1 });
 });
 
 it("frees what an archived chat borrowed only when nothing on it is saved work, and not once the chat is back", async () => {

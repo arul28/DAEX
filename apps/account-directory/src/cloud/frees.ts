@@ -11,14 +11,13 @@ import {
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
-import { NOTHING_SAVED, deleteThroughGate } from "./deleteGate";
+import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
 import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
-import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
+import { laneFactsOf, laneFactsOfRow, namesLane, unmarkKeepLaneStatement } from "./lanesWithoutComputer";
 import { IDLE_BUSY_RECENT_MS, type IdleBusyCause } from "./idleSleep";
 import { isMacRow } from "./macProvider";
-import { saveBeforeDelete } from "./planCleanup";
-import { CloudProviderError, isGoneError } from "./provider";
+import { CloudProviderError } from "./provider";
 import { logCloud, ownedComputer, statusChangeStatements, takeFromDeletes, type CloudEnv, type ComputerRow } from "./store";
 
 /**
@@ -297,22 +296,16 @@ async function remove(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<Step
   if (!computer) return { kind: "next", step: "confirm_delete" };
   // One whose delete is owed is gone too: the sweep closes its row.
   if (computer.mac_delete_after_save_at != null) return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1 } };
-  const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf((await ctx.provider.getInstance(computer.instance_id).catch(() => null))?.metadata));
-  if (facts.branchRef) lane.branch = facts.branchRef;
-  if (!namesLane(lane)) return { kind: "fail", error: "DAEX Cloud doesn't know a lane on this computer, so there is no lane to keep. Nothing was deleted." };
-  // A delete on its way already ends by itself, or lets go; a save now would find it half gone.
-  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(ctx.now)) return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
-  // The push holds the commits only: the chats and the files git ignores are in the save.
-  const save = await saveBeforeDelete(env, ctx.provider, computer, "freed").catch((error: unknown) => {
-    if (isGoneError(error)) return null;
-    throw error;
-  });
-  if (save && !save.ok) return { kind: "fail", error: `${save.reason} Nothing was deleted.`, refused: true };
   await ctx.save({ facts_json: withFacts(job, { laneMarked: true }) });
+  // The push holds the commits only: the chats and the files git ignores are in the save that the gate makes.
   const gone = await deleteThroughGate(env, ctx.provider, computer, { who: "free", reason: "freed" }, {
-    ground: { kind: "saved", saved: save?.saved ?? NOTHING_SAVED }, claim: { at: Date.now(), ownJob: job.job_id }, keepLane: { lane, reason: "freed" }, frozen: save != null && !save.resting,
+    ask: { at: Date.now(), ownJob: job.job_id, save: "make" }, keepLane: { reason: "freed", branch: facts.branchRef ?? null, required: true },
   });
-  if (!gone.ok) return gone.code === "computer_deleting" ? { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS } : { kind: "fail", error: `${gone.reason} Nothing was deleted.`, refused: true };
+  if (!gone.ok) {
+    // A delete on its way already ends by itself, or lets go.
+    if (gone.code === "computer_deleting") return { kind: "wait", delayMs: DELETE_CONFIRM_POLL_MS };
+    return gone.code === NO_LANE_CODE ? { kind: "fail", error: gone.reason } : { kind: "fail", error: `${gone.reason} Nothing was deleted.`, refused: true };
+  }
   return { kind: "next", step: "confirm_delete", patch: { source_deleted: 1, facts_json: withFacts(job, { laneMarked: true }) } };
 }
 

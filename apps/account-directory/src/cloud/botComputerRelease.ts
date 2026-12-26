@@ -111,7 +111,7 @@ const KEPT_DATA_CANDIDATES_SQL = `
     )
     and (
       exists (select 1 from cloud_chat_copies x where x.user_id = c.user_id and x.machine_key = c.machine_key)
-      or exists (select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key)
+      or exists (select 1 from cloud_lane_backups x where x.user_id = c.user_id and x.machine_key = c.machine_key and x.deleted_lane_id is null)
       or exists (select 1 from cloud_session_copies x where x.user_id = c.user_id and x.machine_key = c.machine_key)
       or exists (select 1 from cloud_fork_capsules x where x.user_id = c.user_id and x.machine_key = c.machine_key)
       or exists (select 1 from cloud_git_summaries x where x.user_id = c.user_id and x.machine_key = c.machine_key)

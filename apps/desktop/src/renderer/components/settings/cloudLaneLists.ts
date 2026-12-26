@@ -32,10 +32,10 @@ export async function readArchivedCloudLanes(origin: string): Promise<ArchivedIt
   }]));
 }
 
-/** The project's deleted cloud lanes with work still saved. */
+/** The project's deleted cloud lanes with work still saved, and those whose project DAEX doesn't know: no other list would show them. */
 export async function readDeletedCloudLanes(origin: string): Promise<DeletedLaneSnapshot[]> {
   return (await listDeletedCloudLanes())
-    .filter((lane) => sameRepositoryNow(lane.projectOrigin, origin))
+    .filter((lane) => lane.projectOrigin == null || sameRepositoryNow(lane.projectOrigin, origin))
     .map((lane) => ({
       id: lane.laneId,
       laneId: lane.laneId,

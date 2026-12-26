@@ -384,24 +384,20 @@ describe("a computer gone in the middle of a move", () => {
     expect(failed.error).not.toContain("as it was");
   });
 
-  it.each([["copying", "failed"], ["joining", "cancelled"]])("the old one before any file arrived, while %s: the empty new one goes too, and nothing is charged for it", async (during, state) => {
-    if (during === "copying") await copying();
-    else {
-      seedLarge(10);
-      expect((await start()).status).toBe(201);
-      await drive("join");
-    }
+  it("the old one before any file was sent: the empty new one goes too, and nothing is charged for it", async () => {
+    seedLarge(10);
+    expect((await start()).status).toBe(201);
+    await drive("join");
     closeRow(INSTANCE);
     harness.net.instances.delete(INSTANCE);
-    Object.assign(shell, { copy: "2", received: "0\n" });
-    if (state === "cancelled") expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/moves/${MOVE}`)).status).toBe(200);
     await drive("end");
 
     expect(harness.net.instances.has(TARGET)).toBe(false);
     expect(computer(harness, TARGET).deleted_at).not.toBeNull();
     expect(harness.row("select coalesce(sum(metered_ms), 0) as ms from cloud_computer_days where instance_id = ?", TARGET).ms).toBe(0);
     const ended = await record();
-    expect([ended.state, ended.error == null]).toEqual([state, state === "cancelled"]);
+    expect([ended.state, ended.error]).toEqual(["cancelled", null]);
     expect(ended.message).not.toContain("as it was");
   });
 
@@ -557,8 +553,8 @@ describe("one thing at a time on a computer", () => {
     harness.net.instances.get(TARGET)!.status = "running";
     // The app could not delete it before that: the delete is for both, and one undo takes it back. An earlier change that ended so shared it with another one.
     harness.exec("update cloud_session_edits set handed_to = 'earlier123'");
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
-    expect((await ask("delete", { reason: "moved" })).status).toBeGreaterThanOrEqual(500);
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
+    expect((await ask("delete", { reason: "moved" })).ok).toBe(false);
     expect(harness.rows("select machine_key from cloud_session_edits where session_id = 'chat-2' order by machine_key")).toEqual([{ machine_key: "mk_source" }, { machine_key: "mk_target" }]);
     expect(harness.row("select handed_to from cloud_session_edits where machine_key = 'mk_source'")).toEqual({ handed_to: `earlier123\n${TARGET}` });
     // The new one is on with its projects open, and reads its edits only when it is told.
@@ -584,7 +580,8 @@ describe("one thing at a time on a computer", () => {
       harness.insert("cloud_chat_copies", { user_id: OWNER, machine_key: "mk_source", chat_id: chatId, instance_id: INSTANCE, lane_id: laneId, r2_key: `chats/u/${chatId}`, last_activity_at: workedAt, updated_at: NOW });
     }
     const edits = async (sessionId: string, deleted: boolean) => await (await harness.send(OWNER, "POST", "/cloud/chats/mk_source/edits", { sessionIds: [sessionId], edit: { deleted } })).json();
-    const borrowedLeft = () => ["borrowed1", "borrowed2"].filter((id) => computer(harness, id).deleted_at == null);
+    // One whose chat is deleted waits for its own save (`deleteReleased`).
+    const borrowedLeft = () => harness.rows<{ id: string }>("select instance_id as id from cloud_computers where instance_id like 'borrowed%' and deleted_at is null and instance_id not in (select instance_id from cloud_lane_archives where asked = 3) order by id").map((row) => row.id);
     await harness.tick();
     // The server writes a settle on the saved copy: that is no work on the old computer.
     expect((await harness.send(OWNER, "POST", "/cloud/chats/mk_source/settle", { chatIds: ["went-along"], settled: true })).status).toBe(200);
@@ -666,7 +663,7 @@ describe("one thing at a time on a computer", () => {
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-1", pinned: 1, updated_at: NOW });
     harness.insert("cloud_session_edits", { user_id: OWNER, machine_key: "mk_source", session_id: "chat-2", pinned: 1, deleted_at: NOW, updated_at: NOW });
     shell.copy = "0";
-    if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    if (!deleted) for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: deleted });
     expect(harness.rows("select session_id, machine_key, pinned, deleted_at from cloud_session_edits order by session_id, machine_key")).toEqual([
@@ -964,13 +961,10 @@ describe("one thing at a time on a computer", () => {
     expect(overview).toMatchObject({ lanes: [{ computer: { state } }] });
   });
 
-  it.each<[string, string, () => void]>([
-    ["a borrowed computer's delete can't be written down", "mac_delete_after_save_at", () => harness.insert("cloud_chat_runners", { instance_id: INSTANCE, user_id: OWNER, chat_id: "chat-1", created_at: NOW })],
-    ["its lane's mark can't be taken back", "lane_keep_reason", () => harness.exec("update cloud_computers set lane_keep_reason = 'freed'")],
-  ])("a delete gives the computer back when %s", async (_label, column, seed) => {
+  it("a delete gives the computer back when its lane's mark can't be taken back", async () => {
     seedMedium();
-    seed();
-    harness.exec(`create trigger down before update of ${column} on cloud_computers begin select raise(abort, 'down'); end`);
+    harness.exec("update cloud_computers set lane_keep_reason = 'freed'");
+    harness.exec(`create trigger down before update of lane_keep_reason on cloud_computers begin select raise(abort, 'down'); end`);
 
     await expect(ask("delete", {})).rejects.toThrow("down");
 
@@ -982,7 +976,7 @@ describe("one thing at a time on a computer", () => {
   it("a move waits for a delete on its way, and starts once the provider refused it", async () => {
     seedLarge(10);
     let during: Response | null = null;
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { during = await start(); } });
 
     expect((await ask("delete", {})).ok).toBe(false);
@@ -1352,7 +1346,7 @@ describe("a move of a computer a Scout lives on", () => {
   it("a Scout that comes to the old computer between two tries to delete it isn't deleted with it", async () => {
     seedHome();
     await copied();
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     for (let tick = 0; tick < 120 && !JSON.parse(String(job().facts_json)).deleteTries; tick += 1) await step();
     homes!.push({ botId: GUEST, instanceId: INSTANCE, machineKey: "mk_source" });
     await drive("end");
@@ -1363,7 +1357,7 @@ describe("a move of a computer a Scout lives on", () => {
   it("an old computer that couldn't be deleted is no longer the Scout's: its next start wakes the new one", async () => {
     seedHome();
     await copied();
-    for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "upstream_error" } }, 502) });
+    for (let n = 0; n < 3; n += 1) harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     await drive("end");
     expect(await record()).toMatchObject({ state: "done", sourceDeleted: false });
 

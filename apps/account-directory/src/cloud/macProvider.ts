@@ -37,6 +37,7 @@
  */
 
 import type { AfterDeleteOptions } from "./computerDeleteAfter";
+import type { DeletePass } from "./deleteGate";
 import { runWithConcurrency } from "./concurrency";
 import {
   CLOUD_COMPUTER_UNAVAILABLE_SENTENCE,
@@ -88,7 +89,7 @@ import {
   waitTimeoutMs,
   type MacSession,
 } from "./macNomac";
-import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, type CloudCreateInput } from "./provider";
 import { syncComputerPrice } from "./adPrice";
 import type { GravityEnv } from "./gravity";
 import { earnedLeftForLimits, extraActiveForLimits, includedMilliOf, logCloud, readSetting, reportCloudFailure, statusChangeStatements, withBotLink, withBotLinks, type CloudEnv, type ComputerRow, type StatusGuard } from "./store";
@@ -700,7 +701,8 @@ export type MacDeleteAfterSave = {
  * the lists, can't start), and the launch sweep deletes it and its drive once
  * NoMac lets it go (`deleteOwedComputers`).
  */
-export async function markMacDeleteAfterSave(env: CloudEnv, row: Pick<ComputerRow, "instance_id" | "user_id">, why: MacDeleteAfterSave, now: number): Promise<void> {
+export async function markMacDeleteAfterSave(env: CloudEnv, pass: DeletePass, why: MacDeleteAfterSave, now: number): Promise<void> {
+  const row = pass.computer;
   // A second mark (a launch's delete and a person's, both waiting at once) keeps the first's time, its who and
   // reason, and the sweep's retry facts, and adds what runs after the delete (`after`) when the first had none:
   // `json_patch(new, first)` lets the first win every key it has.

@@ -8,6 +8,8 @@ vi.mock("@sentry/cloudflare", () => ({
 import type { CloudInstance } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
 import { runCloudMinuteCron } from "../src/cloud/cron";
+import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
+import { runLaneArchives } from "../src/cloud/laneArchive";
 import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { applyCloudPlanChange, type CloudEnv } from "../src/cloud/store";
@@ -34,6 +36,8 @@ async function setupRunnerHarness(options: { macEnabled?: boolean } = {}) {
   const token = await mintToken({ sub: OWNER });
   const creates: Array<Record<string, unknown>> = [];
   const deletes: string[] = [];
+  /** The computers whose DAEX saved all it had, for a delete. */
+  const saves: string[] = [];
   const stops: string[] = [];
   const nomacCalls: string[] = [];
   const instances = new Map<string, CloudInstance>();
@@ -135,7 +139,9 @@ async function setupRunnerHarness(options: { macEnabled?: boolean } = {}) {
       const result = (value: unknown) => jsonRes({ exit_code: 0, stderr: "", stdout: JSON.stringify({ result: value }) });
       const command = String(body.command ?? "");
       if (command.includes("ade cloud prepare-stop")) return result({ stillRunning: 0, chatsNotUploaded: 0, timedOut: false, frozen: true });
+      if (command === MOVE_STILL_HELD_COMMAND) return jsonRes({ exit_code: 0, stderr: "", stdout: '{"entries":3,"code":0}' });
       if (!command.includes("ade cloud save-for-rest")) return jsonRes({ exit_code: 0, stderr: "", stdout: "" });
+      saves.push(execMatch[1]!);
       const reportId = "5a".repeat(16);
       await db.DB.prepare("update cloud_computers set backup_report_id = ?, backup_report_state = 'current', backup_rest_at = null where instance_id = ?").bind(reportId, execMatch[1]!).run();
       await db.DB.prepare("insert or replace into cloud_computer_saves (instance_id, user_id, report_id, all_saved, ignored_saved) values (?, ?, ?, 1, 1)").bind(execMatch[1]!, OWNER, reportId).run();
@@ -193,8 +199,14 @@ async function setupRunnerHarness(options: { macEnabled?: boolean } = {}) {
     return handleCloudRequest(req, env, opts?.waitUntil);
   };
 
-  return { db, env, creates, deletes, stops, nomacCalls, instances, refuseDelete, macDriveSaving, send };
+  return { db, env, creates, deletes, saves, stops, nomacCalls, instances, refuseDelete, macDriveSaving, send };
 }
+
+/** The minute cron's part of what deleted chats borrowed: each is saved, then deleted. */
+const saveReleased = async (env: CloudEnv) => {
+  await env.DB.prepare("update cloud_lane_archives set next_at = 0").run();
+  await runLaneArchives(env, createComputerProvider(env)!, Date.now());
+};
 
 describe("borrowed DAEX Cloud runners (kind: runner)", () => {
   it("creates, projects on /cloud/instances, and reuses a per-chat runner", async () => {
@@ -396,7 +408,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
   });
 
   it("deletes a cloud lane's chat's borrowed Mac (saved copy, unsaved launch session_id, and in-flight runner launch) without blocking the delete response", async () => {
-    const { db, deletes, send } = await setupRunnerHarness({ macEnabled: true });
+    const { db, env, deletes, saves, send } = await setupRunnerHarness({ macEnabled: true });
 
     // Create a Linux cloud lane computer with a saved chat and an unsaved launch chat.
     const laneRes = await send("POST", "/cloud/instances", {
@@ -448,8 +460,10 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(unsavedRunnerLaunch.status).toBe(201);
     const unsavedRunnerId = ((await unsavedRunnerLaunch.json()) as { instanceId: string }).instanceId;
 
+    await db.DB.prepare("update cloud_launches set state = 'done' where launch_id = ?").bind(OTHER_LAUNCH).run();
+
     // Delete the lane's Linux computer with a waitUntil hook: the delete responds immediately,
-    // borrowed computers are already hidden/marked owed, and background tasks finish deleting them.
+    // and what its chats borrowed waits for its own save.
     const background: Promise<unknown>[] = [];
     const deleted = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", withoutCopy: true }, undefined, {
       waitUntil: (promise) => { background.push(promise); },
@@ -458,13 +472,16 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     expect(await deleted.json()).toEqual({ deleted: true });
     expect(background.length).toBeGreaterThan(0);
 
-    // Before waitUntil settles, the borrowed Mac & runner are already marked owed (hidden from /cloud/instances)
-    // and the in-flight runner launch is already cancelled.
+    // Before waitUntil settles, the in-flight runner launch is already cancelled.
     const inflightRow = await db.DB.prepare("select state from cloud_launches where launch_id = '22222222-2222-4222-8222-222222222222'")
       .first<{ state: string }>();
     expect(inflightRow?.state).toBe("cancelled");
 
     await Promise.all(background);
+    // The minute cron does the rest: what is on one that worked is saved first. The other one never started.
+    expect(deletes).toEqual([laneId]);
+    await saveReleased(env);
+    expect(saves).toEqual([unsavedRunnerId]);
 
     const macRow = await db.DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(macId).first<{ deleted_at: number | null }>();
     const unsavedRow = await db.DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(unsavedRunnerId).first<{ deleted_at: number | null }>();
@@ -538,9 +555,9 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     await db.DB.prepare("update cloud_computers set moving_from = null where instance_id = ?").bind(movedToId).run();
 
     const isGone = async (macId: string) => {
-      const row = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
-        .bind(macId).first<{ deleted_at: number | null; mac_delete_after_save_at: number | null }>();
-      return row!.deleted_at != null || row!.mac_delete_after_save_at != null;
+      await saveReleased(env);
+      const row = await db.DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(macId).first<{ deleted_at: number | null }>();
+      return row!.deleted_at != null;
     };
     for (const { macId } of [a, b, c, restored, cli]) expect(await isGone(macId)).toBe(false);
     expect(await isGone(atRestMacId)).toBe(true);
@@ -713,6 +730,7 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     const delRes = await send("DELETE", `/cloud/instances/${laneId}`, { reason: "user", withoutCopy: true });
     expect(delRes.status).toBe(200);
     expect(await delRes.json()).toEqual({ deleted: true });
+    await saveReleased(env);
 
     // The Linux runner waits for its delete, stopped so it stops billing.
     const linuxAfter = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
@@ -861,11 +879,12 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       expect((await send("DELETE", `/cloud/instances/${now}`, { reason: "bot_deleted" })).status).toBe(200);
     }
     expect((await db.DB.prepare("select 1 from cloud_chat_copies where chat_id = 'gone-chat'").all()).results).toEqual([]);
+    await saveReleased(env);
     expect(await db.DB.prepare("select coalesce(deleted_at, mac_delete_after_save_at) is not null as gone from cloud_computers where instance_id = ?").bind(borrowed).first()).toEqual({ gone: 1 });
   });
 
-  it("deletes a sleeping cloud chat's borrowed Mac right away via session edits while protecting a local chat's runner", async () => {
-    const { db, send } = await setupRunnerHarness({ macEnabled: true });
+  it("deletes a sleeping cloud chat's borrowed Mac via session edits while protecting a local chat's runner", async () => {
+    const { db, env, send } = await setupRunnerHarness({ macEnabled: true });
 
     const laneId = ((await (await send("POST", "/cloud/instances", {
       type: "default",
@@ -894,12 +913,13 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     })).json()) as { instanceId: string }).instanceId;
 
     // Deleting `sleep-chat` (and a bogus local chat id) while `mk-sleep` sleeps deletes `sleepMacId`
-    // immediately without touching `pure-local-chat`'s runner.
+    // without touching `pure-local-chat`'s runner.
     const editRes = await send("POST", "/cloud/chats/mk-sleep/edits", {
       sessionIds: ["sleep-chat", "pure-local-chat"],
       edit: { deleted: true },
     });
     expect(editRes.status).toBe(200);
+    await saveReleased(env);
 
     const sleepMacRow = await db.DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(sleepMacId).first<{ deleted_at: number | null }>();
     const localRunnerRow = await db.DB.prepare("select deleted_at, mac_delete_after_save_at from cloud_computers where instance_id = ?")
@@ -947,23 +967,14 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
     await deleteChat("old-chat");
     expect(await borrowed()).toEqual({ deleted_at: null, mac_delete_after_save_at: null });
 
-    // It moves on between a delete's read and its mark.
+    // Another chat takes it over before its save: it stays, and its launch goes on.
     const holder = async (chat: string) => await db.DB.prepare("update cloud_chat_runners set chat_id = ? where instance_id = ?").bind(chat, borrowedId).run();
-    const movesAtMark = (chat: string) => {
-      const prepare = db.DB.prepare.bind(db.DB);
-      const spy = vi.spyOn(env.DB, "prepare").mockImplementation((sql: string) => {
-        if (!/set mac_delete_after_save_at = \?, /.test(sql)) return prepare(sql);
-        spy.mockRestore();
-        return { bind: (...binds: unknown[]) => ({ run: async () => { await holder(chat); return await prepare(sql).bind(...binds).run(); } }) } as unknown as D1PreparedStatement;
-      });
-    };
-    // With its old chat, it stays, and its launch goes on.
-    movesAtMark("third-chat");
     await deleteChat("new-chat");
+    await holder("third-chat");
+    await saveReleased(env);
     expect(await borrowed()).toEqual({ deleted_at: null, mac_delete_after_save_at: null });
     // Deleted itself, it goes whoever holds it now, also when the provider refuses the first try.
     refuseDelete.add(borrowedId);
-    movesAtMark("fourth-chat");
     expect((await send("DELETE", `/cloud/instances/${borrowedId}`, { reason: "user" })).status).toBe(200);
     refuseDelete.delete(borrowedId);
     await failUnjoinedLaunches(env, { provider: createComputerProvider(env), now: Date.now() });

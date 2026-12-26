@@ -132,7 +132,8 @@ import type { CloudPlanId } from "./billingPaths";
  * 30-day undo, `CloudDeletedLane`): 409 `work_not_saved` with the reason when not all of it could be saved, and nothing
  * is deleted. `{ saveFirst: true }`: the client then asks the person itself. `{ withoutCopy: true }`, with or without
  * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
- * sees the computer that took its place. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
+ * sees the computer that took its place, and this one's DAEX is still paused from before the copy; else 409 `work_changed`.
+ * An answer of the provider that says nothing (a time-out) is a delete for the client: the server finishes it. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -541,7 +542,7 @@ export const CLOUD_DELETED_LANE_KEEP_MS = 30 * 24 * 60 * 60_000;
 
 /** The refusal of a lane's delete whose work couldn't all be saved: nothing was deleted. */
 export const CLOUD_WORK_NOT_SAVED_CODE = "work_not_saved";
-/** Longest a save before a delete takes (`saveBeforeDelete`), as a client waits for it. */
+/** Longest a save before a delete takes (`saveFrozen`), as a client waits for it. */
 export const CLOUD_SAVE_FIRST_TIMEOUT_MS = 7 * 60_000;
 
 /**
@@ -1979,7 +1980,7 @@ export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missi
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
 export const CLOUD_BACKUP_UNTIL_THEN_SUFFIX = `${BRAND.NAME} can't save this lane's work until then.`;
-// The reasons the server's own save check stops (`saveBeforeDelete`, the idle cleanup).
+// The reasons the server's own save check stops (`deleteSave.ts`, the idle cleanup).
 export const CLOUD_SAVE_PREPARE_FAILED_SENTENCE = `${BRAND.NAME} on the computer couldn't stop its agents and save its chats.`;
 export const CLOUD_SAVE_ADE_TOO_OLD_SENTENCE = `This computer's ${BRAND.NAME} is too old to save its lanes' work. It saves them after it updates, the next time it rests.`;
 // The save worked, but doesn't say that it has everything (`deleteGate.ts`).

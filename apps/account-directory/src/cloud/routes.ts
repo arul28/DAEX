@@ -34,7 +34,7 @@ import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
 import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
-import { COMPUTER_ALREADY_DELETING_MESSAGE, COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, jobStartRefusal, notDeletingSql, notInJobSql, notMovingSql, notUpdatingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
+import { COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, computerJobBusy, computersInJobs, deleteClaimCutoff, jobStartRefusal, notDeletingSql, notInJobSql, notMovingSql, notUpdatingSql, serverJobHolds } from "./jobs";
 import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
@@ -44,7 +44,6 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
-import { tryOwedDelete } from "./owedDeletes";
 import {
   LAUNCH_RUNNER_CHAT_SQL,
   LIVE_RUNNER_OF_LAUNCH_SQL,
@@ -52,7 +51,6 @@ import {
   chatsOnLiveComputers,
   handleRunnerChatMove,
   liveRunnerOfLaunchBinds,
-  markBorrowedComputerOwed,
   releaseBorrowedComputersForDeletedComputer,
   releaseBorrowedComputersForLane,
   runnerMetadataOf,
@@ -81,11 +79,8 @@ import {
   laneFactsOf,
   laneFactsOfRow,
   laneFactsStatement,
-  markKeepLaneStatement,
   mergeLaneFacts,
-  namesLane,
   routeLanesWithoutComputer,
-  unmarkKeepLaneStatement,
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
@@ -138,27 +133,14 @@ import {
   CLOUD_SAVE_FILES_LEFT_SENTENCE,
   CLOUD_WORK_NOT_SAVED_CODE,
 } from "./contract";
-import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, saveBeforeDelete, unfreezeComputer } from "./planCleanup";
-import {
-  BACKUP_INCOMPLETE_CODE,
-  BACKUP_NOT_CURRENT_CODE,
-  COMPUTER_AWAKE_CODE,
-  COMPUTER_AWAKE_MESSAGE,
-  NOTHING_SAVED,
-  WORK_CHANGED_CODE,
-  WORK_CHANGED_MESSAGE,
-  lastSave,
-  passDeleteGate,
-  passFor,
-  readInstance,
-  tookItsPlace,
-  type DeleteGround,
-  type DeleteRefusal,
-} from "./deleteGate";
-import { markRestedWithBackups, removeCopiesOfMovedLane, routeLaneBackups } from "./laneBackups";
-import { keepForgottenLaneBackups, routeDeletedLanes } from "./deletedLanes";
+import { overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick } from "./planCleanup";
+import { commandWith, readResult } from "./computerCommands";
+import { WORK_CHANGED_CODE, deleteThroughGate, recordDeleteAnswer, tookItsPlace } from "./deleteGate";
+import { BACKUP_INCOMPLETE_CODE, BACKUP_NOT_CURRENT_CODE, unfreezeComputer, type DeleteRefusal } from "./deleteSave";
+import { keepForgottenLaneStatements, markRestedWithBackups, removeCopiesOfMovedLane, routeLaneBackups } from "./laneBackups";
+import { routeDeletedLanes } from "./deletedLanes";
 import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived } from "./laneArchive";
-import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, runAfterSteps, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
+import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
 import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlockedForRequest, newWorkRefusal } from "./blocks";
@@ -191,10 +173,10 @@ import {
   type CloudSize,
   type V3Rate,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isGoneError, isNoRoomError, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
-import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
+import { hiddenMacInstance, isMacRow, macExecRefusal, macsStoppedByPerson, touchMac, viewMac } from "./macProvider";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
 import { routeUpstream } from "./upstream";
 import {
@@ -221,14 +203,11 @@ import {
   CLOUD_ENV_METADATA,
   adoptionStatements,
   cloudEnvironmentOf,
-  ComputerCloseError,
-  deleteComputer,
   goneFromProviderStatements,
   isOutOfHours,
   isOutOfHoursFor,
   isOwnEnvironment,
   isPendingId,
-  listComputers,
   liveUsedMilli,
   isProduction,
   loadAccount,
@@ -2709,39 +2688,6 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
   }
 }
 
-const LANE_READ_FAILED_MESSAGE = "DAEX Cloud couldn't read which lane this computer holds, so it didn't delete it. Try again in a moment.";
-const NO_LANE_MESSAGE = "DAEX Cloud doesn't know a lane on this computer, so there is no lane to keep. Nothing was deleted.";
-
-/**
- * Before a delete that keeps the lane: the lane's facts, the row's first and a
- * live read of the instance's metadata second, saved on the row with the mark
- * that makes its close write the lane's row (in the close's own batch). The
- * live read runs only when the row lacks something; its failure refuses the
- * delete only when the row can't name the lane. A response when the delete
- * must not run.
- */
-async function markKeepLane(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, branchRef: string | null): Promise<Response | null> {
-  const row = laneFactsOfRow(computer);
-  let live: CloudLaneFacts = laneFactsOf(null);
-  if (!namesLane(row) || (!branchRef && !row.branch)) {
-    try {
-      live = laneFactsOf((await provider.getInstance(computer.instance_id)).metadata);
-    } catch (error) {
-      const gone = error instanceof CloudProviderError && error.status === 404;
-      if (!gone) {
-        reportCloudFailure("cloud.keep_lane_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-        if (!namesLane(row)) return fail("lane_read_failed", LANE_READ_FAILED_MESSAGE, 502);
-      }
-    }
-  }
-  const facts = mergeLaneFacts(row, live);
-  // The desktop read the branch from the lane just now: it wins over both.
-  if (branchRef) facts.branch = branchRef;
-  if (!namesLane(facts)) return fail("no_lane", NO_LANE_MESSAGE, 409);
-  await markKeepLaneStatement(env, computer, facts, "freed").run();
-  return null;
-}
-
 /** A failed launch's computer someone used: the sweeps keep it (`launchComputerInUse`), with its `request_id`. */
 async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
   const row = await env.DB.prepare(`
@@ -2813,66 +2759,17 @@ async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow)
   }
 }
 
-/** What a delete asked for goes on (`deleteGate.ts`): `unused` has no work to lose, `owed` is a borrowed computer's own way. `frozen`: the save froze new work on it. */
-type AskedGround = { ground: DeleteGround | "unused" | "owed"; frozen: boolean };
-
 /**
- * Why a computer may go, for a delete a client asked for; or the refusal, with
- * nothing deleted. The client's word counts for two things only: that the
- * person was told what they lose and said to delete it anyway (`withoutCopy`),
- * and that its own size change copied everything (`moved`, checked against the
- * new computer). Every other delete of a computer whose DAEX ever started goes
- * on a save: the one it rests with, or one made now.
+ * The gate's refusal as an answer. `savedOnly`: a delete that never saves (`onlyIfSaved`, `onlyIfRestedAt`), whose
+ * clients wake the computer and try again on the codes they know.
  */
-async function groundOfAskedDelete(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, ask: {
-  reason: string; keepLane: boolean; keepChats: boolean; onlyIfSaved: boolean; restedAt: number | null; withoutCopy: boolean; deletesHeld: boolean; saveFirst: boolean; claimed: boolean; now: number;
-}): Promise<AskedGround | Response> {
-  const on = (ground: AskedGround["ground"], frozen = false): AskedGround => ({ ground, frozen });
-  // A borrowed computer goes with its chat: that delete is the word on its work.
-  if (computer.runner_chat_id && !ask.keepLane && !ask.onlyIfSaved) return on("owed");
-  // The server took the claim on a computer whose DAEX never started; nobody worked on one that never did.
-  if (ask.claimed || (!computer.machine_key && !ask.onlyIfSaved)) return on("unused");
-  // A launch that was cancelled or failed, and that nobody kept (checked before this).
-  if (ask.reason === CLOUD_LAUNCH_CLEANUP_DELETE_REASON) return on("unused");
-  if ((ask.withoutCopy && (!ask.onlyIfSaved || ask.restedAt != null)) || ask.deletesHeld) return on({ kind: "asked", restedAt: ask.restedAt });
-  // The chats go with a lane the person deletes; every other delete keeps them, so the save must have them.
-  const chats = ask.keepLane || ask.keepChats || ask.reason !== "user";
-  if (ask.onlyIfSaved) {
-    // A live read, with no wake. Gone already (an earlier delete whose close failed): only the close is left.
-    const instance = await readInstance(provider, computer.instance_id);
-    if (!instance) return on({ kind: "saved", saved: NOTHING_SAVED });
-    if (isMeteredStatus(instance.status)) return fail(COMPUTER_AWAKE_CODE, COMPUTER_AWAKE_MESSAGE, 409);
-    const last = await lastSave(env, computer.instance_id, { chats, restingOnly: true });
-    if (!last.ok) {
-      // The person's delete of the lane, after a look at the saved copy: the files that copy lacks would go with it.
-      if (last.code === BACKUP_INCOMPLETE_CODE && ask.reason === "user") return laneNotSaved(last.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE ? IGNORED_FILES_LEFT_OUT_MESSAGE : last.reason, ask.saveFirst);
-      return refusedDelete(last, true);
-    }
-    if (ask.restedAt != null && last.saved.restedAt !== ask.restedAt) return fail(WORK_CHANGED_CODE, WORK_CHANGED_MESSAGE, 409);
-    return on({ kind: "saved", saved: last.saved });
-  }
-  // An app's own size change that ended well. One that stopped half way says it too, or names no such computer: its work is saved first.
-  if (ask.reason === "moved" && await tookItsPlace(env, computer)) return on({ kind: "moved" });
-  // Asked before the save too: it stops the agents, which a running move or another delete still counts on.
-  const busy = await serverJobHolds(env, computer.instance_id);
-  if (busy) return fail("computer_busy", busy, 409);
-  if ((computer.idle_deleting_at ?? 0) >= deleteClaimCutoff(ask.now)) return fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
-  let why: string;
-  try {
-    const save = await saveBeforeDelete(env, provider, computer, "lane_delete", { chats });
-    if (save.ok) return on({ kind: "saved", saved: save.saved }, !save.resting);
-    why = save.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE ? IGNORED_FILES_LEFT_OUT_MESSAGE : save.reason;
-  } catch (error) {
-    if (isGoneError(error)) return on({ kind: "saved", saved: NOTHING_SAVED });
-    reportCloudFailure("cloud.lane_delete_save_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    why = "DAEX Cloud couldn't reach the computer to save its work.";
-  }
-  return laneNotSaved(why, ask.saveFirst);
+function refusedDelete({ code, reason, unsaved }: DeleteRefusal, { savedOnly, checked, user, asks }: { savedOnly: boolean; checked: boolean; user: boolean; asks: boolean }): Response {
+  const why = reason === CLOUD_SAVE_FILES_LEFT_SENTENCE ? IGNORED_FILES_LEFT_OUT_MESSAGE : reason;
+  if (!savedOnly) return unsaved ? laneNotSaved(why, asks) : fail(code, reason, 409);
+  // The person's delete of the lane, after a look at the saved copy: the files that copy lacks would go with it.
+  if (code === BACKUP_INCOMPLETE_CODE && user) return laneNotSaved(why, asks);
+  return fail(code === BACKUP_INCOMPLETE_CODE || (code === WORK_CHANGED_CODE && !checked) ? BACKUP_NOT_CURRENT_CODE : code, reason, 409);
 }
-
-/** The gate's refusal as an answer. `savedOnly`: a move from the saved copy, whose clients wake the computer and try again on the codes they know. */
-const refusedDelete = ({ code, reason }: DeleteRefusal, savedOnly: boolean): Response =>
-  fail(savedOnly && (code === BACKUP_INCOMPLETE_CODE || code === WORK_CHANGED_CODE) ? BACKUP_NOT_CURRENT_CODE : code, reason, 409);
 
 /** `asks`: the client offers "Delete without a copy" itself; an older one is told where to. */
 const laneNotSaved = (why: string, asks: boolean): Response =>
@@ -2921,51 +2818,6 @@ export async function deleteComputerAsAsked(
   // "Delete anyway" of a computer the idle cleanup couldn't save, from an app that doesn't send `withoutCopy` there: it keeps
   // the lane and names no branch, or keeps the chats of a computer with no lane. The person read why DAEX keeps it.
   const deletesHeld = computer.idle_held_at != null && !onlyIfSaved && (keepLane ? !shortText(keepLane.branchRef, 300) : body.keepChats === true && !computer.lane_id);
-  const asked = await groundOfAskedDelete(env, provider, computer, {
-    reason, keepLane: keepLane != null, keepChats: body.keepChats === true, onlyIfSaved, restedAt, withoutCopy: body.withoutCopy === true, deletesHeld, saveFirst: body.saveFirst === true, claimed, now,
-  });
-  if (asked instanceof Response) return asked;
-  const { ground, frozen } = asked;
-  // From here no wake goes through until the delete ends or the claim is given back, and the ground is read again under it.
-  let pass = passFor(computer, "unused");
-  if (typeof ground === "string") {
-    // Either end of a running move or copy: deleting one while the other holds half the files could lose both.
-    const refused = await claimComputerDelete(env, computer.instance_id, now, { claimed });
-    if (refused) return fail(refused.code, refused.message, 409);
-  } else {
-    let gate: Awaited<ReturnType<typeof passDeleteGate>>;
-    try {
-      gate = await passDeleteGate(env, provider, computer, ground, { at: now, notUpdating: (ground.kind === "saved" ? ground.saved.restedAt : ground.kind === "asked" ? ground.restedAt : null) != null });
-    } catch (error) {
-      if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
-      throw error;
-    }
-    if (!gate.ok) {
-      if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
-      return refusedDelete(gate, onlyIfSaved && restedAt == null);
-    }
-    pass = gate.pass;
-  }
-  /** Nothing was deleted: the claim goes, so the computer takes work again. */
-  const giveBack = async () => {
-    await unclaimComputerDelete(env, computer.instance_id, now);
-    if (frozen) await unfreezeComputer(env, provider, computer.instance_id);
-  };
-  /** For each write before the provider is asked: one that throws gives the claim back too. */
-  const failed = async (error: unknown): Promise<never> => {
-    await giveBack();
-    throw error;
-  };
-  if (keepLane) {
-    const refused = await markKeepLane(env, provider, computer, shortText(keepLane.branchRef, 300)).catch(failed);
-    if (refused) {
-      await giveBack();
-      return refused;
-    }
-  } else if (computer.lane_keep_reason) {
-    // A plain delete keeps no lane, even after an earlier freeing that didn't finish.
-    await unmarkKeepLaneStatement(env, computer.instance_id).run().catch(failed);
-  }
   // Deleting a computer deletes its saved chats, CLI/shell copies and Git summaries
   // too, unless the caller explicitly asked to keep chats or is finishing a move
   // (including a scout moved off DAEX Cloud, which also keeps its lane backups).
@@ -2980,82 +2832,52 @@ export async function deleteComputerAsAsked(
     const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
     if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
   };
-  const deletedAnswer = async (): Promise<Response> => {
-    const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    // An agent's delete names its chat; a person's desktop leaves `who` unset.
-    const deletedPlan = await planFactsFor(env, computer.user_id);
-    captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
-    return json({ deleted: true });
-  };
-  // A borrowed computer goes with its chat, often when nobody looks any more: its delete is owed before the provider
-  // is asked (no charge from here, gone for the person), so one the provider refuses is the sweep's to finish.
-  if (ground === "owed") {
-    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now, { asked: true }).catch(failed);
-    if (owed) {
-      if (await tryOwedDelete(env, provider, computer, owed, now)) await runAfterSteps(env, provider, computer, after, now, reason);
-      else await dropSavedData();
+  // The person was told what they lose, and said to delete this computer anyway. A move from the saved copy never says it.
+  if ((body.withoutCopy === true && (!onlyIfSaved || restedAt != null)) || deletesHeld) await recordDeleteAnswer(env, computer, who, now);
+  const gone = await deleteThroughGate(env, provider, computer, { who, reason }, {
+    ask: {
+      at: now,
+      heldByCaller: claimed,
+      // A delete that counts on the computer's rest waits for an update, which boots it.
+      notUpdating: onlyIfSaved,
+      save: onlyIfSaved ? "rest" : "make",
+      // The chats go with a lane the person deletes; every other delete keeps them, so the save must have them.
+      chatsGo: !keepLane && body.keepChats !== true && reason === "user",
+      restedAt,
+      // An app's own size change that ended. One that names no such computer is a delete like any other: its work is saved first.
+      replaced: reason === "moved" && !onlyIfSaved && await tookItsPlace(env, computer) != null,
+    },
+    keepLane: keepLane ? { reason: "freed", branch: shortText(keepLane.branchRef, 300), required: true } : null,
+    after,
+    // Often deleted when nobody looks any more: one the provider refuses is the sweep's to finish.
+    owe: computer.runner_chat_id != null,
+  }).catch(async (error: unknown) => {
+    if (reason === "moved") {
+      await handOverEditsOfLeftComputer(env, computer);
+      await tellNewComputerOfEdits(env, provider, computer, waitUntil);
     }
-    return await deletedAnswer();
+    throw error;
+  });
+  if (!gone.ok) {
+    if (reason === "moved" && !onlyIfSaved) {
+      await handOverEditsOfLeftComputer(env, computer);
+      await tellNewComputerOfEdits(env, provider, computer, waitUntil);
+    }
+    return refusedDelete(gone, { savedOnly: onlyIfSaved, checked: restedAt != null, user: reason === "user", asks: body.saveFirst === true });
   }
-  // Whether the provider's delete ran: until it did, every way out gives the mark and the claim back.
-  let providerDeleted = false;
-  /** A Mac marked for the sweep's delete: what runs after the delete runs there. */
-  let waitsForMac = false;
-  try {
-    await deleteComputer(env, provider, pass, { who, reason }, now);
-    providerDeleted = true;
-  } catch (error) {
-    // The provider deleted it but the row stayed open: the mark and the claim stay, so a
-    // retry (with no live computer) or the tick finding it gone closes it with the lane kept.
-    if (error instanceof ComputerCloseError) providerDeleted = true;
-    // A Mac NoMac can't delete yet (its session still shuts down, its drive still saves, or NoMac
-    // didn't answer), stopped for sure: it is gone for the person from now. The sweep deletes it
-    // and its drive once NoMac lets it go, then runs what this delete runs after (`afterComputerDeleted`),
-    // once. The lane mark and the claim stay for that delete. One whose stop failed may still run:
-    // it stays as it is, and the person hears that it wasn't deleted. One deleted with only its row still
-    // open waits the same way: a Mac is listed from that row, so no tick would find it gone.
-    const macWaits = isMacRow(computer) && (providerDeleted || (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE));
-    if (macWaits && !providerDeleted && !await macStoppedForDelete(env, computer.instance_id)) {
-      logCloud("cloud.mac_delete_stop_failed", { userId: computer.user_id, instanceId: computer.instance_id, reason });
-      throw new CloudProviderError(MAC_DELETE_WAIT_SENTENCES.notStopped, TRY_AGAIN_CODE, 503);
-    }
-    if (macWaits) {
-      await markMacDeleteAfterSave(env, computer, {
-        who,
-        reason,
-        ...(keepLane ? {} : { after }),
-      }, now);
-      if (!keepLane) await dropSavedData();
-      providerDeleted = true;
-      waitsForMac = true;
-      logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason });
-    } else {
-      if (reason === "moved" && !providerDeleted) {
-        await handOverEditsOfLeftComputer(env, computer);
-        await tellNewComputerOfEdits(env, provider, computer, waitUntil);
-      }
-      throw error;
-    }
-  } finally {
-    if (!providerDeleted) {
-      // Nothing was deleted: the mark goes, so a later close can't keep a lane nobody freed,
-      // and the claim goes whatever that write does, so the computer takes work again.
-      if (keepLane) {
-        await unmarkKeepLaneStatement(env, computer.instance_id).run().catch((error: unknown) =>
-          reportCloudFailure("cloud.keep_lane_unmark_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
-      }
-      await giveBack();
-    }
-  }
-  if (!keepLane && !waitsForMac) {
-    const afterOk = await afterComputerDeleted(env, { ...computer, deleted_at: now }, reason === "user", afterOptions, { provider, now, waitUntil });
-    if (!afterOk) {
+  if (!keepLane) {
+    if (gone.state === "owed") await dropSavedData();
+    else if (!await afterComputerDeleted(env, { ...computer, deleted_at: now }, reason === "user", afterOptions, { provider, now, waitUntil })) {
       await scheduleAfterDeleteRetry(env, computer, after, now, reason).catch((error: unknown) =>
         reportCloudFailure("cloud.after_delete_retry_schedule_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
     }
   }
   if (reason === "moved") await tellNewComputerOfEdits(env, provider, computer, waitUntil);
-  return await deletedAnswer();
+  const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
+  // An agent's delete names its chat; a person's desktop leaves `who` unset.
+  const deletedPlan = await planFactsFor(env, computer.user_id);
+  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
+  return json({ deleted: true });
 }
 
 async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now }: CloudRequestContext): Promise<Response> {
@@ -4339,9 +4161,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       if (!keep && !await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil })) {
         throw new Error("The computers this lane's chats borrowed could not be released.");
       }
-      if (!keep) await keepForgottenLaneBackups(env, caller.userId, laneId, now);
-      else if (!keep.backups) await removeCopiesOfMovedLane(env, caller.userId, laneId, now);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
+      if (!keep) return keepForgottenLaneStatements(env, caller.userId, laneId, now);
+      return keep.backups ? [] : removeCopiesOfMovedLane(env, caller.userId, laneId, now);
     }, () => macReaches(env, caller.userId));
   }
   if (path === CLOUD_PATHS.deletedLanes || path.startsWith(`${CLOUD_PATHS.deletedLanes}/`)) return routeDeletedLanes(request, path, env, caller.userId, now);

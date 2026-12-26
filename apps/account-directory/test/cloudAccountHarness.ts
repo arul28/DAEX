@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND } from "../src/cloud/computerCommands";
+import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND, MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
 import type { CloudEnv } from "../src/cloud/store";
@@ -39,7 +39,7 @@ export function fakeNetwork() {
   const after: Array<{ match: RegExp; run: () => Promise<void> | void }> = [];
   /** A computer's shell, when a test gives it one: what each command prints (else exit 0, nothing). */
   // Both ends of a move count the same files, unless a test's shell says otherwise.
-  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_RECEIVED_COMMAND]: "3" };
+  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_STILL_HELD_COMMAND]: '{"entries":3,"code":0}', [MOVE_RECEIVED_COMMAND]: "3" };
   type Shell = (id: string, command: string) => { exit_code: number; stdout: string } | null;
   /** `brain`: what the DAEX on a computer does when a test's own shell doesn't say (`buildCloudHarness`). */
   const hooks: { exec: Shell | null; brain: Shell | null } = { exec: null, brain: null };

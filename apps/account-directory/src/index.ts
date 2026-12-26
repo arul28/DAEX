@@ -29,7 +29,7 @@ import { sweepStaleBackupUploads } from "./cloud/laneBackups";
 import { pruneDeletedLanes } from "./cloud/deletedLanes";
 import { runLaneArchives } from "./cloud/laneArchive";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
-import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runIdleCleanup, scrubIgnoredNames } from "./cloud/idleCleanup";
 import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
@@ -469,6 +469,8 @@ export default Sentry.withSentry(sentryOptions, {
         settle("cloud_backup_uploads", () => sweepStaleBackupUploads(env, Date.now())),
         // Deleted lanes past their 30 days: their saved work goes.
         settle("cloud_deleted_lanes", () => pruneDeletedLanes(env, Date.now())),
+        // The names of ignored files that the last Worker still wrote: once.
+        settle("cloud_ignored_names", () => scrubIgnoredNames(env, Date.now())),
         // The computers of archived lanes that rest with everything saved go,
         // their lanes kept. One indexed read when there are none.
         settle("cloud_lane_archives", async () => {

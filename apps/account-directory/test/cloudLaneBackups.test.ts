@@ -3,9 +3,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
 import { removeCopiesOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
-import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS } from "../src/cloud/contract";
+import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS, CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
 import { pruneDeletedLanes, routeDeletedLanes } from "../src/cloud/deletedLanes";
-import { listLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
+import { scrubIgnoredNames } from "../src/cloud/idleCleanup";
+import { listLanesWithoutComputer, routeLanesWithoutComputer } from "../src/cloud/lanesWithoutComputer";
 import { runProjectComputerDeletes } from "../src/cloud/projectComputers";
 import { createCloudProvider } from "../src/cloud/provider";
 import { sealJson, userKeys } from "../src/cloud/seal";
@@ -14,6 +15,7 @@ import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { ignoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
 import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer } from "./cloudAccountHarness";
+import { memoryBucket } from "./memoryBucket";
 import { sqliteD1 } from "./sqliteD1";
 
 /**
@@ -91,9 +93,43 @@ describe("a backup delete that an upload overtakes", () => {
   it("leaves the delete of a computer unfinished, so the sweep tries again", async () => {
     seedBackup("key-a", null);
     seedBackup("key-b", null);
-    expect([await afterComputerDeleted(env, COMPUTER, false), await left()]).toEqual([false, ["key-a", "key-b"]]);
+    // The computer that took its place has its files.
+    exec("insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('fghij67890', 'user-1', 'key-n', 'Box', 'default', 2, 4, 20, 1000, 'running', 1, 1)");
+    exec("insert into cloud_computer_moves (source_instance_id, target_instance_id, user_id, created_at) values ('abcde12345', 'fghij67890', 'user-1', 1)");
+    const moved = () => afterComputerDeleted(env, COMPUTER, false, { replaced: true });
+    expect([await moved(), await left()]).toEqual([false, ["key-a", "key-b"]]);
     uploading = false;
-    expect([await afterComputerDeleted(env, COMPUTER, false), await left()]).toEqual([true, ["key-b"]]);
+    expect([await moved(), await left()]).toEqual([true, ["key-b"]]);
+  });
+
+  it("keeps what a computer without a lane saved for 30 days, each lane of it by its own name", async () => {
+    uploading = false;
+    env = { ...env, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as CloudEnv;
+    const keys = (await userKeys(env, "user-1", NOW))!;
+    const seed = async (laneId: string, facts: Record<string, unknown>) => {
+      seedCopy("key-a", laneId);
+      const sealed = await sealJson(keys, `ade.cloud.backup.facts.v1\0user-1\0key-a\0${laneId}`, { headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 1, ...facts });
+      exec("update cloud_lane_backups set fingerprint = ?, facts_sealed = ? where lane_id = ?", "c".repeat(64), sealed, laneId);
+    };
+    await seed("lane-1", { laneName: "Fix login", branchRef: "fix-login", projectKey: "github.com/acme/web" });
+    await seed("lane-2", { laneName: "Docs", branchRef: "docs", projectKey: "github.com/acme/docs" });
+    for (const laneId of [ignoredCopyId("lane-1"), ignoredCopyId("lane-2"), "ignored:main"]) seedCopy("key-a", laneId);
+    const lone = { ...COMPUTER, lane_id: null, deleted_at: NOW };
+    // The after-steps can run again: the undo stays as it is.
+    for (let run = 0; run < 2; run += 1) expect(await afterComputerDeleted(env, lone, false)).toBe(true);
+    const rows = async (sql: string) => (await env.DB.prepare(sql).all()).results;
+    expect(await rows("select lane_id, lane_name, project_origin, branch_ref, deleted_at from cloud_deleted_lanes order by lane_id")).toEqual([
+      { lane_id: "lane-1", lane_name: "Fix login", project_origin: "github.com/acme/web", branch_ref: "fix-login", deleted_at: NOW },
+      { lane_id: "lane-2", lane_name: "Docs", project_origin: "github.com/acme/docs", branch_ref: "docs", deleted_at: NOW },
+    ]);
+    expect(await rows("select deleted_lane_id as lane, count(*) as copies from cloud_lane_backups group by 1 order by 1")).toHaveLength(2);
+    expect(await rows("select 1 from cloud_lane_backups where deleted_lane_id is null")).toEqual([]);
+    // Only files git ignores: one entry, under the computer.
+    exec("delete from cloud_deleted_lanes");
+    exec("delete from cloud_lane_backups where lane_id <> 'ignored:main'");
+    exec("update cloud_lane_backups set deleted_lane_id = null");
+    await afterComputerDeleted(env, lone, false);
+    expect(await rows("select lane_id from cloud_deleted_lanes")).toEqual([{ lane_id: COMPUTER.instance_id }]);
   });
 
   it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {
@@ -112,9 +148,18 @@ describe("a backup delete that an upload overtakes", () => {
     expect(await lanes()).toEqual([ignored, "ignored:main", "lane-1"].sort());
     expect(await ask("POST", "key-b/ignored:main/forget")).toEqual([200, "done"]);
     // It says that the lane's Git work is there, and doesn't know of the rest.
-    await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW);
+    exec("delete from cloud_computers");
+    exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', 'lane-1', 'Fix login', 'freed', 'default', 2, 4, 'gone', 'key-b', 1)");
+    const forget = async (at: number) => {
+      const path = "/cloud/lanes/without-computer/lane-1";
+      const request = new Request(`https://directory.test${path}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false }) });
+      return await (await routeLanesWithoutComputer(request, `${path}/moved`, env, "user-1", (laneId) => removeCopiesOfMovedLane(env, "user-1", laneId, at))).json();
+    };
+    expect(await forget(NOW)).toEqual({ forgotten: true });
+    // The answer got lost, and the app asks again: there is no such lane any more, and its undo stays as it was.
+    expect(await forget(NOW + 5)).toEqual({ forgotten: false });
     expect(await lanes()).toEqual([ignored]);
-    expect((await env.DB.prepare("select lane_id, deleted_at from cloud_deleted_lanes").all()).results).toEqual([{ lane_id: "lane-1", deleted_at: NOW }]);
+    expect((await env.DB.prepare("select lane_id, lane_name, deleted_at from cloud_deleted_lanes").all()).results).toEqual([{ lane_id: "lane-1", lane_name: "Fix login", deleted_at: NOW }]);
   });
 
   it("no name of a file git ignores stays on the server", async () => {
@@ -127,6 +172,12 @@ describe("a backup delete that an upload overtakes", () => {
     };
     expect(JSON.parse((await stored(JSON.stringify({ checkedAt: 5, paths: [".env", "a/.env"], more: 1, rebuildable: 2, copied: true })))!)).toEqual({ checkedAt: 5, paths: [], more: 3, rebuildable: 2 });
     expect(await stored("{.env")).toBeNull();
+    // What the Worker before the migration still wrote after it goes once, when that Worker is gone.
+    exec("update cloud_computers set ignored_files_json = ?", JSON.stringify({ checkedAt: 5, paths: [".env"] }));
+    const scrubbed = [];
+    for (const minutes of [0, 10, 31, 32]) scrubbed.push(await scrubIgnoredNames(env, NOW + minutes * 60_000));
+    expect(scrubbed).toEqual([0, 0, 1, 0]);
+    expect((await env.DB.prepare("select ignored_files_json as json from cloud_computers").first<{ json: string }>())!.json).toBe('{"checkedAt":5,"paths":[],"more":1}');
   });
 });
 
@@ -268,18 +319,24 @@ describe("a deleted lane's 30-day undo", () => {
       exec("update cloud_lane_backups set bundle_bytes = ?, deleted_lane_id = ? where lane_id = ?", third, deletedAt == null ? null : laneId, laneId);
       if (deletedAt != null) exec("insert into cloud_deleted_lanes (user_id, lane_id, lane_name, type, cpu, memory_gb, former_instance_id, deleted_at) values ('user-1', ?, ?, 'default', 2, 4, 'gone', ?)", laneId, laneId, deletedAt);
     }
-    const start = async (bytes: number) => {
-      const url = new URL("https://directory.test/cloud/backups/key-a/lane-1/uploads");
-      const facts = { branchRef: "fix", headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 0 };
-      const body = JSON.stringify({ instanceId: COMPUTER.instance_id, fingerprint: "c".repeat(64), bundleBytes: bytes, patchBytes: 0, facts });
-      const sealing = { ...env, CLOUD_CHATS: {}, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as unknown as CloudEnv;
-      return (await routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname, sealing, "user-1", NOW)).status;
+    const sealing = { ...env, CLOUD_CHATS: memoryBucket(), CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") } as unknown as CloudEnv;
+    const send = async (method: string, path: string, body: BodyInit) => {
+      const url = new URL(`https://directory.test/cloud/backups/key-a/lane-1/uploads${path}`);
+      return await routeLaneBackups(new Request(url, { method, body, headers: { [CLOUD_INSTANCE_HEADER]: COMPUTER.instance_id } }), url, url.pathname, sealing, "user-1", NOW);
     };
-    expect(await start(1024)).toBe(200);
+    const facts = { branchRef: "fix", headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 0 };
+    const start = () => send("POST", "", JSON.stringify({ instanceId: COMPUTER.instance_id, fingerprint: "c".repeat(64), bundleBytes: 1024, patchBytes: 0, facts }));
+    const { uploadId } = await (await start()).json() as { uploadId: string };
+    // An upload that is not whole yet, or never gets whole, takes no undo.
+    expect(await lanes()).toEqual(["lane-1", "live", "old", "older"]);
+    expect((await send("PUT", `/${uploadId}/bundle/1`, new Uint8Array(1024))).status).toBe(200);
+    expect(await lanes()).toContain("older");
+    expect((await send("POST", `/${uploadId}/commit`, JSON.stringify({ instanceId: COMPUTER.instance_id, bundleParts: 1, patchParts: 0 }))).status).toBe(200);
     expect(await lanes()).toEqual(["lane-1", "live", "old"]);
     // No room even without the deleted ones: refused, and a lane that is still there never makes room.
     exec("update cloud_lane_backups set bundle_bytes = ? where lane_id = 'live'", CLOUD_BACKUP_MAX_ACCOUNT_BYTES);
-    expect(await start(1024)).toBe(413);
+    expect((await start()).status).toBe(413);
+    expect(await lanes()).toContain("old");
     expect(await lanes()).toContain("live");
   });
 });

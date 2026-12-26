@@ -17,7 +17,8 @@ function liveOtherComputerStatement(
   ).bind(computer.user_id, value, computer.instance_id);
 }
 
-export type AfterDeleteOptions = { keepChats?: boolean; keepBackups?: boolean; botDeleted?: boolean };
+/** `replaced`: a size change or a move ended with this delete, and the computer that took its place has its files. */
+export type AfterDeleteOptions = { keepChats?: boolean; keepBackups?: boolean; botDeleted?: boolean; replaced?: boolean };
 
 /** What a computer delete keeps or purges, from its reason and any explicit flags on the request or mark. */
 export function afterDeleteOptionsFor(
@@ -33,18 +34,20 @@ export function afterDeleteOptionsFor(
     ...(keepChats ? { keepChats: true } : {}),
     ...(keepBackups ? { keepBackups: true } : {}),
     ...(botDeleted ? { botDeleted: true } : {}),
+    ...(reason === "moved" ? { replaced: true } : {}),
   };
 }
 
 /**
- * What a delete that keeps no lane takes once the computer is gone: the
+ * What a delete that keeps no lane does once the computer is gone. The
  * backups made on it (and the lane's own when the person deleted the lane:
- * `personDeletedLane`, unless `keepBackups` asked to keep them), its saved
- * chats, CLI/shell copies, fork capsules, Git summaries and `@` menus (unless
+ * `personDeletedLane`) are kept 30 days for the undo, unless `keepBackups`
+ * keeps them as they are or a replaced computer's go
+ * (`deleteBackupsWithComputer`). These go: its saved chats, CLI/shell copies, fork capsules, Git summaries and `@` menus (unless
  * `keepChats` asked to keep its saved chats readable), when the person
  * deleted the lane any earlier computer's saved copies of that lane too, and
  * when a launched scout was deleted (`botDeleted`) any earlier deleted
- * launched computers' kept chats and backups for that same scout. Runs once,
+ * launched computers' kept chats for that same scout. Runs once,
  * after the provider's delete: right after it (`handleDelete`), or, for a
  * DAEX Cloud Mac whose delete waited on NoMac, after the sweep's delete
  * (`deleteOwedComputers`). True when every step went; a failed backup,
@@ -60,7 +63,8 @@ export async function afterComputerDeleted(
 ): Promise<boolean> {
   // Only the person's delete takes the lane's backups. A failed create, a cancelled
   // launch, a move or a cleanup also keeps no lane, but the backup may be the lane's only copy.
-  const backupsOk = options.keepBackups || await deleteBackupsOrReport(env, computer, personDeletedLane);
+  const replaced = options.replaced === true && await replacedAt(env, computer) != null;
+  const backupsOk = options.keepBackups || await deleteBackupsOrReport(env, computer, { personDeletedLane, replaced });
   let dataOk = true;
   if (!options.keepChats) {
     // Release borrowed computers of chats that lived here BEFORE deleting saved copies;
@@ -70,8 +74,8 @@ export async function afterComputerDeleted(
   }
   // The @ menu it saved lists its lane's files: it goes with a delete that keeps no lane.
   const menusOk = computer.machine_key ? await deleteMenusWithComputer(env, computer) : true;
-  // When a launched scout is deleted, also purge saved chats and backups kept from earlier
-  // `bot_moved` launched computers of the same scout (never legacy `ade_cto_home` rows).
+  // When a launched scout is deleted, what earlier `bot_moved` launched computers of the same scout kept goes as well:
+  // the saved chats now, the backups to the undo's 30 days (never legacy `ade_cto_home` rows).
   const earlierOk = options.botDeleted && !options.keepChats && !options.keepBackups
     ? await deleteEarlierScoutComputersData(env, computer, runtime)
     : true;
@@ -81,10 +85,10 @@ export async function afterComputerDeleted(
 async function deleteBackupsOrReport(
   env: CloudEnv,
   computer: DeletedComputer & DeletedComputerFacts,
-  personDeletedLane: boolean,
+  which: { personDeletedLane?: boolean; replaced?: boolean },
 ): Promise<boolean> {
   try {
-    await deleteBackupsWithComputer(env, computer, personDeletedLane);
+    await deleteBackupsWithComputer(env, computer, which);
     return true;
   } catch (error) {
     reportCloudFailure("cloud.backup_delete_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
@@ -93,17 +97,17 @@ async function deleteBackupsOrReport(
 }
 
 /**
- * Purges backups, saved data and `@` menus kept for an already-deleted
- * computer (unless another live computer shares its `machine_key`), and gives
- * back what its chats borrowed first: their saved copies are how it is found.
- * Never throws: returns false when any step fails so a later sweep retries.
+ * Purges saved data and `@` menus kept for an already-deleted computer (unless
+ * another live computer shares its `machine_key`), and gives back what its
+ * chats borrowed first: their saved copies are how it is found. Its backups go
+ * to the undo's 30 days. Never throws: returns false when any step fails so a later sweep retries.
  */
 export async function purgeDeletedComputerSavedData(
   env: CloudEnv,
   computer: Pick<ComputerRow, "user_id" | "instance_id" | "machine_key" | "lane_id">,
   runtime?: RunnerReleaseRuntime,
 ): Promise<boolean> {
-  let ok = await deleteBackupsOrReport(env, computer, false);
+  let ok = await deleteBackupsOrReport(env, computer, {});
   if (!await releaseBorrowedComputersForDeletedComputer(env, computer, false, runtime)
     || !await deleteSavedDataWithComputer(env, computer, false)) ok = false;
   if (!await deleteMenusWithComputer(env, computer)) ok = false;
@@ -111,7 +115,7 @@ export async function purgeDeletedComputerSavedData(
 }
 
 /**
- * Purges saved chats, backups and `@` menus kept on earlier deleted launched
+ * Purges saved chats and `@` menus (and moves the backups to the undo) kept on earlier deleted launched
  * computers of the same scout when that scout is deleted (`bot_deleted`).
  * Never touches legacy `ade_cto_home` computers (`launched = 0`), one a move
  * left behind (`unlinked_at`: the cron's own look, `runBotComputerReleases`,

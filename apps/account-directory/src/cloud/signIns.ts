@@ -11,7 +11,7 @@ import {
   type CloudRemoteSignInStatus,
 } from "./contract";
 import { UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, readJson } from "./http";
-import { commandWith, readResult } from "./planCleanup";
+import { commandWith, readResult } from "./computerCommands";
 import type { CloudProvider } from "./provider";
 import { captureCloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { signInClientOf } from "./signInWait";

@@ -10,13 +10,12 @@ import {
   type CloudPlanCleanupPick,
   type CloudPlanId,
 } from "./contract";
-import { CLOUD_BACKUP_NOT_SAVED_SENTENCE, CLOUD_COMPUTER_COMMANDS, CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_PREPARE_FAILED_SENTENCE, type CloudSaveForRestReport } from "./contract";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_NOT_CURRENT_CODE, BACKUP_STATE_CODES, deleteThroughGate, execOrGone, lastSave, type SavedReport } from "./deleteGate";
+import { deleteThroughGate } from "./deleteGate";
+import { BACKUP_STATE_CODES } from "./deleteSave";
 import { sendCloudEmail } from "./email";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
 import { cleanupBusy, deleteClaimCutoff, notDeletingSql } from "./jobs";
-import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
-import { CLOUD_PLANS, cloudSizeFor, isMeteredStatus, tierOf } from "./plans";
+import { CLOUD_PLANS, cloudSizeFor, tierOf } from "./plans";
 import { borrowedComputerNoun } from "../../../desktop/src/shared/cloudRunnerDeleteWords";
 import { isMacRow } from "./macProvider";
 import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
@@ -63,7 +62,7 @@ import {
  *
  * Freeing a computer is "keep the lane, free its computer". With `push` on
  * ("Save each lane's work first"), it goes only when each lane's work is
- * saved as a lane backup (`saveBeforeDelete`): a resting computer is never
+ * saved as a lane backup (`deleteSave.ts`): a resting computer is never
  * woken for it, nothing is committed or pushed, and a computer whose lanes
  * are not all saved stays, and the person is told. `push` off (an older app's
  * choice to skip the check) frees no other computer than that. The lane stays as a lane without a
@@ -79,27 +78,9 @@ const CLEANUPS_PER_TICK = 4;
 const CLAIM_STALE_MS = 20 * 60_000;
 /** How long a pick waits for its plan change to be saved before it counts as no longer wanted. */
 const PICK_SETTLE_MS = 15 * 60_000;
-/** Interrupt and save first (40 s, as the 0-hours stop), then the save for rest. */
-const PREPARE_TIMEOUT_MS = 90_000;
 const DONE_SHOWN_MS = 14 * DAY_MS;
 /** Most computers one pick names. */
 const MAX_PICKED = 50;
-
-/** `$ADE_HOME/bin` holds the newer ADE; ADE on the computer answers a few seconds after a start. Shared by every server-run command on a computer. */
-export const commandWith = (...lines: string[]) => [
-  'export PATH="$ADE_HOME/bin:$PATH"',
-  'i=0; until ade projects list --json >/dev/null 2>&1 || [ "$i" -ge 25 ]; do sleep 1; i=$((i+1)); done',
-  ...lines,
-].join("\n");
-const PREPARE_COMMAND = commandWith("ade cloud prepare-stop --timeout 40 --json");
-/** The prepare before a delete: the computer also freezes new work until the delete (`cloudDeleteFreeze.ts` in ade-cli). */
-const PREPARE_FOR_DELETE_COMMAND = commandWith(CLOUD_COMPUTER_COMMANDS.prepareForDelete);
-const UNFREEZE_COMMAND = commandWith(CLOUD_COMPUTER_COMMANDS.unfreeze);
-const UNFREEZE_TIMEOUT_MS = 45_000;
-/** Capsules, CLI and shell copies, Git summaries and lane backups, so the lane reads and continues with no computer (CONTRACTS 4). */
-const SAVE_FOR_REST_COMMAND = commandWith(CLOUD_COMPUTER_COMMANDS.saveForRest);
-/** Capsules upload up to 20 MB each and a lane backup up to 50 MB: bounded all the same. */
-const SAVE_FOR_REST_TIMEOUT_MS = 4 * 60_000;
 
 type CleanupComputerRow = ComputerRow & { plan_cleanup_claimed_at?: number | null; plan_cleanup_failed_at?: number | null };
 
@@ -642,12 +623,14 @@ async function stillPicked(env: CloudEnv, userId: string, instanceId: string, ch
   if (await isCloudBlocked(env, userId)) return false;
   const account = await env.DB.prepare("select * from cloud_accounts where user_id = ? and deleted_at is null").bind(userId).first<AccountRow>();
   const current = account ? choiceOf(account) : null;
-  if (!(account != null && current != null && current.at === choice.at && current.instanceIds.includes(instanceId) && choiceApplies(account, current))) return false;
-  // A move that began after the run's snapshot carries this computer's files: deleting it would cut the move short. A
-  // resize or an update is over in minutes: the next tick asks again.
+  return account != null && current != null && current.at === choice.at && current.instanceIds.includes(instanceId) && choiceApplies(account, current);
+}
+
+/** A move that began after the run's snapshot carries this computer's files, and a resize or an update is over in minutes: the next tick asks again. */
+async function busyNow(env: CloudEnv, userId: string, instanceId: string): Promise<boolean> {
   const busy = await cleanupBusy(env, instanceId) != null;
   if (busy) logCloud("cloud.plan_cleanup_skip_busy", { userId, instanceId });
-  return !busy;
+  return busy;
 }
 
 /** One picked computer, freed, kept or skipped, and its outcome on the pick's notice. */
@@ -671,7 +654,7 @@ async function freePicked(env: CloudEnv, provider: CloudProvider, userId: string
 /**
  * Frees one picked computer, keeping its lane. With `push` on ("Save each
  * lane's work first") or off, it goes only when everything on it is saved
- * (`saveBeforeDelete`: no wake, nothing pushed); else it stays and the
+ * (`deleteGate.ts`: no wake, nothing pushed); else it stays and the
  * person is told why. One pick over many computers, freed later by the server,
  * is no word on what one of them would lose: "Delete anyway" on it is.
  */
@@ -696,136 +679,21 @@ async function freeComputer(env: CloudEnv, provider: CloudProvider, choice: Plan
   };
   try {
     if (!(await stillPicked(env, computer.user_id, computer.instance_id, choice))) return await release();
-    const work = await saveBeforeDelete(env, provider, computer, "plan_cleanup");
-    if (!work.ok) return await keep(work.reason, work.code);
-    const { metadata, resting } = work;
-    // The save took minutes: the person may have stayed on Pro since, or started it.
-    // An awake computer was frozen for the delete (`saveBeforeDelete`): it takes work again at once.
-    if (!(await stillPicked(env, computer.user_id, computer.instance_id, choice))) {
-      if (!resting) await unfreezeComputer(env, provider, computer.instance_id);
-      return await release();
-    }
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(metadata));
-    const laneKept = namesLane(lane);
-    // What began on it since the save, or a start of it, calls the delete off: the next tick asks again.
-    const gone = await deleteThroughGate(env, provider, computer, { who: "system", reason: "plan_limit" },
-      { ground: { kind: "saved", saved: work.saved }, claim: { at: now, waits: true }, keepLane: laneKept ? { lane, reason: "plan_limit" } : null, frozen: !resting });
-    if (!gone.ok) return await release();
-    logCloud("cloud.plan_cleanup_freed", { instanceId: computer.instance_id, keptLane: laneKept, saved: true, resting });
-    return { kind: "freed", ...namedOf(computer), branch: lane.branch, laneKept };
+    if (await busyNow(env, computer.user_id, computer.instance_id)) return await release();
+    // The save takes minutes: the person may stay on Pro meanwhile, so the gate asks for the pick again after it.
+    const gone = await deleteThroughGate(env, provider, computer, { who: "system", reason: "plan_limit" }, {
+      ask: { at: Date.now(), waits: true, save: "make", stands: () => stillPicked(env, computer.user_id, computer.instance_id, choice) }, keepLane: { reason: "plan_limit" },
+    });
+    // Not for its work: something works on it, or the pick changed. The next tick asks again.
+    if (!gone.ok) return gone.unsaved ? await keep(gone.reason, gone.code) : await release();
+    // Deleted already: nothing was kept.
+    if (gone.proof === "gone") return await release();
+    logCloud("cloud.plan_cleanup_freed", { instanceId: computer.instance_id, keptLane: gone.laneKept, saved: true });
+    return { kind: "freed", ...namedOf(computer), branch: gone.lane.branch, laneKept: gone.laneKept };
   } catch (error) {
     // Deleted already: nothing was kept, and the tick that finds it gone closes its row.
     if (isGoneError(error)) return await release();
     const code = error instanceof CloudProviderError ? error.code : "unknown";
     return keep("DAEX Cloud couldn't reach the computer to save its work.", code);
   }
-}
-
-/** All of a computer's lanes saved, so it can go (its metadata), or why it stays, with a code for the log. */
-export type SaveBeforeDeleteOutcome =
-  | { ok: true; metadata: Record<string, string>; resting: boolean; saved: SavedReport }
-  | { ok: false; reason: string; code: string };
-
-/**
- * The one save before a delete, and it never starts a computer (every wake
- * is use). A computer that rests may go only when it rested right after a
- * save that says it has everything (`lastSave`, `deleteGate.ts`); else it stays
- * with why. A computer that is awake is metered already: its own ADE stops its
- * agents, saves its chats (`prepare-stop`), then saves fork capsules, copies
- * and every lane's backup (`save-for-rest --capsules`), and goes only when
- * that save's report says the same. Nothing is committed or pushed. Provider
- * errors are thrown; `isGoneError` of one is the computer really gone.
- * `chats`: false when the person deletes them too, so one that couldn't be saved keeps nothing.
- */
-export async function saveBeforeDelete(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, reason: string, { chats = true }: { chats?: boolean } = {}): Promise<SaveBeforeDeleteOutcome> {
-  const instance = await provider.getInstance(computer.instance_id);
-  if (!isMeteredStatus(instance.status)) {
-    const saved = await lastSave(env, computer.instance_id, { chats, restingOnly: true });
-    if (saved.ok) return { ok: true, metadata: instance.metadata, resting: true, saved: saved.saved };
-    logCloud("cloud.save_before_delete_not_current", { instanceId: computer.instance_id, reason, reported: saved.code !== BACKUP_NEVER_SAVED_CODE });
-    return saved;
-  }
-  // Agents stopped and chats saved first: anything still writing could land after the backup.
-  // Every delete but the idle cleanup also freezes new work on the computer until the delete:
-  // the idle cleanup has its own rule, where a person's use calls the delete off (`/use`).
-  const freezes = reason !== "idle_cleanup";
-  /** The computer stays (a throw is read as "couldn't reach it"): it takes work again. */
-  const unfreezeOnThrow = async (error: unknown): Promise<never> => {
-    if (freezes) await unfreezeComputer(env, provider, computer.instance_id);
-    throw error;
-  };
-  const prepared = await execOrGone(provider, computer.instance_id, freezes ? PREPARE_FOR_DELETE_COMMAND : PREPARE_COMMAND, PREPARE_TIMEOUT_MS)
-    .catch(unfreezeOnThrow);
-  if (!prepareConfirmed(prepared.exitCode, prepared.stdout)) {
-    // A readable answer that is not confirmed: the computer ended its own freeze. Any other answer may hide one.
-    if (freezes && (prepared.exitCode !== 0 || readResult(prepared.stdout) == null)) await unfreezeComputer(env, provider, computer.instance_id);
-    return { ok: false, reason: CLOUD_SAVE_PREPARE_FAILED_SENTENCE, code: "prepare_stop_failed" };
-  }
-  const kept = async (outcome: SaveBeforeDeleteOutcome): Promise<SaveBeforeDeleteOutcome> => {
-    if (freezes) await unfreezeComputer(env, provider, computer.instance_id);
-    return outcome;
-  };
-  const saved = await execOrGone(provider, computer.instance_id, SAVE_FOR_REST_COMMAND, SAVE_FOR_REST_TIMEOUT_MS).catch(unfreezeOnThrow);
-  const report = saved.exitCode === 0 ? readResult(saved.stdout) as Partial<CloudSaveForRestReport> | null : null;
-  const reportId = report?.backups && typeof report.backups === "object" ? report.backups.reportId ?? null : null;
-  logCloud("cloud.save_for_rest", {
-    instanceId: computer.instance_id,
-    reason,
-    ok: report?.ok === true,
-    capsules: Number(report?.capsules) || 0,
-    sessions: Number(report?.sessions) || 0,
-    git: Number(report?.git) || 0,
-    backups: report?.backups?.state ?? "none",
-  });
-  if (!reportId) return await kept({ ok: false, reason: CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, code: "backup_unsupported" });
-  const last = await lastSave(env, computer.instance_id, { chats, restingOnly: false });
-  if (!last.ok) return await kept(last);
-  if (last.saved.reportId === reportId) return { ok: true, metadata: instance.metadata, resting: false, saved: { ...last.saved, restedAt: null } };
-  return await kept({ ok: false, reason: CLOUD_BACKUP_NOT_SAVED_SENTENCE, code: BACKUP_NOT_CURRENT_CODE });
-}
-
-/**
- * Ends the freeze of a computer `saveBeforeDelete` prepared for a delete that
- * now does not happen, so it takes work again at once, not when the freeze
- * runs out (10 minutes). Not while another delete holds it: that one saved it
- * too, and work written now would go with it. Best effort, and only on a
- * computer that is awake: exec wakes a sleeping computer, and a sleeping one
- * does no work.
- */
-export async function unfreezeComputer(env: CloudEnv, provider: CloudProvider, instanceId: string): Promise<void> {
-  try {
-    const stays = await env.DB.prepare(`select 1 from cloud_computers where instance_id = ? and deleted_at is null and ${notDeletingSql("cloud_computers")}`)
-      .bind(instanceId, deleteClaimCutoff(Date.now())).first();
-    if (!stays) return;
-    const instance = await provider.getInstance(instanceId);
-    if (!isMeteredStatus(instance.status)) return;
-    const result = await provider.exec(instanceId, UNFREEZE_COMMAND, UNFREEZE_TIMEOUT_MS);
-    logCloud("cloud.delete_freeze_ended", { instanceId, exitCode: result.exitCode });
-  } catch (error) {
-    // The freeze ends on its own.
-    logCloud("cloud.delete_freeze_end_failed", { instanceId, code: error instanceof CloudProviderError ? error.code : "unknown" });
-  }
-}
-
-/** The JSON a `--json` command printed: its `result`, or the object itself. Null when unreadable. */
-export function readResult(stdout: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(stdout.trim()) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const record = parsed as Record<string, unknown>;
-    return (record.result && typeof record.result === "object" && !Array.isArray(record.result) ? record.result : record) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * `ade cloud prepare-stop --json` confirmed the computer is quiet: it ran,
- * no chat turn is still running, every saved chat was written, and it didn't
- * run out of time. Anything else (an older ADE, a timeout) keeps the computer.
- */
-function prepareConfirmed(exitCode: number, stdout: string): boolean {
-  if (exitCode !== 0) return false;
-  const result = readResult(stdout);
-  return result != null && result.stillRunning === 0 && result.chatsNotUploaded === 0 && result.timedOut === false;
 }
