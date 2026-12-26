@@ -273,7 +273,11 @@ export function readPiProfileInventory(installation = resolvePiInstallation()): 
   const providers = new Map<string, AiPiProviderStatus>();
   for (const [providerId, raw] of Object.entries(modelProviders)) {
     const provider = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-    const list = Array.isArray(provider.models) ? provider.models : [];
+    // Since Pi 1.11 an entry can be an image or decision model (`type`); neither runs a chat.
+    const list = (Array.isArray(provider.models) ? provider.models : []).filter((model) => {
+      const type = (model as Record<string, unknown> | null)?.type;
+      return type === undefined || type === "chat";
+    });
     for (const model of list) {
       const id = nonEmpty((model as Record<string, unknown> | null)?.id);
       if (id) ids.add(encodePiRegistryId("default", providerId, id));

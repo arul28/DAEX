@@ -593,6 +593,30 @@ describe("runProviderTask", () => {
     expect(launchArgvContainsRun(argv, ["-c", "mcp_servers.repo_tools.enabled=false"])).toBe(backgroundUtility);
   });
 
+  // Codex 0.180 gives an unnamed run's approvals to its AI reviewer, with nobody watching.
+  it.each([
+    ["names the person as the approver", "", true],
+    ["leaves the reviewer the person's own config names", 'approvals_reviewer = "auto_review"\n', false],
+  ])("a Codex run that may edit %s", async (_label, config, named) => {
+    spawnMock.mockImplementationOnce(() => createMockProcess());
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-reviewer-"));
+    fs.writeFileSync(path.join(codexHome, "config.toml"), config);
+    try {
+      await runProviderTask({
+        cwd: process.cwd(),
+        descriptor: { family: "openai", isCliWrapped: true, providerModelId: "gpt-6-luna" } as any,
+        prompt: "Fix it.",
+        feature: "unit-test",
+        permissionMode: "edit",
+        accountEnv: { CODEX_HOME: codexHome },
+        projectConfig: {} as any,
+      });
+    } finally {
+      fs.rmSync(codexHome, { recursive: true, force: true });
+    }
+    expect(launchArgvContainsRun(spawnMock.mock.calls[0]![1], ["-c", "approvals_reviewer=user"])).toBe(named);
+  });
+
   it("runs Copilot metadata prompts on a tool-less SDK utility session and releases the worker", async () => {
     copilotUtilityMock.mockResolvedValueOnce({ data: { content: '{"chatTitle":"Copilot title"}' } });
     const descriptor = {

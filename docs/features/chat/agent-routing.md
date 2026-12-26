@@ -357,7 +357,11 @@ bypassPermissions`; `auto` uses the SDK's automatic gate. Changes mid-session vi
   DAEX's word for Auto: it goes out as `on-request` plus
   `approvalsReviewer: "auto_review"`. Leaving Auto sets the thread's reviewer
   back to `user`, unless the person's Codex config chose `auto_review`
-  (`codexTurnReviewerArgs`).
+  (`codexTurnReviewerArgs`). Codex 0.180 makes that reviewer its default for
+  `on-request` + `workspace-write`, so outside Auto and `config-toml` DAEX also
+  names `user` on `thread/start`, and passes `-c approvals_reviewer=user` to
+  terminals and background `codex exec` runs (`codexPersonReviewerArgs`), again
+  unless the config names a reviewer.
 - **Network** is on in every chat mode (`sandboxPolicy.networkAccess: true`,
   `codexTurnSandboxPolicy`) and in terminal Default/Edit; terminal Plan stays
   offline.

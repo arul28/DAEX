@@ -48,6 +48,7 @@ import {
 import type { Logger } from "../logging/logger";
 import { resolveClaudeCodeExecutable } from "../ai/claudeCodeExecutable";
 import { resolveCodexExecutable } from "../ai/codexExecutable";
+import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { requirePinnedProviderExecutable } from "../ai/pinnedProviderTools";
 import { CODEX_NO_UPDATE_CHECK_ARGS, codexLinuxShellArgs, providerSelfUpdateEnv } from "../../../shared/pinnedToolSpawnEnv";
 import type { createProjectConfigService } from "../config/projectConfigService";
@@ -481,6 +482,7 @@ async function runCodexExec(args: {
     // with "unexpected argument"); both are config keys.
     "-c",
     `approval_policy=${codexConfigApprovalPolicy(args.askForApproval)}`,
+    ...codexPersonReviewerArgs(userProcessEnv()),
     "--cd",
     args.cwd,
     "--skip-git-repo-check"

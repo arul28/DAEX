@@ -321,6 +321,7 @@ import {
   withClaudeMachineLaunchSettings,
   withCliFolderTrustArgs,
   withCodexDeveloperInstructions,
+  withCodexPersonReviewer,
   type ProviderLaunchParts,
 } from "./cliLaunchArgs";
 import { readCliLaunchSignIn, signedOutScreenIn, SIGN_IN_REFUSALS, SIGNED_OUT_SCREENS } from "./cliSignInGate";
@@ -11319,6 +11320,14 @@ export function createPtyService({
               error: error instanceof Error ? error.message : String(error),
             });
           }
+        }
+        // Every Codex launch, a spawned agent's (`codex-orchestrated`) too.
+        if (pinnedCliProvider === "codex") {
+          ({ directCommand, directArgs, startupCommand } = withCodexPersonReviewer(
+            { directCommand, directArgs, startupCommand },
+            pinnedCliBinaries(pinnedCliProvider),
+            launchEnv,
+          ));
         }
         // DAEX's guidance for a Copilot terminal, out of view: a private
         // instructions file Copilot reads from `COPILOT_CUSTOM_INSTRUCTIONS_DIRS`

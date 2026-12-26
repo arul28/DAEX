@@ -17,6 +17,7 @@ import {
   withArgsAfterProviderCommandWord,
   withClaudeSettingsInCommandLine,
 } from "../../../shared/cliLaunch";
+import { codexPersonReviewerArgs } from "../ai/codexPersonReviewer";
 import { readProviderMachineSettings } from "../ai/providerMachineSettings";
 import { CLAUDE_LANES_NOT_WORKTREES_PROMPT, claudeCliMachineSettings, mergeClaudeLaunchSettings } from "../chat/claudeMachineLaunch";
 import { codexConfigHome } from "../shared/providerConfigHomes";
@@ -87,6 +88,28 @@ export function withCliFolderTrustArgs(
       ? withArgsAfterProviderCommandWord(parts.startupCommand, binaries, trustArgs, missingArgs)
       : parts.startupCommand,
   };
+}
+
+/**
+ * Keep the person as the approver of a Codex terminal in Default or Edit
+ * (`codexPersonReviewerArgs`). Applied at the spawn, so a fresh start, a resume
+ * and a typed fallback line all carry it, and the machine that runs Codex reads
+ * its own config. Auto names its reviewer and Config passes no policy: both
+ * launches stay as they are.
+ */
+export function withCodexPersonReviewer(
+  parts: ProviderLaunchParts,
+  binaries: readonly string[],
+  env: NodeJS.ProcessEnv,
+): ProviderLaunchParts {
+  const valueOf = (args: readonly string[], flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
+  return withCliFolderTrustArgs(parts, binaries, codexPersonReviewerArgs(env), (args, reviewerArgs) => (
+    valueOf(args, "--sandbox") === "workspace-write"
+    && valueOf(args, "--ask-for-approval") === "on-request"
+    && !args.some((arg) => arg.startsWith("approvals_reviewer="))
+      ? [...reviewerArgs]
+      : []
+  ));
 }
 
 const CLAUDE_FULL_ACCESS_PATTERN = /(?:^|\s)(?:--dangerously-skip-permissions|--permission-mode[\s=]+["']?bypassPermissions)(?=["'\s]|$)/;

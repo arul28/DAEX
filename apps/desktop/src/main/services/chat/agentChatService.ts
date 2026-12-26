@@ -360,6 +360,7 @@ import type { CopilotShellAuthAnswerArgs, CopilotShellAuthAnswerResult, CopilotS
 import type { SessionActivePrWatch } from "../../../shared/prWatch";
 import {
   type CodexCompactionFailReason,
+  codexServerDefaultsToAutoReview,
   codexServerSupportsBackgroundTerminals,
   codexServerSupportsGoalMutationOrigin,
   codexServerSupportsMemoryRpc,
@@ -2278,6 +2279,7 @@ import {
   resetPiSdkEventMapperTurn,
   type PiSdkEventMapperState,
 } from "./piSdkEventMapper";
+import { withoutMentionMarkers, withoutPiFileMentionMarkers } from "./piFileMentions";
 import {
   AUTO_LANE_IDENTITY_JSON_SCHEMA,
   AUTO_TITLE_SYSTEM_PROMPT,
@@ -2830,7 +2832,7 @@ function resolveClaudeAgentSdkVersion(): string {
   } catch {
     // The package metadata can be unavailable in partial development installs.
   }
-  return "0.3.354";
+  return "0.3.358";
 }
 
 const CLAUDE_AGENT_SDK_VERSION = resolveClaudeAgentSdkVersion();
@@ -8888,6 +8890,8 @@ const CODEX_REASONING_EFFORTS: Array<{ effort: string; description: string }> = 
 
 const QUIET_CODEX_NOTIFICATION_METHODS = new Set([
   "item/commandExecution/terminalInteraction",
+  // Counts as the turn's activity (`isCodexUsefulProgressNotification`); its text is not shown.
+  "item/mcpToolCall/progress",
   "remoteControl/status/changed",
   "thread/archived",
   // Codex 0.164 sends its durable read receipt after every turn; ADE keeps its own unread state.
@@ -12817,7 +12821,7 @@ function codexPolicyArgs(policy: ReturnType<typeof mapPermissionToCodex>): Recor
         approvalPolicy: codexAppServerApprovalPolicy(policy.approvalPolicy),
         // Thread lifecycle uses SandboxMode literals; turn/start uses SandboxPolicy.type.
         sandbox: policy.sandbox,
-        // Any other mode leaves the thread's reviewer to its next turn (`codexTurnReviewerArgs`).
+        // Any other mode's reviewer: `codexReviewerUnlessConfigured`, at `thread/start` and per turn.
         ...(policy.approvalPolicy === "auto-review" ? { approvalsReviewer: "auto_review" } : {}),
       }
     : {};
@@ -38944,6 +38948,7 @@ export function createAgentChatService(args: {
       || method === "item/plan/delta"
       || method === "codex/event/web_search_begin"
       || method === "thread/tokenUsage/updated"
+      || method === "item/mcpToolCall/progress"
       || method === "error";
   };
 
@@ -39792,7 +39797,8 @@ export function createAgentChatService(args: {
           ));
         } else {
           // Models without Codex `tool_search` (`gpt-5.4`, `gpt-5.3-codex`,
-          // `--via`/custom routes) silently drop `deferLoading: true` tools.
+          // `--via`/custom routes) silently drop `deferLoading: true` tools
+          // (since 0.179 not on the default ChatGPT route).
           // Expose the compact eager set (`<= 89` core + `callCtoTool`) with
           // `deferLoading: false` so every extension tool stays reachable and
           // total tools stay safely under OpenAI's 128-tool cap.
@@ -52187,6 +52193,7 @@ export function createAgentChatService(args: {
       // No lane guidance here: Pi's system prompt carries the harness, the
       // `## ADE` block and the session lineage (see the Pi runtime launch).
       const { promptText, images } = await buildPiWorkerPrompt(
+        managed,
         prompt,
         args.resolvedAttachments ?? [],
       );
@@ -54372,6 +54379,7 @@ export function createAgentChatService(args: {
     if (method === "item/commandExecution/requestApproval") {
       const params = (payload.params as {
         itemId?: string;
+        approvalId?: string | null;
         command?: string;
         cwd?: string;
         reason?: string;
@@ -54462,6 +54470,8 @@ export function createAgentChatService(args: {
           command: params.command ?? null,
           cwd: params.cwd ?? null,
           reason: params.reason ?? null,
+          // The sandbox stopped this approved command; now Codex asks to run it without one.
+          sandboxRetry: params.approvalId?.startsWith("sandbox-retry:") === true,
         },
         turnId: requestTurnId,
         ...subagentField,
@@ -60632,9 +60642,8 @@ export function createAgentChatService(args: {
       return;
     }
 
-    // Codex's auto-review (`approvals_reviewer = "auto_review"` in the
-    // person's config; DAEX leaves Codex's `user` default as it is). A
-    // network review has no target item, so the review id stands in.
+    // Codex's auto-review (DAEX's Auto, or a reviewer the person's config
+    // names). A network review has no target item, so the review id stands in.
     if (method === "item/autoApprovalReview/started") {
       const reviewId = typeof params.reviewId === "string" ? params.reviewId.trim() : "";
       const targetItemId = String((params.targetItemId as string | undefined) ?? "").trim() || (reviewId ? `codex-review:${reviewId}` : "");
@@ -61989,6 +61998,14 @@ export function createAgentChatService(args: {
   ): Promise<{ approvalsReviewer?: "auto_review" | "user" }> => {
     if (codexPolicy?.approvalPolicy === "auto-review") return { approvalsReviewer: "auto_review" };
     if (managed.codexThreadReviewer !== "auto_review") return {};
+    return codexReviewerUnlessConfigured(managed, runtime);
+  };
+
+  /** The person, or nothing when their own Codex config names the reviewer. */
+  const codexReviewerUnlessConfigured = async (
+    managed: ManagedChatSession,
+    runtime: CodexRuntime,
+  ): Promise<{ approvalsReviewer?: "user" }> => {
     const read = await runtime.request<{ config?: { approvals_reviewer?: unknown } }>(
       "config/read",
       { cwd: managed.laneWorktreePath, includeLayers: false },
@@ -62045,6 +62062,13 @@ export function createAgentChatService(args: {
     );
     managed.session.reasoningEffort = reasoningEffort;
     const dynamicTools = refreshCodexDynamicTools(managed, runtime);
+    // A `/goal` or `/review` can run before the first `turn/start` names the
+    // reviewer. Config mode sends no policy, so it names none here either.
+    const reviewerArgs = codexPolicy
+      && codexPolicy.approvalPolicy !== "auto-review"
+      && codexServerDefaultsToAutoReview(runtime.serverVersion)
+      ? await codexReviewerUnlessConfigured(managed, runtime)
+      : {};
     const startResponse = await runtime.request<CodexThreadLifecycleResponse>("thread/start", {
       model: managed.session.model,
       cwd: managed.laneWorktreePath,
@@ -62059,6 +62083,7 @@ export function createAgentChatService(args: {
       }),
       ...codexServiceTierArgs(managed.session),
       ...codexPolicyArgs(codexPolicy),
+      ...reviewerArgs,
       ...(dynamicTools.length ? { dynamicTools } : {}),
       ...(managed.session.codexDaybreak === true ? { daybreakEnabled: true } : {}),
       experimentalRawEvents: false,
@@ -62891,9 +62916,9 @@ export function createAgentChatService(args: {
   /**
    * `system:model_fallback`, from a turn or an idle reader: the query's
    * fallback model answered because the model asked for failed (read in the
-   * CLI 2.1.354, not in the SDK types: recheck on a bump). `last_resort` is an
-   * error retrying won't fix (no access to a new model, e.g. data retention
-   * off). Claude Code tries the first model again every turn, so the chat and
+   * CLI 2.1.354, re-checked 2.1.358, not in the SDK types: recheck on a bump).
+   * `last_resort` is an error retrying won't fix (no access to a new model,
+   * e.g. data retention off). Claude Code tries the first model again every turn, so the chat and
    * its live query move to the fallback; a later fallback means that move
    * failed, so it is tried again.
    */
@@ -63138,7 +63163,7 @@ export function createAgentChatService(args: {
       // ADE renders MCP Apps. With this the CLI declares the
       // `io.modelcontextprotocol/ui` extension to each MCP server, so a server
       // that asks before it registers a tool with a page is told so. Read in
-      // the CLI (2.1.293, re-checked 2.1.354 — SDK 0.3.354), not documented:
+      // the CLI (2.1.293, re-checked 2.1.358 — SDK 0.3.358), not documented:
       // recheck on a bump. Without it apps still work for servers that do not
       // ask.
       CLAUDE_CODE_MCP_APPS_HOST: "1",
@@ -63146,7 +63171,7 @@ export function createAgentChatService(args: {
       // two minutes, and the agent is told when it finishes. Not for a chat an
       // automation created: its run ends at the first result and would miss the
       // answer. A run in a person's own bound chat says what is still going.
-      // Read in the CLI (2.1.319, re-checked 2.1.354), not documented: recheck on a bump.
+      // Read in the CLI (2.1.319, re-checked 2.1.358), not documented: recheck on a bump.
       ...(!lightweight && !managed.session.automationRunId ? { CLAUDE_AUTO_BACKGROUND_TASKS: "1" } : {}),
       // The person allowed full access as root on this machine
       // (`claudeRootFullAccess.ts`): Claude is told it runs in a sandbox.
@@ -80223,7 +80248,15 @@ export function createAgentChatService(args: {
       images: pathImagesFromResolved(resolvedAttachments),
     };
   };
-  const buildPiWorkerPrompt = buildPathOnlyWorkerPrompt;
+  /** Pi's file tools take a path as written, so a mentioned file goes without its `@`. */
+  const buildPiWorkerPrompt = (
+    managed: ManagedChatSession,
+    promptText: string,
+    resolvedAttachments: ResolvedAgentChatFileRef[],
+  ) => buildPathOnlyWorkerPrompt(
+    withoutPiFileMentionMarkers(promptText, managed.laneWorktreePath),
+    resolvedAttachments,
+  );
 
   /**
    * Droid's SDK takes base64 PDFs as `files` documents, which Factory sends to
@@ -89714,6 +89747,7 @@ export function createAgentChatService(args: {
         });
         if (!preparedSteer) return { steerId, queued: false };
         const { promptText, images } = await buildPiWorkerPrompt(
+          managed,
           [buildChatContextAttachmentPrompt(preparedSteer.contextAttachments), preparedSteer.submittedText].filter(Boolean).join("\n\n"),
           preparedSteer.resolvedAttachments,
         );
@@ -111836,8 +111870,8 @@ export function createAgentChatService(args: {
       messageId,
     });
     if (!point) return refuse("Pi has no point for that message on its current branch.");
-    const wanted = selected.text.trim();
-    if (wanted && !point.text.includes(wanted)) {
+    const wanted = withoutMentionMarkers(selected.text.trim());
+    if (wanted && !withoutMentionMarkers(point.text).includes(wanted)) {
       return refuse("Pi's prompt at that point does not match this message, so nothing was rewound.");
     }
 

@@ -3,6 +3,7 @@ import {
   PendingInputRequest,
   createAgentChatService,
   createService,
+  mapPermissionToCodex,
   mockState,
   readPersistedChatState,
   waitFor,
@@ -1130,6 +1131,28 @@ describe("createAgentChatService", () => {
         objective: "Updated from UI",
       });
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/steer")).toBe(false);
+    });
+
+    // Codex 0.180 makes its AI reviewer the default, and a `/goal` or `/review`
+    // can run before a turn names anyone else.
+    it.each([
+      ["names the person", "default", {}, "user"],
+      ["keeps the reviewer the person's own Codex config names", "default", { approvals_reviewer: "auto_review" }, undefined],
+      ["names nobody in Config mode", "config-toml", {}, undefined],
+    ] as const)("a new thread on Codex 0.180 %s", async (_label, permissionMode, config, expectedReviewer) => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => (
+        mode === "config-toml" ? null : { approvalPolicy: "on-request", sandbox: "workspace-write" }
+      ));
+      mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
+      mockState.codexResponseOverrides.set("config/read", () => ({ config }));
+      const { service } = createService();
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode });
+
+      await service.sendMessage({ sessionId: session.id, text: "Start." });
+
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true));
+      const start = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
+      expect((start?.params as { approvalsReviewer?: unknown }).approvalsReviewer).toBe(expectedReviewer);
     });
   });
 });
