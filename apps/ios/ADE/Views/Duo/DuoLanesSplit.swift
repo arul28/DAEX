@@ -351,7 +351,6 @@ struct LaneHeaderSearchField<MenuContent: View>: View {
         .accessibilityHidden(true)
       if let onPaste {
         PasteAwareSearchField(text: $searchText, prompt: prompt, onPaste: onPaste)
-          .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity)
       } else {
         TextField(prompt, text: $searchText, prompt: Text(prompt).foregroundStyle(ADEColor.textSecondary))

@@ -75,45 +75,34 @@ struct WorkContextCompactDivider: View {
         let metaText = (!isInProgress && !failed && !quietEnd) ? (trigger + countLabel) : nil
         Group {
           if let metaText {
+            let meta = Text(metaText).foregroundStyle(ADEColor.textMuted).lineLimit(1)
             ViewThatFits(in: .horizontal) {
-              HStack(spacing: 6) {
-                hairline
-                dividerGlyph
+              dividerRow {
                 titleButton(titleText).fixedSize()
-                Text(metaText).foregroundStyle(ADEColor.textMuted).lineLimit(1).fixedSize()
-                hairline
+                meta.fixedSize()
               }
-              .frame(minHeight: 28)
               VStack(spacing: 2) {
-                HStack(spacing: 6) {
-                  hairline
-                  dividerGlyph
-                  titleButton(titleText).layoutPriority(1)
-                  hairline
-                }
-                Text(metaText)
-                  .foregroundStyle(ADEColor.textMuted)
-                  .lineLimit(1)
+                dividerRow { titleButton(titleText).layoutPriority(1) }
+                meta
               }
-              .frame(minHeight: 28)
             }
           } else {
-            HStack(spacing: 6) {
-              hairline
-              dividerGlyph
+            dividerRow {
               // The title takes its width before the hairlines do, so a short
               // line ("Nothing to compact yet") never wraps between them.
               titleButton(titleText).layoutPriority(1)
-              if failed, let onRetry { Button("Retry", action: onRetry).buttonStyle(.plain) }
-              hairline
+              if failed, let onRetry {
+                Button("Retry", action: onRetry)
+                  .buttonStyle(.plain)
+                  .fixedSize()
+              }
             }
-            .frame(minHeight: 28)
           }
         }
         .font(.caption2)
         .foregroundStyle(failed ? ADEColor.warning : ADEColor.textSecondary)
+        .frame(minHeight: 28)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(titleText)
       }
       if expanded, let providerSummary {
         Text(providerSummary).font(.caption).foregroundStyle(ADEColor.textSecondary).frame(maxWidth: .infinity, alignment: .leading)
@@ -122,12 +111,22 @@ struct WorkContextCompactDivider: View {
     .padding(.vertical, 4)
   }
 
+  private func dividerRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    HStack(spacing: 6) {
+      hairline
+      dividerGlyph
+      content()
+      hairline
+    }
+  }
+
   @ViewBuilder
   private var dividerGlyph: some View {
     if isInProgress {
       DaexActivityGlyphView(kind: .compacting, tint: ADEColor.accent, height: 13)
     } else {
       Image(systemName: failed ? "exclamationmark.circle" : "rectangle.compress.vertical")
+        .accessibilityHidden(true)
     }
   }
 
