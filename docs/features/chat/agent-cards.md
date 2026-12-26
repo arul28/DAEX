@@ -131,7 +131,8 @@ type AgentCardBody =
     masked, with every character a screen would not draw named
     (`ApprovalText`); both scroll. With a `summary` it shows, in this order:
     the label, the summary in normal text, the `note`, then "Full command" and
-    the whole command, always. The iPhone strip draws the same. The provider's own `choices` are extra
+    the command box, always. The iPhone strip draws the same. Both name any
+    part of a command they leave out (over about 100,000 characters). The provider's own `choices` are extra
     buttons (ACP's "Reject always", Copilot's whole-site "Allow
     `*.example.com` for this chat", Droid's and Muse's own), and
     "Add a reason to Deny" opens a field when `denyNote` is set. An old
