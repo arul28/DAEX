@@ -71,12 +71,10 @@ export const JOBS = {
   build: { checks: shipped("apps/desktop/", "apps/ade-cli/", "scripts/check-brain-start.mjs") },
   "build-webclient": { checks: shipped("apps/desktop/") },
   // The label asks for every target, whatever the pull request changes.
-  "runtime-binaries-gate": { label: "runtime-binaries", checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
-  "build-runtime-binaries": { sameAs: "runtime-binaries-gate" },
-  // These two read the diff themselves; this only spares their no-op runs.
+  "build-runtime-binaries": { label: "runtime-binaries", checks: shipped("apps/ade-cli/", "apps/desktop/scripts/", "apps/desktop/vendor/", "apps/desktop/resources/native/", "scripts/build/") },
+  // Platform selection uses the diff directly. Skip both jobs for unrelated changes.
   "linux-desktop-driver": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
-  "native-helpers-gate": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
-  "native-helpers": { sameAs: "native-helpers-gate" },
+  "native-helpers": { direct: true, checks: under("apps/desktop/native/", "apps/desktop/scripts/") },
 };
 
 export const SUITES = {
@@ -229,8 +227,7 @@ export function plan(changed, { files, read, durationsOf }, labels = []) {
   const reached = { run: graph.reach(changed), types: graph.reach(changed, { types: true }) };
 
   const needed = (job) => {
-    const { sameAs, checks, types, typed, direct, label } = JOBS[job];
-    if (sameAs) return needed(sameAs);
+    const { checks, types, typed, direct, label } = JOBS[job];
     if (labels.includes(label)) return true;
     if (typed && !changed.some((file) => CODE.test(file) || file.endsWith(".json"))) return false;
     return [...(direct ? changed : types ? reached.types : reached.run)].some(checks);
