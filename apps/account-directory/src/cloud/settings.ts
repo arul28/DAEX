@@ -45,8 +45,15 @@ export const CLOUD_SETTINGS = {
    * off without `OPENROUTER_FREE_MODELS_KEY`.
    */
   free_models_fallback: ["off", "on", "only"],
-  /** What DAEX's own key may spend a UTC day, for every account together, before the owner gets an email, in dollars. It stops nobody. The first value is the start (20). */
+  /** What DAEX's own key may spend a UTC day, for every account together, before the owner gets an email, in dollars. It stops nobody: the hard cap below does. The first value is the start (20). */
   free_models_fallback_daily_usd: ["20", "5", "10", "40", "80"],
+  /**
+   * The most DAEX's own key may spend a UTC day, for every account together,
+   * in dollars. At it no call goes on that key until midnight UTC: Gravity's
+   * models go on at Gravity, the others are refused with a sentence
+   * (`freeModelsBar.ts` `holdAllowance`). The first value is the start (40).
+   */
+  free_models_fallback_hard_daily_usd: ["40", "20", "50", "80", "100", "200", "500"],
   /** One account's DAEX Free Models a UTC day, in dollars of model cost: 100% of its daily bar (`freeModelsBar.ts`). The first value is the start (3). */
   free_models_fallback_account_daily_usd: ["3", "1", "2", "5", "10", "20"],
   /** The percent of a Gravity call's would-be cost that comes off the daily bar. The first value is the start (10). */
@@ -109,6 +116,14 @@ export const CLOUD_SETTINGS = {
   mac_computers: ["off", "testers", "all"],
   /** Minutes with no work before a Mac stops (it keeps only its drive). */
   mac_idle_stop_minutes: ["5", "3", "10", "15"],
+  /**
+   * The welcome and lifecycle emails wait for the next UTC day once Resend
+   * sent this many emails today, every kind together (`resendBudget.ts`), so
+   * the rest of its free plan's 100 stay for security, credits, billing and
+   * deletion emails. The first value is the start (50). It holds nothing on a
+   * paid Resend plan.
+   */
+  resend_daily_soft_cap: ["50", "off", "10", "20", "30", "40", "60", "70", "80", "90"],
   /** DAEX Upstream (`upstream.ts`): nobody, the owner's testers by email (`cloud_upstream_testers`), or everyone. */
   upstream: ["off", "testers", "all"],
 } as const satisfies Record<string, readonly [string, ...string[]]>;

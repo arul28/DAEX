@@ -71,6 +71,7 @@ struct LaneMoveReviewView: View {
     }
     .listStyle(.insetGrouped)
     .scrollContentBackground(.hidden)
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .navigationTitle("Move to \(target.name)")
     .navigationBarTitleDisplayMode(.inline)

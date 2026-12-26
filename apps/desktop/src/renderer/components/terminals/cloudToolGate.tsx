@@ -6,7 +6,7 @@ import { cloudCatalogOf, cloudOutOfHours, cloudSmallUsesHours, type CloudMachine
 import { isAccountAnsweredPin } from "../../../shared/adeCloud/binding";
 import { cloudComputerRestartOf } from "../../../shared/cloudComputerChange";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
-import { cloudTierOfMachine, cloudTiers, cloudTierUsesHours } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfMachine, cloudTierUsesHours } from "../../../shared/cloudTiers";
 import type { FileChange, GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
 import { stripAnsi } from "../../../shared/ansiStrip";
 import { openCloudPlanSettings } from "../remoteTargets/openCloudPlanSettings";
@@ -640,7 +640,7 @@ export function CloudToolGate({
   const connected = useRemoteConnectionMark(binding?.kind === "remote" ? binding.targetId : null) !== "";
   const signedOut = box?.signedOut === true && !connected;
   // Out of hours stops the sizes that use them; a Small computer keeps working.
-  const tier = box ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const tier = box ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account))) : null;
   // A free plan the GitHub rule holds has no hours for any size, Small too: the hold says why, not "out of credits".
   const hold = account && cloudOutOfHours(account) && !account.extraHours?.enabled ? freePlanGithubHold(account) : null;
   const outOfHours = hold != null || (cloudOutOfHours(account) && !(tier && !cloudTierUsesHours(tier)));

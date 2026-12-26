@@ -6,7 +6,7 @@ extension LanesTabView {
   /// when the focused machine is offline, so we never show the misleading
   /// "Cached lanes shown" banner over them.
   var hasLiveFleetLaneMachines: Bool {
-    remoteLanes.machines.contains(where: \.isLive)
+    remoteLanes.otherMachines.contains(where: \.isLive)
   }
 
   /// The open computer is off past its window and no other one lists lanes.

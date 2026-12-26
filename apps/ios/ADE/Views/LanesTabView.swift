@@ -78,6 +78,10 @@ struct LanesRootInputs: Equatable {
       let state = machine.state == .live ? "live" : String(describing: machine.rowState)
       return "\(machine.machineKey)=\(state)"
     }
+    // The open computer's other folders of the repository are read with them.
+    let focusedOthers = sync.focusedRowState == .off ? [] : sync.focusedMachineOtherCheckouts().map(\.id)
+    if isConnected { liveMachineKeys += focusedOthers }
+    machineStateKeys += focusedOthers.map { "\($0)=\(isConnected ? "live" : String(describing: sync.focusedRowState))" }
     focusedListsWork = sync.focusedMachineListsWork
     let origin = sync.cloudProjectOrigin
     cloudProjectOrigin = origin
@@ -155,7 +159,7 @@ struct LanesTabView: View, Equatable {
     _model = StateObject(wrappedValue: LanesRootModel(
       sync: syncService,
       fleet: machineFleet,
-      pinnedLaneIds: Self.pinnedLaneIds(UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
+      pinnedLaneIds: LanePins(storage: UserDefaults.standard.string(forKey: Self.pinnedLaneIdsKey) ?? "")
     ))
   }
 
@@ -208,17 +212,9 @@ struct LanesTabView: View, Equatable {
 
   var scope: LaneListScope { quickFilter.scope }
 
-  var pinnedLaneIds: Set<String> {
-    get {
-      Self.pinnedLaneIds(pinnedLaneIdsStorage)
-    }
-    nonmutating set {
-      pinnedLaneIdsStorage = newValue.sorted().joined(separator: ",")
-    }
-  }
-
-  private static func pinnedLaneIds(_ storage: String) -> Set<String> {
-    Set(storage.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+  var pinnedLaneIds: LanePins {
+    get { LanePins(storage: pinnedLaneIdsStorage) }
+    nonmutating set { pinnedLaneIdsStorage = newValue.storage }
   }
 
   var laneGroupBy: LaneListGroupBy {
@@ -281,7 +277,7 @@ struct LanesTabView: View, Equatable {
   /// a live fleet machine (or via Start on in account project scope).
   var canCreateLane: Bool {
     canRunLiveActions
-      || remoteLanes.machines.contains(where: { $0.isLive && !syncService.isCloudFleetKey($0.machineKey) })
+      || remoteLanes.otherMachines.contains(where: { $0.isLive && !syncService.isCloudFleetKey($0.machineKey) })
       || syncService.isAccountProjectScope
   }
 
@@ -417,7 +413,7 @@ struct LanesTabView: View, Equatable {
       await handleRequestedLaneNavigation()
     }
     .onChange(of: searchText) { _, _ in refreshLaneListPresentation() }
-    .onChange(of: pinnedLaneIdsStorage) { _, _ in refreshLaneListPresentation() }
+    .onChange(of: pinnedLaneIds) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.laneGithubPrItems) { _, _ in refreshLaneListPresentation() }
     .onChange(of: syncService.focusedMachineListsWork) { _, _ in refreshLaneListPresentation() }
     .onChange(of: machineFilter) { _, _ in refreshLaneListPresentation() }
@@ -434,6 +430,7 @@ struct LanesTabView: View, Equatable {
     }
     // The badge counts follow the focused roster (the Hub's rule) between reloads.
     .onActiveTabChange(synced: { syncService.rosterRevision }) { model.recountFromRoster(revision: $0) }
+    .onActiveTabChange(synced: { syncService.knownCheckoutsScope }) { _ in model.takeOwnIds() }
     .onChange(of: remoteLanes.hasRead) { _, _ in model.forgetRestoredLaneIfGone() }
     .activeTabTask(id: model.needsRowsForRestoredLane ? true : nil) { _ in await reload() }
     .onChange(of: remoteLanes.machines) { _, machines in
@@ -447,7 +444,7 @@ struct LanesTabView: View, Equatable {
           ? syncService.isAccountProjectScope
             || syncService.isCloudFleetKey(syncService.focusedMachineKey)
             || machines.contains(where: { syncService.isCloudFleetKey($0.machineKey) })
-          : machines.contains(where: { $0.machineKey == key })
+          : machines.contains(where: { $0.machineKey == key && !$0.isFocused })
         if !stillListed { machineFilter = .all }
       }
       refreshLaneListPresentation()
@@ -498,12 +495,24 @@ struct LanesTabView: View, Equatable {
               Button("Done") { detailSheetTarget = nil }
             }
           }
+        } else if let (machine, snapshot) = remoteLanes.lane(target.laneId) {
+          // A lane of another copy: its siblings and its reads are that copy's.
+          LaneDetailScreen(
+            laneId: target.laneId,
+            initialSnapshot: snapshot,
+            allLaneSnapshots: machine.snapshots,
+            initialPage: .git,
+            machineName: snapshot.placeName(machine.name) ?? machine.name,
+            moveAfterWake: moveAfterWake(target.laneId),
+            onRefreshRoot: { await remoteLanes.refresh(sync: syncService, fleet: machineFleet, asksAgain: true) }
+          )
         } else {
           LaneDetailScreen(
             laneId: target.laneId,
             initialSnapshot: target.snapshot,
             allLaneSnapshots: laneSnapshots,
             initialPage: .git,
+            machineName: focusedMachineName,
             moveAfterWake: moveAfterWake(target.laneId),
             onRefreshRoot: { await reload(refreshRemote: true, includeDecorations: false) }
           )
@@ -555,12 +564,15 @@ struct LanesTabView: View, Equatable {
     }
     // A cloud lane's computer holds that one lane: no place to start another
     // (as `startOnCandidates`). A new cloud lane starts from Work's new chat.
-    for machine in remoteLanes.machines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
+    for machine in remoteLanes.otherMachines where machine.isLive && !syncService.isCloudFleetKey(machine.machineKey) {
+      // The new lane goes to the machine's main copy: only its lanes can be a
+      // base or a parent there, not those of its other copies.
+      let lanes = machine.snapshots.filter { $0.checkoutProjectId == machine.projectId }.map(\.lane)
       machines.append(LaneCreateMachine(
         id: machine.machineKey,
         name: machine.name,
-        primaryLane: machine.snapshots.first { $0.lane.laneType == "primary" }?.lane,
-        lanes: machine.snapshots.map(\.lane),
+        primaryLane: lanes.first { $0.laneType == "primary" },
+        lanes: lanes,
         target: LaneCreateTarget(projectId: machine.markedProjectId, rootPath: machine.rootPath),
         runningCount: machine.snapshots.reduce(0) { $0 + $1.runtime.runningCount }
       ))

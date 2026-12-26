@@ -59,6 +59,7 @@ struct WorkComposerSuggestionStrip: View {
               }
             }
           }
+          .scrollIndicators(.hidden)
           .frame(maxHeight: 280)
         }
       }

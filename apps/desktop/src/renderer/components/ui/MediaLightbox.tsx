@@ -1,10 +1,12 @@
-import { Check, CircleNotch, Copy, DownloadSimple, X } from "@phosphor-icons/react";
+import { Check, CircleNotch, Copy, DownloadSimple, Clipboard, X } from "@phosphor-icons/react";
 import React, { useCallback, useRef, useState } from "react";
 import { formatProofDuration } from "../../../shared/proofProvenance";
 import { showToast } from "../app/toast/toastStore";
 import { cn } from "./cn";
 import { Dialog } from "./dialog";
+import { base64ToBytes } from "../../lib/base64";
 import { plainErrorText } from "../../lib/plainError";
+import { canCopyFile, runFileCopy, type CopyFileSource } from "../files/v2/fileTransfer";
 import { BRAND } from "../../../shared/brand";
 
 /**
@@ -13,7 +15,7 @@ import { BRAND } from "../../../shared/brand";
  * The media is the whole view: it fits the window at its own aspect, with no
  * header, frame or rounded corners, so nothing of it is cut. A small toolbar
  * shows on hover over its top edge with the tools every opened picture needs:
- * copy (pictures), download, close. A video with chapters also shows them
+ * copy (pictures), copy as a file (desktop), download, close. A video with chapters also shows them
  * there, on the left; a click on one seeks the video to that step.
  *
  * `readDataUrl` gives the bytes for copy and download. The renderer's CSP
@@ -36,6 +38,7 @@ export function MediaLightbox({
   placeholderSrc = null,
   readDataUrl,
   saveToDisk,
+  copySource,
   onMediaError,
   failureText = null,
   chapters,
@@ -55,6 +58,8 @@ export function MediaLightbox({
    * when given: a proof video can be larger than any whole-file read.
    */
   saveToDisk?: () => Promise<void>;
+  /** Reads the original file for Copy file. Without one, only a `data:` source can be copied as a file. */
+  copySource?: (signal: AbortSignal) => Promise<CopyFileSource>;
   onMediaError?: () => void;
   /** Set once the media failed to load: shown in its place, with only Close. */
   failureText?: string | null;
@@ -81,6 +86,7 @@ export function MediaLightbox({
   const inlineBytes = /^(data|blob):/i.test(src);
   const canReadBytes = inlineBytes || Boolean(readDataUrl);
   const canDownload = canReadBytes || Boolean(saveToDisk);
+  const canCopyAsFile = canCopyFile() && (Boolean(copySource) || /^data:/i.test(src));
 
   const resolveBytes = useCallback(async (): Promise<string | null> => {
     if (inlineBytes) return src;
@@ -105,6 +111,9 @@ export function MediaLightbox({
       setBusy(null);
     }
   }, [resolveBytes]);
+
+  const copyAsFile = () => void runFileCopy(copySource
+    ?? (async () => ({ bytes: dataUrlBytes(src), fileName: fileName ?? defaultFileName(title, src, kind) })));
 
   const download = useCallback(async () => {
     setBusy("download");
@@ -277,6 +286,11 @@ export function MediaLightbox({
               {copied ? <Check size={14} weight="bold" /> : <Copy size={14} />}
             </LightboxTool>
           ) : null}
+          {canCopyAsFile && !failureText ? (
+            <LightboxTool label="Copy file" disabled={busy !== null} onClick={copyAsFile}>
+              <Clipboard size={14} />
+            </LightboxTool>
+          ) : null}
           {canDownload && !failureText ? (
             <LightboxTool label="Download" disabled={busy !== null} onClick={() => void download()}>
               <DownloadSimple size={14} />
@@ -383,6 +397,21 @@ function defaultFileName(title: string, bytes: string, kind: "image" | "video"):
   const mime = /^data:([^;,]+)/i.exec(bytes)?.[1]?.toLowerCase() ?? "";
   const extension = mime.split("/")[1]?.replace("jpeg", "jpg").replace("quicktime", "mov")
     ?? (kind === "video" ? "mp4" : "png");
+  return mediaFileName(title, `.${extension}`);
+}
+
+/** A title as a file name; `extension` starts with its dot. */
+export function mediaFileName(title: string, extension: string): string {
   const base = title.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "ade-proof";
-  return `${base}.${extension}`;
+  return `${base}${extension}`;
+}
+
+/** A `data:` URL's bytes, decoded here because the CSP blocks `fetch` on one. */
+export function dataUrlBytes(dataUrl: string): Uint8Array {
+  const comma = dataUrl.indexOf(",");
+  if (!/^data:/i.test(dataUrl) || comma < 0) throw new Error("The file's bytes could not be read.");
+  const body = dataUrl.slice(comma + 1);
+  return /;base64$/i.test(dataUrl.slice(0, comma))
+    ? base64ToBytes(body)
+    : new TextEncoder().encode(decodeURIComponent(body));
 }

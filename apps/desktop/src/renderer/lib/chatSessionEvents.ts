@@ -106,6 +106,7 @@ export function getChatSessionLocalTouchTimestampForEvent(
         || isClaudePluginUiOnlyMetaEvent(envelope.event)
         || isCopilotShellAuthOnlyMetaEvent(envelope.event)
         || isSessionMetaOnly(envelope.event, "eventWaitsChanged")
+        || isSessionMetaOnly(envelope.event, "claudePluginErrors")
         || isPrWatchChangedOnlyMetaEvent(envelope.event)
         || isSessionModelOnlyMetaEvent(envelope.event)
         || isSideChatStatusOnlyMetaEvent(envelope.event)

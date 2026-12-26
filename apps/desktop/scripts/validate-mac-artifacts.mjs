@@ -20,6 +20,7 @@ function fail(message) {
 
 const {
   assertAsarEmbedsNoRuntimeFetchedToolPayload,
+  assertAsarHasNoDevHarnessCode,
   assertBundledAgentSkills,
   assertNoRuntimeFetchedToolPackages,
   assertPackagedTreeSizeBudget,
@@ -469,11 +470,14 @@ async function validatePackageHygiene(appPath, description, expectedArch) {
     appAsarPath,
     ...unpackedPaths.map((unpackedPath) => unpackedPath.replace(/\.unpacked$/, "")),
   ]);
+  const presentAsarPaths = [];
   for (const asarPath of asarPaths) {
     if (await pathExists(asarPath)) {
       await assertAsarEmbedsNoRuntimeFetchedToolPayload(asarPath);
+      presentAsarPaths.push(asarPath);
     }
   }
+  await assertAsarHasNoDevHarnessCode(presentAsarPaths);
 
   console.log(`[release:mac] Package hygiene passed for ${description}`);
 }

@@ -843,6 +843,7 @@ struct ProviderAccountDetailPage: View {
       .padding(.top, 8)
       .padding(.bottom, 36)
     }
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .alert("Remove \(account.displayName(masked: streamerMode))?", isPresented: $confirmRemove) {
       Button("Remove", role: .destructive) {

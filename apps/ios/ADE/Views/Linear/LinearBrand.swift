@@ -48,7 +48,7 @@ struct LinearMarkShape: Shape, @unchecked Sendable {
     + "M.152 14.025l9.823 9.824a12.02 12.02 0 0 1-9.824-9.824Z"
 
   func path(in rect: CGRect) -> Path {
-    let unit = parseSVGPath(Self.pathData)
+    let unit = SvgPathParser.parseStrict(Self.pathData) ?? Path()
     let scale = CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24)
       .concatenating(CGAffineTransform(translationX: rect.minX, y: rect.minY))
     return unit.applying(scale)

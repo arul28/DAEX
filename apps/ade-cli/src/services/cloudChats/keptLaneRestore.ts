@@ -71,7 +71,7 @@ import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/cross
 import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
-import { restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
+import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
 import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
@@ -169,6 +169,8 @@ type LaneRow = {
   fromMachineKey: string;
   here: boolean;
   elsewhere: boolean;
+  /** The chat a chat reports to. */
+  parentChatId?: string | null;
 };
 
 /** The saved transcript of one of the chats' subagents, not under this machine's key yet. */
@@ -243,7 +245,7 @@ async function laneRows(
     rows.push({
       chatId: row.chatId, title: row.title ?? null, provider: row.provider ?? null, kind: "chat",
       fromMachineKey: row.machineKey, here: own && await hasSession(row.chatId),
-      elsewhere: !own && !fromSource(row.machineKey, row.computer?.state === "deleted"), updatedAt: row.updatedAt,
+      elsewhere: !own && !fromSource(row.machineKey, row.computer?.state === "deleted"), parentChatId: row.parentChatId ?? null, updatedAt: row.updatedAt,
     });
   }
   // Only a computer uploads a CLI's copy (a move re-files it with no computer id). A copy whose
@@ -282,14 +284,15 @@ async function laneRows(
   }
   // Rows here already cost nothing and stay in; the cap counts the rest, so a next run brings the next ones.
   rows.sort((a, b) => b.updatedAt - a.updatedAt);
+  const bring = firstWithParents(rows.filter((row) => !row.here), LANE_ROWS_MAX);
   const out: LaneRow[] = [];
-  let toBring = 0;
-  for (const { updatedAt: _updatedAt, ...row } of rows) {
-    if (!row.here && (toBring += 1) > LANE_ROWS_MAX) {
+  for (const row of rows) {
+    if (!row.here && !bring.has(row)) {
       complete = false;
       continue;
     }
-    out.push(row);
+    const { updatedAt: _updatedAt, ...rest } = row;
+    out.push(rest);
   }
   const subagentCopies = [...subagents.values()]
     // One whose chat is gone has nowhere to show: it goes with the lane's cleanup.
@@ -469,9 +472,9 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       const { rows, subagentCopies, complete } = await laneRows(api, machineKey, kept, project.hasSession, logger);
       record.chats = rows.map((row) => ({ chatId: row.chatId, title: row.title, state: row.here ? "restored" : "pending", history: null, error: null }));
       touch();
-      for (const [index, row] of rows.entries()) {
+      for (const row of parentsFirst(rows).flat()) {
         if (row.here) continue;
-        const entry = record.chats[index]!;
+        const entry = record.chats[rows.indexOf(row)]!;
         if (row.elsewhere) {
           entry.state = "failed";
           entry.error = "This chat is on another computer of yours now. Finish its move there, then try again.";

@@ -88,12 +88,12 @@ replaces the person's. `writeProjectCtoRows` writes nothing until
 until this computer knows its addresses (2 minutes at most). A DAEX Cloud
 computer makes no CTO for a folder with no repository.
 
-**A project's main scout** is the third option of the new-chat page's start
-switch (Chat, CLI, the scout's name — or **Scout** before one is created;
-`StartModeSwitch`). Existing project CTOs carry over as main; new or unused
-projects stay clean without auto-creating a CTO row on open, and clicking the
-third tab opens `ProjectScoutSetup` on `/cto` so the person can create one when
-they want. `mainAt` in a scout's project note makes a scout main (the newest
+**A project's main scout** lives in the sidebar's Scouts footer and `/cto`
+(the new-chat page's `StartModeSwitch` offers **Chat · CLI · Lead**, while
+`/cto` and `ProjectScoutSetup` keep `StartModeSwitch` for switching back to a
+Work draft). Existing project CTOs carry over as main; new or unused projects
+stay clean without auto-creating a CTO row on open, and opening `/cto` shows
+`ProjectScoutSetup` so the person can create one when they want. `mainAt` in a scout's project note makes a scout main (the newest
 wins, `projectMainScout`) or, as `null`, turns it off. The new-scout sheet
 (defaulting **Main scout** on once loaded when the project has none yet) and
 Project settings have the switch, on the desktop, the web client and the iPhone;
@@ -102,6 +102,9 @@ and runs nothing (`setCtoAccountCopyHooks` in `bootstrap.ts` refuses its turns
 and holds its routines), and `/cto` offers a fresh project scout setup. A CTO's
 note can't name another project (`planBotRegistryWrite`): its project is who it
 is. Any scout can still work in any project it is asked to.
+The choices for any other scout (`botProjectOptions.ts`) are this computer's
+projects and the account's other repositories: one with no copy on this
+computer is a choice too, as on the iPhone.
 
 A delete takes the scout's data with it on every computer that has some.
 Each brain's bots scope (`botScope.ts`, `purgeDeleted`) follows the registry
@@ -180,13 +183,16 @@ chat: until `bots.status` names it (`homeDeviceId`), a kept message waits, and a
 message that names the old chat goes to the scout's chat there (`locateChat` in
 `cli.ts`). The new-scout and Move sheets and Settings › Computer pick the size
 while the computer isn't made yet (`ScoutCloudSize`, iPhone `BotCloudSize`):
-Small unless the person picks another, kept as `sizeId` on the cloud home and
-sent with the start. Afterwards Settings › Computer shows its size and changes
+Small unless the person picks another, kept as `sizeId` (and `shapeId` for a size with no
+tier) on the cloud home and sent with the start. Afterwards Settings › Computer shows its size and changes
 it. A scout that moved off DAEX Cloud while its computer is still there goes
 back to that one (`CloudInstance.botId`), so the Move sheet shows its size
-instead of asking. A Standard computer of a
-scout cannot become a Full one, or the reverse (`bot_move_unsupported`); a
-resize within its kind works. A turn that fails on its sign-in names the scout's own
+instead of asking. A size of the other kind (Standard or Full) moves the scout
+to a new computer with its whole chat, memory, routines, texts and sign-ins; the
+account server runs that move
+([A move takes its scouts along](../ade-cloud/README.md#a-move-takes-its-scouts-along)),
+and an older app that copies the files itself still gets 409
+`bot_move_unsupported`. A turn that fails on its sign-in names the scout's own
 computer, and the strip above the composer opens the settings page that signs in
 there (`ChatPaneScope.openProviderSignIn`). Work already running on the old
 computer stays there.
@@ -671,6 +677,17 @@ once those are taken.
   that the scout's home drains (`bots.texting`, the account settings row, names
   the scout). A DAEX Cloud home at rest wakes for it. A home that doesn't pick
   it up in 3 minutes gets the person one "My computer looks off right now".
+- **An open page says a text is waking its scout.** The server wakes the computer
+  and tells no window, so the shown page of a resting scout reads when it was last
+  texted, every 3 seconds (once a minute while texting is not on for that scout).
+  A new text joins the computer at once and draws the chat's own working line: "Got
+  your text, waking up…", then "Reading your text…", until the turn starts
+  (`useScoutTextWake`; `watchScoutTextWake` on the iPhone). A wake that never comes
+  ends the line after 90 seconds, without a word. One text draws the line once, also
+  when its page closes and opens again, and a turn that runs keeps its own line. The
+  iPhone tries the computer again until it answers, or until the line ends.
+  `lastTextAt` is null until they text this scout: the text that turned texting on,
+  and one to the scout before a switch, wake nothing.
 - **When a text can't be handed on.** Photon delivers in order and turns a
   destination off after 20 failures, so a 503 (send it again) is only for a
   failure that passes, for 5 minutes at most. Otherwise the text is dropped and
@@ -705,9 +722,15 @@ once those are taken.
   count); then the person hears it. A text belongs to the scout it was sent to: when
   texting moves to another scout while one is on its way, no other scout gets it.
   Setting texting up again starts clean too, since it can be another phone: no answer or
-  failure from before goes out, and no text from before goes in. A question the scout still
+  failure from before goes out, and no text from before goes in, unless the scout's chat
+  already took it (its answer stays in DAEX). The scout's computer may hear of the new
+  setup late, so the server names each setup by the time it was made (`at`, the same as in
+  the `bots.texting` setting; `scout_texts.set_up_at`): the line's connect tells it, every
+  text says which setup it came in on, and every send carries it and is refused for an
+  older one, with the same phone too. A question the scout still
   waits on is asked again at the first text, which can't reach the scout before it is
-  answered. Signed out, an answer waits for the sign-in, up to 6 hours.
+  answered. Signed out, an answer waits for the sign-in, up to 6 hours. A computer forgets
+  what it kept for a scout a minute after the scout moved to another one (`LEFT_MS`).
 - **Limits.** 200 texts a day each way. `STOP` turns it off. After 10 and 14 days
   with no text a warning email goes out, and on day 15 the number is given back.
   Deleting the texted scout gives it back too, from any of the person's computers.

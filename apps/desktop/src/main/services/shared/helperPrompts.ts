@@ -17,6 +17,7 @@ export const HELPER_PROMPT_OPENINGS = {
   nextPrompt: "Predict the next message the user will send to their coding agent.",
   turnEndAsk: "You read the end of an AI coding agent's reply to its user.",
   ctoStory: "You keep the running story of a long conversation between a person and their CTO",
+  leadAvatar: "You design compact vector character avatars.",
 } as const;
 
 const OPENINGS = Object.values(HELPER_PROMPT_OPENINGS).map((text) => text.toLowerCase());

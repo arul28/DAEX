@@ -42,6 +42,7 @@ struct ADESettingsPage<Content: View>: View {
         .padding(.top, showsBarTitle ? ADESettingsPageLayout.topInset : 2)
         .padding(.bottom, 36)
       }
+      .scrollIndicators(.hidden)
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
     }
@@ -695,6 +696,7 @@ extension View {
       // stop at the Duo's edge bar.
       .duoInsetGroupedMargins(16)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .adeAtmosphericBackground(.subtle)
       .listSectionSpacing(22)
       .environment(\.defaultMinListRowHeight, 48)

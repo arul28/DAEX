@@ -6,6 +6,8 @@ import { gunzipSync, gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 import { CLOUD_CAPSULE_MAX_BYTES, CLOUD_CAPSULE_MAX_PART_BYTES, CLOUD_PR_WAKE_MAX_PER_COMPUTER } from "../../../../account-directory/src/cloud/contract";
 import { createCloudApiClient, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { createComputerUseArtifactBrokerService } from "../../../../desktop/src/main/services/computerUse/computerUseArtifactBrokerService";
+import { openFreshKvDb } from "../../../../desktop/src/test/freshKvDb";
 import type { AdeRuntime } from "../../bootstrap";
 import type { CloudChatUploadPendingResult } from "./cloudChatUploader";
 import { createCloudRestSave, eventWakeSubscriptions, splitCapsule } from "./cloudRestSave";
@@ -846,7 +848,15 @@ describe("createCloudRestSave PR wakes", () => {
 
     await rest("instance-1");
     expect(server.get("instance-1")).toEqual([repo]);
-    // A move or copy forks the disk: same machine key and saved state, new computer.
+    // A move or copy forks the disk: same machine key and saved state, new computer. A state from before the lists' owner was noted says it too.
+    const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")) as { wholeListOf?: unknown };
+    delete saved.wholeListOf;
+    fs.writeFileSync(stateFile, JSON.stringify(saved));
+    await rest("instance-1b", true);
+    expect(server.get("instance-1b")).toEqual([]);
+    fs.writeFileSync(stateFile, JSON.stringify(saved));
+    await rest("instance-1", true);
+    expect(server.get("instance-1")).toEqual([repo]);
     await rest("instance-2");
     expect(server.get("instance-2")).toEqual([repo]);
 
@@ -893,6 +903,57 @@ describe("createCloudRestSave PR wakes", () => {
     await rest("instance-2");
     expect(server.get("instance-2")).toEqual([repo]);
     expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
+  });
+
+  it("a computer that just took a moved one's Scouts registers its wakes with no rest save, and says when the server doesn't have them", async () => {
+    const runtime = {
+      projectId: "project-1", projectRoot: fs.mkdtempSync(path.join(os.tmpdir(), "ade-wake-move-")),
+      sessionService: { list: () => [] }, laneService: { list: async () => [] }, db: { getJson: () => null, all: () => [] },
+      prWatchService: { listActiveWatchSnapshots: () => [{ repoOwner: "acme", repoName: "widgets", githubPrNumber: 7, headSha: null, updatedAt: null, checksPending: false }] },
+      agentChatService: { eventWaitFilters: () => [{ type: "github.pr_merged", repo: "acme/widgets", numbers: [42], waitUntil: "2099-01-01T00:00:00Z" }] },
+    } as unknown as AdeRuntime;
+    let up = true;
+    let whole = true;
+    const answers = async <T,>(value: T): Promise<T> => { if (!up) throw new Error("502"); return value; };
+    const putEventWakes = vi.fn((_instance: string, topics: string[], _filters?: Record<string, RoutineEventFilter[]>) => answers({ topics, waitFilterVersion: 1 }));
+    const setPrWakes = vi.fn((_instance: string, list: unknown[]) => answers({ watches: list.length, serverWatched: true }));
+    const flushChats = vi.fn(async () => ({}) as CloudChatUploadPendingResult);
+    const onPrWakesSynced = vi.fn();
+    const saver = createCloudRestSave({
+      onPrWakesSynced,
+      adeHome: fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-move-")), instanceId: "instance-new", logger: { info: () => {}, warn: () => {} },
+      api: async () => ({ putEventWakes, setPrWakes }) as unknown as CloudApiClient, machineKey: () => "machine-new", accountUserId: () => "user-1",
+      // Its texted Scout's home isn't written yet, so nothing here names the hook.
+      textsHookId: () => null, openRuntimes: async () => (whole ? [{ projectId: "project-1", runtime }] : [{ projectId: "project-1", runtime }, null]), flushChats,
+    });
+
+    up = false;
+    expect(await saver.registerWakes({ textsHookId: "hook-texts" })).toEqual({ events: "failed", prs: "failed" });
+    up = true;
+    // A project that doesn't open: the server has no list of this computer yet, so it gets what is known, each time there is news.
+    whole = false;
+    for (const hook of ["hook-texts", "hook-new-texts"]) {
+      for (const call of [putEventWakes, setPrWakes]) call.mockClear();
+      expect(await saver.registerWakes({ textsHookId: hook })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
+      const [instance, topics, filters] = putEventWakes.mock.calls[0]!;
+      expect([instance, [...topics].sort()]).toEqual(["instance-new", ["github-repo:acme/widgets", "hooks-account:user-1"]]);
+      expect(JSON.stringify(filters!["hooks-account:user-1"])).toContain(hook);
+      expect(setPrWakes.mock.calls).toEqual([["instance-new", [expect.objectContaining({ prNumber: 7 })], expect.anything()]]);
+      // The server doesn't watch the PRs of the project that didn't open: the computer goes on waking itself.
+      expect(onPrWakesSynced).toHaveBeenLastCalledWith(false);
+    }
+    // It opens, and its events are ones the server has already: the list is whole now.
+    whole = true;
+    expect(await saver.registerWakes({ textsHookId: "hook-new-texts" })).toEqual({ events: "confirmed", prs: "confirmed" });
+    expect([putEventWakes.mock.calls.length, setPrWakes.mock.calls.length]).toEqual([1, 2]);
+    expect(onPrWakesSynced).toHaveBeenLastCalledWith(true);
+
+    // From here the server has a whole list, which a part of one never replaces.
+    whole = false;
+    for (const call of [putEventWakes, setPrWakes]) call.mockClear();
+    expect(await saver.registerWakes({ textsHookId: "hook-other" })).toEqual({ events: "unconfirmed", prs: "unconfirmed" });
+    expect([putEventWakes.mock.calls, setPrWakes.mock.calls]).toEqual([[], []]);
+    expect(flushChats).not.toHaveBeenCalled();
   });
 
   it("keeps a chat wait beside a saved rule the server can't check in full, and every event of that rule", () => {
@@ -965,6 +1026,7 @@ describe("createCloudRestSave PR wakes", () => {
           orchestrationParentSessionId: "chat-parent-1",
           spawnKind: "subagent" as "subagent" | "peer",
           chatSessionId: null as string | null,
+          workGroup: null as { id: string; name: string } | null,
         },
         {
           id: "shell-1",
@@ -1007,6 +1069,7 @@ describe("createCloudRestSave PR wakes", () => {
         }),
       } as unknown as CloudApiClient;
 
+      let editedAt: number | undefined;
       const saver = createCloudRestSave({
         adeHome: dir,
         instanceId: "inst-1",
@@ -1016,6 +1079,7 @@ describe("createCloudRestSave PR wakes", () => {
         openRuntimes: async () => [{ projectId: "project-1", runtime }],
         flushChats: async () => ({}) as CloudChatUploadPendingResult,
         accountUserId: () => null,
+        sessionEditedAt: (id) => (id === "cli-sub-1" ? editedAt : undefined),
       });
 
       const run = () => saver.save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
@@ -1047,6 +1111,169 @@ describe("createCloudRestSave PR wakes", () => {
         sessionId: "cli-sub-1",
         row: { spawnKind: "peer", parentChatId: "chat-parent-1" },
       });
+
+      // So does its Workstream Group, and leaving it.
+      uploads.length = 0;
+      for (const workGroup of [{ id: "wg-1", name: "Group" }, null]) {
+        sessions[0]!.workGroup = workGroup;
+        await run();
+      }
+      expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }, null]);
+
+      // Saved in the group, taken out of it on the account while asleep, put back while awake: the row is as it
+      // was last saved, and the copy is not.
+      sessions[0]!.workGroup = { id: "wg-1", name: "Group" };
+      await run();
+      uploads.length = 0;
+      editedAt = 5;
+      await run();
+      await run();
+      expect(uploads.map((upload) => upload.row.workGroup)).toEqual([{ id: "wg-1", name: "Group" }]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("saves what a chat posted to a pull request under that chat, never what it only filed, and leaves room for cited proof", async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-posted-proof-")));
+    const quiet = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} } as never;
+    const db = await openFreshKvDb(path.join(dir, "test.db"), quiet);
+    try {
+      db.run("insert into projects(id, root_path, display_name, default_base_ref, created_at, last_opened_at) values ('project-1', ?, 'P', 'main', '2026-01-01', '2026-01-01')", [dir]);
+      const broker = createComputerUseArtifactBrokerService({ db, projectId: "project-1", projectRoot: dir, logger: quiet });
+      const prUrl = "https://github.com/acme/widgets/pull/7";
+      const file = (name: string, withPrOwner = false) => {
+        const source = path.join(dir, `${name}.png`);
+        fs.writeFileSync(source, Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from(name)]));
+        return broker.ingest({
+          backend: { name: "ade-cli", style: "manual" },
+          inputs: [{ kind: "screenshot", title: name, path: source }],
+          owners: [
+            { kind: "chat_session", id: "helper" },
+            ...(withPrOwner ? [{ kind: "github_pr" as const, id: prUrl, relation: "published_to" as const }] : []),
+          ],
+        }).artifacts[0]!.id;
+      };
+      const cited = file("cited");
+      const posted = Array.from({ length: 25 }, (_, index) => file(`posted-${index}`));
+      // Filed under the lane's PR, as App Control does: one stays unposted, one is posted later.
+      file("only-filed", true);
+      const filedThenPosted = file("filed-then-posted", true);
+      const transcripts = path.join(dir, "transcripts");
+      fs.mkdirSync(transcripts);
+      const says = (messageId: string, text: string) => `${JSON.stringify({ event: { type: "text", messageId, text } })}\n`;
+      const transcript = path.join(transcripts, "helper.jsonl");
+      fs.writeFileSync(transcript, says("m1", "Done."));
+      fs.writeFileSync(path.join(transcripts, "other.jsonl"), says("m1", "Hi."));
+
+      const saved: string[] = [];
+      const saver = createCloudRestSave({
+        adeHome: dir,
+        instanceId: "inst-1",
+        logger: { info: () => {}, warn: () => {} },
+        api: async () => ({
+          putSavedChatProof: async (_machine: string, chatId: string, artifactId: string) => {
+            expect(chatId).toBe("helper");
+            saved.push(artifactId);
+          },
+        }) as unknown as CloudApiClient,
+        machineKey: () => "mk-1",
+        openRuntimes: async () => [{
+          projectId: "project-1",
+          runtime: {
+            paths: { chatTranscriptsDir: transcripts },
+            sessionService: { list: () => [{ id: "helper", toolType: "claude-chat" }, { id: "other", toolType: "claude-chat" }] },
+            computerUseArtifactBrokerService: broker,
+          } as unknown as AdeRuntime,
+        }],
+        flushChats: async () => ({}) as CloudChatUploadPendingResult,
+        accountUserId: () => null,
+        savedChats: () => new Map([["helper", 1], ["other", 1]]),
+        proofFfmpeg: async () => null,
+      });
+      const save = async () => {
+        saved.length = 0;
+        await saver.saveProof({ chatIds: ["helper", "other"], budgetMs: 60_000 });
+        return [...saved];
+      };
+
+      expect(await save()).toEqual([]);
+
+      // Posted with no new line in the chat: the picture goes, and only that one.
+      broker.linkArtifactsToPullRequest({ artifactIds: [filedThenPosted], prUrl });
+      expect(await save()).toEqual([filedThenPosted]);
+      expect(await save()).toEqual([]);
+
+      // Posts stop at their share of the chat's room; a picture cited after them still goes.
+      broker.linkArtifactsToPullRequest({ artifactIds: posted, prUrl });
+      expect(await save()).toHaveLength(19);
+      fs.appendFileSync(transcript, says("m2", `![It](ade-proof://${cited})`));
+      expect(await save()).toEqual([cited]);
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("confirms github.workflow_run_completed waits on workflowRunWaits and falls back on HTTP 400 from an older directory", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-rest-wf-waits-"));
+    try {
+      const waitUntil = "2099-01-01T00:00:00Z";
+      const prWait: RoutineEventFilter = { type: "github.pr_merged", repo: "acme/widgets", numbers: [42], waitUntil };
+      const wfWait: RoutineEventFilter = { type: "github.workflow_run_completed", repo: "acme/widgets", workflow: "ci.yml", branch: "main", waitUntil };
+      const setCloudCoverageProblem = vi.fn();
+      const runtime = {
+        projectId: "project-1",
+        projectRoot: dir,
+        sessionService: { list: () => [] },
+        laneService: { list: async () => [] },
+        automationService: { listRules: () => [], eventWaits: { setCloudCoverageProblem } },
+        agentChatService: { eventWaitFilters: () => [prWait, wfWait] },
+      } as unknown as AdeRuntime;
+
+      // 1. Older directory rejects workflow_run_completed with 400: retry drops only the workflow wait,
+      // registers the PR wait cleanly, and leaves coverage unconfirmed.
+      const calls: Array<{ topics: string[]; filters?: Record<string, RoutineEventFilter[]> }> = [];
+      let rejectWorkflow = true;
+      let advertiseWorkflow = false;
+      const api = {
+        putGitSummary: async () => ({ kept: false }),
+        setPrWakes: async () => ({ watches: 0, serverWatched: true }),
+        putEventWakes: vi.fn(async (_instance: string, topics: string[], filters?: Record<string, RoutineEventFilter[]>) => {
+          calls.push({ topics, filters });
+          if (rejectWorkflow && Object.values(filters ?? {}).some(list => list.some(f => f.type === "github.workflow_run_completed"))) {
+            throw Object.assign(new Error("Invalid event wait filters."), { status: 400 });
+          }
+          return { topics, waitFilterVersion: 1 as const, ...(advertiseWorkflow ? { workflowRunWaits: true as const } : {}) };
+        }),
+      } as unknown as CloudApiClient;
+
+      const runSave = () => createCloudRestSave({
+        adeHome: path.join(dir, "home"),
+        instanceId: "instance-wf",
+        logger: { info: () => {}, warn: () => {} },
+        api: async () => api,
+        machineKey: () => "machine-wf",
+        accountUserId: () => "user-1",
+        openRuntimes: async () => [{ projectId: "project-1", runtime }],
+        flushChats: async () => ({}) as CloudChatUploadPendingResult,
+      }).save({ budgetMs: 60_000, reason: "idle", stillIdle: () => true });
+
+      await runSave();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.topics).toEqual(["github-repo:acme/widgets"]);
+      expect(calls[1]!.filters?.["github-repo:acme/widgets"]).toEqual([prWait]);
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.stringMatching(/could not confirm/i));
+
+      // 2. Directory accepts 200 without workflowRunWaits: still unconfirmed.
+      rejectWorkflow = false;
+      await runSave();
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(expect.stringMatching(/could not confirm/i));
+
+      // 3. Upgraded directory returns workflowRunWaits: true -> confirmed and clears coverage problem.
+      advertiseWorkflow = true;
+      await runSave();
+      expect(setCloudCoverageProblem).toHaveBeenLastCalledWith(null);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

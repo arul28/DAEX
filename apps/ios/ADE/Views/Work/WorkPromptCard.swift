@@ -286,7 +286,11 @@ struct WorkCloudSpecsLine: View {
     ViewThatFits(in: .horizontal) {
       Text(words).lineLimit(1).fixedSize()
       VStack(alignment: .leading, spacing: 2) {
-        ForEach(Self.parts(words), id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+        ForEach(Array(Self.parts(words).enumerated()), id: \.offset) { _, part in
+          Text(part)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }
       }
     }
     .font(.subheadline)
@@ -917,3 +921,233 @@ struct WorkPromptCardsFixture: View {
   }
 }
 #endif
+
+/// What an approval is about: the one drawing on its card, from the kind the
+/// host read (desktop `ApprovalArt` in `promptCardArt.tsx`, the same drawings).
+struct WorkApprovalArt: View {
+  let about: WorkApprovalAbout
+  let serverName: String?
+  let provider: String?
+
+  var body: some View {
+    switch about.kind {
+    case .command: drawing(CGSize(width: 118, height: 86), tilt: -4, terminal)
+    case .edit: drawing(CGSize(width: 98, height: 94), tilt: -4) { page($0); pencil($0) }
+    case .read: drawing(CGSize(width: 74, height: 94), tilt: -4, page)
+    // Straight and still: this one is not a toy.
+    case .delete: drawing(CGSize(width: 92, height: 112), tilt: 0, bin)
+    case .folder: drawing(CGSize(width: 112, height: 86), tilt: -4, folder)
+    case .web: drawing(CGSize(width: 122, height: 86), tilt: 0, browser)
+    case .screen: WorkHandOffArt(kind: "screen", held: false).scaleEffect(0.74).frame(width: 90, height: 66)
+    case .app: WorkAppSlipArt(serverName: serverName).scaleEffect(0.82)
+    case .agent: WorkAskerArt(provider: provider).scaleEffect(0.86)
+    }
+  }
+
+  private func drawing(_ box: CGSize, tilt: Double, _ draw: @escaping (GraphicsContext) -> Void) -> some View {
+    Canvas { context, size in
+      var context = context
+      let scale = min((size.width - 6) / box.width, (size.height - 10) / box.height)
+      context.translateBy(x: size.width / 2, y: size.height / 2)
+      context.rotate(by: .degrees(tilt))
+      context.scaleBy(x: scale, y: scale)
+      context.translateBy(x: -box.width / 2, y: -box.height / 2)
+      context.addFilter(.shadow(color: ink(0x0C0832).opacity(0.5), radius: 5, y: 5))
+      context.drawLayer(content: { draw($0) })
+    }
+  }
+
+  private func box(_ x: CGFloat, _ y: CGFloat, _ width: CGFloat, _ height: CGFloat, _ radius: CGFloat = 0) -> Path {
+    Path(roundedRect: CGRect(x: x, y: y, width: width, height: height), cornerRadius: radius, style: .continuous)
+  }
+
+  private func lines(_ context: GraphicsContext, _ color: UInt32, _ rows: [(x: CGFloat, y: CGFloat, width: CGFloat)]) {
+    for row in rows { context.fill(box(row.x, row.y, row.width, 4.5, 2.25), with: .color(ink(color))) }
+  }
+
+  private func cut(_ words: String, _ most: Int) -> String { words.count > most ? "\(words.prefix(most - 1))…" : words }
+
+  private func terminal(_ context: GraphicsContext) {
+    context.fill(box(0, 0, 118, 86, 10), with: .color(ink(0x17161F)))
+    context.fill(Path(roundedRect: CGRect(x: 0, y: 0, width: 118, height: 19), cornerRadii: .init(topLeading: 10, topTrailing: 10)), with: .color(ink(0x3B3848)))
+    for x in [11.0, 19.5, 28.0] { context.fill(Path(ellipseIn: CGRect(x: x - 2.6, y: 6.9, width: 5.2, height: 5.2)), with: .color(ink(0x8D8A9C))) }
+    context.stroke(box(0.6, 0.6, 116.8, 84.8, 9.4), with: .color(ink(0x5D5A6E)), lineWidth: 1.2)
+    var prompt = Path()
+    prompt.addLines([CGPoint(x: 12, y: 32.5), CGPoint(x: 18, y: 37.5), CGPoint(x: 12, y: 42.5)])
+    context.stroke(prompt, with: .color(ink(0xFFB93E)), style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+    if let program = about.label {
+      context.draw(Text(cut(program, 11)).font(.system(size: 13, weight: .semibold, design: .monospaced)).foregroundStyle(ink(0xFBF8F1)), at: CGPoint(x: 25, y: 37.5), anchor: .leading)
+    } else {
+      context.fill(box(25, 31, 9, 13, 1.5), with: .color(ink(0xFBF8F1)))
+    }
+    lines(context, 0x4B475C, [(12, 54, 68), (12, 65, 44)])
+  }
+
+  private func sheet(_ context: GraphicsContext) {
+    var paper = Path()
+    paper.move(to: CGPoint(x: 7, y: 0))
+    paper.addLine(to: CGPoint(x: 54, y: 0))
+    paper.addLine(to: CGPoint(x: 74, y: 20))
+    paper.addArc(tangent1End: CGPoint(x: 74, y: 94), tangent2End: CGPoint(x: 0, y: 94), radius: 7)
+    paper.addArc(tangent1End: CGPoint(x: 0, y: 94), tangent2End: CGPoint(x: 0, y: 0), radius: 7)
+    paper.addArc(tangent1End: CGPoint(x: 0, y: 0), tangent2End: CGPoint(x: 54, y: 0), radius: 7)
+    paper.closeSubpath()
+    context.fill(paper, with: .color(ink(0xFBF8F1)))
+    var corner = Path()
+    corner.move(to: CGPoint(x: 54, y: 0))
+    corner.addLine(to: CGPoint(x: 74, y: 20))
+    corner.addArc(tangent1End: CGPoint(x: 54, y: 20), tangent2End: CGPoint(x: 54, y: 0), radius: 6)
+    corner.closeSubpath()
+    context.fill(corner, with: .color(ink(0xD5CFC2)))
+    lines(context, 0xDDD7CA, [(11, 16, 30), (11, 30, 52)])
+  }
+
+  private func name(_ context: GraphicsContext, _ label: String, at point: CGPoint) {
+    context.draw(Text(cut(label, 13)).font(.system(size: label.count > 9 ? 9 : 11, weight: .semibold)).foregroundStyle(ink(0x2A2733)), at: point)
+  }
+
+  private func page(_ context: GraphicsContext) {
+    sheet(context)
+    lines(context, 0xDDD7CA, [(11, 41, 44), (11, 52, 50)])
+    if let label = about.label {
+      name(context, label, at: CGPoint(x: 37, y: 75))
+    } else {
+      lines(context, 0xDDD7CA, [(11, 63, 36)])
+    }
+  }
+
+  private func pencil(_ context: GraphicsContext) {
+    var context = context
+    context.translateBy(x: 49, y: 62)
+    context.rotate(by: .degrees(-48))
+    func tip(_ x: CGFloat, _ y: CGFloat, _ color: UInt32) {
+      var path = Path()
+      path.addLines([.zero, CGPoint(x: x, y: -y), CGPoint(x: x, y: y)])
+      path.closeSubpath()
+      context.fill(path, with: .color(ink(color)))
+    }
+    tip(12, 6.5, 0xF0D3A8)
+    tip(4.6, 2.5, 0x2A2733)
+    context.fill(Path(CGRect(x: 12, y: -6.5, width: 36, height: 13)), with: .color(ink(0xFFB93E)))
+    context.fill(Path(CGRect(x: 12, y: -2.2, width: 36, height: 4.4)), with: .color(ink(0xFFD66B)))
+    context.fill(Path(CGRect(x: 48, y: -6.5, width: 5, height: 13)), with: .color(ink(0xCFD3DD)))
+    context.fill(Path(roundedRect: CGRect(x: 53, y: -6.5, width: 8.5, height: 13), cornerRadii: .init(bottomTrailing: 4, topTrailing: 4)), with: .color(ink(0xE39A77)))
+  }
+
+  private func bin(_ context: GraphicsContext) {
+    context.fill(Path(ellipseIn: CGRect(x: 8, y: 51, width: 76, height: 14)), with: .color(ink(0x3D414E)))
+    context.drawLayer { layer in
+      layer.clip(to: Path(CGRect(x: 0, y: -20, width: 92, height: 82)))
+      layer.translateBy(x: 9, y: 0)
+      sheet(layer)
+      if let label = about.label { name(layer, label, at: CGPoint(x: 37, y: 46)) } else { lines(layer, 0xDDD7CA, [(11, 41, 44)]) }
+    }
+    func rim(_ path: inout Path) {
+      path.move(to: CGPoint(x: 8, y: 58))
+      path.addCurve(to: CGPoint(x: 84, y: 58), control1: CGPoint(x: 14, y: 67.5), control2: CGPoint(x: 78, y: 67.5))
+    }
+    var body = Path()
+    rim(&body)
+    body.addLine(to: CGPoint(x: 78, y: 104))
+    body.addQuadCurve(to: CGPoint(x: 70, y: 111), control: CGPoint(x: 77, y: 111))
+    body.addLine(to: CGPoint(x: 22, y: 111))
+    body.addQuadCurve(to: CGPoint(x: 14, y: 104), control: CGPoint(x: 15, y: 111))
+    body.closeSubpath()
+    context.fill(body, with: .linearGradient(Gradient(colors: [ink(0xCFD3DD), ink(0xEEF0F5), ink(0xA9AEBD)]), startPoint: CGPoint(x: 8, y: 0), endPoint: CGPoint(x: 84, y: 0)))
+    var ribs = Path()
+    for (from, to) in [(CGPoint(x: 30, y: 74), CGPoint(x: 32.5, y: 101)), (CGPoint(x: 46, y: 75), CGPoint(x: 46, y: 102)), (CGPoint(x: 62, y: 74), CGPoint(x: 59.5, y: 101))] {
+      ribs.move(to: from)
+      ribs.addLine(to: to)
+    }
+    context.stroke(ribs, with: .color(ink(0x828798)), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+    var edge = Path()
+    rim(&edge)
+    context.stroke(edge, with: .color(ink(0x7F8494)), lineWidth: 2.4)
+  }
+
+  private func folder(_ context: GraphicsContext) {
+    var back = Path()
+    back.move(to: CGPoint(x: 0, y: 70))
+    back.addArc(tangent1End: CGPoint(x: 0, y: 6), tangent2End: CGPoint(x: 43, y: 6), radius: 8)
+    back.addLine(to: CGPoint(x: 43, y: 6))
+    back.addLine(to: CGPoint(x: 52, y: 15))
+    back.addArc(tangent1End: CGPoint(x: 112, y: 15), tangent2End: CGPoint(x: 112, y: 70), radius: 8)
+    back.addLine(to: CGPoint(x: 112, y: 70))
+    back.closeSubpath()
+    context.fill(back, with: .color(ink(0xD99A2B)))
+    context.fill(box(12, 20, 88, 40, 4), with: .color(ink(0xFBF8F1)))
+    context.fill(box(0, 27, 112, 59, 8), with: .color(ink(0xFFC65A)))
+    if let label = about.label {
+      context.draw(Text(cut(label, 14)).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(ink(0x4A3510)), at: CGPoint(x: 56, y: 57))
+    } else {
+      context.fill(box(36, 56, 40, 5, 2.5), with: .color(ink(0xD99A2B)))
+    }
+  }
+
+  private func browser(_ context: GraphicsContext) {
+    context.fill(box(0, 1, 122, 84, 10), with: .color(ink(0xFBF8F1)))
+    context.fill(Path(roundedRect: CGRect(x: 0, y: 1, width: 122, height: 18), cornerRadii: .init(topLeading: 10, topTrailing: 10)), with: .color(ink(0xE4DFD3)))
+    for x in [10.0, 18.0, 26.0] { context.fill(Path(ellipseIn: CGRect(x: x - 2.6, y: 7.4, width: 5.2, height: 5.2)), with: .color(ink(0xB9B2A3))) }
+    context.fill(box(35, 5, 78, 10, 5), with: .color(ink(0xFBF8F1)))
+    if let host = about.label {
+      context.draw(Text(cut(host, 17)).font(.system(size: 7.5, weight: .semibold)).foregroundStyle(ink(0x4A4656)), at: CGPoint(x: 41, y: 10), anchor: .leading)
+    }
+    for (y, width, height) in [(30.0, 52.0, 6.0), (42.0, 94.0, 12.0), (60.0, 38.0, 12.0)] {
+      context.fill(box(14, y, width, height, min(4, height / 2)), with: .color(ink(0xDDD7CA)))
+    }
+  }
+}
+
+/// A slip with the app's icon on it, for a tool of an app or an MCP server
+/// (desktop `SlipArt`). An app without art here shows its first letter.
+struct WorkAppSlipArt: View {
+  let serverName: String?
+
+  var body: some View {
+    WorkSlipShape()
+      .fill(ink(0xFBF8F1))
+      .frame(width: 56, height: 74)
+      .overlay(alignment: .bottomLeading) {
+        VStack(alignment: .leading, spacing: 4) {
+          ForEach([34, 24, 30], id: \.self) { width in Capsule().fill(ink(0xD5CFC2)).frame(width: CGFloat(width), height: 3) }
+        }
+        .padding(.leading, 11)
+        .padding(.bottom, 12)
+      }
+      .overlay(alignment: .top) {
+        ADEBrandTile(brand: brand, size: 31)
+          .shadow(color: ink(0x0C0832).opacity(0.3), radius: 2, y: 2)
+          .padding(.top, 7)
+      }
+      .rotationEffect(.degrees(-4))
+      .shadow(color: ink(0x0C0832).opacity(0.45), radius: 5, y: 5)
+  }
+
+  private var brand: ADEBrand {
+    let name = serverName ?? ""
+    let slug = name.lowercased().replacingOccurrences(of: "-", with: "_")
+    switch slug {
+    case "linear": return .linear
+    case "github": return .github
+    case "atlassian", "jira": return .jira
+    default: return .connectedApp(slug: slug, name: name)
+    }
+  }
+}
+
+/// A slip torn off a roll.
+private struct WorkSlipShape: Shape {
+  func path(in rect: CGRect) -> Path {
+    let teeth = 8, step = rect.width / CGFloat(teeth)
+    var path = Path()
+    path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+    path.addArc(tangent1End: CGPoint(x: rect.minX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.minY), radius: 5)
+    path.addArc(tangent1End: CGPoint(x: rect.maxX, y: rect.minY), tangent2End: CGPoint(x: rect.maxX, y: rect.maxY), radius: 5)
+    path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+    for tooth in 1...teeth {
+      path.addLine(to: CGPoint(x: rect.maxX - CGFloat(tooth) * step, y: tooth.isMultiple(of: 2) ? rect.maxY : rect.maxY - 4))
+    }
+    path.closeSubpath()
+    return path
+  }
+}

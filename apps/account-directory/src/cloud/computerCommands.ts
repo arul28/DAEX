@@ -148,6 +148,24 @@ const moveSaveFile = (jobId: string, kind: "started" | "exit" | "log") => `/tmp/
 
 /** The old computer's mark while a move holds it, under `$ADE_HOME/cloud` (the CLI's `cloudMovingOut` reads it). */
 export const CLOUD_MOVING_MARK_FILE = "moving.json";
+/**
+ * The new computer's mark from the moment a move's Scouts are unpacked there
+ * until their homes name it (the CLI's `cloudScoutsArriving` reads it, and its
+ * handoff takes it away): their texting state is not an old stay's.
+ */
+export const CLOUD_SCOUTS_ARRIVING_FILE = "scouts-arriving";
+/** Shell: leaves that mark. On the old computer when an undo has to bring its Scouts back, so what it kept of them outlasts the wait. */
+export const SCOUTS_ARRIVING_COMMAND = `mkdir -p "$ADE_HOME/cloud" && touch "$ADE_HOME/cloud/${CLOUD_SCOUTS_ARRIVING_FILE}"`;
+
+/**
+ * What the new computer still has to take over (`ScoutAdoption`, as JSON), in
+ * `$ADE_HOME/cloud`, once the old one is gone: nothing can be undone then, and
+ * the server stops asking after an hour. DAEX there goes on by itself until it
+ * is done, and removes the file (`cloudScoutHandoff.ts`).
+ */
+export const CLOUD_SCOUTS_TO_TAKE_FILE = "scouts-to-take.json";
+/** The computer's copy of the account's settings, in `$ADE_HOME`, with what it still has to send (the CLI's `accountSettingsStore.ts`). */
+const ACCOUNT_SETTINGS_CACHE_FILE = "account-settings.json";
 
 /**
  * Shell: marks the old computer as moving, from the making of the new one:
@@ -210,32 +228,19 @@ export function readProjectRoots(stdout: string): string[] {
 }
 
 /**
- * Serves the home folder once, gzipped, to whoever has the signed URL; then
- * exits.
- *
- * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
- * on one of ADE's own accounts (a Claude pass, an added account, a preset or
- * route) keeps its agent's conversation in that account's home under
- * `~/.ade/provider-homes`, and without it the agent can't resume its own
- * session on the new machine. So a second archive follows the first inside
- * the same gzip stream, with only those conversation/session files (Claude
- * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
- * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
- * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
- * in those homes (logins, auth tokens, settings) goes.
- * The home path is the same on both machines, so the cwd in each file and in
- * Claude's folder name stays correct. The second archive is made in full
- * before the stream starts, so a failure there leaves only the first.
- * Between the two goes `~/.ade/project-data`: the settings of each project
- * that fit one computer only (`projectHome.ts`). The records of the databases
- * beside them (`project_*.json`) name files of the old computer and stay.
+ * What of the home folder a move leaves behind whole: ADE's own data, Docker's
+ * (images, containers, volumes), Playwright's browsers and the disk's own
+ * `lost+found`, which only root reads.
  */
-export function serveHomeCommand(port: number): string {
-  const script = `
-import glob, gzip, http.server, os, subprocess, tempfile, threading, zlib
-HOME = "/home/node"
-# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
-EXCLUDE = ["./.ade", "./.daex", "./.docker-data", "./.cache/ms-playwright", "*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+const MOVE_LEFT_BEHIND = [".ade", ".daex", ".docker-data", ".cache/ms-playwright", "lost+found"] as const;
+
+/** What the serve writes once it sent everything (`MOVE_SERVED_COMMAND`), on the old computer. */
+const MOVE_SERVED_FILE = "/tmp/ade-move-served.json";
+/** How many files and folders the new computer unpacked, once its pull ended. */
+const MOVE_RECEIVED_FILE = "/tmp/ade-move.entries";
+
+/** The agent conversations a move takes along (Python, for a script with `glob`, `os` and `HOME`): what the serve packs, and what the fit check counts. */
+const MOVE_HISTORY_PY = `
 HISTORY_MAX_BYTES = ${MOVE_AGENT_HISTORY_MAX_BYTES}
 
 def real_dir(path):
@@ -312,15 +317,111 @@ def conversations():
             found.append((mtime, size, opencode_root, paths))
     return found
 
+def newest_conversations():
+    """The newest conversations that fit HISTORY_MAX_BYTES together, newest first: (home, paths)."""
+    kept, total = [], 0
+    for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
+        if total + size <= HISTORY_MAX_BYTES:
+            total += size
+            kept.append((home, paths))
+    return kept
+`;
+
+/** `scouts`: the move takes along the DAEX Scouts that live on the computer (`MOVE_SCOUTS_PY`). An app's own move never asks for it. */
+export type MoveCommandOptions = { scouts?: boolean };
+
+/**
+ * The Scouts' part of DAEX's own data, for a move of a computer that is home
+ * to one (Python, for a script with `os`, `re`, `HOME` and `real_dir`): what
+ * the serve packs, and what the fit check counts, with the same excludes.
+ *
+ * - `bots/`, whole: the Scouts' database (chats, transcripts, routines),
+ *   their memory, notes and skills, their workspaces, and what waits (texts,
+ *   asks, `texting.json`). Not the old computer's claim of its Scout
+ *   (`cloud-home-*.json`), its sync identity, and DAEX's own sockets and locks.
+ * - each Scout's browser and screen profile (`linux-desktop/lanes/<scout>`):
+ *   its sign-ins, without what a browser makes again (caches) and the marks of
+ *   the browser that ran here.
+ *
+ * Everything else of DAEX's own data stays behind, as in every move: the
+ * computer's identity and sign-ins (`secrets/`), the move's mark and the holds
+ * (`cloud/`), `brain.paused`.
+ */
+const MOVE_SCOUTS_PY = `
+SCOUT_ID = re.compile(r"(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})")
+# Every pattern below is a whole path from the home folder, and its "*" is one name: tar's own rules match anywhere and
+# across "/", which would leave behind a file of the Scout's that is only named like one of these.
+WHOLE_PATH = ["--anchored", "--no-wildcards-match-slash"]
+# In a browser's folder (Firefox keeps its one profile there), and in each profile of a Chromium.
+BROWSER_LEFT = ("GPUPersistentCache", "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "cache2", "startupCache", "SingletonLock", "SingletonSocket", "SingletonCookie")
+PROFILE_LEFT = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "Service Worker/CacheStorage")
+
+def scout_archives():
+    """(excludes, paths) of each archive, from the home folder down."""
+    archives = []
+    for data in ("./.ade", "./.daex"):
+        bots = data + "/bots"
+        if real_dir(os.path.join(HOME, bots)):
+            state = bots + "/state/"
+            own = [state + name + "/" for name in (".ade", ".daex")]
+            left = [bots + "/cloud-home-*.json"]
+            for root in own:
+                left += [root + "secrets/sync-*", root + "sock", root + "*.sock", root + "*.lock"]
+            archives.append((left, [bots]))
+        lanes = data + "/linux-desktop/lanes"
+        if real_dir(os.path.join(HOME, lanes)):
+            for name in sorted(os.listdir(os.path.join(HOME, lanes))):
+                if SCOUT_ID.fullmatch(name) and real_dir(os.path.join(HOME, lanes, name)):
+                    browser = lanes + "/" + name + "/profiles/*/"
+                    archives.append(([browser + left for left in BROWSER_LEFT] + [browser + "*/" + left for left in PROFILE_LEFT], [lanes + "/" + name]))
+    return archives
+`;
+
+/**
+ * Serves the home folder once, gzipped, to whoever has the signed URL; then
+ * exits.
+ *
+ * Once everything is sent it writes what it packed (`MOVE_SERVED_FILE`): the
+ * entries, each tar's worst exit code and its first errors. A tar that dies
+ * between two files, or can't read some, still ends in an archive the
+ * receiver unpacks with exit 0, so the mover compares both ends before the
+ * old computer goes (`moveCopyProblem`).
+ *
+ * `~/.ade` stays behind: it holds ADE's identity and every sign-in. But a chat
+ * on one of ADE's own accounts (a Claude pass, an added account, a preset or
+ * route) keeps its agent's conversation in that account's home under
+ * `~/.ade/provider-homes`, and without it the agent can't resume its own
+ * session on the new machine. So a second archive follows the first inside
+ * the same gzip stream, with only those conversation/session files (Claude
+ * `projects/<cwd slug>/<session id>.jsonl` + sibling folder, Codex
+ * `rollout-*.jsonl` under `sessions`/`archived_sessions`, plus Pi/Droid/
+ * Factory/Grok/Kimi/Copilot/Qwen/OpenCode session-state files). Nothing else
+ * in those homes (logins, auth tokens, settings) goes.
+ * The home path is the same on both machines, so the cwd in each file and in
+ * Claude's folder name stays correct. The second archive is made in full
+ * before the stream starts, so a failure there leaves only the first.
+ * Between the two goes `~/.ade/project-data`: the settings of each project
+ * that fit one computer only (`projectHome.ts`). The records of the databases
+ * beside them (`project_*.json`) name files of the old computer and stay.
+ * With `scouts`, the Scouts' part goes too (`MOVE_SCOUTS_PY`).
+ */
+export function serveHomeCommand(port: number, options: MoveCommandOptions = {}): string {
+  const script = `
+import glob, gzip, http.server, json, os, re, subprocess, tempfile, threading, zlib
+HOME = "/home/node"
+# DAEX-TRACKED-ADE: both data folder names, for good. Cloud homes are still .ade, and a project whose .ade files are committed keeps .ade.
+EXCLUDE = ${JSON.stringify(MOVE_LEFT_BEHIND.map((entry) => `./${entry}`))} + ["*/.ade/secrets/sync-site-id", "*/.ade/sock", "*/.daex/secrets/sync-site-id", "*/.daex/sock"]
+SERVED = "${MOVE_SERVED_FILE}"
+if os.path.exists(SERVED):
+    os.unlink(SERVED)
+
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
 def pack_history():
-    """A gzipped archive of the newest conversations that fit, or None."""
+    """A gzipped archive of the newest conversations that fit and its entries, or (None, 0)."""
     archive = None
     try:
-        kept, total = [], 0
-        for _time, size, home, paths in sorted(conversations(), key=lambda item: item[0], reverse=True):
-            if total + size > HISTORY_MAX_BYTES:
-                continue
-            total += size
+        kept = []
+        for home, paths in newest_conversations():
             # Each folder from the home down, so a new folder gets the mode it had here.
             for path in paths:
                 parent = os.path.dirname(path)
@@ -331,7 +432,7 @@ def pack_history():
                 kept.extend(reversed(chain))
                 kept.append(path)
         if not kept:
-            return None
+            return None, 0
         seen, ordered = set(), []
         for path in kept:
             if path not in seen:
@@ -340,10 +441,10 @@ def pack_history():
         fd, archive = tempfile.mkstemp(prefix="ade-move-history-", suffix=".tar.gz")
         os.close(fd)
         listing = ("\\0".join(ordered) + "\\0").encode("utf-8", "surrogateescape")
-        done = subprocess.run(["tar", "-C", HOME, "--no-recursion", "-czf", archive, "--null", "-T", "-"], input=listing)
+        done = subprocess.run(["tar", "-C", HOME, "--no-recursion", "-czvf", archive, "--null", "-T", "-"], input=listing, stdout=subprocess.PIPE)
         # 1 is "a file changed while it was read": the archive is still whole.
         if done.returncode in (0, 1):
-            return archive
+            return archive, done.stdout.count(b"\\n")
     except Exception:
         pass
     if archive:
@@ -351,13 +452,14 @@ def pack_history():
             os.unlink(archive)
         except OSError:
             pass
-    return None
+    return None, 0
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split("?")[0] != "/home.tar.gz":
             self.send_response(404); self.end_headers(); return
-        history = pack_history()
+        history, entries = pack_history()
+        served = {"entries": entries, "code": 0, "errors": []}
         self.send_response(200)
         self.send_header("content-type", "application/gzip")
         self.end_headers()
@@ -371,16 +473,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
             out = packer.compress(chunk)
             if out:
                 self.wfile.write(out)
-        def send_tar(exclude, paths):
-            proc = subprocess.Popen(["tar", "-C", HOME, "-cf", "-"] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE)
+        def send_tar(exclude, paths, matching=()):
+            proc = subprocess.Popen(["tar", "-C", HOME, "-cvf", "-", *matching] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # tar names each entry it packed on stderr ("./..."), one a line, beside its errors ("tar: ...").
+            def read_names():
+                for line in proc.stderr:
+                    if line.startswith(b"./"):
+                        served["entries"] += 1
+                    elif len(served["errors"]) < 5 and not line.rstrip().endswith((b"socket ignored", b"file changed as we read it", b"File removed before we read it")):
+                        served["errors"].append(line.decode("utf-8", "replace").strip()[:200])
+            names = threading.Thread(target=read_names, daemon=True)
+            names.start()
             for chunk in iter(lambda: proc.stdout.read(1 << 20), b""):
                 send(chunk)
-            proc.wait()
+            names.join()
+            code = proc.wait()
+            served["code"] = max(served["code"], code if code >= 0 else 128 - code)
         send_tar(EXCLUDE, ["."])
         for data in ("./.ade/project-data", "./.daex/project-data"):
             if real_dir(os.path.join(HOME, data)):
                 send_tar([data + "/project_*", data + "/.lock*"], [data])
-        if history:
+${options.scouts ? `        for left, paths in scout_archives():
+            send_tar(left, paths, WHOLE_PATH)
+` : ""}        if history:
             try:
                 with gzip.open(history, "rb") as handle:
                     for chunk in iter(lambda: handle.read(1 << 20), b""):
@@ -388,6 +503,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             finally:
                 os.unlink(history)
         self.wfile.write(packer.flush())
+        with open(SERVED + ".tmp", "w") as handle:
+            json.dump(served, handle)
+        os.replace(SERVED + ".tmp", SERVED)
         threading.Thread(target=self.server.shutdown, daemon=True).start()
     def log_message(self, *args):
         pass
@@ -404,19 +522,129 @@ http.server.ThreadingHTTPServer(("0.0.0.0", ${port}), Handler).serve_forever()
   ].join("\n");
 }
 
+/** How long a paused computer's brain gets to close its databases before it is stopped the hard way. */
+const BRAIN_STOP_WAIT_S = 10;
+
 /**
- * Quiets the old computer's ADE so its databases are copied whole (the
- * entrypoint holds the brain while `brain.paused` exists, and clears a pause
- * two hours old by itself), then serves its home folder. Prints `started`.
+ * Shell: holds this computer's brain down (the entrypoint starts none while
+ * `brain.paused` exists, and clears a pause two hours old by itself), and
+ * waits until it is gone, so its databases are closed: at most
+ * `BRAIN_STOP_WAIT_S`, then it is killed (SQLite recovers that; a copy of a
+ * database still being written may not). Prints `brain_running` when even
+ * that left one. The brackets keep pkill and pgrep from matching this
+ * command's own shell.
  */
-export function pauseAndServeHomeCommand(port: number = MOVE_SERVE_PORT): string {
+const PAUSE_BRAIN_COMMAND = [
+  'touch "$ADE_HOME/brain.paused"',
+  'b="[s]erve --socket $ADE_HOME/sock/ade.sock"',
+  'pkill -f "$b" || true',
+  `i=0; while pgrep -f "$b" >/dev/null 2>&1 && [ "$i" -lt ${BRAIN_STOP_WAIT_S * 5} ]; do sleep 0.2; i=$((i+1)); done`,
+  'if pgrep -f "$b" >/dev/null 2>&1; then pkill -9 -f "$b" || true; sleep 1; fi',
+  'if pgrep -f "$b" >/dev/null 2>&1; then echo brain_running; fi',
+].join("\n");
+
+/**
+ * Quiets the old computer's ADE so its databases are copied whole
+ * (`PAUSE_BRAIN_COMMAND`), then serves its home folder. Prints `started`.
+ */
+export function pauseAndServeHomeCommand(port: number = MOVE_SERVE_PORT, options: MoveCommandOptions = {}): string {
+  return [PAUSE_BRAIN_COMMAND, serveHomeCommand(port, options)].join("\n");
+}
+
+const moveFitFile = (jobId: string, part: string) => `/tmp/ade-move-fit-${jobId}.${part}`;
+
+/**
+ * Measures what a move copies (`serveHomeCommand`), in the background with
+ * low priority: a home of a million files takes longer than one exec call.
+ * Counted as the new computer will hold it: tar writes a sparse file out in
+ * full, and a hard-linked one once. Of the provider homes only the
+ * conversations it takes count (`MOVE_HISTORY_PY`). Its ADE still runs and
+ * nothing is stopped. Once per move, as the save (`startMoveSaveCommand`). Prints
+ * `started`; `moveFitReadCommand` reads the bytes. The Scouts' part is what tar
+ * itself lists with the serve's own excludes (into /dev/null, so it reads no
+ * file): the two can't disagree.
+ */
+export function moveFitStartCommand(jobId: string, options: MoveCommandOptions = {}): string {
+  const script = `
+import glob, os, re, stat, subprocess
+HOME = "/home/node"
+${MOVE_HISTORY_PY}${options.scouts ? MOVE_SCOUTS_PY : ""}
+SKIP = {os.path.join(HOME, name) for name in ${JSON.stringify(MOVE_LEFT_BEHIND)}}
+
+def measure(root):
+    # Each root is its own archive, and tar links only within one.
+    total, folders, seen = 0, [root], set()
+    while folders:
+        try:
+            entries = os.scandir(folders.pop())
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    facts = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(facts.st_mode):
+                    if entry.path not in SKIP:
+                        total += 4096
+                        folders.append(entry.path)
+                elif stat.S_ISREG(facts.st_mode):
+                    if facts.st_nlink > 1:
+                        if (facts.st_dev, facts.st_ino) in seen:
+                            continue
+                        seen.add((facts.st_dev, facts.st_ino))
+                    total += -(-facts.st_size // 4096) * 4096
+    return total
+
+${options.scouts ? `def measure_listed(exclude, paths):
+    listed = subprocess.run(["tar", "-C", HOME, "--quoting-style=literal", "-cvf", "/dev/null", *WHOLE_PATH] + ["--exclude=" + e for e in exclude] + paths, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    total, seen = 0, set()
+    for name in listed.stdout.splitlines():
+        try:
+            facts = os.lstat(os.path.join(os.fsencode(HOME), name))
+        except OSError:
+            continue
+        if stat.S_ISREG(facts.st_mode):
+            if facts.st_nlink > 1:
+                if (facts.st_dev, facts.st_ino) in seen:
+                    continue
+                seen.add((facts.st_dev, facts.st_ino))
+            total += -(-facts.st_size // 4096) * 4096
+        elif stat.S_ISDIR(facts.st_mode):
+            total += 4096
+    return total
+
+` : ""}total = measure(HOME)
+for data in (".ade", ".daex"):
+    total += measure(os.path.join(HOME, data, "project-data"))
+${options.scouts ? `for left, paths in scout_archives():
+    total += measure_listed(left, paths)
+` : ""}try:
+    for path in {path for _home, paths in newest_conversations() for path in paths}:
+        total += -(-os.lstat(path).st_size // 4096) * 4096
+except Exception:
+    pass
+print(total)
+`;
+  const started = moveFitFile(jobId, "started");
+  const bytes = moveFitFile(jobId, "bytes");
   return [
-    'touch "$ADE_HOME/brain.paused"',
-    'pkill -f "serve --socket $ADE_HOME/sock/ade.sock" || true',
-    "sleep 2",
-    serveHomeCommand(port),
+    `if [ -e ${started} ]; then echo started; else touch ${started}`,
+    `printf %s '${base64Of(script)}' | base64 -d > ${moveFitFile(jobId, "py")}`,
+    `nohup sh -c 'nice -n 10 timeout 600 python3 ${moveFitFile(jobId, "py")} > ${bytes}.tmp || echo failed > ${bytes}.tmp; mv -f ${bytes}.tmp ${bytes}' > /dev/null 2>&1 < /dev/null &`,
+    "echo started",
+    "fi",
   ].join("\n");
 }
+
+/** The measure for a poll: the bytes once it ended (`failed` when it couldn't), nothing while it runs, `not_started` when none was started here. */
+export function moveFitReadCommand(jobId: string): string {
+  return `cat ${moveFitFile(jobId, "bytes")} 2>/dev/null || { [ -e ${moveFitFile(jobId, "started")} ] || echo not_started; }`;
+}
+
+/** On the new computer: the bytes its home disk has free. */
+export const MOVE_ROOM_COMMAND = "df -Pk /home/node | awk 'NR==2 {printf \"%.0f\\n\", $4 * 1024}'";
 
 /** Lets the old computer's ADE start again after a move that stopped. The brackets keep pkill from matching this command's own shell. */
 export const MOVE_UNPAUSE_COMMAND = 'pkill -f "python3 /tmp/ade-move-serve[.]py"; rm -f "$ADE_HOME/brain.paused"';
@@ -429,18 +657,24 @@ export function moveArchiveUrl(signedUrl: string): string {
 
 /* ---- A move: the new computer's side ---- */
 
+/** How long the pull waits for the next byte. The old computer sends while it reads, so a gap is a connection that died without a word. */
+const PULL_STALL_S = 300;
+
 /**
  * Pulls the old machine's home folder into this one, in the background (a big
  * home outlasts one exec call); the exit code lands in a file. The signed URL
  * goes through a file so no shell ever re-quotes it. `--ignore-zeros` reads
  * on past the end of the first archive into the settings and the agent
- * history after it (`serveHomeCommand`).
+ * history after it (`serveHomeCommand`). It counts what it unpacked, written
+ * before the exit code, so whoever reads the code finds the count. It ends by
+ * itself when nothing comes any more. It tries again only at its start, when
+ * the old computer's server may not listen yet: later, tar has half of it.
  */
 export function receiveHomeCommand(url: string): string {
   return [
-    "rm -f /tmp/ade-move.exit /tmp/ade-move.log",
+    `rm -f /tmp/ade-move.exit /tmp/ade-move.log ${MOVE_RECEIVED_FILE}`,
     `printf %s '${base64Of(url)}' | base64 -d > /tmp/ade-move.url`,
-    `nohup sh -c 'curl -fsS --retry 3 "$(cat /tmp/ade-move.url)" | tar --ignore-zeros -xzf - -C /home/node; echo $? > /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
+    `nohup sh -c 'curl -fsS --retry 3 --retry-connrefused --retry-max-time 60 --connect-timeout 30 --speed-limit 1 --speed-time ${PULL_STALL_S} "$(cat /tmp/ade-move.url)" | { tar --ignore-zeros -xzvf - -C /home/node; echo $? > /tmp/ade-move.code; } | wc -l > ${MOVE_RECEIVED_FILE}; mv -f /tmp/ade-move.code /tmp/ade-move.exit; rm -f /tmp/ade-move.url' > /tmp/ade-move.log 2>&1 < /dev/null &`,
     "echo started",
   ].join("\n");
 }
@@ -449,9 +683,18 @@ export function receiveHomeCommand(url: string): string {
  * `receiveHomeCommand` once per move: a second run (a step tried again after
  * its answer was lost) finds the marker and starts nothing, so two pulls never
  * write the same folders. Prints `started` either way.
+ *
+ * With `scouts`, the new computer's brain is held down first, so nothing
+ * unpacks over a database it has open, and its own empty `bots/` goes: a
+ * journal left beside an unpacked database would be played into it. Its brain
+ * starts again with `landScoutsCommand`. Prints `brain_running`, and starts
+ * nothing, when the brain didn't stop.
  */
-export function receiveHomeOnceCommand(url: string): string {
-  return `if [ -e /tmp/ade-move.started ]; then echo started; else touch /tmp/ade-move.started\n${receiveHomeCommand(url)}\nfi`;
+export function receiveHomeOnceCommand(url: string, options: MoveCommandOptions = {}): string {
+  const pull = options.scouts
+    ? `${PAUSE_BRAIN_COMMAND}\nif ! pgrep -f "$b" >/dev/null 2>&1; then touch /tmp/ade-move.started; rm -rf "$ADE_HOME/bots"\n${receiveHomeCommand(url)}\nfi`
+    : `touch /tmp/ade-move.started\n${receiveHomeCommand(url)}`;
+  return `if [ -e /tmp/ade-move.started ]; then echo started; else ${pull}\nfi`;
 }
 
 /** The pull's exit code once it ended; empty while it runs. */
@@ -472,6 +715,35 @@ export function moveCopyStateOf(stdout: string): MoveCopyState {
   if (text === "not_started") return { kind: "not_started" };
   const code = /^\d+$/.test(text) ? Number(text) : null;
   return code == null ? { kind: "running" } : { kind: "exited", code };
+}
+
+/** On the old computer: what the serve sent, once it sent all of it. */
+export const MOVE_SERVED_COMMAND = `cat ${MOVE_SERVED_FILE} 2>/dev/null`;
+/** On the new computer: how many entries it unpacked. */
+export const MOVE_RECEIVED_COMMAND = `cat ${MOVE_RECEIVED_FILE} 2>/dev/null`;
+
+/**
+ * Whether the copy landed whole, from both ends' own counts: null when it
+ * did, `unread` when an end hasn't said yet, `cut` when it stopped partway
+ * or fewer files arrived than were sent, else the files the old computer
+ * couldn't read. tar's 1 is "a file changed while it was read", which leaves
+ * the archive whole; 2 and more left files out.
+ */
+export function moveCopyProblem(servedStdout: string, receivedStdout: string): null | "unread" | "cut" | { unreadable: string[] } {
+  let served: { entries?: unknown; code?: unknown; errors?: unknown };
+  try {
+    served = JSON.parse(servedStdout) as typeof served;
+  } catch {
+    return "unread";
+  }
+  const received = /^\s*(\d+)\s*$/.exec(receivedStdout)?.[1];
+  if (!served || typeof served.entries !== "number" || typeof served.code !== "number" || received == null) return "unread";
+  if (served.code > 1) {
+    const errors = Array.isArray(served.errors) ? served.errors.filter((line): line is string => typeof line === "string") : [];
+    const unreadable = errors.map((line) => line.replace(/^tar: /, "")).filter((line) => line.startsWith("./"));
+    return unreadable.length ? { unreadable } : "cut";
+  }
+  return served.entries === Number(received) ? null : "cut";
 }
 
 /** The pull's last words, for a failure's sentence. */
@@ -495,6 +767,138 @@ export function registerProjectsCommand(raws: readonly string[]): string {
   return [list, ...roots.map((root) => {
     return `mkdir -p '${root}/.ade/secrets' && printf moved > '${root}/.ade/secrets/sync-host-copied'; ade projects add '${root}' >/dev/null 2>&1 || echo "failed ${root}"`;
   })].join("; ");
+}
+
+/** How long a pull that was ended gets to unpack what it has. With the wait for DAEX it stays under one exec call's time. */
+const END_PULL_WAIT_S = 15;
+
+/**
+ * On the new computer once the files are in, before the Scouts are taken
+ * over: marks their database as moved, as `registerProjectsCommand` does for a
+ * project's, and lets the brain start again (`receiveHomeOnceCommand` held it
+ * down). Prints `ready` once DAEX answers, `copying` while a pull still
+ * writes (nothing is started then), else `waiting`: safe to run again.
+ *
+ * `endPull`: nobody asks again after this, so a pull that still hangs is ended
+ * (by its address: the command of the pull's own shell doesn't have it) and
+ * tar unpacks what it got. The brackets keep pkill from this command's shell.
+ */
+export function landScoutsCommand({ waitS = 40, endPull = false }: { waitS?: number; endPull?: boolean } = {}): string {
+  return [
+    'export PATH="$ADE_HOME/bin:$PATH"',
+    ...(endPull ? [
+      `if [ -e /tmp/ade-move.started ] && [ ! -e /tmp/ade-move.exit ]; then pkill -f "curl .*/home[.]tar[.]gz" || true; i=0; while [ ! -e /tmp/ade-move.exit ] && [ "$i" -lt ${END_PULL_WAIT_S} ]; do sleep 1; i=$((i+1)); done; fi`,
+    ] : []),
+    "if [ -e /tmp/ade-move.started ] && [ ! -e /tmp/ade-move.exit ]; then echo copying; else",
+    'for d in .ade .daex; do if [ -d "$ADE_HOME/bots/state/$d" ] && [ -e "$ADE_HOME/brain.paused" ]; then mkdir -p "$ADE_HOME/bots/state/$d/secrets" && printf moved > "$ADE_HOME/bots/state/$d/secrets/sync-host-copied"; fi; done',
+    SCOUTS_ARRIVING_COMMAND,
+    'rm -f "$ADE_HOME/brain.paused"',
+    `t=$(( $(date +%s) + ${waitS} )); s=waiting; while [ "$(date +%s)" -lt "$t" ]; do if ade projects list --json >/dev/null 2>&1; then s=ready; break; fi; sleep 1; done; echo $s`,
+    "fi",
+  ].join("\n");
+}
+
+/** What a computer is asked to take over (`adoptScoutsCommand`). */
+export type ScoutAdoption = {
+  /** The move, which names the run's marker: one run at a time, read again until it ends. */
+  jobId: string;
+  /** The computer whose Scouts this one takes over: every live Scout whose home names it. */
+  fromInstanceId: string;
+  fromMachineKey: string | null;
+  /** The device the old computer signed in as: a home may name only that (`daex scouts create --home this`). */
+  fromDeviceId?: string | null;
+  /** The Scout this computer was launched for, whose claim it keeps from now on; none for a computer that only hosts some. */
+  ownScoutId: string | null;
+  /** This computer's size (`sizeKeyOf`), for the homes that name it from now on. A DAEX from before sizes without a tier reads only the four. */
+  sizeId?: string | null;
+  /** The old computer is gone with what didn't arrive: a Scout whose files aren't whole here comes from its account copy instead of failing. */
+  sourceGone?: boolean;
+  /** The old computer takes back what a move that failed had handed over. */
+  back?: boolean;
+};
+
+const ADOPT_WAIT_S = 40;
+/** One shell word: ids and keys only, whatever a row holds. */
+const plainWord = (value: string): string => value.replace(/[^A-Za-z0-9._:=+/-]/g, "");
+/** The files of one run of `adoptScoutsCommand`, by their common start. */
+const adoptRunFile = (jobId: string, back = false): string => `/tmp/ade-scouts-${shellJobId(jobId)}${back ? "-back" : ""}`;
+
+/**
+ * `ade cloud adopt-scouts` (server only) on the computer that takes the Scouts
+ * over: it checks what arrived, registers their wakes and writes their homes.
+ * In the background, since it may outlast one exec call: this starts it when
+ * none runs, waits up to 40 s for its end and prints `running` until then,
+ * else its answer's line and `exit <code>` (`scoutAdoptionOf`). The next call
+ * starts a new run, which finds done what an earlier one did.
+ */
+export function adoptScoutsCommand(ask: ScoutAdoption): string {
+  const file = adoptRunFile(ask.jobId, ask.back);
+  const run = [
+    `ade cloud adopt-scouts --from ${plainWord(ask.fromInstanceId)}`,
+    ...(ask.fromMachineKey ? [`--from-key ${plainWord(ask.fromMachineKey)}`] : []),
+    ...(ask.fromDeviceId ? [`--from-device ${plainWord(ask.fromDeviceId)}`] : []),
+    ...(ask.sizeId ? [`--size ${plainWord(ask.sizeId)}`] : []),
+    ...(ask.ownScoutId ? [`--own-scout ${plainWord(ask.ownScoutId)}`] : []),
+    ...(ask.sourceGone ? ["--source-gone"] : []),
+    "--json",
+  ].join(" ");
+  return [
+    'export PATH="$ADE_HOME/bin:$PATH"',
+    // DAEX there takes nothing over without the mark, and each run that ends takes it away.
+    `if [ ! -e ${file}.started ]; then rm -f ${file}.exit ${file}.out; touch ${file}.started; ${SCOUTS_ARRIVING_COMMAND}`,
+    `nohup sh -c 't=$(( $(date +%s) + 90 )); until ade projects list --json >/dev/null 2>&1 || [ "$(date +%s)" -ge "$t" ]; do sleep 1; done; ${run} > ${file}.out 2> ${file}.log; echo $? > ${file}.exit' > /dev/null 2>&1 < /dev/null &`,
+    "fi",
+    `i=0; while [ ! -e ${file}.exit ] && [ "$i" -lt ${ADOPT_WAIT_S} ]; do sleep 1; i=$((i+1)); done`,
+    `if [ ! -e ${file}.exit ]; then echo running; else tail -n 1 ${file}.out; code=$(cat ${file}.exit); echo "exit $code"; rm -f ${file}.started; fi`,
+  ].join("\n");
+}
+
+export type ScoutAdoptionAnswer =
+  | { kind: "running" }
+  | { kind: "done"; scouts: string[]; warnings: string[] }
+  /** `retry`: something passing (a server that didn't answer), so ask again; else what arrived isn't whole. */
+  | { kind: "failed"; retry: boolean; error: string | null };
+
+/** Shell: leaves the ask on the new computer (`CLOUD_SCOUTS_TO_TAKE_FILE`), read as the RPC's params are (`readCloudScoutHandoffAsk`). */
+export function leaveScoutsToTakeCommand(ask: ScoutAdoption): string {
+  const left = { from: ask.fromInstanceId, fromKey: ask.fromMachineKey, fromDevice: ask.fromDeviceId, size: ask.sizeId, ownScout: ask.ownScoutId, sourceGone: true };
+  // Renamed into place: a write cut off halfway leaves no ask, never one DAEX there can't read.
+  return `f="$ADE_HOME/cloud/${CLOUD_SCOUTS_TO_TAKE_FILE}"; mkdir -p "$ADE_HOME/cloud"; printf %s '${base64Of(JSON.stringify(left))}' | base64 -d > "$f.tmp" && mv -f "$f.tmp" "$f"`;
+}
+
+/**
+ * Before a move is undone, on its new computer: ends a run of
+ * `adoptScoutsCommand` that is still going and holds the brain down, so no
+ * Scout's home is written after the account was read. A later ask starts a
+ * run of its own. An ask left on its disk (`leaveScoutsToTakeCommand`) goes
+ * too, with the mark without which DAEX there takes none, and so does a home
+ * it wrote that hasn't reached the account (DAEX reads the settings again when
+ * it starts): when it runs again, the old computer is there after all. Prints
+ * `brain_running` when the brain didn't stop, and keeps the settings then.
+ */
+export function stopTakingScoutsCommand(jobId: string): string {
+  return [
+    `pkill -f "cloud adopt[-]scouts --from" || true`,
+    PAUSE_BRAIN_COMMAND,
+    `rm -f ${adoptRunFile(jobId)}.* "$ADE_HOME/cloud/${CLOUD_SCOUTS_TO_TAKE_FILE}" "$ADE_HOME/cloud/${CLOUD_SCOUTS_ARRIVING_FILE}"`,
+    `pgrep -f "$b" >/dev/null 2>&1 || rm -f "$ADE_HOME/${ACCOUNT_SETTINGS_CACHE_FILE}"`,
+  ].join("\n");
+}
+
+/** `adoptScoutsCommand`'s output read. Anything unreadable is still running (the step's time limit ends it). */
+export function scoutAdoptionOf(stdout: string): ScoutAdoptionAnswer {
+  const lines = stdout.trim().split("\n");
+  const code = /^exit (\d+)$/.exec(lines.at(-1)?.trim() ?? "")?.[1];
+  if (code == null) return { kind: "running" };
+  let answer: { ok?: unknown; scouts?: unknown; warnings?: unknown; retry?: unknown; error?: unknown } = {};
+  try {
+    answer = (JSON.parse(lines.at(-2) ?? "") ?? {}) as typeof answer;
+  } catch {
+    // It never got to answer (its DAEX was still starting): asked again.
+  }
+  const texts = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : []);
+  if (code === "0" && answer.ok === true) return { kind: "done", scouts: texts(answer.scouts), warnings: texts(answer.warnings) };
+  return { kind: "failed", retry: answer.retry !== false, error: typeof answer.error === "string" && answer.error.trim() ? answer.error.trim().slice(0, 300) : null };
 }
 
 /**

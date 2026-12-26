@@ -306,9 +306,12 @@ function MediaPreview({
   canOpen: boolean;
   onOpen: () => void;
 }) {
+  // A host without a TIFF/HEIC decoder sends the original bytes, which this
+  // renderer cannot draw: show the file tile instead of a broken picture.
+  const [undrawable, setUndrawable] = useState<string | null>(null);
   const openLabel = view.kind === "video" ? "Play" : view.kind === "model" ? "Open 3D view" : "Open";
   const format = fileName?.includes(".") ? fileName.slice(fileName.lastIndexOf(".") + 1).toUpperCase() : null;
-  if (thumbnail) {
+  if (thumbnail && !(fileName && undrawable === thumbnail)) {
     return (
       <button
         type="button"
@@ -318,7 +321,7 @@ function MediaPreview({
         title={fileName ?? title}
         className="group relative mt-3 inline-flex max-w-full rounded-lg border border-fuchsia-400/12 bg-black/30 p-1 transition-colors hover:border-fuchsia-300/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fuchsia-300/45"
       >
-        <img src={thumbnail} alt={title} loading="lazy" draggable={false} className="max-h-60 max-w-full rounded object-contain" />
+        <img src={thumbnail} alt={title} loading="lazy" draggable={false} onError={() => setUndrawable(thumbnail)} className="max-h-60 max-w-full rounded object-contain" />
         {view.kind !== "image" ? (
           <span className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <span className="flex h-10 w-10 items-center justify-center rounded-full bg-black/75 text-white/90 ring-1 ring-white/15 transition-transform group-hover:scale-105">

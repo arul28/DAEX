@@ -22,6 +22,7 @@ import {
 } from "@phosphor-icons/react";
 import type { LaneSummary, OpenProjectBinding } from "../../../shared/types";
 import type { OpenInTarget } from "../../../shared/editorTargets";
+import { copyTextToClipboard } from "../../lib/launchPromptClipboard";
 import { buildDeeplink } from "../../../shared/deeplinks";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { buildWebClientUrl } from "../../../shared/webClientUrl";
@@ -30,7 +31,7 @@ import { linkOwnershipFor } from "../../lib/linkOwnership";
 import { revealLabel } from "../../lib/platform";
 import { revealLaneWorktree } from "../../lib/revealLaneWorktree";
 import { Z_LAYERS } from "../ui/zLayers";
-import { COLORS, SANS_FONT, fgTint } from "./laneDesignTokens";
+import { COLORS, SANS_FONT } from "./laneDesignTokens";
 import { Banner } from "../ui/notice";
 import { colorsInUse } from "./laneColorPalette";
 import { LaneColorPicker } from "./LaneColorPicker";
@@ -61,13 +62,8 @@ export function LaneMenuGlyph({ icon: Icon }: { icon: Icon }) {
 /**
  * The lane menu's items, as data.
  *
- * There are two surfaces that must offer the *same* lane actions: the lane
- * divider's own right-click menu, and the "Lane ▸" submenu a singleton lane's
- * session menu carries (that row is its lane's only visible surface). They used
- * to stay in sync because the session menu simply re-opened the real lane menu
- * portal; now that it renders the items inline instead, this module is what
- * keeps the two from drifting — both render exactly these groups, so an action
- * added here shows up on both without anyone remembering to.
+ * Both the lane divider and the session's "Lane ▸" submenu render these
+ * groups so that new actions appear in both places.
  */
 
 export type LaneMenuAction = {
@@ -109,6 +105,11 @@ export type LaneMenuGroup = {
   icon?: Icon;
 };
 
+/** Sharing and Cloud actions can arrive after the first viewport clamp. */
+export function laneMenuLayoutKey(groups: LaneMenuGroup[]): string {
+  return groups.map((group) => `${group.key}:${group.entries.length}`).join(",");
+}
+
 export type LaneMenuArgs = {
   laneId: string;
   lane: LaneSummary | null;
@@ -133,11 +134,12 @@ export type LaneMenuArgs = {
   openIn?: OpenInTarget;
   /** Pin appearance/manage writes to a foreign runtime. */
   runtimePin?: OpenProjectBinding | null;
-  /**
-   * Split/tab actions navigate the local Lanes tab. A foreign lane is not in
-   * that tab, so the session card's Lane submenu omits them.
-   */
+  /** Split/tab actions apply to a tab selection, not individual sessions or foreign lanes. */
   omitTabActions?: boolean;
+  /** A session menu already names the session's own Pin, Open in web and Copy. */
+  sessionMenu?: boolean;
+  /** Only cached information and account actions are safe without a live checkout. */
+  unavailable?: boolean;
   /** Lane sharing entries (`useLaneShareMenu`), already addressed to the lane's machine. */
   share?: LaneMenuShareArgs | null;
   /** The lane's DAEX Cloud computer (`useCloudLaneMenu`). While it rests, the menu holds only what works without it. */
@@ -147,7 +149,7 @@ export type LaneMenuArgs = {
 };
 
 /** What a lane offers while its DAEX Cloud computer is asleep or deleted. */
-export function restingCloudLaneEntries(cloud: CloudLaneMenu, args: {
+function restingCloudLaneEntries(cloud: CloudLaneMenu, args: {
   onManage: () => void;
   onOpenInLanes?: () => void;
 }): LaneMenuAction[] {
@@ -155,7 +157,6 @@ export function restingCloudLaneEntries(cloud: CloudLaneMenu, args: {
     ...(cloud.wake ? [cloud.wake] : []),
     ...(cloud.canManage ? [{ kind: "action", key: "manage", label: "Manage lane", icon: Gear, onSelect: args.onManage } as const] : []),
     ...(args.onOpenInLanes ? [{ kind: "action", key: "open-in-lanes", label: "Open in Lanes", icon: GitBranch, onSelect: args.onOpenInLanes } as const] : []),
-    ...cloud.life,
   ];
 }
 
@@ -207,6 +208,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     openIn,
     runtimePin = null,
     omitTabActions = false,
+    sessionMenu = false,
     cloud = null,
     onOpenInLanes,
   } = args;
@@ -223,25 +225,30 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
   const groups: LaneMenuGroup[] = [];
   // Its DAEX Cloud computer rests: its own block, then the web and copy rows,
   // read from what this window has. Nothing here asks (and so wakes) the computer.
-  const resting = Boolean(cloud?.rest);
-  const awakePin = resting ? null : runtimePin;
+  const readOnly = Boolean(cloud?.rest || args.unavailable);
+  const awakePin = readOnly ? null : runtimePin;
+  // Sleeping machines have their own account actions. Keep an offline
+  // checkout's main commands recognizable without enabling a live write.
+  const offline = args.unavailable && !cloud?.rest && lane && !lane.archivedAt && lane.worktreeAvailable !== false
+    ? { short: "Offline", detail: "Reconnect this computer to use this action." }
+    : undefined;
+  const showCommands = !readOnly || Boolean(offline);
   if (cloud?.rest) {
-    groups.push({
-      key: "cloud-rest",
-      entries: restingCloudLaneEntries(cloud, {
-        onManage: () => { onClose(); onManage(laneId); },
-        ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
-      }),
+    const entries = restingCloudLaneEntries(cloud, {
+      onManage: () => { onClose(); onManage(laneId); },
+      ...(onOpenInLanes ? { onOpenInLanes: () => { onClose(); onOpenInLanes(); } } : {}),
     });
+    if (entries.length) groups.push({ key: "cloud-rest", entries });
   }
 
   // ── Top group: the two things you do TO the lane, unlabelled because they
   //    are the first rows under the cursor and need no signpost.
-  const top: LaneMenuEntry[] = [];
-  if (lane && onStartChatInLane) {
+  const top: LaneMenuAction[] = [];
+  if (showCommands && lane && onStartChatInLane) {
     top.push({
       kind: "action",
       key: "start-chat",
+      disabledReason: offline,
       label: "Start chat in lane",
       icon: ChatCircle,
       dataTour: "lanes.startChatInLane",
@@ -250,29 +257,40 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
   }
   const pinId = workPinLaneId ?? laneId;
   const isWorkPinned = Boolean(workPinnedLaneIds?.includes(pinId));
-  if (lane && onToggleWorkPin) {
+  if (lane && onToggleWorkPin && !readOnly) {
     top.push({
       kind: "action",
       key: "work-pin",
-      label: isWorkPinned ? "Unpin" : "Pin",
+      label: `${isWorkPinned ? "Unpin" : "Pin"}${sessionMenu ? " lane" : ""}`,
       icon: isWorkPinned ? PushPinSlash : PushPin,
       onSelect: () => { onClose(); onToggleWorkPin(pinId); },
     });
   }
-  if (top.length && !resting) groups.push({ key: "lane", entries: top });
+  if (top.length) groups.push({ key: "lane", entries: top });
 
   // ── Go to: surfaces outside this menu that show the same lane.
   const goTo: LaneMenuEntry[] = [];
-  if (lane && onOpenHistory && !resting) {
+  if (showCommands && lane && onOpenInLanes && !sessionMenu) {
+    goTo.push({
+      kind: "action",
+      key: "open-in-lanes",
+      disabledReason: offline,
+      label: "Open in Lanes",
+      icon: GitBranch,
+      onSelect: () => { onClose(); onOpenInLanes(); },
+    });
+  }
+  if (showCommands && lane && onOpenHistory) {
     goTo.push({
       kind: "action",
       key: "commit-history",
+      disabledReason: offline,
       label: "Commit history",
       icon: GitCommit,
       onSelect: () => { onClose(); onOpenHistory(laneId); },
     });
   }
-  if (lane?.worktreePath && !isRemoteProject && !resting) {
+  if (lane?.worktreePath && !isRemoteProject && !readOnly) {
     goTo.push({
       kind: "action",
       key: "reveal",
@@ -289,7 +307,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     goTo.push({
       kind: "action",
       key: "open-web",
-      label: "Open in web",
+      label: sessionMenu ? "Open lane in web" : "Open in web",
       icon: Globe,
       onSelect: () => {
         onClose();
@@ -302,7 +320,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
   }
   if (goTo.length) groups.push({ key: "go-to", entries: goTo });
 
-  // ── Copy: four near-identical "put a string on the clipboard" rows. They are
+  // ── Copy: near-identical "put a string on the clipboard" rows. They are
   //    the single biggest block in the flat menu and the one nobody reads, so
   //    they collapse behind one row.
   const copy: LaneMenuEntry[] = [];
@@ -310,7 +328,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     copy.push({
       kind: "action",
       key: "copy-lane-link",
-      label: `Copy ${BRAND.NAME} lane link`,
+      label: `${BRAND.NAME} lane link`,
       icon: Link,
       onSelect: () => {
         onClose();
@@ -342,12 +360,26 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
         })();
       },
     });
-    if (branch && !resting) {
+    if (branch) {
+      copy.push({
+        kind: "action",
+        key: "copy-branch-name",
+        label: "Branch name",
+        icon: GitBranch,
+        onSelect: () => {
+          onClose();
+          void copyTextToClipboard(branch).then((copied) => {
+            if (!copied) showToast({ title: "Could not copy the branch name", tone: "error" });
+          });
+        },
+      });
+    }
+    if (branch && !readOnly) {
       copy.push({
         kind: "action",
         key: "copy-branch-link",
-        label: "Copy branch link (any machine)",
-        icon: GitBranch,
+        label: "Branch link (any machine)",
+        icon: Link,
         onSelect: () => {
           onClose();
           void fetchRepoForCopy(runtimePin).then((repo) => {
@@ -372,7 +404,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       copy.push({
         kind: "action",
         key: "copy-linear-link",
-        label: "Copy Linear issue link",
+        label: "Linear issue link",
         icon: Link,
         onSelect: () => {
           onClose();
@@ -387,7 +419,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     copy.push({
       kind: "action",
       key: "copy-path",
-      label: isRemoteProject ? "Copy remote path" : "Copy path",
+      label: isRemoteProject ? "Remote path" : "Path",
       icon: Path,
       ...(isRemoteProject ? { dataTour: "lanes.manageLane" } : {}),
       onSelect: () => {
@@ -396,8 +428,45 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       },
     });
   }
-  if (copy.length) groups.push({ key: "copy", label: "Copy", entries: copy, submenu: true, icon: Copy });
-  if (resting) return groups;
+  if (copy.length) groups.push({ key: "copy", label: sessionMenu ? "Copy lane details" : "Copy", entries: copy, submenu: true, icon: Copy });
+  const manageLane: LaneMenuAction | null = lane && !isPrimary ? {
+    kind: "action",
+    key: "manage",
+    label: "Manage lane",
+    icon: Gear,
+    disabledReason: offline,
+    // Manage stays on the surface that opened it.
+    onSelect: () => { onClose(); onManage(laneId); },
+  } : null;
+  if (readOnly) {
+    if (offline && manageLane) groups.push({ key: "manage", entries: [manageLane] });
+    if (cloud?.life.length) groups.push({ key: "cloud-life", entries: cloud.life });
+    return groups;
+  }
+
+  // ── Share: only where the caller passes the lane's share entries.
+  const share = args.share;
+  if (share && lane) {
+    const shareEntries: LaneMenuEntry[] = [
+      {
+        kind: "action",
+        key: "share-lane",
+        label: "Share lane…",
+        icon: ShareNetwork,
+        onSelect: () => { onClose(); share.onShare(); },
+      },
+    ];
+    if (share.liveCount > 0) {
+      shareEntries.push(
+        { kind: "action", key: "manage-sharing", label: "Manage sharing…", icon: UsersThree, onSelect: () => { onClose(); share.onManage(); } },
+        { kind: "action", key: "stop-sharing", label: "Stop sharing with all", icon: X, onSelect: () => { onClose(); share.onStopAll(); } },
+      );
+    }
+    groups.push({
+      key: "share", label: "Share", icon: ShareNetwork, submenu: true,
+      joinPrevious: copy.length > 0, entries: shareEntries,
+    });
+  }
 
   if (lane && openIn) {
     groups.push({
@@ -413,7 +482,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       label: "Color",
       icon: Palette,
       submenu: true,
-      joinPrevious: groups.length > 0 && (groups[groups.length - 1]!.key === "copy" || groups[groups.length - 1]!.key === "open-in"),
+      joinPrevious: copy.length > 0 || Boolean(openIn),
       entries: [{
         kind: "custom",
         key: "swatches",
@@ -504,18 +573,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
       },
     });
   }
-  if (lane && !isPrimary) {
-    manage.push({
-      kind: "action",
-      key: "manage",
-      label: "Manage lane",
-      icon: Gear,
-      // Do not call selectLane here. On Work, that action navigates to the
-      // Lanes tab (split-open). Manage must stay on the surface that opened it.
-      onSelect: () => { onClose(); onManage(laneId); },
-    });
-    if (cloud) manage.push(...cloud.life);
-  }
+  if (manageLane) manage.push(manageLane);
   if (deletableVisibleIds.length > 1) {
     manage.push({
       kind: "action",
@@ -530,27 +588,7 @@ export function buildLaneMenuGroups(args: LaneMenuArgs): LaneMenuGroup[] {
     groups.push({ key: "manage", joinPrevious: groups[groups.length - 1]?.key === "tabs" && !groups[groups.length - 1]?.label, entries: manage });
   }
 
-  // ── Share: only where the caller passes the lane's share entries.
-  const share = args.share;
-  if (share && lane) {
-    const shareEntries: LaneMenuEntry[] = [
-      {
-        kind: "action",
-        key: "share-lane",
-        label: "Share lane…",
-        icon: ShareNetwork,
-        onSelect: () => { onClose(); share.onShare(); },
-      },
-    ];
-    if (share.liveCount > 0) {
-      shareEntries.push(
-        { kind: "action", key: "manage-sharing", label: "Manage sharing…", icon: UsersThree, onSelect: () => { onClose(); share.onManage(); } },
-        { kind: "action", key: "stop-sharing", label: "Stop sharing with all", icon: X, onSelect: () => { onClose(); share.onStopAll(); } },
-      );
-    }
-    groups.push({ key: "share", entries: shareEntries });
-  }
-
+  if (lane && !isPrimary && cloud?.life.length) groups.push({ key: "cloud-life", entries: cloud.life });
   return groups;
 }
 
@@ -624,7 +662,7 @@ export function ColorSwatchRow({
     const map = new Map<string, string>();
     for (const lane of lanesArray) {
       if (lane.archivedAt || lane.id === ctxLane.id || !lane.color) continue;
-      map.set(lane.color.toLowerCase(), lane.name);
+      map.set(lane.color.toLowerCase(), laneDisplayName(lane));
     }
     return map;
   }, [lanesArray, ctxLane.id]);

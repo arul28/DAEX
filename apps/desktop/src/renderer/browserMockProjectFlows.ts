@@ -12,7 +12,9 @@
  *    computer, a folder kept only on another computer, and made-up folders for
  *    first-run setup to find. `=none`: the same folders, and no project in
  *    the account. `=here`: only the projects in recents that have an address
- *    (Settings › Your projects and Disk space).
+ *    (Settings › Your projects and Disk space). With `&mockOfflineMacs=1`,
+ *    "icon-library" is only on two Macs that are turned off. It was named
+ *    "old-icons" before.
  *  - `?mockT3Import=1`: T3 Code is on this computer, so first-run setup offers
  *    to import from it.
  *  - `?mockNoProjects=1`: no project is open, nothing is in recents (read in
@@ -21,8 +23,12 @@
  *  - `?mockPublishDialog=1`: Publish to GitHub opens for the open project.
  *  - `?mockPublishApproval=1`: GitHub refuses every publish until the person
  *    approves the permission there.
+ *  - `?mockOpenLink=<ade:// link>`: the app opens this link a few seconds after
+ *    the load, as a link in a chat does.
  *  - `?mockWeb=1`: the app as DAEX Web lays it out.
  */
+import type { AccountProjectPublishAnswer } from "../shared/accountProjectPublish";
+import type { PublishProjectInput } from "../shared/types";
 import {
   PROJECT_PUBLISH_METADATA_KEY,
   type PublishToGithubRequestCard,
@@ -57,10 +63,52 @@ function accountProject(id: string, over: Record<string, unknown>) {
   };
 }
 
+/** With `?mockOfflineMacs`, the copies of a project on two Macs that are turned off. */
+function offlineCopies(id: string, name: string): unknown[] {
+  if (!params.has("mockOfflineMacs")) return [];
+  return ["mk_off_studio", "mk_off_mbp"].map((machineKey, index) => ({
+    projectId: `ap_${id.padEnd(32, "0")}`,
+    machineKey,
+    checkoutId: `${machineKey}-${name}`,
+    rootPath: `/Users/admin/Projects/${name}`,
+    isMain: index === 0,
+    lastSeenAt: Date.now() - 6 * 3_600_000,
+  }));
+}
+
+/**
+ * A saved chat of "icon-library", whose computer is gone (with `?mockCloud=`):
+ * `mockOpenLink=ade://session/saved-icons-1?repo=octo/icon-library` opens it.
+ */
+function mockSavedChatWithoutCopy(ade: any): void {
+  const saved = ade.cloud?.savedChats;
+  if (!saved) return;
+  const at = Date.now() - 24 * 3_600_000;
+  const row = {
+    chatId: "saved-icons-1", machineKey: "mk-gone-icons", title: "Round the arrow icons", laneId: "lane-icons", laneName: "arrow-icons",
+    status: "ended", toolType: "claude-chat", provider: "claude", model: "claude-opus-5-5", projectKey: "github.com/octo/icon-library",
+    projectId: "icon-library", projectRoot: "/home/ade/work/icon-library", lastActivityAt: new Date(at).toISOString(), settledAt: null,
+    instanceId: "inst-icons", lastSeq: 1, updatedAt: at, computer: { state: "deleted", deletedAt: at, reason: "idle" },
+  };
+  const line = (minutes: number, event: Record<string, unknown>) =>
+    JSON.stringify({ sessionId: row.chatId, timestamp: new Date(at + minutes * 60_000).toISOString(), event });
+  const text = `${line(0, { type: "user_message", text: "Round the corners of the arrow icons." })}\n${line(2, { type: "text", text: "Done. All 12 arrow icons have 2 px corners now." })}\n`;
+  ade.cloud.savedChats = {
+    ...saved,
+    list: async (args: { projectKey?: string | null; machineKey?: string | null }) => {
+      const listed = await saved.list(args);
+      const wanted = (!args.projectKey || args.projectKey === row.projectKey) && (!args.machineKey || args.machineKey === row.machineKey);
+      return wanted ? { ...listed, chats: [row, ...listed.chats] } : listed;
+    },
+    read: async (args: { machineKey: string; chatId: string }) =>
+      args.chatId === row.chatId ? { chat: row, parts: [{ seq: 1, text }], hasMore: false, nextBefore: null } : await saved.read(args),
+  };
+}
+
 function mockAccountProjects(ade: any, recents: any[]): void {
   const projects = [
     accountProject("a1", { storageKind: "daex", owner: "p", name: "recipe-box", displayName: "Recipe Box", host: "git.ade-app.dev", addedAt: Date.now() - 2 * 3_600_000 }),
-    accountProject("a2", { storageKind: "github", owner: "octo", name: "icon-library", addedAt: Date.now() - 6 * 3_600_000 }),
+    accountProject("a2", { storageKind: "github", owner: "octo", name: "icon-library", addedAt: Date.now() - 6 * 3_600_000, copies: offlineCopies("a2", "icon-library"), repoId: 4242, aliases: ["repo:github.com/octo/icon-library", "repo:github.com/octo/old-icons"] }),
   ];
   const accountEmpty = params.get("mockAccountProjects") === "none";
   ade.project.accountList = async () => ({ state: "ready", projects: accountEmpty ? [] : projects });
@@ -217,7 +265,10 @@ export function applyBrowserMockProjectFlows(
     };
   }
   if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);
-  else if (params.has("mockAccountProjects")) mockAccountProjects(ade, deps.recents);
+  else if (params.has("mockAccountProjects")) {
+    mockAccountProjects(ade, deps.recents);
+    mockSavedChatWithoutCopy(ade);
+  }
   if (params.has("mockT3Import")) {
     ade.app.t3Import = async (request: { action: string }) => {
       if (request.action === "detect") return { kind: "detected", found: true };
@@ -226,14 +277,35 @@ export function applyBrowserMockProjectFlows(
   }
   if (copyCase) mockProjectCopy(ade, deps.recents, deps.openProject);
   if (params.has("mockPublishCard")) mockPublishCard(deps);
-  if (params.has("mockPublishApproval")) {
-    ade.github.publishCurrentProject = async () => {
-      throw Object.assign(new Error("DAEX for GitHub needs repository creation permission on your account."), {
-        code: "github_app_repo_create_needs_approval",
-        manageUrl: "https://github.com/settings/installations/1234",
-        githubNewUrl: "https://github.com/new?name=acme-web",
-      });
+  // A project on DAEX Cloud: the account publishes it (`project.accountPublish`).
+  ade.project.accountPublish = async (projectId: string, input: PublishProjectInput): Promise<AccountProjectPublishAnswer> => {
+    const list = await ade.project.accountList();
+    const project = list.projects.find((entry: { id: string }) => entry.id === projectId);
+    const owner = input.owner ?? "octo";
+    const fullName = `${owner}/${input.name}`;
+    return {
+      ok: true,
+      result: { state: "pushed", owner, name: input.name, fullName, htmlUrl: `https://github.com/${fullName}`, isPrivate: input.isPrivate },
+      project: { ...project, storageKind: "github", host: "github.com", owner, name: input.name, repoKey: `repo:github.com/${fullName}` },
     };
+  };
+  if (params.has("mockPublishApproval")) {
+    const refusal = {
+      code: "github_app_repo_create_needs_approval",
+      manageUrl: "https://github.com/settings/installations/1234",
+      githubNewUrl: "https://github.com/new?name=acme-web",
+    };
+    const message = "DAEX for GitHub needs repository creation permission on your account.";
+    ade.github.publishCurrentProject = async () => {
+      throw Object.assign(new Error(message), refusal);
+    };
+    ade.project.accountPublish = async (): Promise<AccountProjectPublishAnswer> => ({ ok: false, message, project: null, ...refusal });
+  }
+  const openLink = params.get("mockOpenLink");
+  if (openLink) {
+    window.setTimeout(() => {
+      void import("./lib/openExternal").then(({ openAdeDeeplink }) => openAdeDeeplink(openLink));
+    }, 3_000);
   }
   if (params.has("mockPublishDialog")) {
     window.setTimeout(() => {

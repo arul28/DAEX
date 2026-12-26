@@ -31,6 +31,9 @@ struct FilesTabRoute: Codable, Equatable {
 struct FilesRemoteLane: Codable, Equatable {
   var lane: LaneSummary
   var machineName: String?
+  /// The copy of the project it is in (`FilesWorkspace.checkoutProjectId`).
+  var checkoutProjectId: String?
+  var copyFolder: String?
 
   var machineKey: String? { workParseRemoteLaneId(lane.id)?.machineKey }
 
@@ -43,7 +46,9 @@ struct FilesRemoteLane: Codable, Equatable {
       branchRef: lane.branchRef,
       rootPath: lane.worktreePath,
       isReadOnlyByDefault: false,
-      machineName: machineName
+      machineName: machineName,
+      checkoutProjectId: checkoutProjectId,
+      copyFolder: copyFolder
     )
   }
 
@@ -97,6 +102,27 @@ final class FilesBrowserModel: ObservableObject {
         return answers[key] == nil && !listed.contains(key)
       }
       remoteLanes = next
+    }
+
+    /// The new ids of `ids`, workspaces of the lists in `previous`, that these
+    /// lists have under another id: the same lane of the same copy.
+    func newIds(of ids: Set<String>, in previous: Shown) -> [String: String] {
+      var moved: [String: String] = [:]
+      for id in ids where isWorkRemoteLaneId(id) {
+        let checkout = previous.remoteLanes.first { $0.lane.id == id }?.checkoutProjectId
+        guard let now = filesWorkspace(ofLane: id, checkoutProjectId: checkout, in: workspaces), now.id != id else { continue }
+        moved[id] = now.id
+      }
+      return moved
+    }
+
+    mutating func follow(_ moved: [String: String]) {
+      guard !moved.isEmpty else { return }
+      if let selected = selectedWorkspaceId { selectedWorkspaceId = moved[selected] ?? selected }
+      navigationPath = navigationPath.map { route in
+        guard case .editor(let workspaceId, let path, let line) = route, let now = moved[workspaceId] else { return route }
+        return .editor(workspaceId: now, relativePath: path, focusLine: line)
+      }
     }
   }
 
@@ -192,6 +218,33 @@ final class FilesBrowserModel: ObservableObject {
     return ids
   }
 
+  /// The lists as the machines tell them now. A workspace in use that has a new
+  /// id (`moved`) keeps its tree, its open files and their place.
+  func show(_ next: Shown, moved: [String: String]) {
+    guard !moved.isEmpty else {
+      if shown != next { shown = next }
+      return
+    }
+    isRestoring = true
+    defer { isRestoring = false }
+    var places = waitingPlaces.filter { moved[$0.workspaceId] == nil }
+    func keepPlace(of path: String, in workspaceId: String, slot: FilesEditorSlot) {
+      guard let now = moved[workspaceId] else { return }
+      let place = place(of: path, in: workspaceId, slot: slot)
+      places.append(WaitingPlace(slot: slot, workspaceId: now, path: path, showsChanges: place.showsChanges, line: place.line))
+    }
+    if case .editor(let workspaceId, let path, _)? = shown.navigationPath.last {
+      keepPlace(of: path, in: workspaceId, slot: .main)
+    }
+    if let side = window.side {
+      keepPlace(of: side.path, in: side.workspaceId, slot: .side)
+      if let now = moved[side.workspaceId] { window.side = DuoFilesEditorRef(workspaceId: now, path: side.path) }
+    }
+    for (old, now) in moved { tree.move(old, to: now) }
+    waitingPlaces = places
+    shown = next
+  }
+
   /// Another project is open: the browser as it was left there, never the
   /// files of the project before. False when it is the same project under a
   /// new id.
@@ -243,7 +296,7 @@ final class FilesBrowserModel: ObservableObject {
       window.side = kept.side
     } else {
       next.selectedWorkspaceId = next.selectedWorkspaceId
-        ?? preferredLaneId.flatMap { laneId in next.workspaces.first { $0.laneId == laneId }?.id }
+        ?? preferredLaneId.flatMap { filesWorkspace(ofLane: $0, in: next.workspaces)?.id }
         ?? next.workspaces.first?.id
     }
     // The workspace drawn, which is the first one while the selected one is
@@ -273,18 +326,33 @@ final class FilesBrowserModel: ObservableObject {
   }
 
   /// A workspace of another computer names it. Once the project is open on that
-  /// computer, its workspaces go by their own ids.
+  /// computer, its workspaces go by their own ids; those of its other checkouts
+  /// keep naming it.
   private func ownIds(_ route: FilesTabRoute, among local: [FilesWorkspace]) -> FilesTabRoute {
-    guard sync.activeProjectId != nil, let computer = sync.focusedMachineKey else { return route }
-    func own(_ workspaceId: String) -> String {
-      guard let remote = workParseRemoteLaneId(workspaceId), remote.machineKey == computer else { return workspaceId }
-      return local.first { $0.laneId == remote.laneId }?.id ?? remote.laneId
-    }
+    func own(_ workspaceId: String) -> String { ownId(workspaceId, among: local) ?? workspaceId }
     var next = route
     next.workspaceId = route.workspaceId.map(own)
     if let side = route.side { next.side?.workspaceId = own(side.workspaceId) }
-    next.remoteLanes = route.remoteLanes?.filter { $0.machineKey != computer }
+    next.remoteLanes = route.remoteLanes?.filter { sync.ownLaneId($0.lane.id) == nil }
     return next
+  }
+
+  /// The open project's own workspace id of one that names its computer.
+  private func ownId(_ workspaceId: String, among local: [FilesWorkspace]) -> String? {
+    guard let laneId = sync.ownLaneId(workspaceId) else { return nil }
+    return local.first { $0.laneId == laneId }?.id ?? laneId
+  }
+
+  /// The computer has told which copies it has (`SyncService.ownLaneId`): what
+  /// is open here goes by its own id from now on.
+  func takeOwnIds() {
+    var next = shown
+    var moved: [String: String] = [:]
+    for id in workspacesInUse { moved[id] = ownId(id, among: next.localWorkspaces) }
+    next.remoteLanes.removeAll { sync.ownLaneId($0.lane.id) != nil }
+    next.merge()
+    next.follow(moved)
+    show(next, moved: moved)
   }
 
   private func restore(_ route: FilesTabRoute, in workspaceId: String, to next: inout Shown) {

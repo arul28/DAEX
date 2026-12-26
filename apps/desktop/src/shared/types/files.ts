@@ -145,6 +145,12 @@ export type FileContent = {
    * does not hold the whole file.
    */
   modifiedAtMs?: number;
+  /**
+   * Answers `compressPngForInline`. Set: `content` is a JPEG copy of this PNG,
+   * at its pixel size, and `size` is still the file's own. Null: a copy would
+   * not help, so `content` is the file.
+   */
+  jpegCopyOf?: { mimeType: string; width: number; height: number } | null;
 };
 
 export type FilesReadFileRangeArgs = {
@@ -215,6 +221,12 @@ export type FilesReadFileArgs = {
    * (`MAX_INLINE_PICTURE_BYTES`); a lane-sharing guest's read keeps 1 MB.
    */
   maxImageBytes?: number;
+  /**
+   * Send a PNG of 200 KB to 16 MB as a JPEG copy at its own pixel size when
+   * that is clearly smaller, or the only way under `maxImageBytes`. Off for a
+   * lane-sharing guest's read.
+   */
+  compressPngForInline?: boolean;
 };
 
 export type FilesOpenExternalPathArgs = {
@@ -232,6 +244,13 @@ export type FilesOpenExternalPathResult = {
 export type FilesBeginLocalSaveArgs = {
   defaultFileName: string;
   title?: string;
+  /**
+   * Copy the file instead of saving it: no dialog opens, the bytes go to a
+   * private temporary file, and finishing puts that file on this computer's
+   * clipboard. Finishing rejects when it could not, or when a newer copy
+   * already did.
+   */
+  clipboard?: boolean;
 };
 
 export type FilesBeginLocalSaveResult =
@@ -246,6 +265,8 @@ export type FilesWriteLocalSaveChunkArgs = {
 
 export type FilesFinishLocalSaveArgs = {
   saveId: string;
+  /** A copy can start before its name is known. Ignored for a native Save As. */
+  clipboardFileName?: string;
 };
 
 export type FilesFinishLocalSaveResult = {

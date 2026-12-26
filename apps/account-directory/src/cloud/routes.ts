@@ -1,5 +1,6 @@
-import { tightenedBar, unverifiedLimit } from "./unverifiedBackstop";
-import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
+import { BRAND } from "../../../desktop/src/shared/brand";
+import { tightUnverifiedCreates, unverifiedLimit } from "./unverifiedBackstop";
+import { adsOnHere, countStoredFirstProof, firstMessageRoom, freeSmallWayOut, messageTurnIds, newComputerFullRateMilli, nextProofDayAt, noRoomOf, noteActivityReport, noteOutsideAgentWork, proofDayFull, readWakePrice, syncComputerPrice, wakeRateMilli, type ProofAnswer } from "./adPrice";
 import { firstMessageRate, proofIds, proveWakeMessage } from "./adProof";
 import { authenticate } from "../callerToken";
 import { accountTokenStaleResponse, refuseSignedOutMachine } from "../machineGrants";
@@ -23,16 +24,18 @@ import { routeSurveyRewards } from "./surveyRewards";
 import { adsCountryHas, routeSponsored, type GravityEnv } from "./gravity";
 import { freeModelsAccountState, routeFreeModels } from "./freeModels";
 import { endSignInFreeAt, reportNamesWork } from "./signInWait";
+import { noteTimerWake, noteUsed, usedStatement } from "./timerIdle";
 import { freeRuleCharges, noteComputerNetwork, rateMilliFor, smallUsesNoHours, smallUsesNoHoursToday } from "./sponsoredSmall";
 import { pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { matchTrustedWebClientOrigin, trustedHttpsOrigin } from "../trustedOrigin";
-import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, scheduleAfterDeleteRetry, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
+import { cancelServerLaunch, freeModelGateOf, handleLaunchJoin, isLaunchJoinRequest, launchAutoSizeCheck, rememberLaunchSetupDisk, routeLaunches, startServerLaunch, SWITCH_FREE_MODEL, type LaunchRouteDeps } from "./launches";
 import { noteLaunchComputerUse } from "./launchComputerUse";
 import { createAnswerOf, createInProgress, type CreateComputerExtras, type CreateComputerOutcome, type ReplayOutcome } from "./createOutcome";
-import { handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
+import { botMoveRefusal, handleMoveStart, routeMoves, type MoveRouteDeps } from "./moves";
 import { handleFreeStart, routeFrees } from "./frees";
-import { computersInJobs } from "./jobs";
+import { COMPUTER_ALREADY_DELETING_MESSAGE, COMPUTER_IN_MOVE_MESSAGE, COMPUTER_RESIZING_MESSAGE, NOT_HELD_SQL, claimComputerDelete, computerJobBusy, computersInJobs, deleteClaimCutoff, jobStartRefusal, notDeletingSql, notInJobSql, notMovingSql, notUpdatingSql, serverJobHolds, unclaimComputerDelete } from "./jobs";
+import { moveFitRefusal } from "./moveFit";
 import { signInComputer } from "./computerSignIn";
 import { handleCopyStart, routeCopies, type CopyRouteDeps } from "./copies";
 import { enqueueRepoSnapshotForComputer, markSnapshotMissing, routeRepoSnapshots } from "./repoSnapshots";
@@ -41,14 +44,29 @@ import { routeAccountSignIns } from "./accountSignIns";
 import { routeAccountSecrets } from "./accountSecrets";
 import { routeBotCopy, routeBotShelf, routeCtoCopy } from "./ctoCopy";
 import { BOT_HAS_COMPUTER_MESSAGE, LIVE_BOT_COMPUTER_SQL, botFactsApplied, botFactsOf, botFactsStatement, botLinkLaunched, liveBotComputer, liveBotComputerBinds, type CloudBotFacts } from "./botComputers";
-import { LIVE_RUNNER_COMPUTER_SQL, RUNNER_HAS_COMPUTER_MESSAGE, liveRunnerComputerBinds, runnerMetadataOf, type CloudRunnerFacts } from "./runnerComputers";
+import { tryOwedDelete } from "./owedDeletes";
+import {
+  LAUNCH_RUNNER_CHAT_SQL,
+  LIVE_RUNNER_OF_LAUNCH_SQL,
+  RUNNER_HAS_COMPUTER_MESSAGE,
+  chatsOnLiveComputers,
+  handleRunnerChatMove,
+  liveRunnerOfLaunchBinds,
+  markBorrowedComputerOwed,
+  releaseBorrowedComputersForDeletedComputer,
+  releaseBorrowedComputersForLane,
+  runnerMetadataOf,
+  type CloudRunnerFacts,
+} from "./runnerComputers";
 import { handleDeletedAccountsList, isDeletedAccountsListRequest } from "../accountErasure";
+import { ACCOUNT_DELETED_MESSAGE, deletionRecorded } from "./deletedAccount";
 import { claimEventWakeSlot, handleInternalEventWake, isInternalEventWakeRequest, routeEventWakeSubscription, settleWake, webhookListenerWantsHook, type EventWakeOutcome, type RestingComputerWake } from "./eventWakes";
 import { routePrWakeSubscription } from "./prWakes";
 import { routeJiraIssue, routeJiraSearch, routeLinearQuery } from "./integrations";
 import { routeCloudAlwaysAllow } from "./alwaysAllow";
 import { carryLaunchMessagesForComputer, routeChatMessages, routeComputerMessages, type ChatWake } from "./chatMessages";
 import { routeSessionEdits } from "./sessionEdits";
+import { movePendingEditsStatements } from "./sessionEditRows";
 import { routeSessionCopies } from "./sessionCopies";
 import { routeGitSummaries } from "./gitSummaries";
 import { routeMentionSnapshots } from "./mentionSnapshots";
@@ -71,6 +89,7 @@ import {
   type CloudLaneFacts,
 } from "./lanesWithoutComputer";
 import { computerSpendFacts, listShownComputersWithSpend, parseDiskUsageReport, recordDiskUsage, withUseFacts } from "./diskUsage";
+import { scoutsHomedOn } from "./scoutFacts";
 import { handleScoutTextsWebhook, isScoutTextsRequest, isScoutTextsWebhookRequest, routeScoutTexts } from "./scoutTexts";
 import { handleAgent37Webhook, isAgent37WebhookRequest, parseActivityReport, readComputerStatus, recordActivity } from "./computerStatus";
 import { ignoredFilesStatement, keepIdleComputer, parseIgnoredFiles, recordIdleUse } from "./idleCleanup";
@@ -119,7 +138,7 @@ import {
 } from "./contract";
 import { commandWith, overPlanInForce, readPlanCleanupChoiceIds, readPlanCleanupPick, readResult, restingBackupState, unfreezeComputer } from "./planCleanup";
 import { deleteBackupsForLane, markRestedWithBackups, routeLaneBackups } from "./laneBackups";
-import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer } from "./computerDeleteAfter";
+import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, runAfterSteps, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
 import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlockedForRequest, newWorkRefusal } from "./blocks";
@@ -131,6 +150,7 @@ import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, jsonWithEta
 import {
   AWAKE_COMPUTER_CAP,
   CLOUD_PLANS,
+  DISK_ON_CREATE_GB,
   DISK_STEP_GB,
   LEGACY_SIZE_MESSAGE,
   SMALL_NO_CARDS_RATE_MILLI,
@@ -151,7 +171,7 @@ import {
   type CloudSize,
   type V3Rate,
 } from "./plans";
-import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, type CloudProvider } from "./provider";
+import { CloudProviderError, TRY_AGAIN_CODE, cloudErrorMessage, isNoRoomError, type CloudProvider } from "./provider";
 import { createComputerProvider } from "./computerProvider";
 import { templateDriveFor } from "./macDrives";
 import { MAC_DELETE_WAIT_SENTENCES, hiddenMacInstance, isMacRow, macExecRefusal, macStoppedForDelete, macsStoppedByPerson, markMacDeleteAfterSave, touchMac, viewMac } from "./macProvider";
@@ -160,6 +180,7 @@ import { routeUpstream } from "./upstream";
 import {
   accountComputerCount,
   accountComputerCountSql,
+  accountDiskLimitOf,
   boughtPlanIdOf,
   cloudOffers,
   computerLimitOf,
@@ -168,6 +189,8 @@ import {
   hasNoFreePlan,
   isCompAccount,
   limitsPlanIdOf,
+  planDiskGb,
+  planDiskSql,
   planIdOf,
   logCloud,
   nameMachineAfterComputerStatement,
@@ -202,6 +225,7 @@ import {
   takeRequest,
   isSignedOut,
   withBotLinks,
+  RESIZE_UNANSWERED_ACTION,
   type AccountRow,
   type CloudEnv,
   type CloudRequestBucket,
@@ -481,22 +505,31 @@ async function awakeRoom(env: CloudEnv, computer: ComputerRow, now: number, wait
 }
 
 const COMPUTER_DELETING_MESSAGE = "DAEX Cloud is deleting this computer because it went unused. DAEX saved its work and kept the lane. Your next message to the lane starts a new computer.";
-/** The delete of a lane's move from its saved copy (`claimSavedDelete`): no idle cleanup holds the computer. */
-const COMPUTER_MOVING_MESSAGE = "DAEX Cloud is moving this lane to another machine from its saved copy, and deletes this computer. Open the lane on its new machine.";
+/** A person's delete (`claimComputerDelete`), or a lane's move from its saved copy (`claimSavedDelete`): no idle cleanup holds the computer. */
+const COMPUTER_GOING_MESSAGE = "DAEX Cloud is deleting this computer. If its lane moved to another machine, open the lane there.";
+
+const computerDeleting = (computer: ComputerRow): Response =>
+  fail("computer_deleting", computer.idle_claimed_at == null ? COMPUTER_GOING_MESSAGE : COMPUTER_DELETING_MESSAGE, 409);
 
 /**
  * Marks real use for the idle cleanup before the person's request runs
  * (`recordIdleUse`). A response when the request must not run: the cleanup
  * already claimed the delete, or the use couldn't be recorded while its save
  * holds the computer (the save would delete it without seeing this use).
+ * `report`: the request only says a person used it, so any failed write refuses it.
  */
-async function idleUseRefusal(env: CloudEnv, computer: ComputerRow, now: number): Promise<Response | null> {
-  const use = await recordIdleUse(env, computer, now);
-  const deleting = () => fail("computer_deleting", computer.idle_claimed_at == null ? COMPUTER_MOVING_MESSAGE : COMPUTER_DELETING_MESSAGE, 409);
-  if (use === "deleting") return deleting();
-  if (use === "unrecorded") return fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
-  // A resting computer this request wakes: taken from any delete in the same write that checks for one.
-  if (!isMeteredStatus(computer.status) && !await takeFromDeletes(env, computer.instance_id, now)) return deleting();
+async function idleMarkRefusal(env: CloudEnv, computer: ComputerRow, now: number, person = true, report = false): Promise<Response | null> {
+  const use = await recordIdleUse(env, computer, now, person);
+  if (use === "deleting") return computerDeleting(computer);
+  if (use === "unrecorded" || (report && use === "unmarked")) return fail("unavailable", "DAEX Cloud couldn't record that you're using this computer, so it didn't run that. Try again in a moment.", 503);
+  return null;
+}
+
+/** `idleMarkRefusal`, for a request that wakes a resting computer: taken from any delete in the same write that checks for one. */
+async function idleUseRefusal(env: CloudEnv, computer: ComputerRow, now: number, person = true, report = false): Promise<Response | null> {
+  const refused = await idleMarkRefusal(env, computer, now, person, report);
+  if (refused) return refused;
+  if (!isMeteredStatus(computer.status) && !await takeFromDeletes(env, computer.instance_id, now)) return computerDeleting(computer);
   return null;
 }
 
@@ -514,6 +547,30 @@ function growRefusal(size: CloudSize, diskGb: number): Refused | null {
 function holdRefusal(source: Pick<ComputerRow, "type" | "cpu" | "memory_gb">, size: CloudSize, diskGb: number): Refused | null {
   if (diskGb <= size.diskMaxGb || keepsItsDisk(source, size)) return null;
   return diskRefusal("disk_limit", `This computer's disk is ${diskGb} GB, more than a ${size.label} computer holds (${size.diskMaxGb} GB). Pick a bigger size.`, "tier_limit", "tier_limit");
+}
+
+/**
+ * Past the disk the Free plan has for all of an account's computers together
+ * (`accountDiskLimitOf`). `diskGb` is what a new computer would hold, or what
+ * `computerId` would after its grow. A move is not asked: it replaces its
+ * computer's disk. Nor is a Mac: its drive is outside the plan's disk. The
+ * paid plans have their own sentence, which the iPhone leaves out (App Store
+ * 3.1.1, `cloudPhoneWords`).
+ */
+async function planDiskRefusal(env: CloudEnv, account: AccountRow, diskGb: number, computerId = ""): Promise<Refused | null> {
+  const limitGb = accountDiskLimitOf(account);
+  if (limitGb == null) return null;
+  const totalGb = await planDiskGb(env, account.user_id, computerId) + diskGb;
+  if (totalGb <= limitGb) return null;
+  logCloud("cloud.plan_disk_reached", { userId: account.user_id, limitGb, totalGb });
+  return diskRefusal("disk_limit", `The Free plan has ${limitGb} GB of disk for all your cloud computers together, and this would take ${totalGb} GB. Free up or delete a cloud computer you don't use. Paid plans have no such limit.`, "plan_disk", "plan_disk");
+}
+
+/** `planDiskRefusal`'s rule inside the write that takes the disk, so two requests at once can't both take the last of it. */
+function planDiskGuard(account: AccountRow, diskGb: number, computerId = ""): { sql: string; binds: unknown[] } {
+  const limitGb = accountDiskLimitOf(account);
+  return limitGb == null ? { sql: "", binds: [] }
+    : { sql: `and ${planDiskSql} + ? <= ?`, binds: [account.user_id, computerId, diskGb, limitGb] };
 }
 
 /** A shape kept only for the computers that run at it (`isLegacySize`): this one doesn't, so it can't change to it. */
@@ -805,8 +862,9 @@ async function recordStatus(env: CloudEnv, computer: ComputerRow, status: string
  * (`eventWakes.ts`), a pull request wake (`prWakes.ts`) or a Mac's timed wake
  * (`cloudWake.ts`). The checks a person's wake makes, without waiting at the
  * awake cap. It is use like any other wake: its time bills hours and it
- * restarts the idle cleanup's clock. Linux and Mac alike: the provider sends
- * a Mac's start to NoMac, and refuses a Mac the Mac switch hides.
+ * restarts the idle cleanup's clock, but for a timed one on Free
+ * (`timerIdle.ts`). Linux and Mac alike: the provider sends a Mac's start to
+ * NoMac, and refuses a Mac the Mac switch hides.
  */
 async function eventWakeComputer(env: CloudEnv, computer: ComputerRow, now: number, reason: "event_wake" | "pr_wake" | "timed_wake" | "lane_share_wake" = "event_wake"): Promise<EventWakeOutcome> {
   const provider = providerFor(env);
@@ -842,7 +900,11 @@ async function wakeRestingComputer(
   const computer = await ownedComputer(env, userId, instanceId);
   if (!computer || (options.requireMac && !isMacRow(computer))) return "gone";
   if (computer.status === "failed" || computer.status === "provisioning") return "refused:computer_unavailable";
-  if (computer.status !== "sleeping" && computer.status !== "stopped") return "awake";
+  if (computer.status !== "sleeping" && computer.status !== "stopped") {
+    // The event counts as use here too, as it would have by waking the computer.
+    if (reason !== "timed_wake") await noteUsed(env, instanceId);
+    return "awake";
+  }
   try {
     return await eventWakeComputer(env, computer, now, reason);
   } catch (error) {
@@ -860,7 +922,10 @@ async function wakeRestingComputer(
  */
 async function wakeScoutForText(env: CloudEnv, userId: string, botId: string, hookId: string, now: number): Promise<void> {
   const computer = await liveBotComputer(env, userId, botId);
-  if (!computer || !isRestingStatus(computer.status)) return;
+  if (!computer) return;
+  // A person's text is use, also while one of the scout's own routines has the computer awake.
+  await noteUsed(env, computer.instance_id);
+  if (!isRestingStatus(computer.status)) return;
   const listener = await env.DB.prepare("select filter_json from cloud_event_wakes where instance_id = ? and user_id = ? and topic = ? limit 1")
     .bind(computer.instance_id, userId, `hooks-account:${userId}`).first<{ filter_json: string | null }>();
   if (listener && webhookListenerWantsHook(listener.filter_json, hookId)) return;
@@ -934,6 +999,8 @@ export function linuxTimedWakeCheck(env: CloudEnv): LinuxTimedWakeCheck {
       if (live.status === "failed" || live.status === "provisioning") return "refused:computer_unavailable";
       if (live.status !== "sleeping" && live.status !== "stopped") return "awake";
       await recordStatus(env, computer, live.status, now, "seen_by_tick");
+      // Its idle clock is kept only now that the row says it rests, before anything below wakes it.
+      await noteTimerWake(env, row, now);
     }
     if (computer.update_state === "failed") return wakeRestingComputer(env, row.user_id, row.instance_id, now, "timed_wake");
     if (await wakesForNothing(env, computer)) return "refused:computer_unavailable";
@@ -969,6 +1036,10 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   size: CloudSize;
   diskGb: number;
   moveFromInstanceId: string | null;
+  /** A move that replaces its source's disk, so it adds none (`planDiskRefusal`). A move off a Mac does: a Mac's drive isn't the plan's. */
+  replacesDisk?: boolean;
+  /** The move is a server's own (`moves.ts`): the live job on the source is this move. */
+  serverMove?: boolean;
   name: string | null;
   requestId: string;
   templateVersion: string | null;
@@ -1005,7 +1076,7 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const count = accountComputerCountSql("?", { moveFrom: args.moveFromInstanceId, cutoff, hideMacs });
   // Free's Small uses hours while the account shows no sponsored cards (`gravity.ts` `smallUsesNoHours`).
   const rate = args.adPrice ? args.adPrice.rates.adMilli
-    : args.size.tier === "small" ? rateMilliFor(args.size, await smallUsesNoHours(env, account)) : args.size.multiplierMilli;
+    : args.size.tier === "small" ? rateMilliFor(args.size, await smallUsesNoHours(env, account)) : await newComputerFullRateMilli(env as GravityEnv, account.user_id, args.size);
   // One live computer per bot, in this same write: a bot's own create is refused when another holds the bot (a
   // move leaves its source out); a legacy CTO home's create goes ahead and records no bot then (`botComputers.ts`).
   const botId = args.bot?.botId ?? null;
@@ -1015,9 +1086,19 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   const runnerChatId = args.runner?.chatId ?? null;
   const runnerOs = args.size.type === "mac" ? "mac" as const : "linux" as const;
   const liveRunner = runnerChatId
-    ? { sql: LIVE_RUNNER_COMPUTER_SQL, binds: liveRunnerComputerBinds(account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
+    ? { sql: LIVE_RUNNER_OF_LAUNCH_SQL, binds: liveRunnerOfLaunchBinds(args.requestId, account.user_id, runnerChatId, runnerOs, args.moveFromInstanceId, args.now) }
     : null;
   const runnerGuard = liveRunner ? { sql: `and not ${liveRunner.sql}`, binds: liveRunner.binds } : { sql: "", binds: [] };
+  // A move's source as it is now, not as it was read: in no other move or job, and no resize or delete on its way, nor an
+  // update of an app's move (a server's waits one out in its `wake`).
+  const sourceGuard = args.moveFromInstanceId
+    ? {
+      sql: `and exists (select 1 from cloud_computers src where src.instance_id = ? and src.deleted_at is null and src.disk_reserved_at is null and ${notDeletingSql("src")} and ${args.serverMove ? notMovingSql("src") : `${notUpdatingSql("src")} and ${notInJobSql("src")}`})`,
+      binds: [args.moveFromInstanceId, deleteClaimCutoff(args.now)],
+    }
+    : { sql: "", binds: [] };
+  const addsDisk = !args.replacesDisk && args.size.type !== "mac";
+  const diskGuard = addsDisk ? planDiskGuard(account, args.diskGb) : { sql: "", binds: [] };
   const insert = env.DB.prepare(`
     insert into cloud_computers (instance_id, user_id, request_id, type, cpu, memory_gb, disk_gb, multiplier_milli, template_version, name, status, status_changed_at, last_awake_at, created_at, moving_from, channel,
       lane_id, lane_name, lane_project_origin, lane_branch, ad_full_milli, ad_first_proof)
@@ -1026,11 +1107,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
       and ${count.sql} < ?
       and not exists (select 1 from cloud_computers where request_id = ? and user_id <> ?)
       and not exists (select 1 from cloud_computers where request_id = ? and user_id = ? and deleted_at is null and mac_delete_after_save_at is null)
-      and not exists (select 1 from cloud_computers where deleted_at is null and moving_from is not null and (moving_from = ? or instance_id = ?))
       and not exists (${ENDED_LAUNCH_SQL})
+      and not exists (select 1 from cloud_accounts a where a.user_id = ? and (a.deleted_at is not null or exists (select 1 from account_erasures e where e.user_id = a.user_id)))
+      ${sourceGuard.sql}
       ${botGuard.sql}
       ${runnerGuard.sql}
       ${proofGuard.sql}
+      ${diskGuard.sql}
   `).bind(
     pendingId, account.user_id, args.requestId, args.size.type, args.size.cpu, args.size.memoryGb, args.diskGb, rate,
     args.templateVersion, args.name, args.now, args.now, args.now, args.moveFromInstanceId, args.channel,
@@ -1040,11 +1123,13 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
     account.user_id, ...count.binds, args.soft ? 1 : computerLimitOf(account),
     args.requestId, account.user_id,
     args.requestId, account.user_id,
-    args.moveFromInstanceId, args.moveFromInstanceId,
     args.requestId, account.user_id,
+    account.user_id,
+    ...sourceGuard.binds,
     ...botGuard.binds,
     ...runnerGuard.binds,
     ...proofGuard.binds,
+    ...diskGuard.binds,
   );
   // Its bot and runner links, in the same batch (`cloud_computers` is at D1's column cap).
   const batchStatements: D1PreparedStatement[] = [insert];
@@ -1057,8 +1142,9 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (liveRunner && runnerChatId) {
     batchStatements.push(env.DB.prepare(`
       insert into cloud_chat_runners (instance_id, user_id, chat_id, project_origin, created_at)
-      select ?, ?, ?, ?, ? where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
-    `).bind(pendingId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
+      select ?, ?, ${LAUNCH_RUNNER_CHAT_SQL}, ?, ?
+      where exists (select 1 from cloud_computers where instance_id = ? and user_id = ?) and not ${liveRunner.sql}
+    `).bind(pendingId, account.user_id, args.requestId, account.user_id, runnerChatId, args.runner?.projectOrigin ?? null, args.now, pendingId, account.user_id, ...liveRunner.binds));
   }
   const [result] = batchStatements.length > 1 ? await env.DB.batch(batchStatements) : [await insert.run()];
   if (result?.meta.changes === 1) return { ok: true, pendingId };
@@ -1075,6 +1161,8 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (tagTaken) return { ok: false, response: badRequest("That request can't be used."), refusal: null };
   const ended = await env.DB.prepare(ENDED_LAUNCH_SQL).bind(args.requestId, account.user_id).first<{ error: string | null }>();
   if (ended) return { ok: false, response: fail("launch_closed", ended.error ?? "This launch isn't running.", 409), refusal: null };
+  // Deleted since this create was let in (`newWorkRefusal`).
+  if (await deletionRecorded(env, account.user_id)) return { ok: false, response: fail("not_found", ACCOUNT_DELETED_MESSAGE, 404), refusal: null };
   if (botGuard.sql && liveBot) {
     const held = await env.DB.prepare(`select ${liveBot.sql} as held`).bind(...liveBot.binds).first<{ held: number }>();
     if (held?.held) return { ok: false, response: fail(CLOUD_BOT_HAS_COMPUTER_CODE, BOT_HAS_COMPUTER_MESSAGE, 409), refusal: null };
@@ -1101,8 +1189,15 @@ async function reserveComputer(env: CloudEnv, account: AccountRow, args: {
   if (await accountComputerCount(env, account.user_id, args.now, args.moveFromInstanceId, hideMacs) >= computerLimitOf(account)) {
     return { ok: false, ...await computerLimitRefusal(env, account, args.now) };
   }
-  // What's left: the computer to move started another move meanwhile.
-  return { ok: false, response: fail("computer_busy", "This computer is in the middle of a move. Try again when the move is done.", 409), refusal: null };
+  const overDisk = addsDisk ? await planDiskRefusal(env, account, args.diskGb) : null;
+  if (overDisk) return { ok: false, ...overDisk };
+  // A create that lost a race for room somebody gave back since: the next try can take it.
+  if (args.moveFromInstanceId == null) return { ok: false, response: cantMakeComputer(), refusal: null };
+  // What's left: the computer to move started a resize, an update, a delete or another move meanwhile.
+  const source = args.moveFromInstanceId ? await ownedComputer(env, account.user_id, args.moveFromInstanceId) : null;
+  const response = (source?.idle_deleting_at ?? 0) >= deleteClaimCutoff(args.now) ? computerDeleting(source!) : source && isUpdateOrRollbackInFlight(source) ? fail("update_in_progress", new CloudUpdateInProgressError().message, 409)
+    : fail("computer_busy", source?.disk_reserved_at != null ? COMPUTER_RESIZING_MESSAGE : COMPUTER_IN_MOVE_MESSAGE, 409);
+  return { ok: false, response, refusal: null };
 }
 
 /** A first message counted already, or kept by a live computer's reservation to count (`ad_first_proof`, `[chat id, message id]`). */
@@ -1110,6 +1205,12 @@ const FIRST_PROOF_TAKEN_SQL = `(exists (select 1 from cloud_ad_proofs where user
   or exists (select 1 from cloud_computers where user_id = ? and deleted_at is null and ad_first_proof is not null
     and case when json_valid(ad_first_proof) then json_extract(ad_first_proof, '$[1]') end = ?))`;
 const firstProofTakenBinds = (userId: string, messageId: string): string[] => [userId, ...messageTurnIds(messageId), userId, messageId];
+
+/** A create's env without what says it starts from a repository snapshot: the snapshot didn't fit or didn't work. */
+function withoutSnapshotEnv(env: Record<string, string>): Record<string, string> {
+  const { [CLOUD_SNAPSHOT_ENV.used]: _used, [CLOUD_SNAPSHOT_ENV.commitSha]: _commit, [CLOUD_SNAPSHOT_ENV.lockfileFingerprint]: _lockfile, ...rest } = env;
+  return rest;
+}
 
 async function releasePending(env: CloudEnv, pendingId: string): Promise<void> {
   await env.DB.batch([
@@ -1205,7 +1306,7 @@ async function replayRequest(env: CloudEnv, provider: CloudProvider, userId: str
 
 /** Only a provider's clear no means nothing was made. Timeouts and 5xx can leave a running computer, so its reservation stays for adoption. */
 const providerMadeNothing = (error: unknown): boolean =>
-  error instanceof CloudProviderError && error.status >= 400 && error.status < 500;
+  error instanceof CloudProviderError && ((error.status >= 400 && error.status < 500) || isNoRoomError(error));
 
 /** Upstream proxy or client timeout (`HTTP 524` from Cloudflare in front of Agent 37, or abort timeout) where the provider may still finish booting or waking the computer seconds later. */
 const isOriginTimeoutError = (error: unknown): error is CloudProviderError =>
@@ -1339,6 +1440,8 @@ async function wakeOrUpdateComputer(
   wakeReason: string,
   waitUntil?: CloudWaitUntil,
 ): Promise<{ status: string; updated: boolean }> {
+  // Written here, not only with the status: a wake that updates first is recorded as the update's.
+  if (wakeReason !== "timed_wake") await noteUsed(env, computer.instance_id);
   // Already mid-update or mid-rollback: if coming up/running, don't issue a competing start;
   // if left asleep after the provider swapped the image, finish booting it.
   if (isUpdateOrRollbackInFlight(computer)) {
@@ -1522,9 +1625,13 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     return refused(fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503));
   }
   const { account, computers, outOfHoursFor, outOfHoursAt, noAdRoom, adDayFull } = accountCtx;
+  // A deleted account, the owner's kill switch (a move replaces a computer, so it still runs) and the hourly limit.
+  // Before its network's limits, so a refused request takes none of the network's room.
+  const newWork = await newWorkRefusal(env, userId, isMove ? "move" : "create", now, waitUntil);
+  if (newWork) return refused(newWork);
   const network = extras.clientRequest && (!isMove || size.tier !== "small") ? await unverifiedLimit(env, extras.clientRequest, account, "cloud_create", now, waitUntil) : null;
   if (network?.refusal) return refused(network.refusal);
-  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  const soft = network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now);
   if ((!isMove || size.tier !== "small") && await isUnverifiedFreeAccount(env, account)) {
     if ((isMove || clientMetadata.ade_made_by_agent === "automation" || isProduction(env) || account.unverified_admitted_at != null)
         && (await readCloudSettings(env)).free_github_gate !== "open") {
@@ -1538,9 +1645,6 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   const action = isMove ? "move" : "create";
   const { metadata, requestId } = withRequestId(env, clientMetadata);
   const { track, refuse } = cloudActionTracker({ env, waitUntil, userId, plan: planIdOf(account), comp: isCompAccount(account), origin: computerActionOriginOf(clientMetadata), key: requestId, refusedAction: action, now });
-  // The owner's kill switch (a move replaces a computer, so it still runs) and the hourly limit.
-  const newWork = await newWorkRefusal(env, userId, isMove ? "move" : "create", now, waitUntil);
-  if (newWork) return refused(newWork);
   // An outside agent (ADE MCP) on the free plan: a create, a move and a new lane's launch alike.
   const outside = outsideAgentRefusal(account, isOutsideAgentMetadata(clientMetadata));
   if (outside) return refused(refuse(outside));
@@ -1579,16 +1683,20 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
 
   // A move carries the old computer's disk; a plain create starts at the smallest, or at its repository's setup disk.
   // A Mac's drive is its own fixed size (`CLOUD_MAC_SHAPE`), outside the plan's disk.
-  let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(size, extras.setupDiskGb);
-  const repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= size.diskMaxGb
+  // A head start (the setup disk, a snapshot) stays inside the room the Free plan has left, so it never refuses a create.
+  const planDiskLimitGb = isMove || size.type === "mac" ? null : accountDiskLimitOf(account);
+  const startsWithin = { diskMaxGb: planDiskLimitGb == null ? size.diskMaxGb : Math.min(size.diskMaxGb, planDiskLimitGb - await planDiskGb(env, userId)) };
+  let diskGb = size.type === "mac" ? size.diskMaxGb : setupStartDiskGb(startsWithin, extras.setupDiskGb);
+  let repoSnapshot = size.type !== "mac" && !isMove && extras.repoSnapshot && extras.repoSnapshot.diskGb <= startsWithin.diskMaxGb
     ? extras.repoSnapshot
     : null;
   if (repoSnapshot) {
-    const snapshotDiskGb = snapshotStartDiskGb(size, repoSnapshot);
+    const snapshotDiskGb = snapshotStartDiskGb(startsWithin, repoSnapshot);
     if (snapshotDiskGb > diskGb) diskGb = snapshotDiskGb;
   }
   let recordedTemplateVersion = repoSnapshot ? repoSnapshot.baseTemplateVersion : templateVersion;
   let moveFromInstanceId: string | null = null;
+  let replacesDisk = false;
   let lane = laneFactsOf(metadata);
   // A `bot` launch's bot; otherwise only the legacy CTO-home marker (`botFactsOf`), which names no bot id of its own.
   let bot: CloudBotFacts = extras.bot ? { botId: extras.bot.botId, projectOrigin: extras.bot.projectOrigin, legacyCto: false, launched: true } : botFactsOf(metadata);
@@ -1597,8 +1705,19 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     const source = typeof body.moveFromInstanceId === "string" ? await ownedComputer(env, userId, body.moveFromInstanceId) : null;
     if (!source) return refused(notFound());
     // One move at a time per computer: a chain (A to B, then B to C) would leave both A and B out of the count.
-    if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {
-      return refused(fail("computer_busy", "This computer is in the middle of a move. Try again when the move is done.", 409));
+    // A server move's own create (no `clientRequest`) is the live job on its source, checked when it started.
+    if (extras.clientRequest) {
+      const collision = await moveCollision(env, source, now);
+      if (collision) return refused(collision);
+    } else if (!await env.DB.prepare(`select 1 as free from cloud_computers c where c.instance_id = ? and ${notMovingSql("c")}`).bind(source.instance_id).first()) {
+      return refused(fail("computer_busy", COMPUTER_IN_MOVE_MESSAGE, 409));
+    }
+    // An app's own copy to the other kind leaves a scout's chat and memory behind: the computer's own scout, or one the
+    // person moved onto it, which only the account knows. The server's move takes them along.
+    if (extras.clientRequest && source.type !== size.type) {
+      const scouts = source.bot_id ? [source.bot_id] : await scoutsHomedOn(env, userId, { instanceId: source.instance_id, machineKey: source.machine_key }).catch(() => "unread" as const);
+      if (scouts === "unread") return refused(fail("unavailable", `${BRAND.NAME} couldn't check which ${BRAND.BOTS_NOUN} live on this computer, so it can't move just now. Try again soon.`, 503));
+      if (scouts?.length) return refused(botMoveRefusal());
     }
     // A computer the person picked to free for a cheaper plan goes; moving it would race the delete.
     if (readPlanCleanupChoiceIds(account).includes(source.instance_id)) {
@@ -1607,11 +1726,17 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
     // Within one kind a move is a resize by another name.
     const legacy = source.type === size.type ? legacyRefusal(source, size) : null;
     if (legacy) return refused(legacy);
-    diskGb = source.disk_gb;
+    // Smaller than the source's only for a server move, which checked that the files fit.
+    diskGb = extras.moveDiskGb ?? source.disk_gb;
     moveFromInstanceId = source.instance_id;
+    replacesDisk = source.type !== "mac";
     // The lane moves with its computer, even when the client's metadata left it out. So does its bot.
     lane = mergeLaneFacts(lane, laneFactsOfRow(source));
-    if (source.bot_id) bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+    if (source.bot_id) {
+      bot = { botId: source.bot_id, projectOrigin: source.bot_project_origin ?? null, legacyCto: false, launched: await botLinkLaunched(env, source.instance_id) };
+      // A launched one's own name goes on the new computer too. A CTO's from before Scouts carries its older mark (`make` in moves.ts).
+      if (bot.launched) Object.assign(metadata, botMetadataOf({ botId: source.bot_id, projectOrigin: bot.projectOrigin }));
+    }
     if (source.runner_chat_id) runner = { chatId: source.runner_chat_id, projectOrigin: source.runner_project_origin ?? null };
     const tooBig = holdRefusal(source, size, diskGb);
     if (tooBig) return refused(refuse(tooBig));
@@ -1624,7 +1749,15 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   if (kept?.machine_key) metadata[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] = kept.machine_key;
   // The computer limit is checked in the reservation's own write (a move's count leaves its source out).
   const adPrice = adRates && firstProof ? { rates: adRates, proof: { chatId: firstProof.chatId, messageId: firstProof.messageId } } : null;
-  const reservation = await reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  const reserve = () => reserveComputer(env, account, { soft, size, diskGb, moveFromInstanceId, replacesDisk, serverMove: isMove && !extras.clientRequest, name, requestId, templateVersion: recordedTemplateVersion, channel, lane, bot, runner, adPrice, now });
+  let reservation = await reserve();
+  if (!reservation.ok && "refusal" in reservation && reservation.refusal === "plan_disk" && !isMove && diskGb > DISK_ON_CREATE_GB) {
+    // Another request took some of the room since it was read: no head start, rather than no computer.
+    diskGb = DISK_ON_CREATE_GB;
+    repoSnapshot = null;
+    recordedTemplateVersion = templateVersion;
+    reservation = await reserve();
+  }
   if (!reservation.ok) {
     if ("replay" in reservation) return await replayAndFinish(env, provider, userId, requestId, now, waitUntil) ?? { kind: "in_progress" };
     return refused(reservation.refusal ? refuse({ response: reservation.response, refusal: reservation.refusal }) : reservation.response);
@@ -1642,7 +1775,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
   try {
     let usedSnapshot = Boolean(repoSnapshot);
     let instance: CloudInstance | null = null;
-    let createEnv = clientEnv;
+    let createEnv = repoSnapshot ? clientEnv : withoutSnapshotEnv(clientEnv);
     if (repoSnapshot) {
       try {
         instance = await provider.createInstance({
@@ -1670,10 +1803,7 @@ export async function createComputer(env: CloudEnv, userId: string, provider: Cl
         }
         usedSnapshot = false;
         recordedTemplateVersion = templateVersion;
-        createEnv = { ...clientEnv };
-        delete createEnv[CLOUD_SNAPSHOT_ENV.used];
-        delete createEnv[CLOUD_SNAPSHOT_ENV.commitSha];
-        delete createEnv[CLOUD_SNAPSHOT_ENV.lockfileFingerprint];
+        createEnv = withoutSnapshotEnv(clientEnv);
         if (recordedTemplateVersion !== repoSnapshot.baseTemplateVersion) {
           await env.DB.prepare("update cloud_computers set template_version = ? where instance_id = ?")
             .bind(recordedTemplateVersion, reservation.pendingId).run().catch((err) => {
@@ -1793,7 +1923,7 @@ async function planFork(
   if (network?.refusal) return no(network.refusal);
   // A queued copy runs without its original HTTP request. Recheck the
   // account's recorded network limits before reserving the computer.
-  const soft = network?.soft ?? await tightenedBar(env, account.user_id, now);
+  const soft = network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now);
   if (await isUnverifiedFreeAccount(env, account)) {
     if ((isProduction(env) || account.unverified_admitted_at != null) && (await readCloudSettings(env)).free_github_gate !== "open") {
       return no(fail("github_required", "Connect GitHub or add a card to start a new computer.", 403));
@@ -1818,7 +1948,8 @@ async function planFork(
   if (requestedDisk < computer.disk_gb) return no(badRequest("A copy's disk can't be smaller than the original's."));
   if (requestedDisk !== computer.disk_gb && requestedDisk % DISK_STEP_GB !== 0) return no(badDiskStep());
   // A copy holds the whole disk of its original, one over today's cap too; it never starts any bigger than that.
-  const tooBig = requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk);
+  const tooBig = (requestedDisk === computer.disk_gb ? holdRefusal(computer, size, requestedDisk) : growRefusal(size, requestedDisk))
+    ?? (size.type === "mac" ? null : await planDiskRefusal(env, account, requestedDisk));
   if (tooBig) return no(refuse(tooBig));
   return { ok: true, plan: { account, size, soft, diskGb: requestedDisk, track, refuse } };
 }
@@ -1924,6 +2055,8 @@ async function resizeAwake(
   now: number,
   /** The rate it runs at after the resize: the wake is held to the new size's hours rule. */
   multiplierMilli: number,
+  /** False for a computer that resizes itself: on Free its timers' clock stays (`timerIdle.ts`). */
+  person: boolean,
 ): Promise<{ status: string } | { blocked: Refused } | { refused: Response }> {
   const wake = async (): Promise<{ blocked: Refused } | { refused: Response } | null> => {
     const { blocked } = await wakeBlocker(env, computer, now, multiplierMilli);
@@ -1931,10 +2064,10 @@ async function resizeAwake(
     const capped = await awakeRoom(env, { ...computer, status: "sleeping" }, now);
     if (capped) return { blocked: capped };
     // As every wake: it is use, and a delete that holds the computer refuses it in the same write.
-    const deleting = await idleUseRefusal(env, { ...computer, status: "sleeping" }, now);
+    const deleting = await idleUseRefusal(env, { ...computer, status: "sleeping" }, now, person);
     if (deleting) return { refused: deleting };
     const status = await provider.startInstance(computer.instance_id, "resize");
-    await recordStatus(env, computer, status, now, "resize");
+    await recordStatus(env, computer, status, now, person ? "resize" : "auto_resize");
     return null;
   };
   let woken = false;
@@ -1945,7 +2078,7 @@ async function resizeAwake(
   } else if (isRestingStatus(computer.status)) {
     // A resize can start a stopped one: use, never while a delete holds it. Refused by the provider, its
     // backup mark stays off until its next rest: put back, it could let a delete past a Start running beside this.
-    const deleting = await idleUseRefusal(env, computer, now);
+    const deleting = await idleUseRefusal(env, computer, now, person);
     if (deleting) return { refused: deleting };
   }
   try {
@@ -1975,13 +2108,27 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
   // An outside agent on the free plan: a resize may wake an asleep computer, as a start would.
   const outside = outsideAgentRefusal(account, body.origin === "mcp");
   if (outside) return refuse(outside);
-
   const memory = body.memoryGb ?? body.memory;
   const size = body.shapeId != null ? askedSize({ shapeId: body.shapeId })
     : body.sizeId != null && body.cpu == null && memory == null ? askedSize({ sizeId: body.sizeId })
     : cloudSizeFor(body.type ?? computer.type, body.cpu ?? computer.cpu, memory ?? computer.memory_gb);
   if (!size) return badRequest("That size isn't one DAEX Cloud offers.");
   if (size.type !== computer.type) return badRequest("A resize keeps the computer's kind. Move it to change between standard and full.");
+  const shapeChanges = size.cpu !== computer.cpu || size.memoryGb !== computer.memory_gb;
+  // A resize restarts the computer, which would cut a copy that runs on it: a person's, an agent's and its own
+  // disk grow alike. A move that only waits for the agents (up to a day) lets a grow through: they still need the disk,
+  // and the move makes nothing while the grow runs (`make`). Read here; asked again by the write that takes the computer.
+  const jobOptions = { waitingMoveOk: !shapeChanges && body.disk !== undefined };
+  const freeOfJobs = notInJobSql("cloud_computers", jobOptions);
+  const inJob = async (): Promise<Response | null> => {
+    const busy = await computerJobBusy(env, computer.instance_id, jobOptions);
+    return busy ? fail("computer_busy", busy, 409) : null;
+  };
+  const jobbed = await inJob();
+  if (jobbed) return jobbed;
+  // An update waits for its computer's boot report, which this restart would cut: the update would then be rolled back.
+  const updating = () => fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (isUpdateOrRollbackInFlight(computer)) return updating();
   const legacy = legacyRefusal(computer, size);
   if (legacy) return legacy;
   const limited = await tierChangeRefusal(env, account, size, { now, waitUntil }, request);
@@ -1998,9 +2145,8 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     if (body.disk < currentDisk) return badRequest("A computer's disk can only grow.");
     nextDisk = body.disk;
   }
-  const shapeChanges = size.cpu !== computer.cpu || size.memoryGb !== computer.memory_gb;
-  // A server launch's setup moving its own computer up a size (`CLOUD_AUTO_SIZE`): only the
-  // computer's own brain sends it, only for a launch whose size was ADE's default, and once.
+  // A server launch's setup moving its own computer up a size (`CLOUD_AUTO_SIZE_STEPS`): only the
+  // computer's own brain sends it, only for a launch whose size was ADE's default, and each step once.
   // The launch and the repository are recorded with the resize itself, never for a refused one.
   let launchStatements: D1PreparedStatement[] = [];
   if (body.launchId !== undefined) {
@@ -2008,7 +2154,7 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
       return badRequest("That size change isn't valid.");
     }
     const check = await launchAutoSizeCheck(env, computer, body.launchId.trim().toLowerCase(), size, now);
-    if (!check.ok) return fail("size_kept", cloudAutoSizeRefusalSentence(check.reason), 409, { reason: check.reason });
+    if (!check.ok) return fail("size_kept", cloudAutoSizeRefusalSentence(check.reason, check.step), 409, { reason: check.reason });
     launchStatements = check.statements;
   }
   if (nextDisk !== currentDisk) {
@@ -2019,56 +2165,78 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     if (isMeteredStatus(computer.status) && body.computerIdle !== true) {
       return fail("computer_busy", "A disk can only grow while the computer is idle.", 409);
     }
-    // Reserved in one write held to the size it read, so two grows at once can't both pass.
-    // There is no account-wide disk (Pricing v2): only this size's own maximum, checked above.
-    // Already this size on the row: a retry, and its reservation is already held.
-    if (nextDisk !== computer.disk_gb) {
-      if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantGrowDisk(), refusal: "owner_limit" });
-      const reserved = await env.DB.prepare(`
-        update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
-        where instance_id = ? and disk_gb = ?
-      `).bind(nextDisk, now, computer.instance_id, computer.disk_gb).run();
-      if (reserved.meta.changes !== 1) return diskChanged();
-    } else if (nextDisk !== currentDisk) {
-      // A retry: its room is held, so only the clock needs renewing.
-      await env.DB.prepare("update cloud_computers set disk_reserved_at = ? where instance_id = ?").bind(now, computer.instance_id).run();
-    }
-  } else if (shapeChanges) {
+    // Already this size on the row: a retry, whose room is already held.
+    if (nextDisk !== computer.disk_gb && await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantGrowDisk(), refusal: "owner_limit" });
+  } else {
     // A disk never shrinks, so a smaller size must still hold it.
-    const tooBig = holdRefusal(computer, size, currentDisk);
+    const tooBig = shapeChanges ? holdRefusal(computer, size, currentDisk) : null;
     if (tooBig) return refuse(tooBig);
+  }
+  // Taken in one write, as the claim of a grow and of a size change alike: a move, an update or a delete that began since
+  // the read above refuses it, and one that begins from here on is refused by it (a person's own delete goes over it).
+  // One resize runs at a time: another waits for this one's end, or tries again over it once it ended with no answer. A
+  // request that died is settled by `cron.ts`.
+  const before = { diskGb: computer.disk_gb, reservedAt: computer.disk_reserved_at ?? null, confirmedGb: computer.disk_confirmed_gb ?? null };
+  // Not under a bigger unanswered grow this one follows: a refusal gives that one's disk back (`releaseReservation`).
+  const claimedDisk = nextDisk === currentDisk ? before.diskGb : Math.max(nextDisk, before.diskGb);
+  // Not a retry of a grow already on the row: its room is held.
+  const addsDisk = nextDisk !== currentDisk && nextDisk > before.diskGb;
+  const diskGuard = addsDisk ? planDiskGuard(account, nextDisk, computer.instance_id) : { sql: "", binds: [] };
+  const claimed = await env.DB.prepare(`
+    update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = coalesce(disk_confirmed_gb, disk_gb)
+    where instance_id = ? and deleted_at is null and disk_gb = ? and disk_reserved_at is ? and ${notDeletingSql("cloud_computers")} and ${notUpdatingSql("cloud_computers")} and ${freeOfJobs}
+      and (disk_reserved_at is null or exists (select 1 from cloud_power_log pl
+        where pl.instance_id = cloud_computers.instance_id and pl.action = '${RESIZE_UNANSWERED_ACTION}' and pl.created_at = cloud_computers.disk_reserved_at))
+      ${diskGuard.sql}
+  `).bind(claimedDisk, now, computer.instance_id, before.diskGb, before.reservedAt, deleteClaimCutoff(now), ...diskGuard.binds).run();
+  if (claimed.meta.changes !== 1) {
+    const since = await ownedComputer(env, computer.user_id, computer.instance_id);
+    if (!since) return notFound();
+    if ((since.idle_deleting_at ?? 0) >= deleteClaimCutoff(now)) return computerDeleting(since);
+    const busy = await inJob();
+    if (busy) return busy;
+    if (isUpdateOrRollbackInFlight(since)) return updating();
+    // Before the resize on its way: waiting for that one makes no room.
+    const overDisk = addsDisk ? await planDiskRefusal(env, account, nextDisk, computer.instance_id) : null;
+    if (overDisk) return refuse(overDisk);
+    return since.disk_reserved_at != null ? fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409) : diskChanged();
   }
 
   const resize: { cpu: number; memory: number; disk?: number } = { cpu: size.cpu, memory: size.memoryGb };
   if (nextDisk !== currentDisk) resize.disk = nextDisk;
-  /** Gives back the disk this resize reserved, unless something else has changed it since. */
-  const releaseDiskReservation = async (): Promise<void> => {
-    await env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = null, disk_confirmed_gb = null where instance_id = ? and disk_gb = ?")
-      .bind(currentDisk, computer.instance_id, nextDisk).run();
+  /** Nothing was resized: the row reads as before this claim, with the unanswered one it followed (`cron.ts` settles that). */
+  const releaseReservation = async (): Promise<void> => {
+    await env.DB.prepare("update cloud_computers set disk_gb = ?, disk_reserved_at = ?, disk_confirmed_gb = ? where instance_id = ? and disk_reserved_at = ?")
+      .bind(before.diskGb, before.reservedAt, before.confirmedGb, computer.instance_id, now).run();
   };
+  // A size change says nothing about an unanswered disk grow it followed: that grow's claim comes back. Any other done resize leaves none.
+  const after = nextDisk !== currentDisk ? { diskGb: nextDisk, reservedAt: null, confirmedGb: null }
+    : before.confirmedGb != null && before.confirmedGb !== before.diskGb ? before
+    : { ...before, reservedAt: null, confirmedGb: null };
   // The provider call and every write after it run to the end even when the
   // caller goes away. A resize the computer asks for itself (a disk grow, a
-  // setup's move to Medium) restarts that computer within seconds, which drops
+  // setup's move up a size) restarts that computer within seconds, which drops
   // its request, and Cloudflare cancels a request's unfinished work when its
   // client disconnects: the size, the hours stretch and the launch record were
   // then never written, and the computer ran Medium billed as a Small.
   const finish = (async (): Promise<Response> => {
     let status: string;
     try {
-      const awake = await resizeAwake(env, computer, provider, resize, now, size.multiplierMilli);
+      const awake = await resizeAwake(env, computer, provider, resize, now, size.multiplierMilli, origin !== "system");
       if ("blocked" in awake) {
-        if (nextDisk !== currentDisk) await releaseDiskReservation();
+        await releaseReservation();
         return refuse(awake.blocked);
       }
       if ("refused" in awake) {
-        if (nextDisk !== currentDisk) await releaseDiskReservation();
+        await releaseReservation();
         return awake.refused;
       }
       status = awake.status;
     } catch (error) {
-      if (nextDisk !== currentDisk && providerMadeNothing(error)) {
-        await releaseDiskReservation();
-      }
+      // An answer that was lost may still resize it: held until a retry, or until the provider's list settles it (`cron.ts`).
+      if (providerMadeNothing(error)) await releaseReservation();
+      else await powerLogStatement(env, computer, RESIZE_UNANSWERED_ACTION, "resize", now).run()
+        .catch((logError: unknown) => reportCloudFailure("cloud.resize_unanswered_unsaved", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
       throw error;
     }
     const statements: D1PreparedStatement[] = [];
@@ -2082,12 +2250,19 @@ async function handleResize(request: Request, env: CloudEnv, computer: ComputerR
     // (a warning from before no longer holds, `idleStateOf`), so a grow never makes it due at once.
     computer.last_awake_at = now;
     statements.push(
-      // A confirmed grow is no longer a reservation, so it counts as billed disk from here.
+      // Its own claim ends with it, so a confirmed grow counts as billed disk from here. The tick may have settled that
+      // claim first; when another resize runs since, the size is that one's to write.
       // Off any ad price (`ad_full_milli`): Pricing v3 puts the new size on its price right after.
-      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, disk_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null${nextDisk !== currentDisk ? ", disk_reserved_at = null, disk_confirmed_gb = null" : ""} where instance_id = ?`)
-        .bind(size.cpu, size.memoryGb, nextDisk, rate, now, computer.instance_id),
-      ...statusChangeStatements(env, computer, status, now, "resize"),
+      env.DB.prepare(`update cloud_computers set cpu = ?, memory_gb = ?, multiplier_milli = ?, last_awake_at = ?, ad_full_milli = null,
+          disk_gb = case when disk_reserved_at is null then max(disk_gb, ?) else ? end,
+          disk_confirmed_gb = case when disk_reserved_at is null then null else ? end,
+          disk_reserved_at = case when disk_reserved_at is null then null else ? end
+        where instance_id = ? and (disk_reserved_at is null or disk_reserved_at = ?)`)
+        .bind(size.cpu, size.memoryGb, rate, now, nextDisk, after.diskGb, after.confirmedGb, after.reservedAt, computer.instance_id, now),
+      ...statusChangeStatements(env, computer, status, now, origin === "system" ? "auto_resize" : "resize"),
       ...launchStatements,
+      // Off a Free computer's timers' clock too (`timerIdle.ts`), unless the computer grew itself.
+      ...(origin === "system" ? [] : [usedStatement(env, computer.instance_id)]),
     );
     // The bigger disk is billed only now that the provider made it; a refused grow gave its room back above.
     if (nextDisk !== currentDisk) statements.push(diskDayStatement(env, account, now));
@@ -2164,13 +2339,14 @@ async function handleSleepLike(env: CloudEnv, computer: ComputerRow, provider: C
     const status = blocked ? await provider.stopInstance(computer.instance_id, reason) : await provider.sleepInstance(computer.instance_id, reason);
     // The person's Sleep: only while the computer's freeze still held when it slept.
     const inFreeze = !person || Date.now() - prepare.answeredAt <= SLEEP_MARK_WITHIN_MS;
+    if (person) await noteUsed(env, computer.instance_id);
     await recordStatus(env, computer, status, now, reason);
     // After the status write: a cleanup may delete it with no wake only once it rests with current backups.
     if (prepare.reportId && inFreeze) await markRestedWithBackups(env, computer.instance_id, prepare.reportId, now);
     return json({ status });
   } catch (error) {
     // The computer stays awake: it takes new work again now, not when its freeze runs out.
-    if (prepare.frozen) await unfreezeComputer(provider, computer.instance_id);
+    if (prepare.frozen) await unfreezeComputer(env, provider, computer.instance_id);
     if (error instanceof CloudProviderError && error.status === 400) return json({ status: computer.status });
     throw error;
   }
@@ -2392,8 +2568,18 @@ async function handleSignIn(request: Request, env: CloudEnv, computer: ComputerR
   return answer ? json(answer) : fail("sign_in_failed", "This computer didn't take its new sign-in. Try again in a moment.", 503);
 }
 
+/** A person's Sleep or Stop while a server move copies the computer's files: it would cut the copy, and leave its DAEX paused after the undo. */
+async function restRefusal(env: CloudEnv, computer: ComputerRow): Promise<Response | null> {
+  const moving = await serverJobHolds(env, computer.instance_id, "move");
+  return moving ? fail("computer_busy", moving, 409) : null;
+}
+
 async function handleStop(env: CloudEnv, computer: ComputerRow, provider: CloudProvider, now: number): Promise<Response> {
+  const moving = await restRefusal(env, computer);
+  if (moving) return moving;
   const status = await provider.stopInstance(computer.instance_id, "user");
+  // A person's Stop is use, also of a computer a timer woke.
+  await noteUsed(env, computer.instance_id);
   await recordStatus(env, computer, status, now, "user");
   return json({ status });
 }
@@ -2431,11 +2617,25 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     return fail("template_unset", CANT_MAKE_COMPUTER_MESSAGE, 503);
   }
   if (isUpdateOrRollbackInFlight(computer)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  // It restarts the computer, as a resize does: never while a move, a job, a resize or a delete works on it. Its own write asks again (`startCloudUpdate`).
+  const heldRefusal = async (): Promise<Response | null> => {
+    const held = await jobStartRefusal(env, computer.instance_id, now);
+    if (!held) return null;
+    return held.code === "computer_deleting" ? computerDeleting(computer) : fail(held.code, held.message, 409);
+  };
+  const held = await heldRefusal();
+  if (held) return held;
   const { blocked } = await wakeBlocker(env, computer, now);
   if (blocked) return blocked.response;
   // An update wakes a sleeping computer, so it counts toward the awake cap like any wake.
   const capped = await awakeRoom(env, computer, now);
   if (capped) return capped.response;
+  if (reason === "manual") {
+    // It is use, as every wake: an idle cleanup in flight sees it before its delete. A resting computer keeps its saved rest
+    // until the update boots it: from the update's own claim on, every delete waits for it.
+    const refused = await idleMarkRefusal(env, computer, now);
+    if (refused) return refused;
+  }
   try {
     // Saved with the update: whether this image sends a boot report decides its rollback, whatever the channel says later.
     const expectsReport = automaticTemplate(targets, channel) === templateVersion;
@@ -2484,8 +2684,9 @@ async function handleUpdate(request: Request, env: CloudEnv, computer: ComputerR
     });
     return json({ ...started, started: true });
   } catch (error) {
-    if (error instanceof CloudUpdateInProgressError) return fail("update_in_progress", error.message, 409);
-    throw error;
+    if (!(error instanceof CloudUpdateInProgressError)) throw error;
+    // Another update got in first, or something else that works on the computer did.
+    return await heldRefusal() ?? fail("update_in_progress", error.message, 409);
   }
 }
 
@@ -2541,13 +2742,11 @@ async function refuseUnlessRestsSaved(env: CloudEnv, provider: CloudProvider, co
   return instance ? null : "gone";
 }
 
-const COMPUTER_ALREADY_DELETING_MESSAGE = "DAEX Cloud is deleting this computer already. Nothing else was deleted.";
-
 /**
  * The delete claim of a move from the saved copy (`idle_deleting_at`, the
  * claim the idle cleanup holds for its own delete). One conditional write:
- * it holds only while the row still rests with current backups and no
- * other delete holds the computer. While it holds, every wake path (a
+ * it holds only while the row still rests with current backups, and no
+ * update (which boots it) nor other delete holds the computer. While it holds, every wake path (a
  * start, a command, a sign-in, a sent message, the computer's own use
  * report) is refused (`recordIdleUse` answers `deleting`, and
  * `takeFromDeletes` refuses a wake of a resting computer in the same write
@@ -2560,23 +2759,20 @@ async function claimSavedDelete(env: CloudEnv, computer: ComputerRow, now: numbe
     update cloud_computers set idle_deleting_at = ?
     where instance_id = ? and deleted_at is null and (idle_deleting_at is null or idle_deleting_at < ?)
       and backup_rest_at is not null and backup_report_state = 'current' and status in ('sleeping', 'stopped')
-      and (? is null or backup_rest_at = ?)
+      and (? is null or backup_rest_at = ?) and ${NOT_HELD_SQL} and ${notUpdatingSql("cloud_computers")}
   `).bind(now, computer.instance_id, now - SAVED_DELETE_CLAIM_STALE_MS, restedAt, restedAt).run();
   if ((claimed.meta?.changes ?? 0) === 1) return null;
+  const busy = await serverJobHolds(env, computer.instance_id);
+  if (busy) return fail("computer_busy", busy, 409);
   const saved = await restingBackupState(env, computer.instance_id);
   if (!saved.ok) return fail(saved.code, saved.reason, 409);
-  const rest = restedAt == null ? null : await env.DB.prepare("select backup_rest_at from cloud_computers where instance_id = ?")
-    .bind(computer.instance_id).first<{ backup_rest_at: number | null }>();
-  return rest && rest.backup_rest_at !== restedAt ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
+  const since = await ownedComputer(env, computer.user_id, computer.instance_id);
+  if (since && isUpdateOrRollbackInFlight(since)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  return since && restedAt != null && since.backup_rest_at !== restedAt ? fail("work_changed", WORK_CHANGED_MESSAGE, 409) : fail("computer_deleting", COMPUTER_ALREADY_DELETING_MESSAGE, 409);
 }
 
 /** A delete whose work check read a rest that has ended since: someone used the computer after the check. */
 const WORK_CHANGED_MESSAGE = "This computer was used after DAEX checked its work, so it wasn't deleted. Check again, then delete.";
-
-/** A delete that didn't happen gives its claim back, so the computer takes work again. */
-export const unclaimSavedDelete = (env: CloudEnv, instanceId: string, now: number): Promise<unknown> =>
-  env.DB.prepare("update cloud_computers set idle_deleting_at = null where instance_id = ? and idle_deleting_at = ?").bind(instanceId, now).run()
-    .catch((error: unknown) => reportCloudFailure("cloud.saved_delete_unclaim_failed", { instanceId, message: error instanceof Error ? error.message : "unknown" }));
 
 /** A failed launch's computer someone used: the sweeps keep it (`launchComputerInUse`), with its `request_id`. */
 async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise<boolean> {
@@ -2590,7 +2786,63 @@ async function keptByFailedLaunch(env: CloudEnv, computer: ComputerRow): Promise
 async function handleDelete(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, context: CloudRequestContext): Promise<Response> {
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-  return await deleteComputerAsAsked(env, computer, provider, body, context);
+  // Runs to its end when the caller goes away, as a resize does (`handleResize`): an app stops waiting before the
+  // provider's slowest delete answers, and one cut there left its claim on a computer nobody was deleting.
+  const finish = deleteComputerAsAsked(env, computer, provider, body, context);
+  context.waitUntil?.(finish.then(() => undefined, (error: unknown) => {
+    logCloud("cloud.delete_finish_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.message : String(error) });
+  }));
+  return await finish;
+}
+
+/** Has a computer do what clients changed on its sessions now. Only one that is on: an edit never wakes one. */
+async function tellOfEdits(provider: CloudProvider, computer: Pick<ComputerRow, "instance_id" | "status" | "idle_claimed_at">): Promise<void> {
+  if (computer.status !== "running" || computer.idle_claimed_at != null) return;
+  // The provider's word: a command wakes a computer that fell asleep since the row was written.
+  if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
+  await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
+}
+
+/**
+ * After an app's own size change, what clients changed on the old computer's sessions is the new one's to do
+ * (`handOverEditsOfLeftComputer`, or the close of the old one). It is on with its projects open, and reads its edits at
+ * a start or a wake only. Not lost when this fails: its next wake does them.
+ */
+async function tellNewComputerOfEdits(env: CloudEnv, provider: CloudProvider, old: ComputerRow, waitUntil?: CloudWaitUntil): Promise<void> {
+  const tell = async () => {
+    const target = await env.DB.prepare(`
+      select t.* from cloud_computers t
+      where t.user_id = ?2 and t.deleted_at is null and t.mac_delete_after_save_at is null
+        and (t.moving_from = ?1 or t.instance_id in (select target_instance_id from cloud_computer_moves where source_instance_id = ?1 and user_id = ?2))
+        and exists (select 1 from cloud_session_edits e where e.user_id = ?2 and e.machine_key = t.machine_key)
+      order by t.created_at desc limit 1
+    `).bind(old.instance_id, old.user_id).first<ComputerRow>();
+    if (target) await tellOfEdits(provider, target);
+  };
+  const told = tell().catch((error: unknown) =>
+    logCloud("cloud.moved_edits_nudge_failed", { userId: old.user_id, instanceId: old.instance_id, message: error instanceof Error ? error.message : "unknown" }));
+  if (waitUntil) waitUntil(told);
+  else await told;
+}
+
+/**
+ * An app's own size change can't delete the old computer, so both go on (`moveHere`, `cloudMachineCopy.ts`; a server's
+ * move does the same in `keepSource`). The app asks for that delete only once the new one has the files, so what
+ * clients changed meanwhile is the new one's to do.
+ */
+async function handOverEditsOfLeftComputer(env: CloudEnv, computer: ComputerRow): Promise<void> {
+  try {
+    const target = await env.DB.prepare(`
+      select instance_id, machine_key from cloud_computers
+      where user_id = ? and moving_from = ? and deleted_at is null and mac_delete_after_save_at is null
+        and machine_key is not null and instance_id not like 'pending:%'
+      order by created_at desc limit 1
+    `).bind(computer.user_id, computer.instance_id).first<{ instance_id: string; machine_key: string }>();
+    if (!target || !computer.machine_key || target.machine_key === computer.machine_key) return;
+    await env.DB.batch(movePendingEditsStatements(env, { userId: computer.user_id, fromMachineKey: computer.machine_key, toMachineKey: target.machine_key, besideInstanceId: target.instance_id }));
+  } catch (error) {
+    reportCloudFailure("cloud.left_computer_edits_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
+  }
 }
 
 /**
@@ -2598,7 +2850,8 @@ async function handleDelete(request: Request, env: CloudEnv, computer: ComputerR
  * `keepLane`, `onlyIfRestedAt`): the delete a person's Settings, a lane's
  * Delete and the server's own scout release (`botComputerRelease.ts`) all go
  * through, so billing, backups and the lists close the same way. `origin`
- * names a server job for analytics (a body's `who` reads as an agent's).
+ * names a server job for analytics (a body's `who` reads as an agent's), and
+ * `claimed` says that job took the delete's claim itself, at this `now`.
  */
 export async function deleteComputerAsAsked(
   env: CloudEnv,
@@ -2606,7 +2859,7 @@ export async function deleteComputerAsAsked(
   provider: CloudProvider,
   body: Record<string, unknown>,
   { now, waitUntil }: CloudRequestContext,
-  origin?: "system",
+  { origin, claimed = false }: { origin?: "system"; claimed?: boolean } = {},
 ): Promise<Response> {
   const who = shortText(body.who, 200);
   // A launch's own cleanup never deletes a computer kept for someone's work: a cancel's or a Retry's keep
@@ -2636,29 +2889,62 @@ export async function deleteComputerAsAsked(
     // Gone already: nothing can wake it, so no claim; the close below finishes the delete.
     const refused = rests === "gone" ? null : await claimSavedDelete(env, computer, now, restedAt);
     if (refused) return refused;
+  } else {
+    // Either end of a running move or copy: deleting one while the other holds half the files could lose both.
+    const refused = await claimComputerDelete(env, computer.instance_id, now, { claimed });
+    if (refused) return fail(refused.code, refused.message, 409);
   }
   /** Nothing was deleted: the claim goes, so the computer takes work again. */
   const giveBack = async () => {
-    if (onlyIfSaved) await unclaimSavedDelete(env, computer.instance_id, now);
+    await unclaimComputerDelete(env, computer.instance_id, now);
+  };
+  /** For each write before the provider is asked: one that throws gives the claim back too. */
+  const failed = async (error: unknown): Promise<never> => {
+    await giveBack();
+    throw error;
   };
   if (keepLane) {
-    const refused = await markKeepLane(env, provider, computer, shortText(keepLane.branchRef, 300)).catch(async (error: unknown) => {
-      await giveBack();
-      throw error;
-    });
+    const refused = await markKeepLane(env, provider, computer, shortText(keepLane.branchRef, 300)).catch(failed);
     if (refused) {
       await giveBack();
       return refused;
     }
   } else if (computer.lane_keep_reason) {
     // A plain delete keeps no lane, even after an earlier freeing that didn't finish.
-    await unmarkKeepLaneStatement(env, computer.instance_id).run();
+    await unmarkKeepLaneStatement(env, computer.instance_id).run().catch(failed);
   }
   const reason = shortText(body.reason, 200) ?? (keepLane ? "freed" : "user");
   // Deleting a computer deletes its saved chats, CLI/shell copies and Git summaries
   // too, unless the caller explicitly asked to keep chats or is finishing a move
   // (including a scout moved off DAEX Cloud, which also keeps its lane backups).
   const afterOptions = afterDeleteOptionsFor(reason, { keepChats: body.keepChats === true });
+  /** What runs once the computer is gone, as a mark keeps it for the sweep. */
+  const after = { personDeletedLane: reason === "user", laneId: computer.lane_id ?? null, machineKey: computer.machine_key ?? null, ...afterOptions };
+  /** Hidden from the person before its provider let it go: release what its chats borrowed, then drop its saved
+   * chats, CLI/shell copies, capsules and Git summaries, so no ghost "Computer deleted" lane lingers meanwhile.
+   * Backups and @ menus wait for the sweep's `afterComputerDeleted`. */
+  const dropSavedData = async (): Promise<void> => {
+    if (afterOptions.keepChats) return;
+    const runnersOk = await releaseBorrowedComputersForDeletedComputer(env, computer, reason === "user", { provider, now, waitUntil });
+    if (runnersOk) await deleteSavedDataWithComputer(env, computer, reason === "user");
+  };
+  const deletedAnswer = async (): Promise<Response> => {
+    const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
+    // An agent's delete names its chat; a person's desktop leaves `who` unset.
+    const deletedPlan = await planFactsFor(env, computer.user_id);
+    captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
+    return json({ deleted: true });
+  };
+  // A borrowed computer goes with its chat, often when nobody looks any more: its delete is owed before the provider
+  // is asked (no charge from here, gone for the person), so one the provider refuses is the sweep's to finish.
+  if (computer.runner_chat_id && !keepLane && !onlyIfSaved) {
+    const owed = await markBorrowedComputerOwed(env, computer, { who, reason, after }, now, { asked: true }).catch(failed);
+    if (owed) {
+      if (await tryOwedDelete(env, provider, computer, owed, now)) await runAfterSteps(env, provider, computer, after, now, reason);
+      else await dropSavedData();
+    }
+    return await deletedAnswer();
+  }
   // Whether the provider's delete ran: until it did, every way out gives the mark and the claim back.
   let providerDeleted = false;
   /** A Mac marked for the sweep's delete: what runs after the delete runs there. */
@@ -2689,26 +2975,17 @@ export async function deleteComputerAsAsked(
       await markMacDeleteAfterSave(env, computer, {
         who,
         reason,
-        ...(keepLane ? {} : {
-          after: {
-            personDeletedLane: reason === "user",
-            laneId: computer.lane_id ?? null,
-            machineKey: computer.machine_key ?? null,
-            ...afterOptions,
-          },
-        }),
+        ...(keepLane ? {} : { after }),
       }, now);
-      // The Mac is confirmed stopped and hidden from the person immediately: drop its saved chats,
-      // CLI/shell copies, capsules and Git summaries now so no ghost "Computer deleted" lane lingers
-      // while NoMac finishes saving its drive. Backups and @ menus wait for the sweep's
-      // `afterComputerDeleted` once NoMac lets go.
-      if (!keepLane && !afterOptions.keepChats) {
-        await deleteSavedDataWithComputer(env, computer, reason === "user");
-      }
+      if (!keepLane) await dropSavedData();
       providerDeleted = true;
       waitsForMac = true;
       logCloud("cloud.mac_delete_after_save", { userId: computer.user_id, instanceId: computer.instance_id, reason });
     } else {
+      if (reason === "moved" && !providerDeleted) {
+        await handOverEditsOfLeftComputer(env, computer);
+        await tellNewComputerOfEdits(env, provider, computer, waitUntil);
+      }
       throw error;
     }
   } finally {
@@ -2723,22 +3000,14 @@ export async function deleteComputerAsAsked(
     }
   }
   if (!keepLane && !waitsForMac) {
-    const afterOk = await afterComputerDeleted(env, computer, reason === "user", afterOptions);
+    const afterOk = await afterComputerDeleted(env, computer, reason === "user", afterOptions, { provider, now, waitUntil });
     if (!afterOk) {
-      await scheduleAfterDeleteRetry(env, computer, {
-        personDeletedLane: reason === "user",
-        laneId: computer.lane_id ?? null,
-        machineKey: computer.machine_key ?? null,
-        ...afterOptions,
-      }, now, reason).catch((error: unknown) =>
+      await scheduleAfterDeleteRetry(env, computer, after, now, reason).catch((error: unknown) =>
         reportCloudFailure("cloud.after_delete_retry_schedule_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
     }
   }
-  const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-  // An agent's delete names its chat; a person's desktop leaves `who` unset.
-  const deletedPlan = await planFactsFor(env, computer.user_id);
-  captureCloudAction(env, waitUntil, computer.user_id, { action: "delete", plan: deletedPlan.plan, ...(deletedPlan.comp ? { comp: true } : {}), origin: origin ?? (who ? "agent" : "person"), tier: tierOf(size) }, computer.instance_id, now);
-  return json({ deleted: true });
+  if (reason === "moved") await tellNewComputerOfEdits(env, provider, computer, waitUntil);
+  return await deletedAnswer();
 }
 
 async function handleExec(request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, { now }: CloudRequestContext): Promise<Response> {
@@ -2869,7 +3138,17 @@ async function buildInstancesPayload(
       }
     }
   }
-  const personStopped = await macsStoppedByPerson(env, [...rowById.values()]);
+  const borrowingChats = rows.flatMap((row) => row.runner_chat_id ?? []);
+  const [personStopped, chatComputers] = await Promise.all([
+    macsStoppedByPerson(env, [...rowById.values()]),
+    borrowingChats.length
+      // Once more: a client that isn't told can't name what a delete takes along.
+      ? chatsOnLiveComputers(env, userId, borrowingChats).catch(() => chatsOnLiveComputers(env, userId, borrowingChats)).catch((error: unknown) => {
+          reportCloudFailure("cloud.runner_chat_place_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+          return null;
+        })
+      : null,
+  ]);
   return {
     data: all
       .filter((instance) => owned.has(instance.id))
@@ -2878,7 +3157,8 @@ async function buildInstancesPayload(
         // Unread spend is left out, never shown as 0.
         const spend = spent ? computerSpendFacts(row, spent.get(instance.id), now) : {};
         if (macHidden && row && isMacRow(row)) return { ...hiddenMacInstance(row), ...spend };
-        return { ...withUseFacts(withUpdateFacts(instance, row, targets), row, personStopped.has(instance.id)), ...spend };
+        const chatPlace = row?.runner_chat_id && chatComputers ? { runnerChatInstanceIds: chatComputers.get(row.runner_chat_id) ?? [] } : {};
+        return { ...withUseFacts(withUpdateFacts(instance, row, targets), row, personStopped.has(instance.id)), ...spend, ...chatPlace };
       }),
   };
 }
@@ -2894,10 +3174,24 @@ async function tierChangeRefusal(env: CloudEnv, account: AccountRow, size: Cloud
   if (await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open") {
     return fail("github_required", "Connect GitHub or add a card to use a larger computer.", 403);
   }
-  if (network?.soft ?? await tightenedBar(env, account.user_id, now)) {
+  if (network?.soft ?? await tightUnverifiedCreates(env, account.user_id, now)) {
     return fail("unverified_ip_rate_limited", "Connect GitHub or add a card to use a larger computer.", 429);
   }
   return null;
+}
+
+/**
+ * What already works on `source`, so a move of it can't start: another move
+ * or server job, an update or a disk grow (each restarts it, which would cut
+ * the copy), or a delete. A start is use: a cleanup that is only saving it
+ * then leaves it.
+ */
+async function moveCollision(env: CloudEnv, source: ComputerRow, now: number): Promise<Response | null> {
+  const busy = await computerJobBusy(env, source.instance_id);
+  if (busy) return fail("computer_busy", busy, 409);
+  if (isUpdateOrRollbackInFlight(source)) return fail("update_in_progress", new CloudUpdateInProgressError().message, 409);
+  if (source.disk_reserved_at != null) return fail("computer_busy", COMPUTER_RESIZING_MESSAGE, 409);
+  return await idleMarkRefusal(env, source, now);
 }
 
 /**
@@ -2918,17 +3212,17 @@ async function moveRefusal(env: CloudEnv, source: ComputerRow, size: CloudSize, 
   const empty = outOfHoursFor(size.multiplierMilli, false, Boolean(source.upstream));
   if (empty) return refuse(empty);
   if (await freeCapRefuses(env, account, now, waitUntil)) return refuse({ response: cantMakeComputer(), refusal: "owner_limit" });
-  if (source.moving_from != null || await env.DB.prepare("select 1 as busy from cloud_computers where moving_from = ? and deleted_at is null limit 1").bind(source.instance_id).first()) {
-    return fail("computer_busy", "This computer is in the middle of a move. Try again when the move is done.", 409);
-  }
+  const collision = await moveCollision(env, source, now);
+  if (collision) return collision;
   if (readPlanCleanupChoiceIds(account).includes(source.instance_id)) {
     return fail("computer_busy", "DAEX is freeing this computer for your plan, so it can't move now.", 409);
   }
   // As its create checks: an account over its plan gets no move, and the count leaves only this source out.
   const over = overPlanLimits(env, account, computers, "move") ?? await computerLimitCheck(env, account, now, source.instance_id);
   if (over) return refuse(over);
-  const tooBig = holdRefusal(source, size, source.disk_gb);
-  if (tooBig) return refuse(tooBig);
+  // The files must fit, not the whole disk: a move to the other kind makes a new one.
+  const tooBig = moveFitRefusal(source, size, now);
+  if (tooBig) return refuse(diskRefusal("disk_limit", tooBig, "tier_limit", "tier_limit"));
   return null;
 }
 
@@ -2950,7 +3244,7 @@ function copyDepsFor(env: CloudEnv, provider: CloudProvider | null, ctx: CloudRe
 }
 
 const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer: ComputerRow, provider: CloudProvider, ctx: CloudRequestContext) => Promise<Response>> = {
-  "POST sleep": (_request, env, computer, provider, ctx) => sleepThenRewake(env, computer, provider, ctx, "user"),
+  "POST sleep": async (_request, env, computer, provider, ctx) => await restRefusal(env, computer) ?? await sleepThenRewake(env, computer, provider, ctx, "user"),
   // The computer's own sleep. `backupReportId` names the backup report it made just before: it rests with those backups.
   "POST idle": async (request, env, computer, provider, { now, waitUntil }) => {
     const body = await readJson(request).catch(() => null);
@@ -2961,6 +3255,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
       await noteIdleRefused(env, computer, busy, now);
       return fail("computer_busy", "This computer just got work, so it stays awake for now.", 409);
     }
+    // A move, a copy or a free works on it: asleep, it would stop halfway.
+    const held = await serverJobHolds(env, computer.instance_id);
+    if (held) return fail("computer_busy", held, 409);
     return await sleepThenRewake(env, computer, provider, { now, waitUntil }, "idle_request", reportId);
   },
   "POST start": async (request, env, computer, provider, ctx) =>
@@ -3088,7 +3385,9 @@ const instanceRoutes: Record<string, (request: Request, env: CloudEnv, computer:
   "POST mac-view": async (request, env, computer, _provider, { now }) => {
     const body = await readJson(request);
     if (!body || (body.control !== undefined && typeof body.control !== "boolean")) return badRequest(UNREADABLE_REQUEST_MESSAGE);
-    return json(await viewMac(env, computer, body.control === true, now));
+    const link = await viewMac(env, computer, body.control === true, now);
+    await noteUsed(env, computer.instance_id);
+    return json(link);
   },
   "POST backups": async (_request, _env, computer, provider) => json(await provider.createBackup(computer.instance_id)),
   "POST signed-url": async (request, _env, computer, provider) => {
@@ -3424,7 +3723,10 @@ function launchDepsFor(request: Request, env: CloudEnv, userId: string, provider
     gitCheck: (origin) => serverGitCheck(env, authorization, origin, userId),
     // A new launch makes a computer: the owner's kill switch and the hourly limit (never a replay of one).
     refuseNewLaunch: () => newWorkRefusal(env, userId, "launch", ctx.now, ctx.waitUntil),
-    computerLimitRefusal: async () => (await computerLimitCheck(env, await loadAccount(env, userId, ctx.now), ctx.now))?.response ?? null,
+    planLimitRefusal: async (isMac) => {
+      const account = await loadAccount(env, userId, ctx.now);
+      return (await computerLimitCheck(env, account, ctx.now) ?? (isMac ? null : await planDiskRefusal(env, account, DISK_ON_CREATE_GB)))?.response ?? null;
+    },
     onProgress: (record) => noteAutomationLaunchProgress(env, record, { now: ctx.now }),
     waitUntil: ctx.waitUntil,
     onSnapshotReadyToBuild: async (args) => {
@@ -3495,13 +3797,15 @@ async function handleComputerUse(request: Request, env: CloudEnv, computer: Comp
     if (waitUntil) waitUntil(touch);
     else await touch;
   }
+  // A busy report says only that something runs there, a timer's work too: it isn't a person's use (`timerIdle.ts`).
   if (!busy) {
     // A person at its terminal during a launch's free sign-in wait: the meter runs from here.
     if (computer.free_wake_started_at != null) await endSignInFreeAt(env, computer, now);
     // Before the launch's chat started, the server keeps the computer for the person (`launchComputerInUse`).
     await noteLaunchComputerUse(env, computer.instance_id, now);
   }
-  const refused = await idleUseRefusal(env, computer, now);
+  // Not taken unless it is recorded: the computer sends it again (`noteRemoteWork`).
+  const refused = await idleUseRefusal(env, computer, now, !busy, true);
   return refused ?? json({ ok: true });
 }
 
@@ -3576,6 +3880,8 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         reportCloudFailure("cloud.no_provider_key");
         return;
       }
+      // A message is use, also while a timer has the computer awake.
+      await noteUsed(env, computer.instance_id);
       // Signed out, it is never woken or updated: the message is kept, and read when its brain starts after "Sign in
       // again". One that runs is still told: it can have signed in just now, and it reads its messages at its start
       // only. A failed read stops no message: nothing asks for this wake again.
@@ -3931,7 +4237,7 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   if (path === CLOUD_PATHS.projectsOverview) {
     return request.method === "GET" ? handleProjectOverview(url, env, caller.userId, now, request) : notFound();
   }
-  if (path === CLOUD_PATHS.sessions || path.startsWith(`${CLOUD_PATHS.sessions}/`)) return routeSessionCopies(request, url, path, env, caller.userId, now);
+  if (path === CLOUD_PATHS.sessions || path.startsWith(`${CLOUD_PATHS.sessions}/`)) return routeSessionCopies(request, url, path, env, caller.userId, now, waitUntil, provider);
   if (path === CLOUD_PATHS.git || path.startsWith(`${CLOUD_PATHS.git}/`)) return routeGitSummaries(request, url, path, env, caller.userId, now);
   if (path.startsWith(`${CLOUD_PATHS.mentions}/`)) return routeMentionSnapshots(request, url, path, env, caller.userId, now);
   if (path.startsWith(`${CLOUD_PATHS.capsules}/`)) return routeForkCapsules(request, path, env, caller.userId, now);
@@ -3970,20 +4276,20 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
   // Saved chats need no provider: they stay readable when the computer can't be.
   if (path === CLOUD_PATHS.chats || path.startsWith(`${CLOUD_PATHS.chats}/`)) {
     const edited = await routeSessionEdits(request, path, env, caller.userId, now, waitUntil, async (computer) => {
-      // Only a computer that is on: an edit never wakes one.
-      if (!provider || computer.status !== "running" || computer.idle_claimed_at != null) return;
-      // The provider's word: a command wakes a computer that fell asleep since the row was written.
-      if (!isMeteredStatus((await provider.getInstance(computer.instance_id)).status)) return;
-      await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
-    });
+      if (provider) await tellOfEdits(provider, computer);
+    }, provider);
     if (edited) return edited;
-    return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil);
+    return routeSavedChats(request, url, path, env, caller.userId, now, waitUntil, provider);
   }
+  if (path === CLOUD_PATHS.runnerChat) return handleRunnerChatMove(request, env, caller.userId, now);
   // Lanes without a computer are rows only: readable with no provider, like saved chats.
   if (path === CLOUD_PATHS.lanesWithoutComputer || path.startsWith(`${CLOUD_PATHS.lanesWithoutComputer}/`)) {
     // A forgotten lane's saved work and its chats under every computer go with it.
     // A lane moved to the person's own machine keeps what moved there (and its backups when that lane has other work).
     return routeLanesWithoutComputer(request, path, env, caller.userId, async (laneId, keep) => {
+      if (!keep && !await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil })) {
+        throw new Error("The computers this lane's chats borrowed could not be released.");
+      }
       // After a move, a staged copy that is still here is one the person's machine couldn't take: it stays.
       if (!keep?.backups) await deleteBackupsForLane(env, caller.userId, laneId, !keep);
       await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);

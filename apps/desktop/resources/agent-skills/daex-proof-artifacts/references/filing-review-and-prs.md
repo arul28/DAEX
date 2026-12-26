@@ -28,6 +28,7 @@ daex proof review <id> --from 12 --to 18 --text       # zoom into a specific vid
 ## 3. Freshness & provenance
 
 - **Duplicate refusal (`PROOF_DUPLICATE`):** attaching bytes already filed (e.g. a renamed copy of an older recording) is refused. Record fresh proof or report the recording failure — never work around it.
+- **Citing the same file again (`--reuse`):** `daex proof attach <file> --caption "..." --reuse --text` exits 0 with the existing `cite:` line instead of `PROOF_DUPLICATE`. Use it only to re-cite the same freshly captured file you already filed in this chat or lane. Never use it to pass off stale proof as new. Duplicates of another chat's or lane's proof you are not authorized to read stay refused.
 - **Older-video warning:** attaching an MP4/MOV created before the current request files with `warning: This video was recorded at …, before this request.` Always repeat that warning to the user.
 - **Provenance:** fresh, unchanged DAEX captures keep DAEX's capture/recorder label; anything else is labeled *"attached by the agent"*.
 

@@ -289,7 +289,8 @@ Renderer components are under `renderer/components/`.
   `providers/accounts/` (Accounts panel), `providers/keys/` (API keys,
   OpenCode custom providers; field specs in `providerKeySpecs.ts`),
   `providers/ProviderContextPanel.tsx`, `PiProvidersPanel.tsx`,
-  `OAuthConnectModal.tsx`, `providers/cliTools.ts`.
+  `OAuthConnectModal.tsx`, `providers/SignInMethodRows.tsx`,
+  `providers/cliTools.ts`.
 - Integrations: `integrations/` (`IntegrationsHome.tsx`,
   `ComposioAppPage.tsx`, `VendorMcpAppPage.tsx`, `MacAppDetailPage.tsx`,
   `UnifiedBuiltInPages.tsx`, `WhereScopePicker.tsx`, `ProjectScopePicker.tsx`,
@@ -306,8 +307,7 @@ Renderer components are under `renderer/components/`.
   `mcp/` (MCP servers and the catalogue dialog;
   [mcp-servers.md](./mcp-servers.md)),
   `GitHubIntegrationSection.tsx`, `GitHubSection.tsx`,
-  `github/GitHubAppInstallPanel.tsx`, `LinearIntegrationSection.tsx`,
-  `LinearSection.tsx`, `JiraSection.tsx`.
+  `github/GitHubAppInstallPanel.tsx`, `LinearSection.tsx`, `JiraSection.tsx`.
 - DAEX Cloud: `CloudSection.tsx`, `CloudAlwaysAllowCard.tsx`,
   `WebAccountCloudCards.tsx`, `cloudDashboard/CloudDashboard.tsx`.
 - Passwords & Secrets: `passwords/PasswordsSection.tsx`, `PasswordDialogs.tsx`
@@ -374,6 +374,9 @@ Renderer components are under `renderer/components/`.
   `shared/types/keepAwake.ts`: keep-awake.
 - `main/services/runtime/quitPrompt.ts`, `app/QuitPromptHost.tsx`,
   `shared/quitPromptModel.ts`: the quit and restart confirmation.
+- `main/services/runtime/desktopRecordings.ts`: recordings that end with the
+  desktop app. Quitting, closing a window that records and updating read it, so
+  none of them drops a recording without asking, even after "Don't ask again".
 - `main/services/updates/` and `app/AutoUpdate*.tsx`: auto-update
   ([desktop-auto-update.md](./desktop-auto-update.md)).
 - `main/services/tools/agentToolsCacheService.ts`: the desktop half of the
@@ -571,9 +574,9 @@ CTO first run is the model picker: a project with no stored CTO model opens on
   out. If storage setup fails, Desktop can still create the local folder.
 - **Open project** offers **From GitHub** (browse or paste a URL) and
   **Open local folder** (pick an online computer if several are available).
-  A folder without an origin stays on its computer. The account list
-  can show its name, path and computer without copying source files.
-  Open DAEX there or [publish to GitHub](#github) to clone it elsewhere.
+  A folder without an origin stays on its computer and is not on the account
+  (`daex projects add --account` says so). Open DAEX there or
+  [publish to GitHub](#github) to clone it elsewhere.
 
 Adding a project no longer asks which computers should get copies. When
 another computer needs one, `projects.planCopy` looks for a registered or
@@ -803,12 +806,35 @@ check" row; a project row can be ignored per folder
 **Other machines** are reached from Your computers or from a provider's accounts. A
 machine's page reads and writes through its pin; a row only that machine can
 change shows its value and "Change on that machine". GitHub and Linear calls
-carry the page's pin; browser steps open on this computer, and Linear browser
-sign-in is not offered for another machine (its callback cannot reach it).
+carry the page's pin and browser steps open on this computer. The desktop app
+forwards Linear's sign-in callback to that machine
+([linear-integration](../linear-integration/README.md#gotchas)).
 
 **Project pages** read from the project's machine. Deleted & Archived reads
 every online copy at once (not an asleep DAEX Cloud computer) and acts on each
 row's own pin. A machine change clears the previous machine's data first.
+
+#### Project pages with no copy online
+
+DAEX Cloud is not a copy (`ProjectCopyScope.tsx`). One notice names the project's
+computers and offers Connect or Add a copy (`ProjectComputersNotice.tsx`); what
+the account holds stays, on a DAEX Cloud pin (`useAccountProjectPage`):
+
+- **This project** keeps the name and the copies list.
+- **Lanes & pull requests** keeps where new lanes start (branches from GitHub),
+  branch names, the template that new lanes get and the pull request rows
+  (`LanesAccountPage`). This computer reads and saves them in the account settings
+  store, with the rules of a computer that has the project
+  (`main/services/account/accountProjectSettings.ts`). The account does not know
+  the main checkout's branch (`primaryBranch: ""`; null is a checkout on no
+  branch). A template can hold keys that one computer has, so it can be picked
+  there, not edited. The lane list and the settled-chat switches are on a computer.
+- **Integrations** uses the signed-in account
+  ([linear-integration](../linear-integration/README.md#connect-and-disconnect));
+  GitHub shows this computer's own sign-in over the machine route. With copies
+  online it uses this computer's copy first, not a saved pick.
+- **Disk space** and, on DAEX Web, Lanes & pull requests show only the notice. The
+  web's Linear and Jira pages show the status and dim the changes.
 
 ### Settings with no project
 
@@ -1077,7 +1103,9 @@ email addresses or home folder, while the rest of a path stays (`~/.grok`).
   Devin, Muse, Copilot, Droid and Kimi through `agentCliLoginRunner.ts`, Pi in
   `PiProvidersPanel.tsx` (DAEX stores nothing typed into a Pi prompt), OpenCode
   subscriptions in `OAuthConnectModal.tsx` (settles on
-  `onOpencodeOAuthStatus`, no polling). On DAEX Cloud, Qwen Code signs in with
+  `onOpencodeOAuthStatus`, no polling; for another machine this computer
+  [takes the browser's way back](../remote-runtime/README.md#provider-sign-ins-on-another-machine)).
+  On DAEX Cloud, Qwen Code signs in with
   a DashScope key (`shared/cloudSignIns.ts`). A Qwen subscription (Qwen
   Account with Subscription, Plus or Pro) signs in only in Qwen's own `/auth`
   menu, so **Sign in with a Qwen subscription** (`bodies/QwenBody.tsx`) opens
@@ -1274,7 +1302,15 @@ to the next chat or terminal started there.
   GitHub or use an authorized `gh` login or personal access token (PAT).
   `resolveGithubCreateRepositoryRoute` selects the user or organization
   endpoint. DAEX checks the returned owner. For a DAEX-hosted repository
-  it copies and verifies local branches and tags, excluding hidden saves.
+  it copies and verifies local branches and tags, excluding hidden saves. For a
+  tab on another computer's copy, that computer does it. With no computer that
+  has a copy online, and always on DAEX Web, the account server publishes a
+  DAEX-hosted project (`POST /account/projects/<id>/publish-direct`), privately
+  only: a public publish reads the full history for secrets on a computer. Web
+  and desktop share its rules (`shared/accountProjectPublish.ts`): a publish
+  whose answer was lost is looked up before another is sent, and a change of
+  account stops it. On the desktop the call runs in main
+  (`project.accountPublish`), which keeps the token.
 - **How GitHub connects** is an account setting: **GitHub CLI only** uses
   `gh auth login`; **App, token or CLI** restores every choice.
 - **GitHub is optional during setup.** Continue or open projects without it.

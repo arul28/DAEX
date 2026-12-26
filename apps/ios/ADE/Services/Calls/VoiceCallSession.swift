@@ -262,11 +262,19 @@ final class VoiceCallSession: ObservableObject, Identifiable {
       closing.append(Task { _ = try? await brain.call(method, ["token": token, "endReason": failed ? "error" : "user"], timeout: 15) })
     }
     if let mint, let lease, let record {
-      let account = account
-      closing.append(Task {
-        try? await account.revoke(mint, lease: lease)
+      closing.append(Task { [self] in
+        await self.revokeSafely(mint, lease: lease)
         await VoiceUsageLedger.settle(record, lease: lease)
       })
+    }
+  }
+
+  private func revokeSafely(_ mint: VoiceMint, lease: VoiceAccountClient.Lease) async {
+    do {
+      try await account.revoke(mint, lease: lease)
+    } catch is CancellationError {
+    } catch {
+      CrashReporting.capture(error, context: ["area": "voice_call", "op": "revoke_token"])
     }
   }
 
@@ -661,9 +669,9 @@ final class VoiceCallSession: ObservableObject, Identifiable {
       guard let mint, let lease, var record = settled else { return }
       record.usage = self.meter.usage
       VoiceUsageLedger.save(record)
-      async let revoked: Void? = try? account.revoke(mint, lease: lease)
+      async let revoked: Void = self.revokeSafely(mint, lease: lease)
       await VoiceUsageLedger.settle(record, lease: lease)
-      _ = await revoked
+      await revoked
     }
   }
 }

@@ -364,7 +364,7 @@ Chat edges live in `pull_request_chat_sessions`; unlink writes a PK-only
 tombstone in `pull_request_chat_session_dismissals`. Both are CRR tables:
 never add a unique secondary index.
 
-- `selectPrsForChat` is edges-first; a chat with no edge may show unedged current-branch PRs and never another chat's.
+- `selectPrsForChatInLane` is lane-first: it drops a PR that another chat on the lane claimed and a PR this chat unlinked.
 - Links climb the spawn tree to the root, one way. A new chat starts linked to its parent's open or draft PRs.
 - Only chats on the PR's own lane claim it (`crossLaneChatSessionIds`), so cross-lane links get no cards except the stack-land card.
 - Cards go only to `draft` and `open` PRs, plus the merged card.

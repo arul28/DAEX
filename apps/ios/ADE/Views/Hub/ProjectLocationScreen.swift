@@ -103,6 +103,7 @@ struct ProjectLocationScreen: View {
             .padding(.top, 48)
         }
       }
+      .scrollIndicators(.hidden)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Location")
       .navigationBarTitleDisplayMode(.inline)

@@ -64,6 +64,7 @@ import {
   stopModeStopsChildren,
 } from "../../../shared/chatStopModes";
 import { CLOUD_LANE_LABELS, type CloudLaneProvider } from "../../../shared/cloudLanes";
+import type { CloudComputerOs } from "../../../shared/cloudMac";
 import {
   buildChatContextAttachmentPrompt,
   chatContextAttachmentKey,
@@ -2655,6 +2656,7 @@ function AgentChatComposerImpl({
   attachmentDraftIds,
   annotationHandlers,
   composerMachineBinding = null,
+  hostCloudOs = null,
   holdFilesOnDevice = false,
   holdFilesMaxBytes,
   composerMachineLabel = null,
@@ -3145,6 +3147,8 @@ function AgentChatComposerImpl({
    */
   onSearchMentions?: (query: string) => Promise<ChatMentionSuggestion[]>;
   onSearchPullRequests?: (query: string) => Promise<ComposerPrSuggestion[]>;
+  /** When this chat runs on a DAEX Cloud computer, its OS so `@DAEX Cloud` offers only the other OS. */
+  hostCloudOs?: CloudComputerOs | null;
   onExecutionModeChange?: (mode: AgentChatExecutionMode) => void;
   onInteractionModeChange?: (mode: AgentChatInteractionMode) => void;
   onClaudeModeChange?: (mode: AgentChatClaudePermissionMode) => void;
@@ -3249,7 +3253,6 @@ function AgentChatComposerImpl({
     laneId: string | null;
     laneName: string | null;
     lanes: Array<{ id: string; name: string }>;
-    machineName: string | null;
   } | null;
   parallelChatMode?: boolean;
   /**
@@ -3912,7 +3915,7 @@ function AgentChatComposerImpl({
   const cloudAccountForMention = useCloudAccount(
     Boolean(cloudEnabledForMention && (cloudChipEdit || commandMenuTrigger?.type === "at" || hasCloudChipInDraft)),
   );
-  const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention), [cloudAccountForMention]);
+  const cloudChipInfo = useMemo(() => composerCloudInfo(cloudAccountForMention, hostCloudOs), [cloudAccountForMention, hostCloudOs]);
   const cloudChipInfoRef = useRef(cloudChipInfo);
   cloudChipInfoRef.current = cloudChipInfo;
   useEffect(() => {
@@ -9089,9 +9092,9 @@ function AgentChatComposerImpl({
         restoreTextareaCaret(next.caret);
       }
     } else if (item.type === "cloud" && commandMenuTrigger) {
-      const mention = initialCloudMention();
-      const token = formatCloudMentionToken(mention);
       const info = cloudChipInfoRef.current;
+      const mention = initialCloudMention(info);
+      const token = formatCloudMentionToken(mention);
       if (useRichComposer) {
         const chip = createCloudChipNode(mention, info);
         if (replaceRichTriggerWith({ node: chip, triggerLabel: BRAND.CLOUD_NAME })) {
@@ -9268,9 +9271,12 @@ function AgentChatComposerImpl({
     // which is right for the machine the composer is already bound to. Only a
     // surface that knows a real account machine key (the phone) targets one.
     machineKey: null,
-    machineName: scheduledSendContext?.machineName ?? composerMachineBinding?.displayName ?? null,
+    // The computer's name: a binding's `displayName` is the project's.
+    machineName: composerMachineBinding?.kind === "remote"
+      ? adeCloudLane ? ADE_CLOUD_NAME : composerMachineLabel ?? composerMachineBinding.runtimeName
+      : null,
     runsHere: composerMachineBinding?.kind !== "remote",
-  }), [composerMachineBinding?.displayName, composerMachineBinding?.kind, scheduledSendContext, sessionId]);
+  }), [adeCloudLane, composerMachineBinding, composerMachineLabel, scheduledSendContext, sessionId]);
 
   const scheduleConfig = useMemo((): DraftScheduleConfig => ({
     // Not `sp`: that carries the composer's display default ("opencode") when
@@ -9802,6 +9808,10 @@ function AgentChatComposerImpl({
       title: `${name} saved to this project`,
       message: "The value stays hidden. A note naming it is in your draft.",
     });
+  });
+  const handleProjectSecretUseExisting = useLatestCallback((name: string) => {
+    const currentDraft = getComposerDraft();
+    onDraftChange(currentDraft.trim().length ? `${currentDraft.replace(/\s+$/, "")} ${name}` : name);
   });
   const commandMenuSlashCommands = useMemo(() => effectiveSlashCommands.map((c) => ({
     name: c.command.replace(/^\//, ""),
@@ -10432,6 +10442,7 @@ function AgentChatComposerImpl({
         open={addSecretOpen}
         onOpenChange={setAddSecretOpen}
         onSaved={handleProjectSecretSaved}
+        onUseExisting={handleProjectSecretUseExisting}
         pin={chatRuntimePin}
       />
 
@@ -10465,7 +10476,7 @@ function AgentChatComposerImpl({
         ) : null
       ) : null}
     </>
-  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
+  ), [accountMenuOpen, addSecretOpen, appControlOpen, attachBlockedReason, busy, canAttach, canAttachIssueContext, closeAccountMenu, closeIssueContextMenu, canWakeScoutCall, codexVoiceOffered, composerInputLocked, contextAttachmentCount, cursorCloudPanelAvailable, devinCloudHandoffAvailable, devinCloudPanelAvailable, handleProjectSecretSaved, handleProjectSecretUseExisting, hasPromptHistory, hostMenuItems, iosSimulatorOpen, issueContextMenuOpen, launchAccountId, launchAccountsError, onHandoffToDevinCloud, onLaunchAccountChange, onParallelChatModeChange, onToggleAppControl, onToggleCursorCloudPanel, onToggleDevinCloudPanel, onToggleIosSimulator, openUploadPickerLatest, parallelChatMode, dictationTarget, chatRuntimePin, selectedLaunchAccount, showAppControlToggle, showIosSimulatorToggle, showLaunchAccountMenu, showParallelChatToggle, turnActive, voiceControls, voiceInputEnabled, voiceModelInstalled]);
   // The recording's check mark is the only way to commit speech here.
   // Keep Stop available for a running agent, but never send a partial draft.
   const sendControls = useMemo(() => (turnActive ? (
@@ -10618,13 +10629,19 @@ function AgentChatComposerImpl({
       modelsLoading={modelMentionsLoading}
       modelsPartialNote={modelMentionsPartial ? "This computer can't be reached right now, so some models may be missing." : null}
       recentModelIds={modelRecents}
-      cloudOption={cloudEnabledForMention ? { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" } : null}
+      cloudOption={cloudEnabledForMention
+        ? cloudChipInfo.hostCloudOs === "linux"
+          ? (cloudChipInfo.macAvailable ? { subtitle: "Mac · macOS, Xcode & iOS" } : null)
+          : cloudChipInfo.hostCloudOs === "mac"
+            ? { subtitle: "Linux · pick size" }
+            : { subtitle: cloudChipInfo.macAvailable ? "Linux · Mac · OS & size" : "Linux · pick size" }
+        : null}
       anchor={commandMenuAnchor}
       onSelect={handleCommandMenuSelectLatest}
       onClose={closeCommandMenu}
       onNoMatches={dismissCommandMenuNoMatch}
     />
-  ), [closeCommandMenu, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
+  ), [closeCommandMenu, cloudChipInfo.hostCloudOs, cloudChipInfo.macAvailable, cloudEnabledForMention, commandMenuAnchor, commandMenuSlashCommands, commandMenuTrigger, dismissCommandMenuNoMatch, handleCommandMenuSelectLatest, modelMentionOptions, modelMentionsLoading, modelMentionsPartial, modelRecents, onSearchAttachments, onSearchMentions, onSearchPullRequests]);
   // The chip's preview follows its attachment by id: a saved annotation gives
   // it a new path, and the open preview shows the new picture.
   const attachmentPreviewTarget = useMemo(() => {

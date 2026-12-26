@@ -146,7 +146,7 @@ func cloudPlanCleanupMessage(_ cleanup: CloudPhoneAccount.PlanCleanup) -> String
 }
 
 /// "in 1 day", "in 5 hours", "within the hour" (`inHowLong`).
-private func cloudInHowLong(_ at: Double, now: Double) -> String {
+func cloudInHowLong(_ at: Double, now: Double) -> String {
   let left = max(0, at - now)
   let hours = Int((left / 3_600_000).rounded())
   if hours < 1 { return "within the hour" }
@@ -160,29 +160,61 @@ func cloudIdleCleanupWhen(_ deletesAt: Double, now: Double) -> String {
   "deleted \(cloudInHowLong(deletesAt, now: now))"
 }
 
-/// One idle cleanup notice on the phone, in the desktop's words, with how to
-/// keep it: a message in the lane, or "Keep it" on the computer's page.
-func cloudIdleCleanupMessage(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) -> String {
-  let subject = entry.laneName.map { $0.isEmpty ? entry.displayName : "\($0)'s computer" } ?? entry.displayName
-  // A kept computer has its own card (`CloudIdleHeldWords`); as one line, its two sentences.
-  if let held = CloudIdleHeldWords(entry, now: now) { return "\(held.title) \(held.action)" }
-  let save = entry.laneName != nil
-    ? "Its work that isn't on GitHub is saved in \(Brand.cloudName), and the lane and its chats stay."
-    : "Its work that isn't on GitHub is saved in \(Brand.cloudName) first."
-  let ignored = cloudIgnoredFilesShort(entry.ignoredFiles)
-  return "\(subject) will be \(cloudIdleCleanupWhen(entry.deletesAt, now: now)), on \(cloudDate(entry.deletesAt)), because it isn't used. \(save)\(ignored) To keep it, send a message in the lane, or choose Keep it on its computer's page."
-}
+/// A computer the idle cleanup is about to delete, in the desktop's words
+/// (`CloudIdleDeletingBanner`): what goes and when, why, and what is kept and
+/// what isn't. Nil for a computer it kept (`CloudIdleHeldWords`).
+struct CloudIdleDeletingWords: Equatable {
+  /// "pricing-page's computer", "Nova's computer" (a scout's), or the computer's name with no lane.
+  let subject: String
+  /// "in 1 day": the part of the title to see.
+  let time: String
+  let why: String
+  /// How to keep it from a phone that can't manage the computer.
+  let keepHint: String
+  let kept: String
+  /// What the delete loses, a line each. Empty for a scout's, and once every lane was read and none held an ignored file.
+  let lost: [String]
+  /// A big disk's lane computer: what it holds outside the lane's folder goes too (the last of `lost`).
+  let losesOutsideLane: Bool
 
-/// The ignored files a delete loses, in one short sentence (with a leading space), or "" when none were found.
-func cloudIgnoredFilesShort(_ ignored: CloudPhoneAccount.IdleCleanup.IgnoredFiles?) -> String {
-  guard let ignored else { return " Files git ignores, such as .env, aren't saved." }
-  let list = cloudIgnoredFilesList(ignored)
-  if ignored.incomplete == true {
-    guard let list else { return " \(Brand.name) couldn't read every lane to see which files git ignores, such as .env; those aren't saved." }
-    return " Files git ignores aren't saved, so these won't be kept: \(list). \(Brand.name) couldn't read every lane, so there may be more."
+  init?(_ entry: CloudPhoneAccount.IdleCleanup, now: Double) {
+    guard entry.held == nil else { return nil }
+    let laneName = entry.laneName.flatMap { nonEmptyTrimmed($0) }
+    let scoutName = entry.scout.map { $0.name ?? "Your \(Brand.botNoun)" }
+    subject = (scoutName ?? laneName).map { "\($0)'s computer" } ?? entry.displayName
+    keepHint = entry.scout.map { "Send \($0.name ?? "your \(Brand.botNoun)") a message to keep it." } ?? "Send a message in the lane to keep it."
+    time = cloudInHowLong(entry.deletesAt, now: now)
+    let date = cloudDate(entry.deletesAt)
+    let rule = entry.idleDays.map {
+      "Computers\(entry.usualDays != nil ? " with a disk this size" : "") go after \($0) days unused, so this one goes on \(date)."
+    } ?? "It isn't used, so it goes on \(date)."
+    why = entry.timersDontCount == true ? "\(rule) On Free, schedules don't count as use." : rule
+    if entry.scout != nil {
+      kept = "Its memory, skills and routines, in your \(Brand.name) account"
+      self.lost = []
+      losesOutsideLane = false
+      return
+    }
+    kept = laneName != nil
+      ? "The lane, its chats, and its work that isn't on GitHub"
+      : "Its work that isn't on GitHub"
+    var lost: [String] = []
+    if let ignored = entry.ignoredFiles {
+      if let list = cloudIgnoredFilesList(ignored) {
+        lost.append("\(list) (git ignores \(ignored.paths.count + ignored.more == 1 ? "it" : "them"))")
+      } else if ignored.incomplete == true {
+        lost.append("Files git ignores, such as .env")
+      }
+      if ignored.incomplete == true { lost.append("There may be more: \(Brand.name) couldn't read every lane.") }
+    } else {
+      lost.append("Files git ignores, such as .env")
+    }
+    losesOutsideLane = laneName != nil && entry.bigDiskGb != nil
+    if losesOutsideLane {
+      lost.append("Anything outside the lane's folder, such as Docker volumes and virtual machines")
+    }
+    self.lost = lost
   }
-  guard let list else { return "" }
-  return " Files git ignores aren't saved, so these won't be kept: \(list)."
 }
 
 /// The files git ignores as a list (`ignoredFilesList`): ".env, data.db and 3
@@ -236,32 +268,35 @@ struct CloudIdleHeldWords: Equatable {
       }
     }
     if let laneName, reason.hasPrefix("\(laneName): ") { reason = String(reason.dropFirst(laneName.count + 2)) }
-    // A read that missed some lane and found nothing reads as not read yet:
-    // it doesn't mean no files git ignores are there.
-    let ignored = entry.ignoredFiles.flatMap { $0.incomplete == true && cloudIgnoredFilesList($0) == nil ? nil : $0 }
+    let ignored = entry.ignoredFiles
     let list = ignored.flatMap(cloudIgnoredFilesList)
-    let ignoredLine: String? = {
-      guard let ignored else { return "Files git ignores, such as .env, are never saved." }
-      guard let list else { return nil }
-      return "Files git ignores are never saved: \(list).\(ignored.incomplete == true ? " \(Brand.name) couldn't read every lane, so there may be more." : "")"
-    }()
+    let missedLanes = ignored?.incomplete == true
+    let ignoredLine: String?
+    if let list {
+      ignoredLine = "Files git ignores are never saved: \(list).\(missedLanes ? " \(Brand.name) couldn't read every lane, so there may be more." : "")"
+    } else if missedLanes {
+      // A read that missed a lane and found nothing doesn't mean there is nothing.
+      ignoredLine = "Files git ignores, such as .env, are never saved. \(Brand.name) couldn't read every lane to list them."
+    } else {
+      ignoredLine = ignored == nil ? "Files git ignores, such as .env, are never saved." : nil
+    }
     let whose = laneName != nil ? "lane's " : ""
     let when = cloudInHowLong(held.retryAt ?? entry.deletesAt, now: now)
     why = [
-      entry.idleDays.map { "\(Brand.cloudName) deletes a computer after \($0) days without use, and saves its \(whose)work first." }
+      entry.idleDays.map { "\(Brand.cloudName) deletes a computer\(entry.usualDays != nil ? " with a disk this size" : "") after \($0) days without use, and saves its \(whose)work first." }
         ?? "\(Brand.cloudName) deletes a computer that isn't used, and saves its \(whose)work first.",
       reason.isEmpty ? notSaved : reason,
     ] + (ignoredLine.map { [$0] } ?? []) + [
       kind == "none" ? "\(Brand.name) tries again by itself \(when)." : "\(Brand.name) checks again \(when).",
     ]
 
-    let lost = ignored == nil ? "such as .env" : list
+    let lost = list ?? (ignored == nil || missedLanes ? "such as .env" : nil)
     confirmTitle = "Delete \(subject) without saving its work?"
     if laneName != nil {
       let branch = entry.branch.flatMap { nonEmptyTrimmed($0) } ?? "the lane's branch"
-      confirmBody = "Its work that isn't on GitHub is lost for good: changes not pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
+      confirmBody = "You permanently lose changes you haven't pushed to \(branch)\(lost.map { ", and files git ignores (\($0))" } ?? ""). The lane and its chats stay."
     } else {
-      confirmBody = "Its work that isn't on GitHub is lost for good\(lost.map { ", with files git ignores (\($0))" } ?? "")."
+      confirmBody = "You permanently lose any unpushed work\(lost.map { ", with files git ignores (\($0))" } ?? "")."
     }
   }
 
@@ -271,7 +306,7 @@ struct CloudIdleHeldWords: Equatable {
 
   private static func action(_ kind: String, hasLane: Bool) -> String {
     switch kind {
-    case "too_large": return "Push its work to GitHub, or delete it anyway."
+    case "too_large": return "Push its work to the repository, or delete it anyway."
     case "account_full": return "Push or delete other lanes you don't need, or delete it anyway."
     case "staged_only": return "Open the lane and commit or unstage its staged changes, or delete it anyway."
     case "submodule": return "Open the lane and push the changes in its submodule, or delete it anyway."
@@ -309,12 +344,32 @@ func cloudTimedWakesCancelledSentence(_ notice: CloudPhoneAccount.TimedWakesCanc
 /// plan named as a fact ("Plus allows 40 GB") stays. Nil when nothing is left.
 func cloudPhoneWords(_ message: String?) -> String? {
   guard let message else { return nil }
-  let purchase = ["get plus", "get pro", "get a paid plan", "paid plan", "pick a plan", "upgrade", "add hours", "buy", "extra hours", "extra credits", "extra disk"]
+  // Preserve the non-billing GitHub remedy when a server refusal offers
+  // "Connect GitHub or add a card …" before stripping purchase sentences.
+  let rewritten = message.replacingOccurrences(
+    of: #"connect github or add a card"#,
+    with: "Connect GitHub",
+    options: [.regularExpression, .caseInsensitive]
+  )
+  let purchase = [
+    "get plus", "get pro", "get max", "get a paid plan", "paid plan",
+    "pick a plan", "pick a bigger plan", "bigger plan", "choose a plan",
+    "move to plus", "move to pro", "move to max",
+    "switch to plus", "switch to pro", "switch to max",
+    "upgrade", "add hours", "add credits", "top up your credits", "get more credits",
+    "add a card", "update your card", "payment card", "payment method",
+    "buy", "subscribe", "manage billing",
+    "extra hours", "extra credits", "extra disk",
+    "see plans", "settings › daex cloud › plans", "settings › ade cloud › plans", "› plans",
+  ]
+  let planPromptPattern = #"\b(pick|choose|move to|switch to)\b[^.!?]*\bplan\b|\bget\s+(?:a\s+)?(?:new|paid|bigger|higher|plus|pro|max)\b[^.!?]*\bplan\b"#
   var kept: [String] = []
-  message.enumerateSubstrings(in: message.startIndex..., options: .bySentences) { sentence, _, _, _ in
+  rewritten.enumerateSubstrings(in: rewritten.startIndex..., options: .bySentences) { sentence, _, _, _ in
     guard let sentence = sentence?.trimmingCharacters(in: .whitespacesAndNewlines), !sentence.isEmpty else { return }
     let lower = sentence.lowercased()
-    if !purchase.contains(where: lower.contains) { kept.append(sentence) }
+    let hasPurchasePhrase = purchase.contains(where: lower.contains)
+      || lower.range(of: planPromptPattern, options: .regularExpression) != nil
+    if !hasPurchasePhrase { kept.append(sentence) }
   }
   return kept.isEmpty ? nil : kept.joined(separator: " ")
 }
@@ -327,6 +382,7 @@ func cloudMachineMark(_ machine: CloudPhoneMachine, idle: CloudPhoneAccount.Idle
     let when = cloudIdleCleanupWhen(idle.deletesAt, now: now.timeIntervalSince1970 * 1000)
     return (when.prefix(1).uppercased() + when.dropFirst(), .warn)
   }
+  if machine.isBorrowed { return ("Borrowed", .accent) }
   if machine.noLane { return ("No lane", .neutral) }
   if cloudMachineOld(machine, now: now) { return ("Unused", .warn) }
   if machine.laneWork?.prState == "merged", machine.laneWork?.unpushed == false { return ("Safe to delete", .ok) }
@@ -354,7 +410,7 @@ func cloudMachineLine(_ machine: CloudPhoneMachine, tier: CloudPhoneTier?, now: 
   }
   guard let tier else { return machine.size ?? "" }
   if !tier.usesHours { return "\(tier.label) · \(words.smallNever)" }
-  return tier.full ? "\(tier.label) · Full computer" : tier.label
+  return tier.full && tier.isTier ? "\(tier.label) · Full computer" : tier.label
 }
 
 func cloudLastRun(_ machine: CloudPhoneMachine, now: Date) -> String {
@@ -377,20 +433,36 @@ func cloudStateTone(_ machine: CloudPhoneMachine) -> ADEKitTone {
 
 // MARK: - Sizes and words
 
-/// One of the four lane sizes (`shared/cloudTiers.ts`), from the server's
-/// catalog: how fast it uses hours is the catalog's, never a number here.
+/// One Linux size from the server's catalog (`cloudAllSizes`): how fast it
+/// uses hours is the catalog's, never a number here.
 /// Hours show as time on a size ("20 h on a Large"), never as a multiplier.
 struct CloudPhoneTier: Identifiable, Equatable {
+  /// Its key: the tier (`small`), else the shape id (`c-4x16`).
   let id: String
+  /// "Medium"; "Standard 4 CPU, 16 GB" for a size with no tier.
   let label: String
   /// `default` (a standard computer) or `vm` (a full one).
   let type: String
   let cpu: Int
   let memoryGb: Double
-  let multiplierMilli: Int
+  var multiplierMilli: Int
   let diskMaxGb: Double?
   /// Pricing v3: the ad price (`adMultiplierMilli`); nil while Pricing v3 doesn't reach the account.
   var adMultiplierMilli: Int? = nil
+  /// The server's own id for the shape (`c-4x8`); nil from an older server.
+  var shapeId: String? = nil
+  /// The catalog lists it for a new computer or a change. False: only computers that already have it show it.
+  var offered = true
+
+  /// One of the four named sizes.
+  var isTier: Bool { cloudPhoneTierLabel(id: id) != nil }
+  var kind: CloudSizeKind { full ? .full : .standard }
+  /// "Medium"; "4 CPU, 16 GB" for a size with no tier, where there is no room for its kind.
+  var shortLabel: String { isTier ? label : "\(cpu) CPU, \(cloudGbText(memoryGb)) GB" }
+  /// Beside its CPU and memory, where nothing else says its kind: "Medium"; "Standard" for a size with no tier.
+  var nameBesideShape: String { isTier ? label : kind.label }
+  /// Beside its CPU and memory in a list that already says the kind: "Medium"; nil for a size with no tier.
+  var tierName: String? { isTier ? label : nil }
 
   /// The full and ad price, for `CloudAdPriceWords.rate`. Without an ad price both are the full one.
   var ratePair: CloudRatePair { CloudRatePair(fullMilli: multiplierMilli, adMilli: adMultiplierMilli ?? multiplierMilli) }
@@ -422,7 +494,9 @@ struct CloudPhoneTier: Identifiable, Equatable {
   }
 
   private func atRate(_ milli: Int) -> CloudPhoneTier {
-    CloudPhoneTier(id: id, label: label, type: type, cpu: cpu, memoryGb: memoryGb, multiplierMilli: max(0, milli), diskMaxGb: diskMaxGb, adMultiplierMilli: adMultiplierMilli)
+    var tier = self
+    tier.multiplierMilli = max(0, milli)
+    return tier
   }
 
   /// Small on a Pricing v2 server: it never uses hours (`multiplierMilli` 0),
@@ -430,7 +504,7 @@ struct CloudPhoneTier: Identifiable, Equatable {
   var usesHours: Bool { multiplierMilli > 0 }
   var full: Bool { type == "vm" }
   /// "a Medium", "an X-Large".
-  var withArticle: String { "\(cloudSizeArticle(label)) \(label)" }
+  var withArticle: String { "\(cloudSizeArticle(label)) \(label)\(isTier ? "" : " computer")" }
 
   /// An SF Symbol for the size, only where a native menu item draws the
   /// icon (it takes no SwiftUI view). Everywhere else: `CloudSizeIcon`.
@@ -439,7 +513,8 @@ struct CloudPhoneTier: Identifiable, Equatable {
     case "small": return "square"
     case "medium": return "square.split.2x1"
     case "large": return "square.grid.2x2"
-    default: return "square.grid.3x3"
+    case "xlarge": return "square.grid.3x3"
+    default: return full ? "square.grid.3x3" : "square.split.2x2"
     }
   }
 
@@ -454,7 +529,7 @@ struct CloudPhoneTier: Identifiable, Equatable {
     case "small": return "Agents, builds and tests"
     case "medium": return "Bigger builds and test suites"
     case "large": return "Docker and the Android emulator"
-    default: return "Docker, Android and heavy builds"
+    default: return full ? "Docker, Android and heavy builds" : "Builds and tests that need more memory"
     }
   }
 
@@ -477,62 +552,6 @@ struct CloudPhoneTier: Identifiable, Equatable {
     let shown = hours >= 10 ? hours.rounded(.down) : (hours * 10).rounded(.down) / 10
     return "\(shown.formatted(.number.precision(.fractionLength(0...1)).grouping(.never)))\u{00A0}h"
   }
-}
-
-private let cloudTierOrder: [(id: String, label: String, type: String, cpu: Int, memoryGb: Double)] = [
-  ("small", "Small", "default", 2, 4),
-  ("medium", "Medium", "default", 4, 8),
-  ("large", "Large", "vm", 4, 8),
-  ("xlarge", "X-Large", "vm", 4, 16),
-]
-
-/// A size's name by its id ("X-Large"), fixed for the four sizes; nil for another id.
-func cloudPhoneTierLabel(id: String) -> String? {
-  cloudTierOrder.first { $0.id == id }?.label
-}
-
-/// A size's kind by its id (`default` standard, `vm` full), fixed for the four sizes; nil for another id.
-func cloudPhoneTierType(id: String) -> String? {
-  cloudTierOrder.first { $0.id == id }?.type
-}
-
-/// The sizes this catalog offers, Small first. A size the catalog has none
-/// for is left out. A catalog that names no tiers (an older server) is
-/// matched by shape, as the desktop does.
-func cloudPhoneTiers(_ catalog: CloudPhoneAccount.Catalog?) -> [CloudPhoneTier] {
-  guard let sizes = catalog?.sizes, !sizes.isEmpty else { return [] }
-  let named = sizes.contains { size in cloudTierOrder.contains { $0.id == size.tier } }
-  return cloudTierOrder.compactMap { entry in
-    let size = named
-      ? sizes.first { $0.tier == entry.id }
-      : sizes.first { $0.type == entry.type && $0.cpu == entry.cpu && $0.memoryGb == entry.memoryGb }
-    guard let size else { return nil }
-    let label = size.label?.trimmingCharacters(in: .whitespacesAndNewlines)
-    return CloudPhoneTier(
-      id: entry.id,
-      label: label?.isEmpty == false ? label! : entry.label,
-      type: size.type,
-      cpu: size.cpu,
-      memoryGb: size.memoryGb,
-      multiplierMilli: size.multiplierMilli,
-      diskMaxGb: size.diskMaxGb,
-      adMultiplierMilli: size.adMultiplierMilli
-    )
-  }
-}
-
-/// The size a computer runs at, from its CPU and memory; nil without them.
-func cloudPhoneTier(of machine: CloudPhoneMachine, in tiers: [CloudPhoneTier]) -> CloudPhoneTier? {
-  guard let resources = machine.resources else { return nil }
-  return cloudPhoneTier(type: machine.type, cpu: resources.cpu, memoryGb: resources.memoryGb, in: tiers)
-}
-
-/// The size of a computer of this kind (`vm` full, anything else standard)
-/// and shape; nil for a `performance` computer or a shape no size has.
-func cloudPhoneTier(type: String?, cpu: Int, memoryGb: Double, in tiers: [CloudPhoneTier]) -> CloudPhoneTier? {
-  guard type != "performance" else { return nil }
-  let kind = type == "vm" ? "vm" : "default"
-  return tiers.first { $0.type == kind && $0.cpu == cpu && $0.memoryGb == memoryGb }
 }
 
 func cloudPlanLabel(_ id: String) -> String {
@@ -662,13 +681,16 @@ struct CloudBalanceWords: Equatable {
   /// What a size uses, its rate in credits: "Uses 2.5 credits an hour".
   func uses(_ tier: CloudPhoneTier) -> String {
     guard tier.usesHours else { return neverUsesYours }
-    return "Uses \(spelled(tier.multiplierMilli)) an hour"
+    return "Uses \(hourly(milli: tier.multiplierMilli))"
   }
 
   /// A rate, short and lowercase, for a before → after line (`CloudUnitWords.hourly`):
   /// "0 credits an hour", "1 credit an hour", "2.5 credits an hour".
+  /// A price is never rounded down to a tenth as a balance is: 1.65 stays "1.65".
   func hourly(milli: Int) -> String {
-    "\(spelled(max(0, milli))) an hour"
+    let shown = (Double(max(0, milli) * scale) / 10).rounded() / 100
+    let text = shown.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "en_US")))
+    return "\(text) \(text == "1" ? "credit" : "credits") an hour"
   }
 
   /// A size change's rates, now → after (`cloudTierChangeRateText`): "4 credits
@@ -740,6 +762,98 @@ struct CloudBalanceWords: Equatable {
 /// "3 cloud computers" (`cloudComputersPhrase`).
 func cloudComputersPhrase(_ count: Int) -> String {
   "\(count) cloud \(count == 1 ? "computer" : "computers")"
+}
+
+/// Whose borrowed DAEX Cloud computers a delete question warns about.
+enum CloudBorrowedDeleteSubject: Equatable {
+  case chat
+  case sideChat
+  case chats
+  case session
+  case lane
+  case lanes
+  /// A cloud computer that holds no lane.
+  case computer
+  case scout
+}
+
+/// First sentence of a chat or lane delete confirmation when the target(s)
+/// own one or more live borrowed DAEX Cloud computers. Nil when `borrowed` is empty.
+func cloudBorrowedDeleteSentence(
+  _ borrowed: [CloudServerInstance],
+  subject: CloudBorrowedDeleteSubject
+) -> String? {
+  guard !borrowed.isEmpty else { return nil }
+  let owner: String
+  switch subject {
+  case .chat: owner = "this chat borrowed"
+  case .sideChat: owner = "the side chat borrowed"
+  case .chats: owner = "these chats borrowed"
+  case .session: owner = "this session borrowed"
+  case .lane: owner = "this lane's chats borrowed"
+  case .lanes: owner = "these lanes' chats borrowed"
+  case .computer: owner = "this computer's chats borrowed"
+  case .scout: owner = "this scout borrowed"
+  }
+  return "This also deletes \(cloudBorrowedPhrase(borrowed)) \(owner). \(cloudBorrowedFilesGo(borrowed.count))"
+}
+
+private func cloudBorrowedFilesGo(_ count: Int) -> String {
+  "Anything saved only on \(count == 1 ? "it" : "them") is gone."
+}
+
+/// The delete question of a borrowed computer alone (the desktop's `deleteRunnerNow` and `BORROWED_COMPUTER_GOES`).
+enum CloudBorrowedDeleteWords {
+  /// "borrowed Mac": what a person calls one in a sentence.
+  static func noun(mac: Bool) -> String { mac ? "borrowed Mac" : "borrowed computer" }
+  static func name(mac: Bool) -> String { mac ? "Borrowed Mac" : "Borrowed computer" }
+  static func button(mac: Bool) -> String { "Delete \(noun(mac: mac))" }
+
+  /// What stays. In the borrowing chat: its own computer (`ownComputer`: "Mac", "Linux computer"), or its machine when it has none.
+  static func chatStays(ownComputer: String?) -> String {
+    ownComputer.map { "This chat and its \($0) stay." } ?? "This chat and the code on its machine stay."
+  }
+
+  /// In a list of computers.
+  static let borrowerStays = "The chat that borrowed it stays."
+
+  static func message(stays: String) -> String {
+    "\(cloudBorrowedFilesGo(1)) It stops and uses no more credits. \(stays)"
+  }
+
+  /// Where only the computer goes and no price shows (the computer limit).
+  static let goes = "\(cloudBorrowedFilesGo(1)) \(borrowerStays)"
+}
+
+/// "the DAEX Cloud Mac", "the DAEX Cloud computer and DAEX Cloud Mac".
+private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
+  let macCount = borrowed.filter(\.isMac).count
+  if borrowed.count == 1 { return macCount == 1 ? "the \(CloudMacWords.name)" : "the \(Brand.cloudName) computer" }
+  if macCount == borrowed.count { return "the \(macCount) \(CloudMacWords.name)s" }
+  if macCount == 1, borrowed.count == 2 { return "the \(Brand.cloudName) computer and \(CloudMacWords.name)" }
+  return "the \(borrowed.count) \(Brand.cloudName) computers"
+}
+
+/// What a Lead's delete question says of borrowed computers: its own go either
+/// way, its threads' only with the threads.
+func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
+  let sentences = [
+    cloudBorrowedDeleteSentence(lead, subject: .chat),
+    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
+  ].compactMap { $0 }
+  return sentences.isEmpty ? nil : sentences.joined(separator: " ")
+}
+
+/// Prepends `cloudBorrowedDeleteSentence` before `base` when `borrowed` is non-empty,
+/// so the borrowed computer is always named first in delete questions.
+func cloudPrependingBorrowedDelete(
+  _ borrowed: [CloudServerInstance],
+  subject: CloudBorrowedDeleteSubject,
+  to base: String
+) -> String {
+  guard let lead = cloudBorrowedDeleteSentence(borrowed, subject: subject) else { return base }
+  let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.isEmpty ? lead : "\(lead) \(trimmed)"
 }
 
 /// "4", "7.5": a GB figure without a trailing ".0".
@@ -1125,7 +1239,7 @@ enum CloudMacWords {
   }
 
   /// `CLOUD_MAC_DRIVE_FILLING_NEXT`: what happens as a running Mac's drive fills, shown from 80% used.
-  static let driveFillingNext = "When only 15% of it is free, DAEX removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
+  static let driveFillingNext = "When only 15% of it is free, \(Brand.name) removes download caches by itself, and at 10% also the Xcode build data when Xcode is not running. New agent work pauses when only 5% of it is free."
 
   /// "6 CPU · 8 GB · 20 GB drive".
   static func shapeText(_ offer: CloudMacOffer) -> String {
@@ -1146,7 +1260,7 @@ enum CloudMacWords {
 
   /// The rate a Mac uses now: its ad price while ads are on (and two prices show), else the full one.
   private static func rateNow(_ offer: CloudMacOffer, ad: CloudAdPriceWords?) -> Double {
-    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, let adRate = offer.adCreditMilliPerMinute,
+    guard let ad, ad.pricing.showsTwoPrices, ad.pricing.ads.on, !ad.adsCoverAnother, let adRate = offer.adCreditMilliPerMinute,
           adRate > 0, adRate < offer.creditMilliPerMinute else { return offer.creditMilliPerMinute }
     return adRate
   }
@@ -1163,8 +1277,9 @@ enum CloudMacWords {
 
   /// How long `leftMilli` lasts on a Mac at the price paid now, rounded down:
   /// "1 h 40 min", "45 min", "20 h". Pass every credit the person can spend.
-  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil) -> String {
-    minutesText(leftMilli, per: rateNow(offer, ad: ad))
+  /// `paysNow`: what one Mac pays a minute now, as the server says (`CloudShownPrice.nowMilli`).
+  static func timeAt(_ offer: CloudMacOffer, leftMilli: Int, ad: CloudAdPriceWords? = nil, paysNow: Double? = nil) -> String {
+    minutesText(leftMilli, per: paysNow ?? rateNow(offer, ad: ad))
   }
 
   /// Why `provider` can't start on a Mac (`cloudMacProviderRefusal`), or nil.

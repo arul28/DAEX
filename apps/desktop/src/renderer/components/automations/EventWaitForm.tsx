@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { ChatCircleText, HourglassMedium, Lightning } from "@phosphor-icons/react";
 import { CHAT_WAIT_EVENTS, type CreateEventWaitArgs } from "../../../shared/chatEventWait";
+import { normalizeWorkflowRunId } from "../../../shared/routineEventFilter";
 import { BRAND } from "../../../shared/brand";
 import { plainErrorText } from "../../lib/plainError";
 import { machineBlockedReason, type LaneMachine } from "../../state/laneMachineRouting";
@@ -14,11 +15,21 @@ import { eventWaitConditions, eventWaitSentence } from "./eventWaitPresentation"
 import { accentTint, sourceForTriggerType, TRIGGER_SOURCES } from "./triggerCatalog";
 import { choiceCls } from "./webhookSurface";
 
+/** Wait-only events that are intentionally absent from saved automation `TRIGGER_SOURCES`. */
+const EXTRA_WAIT_EVENTS: Partial<Record<string, ReadonlyArray<{ value: string; label: string }>>> = {
+  github: [{ value: "github.workflow_run_completed", label: "Workflow run completed" }],
+};
+
 /** The events a wait can name, by where they come from. */
 const WAIT_SOURCES = TRIGGER_SOURCES
   .map((source) => ({
     ...source,
-    events: source.events.filter((event) => (CHAT_WAIT_EVENTS as readonly string[]).includes(event.value)),
+    events: [
+      ...source.events.filter((event) => (CHAT_WAIT_EVENTS as readonly string[]).includes(event.value)),
+      ...(EXTRA_WAIT_EVENTS[source.value] ?? []).filter((event) =>
+        (CHAT_WAIT_EVENTS as readonly string[]).includes(event.value)
+        && !source.events.some((existing) => existing.value === event.value)),
+    ],
   }))
   .filter((source) => source.events.length > 0);
 
@@ -41,6 +52,10 @@ export type EventWaitDraft = {
   numbers: string;
   match: "all" | "any";
   targetBranch: string;
+  runId: string;
+  workflow: string;
+  branch: string;
+  sha: string;
   issue: string;
   state: string;
   title: string;
@@ -58,6 +73,10 @@ export function blankEventWaitDraft(machines: readonly LaneMachine[]): EventWait
     numbers: "",
     match: "all",
     targetBranch: "",
+    runId: "",
+    workflow: "",
+    branch: "",
+    sha: "",
     issue: "",
     state: "",
     title: "",
@@ -79,6 +98,10 @@ function readDraft(draft: EventWaitDraft): { args: CreateEventWaitArgs; problem:
   const { numbers, invalid } = conditions.numbers ? parseNumbers(draft.numbers) : { numbers: [], invalid: null };
   const text = (value: string, taken = true) => (taken && value.trim()) || undefined;
   const targetBranch = text(draft.targetBranch, conditions.targetBranch);
+  const runId = text(draft.runId, conditions.workflowRun);
+  const workflow = text(draft.workflow, conditions.workflowRun);
+  const branch = text(draft.branch, conditions.workflowRun);
+  const sha = text(draft.sha, conditions.workflowRun);
   const issue = text(draft.issue, conditions.issue);
   const state = text(draft.state, conditions.state);
   const title = text(draft.title);
@@ -89,17 +112,31 @@ function readDraft(draft: EventWaitDraft): { args: CreateEventWaitArgs; problem:
     ...(numbers.length ? { numbers } : {}),
     ...(numbers.length > 1 ? { match: draft.match } : {}),
     ...(targetBranch ? { targetBranch } : {}),
+    ...(runId ? { runId } : {}),
+    ...(workflow ? { workflow } : {}),
+    ...(branch ? { branch } : {}),
+    ...(sha ? { sha } : {}),
     ...(issue ? { issue } : {}),
     ...(state ? { state } : {}),
     ...(title ? { title } : {}),
     ...(prompt ? { prompt } : {}),
     timeoutSeconds: draft.timeoutSeconds,
   };
+  let workflowProblem: string | null = null;
+  if (conditions.workflowRun) {
+    if (!runId && !workflow && !branch && !sha) {
+      workflowProblem = "Enter a run ID, workflow name/file, branch, or commit SHA.";
+    } else if (runId && normalizeWorkflowRunId(runId) === null) {
+      workflowProblem = `"${runId}" is not a valid workflow run ID.`;
+    } else if (sha && !/^[0-9a-fA-F]{7,40}$/.test(sha)) {
+      workflowProblem = "Commit SHA must be 7 to 40 hex characters.";
+    }
+  }
   const problem = invalid
     ? `"${invalid}" is not ${conditions.numbers === "PR" ? "a PR" : "an issue"} number.`
     : numbers.length > MAX_NUMBERS
       ? `A wait takes up to ${MAX_NUMBERS} numbers. Set up another wait for the rest.`
-      : null;
+      : workflowProblem;
   return { args, problem };
 }
 
@@ -291,6 +328,58 @@ export function EventWaitForm({
                     spellCheck={false}
                   />
                 </Field>
+              ) : null}
+
+              {conditions.workflowRun ? (
+                <div className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Workflow" hint="Display name, path, or filename (e.g. ci.yml).">
+                      <input
+                        className={inputCls}
+                        value={draft.workflow}
+                        maxLength={255}
+                        onChange={(event) => patch({ workflow: event.target.value })}
+                        placeholder="ci.yml or CI"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field label="Run ID" hint="Optional exact GitHub Actions run ID.">
+                      <input
+                        className={cn(inputCls, "tabular-nums")}
+                        value={draft.runId}
+                        maxLength={20}
+                        onChange={(event) => patch({ runId: event.target.value })}
+                        placeholder="e.g. 51820141613"
+                        spellCheck={false}
+                      />
+                    </Field>
+                  </div>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Branch">
+                      <input
+                        className={inputCls}
+                        value={draft.branch}
+                        maxLength={255}
+                        onChange={(event) => patch({ branch: event.target.value })}
+                        placeholder="e.g. main"
+                        spellCheck={false}
+                      />
+                    </Field>
+                    <Field label="Commit SHA">
+                      <input
+                        className={cn(inputCls, "font-mono")}
+                        value={draft.sha}
+                        maxLength={40}
+                        onChange={(event) => patch({ sha: event.target.value })}
+                        placeholder="7-40 hex chars"
+                        spellCheck={false}
+                      />
+                    </Field>
+                  </div>
+                  {problem && Boolean(draft.runId || draft.workflow || draft.branch || draft.sha) ? (
+                    <p className="text-[11px] leading-snug text-[var(--color-warning)]">{problem}</p>
+                  ) : null}
+                </div>
               ) : null}
 
               {conditions.issue ? (

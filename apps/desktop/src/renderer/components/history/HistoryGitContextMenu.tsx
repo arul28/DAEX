@@ -1,6 +1,7 @@
 import React from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import type { GitCommitSummary, OpenProjectBinding } from "../../../shared/types";
+import { useAdeCloudLaneForBinding } from "../../state/adeCloudLaneIndex";
 import {
   buildCommitContextActions,
   groupCommitContextActions,
@@ -19,8 +20,8 @@ type HistoryGitContextMenuProps = {
   hasWorktree: boolean;
   /** False when the row is another lane's commit in the All-lanes graph. */
   commitOnLaneHistory?: boolean;
-  /** The lane's machine when it is not this tab's; see `buildCommitContextActions`. */
-  remoteMachineName?: string | null;
+  /** That machine in a lane link, when it is not the tab's own. */
+  machineId?: string | null;
   children: React.ReactNode;
   onNotice?: (message: string) => void;
   onError?: (message: string) => void;
@@ -34,13 +35,14 @@ export function HistoryGitContextMenu({
   isHead,
   hasWorktree,
   commitOnLaneHistory = true,
-  remoteMachineName = null,
+  machineId = null,
   children,
   onNotice,
   onError,
   navigate,
 }: HistoryGitContextMenuProps) {
-  const actions = buildCommitContextActions({ commit, isHead, hasWorktree, commitOnLaneHistory, remoteMachineName });
+  const onCloudLaneComputer = useAdeCloudLaneForBinding(pin) != null;
+  const actions = buildCommitContextActions({ commit, isHead, hasWorktree, commitOnLaneHistory, onCloudLaneComputer });
   const groups = groupCommitContextActions(actions);
 
   const run = (actionId: HistoryGitActionId) => {
@@ -49,6 +51,7 @@ export function HistoryGitContextMenu({
       actionId,
       laneId,
       pin,
+      machineId,
       commit,
       onNotice,
       onError,

@@ -137,6 +137,36 @@ describe("appStore", () => {
 
   describe("simple state setters", () => {
 
+    it("mergeCrossMachineLanes publishes accountMachineKey updates even when lanes, sessions, and prs are unchanged", () => {
+      const lanes = [{ id: "lane-1", name: "Lane 1" }] as any[];
+      const sessions = [{ id: "chat-1", laneId: "lane-1" }] as any[];
+      useAppStore.setState({ crossMachineLanesByMachineId: {} });
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "env-target-1",
+        machineName: "DAEX Cloud",
+        targetId: "env-target-1",
+        projectId: "proj-1",
+        online: false,
+        lanes,
+        sessions,
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachineLanesByMachineId["env-target-1"]?.accountMachineKey).toBeUndefined();
+
+      useAppStore.getState().mergeCrossMachineLanes({
+        machineId: "env-target-1",
+        machineName: "DAEX Cloud",
+        targetId: "env-target-1",
+        accountMachineKey: "mk-cloud-1",
+        projectId: "proj-1",
+        online: false,
+        lanes,
+        sessions,
+        prs: [],
+      });
+      expect(useAppStore.getState().crossMachineLanesByMachineId["env-target-1"]?.accountMachineKey).toBe("mk-cloud-1");
+    });
+
     it("refreshLanes drops a remote lane read that lands after another account signed in", async () => {
       // Another machine's lane list is account data: a read asked for account A
       // that answers once B is signed in is neither shown nor saved for B, and
@@ -326,6 +356,31 @@ describe("appStore", () => {
         bindingA.key,
         bindingB.key,
       ]);
+    });
+
+    it("keeps the project in front with its tab when the open reports the same copy in a new folder", async () => {
+      // A copy under a moved data folder (`~/.ade` to `~/.daex`) keeps its id. The
+      // app shows a project whose folder is not its tab's as a folder of this computer.
+      const saved = {
+        kind: "remote" as const,
+        key: "remote:target-1:project-a",
+        targetId: "target-1",
+        runtimeName: "Studio",
+        projectId: "project-a",
+        rootPath: "/Users/me/.ade/a",
+        displayName: "Project A",
+      };
+      const moved = { ...saved, rootPath: "/Users/me/.daex/a" };
+      const surface = createProjectAppStore({ rootPath: saved.rootPath, displayName: saved.displayName, baseRef: "main" }, saved);
+      useAppStore.setState({ openRemoteProjectTabs: [saved] } as any);
+      (window.ade.remoteRuntime.openProject as any).mockResolvedValueOnce(moved);
+
+      await useAppStore.getState().switchRemoteProject(saved.targetId, saved.projectId);
+      const state = useAppStore.getState();
+      releaseProjectAppStore(surface, moved);
+
+      expect(state.projectBinding?.rootPath).toBe(moved.rootPath);
+      expect(state.project?.rootPath).toBe(moved.rootPath);
     });
 
     it("keeps the stale remote surface intact when a reconnect fails", async () => {

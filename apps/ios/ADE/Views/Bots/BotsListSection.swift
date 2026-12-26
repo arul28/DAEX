@@ -577,7 +577,7 @@ struct BotsListSection: View {
           }
         }
       }
-      if let line = store.pinError ?? (store.loaded && !store.bots.isEmpty ? store.lastError : nil) {
+      if let line = store.pinError ?? (store.bots.isEmpty ? nil : store.lastError) {
         Text(line)
           .font(.caption)
           .foregroundStyle(ADEColor.warning)
@@ -689,6 +689,7 @@ extension View {
                 value: ["v": 1, "deletedAt": BotRegistry.nowISO()]
               ))
               ADEHaptics.success()
+              SyncMenuSafePublisher.shared.service.refreshBorrowedAfterDelete()
               onDeleted?()
             } catch let failure {
               ADEHaptics.error()
@@ -698,9 +699,13 @@ extension View {
         }
         Button("Keep it", role: .cancel) {}
       } message: { target in
-        Text(target.kind == .cto
-          ? "Its chat, memory, routines and local triggers go for good on every computer."
-          : "Its chat, memory, routines and local triggers go for good, on every computer.")
+        Text(cloudPrependingBorrowedDelete(
+          SyncMenuSafePublisher.shared.service.cloudBorrowedInstances(deletingChats: Set([target.status?.sessionId].compactMap { $0 }), keepsSubagents: true),
+          subject: .scout,
+          to: target.kind == .cto
+            ? "Its chat, memory, routines and local triggers go for good on every computer."
+            : "Its chat, memory, routines and local triggers go for good, on every computer."
+        ))
       }
       .alert(
         "Couldn't delete",

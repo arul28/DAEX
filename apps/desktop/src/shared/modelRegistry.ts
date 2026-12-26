@@ -148,10 +148,15 @@ export type ModelDescriptor = {
   openCodeVariantKeys?: Record<string, string>;
   /**
    * The audio, video and PDF input this OpenCode model takes, from OpenCode's
-   * `capabilities.input`. Absent when OpenCode was never asked; then a file
+   * `capabilities.input`. Absent when OpenCode was never asked; then a PDF
    * goes as a file part and OpenCode decides.
    */
   openCodeMediaInput?: AttachmentMediaKind[];
+  /**
+   * The audio MIME types OpenCode sends this model as sound. Absent when it
+   * sends none, also for a model that lists audio (`openCodeAudioTypes`).
+   */
+  openCodeAudioTypes?: string[];
   /**
    * Non-image media input this Codex model takes natively (e.g. `["audio"]`
    * for GPT-6.3 Astra's `localAudio` input). Live `model/list` `inputModalities`
@@ -224,7 +229,6 @@ export type DynamicLocalModelDescriptorOptions = {
   discoverySource?: ModelDescriptor["discoverySource"];
 };
 
-export type WorkerExecutionPath = "cli" | "api" | "local";
 export type ModelProviderGroup =
   | "claude"
   | "codex"
@@ -1574,9 +1578,11 @@ export const MODEL_REGISTRY: ModelDescriptor[] = [
   // given an effort it does not accept. Verified on 1.5.27 from the entry
   // call's own catalog (`models.availableModels`): Neon and Hydrogen take
   // low/medium/high/xhigh, Carbon and Claude Opus/Sonnet 5.5 stop at high,
-  // and the Orchestrators take none.
+  // and the Orchestrators take none. Helium's levels: a signed-in
+  // `session/new` on 1.6.4.
   antigravityRow("gemini-4-neon", "antigravity-gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-carbon", "antigravity-gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]),
+  antigravityRow("gemini-helium", "antigravity-gemini-helium", "Gemini Helium", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-4-hydrogen", "antigravity-gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]),
   antigravityRow("gemini-pro-orchestrator-neon", "antigravity-orchestrator-neon", "Orchestrator (Neon)"),
   antigravityRow("gemini-pro-orchestrator", "antigravity-orchestrator-carbon", "Orchestrator (Carbon)"),
@@ -2911,22 +2917,6 @@ export function getLiveAcpModelDescriptors(provider: AcpModelProviderGroup): Mod
 }
 
 /**
- * What the curated (non-ACP) registry says about whether a model reasons,
- * matched by model name across families: an ACP agent reports
- * `claude-sonnet-4.6` for the model curated as Anthropic's
- * `claude-sonnet-4-6`. Undefined when no curated row names the model.
- */
-export function curatedReasoningHintForModelName(name: string): boolean | undefined {
-  const normalize = (value: string) => value.trim().toLowerCase().replace(/[._\s]+/g, "-");
-  const wanted = normalize(name);
-  if (!wanted) return undefined;
-  const row = MODEL_REGISTRY.find((candidate) =>
-    !candidate.providerRoute.endsWith("-acp")
-    && (normalize(candidate.providerModelId) === wanted || normalize(candidate.shortId) === wanted));
-  return row?.capabilities.reasoning;
-}
-
-/**
  * The registry ids a provider's live list named for this account: curated rows
  * it reported (by either id) and its own rows. Empty before any live list.
  */
@@ -2974,13 +2964,6 @@ export function mergeDynamicAcpModelDescriptors(
   replaceDynamicAcpModelDescriptors(provider, [...descriptors, ...rest]);
 }
 
-export function clearDynamicAcpModelDescriptors(): void {
-  dynamicAcpByProvider.clear();
-  liveAcpReportsByProvider.clear();
-  rebuildCuratedAcpLiveRows();
-  dynamicAcpByAlias = new Map<string, ModelDescriptor>();
-}
-
 // ---------------------------------------------------------------------------
 // Meta Muse Code: curated rows plus the live MSP `model/list`
 // ---------------------------------------------------------------------------
@@ -2996,11 +2979,6 @@ export const MUSE_DEFAULT_MODEL_ID = "muse/muse-spark-1.3";
  */
 export function isMuseContributorModelId(providerModelId: string): boolean {
   return /contributor/i.test(providerModelId);
-}
-
-/** Stable ADE id for a Muse model: `muse/<model id>`, the same shape as the curated rows. */
-export function museRegistryIdFor(providerModelId: string): string {
-  return acpRegistryIdFor("muse", providerModelId);
 }
 
 /**
@@ -3106,11 +3084,6 @@ export function museModelDescriptorFromCatalogRow(row: MuseModelCatalogRow): Mod
 /** The curated (registry) rows for one model family, deprecated rows left out. */
 export function listCuratedModelDescriptors(family: ProviderFamily): ModelDescriptor[] {
   return MODEL_REGISTRY.filter((model) => model.family === family && !model.deprecated);
-}
-
-/** Live Muse models the registry does not curate. */
-export function getDynamicMuseModelDescriptors(): ModelDescriptor[] {
-  return getDynamicAcpModelDescriptors("muse");
 }
 
 /** The registry row for a model Muse names by its own id (curated first, then live). */
@@ -3792,24 +3765,6 @@ export function resolveModelDescriptor(modelRef: string): ModelDescriptor | unde
   return getModelById(normalized) ?? resolveModelAlias(normalized);
 }
 
-/**
- * Normalize a free-form model reference to a canonical registry id when possible.
- * Accepts aliases and mixed casing; returns undefined when unknown or blank.
- * When `providerHint` is set, ambiguous refs (e.g. bare Codex runtime names) resolve like the chat runtime.
- */
-export function resolveModelSlug(modelRef: string, providerHint?: ModelProviderGroup): string | undefined {
-  const normalized = modelRef.trim();
-  if (!normalized.length) return undefined;
-  if (providerHint) {
-    const direct = getModelById(normalized);
-    if (direct && !direct.deprecated && matchesProviderGroup(direct, providerHint)) {
-      return direct.id;
-    }
-    return resolveModelDescriptorForProvider(normalized, providerHint)?.id;
-  }
-  return resolveModelDescriptor(normalized)?.id;
-}
-
 function matchesProviderGroup(
   descriptor: ModelDescriptor,
   providerHint?: ModelProviderGroup,
@@ -3876,13 +3831,6 @@ export function resolveModelDescriptorForProvider(
   if (exactSdkMatch) return exactSdkMatch;
 
   return candidates[0];
-}
-
-export function resolveModelIdForProvider(
-  modelRef: string | null | undefined,
-  providerHint?: ModelProviderGroup,
-): string | undefined {
-  return resolveModelDescriptorForProvider(modelRef, providerHint)?.id;
 }
 
 /**
@@ -3960,18 +3908,6 @@ export function getRuntimeModelRefForDescriptor(
     return descriptor.providerModelId;
   }
   return descriptor.id;
-}
-
-export function classifyWorkerExecutionPath(
-  descriptor: ModelDescriptor,
-): WorkerExecutionPath {
-  // Pi has both a tracked native CLI and an isolated SDK chat runtime. This
-  // helper describes the chat execution path, so keep Pi on the SDK side
-  // even though resolveCliProviderForModel() must route its CLI launches.
-  if (descriptor.providerRoute === "pi-sdk") return "api";
-  if (resolveCliProviderForModel(descriptor)) return "cli";
-  if (descriptor.authTypes.includes("local")) return "local";
-  return "api";
 }
 
 /** The family each CLI-wrapped provider's curated rows carry. A row must be CLI-wrapped to belong to it. */

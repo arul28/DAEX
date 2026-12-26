@@ -6,13 +6,16 @@
  * you wanted to know, so answering "am I spending a lot and am I about to be
  * cut off" meant visiting both halves and holding them in your head.
  *
- * Reading order is deliberate: the cost you have already incurred, the shape of
- * how you incurred it, then the limits that decide whether you can keep going.
+ * Reading order is deliberate: the cost of the range, the other totals, the
+ * limits that decide whether you can keep going, the month, then the shape of
+ * the spend. What few people open (week over week, activity, which computers
+ * reported, how the numbers are counted) is closed under More.
  */
 import React from "react";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { setBounded } from "../../../shared/boundedMap";
-import { ArrowClockwise, ArrowSquareOut, CaretRight } from "@phosphor-icons/react";
+import { ArrowClockwise, ArrowSquareOut, CaretRight, Desktop, HardDrives, Laptop, type Icon } from "@phosphor-icons/react";
+import { useNavigate } from "react-router-dom";
 import type {
   AdeTurnUsageSummaryRow,
   AdeUsageCostBreakdownTotals,
@@ -25,8 +28,8 @@ import type {
   AdeUsageStats,
   GetTurnUsageSummaryArgs,
 } from "../../../shared/types";
-import { formatCompact, formatDayShort, formatSpend, formatTokens, relativeTimeCompact } from "../../lib/format";
-import { useAppStore } from "../../state/appStore";
+import { formatCompact, formatDayShort, formatSpend, formatTokens } from "../../lib/format";
+import { useActiveProjectRoot, useAppStore } from "../../state/appStore";
 import { ActivityModule, RANGE_OPTIONS } from "../usage/ActivityModule";
 import { providerColor } from "../usage/providerColors";
 import { ProviderLogo } from "../shared/ProviderLogos";
@@ -38,7 +41,6 @@ import {
 } from "../usage/UsageDailyChart";
 import { UsagePooledLimits } from "../usage/UsagePooledLimits";
 import { CostSplitBars } from "../usage/UsageCostSplit";
-import { UsageSegmented } from "../usage/UsageSegmented";
 import { DeltaTag, UsageDayStrip, UsageSparkline, periodDelta } from "../usage/UsageSparks";
 import { UsageWeekCompare, dayMetric } from "../usage/UsageWeekCompare";
 import { UsageLimitGauges } from "../usage/UsageLimitGauges";
@@ -48,7 +50,17 @@ import { UsageBreakdown } from "./UsageBreakdown";
 import { UsageModelDetailDialog } from "./UsageModelDetailDialog";
 import { formatUpdatedAge } from "../usage/usageWindowFormat";
 import { useUsageMachineName } from "../usage/usageMachineNames";
-import { SettingsColumn } from "./primitives";
+import {
+  ModernSection,
+  SettingsHeaderActions,
+  SettingsLead,
+  SettingsMore,
+  SettingsMoreRow,
+  SettingsSegmented,
+  SettingsSelect,
+  roveButtons,
+} from "./primitives";
+import { sectionHasAvailableEntries, settingsRouteFor } from "./settingsManifest";
 import "../usage/usageSurfaces.css";
 import { Banner } from "../ui/notice";
 import { isAdeAvailable } from "../../lib/adeAvailability";
@@ -75,11 +87,23 @@ const RANGE_STORAGE_KEY = "ade.stats.range.v1";
  * Live quota is shown here as gauges, one per window, with where each window
  * is in its cycle. The top-bar meter answers "how much is left" at a glance;
  * this page answers it with pace and cycle beside it, next to the history
- * that explains it. The account scope shows the pooled, all-machines version.
+ * that explains it. The account scope shows the pooled, all-computers version.
  */
 
-/** How often the machine list re-reads the clock to age its "2m ago" labels. */
-const MACHINE_FRESHNESS_TICK_MS = 15_000;
+/** How often an age label ("2m ago") reads the clock again. */
+const FRESHNESS_TICK_MS = 15_000;
+
+/** Settings shown under "Spend cap" on this page. */
+const SPEND_CAP_ENTRY_IDS = ["agents.budget"] as const;
+
+/** How the range reads after its cost: "$142.10* in the last 30 days". */
+const RANGE_PHRASES: Record<AdeUsageRangePreset, string> = {
+  today: "today",
+  "7d": "in the last 7 days",
+  "30d": "in the last 30 days",
+  year: "in the last year",
+  all: "all time",
+};
 
 /** Stable identity so an absent `machines` field does not remount the list. */
 const EMPTY_MACHINES: readonly AdeUsageMachineContribution[] = [];
@@ -112,7 +136,7 @@ function cacheScopeFromProject(project: { rootPath?: string | null } | null | un
 
 const SCOPE_VALUES: readonly AdeUsageScope[] = ["account", "machine", "project"];
 
-// Opens on "All machines": a stat about the user is the account's, and the
+// Opens on "All computers": a stat about the user is the account's, and the
 // narrower scopes are a choice the user makes (and that choice is remembered).
 function readScope(): AdeUsageScope {
   if (typeof localStorage === "undefined") return "account";
@@ -212,15 +236,36 @@ function contiguousTail(points: readonly AdeUsageDailyPoint[]): readonly AdeUsag
   return start === 0 ? points : points.slice(start);
 }
 
-function platformGlyph(platform: string | null | undefined): string {
+/** A computer's picture, from the platform it reports. */
+function platformIcon(platform: string | null | undefined): Icon {
   const normalized = (platform ?? "").toLowerCase();
-  // Not an SF Symbols codepoint: that font is Apple-only, and this string is
-  // also read on Windows and Linux desktops and travels to the mobile and web
-  // clients, where a private-use glyph renders as tofu.
-  if (normalized.includes("darwin") || normalized.includes("mac")) return "🍎";
-  if (normalized.includes("win")) return "⊞";
-  if (normalized.includes("linux")) return "🐧";
-  return "●";
+  if (normalized.includes("darwin") || normalized.includes("mac")) return Laptop;
+  if (normalized.includes("linux")) return HardDrives;
+  return Desktop;
+}
+
+/** The current time, read again on a slow tick while the page shows, so an age label stays true. */
+function useFreshnessClock(): number {
+  const pageShown = useProjectPageShown();
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    if (!pageShown) return undefined;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), FRESHNESS_TICK_MS);
+    return () => window.clearInterval(timer);
+  }, [pageShown]);
+  return nowMs;
+}
+
+/** "Updated 2m ago." Its own component, so a tick never draws the chart again. */
+function UpdatedAge({ at }: { at: string }) {
+  const nowMs = useFreshnessClock();
+  return <>{`Updated ${formatUpdatedAge(at, nowMs)}.`}</>;
+}
+
+/** A quiet block in the place of a number, a line or a chart that is still loading. */
+function Skeleton({ width = "100%", height }: { width?: number | string; height: number }) {
+  return <span aria-hidden className="usage-skeleton" style={{ width, height }} />;
 }
 
 /**
@@ -261,9 +306,9 @@ function formatRangeLabel(stats: AdeUsageStats | null): string {
 type MetricSource = "Providers" | "GitHub" | "Local git";
 
 /**
- * One cell of the stat strip: mono eyebrow, a big tight number, one muted mono
- * line of context. The source label stays beside the eyebrow so provider-ledger
- * tokens and GitHub's pull-request counts never read as the same kind of number.
+ * One cell of the totals strip: a quiet label, a number, one muted line of
+ * context. The source stays beside the label so provider-ledger tokens and
+ * GitHub's pull-request counts never read as the same kind of number.
  */
 function Metric({
   label,
@@ -271,38 +316,40 @@ function Metric({
   detail,
   source,
   tag,
-  size = "lg",
-  valueTitle,
-  detailTitle,
   trend,
+  pending,
 }: {
-  /** A tiny trend under the number (sparkline or day strip). */
-  trend?: React.ReactNode;
   label: string;
   value: string;
   detail: string;
   source?: MetricSource;
   tag?: { text: string; tone?: "ok" | "warn" | "crit"; title?: string } | null;
-  size?: "lg" | "sm";
-  valueTitle?: string;
-  detailTitle?: string;
+  /** A tiny trend under the number (sparkline or day strip). */
+  trend?: React.ReactNode;
+  /** The first load is still running: no number is known. */
+  pending: boolean;
 }) {
   return (
     <div className="usage-stat">
       <span className="usage-stat-head">
-        <span className="kit-eyebrow">{label}</span>
+        <span className="usage-stat-label">{label}</span>
         {source ? <span className="usage-stat-source">{source}</span> : null}
       </span>
-      <span className="usage-stat-value">
-        <span className={size === "lg" ? "kit-stat" : "usage-stat-num"} title={valueTitle}>{value}</span>
-        {tag ? <span className="kit-tag" data-tone={tag.tone} title={tag.title}>{tag.text}</span> : null}
-      </span>
-      {trend ? <span className="usage-stat-trend">{trend}</span> : null}
-      {detail ? (
-        <span className="usage-stat-detail" title={detailTitle} style={detailTitle ? { cursor: "help" } : undefined}>
-          {detail}
-        </span>
-      ) : null}
+      {pending ? (
+        <>
+          <Skeleton width="55%" height={20} />
+          <Skeleton width="80%" height={10} />
+        </>
+      ) : (
+        <>
+          <span className="usage-stat-value">
+            <span className="kit-stat">{value}</span>
+            {tag ? <span className="kit-tag" data-tone={tag.tone} title={tag.title}>{tag.text}</span> : null}
+          </span>
+          {trend ? <span className="usage-stat-trend">{trend}</span> : null}
+          {detail ? <span className="usage-stat-detail">{detail}</span> : null}
+        </>
+      )}
     </div>
   );
 }
@@ -353,32 +400,24 @@ function codeMovementMetric(stats: AdeUsageStats | null): {
 }
 
 /**
- * The cost cell's footnote and its explanation.
+ * What the asterisk after the cost means, one sentence each.
  *
- * The asterisk is a real explanation, not decoration: unlike tools that read
- * exact token counts out of provider transcripts, some of our ledgers estimate
- * tokens from character counts, so this figure has two independent sources of
- * softness and the reader deserves to know which apply.
+ * It is a real explanation, not decoration: unlike tools that read exact token
+ * counts out of provider transcripts, some of our ledgers estimate tokens from
+ * character counts, so the figure has two independent sources of softness and
+ * the reader deserves to know which apply.
  */
-function costFootnote(providers: AdeUsageProviderSummary[], pricingUpdatedAt?: string | null): { text: string; title: string } {
-  const estimated = providers
-    .map((provider) => {
-      const note = estimationNote(provider.estimation);
-      return note ? `${humanizeProvider(provider.provider)}: ${note}` : null;
-    })
-    .filter((entry): entry is string => entry !== null);
+function costNotes(providers: AdeUsageProviderSummary[], pricingUpdatedAt?: string | null): string[] {
+  const estimated = providers.flatMap((provider) => {
+    const note = estimationNote(provider.estimation);
+    return note ? [`${humanizeProvider(provider.provider)}: ${note}.`] : [];
+  });
   const ratesNote = describeRatesSource(providers, pricingUpdatedAt);
-  const text =
-    estimated.length === 0
-      ? "* API-rate equivalent, not spend"
-      : "* API-rate equivalent, not spend (est.)";
-  const title = [
-    estimated.length > 0
-      ? `Not money spent — subscriptions bill separately.\n\n${estimated.join("\n")}`
-      : "Not money spent — subscriptions bill separately. Token counts are provider-reported.",
-    ratesNote,
-  ].filter(Boolean).join("\n\n");
-  return { text, title };
+  return [
+    "Cost is what these tokens would cost at API list prices. It is not money spent: subscriptions bill separately.",
+    ...(estimated.length > 0 ? estimated : providers.length > 0 ? ["Providers reported these token counts themselves."] : []),
+    ...(ratesNote ? [ratesNote] : []),
+  ];
 }
 
 /** What the range's cost went to, by token type and speed, plus ADE's own billing. */
@@ -445,14 +484,12 @@ function ProviderCostSplit({
   providers,
   theme,
   totalCostUsd,
-  loading,
   highlightedMembers,
   onHighlight,
 }: {
   providers: AdeUsageProviderSummary[];
   theme: "dark" | "light";
   totalCostUsd: number;
-  loading: boolean;
   /**
    * The provider ids currently lit, or `null` for "nothing is". A set rather
    * than a single id because hovering the chart's merged "Other" band lights
@@ -514,7 +551,7 @@ function ProviderCostSplit({
         </svg>
         <div className="usage-donut-center">
           <span className="kit-eyebrow">Total</span>
-          <span className="usage-donut-total">{loading ? "—" : formatSpend(totalCostUsd)}</span>
+          <span className="usage-donut-total">{formatSpend(totalCostUsd)}</span>
         </div>
       </div>
       {ranked.length === 0 ? (
@@ -583,9 +620,9 @@ function ChartCostUnavailable({
 }) {
   if (scope === "project") {
     return (
-      <span className="usage-card-sub flex items-center gap-2">
+      <span className="usage-card-sub flex flex-wrap items-center gap-2">
         Cost isn&apos;t tracked per project
-        <button type="button" onClick={onShowMachine} className="kit-card-head-action" style={{ marginLeft: 0, marginRight: 0 }}>
+        <button type="button" onClick={onShowMachine} className="ade-modern-btn" data-size="sm">
           Show this computer
         </button>
       </span>
@@ -602,49 +639,47 @@ function ChartCostUnavailable({
 }
 
 /**
- * Contributing machines with per-machine freshness.
+ * The computers behind a merged total, with how fresh each one is.
  *
- * A merged total silently under-reports when a machine has not checked in, and
- * that failure looks exactly like a genuine drop in usage. Listing who reported
- * and when is what keeps the total honest.
+ * A merged total silently under-reports when a computer has not checked in,
+ * and that failure looks exactly like a genuine drop in usage. Listing who
+ * reported and when is what keeps the total honest.
  */
-function MachineList({ machines }: { machines: readonly AdeUsageMachineContribution[] }) {
-  // The same machine names the usage rows show.
+function ComputerList({ machines }: { machines: readonly AdeUsageMachineContribution[] }) {
+  // The same computer names the usage rows show.
   const machineName = useUsageMachineName();
   // The clock lives here, not on the page, so ageing one relative timestamp
   // re-renders only these rows — never the 365-column chart above them.
-  const pageShown = useProjectPageShown();
-  const [nowMs, setNowMs] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    if (!pageShown) return undefined;
-    const timer = window.setInterval(() => setNowMs(Date.now()), MACHINE_FRESHNESS_TICK_MS);
-    return () => window.clearInterval(timer);
-  }, [pageShown]);
-  if (machines.length === 0) return null;
+  const nowMs = useFreshnessClock();
+  const nameOf = (machine: AdeUsageMachineContribution) => machineName(machine.machineKey, machine.label.trim() || machine.machineKey);
   return (
-    <dl className="m-0 flex flex-col">
-      {machines.map((machine) => (
-        <div key={machine.machineKey} className="kit-row" style={{ justifyContent: "space-between" }}>
-          <dt className="flex min-w-0 items-center gap-2">
-            <span aria-hidden className="text-muted-fg">
-              {platformGlyph(machine.platform)}
-            </span>
-            <span className="truncate">{machineName(machine.machineKey, machine.label.trim() || machine.machineKey)}</span>
-            {machine.state === "deduped" && machine.dedupedAgainstMachineKey ? (
-              <span className="usage-card-sub truncate">
-                counted once with {machine.dedupedAgainstMachineKey}
-              </span>
-            ) : null}
-          </dt>
-          {/* The merge writes a plain-language reason for failed and stale
-              machines; prefer it over a generic label. */}
-          <dd className="usage-stat-detail m-0">
-            {machine.state === "failed"
-              ? machine.message?.trim() || "did not report"
-              : formatUpdatedAge(machine.lastReportedAt, nowMs)}
-          </dd>
-        </div>
-      ))}
+    <dl className="usage-computers">
+      {machines.map((machine) => {
+        const PlatformIcon = platformIcon(machine.platform);
+        const twin = machine.state === "deduped" && machine.dedupedAgainstMachineKey
+          ? machines.find((entry) => entry.machineKey === machine.dedupedAgainstMachineKey) ?? null
+          : null;
+        return (
+          <div key={machine.machineKey} className="usage-computer">
+            <dt>
+              <PlatformIcon size={14} aria-hidden />
+              <span className="usage-computer-name" title={nameOf(machine)}>{nameOf(machine)}</span>
+              {machine.state === "deduped" ? (
+                <span className="usage-card-sub">
+                  {twin ? `counted once with ${nameOf(twin)}` : "counted once with another computer"}
+                </span>
+              ) : null}
+            </dt>
+            {/* The merge writes a plain-language reason for failed and stale
+                computers; prefer it over a generic label. */}
+            <dd data-failed={machine.state === "failed" ? "true" : undefined}>
+              {machine.state === "failed"
+                ? machine.message?.trim() || "did not report"
+                : formatUpdatedAge(machine.lastReportedAt, nowMs)}
+            </dd>
+          </div>
+        );
+      })}
     </dl>
   );
 }
@@ -670,10 +705,6 @@ function turnUsageWindow(preset: AdeUsageRangePreset): Pick<GetTurnUsageSummaryA
 }
 
 /**
- * The chats, scouts, subagents and automations that used the most, from this
- * computer's per-turn ledger, with a note when another computer did most of it.
- */
-/**
  * One session in Top sessions: its name, what it is and where it ran, and its
  * share of the value. Everything else (who started it, turns, tokens, helper
  * calls, model) opens under it, with Open and Copy link.
@@ -696,7 +727,7 @@ function TopSessionRow({
     <li className="group border-b border-[color:var(--kit-rule)] last:border-b-0">
       <button
         type="button"
-        className="grid w-full min-w-0 grid-cols-[14px_minmax(0,1fr)_auto_auto_12px] items-center gap-3 rounded-md px-2 py-2.5 text-left transition-colors duration-100 hover:bg-[color:var(--kit-hover)]"
+        className="usage-session-row"
         aria-expanded={expanded}
         title={turnUsageRowNumbersTitle(row)}
         onClick={onToggle}
@@ -704,10 +735,11 @@ function TopSessionRow({
         <ProviderLogo family={row.provider} size={14} />
         <span className="flex min-w-0 flex-col gap-0.5">
           <span className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-[12.5px] text-fg">{target.label}</span>
+            <span className="min-w-0 truncate text-[12.5px] text-fg" title={target.label}>{target.label}</span>
             {warn ? (
               <span
-                className="size-1.5 flex-none rounded-full bg-amber-400/80"
+                className="size-1.5 flex-none rounded-full bg-[color:var(--kit-warn)]"
+                role="img"
                 title="Many turns ran past the long-context tier, where input costs about twice as much"
                 aria-label="Ran past the long-context tier"
               />
@@ -715,13 +747,13 @@ function TopSessionRow({
           </span>
           <span className="truncate text-[11px] text-muted-fg">{target.kind}</span>
         </span>
-        <span className="flex w-28 items-center gap-2" title={`${formatTurnUsageShare(share)} of the value`}>
-          <span className="h-1 flex-1 overflow-hidden rounded-full bg-fg/[0.08]">
-            <span className="block h-full rounded-full bg-violet-400/70" style={{ width: `${Math.max(2, share * 100)}%` }} />
+        <span className="usage-share" title={`${formatTurnUsageShare(share)} of the value`}>
+          <span className="usage-share-bar">
+            <span style={{ width: `${Math.max(2, share * 100)}%` }} />
           </span>
-          <span className="usage-num w-9 text-right text-[11px] text-muted-fg">{formatTurnUsageShare(share)}</span>
+          <span className="usage-share-num">{formatTurnUsageShare(share)}</span>
         </span>
-        <span className="usage-num w-16 text-right text-[12.5px] text-fg">
+        <span className="usage-session-value">
           {row.pricedTurns > 0 ? formatSpend(row.apiEquivalentUsd) : "—"}
         </span>
         <CaretRight
@@ -737,7 +769,7 @@ function TopSessionRow({
             {details.map((detail) => (
               <React.Fragment key={detail.key}>
                 <dt className="text-muted-fg">{detail.label}</dt>
-                <dd className={cn("min-w-0 break-words", detail.tone === "warn" ? "text-amber-300/90" : "text-fg/85")}>{detail.value}</dd>
+                <dd className={cn("min-w-0 break-words", detail.tone === "warn" ? "text-[color:var(--kit-warn)]" : "text-fg/85")}>{detail.value}</dd>
               </React.Fragment>
             ))}
           </dl>
@@ -758,6 +790,10 @@ function TopSessionRow({
   );
 }
 
+/**
+ * The chats, scouts, subagents and automations that used the most, from this
+ * computer's per-turn ledger, with a note when another computer did most of it.
+ */
 function TopSessionsCard({
   preset,
   providers,
@@ -786,16 +822,18 @@ function TopSessionsCard({
       .filter((entry) => entry.totalTokens > 0)
       .sort((a, b) => b.totalTokens - a.totalTokens);
     for (const entry of scanned) add(entry.provider);
-    return [{ value: "all", label: "All" }, ...merged];
+    return [{ value: "all", label: "All providers" }, ...merged];
   }, [ledgerProviders, providers]);
   const activeProvider = providerOptions.some((option) => option.value === provider) ? provider : "all";
   const windowArgs = turnUsageWindow(preset);
+  const [attempt, setAttempt] = React.useState(0);
+  const readKey = React.useMemo(() => ({ reloadKey, attempt }), [reloadKey, attempt]);
   const { canRead, summary, loading, failed } = useTurnUsageSummary({
     ...windowArgs,
     groupBy: "session",
     limit: TOP_SESSIONS_LIMIT,
     ...(activeProvider !== "all" ? { provider: activeProvider } : {}),
-  }, reloadKey);
+  }, readKey);
 
   React.useEffect(() => {
     if (summary?.available) {
@@ -809,32 +847,36 @@ function TopSessionsCard({
   const providerLabel = activeProvider === "all" ? "usage" : `${humanizeProvider(activeProvider)} usage`;
 
   return (
-    <section className="kit-card" aria-label="Top sessions">
-      <div className="kit-card-head">
-        <span>Top sessions</span>
-        <span className="usage-card-sub">Chats, scouts, subagents and automations on this computer</span>
-      </div>
-      <div className="kit-card-body flex flex-col gap-3">
-        {providerOptions.length > 1 ? (
-          <UsageSegmented
-            ariaLabel="Provider"
-            labelCase="sentence"
-            options={providerOptions}
-            value={activeProvider}
-            onChange={setProvider}
-          />
-        ) : null}
+    <ModernSection
+      group="Usage"
+      title="Top sessions"
+      hint={`Chats, ${BRAND.BOT_NOUN}s, subagents and automations on this computer.`}
+      actions={providerOptions.length > 1 ? (
+        <SettingsSelect ariaLabel="Provider" options={providerOptions} value={activeProvider} onChange={setProvider} />
+      ) : null}
+    >
+      <div className="usage-panel flex flex-col gap-3">
         {elsewhere ? (
           <p className="usage-footnote">
             {`Most ${providerLabel} in this range ran on ${machineName(elsewhere.machineKey, elsewhere.machineName)} (${formatTurnUsageShare(elsewhere.shareOfTokens)}). The chats below are this computer's.`}
           </p>
         ) : null}
-        {loading && rows.length === 0 ? (
-          <p className="usage-footnote py-6 text-center">Loading…</p>
+        {rows.length === 0 && (loading || (!summary && !failed)) ? (
+          <div className="usage-skeleton-rows" role="status" aria-label="Loading top sessions">
+            <Skeleton height={30} /><Skeleton height={30} /><Skeleton height={30} />
+          </div>
         ) : failed ? (
-          <p className="usage-footnote py-6 text-center">Couldn&apos;t load top sessions.</p>
+          <Banner
+            layout="inline"
+            model={{
+              id: "ade-usage-top-sessions-error",
+              tone: "warning",
+              title: "Couldn't load top sessions.",
+              actions: [{ label: "Try again", onClick: () => setAttempt((value) => value + 1) }],
+            }}
+          />
         ) : summary && !summary.available ? (
-          <p className="usage-footnote py-6 text-center">This host does not keep a per-turn ledger.</p>
+          <p className="usage-footnote py-6 text-center">This computer keeps no record of single turns.</p>
         ) : rows.length === 0 ? (
           <p className="usage-footnote py-6 text-center">{`No ${BRAND.NAME} chat turns in this range.`}</p>
         ) : (
@@ -855,11 +897,89 @@ function TopSessionsCard({
           </ul>
         )}
         {(preset === "year" || preset === "all") && rows.length > 0 ? (
-          <p className="usage-footnote">The per-turn ledger keeps the last three months.</p>
+          <p className="usage-footnote">Sessions go back three months.</p>
         ) : null}
       </div>
-    </section>
+    </ModernSection>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Header controls
+// ---------------------------------------------------------------------------
+
+const NO_PROJECT_REASON = "Open a project first";
+
+/**
+ * Whose usage the page shows. The settings segmented control, with one option
+ * that can be out of reach: "This project" stays visible, dimmed, with the
+ * reason, while no project is open.
+ */
+function ScopeControl({
+  value,
+  projectOpen,
+  onChange,
+}: {
+  value: AdeUsageScope;
+  projectOpen: boolean;
+  onChange: (next: AdeUsageScope) => void;
+}) {
+  const options: Array<{ value: AdeUsageScope; label: string }> = [
+    { value: "account", label: "All computers" },
+    { value: "machine", label: "This computer" },
+    { value: "project", label: "This project" },
+  ];
+  return (
+    <div
+      role="radiogroup"
+      aria-label="Usage scope"
+      className="ade-settings-segmented"
+      onKeyDown={(event) => roveButtons(event, "radio")}
+    >
+      {options.map((option) => {
+        const active = option.value === value;
+        const blocked = option.value === "project" && !projectOpen;
+        return (
+          <button
+            key={option.value}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            aria-label={blocked ? `${option.label}. ${NO_PROJECT_REASON}.` : undefined}
+            title={blocked ? NO_PROJECT_REASON : undefined}
+            tabIndex={active ? 0 : -1}
+            disabled={blocked}
+            onClick={() => { if (!active) onChange(option.value); }}
+            className="ade-settings-segmented-option"
+            style={{
+              alignItems: "center",
+              minHeight: 26,
+              padding: "0 12px",
+              cursor: blocked ? "not-allowed" : "pointer",
+              opacity: blocked ? 0.5 : 1,
+            }}
+          >
+            {option.label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+const RANGE_SEGMENTS = RANGE_OPTIONS.map((option) => ({ value: option.preset, label: option.label }));
+const METRIC_SEGMENTS = [
+  { value: "cost", label: "Cost" },
+  { value: "tokens", label: "Tokens" },
+] as const;
+
+/** The change between two weeks, in words for a closed line. */
+function weekChangeLabel(values: readonly number[]): string {
+  if (values.length < 14) return "Needs 14 days";
+  const delta = periodDelta(values);
+  if (delta == null) return "Nothing the week before";
+  if (delta === 0) return "No change";
+  return `${delta > 0 ? "Up" : "Down"} ${Math.abs(delta)}%`;
 }
 
 // ---------------------------------------------------------------------------
@@ -869,7 +989,12 @@ function TopSessionsCard({
 export function AdeUsageSection() {
   const theme = useAppStore((state) => state.theme);
   const [preset, setPreset] = React.useState<AdeUsageRangePreset>(() => readPreset());
-  const [scope, setScope] = React.useState<AdeUsageScope>(() => readScope());
+  const [savedScope, setSavedScope] = React.useState<AdeUsageScope>(() => readScope());
+  // With no project open there is no "This project" to read, so a saved choice
+  // of it shows the account instead. The saved choice itself stays.
+  const projectOpen = useActiveProjectRoot() !== null;
+  const scope: AdeUsageScope = savedScope === "project" && !projectOpen ? "account" : savedScope;
+  const navigate = useNavigate();
   const [cacheScope, setCacheScope] = React.useState<string | null>(null);
   const [stats, setStats] = React.useState<AdeUsageStats | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -941,7 +1066,7 @@ export function AdeUsageSection() {
           } else {
             usageStatsCache.delete(key);
             setStats(null);
-            setError("Couldn't load usage. Try again.");
+            setError("Couldn't load usage.");
           }
         }
       } finally {
@@ -956,10 +1081,16 @@ export function AdeUsageSection() {
 
   React.useEffect(() => {
     let mounted = true;
+    let currentScope: string | null = null;
     const applyProject = (project: { rootPath?: string | null } | null) => {
       if (!mounted) return;
+      const nextScope = cacheScopeFromProject(project);
+      // Ignore duplicate project events for the same folder so we never cancel
+      // the in-flight load or blank the page when `cacheScope` won't change.
+      if (currentScope === nextScope) return;
+      currentScope = nextScope;
       loadSeqRef.current += 1;
-      setCacheScope(cacheScopeFromProject(project));
+      setCacheScope(nextScope);
       setStats(null);
       setLoading(true);
       setError(null);
@@ -1034,7 +1165,7 @@ export function AdeUsageSection() {
   );
 
   const changeScope = React.useCallback((next: AdeUsageScope) => {
-    setScope(next);
+    setSavedScope(next);
     persistScope(next);
   }, []);
 
@@ -1090,7 +1221,8 @@ export function AdeUsageSection() {
 
   const machines = stats?.machines ?? EMPTY_MACHINES;
   const sourceNotes = React.useMemo(() => {
-    const notes = (stats?.sourceNotes ?? []).map((note) => note.trim()).filter(Boolean);
+    // One word for a computer on the whole page, also in a note an older host wrote.
+    const notes = (stats?.sourceNotes ?? []).map((note) => note.trim().replace(/\bmachine/g, "computer")).filter(Boolean);
 
     // Some ledger rows are aggregates carrying totals but no usable timestamp.
     // They count toward the range total but cannot land on a day, so on the
@@ -1134,7 +1266,10 @@ export function AdeUsageSection() {
     stats?.sourceNotes,
     stats?.summary.observedProviderCostRangeUsd,
   ]);
-  const isEmpty = !loading && !error && (summary?.totalTokens ?? 0) === 0 && daily.length === 0;
+  // No stats: the first load either still runs, or failed. No data is never zero.
+  const pending = !stats;
+  const loadFailed = pending && !loading && error !== null;
+  const isEmpty = !pending && (summary?.totalTokens ?? 0) === 0 && daily.length === 0;
 
   // Both PR figures come from GitHub, so they are read from the labeled
   // `githubActivity` group when the host publishes it rather than from the
@@ -1143,29 +1278,22 @@ export function AdeUsageSection() {
   const prsTracked = stats?.githubActivity?.prsTracked ?? summary?.prsTracked ?? 0;
   const prsMerged = stats?.githubActivity?.prsMerged ?? summary?.prsMerged ?? 0;
 
-  const updatedLabel = stats
-    ? relativeTimeCompact(stats.freshness?.providerUpdatedAt ?? stats.generatedAt)
-    : null;
+  const updatedAt = stats ? stats.freshness?.providerUpdatedAt ?? stats.generatedAt : null;
+  const rangeLabel = formatRangeLabel(stats);
+  const rangePhrase = RANGE_PHRASES[stats?.range.preset ?? preset] ?? "";
 
   const chartActions = costChartUnavailable ? (
     <ChartCostUnavailable scope={scope} onShowMachine={() => changeScope("machine")} />
   ) : (
-    <UsageSegmented
-      ariaLabel="Chart metric"
-      options={[
-        { value: "cost", label: "Cost", title: "Cost (C)" },
-        { value: "tokens", label: "Tokens", title: "Tokens (T)" },
-      ]}
-      value={metric}
-      onChange={setMetric}
-    />
+    <span title="Press C for cost, T for tokens">
+      <SettingsSegmented ariaLabel="Chart metric" options={METRIC_SEGMENTS} value={metric} onChange={setMetric} />
+    </span>
   );
 
-  const noStats = loading || !stats;
-  const footnote = costFootnote(stats?.providers ?? [], stats?.pricingUpdatedAt);
+  const priceNotes = costNotes(stats?.providers ?? [], stats?.pricingUpdatedAt);
   // On the account scope the host leaves both fields out when no machine
   // reports its counts, and the card says so instead of showing 0. When some
-  // machine runs an ADE too old to report them, the count is a floor ("12+").
+  // machine runs a version too old to report them, the count is a floor ("12+").
   const sessionsKnown = summary != null && (summary.chatSessions != null || summary.terminalSessions != null);
   const sessionsPartial = sessionsKnown && summary?.sessionCountsPartial === true;
   const sessions = (summary?.chatSessions ?? 0) + (summary?.terminalSessions ?? 0);
@@ -1219,331 +1347,307 @@ export function AdeUsageSection() {
     return facts;
   }, [daily, summary]);
 
-  const breakdown = (
-    <section className="kit-card">
-      <div className="kit-card-head">
-        <span>Breakdown</span>
-        <span className="usage-card-sub">Select a model for its detail and price</span>
-      </div>
-      <div className="kit-card-body">
-        <UsageBreakdown
-          models={stats?.models ?? []}
-          preset={preset}
-          scope={scope}
-          metric={effectiveMetric}
-          reloadKey={stats}
-          onOpenModel={setDetailModel}
-        />
-      </div>
-    </section>
-  );
+  const reportedComputers = machines.filter((machine) => machine.state !== "failed").length;
+  const activeProviderCount = (stats?.providers ?? []).filter((provider) => provider.rangeCostUsd > 0 || provider.totalTokens > 0).length;
+  const spendCapAvailable = sectionHasAvailableEntries(SPEND_CAP_ENTRY_IDS);
+  const reload = (force: boolean) => {
+    if (cacheScope) void loadStats(preset, scope, cacheScope, force);
+  };
+  const tryAgain = { label: "Try again", onClick: () => reload(false) };
 
   return (
     // `#ade-usage` is the anchor the manifest, ⌘K and the header usage control
-    // all link to, so the page root carries it.
-    <SettingsColumn wide>
-      <div id="ade-usage" data-settings-anchor="ade-usage" className="usage-page">
-        {/* What the Settings shell cannot know — which range is on screen and
-            how old the reading is — sits with the controls that change it. */}
-        <header className="usage-toolbar">
-          <div className="usage-toolbar-meta">
-            <span className="kit-eyebrow">
-              {scope === "account" ? "All computers" : scope === "machine" ? "This computer" : "This project"}
-            </span>
-            <p className="usage-toolbar-range">
-              {formatRangeLabel(stats)}
-              {updatedLabel ? (updatedLabel === "now" ? " · updated just now" : ` · updated ${updatedLabel} ago`) : ""}
-            </p>
-          </div>
-          <div className="usage-toolbar-controls">
-            <UsageSegmented
-              ariaLabel="Usage scope"
-              labelCase="sentence"
-              options={[
-                { value: "account", label: "All computers" },
-                { value: "machine", label: "This computer" },
-                { value: "project", label: "This project" },
-              ]}
-              value={scope}
-              onChange={changeScope}
-            />
-            <UsageSegmented
-              ariaLabel="Date range"
-              options={RANGE_OPTIONS.map((option) => ({ value: option.preset, label: option.label }))}
-              value={preset}
-              onChange={changePreset}
-            />
-            <button
-              type="button"
-              onClick={() => cacheScope && loadStats(preset, scope, cacheScope, true)}
-              disabled={refreshing || !cacheScope}
-              aria-label="Refresh usage"
-              title="Refresh"
-              className="kit-icon-btn"
-            >
-              <ArrowClockwise size={13} className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} />
-            </button>
-          </div>
-        </header>
+    // all link to, so the page root carries it. The shell's wide column is
+    // around it: the CSS here asks that column for its width.
+    <div id="ade-usage" data-settings-anchor="ade-usage" className="usage-page" aria-busy={pending && loading}>
+      <SettingsHeaderActions>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <ScopeControl value={scope} projectOpen={projectOpen} onChange={changeScope} />
+          <SettingsSegmented ariaLabel="Date range" options={RANGE_SEGMENTS} value={preset} onChange={changePreset} />
+        </div>
+      </SettingsHeaderActions>
 
-        {error ? (
-          <Banner
-            layout="inline"
-            model={{ id: "ade-usage-error", tone: "warning", title: error, ariaLabel: error }}
-          />
-        ) : null}
-
-        {isEmpty ? (
-          <section className="kit-card usage-empty">
-            <span className="usage-card-title">Nothing here yet</span>
-            <span className="usage-card-sub" style={{ maxWidth: "46ch" }}>
-              Your first Claude or Codex turn shows up within a minute.
-            </span>
-          </section>
-        ) : (
-          <>
-            {/* The headline numbers: what it cost, how much moved, how often. */}
-            <section className="kit-card" aria-label="Totals">
-              <div className="usage-stats">
-                <Metric
-                  label="Estimated cost"
-                  // `!stats`, not `loading && !stats`: a failed load with
-                  // nothing cached clears `loading` while `stats` stays null.
-                  // No data is not zero.
-                  value={noStats ? "—" : `${formatSpend(summary?.observedProviderCostRangeUsd ?? 0)}*`}
-                  detail={footnote.text}
-                  detailTitle={footnote.title}
-                  trend={trendCost.some((value) => value > 0) ? (
-                    <>
-                      <UsageSparkline values={trendCost} label="Daily cost, last 14 days" color="var(--color-accent)" />
-                      <DeltaTag delta={periodDelta(trendCost)} title={trendTitle} />
-                    </>
-                  ) : null}
-                />
-                <Metric
-                  label="Tokens"
-                  source="Providers"
-                  value={summary ? formatTokens(summary.totalTokens) : "—"}
-                  detail={summary ? `${formatTokens(summary.observedProviderInputTokens)} in · ${formatTokens(summary.observedProviderOutputTokens)} out` : ""}
-                  tag={cachedShare != null && cachedShare > 0 ? { text: `${cachedShare}% cached`, title: "Share of input served from cache" } : null}
-                  trend={trendTokens.some((value) => value > 0) ? (
-                    <>
-                      <UsageSparkline values={trendTokens} label="Daily tokens, last 14 days" />
-                      <DeltaTag delta={periodDelta(trendTokens)} title={trendTitle} />
-                    </>
-                  ) : null}
-                />
-                <Metric
-                  label="Sessions"
-                  value={sessionsKnown ? `${formatWhole(sessions)}${sessionsPartial ? "+" : ""}` : "—"}
-                  detail={!summary
-                    ? ""
-                    : sessionsKnown
-                    ? `${formatCompact(summary.chatSessions ?? 0)} chats · ${formatCompact(summary.terminalSessions ?? 0)} shells${sessionsPartial ? " · not every machine" : ""}`
-                    : "Not counted for all machines"}
-                  trend={sessionsKnown && trendSessions.some((value) => value > 0) ? (
-                    <>
-                      <UsageSparkline values={trendSessions} label="Daily sessions, last 14 days" />
-                      <DeltaTag delta={periodDelta(trendSessions)} title={trendTitle} />
-                    </>
-                  ) : null}
-                />
-                <Metric
-                  label="Active days"
-                  value={summary?.activeDays != null ? formatWhole(summary.activeDays) : "—"}
-                  detail={summary?.activeDays != null && rangeDays > 0
-                    ? `of ${formatWhole(rangeDays)} · best run ${formatWhole(summary.longestStreakDays ?? 0)}d`
-                    : ""}
-                  tag={streak >= 3 ? { text: `${streak}-day streak`, tone: "ok" } : null}
-                  trend={trendActive.length > 1 ? (
-                    <>
-                      <UsageDayStrip days={trendActive} label="Active days, last 14 days" />
-                      <span className="usage-delta">{`${trendActive.filter(Boolean).length}/${trendActive.length}`}</span>
-                    </>
-                  ) : null}
-                />
+      {loadFailed ? (
+        <>
+          <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />
+          {scope !== "account" ? (
+            <ModernSection group="Usage" title="Limits" hint="Live on this computer. The number is what is left, and the tick is a steady pace.">
+              <div className="usage-panel">
+                <UsageLimitGauges />
               </div>
-              <div className="usage-stats" data-size="sm">
-                <Metric
-                  size="sm"
-                  label="Cached input"
-                  source="Providers"
-                  value={summary ? formatTokens(summary.observedProviderCachedTokens) : "—"}
-                  detail="served from cache"
-                />
-                <Metric
-                  size="sm"
-                  label="Output"
-                  source="Providers"
-                  value={summary ? formatTokens(summary.observedProviderOutputTokens) : "—"}
-                  detail={summary ? `${formatSpend(summary.observedProviderCostTodayUsd)} today` : ""}
-                />
-                <Metric size="sm" label="Lines changed" {...codeMovement} />
-                <Metric
-                  size="sm"
-                  label="Pull requests"
-                  source="GitHub"
-                  value={summary ? formatWhole(prsTracked) : "—"}
-                  detail={summary ? `${formatWhole(prsMerged)} merged` : ""}
-                />
-              </div>
-            </section>
+            </ModernSection>
+          ) : null}
+        </>
+      ) : (
+        <>
+          {error ? (
+            <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />
+          ) : null}
 
-            {/* Whether you can keep going: this machine's live windows. The
-                account scope shows the pooled version at the foot instead. */}
-            {scope !== "account" ? (
-              <section className="kit-card" aria-label="Rate limits">
-                <div className="kit-card-head">
-                  <span>Rate limits</span>
-                  <span className="usage-card-sub">Live on this computer · % left, tick = steady pace</span>
-                </div>
-                <div className="kit-card-body">
-                  <UsageLimitGauges />
-                </div>
-              </section>
+          <SettingsLead
+            fact={pending ? (
+              <Skeleton width={260} height={26} />
+            ) : isEmpty ? (
+              preset === "all" ? "Nothing here yet" : `Nothing ${rangePhrase} yet`
+            ) : (
+              <span className="usage-lead-fact">
+                <span className="usage-lead-cost" title={priceNotes.join("\n\n")}>
+                  {`${formatSpend(summary?.observedProviderCostRangeUsd ?? 0)}*`}
+                </span>
+                <span>{rangePhrase}</span>
+              </span>
+            )}
+            sub={pending ? (
+              "Reading your usage…"
+            ) : (
+              <>
+                {isEmpty
+                  ? "Your first Claude or Codex turn shows up within a minute."
+                  : "*Estimated from API prices, not a bill."}
+                {updatedAt ? <>{" "}<UpdatedAge at={updatedAt} /></> : null}
+              </>
+            )}
+            action={(
+              <>
+                <button
+                  type="button"
+                  className="ade-modern-btn"
+                  onClick={() => reload(true)}
+                  disabled={refreshing || !cacheScope}
+                  aria-label="Refresh usage"
+                >
+                  <ArrowClockwise size={13} className={refreshing ? "animate-spin motion-reduce:animate-none" : undefined} />
+                  Refresh
+                </button>
+                {spendCapAvailable ? (
+                  <button type="button" className="ade-modern-btn" onClick={() => navigate(settingsRouteFor("agents.budget"))}>
+                    Spend cap
+                  </button>
+                ) : null}
+              </>
+            )}
+          >
+            {summary && trendCost.some((value) => value > 0) ? (
+              <div className="usage-lead-trend">
+                <UsageSparkline values={trendCost} label="Daily cost, last 14 days" color="var(--color-accent)" />
+                <DeltaTag delta={periodDelta(trendCost)} title={trendTitle} suffix="vs prev 7d" />
+                {preset !== "today" ? (
+                  <span className="usage-delta">{`${formatSpend(summary.observedProviderCostTodayUsd)} today`}</span>
+                ) : null}
+              </div>
             ) : null}
+          </SettingsLead>
 
-            {/* This month across every machine (its own all-time account read, the one Home makes). */}
-            {scope === "account" ? <SettingsMonthRecap /> : null}
-
-            {/* The shape of the spend. Shares the metric toggle with the
-                breakdown so every number below reads in the same units. */}
-            <section className="kit-card" aria-label="Spend over time">
-              <div className="usage-chart-card-head">
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="kit-eyebrow">{`Daily ${effectiveMetric === "tokens" ? "tokens" : "cost"}`}</span>
-                  <span className="usage-card-sub">By provider · hover to compare</span>
-                </div>
-                {chartActions}
-              </div>
-              <div className="usage-chart-card-body flex flex-col gap-3">
-                <UsageChartLegend
-                  series={chartSeries}
-                  metric={effectiveMetric}
-                  theme={theme}
-                  highlightedProvider={highlighted}
-                  onHighlight={setHighlighted}
-                />
-                <UsageDailyChart
-                  days={days}
-                  daily={daily}
-                  metric={effectiveMetric}
-                  theme={theme}
-                  highlightedProvider={highlighted}
-                />
-              </div>
+          {/* The other totals: how much moved, how often. The cost is above. */}
+          {isEmpty ? null : (
+            <section className="usage-panel usage-stats" aria-label="Totals">
+              <Metric
+                label="Tokens"
+                source="Providers"
+                pending={pending}
+                value={formatTokens(summary?.totalTokens ?? 0)}
+                detail={summary
+                  ? `${formatTokens(summary.observedProviderInputTokens)} in · ${formatTokens(summary.observedProviderOutputTokens)} out · ${formatTokens(summary.observedProviderCachedTokens)} from cache`
+                  : ""}
+                tag={cachedShare != null && cachedShare > 0 ? { text: `${cachedShare}% cached`, title: "Share of input served from cache" } : null}
+                trend={trendTokens.some((value) => value > 0) ? (
+                  <>
+                    <UsageSparkline values={trendTokens} label="Daily tokens, last 14 days" />
+                    <DeltaTag delta={periodDelta(trendTokens)} title={trendTitle} />
+                  </>
+                ) : null}
+              />
+              <Metric
+                label="Sessions"
+                pending={pending}
+                value={sessionsKnown ? `${formatWhole(sessions)}${sessionsPartial ? "+" : ""}` : "—"}
+                detail={sessionsKnown
+                  ? `${formatCompact(summary?.chatSessions ?? 0)} chats · ${formatCompact(summary?.terminalSessions ?? 0)} shells${sessionsPartial ? ". Some computers did not report." : ""}`
+                  : "Not counted for all computers"}
+                trend={sessionsKnown && trendSessions.some((value) => value > 0) ? (
+                  <>
+                    <UsageSparkline values={trendSessions} label="Daily sessions, last 14 days" />
+                    <DeltaTag delta={periodDelta(trendSessions)} title={trendTitle} />
+                  </>
+                ) : null}
+              />
+              <Metric
+                label="Active days"
+                pending={pending}
+                value={summary?.activeDays != null ? formatWhole(summary.activeDays) : "—"}
+                detail={summary?.activeDays != null && rangeDays > 0
+                  ? `of ${formatWhole(rangeDays)} · best run ${formatWhole(summary.longestStreakDays ?? 0)}d`
+                  : ""}
+                tag={streak >= 3 ? { text: `${streak}-day streak`, tone: "ok" } : null}
+                trend={trendActive.length > 1 ? (
+                  <>
+                    <UsageDayStrip days={trendActive} label="Active days, last 14 days" />
+                    <span className="usage-delta">{`${trendActive.filter(Boolean).length}/${trendActive.length}`}</span>
+                  </>
+                ) : null}
+              />
+              <Metric label="Lines changed" pending={pending} {...codeMovement} />
+              <Metric
+                label="Pull requests"
+                source="GitHub"
+                pending={pending}
+                value={formatWhole(prsTracked)}
+                detail={`${formatWhole(prsMerged)} merged`}
+              />
             </section>
+          )}
 
-            <section className="kit-card usage-week-card" aria-label="This week against last">
-              <div className="usage-chart-card-head">
-                <div className="flex min-w-0 flex-col gap-1">
-                  <span className="kit-eyebrow">{`Week over week · ${effectiveMetric === "tokens" ? "tokens" : "cost"}`}</span>
-                  <span className="usage-card-sub">Each day against the same weekday a week earlier</span>
-                </div>
+          {/* Whether you can keep going. Live quota is a current reading, so an
+              empty date range never hides it. "This computer" and "This
+              project" show this computer's windows; the account scope pools
+              every signed-in computer. */}
+          {scope !== "account" ? (
+            <ModernSection group="Usage" title="Limits" hint="Live on this computer. The number is what is left, and the tick is a steady pace.">
+              <div className="usage-panel">
+                <UsageLimitGauges />
               </div>
-              <div className="usage-chart-card-body">
-                <UsageWeekCompare daily={daily} metric={effectiveMetric} />
+            </ModernSection>
+          ) : stats?.liveQuota ? (
+            <ModernSection group="Usage" title="Limits" hint="Live from every signed-in computer, added up. The top bar shows this computer's.">
+              <div className="usage-panel">
+                <UsagePooledLimits environments={stats.liveQuota.environments} />
               </div>
-            </section>
+            </ModernSection>
+          ) : null}
 
-            <div className="usage-grid" data-cols="2">
-              <section className="kit-card">
-                <div className="kit-card-head">
-                  <span>By provider</span>
-                  <span className="kit-card-head-count">{(stats?.providers ?? []).filter((provider) => provider.rangeCostUsd > 0 || provider.totalTokens > 0).length}</span>
-                </div>
-                <div className="kit-card-body">
-                  <ProviderCostSplit
-                    providers={stats?.providers ?? []}
-                    theme={theme}
-                    totalCostUsd={summary?.observedProviderCostRangeUsd ?? 0}
-                    loading={noStats}
-                    highlightedMembers={highlightedMembers}
-                    onHighlight={setHighlighted}
-                  />
-                </div>
-              </section>
-              <section className="kit-card">
-                <div className="kit-card-head">
-                  <span>Where the cost went</span>
-                </div>
-                <div className="kit-card-body">
-                  {noStats ? (
-                    <span className="usage-footnote">Loading…</span>
+          {/* This month on every computer (its own all-time account read, the
+              one Home makes), so a quiet "Today" does not hide it. */}
+          {scope === "account" && !(isEmpty && preset === "all") ? <SettingsMonthRecap /> : null}
+
+          {isEmpty ? null : (
+            <>
+              {/* The shape of the spend. Shares the metric switch with the
+                  breakdown so every number below reads in the same units. */}
+              <ModernSection
+                group="Usage"
+                title={effectiveMetric === "tokens" ? "Tokens by day" : "Spend by day"}
+                hint={rangeLabel ? `${rangeLabel}, by provider.` : "By provider."}
+                actions={chartActions}
+              >
+                <div className="usage-panel flex flex-col gap-3">
+                  {pending ? (
+                    <Skeleton height={220} />
                   ) : (
-                    <CostComposition providers={stats?.providers ?? []} billing={billing} theme={theme} facts={costFacts} />
+                    <>
+                      <UsageChartLegend
+                        series={chartSeries}
+                        metric={effectiveMetric}
+                        theme={theme}
+                        highlightedProvider={highlighted}
+                        onHighlight={setHighlighted}
+                      />
+                      <UsageDailyChart
+                        days={days}
+                        daily={daily}
+                        metric={effectiveMetric}
+                        theme={theme}
+                        highlightedProvider={highlighted}
+                      />
+                    </>
                   )}
                 </div>
-              </section>
-            </div>
+              </ModernSection>
 
-            {machines.length > 0 ? (
-              <div className="usage-grid" data-cols="wide-start">
-                {breakdown}
-                <section className="kit-card">
-                  <div className="kit-card-head">
-                    <span>Machines</span>
-                    <span className="usage-card-sub">Who reported, and when</span>
+              <ModernSection
+                group="Usage"
+                title="Where it went"
+                hint={pending ? undefined : `${activeProviderCount} provider${activeProviderCount === 1 ? "" : "s"} in this range.`}
+              >
+                <div className="usage-grid" data-cols="2">
+                  <div className="usage-panel">
+                    {pending ? (
+                      <Skeleton height={148} />
+                    ) : (
+                      <ProviderCostSplit
+                        providers={stats.providers}
+                        theme={theme}
+                        totalCostUsd={summary?.observedProviderCostRangeUsd ?? 0}
+                        highlightedMembers={highlightedMembers}
+                        onHighlight={setHighlighted}
+                      />
+                    )}
                   </div>
-                  <div className="kit-card-body" data-flush="true">
-                    <MachineList machines={machines} />
+                  <div className="usage-panel">
+                    {pending ? (
+                      <Skeleton height={148} />
+                    ) : (
+                      <CostComposition providers={stats.providers} billing={billing} theme={theme} facts={costFacts} />
+                    )}
                   </div>
-                </section>
-              </div>
-            ) : breakdown}
+                </div>
+              </ModernSection>
 
-            <TopSessionsCard preset={preset} providers={stats?.providers ?? []} reloadKey={stats} />
+              <ModernSection group="Usage" title="Breakdown" hint="Select a model to see its detail and its price.">
+                <div className="usage-panel">
+                  <UsageBreakdown
+                    models={stats?.models ?? []}
+                    pending={pending}
+                    preset={preset}
+                    scope={scope}
+                    metric={effectiveMetric}
+                    reloadKey={stats}
+                    onOpenModel={setDetailModel}
+                  />
+                </div>
+              </ModernSection>
 
-            <ActivityModule
-              stats={stats}
-              loading={loading && !stats}
-              variant="full"
-              preset={preset}
-              showRangeControl={false}
-              fillSlot
-            />
+              <TopSessionsCard preset={preset} providers={stats?.providers ?? []} reloadKey={stats} />
 
-            {/* The host's own caveats about how these numbers were gathered,
-                verbatim rather than summarised away. */}
-            {sourceNotes.length > 0 ? (
-              <p className="usage-footnote">{sourceNotes.join(" · ")}</p>
-            ) : null}
-          </>
-        )}
+              {pending ? null : (
+                <SettingsMore>
+                  <SettingsMoreRow title="Week over week" value={weekChangeLabel(daily.map((point) => dayMetric(point, effectiveMetric)))}>
+                    <div className="usage-week-card">
+                      <UsageWeekCompare daily={daily} metric={effectiveMetric} />
+                    </div>
+                  </SettingsMoreRow>
+                  <SettingsMoreRow
+                    title="Activity"
+                    value={summary?.activeDays != null ? `${formatWhole(summary.activeDays)} active day${summary.activeDays === 1 ? "" : "s"}` : undefined}
+                  >
+                    <ActivityModule stats={stats} variant="full" preset={preset} showRangeControl={false} fillSlot />
+                  </SettingsMoreRow>
+                  {machines.length > 0 ? (
+                    <SettingsMoreRow title="Computers that reported" value={`${reportedComputers} of ${machines.length}`}>
+                      <ComputerList machines={machines} />
+                    </SettingsMoreRow>
+                  ) : null}
+                  {/* The host's own caveats about how these numbers were
+                      gathered, in its words rather than summarised away. */}
+                  <SettingsMoreRow title="How these numbers are counted" value="API list prices">
+                    <ul className="usage-notes">
+                      {[...priceNotes, ...sourceNotes].map((note) => <li key={note}>{note}</li>)}
+                    </ul>
+                  </SettingsMoreRow>
+                </SettingsMore>
+              )}
+            </>
+          )}
+        </>
+      )}
 
-        <UsageModelDetailDialog
-          model={detailModel}
-          preset={preset}
-          scope={scope}
-          theme={theme}
-          knownModels={knownModels}
-          onClose={() => setDetailModel(null)}
-        />
-
-        {/* Pooled live limits belong to the account scope only: "This machine"
-            and "This project" are single-environment views, and the top-bar
-            popover already carries this computer's limits. Rendered outside the
-            historical empty state: live quota is a current reading, so an empty
-            date range must not hide a working account's limits. */}
-        {scope === "account" && stats?.liveQuota ? (
-          <section className="kit-card">
-            <div className="kit-card-head">
-              <span>Live limits</span>
-              <span className="usage-card-sub">Every signed-in machine, pooled. The top bar shows this one.</span>
-            </div>
-            <div className="kit-card-body">
-              <UsagePooledLimits environments={stats.liveQuota.environments} />
-            </div>
-          </section>
-        ) : null}
-      </div>
-    </SettingsColumn>
+      <UsageModelDetailDialog
+        model={detailModel}
+        preset={preset}
+        scope={scope}
+        theme={theme}
+        knownModels={knownModels}
+        onClose={() => setDetailModel(null)}
+      />
+    </div>
   );
 }
 
 function SettingsMonthRecap() {
   const stats = useRecentStats();
   if (!stats || stats === "unavailable") return null;
-  return <UsageMonthCard stats={stats} />;
+  return (
+    <ModernSection group="Usage" title="Your month">
+      <UsageMonthCard stats={stats} />
+    </ModernSection>
+  );
 }
-

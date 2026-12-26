@@ -52,7 +52,7 @@ function buildTerminalSessionSelectSql(sessionColumns) {
   return \`
     select id, lane_id, \${col("chat_session_id")}, tool_type, title, status, ended_at, last_output_preview,
            last_output_at, pinned, exit_code, started_at,
-           \${col("settled_at")}, \${col("status_note")}, \${col("work_group_json")}, \${col("activity_status_json")}, \${col("activity_status_changed_at")}, \${col("attention_requested_at")},
+           \${col("settled_at")}, \${col("status_note")}, \${col("work_group_json")}, \${col("lead_json")}, \${col("activity_status_json")}, \${col("activity_status_changed_at")}, \${col("attention_requested_at")},
            \${col("attention_message")}, \${col("last_turn_failed_at")},
            \${col("snoozed_until")}, \${col("snoozed_at")}, \${col("resume_metadata_json")}
     from terminal_sessions

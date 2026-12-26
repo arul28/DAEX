@@ -8,10 +8,10 @@ import { stripElectronErrorWrapper } from "../../shared/codedError";
 import { remoteProjectBindingKey } from "../../shared/projectIdentity";
 import { useRemoteConnectionSnapshot } from "../state/projectMachines";
 import { isAdeAvailable } from "./adeAvailability";
-import { normalizePathForComparison } from "./pathUtils";
+import { normalizePathForComparison, sameBindingKey } from "./pathUtils";
 import { useAppStore } from "../state/appStore";
 import { useActiveRepositoryCopies } from "../state/repositoryScope";
-import { PRODUCT_NAME_PATTERN } from "../../shared/brandNames";
+import { isLocalRuntimeNotReady } from "../../shared/localRuntimeRootRefusal";
 
 /** A pin to the machine a chat works on, or "unreachable" when this window has no connection to it. */
 export type RemoteWorkPin = OpenProjectBinding | "unreachable";
@@ -106,7 +106,7 @@ function useLocalWorkPins(active: boolean): LocalWorkPins {
     const pins: OpenProjectBinding[] = binding?.kind === "local" ? [binding] : [];
     for (const copy of copies) {
       if (!copy.isThisMachine || copy.address?.kind !== "local") continue;
-      if (!pins.some((pin) => pin.key === copy.address!.key)) pins.push(copy.address);
+      if (!pins.some((pin) => sameBindingKey(pin.key, copy.address!.key))) pins.push(copy.address);
     }
     return pins;
     // Keyed on the pins' keys: a rebuilt list of the same pins is the same list.
@@ -306,8 +306,6 @@ export async function listRemoteWorkShells(
     .sort((a, b) => Number(a.status !== "running") - Number(b.status !== "running"));
 }
 
-const LOCAL_RUNTIME_NOT_READY = new RegExp(`Local runtime project is not available for this window|Local ${PRODUCT_NAME_PATTERN} runtime connection is not available`, "i");
-
 /**
  * A failed read of a chat's device on a machine, in words a person can act
  * on. Never Electron's "Error invoking remote method …" wrapper; the one
@@ -316,7 +314,7 @@ const LOCAL_RUNTIME_NOT_READY = new RegExp(`Local runtime project is not availab
  */
 export function remoteWorkReadErrorText(error: unknown, machineName: string): string {
   const raw = stripElectronErrorWrapper(error instanceof Error ? error.message : String(error ?? ""));
-  if (LOCAL_RUNTIME_NOT_READY.test(raw)) {
+  if (isLocalRuntimeNotReady(raw)) {
     return `This window hasn't opened this chat's project folder on ${machineName}. Open that project here once, then try again.`;
   }
   return raw || `${machineName} did not answer.`;

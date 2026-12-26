@@ -17,8 +17,8 @@ person's is online (`daex machines list`). Never start one on your own: it
 takes a lot of disk, time and credits. Ask in one short message that says all
 three, and start only after the person says yes:
 
-- **Cost.** It needs a full computer (Large or X-Large), which uses credits
-  while it is awake. Read the rate (`sizes[].hoursRate`) and the credits left
+- **Cost.** It needs a full computer whose disk can grow to 48 GB (Large or
+  bigger; `sizes[].diskMaxGb`), which uses credits while it is awake. Read the rate (`sizes[].hoursRate`) and the credits left
   from `daex cloud status --json`, and say them as time ("your 30 credits are
   about 12 hours on a Large").
 - **Licence.** Say "Microsoft's free 90-day trial, nothing to buy", and that
@@ -45,10 +45,10 @@ ls -l /dev/kvm           # must exist
 docker info --format '{{.ServerVersion}}'
 ```
 
-If `/dev/kvm` or Docker is missing, this is a standard computer (Small or
-Medium). Do as for Android (end of SKILL.md): push the branch, start a lane
-with `--size large` (`xlarge` gives Windows more memory and disk), and start a
-chat there.
+If `/dev/kvm` or Docker is missing, this is a standard computer. Do as for
+Android (end of SKILL.md): push the branch, start a lane with `--size large`
+(`xlarge` gives Windows more memory and disk), and start a chat there. A full
+computer with 2 CPU has too small a disk for Windows.
 
 Do the VM work from a chat **on that computer**. From another machine, start a
 chat there (`daex chat create --machine <computer> --lane <lane id> ...`) and
@@ -139,9 +139,11 @@ Why each setting:
   DAEX public port: anyone who reaches it controls Windows. There is no RDP
   port.
 - `RAM_SIZE`: at most half the computer's memory (4G on a Large with 8 GB, 8G
-  on an X-Large with 16 GB). The computer has no swap, so when memory runs out
-  DAEX kills the biggest user process and Linux OOM-kills QEMU. Windows then
-  stops at once, and `docker ps -a` shows the container as `Exited`.
+  on an X-Large with 16 GB). The computer's only swap is zram: compressed
+  memory, up to half of the computer's own. It absorbs a short spike, not a
+  Windows that is too big. When that runs out too, DAEX kills the biggest user
+  process or Linux OOM-kills QEMU. Windows then stops at once, and
+  `docker ps -a` shows the container as `Exited`.
 - `CPU_CORES=3` of the 4 leaves one core for DAEX and you.
 - `DISK_SIZE=64G` is the size Windows sees. With `ALLOCATE=N` the image file is
   sparse and grows only as Windows writes, so what is really used must fit in
@@ -225,7 +227,7 @@ daex screen show --text
   reinstall.
 - **What deletes the Windows disk:** freeing or deleting the lane, the idle
   cleanup deleting an unused computer (its disk is over 40 GB, so after 2 days
-  unused on any plan), or
+  unused on any plan; on Free a schedule is not use), or
   `rm -rf ~/windows-vm`. A reinstall takes about 25 minutes, so there is nothing
   to back up. Never commit or upload the disk image.
 - **Remove it all:** `docker rm -f windows-vm && rm -rf ~/windows-vm`.

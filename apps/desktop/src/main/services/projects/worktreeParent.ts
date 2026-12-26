@@ -8,11 +8,12 @@ import {
   linkedWorktreeParentRoot,
   parseGitDirPointer,
   readGitDirPointer,
+  readLinkedWorktreeParentRoot,
   realpathIfExists,
 } from "../../../../../ade-cli/src/services/projects/projectRoots";
 import { pathsEqual } from "../shared/pathCompare";
 
-export { gitCommonDirOf };
+export { gitCommonDirOf, readLinkedWorktreeParentRoot };
 
 export async function resolveGitMetadataDirectoryAsync(projectRoot: string): Promise<string | null> {
   try {
@@ -74,6 +75,11 @@ export function listLinkedLaneWorktreeRoots(projectRoot: string): string[] {
   return roots;
 }
 
+/**
+ * The main checkout of a Git worktree, for a label and to tell a worktree from
+ * a clone. It may not be there: its drive is not plugged in, or its path is
+ * Windows' (`Q:\app`) while this is WSL. `missing` says so.
+ */
 export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRef | null {
   const managedWorktree = findAdeManagedWorktreeRoot(worktreeRoot);
   if (managedWorktree) {
@@ -85,10 +91,15 @@ export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRe
 
   const parentRoot = linkedWorktreeParentRoot(worktreeRoot);
   if (!parentRoot) return null;
+  // Another OS's path is not looked for: here it would read as a relative one.
+  if (!path.isAbsolute(parentRoot)) return { rootPath: parentRoot, displayName: path.win32.basename(parentRoot), missing: true };
+  let missing = false;
   try {
     if (!fs.statSync(parentRoot).isDirectory()) return null;
-  } catch {
-    return null;
+  } catch (error) {
+    // Not there now: the folder is still its worktree, never a checkout of its own.
+    const { code } = error as NodeJS.ErrnoException;
+    missing = code === "ENOENT" || code === "ENOTDIR";
   }
 
   // Canonicalize the same way projectPathInspector's toParentInfo does, so a
@@ -99,5 +110,6 @@ export function resolveWorktreeParentRef(worktreeRoot: string): WorktreeParentRe
   return {
     rootPath: resolvedParentRoot,
     displayName: path.basename(resolvedParentRoot),
+    ...(missing ? { missing: true } : {}),
   };
 }

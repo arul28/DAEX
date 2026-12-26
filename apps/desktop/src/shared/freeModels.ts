@@ -12,9 +12,10 @@
  * iOS mirrors these rules in `WorkFreeModels.swift`; keep the two together.
  */
 import { BRAND } from "./brand";
-import { ADE_FREE_DEFAULT_MODEL_IDS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias } from "./adeFreeModels";
+import { ADE_FREE_DEFAULT_MODEL_IDS, ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, adeFreeModelByAlias, adeFreeUsageNow } from "./adeFreeModels";
 import { modelOnlyRunsInOpenCode } from "./harnessRoutes";
 import { getFreeModelDefaultIds } from "./modelRegistry";
+import type { CloudFreeModelsUsage } from "./adeCloud";
 import type { CloudSignInStatus } from "./cloudSignIns";
 import type { ProviderLoginStatus } from "./types/providerLogins";
 import type { CloudAccountSignInsWithCarried } from "../../../account-directory/src/cloud/contract";
@@ -235,7 +236,19 @@ export type CloudFreeModelsFacts = {
   consent?: string | null;
   locked?: unknown;
   throttle?: string | null;
+  /** What is left of the account's day; left out by an older server. */
+  usage?: CloudFreeModelsUsage;
 };
+
+/**
+ * Whether DAEX Free Models take a chat for this person now: available where they
+ * are, not locked, not paused, and room left in the day (at 0% every one stops
+ * until midnight UTC; unknown reads as room). Their answer about the ads is not
+ * part of it: a new chat may start before one, a switch in a chat may not.
+ */
+export function daexFreeModelsRunNow(free: CloudFreeModelsFacts, now = Date.now()): boolean {
+  return Boolean(free.available) && !free.locked && free.throttle !== "paused" && (!free.usage || adeFreeUsageNow(free.usage, now).leftPercent > 0);
+}
 
 /**
  * The free model a new DAEX Cloud chat starts on when the account has
@@ -244,7 +257,7 @@ export type CloudFreeModelsFacts = {
  * (`GET /cloud/models`), so the picker shows what the chat runs.
  *
  * The first of `ADE_FREE_DEFAULT_MODEL_IDS` listed when the account state has `freeModels` and
- * they run for this person now (available, not locked, not paused) and the
+ * they run for this person now (available, not locked, not paused, room left in the day) and the
  * person has not said no to their ads (a yes, or no answer yet: the first
  * message of such a chat asks for it, in the composer's send); otherwise,
  * and after a no, OpenCode Zen's free model (`zenFreeDefaultModelId`).
@@ -257,7 +270,7 @@ export function cloudChatFreeDefaultModelId(input: {
 }): string | null {
   const listed = new Set(input.listedModelIds);
   const free = input.freeModels;
-  if (free?.available && !free.locked && free.throttle !== "paused" && free.consent !== "declined") {
+  if (free && daexFreeModelsRunNow(free) && free.consent !== "declined") {
     const daex = ADE_FREE_DEFAULT_MODEL_IDS.find((id) => listed.has(id));
     if (daex) return daex;
   }

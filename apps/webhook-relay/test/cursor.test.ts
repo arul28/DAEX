@@ -326,6 +326,31 @@ describe("Cursor Cloud webhook relay", () => {
     }));
   });
 
+  it("gives a client whose cursor is past the newest row a new one, before the numbers pass the old one", async () => {
+    const env = makeEnv();
+    await connectClient(env);
+    // The table was emptied and its numbers started at 1 again.
+    const seed = (seq: number, eventId: string, secretId: string) => env.DB.insert("cursor_events", {
+      rowid: seq, event_id: eventId, event_type: "statusChange", status: "FINISHED", agent_id: "bc", received_at: new Date().toISOString(), body: "{}", secret_id: secretId,
+    });
+    const read = async (after: string) => {
+      const response = await handleRequest(new Request(`https://relay.test/cursor/events?after=${after}`, { headers: { authorization: `Bearer ${WEBHOOK_SECRET}` } }), env);
+      const page = await response.json() as { events: Array<{ eventId: string }>; nextCursor: string };
+      return { events: page.events.map((event) => event.eventId), nextCursor: page.nextCursor };
+    };
+    const own = env.DB.secrets[0]!.id;
+    seed(50, "other-client", "other");
+
+    const healed = await read("seq:900");
+    expect(healed.events).toEqual([]);
+    seed(51, "missed", own);
+    expect(await read("seq:900")).toEqual({ events: ["missed"], nextCursor: "seq:51" });
+    seed(901, "other-client-later", "other");
+    expect(await read(healed.nextCursor)).toEqual({ events: ["missed"], nextCursor: "seq:51" });
+    // A cursor in the current numbers stays as it is.
+    expect(await read("seq:51")).toEqual({ events: [], nextCursor: "seq:51" });
+  });
+
   it("drains a backlog larger than one page without skipping events", async () => {
     const env = makeEnv();
     await connectClient(env);
@@ -354,16 +379,15 @@ describe("Cursor Cloud webhook relay", () => {
     expect(seen).toEqual(["delivery-1", "delivery-2", "delivery-3"]);
   });
 
-  it("prunes Cursor events beyond the configured retention window after a write", async () => {
+  it("prunes Cursor events older than seven days after a write", async () => {
     const env = makeEnv();
-    env.EVENT_RETENTION_DAYS = "1";
     await connectClient(env);
     env.DB.insert("cursor_events", {
       event_id: "delivery-old",
       event_type: "statusChange",
       status: "FINISHED",
       agent_id: "bc-old",
-      received_at: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      received_at: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
       body: JSON.stringify(cursorPayload()),
       account_id: null,
       secret_id: env.DB.secrets[0]?.id ?? null,

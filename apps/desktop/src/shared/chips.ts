@@ -488,7 +488,7 @@ const WEB_ONLY_SUFFIXES = new Set([
   "com", "org", "net", "edu", "gov", "info", "xyz", "online", "site",
 ]);
 
-function parsePathMentions(text: string): ChipMatch[] {
+export function parsePathMentions(text: string): ChipMatch[] {
   const out: ChipMatch[] = [];
   PATH_MENTION_RE.lastIndex = 0;
   let match: RegExpExecArray | null;

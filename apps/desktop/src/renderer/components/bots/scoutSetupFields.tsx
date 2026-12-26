@@ -2,7 +2,7 @@ import React, { useMemo, useRef, useState } from "react";
 import { BRAND } from "../../../shared/brand";
 import type { CloudAccountState } from "../../../shared/adeCloud";
 import { cloudAccountComputers } from "../../../shared/cloudComputerLimit";
-import type { CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { defaultBotLookFor, newBotId, normalizeBotName } from "../../../shared/botRegistry";
 import {
   BOTS_MAX_PER_ACCOUNT,
@@ -19,7 +19,7 @@ import { cn } from "../ui/cn";
 import { Banner } from "../ui/notice/Banner";
 import { BotBrainPicker, useBotHomeModelOptions } from "./BotBrainPicker";
 import { useBotWhereOptions, type BotWhereOption } from "./botWhereOptions";
-import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock } from "./ScoutCloudSize";
+import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizePick, scoutCloudSizeBlock, withScoutCloudSize } from "./ScoutCloudSize";
 
 export type CloudPlanState = "off" | "reading" | "failed" | "known";
 export type BrainPick = { whereId: string; modelId: string; reasoningEffort: string | null };
@@ -60,7 +60,7 @@ export async function createScoutInRegistry(args: {
   look: BotLook;
   where: BotWhereOption;
   /** The size of its DAEX Cloud computer; unused for a home on a person's computer. */
-  cloudSizeId: CloudTierId;
+  cloudSizeId: CloudSizeId;
   projectNote: BotProjectNote;
   brain: BrainPick | null;
 }): Promise<BotSummary> {
@@ -78,7 +78,7 @@ export async function createScoutInRegistry(args: {
     deletedAt: null,
   };
   const picked = args.where.home();
-  const home = picked.kind === "cloud" ? { ...picked, sizeId: args.cloudSizeId } : picked;
+  const home = picked.kind === "cloud" ? withScoutCloudSize(picked, args.cloudSizeId) : picked;
   const homeWrite = await api.registryWrite({ part: "home", botId: args.id, value: home });
   if (!homeWrite.ok) throw new Error(homeWrite.message ?? `Couldn't save where the ${BRAND.BOT_NOUN} lives.`);
   if (args.projectNote || args.isRetry) {
@@ -125,7 +125,7 @@ export function useScoutSetupForm({
   const [pickedLook, setPickedLook] = useState<BotLook | null>(null);
   const [whereId, setWhereId] = useState<string | null>(null);
   const [brainPick, setBrainPick] = useState<BrainPick | null>(null);
-  const [cloudSizeId, setCloudSizeId] = useState<CloudTierId>(SCOUT_CLOUD_SIZE_DEFAULT);
+  const [cloudSizeId, setCloudSizeId] = useState<CloudSizeId>(SCOUT_CLOUD_SIZE_DEFAULT);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [pendingId, setPendingId] = useState<BotId | null>(null);
@@ -236,7 +236,7 @@ export function ScoutWhereAndBrainFields({
   cloudLine: { text: string; full: boolean } | null;
   cloudFull: boolean;
   /** The size its DAEX Cloud computer starts at, shown while that home is picked. */
-  cloudSize: { account: CloudAccountState | null; sizeId: CloudTierId; onChoose: (sizeId: CloudTierId) => void };
+  cloudSize: { account: CloudAccountState | null; sizeId: CloudSizeId; onChoose: (sizeId: CloudSizeId) => void };
   onUpgradeCloud: () => void;
   brain: BrainPick | null;
   brainModels: ReturnType<typeof useBotHomeModelOptions>;

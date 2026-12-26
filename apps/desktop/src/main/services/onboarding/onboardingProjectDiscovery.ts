@@ -12,8 +12,8 @@ import { gitRemoteRepoSlug } from "../../../shared/cursorCloudRepoMatch";
 import {
   findAdeManagedWorktreeRoot,
   gitCommonDirOf,
-  linkedWorktreeParentRoot,
   realpathIfExists,
+  verifiedWorktreeParentRoot,
 } from "../../../../../ade-cli/src/services/projects/projectRoots";
 import { ONBOARDING_CHAT_WINDOW_MS } from "../../../shared/onboardingChatWindow";
 import { claudeConfigDir } from "../externalSessions/discoverClaude";
@@ -307,7 +307,9 @@ function findCheckoutRoot(start: string, stopAt: Set<string>): string | null {
 function projectRootForCheckout(checkoutRoot: string): string {
   const managed = findAdeManagedWorktreeRoot(checkoutRoot);
   if (managed) return managed.projectRoot;
-  return linkedWorktreeParentRoot(checkoutRoot) ?? realpathIfExists(checkoutRoot);
+  // A main checkout that can't be read (an unplugged drive) can't be opened; the folder can.
+  const main = verifiedWorktreeParentRoot(checkoutRoot);
+  return main && fs.existsSync(main) ? main : realpathIfExists(checkoutRoot);
 }
 
 /** Folders that are never projects: scratch, downloads, temp, the home folder. */

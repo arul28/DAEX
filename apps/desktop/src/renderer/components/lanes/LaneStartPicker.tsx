@@ -8,7 +8,7 @@ import {
 import type { BranchPullRequest, LaneSummary, NewLaneDefaultsSnapshot } from "../../../shared/types";
 import { LaneBranchList } from "./LaneBranchList";
 import type { LaneBranchOption } from "./laneUtils";
-import { startBranchItems, startFromPickerRef, startPickerRef, startSourceBranch } from "./laneStartOptions";
+import { startBranchItems, startFromPickerRef, startHasNoBranch, startPickerRef, startSourceBranch } from "./laneStartOptions";
 import { ComposerPopover } from "./createLaneComposerChips";
 import "./createLaneComposer.css";
 
@@ -50,7 +50,7 @@ export function LaneStartBranchField({
 }) {
   const items = React.useMemo(() => startBranchItems({ branches, lanes, snapshot }), [branches, lanes, snapshot]);
   const source = startSourceBranch(start, snapshot);
-  const primaryMissing = start.from === "primary" && snapshot !== null && !snapshot.primaryBranch;
+  const primaryMissing = start.from === "primary" && startHasNoBranch(start, snapshot);
   const title = start.from === "branch" ? source || "Pick a branch…" : LANE_START_FROM_LABEL[start.from];
   return (
     <ComposerPopover
@@ -63,7 +63,7 @@ export function LaneStartBranchField({
           className="cl-field"
           data-mode="new"
           disabled={disabled}
-          data-empty={source ? undefined : "true"}
+          data-empty={startHasNoBranch(start, snapshot) ? "true" : undefined}
           aria-label="Start from"
           data-tour="lanes.createDialog.branchBase"
         >

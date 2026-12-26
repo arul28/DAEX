@@ -8,6 +8,7 @@ import { pathsEqual } from "../shared/pathCompare";
 import { writeFileAtomic } from "../state/durableFile";
 import { sameAvdName } from "./androidAvds";
 import { resolveDefaultAdeHome } from "../../../shared/adeDirNames";
+import { isRecord } from "../../../shared/guards";
 
 /*
  * Who owns each emulator ADE started on this machine, in one file every
@@ -161,10 +162,6 @@ export type AndroidEmulatorOwnersData = {
 
 function emptyData(): AndroidEmulatorOwnersData {
   return { version: 1, emulators: [], reservations: [], overheadByAvd: {} };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function isOwnerRecord(value: unknown): value is AndroidEmulatorOwnerRecord {

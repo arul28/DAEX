@@ -6,6 +6,7 @@ import type { TerminalSessionSummary } from "../../../shared/types";
 import type { AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createSessionService } from "./sessionService";
+import { listSessionsWithChatProjection } from "./chatSessionProjection";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createSettleWiring } from "./settleWiring";
 import { setSessionLifecycleSettings } from "./sessionLifecycleSettings";
@@ -1166,5 +1167,98 @@ describe("settled lane release", () => {
     expect(steps.stopDevServers).toHaveBeenCalledTimes(2);
     expect(steps.powerOffAppleDevices).toHaveBeenCalledTimes(1);
     expect(steps.releaseMacDesktop).toHaveBeenCalledTimes(1);
+  });
+
+  it("propagates root_quiet in settled-subagent SQL, notifies ancestors on settled non-Lead pin toggles, and keeps done CLIs from protecting evicted parents", async () => {
+    const root = makeProjectRoot("ade-nested-counts-");
+    const db = await openFreshKvDb(path.join(root, ".ade", "ade.db"), createLogger() as never);
+    try {
+      insertProjectGraph(db);
+      const nowIso = "2026-08-11T00:00:00.000Z";
+      db.run(
+        `insert into lanes(
+          id, project_id, name, description, lane_type, base_ref, branch_ref, worktree_path, attached_root_path,
+          is_edit_protected, parent_lane_id, color, icon, tags_json, folder, status, created_at, archived_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ["lane-2", "project-1", "Lane 2", null, "worktree", "main", "lane-2", "/repo/ade/.ade/wt2", null, 0, null, null, null, null, null, "active", nowIso, null],
+      );
+      const service = createSessionService({ db });
+      const mkChat = (id: string, laneId: string, startedAt: string, settledAt?: string, pinned = false) => {
+        service.create({ sessionId: id, laneId, ptyId: null, tracked: true, toolType: "claude-chat", title: id, startedAt, transcriptPath: `/tmp/${id}.log` });
+        if (settledAt) db.run("update terminal_sessions set settled_at = ?, last_output_at = ? where id = ?", [settledAt, settledAt, id]);
+        if (pinned) service.updateMeta({ sessionId: id, pinned: true });
+      };
+      // Quiet root `r` -> pinned settled child `c` -> running grandchild `g` -> settled great-grandchild `gg`:
+      // `root_quiet` pulls `g` out of `r`, so `r` counts 1 (`c`) and `g` counts 1 (`gg`).
+      mkChat("r", "lane-1", "2026-08-11T09:00:00.000Z", "2026-08-11T09:00:00.000Z");
+      mkChat("c", "lane-1", "2026-08-11T09:01:00.000Z", "2026-08-11T09:01:00.000Z", true);
+      mkChat("g", "lane-1", "2026-08-11T09:02:00.000Z");
+      mkChat("gg", "lane-1", "2026-08-11T09:03:00.000Z", "2026-08-11T09:03:00.000Z");
+      service.upsertSpawnLineage([
+        { sessionId: "c", orchestrationParentSessionId: "r", spawnKind: "subagent", isHidden: false },
+        { sessionId: "g", orchestrationParentSessionId: "c", spawnKind: "subagent", isHidden: false },
+        { sessionId: "gg", orchestrationParentSessionId: "g", spawnKind: "subagent", isHidden: false },
+      ]);
+      expect({ r: service.get("r")?.settledSubagentCount, g: service.get("g")?.settledSubagentCount }).toEqual({ r: 1, g: 1 });
+
+      // When `r` becomes active, pinning/unpinning ordinary settled child `c` toggles `r`'s count (2 <-> 1) and emits `meta-updated` on `r`.
+      db.run("update terminal_sessions set settled_at = null where id = ?", ["r"]);
+      expect(service.get("r")?.settledSubagentCount).toBe(2);
+      const updatedIds: string[] = [];
+      const unsub = service.onChanged((ev) => { if (ev.reason === "meta-updated" && ev.sessionId) updatedIds.push(ev.sessionId); });
+      service.updateMeta({ sessionId: "c", pinned: false });
+      expect({ notified: updatedIds.includes("r"), r: service.get("r")?.settledSubagentCount }).toEqual({ notified: true, r: 1 });
+      updatedIds.length = 0;
+      service.updateMeta({ sessionId: "c", pinned: true });
+      expect({ notified: updatedIds.includes("r"), r: service.get("r")?.settledSubagentCount }).toEqual({ notified: true, r: 2 });
+      unsub();
+
+      // Done CLI attached to an older settled row (`old-top`) must not protect it from eviction when another parent (`rescued-p`) is rescued;
+      // multi-lane subagents pointing at `rescued-p` rescue it regardless of child row order (`sub-wrong-lane` precedes `sub-right-lane`).
+      mkChat("rescued-p", "lane-2", "2026-08-11T08:00:00.000Z", "2026-08-11T08:00:00.000Z");
+      mkChat("old-top", "lane-1", "2026-08-11T09:10:00.000Z", "2026-08-11T09:10:00.000Z");
+      mkChat("new-top", "lane-1", "2026-08-11T09:15:00.000Z", "2026-08-11T09:15:00.000Z");
+      mkChat("sub-wrong-lane", "lane-1", "2026-08-11T09:05:00.000Z");
+      mkChat("sub-right-lane", "lane-2", "2026-08-11T09:04:00.000Z");
+      service.create({ sessionId: "done-cli-on-old", laneId: "lane-1", ptyId: null, tracked: true, toolType: "claude", title: "done-cli", startedAt: "2026-08-11T09:06:00.000Z", transcriptPath: "/tmp/done-cli.log", chatSessionId: "old-top" });
+      db.run("update terminal_sessions set status = 'completed' where id = ?", ["done-cli-on-old"]);
+      service.upsertSpawnLineage([
+        { sessionId: "sub-wrong-lane", orchestrationParentSessionId: "rescued-p", spawnKind: "subagent", isHidden: false },
+        { sessionId: "sub-right-lane", orchestrationParentSessionId: "rescued-p", spawnKind: "subagent", isHidden: false },
+      ]);
+      const projected = await listSessionsWithChatProjection(
+        {
+          sessionService: service,
+          agentChatService: {
+            listSessions: async (_laneId, opts) => {
+              const wanted = new Set(opts?.sessionIds ?? []);
+              return [
+                { sessionId: "sub-wrong-lane", laneId: "lane-1", spawnKind: "subagent", orchestrationParentSessionId: "rescued-p" },
+                { sessionId: "sub-right-lane", laneId: "lane-2", spawnKind: "subagent", orchestrationParentSessionId: "rescued-p" },
+              ].filter((chat) => wanted.size === 0 || wanted.has(chat.sessionId)) as never;
+            },
+            getSessionSummary: async () => null,
+            getHiddenChatMarker: async () => null,
+            readSpawnLineage: (ids: readonly string[]) => ids.map((id) => ({
+              sessionId: id,
+              orchestrationParentSessionId: id === "sub-wrong-lane" || id === "sub-right-lane" ? "rescued-p" : null,
+              spawnKind: id === "sub-wrong-lane" || id === "sub-right-lane" ? "subagent" : null,
+              isHidden: false,
+            })),
+          },
+          logger: createLogger() as never,
+        },
+        { limit: 50, settledLimit: 2, includeArchived: false, excludeSettledSubagents: true },
+      );
+      const ids = projected.map((row) => row.id);
+      expect({ rescued: ids.includes("rescued-p"), keptNew: ids.includes("new-top"), evictedOld: !ids.includes("old-top") }).toEqual({
+        rescued: true,
+        keptNew: true,
+        evictedOld: true,
+      });
+    } finally {
+      db.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

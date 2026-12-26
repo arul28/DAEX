@@ -229,15 +229,8 @@ extension WorkRootListScreen {
     ChatOpenCloseTiming.openTapped(sessionId: session.id)
     // A row from another machine opens through that machine, exactly as the
     // pushed route does.
-    let remoteChat: WorkChatCrossProjectContext? = isWorkRemoteLaneId(session.laneId) && remoteTerminal == nil
-      ? syncService.remoteMachineChat(sessionId: session.id).map { remote in
-        WorkChatCrossProjectContext(
-          projectId: remote.projectId,
-          projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
-          displayName: "",
-          machineKey: remote.machineKey
-        )
-      }
+    let remoteChat = remoteTerminal == nil
+      ? syncService.otherCheckoutChatContext(sessionId: session.id, laneId: session.laneId)
       : nil
     // The chat already in the column stays: opened again, it would load again.
     let isOpen = openRoute.map {
@@ -342,7 +335,7 @@ func duoWorkBoardColumns(
       session: session,
       phase: phase,
       laneWaitingReasonByLaneId: laneWaitingReasonByLaneId,
-      nextWakeAt: chatSummaries[session.id]?.nextWakeAt,
+      nextWakeAt: workEffectiveNextWakeAt(session: session, summary: chatSummaries[session.id]),
       busySubagentParentIds: busySubagentParentIds,
       now: now
     ) {
@@ -366,19 +359,50 @@ func duoWorkBoardColumns(
 ///
 /// Held landscape the four columns run across (two per page on a book fold);
 /// held portrait they are a two-by-two grid (one row per half on a laptop).
-struct DuoWorkBoard<Card: View>: View {
+struct DuoWorkBoard<LeadsHeader: View, Card: View>: View {
   let columns: [DuoWorkBoardColumn]
   let waitingReasons: [String: WorkBoardWaitingReason]
   let laneColor: (TerminalSessionSummary) -> Color?
+  @ViewBuilder let leadsHeader: () -> LeadsHeader
   @ViewBuilder let card: (TerminalSessionSummary) -> Card
   @Environment(\.duoWorkFamily) private var family
 
+  init(
+    columns: [DuoWorkBoardColumn],
+    waitingReasons: [String: WorkBoardWaitingReason],
+    laneColor: @escaping (TerminalSessionSummary) -> Color?,
+    @ViewBuilder leadsHeader: @escaping () -> LeadsHeader,
+    @ViewBuilder card: @escaping (TerminalSessionSummary) -> Card
+  ) {
+    self.columns = columns
+    self.waitingReasons = waitingReasons
+    self.laneColor = laneColor
+    self.leadsHeader = leadsHeader
+    self.card = card
+  }
+
+  init(
+    columns: [DuoWorkBoardColumn],
+    waitingReasons: [String: WorkBoardWaitingReason],
+    laneColor: @escaping (TerminalSessionSummary) -> Color?,
+    @ViewBuilder card: @escaping (TerminalSessionSummary) -> Card
+  ) where LeadsHeader == EmptyView {
+    self.columns = columns
+    self.waitingReasons = waitingReasons
+    self.laneColor = laneColor
+    self.leadsHeader = { EmptyView() }
+    self.card = card
+  }
+
   var body: some View {
-    DuoLocalFoldReader { fold, size, _ in
-      if family == .tall {
-        tallGrid(fold: fold, size: size)
-      } else {
-        wideRow(fold: fold, size: size)
+    VStack(spacing: 0) {
+      leadsHeader()
+      DuoLocalFoldReader { fold, size, _ in
+        if family == .tall {
+          tallGrid(fold: fold, size: size)
+        } else {
+          wideRow(fold: fold, size: size)
+        }
       }
     }
     .background(ADEColor.pageBackground)

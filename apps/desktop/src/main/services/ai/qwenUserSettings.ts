@@ -17,6 +17,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { urlOriginOnly } from "../../../shared/remoteLoopbackUrl";
 import { qwenConfigHome } from "../shared/providerConfigHomes";
+import { readRecord } from "../../../shared/guards";
 
 export type QwenSettingsModel = {
   id: string;
@@ -46,12 +47,6 @@ const EMPTY: QwenUserSettings = {
   selectedType: null,
   baseUrlOrigin: null,
 };
-
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
 
 function trimmedString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -108,10 +103,10 @@ function parseSettingsText(text: string): unknown {
 }
 
 function openaiProviders(settings: Record<string, unknown>): Array<Record<string, unknown>> {
-  const providers = asRecord(settings.modelProviders);
+  const providers = readRecord(settings.modelProviders);
   const openai = providers?.openai;
   if (!Array.isArray(openai)) return [];
-  return openai.map(asRecord).filter((entry): entry is Record<string, unknown> => entry !== null);
+  return openai.map(readRecord).filter((entry): entry is Record<string, unknown> => entry !== null);
 }
 
 /**
@@ -129,14 +124,14 @@ export function parseQwenUserSettings(
    */
   processEnv?: NodeJS.ProcessEnv,
 ): QwenUserSettings {
-  const settings = asRecord(typeof raw === "string" ? parseSettingsText(raw) : raw);
+  const settings = readRecord(typeof raw === "string" ? parseSettingsText(raw) : raw);
   if (!settings) return EMPTY;
 
-  const security = asRecord(settings.security);
-  const auth = asRecord(security?.auth);
-  const env = asRecord(settings.env) ?? {};
+  const security = readRecord(settings.security);
+  const auth = readRecord(security?.auth);
+  const env = readRecord(settings.env) ?? {};
   const providers = openaiProviders(settings);
-  const model = asRecord(settings.model);
+  const model = readRecord(settings.model);
 
   const hasInlineApiKey = Boolean(trimmedString(auth?.apiKey));
   const hasProviderKey = providers.some((entry) => {

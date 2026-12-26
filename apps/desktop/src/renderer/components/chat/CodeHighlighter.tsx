@@ -7,7 +7,9 @@ import type { ShikiThemeData } from "../../theme/codeTheme";
 import { codeThemeFingerprint, shikiThemeData, shikiThemeName, usesStockChatCodeColors } from "../../theme/codeTheme";
 import { useActiveResolvedTheme } from "../../theme/useActiveTheme";
 import { captureError } from "../../../shared/sentry/capture";
-import { attachWorkerErrorHandlers } from "../../lib/workerErrors";
+import { attachWorkerErrorHandlers, isOpaqueWorkerLoadError } from "../../lib/workerErrors";
+import { isExpectedChunkReloadError } from "../../lib/staleChunkReload";
+import { isWebClientMode } from "../../lib/webClientMode";
 import { createShikiHighlightEngine } from "./codeHighlighterEngine";
 import type { CodeHighlightWorkerRequest, CodeHighlightWorkerResponse } from "./codeHighlighter.worker";
 import { LRUCache } from "./lruCache";
@@ -94,7 +96,12 @@ function failHighlightWorker(error?: unknown): void {
   const firstFailure = !workerDisabled;
   workerDisabled = true;
   terminateHighlightWorker();
-  if (firstFailure && error !== undefined) {
+  if (
+    firstFailure
+    && error !== undefined
+    && !(isWebClientMode() && isOpaqueWorkerLoadError(error))
+    && !isExpectedChunkReloadError(error)
+  ) {
     captureError(error, {
       fingerprint: ["code-highlighter", "worker-init"],
       tags: { area: "code_highlighter" },

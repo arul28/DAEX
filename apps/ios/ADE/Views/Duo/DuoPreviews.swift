@@ -35,6 +35,7 @@ enum DuoPreviewRouter {
       CloudPreviews.view,
       CloudNoComputerPreviews.view,
       CloudAtRestPreviews.view,
+      CloudBorrowedPreviews.view,
       AccountProjectScreenPreviews.view,
       DeletedArchivedPreviews.view,
       LaneSharePreviews.view,

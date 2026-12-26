@@ -66,6 +66,7 @@ import {
 } from "../../lib/zoom";
 import { syncNativeTitleBar } from "../../lib/windowControlsOverlay";
 import { captureError } from "../../../shared/sentry/capture";
+import { isChunkLoadFailure, withOptionalChunkImport } from "../../lib/staleChunkReload";
 import { logRendererDebugEvent } from "../../lib/debugLog";
 import { readLocalSyncStatus } from "../../lib/localSyncStatusReader";
 import { cn } from "../ui/cn";
@@ -104,12 +105,18 @@ import { CloudPlanMomentWatcher } from "../settings/cloudDashboard/CloudPlanMome
 const CommandPalette = React.lazy(() => import("./CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const ActivityPane = React.lazy(() => import("../activity/ActivityPane").then((m) => ({ default: m.ActivityPane })));
 const LaneShareLinkDialog = React.lazy(() => import("../laneShare/guest/LaneShareLinkLanding").then((m) => ({ default: m.LaneShareLinkDialog })));
-const ChatLaunchesSlideOut = React.lazy(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
-const CloudLaneJobsSlideOut = React.lazy(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
+function lazyOptionalShellHelper<T extends React.ComponentType<any>>(
+  loader: () => Promise<{ default: T }>,
+): React.LazyExoticComponent<T> {
+  return React.lazy(() => withOptionalChunkImport(loader));
+}
+
+const ChatLaunchesSlideOut = lazyOptionalShellHelper(() => import("./ChatLaunchesSlideOut").then((m) => ({ default: m.ChatLaunchesSlideOut })));
+const CloudLaneJobsSlideOut = lazyOptionalShellHelper(() => import("../cloudLane/CloudLaneJobsSlideOut").then((m) => ({ default: m.CloudLaneJobsSlideOut })));
 const ProjectMoveHost = React.lazy(() => import("../projectMove/ProjectMoveHost").then((m) => ({ default: m.ProjectMoveHost })));
 const ProjectNameDialogHost = React.lazy(() => import("../projects/ProjectNameDialog").then((m) => ({ default: m.ProjectNameDialogHost })));
-const SituationalSuggestions = React.lazy(() => import("./suggestions/SituationalSuggestions").then((m) => ({ default: m.SituationalSuggestions })));
-const SurveyHost = React.lazy(() => import("./surveys/SurveyHost").then((m) => ({ default: m.SurveyHost })));
+const SituationalSuggestions = lazyOptionalShellHelper(() => import("./suggestions/SituationalSuggestions").then((m) => ({ default: m.SituationalSuggestions })));
+const SurveyHost = lazyOptionalShellHelper(() => import("./surveys/SurveyHost").then((m) => ({ default: m.SurveyHost })));
 const AutoUpdateBanner = React.lazy(() => import("./AutoUpdateBanner").then((m) => ({ default: m.AutoUpdateBanner })));
 const AppBundleOwnershipBanner = React.lazy(() => import("./AppBundleOwnershipBanner").then((m) => ({ default: m.AppBundleOwnershipBanner })));
 const BrainRecoveryNotice = React.lazy(() => import("./BrainRecoveryNotice").then((m) => ({ default: m.BrainRecoveryNotice })));
@@ -433,6 +440,46 @@ const AppShellProjectBannerHooks = React.memo(function AppShellProjectBannerHook
   return null;
 });
 
+/**
+ * Error boundary for invisible or optional shell helpers (suggestions, surveys,
+ * status slide-outs). Renders `null` on failure so a stale chunk or helper bug
+ * never takes down the workspace (ADE-WEB-5 / 1T).
+ */
+class SilentErrorBoundary extends React.Component<
+  { name: string; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  state = { hasError: false };
+  private reported = false;
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    if (isWebClientMode() && isChunkLoadFailure(error)) {
+      logRendererDebugEvent("renderer.silent_shell_chunk_skipped", {
+        component: this.props.name,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return;
+    }
+    if (this.reported) return;
+    this.reported = true;
+    captureError(error, {
+      handled: true,
+      level: "warning",
+      tags: { boundary: "silent_shell", component: this.props.name },
+      extra: { componentStack: info.componentStack ?? null },
+      fingerprint: ["silent_shell", this.props.name],
+    });
+  }
+
+  render() {
+    return this.state.hasError ? null : this.props.children;
+  }
+}
+
 const AppShellSituationalSuggestions = React.memo(function AppShellSituationalSuggestions({
   projectRoot,
   projectBinding,
@@ -446,16 +493,18 @@ const AppShellSituationalSuggestions = React.memo(function AppShellSituationalSu
 }) {
   const lanes = useAppStore((s) => s.lanes);
   return (
-    <React.Suspense fallback={null}>
-      <SituationalSuggestions
-        enabled
-        projectRoot={projectRoot}
-        projectBinding={projectBinding}
-        lanes={lanes}
-        githubStatus={githubStatus}
-        navigate={navigate}
-      />
-    </React.Suspense>
+    <SilentErrorBoundary name="situational_suggestions">
+      <React.Suspense fallback={null}>
+        <SituationalSuggestions
+          enabled
+          projectRoot={projectRoot}
+          projectBinding={projectBinding}
+          lanes={lanes}
+          githubStatus={githubStatus}
+          navigate={navigate}
+        />
+      </React.Suspense>
+    </SilentErrorBoundary>
   );
 });
 
@@ -467,17 +516,21 @@ const AppShellToastViewport = React.memo(function AppShellToastViewport() {
       {
         key: "cloud-lane-jobs",
         node: cloudLaneJobsVisible ? (
-          <React.Suspense fallback={null}>
-            <CloudLaneJobsSlideOut />
-          </React.Suspense>
+          <SilentErrorBoundary name="cloud_lane_jobs_slide_out">
+            <React.Suspense fallback={null}>
+              <CloudLaneJobsSlideOut />
+            </React.Suspense>
+          </SilentErrorBoundary>
         ) : null,
       },
       {
         key: "chat-launches",
         node: chatLaunchesVisible ? (
-          <React.Suspense fallback={null}>
-            <ChatLaunchesSlideOut />
-          </React.Suspense>
+          <SilentErrorBoundary name="chat_launches_slide_out">
+            <React.Suspense fallback={null}>
+              <ChatLaunchesSlideOut />
+            </React.Suspense>
+          </SilentErrorBoundary>
         ) : null,
       },
     ],
@@ -1659,9 +1712,11 @@ ${githubReaderPin.key}`;
       />
       {/* One ask after focused use and a completed turn; mounted on both Desktop and Web. */}
       {postBootShellReady && import.meta.env.MODE !== "demo" ? (
-        <React.Suspense fallback={null}>
-          <SurveyHost />
-        </React.Suspense>
+        <SilentErrorBoundary name="survey_host">
+          <React.Suspense fallback={null}>
+            <SurveyHost />
+          </React.Suspense>
+        </SilentErrorBoundary>
       ) : null}
       {/* "You're on Plus": once, when an ADE Cloud plan is bought or moved up. Renders nothing. */}
       {import.meta.env.MODE !== "demo" ? <CloudPlanMomentWatcher /> : null}

@@ -76,7 +76,9 @@ building, running and testing (`shared/devicePicks.ts`,
 - **Who picks.** Only a person: on the card, on the small line's Change, by
   switching a tool to another computer in the app, or by typing the answer
   while the card is open (a typed yes counts for the price the card shows).
-  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"]`.
+  An agent can only ask: `daex devices ask <ios|android|mac> [--change --why "<reason>"] [--recommend <machine|here|cloud>]`.
+  Its own `daex devices use` is refused when the person picked another place,
+  in an automation too; there, one command can still name a place with `--machine`.
 - **How far it reaches.** This chat, this lane, this project or everywhere;
   the nearest one wins. The default is the lane, and the chat for Mac apps. A
   helper follows the chat that started it. Kept in the chat's file, in the
@@ -140,7 +142,9 @@ daex chat move --to "Mac Studio" <session>
 `--machine cloud` on `chat create`/`lanes create` starts a new cloud lane, while
 `--machine cloud [--os linux|mac] [--size ...]` on `app-control`, `screen`,
 `android`, `shell`, and `apple --os mac` runs that tool on a private per-chat
-DAEX Cloud runner owned by the local chat (`daex cloud runner status|stop|delete`).
+DAEX Cloud runner owned by the chat (`daex cloud runner status|stop|delete`). A
+chat on a DAEX Cloud computer borrows only the other system (Linux borrows a
+Mac, a Mac borrows Linux).
 
 ## Over MCP
 

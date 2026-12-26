@@ -446,6 +446,7 @@ struct MachinesListView: View {
       .frame(maxWidth: selection == nil ? ADESettingsPageLayout.readingWidth : .infinity, alignment: .leading)
       .frame(maxWidth: .infinity)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.ambient)
     .refreshable {
       await account.loadMachines()

@@ -12,10 +12,7 @@ export const INPUT_CLS = inputCls;
 export const INPUT_STYLE: React.CSSProperties = {};
 export const CARD_STYLE: React.CSSProperties = {};
 
-/** Extract a human-readable error message from an unknown thrown value. */
-export function extractError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
+export { extractError } from "../../lib/format";
 
 /** Parse a comma-separated input into a trimmed, non-empty string list. */
 export function parseList(value: string): string[] {

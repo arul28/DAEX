@@ -2,6 +2,8 @@ import { BRAND } from "../../../desktop/src/shared/brand";
 import { PRODUCT_NAME_PATTERN } from "../../../desktop/src/shared/brandNames";
 import type { RoutineEventFacts, RoutineEventFilter } from "../../../desktop/src/shared/routineEventFilter";
 import type { SessionToolUse } from "../../../desktop/src/shared/sessionToolUse";
+import { normalizeSessionLeadConfig, type SessionLeadConfig } from "../../../desktop/src/shared/lead";
+import { normalizeSessionWorkGroup, type SessionWorkGroup } from "../../../desktop/src/shared/workGroups";
 import type { BotCopyModels } from "../../../desktop/src/shared/botRestingCopy";
 import type { CloudSavedModelsCompact } from "../../../desktop/src/shared/cloudSavedModels";
 import type { CloudPlanId } from "./billingPaths";
@@ -108,7 +110,7 @@ import type { CloudPlanId } from "./billingPaths";
  * every size but Small. At 0 hours no computer that uses hours wakes; a
  * Small one still does, except on an account with no free plan (a refused
  * or held free plan), where nothing wakes. Since Pricing v2 there is no
- * account-wide disk: `over_plan_disk` is never sent. The work of a resting computer is in its lane backups
+ * disk that stops a wake: `over_plan_disk` is never sent. The work of a resting computer is in its lane backups
  * (`laneBackups.ts`), which read with no wake.
  * `DELETE /cloud/instances/:id` takes `{ who, reason }`, recorded in the log.
  * With `{ keepLane: { branchRef } }` the lane the computer was made for
@@ -161,8 +163,9 @@ import type { CloudPlanId } from "./billingPaths";
  * (a wake waits a few seconds for one to fall asleep first); its message
  * never names a plan.
  * A disk refusal is `disk_limit` with `error.reason`
- * (`CloudDiskRefusalReason`): since Pricing v2 only `tier_limit` (past the
- * size's own disk) or `unavailable`.
+ * (`CloudDiskRefusalReason`): `tier_limit` (past the size's own disk),
+ * `plan_disk` (past what a Free account's computers may hold together) or
+ * `unavailable`.
  * An outside agent (ADE MCP) starting ADE Cloud work on the free plan (a
  * `past_due` plan included) is refused with 403 `outside_agent_free_plan`.
  * It is known by the lane metadata `ade_made_by_agent: "mcp"` (create, copy,
@@ -182,10 +185,13 @@ import type { CloudPlanId } from "./billingPaths";
  * `POST /cloud/instances/:id/resize` takes `{ origin: "auto" }` from the
  * computer's own disk grower, so analytics can tell it from a person's grow.
  * With `{ origin: "auto", launchId }` it is a server launch's setup moving its
- * own computer from Small to Medium (`CLOUD_AUTO_SIZE`): only for a launch
- * whose size was ADE's default, on the launch's own computer, once. 409
+ * own computer up one step of `CLOUD_AUTO_SIZE_STEPS` (Small to Medium, Medium
+ * to a standard 16 GB one): only for a launch whose size was ADE's default, on
+ * the launch's own computer, before its agent started, each step once. 409
  * `size_kept` says why not (`CloudAutoSizeRefusal` in `error.reason`); on
- * success the repository's setup is remembered as needing Medium.
+ * success the repository's setup is remembered as needing that size.
+ * 409 `computer_busy` refuses every resize, a disk grow too, and every update
+ * while the computer moves to another one or is part of a server job.
  * The checkout and portal URLs open in the person's browser and come back to
  * a plain page; read `GET /cloud/account` again to see what changed.
  * `POST /cloud/billing/checkout`, `/portal` and `/free-unlock` take an
@@ -239,6 +245,8 @@ export const CLOUD_PATHS = {
   firstAgentRun: "/cloud/first-agent-run",
   /** The server launcher (`launches.ts`): a lane on a new computer for a caller with no computer. */
   launches: "/cloud/launches",
+  /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
+  runnerChat: "/cloud/runner-chat",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -399,6 +407,9 @@ export const CLOUD_PATHS = {
  * Without it the list has no free rows, as for an app released before them.
  */
 export const CLOUD_MODELS_FREE_QUERY = "freeModels";
+
+/** `DELETE /cloud/chats/:m/:chat` and `…/lanes/:lane` with `=1`: the chats end here, so the computers they borrowed go too. A move leaves it out. */
+export const CLOUD_CHATS_ENDED_QUERY = "ended";
 
 /**
  * The query field an app or a computer names the DAEX Free Models it knows in
@@ -669,6 +680,12 @@ export type CloudInstance = {
   runnerChatId?: string | null;
   /** Optional repository origin cloned into this borrowed runner at boot. */
   runnerProjectOrigin?: string | null;
+  /**
+   * On a list row of a borrowed computer: the cloud computers `runnerChatId` itself lives on, empty for a chat on the
+   * person's own machine. It goes with a delete of all of them, and that chat's ads pay for its own computer, not for
+   * this one. Absent from an older server, or when it couldn't be read.
+   */
+  runnerChatInstanceIds?: string[];
 };
 
 /* ---- The DAEX Cloud Mac ---- */
@@ -887,6 +904,8 @@ export type CloudDiskUsageReport = {
   ignored?: CloudIgnoredFiles | null;
 };
 export const CLOUD_DISK_USAGE_MAX_ITEMS = 12;
+/** Parts a computer names in its report that a move to the other kind doesn't copy; the server knows them by these names (`moveFit.ts`). */
+export const CLOUD_DISK_USAGE_NOT_MOVED = { agentPrograms: "Agent programs", browsers: "Playwright browsers" } as const;
 
 /**
  * The computer's brain on its own work (`POST .../activity`), sent when it
@@ -1064,6 +1083,12 @@ export type CloudIdleCleanupEntry = {
   bigDiskGb?: number;
   /** The plan's days for a smaller disk, when this disk makes it go sooner. */
   usualDays?: number;
+  /** A timer (a scheduled message, an automation, a routine) woke it or will, and on the account's plan that isn't use: the notice says so. */
+  timersDontCount?: boolean;
+  /** A scout's own computer: it holds no lane, and its memory, skills and routines stay in the account. */
+  scout?: { name: string | null };
+  /** A borrowed computer, as a sentence names it: "the DAEX Cloud Mac used by \"Fix the login\"". Older servers leave it out. */
+  borrowed?: string | null;
   /** Null before the computer first reported them. */
   ignoredFiles?: CloudIgnoredFiles | null;
   /**
@@ -1187,8 +1212,9 @@ export type CloudShapeAsk = {
  * What a plan includes (Pricing v2; `docs/features/ade-cloud/README.md`, "Plans, credits and sizes"):
  * how many cloud computers the account may have, asleep or not
  * (`computerLimit`), and a month's hours for the sizes bigger than Small.
- * Small computers never use hours. There is no account-wide disk: each size
- * has its own disk maximum (`CloudCatalog.sizes[].diskMaxGb`).
+ * Small computers never use hours. Each size has its own disk maximum
+ * (`CloudCatalog.sizes[].diskMaxGb`); Free has one for the whole account too,
+ * which a refusal names (`plan_disk`).
  */
 export type CloudPlanFacts = {
   /** A month's hours, in thousandths of a Medium-hour. Small computers never use them. */
@@ -1197,8 +1223,7 @@ export type CloudPlanFacts = {
    * For builds before Pricing v2 only, which show this as the plan's disk
    * shared by all computers and check their own disk grows against it. Set
    * to `computerLimit` x the largest size's `diskMaxGb`, so such a build never
-   * refuses a grow this server allows (each size's own disk maximum is the
-   * only disk limit now). New builds never read or show it.
+   * refuses a grow this server allows. New builds never read or show it.
    */
   diskGb: number;
   priceUsd: number;
@@ -1300,9 +1325,10 @@ export type CloudExtraDiskState = "off" | "asked" | "on";
 /**
  * Why a disk grow, a create or a copy was refused with code `disk_limit`
  * (`error.reason`). A client that doesn't know a reason shows `error.message`,
- * which is always a plain sentence. Pricing v2 servers send only
+ * which is always a plain sentence. Servers now send `plan_disk`,
  * `tier_limit` and `unavailable`; the rest came from older servers.
- * - `plan_disk`: past the free plan's disk (the code is then `needs_paid_plan`).
+ * - `plan_disk`: past the disk a Free account's computers may hold together
+ *   (servers before Pricing v2 sent it with the code `needs_paid_plan`).
  * - `needs_approval`: past a paid plan's disk with extra disk never decided.
  * - `extra_off`: past a paid plan's disk with extra disk turned down.
  * - `monthly_limit`: past the monthly limit the person set for extra disk.
@@ -1371,9 +1397,9 @@ export type CloudAccountState = {
   /** The ADE Cloud iPhone: access and the credits it used this period. Older servers leave it out. */
   phone?: CloudAccountPhone;
   /**
-   * Disk all computers hold. `limitGb` is null: there is no account-wide disk,
-   * each computer's size has its own maximum. Servers before Pricing v2 sent
-   * the plan's shared disk.
+   * Disk all computers hold. `limitGb` is null: each computer's size has its
+   * own maximum, and Free's for the whole account comes with its refusal
+   * (`plan_disk`). Servers before Pricing v2 sent the plan's shared disk.
    */
   disk: { usedGb: number; limitGb: number | null };
   /**
@@ -1768,9 +1794,9 @@ export type CloudPlanCleanupDone = {
   at: number;
   planId: CloudPlanId;
   /** Freed: `pushed` (the name older apps read) is true when each lane's work was saved first. `laneKept` when the lane stays without a computer. */
-  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean }>;
+  freed: Array<{ name: string; branch: string | null; laneKept: boolean; pushed?: boolean; /** The chat that borrowed it, and its repository. */ runnerChatId?: string; runnerProjectOrigin?: string }>;
   /** Kept because its lanes' work couldn't all be saved; it stays until the person deletes it or picks again. */
-  kept: Array<{ name: string; reason: string }>;
+  kept: Array<{ name: string; reason: string; runnerChatId?: string; runnerProjectOrigin?: string }>;
 };
 
 /** `over_plan_disk` came from older servers only. At `out_of_hours` a Small computer's timed wake-ups stay (except on an account with no free plan). */
@@ -1996,11 +2022,13 @@ export type CloudIdleHeldWords = {
  * chats; it saves and pushes nothing.
  */
 export function idleHeldWords(
-  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & { held: NonNullable<CloudIdleCleanupEntry["held"]> },
+  entry: Pick<CloudIdleCleanupEntry, "laneName" | "name" | "borrowed" | "branch" | "idleDays" | "usualDays" | "ignoredFiles" | "deletesAt"> & {
+    held: NonNullable<CloudIdleCleanupEntry["held"]>;
+  },
   now: number,
 ): CloudIdleHeldWords {
   const laneName = entry.laneName?.trim() || null;
-  const subject = laneName ? `${laneName}'s computer` : entry.name?.trim() || "a computer without a lane";
+  const subject = laneName ? `${laneName}'s computer` : entry.borrowed || entry.name?.trim() || "a computer without a lane";
   const kind = entry.held.kind ?? idleHeldKindOf(entry.held.reason);
   let reason = idleHeldReasonNow(entry.held.reason.trim());
   if (reason.startsWith(CLOUD_BACKUP_NOT_SAVED_SENTENCE) && reason.length > CLOUD_BACKUP_NOT_SAVED_SENTENCE.length) {
@@ -2240,11 +2268,14 @@ export type CloudChatRowInput = {
   /**
    * A chat ADE started from another chat (`ade chat spawn`, a CTO child):
    * the parent chat's id on the same computer, so the saved Work tree nests
-   * it. Older computers leave it out.
+   * it. Null with `parentKnown`: it reports to none now.
+   * Else (an older computer), or left out: the server keeps the one it has.
    */
   parentChatId?: string | null;
   /** How the chat came from its parent: `subagent`, `cto_child`, `fork`, `CLOUD_NATIVE_SUBAGENT_SPAWN_KIND` or another short word. */
   spawnKind?: string | null;
+  /** True: the computer knows whom the chat reports to. Without it a null `parentChatId` or `spawnKind` says nothing. */
+  parentKnown?: boolean;
   /**
    * The chat's settings as its composer shows them (thinking level, Fast,
    * preset, access mode), so a client shows the same ones while the computer
@@ -2267,6 +2298,16 @@ export type CloudChatRowInput = {
   pinned?: boolean;
   /** ISO timestamp a snooze ends, or null. Older computers leave it out. */
   snoozedUntil?: string | null;
+  /**
+   * The Workstream Group the chat is in; null: in none. Left out: an older
+   * computer that says nothing about it, never "in none" (`cloudWorkGroupOf`).
+   */
+  workGroup?: SessionWorkGroup | null;
+  /**
+   * The chat's Lead role (its avatar, how its threads report); null: no Lead.
+   * Left out: an older computer that says nothing about it (`cloudSessionLeadOf`).
+   */
+  lead?: SessionLeadConfig | null;
 };
 
 /** A lane color as a saved row or a launch carries it: `#rrggbb`. */
@@ -2275,6 +2316,27 @@ const CLOUD_LANE_COLOR = /^#[0-9a-fA-F]{6}$/;
 /** The lane color in `value`, or null when it isn't a `#rrggbb` hex. Never a refusal. */
 export function cloudLaneColorOf(value: unknown): string | null {
   return typeof value === "string" && CLOUD_LANE_COLOR.test(value.trim()) ? value.trim().toLowerCase() : null;
+}
+
+/**
+ * The Workstream Group in a saved row, checked and capped
+ * (`normalizeSessionWorkGroup`); null: in none. Undefined says nothing: it was
+ * left out, or doesn't check out. Never a refusal.
+ */
+export function cloudWorkGroupOf(value: unknown): SessionWorkGroup | null | undefined {
+  return value === null ? null : normalizeSessionWorkGroup(value) ?? undefined;
+}
+
+/**
+ * The Lead role in a saved row, checked and capped (`normalizeSessionLeadConfig`),
+ * with null and undefined as `cloudWorkGroupOf`'s. Without the date of the promotion
+ * it says nothing: the check would make a Lead of any object, promoted now.
+ */
+export function cloudSessionLeadOf(value: unknown): SessionLeadConfig | null | undefined {
+  if (value === null) return null;
+  const promotedAt = (value as { promotedAt?: unknown } | undefined)?.promotedAt;
+  if (typeof promotedAt !== "string" || !Number.isFinite(Date.parse(promotedAt))) return undefined;
+  return normalizeSessionLeadConfig(value) ?? undefined;
 }
 
 /** The agent controls a queued message can carry: each a short word, as the chat's own settings name them. */
@@ -2445,6 +2507,8 @@ export type CloudSessionEdit = {
   snoozedUntil?: string | null;
   /** Settles or unsettles it, a CLI or shell too (`/settle` takes chats only). */
   settled?: boolean;
+  /** Puts it in this Workstream Group; null takes it out of its group. An older server refuses it. */
+  workGroup?: SessionWorkGroup | null;
   /** True deletes it, its subagents too; false undoes a delete the computer has not read yet. */
   deleted?: boolean;
   /**
@@ -2475,6 +2539,7 @@ export type CloudPendingSessionEdit = {
   snoozedUntil?: string | null;
   /** A CLI's settle; a chat's travels on its saved row. */
   settledAt?: string | null;
+  workGroup?: SessionWorkGroup | null;
   deleted?: true;
   /** Names this version of the edit in the computer's answer. */
   updatedAt: number;
@@ -2484,8 +2549,12 @@ export type CloudPendingSessionEdit = {
 export type CloudPendingSessionEdits = { edits: CloudPendingSessionEdit[]; nextCursor: string | null };
 export const CLOUD_PENDING_EDITS_MAX = 500;
 
-/** `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done there. */
-export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number }> };
+/**
+ * `POST /cloud/chats/:machine/edits/applied`, from the computer: these are done
+ * there. `workGroup`: the edit's group too. An older computer does the rest of
+ * an edit and never names it, so its group waits for the computer's update.
+ */
+export type CloudSessionEditsAppliedRequest = { applied: Array<{ sessionId: string; updatedAt: number; workGroup?: true }> };
 
 export type CloudChatTranscriptPage = {
   chat: CloudChatRow;
@@ -2541,7 +2610,7 @@ export type CloudChatTranscriptPage = {
 export const CLOUD_REFUSAL_CODES = {
   account_blocked: 403,
   out_of_hours: 402,
-  /** Older servers only (Pricing v2 has no account-wide disk). */
+  /** Older servers only: since Pricing v2 no disk stops a wake. */
   over_plan_disk: 402,
   plan_past_due: 402,
   too_many_awake: 429,
@@ -2998,11 +3067,16 @@ export const CLOUD_COMPUTER_COMMANDS = {
  * controls it could not apply. `session_edits`: it does what a client did to
  * its chats while it rested. `chat_restore`: a queued message for a chat that
  * is not on it restores the chat's saved copy into its lane there, then sends.
+ * `person_use`: it tells the server while a person works on it (`POST
+ * /cloud/instances/:id/use`), so a timer's wakes can be left out of the idle
+ * cleanup's clock without missing the person (`timerIdle.ts`). `scout_move`: it
+ * can hand its Scouts over to another computer of a move, and take them
+ * (`ade cloud adopt-scouts`).
  * A computer that reported no list is an older
  * image. The computer also names them on each queue read
  * (`CLOUD_COMPUTER_FEATURES_HEADER`), which is what decides that read.
  */
-export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore"] as const;
+export const CLOUD_COMPUTER_FEATURES = ["chat_queue", "chat_controls", "remote_wake", "session_edits", "chat_restore", "person_use", "scout_move"] as const;
 export type CloudComputerFeature = typeof CLOUD_COMPUTER_FEATURES[number];
 /** The header a computer names its features in on its queue reads (`GET /cloud/instances/:id/messages`): a comma list. */
 export const CLOUD_COMPUTER_FEATURES_HEADER = "x-ade-computer-features";
@@ -3234,10 +3308,11 @@ export type CloudSessionRowInput = {
   lastActivityAt: string | null;
   /** The lane's color (`#rrggbb`); null from an older computer (`cloudLaneColorOf`). */
   laneColor?: string | null;
-  /** Pinned, snoozed until and settled at, as on a chat's row. Older computers leave them out. */
+  /** Pinned, snoozed until, settled at and Workstream Group, as on a chat's row. Older computers leave them out. */
   pinned?: boolean;
   snoozedUntil?: string | null;
   settledAt?: string | null;
+  workGroup?: SessionWorkGroup | null;
 };
 
 export type CloudSessionRow = CloudSessionRowInput & {
@@ -3887,9 +3962,9 @@ export type CloudLaunchAttachment = {
 /**
  * How a launch's size was chosen:
  * - `default`: nobody picked one (the person's saved size for new lanes, else
- *   Small). A Small may move to Medium when its setup needs more memory
- *   (`CLOUD_AUTO_SIZE`), and starts at Medium for a repository whose setup
- *   already needed it.
+ *   Small). A Small may move to Medium when its setup needs more memory, and
+ *   a Medium to a standard 16 GB computer (`CLOUD_AUTO_SIZE_STEPS`); a
+ *   repository whose setup already needed one of them starts there.
  * - `picked`: the person (or the agent) chose it. It stays.
  * Left out (an older ADE): `picked`. An older ADE may send `capped` (it had
  * agent limits); the server reads that as `picked`.
@@ -3897,13 +3972,56 @@ export type CloudLaunchAttachment = {
 export type CloudLaunchSizeChoice = "default" | "picked";
 
 /**
- * The one step a default-size launch takes on its own: Small (4 GB, uses no
- * hours) to Medium (8 GB, one hour an hour), never further. Medium uses
- * hours, so a launch with none left stays at Small. The server's sizes (`plans.ts`) hold the
+ * The first step a default-size launch takes on its own: Small (4 GB, uses no
+ * hours) to Medium (8 GB, one hour an hour). Medium uses hours, so a launch
+ * with none left stays at Small. The server's sizes (`plans.ts`) hold the
  * same numbers.
  */
 export const CLOUD_AUTO_SIZE = { from: "small", to: "medium", fromMemoryGb: 4, toLabel: "Medium" } as const;
-/** A repository remembered as needing Medium is started there for this long after its setup last needed it; then Small is tried again. */
+
+/** A Linux computer's kind (`default` a standard computer, `vm` a full one), CPU and memory. */
+export type CloudComputerShape = { type: string; cpu: number; memoryGb: number };
+
+/**
+ * Whether a computer of shape `has` does what one of shape `wants` would: as
+ * full (Docker, Android), with as much CPU and memory. The four tiers are in
+ * order by it; a size with no tier has no place among them, so nothing ranks
+ * by tier alone.
+ */
+export const cloudShapeHolds = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
+  (has.type === "vm" || wants.type !== "vm") && has.cpu >= wants.cpu && has.memoryGb >= wants.memoryGb;
+/** Whether only the kind is missing: a standard computer with the CPU and memory of the full one wanted. No resize changes a kind. */
+export const cloudShapeLacksKind = (has: CloudComputerShape, wants: CloudComputerShape): boolean =>
+  !cloudShapeHolds(has, wants) && cloudShapeHolds({ ...has, type: "vm" }, wants);
+
+/** One step of `CLOUD_AUTO_SIZE_STEPS`. */
+export type CloudAutoSizeStep = {
+  /** The tier a launch's computer is at before the step. */
+  from: CloudTierId;
+  /** The size after it, as one word: its tier, or its own id (`CloudCatalog.sizes[].id`) when it has none. */
+  to: string;
+  fromCpu: number;
+  fromMemoryGb: number;
+  toCpu: number;
+  toMemoryGb: number;
+  /** What the sentences call the size after it. */
+  toLabel: string;
+};
+
+/**
+ * Every step a default-size launch's setup may take on its own when it runs
+ * out of memory, each once: Small to Medium, then Medium to a standard
+ * computer with 16 GB, never further and never to a full computer. All are
+ * standard computers (`default`).
+ */
+export const CLOUD_AUTO_SIZE_STEPS: readonly CloudAutoSizeStep[] = [
+  { ...CLOUD_AUTO_SIZE, fromCpu: 2, toCpu: 4, toMemoryGb: 8 },
+  { from: "medium", to: "c-4x16", fromCpu: 4, fromMemoryGb: 8, toCpu: 4, toMemoryGb: 16, toLabel: "16 GB" },
+];
+
+/** The step that ends at a size (`CloudAutoSizeStep.to`), or null. */
+export const cloudAutoSizeStepTo = (size: unknown): CloudAutoSizeStep | null => CLOUD_AUTO_SIZE_STEPS.find((step) => step.to === size) ?? null;
+/** A repository remembered as needing a bigger size is started there for this long after its setup last needed it; then its asked size is tried again. */
 export const CLOUD_AUTO_SIZE_MEMORY_MS = 90 * 24 * 60 * 60_000;
 
 /** Why a launch's computer is bigger than the size it asked for. */
@@ -3914,31 +4032,57 @@ export type CloudLaunchAutoSize = {
   why: "remembered" | "setup_memory";
 };
 
-/** The words for `CloudLaunchAutoSize`, the same on the server, the computer, the CLI and the app. */
-export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checking" | "moving"): string {
-  const { fromMemoryGb, toLabel } = CLOUD_AUTO_SIZE;
+/**
+ * `CloudLaunchAutoSize` for a size with no tier (the 16 GB step). A field of
+ * its own: `autoSize` holds tiers only, and a released phone words any
+ * `autoSize` as a move to Medium.
+ */
+export type CloudLaunchAutoSizeShape = {
+  /** The size's own id (`CloudCatalog.sizes[].id`). */
+  shapeId: string;
+  /** The tier nearest to it, for a field that holds only tiers. */
+  sizeId: CloudTierId;
+  why: CloudLaunchAutoSize["why"];
+  /** The reason in plain words, ready to show. */
+  note: string;
+};
+
+/**
+ * The words for a step, the same on the server, the computer, the CLI and the
+ * app. With no `step`: Small to Medium. Released apps compare that step's
+ * `setup_memory` sentence word for word to learn that setup moved the
+ * computer up, so its words never change; the stage's `autoSize` says it for
+ * newer ones (`ChatLaunchStage`).
+ */
+export function cloudAutoSizeSentence(why: CloudLaunchAutoSize["why"] | "checking" | "moving", step: CloudAutoSizeStep = CLOUD_AUTO_SIZE_STEPS[0]!): string {
+  const { fromMemoryGb, toLabel } = step;
+  const uses = step.to === CLOUD_AUTO_SIZE.to ? "uses credits" : "uses more credits";
   if (why === "remembered") return `${toLabel}: this repo's setup needed more than ${fromMemoryGb} GB before.`;
   if (why === "checking") return `Setup needed more than this computer's memory. DAEX is checking whether it can move it to ${toLabel}…`;
-  if (why === "moving") return `Setup needed more than ${fromMemoryGb} GB, so DAEX is moving this computer to ${toLabel}, which uses credits. It restarts for a moment, then setup runs again.`;
-  return `Setup needed more than ${fromMemoryGb} GB, so DAEX moved this computer to ${toLabel}, which uses credits.`;
+  if (why === "moving") return `Setup needed more than ${fromMemoryGb} GB, so DAEX is moving this computer to ${toLabel}, which ${uses}. It restarts for a moment, then setup runs again.`;
+  return `Setup needed more than ${fromMemoryGb} GB, so DAEX moved this computer to ${toLabel}, which ${uses}.`;
 }
 
 /**
  * Why a launch's computer stayed at its size when setup ran out of memory
  * (409 `size_kept` on the resize, `error.reason`):
  * - `picked`: the size was chosen for this launch.
- * - `moved`: it already moved up once, or isn't a Small.
+ * - `moved`: it already took this step, or no step starts at its size.
+ * - `started`: its agent already started, so this isn't its first setup.
  * - `not_launch`: the computer isn't this launch's.
  */
-export type CloudAutoSizeRefusal = "picked" | "moved" | "not_launch";
+export type CloudAutoSizeRefusal = "picked" | "moved" | "started" | "not_launch";
 
-export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal): string {
-  const { toLabel } = CLOUD_AUTO_SIZE;
+export function cloudAutoSizeRefusalSentence(reason: CloudAutoSizeRefusal, step: CloudAutoSizeStep = CLOUD_AUTO_SIZE_STEPS[0]!): string {
   switch (reason) {
     case "picked":
-      return `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${toLabel}, which uses credits.`;
+      return step.to === CLOUD_AUTO_SIZE.to
+        ? `Small was picked for this launch, so DAEX didn't move it up. Start it again on ${step.toLabel}, which uses credits.`
+        : "The size was picked for this launch, so DAEX didn't move it up. Start it again on a bigger size, which uses more credits.";
     case "moved":
-      return "DAEX already moved this computer up once for this launch. Pick a bigger size, or make setup use less memory.";
+      return "DAEX already moved this computer up for this launch. Pick a bigger size, or make setup use less memory.";
+    case "started":
+      return "DAEX moves a computer up only while its launch sets up the lane, and this one's agent already started. Pick a bigger size, or make setup use less memory.";
     case "not_launch":
       return "DAEX moves a computer up only for the launch that made it.";
   }
@@ -4113,12 +4257,14 @@ export type CloudLaunchRecord = {
   state: CloudLaunchState;
   /** `machine`: a computer that only joins the account (`CloudMachineLaunchRequest`); its `request` is null and `machine` says what it is. */
   kind: CloudLaunchKind | null;
-  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. Null for a size with no tier: `shapeId` names it. */
+  /** The size its computer is now: Medium once ADE moved a default Small up (`autoSize`); `request.sizeId` keeps what was asked. For a size with no tier it is the nearest one, for an app that knows only tiers: `shapeId` names the size, and `autoSizeShape` says why it is bigger. Null for a Mac. */
   sizeId: CloudTierId | null;
-  /** The size by its own id, only when it has no tier. */
+  /** The size by its own id, only when it has no tier: it wins over `sizeId`. */
   shapeId?: string;
   /** Why the computer is bigger than the size asked for; absent or null when it isn't. */
   autoSize?: CloudLaunchAutoSize | null;
+  /** The same for a size with no tier (`autoSize` is null then); absent otherwise, and from an older server. */
+  autoSizeShape?: CloudLaunchAutoSizeShape;
   projectOrigin: string | null;
   laneId: string | null;
   laneName: string | null;
@@ -4316,6 +4462,18 @@ export type CloudRunnerLaunchFacts = {
   projectOrigin: string | null;
   name: string;
 };
+
+/**
+ * `POST /cloud/runner-chat`: a chat moved to another machine, or became a
+ * scout, and has a new id. The computers it borrowed, and those still being
+ * started for it, are the new chat's from now. One stays with the old chat
+ * when the new one already borrows a live computer of that system. Safe to
+ * repeat; nothing is ever deleted. Both ids are 1 to 160 letters, digits,
+ * `.`, `_`, `:` or `-`, and differ (else 400 `bad_request`).
+ */
+export type CloudRunnerChatMoveRequest = { fromChatId: string; toChatId: string };
+/** `moved`: how many borrowed computers (one still being started counts) changed chats; 0 on a repeat. */
+export type CloudRunnerChatMoveResponse = { ok: true; moved: number };
 
 /** Server-written metadata keys on borrowed runner computers (stripped from client metadata). */
 export const CLOUD_RUNNER_METADATA = {
@@ -5198,6 +5356,7 @@ export type CloudScoutTexts =
     phoneLast4: string;
     /** Opens the chat in Messages. */
     link: string;
+    /** Null until they text this scout: the text that turned texting on is not one. */
     lastTextAt: number | null;
     problem?: CloudScoutTextsProblem;
   };
@@ -5227,22 +5386,31 @@ export type CloudScoutTextsSetup = {
   photo?: string | null;
 };
 
-/** `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted. */
-export type CloudScoutTextsConnected = { hookId: string | null };
+/**
+ * `POST /cloud/scout-texts/connect`: the relay hook the scout's home drains, or null when this scout isn't the one texted.
+ * `at` names the setup: when it was made, as in the account's `bots.texting` setting. Missing for one from before the server kept it.
+ * `phone` tells one of the person's phones from another: only DAEX builds from between #3865 and #3877 read it, and need it to connect.
+ */
+export type CloudScoutTextsConnected = { hookId: string | null; at?: string; phone?: string };
 
-/** `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once. */
-export type CloudScoutTextSend =
+/**
+ * `POST /cloud/scout-texts/send`. `key` makes a retry of the same text land once per setup. `at`: the setup it is for
+ * (`CloudScoutTextsConnected`). It is refused once texting was set up again, which can be with another phone.
+ * `phone`: the same from the builds that know only that.
+ */
+export type CloudScoutTextSend = { at?: string; phone?: string } & (
   | { botId: string; kind: "typing" }
   | { botId: string; kind: "text"; text: string; key: string }
   /** A question with choices to tap. `text` goes first: a poll carries no question of its own. */
   | { botId: string; kind: "choices"; text: string; options: string[]; key: string }
-  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string };
+  | { botId: string; kind: "file"; name: string; contentType: string; dataBase64: string; key: string }
+);
 
 /** `messageId` names the question for `choices`; the tapped choice comes back with it (`CloudScoutTextEvent`). */
 export type CloudScoutTextSent = { ok: true; messageId: string | null };
 
-/** What the relay hook delivers to the scout's home, one JSON body per text or tap. */
-export type CloudScoutTextEvent =
+/** What the relay hook delivers to the scout's home, one JSON body per text or tap. `at`: the setup it came in on. */
+export type CloudScoutTextEvent = { at?: string } & (
   | {
     v: 1;
     type: "text";
@@ -5259,7 +5427,8 @@ export type CloudScoutTextEvent =
     /** The `choices` message that was answered. */
     messageId: string;
     choice: string;
-  };
+  }
+);
 
 /** `/cloud/bots/:botId/copy`: one bot's memory copy with no computer awake (`CloudBotCopySummary`). */
 export const cloudBotCopyPath = (botId: string): string => `/cloud/bots/${encodeURIComponent(botId)}/copy`;
@@ -5480,7 +5649,7 @@ export type CloudEventWakesRequest = {
   waitFilters?: Record<string, RoutineEventFilter[]>;
 };
 /** Topics actually installed, with explicit support for wait restrictions and expiry. */
-export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1 };
+export type CloudEventWakesResult = { topics: string[]; waitFilterVersion?: 1; workflowRunWaits?: true };
 /**
  * `facts`: the delivery's normalized facts (`clipRoutineEventFacts`, at most
  * `ROUTINE_EVENT_FACTS_MAX_CHARS` as JSON each). A list when one delivery is
@@ -5782,6 +5951,12 @@ export type CloudPhoneState = {
   minutes: CloudPhoneMinutes | null;
   /** The account's live phone, or null. */
   phone: CloudPhoneSummary | null;
+  /**
+   * With `phone` null: a phone is on record as live, but its provider couldn't
+   * answer just now, so it may still run. Absent when that is not so, and from
+   * an older server.
+   */
+  unreadable?: boolean;
   /**
    * This period's phones, newest first (at most `CLOUD_PHONE_RECENT_SHOWN`),
    * so a person can see where the credits went. Absent from an older server.
@@ -6255,12 +6430,16 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  * - `free_models_consent`: the person hasn't agreed to the sheet.
  * - `free_models_country`: outside the countries Gravity serves.
  * - `free_models_not_watched`: nobody has the chat open in ADE (automations, a chat left running).
- * - `free_models_limit`: the person's daily bar is used up (a 403), or a minute's limit is (a 429).
+ * - `free_models_limit`: the person's daily bar, or every account's day on DAEX's own key, is used up (a 403), or a minute's limit is (a 429).
  * - `free_models_unknown_model`: not an ADE Free Model.
  * - `free_models_too_large`: past Gravity's request size.
  * - `free_models_unavailable`: Gravity refused or failed.
  * - `free_models_locked`: the GitHub rule holds them (`CloudFreeModelsLock`); a card unlocks them.
  * - `free_models_no_cards`: used too long with no card on screen (`CloudFreeModelsThrottle` `paused`).
+ * - `free_models_no_ads`: Gravity had no ad for this account's last ten card requests, so the models only DAEX's own key
+ *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
+ * - `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day on the models only
+ *   DAEX's own key runs, or its network holds too many such accounts. Connecting GitHub lifts it.
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"
@@ -6272,7 +6451,9 @@ export type CloudFreeModelsErrorCode =
   | "free_models_too_large"
   | "free_models_unavailable"
   | "free_models_locked"
-  | "free_models_no_cards";
+  | "free_models_no_cards"
+  | "free_models_no_ads"
+  | "free_models_connect_github";
 
 /** One message of the chat as an ad request sends it: the latest request and reply only. */
 export type CloudSponsoredMessage = { role: "user" | "assistant"; content: string };

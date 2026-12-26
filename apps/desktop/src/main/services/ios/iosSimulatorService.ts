@@ -195,6 +195,7 @@ import { pngDimensions } from "../shared/imageDimensions";
 import { isPathInside } from "../shared/pathCompare";
 import { getErrorMessage, isPathEscapeError, isRecord, resolvePathWithinRoot, signalChildProcessTree } from "../shared/utils";
 import { createIosDeviceHub, isSecureField, type IosDeviceHub } from "./iosDeviceHub";
+import { isLaunchedAppInFront } from "./iosDeviceTools";
 import { buildElementRef, describeElement } from "./iosSemanticActions";
 import { AppleDeviceExistsError, AppleDeviceNotLaneOwnedError, AppleLaneDeviceReleasedError } from "./appleDeviceErrors";
 import { createLaneDeviceRegistry, type AppleLaneDeviceRelease } from "./laneDeviceRegistry";
@@ -998,6 +999,13 @@ function isTerminatedByTimeout(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const record = error as { killed?: unknown; signal?: unknown };
   return record.killed === true && record.signal === "SIGTERM";
+}
+
+/** The last thing a stopped `simctl` printed ("Waiting on Data Migration: …"): it names what the Mac waits for. */
+function lastSimctlLine(error: unknown): string | null {
+  const { stdout, stderr } = error as { stdout?: unknown; stderr?: unknown };
+  const lines = [stdout, stderr].flatMap((text) => (typeof text === "string" ? text.split(/\r?\n/) : []));
+  return lines.map((line) => line.trim()).filter(Boolean).at(-1)?.slice(0, 300) ?? null;
 }
 
 /**
@@ -3507,6 +3515,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         // `fill-element` reads its field back itself, a better check than focus.
         typeText: ({ secure, clear, ...textArgs }) => typeText({ ...textArgs, ...stayIn(runtime) }, { checkFocus: false, secure, clear }),
         readElementAt: (deviceUdid, x, y) => readAccessibilityElementAt(deviceUdid, x, y),
+        waitForForeground: (deviceUdid, bundleId, pids) => waitForLaunchForeground(deviceUdid, bundleId, { ...pids, timeoutMs: 1_000 }),
         bootDevice: (device) => ensureDeviceBooted(device, runtime.laneId),
         powerOffDevice: (deviceUdid) => power.powerOffDevice(deviceUdid, "hub-power"),
         resolveBuildRoot: (scope) => resolveScopedRootForSession(scope, runtime),
@@ -4386,7 +4395,10 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
     } catch (error) {
       // CoreSimulator did not answer in time: the Mac's simulator service is
       // stuck or the Mac is too busy. ADE only waited.
-      if (isTerminatedByTimeout(error)) throw markExpected(new Error(timeoutMessage, { cause: error }), "environment");
+      if (isTerminatedByTimeout(error)) {
+        const said = lastSimctlLine(error);
+        throw markExpected(new Error(said ? `${timeoutMessage} Its last message: ${said}` : timeoutMessage, { cause: error }), "environment");
+      }
       throw error;
     }
   };
@@ -6397,13 +6409,17 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
 
   // simctl returns before AX stops reporting SpringBoard or the previous app.
   // Readiness is advisory, including when the helper has not started yet.
-  const waitForLaunchForeground = async (udid: string, bundleId: string) => {
+  // `expectedPid` and `previousPid` tell a restarted app from the process it replaced.
+  const waitForLaunchForeground = async (
+    udid: string,
+    bundleId: string,
+    { timeoutMs, ...pids }: { expectedPid?: number | null; previousPid?: number | null; timeoutMs: number },
+  ) => {
     if (!helperToolInfo().present || helperClient?.refusedProtocol() != null) return;
-    const deadline = Date.now() + 1_000;
+    const deadline = Date.now() + timeoutMs;
     while (!disposed && Date.now() < deadline) {
       try {
-        const app = await withDeadline(readFrontmost(udid), deadline - Date.now());
-        if (app?.bundleId === bundleId) break;
+        if (isLaunchedAppInFront(await withDeadline(readFrontmost(udid), deadline - Date.now()), bundleId, pids)) break;
       } catch (error) {
         args.logger.warn("ios_simulator.launch_foreground_unavailable", { udid, error: getErrorMessage(error) });
         break;
@@ -6723,7 +6739,7 @@ export function createIosSimulatorService(args: CreateIosSimulatorServiceArgs) {
         env: childEnv,
         timeoutMs: 60_000,
       });
-      await waitForLaunchForeground(device.udid, bundleId);
+      await waitForLaunchForeground(device.udid, bundleId, { timeoutMs: 1_000 });
       if (disposed || launchController.signal.aborted || runtime.activeLaunchId !== launchId || runtime.activeSession?.id !== session.id) {
         throw new Error("This iOS simulator launch was superseded before it finished.");
       }

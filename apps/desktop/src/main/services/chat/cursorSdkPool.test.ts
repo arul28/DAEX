@@ -61,7 +61,8 @@ type WorkerReply = Record<string, unknown> | null;
 class FakeSdkChild extends EventEmitter {
   stdout = new EventEmitter();
   stderr = new EventEmitter();
-  pid = 4242;
+  // A live IPC worker needs a non-null pid, but tree cleanup must never signal a real process.
+  readonly pid = Number.NaN;
   exitCode: number | null = null;
   killed = false;
   connected = true;
@@ -1043,6 +1044,17 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, second.generation);
   });
 
+  it("tells a worker when the host decides the chat's MCP calls", async () => {
+    const children = [new FakeSdkChild(), new FakeSdkChild()];
+    forkMock.mockReturnValueOnce(children[0]).mockReturnValueOnce(children[1]);
+    for (const hasHostPermissionPolicy of [true, false]) {
+      const args = { ...poolArgs(`host-policy-${hasHostPermissionPolicy}`), hasHostPermissionPolicy };
+      const { generation } = await acquireCursorSdkConnection(args);
+      releaseCursorSdkConnection(args.poolKey, generation);
+    }
+    expect(children.map((child) => sentMessagesOfType(child, "init")[0]?.payload?.hasHostPermissionPolicy)).toEqual([true, undefined]);
+  });
+
   it("reuses a oneshot worker during idle instead of colliding on cleanup", async () => {
     const firstChild = new FakeSdkChild();
     const secondChild = new FakeSdkChild();
@@ -1274,7 +1286,7 @@ describe("Cursor SDK pool paths", () => {
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });
 
-  it("answers MCP link requests over worker IPC and closes the open ones when the worker dies", async () => {
+  it("answers MCP links and Cursor's tool approvals over worker IPC, and closes the open ones when the worker dies", async () => {
     const child = new FakeSdkChild();
     forkMock.mockReturnValue(child);
     const args = poolArgs("test-mcp-elicitation-exit");
@@ -1298,9 +1310,19 @@ describe("Cursor SDK pool paths", () => {
       expect(child.sent).toContainEqual({ type: "mcp_elicitation_response", requestId: "answered", payload: { action: "accept" } });
     });
 
-    // A dead worker can no longer say the run ended: the pool closes the card.
+    // Cursor's own tool approvals: with nobody to ask, the answer is no.
+    const approval = (id: string) => ({ type: "tool_approval_request", requestId: id, request: { id, kind: "delete", path: "/lane/a.txt" } });
+    child.emit("message", approval("unasked"));
+    await vi.waitFor(() => {
+      expect(child.sent).toContainEqual({ type: "tool_approval_response", requestId: "unasked", payload: expect.objectContaining({ kind: "rejected" }) });
+    });
+    acquired.pooled.bridge.onToolApproval = () => new Promise(() => {});
+    acquired.pooled.bridge.onToolApprovalAbandoned = (requestId) => abandoned.push(requestId);
+    child.emit("message", approval("open-approval"));
+
+    // A dead worker can no longer say the run ended: the pool closes the cards.
     child.finishExit(1, null);
-    expect(abandoned).toEqual(["open"]);
+    expect(abandoned).toEqual(["open", "open-approval"]);
 
     releaseCursorSdkConnection(poolKey, acquired.generation);
   });

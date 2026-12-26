@@ -5,12 +5,16 @@ import type { CloudComputerRestart } from "./cloudComputerChange";
 import type { SessionActivityReport, TerminalSessionSummary } from "./types/sessions";
 import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 import { isReportFromTurn } from "./sessionActivity";
-import type {
-  CanonicalSessionPhase,
-  SessionBackgroundWork,
-  SessionLiveness,
+import {
+  backgroundWorkFromSummary,
+  canonicalStateFromSummary,
+  SESSION_STALE_AFTER_MS,
+  totalBackgroundWork,
+  type CanonicalSessionPhase,
+  type CanonicalSessionSummaryInput,
+  type SessionBackgroundWork,
+  type SessionLiveness,
 } from "./sessionCanonicalState";
-import { totalBackgroundWork } from "./sessionCanonicalState";
 
 /**
  * The ONE presentation vocabulary for "how does a session's state look and
@@ -605,6 +609,42 @@ export function nextTurnStallDeadlineMs(sessions: Iterable<TurnStallInput>, nowM
     const deadline = anchorMs + TURN_STALL_AFTER_MS;
     if (deadline <= nowMs) continue;
     if (next === null || deadline < next) next = deadline;
+  }
+  return next;
+}
+
+export type SessionStaleInput = CanonicalSessionSummaryInput;
+
+/**
+ * The next instant one of these sessions crosses `SESSION_STALE_AFTER_MS` (3h)
+ * into canonical phase `"stale"`, so clock hooks can re-evaluate right at the
+ * transition instead of polling or freezing on an old `nowMs`. Null when none
+ * can cross into `"stale"` after `nowMs`.
+ *
+ * Delegates directly to `canonicalStateFromSummary` at the candidate deadline
+ * so every precedence rule (`needs_you`, settled-at-rest, failed, ended, live
+ * turns, resting non-`pr_watch` `backgroundWork`, `workingCount` outranking
+ * `pr_watch`) stays in exact lockstep with the canonical state machine.
+ */
+export function nextSessionStaleDeadlineMs(
+  sessions: Iterable<SessionStaleInput>,
+  nowMs: number = Date.now(),
+): number | null {
+  let next: number | null = null;
+  for (const session of sessions) {
+    if (!session.lastActivityAt) continue;
+    const at = Date.parse(session.lastActivityAt);
+    if (!Number.isFinite(at)) continue;
+    const deadline = at + SESSION_STALE_AFTER_MS;
+    if (deadline <= nowMs) continue;
+    if (next !== null && deadline >= next) continue;
+    // Fast pre-reject before evaluating canonical state: an ended row without
+    // a live chat turn, or an idle row with no background work, never enters
+    // `"stale"` in `canonicalSessionState`.
+    if (session.status !== "running" && session.runtimeState !== "running") continue;
+    if (session.runtimeState === "idle" && totalBackgroundWork(backgroundWorkFromSummary(session)) <= 0) continue;
+    if (canonicalStateFromSummary(session, deadline).phase !== "stale") continue;
+    next = deadline;
   }
   return next;
 }

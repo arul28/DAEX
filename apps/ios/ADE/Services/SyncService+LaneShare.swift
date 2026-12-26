@@ -45,8 +45,103 @@ func laneShareDisplayLaneName(_ name: String) -> String {
   return trimmed.lowercased() == "primary" ? "Main checkout" : name
 }
 
+/// A chat's lane, for its share controls (`SyncService.laneShareChatLane`).
+struct LaneShareChatLane {
+  let laneId: String
+  let name: String
+  let isPrimary: Bool
+  let isArchived: Bool
+}
+
+/// The live copy of the open project a directory row's lane is in, on the
+/// row's computer (`SyncService.laneShareLiveCopy`).
+enum LaneShareLiveCopy: Equatable {
+  /// No copy there is live now.
+  case offline
+  case one(ProjectCopyMachine)
+  /// Two copies there have the lane, and the row does not say which. The name
+  /// is their computer's.
+  case ambiguous(machineName: String)
+  /// The computer has several copies and none is known to have the lane.
+  case unknown(machineName: String)
+
+  /// Where the row's action can run. Nil also when the copy is not known: a
+  /// guess would change the access of another copy's lane.
+  var machine: ProjectCopyMachine? {
+    if case .one(let machine) = self { return machine }
+    return nil
+  }
+
+  var isAmbiguous: Bool {
+    if case .ambiguous = self { return true }
+    return false
+  }
+
+  var isUnknown: Bool {
+    if case .unknown = self { return true }
+    return false
+  }
+
+  var machineName: String? {
+    switch self {
+    case .offline: return nil
+    case .one(let machine): return machine.name
+    case .ambiguous(let name), .unknown(let name): return name
+    }
+  }
+}
+
 extension SyncService {
   // MARK: Machines
+
+  /// The live copy of the open project on the account machine
+  /// `accountMachineKey` that has the lane, where a directory row's action (Let
+  /// in, the share sheet) can run now. Asked once for a row.
+  func laneShareLiveCopy(accountMachineKey: String?, laneId: String?) -> LaneShareLiveCopy {
+    guard let key = accountMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !key.isEmpty else { return .offline }
+    let copies = ProjectCopyMachine.everyLiveCopy(sync: self).filter { machine in
+      let fleetKey = machine.machineKey ?? focusedMachineKey
+      return AccountService.shared.accountMachineKey(forFleetKey: fleetKey)?.lowercased() == key
+    }
+    return laneShareLiveCopy(among: copies, laneId: laneId)
+  }
+
+  /// `copies` are one computer's: the only one, else the one that lists the lane.
+  func laneShareLiveCopy(among copies: [ProjectCopyMachine], laneId: String?) -> LaneShareLiveCopy {
+    guard let first = copies.first else { return .offline }
+    guard copies.count > 1 else { return .one(first) }
+    guard let laneId = nonEmptyTrimmed(laneId) else { return .unknown(machineName: first.name) }
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    // Every copy known to have it counts: one can list the lane while another
+    // has it archived.
+    let holding = copies.filter { copyHasLane($0, plainLaneId: plainLaneId) }
+    switch holding.count {
+    case 0: return .unknown(machineName: first.name)
+    case 1: return .one(holding[0])
+    default: return .ambiguous(machineName: first.name)
+    }
+  }
+
+  /// Whether a copy of the open project is known to have the lane, an archived
+  /// one or one made a moment ago too.
+  private func copyHasLane(_ copy: ProjectCopyMachine, plainLaneId: String) -> Bool {
+    if copy.isFocused { return openProjectLaneIds().contains(plainLaneId) }
+    return (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+      .first { $0.id == copy.id }
+      .map { workKnownLaneIds($0).contains(plainLaneId) } ?? false
+  }
+
+  /// Where the owner of a link goes to open its lane now. A link does not say
+  /// its project's folder, so a copy of the open project counts only when it is
+  /// known to have the lane, or when the link names this project.
+  func laneShareOwnerCopy(_ visit: LaneShareLinkVisit) -> ProjectCopyMachine? {
+    guard let laneId = nonEmptyTrimmed(visit.ownerLaneId),
+          let copy = laneShareLiveCopy(accountMachineKey: visit.ownerMachineKey, laneId: laneId).machine
+    else { return nil }
+    if copyHasLane(copy, plainLaneId: workParseRemoteLaneId(laneId)?.laneId ?? laneId) { return copy }
+    let linked = nonEmptyTrimmed(visit.projectLabel)
+    return linked != nil && linked == nonEmptyTrimmed(activeProject?.displayName) ? copy : nil
+  }
 
   /// The machine a lane lives on, for its share sheet. Nil when the phone
   /// cannot reach it right now (another machine's lane whose machine no
@@ -55,16 +150,10 @@ extension SyncService {
     let laneId = rawLaneId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !laneId.isEmpty else { return nil }
     let shownName = isPrimary ? "Main checkout" : laneShareDisplayLaneName(laneName)
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
-      guard let repo = remoteLaneRepo(machineKey: remote.machineKey) else { return nil }
-      let machine = ProjectCopyMachine(
-        id: repo.machineKey,
-        name: repo.machineName,
-        projectId: repo.markedProjectId,
-        rootPath: repo.rootPath
-      )
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      guard let repo = remoteLaneRepo(laneId: laneId) else { return nil }
       return LaneShareTarget(
-        machine: machine,
+        machine: ProjectCopyMachine(repo: repo),
         laneId: remote.laneId,
         navigationLaneId: laneId,
         laneName: shownName,
@@ -88,14 +177,63 @@ extension SyncService {
   /// checkout. A missed answer here would hide the main-checkout warning.
   func laneShareLaneIsPrimary(laneId: String, laneName: String?, loaded: LaneSummary?) -> Bool {
     if let loaded { return loaded.laneType == "primary" }
-    let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
-    for project in rosterProjects {
-      if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
-        return type == "primary"
+    if let remote = workParseRemoteLaneId(laneId), isLaneOfOtherCheckout(laneId) {
+      // Its own checkout says. When two list the lane and its id names neither,
+      // either one counts.
+      let types = (focusedMachineOtherCheckouts() + remoteReposForActiveProject())
+        .filter { repo in
+          repo.machineKey == remote.machineKey
+            && (remote.checkoutProjectId.map { $0 == repo.projectId } ?? true)
+        }
+        .compactMap { repo in repo.lanes.first { $0.id == remote.laneId }?.laneType }
+      if !types.isEmpty { return types.contains("primary") }
+    } else {
+      // The open project's own lane first; another project's when a push or the
+      // Hub opened its chat.
+      let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+      let open = activeProject.flatMap { rosterProject(for: $0) }
+      for project in [open].compactMap({ $0 }) + rosterProjects {
+        if let lane = project.lanes.first(where: { $0.id == plain }), let type = lane.laneType {
+          return type == "primary"
+        }
       }
     }
     let name = (laneName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     return name == "primary" || name == "main checkout"
+  }
+
+  /// The same for a directory row, whose plain lane id is of the copy `on`. With
+  /// no one copy known, any that lists the lane as its main checkout counts.
+  func laneShareLaneIsPrimary(laneId: String, laneName: String?, on copy: LaneShareLiveCopy) -> Bool {
+    if let machine = copy.machine {
+      return laneShareLaneIsPrimary(laneId: machine.navigationLaneId(laneId), laneName: laneName, loaded: nil)
+    }
+    let plain = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return laneShareLaneIsPrimary(laneId: plain, laneName: laneName, loaded: nil)
+      || (focusedMachineOtherCheckouts() + remoteReposForActiveProject()).contains { repo in
+        repo.lanes.contains { $0.id == plain && $0.laneType == "primary" }
+      }
+  }
+
+  /// `laneId`'s row in `lanes`. The open project's row with the same plain id
+  /// answers only for a lane of the open project, never for another checkout's.
+  func laneShareLoadedLane(_ laneId: String, in lanes: [LaneSummary]) -> LaneSummary? {
+    if let exact = lanes.first(where: { $0.id == laneId }) { return exact }
+    guard let remote = workParseRemoteLaneId(laneId), !isLaneOfOtherCheckout(laneId) else { return nil }
+    return lanes.first { $0.id == remote.laneId }
+  }
+
+  /// A chat's lane as its share controls name it: its row in `lanes` when that
+  /// has loaded, else the lane name the chat carries.
+  func laneShareChatLane(laneId: String, laneName: String, in lanes: [LaneSummary]) -> LaneShareChatLane {
+    let lane = laneShareLoadedLane(laneId, in: lanes)
+    let isPrimary = laneShareLaneIsPrimary(laneId: laneId, laneName: laneName, loaded: lane)
+    return LaneShareChatLane(
+      laneId: laneId,
+      name: isPrimary ? "Main checkout" : (lane?.displayName ?? laneShareDisplayLaneName(laneName)),
+      isPrimary: isPrimary,
+      isArchived: lane?.archivedAt != nil
+    )
   }
 
   /// Convenience target builder from a `LaneSummary`, carrying `isPrimary`.
@@ -135,32 +273,32 @@ extension SyncService {
   /// The lane's own machine answers now: the focused link for its lanes
   /// (`focusedLive`, the screen's own live check), that machine's link for another's.
   func laneShareMachineIsLive(_ machine: ProjectCopyMachine, focusedLive: Bool) -> Bool {
-    machine.isFocused ? focusedLive : machineFleet?.isLive(machine.id) == true
+    machine.machineKey.map { $0 == focusedMachineKey ? isFocusedAndLive($0) : machineFleet?.isLive($0) == true } ?? focusedLive
   }
 
-  /// The command list of the machine a lane share call goes to.
-  private func laneShareDescriptor(_ action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
-    machine.isFocused
-      ? commandDescriptor(for: action)
-      : machineFleet?.connection(for: machine.id)?.commandDescriptor(for: action)
+  /// What the machine of a copy says about `action`: the focused machine for
+  /// each of its own checkouts.
+  func commandDescriptor(for action: String, on machine: ProjectCopyMachine) -> SyncRemoteCommandDescriptor? {
+    guard let key = machine.machineKey, key != focusedMachineKey else { return commandDescriptor(for: action) }
+    return machineFleet?.connection(for: key)?.commandDescriptor(for: action)
   }
 
   /// Whether the machine can list its shares for this phone. A cloud
   /// computer's lanes can be shared too (guests get in while it is awake).
   func supportsLaneShareList(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.list", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.list", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether the machine has share links and requests (a newer host).
   func supportsLaneShareLinks(on machine: ProjectCopyMachine) -> Bool {
-    laneShareDescriptor("laneShare.links", on: machine)?.policy.allowsPhone == true
+    commandDescriptor(for: "laneShare.links", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether this phone may share lanes of the machine: it answers the
   /// list and lets this phone (a controlling device) make a share.
   func supportsLaneSharing(on machine: ProjectCopyMachine) -> Bool {
     return supportsLaneShareList(on: machine)
-      && laneShareDescriptor("laneShare.create", on: machine)?.policy.allowsPhone == true
+      && commandDescriptor(for: "laneShare.create", on: machine)?.policy.allowsPhone == true
   }
 
   /// Whether the lane can be shared from the phone: not archived, on a live
@@ -182,7 +320,7 @@ extension SyncService {
     on machine: ProjectCopyMachine,
     as type: T.Type
   ) async throws -> T {
-    guard laneShareDescriptor(action, on: machine) != nil else {
+    guard commandDescriptor(for: action, on: machine) != nil else {
       throw LaneShareFailure(
         code: "old_host",
         message: "\(machine.name) runs an older \(Brand.name). Update it to share lanes from this phone.",
@@ -280,7 +418,7 @@ extension SyncService {
   /// Returns `nil` on a transient transport/command failure so callers can retry later,
   /// or `[]` when the host doesn't support collaborator listing or isn't a GitHub repo.
   func listLaneShareCollaboratorsOrNil(on machine: ProjectCopyMachine) async -> [LaneShareCollaborator]? {
-    if laneShareDescriptor("laneShare.collaborators", on: machine) != nil {
+    if commandDescriptor(for: "laneShare.collaborators", on: machine) != nil {
       do {
         let result = try await sendLaneShareCommand(
           "laneShare.collaborators",
@@ -304,8 +442,8 @@ extension SyncService {
         }
       }
     }
-    guard laneShareDescriptor("github.detectRepo", on: machine) != nil,
-          laneShareDescriptor("github.listRepoCollaborators", on: machine) != nil else {
+    guard commandDescriptor(for: "github.detectRepo", on: machine) != nil,
+          commandDescriptor(for: "github.listRepoCollaborators", on: machine) != nil else {
       return []
     }
     let repo: LaneShareDetectedGitHubRepo
@@ -458,6 +596,15 @@ final class LaneShareStatusStore {
   /// Counts the lists stored per key: a background read drops its answer
   /// when a newer list (the sheet's, Settings') was stored while it waited.
   @ObservationIgnored private var storeCount: [String: Int] = [:]
+
+  /// An account left: its shares are not the next one's, also in a read that
+  /// is still running.
+  func clear() {
+    byMachine = [:]
+    revokePending = []
+    failedAt = [:]
+    for key in reading { storeCount[key, default: 0] += 1 }
+  }
 
   /// One key per machine and project: a project switch never shows another project's shares.
   static func key(_ machine: ProjectCopyMachine, sync: SyncService) -> String {

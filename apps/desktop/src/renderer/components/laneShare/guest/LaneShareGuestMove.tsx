@@ -11,6 +11,8 @@ import { remoteProjectBindingKey } from "../../../../shared/projectIdentity";
 import { Banner } from "../../ui/notice";
 import { showToast } from "../../app/toast/toastStore";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { useWithCatalogFolders } from "../../../state/thisComputerCatalog";
+import { captureError } from "../../../../shared/sentry/capture";
 import { useRemoteConnectionSnapshot } from "../../../state/projectMachines";
 import { localProjectBindingForRoot } from "../../../state/appStore";
 import { copyMachines, existingCopiesForRepo, repoKeyForUrl } from "../../projects/projectCopies";
@@ -52,19 +54,23 @@ function repoUrlFromKey(repoKey: string | null): string | null {
 /** The guest's own computers that are online and have a copy of the shared repository. */
 function useMoveDestinations(repoKey: string | null, active: boolean): { destinations: Destination[]; loaded: boolean } {
   const { snapshot, loaded } = useRemoteConnectionSnapshot(active);
-  const [recents, setRecents] = React.useState<RecentProjectSummary[] | null>(null);
+  const [recents, setRecents] = React.useState<readonly RecentProjectSummary[] | null>(null);
+  const localProjects = useWithCatalogFolders(recents, active);
   React.useEffect(() => {
     if (!active) return;
     let cancelled = false;
     void window.ade.project.listRecent()
       .then((rows) => { if (!cancelled) setRecents(rows); })
-      .catch(() => { if (!cancelled) setRecents([]); });
+      .catch((error: unknown) => {
+        captureError(error, { fingerprint: ["lane-share-move", "recent-projects-read"], level: "warning", handled: true });
+        if (!cancelled) setRecents([]);
+      });
     return () => { cancelled = true; };
   }, [active]);
   const destinations = React.useMemo(() => {
     const key = repoKeyForUrl(repoUrlFromKey(repoKey));
     if (!key) return [];
-    const copies = existingCopiesForRepo(key, { recents: recents ?? [], snapshot });
+    const copies = existingCopiesForRepo(key, { recents: localProjects ?? [], snapshot });
     const out: Destination[] = [];
     for (const machine of copyMachines(snapshot, { includeLocal: true })) {
       const copy = copies.get(machine.machineId);
@@ -98,7 +104,7 @@ function useMoveDestinations(repoKey: string | null, active: boolean): { destina
       });
     }
     return out;
-  }, [recents, repoKey, snapshot]);
+  }, [localProjects, repoKey, snapshot]);
   return { destinations, loaded: loaded && recents != null };
 }
 

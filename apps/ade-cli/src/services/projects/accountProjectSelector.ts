@@ -55,6 +55,8 @@ export type ResolvedAccountProject =
   | { kind: "removed"; name: string }
   | { kind: "unknown" };
 
+export type FoundAccountProject = Extract<ResolvedAccountProject, { kind: "found" }>;
+
 /**
  * Finds the selector in the account's list as this machine last read it.
  * A merged id follows to the project it merged into; a removed project says
@@ -125,7 +127,7 @@ export function remoteProjectOrigin(selector: string, projects: readonly Account
 /** Whether a registry row is a copy of the resolved project: by its account link, else by its origin. */
 export function recordMatchesAccountProject(
   record: { accountProjectId?: string | null; gitOriginUrl?: string | null },
-  resolved: Extract<ResolvedAccountProject, { kind: "found" }>,
+  resolved: FoundAccountProject,
 ): boolean {
   if (record.accountProjectId && resolved.ids.has(record.accountProjectId)) return true;
   const identity = parseCodeHostRemote(record.gitOriginUrl);

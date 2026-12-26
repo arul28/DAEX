@@ -123,6 +123,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       || chat.snoozedUntil
       || chat.snoozedAt
       || chat.nextWakeAt
+      || chat.awaitingOwnWorkAt
     ) {
       keep.add(chat.id);
     }
@@ -146,11 +147,17 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
     keep.add(chat.id);
   }
   for (const id of [...keep]) {
-    let parentId = byId.get(id)?.chatSessionId ?? byId.get(id)?.orchestrationParentSessionId ?? null;
+    let parentId = byId.get(id)?.chatSessionId
+      ?? byId.get(id)?.orchestrationParentSessionId
+      ?? byId.get(id)?.launchedBySessionId
+      ?? null;
     let guard = 0;
     while (parentId && byId.has(parentId) && !keep.has(parentId) && guard < 8) {
       keep.add(parentId);
-      parentId = byId.get(parentId)?.chatSessionId ?? byId.get(parentId)?.orchestrationParentSessionId ?? null;
+      parentId = byId.get(parentId)?.chatSessionId
+        ?? byId.get(parentId)?.orchestrationParentSessionId
+        ?? byId.get(parentId)?.launchedBySessionId
+        ?? null;
       guard += 1;
     }
   }
@@ -333,7 +340,13 @@ function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDi
   const chatActivityParts: string[] = [];
   for (const chat of project.chats) {
     chats.set(chat.id, digestRosterChat(chat));
-    chatActivityParts.push(`${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}`);
+    // Collapse `turnOpenWorkCount` into absent / 0 / >0 so non-focused projects
+    // push immediately when silent-turn stall detection arms or clears (1→0 / 0→1)
+    // without churning on every parallel tool start/finish.
+    const openWorkBucket = chat.turnOpenWorkCount === 0 ? "0" : chat.turnOpenWorkCount != null ? "1" : "";
+    chatActivityParts.push(
+      `${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}:${chat.awaitingOwnWorkAt ? 1 : 0}:${openWorkBucket}`,
+    );
   }
   chatActivityParts.sort();
   const head = sha1(JSON.stringify(rosterProjectHead(project)));

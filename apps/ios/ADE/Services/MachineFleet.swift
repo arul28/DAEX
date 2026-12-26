@@ -443,10 +443,12 @@ final class MachineFleet: ObservableObject {
   }
 
   /// Scope steady-state fleet `roster_delta` pushes to the open project's copy
-  /// on each machine while inside a project, and clear the scope on the Hub so
+  /// on each machine while inside a project (a machine with several copies
+  /// keeps sending all: the feed takes one project), and clear the scope on the Hub so
   /// every other project catches up in one delta.
   func syncFleetRosterFocusScope() {
     guard let syncService else { return }
+    syncService.syncFocusedRosterFocusScope()
     if syncService.shouldShowProjectHub {
       for connection in connections.values {
         connection.setRosterFocusProjectId(nil)
@@ -454,7 +456,8 @@ final class MachineFleet: ObservableObject {
       return
     }
     let repos = syncService.remoteReposForActiveProject()
-    let focusByMachine = Dictionary(repos.map { ($0.machineKey, $0.projectId) }, uniquingKeysWith: { first, _ in first })
+    let focusByMachine = Dictionary(grouping: repos, by: \.machineKey)
+      .compactMapValues { $0.count == 1 ? $0[0].projectId : nil }
     for (key, connection) in connections {
       // Only narrow when this machine holds a known copy of the active project;
       // machines with no matching copy keep nil or stay quiet without losing Hub state.
@@ -807,8 +810,13 @@ final class MachineFleet: ObservableObject {
     defer { if waking { syncService?.endCloudWake(fleetKey: machineKey) } }
     if hasLink(machineKey) { return true }
     guard choiceBeforeWake == keepLiveChoices else { return false }
+    // A text to its scout wakes it: the chat tries this again until its DAEX
+    // answers (`CloudLaneAutoConnect`), so a failed try is no failed wake.
+    // Decide once before awaiting pairing so the 90 s timer expiring mid-await
+    // cannot flip this attempt into recording a false wake failure.
+    let isTextWakeAttempt = !wake && (syncService?.scoutTextWakeMatches(fleetKey: machineKey) == true)
     // The wake was refused (the screen says why): nothing comes up to wait for.
-    if !waking, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
+    if !waking, !isTextWakeAttempt, syncService?.cloudWakeFailure(fleetKey: machineKey) != nil { return false }
     let name = machine(for: machineKey)?.name ?? "The cloud computer"
     // A computer this phone never paired: pair it through the account once
     // it is up. The pairing can wait for minutes, so a Connect or Disconnect
@@ -819,7 +827,7 @@ final class MachineFleet: ObservableObject {
       switch paired {
       case .started: break
       case .failed(let message), .unreachable(let message):
-        syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message)
+        if !isTextWakeAttempt { syncService?.recordCloudWakeFailure(fleetKey: machineKey, message: message) }
         return false
       case .skipped: return false
       }
@@ -1210,6 +1218,31 @@ final class MachineFleet: ObservableObject {
     }
   }
 
+  /// Mirrors a Lead promote/customize/generate/demote into one project of one
+  /// machine's in-memory roster immediately, so open remote chats and the
+  /// customize sheet read the authoritative config without waiting for the next
+  /// roster delta. When `ifStill` is supplied, only updates a row whose current
+  /// `lead` still matches.
+  @discardableResult
+  func applyLocalSessionLeadUpdate(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    machineKey: String,
+    projectId: String,
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
+  ) -> Bool {
+    guard connections[machineKey]?.applyLocalSessionLeadUpdate(
+      sessionId: sessionId,
+      lead: lead,
+      projectId: projectId,
+      ifStill: expectedLead,
+      ifNonNil: ifNonNil
+    ) == true else { return false }
+    publish()
+    return true
+  }
+
   /// Republish with the order and live set of the last reconcile. Roster
   /// deltas land here; they must not re-read saved profiles or the keychain.
   private func publish() {
@@ -1318,7 +1351,12 @@ final class MachineFleet: ObservableObject {
           && $0.usesSavedProjects == $1.usesSavedProjects
           && (!$0.usesSavedProjects || $0.projects == $1.projects)
       }
+      let answered = Dictionary(machines.filter(\.rosterAnswered).map { ($0.machineKey, $0) }, uniquingKeysWith: { first, _ in first })
       machines = next
+      // A computer's first lists count as new: only now can it be asked.
+      for machine in next where machine.rosterAnswered && answered[machine.machineKey]?.rosterRevision != machine.rosterRevision {
+        syncService?.readUnlistedBorrowers(after: answered[machine.machineKey]?.projects ?? [], now: machine.projects)
+      }
       if rostersChanged {
         scheduleProjectMachinesUpdate()
         syncFleetRosterFocusScope()

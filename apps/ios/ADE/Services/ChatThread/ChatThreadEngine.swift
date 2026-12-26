@@ -451,7 +451,8 @@ actor ChatThreadEngine {
       urgent = true
     }
     if next.artifacts != previous.artifacts
-      || next.summary.usageLimitTurnId != previous.summary.usageLimitTurnId {
+      || next.summary.usageLimitTurnId != previous.summary.usageLimitTurnId
+      || next.summary.isLead != previous.summary.isLead {
       work = .rebuild
     }
     if next.optimisticPendingSteers != previous.optimisticPendingSteers
@@ -628,6 +629,7 @@ actor ChatThreadEngine {
     let events = await store.loadBefore(key.logKey, beforeSequence: oldest, maxEvents: maxEvents)
     guard !events.isEmpty else {
       diskOldestSequence = oldest
+      pendingTimeline = max(pendingTimeline, .presentationOnly)
       return 0
     }
     let before = sequenced.count
@@ -637,10 +639,18 @@ actor ChatThreadEngine {
     return sequenced.count - before
   }
 
-  /// Reserve the next host page. Nil when nothing older exists or a page is
-  /// already in flight.
-  func beginOlderHostRequest() -> ChatThreadOlderRequest? {
-    guard olderState != .loading, hasOlderHistory else { return nil }
+  /// Whether this engine is still holding host frames until a legacy boundary
+  /// page lands.
+  func isAwaitingBoundaryPage() -> Bool {
+    awaitingBoundaryPage
+  }
+
+  /// Reserve the next host page, reporting explicitly why no request could be
+  /// issued when older history is still expected so callers do not guess from
+  /// mutable frame state after an `await`.
+  func beginOlderHostRequest() -> ChatThreadOlderHostRequestStart {
+    guard hasOlderHistory else { return .noOlderHistory }
+    guard olderState != .loading else { return .deferred(.alreadyLoading) }
     let request: ChatThreadOlderRequest?
     if hostSupportsChatLogV2, let oldest = sequenced.first?.sequence ?? diskOldestSequence {
       request = .beforeSequence(oldest)
@@ -649,11 +659,13 @@ actor ChatThreadEngine {
     } else {
       request = nil
     }
-    guard let request else { return nil }
+    guard let request else {
+      return .deferred(hostSnapshotReceived ? .noCursor : .awaitingHostSnapshot)
+    }
     olderState = .loading
     pendingTimeline = max(pendingTimeline, .presentationOnly)
     scheduleFold()
-    return request
+    return .request(request)
   }
 
   // MARK: - Fold
@@ -867,7 +879,8 @@ actor ChatThreadEngine {
         transcript: transcript,
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
-        usageLimitTurnId: overlays.summary.usageLimitTurnId
+        usageLimitTurnId: overlays.summary.usageLimitTurnId,
+        isLead: overlays.summary.isLead
       )
     } else {
       let healed = workFoldSelfHealedFailures(transcript)
@@ -879,7 +892,8 @@ actor ChatThreadEngine {
         transcript: healed.transcript,
         artifacts: overlays.artifacts,
         localEchoMessages: overlays.localEchoMessages,
-        usageLimitTurnId: overlays.summary.usageLimitTurnId
+        usageLimitTurnId: overlays.summary.usageLimitTurnId,
+        isLead: overlays.summary.isLead
       )
     }
   }
@@ -1124,6 +1138,8 @@ actor ChatThreadEngine {
       metadataRevision: metadataRevision,
       catchUpCount: catchUpCount,
       diskLoadFinished: diskLoadFinished,
+      hostSnapshotReceived: hostSnapshotReceived,
+      diskHoldsOlderRows: diskHoldsOlderRows,
       lostPlace: lostPlace
     )
   }

@@ -216,7 +216,9 @@ final class MacDesktopLiveSession: ObservableObject {
   private var sound: MacDesktopSound?
   private var wantsSound = true
   @Published var displayMode: String?
-  @Published var wantsVirtualDisplay = true
+  @Published var wantsVirtualDisplay: Bool
+  /// A Mac offers Virtual Display on a shared screen. Windows shares the monitor as it is.
+  private let defaultVirtualDisplay: Bool
   /// Available space before fitting the video. A new encoder config can
   /// change the picture's shape, never the room we ask the Mac to fill.
   @Published var displayViewport: CGSize = .zero
@@ -228,8 +230,29 @@ final class MacDesktopLiveSession: ObservableObject {
   /// mode switch (e.g. 1280×800 virtual → 1440×900 shared) waits for the new frame.
   private var pictureChangeCount: UInt64 = 0
   private var pictureCountBeforeDisplayChange: UInt64?
-  var requestedFit: CGSize?
-  var fitDeadline: TimeInterval = 0
+  private(set) var requestedFit: CGSize?
+  private(set) var fitDeadline: TimeInterval = 0
+
+  var hasActiveDisplayChangeDeadline: Bool {
+    fitDeadline > ProcessInfo.processInfo.systemUptime
+  }
+
+  /// Starts from the mode the host reports now. The player's saved snapshot, or
+  /// a choice from before a pause, must not undo another viewer's change on Take Control.
+  func joinHostDisplayMode(_ mode: String?) {
+    displayMode = mode
+    if mode == "virtual" {
+      wantsVirtualDisplay = true
+    } else if !defaultVirtualDisplay {
+      wantsVirtualDisplay = false
+    }
+  }
+
+  func syncHostDisplayMode(_ mode: String) {
+    guard displayMode != nil, displayMode != mode, !displayChanges.isChanging, requestedFit == nil else { return }
+    displayMode = mode
+    wantsVirtualDisplay = (mode == "virtual")
+  }
 
   func beginDisplayChange(virtualFit: CGSize?) {
     requestedFit = virtualFit
@@ -239,6 +262,7 @@ final class MacDesktopLiveSession: ObservableObject {
 
   func clearPendingDisplayChange() {
     requestedFit = nil
+    fitDeadline = 0
     pictureCountBeforeDisplayChange = nil
   }
 
@@ -246,15 +270,15 @@ final class MacDesktopLiveSession: ObservableObject {
   /// Keep input suspended until status confirms the host's actual point bounds.
   func confirmDisplayChange(_ reply: MacDesktopStreamSubscribeResult) {
     displayMode = reply.displayMode
-    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
     if let width = reply.width, let height = reply.height, width > 0, height > 0 {
       requestedFit = CGSize(width: width, height: height)
-      if pictureCountBeforeDisplayChange == nil {
-        pictureCountBeforeDisplayChange = pictureChangeCount
-      }
     } else if reply.displayMode != "virtual" {
       clearPendingDisplayChange()
+      return
     }
+    fitDeadline = ProcessInfo.processInfo.systemUptime + 6
+    pictureCountBeforeDisplayChange = reply.displayUnchanged == true
+      ? nil : (pictureCountBeforeDisplayChange ?? pictureChangeCount)
   }
 
   func hasPictureForDisplay(_ size: CGSize) -> Bool {
@@ -353,13 +377,15 @@ final class MacDesktopLiveSession: ObservableObject {
   private static let firstFrameTimeout: TimeInterval = 10
   private var subscriptionRequested = false
 
-  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil) {
+  init(laneId: String, subscriptionId: String, viewerLabel: String?, hostName: String, botScreen: BotScreen? = nil, machineDesktop: MachineDesktopTarget? = nil, defaultVirtualDisplay: Bool = true) {
     self.laneId = laneId
     self.subscriptionId = subscriptionId
     self.viewerLabel = viewerLabel
     self.hostName = hostName
     self.botScreen = botScreen
     self.machineDesktop = machineDesktop
+    self.defaultVirtualDisplay = defaultVirtualDisplay
+    wantsVirtualDisplay = defaultVirtualDisplay
     // The next keyframe is at most two seconds away: until then the last clean
     // picture is better than none.
     feeder.keepsPictureWhileRecovering = true
@@ -472,7 +498,7 @@ final class MacDesktopLiveSession: ObservableObject {
       }
       orderedInput = reply.orderedInput == true
       liveDrag = orderedInput && reply.liveDrag == true
-      displayMode = reply.displayMode
+      joinHostDisplayMode(reply.displayMode)
       displaySubscription = machineDesktop == nil ? nil : requestedId
       cursorSubscription = reply.canSetCursor == true ? requestedId : nil
       if machineDesktop != nil && reply.systemAudioAvailable == true { soundState = .muted }

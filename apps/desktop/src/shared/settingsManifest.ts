@@ -1965,8 +1965,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["issue", "ticket", "oauth", "sync", "workflow", "sign in", "connect"],
     tab: "integrations",
     anchor: "linear-connection",
-    scope: "machine",
-    web: "hidden",
+    scope: "account-repo",
+    web: "account",
     group: "Linear",
   },
   {
@@ -1975,8 +1975,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["issue", "ticket", "atlassian", "api token", "jira cloud", "sign in", "connect"],
     tab: "integrations",
     anchor: "jira-connection",
-    scope: "machine",
-    web: "hidden",
+    scope: "account-repo",
+    web: "account",
     group: "Jira",
   },
   {
@@ -1985,7 +1985,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     keywords: ["apple", "app store", "asc", "testflight", "ios", "release", "signing", "p8", "api key", "issuer id", "key id", "expo"],
     tab: "integrations",
     anchor: "appstore-connection",
-    scope: "machine",
+    scope: "account",
     web: "account",
     group: "App Store Connect",
   },
@@ -2090,7 +2090,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "jira-projects",
     scope: "account-repo",
-    web: "hidden",
+    web: "machine",
     group: "Jira",
   },
   {
@@ -2100,7 +2100,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "jira-top-bar",
     scope: "machine",
-    web: "hidden",
+    web: "browser",
     group: "Jira",
   },
   {
@@ -2110,7 +2110,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "linear-top-bar",
     scope: "machine",
-    web: "hidden",
+    web: "browser",
     group: "Linear",
   },
   {

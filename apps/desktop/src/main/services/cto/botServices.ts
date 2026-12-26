@@ -155,6 +155,8 @@ export type CreateBotServicesArgs = {
   deviceName?: () => string | null;
   machineKey?: () => string | null;
   cloudInstanceId?: () => string | null;
+  /** True while DAEX Cloud moves this computer to a new one: the scout's routines wait. */
+  movingOut?: () => boolean;
   /** The chat service's hooks for this scout's chat; without them, no account copy. */
   chat?: BotCopyChatHooks | null;
   /**
@@ -224,6 +226,7 @@ export function createBotServices(args: CreateBotServicesArgs): BotServiceSet {
       deviceName: args.deviceName ?? (() => null),
       ...(args.machineKey ? { machineKey: args.machineKey } : {}),
       ...(args.cloudInstanceId ? { cloudInstanceId: args.cloudInstanceId } : {}),
+      ...(args.movingOut ? { movingOut: args.movingOut } : {}),
       ctoState: state,
       ctoMemory: memory,
       ...args.chat,

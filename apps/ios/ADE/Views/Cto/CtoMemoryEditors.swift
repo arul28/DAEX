@@ -108,6 +108,8 @@ struct CtoTextFileEditor: View {
         TextEditor(text: $draft)
           .font(font)
           .scrollContentBackground(.hidden)
+          // The page around it hides its own indicator; long text keeps one.
+          .scrollIndicators(.automatic)
           .padding(8)
           .frame(minHeight: minHeight)
           .disabled(!canEdit || state == .reloading)

@@ -14,7 +14,7 @@ import {
   sessionElapsedAnchor,
   type SessionStatusPresentation,
 } from "../../../../shared/sessionStatusPresentation";
-import { parentsWithBusySubagents } from "../../../../shared/sessionSpawnNesting";
+import { parentsWithAnyBusySubagents } from "../../../../shared/sessionSpawnNesting";
 import { chatRuntimeStatusFields } from "../../../../shared/chatSessionRuntimeProjection";
 import { isSessionSnoozed, sessionWokeMarker, snoozeWakeLabel } from "../../../lib/sessionSnooze";
 import {
@@ -175,8 +175,8 @@ export function buildLaneChatRows(args: {
   const nowMs = args.nowMs ?? Date.now();
   const rows: LaneChatRow[] = [];
   const seen = new Set<string>();
-  // Same rule as the Work tab, so a chat waiting on its subagent reads Waiting here too.
-  const busyParents = parentsWithBusySubagents(
+  // Evaluate this lane's rows via `parentsWithAnyBusySubagents` so a chat waiting on a same-lane subagent (including a promoted Lead) reads Waiting here too.
+  const busyParents = parentsWithAnyBusySubagents(
     args.terminals.filter((row) => row.laneId === args.laneId && !row.archivedAt),
     nowMs,
   );

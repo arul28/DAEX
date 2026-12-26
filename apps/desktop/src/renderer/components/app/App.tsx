@@ -14,7 +14,8 @@ import {
   UNSAFE_LocationContext as RouterLocationContext,
   UNSAFE_RouteContext as RouterRouteContext,
   useLocation,
-  useNavigate
+  useNavigate,
+  useNavigationType
 } from "react-router-dom";
 import { openLaneShareByGrantId } from "../laneShare/guest/laneShareOpen";
 import { shallow } from "zustand/shallow";
@@ -35,6 +36,7 @@ import { openConnectionsPanel } from "../../lib/connectionsPanel";
 import type {
   InboundDeeplinkDispatchOptions,
   InboundDeeplinkTarget,
+  InboundLinkMiss,
 } from "./InboundDeeplinkModal";
 import { DialogHost } from "../ui/dialog/confirm";
 import { SponsoredWhyModalHost } from "../chat/sponsored/SponsoredWhyModal";
@@ -109,7 +111,7 @@ const PendingLaunchGate = React.lazy(() =>
 );
 import { UpdateRequiredGate } from "./UpdateRequiredGate";
 import { subscribeWhatsNewRequests, whatsNewRequested } from "../announcements/whatsNewEvents";
-import { serializeProjectRoute, useProjectRouteOwnership } from "./useProjectRouteOwnership";
+import { isTabSwitchRestore, serializeProjectRoute, useProjectRouteOwnership } from "./useProjectRouteOwnership";
 import { linearIssueRef } from "../../../shared/issueRefs";
 import { openIssueRef } from "../../lib/issueNavigation";
 import { openLaneInLanesTabPath, openLaneOnMachinePath } from "../../lib/laneNavigation";
@@ -287,8 +289,8 @@ import {
   useAppStore,
   type AppStoreApi,
 } from "../../state/appStore";
-import { adeCloudProjectForTabId } from "../../state/adeCloudTabs";
-import { adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor } from "../../../shared/adeCloud/binding";
+import { adeCloudProjectForTabId, adeCloudProjectOf } from "../../state/adeCloudTabs";
+import { adeCloudAccountProjectId, adeCloudBinding, isAdeCloudBinding, openAdeCloudTabFor, type AdeCloudBindingProject } from "../../../shared/adeCloud/binding";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { getDirtyFileTextForWindow } from "../../lib/dirtyWorkspaceBuffers";
 import { markFoundHere } from "../../onboarding/foundFeatures";
@@ -303,6 +305,7 @@ import {
   ADE_OPEN_BUILT_IN_BROWSER_EVENT,
   ADE_OPEN_DEEPLINK_EVENT,
   openExternalUrl,
+  setLinkOpenModePin,
   setWindowRuntimeBinding,
   type NavigateTargetDetail,
   type OpenBuiltInBrowserDetail,
@@ -328,16 +331,18 @@ import { dismissToast, READABLE_TOAST_DURATION_MS, showToast } from "./toast/toa
 import { cloudKeptLaneSettingsPath, isCloudLaneKeptWithoutComputer } from "../cloudLane/cloudLaneActions";
 import { buildPrsRouteSearch } from "../prs/prsRouteState";
 import { CloudViewsShownContext, accountMachineKeyForTargetId, requestCloudSavedChatsRead, useCrossMachineLaneSync } from "../../state/crossMachineLanes";
-import { useTabCopyPin } from "../../state/repositoryScope";
+import { useTabCopyPin, useThisComputerCopyPin } from "../../state/repositoryScope";
 import { useTabLaneListFollowsLifecycle } from "../../hooks/useLaneListInvalidation";
 import { runFirstLoadWithRetry } from "../../lib/firstLoadRetry";
 import { useHomeAppEffects } from "../home/useHomeAppEffects";
 import { StartupProgress } from "./StartupProgress";
 import { BootSplashReveal, skipBootSplash, useBootSplashHold } from "./BootSplashReveal";
+import { accountProjectForRepo, savedChatOnItsRepository } from "../../lib/accountProjectForRepo";
 import { connectOnlineUnconnectedMachinesForTarget, findOnOtherMachines, lookupSavedCopyForSession, readOtherMachines, waitForSavedCopyListing, type OtherMachines } from "../../lib/otherMachineNavigation";
 import { scoutsByChatId } from "../../state/botsStore";
 import { scoutRoute } from "../bots/useMainScout";
-import { currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion } from "../../state/cloudSavedChatsSync";
+import { beginSavedChatRead, currentSavedChatsAccountGeneration, hydrateSavedChatRowInUnion, routedSavedChatMachineKey } from "../../state/cloudSavedChatsSync";
+import { accountReadStamp, isAccountReadCurrent, type AccountReadStamp } from "../../state/accountScopedStorage";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
 import { savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
@@ -700,6 +705,8 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
         const root = workSurfaceRef.current?.querySelector("[data-work-draft-surface]") ?? null;
         void import("../work/startModeCarry").then((m) => {
           if (root?.isConnected && !isInParkedSurface(root)) m.rehearseStartModeSwitch(root);
+        }).catch(() => {
+          // Optional GPU warmup; ignore chunk-load or runtime failures.
         });
       }
     }, ctoWarm ? 1_000 : 1_500);
@@ -828,7 +835,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
             data-ade-work-route=""
             {...parkedSurfaceProps(!isWorkRoute)}
           >
-            <PageErrorBoundary>
+            <PageErrorBoundary active={workShown}>
               <React.Suspense fallback={<div className="h-full w-full bg-bg" role="status" aria-label="Loading Work" />}>
                 <ProjectSidebarHold held={heldWork} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={workShown}>
@@ -836,7 +843,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                       active={workShown}
                       scoutOpen={workShown && isCtoRoute}
                       scout={ctoRendered ? (
-                        <PageErrorBoundary>
+                        <PageErrorBoundary active={workShown && isCtoRoute}>
                           <React.Suspense fallback={isCtoRoute ? LazyFallback : null}>
                             <ProjectPageScope shown={workShown && isCtoRoute}>
                               <CtoPage active={workShown && isCtoRoute} warm={active && ctoWarm && onNewChatPage} />
@@ -865,7 +872,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
             className="ade-project-page h-full min-h-0 w-full"
             {...parkedSurfaceProps(!isLanesRoute)}
           >
-            <PageErrorBoundary>
+            <PageErrorBoundary active={lanesShown}>
               <React.Suspense fallback={LazyFallback}>
                 <ProjectSidebarHold held={heldLanes} onShowPage={showHeldPage}>
                   <CloudViewsShownContext.Provider value={lanesShown}>
@@ -905,22 +912,22 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                     <Route path="/" element={<Navigate to="/work" replace />} />
                     <Route path="/onboarding" element={<Navigate to="/work" replace />} />
                     <Route path="/files" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><FilesTab active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/prs" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><PRsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/automations/*" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><AutomationsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
                     <Route path="/settings" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={pageActive}>
                         <React.Suspense fallback={LazyFallback}><SettingsPage active={pageActive} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
@@ -935,7 +942,7 @@ function ProjectRouteContent({ active, keepPage, route }: { active: boolean; kee
                 <ProjectPageScope shown={active && overlayOpen}>
                   <Routes location={route}>
                     <Route path="/history" element={
-                      <PageErrorBoundary>
+                      <PageErrorBoundary active={active && overlayOpen}>
                         <React.Suspense fallback={LazyFallback}><HistoryPage active={active && overlayOpen} /></React.Suspense>
                       </PageErrorBoundary>
                     } />
@@ -1149,6 +1156,24 @@ const ProjectSurface = React.memo(function ProjectSurface({
     </AppStoreProvider>
   );
 });
+
+/**
+ * Keeps link routing on this computer's copy of the open project, which holds
+ * the "Open links in" setting. A leaf, so a change to the copies list does not
+ * render the project host again.
+ */
+function LinkOpenModeFollowsCopy(): null {
+  // A tab on this computer is that copy; only one elsewhere looks for it.
+  const tabIsElsewhere = useAppStore((s) => s.projectBinding?.kind === "remote");
+  const pin = useThisComputerCopyPin(tabIsElsewhere);
+  const pinKey = pin?.key ?? null;
+  const pinRef = React.useRef(pin);
+  pinRef.current = pin;
+  React.useEffect(() => {
+    setLinkOpenModePin(pinRef.current);
+  }, [pinKey]);
+  return null;
+}
 
 function ProjectTabHost() {
   const location = useLocation();
@@ -1673,6 +1698,7 @@ function ProjectTabHost() {
 function ShellLayout() {
   return (
     <AppShell>
+      <LinkOpenModeFollowsCopy />
       <ProjectTabHost />
     </AppShell>
   );
@@ -1696,6 +1722,10 @@ const LOCAL_SESSION_LOOKUP_MS = 4_000;
 
 const SearchProofDialog = React.lazy(() => import("./SearchProofDialog").then((module) => ({ default: module.SearchProofDialog })));
 
+function branchLinkTarget(link: AppNavigationTarget & { kind: "branch" }): InboundDeeplinkTarget {
+  return { kind: "branch", repoOwner: link.repoOwner, repoName: link.repoName, branch: link.branch, prNumber: link.prNumber ?? null };
+}
+
 function AppNavigationBridge() {
   const [proof, setProof] = React.useState<{ id: string; pin: OpenProjectBinding } | null>(null);
   const navigate = useNavigate();
@@ -1708,7 +1738,13 @@ function AppNavigationBridge() {
   const project = useAppStore((s) => s.project);
   const lanes = useAppStore((s) => s.lanes);
   const refreshLanes = useAppStore((s) => s.refreshLanes);
-  const [inboundTarget, setInboundTarget] = React.useState<InboundDeeplinkTarget | null>(null);
+  // Each link is a new card, so an action of the card before can't change or close it.
+  const [inbound, setInbound] = React.useState<{ id: number; target: InboundDeeplinkTarget } | null>(null);
+  const inboundIdRef = React.useRef(0);
+  const setInboundTarget = React.useCallback((target: InboundDeeplinkTarget) => {
+    inboundIdRef.current += 1;
+    setInbound({ id: inboundIdRef.current, target });
+  }, []);
   // Refs keep async dispatch paths reading FRESH state: the switch-project
   // modal re-dispatches after `switchToPath`, and a callback captured before
   // the switch would otherwise close over the previous project's lanes/root.
@@ -1750,8 +1786,20 @@ function AppNavigationBridge() {
     }
   }, []);
 
+  // Opens a repository's DAEX Cloud tab for a link. The tab switch is the
+  // link's own, so it does not end the link (`navigationSeqRef`).
+  const openAdeCloudTabForLink = React.useCallback(async (tab: AdeCloudBindingProject): Promise<boolean> => {
+    const key = adeCloudBinding(tab).key;
+    // Marked before the open: a tab that is still mounted switches at once.
+    expectedProgrammaticBindingKeyRef.current = key;
+    const opened = await useAppStore.getState().openAdeCloudProject(tab).then(() => true, () => false);
+    if (expectedProgrammaticBindingKeyRef.current === key) expectedProgrammaticBindingKeyRef.current = null;
+    if (opened) lastProjectBindingKeyRef.current = useAppStore.getState().projectBinding?.key ?? null;
+    return opened;
+  }, []);
+
   const resolvePortableFallback = React.useCallback(async (
-    entity: "chat" | "lane" | "commit",
+    entity: "chat" | "lane" | "commit" | "branch",
     original: AppNavigationTarget,
     options: InboundDeeplinkDispatchOptions,
     isCancelled?: () => boolean,
@@ -1764,19 +1812,25 @@ function AppNavigationBridge() {
       || original.kind === "commit"
       || original.kind === "artifact"
       ? original.envelope ?? null
-      : null;
+      : original.kind === "branch"
+        ? { repoOwner: original.repoOwner, repoName: original.repoName, branch: original.branch, prNumber: original.prNumber ?? undefined }
+        : null;
     if (!envelope?.repoOwner || !envelope.repoName) {
       if (isCancelled?.()) return true;
       setInboundTarget({ kind: "foreign", entity, envelope, original });
       return true;
     }
     const targetRepo: GithubRepoSlug = { owner: envelope.repoOwner, repo: envelope.repoName };
+    const missing = (because: InboundLinkMiss) => {
+      // The branch's own repository is open: its lane is made there.
+      setInboundTarget(original.kind === "branch" && because === "not_in_project"
+        ? branchLinkTarget(original)
+        : { kind: "foreign", entity, envelope, original, because });
+      return true;
+    };
     const activeRepo = await resolveActiveProjectRepo();
     if (isCancelled?.()) return true;
-    if (githubRepoSlugsEqual(activeRepo, targetRepo)) {
-      setInboundTarget({ kind: "foreign", entity, envelope, original });
-      return true;
-    }
+    if (options.repositoryOpened || githubRepoSlugsEqual(activeRepo, targetRepo)) return missing("not_in_project");
 
     const projectApi = window.ade?.project as typeof window.ade.project & {
       findForRepo?: (args: { repoOwner: string; repoName: string }) => Promise<ProjectFindForRepoResult>;
@@ -1786,31 +1840,60 @@ function AppNavigationBridge() {
       repoName: envelope.repoName,
     }).catch(() => null);
     if (isCancelled?.()) return true;
-    // The active project is another repository (checked above), so a copy on
-    // another machine is always a switch, even at the same path string.
-    if (match?.rootPath && (match.remote || match.rootPath !== projectRootRef.current)) {
+    if (match?.rootPath) {
+      // The open folder is the repository, under its name from before a rename.
+      if (!match.remote && match.rootPath === projectRootRef.current) return missing("not_in_project");
       setInboundTarget({ kind: "switch-project", entity, project: match, original });
       return true;
     }
-    setInboundTarget({ kind: "foreign", entity, envelope, original });
-    return true;
-  }, [resolveActiveProjectRepo]);
+    // No computer this window can reach has a copy. The account can still have
+    // the project: it opens on DAEX Cloud, as a link with an account project id
+    // does, and the link goes on there with what the account keeps of it.
+    const listed = await accountProjectForRepo(targetRepo);
+    if (isCancelled?.()) return true;
+    if (listed.state !== "found") return missing(listed.state);
+    const { project: accountProject } = listed;
+    const front = useAppStore.getState().projectBinding;
+    if (front && (
+      (isAdeCloudBinding(front) && adeCloudAccountProjectId(front.projectId) === accountProject.id)
+      || sameRepositoryNow(normalizeGitRemoteIdentity(originUrlForBinding(front)), accountProject.repoKey)
+    )) return missing("not_in_project");
+    const navigationSeq = navigationSeqRef.current;
+    const tab = openAdeCloudTabFor(useAppStore.getState().openRemoteProjectTabs, adeCloudProjectOf(accountProject));
+    const opened = await openAdeCloudTabForLink(tab);
+    // An open that failed says so itself.
+    if (!opened || navigationSeqRef.current !== navigationSeq) return true;
+    return await dispatchTargetRef.current(original, { ...options, repositoryOpened: true });
+  }, [openAdeCloudTabForLink, resolveActiveProjectRepo]);
 
   // The newest navigation this window dispatched (including ordinary route
   // changes AND same-URL project tab switches). A request still waiting when a
   // newer navigation occurs ends, instead of opening over what was asked for after it.
   const navigationSeqRef = React.useRef(0);
+  const activeDispatchAbortRef = React.useRef<AbortController | null>(null);
+  const bumpNavigationSeq = React.useCallback(() => {
+    navigationSeqRef.current += 1;
+    activeDispatchAbortRef.current?.abort();
+    activeDispatchAbortRef.current = null;
+  }, []);
+  React.useEffect(() => () => {
+    activeDispatchAbortRef.current?.abort();
+    activeDispatchAbortRef.current = null;
+  }, []);
   const lastLocationKeyRef = React.useRef(`${location.pathname}${location.search}`);
+  const tabSwitchRestore = isTabSwitchRestore(location, useNavigationType());
   React.useEffect(() => {
     const nextLocationKey = `${location.pathname}${location.search}`;
     if (nextLocationKey !== lastLocationKeyRef.current) {
       // A window that just opened for a link redirects from its start route on
       // its own: that is not the person moving on, so the link keeps opening.
+      // Nor is a tab switch that brings back the tab's route: the effect below
+      // knows who asked for the switch.
       const fromStartRoute = SHELL_START_PATHS.has(lastLocationKeyRef.current.split("?", 1)[0] ?? "");
       lastLocationKeyRef.current = nextLocationKey;
-      if (!fromStartRoute) navigationSeqRef.current += 1;
+      if (!fromStartRoute && !tabSwitchRestore) bumpNavigationSeq();
     }
-  }, [location.pathname, location.search]);
+  }, [bumpNavigationSeq, location.pathname, location.search, tabSwitchRestore]);
   const lastProjectBindingKeyRef = React.useRef<string | null>(projectBinding?.key ?? null);
   const expectedProgrammaticBindingKeyRef = React.useRef<string | null>(null);
   /** A link main sent before this window had a project: its first binding is the link's, not a switch. */
@@ -1834,16 +1917,21 @@ function AppNavigationBridge() {
         expectedProgrammaticBindingKeyRef.current = null;
       } else {
         expectedProgrammaticBindingKeyRef.current = null;
-        navigationSeqRef.current += 1;
+        bumpNavigationSeq();
       }
     }
-  }, [projectBinding?.key]);
+  }, [bumpNavigationSeq, projectBinding?.key]);
 
   const dispatchTarget = React.useCallback(async (
     target: AppNavigationTarget,
     options: InboundDeeplinkDispatchOptions = {},
   ): Promise<boolean> => {
+    activeDispatchAbortRef.current?.abort();
+    const dispatchAbort = new AbortController();
+    activeDispatchAbortRef.current = dispatchAbort;
     const navigationSeq = (navigationSeqRef.current += 1);
+    const dispatchAccount = accountReadStamp();
+    const dispatchSavedChatsGen = currentSavedChatsAccountGeneration();
     const dispatchProjectKey = useAppStore.getState().projectBinding?.key ?? null;
     const superseded = () => navigationSeqRef.current !== navigationSeq;
     const cancelledForProject = () =>
@@ -1962,61 +2050,120 @@ function AppNavigationBridge() {
         event?: string | number | null;
         offset?: string | number | null;
         ownerMachineKey?: string | null;
+        repoOrigin?: string | null;
         savedRow?: CloudSavedChatRow | null;
+        startDeleteTick?: number;
+        requestedAccount?: AccountReadStamp;
+        accountGeneration?: number;
+        signal?: AbortSignal;
       } = {},
     ): Promise<boolean> => {
       const initialProjectKey = useAppStore.getState().projectBinding?.key ?? null;
-      const accountGeneration = currentSavedChatsAccountGeneration();
-      const isAbandoned = openOptions.isAbandoned ?? (() =>
+      const requestedAccount = openOptions.requestedAccount ?? dispatchAccount;
+      const accountGeneration = openOptions.accountGeneration ?? dispatchSavedChatsGen;
+      const parentSignal = openOptions.signal ?? dispatchAbort.signal;
+      const callerAbandoned = openOptions.isAbandoned ?? (() =>
         superseded()
-        || currentSavedChatsAccountGeneration() !== accountGeneration
         || (initialProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== initialProjectKey));
-      // A scout's saved chat is no Work row: its own page shows it.
-      const scoutId = (await scoutsByChatId()).get(sessionId);
-      if (isAbandoned()) return true;
-      if (scoutId) {
-        dismissToast(`saved-chat-open-failed:${sessionId}`);
-        // Its page holds the call until the scout's home answers.
-        const freshCall = wantsCall && callStillFresh();
-        if (wantsCall && !freshCall) showCallNotStarted("slow");
-        navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
-        return true;
-      }
-      if (openOptions.savedRow) {
-        hydrateSavedChatRowInUnion(openOptions.savedRow, { accountGeneration });
-      } else {
-        // Trigger a paginated single-session lookup in parallel with sidebar sync
-        // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
-        void lookupSavedCopyForSession({
-          sessionId,
-          accountMachineKey: openOptions.ownerMachineKey ?? ownerMachineKey,
-        }).then((found) => {
-          if (found?.row && !isAbandoned()) {
-            hydrateSavedChatRowInUnion(found.row, { accountGeneration });
+      const isAbandoned = () =>
+        callerAbandoned()
+        || !isAccountReadCurrent(requestedAccount)
+        || currentSavedChatsAccountGeneration() !== accountGeneration;
+      const savedRead = beginSavedChatRead();
+      const effectiveDeleteTick = openOptions.startDeleteTick !== undefined
+        ? Math.min(openOptions.startDeleteTick, savedRead.tick)
+        : savedRead.tick;
+      const lookupAbort = new AbortController();
+      const onParentAbort = () => lookupAbort.abort();
+      if (parentSignal.aborted) lookupAbort.abort();
+      else parentSignal.addEventListener("abort", onParentAbort, { once: true });
+      try {
+        // A scout's saved chat is no Work row: its own page shows it.
+        const scoutId = (await scoutsByChatId()).get(sessionId);
+        if (isAbandoned()) return true;
+        if (scoutId) {
+          dismissToast(`saved-chat-open-failed:${sessionId}`);
+          // Its page holds the call until the scout's home answers.
+          const freshCall = wantsCall && callStillFresh();
+          if (wantsCall && !freshCall) showCallNotStarted("slow");
+          navigate(`${scoutRoute(scoutId)}${freshCall ? "?call=1" : ""}`);
+          return true;
+        }
+        let waitOwnerMachineKey = openOptions.ownerMachineKey ?? ownerMachineKey;
+        const lookupRepoOrigin = openOptions.repoOrigin
+          ?? (useAppStore.getState().projectBinding?.gitOriginUrl ?? null);
+        // If hydration resolves straight to an already-live session on the
+        // active remote tab (which lives outside `crossMachineLanesByMachineId`),
+        // skip/end `waitForSavedCopyListing` immediately and navigate to Work.
+        let foundLiveSession = false;
+        const waitAbort = new AbortController();
+        const onLookupAbort = () => waitAbort.abort();
+        if (lookupAbort.signal.aborted) waitAbort.abort();
+        else lookupAbort.signal.addEventListener("abort", onLookupAbort, { once: true });
+        try {
+          if (openOptions.savedRow) {
+            waitOwnerMachineKey = routedSavedChatMachineKey(openOptions.savedRow) ?? waitOwnerMachineKey;
+            const hydrated = hydrateSavedChatRowInUnion(openOptions.savedRow, {
+              accountGeneration,
+              startDeleteTick: effectiveDeleteTick,
+            });
+            if (hydrated && !hydrated.cloudSavedCopy) {
+              foundLiveSession = true;
+            }
+          } else {
+            // Trigger a paginated single-session lookup in parallel with sidebar sync
+            // so chats beyond page 10 or belonging to an already-connected machine hydrate immediately.
+            void lookupSavedCopyForSession({
+              sessionId,
+              accountMachineKey: waitOwnerMachineKey,
+              repoOrigin: lookupRepoOrigin,
+              signal: lookupAbort.signal,
+            }).then((found) => {
+              if (found?.row && !lookupAbort.signal.aborted && !isAbandoned()) {
+                waitOwnerMachineKey = routedSavedChatMachineKey(found.row) ?? waitOwnerMachineKey;
+                const hydrated = hydrateSavedChatRowInUnion(found.row, {
+                  accountGeneration,
+                  startDeleteTick: effectiveDeleteTick,
+                });
+                if (hydrated && !hydrated.cloudSavedCopy) {
+                  foundLiveSession = true;
+                  waitAbort.abort();
+                }
+              }
+            }).catch(() => undefined);
           }
-        }).catch(() => undefined);
+          const listed = foundLiveSession || await waitForSavedCopyListing(
+            sessionId,
+            requestCloudSavedChatsRead,
+            onOtherMachineWait,
+            () => waitOwnerMachineKey,
+            isAbandoned,
+            waitAbort.signal,
+          ) || foundLiveSession;
+          if (isAbandoned()) return true;
+          if (!listed) {
+            if (openOptions.toastOnFailure === false) return false;
+            showSavedCopyFailure(sessionId);
+            return true;
+          }
+          dismissToast(`saved-chat-open-failed:${sessionId}`);
+          const params = new URLSearchParams({ sessionId });
+          if (laneId) params.set("laneId", laneId);
+          if (openOptions.event != null) params.set("event", String(openOptions.event));
+          if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
+          navigate(`/work?${params.toString()}`);
+          // A saved copy has no computer to run a call on, and opening it wakes none.
+          if (wantsCall && !foundLiveSession) showCallNotStarted("computer_away");
+          return true;
+        } finally {
+          lookupAbort.signal.removeEventListener("abort", onLookupAbort);
+          waitAbort.abort();
+        }
+      } finally {
+        parentSignal.removeEventListener("abort", onParentAbort);
+        lookupAbort.abort();
+        savedRead.end();
       }
-      const listed = await waitForSavedCopyListing(
-        sessionId,
-        requestCloudSavedChatsRead,
-        onOtherMachineWait,
-        openOptions.ownerMachineKey ?? ownerMachineKey,
-      );
-      if (isAbandoned()) return true;
-      if (!listed) {
-        if (openOptions.toastOnFailure === false) return false;
-        showSavedCopyFailure(sessionId);
-        return true;
-      }
-      dismissToast(`saved-chat-open-failed:${sessionId}`);
-      const params = new URLSearchParams({ sessionId });
-      if (laneId) params.set("laneId", laneId);
-      if (openOptions.event != null) params.set("event", String(openOptions.event));
-      if (openOptions.offset != null) params.set("offset", String(openOptions.offset));
-      navigate(`/work?${params.toString()}`);
-      // A saved copy has no computer to run a call on, and opening it wakes none.
-      if (wantsCall) showCallNotStarted("computer_away");
-      return true;
     };
 
     const currentSessionPin = (): OpenProjectBinding | null => {
@@ -2085,7 +2232,11 @@ function AppNavigationBridge() {
         const leftRequestProject = () =>
           requestProjectKey != null
           && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey;
-        const abandoned = () => superseded() || leftRequestProject();
+        const abandoned = () =>
+          superseded()
+          || leftRequestProject()
+          || !isAccountReadCurrent(dispatchAccount)
+          || currentSavedChatsAccountGeneration() !== dispatchSavedChatsGen;
         // Work lists the chats of every connected machine, so a chat that one
         // of them holds opens there like a local one — constrained to the
         // explicit owner machine whenever ownership is declared on the link.
@@ -2146,6 +2297,7 @@ function AppNavigationBridge() {
             : null;
           void (async () => {
             const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo().catch(() => null);
+            if (!isAccountReadCurrent(dispatchAccount)) return;
             const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
             await connectOnlineUnconnectedMachinesForTarget({
               sessionId,
@@ -2162,52 +2314,75 @@ function AppNavigationBridge() {
           const activeRepo = envelopeRepo ? null : await resolveActiveProjectRepo();
           if (abandoned()) return true;
           const activeOrigin = envelopeRepo ?? (activeRepo ? `github.com/${activeRepo.owner}/${activeRepo.repo}` : null);
-          const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
-            sessionId,
-            laneId: target.laneId ?? null,
-            accountMachineKey: ownerMachineKey,
-            repoOrigin: activeOrigin,
-          });
-          if (abandoned()) return true;
-          if (autoConnect.kind === "saved-copy") {
-            return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId, {
-              isAbandoned: abandoned,
-              event: target.event,
-              offset: target.offset,
-              ownerMachineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey,
-              savedRow: autoConnect.savedRow ?? null,
+          const preLookupRead = beginSavedChatRead();
+          try {
+            const autoConnect = await connectOnlineUnconnectedMachinesForTarget({
+              sessionId,
+              laneId: target.laneId ?? null,
+              accountMachineKey: ownerMachineKey,
+              repoOrigin: activeOrigin,
+              signal: dispatchAbort.signal,
             });
-          }
-          if (autoConnect.kind === "connected") {
-            const allowedMachines = autoConnect.targetIds.length > 0
-              ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
-              : autoConnect.machineKeys;
-            const hit = await onOtherMachines(
-              (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
-              allowedMachines,
-            );
             if (abandoned()) return true;
-            if (hit === true) {
-              found = true;
-            } else {
-              // The machine connected, but no longer lists the session live (e.g. archived/deleted);
-              // check its saved copy before falling through to the "cannot find" modal.
-              const saved = await lookupSavedCopyForSession({
-                sessionId,
-                accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
-                repoOrigin: activeOrigin,
-              });
+            if (autoConnect.kind === "saved-copy") {
+              const onItsTab = await savedChatOnItsRepository(target, { ...autoConnect, machineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey }, resolveActiveProjectRepo);
               if (abandoned()) return true;
-              if (saved) {
-                return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
-                  isAbandoned: abandoned,
-                  event: target.event,
-                  offset: target.offset,
-                  ownerMachineKey: saved.machineKey ?? ownerMachineKey,
-                  savedRow: saved.row,
+              if (onItsTab) return await dispatchTargetRef.current(onItsTab, options);
+              return await openFromSavedCopy(autoConnect.sessionId, autoConnect.laneId, {
+                isAbandoned: abandoned,
+                event: target.event,
+                offset: target.offset,
+                ownerMachineKey: autoConnect.savedRow?.machineKey ?? ownerMachineKey,
+                repoOrigin: activeOrigin,
+                savedRow: autoConnect.savedRow ?? null,
+                startDeleteTick: preLookupRead.tick,
+                requestedAccount: dispatchAccount,
+                accountGeneration: dispatchSavedChatsGen,
+                signal: dispatchAbort.signal,
+              });
+            }
+            if (autoConnect.kind === "connected") {
+              const allowedMachines = autoConnect.targetIds.length > 0
+                ? [...autoConnect.targetIds, ...autoConnect.machineKeys]
+                : autoConnect.machineKeys;
+              const hit = await onOtherMachines(
+                (other) => (other.hasSession(sessionId, allowedMachines) ? true : null),
+                allowedMachines,
+              );
+              if (abandoned()) return true;
+              if (hit === true) {
+                found = true;
+              } else {
+                // The machine connected, but no longer lists the session live (e.g. archived/deleted);
+                // check its saved copy before falling through to the "cannot find" modal.
+                const saved = await lookupSavedCopyForSession({
+                  sessionId,
+                  accountMachineKey: ownerMachineKey ?? autoConnect.machineKeys[0] ?? null,
+                  repoOrigin: activeOrigin,
+                  signal: dispatchAbort.signal,
                 });
+                if (abandoned()) return true;
+                if (saved) {
+                  const onItsTab = await savedChatOnItsRepository(target, { ...saved, machineKey: saved.machineKey ?? ownerMachineKey }, resolveActiveProjectRepo);
+                  if (abandoned()) return true;
+                  if (onItsTab) return await dispatchTargetRef.current(onItsTab, options);
+                  return await openFromSavedCopy(saved.sessionId, saved.laneId ?? target.laneId, {
+                    isAbandoned: abandoned,
+                    event: target.event,
+                    offset: target.offset,
+                    ownerMachineKey: saved.machineKey ?? ownerMachineKey,
+                    repoOrigin: activeOrigin,
+                    savedRow: saved.row,
+                    startDeleteTick: preLookupRead.tick,
+                    requestedAccount: dispatchAccount,
+                    accountGeneration: dispatchSavedChatsGen,
+                    signal: dispatchAbort.signal,
+                  });
+                }
               }
             }
+          } finally {
+            preLookupRead.end();
           }
         }
         if (!found) {
@@ -2469,23 +2644,16 @@ function AppNavigationBridge() {
             event: target.event,
             offset: target.offset,
             ownerMachineKey: target.accountMachineKey ?? null,
+            repoOrigin: target.projectKey ?? null,
           });
         }
         const cloudTabKey = adeCloudBinding(tab).key;
         const cloudTabWasOpen = useAppStore.getState().openRemoteProjectTabs.some((entry) => entry.key === cloudTabKey);
-        // Mark `cloudTabKey` as our own programmatic binding switch BEFORE calling
-        // `openAdeCloudProject(tab)` so switching to an already-mounted warm Cloud tab
-        // does not increment `navigationSeqRef` and cancel its own saved-chat handoff.
-        expectedProgrammaticBindingKeyRef.current = cloudTabKey;
-        const cloudOpened = await useAppStore.getState().openAdeCloudProject(tab).then(() => true, () => false);
-        if (expectedProgrammaticBindingKeyRef.current === cloudTabKey) {
-          expectedProgrammaticBindingKeyRef.current = null;
-        }
-        if (cloudOpened) {
-          lastProjectBindingKeyRef.current = useAppStore.getState().projectBinding?.key ?? null;
-        }
+        const cloudOpened = await openAdeCloudTabForLink(tab);
         const leftCloudTab = () =>
           superseded()
+          || !isAccountReadCurrent(dispatchAccount)
+          || currentSavedChatsAccountGeneration() !== dispatchSavedChatsGen
           || (cloudOpened && (useAppStore.getState().projectBinding?.key ?? null) !== cloudTabKey);
         if (leftCloudTab()) return true;
         const opened = cloudOpened && await openFromSavedCopy(sessionId, target.laneId, {
@@ -2494,6 +2662,7 @@ function AppNavigationBridge() {
           event: target.event,
           offset: target.offset,
           ownerMachineKey: target.accountMachineKey ?? null,
+          repoOrigin: target.projectKey ?? null,
         });
         if (opened || leftCloudTab()) return true;
         // A failed open says so, with a Retry. A window that had no project
@@ -2592,6 +2761,7 @@ function AppNavigationBridge() {
           laneId: target.laneId,
           accountMachineKey: target.ownership?.accountMachineKey ?? null,
           repoOrigin: activeOrigin,
+          signal: dispatchAbort.signal,
         });
         if (superseded() || (requestProjectKey != null && (useAppStore.getState().projectBinding?.key ?? null) !== requestProjectKey)) return true;
         if (autoConnect.kind === "connected") {
@@ -2629,13 +2799,16 @@ function AppNavigationBridge() {
     }
 
     if (target.kind === "branch") {
-      setInboundTarget({
-        kind: "branch",
-        repoOwner: target.repoOwner,
-        repoName: target.repoName,
-        branch: target.branch,
-        prNumber: target.prNumber ?? null,
-      });
+      // The lane goes in the branch's own repository, never in the project
+      // that happens to be in front.
+      if (!options.forceLocal && options.suppressUnresolved) {
+        const activeRepo = await resolveActiveProjectRepo();
+        if (superseded()) return true;
+        if (!githubRepoSlugsEqual(activeRepo, { owner: target.repoOwner, repo: target.repoName })) return false;
+      } else if (await resolvePortableFallback("branch", target, options, cancelledForProject)) {
+        return true;
+      }
+      setInboundTarget(branchLinkTarget(target));
       return true;
     }
 
@@ -2662,7 +2835,7 @@ function AppNavigationBridge() {
     }
 
     return false;
-  }, [navigate, onOtherMachineWait, readOtherMachinesNow, refreshLanes, resolveActiveProjectRepo, resolvePortableFallback]);
+  }, [navigate, onOtherMachineWait, openAdeCloudTabForLink, readOtherMachinesNow, refreshLanes, resolveActiveProjectRepo, resolvePortableFallback]);
 
   // The modal's post-switch retry loop must always call the LATEST dispatcher
   // (fresh lanes/project), not the instance captured when the card rendered.
@@ -2834,15 +3007,16 @@ function AppNavigationBridge() {
       </React.Suspense>
     );
   }
-  if (!inboundTarget) return lookupSync;
+  if (!inbound) return lookupSync;
   return (
     <>
       {lookupSync}
       <React.Suspense fallback={null}>
         <InboundDeeplinkModal
-          target={inboundTarget}
+          key={inbound.id}
+          target={inbound.target}
           lanes={lanes}
-          onClose={() => setInboundTarget(null)}
+          onClose={() => setInbound((now) => (now === inbound ? null : now))}
           onDispatchTarget={dispatchLatest}
           projectOpen={Boolean(project?.rootPath)}
           onLaneOpened={(laneId) => {

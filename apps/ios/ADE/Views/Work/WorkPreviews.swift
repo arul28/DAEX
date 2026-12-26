@@ -1268,6 +1268,7 @@ private struct WorkRootPreviewHarness: View {
         .listStyle(.plain)
         .listSectionSpacing(.compact)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
         .contentMargins(.bottom, 72, for: .scrollContent)
         .adeScreenBackground()
         .adeNavigationGlass()
@@ -1320,7 +1321,8 @@ private struct WorkStreamGroupsPreviewHost: View {
       searchText: "",
       organization: .byLane,
       orderedLanes: WorkPreviewData.rootLanes,
-      pullRequests: WorkPreviewData.rootPullRequests
+      pullRequests: WorkPreviewData.rootPullRequests,
+      foldBusyLanes: true
     )
   }
 
@@ -1337,6 +1339,81 @@ private struct WorkStreamGroupsPreviewHost: View {
 
   private func collapsed(_ bucket: WorkStreamGroupBucket) -> Bool {
     bucket.isCollapsed(markers: collapsedSectionIds)
+  }
+
+  private func collapsed(_ group: WorkSessionGroup) -> Bool {
+    if group.isHeaderless { return false }
+    return group.isQuiet
+      ? !collapsedSectionIds.contains(group.quietOpenSectionId)
+      : collapsedSectionIds.contains(group.id)
+  }
+
+  private func buckets(on shelf: WorkStreamGroupShelf) -> [WorkStreamGroupBucket] {
+    presentation.workStreamGroups.filter { $0.shelf == shelf }
+  }
+
+  private var visibleSessionGroups: [WorkSessionGroup] {
+    let groups = presentation.sessionGroups
+    guard let shelf = groups.first(where: { $0.id == workWorkingSectionId }),
+          collapsed(shelf) else { return groups }
+    return groups.filter { !$0.inWorkingShelf }
+  }
+
+  @ViewBuilder
+  private func bucketSection(_ bucket: WorkStreamGroupBucket) -> some View {
+    let rail = WorkGroupAppearance.color(for: bucket.group.color)
+      .opacity(WorkRootListScreen.workLaneRailOpacity)
+    let items = buildWorkStreamGroupItems(
+      bucket,
+      shownSessionIds: presentation.topLevelDisplaySessionIds,
+      openMarkers: collapsedSectionIds,
+      lanesById: Dictionary(uniqueKeysWithValues: WorkPreviewData.rootLanes.map { ($0.id, $0) })
+    )
+    Section {
+      if !collapsed(bucket) {
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          ListCell {
+            WorkStreamGroupItemCell(
+              item: item,
+              groupKey: bucket.canonicalKey,
+              railColor: rail,
+              isFirst: index == 0,
+              isLast: index == items.count - 1,
+              nextIsRow: index + 1 < items.count && items[index + 1].isRow,
+              wide: false,
+              onToggleMarker: toggleCollapsed
+            ) { session, layout in
+              row(
+                session,
+                compact: layout.compact,
+                showsLaneIdentity: layout.showsLane,
+                railColor: rail,
+                isFirst: layout.isFirst,
+                isLast: layout.isLast,
+                showsDivider: layout.showsDivider,
+                cluster: layout.cluster
+              )
+            }
+          }
+          .workListCellTraits(insets: rowInsets)
+        }
+      }
+    } header: {
+      WorkStreamGroupSectionHeader(
+        bucket: bucket,
+        collapsed: collapsed(bucket),
+        canEdit: true,
+        canDissolve: true,
+        onToggle: { toggleCollapsed(bucket.collapseMarker) },
+        onEdit: { editorTarget = bucket.editorTarget },
+        onDissolve: {}
+      )
+      .opacity(bucket.isQuiet && collapsed(bucket) ? 0.72 : 1)
+      .listRowBackground(ADEColor.pageBackground)
+      .listRowSeparator(.hidden)
+      .listRowInsets(rowInsets)
+    }
+    .id(bucket.canonicalKey)
   }
 
   private func row(
@@ -1383,64 +1460,20 @@ private struct WorkStreamGroupsPreviewHost: View {
   var body: some View {
     NavigationStack {
       List {
-        ForEach(presentation.workStreamGroups) { bucket in
-          let rail = WorkGroupAppearance.color(for: bucket.group.color)
-            .opacity(WorkRootListScreen.workLaneRailOpacity)
-          let items = buildWorkStreamGroupItems(
-            bucket,
-            shownSessionIds: presentation.topLevelDisplaySessionIds,
-            openMarkers: collapsedSectionIds,
-            lanesById: Dictionary(uniqueKeysWithValues: WorkPreviewData.rootLanes.map { ($0.id, $0) })
-          )
-          Section {
-            if !collapsed(bucket) {
-              ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                ListCell {
-                  WorkStreamGroupItemCell(
-                    item: item,
-                    groupKey: bucket.canonicalKey,
-                    railColor: rail,
-                    isFirst: index == 0,
-                    isLast: index == items.count - 1,
-                    nextIsRow: index + 1 < items.count && items[index + 1].isRow,
-                    wide: false,
-                    onToggleMarker: toggleCollapsed
-                  ) { session, layout in
-                    row(
-                      session,
-                      compact: layout.compact,
-                      showsLaneIdentity: layout.showsLane,
-                      railColor: rail,
-                      isFirst: layout.isFirst,
-                      isLast: layout.isLast,
-                      showsDivider: layout.showsDivider,
-                      cluster: layout.cluster
-                    )
-                  }
-                }
-                .workListCellTraits(insets: rowInsets)
-              }
-            }
-          } header: {
-            WorkStreamGroupSectionHeader(
-              bucket: bucket,
-              collapsed: collapsed(bucket),
-              canEdit: true,
-              canDissolve: true,
-              onToggle: { toggleCollapsed(bucket.collapseMarker) },
-              onEdit: { editorTarget = bucket.editorTarget },
-              onDissolve: {}
-            )
-            .listRowBackground(ADEColor.pageBackground)
-            .listRowSeparator(.hidden)
-            .listRowInsets(rowInsets)
-          }
-          .id(bucket.canonicalKey)
+        ForEach(buckets(on: .active)) { bucket in
+          bucketSection(bucket)
         }
-        ForEach(presentation.sessionGroups) { group in
+        ForEach(visibleSessionGroups) { group in
           let rows = group.sessions.filter {
             presentation.topLevelDisplaySessionIds.contains($0.id)
           }
+          let shelfBuckets: [WorkStreamGroupBucket] = {
+            if group.id == workWorkingSectionId { return buckets(on: .working) }
+            if group.id == workSnoozedSectionId { return buckets(on: .snoozed) }
+            if group.id == workSettledSectionId { return buckets(on: .settled) }
+            return []
+          }()
+          let isCollapsed = collapsed(group)
           if group.isHeaderless {
             Section {
               ForEach(rows) { session in
@@ -1457,9 +1490,49 @@ private struct WorkStreamGroupsPreviewHost: View {
               }
             }
             .id(group.id)
+          } else if !shelfBuckets.isEmpty {
+            Section {
+            } header: {
+              WorkSidebarSectionHeader(
+                group: group,
+                collapsed: isCollapsed,
+                onToggle: { toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id) }
+              )
+              .listRowBackground(ADEColor.pageBackground)
+              .listRowSeparator(.hidden)
+              .listRowInsets(rowInsets)
+            }
+            .id(group.id)
+            if !isCollapsed {
+              ForEach(shelfBuckets) { bucket in
+                bucketSection(bucket)
+              }
+              if !rows.isEmpty {
+                Section {
+                  ForEach(rows) { session in
+                    row(
+                      session,
+                      showsLaneIdentity: true,
+                      railColor: nil,
+                      isFirst: session.id == rows.first?.id,
+                      isLast: session.id == rows.last?.id
+                    )
+                    .listRowInsets(rowInsets)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                  }
+                } header: {
+                  WorkShelfUngroupedHeader(count: rows.count, wide: false)
+                    .listRowBackground(ADEColor.pageBackground)
+                    .listRowSeparator(.hidden)
+                    .listRowInsets(rowInsets)
+                }
+                .id("\(group.id):ungrouped")
+              }
+            }
           } else {
             Section {
-              if !collapsedSectionIds.contains(group.id) {
+              if !isCollapsed {
                 ForEach(rows) { session in
                   row(
                     session,
@@ -1479,8 +1552,8 @@ private struct WorkStreamGroupsPreviewHost: View {
             } header: {
               WorkSidebarSectionHeader(
                 group: group,
-                collapsed: collapsedSectionIds.contains(group.id),
-                onToggle: { toggleCollapsed(group.id) }
+                collapsed: isCollapsed,
+                onToggle: { toggleCollapsed(group.isQuiet ? group.quietOpenSectionId : group.id) }
               )
               .listRowBackground(ADEColor.pageBackground)
               .listRowSeparator(.hidden)
@@ -1494,6 +1567,7 @@ private struct WorkStreamGroupsPreviewHost: View {
       .listSectionSpacing(.custom(16))
       .environment(\.defaultMinListRowHeight, 1)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .contentMargins(.bottom, 72, for: .scrollContent)
       .adeScreenBackground()
       .adeNavigationGlass()
@@ -2022,6 +2096,9 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// in needed, a CLI's own failure, and a goal on an OpenCode row. See
   /// `WorkListPreviewData.statesFixture`.
   case workListStates = "work-list-states"
+  /// Two DAEX Leads on the shelf, one with three managed chats. See
+  /// `WorkListPreviewData.leadsFixture`.
+  case workListLeads = "work-list-leads"
   /// An OpenCode chat with a goal (the shared `ChatGoal` record) in the
   /// composer's goal chip. `-adePreviewOpenGoal` opens its sheet.
   case chatGoal = "chat-goal"
@@ -2352,6 +2429,12 @@ enum ADEPreviewScreen: String, CaseIterable {
   case devicePickClosed = "device-pick-closed"
   /// Side-by-side connected/reconnecting top nav pill + merged turn-error blocks.
   case turnErrorReconnecting = "turn-error-reconnecting"
+  /// The offer to make a chat a Lead. Make Lead stays busy, to see the ring.
+  case leadPromotion = "lead-promotion"
+  /// The cards for a free model that can't answer: no ads, no GitHub, the day used up.
+  case turnErrorFreeModels = "turn-error-free-models"
+  /// The "why" sheet of a sponsored card in a DAEX Free Models chat.
+  case sponsoredWhyFreeModels = "sponsored-why-free-models"
   /// Import session on a lane, and an ended shell that ran two agent sessions.
   case importSession = "import-session"
   case endedShellSessions = "ended-shell-sessions"
@@ -2690,6 +2773,8 @@ struct ADEPreviewScreenHost: View {
       WorkListPreviewHost()
     case .workListStates:
       WorkListPreviewHost(states: true)
+    case .workListLeads:
+      WorkListPreviewHost(leads: true)
     case .chatGoal:
       NavigationStack {
         workPreviewChatSessionView(
@@ -3029,6 +3114,9 @@ struct ADEPreviewScreenHost: View {
     case .devicePickChange: WorkDevicePickPreview(change: true)
     case .devicePickClosed: WorkDevicePickPreview(closed: true)
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
+    case .leadPromotion: WorkLeadPromotionPreview()
+    case .turnErrorFreeModels: WorkFreeModelErrorPreviewHarness()
+    case .sponsoredWhyFreeModels: WorkSponsoredWhySheet(context: .freeModels)
     }
   }
 }
@@ -3920,6 +4008,8 @@ final class WorkRootPreviewFixture {
 struct WorkListPreviewHost: View {
   /// `work-list-states`: the provider-work row states instead of the usual list.
   var states = false
+  /// `work-list-leads`: the DAEX Leads shelf.
+  var leads = false
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
   @StateObject private var drawer = ActivityDrawerModel()
@@ -3950,7 +4040,8 @@ struct WorkListPreviewHost: View {
     guard !seeded else { return }
     let defaults = UserDefaults.standard
     syncService.pinActiveProjectForPreview(projectId: WorkListPreviewData.projectId)
-    let fixture = states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
+    let fixture = leads ? WorkListPreviewData.leadsFixture()
+      : states ? WorkListPreviewData.statesFixture() : WorkListPreviewData.fixture()
     let pushAfter = defaults.double(forKey: "adeWorkFixturePushChatAfter")
     if pushAfter > 0 {
       fixture.pushChatSessionId = WorkListPreviewData.parentChatId
@@ -4026,6 +4117,7 @@ enum WorkListPreviewData {
     "chat.cancelCrossMachineHandoff", "chat.retryCrossMachineHandoff", "automations.list", "automations.saveDraft", "automations.deleteRule",
     "session.settleSessions", "session.unsettleSessions", "session.setSettleOverride",
     "session.snoozeSession", "session.wakeSession", "work.deleteSession", "lanes.rename", "lanes.updateAppearance",
+    "work.setLead", "work.generateLeadAvatar",
   ]
 
   static let projectId = "ade-work-list-preview"
@@ -4084,6 +4176,27 @@ enum WorkListPreviewData {
     var parentId: String? = nil
     /// The shared goal record on the chat's summary (`chatGoal`).
     var goal: ChatGoal? = nil
+    var lead: SessionLeadConfig? = nil
+  }
+
+  /// `work-list-leads`: a working Lead with a running, a waiting and a finished
+  /// managed chat, a quiet Lead, and a plain chat below the shelf.
+  static func leadsFixture() -> WorkRootPreviewFixture {
+    let rows: [Row] = [
+      Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
+          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+      Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
+          preview: "Writing the retry queue.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,
+          preview: "Which empty state do you want?", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-3", lane: perf, title: "Speed up search", state: "done", minutesAgo: 30,
+          preview: "Search answers in 80 ms.", parentId: "wl-lead-release"),
+      Row(id: "wl-lead-bugs", lane: primary, title: "Clear the bug backlog", state: "done", minutesAgo: 20,
+          preview: "All four fixes are merged.", lead: createDefaultLeadConfig(seed: "bug backlog", color: "#F0566B")),
+      Row(id: "wl-lead-plain", lane: docs, title: "Rewrite the lanes guide", state: "running", minutesAgo: 3,
+          preview: "Updating the screenshots for the new lane header."),
+    ]
+    return fixture(rows: rows, lanes: [primary, hub, perf, sim, docs])
   }
 
   /// `work-list-states`: one lane per new row state from the provider work:
@@ -4238,6 +4351,7 @@ enum WorkListPreviewData {
         summary: preview
       )
       session.lastActivityAt = at
+      session.lead = row.lead
       if snoozed {
         session.snoozedAt = at
         session.snoozedUntil = iso(-180)
@@ -4418,6 +4532,8 @@ struct WorkChatInfoPreviewHost: View {
 /// chat chip and a message its side chat sent it, and (for `side-chat`) the
 /// side-chat panel slid up over it with a sent and a still-sending block.
 private struct WorkSideChatPreviewHost: View {
+  /// The seeded borrowed computer arrives after the first draw (`CloudBorrowedPreviewSeed`).
+  @ObservedObject var sync = SyncMenuSafePublisher.shared
   @State var panelPresented: Bool
   var panelState: WorkSideChatPanelState = .open(sideSessionId: "preview-side-chat", created: nil)
 
@@ -4439,6 +4555,7 @@ private struct WorkSideChatPreviewHost: View {
         crossProjectContext: nil,
         lanes: [WorkPreviewData.lane],
         isLive: true,
+        borrowedComputers: { sync.service.cloudBorrowedInstances(deletingChats: ["preview-side-chat"]) },
         onEnd: {},
         onChoose: { _ in },
         onCancelChoice: {},
@@ -5748,52 +5865,99 @@ private struct WorkAgentCardPreviewGallery: View {
   )
   private let approve = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow create_issue?",
+    headline: "Codex wants to use create_issue in Linear",
     detail: "The agent wants to file an issue in Linear.",
     serverName: "linear",
     subjectVerbatim: "create_issue {\"title\": \"Fix login\", \"team\": \"ENG\"}",
-    allowForChatLabel: "Allow for this chat"
+    allowForChatLabel: "Allow for this chat",
+    about: WorkApprovalAbout(kind: .app)
   )
 
   private let command = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test -- --watch=false\rrm -rf build",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test -- --watch=false rm -rf build"
+    subjectLabel: "npm test -- --watch=false rm -rf build",
+    about: WorkApprovalAbout(kind: .delete)
+  )
+
+  /// Copilot explains a long command itself (`commandSummary`).
+  private let copilotSummary = WorkAgentCardModel(
+    kind: .approve,
+    headline: "Copilot wants to run a command that deletes files",
+    detail: nil,
+    serverName: nil,
+    subjectVerbatim: "rm -rf dist coverage .turbo && npm ci --prefer-offline --no-audit && NODE_ENV=production npm run build -- --mode staging && find dist -name '*.map' -delete && aws s3 sync dist s3://acme-staging-web --delete",
+    allowForChatLabel: "Allow these commands for this chat",
+    choices: [],
+    denyNote: true,
+    summary: WorkAgentCardCommandSummary(
+      label: "Copilot's summary",
+      text: "Deletes the build and coverage folders, installs the packages again, then builds the app and uploads it to the staging bucket."
+    ),
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// Claude's approval: Deny takes a typed reason.
   private let claudeDeny = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Claude wants to run a command that deletes files",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "rm -rf build",
     allowForChatLabel: "Allow this command for this chat",
     subjectLabel: "rm -rf build",
     choices: [],
-    denyNote: true
+    denyNote: true,
+    about: WorkApprovalAbout(kind: .delete)
   )
 
   /// An ACP agent's own extra choice (Reject always) beside the plain answers.
   private let acpChoices = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Write src/index.ts?",
+    headline: "Grok wants to change a file",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "src/index.ts",
     allowForChatLabel: "Allow edit for this chat",
     subjectLabel: "src/index.ts",
     choices: [WorkAgentCardChoice(label: "Reject always", value: "reject-always", decision: .decline)],
-    choiceQuestionId: "decision"
+    choiceQuestionId: "decision",
+    about: WorkApprovalAbout(kind: .edit, label: "index.ts")
   )
+
+  /// The other drawings, one short card each.
+  private static func short(_ headline: String, _ kind: WorkApprovalAbout.Kind, _ label: String? = nil, server: String? = nil, subject: String? = nil) -> WorkAgentCardModel {
+    WorkAgentCardModel(kind: .approve, headline: headline, detail: nil, serverName: server, subjectVerbatim: subject, about: WorkApprovalAbout(kind: kind, label: label))
+  }
+  private let shorts: [(provider: String, card: WorkAgentCardModel)] = [
+    ("copilot", short("Copilot wants to run a command", .command, "npm", subject: "npm test")),
+    ("claude", short("Claude wants to use create_issue in Linear", .app, server: "linear", subject: "Checkout fails on Safari")),
+    ("opencode", short("OpenCode wants to work in another folder", .folder, "Designs", subject: "/Users/sam/Designs")),
+    ("claude", short("Claude wants to open a web page", .web, "docs.stripe.com", subject: "https://docs.stripe.com/payments/checkout")),
+    ("cursor", short("Cursor wants to delete a file", .delete, "old-cart.ts", subject: "src/checkout/old-cart.ts")),
+    ("copilot", short("Copilot wants to read a file", .read, "notes.md", subject: "/Users/sam/notes.md")),
+    ("codex", short("Codex wants to control your computer", .screen, server: "computer_use", subject: "Click Save in Figma.")),
+    ("devin", short("Devin needs your OK", .agent, subject: "Restart the preview server")),
+  ]
 
   var body: some View {
     ScrollView {
       VStack(spacing: 14) {
+        ForEach(Array(shorts.enumerated()), id: \.offset) { index, entry in
+          WorkAgentCardStrip(itemId: "short-\(index)", card: entry.card, busy: false, fallbackProvider: entry.provider) { _ in }
+        }
+        WorkAgentCardStrip(
+          itemId: "copilot-summary",
+          card: copilotSummary,
+          prose: "Allow Copilot to run:\n\(copilotSummary.subjectVerbatim ?? "")",
+          busy: false,
+          fallbackProvider: "copilot",
+          onAnswer: { _, _, _ in }
+        ) { _ in }
         WorkAgentCardStrip(
           itemId: "claude-deny",
           card: claudeDeny,
@@ -5830,16 +5994,17 @@ private struct WorkAgentCardPreviewGallery: View {
 #if DEBUG
 /// `-adePreviewScreen agent-cards-contrast`: one approve card per provider
 /// accent, in light then dark, so a pale or near-black accent's buttons are
-/// checked in both (`ADEColor.readableAccentFill`).
+/// checked in both (`WorkAgentCardColor`).
 private struct WorkAgentCardContrastGallery: View {
   private let card = WorkAgentCardModel(
     kind: .approve,
-    headline: "Allow Bash?",
+    headline: "Codex wants to run a command",
     detail: nil,
     serverName: nil,
     subjectVerbatim: "npm test",
     allowForChatLabel: "Allow this command for this chat",
-    subjectLabel: "npm test"
+    subjectLabel: "npm test",
+    about: WorkApprovalAbout(kind: .command, label: "npm")
   )
 
   private func cards(_ scheme: ColorScheme) -> some View {
@@ -6113,10 +6278,71 @@ private struct CloudIphoneIdlePreviewHost: View {
   }
 }
 
+/// A free model that can't answer, as the transcript draws it: held for this
+/// connection, held without GitHub, its day over, and every one of them used up.
+struct WorkFreeModelErrorPreviewHarness: View {
+  /// The card the chat draws for this refusal of a GPT-6.2 Sol turn.
+  private func card(_ code: String, _ message: String) -> WorkEventCardModel? {
+    var card = eventCard(for: WorkChatEnvelope(
+      sessionId: "preview", timestamp: "2026-12-18T18:02:00Z", sequence: nil,
+      event: .error(message: message, detail: code, category: "rate_limit", turnId: "turn-3", title: "", nextAction: "")
+    ))
+    card?.turnModelLabel = prettyWorkChatModelName("opencode/ade-free/gpt-6.2-sol")
+    card?.turnDurationLabel = "1.2s"
+    return card
+  }
+
+  private var cards: [WorkEventCardModel] {
+    [
+      card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
+      card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
+    ].compactMap { $0 }
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 18) {
+        ForEach(cards, id: \.title) { card in
+          WorkTurnErrorBlockView(card: card, onRetry: {}, onSwitchModel: {}, onConnectGitHub: {})
+        }
+      }
+      .padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+  }
+}
+
 /// Standalone preview harness showcasing BOTH the flush top-nav
 /// `Reconnecting…` / `Connected` pill transitions (plus matching cloud status
 /// dot) and the merged compact `WorkTurnErrorBlockView` states (collapsed raw
 /// CLI error, expanded `Details`, and GitHub auth action).
+private struct WorkLeadPromotionPreview: View {
+  private let titles = ["Fix checkout and write tests", "Speed up product search", "Plan the 1.4 release"]
+  /// New on each launch, so a saved "Not now" never hides a card here.
+  @State private var launchId = UUID().uuidString
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 20) {
+        ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
+          WorkLeadPromotionCard(
+            sessionId: "preview-lead-promotion-\(launchId)-\(index)",
+            offer: WorkLeadPromotionOffer(title: title, threadCount: index + 3),
+            enabled: true,
+            onMakeLead: { try? await Task.sleep(for: .seconds(600)) }
+          )
+        }
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 20)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(ADEColor.pageBackground)
+  }
+}
+
 struct WorkChatErrorAndReconnectingPreviewHarness: View {
   @State private var liveConnectionState: WorkChatHeaderConnectionState = .reconnecting
   @State private var hasDraft = true

@@ -8,7 +8,10 @@ import {
   checkAgentSkillFreshness,
   checkAppVersionReads,
   checkBrainServicesWithoutElectron,
+  checkCopilotMcpSignInsInMemory,
   checkD1MigrationNumbers,
+  checkDeployWebPaths,
+  checkDevHarnessGuards,
   checkSkillAppleExpoCliVerbs,
   checkDestructiveKvDbMigrationsDiff,
   checkIosMinimumConsistency,
@@ -32,6 +35,72 @@ function makeTempDir() {
 }
 
 describe("check-repo-invariants", () => {
+  it("flags --harness code that a shipped build could keep", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, "apps/desktop", rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      const guard = 'typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__';
+      const mainWith = (body) => write("src/main/main.ts", [
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        "let devHarnessActive = false;",
+        body,
+        "",
+      ].join("\n"));
+      const turnsOn = `if (${guard} && !app.isPackaged && process.env.ADE_DEV_HARNESS === "1") {\n  delete process.env.ADE_DEV_HARNESS;\n  devHarnessActive = true;\n}`;
+      write("tsup.config.ts", "x = {\n  __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker) && !releaseBuild),\n};\n");
+      mainWith(`${turnsOn}\nif (${guard} && devHarnessActive) skip();`);
+      const inShim = `if (${guard} && !app.isPackaged\n  && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) check();`;
+      write("src/main/bootShimEntry.ts", `declare const __ADE_DEV_HARNESS__: boolean | undefined;\n${inShim}\n`);
+      write("src/preload/preload.ts", [
+        'import {',
+        '  DEV_HARNESS_ARGV,',
+        '} from "../shared/packageChannel";',
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const app = { ...(${guard} && process.argv.includes(DEV_HARNESS_ARGV)\n  ? { devHarness: true }\n  : {}) };`,
+        "",
+      ].join("\n"));
+      write("src/renderer/Page.tsx", [
+        "declare const __ADE_DEV_HARNESS__: boolean | undefined;",
+        `const shown = open && !(${guard} && window.ade?.app?.devHarness);`,
+        "",
+      ].join("\n"));
+      assert.deepEqual(checkDevHarnessGuards(dir), []);
+
+      for (const broken of [
+        turnsOn.replace(" && !app.isPackaged", ""),
+        inShim.replace(" && !app.isPackaged", ""),
+        "if (devHarnessActive) skip();",
+        "if (__ADE_DEV_HARNESS__) skip();",
+        `const harness = ${guard};`,
+        `const isHarness = () => ${guard};`,
+        // The guard is written out, but the build keeps the code after it.
+        `if (${guard} && devHarnessActive || true) skip();`,
+        `if (${guard} || devHarnessActive) skip();`,
+        `if (${guard} && devHarnessActive) skip(); else logDevHarness("off");`,
+        `run(${guard} && devHarnessActive);`,
+        `const options = { on: ${guard} && devHarnessActive };`,
+        // Another name of the mode, with no guard at all.
+        "devHarnessActive = true;",
+        'if (process.env.DAEX_DEV_HARNESS === "1") skip();',
+        "if (process.argv.includes(DEV_HARNESS_ARGV)) skip();",
+        "if (window.ade?.app?.devHarness) skip();",
+        'import { DEV_HARNESS_ARGV as flag } from "../shared/packageChannel";',
+      ]) {
+        mainWith(broken);
+        assert.ok(checkDevHarnessGuards(dir).length > 0, broken);
+      }
+      mainWith("");
+      write("tsup.config.ts", "x = {\n  __ADE_DEV_HARNESS__: JSON.stringify(Boolean(devMainReadyMarker)),\n};\n");
+      assert.equal(checkDevHarnessGuards(dir).length, 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("flags sub-app self-install dependency pointing to file:../..", () => {
     const dir = makeTempDir();
     try {
@@ -394,11 +463,66 @@ describe("check-repo-invariants", () => {
     }
   });
 
+  it("flags a web surface whose deploy filter or trigger misses a file that it bundles", () => {
+    const dir = makeTempDir();
+    try {
+      const write = (rel, content) => {
+        const full = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, content);
+      };
+      const workflow = (triggers, webclient) => write(".github/workflows/deploy-web.yml", [
+        "on:", "  push:", "    paths:", ...triggers.map((glob) => `      - "${glob}"`),
+        "          filters: |",
+        "            website:", '              - "apps/web/**"',
+        "            webclient:", ...webclient.map((glob) => `              - "${glob}"`), "",
+        "            relay:", '              - "apps/relay/**"', "  website:", "",
+      ].join("\r\n"));
+      const triggers = ["apps/web/**", "apps/relay/**", "apps/desktop/src/renderer/**", "apps/desktop/gate.config.cjs", "apps/shared/*.ts"];
+      const webclient = ["apps/desktop/src/renderer/**", "apps/desktop/gate.config.cjs", "apps/shared/*.ts"];
+      write("apps/web/src/main.tsx", "export {};\n");
+      write("apps/web/src/entry-server.tsx", "export {};\n");
+      write("apps/web/vite.config.ts", "export {};\n");
+      write("apps/relay/wrangler.jsonc", '{\n  "main": "src/index.ts"\n}\n');
+      write("apps/relay/src/index.ts", 'import type { A } from "../../shared/types";\nimport { type B } from "../../shared/types";\nexport const text = `\nimport "../../gone";\n`;\n');
+      write("apps/desktop/src/renderer/webclient/linkStatus/main.ts", "export {};\n");
+      write("apps/desktop/src/renderer/webclient/main.tsx", 'import "./gate.css";\nconst plans = import("../../../../shared/plans");\n');
+      write("apps/desktop/src/renderer/webclient/gate.css", '@config "../../../gate.config.cjs";\n');
+      write("apps/desktop/gate.config.cjs", "module.exports = {};\n");
+      write("apps/shared/plans.ts", "export {};\n");
+      write("apps/shared/types.ts", "export type A = 1;\nexport type B = 2;\n");
+      workflow(triggers, webclient);
+      assert.deepEqual(checkDeployWebPaths(dir), []);
+
+      // A helper imported only by Vite can change the published site too.
+      write("apps/web/vite.config.ts", 'import "../shared/plans";\n');
+      assert.match(checkDeployWebPaths(dir).join("\n"), /website .*apps\/shared\/plans\.ts/);
+      write("apps/web/vite.config.ts", "export {};\n");
+
+      for (const missing of ["apps/desktop/gate.config.cjs", "apps/shared/*.ts"]) {
+        workflow(triggers, webclient.filter((glob) => glob !== missing));
+        assert.equal(checkDeployWebPaths(dir).length, 1, `filter without ${missing}`);
+        workflow(triggers.filter((glob) => glob !== missing), webclient);
+        assert.equal(checkDeployWebPaths(dir).length, 1, `trigger without ${missing}`);
+      }
+      // One folder level is less than the whole folder.
+      workflow(["apps/relay/*", ...triggers.filter((glob) => glob !== "apps/relay/**")], webclient);
+      assert.equal(checkDeployWebPaths(dir).length, 1);
+
+      // An import that the check cannot follow is an error, not silence.
+      workflow(triggers, webclient);
+      write("apps/relay/src/index.ts", 'import "./gone";\n');
+      assert.equal(checkDeployWebPaths(dir).length, 1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("flags a bare app.getVersion() and accepts reads that name the version they mean", () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
-        const full = path.join(dir, "apps/desktop/src", rel);
+        const full = path.join(dir, "apps", "desktop", "src", rel);
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content);
       };
@@ -486,6 +610,20 @@ describe("check-repo-invariants", () => {
       assert.ok(errors.some((e) => e.includes("rogue2.ts")));
       assert.ok(errors.some((e) => e.includes("rogue3.ts")));
       assert.ok(errors.some((e) => e.includes("rogue4.ts")));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("asks for Copilot's MCP sign-ins to stay in memory, a comment aside", () => {
+    const dir = makeTempDir();
+    try {
+      const file = path.join(dir, "apps/desktop/src/main/services/chat/copilotSdkWorker.ts");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'mcp: { oauthTokenStorage: "in-memory" }\n');
+      assert.deepEqual(checkCopilotMcpSignInsInMemory(dir), []);
+      fs.writeFileSync(file, 'mcp: { // oauthTokenStorage: "in-memory"\n}\n');
+      assert.equal(checkCopilotMcpSignInsInMemory(dir).length, 1);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

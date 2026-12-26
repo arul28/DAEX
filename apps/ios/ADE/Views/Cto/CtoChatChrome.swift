@@ -1128,6 +1128,7 @@ struct CtoQuietRunLine: View {
         .padding(.top, 26)
         .padding(.bottom, 44)
       }
+      .scrollIndicators(.hidden)
       .adeAtmosphericBackground(.subtle)
       .presentationDetents([.medium, .large])
       .presentationDragIndicator(.visible)
@@ -1264,6 +1265,7 @@ private struct CtoNotesSheet: View {
       .padding(.top, 26)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.subtle, accent: accent)
     .scrollBounceBehavior(.basedOnSize)
   }
@@ -1581,6 +1583,8 @@ struct CtoWorkingLine: View {
   let look: CtoAvatarLook?
   let members: [WorkToolGroupMember]
   let streamingText: Bool
+  /// What it waits for before a turn runs; nil reads the step it is on.
+  var words: String? = nil
   let startedAt: Date?
   var onOpenSteps: (() -> Void)? = nil
 
@@ -1593,7 +1597,7 @@ struct CtoWorkingLine: View {
   }
 
   var body: some View {
-    let step = ctoWorkingLineStep(members: members, streamingText: streamingText)
+    let step = words ?? ctoWorkingLineStep(members: members, streamingText: streamingText)
     let row = HStack(spacing: 9) {
       CtoAvatarView(look: look, state: avatarState, size: 36, motion: .live, blips: false)
         .background { CtoAvatarHalo(color: botAvatar?.look.tintColor ?? look.ctoAccent, diameter: 56) }

@@ -6,8 +6,9 @@ import { confirmDialog } from "../../ui/dialog";
 import { showToast } from "../../app/toast/toastStore";
 import { useSettingsMachineScope } from "../SettingsMachineScope";
 import { useSettingsProjectPin } from "../ProjectCopyScope";
+import { isStandaloneSettings } from "../settingsManifest";
 import { captureDevToolsCleanup } from "./devToolsAnalytics";
-import { DevToolRow, DevToolsListSection, ListSkeleton, PartError, RowAction, SizeCell } from "./devToolsList";
+import { DevToolRow, DevToolsEmpty, DevToolsListSection, ListSkeleton, PartError, RowAction, SizeCell } from "./devToolsList";
 import { useDevToolsStorage } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
 
@@ -18,7 +19,7 @@ import { BRAND } from "../../../../shared/brand";
  * one lane; this is the machine's whole list, from Settings.
  */
 
-/** Why ADE won't delete this emulator from here, matching what the brain refuses. */
+/** Why DAEX won't delete this emulator from here, matching what the brain refuses. */
 function androidDeleteBlocked(avd: AndroidAvdListing): string | null {
   if (avd.running) return "It is running. Stop it first.";
   if (avd.heldByLaneId) return "A lane uses it. Release it from that lane's Android pane first.";
@@ -36,9 +37,12 @@ export function AndroidEmulatorsSection() {
   // emulator list and its delete are answered by a project's runtime there.
   const pin = useSettingsProjectPin();
   if (!pin) {
+    const emptyText = isStandaloneSettings()
+      ? "Open a project to list its emulators."
+      : `${scope.isThisMachine ? "This computer" : scope.machineName} has no copy of this project, so its emulators can't be listed from here.`;
     return (
       <DevToolsListSection group="Android devices" anchor="android-emulators" title="Emulators" hint="Every emulator on this machine and what it keeps on disk.">
-        <div className="ade-dev-empty">{scope.isThisMachine ? "This computer" : scope.machineName} has no copy of this project, so its emulators can't be listed from here.</div>
+        <DevToolsEmpty>{emptyText}</DevToolsEmpty>
       </DevToolsListSection>
     );
   }
@@ -92,7 +96,7 @@ function AndroidEmulatorList({ pin }: { pin: NonNullable<ReturnType<typeof useSe
     >
       {error && !data ? <PartError id="android-settings-avds" title="Couldn't read the emulators" error={error} onRetry={storage.refreshAndroid} /> : null}
       {loading && !data ? <ListSkeleton rows={2} /> : null}
-      {data && avds.length === 0 ? <div className="ade-dev-empty">No emulators yet. A lane's Android pane makes one.</div> : null}
+      {data && avds.length === 0 ? <DevToolsEmpty>No emulators yet. A lane's Android pane makes one.</DevToolsEmpty> : null}
       {avds.length > 0 ? (
         <ul className="ade-dev-list" aria-label="Emulators">
           {avds.map((avd) => {
@@ -111,7 +115,11 @@ function AndroidEmulatorList({ pin }: { pin: NonNullable<ReturnType<typeof useSe
           })}
         </ul>
       ) : null}
-      {running ? <div className="ade-dev-note">{pluralCount(running, "emulator is", "emulators are")} running and can't be deleted until stopped.</div> : null}
+      {running ? (
+        <div className="ade-modern-note">
+          <div className="ade-modern-note-body">{pluralCount(running, "emulator is", "emulators are")} running and can't be deleted until stopped.</div>
+        </div>
+      ) : null}
     </DevToolsListSection>
   );
 }

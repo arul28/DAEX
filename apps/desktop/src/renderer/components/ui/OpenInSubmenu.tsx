@@ -74,6 +74,7 @@ export function OpenInSubmenu({
 
   return (
     <MenuSubmenu
+      role="menuitem"
       label={label}
       icon={
         icon ?? (

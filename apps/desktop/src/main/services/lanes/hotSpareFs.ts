@@ -263,15 +263,18 @@ function isMarkerAbandoned(marker: string, content: string): boolean {
 }
 
 /** Make the marker, or return false when there is one. Nobody sees it without its owner in it. */
-function makeMarker(marker: string, token: string): boolean {
+function makeMarker(marker: string, token: string, stillInPlace: () => boolean = () => true): boolean {
+  if (!stillInPlace()) return false;
   const owner = JSON.stringify({ pid: process.pid, token });
   const draft = `${marker}.${token}`;
   try {
     fs.writeFileSync(draft, owner, { flag: "wx" });
     try {
+      if (!stillInPlace()) return false;
       fs.linkSync(draft, marker);
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code === "EEXIST") return false;
+      if (!stillInPlace()) return false;
       // A disk without hard links, such as exFAT.
       fs.writeFileSync(marker, owner, { flag: "wx" });
     }
@@ -279,7 +282,7 @@ function makeMarker(marker: string, token: string): boolean {
   } catch {
     return false;
   } finally {
-    deleteLockFile(draft);
+    deleteLockFile(draft, stillInPlace);
   }
 }
 
@@ -291,26 +294,33 @@ function makeMarker(marker: string, token: string): boolean {
  * nobody can put another in its place. A marker that a crash left is removed in
  * the same way, and the lock itself at the next try.
  */
-function removeLockFile(lockPath: string, content: string, stillGoes: () => boolean = () => true): boolean {
+function removeLockFile(
+  lockPath: string,
+  content: string,
+  stillGoes: () => boolean = () => true,
+  stillInPlace: () => boolean = () => true,
+): boolean {
+  if (!stillInPlace() || !stillGoes() || readLockFile(lockPath) !== content) return false;
   const marker = `${lockPath}.${createHash("sha256").update(content).digest("hex").slice(0, 16)}`;
   const token = randomUUID();
   markersInUse.add(token);
   try {
-    if (!makeMarker(marker, token)) {
+    if (!makeMarker(marker, token, stillInPlace)) {
+      if (!stillInPlace()) return false;
       const left = readLockFile(marker);
       if (left === null) return false;
-      const isAbandoned = (): boolean => isMarkerAbandoned(marker, left);
-      if (isAbandoned()) removeLockFile(marker, left, isAbandoned);
+      const isAbandoned = (): boolean => stillInPlace() && isMarkerAbandoned(marker, left);
+      if (isAbandoned()) removeLockFile(marker, left, isAbandoned, stillInPlace);
       return false;
     }
     try {
-      const goes = (): boolean => readLockFile(lockPath) === content && stillGoes();
+      const goes = (): boolean => stillInPlace() && stillGoes() && readLockFile(lockPath) === content;
       if (!goes()) return false;
       // Asked again before each try: its worker can renew the lock while a program holds the file.
       deleteLockFile(lockPath, goes);
-      return !fs.existsSync(lockPath);
+      return stillInPlace() && !fs.existsSync(lockPath);
     } finally {
-      deleteLockFile(marker);
+      deleteLockFile(marker, stillInPlace);
     }
   } finally {
     markersInUse.delete(token);
@@ -318,10 +328,11 @@ function removeLockFile(lockPath: string, content: string, stillGoes: () => bool
 }
 
 /** Remove a lock file that a crash left behind. False when there is none, or someone holds it. */
-export function removeStaleLockFile(lockPath: string): boolean {
-  const isStale = (): boolean => isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
+export function removeStaleLockFile(lockPath: string, stillInPlace: () => boolean = () => true): boolean {
+  const isStale = (): boolean => stillInPlace() && isLockFileStale(lockPath, STALE_CLAIM_LOCK_MS);
+  if (!stillInPlace()) return false;
   const content = readLockFile(lockPath);
-  return content !== null && isStale() && removeLockFile(lockPath, content, isStale);
+  return content !== null && isStale() && removeLockFile(lockPath, content, isStale, stillInPlace);
 }
 
 /**
@@ -339,7 +350,9 @@ export function holdLockFile(
   payload: { laneId?: string; targetWorktreePath?: string },
   platform: NodeJS.Platform = process.platform,
   onLost?: () => void,
+  stillInPlace: () => boolean = () => true,
 ): HeldLock | null {
+  if (!stillInPlace()) return null;
   const token = randomUUID();
   const content = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), token, ...payload });
   let fd: number;
@@ -418,7 +431,7 @@ export function holdLockFile(
       ended = true;
       clearInterval(renewal);
       closeAsOld(fd);
-      removeLockFile(lockPath, content);
+      removeLockFile(lockPath, content, () => true, stillInPlace);
     },
   };
 }
@@ -566,6 +579,14 @@ export function readVerifiedInstalls(value: unknown, depRoots: readonly string[]
   ));
 }
 
+export function lstatSafe(target: string): fs.Stats | undefined | "error" {
+  try {
+    return fs.lstatSync(target, { throwIfNoEntry: false });
+  } catch {
+    return "error";
+  }
+}
+
 /**
  * Whether the pool is a real folder with real folders in it, in the project's
  * own `worktrees`. A link leads to a folder that is not the pool's, and the
@@ -578,11 +599,36 @@ export function isHotSparePoolInPlace(projectRoot: string, poolRoot: string): bo
     const parent = [worktreesDir, path.dirname(worktreesDir)]
       .find((dir) => fs.lstatSync(dir, { throwIfNoEntry: false }));
     if (parent && !isAtOwnPlace(projectRoot, parent)) return false;
-    if (fs.lstatSync(poolRoot).isSymbolicLink()) return false;
+    const poolStat = fs.lstatSync(poolRoot);
+    if (poolStat.isSymbolicLink() || !poolStat.isDirectory()) return false;
     return !fs.readdirSync(poolRoot, { withFileTypes: true }).some((entry) => entry.isSymbolicLink());
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
   }
+}
+
+/**
+ * Whether `poolRoot` already exists as a real directory at its own place under
+ * `projectRoot` with no symlinked children. Unlike `isHotSparePoolInPlace`,
+ * returns `false` when `poolRoot` does not exist.
+ */
+export function isExistingPoolInPlace(projectRoot: string, poolRoot: string): boolean {
+  const st = lstatSafe(poolRoot);
+  return Boolean(st && st !== "error" && st.isDirectory() && !st.isSymbolicLink() && isHotSparePoolInPlace(projectRoot, poolRoot));
+}
+
+/**
+ * True when `dir` (a direct child of `poolRoot`) is a real folder at its own place under
+ * `projectRoot`, or does not exist yet while its parent (`poolRoot`) is a real directory
+ * at its own place. Fails closed on symlinks/junctions, non-directories, or stat errors.
+ */
+export function isPoolDirInPlace(projectRoot: string, dir: string): boolean {
+  const st = lstatSafe(dir);
+  if (st === "error") return false;
+  if (st) return st.isDirectory() && !st.isSymbolicLink() && isAtOwnPlace(projectRoot, dir);
+  const parent = path.dirname(dir);
+  const parentStat = lstatSafe(parent);
+  return Boolean(parentStat && parentStat !== "error" && parentStat.isDirectory() && !parentStat.isSymbolicLink() && isAtOwnPlace(projectRoot, parent));
 }
 
 export function isAlreadyExistsBranchError(error: unknown): boolean {
@@ -680,15 +726,30 @@ async function drainBounded<T>(
   });
 }
 
+function realpathNativeAsync(target: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    nonAsarFs.realpath.native(target, (err, resolved) => {
+      if (err) reject(err);
+      else resolve(resolved);
+    });
+  });
+}
+
 /**
  * Copy one file, copy-on-write where the disk can. Never a hard link: an edit
  * in one lane's `node_modules` would reach every other lane. A file another
  * program holds for a moment (a virus scan, on Windows) is tried again.
  */
-async function cloneFile(srcFile: string, dstFile: string, mode: number): Promise<void> {
+async function cloneFile(
+  srcFile: string,
+  dstFile: string,
+  mode: number,
+  assertDestSafe?: () => Promise<void>,
+): Promise<void> {
   let flags: number = fs.constants.COPYFILE_FICLONE;
   let retries = 0;
   for (;;) {
+    if (assertDestSafe) await assertDestSafe();
     try {
       await nonAsarFs.promises.copyFile(srcFile, dstFile, flags);
       break;
@@ -703,11 +764,15 @@ async function cloneFile(srcFile: string, dstFile: string, mode: number): Promis
       retries += 1;
       if (!(heldOnWindows || code === "EMFILE" || code === "ENFILE") || delayMs === undefined) throw error;
       // A try that got as far as the read-only mark of its source would refuse the next one.
-      if (heldOnWindows) await nonAsarFs.promises.chmod(dstFile, 0o600).catch(() => {});
+      if (heldOnWindows) {
+        if (assertDestSafe) await assertDestSafe();
+        await nonAsarFs.promises.chmod(dstFile, 0o600).catch(() => {});
+      }
       await defaultSleep(delayMs);
     }
   }
   if (process.platform !== "win32") {
+    if (assertDestSafe) await assertDestSafe();
     await nonAsarFs.promises.chmod(dstFile, mode & 0o777);
   }
 }
@@ -720,9 +785,14 @@ async function cloneFile(srcFile: string, dstFile: string, mode: number): Promis
  * special right. A Windows link that leads nowhere doesn't tell its kind, and
  * Node can't read it from the link: it is refused rather than guessed.
  */
-async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
+async function cloneSymlink(
+  srcLink: string,
+  dstLink: string,
+  assertDestSafe?: () => Promise<void>,
+): Promise<void> {
   const target = await nonAsarFs.promises.readlink(srcLink);
   if (process.platform !== "win32") {
+    if (assertDestSafe) await assertDestSafe();
     await nonAsarFs.promises.symlink(target, dstLink);
     return;
   }
@@ -730,6 +800,7 @@ async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
   if (!leadsTo) throw new Error(`A link that leads nowhere can't be copied: ${srcLink}`);
   const canBeJunction = path.isAbsolute(target) && !target.startsWith("\\\\");
   const type = !leadsTo.isDirectory() ? "file" : canBeJunction ? "junction" : "dir";
+  if (assertDestSafe) await assertDestSafe();
   await nonAsarFs.promises.symlink(target, dstLink, type);
 }
 
@@ -740,30 +811,60 @@ async function cloneSymlink(srcLink: string, dstLink: string): Promise<void> {
 export async function cloneEntryPreservingSymlinks(
   srcPath: string,
   dstPath: string,
-  options: { signal?: AbortSignal; concurrency?: number; leaveOut?: ReadonlySet<string> } = {},
+  options: { signal?: AbortSignal; concurrency?: number; leaveOut?: ReadonlySet<string>; stillInPlace?: () => boolean } = {},
 ): Promise<void> {
-  const { concurrency = CLONE_CONCURRENCY } = options;
+  const { concurrency = CLONE_CONCURRENCY, stillInPlace } = options;
   // With none, nothing would be copied and the copy would still look finished.
   if (!Number.isSafeInteger(concurrency) || concurrency <= 0) {
     throw new RangeError(`concurrency must be a whole number above 0, not ${concurrency}`);
   }
+  let anchorPath = path.dirname(dstPath);
+  let expectedAnchorReal: string | undefined;
+  if (stillInPlace) {
+    if (!stillInPlace()) throw new Error("The hot spare pool is no longer at its own place.");
+    try {
+      expectedAnchorReal = fs.realpathSync.native(anchorPath);
+    } catch {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
+  }
+  const assertDestSafe: (() => Promise<void>) | undefined = expectedAnchorReal
+    ? async () => {
+        let live: string;
+        try {
+          live = await realpathNativeAsync(anchorPath);
+        } catch {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
+        if (!expectedAnchorReal || !pathsEqual(live, expectedAnchorReal)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
+      }
+    : undefined;
   await drainBounded(
     [{ src: srcPath, dst: dstPath }],
     concurrency,
     async ({ src, dst }) => {
       const stat = await nonAsarFs.promises.lstat(src);
       if (stat.isSymbolicLink()) {
-        await cloneSymlink(src, dst);
+        await cloneSymlink(src, dst, assertDestSafe);
         return;
       }
       if (stat.isDirectory()) {
-        await nonAsarFs.promises.mkdir(dst, { recursive: true });
+        if (assertDestSafe) await assertDestSafe();
+        // When guarded, refuse to follow an existing directory or symlink at `dst`.
+        await nonAsarFs.promises.mkdir(dst, { recursive: !stillInPlace });
+        if (src === srcPath && expectedAnchorReal) {
+          anchorPath = dstPath;
+          expectedAnchorReal = path.join(expectedAnchorReal, path.basename(dstPath));
+          await assertDestSafe!();
+        }
         const names = await nonAsarFs.promises.readdir(src);
         const kept = src === srcPath ? names.filter((name) => !options.leaveOut?.has(name)) : names;
         return kept.map((name) => ({ src: path.join(src, name), dst: path.join(dst, name) }));
       }
       if (!stat.isFile()) throw new Error(`Not a file, folder or link: ${src}`);
-      await cloneFile(src, dst, stat.mode);
+      await cloneFile(src, dst, stat.mode, assertDestSafe);
     },
     options.signal,
   );
@@ -773,7 +874,13 @@ export async function cloneWorktreeTreeCow(
   srcRoot: string,
   dstRoot: string,
   _platform: NodeJS.Platform,
+  stillInPlace?: () => boolean,
 ): Promise<void> {
+  const assertInPlace = (): void => {
+    if (stillInPlace && !stillInPlace()) {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
+  };
   // Clone ONLY git-tracked files so `.gitignore`d secrets (`.env`), build
   // outputs, `node_modules`, and `.ade/ade.db`/`.ade/worktrees` are never
   // copied from the source checkout into a hot spare.
@@ -785,11 +892,35 @@ export async function cloneWorktreeTreeCow(
     throw new Error(`git ls-files -z failed: ${(trackedRes.stderr || trackedRes.stdout).trim()}`);
   }
 
+  assertInPlace();
   await nonAsarFs.promises.mkdir(dstRoot, { recursive: true });
+  assertInPlace();
+  let expectedDstRootReal: string | undefined;
+  if (stillInPlace) {
+    try {
+      expectedDstRootReal = fs.realpathSync.native(dstRoot);
+    } catch {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
+  }
+  const assertDestSafe: (() => Promise<void>) | undefined = expectedDstRootReal
+    ? async () => {
+        let live: string;
+        try {
+          live = await realpathNativeAsync(dstRoot);
+        } catch {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
+        if (!pathsEqual(live, expectedDstRootReal!)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
+      }
+    : undefined;
   const createdDirs = new Set<string>([dstRoot]);
   const ensureParentDir = async (dstFile: string): Promise<void> => {
     const parent = path.dirname(dstFile);
     if (createdDirs.has(parent)) return;
+    if (assertDestSafe) await assertDestSafe();
     await nonAsarFs.promises.mkdir(parent, { recursive: true });
     let cur = parent;
     while (!createdDirs.has(cur) && cur.length >= dstRoot.length) {
@@ -810,13 +941,13 @@ export async function cloneWorktreeTreeCow(
     await ensureParentDir(dstFile);
     const stat = await nonAsarFs.promises.lstat(srcFile);
     if (stat.isSymbolicLink()) {
-      await cloneSymlink(srcFile, dstFile);
+      await cloneSymlink(srcFile, dstFile, assertDestSafe);
       return;
     }
     if (!stat.isFile()) {
       throw new Error(`Unexpected non-file tracked entry during CoW clone: ${rel}`);
     }
-    await cloneFile(srcFile, dstFile, stat.mode);
+    await cloneFile(srcFile, dstFile, stat.mode, assertDestSafe);
   };
 
   await drainBounded(trackedRes.stdout.split("\0").filter(Boolean), TRACKED_CLONE_CONCURRENCY, cloneOneTracked);
@@ -1316,6 +1447,9 @@ export function removeGitAdminDirSafe(commonGitDir: string, adminId: string): vo
     return;
   }
   const adminDir = path.join(commonGitDir, "worktrees", adminId);
+  if (!isAtOwnPlace(commonGitDir, adminDir)) {
+    return;
+  }
   try {
     fs.rmSync(adminDir, { recursive: true, force: true });
   } catch {
@@ -1329,14 +1463,53 @@ export function quarantineAndRemoveDir(
   label: string,
   renameSyncFn: (src: string, dst: string) => void,
   logger: Logger,
-): void {
-  if (!fs.existsSync(dirToRemove)) return;
+  guards?: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean; noInPlaceFallback?: boolean },
+): boolean {
+  let sourceRealPath: string;
   try {
-    fs.mkdirSync(quarantineDir, { recursive: true });
-    const target = path.join(quarantineDir, `${label}-${randomBytes(4).toString("hex")}`);
-    renameSyncFn(dirToRemove, target);
-    removeLaneTrashInBackground(target, logger);
+    const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
+    if (!st) return true;
+    if (st.isSymbolicLink()) {
+      // Unlink only the link itself (never its target) when called without an explicit source guard
+      // (e.g. rollback of a claimed path so a stale link never blocks fallback `git worktree add`).
+      if (!guards?.isSourceInPlace) {
+        try {
+          fs.unlinkSync(dirToRemove);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
+    }
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return false;
+    sourceRealPath = fs.realpathSync.native(dirToRemove);
   } catch {
-    removeLaneTrashInBackground(dirToRemove, logger);
+    return false;
+  }
+  try {
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return false;
+    fs.mkdirSync(quarantineDir, { recursive: true });
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return false;
+    const quarantineRealPath = fs.realpathSync.native(quarantineDir);
+    const targetName = `${label}-${randomBytes(4).toString("hex")}`;
+    const target = path.join(quarantineDir, targetName);
+    const expectedTargetRealPath = path.join(quarantineRealPath, targetName);
+    renameSyncFn(dirToRemove, target);
+    if (guards?.isQuarantineInPlace && !guards.isQuarantineInPlace()) return true;
+    removeLaneTrashInBackground(target, logger, { expectedRealPath: expectedTargetRealPath });
+    return true;
+  } catch {
+    if (guards?.noInPlaceFallback) return false;
+    if (guards?.isSourceInPlace && !guards.isSourceInPlace()) return false;
+    try {
+      const st = fs.lstatSync(dirToRemove, { throwIfNoEntry: false });
+      if (!st) return true;
+      if (st.isSymbolicLink() || fs.realpathSync.native(dirToRemove) !== sourceRealPath) return false;
+    } catch {
+      return false;
+    }
+    removeLaneTrashInBackground(dirToRemove, logger, { expectedRealPath: sourceRealPath });
+    return true;
   }
 }

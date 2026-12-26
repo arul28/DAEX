@@ -292,6 +292,7 @@ struct WorkProofSheet: View {
       .padding(.horizontal, 16)
       .padding(.bottom, 24)
     }
+    .scrollIndicators(.hidden)
   }
 
   /// "[funnel] This turn · 6 [x]": the sheet shows only what a thread link

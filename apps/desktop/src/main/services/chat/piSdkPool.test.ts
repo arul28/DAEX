@@ -87,7 +87,9 @@ class FakePiChild extends EventEmitter {
 
 type ActivityScope = { cliPath: string; chatSessionId: string; runtimeSocketPath: string };
 
-async function acquire(poolKey: string, child: FakePiChild, activityScope?: ActivityScope) {
+type WorkerPolicy = Partial<Pick<Parameters<typeof acquirePiSdkConnection>[0], "readOnly" | "refuseOwnStatus" | "tools" | "approvalTools" | "extensions" | "mcp">>;
+
+async function acquire(poolKey: string, child: FakePiChild, activityScope?: ActivityScope, policy: WorkerPolicy = {}) {
   forkMock.mockReturnValue(child);
   return acquirePiSdkConnection({
     poolKey,
@@ -97,6 +99,7 @@ async function acquire(poolKey: string, child: FakePiChild, activityScope?: Acti
     agentDir: path.join(os.tmpdir(), "ade-pi-pool-test-agent"),
     baseEnv: {},
     ...(activityScope ? { activityScope } : {}),
+    ...policy,
   });
 }
 
@@ -146,6 +149,45 @@ describe("Pi SDK worker activity scope pooling", () => {
     expect(forkMock).toHaveBeenCalledTimes(2);
 
     releasePiSdkConnection(poolKey, replacement.generation);
+  });
+});
+
+describe("Pi SDK worker policy pooling", () => {
+  // Pi fixes a worker's tools when it starts, so reusing one would hand its access on.
+  it.each<[string, WorkerPolicy, WorkerPolicy]>([
+    ["read-only state", { tools: ["read", "bash"], readOnly: true }, { tools: ["read", "bash"] }],
+    ["say over its own status", { readOnly: true, refuseOwnStatus: true }, { readOnly: true }],
+    ["tools", { tools: ["read"] }, { tools: ["read", "write"] }],
+    ["approval cards", { tools: ["read", "bash"], approvalTools: ["bash"] }, { tools: ["read", "bash"], approvalTools: [] }],
+    ["extensions", {}, { extensions: true }],
+    ["MCP servers", {}, { mcp: { approval: false, userConfig: false } }],
+  ])("never hands a pooled worker to a chat with other %s, in either direction", async (_name, strict, loose) => {
+    for (const [before, after] of [[strict, loose], [loose, strict]] as const) {
+      const poolKey = `pi-policy:${Math.random()}`;
+      const worker = new FakePiChild(true);
+      const first = await acquire(poolKey, worker, undefined, before);
+      const same = await acquire(poolKey, worker, undefined, { ...before, ...(before.tools ? { tools: [...before.tools].reverse() } : {}) });
+      expect(same.generation).toBe(first.generation);
+      const other = await acquire(poolKey, new FakePiChild(true), undefined, after);
+      expect(other.pooled).not.toBe(first.pooled);
+      expect(worker.exitCode).toBe(0);
+      releasePiSdkConnection(poolKey, other.generation);
+    }
+  });
+
+  it("keeps a living worker when an MCP sign-in renews, and replaces it for another server", async () => {
+    const poolKey = `pi-policy:${Math.random()}`;
+    const withServer = (name: string, token: string): WorkerPolicy => ({
+      mcp: { approval: true, userConfig: false, servers: { [name]: { url: "https://mcp.test", headers: { Authorization: token } } } },
+    });
+    const worker = new FakePiChild(true);
+    const first = await acquire(poolKey, worker, undefined, withServer("docs", "Bearer one"));
+    const renewed = await acquire(poolKey, new FakePiChild(true), undefined, withServer("docs", "Bearer two"));
+    expect(renewed.pooled).toBe(first.pooled);
+    const other = await acquire(poolKey, new FakePiChild(true), undefined, withServer("mail", "Bearer two"));
+    expect(other.pooled).not.toBe(first.pooled);
+    expect(worker.exitCode).toBe(0);
+    releasePiSdkConnection(poolKey, other.generation);
   });
 });
 

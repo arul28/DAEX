@@ -395,7 +395,7 @@ export function LaneShareRightsPanel({
               hint="Resets daily in your local time zone."
               control={(
                 <input
-                  className="kit-input kit-num ade-ls-limit"
+                  className="ade-modern-field kit-num ade-ls-limit"
                   inputMode="numeric"
                   disabled={disabled}
                   value={rights.limits.messagesPerDay ?? ""}
@@ -409,7 +409,7 @@ export function LaneShareRightsPanel({
               title="Messages in total"
               control={(
                 <input
-                  className="kit-input kit-num ade-ls-limit"
+                  className="ade-modern-field kit-num ade-ls-limit"
                   inputMode="numeric"
                   disabled={disabled}
                   value={rights.limits.messagesTotal ?? ""}

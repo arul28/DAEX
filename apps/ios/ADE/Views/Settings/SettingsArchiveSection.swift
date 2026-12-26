@@ -346,6 +346,28 @@ struct ArchiveEverywhereSections: View {
     }
   }
 
+  /// The cloud computers that go with this item: a lane takes what its chats
+  /// borrowed, its archived chats' too (the phone's own lists may not have those).
+  private func borrowedComputers(_ entry: ArchiveEntry) -> [CloudServerInstance] {
+    let isLane = entry.item.kind == "lane"
+    // Another computer can hold a lane with the same id, and so can another copy of the project there.
+    let checkout = syncFleetParseMarkedProjectId(entry.machine.projectId)?.projectId ?? entry.machine.projectId
+    let laneId = entry.machine.machineKey.map { workRemoteLaneId(machineKey: $0, laneId: entry.item.id, checkoutProjectId: checkout) } ?? entry.item.id
+    let archived = store.entries.filter { $0.machine.id == entry.machine.id && $0.item.kind != "lane" }.map(\.item)
+    var chats = isLane ? Set(archived.filter { $0.laneId == entry.item.id }.map(\.id)) : [entry.item.id]
+    // Subagents of subagents go too; a lane's delete leaves those in another lane.
+    var grew = true
+    while grew {
+      let below = archived.filter { workParentChatRowId($0.parentChatId).map(chats.contains) == true && !chats.contains($0.id)
+        && (!isLane || $0.laneId == nil || $0.laneId == entry.item.id) }.map(\.id)
+      chats.formUnion(below)
+      grew = !below.isEmpty
+    }
+    return isLane
+      ? syncService.cloudBorrowedInstances(forLaneId: laneId, archived: chats)
+      : syncService.cloudBorrowedInstances(deletingChats: chats, on: entry.machine.machineKey ?? syncService.focusedMachineKey)
+  }
+
   private func row(_ entry: ArchiveEntry) -> some View {
     let disabled = store.isBusy || !canRunLiveActions
     return ArchiveRow(
@@ -364,9 +386,13 @@ struct ArchiveEverywhereSections: View {
       }
       Button("Cancel", role: .cancel) {}
     } message: {
-      Text(entry.item.kind == "lane"
-        ? "Gone for good, transcripts and its folder too. Its branch stays."
-        : "Gone for good, its transcript too.")
+      Text(cloudPrependingBorrowedDelete(
+        borrowedComputers(entry),
+        subject: entry.item.kind == "lane" ? .lane : .chat,
+        to: entry.item.kind == "lane"
+          ? "The lane, its transcripts and its folder are gone for good. Its branch stays."
+          : "The \(entry.item.kind == "shell" ? "shell" : "chat") and its transcript are gone for good."
+      ))
     }
     .alert(
       "\(entry.item.title) has unsaved work",
@@ -380,11 +406,13 @@ struct ArchiveEverywhereSections: View {
       Text(store.pendingForce?.message ?? "")
     }
     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-      Button(role: .destructive) {
+      // No destructive role: SwiftUI then takes the row out at the tap, and the question above goes with it.
+      Button {
         store.pendingDelete = entry
       } label: {
         Label("Delete", systemImage: "trash")
       }
+      .tint(ADEColor.danger)
       .disabled(disabled)
     }
     .adeContextMenu {

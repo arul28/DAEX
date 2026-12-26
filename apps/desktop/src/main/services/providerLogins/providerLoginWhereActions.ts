@@ -459,6 +459,21 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
     return { result: "later_offline", message: `That computer ${on ? "signs in to" : "signs out of"} ${nameOf(provider)} when it is back on.` };
   }
 
+  /** How to end one copy's login at its provider; null when DAEX can't (another provider, an unreadable copy). */
+  function loginToEnd(provider: ProviderLoginProvider, copy: ReturnType<typeof readProviderLoginPayload>): { id: string; end: () => Promise<boolean> } | null {
+    if (provider === "codex") {
+      const file = copy?.files.find((entry) => entry.rel === "auth.json");
+      const bytes = file ? carriedFileBytes(file) : null;
+      return bytes && deps.endCodexLogin ? { id: shortHash(bytes), end: () => deps.endCodexLogin!(bytes) } : null;
+    }
+    if (provider === "opencode") {
+      const row = copy?.parts?.openCodeCredential;
+      const value = isRecord(row) && isRecord(row.value) ? row.value : null;
+      return value && deps.endOpenCodeLogin ? { id: shortHash(JSON.stringify(value)), end: () => deps.endOpenCodeLogin!(value) } : null;
+    }
+    return null;
+  }
+
   function loginChanged(provider: ProviderLoginProvider): void {
     noteProviderLoginChanged(provider);
   }
@@ -658,7 +673,8 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
 
     /**
      * End one account: every computer and DAEX Cloud removes its copy, the ones
-     * that are off when they return. Codex can also end the login itself.
+     * that are off when they return. For Codex and OpenCode, DAEX also ends the
+     * login itself, at OpenAI or opencode.ai.
      */
     async signOutEverywhere(args: { provider: ProviderLoginProvider; key: string; evenIfInUse?: boolean }): Promise<ProviderLoginStatus> {
       const { provider } = args;
@@ -673,20 +689,16 @@ export function createWhereActions(s: SyncShared, parts: WhereParts) {
       const ask = args.evenIfInUse ? null : askInUse(provider, keys, state);
       if (ask) return await answer(ask);
       // Read before the account drops them: ending a login takes its full copy.
-      const logins = provider === "codex" && deps.endCodexLogin
-        ? keys.map((key) => readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key))?.files.find((file) => file.rel === "auth.json"))
-        : [];
+      const logins = keys.map((key) => loginToEnd(provider, readProviderLoginPayload(vault.get(ACCOUNT_SCOPE_ALL, PROVIDER_LOGIN_VAULT_KIND, key))));
       const told = await setWhere(vault, keys, { end: true });
       if (told !== "ok") return await answer(failed(WHERE_FAILED[told]));
       const gone = await settle(vault, provider, noneHere(state, keys));
-      let ended = logins.length > 0;
+      let ended = true;
       const tried = new Set<string>();
-      for (const file of logins) {
-        const bytes = file ? carriedFileBytes(file) : null;
-        const id = bytes ? shortHash(bytes) : "";
-        if (bytes && tried.has(id)) continue;
-        tried.add(id);
-        ended = Boolean(bytes && await deps.endCodexLogin!(bytes).catch((error: unknown) => {
+      for (const login of logins) {
+        if (login && tried.has(login.id)) continue;
+        if (login) tried.add(login.id);
+        ended = Boolean(login && await login.end().catch((error: unknown) => {
           warn("provider_login.end_failed", error);
           return false;
         })) && ended;

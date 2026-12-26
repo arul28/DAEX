@@ -1,4 +1,5 @@
 import { isProfileProvider } from "../../../shared/providerCapabilities";
+import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -6,6 +7,7 @@ import {
   type SettingChangeApproval,
   type SettingValuesDeps,
 } from "../settings/settingValuesService";
+import { cloudTierRequestCardId } from "../../../shared/cloudTierRequest";
 import { CLOUD_DEFAULT_TIER_SETTING_KEY } from "../../../shared/cloudTiers";
 import { whenStorageAnswers } from "../state/unansweringRoots";
 import { getProviderMachineSettingsSnapshot, updateProviderMachineSettings } from "../ai/providerMachineSettings";
@@ -41,6 +43,8 @@ import { createAttachmentPartStore, type AttachmentPartArgs, type AttachmentPart
 import { createHash } from "node:crypto";
 import { cloudCardChatLocator, cloudPhone, noteCloudPhoneHolderMayHaveMoved, type CloudCardChatService, type CloudCardChatTarget } from "./cloudChatHooks";
 export { cloudPhoneHolder, noteCloudPhoneChatTurn, noteCloudPhoneHolderMayHaveMoved, setCloudCardChatLocator, watchCloudPhoneHolder, type CloudCardChatTarget } from "./cloudChatHooks";
+import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { assertOwnStatusReport } from "./ownStatusReport";
 import type { AdeRuntime } from "../../../../../ade-cli/src/bootstrap";
 import { ingestSceneSnapshot } from "../scenes/sceneSnapshotIngest";
 import {
@@ -81,7 +85,7 @@ import {
 } from "../ai/apiKeyStore";
 import type { ApiCredentialStoreArgs } from "../../../shared/types/apiCredentials";
 import type { JevDecideRequest } from "../../../shared/types/jev";
-import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs } from "../../../shared/terminalWatch";
+import { readTerminalListWatchesArgs, readTerminalUnwatchArgs, readTerminalWatchArgs, readVerifiedRemoteTerminalWatcher } from "../../../shared/terminalWatch";
 import type {
   AntigravitySignInCancelArgs,
   AntigravitySignInCompleteArgs,
@@ -173,6 +177,8 @@ import type {
 import type { AutomationRule } from "../../../shared/types/config";
 import { collectAcpProviderDiagnostics, requireAcpProvider } from "../ai/acpProviderDiagnostics";
 import { stripHostOnlyChatMetadata } from "../../../shared/chatAutoResume";
+import { isNewWritingOfPerson } from "../../../shared/chatMessageAuthorship";
+import { isDroppedSteerDeliveryState } from "../../../shared/chatTranscript";
 import { areAutomationsEnabledForPackagedState } from "../../../shared/automationAvailability";
 import type { LinearIngressStatus } from "../automations/linearIngressService";
 import type { AutomationWebhookTriggerConfig } from "../../../shared/types/config";
@@ -200,6 +206,7 @@ import {
 } from "../chat/draftService";
 import type {
   AiConfig,
+  AiProviderModelListArgs,
   AcknowledgeLaneDependencyStatusArgs,
   ApplyLaneTemplateArgs,
   GetLaneDependencyStatusArgs,
@@ -392,14 +399,17 @@ import { createDevicePicks } from "../devicePicks/devicePickRuntime";
 import type { AccountComputer } from "../devicePicks/devicePlaces";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
 import { DevicePickRefusal, type DevicePickService } from "../devicePicks/devicePickService";
-import { DEVICE_PLACE_CLOUD_IPHONE } from "../../../shared/devicePicks";
+import { DEVICE_PLACE_CLOUD_IPHONE, DEVICE_PLACE_EXPO_GO, sameDevicePlace } from "../../../shared/devicePicks";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { evaluateCloudPhoneDailySpendCap } from "../adeCloud/cloudPhoneEligibility";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
+import { isCloudRunnerChatEnded } from "../adeCloud/cloudRunnerRelease";
 import { buildProviderLoginsDomainService } from "../providerLogins/providerLoginActions";
 import { noteCloudComputerMade, observeCloudComputerLists } from "../providerLogins/providerLoginCloudComputers";
 import { ADE_CLOUD_HOME_UNAVAILABLE } from "../../../shared/automationCloud";
-import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService } from "../adeCloud/cloudPhoneService";
+import { ADE_CLOUD_HOME_DEVICE_ID, AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../../shared/automationHome";
+import { CloudPhoneError, createCloudPhoneService, type CloudPhoneService, type CloudPhoneStartGate } from "../adeCloud/cloudPhoneService";
 import { cloudPhoneCallerChat } from "../adeCloud/cloudPhoneRun";
 import { captureError, markReportedToSentry } from "../../../shared/sentry/capture";
 import { CLOUD_ACCESS_REFUSED } from "../adeCloud/cloudProvider";
@@ -564,6 +574,48 @@ async function requireAdeCloudHome(runtime: AdeRuntime): Promise<void> {
   if (!(await cloudAccessEnabled(cloudAccessDeps(runtime)))) throw new AdeExpectedError(ADE_CLOUD_HOME_UNAVAILABLE, "user");
 }
 
+async function saveAutomationDraftGuarded(
+  runtime: AdeRuntime,
+  plannerService: NonNullable<AdeRuntime["automationPlannerService"]>,
+  args: AutomationSaveDraftRequest,
+): Promise<AutomationSaveDraftResult> {
+  const draftHome = args?.draft?.home;
+  const toCloud = isAdeCloudHome(draftHome);
+  const existingId = typeof args?.draft?.id === "string" ? args.draft.id.trim() : "";
+  const snapshot = existingId ? runtime.projectConfigService?.get() : null;
+  const existingAutomations = snapshot?.effective?.automations ?? snapshot?.local?.automations ?? [];
+  const existing = existingId
+    ? existingAutomations.find((rule) => rule?.id === existingId) ?? null
+    : null;
+  const staysOnCloud = !draftHome && isAdeCloudHome(existing?.home);
+  if (toCloud || staysOnCloud) {
+    if (args?.savedBy === "agent") {
+      throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+    }
+    await requireAdeCloudHome(runtime);
+  }
+  return plannerService.saveDraft(args);
+}
+
+function buildAutomationPlannerDomainService(runtime: AdeRuntime): OpaqueService | null {
+  const plannerService = runtime.automationPlannerService;
+  if (!plannerService) return null;
+  return toService({
+    ...(typeof plannerService.parseNaturalLanguage === "function"
+      ? { parseNaturalLanguage: (req: Parameters<typeof plannerService.parseNaturalLanguage>[0]) => plannerService.parseNaturalLanguage(req) }
+      : {}),
+    ...(typeof plannerService.validateDraft === "function"
+      ? { validateDraft: (req: Parameters<typeof plannerService.validateDraft>[0]) => plannerService.validateDraft(req) }
+      : {}),
+    ...(typeof plannerService.simulate === "function"
+      ? { simulate: (req: Parameters<typeof plannerService.simulate>[0]) => plannerService.simulate(req) }
+      : {}),
+    ...(typeof plannerService.saveDraft === "function"
+      ? { saveDraft: (req: AutomationSaveDraftRequest) => saveAutomationDraftGuarded(runtime, plannerService, req) }
+      : {}),
+  });
+}
+
 function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainService | null {
   const automationService = runtime.automationService;
   const plannerService = runtime.automationPlannerService;
@@ -576,21 +628,14 @@ function buildAutomationsDomainService(runtime: AdeRuntime): AutomationsDomainSe
       if (!trimmed) return null;
       return projectConfigService.get().effective.automations.find((r) => r.id === trimmed) ?? null;
     },
-    saveRule: async (args) => {
-      if (args?.draft?.home === "ade-cloud") {
-        if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
-        }
-        await requireAdeCloudHome(runtime);
-      }
-      return plannerService.saveDraft(args);
-    },
+    saveRule: (args) => saveAutomationDraftGuarded(runtime, plannerService, args),
     deleteRule: ({ id }) => automationService.deleteRule({ id }),
     toggleRule: ({ id, enabled }) => automationService.toggle({ id, enabled }),
     setRunOn: async (args) => {
-      if (args?.cloud) {
+      const toCloud = Boolean(args?.cloud) || args?.deviceId?.trim() === ADE_CLOUD_HOME_DEVICE_ID;
+      if (toCloud) {
         if (args.savedBy === "agent") {
-          throw new AdeExpectedError(`Only you can set an automation to run on ${BRAND.CLOUD_NAME}. Open it in Automations and switch Run on to ${BRAND.CLOUD_NAME}.`, "user");
+          throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
         }
         await requireAdeCloudHome(runtime);
       }
@@ -1242,6 +1287,16 @@ function requireCallerSessionId(value: unknown): string {
   return sessionId;
 }
 
+/** `assertOwnStatusReport` with this runtime's chats and terminals. */
+function requireOwnStatusReport(runtime: AdeRuntime, action: string, sessionId: string, callerSessionId: unknown): void {
+  const chats = runtime.agentChatService;
+  assertOwnStatusReport({ action, sessionId, callerSessionId }, {
+    isSideChat: (id) => chats?.isSideChat?.(id) === true,
+    parentSessionId: (id) => chats?.getChatParentSessionId?.(id) ?? runtime.sessionService?.get(id)?.orchestrationParentSessionId,
+    terminalChatSessionId: (id) => runtime.sessionService?.get(id)?.chatSessionId,
+  });
+}
+
 /**
  * A send or steer may carry attachments with no words (the composer allows it,
  * and the chat service routes it), so only a send with nothing at all needs
@@ -1839,8 +1894,35 @@ function buildChatDomainService(runtime: AdeRuntime): OpaqueService | null {
   // Actions arrive as one object (`ade chat ask --clear` sends `{ sessionId }`);
   // the service takes the id itself.
   if (typeof base.clearAsk === "function") {
-    service.clearAsk = (args?: unknown) =>
-      agentChatService.clearAsk(readStringActionArg(args, "sessionId"));
+    service.clearAsk = (args?: unknown) => {
+      const sessionId = readStringActionArg(args, "sessionId");
+      requireOwnStatusReport(runtime, "clearAsk", sessionId, asActionRecord(args).callerSessionId);
+      return agentChatService.clearAsk(sessionId);
+    };
+  }
+  if (typeof base.postLeadUserUpdate === "function") {
+    service.leadUpdate = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.leadUpdate");
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      const text = requireNonEmptyString(record.text, "text");
+      requireOwnStatusReport(runtime, "leadUpdate", sessionId, record.callerSessionId);
+      return agentChatService.postLeadUserUpdate({ sessionId, text });
+    };
+  }
+  if (typeof base.markLeadTurnSilent === "function") {
+    service.leadSilent = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.leadSilent");
+      const sessionId = requireNonEmptyString(record.sessionId, "sessionId");
+      requireOwnStatusReport(runtime, "leadSilent", sessionId, record.callerSessionId);
+      return agentChatService.markLeadTurnSilent({ sessionId });
+    };
+  }
+  if (typeof base.setParent === "function") {
+    service.setParent = (args?: unknown) => {
+      const record = readObjectActionArg(args, "chat.setParent");
+      const { allowExternalParent: _ignored, ...rest } = record;
+      return agentChatService.setParent(rest as Parameters<typeof agentChatService.setParent>[0]);
+    };
   }
   if (typeof base.listScheduledWork === "function") {
     service.listScheduledWork = (args?: unknown) => {
@@ -2632,6 +2714,7 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       const record = readObjectActionArg(args, "session.requestSessionAttention");
       const sessionId = requireCallerSessionId(record.sessionId);
       const message = requireNonEmptyString(record.message, "message");
+      requireOwnStatusReport(runtime, "requestSessionAttention", sessionId, record.callerSessionId);
       const raised = requestSessionAttentionForRuntime(runtime, {
         sessionId,
         message,
@@ -2652,12 +2735,27 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       const record = readObjectActionArg(args, "session.setSessionStatusNote");
       const sessionId = requireCallerSessionId(record.sessionId);
       const quiet = record.quietReport === true;
+      const alertParent = record.alertParent === true;
       const note = record.note;
-      if (typeof note !== "string" && !(quiet && note === undefined)) {
+      if (typeof note !== "string" && !((quiet || alertParent) && note === undefined)) {
         throw new AdeExpectedError("setSessionStatusNote requires a string `note` field.", "user");
       }
-      if (typeof note === "string" && (!quiet || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
+      requireOwnStatusReport(runtime, "setSessionStatusNote", sessionId, record.callerSessionId);
+      if (typeof note === "string" && (!(quiet || alertParent) || note.trim()) && !sessionService.setStatusNote(sessionId, note || null)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
+      }
+      if (alertParent) {
+        const alertOutcome = runtime.agentChatService?.requestAlertParent?.(
+          sessionId,
+          typeof note === "string" ? note : undefined,
+        ) ?? { armed: false, reason: "unavailable" };
+        return {
+          ok: true,
+          sessionId,
+          alertParentRequested: true,
+          alertParentArmed: alertOutcome.armed,
+          ...(alertOutcome.reason ? { alertParentReason: alertOutcome.reason } : {}),
+        };
       }
       const outcome = runtime.agentChatService?.requestQuietReport?.(sessionId, quiet)
         ?? { armed: false, reason: "unavailable" };
@@ -2676,6 +2774,7 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
       if (value !== null && typeof value !== "string") {
         throw new Error("setSessionActivity requires a supported string `value` or null.");
       }
+      requireOwnStatusReport(runtime, "setSessionActivity", sessionId, record.callerSessionId);
       if (!sessionService.setSessionActivity(sessionId, value)) {
         throw new AdeExpectedError(`Session '${sessionId}' was not found.`, "user");
       }
@@ -2893,6 +2992,19 @@ function buildSessionDomainService(runtime: AdeRuntime): OpaqueService | null {
         updated: new Set(updatedSessionIds).size,
         workGroup: group,
       };
+    },
+    setLead: async (args?: unknown) => {
+      const parsed = parseSetSessionLeadArgs(args);
+      return runtime.agentChatService?.setSessionLead
+        ? await runtime.agentChatService.setSessionLead(parsed)
+        : sessionService.setLead(parsed.sessionId, parsed.lead);
+    },
+    generateLeadAvatar: async (args?: unknown) => {
+      const parsed = parseGenerateLeadAvatarArgs(args);
+      if (!runtime.agentChatService?.generateLeadAvatar) {
+        throw new AdeExpectedError("Chat service is unavailable on this runtime.", "user");
+      }
+      return await runtime.agentChatService.generateLeadAvatar(parsed);
     },
     updateWorkGroup: (args?: unknown) => {
       const record = readObjectActionArg(args, "session.updateWorkGroup");
@@ -3931,6 +4043,11 @@ function buildAiDomainService(runtime: AdeRuntime): OpaqueService | null {
     },
     verifyApiKeyConnection: (args?: { provider?: string }) =>
       aiIntegrationService.verifyApiKeyConnection(requireNonEmptyString(args?.provider, "provider")),
+    loadProviderModels: (args?: Partial<AiProviderModelListArgs>) =>
+      aiIntegrationService.loadProviderModels({
+        ...args,
+        baseUrl: requireNonEmptyString(args?.baseUrl, "baseUrl"),
+      }),
     // The one-provider sign-in check: it runs that provider's own check (its
     // CLI, agent or SDK) on this machine, within 20 s.
     verifyProviderSignIn: (args?: { provider?: string }) =>
@@ -4779,6 +4896,10 @@ function buildLinearOAuthDomainService(runtime: AdeRuntime): OpaqueService | nul
         connection: await buildRuntimeLinearConnectionStatus(runtime),
       };
     },
+    /** Stops a sign-in that waits for the browser, the person's own or an agent install. */
+    async cancelSession(args?: unknown) {
+      return service.cancelSession(readStringActionArg(args, "sessionId"));
+    },
   };
 }
 
@@ -4900,7 +5021,11 @@ function buildTerminalDomainService(runtime: AdeRuntime): TerminalDomainService 
     // Terminal watches run where the chat runs. A runtime without one (no chat
     // service) answers plainly instead of advertising a watch nobody delivers.
     async watch(args) {
-      return await requireTerminalWatchService(runtime).watch(readTerminalWatchArgs(args));
+      const parsed = readTerminalWatchArgs(args);
+      const verifiedRemote = readVerifiedRemoteTerminalWatcher(args);
+      return await requireTerminalWatchService(runtime).watch(
+        verifiedRemote ? { ...parsed, remoteWatcher: verifiedRemote } : parsed,
+      );
     },
     unwatch(args) {
       return requireTerminalWatchService(runtime).unwatch(readTerminalUnwatchArgs(args));
@@ -5245,6 +5370,12 @@ function integrationConnectAdapters(runtime: AdeRuntime) {
     linearStatus: runtime.linearCredentialService ? () => buildRuntimeLinearConnectionStatus(runtime) : null,
     jiraService: runtime.jiraService ?? null,
     appStoreConnect: appStoreConnectServiceFor(runtime),
+    account: () => {
+      const vault = runtime.accountVaultStore;
+      const status = runtime.accountAuthService?.getStatus();
+      const userId = status?.signedIn ? status.userId?.trim() : null;
+      return vault && userId ? { userId, sync: () => vault.sync() } : null;
+    },
   });
 }
 
@@ -5513,7 +5644,7 @@ const CLOUD_PHONE_EXPECTED_CODES: ReadonlySet<string> = new Set([
 ]);
 /** Waiting on a provider (its phone limit, the account's one build at a time, a slow call): a warning, not an error. */
 const CLOUD_PHONE_WARNING_CODES: ReadonlySet<string> = new Set([
-  "phone_busy", "build_running", "phone_unavailable", "phone_queue_timeout", "fetch_timeout", "tool_timeout", "fetch_failed",
+  "phone_busy", "phone_gone", "build_running", "phone_unavailable", "phone_queue_timeout", "fetch_timeout", "tool_timeout", "fetch_failed",
 ]);
 
 /**
@@ -5582,6 +5713,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     planGuard(args);
     const gate = cloudPhoneStartGateFor(runtime, service, approvePhoneStart, args);
     rememberCloudPhoneChat(args, runtime);
+    await refuseMovedOffCloudIphone(runtime, args);
     return gate
       ? await service.withStartApproval(gate, () => run(args))
       : await run(args);
@@ -5637,6 +5769,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     deviceState: guarded(service.deviceState),
     extend: async (args) => {
       planGuard(args);
+      await refuseMovedOffCloudIphone(runtime, args);
       const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
       const rawMinutes = obj?.minutes;
       const requestedMinutes = rawMinutes === undefined
@@ -5820,12 +5953,25 @@ async function enforceCloudPhoneDailySpendCap(
   return { enforced: check.enforced, capMinutesPerDay: check.capMinutesPerDay, maxSessionMinutes: check.maxSessionMinutes };
 }
 
+/** The person moved iPhone work off the cloud: their agent doesn't use a phone that still runs either (the start gate hears only starts). */
+async function refuseMovedOffCloudIphone(runtime: AccountDomainRuntime, args: unknown): Promise<void> {
+  const approval = (args as { approval?: { by?: unknown } | null } | null | undefined)?.approval;
+  const chatSessionId = approval && approval.by !== "person" ? cloudPhoneCallerChat(args) : null;
+  const picks = chatSessionId ? await devicePicksOfChat(runtime, chatSessionId) : null;
+  if (!chatSessionId || !picks) return;
+  const work = { kind: "ios" as const, chatSessionId, laneId: null };
+  const place = picks.resolve(work)?.place;
+  if (!place || place === DEVICE_PLACE_EXPO_GO || sameDevicePlace(place, DEVICE_PLACE_CLOUD_IPHONE)) return;
+  await picks.authorize({ ...work, target: DEVICE_PLACE_CLOUD_IPHONE, approved: true })
+    .catch((error: unknown) => { throw cloudPhoneRefusal(error); });
+}
+
 function cloudPhoneStartGateFor(
   runtime: AccountDomainRuntime,
   service: CloudPhoneService,
   approvePhoneStart: CloudPhoneStartApprover,
   args: unknown,
-): (({ device, slot }: { device?: CloudPhoneDevice | null; slot?: string | null }) => Promise<{ started?: () => void; release: () => void; maxMinutes?: number; dailyCapMinutes?: number } | null>) | null {
+): CloudPhoneStartGate | null {
   const chats = runtime.agentChatService ?? null;
   const obj = args && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : null;
   const rawApproval = obj?.approval;
@@ -5840,12 +5986,12 @@ function cloudPhoneStartGateFor(
   // approval cards, but still enforce any active daily spend cap.
   if (!stamp) {
     if (!runtime.db || !hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) return null;
-    return async ({ device: startDevice, slot: startSlot }) => {
+    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach }) => {
       const device = startDevice ?? requestedDevice;
       const phoneSlot = startSlot ?? requestedSlot;
       const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
       try {
-        const active = await service.isSessionActive(device, phoneSlot ?? undefined);
+        const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
         const cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
           slot: phoneSlot,
           reusingLiveSlot: active,
@@ -5865,6 +6011,8 @@ function cloudPhoneStartGateFor(
         throw error;
       }
     };
+    gate.capOnly = true;
+    return gate;
   }
   const chatSessionId = typeof stamp.chatSessionId === "string" && stamp.chatSessionId.trim() ? stamp.chatSessionId.trim() : null;
   const approval: CloudApproval = {
@@ -5873,7 +6021,7 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot }) => {
+  return async ({ device: startDevice, slot: startSlot, attach }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -5885,8 +6033,9 @@ function cloudPhoneStartGateFor(
         .catch((error: unknown) => { throw cloudPhoneRefusal(error); });
     }
     const hasSpendCap = hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
-    // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls.
-    if (!hasSpendCap && await service.isSessionActive(device, phoneSlot ?? undefined)) return null;
+    // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls. Nor for a
+    // command that only uses a running phone: with none, the server refuses it and starts nothing.
+    if (!hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
     const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
@@ -5913,7 +6062,7 @@ function cloudPhoneStartGateFor(
       }
     };
     try {
-      const active = await service.isSessionActive(device, phoneSlot ?? undefined);
+      const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
       if (active && !hasSpendCap) {
         releaseAll();
         return null;
@@ -6038,10 +6187,11 @@ function normalizeChatTarget(
   return "chat" in value && value.chat ? value : { chat: value as CloudCardChatService };
 }
 
-function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
+function localChatHolding(runtime: Pick<AccountDomainRuntime, "agentChatService" | "sessionService" | "projectRoot" | "projectScoutId" | "projectId">): CloudCardChatTarget | null {
   return runtime.agentChatService
     ? {
         chat: runtime.agentChatService,
+        sessions: runtime.sessionService ?? null,
         projectRoot: runtime.projectRoot ?? null,
         projectScoutId: runtime.projectScoutId ?? null,
         projectId: runtime.projectId ?? null,
@@ -6082,7 +6232,7 @@ async function requireChatHolding(
   return holder;
 }
 
-function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
+export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
   if (!localHasCards && !cloudCardChatLocator) return null;
@@ -6142,6 +6292,35 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       if (!holder) return false;
       return Boolean((await holder.chat.getSessionSummary(chatSessionId))?.orchestrationParentSessionId);
     },
+    planWorkGroup: async (chatSessionId, { originUrl }) => {
+      const holder = await chatHolding(chatSessionId);
+      // A cloud lane always has a repository, so a chat in a folder without one
+      // (a personal chat's state root, a plain folder) never shares its group.
+      if (!holder?.projectRoot) return null;
+      const launchOrigin = originUrl ? normalizeGitRemoteIdentity(originUrl) : null;
+      const holderOrigin = normalizeGitRemoteIdentity(readGitOriginUrl(holder.projectRoot));
+      if (launchOrigin && !holderOrigin) return null;
+      if (launchOrigin && holderOrigin && holderOrigin !== launchOrigin) {
+        const userId = runtime.accountAuthService?.getStatus().userId ?? null;
+        const aliases = repositoryKeysOnThisComputer(`repo:${launchOrigin}`, userId)
+          .read.map((key) => key.replace(/^repo:/, ""));
+        if (!aliases.includes(holderOrigin)) return null;
+      }
+      if (typeof holder.chat.planWorkGroupForRemoteChild === "function") {
+        return holder.chat.planWorkGroupForRemoteChild(chatSessionId);
+      }
+      const existingGroup = holder.sessions?.get(chatSessionId)?.workGroup ?? null;
+      return existingGroup ? { group: existingGroup, createdForParent: false } : null;
+    },
+    setParentWorkGroup: async (chatSessionId, group) => {
+      const holder = await chatHolding(chatSessionId);
+      const sessions = holder?.sessions ?? null;
+      if (!sessions) return;
+      const row = sessions.get(chatSessionId);
+      if (row && !row.workGroup && !sessions.isManuallyUngrouped?.(chatSessionId)) {
+        sessions.setWorkGroup(chatSessionId, group);
+      }
+    },
     ...(typeof local?.chat.emitAdeCard === "function" || cloudCardChatLocator
       ? {
           postCard: async (chatSessionId: string, card: AdeCardPayload) => {
@@ -6152,13 +6331,13 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
           },
         }
       : {}),
-    ...(typeof local?.chat.readAdeCard === "function" || cloudCardChatLocator
+    ...(typeof local?.chat.readAdeCards === "function" || cloudCardChatLocator
       ? {
-          readCard: async (chatSessionId: string, cardId: string) => {
+          readCards: async (chatSessionId: string, variant: AdeCardPayload["variant"]) => {
             const holder = await chatHolding(chatSessionId);
-            return holder && typeof holder.chat.readAdeCard === "function"
-              ? await holder.chat.readAdeCard({ sessionId: chatSessionId, cardId })
-              : null;
+            return holder && typeof holder.chat.readAdeCards === "function"
+              ? holder.chat.readAdeCards({ sessionId: chatSessionId, variant })
+              : [];
           },
         }
       : {}),
@@ -6168,111 +6347,57 @@ function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprov
       ? {
           tellAgent: async (chatSessionId: string, text: string) => {
             const holder = await chatHolding(chatSessionId);
-            if (holder && typeof holder.chat.messageSession === "function") {
-              await holder.chat.messageSession({
-                sessionId: chatSessionId,
-                kind: "wake",
-                text,
-                metadata: { hostContinuation: { reason: "card_answer" } },
-              });
-            }
+            if (typeof holder?.chat.messageSession !== "function") throw new Error("DAEX can't reach this chat now.");
+            // The person's own answer: a Scout's chain of wakes never counts or refuses it.
+            await holder.chat.messageSession({
+              sessionId: chatSessionId,
+              kind: "wake",
+              text,
+              metadata: { hostContinuation: { reason: "card_answer" } },
+            }, { wakeChain: "person" });
           },
         }
       : {}),
     ...(typeof local?.chat.queueAgentNote === "function" || cloudCardChatLocator
       ? {
-          noteForNextTurn: (chatSessionId: string, note: string) => {
-            void chatHolding(chatSessionId)
-              .then((holder) => holder?.chat.queueAgentNote?.({ sessionId: chatSessionId, note }))
-              .catch((error: unknown) => runtime.logger.warn("cloud.approval_note_failed", { error: getErrorMessage(error) }));
+          noteForNextTurn: async (chatSessionId: string, note: string) => {
+            const holder = await chatHolding(chatSessionId);
+            if (typeof holder?.chat.queueAgentNote !== "function") throw new Error("DAEX can't reach this chat now.");
+            holder.chat.queueAgentNote({ sessionId: chatSessionId, note });
           },
         }
       : {}),
-    chatResumedSince: async (chatSessionId: string, requestId: string) => {
+    chatResumedSince: async (chatSessionId: string, askedAt: string | null) => {
+      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
+      // Running since before the agent asked: not restarted for the change yet. Nor is it known for a card with no
+      // time: the agent hears it twice rather than never.
+      if (!(Date.parse(askedAt ?? "") < hostBootMs)) return false;
       const holder = await chatHolding(chatSessionId);
       if (!holder || typeof holder.chat.getChatEventHistory !== "function") return false;
-      // Host-local clock & transcript sequence only (zero cross-machine clock skew):
-      // check for any non-host human `user_message` written AFTER both the size-request
-      // card and this host process's boot time (after a resize/move reboot). Do NOT
-      // short-circuit on `summary.status === "active"` / `turnAcceptedAt`, because host
-      // auto-resume after a reboot can mark the chat active without a human message.
-      // If a long active turn pushed the triggering `user_message` past the 250-event
-      // tail while still within this boot window, page backward via `getChatEventHistoryPage`
-      // until we reach the card, a human `user_message`, or pre-boot timestamps.
-      const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 }).catch((error: unknown) => {
-        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
-        return null;
-      });
-      const initialEvents = history?.events ?? [];
-      if (!initialEvents.length) return false;
-      const targetCardId = `cloud_tier_request:${requestId}`;
-      const hostBootMs = Date.now() - Math.floor(process.uptime() * 1000) - 2_000;
-      type ChatEventList = typeof initialEvents;
-      const chunks: ChatEventList[] = [initialEvents];
-      const findCard = (list: ChatEventList): boolean =>
-        list.some((entry) => entry.event.type === "ade_card" && entry.event.cardId === targetCardId);
-      const oldestTimestampOf = (list: ChatEventList): number => {
-        for (const entry of list) {
-          const ts = Date.parse(entry.timestamp);
-          if (Number.isFinite(ts)) return ts;
-        }
-        return Number.NEGATIVE_INFINITY;
+      // Only what the person wrote counts, never a running or finished turn: the chat goes on by itself after a
+      // restart. This computer's clock and transcript alone, back to its start, over a bounded number of pages.
+      type ChatEvents = Awaited<ReturnType<typeof holder.chat.getChatEventHistory>>["events"];
+      const wroteSinceBoot = (events: ChatEvents): boolean => events.some(({ event, timestamp }) =>
+        Date.parse(timestamp) >= hostBootMs && event.type === "user_message"
+        && isNewWritingOfPerson(event.metadata) && !isDroppedSteerDeliveryState(event.deliveryState));
+      const reachesBoot = (events: ChatEvents): boolean => {
+        const oldest = events.map((entry) => Date.parse(entry.timestamp)).find(Number.isFinite);
+        return oldest === undefined || oldest < hostBootMs;
       };
-      if (
-        !findCard(initialEvents)
-        && oldestTimestampOf(initialEvents) >= hostBootMs
-        && history?.hasOlderHistory === true
-        && typeof history.tailStartOffset === "number"
-        && history.tailStartOffset > 0
-        && typeof holder.chat.getChatEventHistoryPage === "function"
-      ) {
-        let cursor: number | null = history.tailStartOffset;
-        for (let pageIndex = 0; pageIndex < 16 && cursor != null && cursor > 0; pageIndex += 1) {
-          const page: Awaited<ReturnType<typeof holder.chat.getChatEventHistoryPage>> | null = await holder.chat
-            .getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor })
-            .catch((error: unknown) => {
-              runtime.logger.warn("cloud.tier_request_resume_page_failed", { chatSessionId, requestId, error: getErrorMessage(error) });
-              return null;
-            });
-          const pageEvents = page?.events ?? [];
-          if (!pageEvents.length) break;
-          chunks.unshift(pageEvents);
-          if (
-            findCard(pageEvents)
-            || oldestTimestampOf(pageEvents) < hostBootMs
-            || !page?.hasMore
-            || page.startOffset >= cursor
-          ) {
-            break;
-          }
-          cursor = page.startOffset;
+      try {
+        const history = await holder.chat.getChatEventHistory(chatSessionId, { maxEvents: 250 });
+        if (wroteSinceBoot(history.events)) return true;
+        let cursor = history.hasOlderHistory === true && !reachesBoot(history.events) ? history.tailStartOffset ?? 0 : 0;
+        for (let page = 0; page < 16 && cursor > 0 && typeof holder.chat.getChatEventHistoryPage === "function"; page += 1) {
+          const older = await holder.chat.getChatEventHistoryPage(chatSessionId, { beforeOffset: cursor });
+          if (wroteSinceBoot(older.events)) return true;
+          if (!older.hasMore || older.startOffset >= cursor || reachesBoot(older.events)) return false;
+          cursor = older.startOffset;
         }
+      } catch (error) {
+        runtime.logger.warn("cloud.tier_request_resume_check_failed", { chatSessionId, error: getErrorMessage(error) });
       }
-      const events = chunks.length === 1 ? initialEvents : chunks.flat();
-      let cardIndex = -1;
-      let cardTs = Number.NEGATIVE_INFINITY;
-      for (let i = events.length - 1; i >= 0; i -= 1) {
-        const entry = events[i]!;
-        if (entry.event.type === "ade_card" && entry.event.cardId === targetCardId) {
-          cardIndex = i;
-          const parsed = Date.parse(entry.timestamp);
-          if (Number.isFinite(parsed)) cardTs = parsed;
-          break;
-        }
-      }
-      const anchorMs = Math.max(cardTs, hostBootMs);
-      const tail = cardIndex >= 0 ? events.slice(cardIndex + 1) : events;
-      return tail.some((entry) => {
-        const ts = Date.parse(entry.timestamp);
-        if (!Number.isFinite(ts) || ts < anchorMs) return false;
-        if (entry.event.type === "user_message") {
-          const meta = (entry.event as { metadata?: { hostContinuation?: unknown } }).metadata;
-          return !meta?.hostContinuation;
-        }
-        // If even after bounded paging the card scrolled off and a turn completed
-        // after this container booted without a hostContinuation marker, treat as resumed.
-        return cardIndex === -1 && entry.event.type === "done";
-      });
+      return false;
     },
     notice: (chatSessionId, message) => {
       void chatHolding(chatSessionId)
@@ -6341,6 +6466,8 @@ function buildCloudDomainBundle(runtime: AccountDomainRuntime): {
   const { actions: verbs, approvePhoneStart } = buildCloudAgentActionsBundle({
     accountScope: () => runtime.accountAuthService?.getStatus().userId ?? null,
     machines,
+    chatEnded: isCloudRunnerChatEnded,
+    chatTitle: async (chatSessionId) => (await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger))?.sessions?.get(chatSessionId)?.title?.trim() || null,
     alwaysAllow,
     laneLaunch: () => cloudLaneLaunchHostFor(runtime, machines),
     // The project's GitHub origin, for a lane launch that names none (the CTO, an automation).
@@ -6503,6 +6630,7 @@ function savedChatReads(credentials: CloudAccessDeps): {
       return await server.listSavedChats({
         machineKey: text(request.machineKey),
         projectKey: text(request.projectKey),
+        laneId: text(request.laneId),
         limit: count(request.limit),
         cursor: text(request.cursor),
       });
@@ -7039,8 +7167,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     ? async (input) => ({ ...await cloudApprovals.requestChatInput(input), responseText: null })
     : chatService ? (input) => chatService.requestChatInput(input) : null;
   const projectId = runtime.projectId ?? (runtime.projectRoot ? deriveProjectId(runtime.projectRoot) : "default");
-  // A cloud computer's own chat has nothing to borrow: its tools run where it is.
-  const onCloudComputer = Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
+  const onCloudComputer = adeCloudComputerOs() !== null;
   const picks = createDevicePicks({
     projectId,
     db: runtime.db ?? null,
@@ -7051,7 +7178,6 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
     selfKey: () => localMachineKeyOrNull(runtime.logger),
     computers: () => listAccountComputers(runtime),
     cloudStatus: async () => {
-      if (onCloudComputer) return null;
       try {
         return await cloud.status();
       } catch (error) {
@@ -7088,7 +7214,7 @@ export function deviceWorkFor(runtime: AdeRuntime): DeviceWork {
                     kind: "wake",
                     text,
                     metadata: { hostContinuation: { reason: "card_answer" } },
-                  });
+                  }, { wakeChain: "person" });
                 }
               : undefined),
           // A remembered choice used without a card leaves a one-line receipt in its chat.
@@ -7361,7 +7487,7 @@ export function getAdeActionDomainServices(
     keybindings: () => toService(runtime.keybindingsService),
     ai: () => toService(buildAiDomainService(runtime)),
     onboarding: () => toService(runtime.onboardingService),
-    automation_planner: () => automationsEnabled ? toService(runtime.automationPlannerService) : null,
+    automation_planner: () => automationsEnabled ? buildAutomationPlannerDomainService(runtime) : null,
     cto_state: () => toService(buildCtoStateDomainService(runtime)),
     cto_memory: () => toService(buildCtoMemoryDomainService(runtime)),
     bots: () => buildBotsDomainService(runtime),

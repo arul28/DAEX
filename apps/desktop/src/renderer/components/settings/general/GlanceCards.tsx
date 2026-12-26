@@ -276,12 +276,13 @@ function CloudCard({ onOpen }: { onOpen: () => void }) {
     <GlanceCard
       size="large"
       title={BRAND.CLOUD_NAME}
+      disabled={signedOut}
       badge={account ? planName(account) : signedOut ? "Signed out" : undefined}
       badgeTone={blocked ? "warn" : awake && awake > 0 ? "live" : undefined}
       value={left ?? (signedOut ? "Off" : "Ready")}
       sub={sub}
       tone={blocked ? "warn" : undefined}
-      onOpen={onOpen}
+      onOpen={signedOut ? undefined : onOpen}
     >
       {visibleFaces.map((face) => (
         <CloudArt

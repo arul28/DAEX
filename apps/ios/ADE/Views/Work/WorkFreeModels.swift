@@ -211,6 +211,45 @@ func workAdeFreeDayIsUsed(_ message: String) -> Bool {
   message.range(of: "used today's (ADE|DAEX) Free Models", options: [.regularExpression, .caseInsensitive]) != nil
 }
 
+/// A refusal of one DAEX Free Model while others run (`adeFreeModelsRefusal.ts`),
+/// by the server's code: no ad could be served on this connection, an account
+/// without GitHub used its smaller day, or the model's day is over.
+enum WorkAdeFreeHeldRefusal: String {
+  case noAds = "free_models_no_ads"
+  case connectGitHub = "free_models_connect_github"
+  case modelDayOver = "free_models_limit"
+
+  /// The card's title; the first two are the host's too (`adeFreeModelsHeldPresentation`).
+  var title: String {
+    switch self {
+    case .noAds: return "This model needs ads"
+    case .connectGitHub: return "Connect GitHub to keep going"
+    case .modelDayOver: return "Today's free use is over"
+    }
+  }
+}
+
+/// The code comes in the failure's detail. The minute's limits carry the day's
+/// code too, so only the server's sentence tells a day that is over
+/// (`FLEET_DAY_USED_MESSAGE`, `FLEET_DAY_USED_ALL_MODELS_MESSAGE`, `GRAVITY_DAY_USED_MESSAGE`).
+func workAdeFreeHeldRefusal(message: String, detail: String?) -> WorkAdeFreeHeldRefusal? {
+  func carries(_ refusal: WorkAdeFreeHeldRefusal) -> Bool {
+    message.contains(refusal.rawValue) || detail?.contains(refusal.rawValue) == true
+  }
+  if carries(.noAds) { return .noAds }
+  if carries(.connectGitHub) { return .connectGitHub }
+  let dayOver = message.range(of: "(comes back|resets) \(workAdeFreeResetWords)", options: [.regularExpression, .caseInsensitive]) != nil
+  return carries(.modelDayOver) && dayOver ? .modelDayOver : nil
+}
+
+/// How the server's sentences say the reset.
+private let workAdeFreeResetWords = "at midnight UTC"
+
+/// The server's sentence with its reset in the person's own time, for a refusal at `date`.
+func workAdeFreeLocalReset(_ message: String, at date: Date) -> String {
+  message.replacingOccurrences(of: workAdeFreeResetWords, with: "at \(workAdeFreeResetTime(workAdeFreeNextReset(after: date)))", options: .caseInsensitive)
+}
+
 func workIsAdeFreeModel(_ modelId: String?) -> Bool {
   workAdeFreeModel(modelId: modelId) != nil
 }
@@ -310,12 +349,14 @@ func workCloudNothingSignedIn(_ facts: WorkCloudSignInFacts?) -> Bool? {
 /// The free model a new DAEX Cloud chat starts on when the account has
 /// nothing to run one with there, or nil (`cloudChatFreeDefaultModelId` in
 /// `shared/freeModels.ts`): the first of `workAdeFreeDefaultAliases` DAEX Cloud
-/// lists while they run for this person and they have not said no (the first message
-/// asks, in `submitOnCloud`), else OpenCode Zen's (`workZenFreeDefaultModelId`).
+/// lists while they run for this person, their day has room left and they have not
+/// said no (the first message asks, in `submitOnCloud`), else OpenCode Zen's
+/// (`workZenFreeDefaultModelId`).
 func workCloudFreeDefaultModelId(freeModels: CloudFreeModelsState?, listedModelIds: [String]) -> String? {
   if let freeModels, freeModels.available, freeModels.locked == nil,
      freeModels.throttle != CloudFreeModelsState.paused,
-     freeModels.consent != CloudSponsoredState.declined {
+     freeModels.consent != CloudSponsoredState.declined,
+     freeModels.usage.map({ $0.at(Date()).leftPercent > 0 }) ?? true {
     for alias in workAdeFreeDefaultAliases {
       if let id = listedModelIds.first(where: { workAdeFreeModel(modelId: $0)?.alias == alias }) { return id }
     }
@@ -636,15 +677,21 @@ func workModelCatalog(
 func workReadModelCatalog(
   on host: ProviderAccountsHost,
   mode: String,
-  refreshProvider: String? = nil
+  refreshProvider: String? = nil,
+  cursorSource: String? = nil
 ) async throws -> AgentChatModelCatalog? {
   if let sync = host as? SyncService {
-    return try await sync.getChatModelCatalog(mode: mode, refreshProvider: refreshProvider)
+    return try await sync.getChatModelCatalog(
+      mode: mode,
+      refreshProvider: refreshProvider,
+      cursorSource: cursorSource
+    )
   }
   let action = "personalChats.modelCatalog"
   guard host.providerAccountsConnected, host.supportsProviderAccountsAction(action) else { return nil }
   var args: [String: Any] = ["mode": mode]
   if let refreshProvider { args["refreshProvider"] = refreshProvider }
+  if let cursorSource { args["cursorSource"] = cursorSource }
   let raw = try await host.runProviderAccountsCommand(action, args: args)
   let data = try JSONSerialization.data(withJSONObject: raw)
   return try JSONDecoder().decode(AgentChatModelCatalog.self, from: data)
@@ -1340,6 +1387,7 @@ struct WorkTrackingOffRecoverySheet: View {
             SettingsCloudAccountProviders(syncService: sync)
               .padding(16)
           }
+          .scrollIndicators(.hidden)
           .adeScreenBackground()
           .navigationTitle("Providers")
           .navigationBarTitleDisplayMode(.inline)

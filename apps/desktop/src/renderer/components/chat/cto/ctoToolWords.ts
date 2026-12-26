@@ -491,12 +491,20 @@ function waitNumbers(args: Record<string, unknown>): number[] {
   return args.numbers.map(Number).filter(Number.isFinite).sort((left, right) => left - right);
 }
 
-/** "PR merged #12, #14", for a wait that named no title and failed before the host gave it one. */
+/** The workflow run, workflow, branch and commit a `waitForEvent` call names, null for each it leaves out. */
+const waitRunSelectors = (args: Record<string, unknown>): Array<string | null> =>
+  [args.runId, args.workflow, args.branch, args.sha].map((value) => typeof value === "number" ? String(value) : str(value));
+
+/** "PR merged #12, #14" or "workflow run completed ci.yml main", for a wait that named no title and failed before the host gave it one. */
 function waitWords(args: Record<string, unknown>): string | null {
   const event = str(args.event);
   if (!event) return null;
   const words = event.slice(event.lastIndexOf(".") + 1).replace(/[_-]+/g, " ").replace(/^pr\b/, "PR");
-  return [words, waitNumbers(args).map((number) => `#${number}`).join(", ")].filter(Boolean).join(" ");
+  const [runId, workflow, branch, sha] = waitRunSelectors(args);
+  return [
+    words, waitNumbers(args).map((number) => `#${number}`).join(", "),
+    runId ? `run #${runId}` : null, workflow, branch, sha?.slice(0, 7),
+  ].filter(Boolean).join(" ");
 }
 
 /** Accept a retry that corrected a missing provider prefix, never a different event or another thing to do on it. */
@@ -506,6 +514,7 @@ function waitObjectives(args: Record<string, unknown>): string[] {
   const canonical = event.startsWith("pr_") ? `github.${event}` : event;
   const subject = [
     canonical, waitNumbers(args), str(args.issue), str(args.targetBranch), str(args.state), str(args.match) ?? "all",
+    ...waitRunSelectors(args),
     objectiveText(args.title), objectiveText(args.prompt),
   ];
   return [`waitForEvent:${JSON.stringify(subject)}`];

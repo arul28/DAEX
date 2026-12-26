@@ -4,7 +4,6 @@
  */
 
 import fs from "node:fs";
-import path from "node:path";
 import type { SessionDeltaSummary } from "../../../shared/types";
 import { gitStatusRecordsZ, parseNumstatRecordsZ, safeJsonParse } from "./utils";
 
@@ -48,18 +47,6 @@ export function safeJsonParseArray(raw: string | null | undefined): string[] {
   const parsed = safeJsonParse<unknown>(raw, null);
   if (!Array.isArray(parsed)) return [];
   return parsed.map((entry) => String(entry));
-}
-
-export function readFileIfExists(filePath: string): string {
-  try {
-    return fs.readFileSync(filePath, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-export function ensureDirFor(filePath: string) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
 }
 
 export function ensureDir(dirPath: string) {
@@ -173,23 +160,6 @@ export function parseChatTranscriptDelta(rawTranscript: string): {
     touchedFiles: [...new Set(touched)].sort(),
     failureLines: failureLines.slice(-16)
   };
-}
-
-export function formatCommand(command: unknown): string {
-  if (Array.isArray(command)) {
-    return command.map((part) => {
-      const value = String(part);
-      if (!value.length) return "''";
-      if (/^[a-zA-Z0-9_./:-]+$/.test(value)) return value;
-      return `'${value.replace(/'/g, `'\"'\"'`)}'`;
-    }).join(" ");
-  }
-  if (typeof command === "string") return command.trim();
-  return JSON.stringify(command);
-}
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
 export function asString(value: unknown): string {

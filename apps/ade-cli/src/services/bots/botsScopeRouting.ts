@@ -135,6 +135,7 @@ const PERSON_SCREEN_OWNER_FREE = new Set<string>([
 const PERSON_CARD_ACTIONS = new Set([
   "linear_oauth.startSession",
   "linear_oauth.getSession",
+  "linear_oauth.cancelSession",
   "github.startAppUserDeviceAuth",
   "github.pollAppUserDeviceAuth",
   "passwords.list",

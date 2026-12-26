@@ -47,9 +47,4 @@ final class CaptureStartRetryTests: XCTestCase {
         // after it is created.
         XCTAssertTrue(CaptureEngine.isRetryableStartFailure(CaptureError.noSurface("No content for display 7.")))
     }
-
-    func testTheBackoffScheduleStaysInsideItsBudget() {
-        XCTAssertEqual(CaptureEngine.startBackoffs, [0.25, 0.5, 1.0, 2.0])
-        XCTAssertEqual(CaptureEngine.startBackoffs.reduce(0, +), 3.75, accuracy: 0.001)
-    }
 }

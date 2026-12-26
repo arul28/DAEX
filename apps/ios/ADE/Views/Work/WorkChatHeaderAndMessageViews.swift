@@ -52,6 +52,8 @@ struct WorkChatHeaderMenuModel: Equatable {
   /// The Side chat item's status ("Ask a quick question", "Answering",
   /// "3 turns behind"), or nil when this chat cannot have a side chat.
   var sideChatStatus: String? = nil
+  /// The chat is a Lead: its items say so.
+  var isLead: Bool = false
   /// The chat's computer takes voice calls, and calls are on for this account.
   var offersCall: Bool = false
 }
@@ -146,6 +148,7 @@ struct WorkChatActionsMenuItems: View {
   var onTogglePinned: () -> Void
   var onRestartAgent: (() -> Void)?
   @Environment(\.workSessionActionsMenu) private var provider
+  @Environment(\.workChatMakeScout) private var makeScout
   /// The chat's lane when the phone can share it (set by the open chat).
   @Environment(\.laneShareMenuTarget) private var shareTarget
 
@@ -198,6 +201,10 @@ struct WorkChatActionsMenuItems: View {
     let delete = onDelete
     row.onRename = { _ in rename() }
     row.onDelete = { _ in delete() }
+    // The Lead's chat is gone once it is a scout: this chat asks, so it can leave.
+    if row.leadMenu?.onSaveAsScout != nil, let makeScout {
+      row.leadMenu?.onSaveAsScout = { _ in makeScout() }
+    }
     return row
   }
 }
@@ -452,7 +459,7 @@ struct WorkChatRailButtons: View {
 /// the phone header's ⋯ menu and the Duo rail's overflow menu so the two can
 /// never offer different actions.
 extension EnvironmentValues {
-  /// "Make this a scout" for the open plain chat (its destination sets it);
+  /// "Make this a scout" for the open plain chat or Lead (its destination sets it);
   /// nil for every other chat.
   @Entry var workChatMakeScout: (() -> Void)? = nil
 }
@@ -478,7 +485,11 @@ struct WorkChatSessionMenuItems: View {
 
     if let makeScout {
       Button(action: makeScout) {
-        Label { Text("Make this a \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+        if model.isLead {
+          WorkSaveAsScoutLabel()
+        } else {
+          Label { Text("Make this a \(Brand.botNoun)") } icon: { Image(uiImage: BotsIconArt.frontFace(size: 18)) }
+        }
       }
     }
 
@@ -531,7 +542,7 @@ struct WorkChatSessionMenuItems: View {
 
   private var deleteButton: some View {
     Button(role: .destructive, action: onDelete) {
-      Label("Delete chat", systemImage: "trash")
+      Label(model.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
     }
   }
 }
@@ -676,7 +687,9 @@ struct WorkChatMessageBubble: View, Equatable {
   @Environment(\.workMessageTextSelection) private var textSelection
 
   var body: some View {
-    if message.role == "assistant" {
+    if message.leadInternal && !message.leadUserUpdate {
+      WorkLeadInternalActivityRow(text: message.markdown, role: message.role)
+    } else if message.role == "assistant" {
       assistantRow
     } else if let provenance = message.provenance, provenance.source != .cto {
       // Another scout, chat, agent or terminal sent it: one row naming them,
@@ -3585,5 +3598,156 @@ struct WorkAdeMessageRow: View {
     )
     .frame(maxWidth: .infinity, alignment: .trailing)
     .adeInspectable("Work.Chat.AdeMessageRow", metadata: ["reason": reason])
+  }
+}
+
+/// Steps that say less than the Lead's own note or what its crew does.
+private let workLeadVagueSteps: Set<String> = [
+  "Starting a helper", "Checking helpers", "Running a command", "Finding the right tool",
+  "Reading a file", "Editing a file", "Searching the project", "Planning",
+]
+
+/// A status line that says what goes on now; nil for an empty one, for work
+/// that is over, and for one word that only says that something goes on.
+private func workLeadUsableNote(_ raw: String?) -> String? {
+  guard let note = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else { return nil }
+  let finished = #"\b(?:done|completed?|summarized|finished)[\s.!…]*$"#
+  let filler = #"^(?:working|thinking|coordinating|monitoring|waiting|planning|running|busy)[\s.!…]*$"#
+  for pattern in [finished, filler]
+  where note.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil {
+    return nil
+  }
+  return note
+}
+
+/// The newest running step in plain words, with the file's name when it reads one.
+func workLeadLiveStep(_ members: [WorkToolGroupMember]) -> String? {
+  let words = ctoLatestStepWords(members)
+  guard words == "Reading a file" else { return words }
+  for case .tool(let card) in members.reversed() where card.status == .running && card.toolName == "Read" {
+    guard let path = toolResultJSONObject(card.argsText)?["file_path"] as? String,
+          let name = path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last
+    else { break }
+    return "Reading \(name)"
+  }
+  return words
+}
+
+/// What a Lead's footer says, or nil when nothing works: one short phrase. A
+/// thread that waits for the person takes its place; else the Lead's own concrete
+/// step, its status line, its only thread's status line, and last how many
+/// threads work. Never a list of titles: a tap opens the sheet that has them.
+/// Mirrors desktop `LeadWorkingFooter.tsx`.
+func workLeadStatusLine(
+  isLeadRunning: Bool,
+  step: String?,
+  statusNote: String?,
+  crew: [WorkSubagentSnapshot]
+) -> String? {
+  guard isLeadRunning || !crew.isEmpty else { return nil }
+  let step = isLeadRunning ? step : nil
+  if let step, !workLeadVagueSteps.contains(step) { return step }
+  if let note = workLeadUsableNote(statusNote) { return note }
+  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  if let only = crew.first {
+    if let note = workLeadUsableNote(only.childStatusNote) { return note }
+    let title = workSubagentMeaningfulName(only)
+      .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
+    let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
+    if name.isEmpty { return "Working on 1 thread" }
+    // A subagent's name says what it does; a thread's title only names it.
+    return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
+  }
+  return step ?? "Thinking…"
+}
+
+/// A Lead's live status, directly above the composer: its face and one line.
+/// Tapping it opens the steps, or Chat Info between turns; for a thread that
+/// waits for the person, that thread.
+struct WorkLeadWorkingFooter: View {
+  let lead: SessionLeadConfig
+  let seed: String
+  /// What goes on, or the title of the thread that needs the person.
+  let status: String
+  /// How many threads need the person; `status` names the first.
+  let waitingCount: Int
+  let hint: String
+  var onOpen: (() -> Void)? = nil
+
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+  /// The line on screen. Quick tool calls would swap it several times a
+  /// second, so each one stays at least `holdSeconds`.
+  @State private var held: (line: String, at: Date)?
+
+  private static let holdSeconds: TimeInterval = 1.5
+
+  private var line: String { needsYou ? status : held?.line ?? status }
+  private var needsYou: Bool { waitingCount > 0 }
+  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
+  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  /// Large text puts what asks the person on its own line, so it always fits.
+  private var textLayout: AnyLayout {
+    dynamicTypeSize.isAccessibilitySize
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+      : AnyLayout(HStackLayout(alignment: .lastTextBaseline, spacing: 4))
+  }
+
+  var body: some View {
+    Button {
+      onOpen?()
+    } label: {
+      HStack(spacing: 8) {
+        LeadAvatarView(
+          lead: lead,
+          seed: seed,
+          appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : .working,
+          size: 30
+        )
+        textLayout {
+          Text(line)
+            .truncationMode(.tail)
+            .contentTransition(.opacity)
+            // The phone has no tooltip, so large text gets a second line.
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+            .multilineTextAlignment(.leading)
+          if needsYou {
+            // Never clipped: it is what asks the person to act.
+            Text(ask)
+              .foregroundStyle(ADEColor.activityText(for: .amber))
+              .fixedSize()
+          }
+        }
+        .font(.footnote.weight(.medium))
+        .foregroundStyle(ADEColor.textSecondary)
+      }
+      .padding(.leading, 4)
+      .padding(.trailing, 14)
+      .padding(.vertical, 3)
+      .workChatGlass(in: Capsule(style: .continuous))
+      .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
+      .frame(minHeight: 44)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .allowsHitTesting(onOpen != nil)
+    // The 44 pt tap area reaches into the gaps above and below, not the layout.
+    .padding(.vertical, -4)
+    .dynamicTypeSize(...workComposerMaxDynamicType)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .task(id: needsYou ? nil : status) {
+      guard !needsYou else { held = nil; return }
+      if let held, held.line != status {
+        try? await Task.sleep(for: .seconds(max(0, Self.holdSeconds - Date().timeIntervalSince(held.at))))
+        guard !Task.isCancelled else { return }
+      }
+      if held?.line != status { held = (status, Date()) }
+    }
+    .accessibilityLabel(spoken)
+    .accessibilityHint(onOpen == nil ? "" : hint)
+    .onChange(of: needsYou ? spoken : nil, initial: true) { _, request in
+      if let request { AccessibilityNotification.Announcement(request).post() }
+    }
+    .accessibilityIdentifier("Work.Chat.LeadWorkingFooter")
   }
 }

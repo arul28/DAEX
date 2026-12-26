@@ -253,18 +253,22 @@ struct WorkLocalHandoffSheet: View {
         }
       }
       .sheet(isPresented: $modelPickerPresented) {
+        let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
         WorkModelPickerSheet(
           currentModelId: modelId,
           currentProvider: provider,
           currentReasoningEffort: reasoningEffort,
           currentCodexFastMode: fastMode,
           fastModeAllowed: subject.fastModeAllowed,
+          catalogProject: pickerTarget.project,
           isBusy: false,
           modelFilter: mode == "fork"
             ? { [sourceProvider = subject.provider] option in
                 workNormalizedChatProvider(option.provider) == workNormalizedChatProvider(sourceProvider)
               }
             : nil,
+          freeModelsMachine: pickerTarget.machine,
+          catalogMachine: pickerTarget.machine,
           onSelect: { option, pickedReasoning, runtimeProvider, pickedFastMode in
             modelId = option.id
             provider = workNormalizedChatProvider(runtimeProvider)
@@ -516,10 +520,11 @@ struct WorkAutoHandoffSheet: View {
   @State private var errorMessage: String?
 
   /// Lanes a rule may hand off into. `lanes` is the focused project's list,
-  /// so for a chat on another machine none of them exist where the rule runs:
+  /// so for a chat in another checkout none of them exist where the rule runs:
   /// that chat offers no "Another lane" choice (the other targets need no id).
   private var laneOptions: [LaneSummary] {
-    if syncService.isRemoteMachineChat(sessionId: subject.sessionId) { return [] }
+    if syncService.isRemoteMachineChat(sessionId: subject.sessionId)
+      || syncService.isLaneOfOtherCheckout(subject.laneId) { return [] }
     return lanes.filter { $0.id != subject.laneId }
   }
 
@@ -562,11 +567,15 @@ struct WorkAutoHandoffSheet: View {
       }
       .task { await load() }
       .sheet(isPresented: $modelPickerPresented) {
+        let pickerTarget = workChatModelPickerTarget(syncService: syncService, sessionId: subject.sessionId)
         WorkModelPickerSheet(
           currentModelId: form.targetModelId,
           currentProvider: form.targetProvider.isEmpty ? subject.provider : form.targetProvider,
           currentReasoningEffort: form.reasoningEffort,
+          catalogProject: pickerTarget.project,
           isBusy: false,
+          freeModelsMachine: pickerTarget.machine,
+          catalogMachine: pickerTarget.machine,
           onSelect: { option, pickedReasoning, runtimeProvider, _ in
             form.targetModelId = option.id
             form.targetProvider = workNormalizedChatProvider(runtimeProvider)

@@ -1582,7 +1582,7 @@ export async function buildAccountMachineListPayload(
   const machines = rows.map((row) => withCloudTruth({
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number" && now - row.last_seen_at <= windowMs,
-  }, cloud)).sort((left, right) => {
+  }, cloud, now)).sort((left, right) => {
     if (left.online !== right.online) return left.online ? -1 : 1;
     return Number(right.lastSeenAt ?? 0) - Number(left.lastSeenAt ?? 0);
   });
@@ -2077,7 +2077,7 @@ async function handleRename(
     ...machineRecord(row, now),
     online: typeof row.last_seen_at === "number"
       && now - row.last_seen_at <= onlineWindowMs(env),
-  }, await cloudComputerTruth(env, userId)));
+  }, await cloudComputerTruth(env, userId), now));
 }
 
 export type CloudTruthRow = { machine_key: string; status: string; status_changed_at: number; idle_deleting_at: number | null };
@@ -2135,10 +2135,10 @@ async function cloudComputerTruth(env: Pick<Env, "DB">, userId: string): Promise
  * which every released client already reads as "asleep, wake to reach it".
  * `cloud.state` is additive, for clients that know it.
  */
-function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>): T & { cloud?: { state: CloudComputerState; stateAt: number } } {
+function withCloudTruth<T extends MachineRecord & { online: boolean }>(machine: T, cloud: Map<string, CloudTruthRow>, now: number): T & { cloud?: { state: CloudComputerState; stateAt: number } } {
   const row = cloud.get(machine.machineKey.toLowerCase());
   if (!row) return machine;
-  const state = computerStateOf(row);
+  const state = computerStateOf(row, now);
   const resting = state === "asleep" || state === "stopped" || state === "deleting";
   return {
     ...machine,

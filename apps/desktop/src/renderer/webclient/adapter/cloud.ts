@@ -12,7 +12,7 @@ import type {
 import type { CloudSignInStatus } from "../../../shared/cloudSignIns";
 import { createWebCloudBilling, type CloudBillingAccountClient } from "./cloudBilling";
 import { createWebCloudMoves } from "./cloudMoves";
-import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller } from "./cloudLaneLifeWeb";
+import { createWebCloudLaneLife, createWebCloudResizes, createWebTierRequestTeller, createWebToldEnds } from "./cloudLaneLifeWeb";
 import { projectPinOnMachine } from "../../lib/machineConnect";
 import { savedChatProofResultOf, type CloudSavedChatList, type CloudSavedChatPage } from "../../../shared/cloudSavedChats";
 import { inBotsScope, scoutAwareToolCommands } from "./scoutToolCommands";
@@ -21,6 +21,7 @@ import { runAdeCloudAccountCall } from "../../../shared/adeCloud/accountCalls";
 import type { CloudAlwaysAllowState, CloudInstance, CloudMacViewLink } from "../../../../../account-directory/src/cloud/contract";
 import { forwardSignalToSentry } from "../../../shared/sentry/logBridge";
 import { UnsupportedRemoteCommandError } from "./infra/commandCaller";
+import { createLocalState } from "./infra/localState";
 import { launchFreeModelVia, launchSwitchModelVia, type AccountCloudLaunchesBridge } from "../../../shared/accountCloudLaunches";
 import type { BrowserAccountClient } from "../account/client";
 import { webAccountCloudApi, type WebCloudApiHost } from "../account/cloudApi";
@@ -305,7 +306,7 @@ export function createWebCloudNamespace(
       if (!pin) throw new Error(`${BRAND.NAME} couldn't reach the chat's computer from this window.`);
       return pin;
     },
-  });
+  }, createWebToldEnds(createLocalState(() => null)));
   const resizes = createWebCloudResizes({
     api: cloudApi,
     agentWork: (instanceId) => life.agentWork(instanceId),
@@ -778,15 +779,15 @@ export function createWebCloudNamespace(
       read: async (args) => await savedChatRead<CloudSavedChatPage>("saved_chats_read", { ...args })
         ?? await webAccountCloudApi(accountClient)?.savedChat(args).catch(() => null)
         ?? null,
-      delete: async ({ machineKey, chatId }) => {
+      delete: async (args) => {
         const api = webAccountCloudApi(accountClient);
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to delete a saved chat.`);
-        await api.deleteSavedChat(machineKey, chatId);
+        await api.deleteSavedChat(args);
       },
-      deleteLane: async ({ machineKey, laneId }) => {
+      deleteLane: async (args) => {
         const api = webAccountCloudApi(accountClient);
         if (!api) throw new Error(`Sign in to ${BRAND.NAME} to delete this lane's saved data.`);
-        await api.deleteSavedChatsForLane(machineKey, laneId);
+        await api.deleteSavedChatsForLane(args);
       },
       settle: async ({ machineKey, chatIds, settled }) => {
         const api = webAccountCloudApi(accountClient);

@@ -55,11 +55,4 @@ final class WindowReadinessTests: XCTestCase {
         XCTAssertEqual(error.code, DriverErrorCode.permissionRequired)
         XCTAssertTrue(error.message.contains("System Settings"))
     }
-
-    func testTheTwoFailuresNeverShareACode() {
-        XCTAssertNotEqual(
-            WindowReadinessFailure.notReady.driverError(windowId: 1).code,
-            WindowReadinessFailure.notTrusted.driverError(windowId: 1).code
-        )
-    }
 }

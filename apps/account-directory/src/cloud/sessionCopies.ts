@@ -1,3 +1,4 @@
+import type { CloudWaitUntil } from "./analytics";
 import {
   CLOUD_INSTANCE_HEADER,
   CLOUD_PATHS,
@@ -12,14 +13,17 @@ import {
   type CloudSessionMoveResult,
   CLOUD_INSTANCE_ID,
   cloudLaneColorOf,
+  cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql } from "./http";
+import type { CloudProvider } from "./provider";
 import { inList, projectKeysOf } from "./repositoryAddresses";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { openBytes, openJson, sealBytes, sealJson, userKeys, type UserKeys } from "./seal";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, type CloudEnv, type ComputerRow } from "./store";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload, type SweepTarget } from "./storageSweeps";
 import { readBoundedBytes } from "../sinkUtils";
-import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatements, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * CLI-session and shell copies (README, "ADE without a computer"). A cloud
@@ -171,6 +175,7 @@ function readSessionRowInput(value: unknown): CloudSessionRowInput | null {
     pinned: record.pinned === true,
     snoozedUntil: time("snoozedUntil"),
     settledAt: time("settledAt"),
+    workGroup: cloudWorkGroupOf(record.workGroup),
   };
 }
 
@@ -240,6 +245,7 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
   const text = (key: string): string | null => (typeof record[key] === "string" && record[key] ? record[key] as string : null);
   const spawnKind = record.spawnKind === "subagent" || record.spawnKind === "peer" ? record.spawnKind : null;
   const chatSessionId = text("chatSessionId");
+  const workGroup = cloudWorkGroupOf(record.workGroup);
   return {
     machineKey: row.machine_key,
     sessionId: row.session_id,
@@ -260,6 +266,7 @@ async function rowOf(keys: UserKeys, row: SessionRow): Promise<CloudSessionRow> 
     pinned: record.pinned === true,
     snoozedUntil: text("snoozedUntil"),
     settledAt: text("settledAt"),
+    ...(workGroup !== undefined ? { workGroup } : {}),
     lineCount: row.line_count,
     bytes: row.bytes,
     updatedAt: row.updated_at,
@@ -290,25 +297,26 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   if (plain.byteLength > CLOUD_SESSION_MAX_BYTES) return fail("copy_too_large", "That session copy is too large to save.", 413);
   if (!keys) return unavailable();
   const lastActivity = input.lastActivityAt ? Date.parse(input.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity }, now);
-  const [sealed, summary] = await Promise.all([
-    sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text }))),
-    sealJson(keys, summaryAad(userId, machineKey, sessionId), {
-      title: input.title,
-      laneName: input.laneName,
-      toolType: input.toolType,
-      projectId: input.projectId,
-      status: input.status,
-      format,
-      ...(input.laneColor ? { laneColor: input.laneColor } : {}),
-      ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
-      ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
-      ...(input.pinned ? { pinned: true } : {}),
-      ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
-      ...(input.settledAt ? { settledAt: input.settledAt } : {}),
-      ...pending.values,
-    }),
-  ]);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId, lastActivityMs: lastActivity, saysGroup: input.workGroup !== undefined }, now);
+  const aad = summaryAad(userId, machineKey, sessionId);
+  const sealSummary = (workGroup: CloudSessionRow["workGroup"]) => sealJson(keys, aad, {
+    title: input.title,
+    laneName: input.laneName,
+    toolType: input.toolType,
+    projectId: input.projectId,
+    status: input.status,
+    format,
+    ...(input.laneColor ? { laneColor: input.laneColor } : {}),
+    ...(input.spawnKind ? { spawnKind: input.spawnKind } : {}),
+    ...(input.chatSessionId ? { chatSessionId: input.chatSessionId } : {}),
+    ...(input.pinned ? { pinned: true } : {}),
+    ...(input.snoozedUntil ? { snoozedUntil: input.snoozedUntil } : {}),
+    ...(input.settledAt ? { settledAt: input.settledAt } : {}),
+    ...(workGroup !== undefined ? { workGroup } : {}),
+    ...pending.values,
+  });
+  const sealed = await sealBytes(keys.aes, copyAad(userId, machineKey, sessionId), encoder.encode(JSON.stringify({ format, text: copy.text })));
+  let summary = "";
   const key = newObjectKey(userId, machineKey, sessionId);
   /** Only while the tick has not claimed this save's object: a claimed one is gone. */
   const unclaimed = unclaimedUpload(key);
@@ -317,11 +325,11 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
   // Twice at most: a save, move or delete between the read and the write reads again.
   for (let attempt = 0; attempt < 2 && !written; attempt += 1) {
     const [existingResult, totalResult] = await env.DB.batch([
-      env.DB.prepare("select bytes, r2_key from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
+      env.DB.prepare("select bytes, r2_key, summary_sealed from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ?")
         .bind(userId, machineKey, sessionId),
       env.DB.prepare("select coalesce(sum(bytes), 0) as total from cloud_session_copies where user_id = ?").bind(userId),
     ]);
-    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string } | undefined) ?? null;
+    const existing = (existingResult?.results?.[0] as { bytes: number; r2_key: string; summary_sealed: string } | undefined) ?? null;
     // The row this save read went since (a move or a delete): a new one here would bring the copy back.
     if (!existing && hadRow) break;
     hadRow ||= existing != null;
@@ -331,6 +339,9 @@ async function handlePut(request: Request, env: CloudEnv, bucket: R2Bucket, user
       logCloud("cloud.session_account_full", { userId, limitBytes: CLOUD_SESSION_MAX_ACCOUNT_BYTES });
       return fail("account_full", "This account's saved sessions are full. Delete some to save new ones.", 413);
     }
+    // An older computer says nothing about the group: the copy keeps the one it has now.
+    const held = input.workGroup === undefined && existing && !pending.groupEnded ? await openJson(keys, aad, existing.summary_sealed) as Record<string, unknown> | null | undefined : null;
+    summary = await sealSummary(input.workGroup !== undefined ? input.workGroup : cloudWorkGroupOf(held?.workGroup));
     if (attempt === 0) {
       // Recorded before the upload: a save that dies before it publishes leaves no object no sweep finds.
       await sweepStatement(env, userId, objectOf(key), now).run();
@@ -495,10 +506,10 @@ export async function deleteSessionCopiesForLane(env: CloudEnv, userId: string, 
 }
 
 /** Every saved CLI and shell copy of one deleted computer goes with it. Bounded in pages. */
-export async function deleteSessionCopiesForMachine(env: CloudEnv, userId: string, machineKey: string): Promise<number> {
+export async function deleteSessionCopiesForMachine(env: CloudEnv, userId: string, machineKey: string, workedAfter: number | null = null): Promise<number> {
   return drainPages(
-    async (limit) => (await env.DB.prepare("select machine_key, session_id, r2_key from cloud_session_copies where user_id = ? and machine_key = ? limit ?")
-      .bind(userId, machineKey, limit).all<{ machine_key: string; session_id: string; r2_key: string }>()).results ?? [],
+    async (limit) => (await env.DB.prepare("select machine_key, session_id, r2_key from cloud_session_copies where user_id = ?1 and machine_key = ?2 and (?3 is null or last_activity_at > ?3) limit ?4")
+      .bind(userId, machineKey, workedAfter, limit).all<{ machine_key: string; session_id: string; r2_key: string }>()).results ?? [],
     async (rows) => {
       const swept = await deleteCopyRows(env, userId, rows, Date.now());
       await sweep(env, swept);
@@ -567,6 +578,9 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
     sql: "exists (select 1 from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and r2_key = ?)",
     binds: [userId, key, sessionId, r2Key],
   });
+  // Only a cloud computer reads them.
+  const pendingEdits = (onlyIf: { sql: string; binds: string[] }) =>
+    (computer.instance_id ? movePendingEditsStatements(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf }) : []);
   // Twice at most: a batch that finds the rows changed since they were read reads them again.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const source = await rowAt(machineKey);
@@ -580,13 +594,13 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       const targetStillHere = stillAt(toMachineKey, target.r2_key);
       const both = { sql: `${sourceStillHere.sql} and ${targetStillHere.sql}`, binds: [...sourceStillHere.binds, ...targetStillHere.binds] };
       const results = await env.DB.batch([
-        movePendingEditsStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: both }),
+        ...pendingEdits(both),
         moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId: sessionId, instanceId: computer.instance_id, now, onlyIf: both }),
         sweepStatement(env, userId, objectOf(source.r2_key), now, both),
         env.DB.prepare(`delete from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${targetStillHere.sql}`)
           .bind(userId, machineKey, sessionId, source.r2_key, ...targetStillHere.binds),
       ]);
-      if ((results[3]?.meta?.changes ?? 0) !== 1) continue;
+      if ((results.at(-1)?.meta?.changes ?? 0) !== 1) continue;
       await sweep(env, [objectOf(source.r2_key)]);
       return done(true);
     }
@@ -620,7 +634,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
       `).bind(userId, toMachineKey, sessionId, computer.instance_id, source.project_key, source.lane_id, source.kind, source.parent_chat_id, resealed, staged,
         source.bytes, source.line_count, source.last_activity_at, now, ...sourceStillHere.binds, userId, toMachineKey, sessionId, ...stagedUnclaimed.binds),
       moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId: sessionId, instanceId: computer.instance_id, now, onlyIf: insertedHere }),
-      movePendingEditsStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, sessionId, onlyIf: insertedHere }),
+      ...pendingEdits(insertedHere),
       sweepStatement(env, userId, objectOf(source.r2_key), now, insertedHere),
       env.DB.prepare(`delete from cloud_session_copies where user_id = ? and machine_key = ? and session_id = ? and r2_key = ? and ${insertedHere.sql}`)
         .bind(userId, machineKey, sessionId, source.r2_key, ...insertedHere.binds),
@@ -636,7 +650,7 @@ async function handleMove(request: Request, env: CloudEnv, bucket: R2Bucket, use
   return fail("session_changed", "This CLI's saved copy changed while it moved. Try again.", 409);
 }
 
-export async function routeSessionCopies(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number): Promise<Response> {
+export async function routeSessionCopies(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil, provider?: CloudProvider | null): Promise<Response> {
   const bucket = env.CLOUD_CHATS;
   if (!bucket) {
     logCloud("cloud.session_bucket_missing", { userId });
@@ -666,6 +680,9 @@ export async function routeSessionCopies(request: Request, url: URL, path: strin
   if (segments.length !== 2) return notFound();
   if (request.method === "GET") return handleGet(env, bucket, userId, machineKey, sessionId, now);
   if (request.method === "PUT") return handlePut(request, env, bucket, userId, machineKey, sessionId, now);
-  if (request.method === "DELETE") return json({ deleted: await deleteSessionCopy(env, userId, machineKey, sessionId) });
+  if (request.method === "DELETE") {
+    return await releaseComputersOfEndedCopies(url, env, userId, { chatId: sessionId }, { provider, now, waitUntil })
+      ?? json({ deleted: await deleteSessionCopy(env, userId, machineKey, sessionId) });
+  }
   return notFound();
 }

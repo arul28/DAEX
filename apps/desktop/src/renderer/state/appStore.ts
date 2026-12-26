@@ -90,7 +90,7 @@ import {
   type ScheduledLook,
 } from "../theme/appearanceSchedule";
 import { captureError } from "../../shared/sentry/capture";
-import { isCloudTierId, type CloudTierId } from "../../shared/cloudTiers";
+import { cloudSizeIdOf, type CloudSizeId } from "../../shared/cloudTiers";
 import type { CloudComputerOs } from "../../../../account-directory/src/cloud/contract";
 import {
   AppearanceStoreContext,
@@ -302,7 +302,7 @@ export type WorkGridSet = {
  * for the saved default), Cursor Cloud or Devin Cloud.
  */
 export type WorkDraftCloudTarget =
-  | { provider: "ade"; laneId: string | null; sizeId: CloudTierId | null }
+  | { provider: "ade"; laneId: string | null; sizeId: CloudSizeId | null }
   | { provider: "cursor" }
   | { provider: "devin" };
 
@@ -643,7 +643,7 @@ function normalizeWorkDraftCloudTarget(value: unknown): WorkDraftCloudTarget | n
     provider: "ade",
     laneId: normalizeOptionalString(candidate.laneId),
     // A size this build doesn't know reads as the saved default.
-    sizeId: isCloudTierId(candidate.sizeId) ? candidate.sizeId : null,
+    sizeId: cloudSizeIdOf(candidate.sizeId),
   };
 }
 
@@ -1363,7 +1363,7 @@ type PersistedUserPreferences = {
    * Small until the person changes it. An account preference: it follows
    * the person to every computer they sign in on.
    */
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   /**
    * What a new DAEX Cloud lane a person starts runs on: `linux` or `mac`
    * (only while the catalog offers a Mac). Agents, automations and the CLI
@@ -1398,10 +1398,10 @@ type PersistedUserPreferences = {
 };
 
 /** A new ADE Cloud lane starts Small until the person picks another default. */
-const DEFAULT_CLOUD_TIER: CloudTierId = "small";
+const DEFAULT_CLOUD_TIER: CloudSizeId = "small";
 
-function normalizeCloudDefaultTier(value: unknown): CloudTierId {
-  return isCloudTierId(value) ? value : DEFAULT_CLOUD_TIER;
+function normalizeCloudDefaultTier(value: unknown): CloudSizeId {
+  return cloudSizeIdOf(value) ?? DEFAULT_CLOUD_TIER;
 }
 
 function normalizeCloudDefaultOs(value: unknown): CloudComputerOs {
@@ -1543,7 +1543,7 @@ function persistUserPreferencesFrom(state: {
   chatChromeTint: ChatChromeTint;
   chatUserBubbleFill: ChatUserBubbleFill;
   chatShellGeometry: ChatShellGeometry;
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   cloudDefaultOs: CloudComputerOs;
   cloudMacStopSeen: boolean;
   cloudMacExplainerRead: boolean;
@@ -2024,7 +2024,7 @@ export type AppState = {
   promptClipboardCopyEnabled: boolean;
   launchPromptClipboardNoticeEnabled: boolean;
   draftsButtonEnabled: boolean;
-  cloudDefaultTier: CloudTierId;
+  cloudDefaultTier: CloudSizeId;
   cloudDefaultOs: CloudComputerOs;
   cloudMacStopSeen: boolean;
   cloudMacExplainerRead: boolean;
@@ -2230,7 +2230,7 @@ export type AppState = {
   setCtoAttention: (snapshot: CtoAttentionState) => void;
   setSmartTooltipsEnabled: (enabled: boolean) => void;
   /** Sync calls this too; a person's pick is counted in `lib/cloudDefaultTier.ts`. */
-  setCloudDefaultTier: (tier: CloudTierId) => void;
+  setCloudDefaultTier: (tier: CloudSizeId) => void;
   /** The person's Linux or Mac pick for new lanes they start (sync calls this too). */
   setCloudDefaultOs: (os: CloudComputerOs) => void;
   /** Once true, it stays true: a Mac's first stop said what a stop keeps. */
@@ -3107,6 +3107,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
       const restoredLaneId = pickRestoredLaneId(laneCache?.lanes ?? [], savedLaneId);
       return {
         projectBinding,
+        ...projectInStepWith(prev, projectBinding),
         ...(bindingChanged ? {
           lanes: laneCache?.lanes ?? [],
           laneSnapshots: laneCache?.laneSnapshots ?? [],
@@ -3331,6 +3332,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         previous
         && previous.machineName === next.machineName
         && previous.targetId === next.targetId
+        && (previous.accountMachineKey ?? null) === (next.accountMachineKey ?? null)
         && previous.projectId === next.projectId
         && previous.binding === next.binding
         && previous.online === next.online
@@ -4667,7 +4669,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         set((prev) => {
           const next = reuseTabBinding([prev.projectBinding, ...prev.openRemoteProjectTabs], binding);
           return {
-            projectBinding: prev.projectBinding?.key === binding.key ? next : prev.projectBinding,
+            ...(prev.projectBinding?.key === binding.key ? { projectBinding: next, ...projectInStepWith(prev, next) } : {}),
             // A tab closed while its open ran stays closed.
             openRemoteProjectTabs: withTabEntry(prev.openRemoteProjectTabs, next, { append: false }),
             remoteOpenPendingKey: null,
@@ -5207,6 +5209,18 @@ export function unregisterProjectSurfaceStore(projectKey: string, store: AppStor
 }
 
 /**
+ * The project of the front tab when a report of the same copy names another
+ * folder (its computer moved its data folder, which keeps the copy's id). The
+ * app takes a project whose folder is not its tab's for a folder of this
+ * computer, and would show and change that one in the tab.
+ */
+function projectInStepWith(prev: AppState, binding: OpenProjectBinding | null): Partial<AppState> {
+  if (binding?.kind !== "remote" || prev.projectBinding?.key !== binding.key) return {};
+  if (!prev.project || prev.project.rootPath === binding.rootPath) return {};
+  return { project: { rootPath: binding.rootPath, displayName: binding.displayName, baseRef: "main" } };
+}
+
+/**
  * The root store with a copy on another machine (or ADE Cloud) in front: its
  * project and binding, its tab, and its lanes and selection from the lane
  * cache. Used when the copy's open answers, and at the press for a tab whose
@@ -5319,6 +5333,21 @@ function carryWorkViewToCopy(
   persistWorkViewState({ upsertProjects: { [toKey]: carried } });
   rootAppStore.setState((prev) => ({ workViewByProject: { ...prev.workViewByProject, [toKey]: carried } }));
   toStore?.setState((prev) => ({ workViewByProject: { ...prev.workViewByProject, [toKey]: carried } }));
+}
+
+/**
+ * Every open store of the tab with exactly this key, the one in front first.
+ * Unlike `workViewStoreForProject`, a folder path never means another
+ * machine's copy that is in front with the same path.
+ */
+export function surfaceStoresForProjectKey(projectKey: string): AppStoreApi[] {
+  const stores: AppStoreApi[] = [];
+  let store = _projectSurfaceStores.get(normalizeProjectKey(projectKey));
+  while (store) {
+    stores.push(store);
+    store = _coveredSurfaceStores.get(store);
+  }
+  return stores;
 }
 
 /** The store that owns per-project view state for `projectRootOrKey`. */

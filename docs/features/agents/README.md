@@ -16,7 +16,7 @@ Personal chats live in [Personal chats](../personal-chats/README.md).
 | `apps/ade-cli/src/adeRpcServer.ts`, `multiProjectRpcServer.ts`, `runtimeRoles.ts` | The private action RPC, caller roles, multi-project routing. Derives trusted parent→child provenance on `chat.messageSession` / `sendMessage` / `steer` and strips spoofed markers. `resolveSessionBoundRole` keeps a bound session from inheriting CTO authority. See [Tool Registration](tool-registration.md). |
 | `apps/ade-cli/src/services/account/accountAuthService.ts` | DAEX account auth for humans, remote agents and CI: loopback OAuth, device authorization, shared `account.session.v1` refresh storage, one refresh-rotation recovery after `invalid_grant`, `ADE_ACCOUNT_TOKEN` credentials. |
 | `apps/ade-cli/src/services/agentRegistry.ts` | Provider binaries and `classifyAgentCliError` (missing copy / signed out → the `agentCli` error payload). |
-| `apps/ade-cli/src/services/skills/agentSkillCatalogService.ts` | `daex skill list\|show`: project, user and bundled skills, labelled `[project]`, `[user]`, `[bundled]`; `readAgentSkillFile` reads Markdown inside the skill's own folder only. |
+| `apps/ade-cli/src/services/skills/agentSkillCatalogService.ts` | `daex skill list\|show`: project, user and bundled skills, labelled `[project]`, `[user]`, `[bundled]`; `readAgentSkillFile` reads Markdown inside the skill's own folder only. A link in a project's skill folder that leaves the checkout, and one in a bundled folder that leaves it, is not listed or read (`skillBoundary`, which starts at the folder DAEX runs in). A folder of `ADE_AGENT_SKILLS_DIRS` that is a link out of the checkout that holds it is not listed (`checkoutHolding`). The person's own folders can have links to any place. |
 | `apps/desktop/resources/agent-skills/` | The one bundled skill tree (`daex-*` skills; packaged as `Resources/agent-skills`). Old `ade-*` names still resolve. |
 | `apps/desktop/src/shared/agentSkillRoots.ts` | Resolves skill roots for prompts and `ADE_AGENT_SKILLS_DIRS` (ancestor and home `.claude/skills`, `.agents/skills`, `.ade/skills`, `.codex/skills`, env roots, packaged resources). |
 | `apps/desktop/src/shared/adeCliGuidance.ts` | The canonical CLI guidance injected into Work chats, CLI launches, the CTO and phone-started work: finding the CLI, reading skills on demand, row reports, proof, process cleanup. |
@@ -157,7 +157,7 @@ child still wakes its parent at the end): `scheduledWake`, `spawnCompletion`,
 `agentRelay`, `hostContinuation` (older `continuity_recovery` still matched),
 `orchestrationOrigin` with a non-`directive` intent, and `deliveryState:
 "queued"`. A human message on a subagent does not take over the report
-channel; taking over is explicit (**Stop reports to <parent>** in the session
+channel; taking over is explicit (**Release from <parent>** in the session
 menu, `daex chat demote`, `/session demote`), and **Report back to <parent>**
 or `daex chat promote` restores it. A parent dispatch can restore reporting
 for a launch-time `--no-report` peer. Explicit takeovers stay in effect until

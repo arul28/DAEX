@@ -67,6 +67,7 @@ struct BotProfileSheet: View {
       .padding(.horizontal, 20)
       .padding(.bottom, 44)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.sheet, accent: bot.look.tintColor)
     .scrollBounceBehavior(.basedOnSize)
     .onAppear { if let initialTab { tab = initialTab } }

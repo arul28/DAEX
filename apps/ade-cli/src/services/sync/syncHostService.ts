@@ -646,6 +646,7 @@ const HOST_AUTHORITATIVE_COLUMNS_BY_TABLE = new Map<string, ReadonlySet<string>>
     "settle_source",
     "activity_status_json",
     "activity_status_changed_at",
+    "lead_json",
   ])],
   // A lane's emoji lives in `icon`, and its summary sends only the five
   // legacy icons there. A phone build that predates emoji upserts NULL from
@@ -1464,7 +1465,7 @@ type SyncHostServiceArgs = {
   cloudAgentsService?: CloudAgentsService | null;
   personalChatScope?: Pick<
     PersonalChatScopeContract,
-    "call" | "streamEvents" | "transcriptPath" | "isTurnActive"
+    "call" | "streamEvents" | "transcriptPath" | "isTurnActive" | "answerCloudTierRequest"
   >;
   aiIntegrationService?: ReturnType<typeof createAiIntegrationService> | null;
   jevService?: Pick<JevService, "decide" | "status"> | null;

@@ -13,6 +13,7 @@ import type {
   JiraUpdateIssueArgs,
   JiraUser,
 } from "../../../shared/types/jira";
+import { assertComputerTakesChange } from "./connectionWrites";
 import type { AdapterInfra, AdeNamespace } from "./types";
 import {
   assertWebMachinePinRoutable,
@@ -48,6 +49,12 @@ export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
       : await commands.call<T>(`jira.${action}`, args, mutation);
   }
 
+  async function changeConnection(action: "connect" | "disconnect", change: string, args: Record<string, unknown>, pin: RuntimePinArg): Promise<JiraConnectionStatus> {
+    assertWebRuntimePinRoutable(`jira.${action}`, pin, infra);
+    assertComputerTakesChange(commands, `jira.${action}`, pin, change);
+    return await commands.call<JiraConnectionStatus>(`jira.${action}`, args, mutation);
+  }
+
   return {
     getConnectionStatus: async (pin?: RuntimePinArg): Promise<JiraConnectionStatus> => {
       try {
@@ -66,8 +73,8 @@ export function createJiraNamespace(infra: AdapterInfra): AdeNamespace<"jira"> {
         requireProject: false,
       });
     },
-    connect: (args: JiraConnectArgs, pin?: RuntimePinArg) => call<JiraConnectionStatus>("connect", args as unknown as Record<string, unknown>, pin, false),
-    disconnect: (pin?: RuntimePinArg) => call<JiraConnectionStatus>("disconnect", {}, pin, false),
+    connect: (args: JiraConnectArgs, pin?: RuntimePinArg) => changeConnection("connect", "Connecting Jira", { ...args }, pin),
+    disconnect: (pin?: RuntimePinArg) => changeConnection("disconnect", "Disconnecting Jira", {}, pin),
     listProjects: (args: { query?: string } = {}, pin?: RuntimePinArg) => call<JiraProject[]>("listProjects", args, pin, true),
     listIssues: (args: JiraListIssuesArgs = {}, pin?: RuntimePinArg) => call<JiraIssuePage>("listIssues", args as unknown as Record<string, unknown>, pin, true),
     getIssue: (args: { key: string }, pin?: RuntimePinArg) => call<JiraIssueDetail>("getIssue", args, pin, true),

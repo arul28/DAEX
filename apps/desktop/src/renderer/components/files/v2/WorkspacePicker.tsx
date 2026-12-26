@@ -18,6 +18,7 @@ export type WorkspacePickerMachineGroup = {
     /** Opaque option value the host decodes; never a workspace id. */
     value: string;
     name: string;
+    laneType: string | null;
     branchRef: string | null;
   }>;
 };
@@ -65,7 +66,7 @@ export function WorkspacePicker({
     const result: MachineLaneSelectGroup[] = [current];
     for (const group of otherMachines) {
       const options = group.lanes.map((lane) => {
-        const label = laneOptionLabel({ name: lane.name, branchRef: lane.branchRef, kind: "worktree" });
+        const label = laneOptionLabel(lane);
         return { value: lane.value, label, title: `${label} · ${group.machine.machineName}` };
       });
       // When the current view and another group are the same person-machine

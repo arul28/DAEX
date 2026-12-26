@@ -233,6 +233,9 @@ struct WorkChatLaunchSetupCard: View {
     add("Base", launch.baseRef, .mono)
     add("Worktree", launch.worktreePath, .mono)
     add("Template", launch.templateName, .prose)
+    // A DAEX Cloud launch: the size its computer got, and why it is bigger than the one asked for.
+    add("Computer", cloudSizeLabel(key: launch.cloud?.sizeKey, in: AccountCloudStore.shared.allSizes), .prose)
+    add("Why this size", launch.cloud?.sizeNote, .prose)
     add("Error", launch.phase == .failed ? launch.error : nil, .error)
     return items
   }

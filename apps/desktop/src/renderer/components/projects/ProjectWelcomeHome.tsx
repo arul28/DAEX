@@ -463,6 +463,7 @@ export type HomePr = {
   id: string;
   number: number;
   title: string;
+  repoOwner: string;
   repo: string;
   state: GitHubPrListItem["state"];
   isDraft: boolean;
@@ -652,6 +653,7 @@ export function usePullRequests(projectRoot: string | null): HomePullRequests {
         id: item.id,
         number: item.githubPrNumber,
         title: item.title,
+        repoOwner: item.repoOwner,
         repo: item.scope === "external" ? `${item.repoOwner}/${item.repoName}` : item.repoName,
         state: item.state,
         isDraft: item.isDraft,

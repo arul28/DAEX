@@ -61,6 +61,7 @@ struct GitHubIssueListScreen: View {
       }
       .listStyle(.plain)
       .scrollContentBackground(.hidden)
+      .scrollIndicators(.hidden)
       .refreshable {
         if store.repo == nil { await store.start() } else { await store.reload() }
       }

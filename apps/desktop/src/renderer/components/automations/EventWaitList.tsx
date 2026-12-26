@@ -13,9 +13,13 @@ import type { EventWaitEntry } from "./useEventWaits";
 
 function matchesSearch(entry: EventWaitEntry, query: string): boolean {
   // The sentence only counts a long list of numbers, and never names the PR that ended a wait for any.
-  const numbers = [...(entry.wait.numbers ?? []), ...entry.wait.matched].map((number) => `#${number}`);
-  return [entry.wait.title, eventWaitSentence(entry.wait), eventWaitOwner(entry.wait), ...numbers]
-    .some((text) => text.toLowerCase().includes(query));
+  const { wait } = entry;
+  const run = wait.matchedRun;
+  const numbers = [...(wait.numbers ?? []), ...wait.matched, wait.runId, run?.runId].flatMap((number) => number ? [`#${number}`] : []);
+  return [
+    wait.title, eventWaitSentence(wait), eventWaitOwner(wait), ...numbers,
+    wait.workflow, wait.branch, wait.sha, run?.workflowName, run?.branch, run?.sha, run?.conclusion,
+  ].some((text) => text?.toLowerCase().includes(query));
 }
 
 /** The sidebar of the Active waits and Activity views. */

@@ -369,7 +369,7 @@ private struct DuoPrsFixtureScreen: View {
 
 // MARK: Fixture data
 
-private enum DuoSplitFixtureData {
+enum DuoSplitFixtureData {
   static func iso(_ secondsAgo: TimeInterval) -> String {
     ISO8601DateFormatter().string(from: Date().addingTimeInterval(-secondsAgo))
   }

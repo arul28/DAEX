@@ -1035,16 +1035,13 @@ describe("adeRpcServer", () => {
       if (sessionId === foreign.id) return foreign;
       return null;
     });
-    runtime.ptyService.list.mockImplementation((args: { laneId?: string } = {}) =>
-      [owned, peer, foreign].filter((session) => !args.laneId || session.laneId === args.laneId));
+    // Started before the newest 200 sessions, so a page that names no limit leaves it out, as the service's does.
+    const long = { ...owned, id: "long-session", ptyId: "pty-long", chatSessionId: owned.id };
+    runtime.ptyService.list.mockImplementation((args: { laneId?: string; limit?: number | null } = {}) =>
+      [owned, peer, foreign, ...(args.limit === null ? [long] : [])].filter((session) => !args.laneId || session.laneId === args.laneId));
     await initialize(handler, { role: "agent", chatSessionId: owned.id });
 
-    await expect(handler({
-      jsonrpc: "2.0",
-      id: 2,
-      method: "pty.list",
-      params: { args: {} },
-    })).resolves.toEqual({ sessions: [owned] });
+    await expect(handler({ jsonrpc: "2.0", id: 2, method: "pty.list", params: { args: {} } })).resolves.toEqual({ sessions: [owned] });
 
     await expect(handler({
       jsonrpc: "2.0",
@@ -1074,33 +1071,16 @@ describe("adeRpcServer", () => {
       params: { args: { sessionId: peer.id } },
     })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
 
-    await expect(handler({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "pty.write",
-      params: { args: { ptyId: peer.ptyId, data: "x" } },
-    })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-
-    await expect(handler({
-      jsonrpc: "2.0",
-      id: 8,
-      method: "pty.resize",
-      params: { args: { ptyId: peer.ptyId, cols: 100, rows: 30 } },
-    })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-
-    await expect(handler({
-      jsonrpc: "2.0",
-      id: 9,
-      method: "pty.dispose",
-      params: { args: { ptyId: peer.ptyId, sessionId: owned.id } },
-    })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
-
-    await expect(handler({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "pty.write",
-      params: { args: { ptyId: foreign.ptyId, data: "x" } },
-    })).rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied });
+    for (const [method, args, message] of [
+      ["pty.write", { ptyId: peer.ptyId, data: "x" }, "limited to the caller's own"],
+      ["pty.resize", { ptyId: peer.ptyId, cols: 100, rows: 30 }, "limited to the caller's own"],
+      ["pty.dispose", { ptyId: peer.ptyId, sessionId: owned.id }, "limited to the caller's own"],
+      ["pty.write", { ptyId: foreign.ptyId, data: "x" }, "limited to the caller's own"],
+      ["pty.dispose", { ptyId: "pty-ended" }, "may have ended already"],
+    ] as const) {
+      await expect(handler({ jsonrpc: "2.0", id: 7, method, params: { args } }))
+        .rejects.toMatchObject({ code: JsonRpcErrorCode.policyDenied, message: expect.stringContaining(message) });
+    }
 
     expect(runtime.ptyService.create).not.toHaveBeenCalled();
     expect(runtime.ptyService.sendToSession).not.toHaveBeenCalled();
@@ -1108,6 +1088,9 @@ describe("adeRpcServer", () => {
     expect(runtime.ptyService.write).not.toHaveBeenCalled();
     expect(runtime.ptyService.resize).not.toHaveBeenCalled();
     expect(runtime.ptyService.dispose).not.toHaveBeenCalled();
+
+    await handler({ jsonrpc: "2.0", id: 8, method: "pty.dispose", params: { args: { ptyId: long.ptyId } } });
+    expect(runtime.ptyService.dispose).toHaveBeenCalledWith(expect.objectContaining({ ptyId: long.ptyId }));
   });
 
   it("exposes the Pi sign-in actions through ade actions, with the write half gated on cto", async () => {

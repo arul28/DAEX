@@ -29,7 +29,7 @@ import type {
 } from "@muse-code/sdk/dist/src/msp.js";
 import { BRAND } from "../../../shared/brand";
 import { parseMcpToolName } from "../../../shared/permissionPolicy";
-import { isRecord } from "../shared/utils";
+import { readRecord } from "../../../shared/guards";
 import { liveContextUsageEvent } from "./liveContextUsageEvent";
 import {
   isMuseKnownNotification,
@@ -170,7 +170,7 @@ function windowsSandboxSetupNotice(state: MuseEventMapperState, output: string, 
 const MUSE_REFUSAL_CATEGORY = /^[a-z][a-z0-9_-]{0,39}$/i;
 
 /**
- * Muse 1.4.28 serves `session/tokenUsage.refusal` when the provider's safety
+ * Since 1.4.28 Muse serves `session/tokenUsage.refusal` when the provider's safety
  * filter stopped a completion (`finishReason: content_filter`). Word it the way
  * the person saw it, once per turn, from metadata only: the policy category and
  * whether the reply was cut short. An older host serves no `refusal`, so a bare
@@ -243,10 +243,6 @@ function parseMuseToolArgs(raw: string | undefined): unknown {
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return isRecord(value) ? value : null;
-}
-
 function firstString(record: Record<string, unknown> | null, ...keys: string[]): string | null {
   if (!record) return null;
   for (const key of keys) {
@@ -260,12 +256,12 @@ function firstString(record: Record<string, unknown> | null, ...keys: string[]):
 }
 
 function museShellCommandText(args: unknown): string {
-  const record = asRecord(args);
+  const record = readRecord(args);
   return firstString(record, "command", "cmd", "script", "commandLine", "argv") ?? JSON.stringify(args ?? {});
 }
 
 function museEditPath(args: unknown): string | null {
-  return firstString(asRecord(args), "path", "file_path", "filePath", "target", "file");
+  return firstString(readRecord(args), "path", "file_path", "filePath", "target", "file");
 }
 
 function itemTurnId(item: Item, context: MuseMapContext, state: MuseEventMapperState): string | undefined {
@@ -298,7 +294,7 @@ function unstreamedRemainder(state: MuseEventMapperState, itemId: string, field:
 }
 
 function webSearchQuery(args: unknown): string {
-  return firstString(asRecord(args), "query", "q", "url", "search") ?? "";
+  return firstString(readRecord(args), "query", "q", "url", "search") ?? "";
 }
 
 function subagentDescription(item: Item): string {
@@ -511,8 +507,16 @@ function mapSettledOnlyItem(
   }
 }
 
+/**
+ * The draft of a tool call's arguments, streamed as its own item beside every
+ * call since 1.5.4 (experimental, so the SDK does not type it). The call's own
+ * item carries the arguments, so the draft is never drawn, on any fallback.
+ */
+const MUSE_DRAFT_ARGUMENTS_KIND = "toolCallArguments";
+
 function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMapperState): AgentChatEvent[] {
   noteItemFacts(item, state);
+  if (item.kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   if (MUSE_SETTLED_ONLY_KINDS.has(item.kind)) return [];
   const turnId = itemTurnId(item, context, state);
   const itemId = item.itemId;
@@ -625,6 +629,7 @@ function mapItemStarted(item: Item, context: MuseMapContext, state: MuseEventMap
  */
 export function mapItemCompleted(item: Item, context: MuseMapContext, state: MuseEventMapperState): AgentChatEvent[] {
   noteItemFacts(item, state);
+  if (item.kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   const turnId = itemTurnId(item, context, state);
   const itemId = item.itemId;
   const settled = mapSettledOnlyItem(item, context, state, turnId);
@@ -799,6 +804,7 @@ function mapDelta(params: ItemDeltaParams, context: MuseMapContext, state: MuseE
   const field = params.field ?? "text";
   const kind = state.kindByItemId.get(itemId);
   const key = `${itemId}:${field}`;
+  if (kind === MUSE_DRAFT_ARGUMENTS_KIND) return [];
   state.streamedByItemField.set(key, `${state.streamedByItemField.get(key) ?? ""}${params.delta}`);
   const turnId = state.turnByItemId.get(itemId) ?? context.activeTurnId ?? undefined;
   if (!params.delta) return [];

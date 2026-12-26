@@ -3,6 +3,7 @@ import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCal
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
 import { IPC } from "../../../shared/ipc";
+import { ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS } from "../../../shared/accountProjectPublish";
 import { actionWaitsWhileRunning, chatWriteDedupeId, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import {
   localRuntimeActionIpcTimeoutMs,
@@ -39,10 +40,7 @@ import { RUNNING_REQUEST_MAX_EXTENSION_MS } from "../../../shared/runningRequest
 import { LATE_TIMER_GRACE_MS } from "../../../shared/deadlineTimer";
 import { RPC_LIVENESS_PROBE_TIMEOUT_MS } from "../../../shared/rpcLiveness";
 import { CLOUD_WOKEN_PUSH_WORK_MS, WOKEN_MAC_CONNECT_WAIT_MS, WOKEN_MACHINE_CONNECT_WAIT_MS } from "../../../shared/wokenMachine";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
+import { isRecord } from "../../../shared/guards";
 
 /**
  * The `{ request: { domain, action } }` payload every runtime `callAction`
@@ -66,6 +64,11 @@ export function readRuntimeActionRequest(
   return { domain, ...(action ? { action } : {}) };
 }
 
+/**
+ * A publish through the account server: the request, once more after a
+ * refused token, then the project list that says what an unanswered one came to.
+ */
+const ACCOUNT_PUBLISH_IPC_TIMEOUT_MS = 2 * ACCOUNT_PUBLISH_REQUEST_TIMEOUT_MS + 60_000;
 /** The longest provider call (a backup) plus a minute for the reads around it. */
 const CLOUD_MACHINE_ACTION_IPC_TIMEOUT_MS = 16 * 60_000;
 /** The machine list: the access check, then the machines and the usage together. Two request budgets. */
@@ -338,6 +341,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // a Windows cold start takes longer than the 30 s default (ADE-DESKTOP-E0).
     case IPC.projectAccountList:
       return localRuntimeCallIpcTimeoutMs(PROJECT_ACCOUNT_LIST_TIMEOUT_MS);
+    // The account server copies the whole repository to GitHub.
+    case IPC.projectAccountPublish:
+      return ACCOUNT_PUBLISH_IPC_TIMEOUT_MS;
     // Awaits the user finishing Pi's own sign-in in a browser.
     case IPC.aiPiLoginStart:
       return PI_LOGIN_IPC_TIMEOUT_MS;
@@ -421,6 +427,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     // A wake (and a Mac's start), then every lane's commit and push on the computer.
     case IPC.cloudPushAllWork:
       return CLOUD_WOKEN_PUSH_WORK_MS;
+    // The vault here (8 s each), then two account syncs of up to 25 s.
+    case IPC.adeCloudProjectConnection:
+      return 90_000;
     case IPC.cloudListMachines:
       return CLOUD_LIST_MACHINES_IPC_TIMEOUT_MS;
     case IPC.cloudSavedChatsList:
@@ -667,6 +676,10 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.voiceMintSession:
     case IPC.voiceReportUsage:
       return 45_000;
+    // Managed `/voice/revoke` retries up to 3 attempts x 20 s + 2 s backoff
+    // (`daexVoiceMainService.ts`) to outlive the Worker's 15 s upstream DELETE.
+    case IPC.voiceRevokeToken:
+      return 70_000;
     case IPC.appT3Fork:
       return localRuntimeCallIpcTimeoutMs(T3_HISTORY_CALL_TIMEOUT_MS);
     // The database read is bounded at 30 s. The preferences file waits on a

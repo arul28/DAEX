@@ -430,6 +430,7 @@ struct WorkThreadCommentsSheet: View {
               Text(workThreadCommentsHeaderText(comments, states: saveStates))
             }
           }
+          .scrollIndicators(.hidden)
         }
       }
       .navigationTitle("Comments")
@@ -512,6 +513,8 @@ struct WorkThreadCommentsSheet: View {
           .font(.body)
           .frame(minHeight: 88)
           .scrollContentBackground(.hidden)
+          // The list around it hides its own indicator; long text keeps one.
+          .scrollIndicators(.automatic)
           .padding(6)
           .background(
             ADEColor.textMuted.opacity(0.10),

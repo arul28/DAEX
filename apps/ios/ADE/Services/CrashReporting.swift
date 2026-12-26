@@ -1,4 +1,5 @@
 import Combine
+import Darwin
 import Foundation
 import Sentry
 
@@ -341,13 +342,60 @@ enum CrashReporting {
     )
   }
 
+  /// Early cold-launch window in which an unattributed hang (no in-app frame
+  /// and no shown ADE screen yet) gets its own `launch_no_app_frame`
+  /// fingerprint so launch freezes do not merge into the post-launch
+  /// `no_app_frame` catch-all bucket (`ADE-IOS-3D`).
+  static let launchHangWindowSeconds = 10
+
+  static func appHangSecondsSinceLaunch(
+    hangSnapshotSeconds: Int?,
+    appContext: [String: Any]?,
+    eventTimestamp: Date?
+  ) -> Int? {
+    if let hangSnapshotSeconds { return hangSnapshotSeconds }
+    guard let eventTimestamp, let rawStart = appContext?["app_start_time"] else { return nil }
+    let startDate: Date?
+    if let date = rawStart as? Date {
+      startDate = date
+    } else if let text = rawStart as? String {
+      startDate = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text))
+        ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(text))
+    } else if let number = rawStart as? NSNumber {
+      startDate = Date(timeIntervalSince1970: number.doubleValue)
+    } else {
+      startDate = nil
+    }
+    guard let startDate else { return nil }
+    let elapsed = eventTimestamp.timeIntervalSince(startDate)
+    guard elapsed.isFinite, elapsed >= 0 else { return nil }
+    return Int(elapsed)
+  }
+
+  static func appHangFingerprintSite(
+    innermostAppFunction: String?,
+    shownScreen: String?,
+    isMetricKitHang: Bool,
+    secondsSinceLaunch: Int?
+  ) -> String {
+    if let innermostAppFunction { return innermostAppFunction }
+    if !isMetricKitHang, let shownScreen { return "screen:\(shownScreen)" }
+    if !isMetricKitHang,
+       let secondsSinceLaunch,
+       (0...launchHangWindowSeconds).contains(secondsSinceLaunch) {
+      return "launch_no_app_frame"
+    }
+    return "no_app_frame"
+  }
+
   /// One issue per kind of app hang, not per duration. The SDK titles a hang
   /// with its length ("App hanging between 3.9 and 4.7 seconds") and the
   /// phone's stacks differ in system frames, so Sentry made a new issue for
   /// nearly every hang. The kind is the exception type (`App Hang Fully
   /// Blocked`, `Fatal App Hang Fully Blocked` for a watchdog kill) plus where
   /// the main thread was: the innermost ADE function when the phone named
-  /// one, else the ADE screen shown (`screen` tag), else `no_app_frame`.
+  /// one, else the ADE screen shown (`screen` tag), else `launch_no_app_frame`
+  /// within the early cold-launch window, else `no_app_frame`.
   /// Keying a stack with no ADE frame on its innermost system library split
   /// one freeze into many issues (SwiftUI, CoreFoundation, QuartzCore, … by
   /// where the sampler caught it); the screen is what tells which view hung.
@@ -370,18 +418,33 @@ enum CrashReporting {
     let screenTag: String? = event.tags?["screen"]
     // Only one of ADE's own screen names reaches a fingerprint.
     let shownScreen: String? = screenTag.flatMap { ADEAnalyticsScreen(rawValue: $0)?.rawValue }
-    let screenSite: String? = isMetricKitHang ? nil : shownScreen.map { "screen:\($0)" }
-    let site: String = innermostAppFunction(frames) ?? screenSite ?? "no_app_frame"
+    // A MetricKit report arrives a day later, so this launch's age and publish
+    // counts say nothing about it.
+    let hangSnapshot: [String: Any]? = isMetricKitHang ? nil : ADEHangContext.shared.snapshot(at: event.timestamp)
+    // Fatal cold-launch hangs are reported on the next launch, so `hangSnapshot`
+    // is nil. Fall back to Sentry's per-event `context.app.app_start_time` vs
+    // `event.timestamp` so fatal launch hangs still bucket as `launch_no_app_frame`.
+    let secondsSinceLaunch = isMetricKitHang
+      ? nil
+      : appHangSecondsSinceLaunch(
+        hangSnapshotSeconds: hangSnapshot?["seconds_since_launch"] as? Int,
+        appContext: event.context?["app"],
+        eventTimestamp: event.timestamp
+      )
+    let site = appHangFingerprintSite(
+      innermostAppFunction: innermostAppFunction(frames),
+      shownScreen: shownScreen,
+      isMetricKitHang: isMetricKitHang,
+      secondsSinceLaunch: secondsSinceLaunch
+    )
     let kind = isMetricKitHang ? ["ios", "mx_hang"] : ["ios", "app_hang", type]
     event.fingerprint = kind + [site]
-    // A MetricKit report arrives a day later, so this launch's publish counts
-    // say nothing about it.
     if isMetricKitHang { return }
     // What fed the main thread before the hang. Many hangs hold no ADE frame
     // at all: the stack is SwiftUI working through view updates (ADE-IOS-27,
     // 8 seconds after launch) and says nothing about which state kept
     // changing. The publish counts and the app's age do.
-    if var hang = ADEHangContext.shared.snapshot(at: event.timestamp) {
+    if var hang = hangSnapshot {
       // A phone in Low Power Mode or running hot is slowed down: a 4 s SwiftUI
       // update with no ADE frame on a throttled CPU (ADE-IOS-2M came at 5%
       // battery) reads differently from one on a cool, charged phone.
@@ -726,6 +789,7 @@ enum ADECrashScrubber {
     #"lin_(?:api|oauth)_[A-Za-z0-9]{20,}"#,
     #"sntrys_[A-Za-z0-9_=-]{20,}"#,
     #"(?:xai-|gsk_|hf_|npm_|sk_live_|sk_test_|rk_live_)[A-Za-z0-9_-]{16,}"#,
+    #"\b(?:crsr|grok)_[A-Za-z0-9]{24,}"#,
     #"ya29\.[A-Za-z0-9._-]{20,}"#,
     #"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#,
     #"(?i)(?:Bearer|Basic)\s+\S+"#,
@@ -844,10 +908,51 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
-  private let startedAt = ProcessInfo.processInfo.systemUptime
-  private let startedDate = Date()
+  /// Matched pair captured together at init so `hangUptime` stays aligned with
+  /// `ProcessInfo.processInfo.systemUptime` even across device sleep or iOS
+  /// prewarming (never breaking publish-bucket mapping).
+  private let startedAt: TimeInterval
+  private let startedDate: Date
+  /// Launch-age anchor: prefers kernel `p_starttime` only on a non-prewarmed
+  /// cold launch when the gap to `startedDate` is within the launch window.
+  private let launchStartDate: Date
   private var counts: [String: [Int]] = [:]
   private var newestSecond: [String: Int] = [:]
+
+  init() {
+    let nowUptime = ProcessInfo.processInfo.systemUptime
+    let nowDate = Date()
+    self.startedDate = nowDate
+    self.startedAt = nowUptime
+    let isPrewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
+    if !isPrewarmed,
+       let procStart = Self.processStartDate(),
+       procStart <= nowDate {
+      let gap = nowDate.timeIntervalSince(procStart)
+      if gap >= 0, gap <= Double(CrashReporting.launchHangWindowSeconds), gap <= nowUptime {
+        self.launchStartDate = procStart
+      } else {
+        self.launchStartDate = nowDate
+      }
+    } else {
+      self.launchStartDate = nowDate
+    }
+  }
+
+  /// Kernel process start timestamp (`KERN_PROC_PID` `kp_proc.p_starttime`), so
+  /// lazy initialization of `ADEHangContext.shared` after a cold-launch freeze
+  /// still measures launch age from actual process start.
+  private static func processStartDate() -> Date? {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+    let status = sysctl(&mib, u_int(mib.count), &info, &size, nil, 0)
+    guard status == 0, size == MemoryLayout<kinfo_proc>.stride else { return nil }
+    let tv = info.kp_proc.p_starttime
+    guard tv.tv_sec > 0, (0..<1_000_000).contains(tv.tv_usec) else { return nil }
+    let seconds = Double(tv.tv_sec) + Double(tv.tv_usec) / 1_000_000.0
+    return Date(timeIntervalSince1970: seconds)
+  }
 
   func notePublish(_ source: String, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
     let second = Int(uptime)
@@ -866,9 +971,11 @@ final class ADEHangContext {
     guard hangUptime >= startedAt else { return nil }
     let hangSecond = Int(hangUptime)
     let nowSecond = max(Int(uptime), hangSecond)
+    let eventDate = date ?? Date()
+    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     lock.lock()
     defer { lock.unlock() }
-    var result: [String: Any] = ["seconds_since_launch": Int(hangUptime - startedAt)]
+    var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
     // A hang so long that its start has left the ring: the counts are gone.
     guard nowSecond - hangSecond <= Self.kept - Self.reported else { return result }
     var publishes: [String: Any] = [:]

@@ -370,7 +370,7 @@ export function HistoryDetails({
                 icon={<Archive size={13} />}
                 onClick={() => onRequestCleanup({
                   title: "Remove chats from deleted lanes",
-                  intro: `These chats belonged to lanes that were deleted. ${BRAND.NAME} no longer tracks or shows them, but their transcripts are still on this machine in ${item.path}, and you can open those .jsonl files yourself if you want them. Removing deletes them for good, together with any Claude and Codex session files ${BRAND.NAME} started for them. Chats in existing or archived lanes are not affected.`,
+                  intro: `These chats belonged to lanes that were deleted. ${BRAND.NAME} no longer tracks or shows them, but their transcripts are still on disk in ${item.path}, and you can open those .jsonl files yourself if you want them. Removing deletes them for good, together with any Claude and Codex session files ${BRAND.NAME} started for them. Chats in existing or archived lanes are not affected.`,
                   targets: [target],
                 })}
               />

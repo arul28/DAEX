@@ -10,7 +10,7 @@
  * which network failure it was.
  */
 
-import { isErrnoLikeCode } from "./codedError";
+import { isErrnoLikeCode, stripErrorTransportWrapper } from "./codedError";
 import { isLoopbackHostname } from "./remoteLoopbackUrl";
 
 const MAX_CAUSE_DEPTH = 8;
@@ -153,6 +153,7 @@ const REMOTE_TRANSIENT_NETWORK_CODES = new Set<string>(REMOTE_TRANSIENT_NETWORK_
 
 const REMOTE_TRANSIENT_NETWORK_MESSAGE = new RegExp(
   `\\b(?:${[...REMOTE_TRANSIENT_NETWORK_CODE_LIST, ...REMOTE_TRANSIENT_NETWORK_MESSAGE_ONLY_CODES].join("|")})\\b`,
+  "i",
 );
 
 /** OpenSSL handshake/transport failure text when the connection drops or speaks non-TLS mid-handshake. */
@@ -166,7 +167,31 @@ const REMOTE_SSL_HANDSHAKE_MESSAGE =
  */
 const REMOTE_REQUEST_TIMEOUT_MESSAGE = /\bRequest timed out\b|^Timed out downloading\b/i;
 
-const HTTP_ERROR_STATUS_IN_MESSAGE = /\b(?:HTTP\s+[45]\d\d|status(?:\s+code)?\s*[=:]?\s*[45]\d\d)\b/i;
+const HTTP_ERROR_STATUS_IN_MESSAGE = /\b(?:HTTP\s+[45]\d\d|status(?:\s+code)?\s*[=:]?\s*[45]\d\d|answered\s+[45]\d\d)\b/i;
+
+/**
+ * IPC strips custom `Error.status`/`Error.code` fields, keeping only the class
+ * prefix in `Error.message` (`Error invoking remote method '...': ComposioAccountError: ...`).
+ * Every `ComposioAccountError` is an auth/config/HTTP 4xx/5xx error; `CloudApiError`
+ * carries transport text only for its `status === 0` network/timeout variants.
+ */
+const IPC_COMPOSIO_ERROR_MESSAGE = /\bComposioAccountError\s*:/;
+const IPC_CLOUD_API_ERROR_MESSAGE = /\bCloudApiError\s*:/;
+const IPC_CLOUD_API_TRANSPORT_MESSAGE = /\bCloudApiError\s*:[^\n]*(?:did not answer in time|can't be reached)/i;
+const IPC_WRAPPER_MESSAGE = /^(?:Error invoking remote method '[^']+':|Remote (?:ADE|DAEX) service method \S+ failed(?:\s*\(code -?\d+\))?:)/i;
+const CODED_PREFIX_PATTERN = /^([a-z][a-z0-9_]*):/;
+const CODED_HTTP_ERROR_PATTERN = /^http_[45]\d\d$/;
+const CODED_TRANSIENT_CODES = new Set(["network", "timeout", "unavailable"]);
+
+function isIpcHttpClientErrorText(text: string): boolean {
+  return IPC_COMPOSIO_ERROR_MESSAGE.test(text)
+    || (IPC_CLOUD_API_ERROR_MESSAGE.test(text) && !IPC_CLOUD_API_TRANSPORT_MESSAGE.test(text));
+}
+
+function codedErrorCodeOfText(text: string): string | null {
+  const stripped = stripErrorTransportWrapper(text);
+  return CODED_PREFIX_PATTERN.exec(stripped)?.[1] ?? null;
+}
 
 const LOOPBACK_IN_MESSAGE = /(?:https?:\/\/|[\s(\['",]|^)(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|0\.0\.0\.0|(?:[a-z0-9-]+\.)*localhost\.?|\[::1\]|::1)(?::\d+)?(?=[/\s)\]'":.,;]|$)|\\\\\.\\pipe\\|\S+\.sock\b/i;
 
@@ -186,6 +211,14 @@ function isTransientTransportText(text: string): boolean {
     || REMOTE_TRANSIENT_NETWORK_MESSAGE.test(text)
     || REMOTE_SSL_HANDSHAKE_MESSAGE.test(text)
     || REMOTE_REQUEST_TIMEOUT_MESSAGE.test(text);
+}
+
+function isHttpErrorRecord(record: { name?: unknown; status?: unknown; statusCode?: unknown }, message: string): boolean {
+  return record.name === "HttpError"
+    || record.name === "ComposioAccountError"
+    || (typeof record.status === "number" && record.status >= 400)
+    || (typeof record.statusCode === "number" && record.statusCode >= 400)
+    || (Boolean(message) && (HTTP_ERROR_STATUS_IN_MESSAGE.test(message) || isIpcHttpClientErrorText(message)));
 }
 
 /**
@@ -213,7 +246,7 @@ export function classifyRemoteUpdateTransportFailure(
     if (typeof next === "string") {
       seen.add(next);
       if (!targetUrl && LOOPBACK_IN_MESSAGE.test(next)) return null;
-      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(next)) return null;
+      if (HTTP_ERROR_STATUS_IN_MESSAGE.test(next) || isIpcHttpClientErrorText(next)) return null;
       if (REMOTE_TLS_VERIFICATION_MESSAGE.test(next)) {
         matchedTlsVerification = true;
       } else if (isTransientTransportText(next)) {
@@ -240,12 +273,7 @@ export function classifyRemoteUpdateTransportFailure(
 
     // Never classify HTTP 4xx/5xx responses as transient transport failures even
     // if the error text mentions "Request timed out" (e.g. HTTP 504 Gateway Timeout).
-    if (
-      name === "HttpError"
-      || (typeof record.status === "number" && record.status >= 400)
-      || (typeof record.statusCode === "number" && record.statusCode >= 400)
-      || (message && HTTP_ERROR_STATUS_IN_MESSAGE.test(message))
-    ) {
+    if (isHttpErrorRecord(record, message)) {
       return null;
     }
 
@@ -285,4 +313,133 @@ export function classifyRemoteUpdateTransportFailure(
 
   if (matchedTlsVerification) return "tls_verification";
   return matchedTransientNetwork ? "transient_network" : null;
+}
+
+/**
+ * Anchored browser / WebKit / Node `fetch()` transport failure phrasings across
+ * Chromium, Safari, Firefox, and undici, allowing Sentry's
+ * `enhanceFetchErrorMessages` host suffix (e.g. `Failed to fetch (api.ade-app.dev)`).
+ * Anchored so unrelated errors such as `"Texture load failed: bad format"` are
+ * never misclassified.
+ */
+const BROWSER_TRANSIENT_NETWORK_MESSAGE =
+  /^(?:failed to fetch|load failed|fetch failed|cancelled|networkerror(?: when attempting to fetch resource\.?)?|network request failed|the internet connection appears to be offline\.?|the network connection was lost\.?|could not connect to the server\.?|a server with the specified hostname could not be found\.?)(?:\s+\([^\s()]+\))?$/i;
+
+/**
+ * True when an error from a browser or Node `fetch()` / network call is a
+ * transient connectivity failure (offline browser, aborted/timed-out request,
+ * or browser/undici transport drop) rather than an HTTP 4xx/5xx, TLS cert
+ * verification failure, loopback error, non-network errno, or programming bug.
+ */
+export function isTransientNetworkError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [error];
+  let matchedTransient = false;
+  let allowOfflineFallback = true;
+
+  while (pending.length > 0 && seen.size < MAX_CAUSE_DEPTH) {
+    const next = pending.shift();
+    if (next == null || seen.has(next)) continue;
+    if (typeof next === "string") {
+      seen.add(next);
+      const trimmed = next.trim();
+      const stripped = stripErrorTransportWrapper(trimmed);
+      const textCode = codedErrorCodeOfText(trimmed);
+      if (
+        HTTP_ERROR_STATUS_IN_MESSAGE.test(trimmed)
+        || isIpcHttpClientErrorText(trimmed)
+        || LOOPBACK_IN_MESSAGE.test(trimmed)
+        || REMOTE_TLS_VERIFICATION_MESSAGE.test(trimmed)
+        || (textCode != null && CODED_HTTP_ERROR_PATTERN.test(textCode))
+      ) {
+        return false;
+      }
+      if (
+        IPC_WRAPPER_MESSAGE.test(trimmed)
+        || (textCode != null && !CODED_TRANSIENT_CODES.has(textCode))
+      ) {
+        allowOfflineFallback = false;
+      }
+      if (
+        BROWSER_TRANSIENT_NETWORK_MESSAGE.test(trimmed)
+        || BROWSER_TRANSIENT_NETWORK_MESSAGE.test(stripped)
+        || isTransientTransportText(trimmed)
+        || IPC_CLOUD_API_TRANSPORT_MESSAGE.test(trimmed)
+      ) {
+        matchedTransient = true;
+      }
+      continue;
+    }
+    if (typeof next !== "object") continue;
+    seen.add(next);
+    const record = next as {
+      name?: unknown;
+      message?: unknown;
+      code?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+    const name = typeof record.name === "string" ? record.name : "";
+    const message = typeof record.message === "string" ? record.message.trim() : "";
+    const strippedMessage = message ? stripErrorTransportWrapper(message) : "";
+    const rawCode = typeof record.code === "string" ? record.code.trim() : "";
+    const messageCode = message ? codedErrorCodeOfText(message) : null;
+
+    // Disqualifying signals anywhere in the chain always win: HTTP 4xx/5xx,
+    // IPC-wrapped HTTP client errors, loopback failures, TLS cert verification
+    // errors, non-network POSIX/Node error codes, and JS programming bugs
+    // (including non-fetch TypeErrors even when wrapping a transient cause).
+    if (
+      isHttpErrorRecord(record, message)
+      || (message && LOOPBACK_IN_MESSAGE.test(message))
+      || (rawCode && REMOTE_TLS_VERIFICATION_CODES.has(rawCode))
+      || (message && REMOTE_TLS_VERIFICATION_MESSAGE.test(message))
+      || (rawCode && isErrnoLikeCode(rawCode) && !REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || (rawCode && CODED_HTTP_ERROR_PATTERN.test(rawCode))
+      || (messageCode != null && CODED_HTTP_ERROR_PATTERN.test(messageCode))
+      || name === "ReferenceError"
+      || name === "SyntaxError"
+      || name === "RangeError"
+      || name === "EvalError"
+      || ((next instanceof TypeError || name === "TypeError")
+        && !BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)
+        && !isTransientTransportText(message))
+    ) {
+      return false;
+    }
+
+    const domainCode = rawCode && !isErrnoLikeCode(rawCode) && !/^UND_ERR_/.test(rawCode)
+      ? rawCode
+      : messageCode;
+    if (
+      (message && IPC_WRAPPER_MESSAGE.test(message))
+      || (domainCode != null && !CODED_TRANSIENT_CODES.has(domainCode))
+    ) {
+      allowOfflineFallback = false;
+    }
+
+    if (
+      name === "AbortError"
+      || name === "TimeoutError"
+      || (rawCode && REMOTE_TRANSIENT_NETWORK_CODES.has(rawCode))
+      || (name === "CloudApiError" && record.status === 0 && (rawCode === "timeout" || rawCode === "network"))
+      || (message && (
+        BROWSER_TRANSIENT_NETWORK_MESSAGE.test(message)
+        || BROWSER_TRANSIENT_NETWORK_MESSAGE.test(strippedMessage)
+        || isTransientTransportText(message)
+        || IPC_CLOUD_API_TRANSPORT_MESSAGE.test(message)
+      ))
+    ) {
+      matchedTransient = true;
+    }
+
+    if (record.cause !== undefined) pending.push(record.cause);
+    if (Array.isArray(record.errors)) pending.push(...record.errors.slice(0, MAX_CAUSE_DEPTH));
+  }
+
+  if (matchedTransient) return true;
+  if (!allowOfflineFallback) return false;
+  return typeof navigator !== "undefined" && navigator.onLine === false && error != null;
 }

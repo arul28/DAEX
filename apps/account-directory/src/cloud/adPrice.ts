@@ -19,13 +19,14 @@ import {
   type CloudPricingState,
 } from "./contract";
 import { PLATFORM_URL, adsCountryHas, type GravityEnv } from "./gravity";
-import { CREDIT_SCALE, EXTRA_HOUR_MICROS, MAC_MILLI_PER_MINUTE, SMALL_NO_CARDS_RATE_MILLI, SMALL_SHAPE, adRateMilli, cloudSizeFor, isMeteredStatus, METERED_STATUS_SQL, utcDay, v3FullRateMilli, type V3CatalogTerms, type V3Rate } from "./plans";
+import { CREDIT_SCALE, EXTRA_HOUR_MICROS, MAC_MILLI_PER_MINUTE, SMALL_NO_CARDS_RATE_MILLI, SMALL_SHAPE, adRateMilli, cloudSizeFor, isMeteredStatus, METERED_STATUS_SQL, utcDay, v3FullRateMilli, type CloudSize, type V3CatalogTerms, type V3Rate } from "./plans";
 import { macMode } from "./macSwitch";
 import { readCloudSettings, settingChangedAt, type CloudSettings } from "./settings";
 import { readConsent, sponsoredRequester, startsOnFor, yesHolds, type ConsentRow, type SponsoredRequester } from "./sponsoredConsent";
 import { freeRuleCharges, smallLookUntil, type FreeRuleAccount } from "./sponsoredSmall";
 import { adTerms, gravitySwitches, pricingV3Mode, pricingV3Reaches, type PricingV3Mode, type SponsoredMode } from "./sponsoredSwitch";
 import { isPendingId, loadAccount, logCloud, reportCloudFailure, settleStatements, shownPlanIdOf, statusGuard, stretchChargeEnd, type AccountRow, type ComputerRow, type StatusGuard } from "./store";
+import { usedStatement } from "./timerIdle";
 
 /**
  * Pricing v3: the ad price (`docs/features/ade-cloud/README.md`, "Plans,
@@ -395,9 +396,7 @@ export function computerPriceStatements(env: GravityEnv, computer: ComputerRow, 
     return rateMoveStatements(env, computer, rate, null, edge, target);
   };
   if (!ctx.v3) {
-    const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
-    const v3Full = size && size.tier !== "small" && computer.multiplier_milli === v3FullRateMilli(size.multiplierMilli) && computer.multiplier_milli !== size.multiplierMilli;
-    if (computer.ad_full_milli == null && !v3Full) return [];
+    if (!isOnV3Rate(computer)) return [];
     return computer.ad_full_milli != null ? offAd(v2RateMilli(computer, ctx, now)) : rateMoveStatements(env, computer, v2RateMilli(computer, ctx, now), null, now);
   }
   const decision = decidePrice(proofs, ctx, computer.awake_since, now, { smallLook: isChargedSmall(rates) });
@@ -415,7 +414,7 @@ export async function syncAccountPrices(env: GravityEnv, account: AccountRow, no
     const { ctx } = await adContextFor(env, account);
     const rows = await env.DB.prepare("select * from cloud_computers where user_id = ? and deleted_at is null").bind(account.user_id).all<ComputerRow>();
     const computers = (rows.results ?? []).filter((computer) => !instanceIds || instanceIds.includes(computer.instance_id));
-    if (!ctx.v3 && !computers.some((computer) => computer.ad_full_milli != null)) return 0;
+    if (!ctx.v3 && !computers.some(isOnV3Rate)) return 0;
     const targets = await targetsOf(env, computers.map((computer) => computer.instance_id));
     const statements = computers.flatMap((computer) => computerPriceStatements(env, computer, targets.get(computer.instance_id) ?? null, ctx, now));
     if (statements.length) await env.DB.batch(statements);
@@ -453,8 +452,9 @@ export async function syncAdPricesInTick(env: GravityEnv, tickRows: ComputerRow[
         .bind(JSON.stringify(tickRows.map((computer) => computer.instance_id))).all<ComputerRow>()).results ?? [];
     const running = computers.filter((computer) => computer.awake_since != null && isMeteredStatus(computer.status));
     const candidates = switches.mode === "off"
-      ? computers.filter((computer) => computer.ad_full_milli != null || isV3OnlyRate(computer))
-      : [...new Set([...running, ...computers.filter((computer) => computer.ad_full_milli != null)])];
+      ? computers.filter(isOnV3Rate)
+      // `testers`: a sleeping computer whose account left the list goes back too. At `all` nobody left.
+      : [...new Set([...running, ...computers.filter((computer) => switches.mode === "testers" ? isOnV3Rate(computer) : computer.ad_full_milli != null)])];
     const userIds = [...new Set(candidates.map((computer) => computer.user_id))];
     const ctxs = await contextsFor(env, switches, userIds);
     const targets = await targetsOf(env, candidates.map((computer) => computer.instance_id));
@@ -503,6 +503,20 @@ const isV3OnlyRate = (computer: ComputerRow): boolean => {
   const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
   return Boolean(size && size.tier !== "small" && computer.multiplier_milli !== size.multiplierMilli && computer.multiplier_milli === v3FullRateMilli(size.multiplierMilli));
 };
+
+/** Whether a computer runs at a rate only Pricing v3 gives: the ad price, or a full rate that differs from its size's own. */
+const isOnV3Rate = (computer: ComputerRow): boolean => computer.ad_full_milli != null || isV3OnlyRate(computer);
+
+/**
+ * The rate a new computer of `size` (not a Small) starts at with no ad price:
+ * the full rate the catalog shows this account, so its first minute never
+ * costs more than that.
+ */
+export async function newComputerFullRateMilli(env: GravityEnv, userId: string, size: Pick<CloudSize, "multiplierMilli">): Promise<number> {
+  const v3Full = v3FullRateMilli(size.multiplierMilli);
+  if (v3Full === size.multiplierMilli) return v3Full;
+  return await pricingV3Reaches(env, userId, await pricingV3Mode(env)) ? v3Full : size.multiplierMilli;
+}
 
 async function contextsFor(env: GravityEnv, switches: PricingSwitches, userIds: readonly string[]): Promise<Map<string, AdContext>> {
   if (userIds.length === 0) return new Map();
@@ -637,15 +651,17 @@ const UNVERIFIED_ALERT_MS = 7 * 24 * 60 * 60_000;
  * lately), so not a person at a screen: the proof doesn't count. `cloud`,
  * DAEX Cloud's network but none of the account's computers (a VPN or an
  * office proxy there): it counts, and the owner hears of it. Null otherwise,
- * or with no network data.
+ * or with no network data. A computer's own report of its network (`net_asn`)
+ * answers for its own account only: anyone signed in can send one, so another
+ * account's answer comes from joins alone, which this server checked.
  */
 export async function cloudNetworkOf(env: GravityEnv, userId: string, asn: number | null, now: number): Promise<"own" | "cloud" | null> {
   if (asn == null) return null;
   const joined = now - JOINED_NETWORK_MS;
   const row = await env.DB.prepare(`
     select exists (select 1 from cloud_computers where user_id = ? and ((deleted_at is null and net_asn = ?) or (join_asn = ? and created_at >= ?))) as own,
-      exists (select 1 from cloud_computers where (deleted_at is null and net_asn = ?) or (join_asn = ? and created_at >= ?)) as cloud
-  `).bind(userId, asn, asn, joined, asn, asn, joined).first<{ own: number; cloud: number }>();
+      exists (select 1 from cloud_computers where join_asn = ? and (deleted_at is null or created_at >= ?)) as cloud
+  `).bind(userId, asn, asn, joined, asn, joined).first<{ own: number; cloud: number }>();
   return row?.own ? "own" : row?.cloud ? "cloud" : null;
 }
 
@@ -1139,6 +1155,8 @@ function settleProof(env: GravityEnv, userId: string, proof: { kind: "reply" | "
       const guard = there(row);
       return env.DB.prepare(raiseTargetSql(column, `select ?, ?, ?, ? where ${guard.sql}`)).bind(key, userId, row.targetAt, now, ...guard.binds);
     })),
+    // A person's message is use, on a computer a timer woke too (`timerIdle.ts`).
+    ...(proof.kind === "sent" && all.instanceId ? [usedStatement(env, all.instanceId, { sql: `user_id = ? and (${anyThere.sql})`, binds: [userId, ...anyThere.binds] })] : []),
     // The first one starts the hours an unanswered notice's proofs count for (`UNANSWERED_PROOF_MS`).
     ...(proof.freeModel ? [] : [env.DB.prepare(`update cloud_accounts set ad_first_proof_at = ? where user_id = ? and ad_first_proof_at is null and (${anyThere.sql})`).bind(now, userId, ...anyThere.binds)]),
   ]);
@@ -1367,14 +1385,14 @@ export async function startMeterOverOnce(env: GravityEnv, userId: string, chatId
 }
 
 /** A counted proof as `reassertProofs` reads it: its targets and their ad window (`proof_at`) now. */
-type StoredProof = { turn_id: string; instance_id: string | null; phone_id: string | null; at: number; target_at: number | null; instance_at: number | null; phone_at: number | null };
+type StoredProof = { turn_id: string; kind: string; instance_id: string | null; phone_id: string | null; at: number; target_at: number | null; instance_at: number | null; phone_at: number | null };
 
 /** The rows that are no proof (`MARKER_PREFIXES`). */
 const NOT_A_PROOF = notMarkerSql("p.");
 
 async function storedProofs(env: GravityEnv, userId: string, where: string, binds: readonly unknown[]): Promise<StoredProof[]> {
   const rows = await env.DB.prepare(`
-    select p.turn_id, p.instance_id, p.phone_id, p.at, p.target_at, ti.proof_at as instance_at, tp.proof_at as phone_at
+    select p.turn_id, p.kind, p.instance_id, p.phone_id, p.at, p.target_at, ti.proof_at as instance_at, tp.proof_at as phone_at
     from cloud_ad_proofs p
     left join cloud_ad_targets ti on ti.target = p.instance_id
     left join cloud_ad_targets tp on tp.target = 'phone:' || p.phone_id
@@ -1405,8 +1423,15 @@ async function windowMsFor(env: GravityEnv, rows: readonly Pick<StoredProof, "tu
  * first count set it, and never the DAEX Free Models window (`fm_proof_at`,
  * which holds with ads off): a row doesn't say which window it set, so a
  * repeat never moves a proof into the window that holds longer.
+ *
+ * A counted message is use too, whatever became of its window: a cut one left
+ * the clock a timer kept (`timerIdle.ts`). Only a clock from before the
+ * message, never a later stretch of timers'.
  */
 async function reassertProofs(env: GravityEnv, account: AccountRow, rows: readonly StoredProof[], now: number): Promise<void> {
+  const used = rows.flatMap((row) => row.kind === "sent" && row.instance_id
+    ? [usedStatement(env, row.instance_id, { sql: "user_id = ? and idle_since < ?", binds: [account.user_id, row.at] })] : []);
+  if (used.length) await env.DB.batch(used);
   const windowMs = await windowMsFor(env, rows);
   const moves = rows.flatMap((row) => {
     const at = proofTargetAt(row, windowMs);
@@ -1720,17 +1745,17 @@ export async function syncComputerPrice(env: GravityEnv, computer: Pick<Computer
  * the batch (the account's terms, the computer's proofs and reports), then
  * the statements for the computer as the wake left it (awake from `now`), so
  * no minute after the wake runs at the rate it slept at. Null while Pricing v3
- * doesn't reach the account and the computer is on no ad rate (one settings
+ * doesn't reach the account and the computer is on no Pricing v3 rate (one settings
  * read), or when the read fails: the next tick puts it right.
  */
 export async function readWakePrice(env: GravityEnv, computer: ComputerRow): Promise<((awake: ComputerRow, now: number) => D1PreparedStatement[]) | null> {
   try {
     const settings = await readCloudSettings(env);
-    if ((await pricingV3Mode(env, settings)) === "off" && computer.ad_full_milli == null) return null;
+    if ((await pricingV3Mode(env, settings)) === "off" && !isOnV3Rate(computer)) return null;
     const account = await env.DB.prepare("select * from cloud_accounts where user_id = ?").bind(computer.user_id).first<AccountRow>();
     if (!account) return null;
     const { ctx } = await adContextFor(env, account, await pricingSwitches(env, settings));
-    if (!ctx.v3 && computer.ad_full_milli == null) return null;
+    if (!ctx.v3 && !isOnV3Rate(computer)) return null;
     const target = (await targetsOf(env, [computer.instance_id])).get(computer.instance_id) ?? null;
     return (awake, now) => computerPriceStatements(env, awake, target, ctx, now);
   } catch (error) {

@@ -24,6 +24,7 @@ export function useCodexVoiceReady(): boolean | null {
   const [aiStatus, setAiStatus] = useState<AiSettingsStatus | null>(() => (
     web ? null : peekAiStatusCached(projectRoot, projectBinding)
   ));
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     if (web) return;
@@ -31,11 +32,17 @@ export function useCodexVoiceReady(): boolean | null {
     let reqSeq = 0;
     const pin = projectBindingRef.current;
     setAiStatus(peekAiStatusCached(projectRoot, pin));
+    setFailed(false);
     const refresh = (revalidate = false) => {
       const seq = ++reqSeq;
       void getAiStatusCached({ projectRoot, pin, ...(revalidate ? { revalidate: true } : {}) }).then((next) => {
-        if (!disposed && seq === reqSeq) setAiStatus(peekAiStatusCached(projectRoot, pin) ?? next);
-      }).catch(() => undefined);
+        if (!disposed && seq === reqSeq) {
+          setAiStatus(peekAiStatusCached(projectRoot, pin) ?? next);
+          setFailed(false);
+        }
+      }).catch(() => {
+        if (!disposed && seq === reqSeq) setFailed(true);
+      });
     };
     refresh(false);
     const onUpdated = (event: Event) => {
@@ -44,6 +51,7 @@ export function useCodexVoiceReady(): boolean | null {
       if (latest && !disposed) {
         reqSeq += 1;
         setAiStatus(latest);
+        setFailed(false);
       }
     };
     const onInvalidated = (event: Event) => {
@@ -64,7 +72,7 @@ export function useCodexVoiceReady(): boolean | null {
   }, [projectBindingKey, projectRoot, web]);
 
   if (web) return false;
-  if (!aiStatus) return null;
+  if (!aiStatus) return failed ? false : null;
   const account = aiStatus.providerConnections?.codex;
   return aiStatus.availableProviders.codex === true
     && (!account || (account.authAvailable && (!account.signInState || account.signInState === "signed-in")))

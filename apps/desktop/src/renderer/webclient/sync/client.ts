@@ -1791,7 +1791,7 @@ export class AdeSyncClient {
     if (!payload.accepted) {
       clearTimeout(pending.timer);
       this.pendingCommands.delete(payload.commandId);
-      pending.reject(new AdeSyncError(payload.message ?? "Remote command rejected.", "command_rejected", payload));
+      pending.reject(new AdeSyncError(payload.message ?? "Remote command rejected.", payload.code || "command_rejected", payload));
       return;
     }
     pending.acked = true;

@@ -44,18 +44,16 @@ import {
   CLOUD_OUT_OF_HOURS_MESSAGE,
   CLOUD_OUTSIDE_AGENT_FREE_CODE,
   CLOUD_OUTSIDE_AGENT_FREE_MESSAGE,
-  CLOUD_SHAPES,
   cloudAlwaysAllowIsWidened,
   cloudAlwaysAllowRuleId,
   cloudCatalogOf,
   cloudHoursRate,
+  cloudInstanceType,
+  cloudKindLabel,
   cloudOutsideAgentsAllowed,
   cloudMachineKindOf,
   cloudShapeFor,
   cloudOutOfHours,
-  cloudShape,
-  cloudShapeById,
-  cloudSizeName,
   cloudUnattendedHoursBlock,
   describeCloudAlwaysAllowRule,
   findMatchingCloudAlwaysAllow,
@@ -88,24 +86,28 @@ import {
 } from "../../../shared/cloudLaneApprovalCard";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { permissionFieldsForLevel, SESSION_PERMISSION_FIELDS, type PermissionLevel } from "../../../shared/permissionLadder";
+import { readRequestedWorkGroup, type SessionWorkGroup } from "../../../shared/workGroups";
+import { withoutLeadConfig } from "../../../shared/lead";
 import { getErrorMessage } from "../shared/utils";
 import type { CloudLogger, CloudProvider } from "./cloudProvider";
 import type { CloudApiClient } from "../../../shared/cloudApiClient";
 import type { CloudLaneAccount } from "./cloudLaneAccount";
 import { buildCloudLaneVerbs } from "./cloudLaneVerbs";
+import { withBorrowedLead } from "../../../shared/cloudRunnerDeleteWords";
 import { clipReason, readApproval, record, text } from "./cloudActionArgs";
 import { buildCloudTierRequestActions } from "./cloudTierRequestActions";
 import { buildCloudRunnerActions } from "./cloudRunnerActions";
 import type { CloudLaneLaunchBrainHost } from "./cloudLaneLaunchBrainHost";
 import type { CloudDiskGrowAnswer, CloudDiskGrowHost } from "./cloudDiskGrowHost";
-import { CLOUD_TIER_IDS, cloudTier, cloudTierOfMachine, cloudTierOfShape, cloudTierRateLabel, cloudTiers, isCloudTierId, type CloudTierId } from "../../../shared/cloudTiers";
-import { cloudCreditScaleOf, cloudUnitWords } from "../../../shared/cloudUnitWords";
+import { cloudKnownSize, cloudMemoryDownText, cloudNearestTier, cloudOfferedSize, cloudOlderShapeId, cloudSizeFields, cloudSizeIdOf, cloudSizeNoun, cloudSizeOfFields, cloudSizeOfWord, cloudTierRateLabel, isCloudTierId, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
+import { cloudCreditScaleOf, cloudUnitWords, type CloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPriceNowText, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
-import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, isCloudMacMachine } from "../../../shared/cloudMac";
+import { CLOUD_MAC_NAME, cloudMacOfferOf, cloudMacProviderRefusal, cloudMacRateText, cloudResizeRefusal, isCloudMacMachine } from "../../../shared/cloudMac";
+import { isAdeCloudMac } from "./cloudComputerRules";
 import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, PROJECT_ADDRESS_UNREADABLE, type CloudLaneLaunchStatus, type CloudLaneMachine } from "../../../shared/cloudLaneLaunch";
 import type { ChatLaunchArgs, ChatLaunchChatArgs } from "../../../shared/types";
-import { CLOUD_AUTO_SIZE } from "../../../../../account-directory/src/cloud/contract";
-import type { AdeCardPayload } from "../../../shared/adeCard";
+import { CLOUD_AUTO_SIZE_STEPS } from "../../../../../account-directory/src/cloud/contract";
+import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import { buildSponsoredPickCard } from "../../../shared/sponsoredPick";
 import { buildCloudAccountStatus, type CloudAccountStatus } from "./cloudAccountStatus";
 import { captureCloudLaneAnalytics, type CloudLaneAnalyticsCapture } from "./cloudLaneAnalytics";
@@ -189,11 +191,23 @@ export type CloudChatApprovals = {
   isAutomationRun(chatSessionId: string): Promise<boolean>;
   /** The chat is a subagent's (ADE started it under another chat). Unset where the chat service can't tell. */
   isSubagentChat?: (chatSessionId: string) => Promise<boolean>;
+  /**
+   * Plans the Workstream Group for a cloud lane chat started by `chatSessionId`
+   * in the same repository (inheriting the caller's group or minting one for
+   * both). Returns null for scouts, automations, personal/other-repo chats, or
+   * manually ungrouped parents.
+   */
+  planWorkGroup?: (
+    chatSessionId: string,
+    options: { originUrl: string | null },
+  ) => Promise<{ group: SessionWorkGroup; createdForParent: boolean } | null>;
+  /** Persists a newly minted Workstream Group onto the calling chat after the cloud launch succeeds. */
+  setParentWorkGroup?: (chatSessionId: string, group: SessionWorkGroup) => Promise<void>;
   notice(chatSessionId: string, message: string): void;
   /** Posts a card in the chat (a tier change request). Unset where the chat service can't. */
   postCard?: (chatSessionId: string, card: AdeCardPayload) => Promise<void>;
-  /** One card of the chat as its transcript holds it now, by its id; null when it has none. Unset where the chat service can't. */
-  readCard?: (chatSessionId: string, cardId: string) => Promise<AdeCardPayload | null>;
+  /** The chat's cards of one variant as its transcript holds them now, oldest first. Unset where the chat service can't. */
+  readCards?: (chatSessionId: string, variant: AdeCardPayload["variant"]) => Promise<AdeCardRead[]>;
   /**
    * Tells the chat's agent something in ADE's words: a host-authored wake
    * (`hostContinuation`), never a message from the person. It waits for the
@@ -203,15 +217,16 @@ export type CloudChatApprovals = {
   /**
    * A note the chat's agent reads once ahead of its next turn, with no turn
    * of its own (the restart-note channel). Plain text: the chat service adds
-   * the "ADE note:" prefix. Unset where the chat service can't.
+   * the "ADE note:" prefix. Fails when the chat didn't take it. Unset where
+   * the chat service can't.
    */
-  noteForNextTurn?: (chatSessionId: string, note: string) => void;
+  noteForNextTurn?: (chatSessionId: string, note: string) => Promise<void>;
   /**
-   * True when the chat already has an active/accepted turn or received a non-host
-   * user message after the size-request card / host restart (anchored strictly on
-   * host-local transcript state, immune to desktop/cloud clock skew).
+   * For a size change of the computer this chat runs on: true when that
+   * computer restarted since `askedAt` and the person wrote in the chat after
+   * it (by this computer's own clock and transcript).
    */
-  chatResumedSince?: (chatSessionId: string, requestId: string) => Promise<boolean>;
+  chatResumedSince?: (chatSessionId: string, askedAt: string | null) => Promise<boolean>;
 };
 
 export type CloudAgentActionDeps = {
@@ -258,6 +273,10 @@ export type CloudAgentActionDeps = {
     client: () => Promise<CloudProvider>;
     api: () => CloudApiClient | null;
   } | null;
+  /** True when a chat has been deleted while its borrowed runner is still starting (`cloudRunnerActions.ts`). */
+  chatEnded?: ((chatSessionId: string) => boolean) | null;
+  /** The title of a chat or CLI session of any open project on this machine; null for one it doesn't hold. Opens no project. */
+  chatTitle?: ((chatSessionId: string) => Promise<string | null>) | null;
   logger?: CloudLogger;
 };
 
@@ -292,6 +311,23 @@ const CLOUD_LANE_PERSON_PLACE =
   `Start it in the ${BRAND.NAME} app (pick ${BRAND.CLOUD_NAME} under Run on in a new chat), or ask for it in a ${BRAND.NAME} chat, where ${BRAND.NAME} can ask you.`;
 
 /**
+ * The sizes ADE may move a default-size launch to by itself
+ * (`CLOUD_AUTO_SIZE_STEPS`), with the catalog's rate for each, for the card
+ * that starts it; null when no step starts at its size. No full stop.
+ */
+function moveUpWords(startSize: CloudSizeId, catalog: CloudCatalog, words: CloudUnitWords): string | null {
+  const steps = CLOUD_AUTO_SIZE_STEPS.slice(Math.max(0, CLOUD_AUTO_SIZE_STEPS.findIndex((step) => step.from === startSize)));
+  if (steps[0]?.from !== startSize) return null;
+  const said = steps.map((step) => {
+    const size = cloudKnownSize(catalog, step.to);
+    const name = isCloudTierId(step.to) ? size?.label ?? step.toLabel : `a ${step.toLabel} computer`;
+    return { step, name: `${name} (it ${size ? cloudTierRateLabel(size, words) : "uses more credits"})` };
+  });
+  const [first, ...later] = said;
+  return `If this repository's setup needs more than ${first!.step.fromMemoryGb} GB, ${BRAND.NAME} uses ${first!.name} instead${later.map(({ step, name }) => `, or ${name} if it needs more than ${step.fromMemoryGb} GB`).join("")}`;
+}
+
+/**
  * A chat an Auto or full-auto chat starts on DAEX Cloud with no access mode
  * named runs at that level too, as its subagent here would. The default asks before each
  * command: nobody watches that computer, so it slept at its first prompt.
@@ -303,6 +339,58 @@ function withCallerAccess(
   if (callerLevel !== "full-auto" && callerLevel !== "auto") return create;
   if (SESSION_PERMISSION_FIELDS.some((field) => create[field] != null) || create.cursorConfigValues != null) return create;
   return { ...create, permissionMode: callerLevel, ...permissionFieldsForLevel(create.provider, callerLevel) };
+}
+
+/**
+ * Normalizes any explicit `workGroup`, strips CLI lineage control flags
+ * (`noParent`), and strips `lead` for non-person callers from a cloud launch's
+ * `chat.create` payload before storage.
+ */
+function readCloudLaunchCreateWorkGroup(
+  rawCreate: ChatLaunchChatArgs["create"],
+  options: { allowLead: boolean },
+): {
+  create: ChatLaunchChatArgs["create"];
+  noParent: boolean;
+  /** The caller's choice: a group, `null` for ungrouped, `undefined` to inherit. */
+  requestedWorkGroup: SessionWorkGroup | null | undefined;
+} {
+  const {
+    noParent: rawNoParent,
+    workGroup: rawWorkGroup,
+    ...rest
+  } = rawCreate as ChatLaunchChatArgs["create"] & { noParent?: unknown };
+  const requestedWorkGroup = readRequestedWorkGroup(rawWorkGroup);
+  const baseCreate: ChatLaunchChatArgs["create"] = options.allowLead ? rest : withoutLeadConfig(rest);
+  return {
+    create: {
+      ...baseCreate,
+      ...(requestedWorkGroup ? { workGroup: requestedWorkGroup } : {}),
+    },
+    noParent: rawNoParent === true,
+    requestedWorkGroup,
+  };
+}
+
+// Serializes planWorkGroup -> host.start -> setParentWorkGroup per account+chat
+// across rebuilt action bundles so parallel cloud launches from an ungrouped
+// parent never split into two groups.
+const workGroupLaunchQueues = new Map<string, Promise<void>>();
+async function serializeWorkGroupLaunch<T>(queueKey: string, fn: () => Promise<T>): Promise<T> {
+  const previous = workGroupLaunchQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate, () => gate);
+  workGroupLaunchQueues.set(queueKey, tail);
+  await previous.catch(() => undefined);
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (workGroupLaunchQueues.get(queueKey) === tail) {
+      workGroupLaunchQueues.delete(queueKey);
+    }
+  }
 }
 
 export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
@@ -387,12 +475,12 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
    * app's default); null when it can't be read, or names a size this ADE
    * doesn't know (a newer ADE's).
    */
-  const readDefaultTier = (): CloudTierId | null => {
+  const readDefaultTier = (): CloudSizeId | null => {
     if (!deps.savedDefaultTier) return null;
     try {
       const saved = deps.savedDefaultTier();
       if (saved === undefined) return "small";
-      return isCloudTierId(saved) ? saved : null;
+      return cloudSizeIdOf(saved);
     } catch (error) {
       logger.warn?.("cloud.default_tier_read_failed", { error: getErrorMessage(error) });
       return null;
@@ -847,7 +935,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // The command's own answer may never reach the agent (its turn was the
         // one stopped), so its next turn starts with it too.
         try {
-          approvals.noteForNextTurn?.(chatSessionId, closed);
+          await approvals.noteForNextTurn?.(chatSessionId, closed);
         } catch (noteError) {
           logger.warn?.("cloud.approval_closed_note_failed", { error: getErrorMessage(noteError) });
         }
@@ -891,13 +979,21 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     ...(box.runnerChatId ? { runnerChatId: box.runnerChatId } : {}),
   });
 
-  const shapeArg = (args: Record<string, unknown>): CloudShapeId | null => {
-    const raw = text(args, "shape");
-    if (!raw) return null;
-    const named = CLOUD_SHAPES.find((candidate) => candidate.label.toLowerCase() === raw.toLowerCase().replace(/\s+/g, "-"));
-    const shape = named ?? cloudShape(raw.replace(/\s+/g, "").replace("/", "x"));
-    if (!shape) throw new AdeExpectedError(`Pick a size: ${CLOUD_SHAPES.map((candidate) => `${candidate.label.toLowerCase()} (${candidate.id})`).join(", ")}.`, "user");
-    return shape.id;
+  /**
+   * The size a resize names: `size`, a `cloudSizeWordOf` word, or `shape`, the
+   * older way (`cloudOlderShapeId`: `4x8` or `large` of the computer's own
+   * kind; a size's own id too). A resize keeps the kind, so the other kind's
+   * sizes are refused with where that change is made.
+   */
+  const resizeTarget = (args: Record<string, unknown>, box: CloudMachine, catalog: CloudCatalog): CloudTier => {
+    const type = cloudInstanceType(cloudMachineKindOf(box.type));
+    const shape = text(args, "shape");
+    const word = text(args, "size") ?? cloudOlderShapeId(shape, type) ?? shape;
+    if (!word) throw new AdeExpectedError("Pass the new size (--size medium, or --memory 16).", "user");
+    const asked = cloudSizeOfWord(catalog, word, { type, cpu: box.resources?.cpu, memoryGb: box.resources?.memoryGb });
+    if (!asked.size) throw new AdeExpectedError(asked.error, "user");
+    if (asked.size.type === type) return asked.size;
+    throw new AdeExpectedError(`${asked.size.label} is a ${cloudKindLabel(asked.size.type === "vm" ? "vm" : "box")} and this is a ${cloudKindLabel(cloudMachineKindOf(box.type))}. The lane moves to a new computer to change that: pick the size on it in Settings › ${BRAND.CLOUD_NAME}, or an agent asks with --request.`, "user");
   };
 
   const noLanes = (): never => {
@@ -927,7 +1023,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     logger,
   });
 
-  // Borrowed DAEX Cloud runners scoped to the calling local chat (`cloudRunnerActions.ts`).
+  // Borrowed DAEX Cloud runners scoped to the calling chat (`cloudRunnerActions.ts`).
   const runnerActions = buildCloudRunnerActions({
     accountScope: deps.accountScope,
     machines: deps.machines,
@@ -941,6 +1037,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     notice: (chatId, message) => deps.approvals?.notice(chatId, message),
     declineError: (message) => new CloudDeclined(message),
     projectOriginUrl: deps.projectOriginUrl,
+    chatEnded: deps.chatEnded,
     logger,
   });
 
@@ -978,8 +1075,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         : Promise.resolve(null);
       const result = await listing;
       const defaultSize = readDefaultTier();
-      const status = buildCloudAccountStatus({ result, defaultSize });
       const gone = await lanesComputerDeleted;
+      // Who borrowed a computer: this machine's own chat first (its title is the newest), else the saved copy the lanes read brought.
+      const borrowers = [...new Set(result.machines.flatMap((box) => box.runnerChatId ?? []))];
+      const titles = new Map(await Promise.all(borrowers.map(async (chatId): Promise<[string, string | null]> =>
+        [chatId, await deps.chatTitle?.(chatId).catch((error: unknown) => {
+          logger.warn?.("cloud.status_chat_title_failed", { error: getErrorMessage(error) });
+          return null;
+        }) ?? gone?.chatTitles.get(chatId) ?? null])));
+      const status = buildCloudAccountStatus({ result, defaultSize, chatTitle: (chatId) => titles.get(chatId) ?? null });
       return { ...status, lanesComputerDeleted: gone?.lanes ?? null, ...(gone?.partial ? { lanesComputerDeletedPartial: true } : {}) };
     },
 
@@ -1131,34 +1235,42 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
     async resize(rawArgs?: unknown) {
       const args = record(rawArgs);
       const { box } = await resolveMachine(text(args, "machine"));
-      const shapeId = shapeArg(args);
-      if (!shapeId) throw new AdeExpectedError("Pass the new size (--shape 4x8).", "user");
-      const shape = cloudShapeById(shapeId);
-      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shapeId });
+      const refusal = cloudResizeRefusal(box);
+      if (refusal) throw new AdeExpectedError(refusal, "user");
+      const target = resizeTarget(args, box, cloudCatalogOf(await readAccount()));
+      const shape = cloudShapeFor(target);
+      if (!shape) throw new AdeExpectedError(`${BRAND.NAME} can't make that size.`, "user");
+      if (target.cpu === box.resources?.cpu && target.memoryGb === box.resources.memoryGb) throw new AdeExpectedError(`It's already ${target.label}.`, "user");
+      const lessMemory = cloudMemoryDownText(box.resources?.memoryGb, target);
+      const account = await hoursCheck({ kind: cloudMachineKindOf(box.type), shape: shape.id });
       const approval = readApproval(args);
       await approve(approval, {
         action: "spend",
-        title: `Resize "${box.name ?? box.instanceId}" to ${cloudSizeName(cloudMachineKindOf(box.type), shape, cloudCatalogOf(account)) ?? `${shape.cpu} CPU, ${shape.memoryGb} GB`}`,
-        body: `It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
+        title: `Resize "${box.name ?? box.instanceId}" to ${target.label}`,
+        body: `${lessMemory ? `${lessMemory} ` : ""}It restarts to change size: files stay, running chats, terminals and processes stop. ${describeCloudHoursUse(cloudMachineKindOf(box.type), shape.id, cloudCatalogOf(account), cloudUnitWords(account))}`,
         confirm: "Resize",
         tierChange: true,
       });
       // An outside agent's resize says so too (it may wake an asleep computer): the server refuses it on the free plan.
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
-      return await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shapeId, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      const done = await runAction(box, { instanceId: box.instanceId, action: "resize", shape: shape.id, ...(viaAdeMcp ? { origin: "mcp" as const } : {}) });
+      // The person's own command shows no card: its answer says it.
+      return lessMemory ? { ...done, message: `${done.message} ${lessMemory}` } : done;
     },
 
     /**
      * `ade chat create --machine cloud` (kind `chat`) and `ade lanes create
      * --machine cloud` (kind `lane`, no chat): one new computer for one new
-     * lane, the repository there, and the chat started there, if any. With no
-     * `cloud.sizeId`, the person's saved size for new lanes. Returns at once with
+     * lane, the repository there, and the chat started there, if any. The size
+     * is `cloud.shapeId`, else `cloud.sizeId` (any `cloudSizeWordOf` word); with
+     * neither, the person's saved size for new lanes. Returns at once with
      * the launch's status; read it again with `lane_launch_status`. The same
      * launch id again answers that launch: never a second computer at once.
      * A failed one goes on from its failed step, after the same checks as a
      * first start, since the server may give it a new computer.
      */
     async lane_launch(rawArgs?: unknown) {
+      const requestedAt = Date.now();
       const args = record(rawArgs);
       const asked = record(args.launch) as unknown as ChatLaunchArgs;
       // A CLI session needs a window to start its terminal in, which a brain
@@ -1167,9 +1279,9 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         throw new AdeExpectedError(`A CLI session on ${BRAND.CLOUD_NAME} starts from the ${BRAND.NAME} app. Here, start a chat (daex chat create --machine cloud) or the lane alone (daex lanes create --machine cloud).`, "user");
       }
       // No size asked for: the size the person saved for new lanes, then Small.
-      // That is ADE's default for this launch, so a Small may move to Medium
-      // when its setup needs more memory (`CLOUD_AUTO_SIZE`); a size asked for stays.
-      const askedSize = record(asked.cloud).sizeId;
+      // That is ADE's default for this launch, so ADE may move it up when its
+      // setup needs more memory (`CLOUD_AUTO_SIZE_STEPS`); a size asked for stays.
+      const askedSize = record(asked.cloud).shapeId ?? record(asked.cloud).sizeId;
       // A Mac only when this start asks for one (`os: "mac"`, `--os mac`): a saved
       // Mac default is never read here, so agents, automations and the CLI start Linux.
       const askedOs = record(asked.cloud).os;
@@ -1177,15 +1289,24 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const mac = askedOs === "mac";
       const sizeDefaulted = askedSize == null || askedSize === "";
       if (mac && !sizeDefaulted) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} has one size: leave out the size.`, "user");
-      const sizeId = sizeDefaulted ? readDefaultTier() ?? "small" : askedSize;
-      if (!isCloudTierId(sizeId)) throw new AdeExpectedError(`Pick a size: ${CLOUD_TIER_IDS.join(", ")}.`, "user");
+      const sizeAsked = async (): Promise<CloudSizeId> => {
+        const id = cloudSizeIdOf(askedSize);
+        if (id) return id;
+        const answer = cloudSizeOfWord(cloudCatalogOf(await readAccount()), askedSize);
+        if (!answer.size) throw new AdeExpectedError(answer.error, "user");
+        return answer.size.id;
+      };
+      const size = sizeDefaulted ? readDefaultTier() ?? "small" : await sizeAsked();
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
+      const createWorkGroup = asked.chat?.create
+        ? readCloudLaunchCreateWorkGroup(asked.chat.create, { allowLead: approval.by === "person" })
+        : null;
       const launch: ChatLaunchArgs = {
         ...asked,
-        ...(asked.chat?.create ? { chat: { ...asked.chat, create: withCallerAccess(asked.chat.create, callerLevel) } } : {}),
-        cloud: { sizeId, sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
+        ...(asked.chat && createWorkGroup ? { chat: { ...asked.chat, create: withCallerAccess(createWorkGroup.create, callerLevel) } } : {}),
+        cloud: { ...cloudSizeFields(size), sizeChoice: sizeDefaulted ? "default" : "picked", ...(mac ? { os: "mac" as const } : {}) },
         // Who makes the lane, from the runtime's word on the caller, never the
         // caller's own; the cloud computer's brain records it on the lane.
         createdBy: approval.by === "person"
@@ -1204,6 +1325,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         originUrl: text(args, "originUrl") ?? deps.projectOriginUrl?.() ?? null,
         madeByChat: madeByChat(approval),
         caller: { chatSessionId, permissionLevel: callerLevel },
+        requestedAt,
       };
       // The same id on a launch that failed before its computer's brain took
       // it is a retry, and the server may make it a new computer: it passes
@@ -1216,16 +1338,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // Already approved when it started.
         if (!replaces) return (await host.start(startArgs)).status;
       }
-      // A retry is checked as the launch it starts again: its saved size and
-      // kind, its saved first message. Its failed computer is deleted before
+      // A retry is checked as the launch it starts again: the size first asked
+      // for (the server moves it up again only with the credits for it), its
+      // saved kind and first message. Its failed computer is deleted before
       // the replacement is made, so the server checks the disk after that;
       // the hours are checked here.
       const saved = replaces ? existing!.launch : null;
-      const savedSize = saved?.cloud?.sizeId;
-      const startSize = isCloudTierId(savedSize) ? savedSize : sizeId;
+      let startSize = (saved ? cloudSizeOfFields(saved.cloud?.askedSize ?? saved.cloud) : null) ?? size;
       const startChoice = saved ? saved.cloud?.sizeChoice ?? "picked" : launch.cloud!.sizeChoice!;
-      // The one step a default Small may take, said before the yes (it may also start there, for a repository that needed it).
-      const mayMoveUp = startChoice === "default" && startSize === CLOUD_AUTO_SIZE.from;
       const startsLaneOnly = saved ? saved.kind === "lane" : laneOnly;
       // A retry starts again as what it was: a Mac stays a Mac.
       const startsMac = saved ? saved.cloud?.os === "mac" : mac;
@@ -1253,6 +1373,65 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const externalStarter: "cli" | "mcp" | null = approval.by === "agent" && !approval.chatSessionId && !approval.automation
         ? (approval.viaAdeMcp ? "mcp" : approval.viaCli ? "cli" : null)
         : null;
+      const startCloudLaunch = async (madeByAgent: CloudAgentMaker | null) => {
+        const canInheritWorkGroup = !existing
+          && !laneOnly
+          && Boolean(launch.chat?.create)
+          && approval.by === "agent"
+          && Boolean(chatSessionId)
+          && !approval.automation
+          && !approval.viaAdeMcp
+          && !createWorkGroup?.noParent
+          && createWorkGroup?.requestedWorkGroup === undefined
+          && typeof deps.approvals?.planWorkGroup === "function";
+        const runStart = async () => {
+          let launchForStart = launch;
+          let plannedWorkGroup: { group: SessionWorkGroup; createdForParent: boolean } | null = null;
+          if (canInheritWorkGroup && chatSessionId && launch.chat?.create) {
+            const isAutomation = await deps.approvals!.isAutomationRun(chatSessionId).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+              return true;
+            });
+            if (!isAutomation) {
+              plannedWorkGroup = await deps.approvals!.planWorkGroup!(chatSessionId, { originUrl: startArgs.originUrl }).catch((error: unknown) => {
+                logger.warn?.("cloud.lane_launch_work_group_plan_failed", { chatSessionId, error: getErrorMessage(error) });
+                return null;
+              });
+              if (plannedWorkGroup?.group) {
+                launchForStart = {
+                  ...launch,
+                  chat: {
+                    ...launch.chat,
+                    create: { ...launch.chat.create, workGroup: plannedWorkGroup.group },
+                  },
+                };
+              }
+            }
+          }
+          const started = await host.start({ ...startArgs, args: launchForStart, madeByAgent });
+          if (
+            started.created
+            && plannedWorkGroup?.createdForParent
+            && chatSessionId
+            && started.status.launch.phase !== "failed"
+            && started.status.launch.phase !== "cancelled"
+          ) {
+            await deps.approvals?.setParentWorkGroup?.(chatSessionId, plannedWorkGroup.group).catch((error: unknown) => {
+              logger.warn?.("cloud.lane_launch_parent_work_group_failed", { chatSessionId, error: getErrorMessage(error) });
+            });
+          }
+          return started;
+        };
+        const workGroupQueueKey = `${deps.accountScope?.() ?? ""}\0${chatSessionId ?? ""}`;
+        const started = canInheritWorkGroup && chatSessionId
+          ? await serializeWorkGroupLaunch(workGroupQueueKey, runStart)
+          : await runStart();
+        if (externalStarter) {
+          rememberExternalLaunchStarter(launchId, externalStarter);
+          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
+        }
+        return started;
+      };
       if (startsMac) {
         // The server decides whether this account has a Mac (`catalog.mac`, behind `mac_computers`).
         const offer = cloudMacOfferOf(account);
@@ -1280,30 +1459,31 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
             macOffered: true,
           },
         });
-        const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-        if (externalStarter) {
-          rememberExternalLaunchStarter(launchId, externalStarter);
-          rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-        }
+        const started = await startCloudLaunch(yes.maker);
         return started.status;
       }
       const catalog = cloudCatalogOf(account);
-      const tier = cloudTier(catalog, startSize);
-      if (!tier) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
+      if (!saved && startChoice === "default") {
+        // A saved default that isn't offered (a newer app saved it): the nearest one that is.
+        startSize = cloudOfferedSize(catalog, startSize)?.id ?? cloudNearestTier(startSize);
+        Object.assign(launch, { cloud: { ...cloudSizeFields(startSize), sizeChoice: "default" } });
+      }
+      // A retry goes on at its own size, offered for new lanes or not.
+      const offered = saved ? null : cloudSizeOfWord(catalog, startSize);
+      const tier = offered ? offered.size : cloudKnownSize(catalog, startSize);
+      if (!tier) throw new AdeExpectedError(offered?.error ?? `${BRAND.CLOUD_NAME} doesn't offer that size right now. Pick another one.`, "user");
+      const sizeNoun = cloudSizeNoun(tier);
       const kind: CloudMachineKind = tier.type === "vm" ? "vm" : "box";
       const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
-      // The size a default Small may move to, in the catalog's own words (Medium uses hours, Small none).
-      const moveUpTier = mayMoveUp ? cloudTier(catalog, CLOUD_AUTO_SIZE.to) : null;
       const words = cloudUnitWords(account);
-      const moveUpRate = moveUpTier ? cloudTierRateLabel(moveUpTier, words) : null;
-      const linuxSpecsLine = `${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB).${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
-      const linuxDetailLine = mayMoveUp
-        ? `If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, ${BRAND.NAME} uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead.`
-        : null;
+      // The steps a default size may take, said before the yes (it may also start at one, for a repository that needed it).
+      const moveUp = startChoice === "default" ? moveUpWords(startSize, catalog, words) : null;
+      const linuxSpecsLine = `${sizeNoun.charAt(0).toUpperCase()}${sizeNoun.slice(1)}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}`;
+      const linuxDetailLine = moveUp ? `${moveUp}.` : null;
       const yes = await approve(approval, {
         action: "spend",
         title: `Start a lane on ${BRAND.CLOUD_NAME}`,
-        body: `${targetPrefix}${BRAND.NAME} makes a new ${tier.label} computer (${tier.cpu} CPU, ${tier.memoryGb} GB) for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${mayMoveUp ? ` If this repository's setup needs more than ${CLOUD_AUTO_SIZE.fromMemoryGb} GB, DAEX uses ${moveUpTier?.label ?? CLOUD_AUTO_SIZE.toLabel}${moveUpRate ? ` (it ${moveUpRate})` : ""} instead and remembers that.` : ""}`,
+        body: `${targetPrefix}${BRAND.NAME} makes a new ${sizeNoun} for this lane alone, gets the repository there and ${startsLaneOnly ? "sets up the lane" : "starts the chat on it"}.${shape ? ` ${describeCloudHoursUse(kind, shape.id, catalog, words)}` : ""}${moveUp ? ` ${moveUp}, and remembers that.` : ""}`,
         confirm: "Start it",
         newMachine: true,
         launchId: launchId || null,
@@ -1320,11 +1500,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
         // the hours for it (launches.ts `startSizeOf`), so it is not blocked on hours here.
         ...(tier.multiplierMilli === 0 ? { usesHours: false as const } : {}),
       });
-      const started = await host.start({ ...startArgs, madeByAgent: yes.maker });
-      if (externalStarter) {
-        rememberExternalLaunchStarter(launchId, externalStarter);
-        rememberExternalLaunchStarter(started.status.launch.launchId, externalStarter);
-      }
+      const started = await startCloudLaunch(yes.maker);
       // The server refused an outside agent (`outside_agent_free_plan`) already: its sentence is the tool's error, word for word.
       const refused = started.status.launch.cloud?.refusal;
       if (approval.by === "agent" && approval.viaAdeMcp && refused?.code === CLOUD_OUTSIDE_AGENT_FREE_CODE) {
@@ -1411,6 +1587,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const machine = text(args, "machine") ?? self;
       if (!self) throw new AdeExpectedError(`Clear caches runs only on a ${BRAND.CLOUD_NAME} computer. Open it from the lane's row in Settings › ${BRAND.CLOUD_NAME}.`, "user");
       if (machine !== self) throw new Error("That request reached another computer. Nothing was cleared.");
+      if (isAdeCloudMac()) throw new AdeExpectedError(`A ${CLOUD_MAC_NAME} clears its own caches when its drive runs low. Nothing was cleared.`, "user");
       try {
         await approve(readApproval(args), {
           action: "person_only",
@@ -1559,7 +1736,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           throw new CloudDeclined(`This ${BRAND.CLOUD_NAME} lane was started from another chat, so only that chat or you can cancel it.`);
         }
       }
-      return await host.cancel(launchId, { deleteComputer });
+      return await host.cancel(launchId, { deleteComputer, ...(isOwnChatLaunch ? { byParent: true } : {}) });
     },
 
     /** Lists pending out-of-chat approval cards (for DAEX desktop & phone). */
@@ -1610,10 +1787,14 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       await approve(approval, {
         action: "delete",
         title: `Delete "${box.name ?? box.instanceId}"`,
-        body: `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        body: async () => withBorrowedLead(
+          box.runnerChatId ? null : await laneVerbs.borrowedLeadOfComputer("computer", { instanceId: box.instanceId, machineKey: box.machineKey, laneId: (box as CloudLaneMachine).lane?.laneId ?? null }),
+          `${BRAND.NAME} deletes it on ${BRAND.CLOUD_NAME} and removes it from your computers. Everything on its disk is gone for good: repos, lanes, and any work not pushed.`,
+        ),
         confirm: "Delete it",
         madeByThisChat: approval.by === "agent" && approval.chatSessionId != null
-          && instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId,
+          // Or it borrowed it: a chat that moved has a new id, which only the link knows.
+          && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
       return await runAction(box, {
         instanceId: box.instanceId,

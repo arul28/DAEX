@@ -1,4 +1,4 @@
-import type { LaneSummary, TerminalSessionSummary } from "../../shared/types";
+import type { LaneSummary, OpenProjectBinding, TerminalSessionSummary } from "../../shared/types";
 import { savedChatsMachineKey } from "../../shared/cloudSavedChats";
 import { machineIdOfSlot } from "../../shared/machineIdentity";
 import type { CrossMachineMachineLanes } from "./appStore";
@@ -46,6 +46,27 @@ export function claimSessionsLiveFirst<E extends { sessions: readonly TerminalSe
     }
   }
   return claims;
+}
+
+/**
+ * Which machine each session's calls go to, as the Work list shows it: the
+ * tab's own sessions first, then `claimSessionsLiveFirst` over the machine
+ * lists. Two checkouts can hold the same session id (a clone whose `.ade/` was
+ * copied), and the row the person sees is the tab's own.
+ */
+export function sessionOwnerBindings(
+  machines: readonly CrossMachineMachineLanes[],
+  own: { binding: OpenProjectBinding | null; sessionIds: ReadonlySet<string> | null },
+): Map<string, OpenProjectBinding> {
+  const owners = new Map<string, OpenProjectBinding>();
+  const ownIds = own.binding ? own.sessionIds : null;
+  for (const id of ownIds ?? []) owners.set(id, own.binding!);
+  const bound = machines.filter((machine) => machine.binding);
+  for (const { entry, session } of claimSessionsLiveFirst(bound, { claimed: ownIds ?? [] })) {
+    const id = session.id?.trim();
+    if (id) owners.set(id, entry.binding!);
+  }
+  return owners;
 }
 
 /**

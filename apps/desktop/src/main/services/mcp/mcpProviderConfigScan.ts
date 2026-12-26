@@ -38,6 +38,9 @@ import {
   qwenConfigHome,
   xdgConfigHome,
 } from "../shared/providerConfigHomes";
+import { isRecord } from "../../../shared/guards";
+
+export { isRecord };
 
 export type ScannedMcpServer = McpServerDefinition & { providers: McpConfigProvider[] };
 
@@ -52,10 +55,6 @@ export type ProviderMcpScanArgs = {
   env?: NodeJS.ProcessEnv;
   homeDir?: string;
 };
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 /** A config file may be a megabyte of chat history (`~/.claude.json`); cap what is read. */
 const MAX_CONFIG_BYTES = 32 * 1024 * 1024;
@@ -291,6 +290,35 @@ export function parseCodexMcpServers(configText: string): Record<string, Record<
     if (key.length === 1 && value !== undefined && !UNSAFE_TABLE_KEYS.has(key[0]!)) target[key[0]!] = value;
   }
   return servers;
+}
+
+/**
+ * The command or URL of each server under `mcp_servers`, whichever way the
+ * file writes the table: headers, dotted keys or inline tables.
+ */
+export function codexServerTransports(configText: string): Map<string, { command?: string; url?: string }> {
+  const transports = new Map<string, { command?: string; url?: string }>();
+  const note = (key: string[], value: unknown): void => {
+    if (isRecord(value)) {
+      for (const [field, inner] of Object.entries(value)) note([...key, field], inner);
+    } else if (key.length === 3 && key[0] === "mcp_servers" && typeof value === "string" && (key[2] === "command" || key[2] === "url")) {
+      transports.set(key[1]!, { [key[2]]: value });
+    }
+  };
+  let table: string[] = [];
+  const lines = configText.replace(/\r\n?/g, "\n").split("\n").map((line) => stripTomlComment(line).trim());
+  for (let index = 0; index < lines.length; index += 1) {
+    let line = lines[index]!;
+    const equals = findTomlEquals(line);
+    if (equals < 0) {
+      const header = line.match(/^\[\[?\s*(.*?)\s*\]\]?$/);
+      if (header) table = splitTomlKey(header[1] ?? "");
+      continue;
+    }
+    while (tomlListIsOpen(line.slice(equals + 1)) && index + 1 < lines.length) line += ` ${lines[index += 1]!}`;
+    note([...table, ...splitTomlKey(line.slice(0, equals).trim())], parseTomlValue(line.slice(equals + 1)));
+  }
+  return transports;
 }
 
 /**
@@ -591,6 +619,8 @@ export type ProviderLoadedMcpArgs = {
   homeDir?: string;
   /** More folders a provider keys this project's own servers by (a worktree's main checkout). */
   projectRoots?: readonly string[];
+  /** Claude: read the project's files (`.mcp.json`, `.claude/`) in `cwd` only; `projectRoots` then names only `.claude.json`'s entries. */
+  ownFolderOnly?: boolean;
 };
 
 /** The paths once each, compared as the file system does. */
@@ -601,13 +631,15 @@ function distinctPaths(files: string[]): string[] {
 /**
  * The server tables Claude loads: `user` from each config home's
  * `.claude.json` (user scope and this project's local scope), `project` the
- * project `.mcp.json` servers the user approved.
+ * project `.mcp.json` servers the user approved. `folders` are the ones whose
+ * files are read, `roots` the ones `.claude.json` may key this project by.
  */
 function claudeServerTables(
   env: NodeJS.ProcessEnv,
   baseEnv: NodeJS.ProcessEnv,
   homeDir: string,
   roots: readonly string[],
+  folders: readonly string[] = roots,
 ): { user: Array<Record<string, unknown> | null>; project: Array<Record<string, unknown> | null> } {
   const configDirs = distinctPaths([env, baseEnv].map((candidate) => {
     const dir = candidate.CLAUDE_CONFIG_DIR?.trim();
@@ -630,13 +662,13 @@ function claudeServerTables(
       }
     }
   }
-  for (const root of roots) {
+  for (const root of folders) {
     for (const name of ["settings.json", "settings.local.json"]) {
       const settings = readJson(path.join(root, ".claude", name));
       if (settings) approvals.push(settings);
     }
   }
-  const project = roots.map((root) => claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
+  const project = folders.map((root) => claudeApprovedProjectServers(jsonServerTable(path.join(root, ".mcp.json"), "mcpServers"), approvals));
   return { user, project };
 }
 
@@ -646,13 +678,23 @@ function claudeServerTables(
  * registry server at one of them stays left to the project's copy.
  */
 export function claudeProjectServerUrls(args: ProviderLoadedMcpArgs): string[] {
+  return claudeProjectTables(args).flatMap((table) => Object.values(table).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
+}
+
+/** Those servers by name; the chat's own folder wins over its main checkout. */
+export function claudeProjectServers(args: ProviderLoadedMcpArgs): Record<string, unknown> {
+  return Object.assign({}, ...claudeProjectTables(args).reverse());
+}
+
+function claudeProjectTables(args: ProviderLoadedMcpArgs): Array<Record<string, unknown>> {
   const { project } = claudeServerTables(
     args.env ?? process.env,
     args.baseEnv ?? process.env,
     args.homeDir ?? os.homedir(),
     [args.cwd, ...(args.projectRoots ?? [])],
+    args.ownFolderOnly ? [args.cwd] : undefined,
   );
-  return project.flatMap((table) => Object.values(table ?? {}).flatMap((raw) => (isRecord(raw) && typeof raw.url === "string" ? [raw.url] : [])));
+  return project.filter((table): table is Record<string, unknown> => table !== null);
 }
 
 /**
@@ -689,6 +731,29 @@ function folderAndAbove(cwd: string): string[] {
 }
 
 /**
+ * The project `.codex/config.toml` files a Codex in `cwd` reads, nearest first:
+ * one per folder from `cwd` up to the one that holds `.git`. Outside a
+ * repository it reads only `cwd`'s (measured on Codex 0.163).
+ */
+export function codexProjectConfigTexts(cwd: string | null | undefined): string[] {
+  if (!cwd?.trim()) return [];
+  const dirs = folderAndAbove(cwd.trim());
+  const rootAt = dirs.findIndex((dir) => fs.existsSync(path.join(dir, ".git")));
+  return dirs.slice(0, rootAt + 1 || 1)
+    .map((dir) => readText(path.join(dir, ".codex", "config.toml")))
+    .filter((text): text is string => text !== null);
+}
+
+/** The servers of those files as Codex merges them: the nearer folder's fields win. */
+export function codexProjectMcpServers(cwd: string): Record<string, Record<string, unknown>> {
+  const servers: Record<string, Record<string, unknown>> = {};
+  for (const text of codexProjectConfigTexts(cwd).reverse()) {
+    for (const [name, entry] of Object.entries(parseCodexMcpServers(text))) servers[name] = { ...servers[name], ...entry };
+  }
+  return servers;
+}
+
+/**
  * What every MCP server a provider loads on its own for a chat in `cwd` runs
  * or dials: its own config files (the account's config home from `env`, the
  * machine login's from `baseEnv`, and the project's files). Best-effort, like
@@ -712,7 +777,7 @@ export function providerLoadedMcpServers(provider: string, args: ProviderLoadedM
       for (const file of distinctPaths([env, baseEnv].map((candidate) => path.join(codexConfigHome(homesFor(candidate)), "config.toml")))) {
         tables.push(tomlServerTable(file));
       }
-      tables.push(tomlServerTable(path.join(args.cwd, ".codex", "config.toml")));
+      tables.push(codexProjectMcpServers(args.cwd));
       break;
     case "copilot":
       tables.push(jsonServerTable(path.join(copilotConfigHome(homesFor(env)), "mcp-config.json"), "mcpServers"));

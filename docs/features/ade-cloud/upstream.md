@@ -117,7 +117,7 @@ it, and it does not join their list of projects.
 - A cancelled start gives its message back to its issue
   (`upstreamMessages.ts`), and never to a project's composer.
 - A link to a page of Upstream survives the sign-in on the web app
-  (`stashPendingUpstreamPage` in `webclient/shell/pendingTarget.ts`): people
+  (`stashPendingPage` in `webclient/shell/pendingTarget.ts`): people
   come to an issue from GitHub before they have an account.
 
 ## The otter

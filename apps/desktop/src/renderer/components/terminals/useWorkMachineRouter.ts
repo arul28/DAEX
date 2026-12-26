@@ -9,7 +9,7 @@ import {
   type ChatMachineRouter,
   type LaneBindingSource,
 } from "../../lib/chatMachineRouting";
-import { claimSessionsLiveFirst } from "../../state/cloudRestingRows";
+import { sessionOwnerBindings } from "../../state/cloudRestingRows";
 import {
   useAppStore,
   useRootAppStore,
@@ -20,6 +20,7 @@ import {
   rememberWorkPtyLaunchPin,
   workPtyLaunchPinFor,
 } from "./cliLaunch";
+import { sameBindingKey } from "../../lib/pathUtils";
 import { movedCloudLaneMachineKeyFor } from "../cloudLane/cloudLaneStores";
 
 type WorkRuntimePinLookup = {
@@ -67,6 +68,11 @@ export function useWorkMachineRouter(
    * has no subscribers, so a memoized view learns a new pin only from here.
    */
   launchPins: ReadonlyMap<string, OpenProjectBinding> | null = null,
+  /**
+   * The sessions the tab's own copy lists. They stay on the tab when another
+   * copy lists the same id. Pass a set that changes only with its contents.
+   */
+  ownSessionIds: ReadonlySet<string> | null = null,
 ): WorkMachineRouter {
   const projectBinding = useAppStore((s) => s.projectBinding);
   const lanes = useAppStore((s) => s.lanes);
@@ -83,13 +89,6 @@ export function useWorkMachineRouter(
       additionalBindings: machines.map((machine) => machine.binding),
     });
     const additionalLaneSources: LaneBindingSource[] = [];
-    // Session ids are globally stable across the Work union, while lane ids can
-    // legitimately exist on more than one machine. Preserve the owning slice's
-    // binding in a parallel index instead of decorating TerminalSessionSummary
-    // rows or depending on the transient launch-pin registry. Build it only
-    // when a machine actually contributes sessions, and only when the memoized
-    // router inputs change, so the local-only render path allocates nothing.
-    let sessionBindingsById: Map<string, OpenProjectBinding> | null = null;
     const boundMachines = machines.filter((machine) => machine.binding);
     for (const machine of boundMachines) {
       additionalLaneSources.push({
@@ -97,14 +96,13 @@ export function useWorkMachineRouter(
         laneIds: machine.lanes.map((lane) => lane.id),
       });
     }
-    // A machine that lists the chat itself owns it over a saved copy (after a
-    // move, the new computer lists the old computer's chats), the same rule as
-    // the Work list's dedupe. No lane filter: the router follows the session.
-    for (const { entry, session } of claimSessionsLiveFirst(boundMachines)) {
-      const sessionId = session.id?.trim();
-      if (!sessionId) continue;
-      (sessionBindingsById ??= new Map()).set(sessionId, entry.binding!);
-    }
+    // Lane ids can exist on more than one machine, so the session's own machine
+    // is indexed beside them. The same order as the Work list's dedupe, with no
+    // lane filter: the router follows the session.
+    const sessionBindingsById = sessionOwnerBindings(boundMachines, {
+      binding: projectBinding ?? null,
+      sessionIds: ownSessionIds,
+    });
     const router = createChatMachineRouter(buildChatMachineRoutingState({
       activeBinding: projectBinding ?? null,
       openBindings,
@@ -127,12 +125,12 @@ export function useWorkMachineRouter(
       isLivePin: (pin) => isLivePinnedBinding(pin, liveOpenBindings),
       pinForSession: (session) => {
         const sessionId = session.sessionId ?? session.id ?? null;
-        const slicePin = sessionId ? sessionBindingsById?.get(sessionId) : undefined;
+        const slicePin = sessionId ? sessionBindingsById.get(sessionId) : undefined;
         if (slicePin) {
           // The retained cross-machine map can include the active remote
           // binding's slice. Its session identity is authoritative too; the
           // tab's own binding object stands for it.
-          return slicePin.key === projectBinding?.key ? projectBinding : slicePin;
+          return sameBindingKey(slicePin.key, projectBinding?.key) ? projectBinding : slicePin;
         }
         const lanePin = router.pinForLane(session.laneId);
         if (lanePin) return lanePin;
@@ -152,7 +150,7 @@ export function useWorkMachineRouter(
         // A remembered pin can become the active binding after the tab is
         // rebound: the tab's binding object stands for it, and preload gives it
         // the bound path's caches and event stream.
-        if (rememberedPin.key === projectBinding?.key) return projectBinding;
+        if (sameBindingKey(rememberedPin.key, projectBinding?.key)) return projectBinding;
         // Do not liveness-gate the remembered foreign pin here. The
         // cross-machine lane scope is replaced wholesale while it reloads, so
         // an otherwise healthy binding briefly disappears from `openBindings`.
@@ -180,5 +178,5 @@ export function useWorkMachineRouter(
         forgetWorkPtyLaunchPin(session);
       },
     };
-  }, [crossMachineSlices, lanes, launchPins, liveCrossMachineSlices, openProjectTabRoots, openRemoteProjectTabs, projectBinding]);
+  }, [crossMachineSlices, lanes, launchPins, liveCrossMachineSlices, openProjectTabRoots, openRemoteProjectTabs, ownSessionIds, projectBinding]);
 }

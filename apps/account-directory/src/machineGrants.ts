@@ -1,7 +1,7 @@
 import { verifyCallerToken, type CallerTokenEnv } from "./callerToken";
 import { seal, tokenKey, unseal } from "./githubApp/seal";
 import { sha256Hex } from "../../worker-common/src/crypto";
-import { logCloud, reportCloudFailure } from "./cloud/store";
+import { claimEvery, logCloud, reportCloudFailure } from "./cloud/store";
 
 /**
  * What the server keeps to end a removed computer's sign-in, and the check
@@ -51,6 +51,8 @@ const DAY_MS = 24 * 60 * 60_000;
 const REVOKE_BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 12 * 60 * 60_000, DAY_MS];
 /** After this many failed calls a grant stops being retried and is reported once. */
 const MAX_REVOKE_ATTEMPTS = 12;
+/** The wait while Clerk can't be asked at all (`misconfigured`): the token may still be live, so these tries never run out. */
+const MISCONFIGURED_RETRY_MS = 2 * 60 * 60_000;
 /** Grants the minute cron revokes per tick. */
 const CRON_BATCH = 20;
 
@@ -94,6 +96,8 @@ type GrantRow = {
   machine_key: string;
   grant_id: string;
   sealed_refresh_token: string;
+  /** The OAuth client the sign-in was made with; "" when it wasn't known. */
+  oauth_client_id: string;
   revoke_attempts: number;
 };
 
@@ -495,21 +499,68 @@ export async function revokeEarlySessionGrant(
   return direct.ok;
 }
 
-/** Hand one refresh token to Clerk's revoke endpoint. True once Clerk says the grant is gone. */
-async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string): Promise<{ ok: true } | { ok: false; status: number }> {
+/** `misconfigured`: no key or OAuth application id is set, or the id isn't the application DAEX computers sign in with. */
+type RevokeOutcome = { ok: true } | { ok: false; status: number; misconfigured?: true };
+
+/** Tells Sentry, once a day while it lasts, that no grant can be revoked until the Worker's Clerk settings are fixed. */
+async function misconfigured(env: MachineGrantRevokeEnv, status: number, code: "not_set" | "unknown_application" | "other_application"): Promise<RevokeOutcome> {
+  logCloud("directory.grant_revoke_misconfigured", { code });
+  // A claim that can't be saved must not hide it.
+  if (await claimEvery(env, "grant_revoke_misconfigured_alert_at", DAY_MS, Date.now()).catch(() => true)) {
+    reportCloudFailure("directory.grant_revoke_misconfigured", { code }, "directory");
+  }
+  return { ok: false, status, misconfigured: true };
+}
+
+/**
+ * What a 404 from the revoke endpoint means: Clerk's reference says "Resource
+ * not found" and not whether that is the token or the OAuth application. So
+ * Clerk is asked for the application itself. Only when it is there and is the
+ * one the grant was made with (`grantClientId`) is the token the part that is
+ * gone; under any other application a live token is not found either. When it
+ * is the one DAEX computers sign in with now (`CLERK_OAUTH_CLIENT_ID`), the
+ * settings are right and the grant is from an earlier application: an ordinary
+ * failure. An answer that isn't Clerk's own error (a proxy's page) says
+ * nothing about the token.
+ */
+async function readRevokeNotFound(env: MachineGrantRevokeEnv, answer: Response, applicationUrl: string, secretKey: string, grantClientId: string): Promise<RevokeOutcome> {
+  const body = await answer.json().catch(() => null) as { errors?: Array<{ code?: unknown }> } | null;
+  if (typeof body?.errors?.[0]?.code !== "string") return { ok: false, status: 404 };
+  const application = await fetch(applicationUrl, {
+    headers: { authorization: `Bearer ${secretKey}`, accept: "application/json" },
+    signal: AbortSignal.timeout(CLERK_TIMEOUT_MS),
+  }).catch(() => null);
+  if (application?.status === 404) return misconfigured(env, 404, "unknown_application");
+  const clientId = application?.ok ? (await application.json().catch(() => null) as { client_id?: unknown } | null)?.client_id : null;
+  if (typeof clientId !== "string" || !clientId) return { ok: false, status: 404 };
+  if (clientId === grantClientId.trim()) {
+    logCloud("directory.grant_already_gone");
+    return { ok: true };
+  }
+  return clientId === env.CLERK_OAUTH_CLIENT_ID?.trim() ? { ok: false, status: 404 } : misconfigured(env, 404, "other_application");
+}
+
+/**
+ * Hand one refresh token to Clerk's revoke endpoint. True once Clerk says the
+ * grant is gone, now or already. `grantClientId`: the OAuth client it was made
+ * with, today's for a sign-in still under way.
+ */
+async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string, grantClientId = env.CLERK_OAUTH_CLIENT_ID ?? ""): Promise<RevokeOutcome> {
   const secretKey = env.CLERK_SECRET_KEY?.trim();
   const applicationId = env.CLERK_OAUTH_APPLICATION_ID?.trim();
-  if (!secretKey || !applicationId) return { ok: false, status: 0 };
+  if (!secretKey || !applicationId) return misconfigured(env, 0, "not_set");
+  const applicationUrl = `${CLERK_BACKEND_API_URL}/oauth_applications/${encodeURIComponent(applicationId)}`;
   let status = 0;
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     try {
-      const response = await fetch(`${CLERK_BACKEND_API_URL}/oauth_applications/${encodeURIComponent(applicationId)}/revoke_token`, {
+      const response = await fetch(`${applicationUrl}/revoke_token`, {
         method: "POST",
         headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json" },
         body: JSON.stringify({ token: refreshToken }),
         signal: AbortSignal.timeout(CLERK_TIMEOUT_MS),
       });
       status = response.status;
+      if (status === 404) return await readRevokeNotFound(env, response, applicationUrl, secretKey, grantClientId);
       await response.body?.cancel().catch(() => {});
       if (response.ok) return { ok: true };
       // A refused request heals on no retry; a 5xx or a 429 may.
@@ -523,11 +574,12 @@ async function revokeAtClerk(env: MachineGrantRevokeEnv, refreshToken: string): 
 
 /**
  * Revoke one claimed grant. A grant Clerk confirmed is deleted; a failure
- * waits its backoff, and after the last attempt stops (reported once).
+ * waits its backoff, and after the last attempt stops (reported once). While
+ * the Worker's Clerk settings are wrong it waits without spending an attempt.
  */
 async function revokeClaimedGrant(env: MachineGrantRevokeEnv, row: GrantRow, nowMs: number): Promise<boolean> {
   const key = await tokenKey(env.MACHINE_GRANT_SEAL_KEY);
-  let outcome: { ok: true } | { ok: false; status: number };
+  let outcome: RevokeOutcome;
   if (!key) {
     // The seal key is unset or malformed: nothing can be opened yet; retry.
     outcome = { ok: false, status: 0 };
@@ -538,13 +590,17 @@ async function revokeClaimedGrant(env: MachineGrantRevokeEnv, row: GrantRow, now
     } catch {
       refreshToken = null;
     }
-    outcome = refreshToken ? await revokeAtClerk(env, refreshToken) : { ok: false, status: -1 };
+    outcome = refreshToken ? await revokeAtClerk(env, refreshToken, row.oauth_client_id) : { ok: false, status: -1 };
   }
   const where = "where user_id = ? and machine_key = ? and grant_id = ?";
   const binds = [row.user_id, row.machine_key, row.grant_id];
   if (outcome.ok) {
     await env.DB.prepare(`delete from machine_grants ${where}`).bind(...binds).run();
     return true;
+  }
+  if (outcome.misconfigured) {
+    await env.DB.prepare(`update machine_grants set revoke_next_at = ? ${where}`).bind(nowMs + MISCONFIGURED_RETRY_MS, ...binds).run();
+    return false;
   }
   const attempts = row.revoke_attempts + 1;
   // A token this Worker can't open (the seal key changed) can never be sent: stop at once.
@@ -598,7 +654,7 @@ export async function revokeMachineGrants(
      where user_id = ?2 and machine_key = ?3
   `).bind(args.nowMs, args.userId, args.machineKey).run();
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants where user_id = ? and machine_key = ?
   `).bind(args.userId, args.machineKey).all<GrantRow>()).results ?? [];
   const revoked = await claimAndRevokeGrants(env, rows, args.nowMs);
@@ -690,7 +746,7 @@ export async function revokeSessionGrants(
   `).bind(args.nowMs, args.userId, args.sessionId).run();
 
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants
      where user_id = ? and clerk_session_id = ?
   `).bind(args.userId, args.sessionId).all<GrantRow>()).results ?? [];
@@ -755,7 +811,7 @@ export async function runMachineGrantRevokes(
   options?: { syncRelaySignOut?: (entry: PendingRelaySignOut) => Promise<boolean> },
 ): Promise<void> {
   const rows = (await env.DB.prepare(`
-    select user_id, machine_key, grant_id, sealed_refresh_token, revoke_attempts
+    select user_id, machine_key, grant_id, sealed_refresh_token, oauth_client_id, revoke_attempts
       from machine_grants
      where revoke_next_at is not null and revoke_next_at <= ?
      order by revoke_next_at

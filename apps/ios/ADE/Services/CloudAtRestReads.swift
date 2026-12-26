@@ -274,13 +274,15 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
   var pinned = false
   var settledAt: String? = nil
   var snoozedUntil: String? = nil
+  /// The Workstream Group it is in. Nil for none, and from an older computer or server.
+  var workGroup: SessionWorkGroup? = nil
 
   var id: String { "\(machineKey)\n\(sessionId)" }
   var isShell: Bool { kind == "shell" }
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, sessionId, kind, title, laneId, laneName, toolType, projectKey, parentChatId, spawnKind, chatSessionId, status, lastActivityAt, lineCount, updatedAt, laneColor
-    case pinned, settledAt, snoozedUntil
+    case pinned, settledAt, snoozedUntil, workGroup
   }
 
   init(
@@ -327,6 +329,7 @@ struct CloudSessionRow: Decodable, Equatable, Identifiable {
     pinned = c.lenient(Bool.self, forKey: .pinned) ?? false
     settledAt = c.lenient(String.self, forKey: .settledAt)
     snoozedUntil = c.lenient(String.self, forKey: .snoozedUntil)
+    workGroup = c.lenient(SessionWorkGroup.self, forKey: .workGroup)
   }
 }
 

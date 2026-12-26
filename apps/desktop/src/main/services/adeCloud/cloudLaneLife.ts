@@ -8,7 +8,10 @@ import { cloudMachineLaneFactsOf, CLOUD_LANE_NAME_METADATA } from "../../../shar
 import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
+  CLOUD_MOVE_LOST_MESSAGE,
+  CLOUD_MOVE_UNDOING_DETAIL,
   cloudLaneJobIsLive,
+  cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
   type CloudLaneChangeTierArgs,
   type CloudLaneJobKind,
@@ -19,21 +22,22 @@ import {
 } from "../../../shared/cloudLaneLife";
 import {
   cloudTierRequestChatMachineKey,
-  cloudTierRequestEndArgs,
+  cloudTierRequestReportArgs,
   cloudTierRequestIdsOf,
-  cloudTierRequestOutcomeOfJob,
+  cloudTierRequestReportOfJob,
   cloudTierRequestProjectRef,
   createTierRequestTelling,
-  type CloudTierRequestOutcome,
+  type CloudTierRequestReport,
 } from "../../../shared/cloudTierRequest";
-import { cloudTier, cloudTierOfShape, cloudTiers, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudResizeRefusal } from "../../../shared/cloudMac";
+import { cloudAllSizes, cloudSizeIdOf, cloudTier, cloudTierKindOf, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import { pickMachineProject } from "../../../shared/projectIdentity";
 import type { ChatLaunchStageStatus, OpenProjectBinding, RemoteRuntimeActionRequest, RemoteRuntimeProjectRecord } from "../../../shared/types";
 import { sanitizeRendererProjectBinding } from "../../../shared/projectBinding";
 import { getErrorMessage } from "../shared/utils";
-import { moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
+import { CLOUD_STOP_FOLLOWING, CloudMoveLost, CloudMoveTargetKept, CloudMoveUndone, moveCloudMachine, type CloudCopyDeps } from "./cloudMachineCopy";
 import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { prepareStopCommand, shellJobId } from "../../../../../account-directory/src/cloud/computerCommands";
 import type { CloudLaneBackup } from "../../../../../account-directory/src/cloud/contract";
@@ -130,8 +134,7 @@ const FINISHED_JOB_KEEP_MS = 24 * 60 * 60_000;
 const SAVE_FRESH_MS = 2 * 60_000;
 /** How long a cancel of a move waits for ADE's answer (the server ends a step first) before it answers with the job as it is. */
 const MOVE_CANCEL_WAIT_MS = 30_000;
-/** A chat that couldn't be told how its change ended (its machine restarting or pairing) is retried quickly first, then backs off. */
-const TELL_CHAT_RETRY_MS = [1_500, 3_000, 6_000, 15_000, 30_000, 60_000, 10 * 60_000, 30 * 60_000] as const;
+const MOVE_STOPPED_MESSAGE = `The move already stopped. ${BRAND.NAME} is cleaning up.`;
 /** A disk-only job that stopped after its save: its own note goes (a newer grow's note stays). */
 const clearGrowNoteCommand = (jobId: string): string =>
   `f="$ADE_HOME/cloud/disk-grow.json"; grep -q '"jobId":"${shellJobId(jobId)}"' "$f" 2>/dev/null && rm -f "$f"; true`;
@@ -148,18 +151,21 @@ type JobRecord = {
   fromMachineKey?: string | null;
   /** The move runs on ADE's server: a quit mid-move follows it again on the next start, since it went on without this app. */
   serverMove?: boolean;
+  /** Its id there: the last move started (a Retry starts another). An older record has none; its first move had the job's id. */
+  serverMoveId?: string;
   /**
    * The agent's size request the person confirmed: its chat is told how the
-   * job ended, on the chat's own machine (`pin`). `told` is the outcome it
-   * was told, so a restart doesn't tell it again; a Retry clears it.
+   * job ended, on the chat's own machine (`pin`), and that it waits when it
+   * does. `told` is what it was told last, so a restart doesn't tell it
+   * again; a Retry clears it.
    */
   request?: {
     requestId: string;
     chatSessionId: string;
     pin: OpenProjectBinding;
     requestedFromLaneComputer?: boolean;
-    told?: CloudTierRequestOutcome | null;
-    /** Set when `TELL_CHAT_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
+    told?: CloudTierRequestReport | null;
+    /** Set when `TIER_REQUEST_TELL_RETRY_MS` exhausts so dismissing or superseding the job never resurrects `requestResumePending`. */
     tellFailed?: boolean;
   };
 };
@@ -171,7 +177,7 @@ function nowIsoFrom(now: () => number): string {
   return new Date(now()).toISOString();
 }
 
-/** The lane size a computer runs at, or null at a size the lane sizes don't cover. */
+/** The size a computer runs at, or null at one the catalog doesn't list. */
 function tierOfInstance(instance: CloudInstance, tiers: readonly CloudTier[]): CloudTier | null {
   return cloudTierOfShape({ type: instance.type, cpu: instance.resources?.cpu, memoryGb: instance.resources?.memory }, tiers);
 }
@@ -288,15 +294,18 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /** Jobs whose chat is being told now, one telling at a time per job (`createTierRequestTelling`). */
-  const telling = createTierRequestTelling<CloudTierRequestOutcome>({
-    retryMs: TELL_CHAT_RETRY_MS,
+  const telling = createTierRequestTelling<CloudTierRequestReport>({
     onFailed: (error, { key, end, attempt, final }) => {
       logger.warn?.("cloud.lane_job_chat_tell_failed", { jobId: key, outcome: end, attempt, final, error: getErrorMessage(error) });
       if (final) {
         const record = jobs.get(key);
         if (record) {
-          if (record.request) record.request.tellFailed = true;
-          if (record.job.requestResumePending) record.job.requestResumePending = false;
+          // A wait that couldn't be told is let go; the end is still told.
+          if (record.request && end === "waiting") record.request.told = end;
+          else {
+            if (record.request) record.request.tellFailed = true;
+            if (record.job.requestResumePending) record.job.requestResumePending = false;
+          }
           persist(record);
           deps.emit(structuredClone(record.job));
         }
@@ -334,8 +343,9 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   };
 
   /**
-   * The job ended: the chat whose size request started it is told how, on
-   * that chat's own machine, whatever window shows it (none may). A machine
+   * The job ended (or waits for the agent to be idle, so every screen's card
+   * says the yes): the chat whose size request started it is told, on that
+   * chat's own machine, whatever window shows it (none may). A machine
    * that can't take it now (asleep, restarting, a move's new computer still
    * pairing) is tried again a few times; a quit tries again at the next start.
    * Each try reads the job again: a Retry that runs is told when it ends, and
@@ -348,11 +358,12 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     const calls = deps.chatCalls;
     if (!request || !calls || isDismissed(job) || request.tellFailed) return;
     telling.note(job.jobId, {
-      read: () => (disposed ? null : cloudTierRequestOutcomeOfJob(job)),
+      read: () => (disposed ? null : cloudTierRequestReportOfJob(job)),
       tell: async (outcome) => {
-        // `read` just gave this end, so the job has ended; if not, the try fails and nothing is marked told.
-        const args = cloudTierRequestEndArgs(job, request);
-        await calls.callAction(await chatPinNow(record, request.pin, calls), { domain: "cloud", action: "tier_request_answer", args });
+        const pin = await chatPinNow(record, request.pin, calls);
+        // To reach the chat can wake its machine. The change may have gone on (or its lane moved) by then.
+        if (disposed || cloudTierRequestReportOfJob(job) !== outcome) return;
+        await calls.callAction(pin, { domain: "cloud", action: "tier_request_answer", args: cloudTierRequestReportArgs(job, request) });
         logger.info?.("cloud.lane_job_chat_told", { jobId: job.jobId, outcome });
       },
       isTold: (outcome) => request.told === outcome,
@@ -589,31 +600,96 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     }
   };
 
+  /** The old computer of a move is deleted: nothing here reaches for it again. */
+  const sourceGone = (record: JobRecord): void => {
+    deps.machines.confirmDeleted?.(record.job.fromInstanceId);
+    forgetConnections(record.fromMachineKey ?? null, record.job.fromInstanceId);
+  };
+
+  /** The lane's chats follow it to the new computer, once that one has joined. */
+  const tellMoved = (record: JobRecord): void => {
+    const { job, fromMachineKey } = record;
+    if (!fromMachineKey || !job.machineKey || sameMachineKey(fromMachineKey, job.machineKey)) return;
+    deps.onLaneMoved?.({
+      laneId: job.laneId,
+      laneName: job.laneName,
+      from: { instanceId: job.fromInstanceId, machineKey: fromMachineKey },
+      to: { instanceId: job.instanceId, machineKey: job.machineKey },
+      at: nowIso(),
+    });
+  };
+
+  /** A stopped move's steps past the copy didn't hold: the copy is the step it stopped at (or is being undone from). */
+  const reopenCopy = (record: JobRecord): void => {
+    const copy = stageOf(record, "copy");
+    if (!finished(copy)) return;
+    Object.assign(copy!, { status: "running", detail: null, endedAt: null });
+    Object.assign(stageOf(record, "start") ?? {}, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
+  };
+
+  /** The step a move is on, or stopped at, as the web names it (`activeStageOf`): the new computer until the copy begins, the old one after it. */
+  const moveStepOf = (record: JobRecord): CloudLaneJobStageId => {
+    const copy = stageOf(record, "copy");
+    return finished(copy) ? "remove" : copy?.status === "running" ? "copy" : "computer";
+  };
+
+  /** These steps as before the job began. */
+  const resetStages = (record: JobRecord, ids: readonly CloudLaneJobStageId[]): void => {
+    for (const id of ids) {
+      const stage = stageOf(record, id);
+      if (stage) Object.assign(stage, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
+    }
+  };
+
+  /** No move of the job is on ADE's server any more, and the lane is on its old computer: the job names that one again. */
+  const nameSource = (record: JobRecord): void => {
+    record.serverMove = false;
+    if (record.job.instanceId !== record.job.fromInstanceId) {
+      record.job.instanceId = record.job.fromInstanceId;
+      record.job.machineKey = record.fromMachineKey ?? null;
+    }
+    deps.changed();
+  };
+
+  /**
+   * ADE's server undid the move: the lane is on its old computer, and the new
+   * one is gone. The job names the old one again, for the card, a Retry (a
+   * new move, once the agent is idle where the change waits for that) and
+   * what tells the asking chat.
+   */
+  const backOnSource = (record: JobRecord): void => {
+    reopenCopy(record);
+    nameSource(record);
+  };
+
+  /** With no word of how a move ended: whether the old computer is gone and the new one is there. */
+  const laneArrived = async (record: JobRecord): Promise<boolean> => {
+    const { instanceId, fromInstanceId } = record.job;
+    if (instanceId === fromInstanceId) return false;
+    const [from, to] = await Promise.all([readInstance(fromInstanceId), readInstance(instanceId)]);
+    return (!from || from.status === "deleted") && to != null && to.status !== "deleted";
+  };
+
   /**
    * After a quit between the copy and the old computer's delete: the job
    * already names the new computer. The old one goes now (or is left with a
-   * warning), and the new one takes the lane's name.
+   * warning), and the new one takes the lane's name. Only a move this app ran
+   * deletes here: ADE's server deletes for its own, and may have undone it
+   * since, when the old computer holds the only copy.
    */
   const finishMoveAfterCopy = async (record: JobRecord): Promise<void> => {
     const job = record.job;
     if (!finished(stageOf(record, "remove")) && job.fromInstanceId !== job.instanceId) {
       setStage(record, "remove", "running");
       const old = await readInstance(job.fromInstanceId);
-      const result = old && old.status !== "deleted"
-        ? await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null })
-        : { ok: true, message: "" };
+      const result = !old || old.status === "deleted"
+        ? { ok: true }
+        : record.serverMove
+          ? { ok: false }
+          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null });
       if (result.ok) {
-        deps.machines.confirmDeleted?.(job.fromInstanceId);
-        forgetConnections(record.fromMachineKey ?? null, job.fromInstanceId);
-        if (record.fromMachineKey && job.machineKey && !sameMachineKey(record.fromMachineKey, job.machineKey)) {
-          deps.onLaneMoved?.({
-            laneId: job.laneId,
-            laneName: job.laneName,
-            from: { instanceId: job.fromInstanceId, machineKey: record.fromMachineKey },
-            to: { instanceId: job.instanceId, machineKey: job.machineKey },
-            at: nowIso(),
-          });
-        }
+        sourceGone(record);
+        tellMoved(record);
       }
       setStage(record, "remove", result.ok ? "done" : "warning", {
         detail: result.ok ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
@@ -623,8 +699,11 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     deps.changed();
   };
 
-  const runMove = async (record: JobRecord, signal: AbortSignal): Promise<void> => {
-    if (finished(stageOf(record, "copy"))) {
+  /** `resumed`: this app opened again and goes on with the job, with no word from the person. */
+  const runMove = async (record: JobRecord, signal: AbortSignal, resumed: boolean): Promise<void> => {
+    // A Retry or a restart goes on where the move was: with the copy begun, its new computer is made.
+    if (!finished(stageOf(record, "computer"))) setStage(record, "computer", stageOf(record, "copy")?.status === "pending" ? "running" : "done");
+    if (finished(stageOf(record, "copy")) && (!record.serverMove || finished(stageOf(record, "remove")))) {
       await finishMoveAfterCopy(record);
       return;
     }
@@ -633,23 +712,25 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     // The chats' save runs while the new computer is made (it took as long,
     // one after the other): on ADE's server, or here for a move run from here.
     // The copy starts only after both.
-    const saveBeside = !finished(stageOf(record, "save"));
-    if (saveBeside) setStage(record, "save", "running", { detail: job.timing === "now" ? "Stopping the running turn" : "Saving the chats" });
+    let saveBeside = !finished(stageOf(record, "save"));
+    const beginSaveBeside = () => setStage(record, "save", "running", { detail: job.timing === "now" ? "Stopping the running turn" : "Saving the chats" });
+    if (saveBeside) beginSaveBeside();
     const settleSave = (status: "done" | "warning") => {
       if (stageOf(record, "save")?.status === "running") setStage(record, "save", status, { detail: status === "done" ? null : CLOUD_LANE_SAVE_WARNING_DETAIL });
     };
     /** ADE's server reports its save (`saveState`); an older one doesn't. */
     let serverSaid = false;
-    setStage(record, "computer", "running");
     const controller = new AbortController();
     moveCancels.set(job.jobId, controller);
-    const onAbort = () => controller.abort();
+    // With its reason: a quit only stops the following (`CLOUD_STOP_FOLLOWING`), any other abort is a Cancel.
+    const onAbort = () => controller.abort(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
+    const known = record.serverMoveId != null || !record.serverMove;
     let result: Awaited<ReturnType<typeof moveCloudMachine>>;
     try {
       result = await moveCloudMachine(deps.copyDeps, {
         instanceId: job.fromInstanceId,
-        machineKey: job.machineKey,
+        machineKey: record.fromMachineKey ?? job.machineKey,
         to: record.targetType === "vm" ? "vm" : "box",
         shape: record.shape,
         requestId: job.jobId,
@@ -672,19 +753,53 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         if (stage && stage.detail !== progress.message) setStage(record, active, "running", { detail: progress.message });
       }, {
         signal: controller.signal,
-        // A save done before (a Retry after it) isn't run again.
-        ...(saveBeside
-          ? {
-            onSave: (state: "running" | "done" | "warning") => {
-              serverSaid = true;
-              if (state !== "running") settleSave(state);
-            },
-            saveHere: () => saveChats(record),
+        // A save done before (a Retry after it) isn't run again, unless another move starts (`onStartAgain`).
+        ...(saveBeside ? {} : { save: false }),
+        onSave: (state: "running" | "done" | "warning") => {
+          serverSaid = true;
+          if (state !== "running") settleSave(state);
+        },
+        saveHere: async () => {
+          if (saveBeside) await saveChats(record);
+        },
+        onStartAgain: async (lost) => {
+          // One this app knew was undone: `retryJob` reset its steps, and the agent was waited for already.
+          if (!record.serverMove) return;
+          if (lost) {
+            // It may have ended well meanwhile: with no old computer there is nothing to move again.
+            const old = await readInstance(job.fromInstanceId);
+            if (!old || old.status === "deleted") throw new CloudMoveLost(CLOUD_MOVE_LOST_MESSAGE);
           }
-          : { save: false }),
-        onServer: () => {
+          // Followed last when it still ran, so the job may name its new computer and call the save and the copy done. The
+          // lane stayed on the old one and worked on: the steps start over, the wait for the agent with them.
+          nameSource(record);
+          resetStages(record, job.stages.map((stage) => stage.id));
+          await waitForAgent(record, signal);
+          saveBeside = true;
+          beginSaveBeside();
+          setStage(record, "computer", "running");
+        },
+        ...(record.serverMove || record.serverMoveId
+          ? { serverMove: { moveId: record.serverMoveId ?? job.jobId, again: !(resumed && record.serverMove) } }
+          : {}),
+        onServer: (moveId) => {
+          // Another move than the job's last one, which left the lane where it was. Its copy is still to come, so it can be cancelled.
+          if (moveId !== (record.serverMoveId ?? job.jobId)) {
+            nameSource(record);
+            resetStages(record, ["copy", "start"]);
+            if (stageOf(record, "computer")?.status !== "running") setStage(record, "computer", "running");
+          }
           record.serverMove = true;
+          record.serverMoveId = moveId;
           persist(record);
+        },
+        onUndoing: (cancelled) => {
+          if (job.undoing) return;
+          job.undoing = true;
+          // A cancel that worked is answered now; the job ends with the undo.
+          settleCancel(job.jobId, cancelled);
+          reopenCopy(record);
+          setStage(record, moveStepOf(record), "running", { detail: CLOUD_MOVE_UNDOING_DETAIL });
         },
         // Saved before the old computer is deleted: a quit from here on goes
         // on from the new computer, and Retry never starts from a deleted one.
@@ -699,6 +814,13 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
           setStage(record, "copy", "done", { detail: null });
         },
       });
+    } catch (error) {
+      // An older record doesn't say which of its moves it followed last, so a failed one may not be the one that counts.
+      const unsure = error instanceof CloudMoveLost || (error instanceof CloudMoveUndone && !known);
+      if (unsure && await laneArrived(record)) return await finishMoveAfterCopy(record);
+      if (error instanceof CloudMoveUndone || error instanceof CloudMoveLost) backOnSource(record);
+      else if (error instanceof CloudMoveTargetKept) reopenCopy(record);
+      throw error;
     } finally {
       signal.removeEventListener("abort", onAbort);
       moveCancels.delete(job.jobId);
@@ -709,19 +831,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (stageOf(record, "copy")?.status !== "done") setStage(record, "copy", "done", { detail: null });
     job.instanceId = result.instanceId;
     job.machineKey = result.machineKey ?? null;
-    if (result.sourceDeleted) {
-      deps.machines.confirmDeleted?.(job.fromInstanceId);
-      forgetConnections(record.fromMachineKey ?? null, job.fromInstanceId);
-    }
-    if (record.fromMachineKey && job.machineKey && !sameMachineKey(record.fromMachineKey, job.machineKey)) {
-      deps.onLaneMoved?.({
-        laneId: job.laneId,
-        laneName: job.laneName,
-        from: { instanceId: job.fromInstanceId, machineKey: record.fromMachineKey },
-        to: { instanceId: job.instanceId, machineKey: job.machineKey },
-        at: nowIso(),
-      });
-    }
+    if (result.sourceDeleted) sourceGone(record);
+    tellMoved(record);
     if (stageOf(record, "start")?.status !== "done") setStage(record, "start", "done");
     setStage(record, "remove", result.sourceDeleted ? "done" : "warning", {
       detail: result.sourceDeleted ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
@@ -759,7 +870,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     if (save?.status === "running") Object.assign(save, { status: "pending", detail: null, startedAt: null, endedAt: null });
   };
 
-  const runJob = async (record: JobRecord): Promise<void> => {
+  const runJob = async (record: JobRecord, resumed = false): Promise<void> => {
     const job = record.job;
     if (running.has(job.jobId)) return;
     const controller = new AbortController();
@@ -768,6 +879,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     let active: CloudLaneJobStageId = "save";
     try {
       job.error = null;
+      delete job.undoing;
       if (!finished(stageOf(record, "save"))) {
         active = "save";
         // A move saves while it makes the new computer (`runMove`): only its
@@ -786,8 +898,9 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         await runResize(record, signal);
       } else {
         active = "computer";
-        await runMove(record, signal);
+        await runMove(record, signal, resumed);
       }
+      delete job.undoing;
       active = finished(stageOf(record, "start")) ? "connect" : "start";
       await runConnect(record, signal);
       job.phase = "online";
@@ -795,6 +908,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       publish(record);
       logger.info?.("cloud.lane_job_online", { jobId: job.jobId, kind: job.kind, toSizeId: job.toSizeId });
     } catch (error) {
+      // Kept through a quit: the next start of the app reads the move again.
+      if (!disposed) delete job.undoing;
       await clearGrowNote(record);
       // A move cancelled before its copy (here with `cancelJob`, or from another
       // device on ADE's server): its new computer was taken away.
@@ -810,11 +925,23 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         return;
       }
       if (error instanceof JobStopped || disposed) return;
-      // A move's failing step: the copy, unless the new computer never came.
-      if (job.kind === "move" && active === "computer" && stageOf(record, "copy")?.status === "running") active = "copy";
+      if (job.kind === "move" && active === "computer") {
+        active = moveStepOf(record);
+        // Past it, the new computer was made: only the step that stopped is left open.
+        if (active !== "computer" && !finished(stageOf(record, "computer"))) setStage(record, "computer", "done");
+      }
       // A save cut by the move's failure runs again on Retry.
       if (job.kind === "move" && active !== "save") resetRunningSave(record);
       const message = getErrorMessage(error);
+      if (error instanceof CloudMoveTargetKept) {
+        // The old computer is gone and the new one has the lane: the job names it from here on.
+        job.keptTarget = error.target;
+        job.instanceId = error.target.instanceId;
+        job.machineKey = error.target.machineKey;
+        sourceGone(record);
+        tellMoved(record);
+        deps.changed();
+      }
       job.phase = "failed";
       job.error = message;
       const stage = stageOf(record, active);
@@ -843,7 +970,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const changeTier = async (raw: CloudLaneChangeTierArgs): Promise<CloudLaneJobSnapshot> => {
     const instanceId = typeof raw?.instanceId === "string" ? raw.instanceId.trim() : "";
     if (!instanceId) throw new Error("Name the computer.");
-    if (!isCloudTierId(raw?.sizeId)) throw new Error("Pick a size.");
+    if (!cloudSizeIdOf(raw?.sizeId)) throw new Error("Pick a size.");
     const timing = raw.timing === "now" ? "now" : "idle";
     // Reserved before the first await: two confirms at once never start two jobs.
     if (changeRunsOn(instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
@@ -858,16 +985,19 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const startTierChange = async (raw: CloudLaneChangeTierArgs, instanceId: string, timing: "now" | "idle"): Promise<CloudLaneJobSnapshot> => {
     const instance = await readInstance(instanceId);
     if (!instance) throw new Error(`${BRAND.CLOUD_NAME} has no such computer.`);
+    const refusal = cloudResizeRefusal(instance);
+    if (refusal) throw new Error(refusal);
     const catalog = cloudCatalogOf(await deps.machines.account().catch((error: unknown) => {
       logger.warn?.("cloud.lane_job_account_read_failed", { instanceId, error: getErrorMessage(error) });
       return null;
     }));
-    const tier = cloudTier(catalog, raw.sizeId);
+    const from = tierOfInstance(instance, cloudAllSizes(catalog));
+    // A computer at a size no longer offered can still grow its disk there.
+    const tier = cloudTier(catalog, raw.sizeId) ?? (from?.id === cloudSizeIdOf(raw.sizeId) ? from : null);
     if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
-    const from = tierOfInstance(instance, cloudTiers(catalog));
     const shape = cloudShapeFor({ cpu: tier.cpu, memoryGb: tier.memoryGb });
     if (!shape) throw new Error(`${BRAND.NAME} can't make that size.`);
-    const kind: CloudLaneJobKind = (instance.type === "vm" ? "vm" : "default") === tier.type ? "resize" : "move";
+    const kind: CloudLaneJobKind = cloudTierKindOf(instance.type) === tier.type ? "resize" : "move";
     const diskGb = diskGrowOf(raw.diskGb, { kind, currentGb: instance.resources?.disk ?? null, tier });
     // The same size with a bigger disk is a disk grow (the Android pane's Grow the disk): the same steps.
     if (from?.id === tier.id && diskGb == null) throw new Error(`It's already ${tier.label}.`);
@@ -884,8 +1014,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       laneId: lane?.laneId ?? null,
       laneName: lane?.laneName ?? instance.metadata[CLOUD_LANE_NAME_METADATA] ?? instance.name ?? instanceId,
       projectOrigin: lane?.projectOrigin ?? null,
-      fromSizeId: from?.id ?? null,
-      toSizeId: tier.id as CloudTierId,
+      ...cloudLaneJobSizeFields(from?.id ?? null, tier.id),
       phase: timing === "idle" ? "waiting" : "running",
       stages: cloudLaneJobStageIds(kind).map((id) => ({ id, status: "pending", detail: null, error: null, startedAt: null, endedAt: null })),
       error: null,
@@ -935,9 +1064,10 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const retryJob = async (args: { jobId: string }): Promise<CloudLaneJobSnapshot | null> => {
     const record = jobs.get(args?.jobId);
     if (!record) return null;
-    if (record.job.phase !== "failed") return structuredClone(record.job);
+    // A move that kept its new computer has no old one left to move again from.
+    if (record.job.phase !== "failed" || record.job.keptTarget) return structuredClone(record.job);
     // A card that still shows this older failure while a newer change runs: its Retry would start a second one.
-    if (changeRunsOn(record.job.instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
+    if (changeRunsOn(record.job.instanceId) || changeRunsOn(record.job.fromInstanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
     for (const stage of record.job.stages) {
       if (stage.status === "failed") {
         stage.status = "pending";
@@ -945,18 +1075,14 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       }
     }
     // A failed move took its new computer away and left the old one as it
-    // was: it runs again from the start of the move.
+    // was: it runs again from the start of the move. The old computer worked
+    // on since, so its chats are saved again, except for a move that may
+    // still run on ADE's server: that one is followed (`onStartAgain`).
     if (record.job.kind === "move" && !finished(stageOf(record, "copy"))) {
-      for (const id of ["computer", "copy"] as const) {
-        const stage = stageOf(record, id);
-        if (stage) Object.assign(stage, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
-      }
+      resetStages(record, [...(record.serverMove ? [] : ["save" as const]), "computer", "copy"]);
     }
     // A failed compute resize runs its save fresh so any work started since isn't cut unsaved.
-    if (record.job.kind === "resize" && !finished(stageOf(record, "resize"))) {
-      const save = stageOf(record, "save");
-      if (save) Object.assign(save, { status: "pending", detail: null, error: null, startedAt: null, endedAt: null });
-    }
+    if (record.job.kind === "resize" && !finished(stageOf(record, "resize"))) resetStages(record, ["save"]);
     record.job.phase = "running";
     record.job.endedAt = null;
     record.job.dismissedAt = null;
@@ -1000,7 +1126,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
       const answered = new Promise<boolean>((resolve) => cancelSettles.set(jobId, resolve));
       moveCancels.get(jobId)?.abort();
       const cancelled = await Promise.race([answered, sleep(MOVE_CANCEL_WAIT_MS).then(() => null)]);
-      if (cancelled === false) throw new Error(`The copy already started, so the move can't be cancelled now. ${BRAND.NAME} finishes it.`);
+      if (cancelled === false) throw new Error(record.job.undoing ? MOVE_STOPPED_MESSAGE : `The copy already started, so the move can't be cancelled now. ${BRAND.NAME} finishes it.`);
     }
     return structuredClone(record.job);
   };
@@ -1009,6 +1135,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
   const cancelJob = async (args: { jobId: string }): Promise<CloudLaneJobSnapshot | null> => {
     const record = jobs.get(args?.jobId);
     if (!record) return null;
+    if (record.job.undoing) throw new Error(MOVE_STOPPED_MESSAGE);
     if (record.job.kind === "move" && record.job.phase === "running" && moveCancels.has(record.job.jobId) && stageOf(record, "copy")?.status === "pending") {
       return await cancelMoveBeforeCopy(record);
     }
@@ -1090,7 +1217,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
           tellRequestingChat(record);
           continue;
         }
-        void runJob(record);
+        void runJob(record, true);
       } catch (error) {
         logger.warn?.("cloud.lane_job_load_failed", { file, error: getErrorMessage(error) });
       }
@@ -1101,7 +1228,8 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     disposed = true;
     for (const wake of waitWakers.values()) wake();
     waitWakers.clear();
-    for (const controller of running.values()) controller.abort();
+    // Not a Cancel: a move on ADE's server goes on, and the next start follows it again.
+    for (const controller of running.values()) controller.abort(CLOUD_STOP_FOLLOWING);
     running.clear();
   };
 

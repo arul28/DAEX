@@ -22,7 +22,7 @@ import {
   isSessionFiledAsSnoozed,
 } from "../../../shared/sessionCanonicalState";
 import { scheduledWakeState } from "../../../shared/sessionStatusPresentation";
-import { isLiveChatToolType, parentsWithBusySubagents } from "../../../shared/sessionSpawnNesting";
+import { isLiveChatToolType, parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import {
   fallbackUnprojectedChatSession,
   isChatToolType,
@@ -652,9 +652,9 @@ function boardMoveRow(
 }
 
 /**
- * Whether a subagent nested under this chat still keeps it busy, by the same
- * rule the board files with (`parentsWithBusySubagents`), so a drag starts from
- * the column the board shows. The rule reads the lane's rows: a chat row's
+ * Whether a same-lane subagent under this chat still keeps it busy (evaluated
+ * on this lane's rows via `parentsWithAnyBusySubagents`, including promoted
+ * subagent Leads). The rule reads the lane's rows: a chat row's
  * lineage and wake come from its chat link (they are projected, never
  * columns), and a tracked CLI row carries its lineage itself. Best effort like
  * the summary read: a missing lister or a throw reads as "no".
@@ -690,7 +690,7 @@ async function hasBusySubagent(
     rowsById.set(link.sessionId, boardMoveRow(linked, link));
   }
   if (rowsById.size < 2) return false;
-  return parentsWithBusySubagents([...rowsById.values()], nowMs).has(row.id);
+  return parentsWithAnyBusySubagents([...rowsById.values()], nowMs).has(row.id);
 }
 
 /**

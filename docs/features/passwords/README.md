@@ -22,7 +22,7 @@ DAEX's own account data.
 | `apps/desktop/src/main/services/passwords/` | `passwordsDomain.ts` (the action domain), `passwordSignin.ts`, `passwordLoginRequest.ts` (sign-in card), `localPasswordsBridge.ts`, `personCheck.ts` (Touch ID / Windows Hello / confirm), `savedCardPersonCheck.ts` (Touch ID before a saved value goes to a file), `macPasswordAutofill.ts` (the Apple Passwords menu), `passwordPageFill.ts` (finds the fields and fills them: one set of rules for the DAEX browser and a lane's or scout's own Chromium). New passwords: `../shared/generateSitePassword.ts`. |
 | `apps/desktop/src/main/services/builtInBrowser/builtInBrowserLoginOffers.ts`, `builtInBrowserPasskeys.ts`, `passkeys/` | "Save to Passwords?", and the ES256 authenticator. |
 | `apps/desktop/src/preload/browserMedia.ts`, `apps/desktop/src/shared/passwordFillTarget.ts` | Tab preload (login capture, passkey hook); the one rule for which pages Passwords acts on. |
-| `apps/desktop/src/main/services/secrets/projectSecretService.ts`, `secretExec.ts`, `projectSecretEnv.ts` | A project's view of secrets and the old-store move; `daex secrets exec`; `.env` parsing and export. |
+| `apps/desktop/src/main/services/secrets/projectSecretService.ts`, `folderSecrets.ts`, `passwordProjects.ts`, `secretExec.ts`, `projectSecretEnv.ts` | A project's view of secrets and the old-store move; the projects a secret can be for; `daex secrets exec`; `.env` parsing and export. |
 | `apps/desktop/src/main/services/messages/`, `messagesIntegration/` | Messages reader, sender, code finder, `messages` domain. |
 | `apps/desktop/src/renderer/components/settings/passwords/`, `chat/PasswordLoginCard.tsx`, `chat/SavedValuePicker.tsx`, `chat/browser/BrowserPasswordsButton.tsx` | Settings, the sign-in card, the cards' key button, the browser key button. |
 | `apps/ios/ADE/Services/PasswordsVault.swift`, `Views/Account/PasswordsViews.swift` | The iPhone vault: open, seal, add/edit/delete, and key-access activity. |
@@ -147,9 +147,19 @@ The secret card and the sign-in card have a key button in their password field
 
 A secret is for **every project** (`projectScope: null`) or **one project**
 (`repo:<host>/<owner>/<name>`, shared by every clone; or `path:<dir>` with no
-remote). A project's commands get every-project secrets, then the project's own
+remote). Settings offers this computer's projects and the account's other
+repositories (`ade.passwords.projects`). A new secret starts on the open
+project, also when its tab is on another computer or DAEX Cloud. A project's commands get every-project secrets, then the project's own
 over them; within each, device-only over synced. A **this computer only** secret
 (`deviceOnly`, ids `dev_…`) never syncs.
+
+When a folder with no remote gets its first one, its `path:<dir>` secrets move to
+the repository once (`moveFolderSecrets`), device-only ones as device-only. A name
+that the repository already has stays as it is there. Another computer can have the
+same path for another project, so `<project>/.ade/secrets/folder-secrets.json`
+(account ids only) marks the folder that the secrets are from, and only those
+accounts' secrets move. A folder that had a remote before DAEX wrote that mark
+keeps its old `path:` secrets where they are.
 
 After a repository rename, the first `list`, `get` or `exec` after a restart
 can ask the publishing brain to refresh missing account and GitHub proof.

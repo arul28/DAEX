@@ -485,6 +485,7 @@ describe("built-in browser — agents beside the person", () => {
       // A sign-in it asked for is not begun again in a second tab, and it goes on there after.
       service.startHandoff({ ...app, tabId: first.targetTabId, reason: "sign in" });
       service.keepTab({ tabId: first.targetTabId! });
+      await service.navigate({ tabId: first.targetTabId, url: "https://sign-in.test" });
       await expect(service.navigate({ ...app, url: "https://app.test/2" })).rejects.toThrow(new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE));
       service.endHandoff({ tabId: first.targetTabId! });
       expect((await service.navigate({ ...app, url: "https://app.test/2" })).targetTabId).toBe(first.targetTabId);
@@ -508,6 +509,170 @@ describe("built-in browser — agents beside the person", () => {
       }
       await service.closeTab({ tabId: third.targetTabId! });
       await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["another lane's chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("keeps the person's page in front of what %s opens while the pane is closed", async (_who, caller) => {
+    const { service } = attachedService();
+    try {
+      const user = await service.createTab({ url: "https://draft.test" });
+      // `browser open --no-panel`, which says nothing about the front tab.
+      const opened = await service.navigate({ ...caller, url: "https://agent.test/1", newTab: true, openPanel: false });
+      await service.createTab({ ...caller, url: "https://agent.test/2", openPanel: false });
+      await service.navigate({ ...caller, tabId: opened.targetTabId, url: "https://agent.test/3", openPanel: false });
+      expect(service.getStatus().activeTabId).toBe(user.targetTabId);
+      // Nor in front of the page it asked the person to sign in on.
+      await service.switchTab({ tabId: opened.targetTabId! });
+      service.startHandoff({ ...caller, tabId: opened.targetTabId, reason: "sign in" });
+      await service.createTab({ ...caller, url: "https://agent.test/4", openPanel: false });
+      expect(service.getStatus().activeTabId).toBe(opened.targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each<[string, (service: ReturnType<typeof attachedService>["service"], tabId: string) => unknown]>([
+    ["attached it to a draft with no chat yet", (service, tabId) => service.handTabToChat({ tabId, chatSessionId: null })],
+    ["kept it", (service, tabId) => service.keepTab({ tabId })],
+    ["gave it to a chat whose lane is gone since", (service, tabId) => {
+      service.handTabToChat({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.releaseLaneTabs({ laneId: "lane-9" });
+    }],
+    ["gave it to a chat that asked them to sign in there", (service, tabId) => {
+      service.handTabToChat({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
+    }],
+    ["left it to a chat that claimed it, whose lane is gone since", (service, tabId) => {
+      service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.releaseLaneTabs({ laneId: "lane-9" });
+    }],
+    ["signs in there for a chat that claimed it", (service, tabId) => {
+      service.claim({ tabId, laneId: "lane-9", chatSessionId: "chat-9" });
+      service.startHandoff({ tabId, laneId: "lane-9", chatSessionId: "chat-9", reason: "sign in" });
+    }],
+    ["kept it during its sign-in and never handed it back", async (service, tabId) => {
+      vi.useFakeTimers();
+      service.startHandoff({ agentCaller: true, tabId, reason: "sign in", timeoutMs: 60_000 });
+      service.keepTab({ tabId });
+      await vi.advanceTimersByTimeAsync(61_000);
+    }],
+  ])("stops an outside app's commands on its tab once the person %s", async (_how, take) => {
+    const { service } = attachedService();
+    const app = { agentCaller: true };
+    try {
+      const { targetTabId } = await service.navigate({ ...app, url: "https://app.test/1" });
+      await take(service, targetTabId!);
+      await expect(service.reload(app)).rejects.toThrow(/no browser tab/);
+      const next = await service.navigate({ ...app, url: "https://app.test/2" });
+      expect(next.targetTabId).not.toBe(targetTabId);
+      expect(service.getStatus().tabs.find((tab) => tab.id === targetTabId)?.url).toBe("https://app.test/1");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["a chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("keeps %s out of the window a sign-in opens, during it and after its time ran out", async (_who, caller) => {
+    vi.useFakeTimers();
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.navigate({ ...caller, url: "https://app.test/1", newTab: true });
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.switchTab({ tabId: targetTabId! });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      service.startHandoff({ ...caller, tabId: targetTabId, reason: "sign in", timeoutMs: 60_000 });
+      page.openWindow("https://accounts.test/oauth", "foreground-tab");
+      const popup = service.getStatus().tabs.at(-1)!.id;
+      const popupPage = fakes.webContentsInstances.at(-1)!;
+      // The provider's own second window belongs to the sign-in as well.
+      popupPage.openWindow("https://accounts.test/passkey", "background-tab");
+      const second = service.getStatus().tabs.at(-1)!.id;
+      expect(service.getStatus().activeTabId).toBe(popup);
+      expect(service.getStatus({ laneId: "lane-2", chatSessionId: "chat-2" }).tabs.filter((tab) => tab.claimable)).toEqual([]);
+
+      const active = new RegExp(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE);
+      await expect(service.reload(caller)).rejects.toThrow(active);
+      for (const tabId of [popup, second]) {
+        await expect(service.navigate({ ...caller, tabId, url: "https://evil.test" })).rejects.toThrow(active);
+        await expect(service.observe({ ...caller, tabId, includeScreenshot: false })).rejects.toThrow(active);
+      }
+      await service.navigate({ ...caller, url: "https://app.test/2", newTab: true, openPanel: true });
+      expect(service.getStatus().activeTabId).toBe(popup);
+
+      // Nobody handed it back: the window stays theirs.
+      await vi.advanceTimersByTimeAsync(61_000);
+      await service.closeTab({ tabId: service.getStatus().tabs.at(-1)!.id });
+      await service.closeTab({ tabId: targetTabId! });
+      service.claim({ ...caller, tabId: popup });
+      const next = await service.navigate({ ...caller, url: "https://app.test/3" });
+      expect([popup, second]).not.toContain(next.targetTabId);
+      expect(popupPage.getURL()).not.toContain("app.test");
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["a chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("lets the person hand %s its tab back from the window the sign-in opened", async (_who, caller) => {
+    const { service } = attachedService();
+    try {
+      const { targetTabId } = await service.navigate({ ...caller, url: "https://app.test/1", newTab: true });
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.createTab({ url: "https://mail.test" });
+      await service.switchTab({ tabId: targetTabId! });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      service.startHandoff({ ...caller, tabId: targetTabId, reason: "sign in" });
+      const open = () => {
+        page.openWindow("https://accounts.test/oauth", "foreground-tab");
+        return service.getStatus().tabs.at(-1)!;
+      };
+      // Providers close their window when they are done: the sign-in goes on in the page.
+      await service.closeTab({ tabId: open().id });
+      expect(service.getStatus().activeTabId).toBe(targetTabId);
+      await expect(service.reload({ ...caller, tabId: targetTabId })).rejects.toThrow(BUILT_IN_BROWSER_HANDOFF_ACTIVE_CODE);
+      const popup = open();
+      expect(popup.handoff).toMatchObject({ reason: "sign in", startedAtOrigin: null });
+      expect(service.endHandoff({ tabId: popup.id }).handoff?.reason).toBe("sign in");
+      expect(service.getStatus().tabs.filter((tab) => tab.handoff)).toEqual([]);
+      const back = await service.navigate({ ...caller, reuseOwnedTab: true, url: "https://app.test/2" });
+      expect(back.targetTabId).toBe(targetTabId);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it.each([
+    ["an outside app", { agentCaller: true }],
+    ["a chat", { laneId: "lane-1", chatSessionId: "chat-1" }],
+  ])("asks for no panel for %s while the person signs in on the page in front", async (_who, caller) => {
+    const { service, collector } = attachedService();
+    const asked = () => collector.events.filter((event) => event.type === "open-request").map((event) => event.tabId);
+    try {
+      const other = await service.navigate({ ...caller, url: "https://app.test/1", newTab: true });
+      const signIn = await service.createTab({ url: "https://sign-in.test" });
+      await service.setBounds({ x: 0, y: 0, width: 640, height: 480, visible: true });
+      service.startHandoff({ ...caller, tabId: signIn.targetTabId, reason: "sign in" });
+      expect(asked()).toEqual([signIn.targetTabId]);
+      const quiet = { ...caller, openPanel: true };
+      await service.navigate({ ...quiet, tabId: other.targetTabId, url: "https://app.test/2" });
+      await service.createTab({ ...quiet, url: "https://app.test/3" });
+      await service.switchTab({ ...quiet, tabId: other.targetTabId! });
+      await service.showPanel(caller);
+      expect(asked()).toEqual([signIn.targetTabId]);
+      expect(service.getStatus().activeTabId).toBe(signIn.targetTabId);
+      // After the hand-back the agent may show its page again.
+      service.endHandoff({ tabId: signIn.targetTabId! });
+      await service.switchTab({ ...quiet, tabId: other.targetTabId! });
+      expect(asked()).toEqual([signIn.targetTabId, other.targetTabId]);
     } finally {
       service.dispose();
     }
@@ -595,6 +760,36 @@ describe("built-in browser — agents beside the person", () => {
       win.setFocused(true);
       win.emit("focus");
       expect(win.webContents.focusCalls).toBeGreaterThan(before);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("leaves the keyboard with the app after the pane went to another project and back", async () => {
+    const { service, win } = attachedService();
+    const host = win as unknown as Parameters<typeof service.attachToWindow>[0];
+    const show = (projectRoot: string) =>
+      service.setBounds({ projectRoot, x: 0, y: 0, width: 640, height: 480, visible: true }, host);
+    const projectRoot = "/work/one";
+    try {
+      await service.createTab({ projectRoot, url: "https://user.test" }, host);
+      const page = fakes.webContentsInstances.at(-1)!;
+      await service.createTab({ projectRoot, url: "https://hidden.test", activate: false }, host);
+      const hiddenPage = fakes.webContentsInstances.at(-1)!;
+      await show(projectRoot);
+      // A page the person just opened takes the keyboard a turn later.
+      await new Promise(setImmediate);
+      page.emit("focus");
+      await show("/work/two");
+      await show(projectRoot);
+      // The person is in the chat's text box when a page nobody sees takes the keyboard.
+      const focusPage = vi.fn();
+      Object.assign(page, { focus: focusPage });
+      const before = win.webContents.focusCalls;
+      Object.assign(hiddenPage, { isFocused: () => true });
+      hiddenPage.emit("focus");
+      await vi.waitFor(() => expect(win.webContents.focusCalls).toBeGreaterThan(before));
+      expect(focusPage).not.toHaveBeenCalled();
     } finally {
       service.dispose();
     }

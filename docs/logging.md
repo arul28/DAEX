@@ -100,7 +100,11 @@ macOS watchdog reports `idle_exited`.
 
 `<home>/projects.json` writes are journaled (`projectRegistryJournal.ts`,
 `projects.journal.jsonl`): each write holds `projects.json.lock` and records
-who wrote what, so a vanished project can be traced.
+who wrote what, so a vanished project can be traced. A project whose id
+changed is an `id_changed` line (`failure` is null when the old id still finds
+it). Only a change that left the old id or the database record behind is a
+Sentry issue; while another program holds `project-aliases.json`, the next read
+tries again.
 
 ## Error tracking (Sentry)
 
@@ -188,7 +192,12 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   missing or failed to copy). A refused Resend send (new-device, welcome and
   lifecycle emails) carries Resend's error name and message as extra data
   (`readResendRefusal`, `apps/account-directory/src/cloud/email.ts`), with every
-  address in the message replaced by `<address>`.
+  address in the message replaced by `<address>`. A used-up Resend quota is one
+  warning a UTC day for every sender together, `cloud.email_quota_spent`
+  (`cloud/resendBudget.ts`). `directory.grant_revoke_misconfigured`, at most once
+  a day, means `CLERK_SECRET_KEY` or `CLERK_OAUTH_APPLICATION_ID` is unset, or the
+  app is unknown to Clerk or not the one whose client id is
+  `CLERK_OAUTH_CLIENT_ID` (`failure_code` says which).
 
 **What is a Sentry Log, not an issue.** Things the user is shown or can fix:
 
@@ -509,6 +518,13 @@ provider family only, never the models, accounts, steps or chat. A one-hour
 dedupe key per action, outcome and provider allows at most one of each an
 hour, under the existing `ade_feature_used` daily budget.
 
+**DAEX Leads.** A chat promoted to a Lead, or started as one, is
+`ade_feature_used` with `feature: "chat"`, `action: "lead_mode_set"` and
+`outcome: "enabled"`; a demote is `disabled`. Captured in the chat service
+(`agentChatService.ts`, through `onLeadModeSet`) with the coarse provider family
+only, never the avatar, its prompt, the title or the crew. A one-hour dedupe key
+per outcome and provider bounds it, under the existing `ade_feature_used` budget.
+
 **Model fallback.** Claude Code answering on a chat's fallback model because
 the one asked for failed (Opus 5.6 for an organization with data retention off)
 is `ade_feature_used` with `feature: "chat"`, `action: "model_fallback"`,
@@ -538,6 +554,18 @@ coarse provider family only, never the chat, the turn or the message; Resume
 reports as `turn_resumed` instead. The card shows at most once per silence, so
 the volume stays far under the `ade_feature_used` daily budget.
 
+**Copilot session recovery.** A person answering the card shown when Copilot
+lost a chat's conversation is `ade_feature_used` with `feature: "chat"`,
+`action: "copilot_session_recovery"` and `outcome` `continued` (a new
+conversation with the recap), `refreshed` (a new one without it) or
+`cancelled` (the Cancel option, or the card dismissed). The first two are
+captured once the new conversation is open, so a start that fails is not
+counted; a Stop, a chat that closes and an unattended run are not either.
+Captured in the chat service (`openCopilotRuntimeForTurn`, through
+`onCopilotSessionRecovery`), never the chat, the recap, its size or the
+message. One event per answered card (a local-only per-attempt dedupe key),
+under the existing `ade_feature_used` daily budget.
+
 **Compaction.** A chat's compaction ending is `ade_feature_used` with
 `feature: "chat"`, `action` `compaction` (or `compact_first`, the Compact
 first button), `mode` `manual` or `automatic`, the coarse provider, and
@@ -563,7 +591,8 @@ snapshot queue rates without paths, repo names, or IDs.
 
 **What a DAEX Cloud day cost.** `ade_cloud_day` is sent for every account with a
 power change, a disk or any cost that day, so an account whose computers slept
-all day, or with only repository snapshots stored, is in it. A Mac's minutes are
+all day, or with only repository snapshots stored, is in it. What its DAEX Free
+Models cost is not: those run with no computer. A Mac's minutes are
 in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cost`,
 `phone_cost`), `cost_driver` and `largest_disk` are closed buckets, as is `disk`
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
@@ -744,20 +773,22 @@ The events:
   (`src/lifecycleEmail/engine.ts`), at most one per account, campaign and
   occurrence: `campaign_id`, `category` and `variant` (`sent`, or `held_out`
   for the campaign's ~10% holdout that gets no email; the one-time
-  `launch_live` letter has no holdout). Never the address.
+  `launch_live` and `no_github_unlocked` letters have no holdout). Never the
+  address.
 - `ade_free_models_refused` for a DAEX Free Models call refused with a 403,
   424 or 429 (`src/cloud/freeModels.ts`, captured in `src/cloud/analytics.ts`):
   the closed `code` (`free_models_*` or `provider_rate_limited`),
   `http_status`, `scope` (`gate`, `paused`, `slowed`, `account_minute`,
-  `global_minute`, `daily`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
+  `global_minute`, `daily`, `unverified_daily`, `fleet_daily`, `no_ads`,
+  `network`, `gravity_daily`, `upstream`), `upstream` (gravity or fallback) and
   `plan`. Splits the desktop's `ade_error` `rate_limit` by cause; at most 6 per
   account, code and scope a UTC day. Never the prompt, chat, address or IP.
 - `ade_free_models_bar` when an account's daily bar of DAEX Free Models passes
   50%, 80% and 100% used (`src/cloud/freeModelsBar.ts`), once each a UTC day:
   `percent_used`, `plan` and `top_model` (the alias that used the most). Never
   money. Sentry gets `cloud.free_models.settle_failed`, `.cost_missing` (a paid
-  answer with no cost), `.record_unread` (a stopped answer counted at its guess)
-  and `.fallback_refused` (OpenRouter refused DAEX's key).
+  answer with no cost), `.record_unread` (OpenRouter can't say what stopped
+  answers cost; one event per outage) and `.fallback_refused` (OpenRouter refused DAEX's key).
 - DAEX Cloud product facts (creates, grows, refusals, plan changes) from
   `src/cloud/analytics.ts`, because the server decides them for every client.
 - `ade_github_app_connect` for each step of the account's GitHub App connect
@@ -895,10 +926,10 @@ and `?ade_no_replay=1`) and routes through the web client's same-origin `/_t/*` 
   its recorder: 10% may record with PostHog (`postHogReplayFraction`; the flags
   above still decide who), 5% keep Sentry's on-error replay
   (`sentryOnErrorFraction`), and the rest run neither. No launch runs both. In a
-  launch PostHog was not picked for, its SDK is never set up: no layout hook, no
-  `/flags` request, and snapshots an earlier launch left unsent wait for the next
-  picked one. Do not add a third recorder or raise a fraction without measuring
-  scroll hitches on a phone.
+  launch PostHog was not picked for, its SDK is never set up: no run-loop
+  observer, no `/flags` request, and snapshots an earlier launch left unsent
+  wait for the next picked one. Do not add a third recorder or raise a fraction
+  without measuring scroll hitches on a phone.
 - To stop replay on iOS only, create the flag `session-replay-ios-disabled` as
   true. An iPhone reads it at its next activation once its last answer is
   30 minutes old, or at the next launch. An absent or false flag changes nothing.
@@ -922,7 +953,7 @@ environment, the event name and closed fields only.
 
 Live voice calls (`gemini-live-1` via `daexVoiceMainService.ts`,
 `geminiVoiceSession.ts`, `geminiVoiceTransport.ts`, and
-`apps/account-directory/src/daexVoice.ts`) follow the same privacy and noise
+`apps/account-directory/src/daexVoice.ts` / `daexVoiceLedger.ts`) follow the same privacy and noise
 rules as the rest of DAEX:
 
 - **Scrubbing:** Both `shared/secretTokenShapes.ts` / `shared/sentry/scrub.ts`
@@ -937,9 +968,14 @@ rules as the rest of DAEX:
   `AdeExpectedError("user" | "network")` so they stay in Sentry Logs, never
   issues. Real faults use explicit fingerprints:
   `["daex_voice", route, reason]` on the Worker (including `upstream_rejected`,
-  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps),
-  `["daex_voice", "worker_mint_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
-  on Desktop.
+  `upstream_key_refused`, `upstream_failed`, `budget_unavailable`, fleet caps,
+  and `["daex_voice", "revoke_persist_failed"]` when D1 persistence fails after
+  Google confirms token deletion),
+  `["daex_voice", "worker_mint_failed" | "revoke_failed" | "webrtc_sdp_failed" | "webrtc_connect_failed" | "webrtc_receive_failed" | "live_server_error" | "tool_failed", ...]`
+  on Desktop, `web.voice_cleanup_failed` (via `forwardSignalToSentry`) on hosted
+  Web when `/voice/revoke` or `/voice/usage` exhausts retries, and
+  `CrashReporting.capture` (`area: "voice_call"`, `op: "revoke_token" | "report_usage"`)
+  on iOS.
 - **PostHog:** Desktop emits `ade_feature_used` (`feature: "chat"`) for
   `voice_conversation_started` (at mint time, with exact `mode`:
   `daex_voice` | `daex_voice_byo` | `codex_voice`, plus failed `reason`) and
@@ -951,12 +987,14 @@ rules as the rest of DAEX:
   managed insights in `dashboard-spec.mjs` track adoption by engine, end
   reasons, and server mint/refusal outcomes.
 - **Worker answers that hide a failure:** `/voice/webrtc` answers 200 with
-  Google's status inside, and `/voice/revoke` always answers `ok`. Both still
-  pass a reason, so a refused offer or a failed revoke reaches Sentry and the
-  `daex_voice_request` log line. A usage line also carries `elapsedSeconds`
-  (mint to report): far more than `durationSeconds` hints at an under-reported
-  call. A call that never reports counts its $0.25 hold as spend 5 minutes after
-  its token expired, about 17 minutes after it started.
+  Google's status inside, while `/voice/revoke` returns `503`/`502`/`429` on
+  transient D1 or upstream DELETE failures so desktop, web, and iOS clients
+  retry (and `400` on a token-hash mismatch); non-retryable upstream refusals
+  still pass a reason so they reach Sentry and the `daex_voice_request` log
+  line. A usage line also carries `elapsedSeconds` (mint to report): far more
+  than `durationSeconds` hints at an under-reported call. A call that never
+  reports — or never confirms token revocation — counts its $0.25 hold as spend
+  5 minutes after its token expired, about 17 minutes after it started.
 
 ### Dashboards and surveys
 

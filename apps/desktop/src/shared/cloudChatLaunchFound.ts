@@ -56,6 +56,11 @@ export function foundLaunchSnapshot(server: CloudLaunchRecord): CloudChatLaunchS
   return {
     ...snapshot,
     sequence: FOUND_SEQUENCE,
-    cloud: newCloudLaunchState({ sizeId: server.sizeId ?? request.sizeId, sizeChoice: request.sizeChoice, os: server.os }, projectOrigin),
+    cloud: newCloudLaunchState({
+      sizeId: server.sizeId ?? request.sizeId,
+      // One its setup moved it up to comes with its reason (`takeCloudLaunchSize`).
+      ...(server.shapeId && !server.autoSizeShape ? { shapeId: server.shapeId } : {}),
+      sizeChoice: request.sizeChoice, os: server.os,
+    }, projectOrigin),
   };
 }

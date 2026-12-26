@@ -15,7 +15,7 @@ import { cloudLaneLaunchStartRefusal, cloudLaneStartBlock, githubRepoOf } from "
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
 import type { AgentChatFileRef, AgentChatProvider, ChatLaunchChatArgs, ChatLaunchLaneConfig, OpenProjectBinding } from "../../../shared/types";
 import type { RemoteRuntimeConnectionStatus } from "../../../shared/types/remoteRuntime";
-import { cloudTierHoursAt, cloudTiers, cloudTierUsesHours, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudOfferedSize, cloudSizeShortLabel, cloudTierHoursAt, cloudTiers, cloudTierUsesHours, type CloudSizeId, type CloudTier } from "../../../shared/cloudTiers";
 import { cloudAdsViewOf, cloudPricingOf, cloudTierRateNowMilli } from "../../../shared/cloudAdPriceWords";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { openCloudComputerLimitCard } from "../cloudLane/CloudComputerLimitCard";
@@ -310,23 +310,22 @@ export function useAdeCloudDraft({
     [accountProjects, computers, origin],
   );
 
-  const tiers = useMemo<CloudTier[]>(() => cloudTiers(cloudCatalogOf(account)), [account]);
+  const catalog = useMemo(() => cloudCatalogOf(account), [account]);
+  const tiers = useMemo<CloudTier[]>(() => cloudTiers(catalog), [catalog]);
   const defaultTier = useRootAppStore((state) => state.cloudDefaultTier);
   // The person's size pick in this draft, or null while nobody picked one here.
-  const [pickedTier, setPickedTier] = useState<CloudTierId | null>(null);
-  const savedTierId: CloudTierId = (tiers.some((tier) => tier.id === defaultTier) ? defaultTier : null)
-    ?? tiers[0]?.id
-    ?? defaultTier;
+  const [pickedTier, setPickedTier] = useState<CloudSizeId | null>(null);
+  const savedTierId: CloudSizeId = cloudOfferedSize(catalog, defaultTier)?.id ?? tiers[0]?.id ?? defaultTier;
   // The draft's own pick wins (a person's, or a saved draft's coming back); else the saved size.
   // Outside batch work a person's pick is also the saved size, like Linux or Mac (a synced
   // account setting), so a draft with no pick of its own starts on the size picked last.
-  const tierId: CloudTierId = pickedTier && tiers.some((tier) => tier.id === pickedTier) ? pickedTier : savedTierId;
-  const chooseTier = useCallback((next: CloudTierId) => {
+  const tierId: CloudSizeId = pickedTier && tiers.some((tier) => tier.id === pickedTier) ? pickedTier : savedTierId;
+  const chooseTier = useCallback((next: CloudSizeId) => {
     setPickedTier(next);
     if (savedOs) pickCloudDefaultTier(next);
   }, [savedOs]);
   // A saved draft's pick coming back: marks the size as picked, never writes the saved size.
-  const restoreTier = useCallback((next: CloudTierId) => setPickedTier(next), []);
+  const restoreTier = useCallback((next: CloudSizeId) => setPickedTier(next), []);
   const resetTier = useCallback(() => setPickedTier(null), []);
   // Linux or a DAEX Cloud Mac: offered only while the catalog has `mac`.
   const macOffer = useMemo(() => cloudMacOfferOf(account), [account]);
@@ -359,13 +358,14 @@ export function useAdeCloudDraft({
     }
     const tier = tiers.find((entry) => entry.id === tierId) ?? null;
     if (!account || !tier) return null;
+    const label = cloudSizeShortLabel(tier);
     // Small never uses hours: it stays unlimited, also at 0 hours left (`cloudTierHoursAt` says so).
-    if (!cloudTierUsesHours(tier)) return `${tier.label} · ${cloudTierHoursAt(tier, 0).toLowerCase()}`;
+    if (!cloudTierUsesHours(tier)) return `${label} · ${cloudTierHoursAt(tier, 0).toLowerCase()}`;
     // Pricing v3: free with ads on here (Free's Small), whatever credits are left.
-    if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${tier.label} · free with ads`;
-    if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${tier.label} · no ${words.noun} left`;
+    if (startView?.available && startView.on && tier.adMultiplierMilli === 0) return `${label} · free with ads`;
+    if (cloudOutOfHours(account) && hoursLeftMilli === 0) return `${label} · no ${words.noun} left`;
     // Time at the price this start pays now, from the credits it can spend (Settings' "Left at this size" also counts free credits that wait on GitHub).
-    return `${tier.label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
+    return `${label} · ${cloudTierHoursAt({ multiplierMilli: cloudTierRateNowMilli(tier, startView) }, hoursLeftMilli ?? 0)} left at this size`;
   }, [account, hoursLeftMilli, macOffer, os, startView, tierId, tiers, words]);
 
   return {
@@ -423,7 +423,7 @@ export type AdeCloudDraft = ReturnType<typeof useAdeCloudDraft>;
 
 /** What a send to ADE Cloud needs, written each render by `useAdeCloudComposer` (the pane's send callback is defined earlier). */
 export type AdeCloudSend = {
-  tierId: string;
+  tierId: CloudSizeId;
   /** `default` while the size follows the default (nobody picked one): a Small may move to Medium when its setup needs more memory. */
   sizeChoice: "default" | "picked";
   /** `mac` only while the catalog offers a Mac and this draft shows it picked. */

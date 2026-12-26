@@ -14,7 +14,7 @@ import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
 import { cloudAdsViewOf, cloudComputerPriceOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME, CLOUD_MAC_START_WORDS, cloudMacOfferOf, cloudMacPricePerMinute, type CloudMacPhase } from "../../../../shared/cloudMac";
-import { cloudTierOfMachine, cloudTiers } from "../../../../shared/cloudTiers";
+import { cloudAllSizes, cloudSizeShortLabel, cloudTierOfMachine } from "../../../../shared/cloudTiers";
 import { BRAND } from "../../../../shared/brand";
 import { formatAgo } from "../../../lib/format";
 import { copyTextToClipboard } from "../../../lib/launchPromptClipboard";
@@ -104,11 +104,11 @@ function cloudMachineIdentity(facts: CloudMachineFacts) {
     const memory = box?.resources?.memoryGb ?? offer?.memoryGb ?? null;
     return { title: CLOUD_MAC_NAME, specs: [cpu != null ? `${cpu} CPU` : null, memory != null ? `${memory} GB` : null, "Apple silicon"].filter(Boolean).join(" · "), tier: null };
   }
-  const tier = box?.resources ? cloudTierOfMachine(box, cloudTiers(cloudCatalogOf(account))) : null;
+  const tier = box?.resources ? cloudTierOfMachine(box, cloudAllSizes(cloudCatalogOf(account))) : null;
   const cpu = box?.resources?.cpu ?? null;
   const memory = box?.resources?.memoryGb ?? null;
   return {
-    title: tier ? `${tier.label} Linux` : `${BRAND.CLOUD_NAME} Linux`,
+    title: tier ? `${cloudSizeShortLabel(tier)} Linux` : `${BRAND.CLOUD_NAME} Linux`,
     specs: [cpu != null ? `${cpu} vCPU` : null, memory != null ? `${memory} GB RAM` : null].filter(Boolean).join(" · "),
     tier,
   };
@@ -252,7 +252,7 @@ export type CloudMachineCardActions = {
   onKeep?: () => void;
   onDeleteAnyway?: () => void;
   onDeleteLane?: () => void;
-  /** Override for the footer delete button label (defaults to "Delete lane"; borrowed runners say "Delete runner"). */
+  /** Override for the footer delete button label (defaults to "Delete lane"). */
   deleteLabel?: string;
   onFree?: () => void;
   onCloudPage: () => void;
@@ -273,6 +273,7 @@ export type CloudMachineCardActions = {
 export function CloudMachineCard({
   facts,
   model,
+  whyLine,
   idle,
   idleDetail,
   now,
@@ -287,6 +288,8 @@ export function CloudMachineCard({
 }: {
   facts: CloudMachineFacts;
   model: CloudLaneStatusModel;
+  /** One sentence saying why a borrowed computer is attached to this chat. */
+  whyLine?: string | null;
   idle: CloudIdleCleanupEntry | null;
   /** Override for the idle-cleanup detail sentence (scouts and runners do not push a lane to GitHub). */
   idleDetail?: string;
@@ -404,6 +407,7 @@ export function CloudMachineCard({
     <div className="adecm-card" data-os={facts.os}>
       <CloudMachineHero facts={facts} now={now} onRefresh={onRefresh} refreshing={refreshing} onClearCaches={diskAlert ? null : clearOffer ?? null} />
       <div className="adecm-body">
+        {whyLine ? <p className="adecm-why">{whyLine}</p> : null}
         {model.setup ? <AlertBanner id="setup" tone="info" icon={<Cloud size={13} weight="bold" />} title="Setting up the lane" detail={model.setup} /> : null}
         {model.job ? (
           <AlertBanner

@@ -31,6 +31,8 @@ const JOURNAL_REPORT_CHARS = 64 * 1024;
 type RecordRef = { projectId: string; rootPath: string };
 
 export type ChangedProjectId = { storedId: string; projectId: string; storedRoot: string; rootPath: string };
+/** What the change left behind (the old id, or the project's database record); null when nothing was. */
+export type ChangedProjectIdOutcome = ChangedProjectId & { failure: string | null };
 export type DroppedProjectRecord = { storedId: string | null; storedRoot: string | null; reason: string };
 
 /**
@@ -114,23 +116,34 @@ export function journalRegistryWrite(args: {
   });
 }
 
-const reportIdChangeOnce = createReportOnce(500);
+const noteIdChangeOnce = createReportOnce(500);
+const reportIdFailureOnce = createReportOnce(500);
 const reportDropOnce = createReportOnce(500);
 
 /**
- * A project's id changed under every window and phone that holds the old one;
- * they get "Unknown projectId" from then on unless the alias catches it. One
- * issue per change per process, since this is the cause of that failure.
+ * A project's id changed under every window and phone that holds the old one.
+ * When the old id still leads to the project (a folder moved behind a link, a
+ * drive mapped again), nothing is lost: a journal line and a breadcrumb. When
+ * it does not, they get "Unknown projectId" from then on, or the project's
+ * database record stayed behind: one issue per change per process, even if the
+ * same change mapped cleanly before.
  */
-export function reportChangedProjectIds(changes: readonly ChangedProjectId[], projectsPath: string): void {
+export function reportChangedProjectIds(changes: readonly ChangedProjectIdOutcome[], projectsPath: string): void {
   const journalPath = registryJournalPath(projectsPath);
   for (const change of changes) {
-    if (!reportIdChangeOnce(`${change.storedId}>${change.projectId}`)) continue;
+    const key = `${change.storedId}>${change.projectId}`;
     const detail = { ...change, writer: registryWriter(), registryPath: projectsPath };
-    forwardLogToSentry("warn", "project_registry.project_id_changed", detail);
+    if (change.failure === null) {
+      if (!noteIdChangeOnce(key)) continue;
+      addSentryBreadcrumb("project_registry", "project_registry.project_id_changed", detail, "info");
+      appendJournalLine(journalPath, { op: "id_changed", ...change });
+      continue;
+    }
+    if (!reportIdFailureOnce(key)) continue;
+    forwardLogToSentry("warn", "project_registry.project_id_not_carried", detail);
     appendJournalLine(journalPath, { op: "id_changed", ...change });
-    captureProblem("A registered project's id changed when its folder was resolved again", {
-      fingerprint: ["project_registry", "project_id_changed"],
+    captureProblem("A registered project's id changed and the old id or its database record was not carried over", {
+      fingerprint: ["project_registry", "project_id_not_carried"],
       tags: { [DIAGNOSTIC_ATTACH_TAG]: PROJECT_REGISTRY_ATTACH },
       extra: detail,
     });

@@ -2,6 +2,61 @@ import SwiftUI
 import UIKit
 import AVKit
 
+/// Compact collapsible row for a Lead's quiet background wake activity (`metadata.leadInternal == true`).
+struct WorkLeadInternalActivityRow: View {
+  let text: String
+  let role: String
+  @State private var expanded = false
+
+  private var summaryLine: String {
+    let first = text
+      .split(whereSeparator: \.isNewline)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .first(where: { !$0.isEmpty }) ?? ""
+    if first.isEmpty {
+      return role == "user" ? "Lead background wake" : "Lead internal note"
+    }
+    return String(first.prefix(96))
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Button {
+        expanded.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "sparkles")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+          Text(expanded ? "Lead background activity" : summaryLine)
+            .font(.caption)
+            .foregroundStyle(ADEColor.textMuted)
+            .lineLimit(1)
+            .truncationMode(.tail)
+          Spacer(minLength: 4)
+          Image(systemName: expanded ? "chevron.down" : "chevron.right")
+            .font(.system(size: 9, weight: .semibold))
+            .foregroundStyle(ADEColor.textMuted)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(ADEColor.cardBackground.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      }
+      .buttonStyle(.plain)
+
+      if expanded {
+        Text(text.trimmingCharacters(in: .whitespacesAndNewlines))
+          .font(.caption)
+          .foregroundStyle(ADEColor.textSecondary)
+          .padding(.horizontal, 10)
+          .padding(.bottom, 6)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 /// Tool results longer than this threshold collapse to the first N characters
 /// with a "Show all (N chars)" toggle so the transcript stays scannable.
 /// Matches the desktop `TOOL_RESULT_TRUNCATE_LIMIT` in
@@ -1645,10 +1700,12 @@ struct WorkFileChangeCardView: View, Equatable {
   }
 }
 
-/// A failed turn in the thread: one quiet line, no box (desktop
-/// `TurnFailureLine`). The amber glyph and the title make it hard to miss;
-/// Retry, Switch model and Details are plain text buttons. What went wrong in
-/// full waits behind Details, unless the person has to act on it first.
+/// A failed turn in the thread (desktop `TurnFailureCard`). A plain failure is
+/// one quiet line, no box: the amber glyph and the title make it hard to miss,
+/// Retry and Details are text buttons, and what went wrong waits behind
+/// Details. One the person has to act on first is a neutral card: whose failure
+/// it is as a mark, a short title, one sentence, and the way out as the filled
+/// button. Amber is only the dot on the mark.
 struct WorkTurnErrorBlockView: View, Equatable {
   nonisolated static func == (lhs: WorkTurnErrorBlockView, rhs: WorkTurnErrorBlockView) -> Bool {
     lhs.card == rhs.card
@@ -1723,7 +1780,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   }
 
   private var authAction: WorkTurnErrorAuthAction? {
-    workTurnErrorAuthAction(
+    if card.offersGitHubConnect { return .connectGitHub }
+    return workTurnErrorAuthAction(
       title: card.title,
       body: card.body ?? "",
       technicalDetail: card.technicalDetail,
@@ -1734,7 +1792,8 @@ struct WorkTurnErrorBlockView: View, Equatable {
   private var displayTitle: String {
     workTurnErrorDisplayTitle(
       card.title,
-      authAction: authAction,
+      // GitHub isn't broken there, only not connected: the card's own title stands.
+      authAction: card.offersGitHubConnect ? nil : authAction,
       body: card.body,
       technicalDetail: card.technicalDetail
     )
@@ -1779,7 +1838,113 @@ struct WorkTurnErrorBlockView: View, Equatable {
     return parts.joined(separator: "\n\n")
   }
 
+  /// The failure has its own way out here (connect, sign in, another model): it gets the card.
+  private var isCard: Bool {
+    instruction != nil && (authAction != nil || card.offersModelSwitch)
+  }
+
   var body: some View {
+    Group {
+      if isCard { actionCard } else { line }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel(displayTitle)
+    .accessibilityIdentifier("Work.TurnError.Block")
+  }
+
+  private var actionCard: some View {
+    HStack(alignment: .top, spacing: 12) {
+      if !dynamicTypeSize.isAccessibilitySize { markWell }
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Text(displayTitle)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(ADEColor.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+          failureCount
+        }
+        if let instruction {
+          Text(instruction)
+            .font(.footnote)
+            .foregroundStyle(ADEColor.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 3)
+        }
+        cardButtons
+          .padding(.top, 11)
+        if authAction == .connectGitHub {
+          WorkTurnErrorGitHubFeedbackRow()
+            .padding(.top, 8)
+        }
+        if isDetailsOpen, !details.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            metaLine
+            detailsText
+          }
+          .padding(.top, 10)
+        }
+      }
+    }
+    .adeKitCard()
+  }
+
+  /// Whose failure it is: GitHub, the free model's maker, or DAEX Free Models.
+  private var markWell: some View {
+    ADEKitMarkWell(dot: .warn) {
+      if authAction == .connectGitHub {
+        ADEProviderMark(assetName: "ProviderGitHub", size: 19)
+      } else if let makerKey {
+        WorkProviderBareLogo(provider: makerKey, fallbackSymbol: "sparkles", tint: ADEColor.textSecondary, size: 19)
+      } else {
+        Image(systemName: card.offersModelSwitch ? "gift.fill" : "person.crop.circle")
+          .font(.system(size: 16, weight: .medium))
+          .foregroundStyle(card.offersModelSwitch ? ADEColor.accentText : ADEColor.textSecondary)
+      }
+    }
+  }
+
+  /// The mark the held model wears in the picker. Nil when every DAEX Free Model stopped.
+  private var makerKey: String? {
+    guard card.offersModelSwitch, let label = card.turnModelLabel ?? fallbackModelLabel else { return nil }
+    guard !card.stopsEveryFreeModel else { return nil }
+    return workAdeFreeModels.first { $0.displayName == label }?.maker.logoKey
+  }
+
+  private var cardButtons: some View {
+    WorkPillWrapLayout(spacing: 12, lineSpacing: 4, wrapsBeforeCutting: true) {
+      switch authAction {
+      case .connectGitHub:
+        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
+      case .signIn:
+        if let onSignIn {
+          pill("Sign in", identifier: "Work.TurnError.SignIn", prominent: true, action: onSignIn)
+        }
+      case nil:
+        EmptyView()
+      }
+      if card.offersModelSwitch, let onSwitchModel {
+        pill("Switch model", identifier: "Work.TurnError.SwitchModel", prominent: authAction == nil, action: onSwitchModel)
+      }
+      HStack(spacing: 16) {
+        if let onRetry {
+          link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
+        }
+        if !details.isEmpty { detailsLink }
+      }
+    }
+  }
+
+  private func pill(_ title: String, identifier: String, prominent: Bool, action: @escaping () -> Void) -> some View {
+    Button(title) {
+      ADEHaptics.light()
+      action()
+    }
+    .buttonStyle(ADEKitButtonStyle(prominent: prominent, adaptive: dynamicTypeSize.isAccessibilitySize))
+    .accessibilityIdentifier(identifier)
+  }
+
+  private var line: some View {
     VStack(alignment: .leading, spacing: 0) {
       headline
       VStack(alignment: .leading, spacing: 0) {
@@ -1792,30 +1957,38 @@ struct WorkTurnErrorBlockView: View, Equatable {
             .padding(.top, 2)
         }
         links
-        if authAction == .connectGitHub {
-          WorkTurnErrorGitHubFeedbackRow()
-        }
         if isDetailsOpen, !details.isEmpty {
-          Text(details)
-            .font(.system(.caption2, design: .monospaced))
-            .foregroundStyle(ADEColor.textSecondary)
-            .textSelection(.enabled)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.leading, 10)
-            .overlay(alignment: .leading) {
-              Rectangle().fill(ADEColor.border.opacity(0.6)).frame(width: 1)
-            }
+          detailsText
             .padding(.bottom, 4)
-            .transition(.opacity)
-            .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
         }
       }
       .padding(.leading, 20)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel(displayTitle)
-    .accessibilityIdentifier("Work.TurnError.Block")
+  }
+
+  private var detailsText: some View {
+    Text(details)
+      .font(.system(.caption2, design: .monospaced))
+      .foregroundStyle(ADEColor.textSecondary)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.leading, 10)
+      .overlay(alignment: .leading) {
+        Rectangle().fill(ADEColor.border.opacity(0.6)).frame(width: 1)
+      }
+      .transition(.opacity)
+      .accessibilityIdentifier("Work.TurnError.TechnicalDetails")
+  }
+
+  @ViewBuilder
+  private var failureCount: some View {
+    if card.failureCount > 1 {
+      Text("×\(card.failureCount)")
+        .font(.footnote.monospacedDigit())
+        .foregroundStyle(ADEColor.textMuted)
+        .fixedSize()
+        .accessibilityLabel("\(card.failureCount) times")
+    }
   }
 
   private var headline: some View {
@@ -1829,13 +2002,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
         .font(.footnote.weight(.medium))
         .foregroundStyle(ADEColor.textPrimary)
         .fixedSize(horizontal: false, vertical: true)
-      if card.failureCount > 1 {
-        Text("×\(card.failureCount)")
-          .font(.footnote.monospacedDigit())
-          .foregroundStyle(ADEColor.textMuted)
-          .fixedSize()
-          .accessibilityLabel("\(card.failureCount) times")
-      }
+      failureCount
       Spacer(minLength: 8)
       if !dynamicTypeSize.isAccessibilitySize { metaLine }
     }
@@ -1857,48 +2024,34 @@ struct WorkTurnErrorBlockView: View, Equatable {
 
   private var links: some View {
     WorkPillWrapLayout(spacing: 16, lineSpacing: 0, wrapsBeforeCutting: true) {
-      switch authAction {
-      case .connectGitHub:
-        WorkTurnErrorConnectGitHubButton(customAction: onConnectGitHub)
-      case .signIn:
-        if let onSignIn {
-          link("Sign in", identifier: "Work.TurnError.SignIn", tint: ADEColor.accentText, action: onSignIn)
-        }
-      case nil:
-        EmptyView()
+      // Only where another model is a way out, as on the desktop: a limit.
+      if resolvedCategory == "rate_limit", let onSwitchModel {
+        link("Switch model", identifier: "Work.TurnError.SwitchModel", action: onSwitchModel)
       }
-      // Only where another model is a way out, as in the desktop's line: a limit.
-      if card.offersModelSwitch || resolvedCategory == "rate_limit" { switchModelLink }
       if let onRetry {
         link("Retry", identifier: "Work.TurnError.Retry", disabled: retryDisabled, action: onRetry)
       }
-      if !details.isEmpty {
-        link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {
-          if let onToggleDetails {
-            onToggleDetails()
-          } else {
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-              localDetailsExpanded.toggle()
-            }
-          }
+      if !details.isEmpty { detailsLink }
+    }
+  }
+
+  private var detailsLink: some View {
+    link(isDetailsOpen ? "Hide details" : "Details", identifier: "Work.TurnError.DetailsToggle") {
+      if let onToggleDetails {
+        onToggleDetails()
+      } else {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+          localDetailsExpanded.toggle()
         }
       }
     }
   }
 
-  @ViewBuilder
-  private var switchModelLink: some View {
-    if let onSwitchModel {
-      link("Switch model", identifier: "Work.TurnError.SwitchModel", action: onSwitchModel)
-    }
-  }
-
-  /// A quiet text button (desktop `TurnFailureLine`'s links). It takes taps a
-  /// little outside its words, so it is 44 points tall.
+  /// A quiet text button. It takes taps a little outside its words, so it is
+  /// 44 points tall.
   private func link(
     _ title: String,
     identifier: String,
-    tint: Color = ADEColor.textSecondary,
     disabled: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
@@ -1908,7 +2061,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
     } label: {
       Text(title)
         .font(.footnote.weight(.medium))
-        .foregroundStyle(tint)
+        .foregroundStyle(ADEColor.textSecondary)
         .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
         .frame(minHeight: 36)
         .contentShape(Rectangle().inset(by: -4))
@@ -1925,6 +2078,7 @@ struct WorkTurnErrorBlockView: View, Equatable {
 private struct WorkTurnErrorConnectGitHubButton: View {
   var customAction: (() -> Void)? = nil
   @ObservedObject private var github = GitHubAccountConnection.shared
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   var body: some View {
     Button {
@@ -1940,26 +2094,20 @@ private struct WorkTurnErrorConnectGitHubButton: View {
         }
       }
     } label: {
-      HStack(spacing: 5) {
+      HStack(spacing: 6) {
         if github.connecting {
           ProgressView()
             .controlSize(.mini)
             .tint(.white)
         } else {
-          Image(systemName: "arrow.triangle.branch")
-            .font(.system(size: 10.5, weight: .semibold))
+          Image("ProviderGitHub").renderingMode(.template).resizable().scaledToFit()
+            .frame(width: 14, height: 14)
+            .accessibilityHidden(true)
         }
         Text(github.connecting ? "Connecting…" : "Connect GitHub")
-          .font(.caption.weight(.semibold))
-          .lineLimit(1)
       }
-      .foregroundStyle(.white)
-      .padding(.horizontal, 11)
-      .frame(minHeight: 28)
-      .background(ADEColor.accent, in: Capsule(style: .continuous))
-      .contentShape(Capsule(style: .continuous))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(ADEKitButtonStyle(prominent: true, adaptive: dynamicTypeSize.isAccessibilitySize))
     .disabled(github.connecting)
     .accessibilityIdentifier("Work.TurnError.ConnectGitHub")
   }
@@ -3764,6 +3912,10 @@ struct WorkChatInfoDetailsSheet: View {
   /// Child chats in another lane that report back (`WorkChatChildRoster.managedIds`):
   /// their rows go under Managing, not Subagents.
   var managedChildIds: Set<String> = []
+  /// Optional Lead configuration for this chat, used to enrich the Managing section.
+  var leadConfig: SessionLeadConfig? = nil
+  /// Optional lane display names keyed by managed child session id.
+  var managedLaneNamesById: [String: String] = [:]
   let scheduledWorkSnapshots: [WorkScheduledWorkSnapshot]
   let scheduledWorkPaused: Bool
   let nextWakeAt: String?
@@ -3818,6 +3970,8 @@ struct WorkChatInfoDetailsSheet: View {
     sessionId: String,
     subagentSnapshots: [WorkSubagentSnapshot],
     managedChildIds: Set<String> = [],
+    leadConfig: SessionLeadConfig? = nil,
+    managedLaneNamesById: [String: String] = [:],
     scheduledWorkSnapshots: [WorkScheduledWorkSnapshot],
     scheduledWorkPaused: Bool,
     nextWakeAt: String?,
@@ -3851,6 +4005,8 @@ struct WorkChatInfoDetailsSheet: View {
     self.sessionId = sessionId
     self.subagentSnapshots = subagentSnapshots
     self.managedChildIds = managedChildIds
+    self.leadConfig = leadConfig
+    self.managedLaneNamesById = managedLaneNamesById
     self.scheduledWorkSnapshots = scheduledWorkSnapshots
     self.scheduledWorkPaused = scheduledWorkPaused
     self.nextWakeAt = nextWakeAt
@@ -3912,6 +4068,7 @@ struct WorkChatInfoDetailsSheet: View {
     subagents.isEmpty && managed.isEmpty && backgroundItems.isEmpty && scheduleItems.isEmpty
       && sourceRefs.isEmpty && omittedSourceRefCount == 0
       && taskList == nil && proof.isEmpty
+      && !(leadConfig != nil && sections.contains(.agents))
   }
 
   private var nextWakeLabel: String? {
@@ -4030,7 +4187,8 @@ struct WorkChatInfoDetailsSheet: View {
     var earlier: [WorkSubagentSnapshot] = []
     var clearedCount = 0
     for item in items {
-      if pinned.contains(item.taskId) {
+      // A thread that asks again comes back after a Clear.
+      if pinned.contains(item.taskId) || item.needsInput {
         active.append(item)
       } else if cleared.contains(item.taskId) {
         clearedCount += 1
@@ -4041,6 +4199,12 @@ struct WorkChatInfoDetailsSheet: View {
       }
     }
     return (active, earlier, clearedCount)
+  }
+
+  /// A section with a thread that needs the person stays open, also when it was collapsed before.
+  private func canCollapseThreads(active: [WorkSubagentSnapshot], earlier: [WorkSubagentSnapshot]) -> Bool {
+    if active.contains(where: { $0.needsInput }) { return false }
+    return !earlier.isEmpty || active.count > subagentsCap
   }
 
   private func partitionScheduled(
@@ -4084,10 +4248,10 @@ struct WorkChatInfoDetailsSheet: View {
     let backgroundPartition = partitionScheduled(backgroundItems, section: "background", isEarlier: workBackgroundItemIsEarlier)
     let schedulePartition = partitionScheduled(scheduleItems, section: "schedule", isEarlier: workScheduleItemIsEarlier)
     let visibleSubagents = capped(subagentPartition.active, cap: subagentsCap, showAll: showAllSections.contains("subagents")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleManaged = capped(managedPartition.active, cap: subagentsCap, showAll: showAllSections.contains("managing")) {
-      $0.status == .failed || expandedTaskIds.contains($0.taskId)
+      $0.needsInput || $0.status == .failed || expandedTaskIds.contains($0.taskId)
     }
     let visibleBackground = capped(backgroundPartition.active, cap: backgroundCap, showAll: showAllSections.contains("background")) {
       $0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "failed"
@@ -4144,7 +4308,7 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: subagentPartition.active.count { $0.status == .failed }
                   ),
                   key: "subagents",
-                  collapsible: !subagentPartition.earlier.isEmpty || subagentPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: subagentPartition.active, earlier: subagentPartition.earlier),
                   clearIds: subagentPartition.earlier.map(\.taskId),
                   clearedCount: subagentPartition.clearedCount,
                   allClear: subagentPartition.active.isEmpty && subagentPartition.earlier.isEmpty && subagentPartition.clearedCount > 0
@@ -4153,8 +4317,38 @@ struct WorkChatInfoDetailsSheet: View {
                 }
               }
             }
-            if !managed.isEmpty {
+            if let leadConfig, sections.contains(.agents) {
               infoSection(first: taskList == nil && subagents.isEmpty) {
+                HStack(spacing: 10) {
+                  LeadAvatarView(
+                    lead: leadConfig,
+                    seed: sessionId,
+                    appearance: managedPartition.active.contains(where: { $0.status == .running }) ? .working : .resting,
+                    size: 32,
+                    animated: false
+                  )
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text("\(Brand.name) Lead")
+                      .font(.subheadline.weight(.semibold))
+                      .foregroundStyle(ADEColor.textPrimary)
+                    Text("Runs other threads for you")
+                      .font(.caption2)
+                      .foregroundStyle(ADEColor.textMuted)
+                  }
+                  Spacer(minLength: 0)
+                  if !managed.isEmpty {
+                    Text("\(managed.count) thread\(managed.count == 1 ? "" : "s")")
+                      .font(.caption2.monospacedDigit().weight(.semibold))
+                      .foregroundStyle(ADEColor.accent)
+                      .padding(.horizontal, 8)
+                      .padding(.vertical, 3)
+                      .background(ADEColor.accent.opacity(0.12), in: Capsule())
+                  }
+                }
+              }
+            }
+            if !managed.isEmpty {
+              infoSection(first: taskList == nil && subagents.isEmpty && leadConfig == nil) {
                 section(
                   style: .managing,
                   foldedCount: workChatInfoFoldedCount(managedPartition),
@@ -4166,12 +4360,30 @@ struct WorkChatInfoDetailsSheet: View {
                     failed: managedPartition.active.count { $0.status == .failed }
                   ),
                   key: "managing",
-                  collapsible: !managedPartition.earlier.isEmpty || managedPartition.active.count > subagentsCap,
+                  collapsible: canCollapseThreads(active: managedPartition.active, earlier: managedPartition.earlier),
                   clearIds: managedPartition.earlier.map(\.taskId),
                   clearedCount: managedPartition.clearedCount,
                   allClear: managedPartition.active.isEmpty && managedPartition.earlier.isEmpty && managedPartition.clearedCount > 0
                 ) {
-                  scalableSectionBody(title: "Managing", sectionKey: "managing", spacing: 2, partition: managedPartition, visible: visibleManaged) { snapshot, _ in subagentRow(snapshot) }
+                  scalableSectionBody(title: "Managing", sectionKey: "managing", spacing: 2, partition: managedPartition, visible: visibleManaged) { snapshot, _ in
+                    VStack(alignment: .leading, spacing: 2) {
+                      subagentRow(snapshot)
+                      if let childId = workChatInfoChildSessionId(snapshot),
+                         let laneLabel = managedLaneNamesById[childId],
+                         !laneLabel.isEmpty {
+                        HStack(spacing: 4) {
+                          Image(systemName: "arrow.triangle.branch")
+                            .font(.system(size: 9, weight: .semibold))
+                          Text(laneLabel)
+                            .font(.caption2)
+                            .lineLimit(1)
+                        }
+                        .foregroundStyle(ADEColor.textMuted)
+                        .padding(.leading, 26)
+                        .padding(.bottom, 2)
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -5645,7 +5857,8 @@ struct WorkAdeCardView: View, Equatable {
     onAction: ((WorkAdeCardAction) -> Void)? = nil,
     isAtRest: Bool = false
   ) {
-    self.card = isAtRest ? workRestingCiCard(card) : card
+    let phoneSafeCard = workSanitizeCloudDiskCardForPhone(card)
+    self.card = isAtRest ? workRestingCiCard(phoneSafeCard) : phoneSafeCard
     self.isExpanded = isExpanded
     self.onToggle = onToggle
     self.onAction = onAction
@@ -6253,6 +6466,70 @@ func workRestingCiUpdateText(_ card: WorkAdeCardModel, now: Date = Date()) -> St
       : date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
     return "last update \(time)"
   }
+}
+
+/// App Store Guideline 3.1.1: cloud disk refusal/grow cards can carry desktop
+/// copy such as "Paid plans have no such limit." Strip paid-plan and billing
+/// sentences from subtitle, rows, degraded reason, and fallback text on iPhone.
+func workSanitizeCloudDiskCardForPhone(_ card: WorkAdeCardModel) -> WorkAdeCardModel {
+  let normalizedVariant = card.variant.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard normalizedVariant == "cloud_disk_limit" || normalizedVariant == "cloud_disk_grow" else {
+    return card
+  }
+  let sanitizedSubtitle: String? = card.subtitle.flatMap { raw in
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    // Keep a non-nil neutral subtitle when an incoming refusal was entirely
+    // stripped so `WorkAdeCardModel.merging` never revives an earlier "growing" subtitle.
+    return cloudPhoneWords(trimmed) ?? "\(Brand.cloudName) couldn't do that right now."
+  }
+  let sanitizedDegraded = card.degradedReason.flatMap { cloudPhoneWords($0) }
+  let sanitizedRows: [WorkAdeCardRow] = card.rows.compactMap { row in
+    guard let text = cloudPhoneWords(row.text) else { return nil }
+    // The `ask` row's `detail` carries the agent's own reason (e.g. "Xcode upgrade"),
+    // not billing refusal text; keep it untouched so harmless words aren't dropped.
+    let detail = row.key == "ask" ? row.detail : row.detail.flatMap { cloudPhoneWords($0) }
+    return WorkAdeCardRow(
+      icon: row.icon,
+      text: text,
+      detail: detail,
+      tone: row.tone,
+      key: row.key
+    )
+  }
+  let sanitizedFallback = workAdeCardFallbackText(
+    provided: cloudPhoneWords(card.fallbackText),
+    variant: card.variant,
+    title: card.title,
+    subtitle: sanitizedSubtitle,
+    metrics: card.metrics,
+    rowCount: sanitizedRows.count,
+    isTerminal: card.isTerminal
+  )
+  return WorkAdeCardModel(
+    id: card.id,
+    variant: card.variant,
+    isTerminal: card.isTerminal,
+    title: card.title,
+    subtitle: sanitizedSubtitle,
+    metrics: card.metrics,
+    rows: sanitizedRows,
+    progress: card.progress,
+    navTarget: card.navTarget,
+    actions: card.actions,
+    durationMs: card.durationMs,
+    degradedReason: sanitizedDegraded,
+    isStale: card.isStale,
+    rowsTruncated: card.rowsTruncated,
+    fallbackText: sanitizedFallback,
+    turnId: card.turnId,
+    timestamp: card.timestamp,
+    lastUpdateAt: card.lastUpdateAt,
+    wakeText: card.wakeText,
+    toolHold: card.toolHold,
+    phoneLink: card.phoneLink,
+    devicePick: card.devicePick
+  )
 }
 
 /// What a live CI card says at rest: "CI was running · PR #490 · last update

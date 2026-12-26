@@ -19,6 +19,7 @@ import { splitAccountDeviceSettingKey } from "../../../shared/accountSettingsSco
 import { LANE_SHARE_DEFAULT_RIGHTS_KEY, LANE_SHARE_PERSON_ONLY_MESSAGE } from "../../../shared/laneShareRights";
 import { PASSWORDS_CLOUD_SETTING_KEY } from "../../../shared/types/passwords";
 import { DEVICE_PICK_KINDS, devicePickSettingKey } from "../../../shared/devicePicks";
+import { AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_ACCOUNT_SETTING_PREFIXES } from "../../../shared/automationHome";
 import type { AdeActionDomain } from "./domains";
 import { BRAND } from "../../../shared/brand";
 
@@ -176,7 +177,7 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
       "clearOAuthClientCredentials",
     ],
   },
-  linear_oauth: { only: ["startSession"] },
+  linear_oauth: { only: ["startSession", "cancelSession"] },
   // Installing or removing the ADE agent, or changing who runs unrouted
   // delegations, changes a Linear workspace for everyone in it.
   linear_agent: { only: ["startInstall", "uninstall", "updateSettings"] },
@@ -209,10 +210,12 @@ export const ADE_ACTION_CTO_ONLY: Partial<Record<AdeActionDomain, CtoOnlyRule>> 
   // `harnessLaunchEnv` returns a routed launch's environment WITH its tokens
   // (it is how `ade harness env` runs a custom provider in the user's own
   // terminal), and `testHarnessRoute` spends the user's key on a live request.
-  // Both are operator work, like `project_secret.get`. `museSettings`
+  // Both are operator work, like `project_secret.get`. `loadProviderModels`
+  // also uses a saved key on a live request, to an address the caller names.
+  // `museSettings`
   // opens a Muse host on the user's credential to read or change Muse's own
   // settings, the same tier.
-  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
+  ai: { only: ["setContinueAfterRestart", "setProviderMachineSettings", "harnessLaunchEnv", "testHarnessRoute", "loadProviderModels", "acpProviderDiagnostics", "runAcpProviderDoctor", "verifyProviderSignIn", "museSettings", "museSettingsClose", "storeApiCredential", "removeApiCredential", "updateConfig", "storeApiKey", "deleteApiKey", "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey", "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename", "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "piLoginStart", "piLoginSubmit", "piLoginCancel", "cursorAuthLogin", "cursorAuthLogout", "cursorAuthCancel", "antigravitySignInStart", "antigravitySignInComplete", "antigravitySignInCancel", ...USER_SETTING_WRITES.ai.actions] },
   budget: { only: USER_SETTING_WRITES.budget.actions },
   // `applyAccountRollups` writes another machine's history into a
   // CRR-replicated table, and `applyPeerLiveQuota` other machines' live quota
@@ -453,6 +456,10 @@ export const ADE_ACTION_USER_ONLY: Partial<Record<AdeActionDomain, readonly stri
   cto_memory: ["undoLearned", "updateNotes", "writeSkill", "deleteSkill", "recallArchived", "tidy"],
   // Deleting a scout is final for every client (a tombstone), so only the person does it.
   bots: ["deleteBot"],
+  // Promoting/demoting a DAEX Lead and drawing its avatar are the person's
+  // calls: an agent must not turn a chat into a Lead or spend helper turns
+  // generating avatars.
+  session: ["setLead", "generateLeadAvatar"],
   // Dropping a deleted lane's saved work means it can no longer be restored.
   lane: ["removeDeletedLane"],
   // A secret's value is the person's to read (Settings, or the desktop's own
@@ -583,7 +590,13 @@ export function personOnlyAccountSettingRefusal(
   }
   // One computer's own copy of a setting is guarded like the setting.
   const plainKey = splitAccountDeviceSettingKey(key.trim())?.key ?? key.trim();
-  return PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey) ? { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE } : null;
+  if (PERSON_ONLY_ACCOUNT_SETTINGS.has(plainKey)) {
+    return { kind: "policy", message: LANE_SHARE_PERSON_ONLY_MESSAGE };
+  }
+  if (AUTOMATION_ACCOUNT_SETTING_PREFIXES.some((prefix) => plainKey.startsWith(prefix))) {
+    return { kind: "policy", message: AGENT_CLOUD_HOME_FORBIDDEN };
+  }
+  return null;
 }
 
 /**
@@ -1205,6 +1218,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     // to `agent_explicit` in the service, and scoped to the caller's own chat
     // by the RPC server's chat guard, so it cannot drop a person's hand.
     "clearAsk",
+    "leadUpdate",
+    "leadSilent",
     // `ade devices use|current`: the caller's own chat's device sources (self-scoped by the RPC server).
     "getDeviceSources",
     "setDeviceSource",
@@ -1463,6 +1478,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "storeApiCredential",
     "removeApiCredential",
     "verifyApiKeyConnection",
+    "loadProviderModels",
     "verifyProviderSignIn",
     "storeApiKey",
     "deleteApiKey",
@@ -1564,6 +1580,8 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setSessionStatusNote",
     "setSettleOverride",
     "setWorkGroup",
+    "setLead",
+    "generateLeadAvatar",
     "undoBoardMove",
     "snoozeSession",
     "snoozeSessions",
@@ -1681,6 +1699,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "setToken",
   ],
   linear_oauth: [
+    "cancelSession",
     "getSession",
     "startSession",
   ],

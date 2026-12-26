@@ -21,6 +21,8 @@
 
 import { gunzipSync } from "node:zlib";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
+import type { SessionLeadConfig } from "../../../../desktop/src/shared/lead";
+import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { CloudCapsuleManifest, CloudChatRow } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_CAPSULE_MAX_BYTES } from "../../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
@@ -51,12 +53,19 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     modelId: string;
     title: string | null;
+    /** The group its saved copy has; null: none. Undefined: the copy doesn't say, so the capsule's. */
+    workGroup?: SessionWorkGroup | null;
+    /** The Lead role its saved copy has; null or undefined: none that is known. */
+    lead?: SessionLeadConfig | null;
+    /** The chat it was started by, and whether it reports there. */
+    parentChatId?: string | null;
+    spawnKind?: string | null;
     envelopes: AgentChatEventEnvelope[];
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     olderPartLeftOut?: boolean;
   }) => Promise<{ sessionId: string; restoredWith: "capsule" | "replay" | "earlier" }>;
   /** Lets this computer's uploader go on from `seq` (`adoptRestoredCloudChat`). */
-  adopt: (sessionId: string, seq: number, laneId: string | null) => Promise<boolean>;
+  adopt: (sessionId: string, seq: number, laneId: string | null, copy?: { workGroup?: SessionWorkGroup | null; lead?: SessionLeadConfig | null }) => Promise<boolean>;
   /** Holds back the chat's uploads until `adopt` (`holdRestoringCloudChat`). */
   hold: (sessionId: string) => void;
   /** Ends the hold after a failed restore (`releaseRestoringCloudChat`). */
@@ -67,6 +76,7 @@ export type CloudChatRestoreDeps = {
     laneId: string;
     toolType: string;
     title: string | null;
+    workGroup?: SessionWorkGroup | null;
     capsule: AgentChatCrossMachineHandoffCapsule | null;
     prompt: string;
     clientMessageId: string;
@@ -255,8 +265,14 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
   if (!deps.restoreCli) return null;
   const keys = args.fromMachineKey === machineKey ? [machineKey] : [args.fromMachineKey, machineKey];
   for (const key of keys) {
+    let copyUnread = false;
+    const readCopy = () => api.savedSession(key, args.chatId);
     const [copy, foundCapsule] = await Promise.all([
-      api.savedSession(key, args.chatId).catch(() => null),
+      readCopy().catch(readCopy).catch((error: unknown) => {
+        copyUnread = true;
+        logger.warn("cloud.restore_copy_unreadable", { chatId: args.chatId, kind: "cli", error: errorText(error) });
+        return null;
+      }),
       readCapsule(api, key, args.chatId, logger, "cli"),
     ]);
     const capsule = foundCapsule?.capsule ?? null;
@@ -267,6 +283,8 @@ async function restoreCloudCli(deps: CloudChatRestoreDeps, args: CloudChatRestor
       laneId: args.laneId,
       toolType,
       title: copy?.session.title ?? capsule?.source.title ?? null,
+      // A copy that is there but could not be read may say the person took it out of the group its older capsule names.
+      workGroup: copyUnread ? null : copy?.session.workGroup,
       capsule,
       prompt: args.prompt,
       clientMessageId: args.clientMessageId,
@@ -393,6 +411,10 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
       laneId: args.laneId,
       modelId,
       title: saved.chat.title ?? null,
+      workGroup: saved.chat.workGroup,
+      lead: saved.chat.lead,
+      parentChatId: saved.chat.parentChatId,
+      spawnKind: saved.chat.spawnKind,
       envelopes,
       capsule,
       olderPartLeftOut: saved.olderPartLeftOut,
@@ -401,7 +423,8 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
     deps.release(args.chatId);
     throw error;
   }
-  if (!(await deps.adopt(restored.sessionId, lastSeq, args.laneId))) deps.release(args.chatId);
+  const { workGroup, lead } = saved.chat;
+  if (!(await deps.adopt(restored.sessionId, lastSeq, args.laneId, { workGroup, lead }))) deps.release(args.chatId);
   // Used now (or older than the chat): a capsule left under another key goes. This machine's own stays,
   // as its rest save replaces it. Best effort: a capsule left behind goes with its lane or its chat.
   if (capsuleKey && capsuleKey !== machineKey) {
@@ -417,6 +440,36 @@ async function restoreSaved(deps: CloudChatRestoreDeps, args: CloudChatRestoreAr
     olderPartLeftOut: saved.olderPartLeftOut,
   });
   return { sessionId: restored.sessionId, restoredWith: restored.restoredWith, promptSent: false, moved, olderPartLeftOut: saved.olderPartLeftOut };
+}
+
+/** `rows` in rounds, each chat after the chat it reports to: a child reports only to a parent that is here. */
+export function parentsFirst<T extends { chatId: string; parentChatId?: string | null }>(rows: readonly T[]): T[][] {
+  const rounds: T[][] = [];
+  let left = [...rows];
+  while (left.length) {
+    const waiting = new Set(left.map((row) => row.chatId));
+    const free = left.filter((row) => !row.parentChatId || !waiting.has(row.parentChatId));
+    // Chats that name each other as parent: no order helps them.
+    const round = free.length ? free : left;
+    rounds.push(round);
+    left = left.filter((row) => !round.includes(row));
+  }
+  return rounds;
+}
+
+/**
+ * The first `max` of `rows`, each after the chats it reports to: a child that
+ * came back in an earlier run than its parent would lose the link for good.
+ */
+export function firstWithParents<T extends { chatId: string; parentChatId?: string | null }>(rows: readonly T[], max: number): Set<T> {
+  const byId = new Map(rows.map((row) => [row.chatId, row]));
+  const kept = new Set<T>();
+  for (const row of rows) {
+    const line: T[] = [];
+    for (let at: T | undefined = row; at && !kept.has(at) && !line.includes(at); at = byId.get(at.parentChatId ?? "")) line.unshift(at);
+    for (const at of line) if (kept.size < max) kept.add(at);
+  }
+  return kept;
 }
 
 /** The most chats one lane brings back to a new computer, and the list pages read to find them. */
@@ -453,11 +506,10 @@ export async function restoreLaneChats(
   // Only a chat whose newest copy is on a computer that is gone: one on a live computer stays there.
   const lost = [...newest.values()]
     .filter((row) => row.machineKey.toLowerCase() !== machineKey.toLowerCase() && row.computer?.state === "deleted")
-    .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, LANE_CHATS_MAX);
+    .sort((a, b) => b.updatedAt - a.updatedAt);
   const { restoreCli: _cliRestore, ...chatOnly } = deps;
   let restored = 0;
-  await runWithConcurrency(lost, 3, async (row) => {
+  for (const round of parentsFirst([...firstWithParents(lost, LANE_CHATS_MAX)])) await runWithConcurrency(round, 3, async (row) => {
     if (restoredHere.has(row.chatId)) return;
     try {
       await restoreCloudChat(chatOnly, {

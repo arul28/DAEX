@@ -349,19 +349,26 @@ struct BotScreenPreviewScreen: View {
 
   static func chatFixture(_ id: String, live: CtoLiveModel, asks: Bool = false) -> BotScreenFixture {
     let bot = BotsPreviewData.bot(id)
+    // `-adePreviewScreen bot-screen -scoutTextWake`: a text wakes its resting computer.
+    let waking = ProcessInfo.processInfo.arguments.contains("-scoutTextWake")
     var view = workPreviewChatSessionView(
       transcript: asks ? BotsPreviewData.askTranscript : BotsPreviewData.transcript,
       isStreaming: false,
       ctoLive: live,
       artifacts: WorkProofPreviewData.artifacts,
-      artifactContent: WorkProofPreviewData.content
+      artifactContent: WorkProofPreviewData.content,
+      isLive: !waking
     )
     view.compactComposer = true
     view.liveRedirectOnlySends = true
+    if waking {
+      view.scoutTextedAt = .now.addingTimeInterval(-3)
+      view.cloudLaneState = .waking
+    }
     return BotScreenFixture(
       bot: bot,
       phase: .chat(botRegistrySummary(bot, sessionId: "fixture-scout")),
-      home: BotsPreviewData.cloudLive,
+      home: waking ? BotsPreviewData.cloudResting : BotsPreviewData.cloudLive,
       thread: AnyView(view),
       model: BotsPreviewData.model(bot.id)
     )

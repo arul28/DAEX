@@ -8,7 +8,9 @@ import type {
   OpenProjectBinding,
 } from "../../../shared/types";
 import { ArrowClockwise, ArrowSquareOut, Check, CheckCircle, Copy, WarningCircle, WebhooksLogo } from "@phosphor-icons/react";
+import { isMachineScopePin } from "../../../shared/machineScope";
 import { openExternalUrl } from "../../lib/openExternal";
+import { useProjectGitHubRepo } from "../issues/githubIssueStore";
 import { IntegrationCard } from "../settings/integrations/IntegrationChrome";
 import { useActiveSignInLock, useSignInPoll } from "../settings/providers/signInTransport";
 import { Banner } from "../ui/notice";
@@ -80,6 +82,9 @@ export function GitHubAppInstallPanel({
 }: GitHubAppInstallPanelProps) {
   const compact = variant === "onboarding";
   const pinKey = pin?.key ?? null;
+  const { repo: projectRepo } = useProjectGitHubRepo();
+  const projectRepoRef = useRef(projectRepo);
+  projectRepoRef.current = projectRepo;
   const [status, setStatus] = useState<GitHubAppInstallationStatus | null>(null);
   // Shared with the Settings connection ladder, so disconnecting here updates
   // the badge there instead of leaving it reporting a removed authorization.
@@ -130,6 +135,8 @@ export function GitHubAppInstallPanel({
       if (opts.userRequested) void refreshGithubAccountApp();
       for (let attempt = 0; attempt < attemptCount; attempt += 1) {
         latestStatus = await window.ade.github.getAppInstallationStatus({
+          // A computer without a copy of the project can't read its repository from a folder.
+          ...(isMachineScopePin(pin) && projectRepoRef.current ? projectRepoRef.current : {}),
           forceRefresh: forceRefresh || attempt > 0,
           ...(opts.userRequested && attempt === 0 ? { userRequested: true } : {}),
         }, pin);

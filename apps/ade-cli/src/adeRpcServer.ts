@@ -1,5 +1,10 @@
 // First: folds DAEX_* env vars into the ADE_* names the code reads (shared/envAliases.ts).
 import { runWithCaller } from "../../desktop/src/main/services/runtime/callerScope";
+import {
+  attachVerifiedRemoteTerminalWatcher,
+  readVerifiedRemoteTerminalWatcher,
+  stripVerifiedRemoteTerminalWatcher,
+} from "../../desktop/src/shared/terminalWatch";
 import "../../desktop/src/shared/envAliasesInit";
 import "../../desktop/src/main/services/git/inheritedGitEnvInit";
 import { runCuaAction } from "./services/cuaActions";
@@ -23,6 +28,7 @@ import {
   cloudDomainEnabled,
   isMachineLocalCloudSelfApprovedAction,
 } from "../../desktop/src/shared/adeCloud";
+import { withoutLeadConfig } from "../../desktop/src/shared/lead";
 import { canStampViaCli, isVerifiedAdeMcpWriteRunCaller, stampCloudApprovalArgs } from "./services/account/cloudApprovalStamp";
 import { runWithExternalApprovalSignal } from "../../desktop/src/main/services/adeCloud/cloudExternalApprovalBroker";
 import { withRespondToInputAttribution } from "./services/personalChats/chatIngressGuards";
@@ -159,12 +165,15 @@ import { HELD_SEND_LIMIT_MS } from "../../desktop/src/main/services/chat/chatSto
 import { whenStorageAnswers } from "../../desktop/src/main/services/state/unansweringRoots";
 import { isMovedAwayChatError } from "../../desktop/src/shared/crossMachineMoveLock";
 import { crossMachineMoveRelation, withoutCrossMachineCallerFields } from "../../desktop/src/shared/crossMachineHandoff";
+import { isOwnStatusAction, withOwnStatusCaller } from "../../desktop/src/main/services/adeActions/ownStatusReport";
 import { runGit } from "../../desktop/src/main/services/git/git";
 import { parseDiffNameOnly, resolvePathWithinRoot } from "../../desktop/src/main/services/shared/utils";
 import { isPathInside } from "../../desktop/src/main/services/shared/pathCompare";
 import { buildAdeCliInlineGuidance } from "../../desktop/src/shared/adeCliGuidance";
 import { cloudMacCliGuidance, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
 import { AUTOMATION_START_ACTIONS, ctoIdentityPatchPersonOnlyFields, thisDesktopOnlyRefusal } from "../../desktop/src/shared/adeActionAccess";
+import { AGENT_CLOUD_HOME_FORBIDDEN, isAdeCloudHome } from "../../desktop/src/shared/automationHome";
+import { stableJson } from "../../desktop/src/main/services/automations/automationRuleAccountStore";
 import { isSceneParseFailure, parseSceneFence } from "../../desktop/src/shared/chatScene";
 import {
   SCENE_PREVIEW_MAX_SOURCE_BYTES,
@@ -549,7 +558,9 @@ function isUserClientSession(session: SessionState): boolean {
  * The web and phone clients reach these verbs through `apple.invoke` instead.
  */
 function mayUseUserOnlyActions(session: SessionState): boolean {
-  return isUserClientSession(session) && isDesktopClientName(session.clientName);
+  return isUserClientSession(session)
+    && !session.identity.remoteMcpConnectionId
+    && isDesktopClientName(session.clientName);
 }
 
 /**
@@ -580,15 +591,20 @@ const EVENT_WAIT_ACTIONS = new Map([
 const TOOL_SPECS: ToolSpec[] = [
   {
     name: "waitForEvent",
-    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
+    description: "Wake this chat once via the connected relay. For both PRs to merge, use github.pr_merged with numbers [12,13] and targetBranch main. For a GitHub Actions workflow run, use github.workflow_run_completed with runId or workflow/branch/sha. Returns immediately. End the turn, do not poll. webhook returns a private single-use URL.",
     inputSchema: {
       type: "object", required: ["event"], additionalProperties: false,
       properties: {
         event: { type: "string", enum: CHAT_WAIT_EVENTS },
         numbers: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 10 },
         match: { type: "string", enum: ["all", "any"], default: "all" },
-        targetBranch: { type: "string" }, issue: { type: "string" }, state: { type: "string" },
-        title: { type: "string" }, prompt: { type: "string" },
+        targetBranch: { type: "string", minLength: 1, maxLength: 255 },
+        runId: { type: "string", pattern: "^[1-9]\\d{0,15}$", description: "Decimal workflow run ID (positive safe integer <= 9007199254740991)." },
+        workflow: { type: "string", minLength: 1, maxLength: 255 },
+        branch: { type: "string", minLength: 1, maxLength: 255 },
+        sha: { type: "string", pattern: "^[0-9a-fA-F]{7,40}$" },
+        issue: { type: "string", minLength: 1, maxLength: 128 }, state: { type: "string", minLength: 1, maxLength: 128 },
+        title: { type: "string", minLength: 1, maxLength: 160 }, prompt: { type: "string", minLength: 1, maxLength: 4000 },
         timeoutSeconds: { type: "integer", minimum: 1, maximum: 604800 },
       },
     },
@@ -2387,6 +2403,55 @@ function savedRuleKeptBy(
   }
 }
 
+function sanitizeAgentProjectConfigSaveCandidate(
+  candidate: unknown,
+  current: ReturnType<NonNullable<AdeRuntime["projectConfigService"]>["get"]> | undefined,
+): unknown {
+  if (!isRecord(candidate) || !isRecord(candidate.local) || !Array.isArray(candidate.local.automations)) {
+    return candidate;
+  }
+  const localById = new Map<string, Record<string, unknown>>();
+  for (const entry of current?.local?.automations ?? []) {
+    if (isRecord(entry) && typeof entry.id === "string" && entry.id.trim()) {
+      localById.set(entry.id.trim(), entry);
+    }
+  }
+  const effectiveById = new Map<string, Record<string, unknown>>();
+  for (const entry of current?.effective?.automations ?? []) {
+    if (isRecord(entry) && typeof entry.id === "string" && entry.id.trim()) {
+      effectiveById.set(entry.id.trim(), entry);
+    }
+  }
+  let changed = false;
+  const nextAutomations = candidate.local.automations.map((entry) => {
+    if (!isRecord(entry)) return entry;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const existingLocal = id ? localById.get(id) : undefined;
+    const existingEffective = id ? effectiveById.get(id) : undefined;
+    if (existingLocal && stableJson(existingLocal) === stableJson(entry)) {
+      return entry;
+    }
+    if (
+      isAdeCloudHome(entry.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+      || isAdeCloudHome(existingLocal?.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+      || isAdeCloudHome(existingEffective?.home as string | { deviceId?: string | null; kind?: string | null } | null | undefined)
+    ) {
+      throw new JsonRpcError(JsonRpcErrorCode.policyDenied, AGENT_CLOUD_HOME_FORBIDDEN);
+    }
+    changed = true;
+    const { savedBy: _ignoredSavedBy, ...cleanRule } = entry;
+    return { ...cleanRule, savedBy: "agent" };
+  });
+  if (!changed) return candidate;
+  return {
+    ...candidate,
+    local: {
+      ...candidate.local,
+      automations: nextAutomations,
+    },
+  };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -3740,10 +3805,11 @@ function workCopyOwner(session: SessionState): string {
   return owner;
 }
 
-function workCopyPreparingError(machineName: string | null): JsonRpcError {
+/** `machineName`: this computer, where the copy is made; never the one the chat runs on. */
+function workCopyPreparingError(machineName: string): JsonRpcError {
   return new JsonRpcError(
     JsonRpcErrorCode.invalidRequest,
-    `The copy of this chat's code on ${machineName?.trim() || "this machine"} is still being made (the first command `
+    `The copy of this chat's code on ${machineName} is still being made (the first command `
     + "fetches the commit and checks it out, which can take a few minutes). It goes on there; run the command again in a minute.",
     { code: "work_copy_preparing", retryable: true },
   );
@@ -3784,7 +3850,10 @@ async function prepareCallerWorkCopy(
     if (error instanceof RemoteWorkError) throw new JsonRpcError(JsonRpcErrorCode.invalidParams, error.message, { code: error.code });
     throw error;
   }
-  if ("preparing" in answer) throw workCopyPreparingError(machineName);
+  if ("preparing" in answer) {
+    const { thisMachineDisplayName } = await import("./services/sync/deviceRegistryService");
+    throw workCopyPreparingError((await thisMachineDisplayName().catch(() => null))?.trim() || "that computer");
+  }
   return { owner, laneId, prepared: answer.prepared };
 }
 
@@ -4485,7 +4554,7 @@ function scopeAccessDenied(
   });
 }
 
-function ptyAccessDenied(method: string, session?: SessionState): never {
+function ptyAccessDenied(method: string, session?: SessionState, notRunningPtyId?: string | null): never {
   const callerChatSessionId = session?.identity.chatSessionId ?? null;
   // A chat on another machine has no lane here (lanes record no creator, so
   // one it made with `ade lanes create --machine` is not its own either). Its
@@ -4493,7 +4562,9 @@ function ptyAccessDenied(method: string, session?: SessionState): never {
   const foreignCaller = parseForeignCallerSessionId(callerChatSessionId);
   scopeAccessDenied("PTY access is limited to the caller's own terminal session and lane", method, {
     callerChatSessionId,
-    nextStep: foreignCaller
+    nextStep: notRunningPtyId
+      ? `No running terminal in this project has the id ${notRunningPtyId}. It may have ended already, or run in another project (--project <name>).`
+      : foreignCaller
       ? "A caller on another machine owns no lane here, including a lane it created. "
         + "Run `daex shell start --machine <this machine>` without --lane to use your code there, "
         + "or start a chat in that lane with `daex chat create --machine <this machine> --lane <lane> --provider <p> --model <id>` and open the terminal from it."
@@ -4521,9 +4592,12 @@ function externalSessionsAccessDenied(method: string): never {
   throw new JsonRpcError(JsonRpcErrorCode.methodNotFound, `Unsupported external sessions method: ${method}`);
 }
 
-function listPtySessionsForAuthorization(runtime: AdeRuntime): TerminalSessionSummary[] {
+function listPtySessionsForAuthorization(
+  runtime: AdeRuntime,
+  args: { openOnly?: boolean; limit?: number | null } = {},
+): TerminalSessionSummary[] {
   try {
-    const rows = runtime.ptyService.list({});
+    const rows = runtime.ptyService.list(args);
     return Array.isArray(rows) ? rows.filter(isTerminalSessionSummaryLike) : [];
   } catch {
     return [];
@@ -4540,9 +4614,11 @@ function getPtySessionForAuthorization(runtime: AdeRuntime, sessionId: string | 
   }
 }
 
+/** Every open session is looked at, not a page of the newest: a long shell can be older than that page. */
 function findPtySessionByPtyId(runtime: AdeRuntime, ptyId: string | null): TerminalSessionSummary | null {
   if (!ptyId) return null;
-  return listPtySessionsForAuthorization(runtime).find((session) => session.ptyId === ptyId) ?? null;
+  return listPtySessionsForAuthorization(runtime, { openOnly: true, limit: null })
+    .find((session) => session.ptyId === ptyId) ?? null;
 }
 
 function authorizedPtyLaneIds(runtime: AdeRuntime, session: SessionState): Set<string> {
@@ -4613,12 +4689,13 @@ function ensurePtyTargetAuthorized(
   // Every id the caller names must be one it may use: services resolve the
   // two in different orders, so authorizing only the first would let an
   // allowed pty id carry someone else's terminal id.
+  const running = findPtySessionByPtyId(runtime, ptyId);
   const targets = [
-    ...(ptyId ? [findPtySessionByPtyId(runtime, ptyId)] : []),
+    ...(ptyId ? [running] : []),
     ...(sessionId ? [getPtySessionForAuthorization(runtime, sessionId)] : []),
   ];
   if (targets.length === 0 || targets.some((target) => !target || !isPtySessionAuthorized(runtime, session, target))) {
-    ptyAccessDenied(method, session);
+    ptyAccessDenied(method, session, running ? null : ptyId);
   }
 }
 
@@ -4812,9 +4889,33 @@ function scopeTerminalWatchArgs(
   method: string,
   terminalArgs: Record<string, unknown>,
 ): Record<string, unknown> {
-  // Watching is reading: any terminal may be the target. The watch itself
-  // belongs to the caller's chat (scopeTerminalChatArgs pins that).
-  const scopedArgs = scopeTerminalChatArgs(runtime, session, method, terminalArgs);
+  const verifiedRemote = readVerifiedRemoteTerminalWatcher(terminalArgs);
+  const cleanArgs = stripVerifiedRemoteTerminalWatcher(terminalArgs);
+  // Watching is reading: any terminal may be the target for local callers.
+  // The watch itself belongs to the caller's chat (scopeTerminalChatArgs pins that).
+  const scopedArgs = scopeTerminalChatArgs(runtime, session, method, cleanArgs);
+  const callerChatSessionId = asOptionalTrimmedString(session.identity.chatSessionId);
+  if (callerChatSessionId && parseForeignCallerSessionId(callerChatSessionId)) {
+    if (!verifiedRemote || verifiedRemote.foreignId !== callerChatSessionId) {
+      ptyAccessDenied(method, session);
+    }
+    if (asOptionalTrimmedString(scopedArgs.command)) {
+      throw new JsonRpcError(
+        JsonRpcErrorCode.invalidParams,
+        "Remote terminal watches do not accept --command. Start the shell there first with `daex shell start --machine <name> -- <command>`, then watch its terminal id.",
+      );
+    }
+    const terminalId = asOptionalTrimmedString(scopedArgs.terminalId);
+    const ptyId = asOptionalTrimmedString(scopedArgs.ptyId);
+    if (!terminalId && !ptyId) {
+      throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Remote terminal watches require an explicit terminal id.");
+    }
+    ensurePtyTargetAuthorized(runtime, session, method, {
+      ...(terminalId ? { sessionId: terminalId } : {}),
+      ...(ptyId ? { ptyId } : {}),
+    });
+    return attachVerifiedRemoteTerminalWatcher({ ...scopedArgs, armedBy: "agent" }, verifiedRemote);
+  }
   // An agent's own watch is armed by the agent, whatever it claims.
   return { ...scopedArgs, armedBy: "agent" };
 }
@@ -5094,6 +5195,8 @@ const CHAT_ACTION_SCOPE = new Map<string, "mesh" | "self">([
   ["setFallbackChain", "mesh"],
   ["requestSessionAttention", "self"],
   ["clearAsk", "self"],
+  ["leadUpdate", "self"],
+  ["leadSilent", "self"],
   // `ade devices use|current`: a chat picks and reads its own device sources.
   ["getDeviceSources", "self"],
   ["setDeviceSource", "self"],
@@ -5155,6 +5258,25 @@ const RUNTIME_ACTOR_CHAT_ACTIONS = new Set([
   // an agent's chain is held to the ceiling its own model change would be.
   "setFallbackChain",
 ]);
+
+/** Chat create/launch actions whose `lead` config is reserved for the person's own clients, mapped to their arg strippers. */
+const LEAD_CREATE_STRIPPERS: Readonly<Record<string, (args: Record<string, unknown>) => Record<string, unknown>>> = {
+  createSession: withoutLeadConfig,
+  launchHeadless: withoutLeadConfig,
+  createSessionAndSend: (args) => (isRecord(args.create) ? { ...args, create: withoutLeadConfig(args.create) } : args),
+  startLaunch: (args) => {
+    const chat = isRecord(args.chat) ? args.chat : null;
+    const create = chat && isRecord(chat.create) ? chat.create : null;
+    return chat && create ? { ...args, chat: { ...chat, create: withoutLeadConfig(create) } } : args;
+  },
+};
+
+const LEAD_CREATE_CHAT_ACTIONS: ReadonlySet<string> = new Set(Object.keys(LEAD_CREATE_STRIPPERS));
+
+/** Strips any `lead` field from a Lead-creating chat action's arguments. */
+function stripChatCreateLead(action: string, args: Record<string, unknown>): Record<string, unknown> {
+  return LEAD_CREATE_CHAT_ACTIONS.has(action) ? LEAD_CREATE_STRIPPERS[action]!(args) : args;
+}
 
 /**
  * `args` with the runtime's `actor` in place of anything the caller sent:
@@ -7022,7 +7144,7 @@ async function callerRuntimeActor(
   session: SessionState,
   isUserClient: boolean,
 ): Promise<AgentChatRuntimeActor | null> {
-  if (isUserClient) return null;
+  if (isUserClient && !session.identity.remoteMcpConnectionId) return null;
   if (await callerIsTrustedCto(runtime, session)) return { kind: "cto" };
   return { kind: "agent", chatSessionId: asOptionalTrimmedString(session.identity.chatSessionId) ?? null };
 }
@@ -8525,14 +8647,17 @@ async function runTool(args: {
         boundChatSessionId,
       });
     }
-    if (domain === "automations" && (action === "saveRule" || action === "setRunOn")) {
+    const isAutomationDraftSave =
+      (domain === "automations" && action === "saveRule")
+      || (domain === "automation_planner" && action === "saveDraft");
+    if (isAutomationDraftSave || (domain === "automations" && action === "setRunOn")) {
       // Authorship is stamped from the authenticated caller, never taken from
       // arguments: an agent-saved rule never inherits unattended cloud/device trust.
       if (argsList || hasScalarArg) {
-        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `automations.${action} requires object arguments.`);
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, `${domain}.${action} requires object arguments.`);
       }
       const { savedBy: _ignoredSavedBy, ...cleanArgs } = scopedObjectArgs;
-      if (action === "saveRule" && isRecord(cleanArgs.draft)) {
+      if (isAutomationDraftSave && isRecord(cleanArgs.draft)) {
         const { savedBy: _ignoredDraftSavedBy, ...cleanDraft } = cleanArgs.draft;
         cleanArgs.draft = cleanDraft;
       }
@@ -8674,6 +8799,9 @@ async function runTool(args: {
       } else {
         authorizePtyAdeActionInvocation(runtime, session, action, scopedObjectArgs);
       }
+    } else if (callerIsCto && domain === "terminal" && action === "watch") {
+      // Even local CTO/person callers may never smuggle a remoteWatcher slot.
+      scopedObjectArgs = stripVerifiedRemoteTerminalWatcher(scopedObjectArgs);
     } else if (!callerIsCto && domain === "terminal") {
       // Base the scope on `scopedObjectArgs`, not `rawObjectArgs`: the
       // `terminal.write` `fromUser` strip above already removed a claim a
@@ -9170,7 +9298,9 @@ async function runTool(args: {
       // shell may be an agent's, as for `sentByUser`: its answer is delivered
       // but not attributed to the person.
       const unattributedAnswer = action === "respondToInput" && !mayUseUserOnlyActions(session);
-      if ((!isUserClient || unattributedAnswer) && (argsList || hasScalarArg)) {
+      const nonDesktopLeadCreate = LEAD_CREATE_CHAT_ACTIONS.has(action) && !mayUseUserOnlyActions(session);
+      const hasRemoteMcp = Boolean(session.identity.remoteMcpConnectionId);
+      if ((!isUserClient || hasRemoteMcp || unattributedAnswer || nonDesktopLeadCreate) && (argsList || hasScalarArg)) {
         throw new JsonRpcError(
           JsonRpcErrorCode.invalidParams,
           `run_ade_action:chat.${action} takes one object argument.`,
@@ -9178,6 +9308,9 @@ async function runTool(args: {
       }
       const actor = await callerRuntimeActor(runtime, session, isUserClient);
       scopedObjectArgs = stampChatRuntimeActor(action, scopedObjectArgs, actor);
+      if (nonDesktopLeadCreate) {
+        scopedObjectArgs = stripChatCreateLead(action, scopedObjectArgs);
+      }
       if (action === "respondToInput") {
         scopedObjectArgs = withRespondToInputAttribution(scopedObjectArgs, !unattributedAnswer);
       }
@@ -9228,6 +9361,13 @@ async function runTool(args: {
       if (hasOutPath && !hasCaption && scopedObjectArgs.proof !== true && scopedObjectArgs.proof !== false) {
         scopedObjectArgs = { ...scopedObjectArgs, proof: false };
       }
+    }
+    if (isOwnStatusAction(domain, action)) {
+      // Whose report this is comes from the connection, never the arguments;
+      // the registry refuses one about another chat, and any from a side chat.
+      const boundSessionId = stampedChatSessionIdOf(session, callerCtx) ?? asOptionalTrimmedString(trustedChatSessionId);
+      if (boundSessionId) requireObjectArgsForScopedAdeAction(domain, action, argsList, hasScalarArg, scopedObjectArgs);
+      scopedObjectArgs = withOwnStatusCaller(scopedObjectArgs, boundSessionId);
     }
     // Who makes a lane is the runtime's to say (`callerLaneCreator`); a value
     // the caller sent is replaced across every argument envelope (object args,
@@ -9322,6 +9462,18 @@ async function runTool(args: {
     }
     // Last, on the very object dispatched (positional args were refused above).
     if (personMarkedDraftAction) scopedObjectArgs = withDraftPersonMark(session, scopedObjectArgs);
+    if (domain === "project_config" && action === "save" && !mayUseUserOnlyActions(session)) {
+      const currentConfig = runtime.projectConfigService?.get();
+      if (dispatchArgsList) {
+        if (dispatchArgsList.length > 0) {
+          dispatchArgsList = [sanitizeAgentProjectConfigSaveCandidate(dispatchArgsList[0], currentConfig), ...dispatchArgsList.slice(1)];
+        }
+      } else if (hasScalarArg) {
+        dispatchScalarArg = sanitizeAgentProjectConfigSaveCandidate(dispatchScalarArg, currentConfig);
+      } else {
+        scopedObjectArgs = sanitizeAgentProjectConfigSaveCandidate(scopedObjectArgs, currentConfig) as Record<string, unknown>;
+      }
+    }
     // Take over / hand back: a tool in the person's hands is refused to every
     // agent here, whichever provider runs it, because every agent command on a
     // tool passes this line. Not the person's own desktop, which drives the tool
@@ -9345,6 +9497,10 @@ async function runTool(args: {
     // The person's own switch in the app is their pick for this chat too.
     if (domain === "chat" && action === "setDeviceSource" && mayUseUserOnlyActions(session) && !dispatchArgsList && !hasScalarArg) {
       runtime.agentChatService?.notePersonDeviceChoice(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
+    } else if (domain === "chat" && action === "setDeviceSource" && !dispatchArgsList && !hasScalarArg) {
+      // An agent's choice never wins over the person's pick, so it hears that
+      // here, not from the next command it runs.
+      await runtime.agentChatService?.refuseDeviceChoiceAgainstPick(scopedObjectArgs as unknown as ChatSetDeviceSourceArgs);
     }
     // The person picked another computer for this kind of work: it doesn't run
     // here. A call from another computer's chat was checked by its own brain.

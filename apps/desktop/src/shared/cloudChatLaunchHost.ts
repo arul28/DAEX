@@ -12,13 +12,12 @@ import type {
 } from "./types";
 import type { CloudInstance, CloudLaunchAttachment, CloudLaunchMessage, CloudLaunchRecord, CloudLaunchSummary, CloudServerLaunchRequest } from "../../../account-directory/src/cloud/contract";
 import {
-  CLOUD_AUTO_SIZE,
   CLOUD_COMPUTER_DELETE_OWED_CODE,
   CLOUD_LAUNCH_DELETE_OWED,
-  cloudAutoSizeSentence,
 } from "../../../account-directory/src/cloud/contract";
 import { CLOUD_LAUNCH_IN_PROGRESS } from "./accountCloudLaunches";
 import { normalizeCloudMachineName, type CloudCatalog } from "./adeCloud";
+import { cloudKnownSize, cloudSizeOfFields } from "./cloudTiers";
 import { isAdeCloudBinding } from "./adeCloud/binding";
 import { BRAND } from "./brand";
 import { chatLaunchAlreadyStartedMessage, createChatLaunchSnapshot, isChatLaunchTerminal, toQueuedMessage } from "./chatLaunch";
@@ -50,12 +49,14 @@ import {
   SERVER_LAUNCH_SLOW_POLL_MS,
   setChatLaunchStage,
   showCloudLaunchRecord,
+  setupSizePastCard,
+  setupSizeReadDue,
   takeCloudLaunchSize,
   withKeptComputerSentence,
   type CloudChatLaunchSnapshot,
+  type SetupSizeRead,
 } from "./cloudLaunchCard";
 import { CLOUD_LAUNCH_TOO_BIG_MESSAGE, cloudLaneLaunchStartRefusal, type CloudLaneLaunchAttachmentSource } from "./cloudLaneLaunch";
-import { cloudTier } from "./cloudTiers";
 import { normalizeGitRemoteIdentity } from "./crossMachineHandoff";
 import { AdeExpectedError } from "./expectedError";
 import { foundLaunchSnapshot } from "./cloudChatLaunchFound";
@@ -183,7 +184,7 @@ type HeldLaunch = {
   brainSequence: number;
   brainQueued: ChatLaunchQueuedMessage[];
   brainReadAt: number;
-  sizeReadAt: number;
+  sizeRead: SetupSizeRead | null;
   goneSince: number | null;
   /** This app began this attempt, so its times are this app's. Else they are the server's. */
   ownClock: boolean;
@@ -351,7 +352,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       brainSequence: -1,
       brainQueued: [],
       brainReadAt: 0,
-      sizeReadAt: 0,
+      sizeRead: null,
       goneSince: null,
       ownClock: from.launch !== null,
       serverMessages: [],
@@ -569,7 +570,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
   /* ---- The server's record ---- */
 
   const computerWords = (record: HeldLaunch): string | null =>
-    cloudLaunchComputerWords(record.snapshot.cloud, cloudTier(deps.catalog(), record.snapshot.cloud.sizeId));
+    cloudLaunchComputerWords(record.snapshot.cloud, cloudKnownSize(deps.catalog(), cloudSizeOfFields(record.snapshot.cloud)));
 
   /** The computer's row says its size as it is now. */
   const showSize = (record: HeldLaunch): void => {
@@ -793,16 +794,14 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     record.computerName = normalizeCloudMachineName(brain.laneName || record.computerName);
     const state = record.snapshot.cloud;
     if (state.sizeNote) showSize(record);
-    // Setup moved the computer up: its new size comes from the server, asked at most once a minute.
-    const movedUp = brain.stages.find((stage) => stage.id === "environment")?.detail === cloudAutoSizeSentence("setup_memory");
-    if (movedUp && state.sizeId !== CLOUD_AUTO_SIZE.to && Date.now() - record.sizeReadAt > 60_000) {
-      record.sizeReadAt = Date.now();
-      void readSize(record);
-    }
     if (brain.phase === "completed") deps.onComputersChanged?.();
   };
 
-  const readSize = async (record: HeldLaunch): Promise<void> => {
+  /** Setup moved the computer up: its new size comes from the server, with every read of its brain until it does. */
+  const readMovedSize = async (record: HeldLaunch, brain: ChatLaunchSnapshot): Promise<void> => {
+    const to = setupSizePastCard(record.snapshot.cloud, brain);
+    if (to == null || !setupSizeReadDue(to, record.sizeRead, Date.now())) return;
+    record.sizeRead = { to, at: Date.now() };
     try {
       const server = await cloud().launchStatus(record.snapshot.launchId);
       if (held.get(record.snapshot.launchId) !== record || !takeCloudLaunchSize(record.snapshot, server)) return;
@@ -832,6 +831,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       adopt(record, brain);
       publish(record);
     }
+    void readMovedSize(record, brain);
     void deliver(record);
     return moved;
   };

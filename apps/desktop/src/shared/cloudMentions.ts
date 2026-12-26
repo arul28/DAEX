@@ -17,6 +17,7 @@
 // parsing work uniformly without false-matching plain `@cloud` words in prose.
 
 import { BRAND } from "./brand";
+import { canBorrowCloudRunnerOs } from "./cloudMac";
 import { CLOUD_TIER_IDS, isCloudTierId, type CloudTierId } from "./cloudTiers";
 
 export const CLOUD_MENTION_OSES = ["linux", "mac"] as const;
@@ -162,10 +163,13 @@ export const CLOUD_MENTION_MAX_PER_MESSAGE = 4;
 /**
  * Detail for one `<ade-mention kind="cloud">` block expanded at send time.
  * Gives the agent the exact flags for borrowing a DAEX Cloud runner from this
- * local chat (default when asked to run a tool/app/build on DAEX Cloud) and
- * for starting a separate cloud lane if the user asked for one.
+ * chat (or running directly here when this chat already runs on a DAEX Cloud
+ * computer of the same OS) and for starting a separate cloud lane if asked.
  */
-export function buildCloudMentionDetail(mention: CloudMention): {
+export function buildCloudMentionDetail(
+  mention: CloudMention,
+  options?: { hostCloudOs?: CloudMentionOs | null },
+): {
   kind: "cloud";
   id: string;
   title: string;
@@ -173,6 +177,7 @@ export function buildCloudMentionDetail(mention: CloudMention): {
   hint: string;
 } {
   const normalized = normalizeCloudMention(mention);
+  const hostCloudOs = options?.hostCloudOs ?? null;
   const osFlag = `--os ${normalized.os}`;
   const explicitSize: CloudTierId | null = normalized.os === "linux" && normalized.size && normalized.size !== "auto"
     ? normalized.size
@@ -200,6 +205,36 @@ export function buildCloudMentionDetail(mention: CloudMention): {
       ? `Ignored from the chip: size "${normalized.ignoredSize}" (${BRAND.CLOUD_NAME} Mac has one fixed spec).`
       : `Ignored from the chip: size "${normalized.ignoredSize}" (valid sizes: auto, ${CLOUD_TIER_IDS.join(", ")}); using Auto.`
     : null;
+  const sameCloudOs = hostCloudOs !== null && !canBorrowCloudRunnerOs(normalized.os, hostCloudOs);
+  const headerLine = `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${normalized.os === "linux" ? `, size: ${cloudMentionSizeLabel(normalized.size)}` : ""}).`;
+  const separateLaneLine = `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${runnerFlags} --provider <p> --model <id> --prompt "<task>"\`.`;
+
+  const hintLines = sameCloudOs
+    ? [
+        headerLine,
+        `This chat already runs on a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(hostCloudOs)} computer, so do not borrow a second ${cloudMentionOsLabel(hostCloudOs)} runner or pass \`--machine cloud ${osFlag}\`.`,
+        `- Run tools, apps, screens, or builds directly here without \`--machine cloud\` (use normal ${toolVerbs} or shell commands on this computer).`,
+        explicitSize
+          ? `- If this task needs size \`${explicitSize}\`, ask the person to resize this computer: \`${BRAND.CLI} cloud resize --request --size ${explicitSize} --reason "<why>"\`.`
+          : null,
+        separateLaneLine,
+        ignoredNote,
+      ]
+    : [
+        headerLine,
+        sizeGuidance,
+        hostCloudOs !== null
+          ? `- This chat runs on a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(hostCloudOs)} computer and can borrow a ${BRAND.CLOUD_NAME} ${cloudMentionOsLabel(normalized.os)} runner as a second computer, at full price:`
+          : `- To run tools, apps, screens, or builds on ${BRAND.CLOUD_NAME} while keeping this chat local (the default when the user asks you to run/test something on ${BRAND.CLOUD_NAME}):`,
+        `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
+        `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
+        hostCloudOs !== null
+          ? `  • ${BRAND.CLOUD_NAME} boots a private ${cloudMentionOsLabel(normalized.os)} runner for this chat, streams its screen/app into your Work tools pane, and shows both computers in the chat header.`
+          : `  • Your chat stays local; ${BRAND.CLOUD_NAME} boots a private runner for this chat, streams its screen/app into your Work tools pane, and shows its status card in the chat header.`,
+        separateLaneLine,
+        `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
+        ignoredNote,
+      ];
 
   return {
     kind: "cloud",
@@ -209,16 +244,6 @@ export function buildCloudMentionDetail(mention: CloudMention): {
       ["os", normalized.os],
       ["size", normalized.os === "mac" ? "" : (normalized.size ?? "auto")],
     ].filter((pair): pair is [string, string] => pair[1].length > 0),
-    hint: [
-      `The user explicitly tagged ${BRAND.CLOUD_NAME} (${cloudMentionOsLabel(normalized.os)}${normalized.os === "linux" ? `, size: ${cloudMentionSizeLabel(normalized.size)}` : ""}).`,
-      sizeGuidance,
-      `- To run tools, apps, screens, or builds on ${BRAND.CLOUD_NAME} while keeping this chat local (the default when the user asks you to run/test something on ${BRAND.CLOUD_NAME}):`,
-      `  • Pin a device for this chat: ${pinExamples}, then run normal ${toolVerbs} commands.`,
-      `  • Or target one command directly: \`${BRAND.CLI} app-control launch --machine cloud ${runnerFlags} -- <command>\` or \`${BRAND.CLI} shell start --machine cloud ${runnerFlags} --wait -- <command>\`.`,
-      `  • Your chat stays local; ${BRAND.CLOUD_NAME} boots a private runner for this chat, streams its screen/app into your Work tools pane, and shows its status card in the chat header.`,
-      `- Only if the user explicitly asks to start a whole separate lane/agent on ${BRAND.CLOUD_NAME}: \`${BRAND.CLI} chat create --machine cloud ${runnerFlags} --provider <p> --model <id> --prompt "<task>"\`.`,
-      `- When finished with a borrowed runner (or if the user asks to stop it): \`${BRAND.CLI} cloud runner stop\` (sleeps it) or \`${BRAND.CLI} cloud runner delete\`.`,
-      ignoredNote,
-    ].filter(Boolean).join("\n"),
+    hint: hintLines.filter(Boolean).join("\n"),
   };
 }

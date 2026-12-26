@@ -78,7 +78,7 @@ import {
   OWNER,
   provide,
   PROVIDER,
-  providerCalls,
+  landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
   SECOND,
@@ -107,34 +107,8 @@ const originalFetch = globalThis.fetch;
 
 const openFreeGate = () => harness.insert("cloud_settings", { key: "free_github_gate", value: "open", updated_at: clock });
 
-/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
-function landBefore(match: RegExp, run: () => Promise<unknown>): void {
-  const db = harness.env.DB;
-  let armed = true;
-  const hold = async () => {
-    if (!armed) return;
-    armed = false;
-    await run();
-  };
-  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
-    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
-    return {
-      ...statement,
-      sql,
-      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
-      run: async () => { await hit(); return statement.run(); },
-      first: async (...args: []) => { await hit(); return statement.first(...args); },
-      all: async () => { await hit(); return statement.all(); },
-    } as unknown as D1PreparedStatement;
-  };
-  harness.env.DB = {
-    prepare: (sql: string) => wrap(db.prepare(sql), sql),
-    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
-      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
-      return db.batch(statements);
-    },
-  } as unknown as D1Database;
-}
+/** `landBeforeIn` on this test's harness. */
+const landBefore = (match: RegExp, run: () => Promise<unknown>): void => landBeforeIn(harness, match, run);
 
 /**
  * One repository renamed on GitHub (acme/widgets → acme/gadgets, id 42) on the account's project list, beside a
@@ -257,7 +231,7 @@ describe("ADE Cloud account", () => {
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/idle`)).status).toBe(200);
     }, 1000],
     ["two deletes at once", async () => {
-      harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200); } });
+      harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(409); } });
       expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200);
       expect(computer(harness).status).toBe("deleted");
     }, 1000],
@@ -1139,9 +1113,11 @@ describe("ADE Cloud account", () => {
       // Never cancelled: another account's on the same customer; one that names nobody goes to the owner by email.
       harness.net.subscriptions.set("sub_other_account", { ...activeSubscription, metadata: { ade_user_id: OTHER } });
       harness.net.subscriptions.set("sub_unnamed", { ...activeSubscription, metadata: {}, items: { data: [{ price: { id: "price_other" } }] } });
-      const response = await deleteAccountOverClerk();
-
-      expect(response.status).toBe(200);
+      // What stays for the owner names accounts in its text: its own alert and events, and another account's.
+      const alert = () => harness.insert("cloud_owner_alerts", { alert_key: `rate_limited:creates:${OWNER}:1`, kind: "rate_limited", user_id: OWNER, created_at: NOW });
+      for (const user of [OWNER, OTHER]) harness.insert("cloud_abuse_events", { user_id: user, kind: "card_reused", detail_json: JSON.stringify({ holder: OWNER }), created_at: NOW });
+      alert();
+      expect((await deleteAccountOverClerk()).status).toBe(200);
       expect(providerCalls(harness, /DELETE .*\/subscriptions\//).map((call) => call.url.split("/").pop()).sort()).toEqual(["sub_1", "sub_old_price", "sub_unseen"]);
       const unnamed = harness.net.calls.filter((call) => call.url.includes("resend") && call.body?.subject === "DAEX Cloud deleted account's customer holds an unknown subscription");
       expect(unnamed.map((call) => String(call.body?.text).includes("sub_unnamed"))).toEqual([true]);
@@ -1154,9 +1130,10 @@ describe("ADE Cloud account", () => {
       // still running must find it). The usage and cost stay, under the hash, unnamed.
       const tables = harness.rows("select name from sqlite_master where type = 'table' and name not like 'sqlite_%'") as Array<{ name: string }>;
       // The list of deletions to run again keeps the ID too, for a day (`accountErasure.ts`).
-      expect(tables.filter(({ name }) => harness.rows(`select * from "${name}"`).some((row) => Object.values(row).includes(OWNER))).map(({ name }) => name).sort())
+      expect(tables.filter(({ name }) => harness.rows(`select * from "${name}"`).some((row) => JSON.stringify(row).includes(OWNER))).map(({ name }) => name).sort())
         .toEqual(["account_erasures", "cloud_accounts"]);
       const hashed = expect.stringMatching(/^deleted:[0-9a-f]{64}$/);
+      expect(harness.rows("select user_id from cloud_abuse_events where kind = 'card_reused' order by id")).toEqual([{ user_id: hashed }, { user_id: OTHER }]);
       expect(harness.rows("select user_id, name, machine_key from cloud_computers")).toEqual([{ user_id: hashed, name: null, machine_key: null }]);
       expect(harness.rows("select user_id, metered_ms from cloud_computer_days")).toEqual([{ user_id: hashed, metered_ms: HOUR }]);
       expect(harness.rows("select user_id, peak_gb from cloud_disk_days")).toEqual([{ user_id: hashed, peak_gb: 20 }]);
@@ -1164,6 +1141,10 @@ describe("ADE Cloud account", () => {
       expect(harness.relayCalls).toEqual([
         { method: "DELETE", url: `https://relay.test/directory/accounts/${OWNER}`, directoryAuth: "directory-secret" },
       ]);
+      // The same alert written again after the deletion doesn't fail its next run, or stay by the account's ID.
+      alert();
+      expect((await deleteAccountOverClerk()).status).toBe(200);
+      expect(harness.rows("select user_id from cloud_owner_alerts where kind = 'rate_limited'")).toEqual([{ user_id: hashed }]);
     }],
     ["a Stripe that fails or no longer has the customer never keeps a deleted account's data or computers", async () => {
       harness.exec("update cloud_accounts set plan = 'paid', stripe_customer_id = 'cus_gone', stripe_subscription_id = 'sub_1', stripe_status = 'active' where user_id = ?", OWNER);
@@ -1408,7 +1389,7 @@ describe("ADE Cloud account", () => {
   }
 
   const XLARGE = { type: "vm", cpu: 4, memory: 16 };
-  // No account-wide disk (Pricing v2): a grow passes inside its size's own disk, whatever the
+  // No disk shared by a paid account (Pricing v2): a grow passes inside its size's own disk, whatever the
   // account's other computers hold, and is refused past it.
   it.each<[string, Row, { type: string; cpu: number; memory: number }, number, number, number, string | null]>([
     ["a grow inside the size's disk passes beside another computer's disk", plusAccount, XLARGE, 28, 60, 200, null],
@@ -3497,6 +3478,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     seedComputer(harness);
     provide(harness);
     const secret = Buffer.from("clerk-webhook-secret-for-this-test");
+    clock = dayStart + 11 * HOUR;
     for (let index = 0; index < signups; index += 1) {
       const body = JSON.stringify({ type: "user.created", data: { id: `user_burst_${index}`, created_at: dayStart + 10 * HOUR + index * 10 * 60_000 }, event_attributes: { http_request: { client_ip: "203.0.113.9", user_agent: "x" } } });
       const timestamp = String(Math.floor(Date.now() / 1000));
@@ -3587,6 +3569,10 @@ describe("ADE Cloud plan cleanup", () => {
       answerExecs(quiet, [cleanLane]);
       harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { seedComputer(harness, { instance_id: "pending_move_target", moving_from: INSTANCE, status: "provisioning", created_at: NOW }); } });
     }, false, true],
+    ["another delete of it that began while it saved: that one's freeze stays", () => {
+      answerExecs(quiet, [cleanLane]);
+      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE); } });
+    }, false, false],
     ["asleep, rested with every lane saved: freed with no start and no command", () => {
       harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
       harness.net.instances.get(INSTANCE)!.status = "sleeping";
@@ -3781,8 +3767,8 @@ describe("ADE Cloud idle cleanup", () => {
     ["a paid computer announced for later moved to Free: the announced time holds", {}, () => {
       harness.exec("update cloud_computers set idle_deletes_at = ?, idle_warned_at = ?, idle_emailed_at = ? where instance_id = ?", NOW + 2 * DAY, NOW - DAY, NOW - DAY, INSTANCE);
     }, false],
-    ["a timed wake-up is booked weeks ahead: in use until it fires", {}, () => {
-      harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW });
+    ["a paid plan's timed wake-up is booked weeks ahead: in use until it fires", { last_awake_at: NOW - 11 * DAY }, () => {
+      harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = ?", OWNER); harness.insert("cloud_wakes", { user_id: OWNER, instance_id: INSTANCE, wake_url: "https://box.agent37.app", wake_at: NOW + 20 * DAY, updated_at: NOW });
     }, false],
     ["the server watches a pull request for it: in use until that wakes it", {}, () => {
       harness.insert("cloud_pr_wakes", { instance_id: INSTANCE, user_id: OWNER, repo_owner: "acme", repo_name: "web", pr_number: 7, updated_at: NOW - DAY });
@@ -4420,11 +4406,11 @@ describe("ADE Cloud server launcher", () => {
 
   // A big repository's install fills the 4 GB every computer starts with: the setup grows it,
   // the computer restarts and setup runs again. The next launch starts at that disk instead,
-  // inside the size's own disk (Pricing v2 has no account-wide disk).
+  // inside the size's own disk (and Free's room, `freeTierGuardrails.test.ts`).
   // `before`: a disk an earlier setup needed, and how long ago. `later`: one more launch that much later, and its disk.
   it.each<[string, { paid: boolean; agentStarted: boolean; growAfterMs?: number; before?: { diskGb: number; agoMs: number }; later?: { afterMs: number; diskGb: number } }, number | null, number]>([
     ["a paid account's next launch starts at the disk its setup grew to", { paid: true, agentStarted: false }, 8, 8],
-    ["a free account's next launch starts at that disk too: there is no shared disk to leave room in", { paid: false, agentStarted: false }, 8, 8],
+    ["a free account's next launch starts at that disk too", { paid: false, agentStarted: false }, 8, 8],
     ["an early post-launch auto-grow (within 2h of create) is remembered so undersized repos start roomy next time", { paid: true, agentStarted: true, growAfterMs: 10 * 60_000 }, 8, 8],
     ["a late post-launch auto-grow (past 2h) records nothing so long-running scratch growth doesn't bloat fresh lanes", { paid: true, agentStarted: true, growAfterMs: 3 * HOUR }, null, 4],
     // A launch that grew only partway keeps the most the setup needed; a Small starts at its own limit, never past it.
@@ -4805,20 +4791,25 @@ describe("ADE Cloud server launcher", () => {
       return [answer.status, answer.status === 200 ? null : ((await answer.json()) as { error: { code: string } }).error.code];
     };
 
-    it("a Retry of a used computer keeps it and makes the new one beside it; at the computer limit it is refused and nothing changes", async () => {
+    it("a Retry of a used computer keeps it and makes the new one beside it; at the plan's computer or disk limit it is refused and nothing changes", async () => {
       await startWaiting();
       at(12);
       expect((await harness.send(OWNER, "POST", `/cloud/instances/${MADE}/use`, {})).status).toBe(200);
       at(13);
       expect((await stages({ state: "failed", error: "The clone failed." })).status).toBe(200);
       const retry = () => harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, sizeId: "medium", retry: true });
-      // A limit of one computer: the kept one fills it.
-      harness.exec("update cloud_accounts set test_computers = 1 where user_id = ?", OWNER);
-      const refused = await retry();
-      expect(refused.status).toBe(403);
-      expect(((await refused.json()) as { error: { code: string } }).error.code).toBe("computer_limit");
-      expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", instance_id: MADE });
-      harness.exec("update cloud_accounts set test_computers = null where user_id = ?", OWNER);
+      // The kept one fills a limit of one computer, then the Free plan's 60 GB.
+      const { disk_gb: disk, request_id: requestId } = computer(harness, MADE);
+      for (const [computers, plan, diskGb, code] of [[1, null, disk, "computer_limit"], [null, "free", 60, "disk_limit"]] as const) {
+        harness.exec("update cloud_accounts set test_computers = ?, test_plan = ?, test_until = ? where user_id = ?", computers, plan, clock + HOUR, OWNER);
+        harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", diskGb, MADE);
+        const refused = await retry();
+        expect([refused.status, ((await refused.json()) as { error: { code: string } }).error.code]).toEqual([403, code]);
+        expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", instance_id: MADE });
+        expect(computer(harness, MADE).request_id).toBe(requestId);
+      }
+      harness.exec("update cloud_accounts set test_plan = null, test_until = null where user_id = ?", OWNER);
+      harness.exec("update cloud_computers set disk_gb = ? where instance_id = ?", disk, MADE);
       const retried = await retry();
       expect(retried.status).toBe(201);
       expect(((await retried.json()) as { instanceId: string }).instanceId).toBe("madenew67890");
@@ -5322,8 +5313,8 @@ describe("ADE Cloud server launcher", () => {
       let refusing = true;
       vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input instanceof Request ? input.url : input);
-        // The provider bills the day's awake minutes: the wait up to the stop at the cancel.
-        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 13, total_micros: 100_000 }] : [] }), { status: 200 });
+        // The provider bills the day's awake minutes: the wait up to the stop at the cancel, and three more its free time doesn't hold.
+        if (url.startsWith(`${PROVIDER}/usage?`)) return new Response(JSON.stringify({ instances: url.includes("from=2026-11-09") ? [{ id: MADE, awake_minutes: 16, total_micros: 100_000 }] : [] }), { status: 200 });
         const method = init?.method ?? (input instanceof Request ? input.method : "GET");
         if (refusing && new RegExp(`/instances/${MADE}$`).test(url) && method === "DELETE") return new Response(JSON.stringify({ error: { code: "upstream" } }), { status: 500 });
         return network(input, init);
@@ -5332,7 +5323,7 @@ describe("ADE Cloud server launcher", () => {
       await harness.tick();
       expect(harness.row("select value from cloud_settings where key = 'last_daily_day'").value).toBe("2026-11-10");
       expect(harness.row("select provider_minutes, corrected_milli, reconciled_at from cloud_computer_days where instance_id = ? and day = '2026-11-09'", MADE))
-        .toEqual({ provider_minutes: 13, corrected_milli: 0, reconciled_at: clock });
+        .toEqual({ provider_minutes: 16, corrected_milli: 0, reconciled_at: clock });
       expect(usedMilli(harness)).toBe(0);
       refusing = false;
       clock += MIN;
@@ -7928,6 +7919,9 @@ describe("ADE Cloud iPhone", () => {
     // 23 minutes unread: a phone someone may be using is not cut.
     await check(15);
     expect(phone().state).toBe("live");
+    // Nor told as off: it may still run, so a command that only uses a running phone is asked to try again.
+    expect(await (await harness.send(OWNER, "GET", "/cloud/phone")).json()).toMatchObject({ phone: null, unreadable: true });
+    expect(await (await harness.send(OWNER, "POST", "/cloud/phone", { attach: true })).json()).toMatchObject({ error: { code: "phone_unavailable" } });
     // 63 minutes: a stop is asked (refused), and it ends at its last known time.
     await check(40);
     expect(phone()).toEqual({ state: "ended", ended_at: lastKnown, end_reason: "unreadable" });
@@ -8961,6 +8955,10 @@ describe("ADE Cloud iPhone", () => {
     expect((await again.json() as { phone: { id: string } }).phone.id).toBe("ses_new");
     expect(calls).toEqual(["nomac"]);
     expect(harness.rows("select phone_id from cloud_phones where user_id = ?", OWNER)).toHaveLength(1);
+    // The account is deleted, up to a minute before the tick runs that: no new phone.
+    harness.exec("delete from cloud_phones");
+    harness.insert("account_erasures", { user_id: OWNER, deleted_at: NOW });
+    expect([(await startPhone()).status, calls]).toEqual([404, ["nomac"]]);
   });
 
   it("a start whose answer was lost keeps the next starts on that provider until one finds its phone", async () => {
@@ -9217,18 +9215,20 @@ describe("ADE Cloud iPhone", () => {
     });
   }
   const ASC_KEY = { keyId: "ABC123DEF4", issuerId: "6a1b2c3d-1111-4222-8333-444455556666", privateKeyPem: "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49\n-----END PRIVATE KEY-----" };
-  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
+  // Revyl's upload keys name the storage region before the app (seen 2026-12-26); the older shape is in the builds below.
+  const release = (body: Record<string, unknown> = {}) => buildCall("build.release", { source_key: `org/x/build-sources/us-east-1/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1", ...body });
   const errorCode = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
 
   it.each([
     { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
     { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
-  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code }) => {
+    { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
+  ])("a signed release that can't run claims nothing and reaches no runner: $name", async ({ free, key, status, code, source }) => {
     seedPhoneTester("auto", "on", { free });
     appStoreVault(key);
     const secrets = new Map<string, { key: string; value: string }>();
     const calls = revylBuildNetwork({ start: 200, job: "running", secrets });
-    const answer = await release();
+    const answer = await release(source ? { source_key: source } : {});
     expect(answer.status).toBe(status);
     expect(await errorCode(answer)).toBe(code);
     expect(calls.filter((call) => call === "POST /apps/remote" || call.startsWith("POST /variables"))).toEqual([]);
@@ -10351,14 +10351,14 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     expect(await started.json()).toEqual(expect.objectContaining({ freeId: FREE, instanceId: INSTANCE, laneId: "lane-1", state: "checking", cancellable: true }));
     // The same id again answers the same free.
     expect((await start()).status).toBe(200);
+    let wake: Response | null = null; // Nothing starts on it while it goes.
+    harness.net.after.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), run: async () => { wake = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {}); } });
     await drive();
-
+    expect(wake!.status).toBe(409);
     expect(await record()).toEqual(expect.objectContaining({ state: "done", laneKept: true, branchRef: "ade/fix-login", error: null }));
     // Nothing deleted before the push and the check after it.
-    const push = ran.findIndex((command) => command.includes("ade cloud push-work"));
-    const check = ran.findIndex((command) => command.includes("ade cloud work-state"));
-    expect(push).toBeGreaterThan(-1);
-    expect(check).toBeGreaterThan(push);
+    const [push, check] = ["push-work", "work-state"].map((verb) => ran.findIndex((command) => command.includes(`ade cloud ${verb}`))) as [number, number];
+    expect([push > -1, check > push]).toEqual([true, true]);
     expect(harness.net.instances.has(INSTANCE)).toBe(false);
     expect(computer(harness).deleted_at).not.toBeNull();
     expect(await keptLanes()).toEqual([expect.objectContaining({ laneId: "lane-1", branchRef: "ade/fix-login" })]);
@@ -11963,7 +11963,7 @@ describe("ADE Free Models", () => {
     // The start over fails after the turn's request went (the database refused the write): nothing of it stays, so the
     // reply's end, reading the kept card, starts the meter over then, and its repeat doesn't again.
     harness.exec("update cloud_free_model_meters set calls = 400 where user_id = ?", OWNER);
-    harness.injectFault((sql) => /update cloud_free_model_meters set calls = 0/.test(sql));
+    harness.injectFault((sql) => /insert into cloud_free_model_meters .*card_at/.test(sql));
     expect((await ask({ turnId: "msg-4" })).ad).toMatchObject({ brand: "Neon" });
     harness.injectFault(null);
     expect(meter()).toEqual(paused);
@@ -14811,7 +14811,7 @@ describe("Pricing v3's ad price", () => {
 
     // The same network where only another account's computer is: it counts, and the owner is told.
     harness.exec("update cloud_computers set join_asn = null where instance_id = ?", INSTANCE);
-    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, net_asn: CLOUD_NET });
+    seedComputer(harness, { instance_id: "cloud-else", user_id: OTHER, join_asn: CLOUD_NET });
     expect(await sent({ messageId: "m-3" }, from(CLOUD_NET))).toEqual({ counted: true });
     expect(priced()).toEqual({ rate: 0, adFull: 500 });
     expect(alerts("ad_cloud_network")).toBe(1);

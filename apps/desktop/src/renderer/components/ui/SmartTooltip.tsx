@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAppearanceStore } from "../../state/appearanceStore";
 import { openExternalUrl } from "../../lib/openExternal";
-import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
-import { computeTooltipPosition, type TooltipPlacement, type TooltipSide } from "./tooltipPosition";
+import type { TooltipSide } from "./tooltipPosition";
+import { useTooltipPlacement } from "./useTooltipPlacement";
 
 export type SmartTooltipContent = {
   /** Button/action name */
@@ -40,7 +40,7 @@ const HIDE_DELAY = 140;
 const GAP = 6;
 const VIEWPORT_PAD = 10;
 /**
- * Placement is `tooltipPosition.ts` — the same tested, flip-then-shift module
+ * Placement is `tooltipPosition.ts` — the same flip-then-shift module
  * the pane tooltip uses. This component used to carry its own `flipSide` /
  * `clampToRange` / `placeTooltip` trio with a weaker guarantee (it could land
  * on top of the trigger) and a different pad, so one placement bug had to be
@@ -61,9 +61,16 @@ export function SmartTooltip({
   const tooltipId = useId();
 
   const [visible, setVisible] = useState(false);
-  const [coords, setCoords] = useState<TooltipPlacement | null>(null);
   const triggerRef = useRef<HTMLDivElement>(null);
   const tooltipRef = useRef<HTMLDivElement>(null);
+  const coords = useTooltipPlacement({
+    open: visible,
+    triggerRef,
+    tooltipRef,
+    side: preferredSide,
+    gap: GAP,
+    pad: VIEWPORT_PAD,
+  });
   const showTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -83,7 +90,6 @@ export function SmartTooltip({
 
   const dismiss = useCallback(() => {
     setVisible(false);
-    setCoords(null);
   }, []);
 
   const show = useCallback(() => {
@@ -158,37 +164,6 @@ export function SmartTooltip({
     },
     [],
   );
-
-  useLayoutEffect(() => {
-    if (!visible) return;
-    const trigger = triggerRef.current;
-    const tooltip = tooltipRef.current;
-    if (!trigger || !tooltip) return;
-    // Measured rects are screen px; the tooltip is written as `left`/`top` in the
-    // viewport frame, so the trigger, tooltip and window are converted into it first.
-    const frame = fixedFrameOf(tooltip.parentElement);
-    const triggerBox = fixedRect(frame, trigger.getBoundingClientRect());
-    const tooltipBox = fixedRect(frame, tooltip.getBoundingClientRect());
-    const viewport = fixedViewport(frame);
-    const next = computeTooltipPosition({
-      preferredSide,
-      trigger: {
-        top: triggerBox.top,
-        left: triggerBox.left,
-        right: triggerBox.right,
-        bottom: triggerBox.bottom,
-        width: triggerBox.width,
-        height: triggerBox.height,
-      },
-      tooltip: { width: tooltipBox.width, height: tooltipBox.height },
-      viewport: { width: viewport.width, height: viewport.height },
-      gap: GAP,
-      pad: VIEWPORT_PAD,
-    });
-    setCoords((prev) => (
-      prev && prev.x === next.x && prev.y === next.y && prev.side === next.side ? prev : next
-    ));
-  }, [visible, preferredSide]);
 
   const hasExtra = Boolean(content.gitCommand || content.effect || content.warning || content.shortcut);
   const childDescribedBy = children.props["aria-describedby"];

@@ -2,6 +2,7 @@ import { ChatsCircle } from "@phosphor-icons/react";
 import { useState } from "react";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { sideChatBehindLabel } from "../../../shared/sideChat";
+import { borrowedRunnersWarningForChats, useBorrowedWarning } from "../cloudLane/cloudRunnerDeleteNotice";
 import { WorkToolEmptyLine } from "../terminals/workToolChrome";
 import { SIDE_CHAT_TOOL_COLOR, SIDE_CHAT_TOOL_UNAVAILABLE_REASON } from "../terminals/workTools";
 import { Button } from "../ui/Button";
@@ -50,6 +51,9 @@ function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; 
     }).catch(() => setBusy(null));
   };
   const behind = sideChatBehindLabel(choice.turnsBehind) ?? "behind";
+  const borrowed = useBorrowedWarning([choice.runtimePin], () => borrowedRunnersWarningForChats([choice.sideSessionId], "sideChat"));
+  let detail = error ?? "Start fresh to give it the latest turns. That ends the old side chat.";
+  if (borrowed) detail += `${error ? " Start fresh ends the old side chat." : ""} ${borrowed}`;
   return (
     <div data-testid="side-chat-choice" className="flex h-full min-h-0 flex-col justify-end gap-3 px-4 pb-4">
       {choice.prompt ? <HeldQuestion text={choice.prompt} /> : null}
@@ -59,7 +63,7 @@ function SideChatChoiceCard({ mainSessionId, choice }: { mainSessionId: string; 
           id: "side-chat-choice",
           tone: error ? "error" : "info",
           title: `This side chat is ${behind} the main chat.`,
-          detail: error ?? "Start fresh to give it the latest turns. That ends the old side chat.",
+          detail,
           ...(error ? { report: false as const } : {}),
           actions: [
             { label: "Start fresh from latest", variant: "solid", busy: busy === "fresh", disabled: busy != null, onClick: () => pick("fresh") },

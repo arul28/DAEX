@@ -16,6 +16,33 @@ final class DriverProtocolTests: XCTestCase {
         XCTAssertNil(request.fields["op"])
     }
 
+    /// The conversion of such a number ended the driver, with the screens of every lane.
+    func testANumberThatIsNoIdIsAnErrorOfTheCaller() throws {
+        func request(_ value: String) throws -> DriverRequest {
+            let line = #"{"id":"7","op":"observe","windowId":\#(value),"pid":\#(value)}"#
+            guard case .request(let request) = try DriverInputDecoder.decode(line: line) else {
+                throw DriverError(code: DriverErrorCode.internalError, message: "no request")
+            }
+            return request
+        }
+        for value in ["-1", "0", "4294967296", "1e300", "-1e300", #""7""#] {
+            let request = try request(value)
+            for read in [{ _ = try request.windowId() }, { _ = try request.requireWindowId() }, { _ = try request.pid() }] {
+                XCTAssertThrowsError(try read(), value) {
+                    XCTAssertEqual(($0 as? DriverError)?.code, DriverErrorCode.invalidArgument)
+                }
+            }
+        }
+        for value in ["7", "7.0"] {
+            XCTAssertEqual(try request(value).requireWindowId(), 7)
+            XCTAssertEqual(try request(value).pid(), 7)
+        }
+        XCTAssertNil(try request("null").windowId())
+        XCTAssertThrowsError(try request("null").requireWindowId())
+        XCTAssertEqual(try request("4294967295").windowId(), .max)
+        XCTAssertThrowsError(try request("4294967295").pid())
+    }
+
     func testTheWireNameIsTheDottedName() {
         XCTAssertEqual(DriverOp(rawValue: "display.create"), .createDisplay)
         XCTAssertEqual(DriverOp(rawValue: "stream.setRate"), .setStreamRate)

@@ -4,6 +4,13 @@ import {
   requireEditingFocus,
   viewportMetrics,
   webGeometry,
+  finishWheelScroll,
+  scrollEffect,
+  scrollProbeAnswer,
+  scrollProbeSource,
+  type ScrollProbeAnswer,
+  type ScrollProbeArgs,
+  type ScrollProbePhase,
 } from "./webInput";
 import { base64ImageDimensions } from "../shared/imageDimensions";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
@@ -455,109 +462,6 @@ const EPHEMERAL_IMAGE_JPEG_QUALITY = 72;
 
 /** The isolated world `scroll` checks its container from (shares the DOM, not the page's globals). */
 const BUILT_IN_BROWSER_SCROLL_WORLD_ID = 1_071_151;
-/** How long a wheel gets to start moving its container before the script fallback scrolls it. */
-const SCROLL_WHEEL_SETTLE_MS = 400;
-const SCROLL_WHEEL_POLL_MS = 50;
-
-type ScrollProbeAnswer = {
-  /** A container under the point can scroll in the asked direction. */
-  found: boolean;
-  /** `div#feed.panel`, `document` — what the scroll moved, for the effect line. */
-  label: string | null;
-  /** Pixels the container moved since `begin`. */
-  movedX: number;
-  movedY: number;
-};
-
-/**
- * One step of `scroll`'s check, run in the top frame's isolated world.
- *
- * `begin` picks the container a wheel at the point would scroll, the way
- * Chromium chains it: the element under the point (inside open shadow roots),
- * then each ancestor in the flat tree (slots, shadow hosts), the first that
- * can still scroll in the asked direction, and the document last. `check`
- * reports how far it has moved since. `script` scrolls it directly: the
- * fallback for a wheel that cannot move it (a tab off screen). `end` forgets
- * it. Each scroll keys its container by its own `id`, so two scrolls of one
- * tab that overlap never move each other's container.
- */
-function scrollProbeSource(
-  phase: "begin" | "check" | "script" | "end",
-  args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
-): string {
-  return `(() => {
-  const a = ${JSON.stringify({ phase, ...args })};
-  const probes = globalThis.__daexScrollProbes || (globalThis.__daexScrollProbes = new Map());
-  if (a.phase === "end") { probes.delete(a.id); return null; }
-  const root = document.scrollingElement || document.documentElement;
-  const answer = (found, el) => {
-    const p = probes.get(a.id);
-    const label = !el ? null : el === root ? "document"
-      : el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + (typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\\s+/)[0] : "");
-    return { found, label, movedX: el && p ? el.scrollLeft - p.left : 0, movedY: el && p ? el.scrollTop - p.top : 0 };
-  };
-  if (a.phase === "begin") {
-    // A scroll whose 'end' never ran (its page call failed) must not pile up.
-    if (probes.size > 16) probes.clear();
-    const roomY = (el, h) => (a.dy > 0 && el.scrollTop + h < el.scrollHeight - 1) || (a.dy < 0 && el.scrollTop > 0);
-    const roomX = (el, w) => (a.dx > 0 && el.scrollLeft + w < el.scrollWidth - 1) || (a.dx < 0 && el.scrollLeft > 0);
-    const canScroll = (el) => {
-      if (el === root) return roomY(el, innerHeight) || roomX(el, innerWidth);
-      const s = getComputedStyle(el);
-      return (/(auto|scroll|overlay)/.test(s.overflowY) && roomY(el, el.clientHeight))
-        || (/(auto|scroll|overlay)/.test(s.overflowX) && roomX(el, el.clientWidth));
-    };
-    let target = null;
-    const probeX = a.untargeted ? Math.round(innerWidth / 2) : a.x;
-    const probeY = a.untargeted ? Math.round(innerHeight / 2) : a.y;
-    let hit = document.elementFromPoint(probeX, probeY);
-    // The document answers with the shadow host; the panel under the point
-    // may be inside its (open) shadow root, or one nested in it.
-    for (let depth = 0; hit && hit.shadowRoot && depth < 32; depth += 1) {
-      const inner = hit.shadowRoot.elementFromPoint(probeX, probeY);
-      if (!inner || inner === hit) break;
-      hit = inner;
-    }
-    // Over an embedded frame the wheel scrolls inside it, which this document
-    // cannot see: report nothing to scroll here, so no fallback moves the outer page.
-    if (hit && /^(IFRAME|FRAME|EMBED|OBJECT)$/.test(hit.tagName)) {
-      probes.delete(a.id);
-      return answer(false, null);
-    }
-    for (let n = hit; n && n !== document.body && n !== document.documentElement;) {
-      if (canScroll(n)) { target = n; break; }
-      const rootNode = n.getRootNode && n.getRootNode();
-      n = n.assignedSlot || n.parentElement || (rootNode && rootNode.host) || null;
-    }
-    if (!target && canScroll(root)) target = root;
-    // Untargeted scroll when the outer document has no room (e.g. fixed-viewport
-    // apps, virtualized tables, split panes): pick the largest visible scrollable
-    // container in the viewport that has room in the requested direction.
-    if (!target && a.untargeted) {
-      let bestArea = 0;
-      const all = document.querySelectorAll("*");
-      const maxScan = Math.min(all.length, 1500);
-      for (let i = 0; i < maxScan; i += 1) {
-        const el = all[i];
-        if (el === root || el === document.body || !canScroll(el)) continue;
-        const st = getComputedStyle(el);
-        if (st.visibility === "hidden" || st.display === "none" || Number(st.opacity || "1") <= 0) continue;
-        const r = el.getBoundingClientRect();
-        if (r.width < 40 || r.height < 40 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) continue;
-        const area = r.width * r.height;
-        if (area > bestArea) { bestArea = area; target = el; }
-      }
-    }
-    if (target) probes.set(a.id, { el: target, top: target.scrollTop, left: target.scrollLeft });
-    else probes.delete(a.id);
-    return answer(Boolean(target), target);
-  }
-  const p = probes.get(a.id);
-  if (!p || !p.el.isConnected) return answer(false, null);
-  if (a.phase === "script") p.el.scrollBy({ left: a.dx, top: a.dy, behavior: "instant" });
-  return answer(true, p.el);
-})()`;
-}
 
 const DEFAULT_DOWNLOAD_WAIT_MS = 60_000;
 const MAX_DOWNLOAD_WAIT_MS = 120_000;
@@ -777,7 +681,8 @@ export type BrowserTabState = {
    * Set while a human holds this tab at an agent's request (login, CAPTCHA,
    * HTTP auth, client cert). The agent lease is moved into
    * `handoff.previousOwner` and restored on hand-back, so a handoff cannot
-   * silently donate the tab to whichever agent claims it next.
+   * silently donate the tab to whichever agent claims it next. A window opened
+   * during the sign-in shares its opener's: the sign-in goes on there.
    */
   handoff: BrowserTabHandoffState | null;
   zoomFactor: number;
@@ -906,6 +811,10 @@ type BrowserTabHandoffState = BuiltInBrowserTabHandoff & {
   timer: ReturnType<typeof setTimeout> | null;
   /** Resolved by whichever path ends the handoff, so `waitForHandoff` can block. */
   waiters: Set<(outcome: { endedBy: BuiltInBrowserHandoffEndedBy; durationMs: number }) => void>;
+  /** The person loaded a page here or kept the tab: with no hand-back it stays theirs. */
+  takenByPerson: boolean;
+  /** The tab the agent asked for: it gets the lease back, and closing it ends the handoff. */
+  tab: BrowserTabState;
 };
 
 type BrowserPendingNetworkRequest = {
@@ -2821,9 +2730,13 @@ export function createBuiltInBrowserService(args: {
     ): Promise<BuiltInBrowserStopRecordingResult> {
       return serviceForInput(input, sourceWindow).stopRecording(input);
     },
-    /** Side-effect-free check for whether any open browser tab is recording or starting a recording. */
-    hasActiveRecording(): boolean {
-      return allWindowServices().some((service) => service.hasActiveRecording());
+    /** Include parked projects and the interval between stopping capture and publishing the video. */
+    recordingState(windowId?: number): "recording" | "saving" | null {
+      const services = windowId === undefined
+        ? allWindowServices()
+        : [...windowServices.values()].filter(({ win }) => win.id === windowId).map(({ service }) => service);
+      if (services.some((service) => service.hasActiveRecording())) return "recording";
+      return services.some((service) => service.hasSavingRecording()) ? "saving" : null;
     },
     /**
      * A step caption (`ade proof step`) for the browser recordings in scope:
@@ -3171,14 +3084,26 @@ function createBuiltInBrowserWindowService(args: {
   const isPersonCall = (input: BrowserCaller): boolean => !isAgentCall(input) && !isOutsideAppCall(input);
   /** What outside apps opened, less what the person sent elsewhere since. */
   const outsideAppTabs = new WeakSet<BrowserTabState>();
-  const outsideAppWorksIn = (tab: BrowserTabState): boolean =>
-    outsideAppTabs.has(tab) && !tab.ownerChatSessionId && !tab.ownerLaneId
+  /** No chat or lane has it, nor gets it back when the person is done signing in. */
+  const isHeldByNoAgent = (tab: BrowserTabState): boolean =>
+    !tab.ownerChatSessionId && !tab.ownerLaneId
     && !tab.handoff?.previousOwner.chatSessionId && !tab.handoff?.previousOwner.laneId;
+  const outsideAppWorksIn = (tab: BrowserTabState): boolean => outsideAppTabs.has(tab) && isHeldByNoAgent(tab);
   /** One no person used either, so the app may load over it. */
   const isOutsideAppTab = (tab: BrowserTabState): boolean => outsideAppWorksIn(tab) && !tab.keptByPerson;
   /** The tab an outside app last opened, loaded or switched to, until the person sends it elsewhere. */
   let outsideAppCurrentTabId: string | null = null;
   let outsideAppHadTab = false;
+  /** The person sent the tab elsewhere: the app's next command needs a tab of its own. */
+  const takeFromOutsideApp = (tab: BrowserTabState): void => {
+    outsideAppTabs.delete(tab);
+    if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
+  };
+  /** The person made the tab theirs. During a sign-in that waits for its end: after a hand-back the app goes on there. */
+  const takeForPerson = (tab: BrowserTabState): void => {
+    if (tab.handoff?.tab === tab) tab.handoff.takenByPerson = true;
+    else takeFromOutsideApp(tab);
+  };
   let lastCurrentOrder = 0;
   const makeCurrentTab = (tab: BrowserTabState, input: BrowserCaller = {}): void => {
     tab.currentOrder = ++lastCurrentOrder;
@@ -3204,6 +3129,8 @@ function createBuiltInBrowserWindowService(args: {
   const agentMayTakeFront = (input: BrowserCaller & { openPanel?: boolean }): boolean => {
     const front = activeTab();
     if (!front) return true;
+    // The person signs in there, also when the agent asked for it.
+    if (front.handoff) return false;
     const outside = isOutsideAppCall(input);
     if (outside && input.openPanel === true) return true;
     return (outside ? isOutsideAppTab(front) : isAgentWorkTab(front) && tabMatchesOwnerInput(front, input))
@@ -3215,9 +3142,8 @@ function createBuiltInBrowserWindowService(args: {
   ): boolean => {
     if (!activeTabId) return true;
     if (input.background === true) return false;
-    if (!isPersonCall(input) && (visible || input.openPanel === true || input.activate === false)) {
-      return agentMayTakeFront(input);
-    }
+    // Also with the pane closed: the person finds their page in front when they open it.
+    if (!isPersonCall(input)) return agentMayTakeFront(input);
     return input.openPanel === true || input.activate !== false;
   };
   let bounds: BuiltInBrowserFrame = { x: 0, y: 0, width: 0, height: 0 };
@@ -3497,7 +3423,12 @@ function createBuiltInBrowserWindowService(args: {
     browserSessions = [...active, ...ended.slice(-remainingEndedCount)];
   };
 
+  /** A window of a sign-in closed: its last other window, else the page that opened them. The sign-in goes on there. */
+  const signInTabAfter = (closed: BrowserTabState | undefined): BrowserTabState | undefined =>
+    closed?.handoff ? tabs.filter((tab) => tab !== closed && tab.handoff === closed.handoff).at(-1) : undefined;
+
   const pruneDestroyedTabs = (): void => {
+    const front = tabs.find((tab) => tab.id === activeTabId);
     const nextTabs = tabs.filter((tab) => !tab.webContents.isDestroyed());
     if (nextTabs.length !== tabs.length) {
       for (const tab of tabs) {
@@ -3514,7 +3445,7 @@ function createBuiltInBrowserWindowService(args: {
       clearSelectionInternal();
     }
     if (activeTabId && !tabs.some((tab) => tab.id === activeTabId)) {
-      activeTabId = tabs[0]?.id ?? null;
+      activeTabId = (signInTabAfter(front) ?? tabs[0])?.id ?? null;
     }
   };
 
@@ -3701,6 +3632,7 @@ function createBuiltInBrowserWindowService(args: {
     const chatSessionId = stringOrNull(input.chatSessionId);
     if (!laneId && !chatSessionId) return false;
     assertTabLeaseAvailable(tab, input);
+    takeFromOutsideApp(tab);
     // What a person gave to one chat is not the next one's to replace.
     if (!tabMatchesOwnerInput(tab, input)) tab.ownerMayReplace = isAgentWorkTab(tab);
     let changed = false;
@@ -3775,9 +3707,11 @@ function createBuiltInBrowserWindowService(args: {
     to.openedBy = from.openedBy;
     to.openedByChatSessionId = from.openedByChatSessionId;
     to.openedByLaneId = from.openedByLaneId;
-    to.keptByPerson = from.keptByPerson;
-    to.ownerMayReplace = from.ownerMayReplace;
-    if (outsideAppTabs.has(from)) outsideAppTabs.add(to);
+    // A window opened during a sign-in is the person's, also once that ended.
+    to.handoff = from.handoff;
+    to.keptByPerson = from.keptByPerson || from.handoff !== null;
+    to.ownerMayReplace = from.ownerMayReplace && !from.handoff;
+    if (outsideAppTabs.has(from) && !from.handoff) outsideAppTabs.add(to);
   };
 
   /**
@@ -3832,8 +3766,7 @@ function createBuiltInBrowserWindowService(args: {
     input: BrowserCaller,
   ): void => {
     if (!isPersonCall(input)) return;
-    outsideAppTabs.delete(tab);
-    if (outsideAppCurrentTabId === tab.id) outsideAppCurrentTabId = null;
+    takeForPerson(tab);
     tab.keptByPerson = true;
     tab.ownerMayReplace = false;
     tab.autoCloseAtMs = null;
@@ -4081,8 +4014,7 @@ function createBuiltInBrowserWindowService(args: {
    * and no agent could see them to close them (2026-10-18).
    */
   const isUnownedTab = (tab: BrowserTabState): boolean =>
-    !tab.handoff?.previousOwner.laneId
-    && !tab.handoff?.previousOwner.chatSessionId
+    !tab.handoff
     && ((!tab.ownerLaneId && !tab.ownerChatSessionId) || isLeaseExpired(tab.ownerLeaseExpiresAt));
 
   /**
@@ -4121,7 +4053,7 @@ function createBuiltInBrowserWindowService(args: {
     pruneDestroyedTabs();
     const outside = isOutsideAppCall(input);
     const named = outside ? tabs.find((entry) => entry.id === outsideAppCurrentTabId) : null;
-    if (named && !named.ownerChatSessionId && !named.ownerLaneId && accept(named)) return named;
+    if (named && isHeldByNoAgent(named) && accept(named)) return named;
     const matches = (entry: BrowserTabState): boolean => accept(entry)
       && (outside ? outsideAppWorksIn(entry) : tabMatchesOwnerInput(entry, input));
     return tabs.filter(matches).reduce<BrowserTabState | null>(
@@ -5709,11 +5641,12 @@ function createBuiltInBrowserWindowService(args: {
   ): BrowserTabState => {
     configureBrowserSession();
     // The agent follows a popup (a sign-in window) from its own click or from
-    // the page it works in, not a late one from another of its tabs.
+    // the page it works in, not a late one from another of its tabs, nor one
+    // from a page the person is signing in on.
     const worker: BrowserCaller = opener?.ownerChatSessionId || opener?.ownerLaneId
       ? { laneId: opener.ownerLaneId, chatSessionId: opener.ownerChatSessionId }
       : { agentCaller: true };
-    const agentFollows = options.activate && opener !== null
+    const agentFollows = options.activate && opener !== null && !opener.handoff
       && (opener.agentActionsInFlight > 0 || reusableOwnedTabForInput(worker) === opener);
     const tab = createTabStateForView(nextView, opener?.isolation ?? null);
     copyTabOwner(opener, tab);
@@ -7156,6 +7089,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     unregisterWindowWatchers();
     removeTabViewsFromWindow();
+    keyboardTabId = null;
 
     win = nextWin;
     winClosedListener = () => {
@@ -7178,6 +7112,8 @@ function createBuiltInBrowserWindowService(args: {
     }
     unregisterWindowWatchers();
     removeTabViewsFromWindow();
+    // Nobody reports the app's own UI taking the keyboard from here on.
+    keyboardTabId = null;
     win = null;
     visible = false;
     if (shouldEmitStatus) emitStatus();
@@ -7750,6 +7686,7 @@ function createBuiltInBrowserWindowService(args: {
     if (!tabId) throw new Error("Browser tab id is required.");
     const tab = tabs.find((entry) => entry.id === tabId);
     if (!tab) throw new AdeExpectedError(`Browser tab not found: ${tabId}`, "user");
+    takeForPerson(tab);
     keepTabForPerson(tab, "keep");
     return scopeStatusForInput(getStatus(), input);
   }
@@ -7878,10 +7815,13 @@ function createBuiltInBrowserWindowService(args: {
   ): { handoff: BuiltInBrowserTabHandoff; durationMs: number } | null => {
     const handoff = tab.handoff;
     if (!handoff) return null;
+    // Handed back from a window the sign-in opened.
+    if (handoff.tab !== tab) return endHandoffInternal(handoff.tab, endedBy);
     if (handoff.timer) clearTimeout(handoff.timer);
     const snapshot = handoffSnapshot(handoff)!;
     const durationMs = Math.max(0, Date.now() - handoff.startedAtMs);
     tab.handoff = null;
+    for (const entry of tabs) if (entry.handoff === handoff) entry.handoff = null;
     // Re-issue the suspended lease to the same owner with a fresh TTL. Restoring
     // the ORIGINAL expiry would hand back a tab whose lease had already lapsed
     // during the sign-in the agent itself asked for.
@@ -7895,6 +7835,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     // Nobody gave it back when the time ran out: they may be typing still.
     if (endedBy !== "timeout") tab.ownerMayReplace = true;
+    else if (handoff.takenByPerson) takeFromOutsideApp(tab);
     const traceDraft = beginActionTrace(tab, "handoff-end", {
       reason: handoff.reason,
       endedBy,
@@ -7917,7 +7858,8 @@ function createBuiltInBrowserWindowService(args: {
 
   /** Tab teardown path: a closed or crashed tab can never be handed back. */
   const endHandoffForClosedTab = (tab: BrowserTabState): void => {
-    if (!tab.handoff) return;
+    // The sign-in's own window closed: it goes on in the tab that opened it.
+    if (tab.handoff?.tab !== tab) return;
     endHandoffInternal(tab, "tab-closed");
     emitStatus();
   };
@@ -7994,7 +7936,7 @@ function createBuiltInBrowserWindowService(args: {
       if (requester && requester === tab.handoff.requestedByChatSessionId) {
         return {
           tabId: tab.id,
-          handoff: handoffSnapshot(tab.handoff),
+          handoff: handoffSnapshot(tab.handoff, tab),
           status: scopeStatusForInput(getStatus(), input),
         };
       }
@@ -8018,8 +7960,11 @@ function createBuiltInBrowserWindowService(args: {
       startedAtMs,
       timer: null,
       waiters: new Set(),
+      takenByPerson: false,
+      tab,
     };
     tab.handoff = handoff;
+    if (!isHeldByNoAgent(tab)) takeFromOutsideApp(tab);
     // Suspend the lease rather than leave it in place: the pane's owner text has
     // to read "you own this tab", and a lapsed-lease sweep must not hand the tab
     // to a different agent while the human is mid-login.
@@ -8055,6 +8000,7 @@ function createBuiltInBrowserWindowService(args: {
       tabId: tab.id,
       laneId: snapshot.requestedByLaneId ?? handoff.previousOwner.laneId,
       chatSessionId: snapshot.requestedByChatSessionId ?? handoff.previousOwner.chatSessionId,
+      agentCaller: input.agentCaller,
     });
     emitStatus();
     notifyHandoffListener({ kind: "started", tabId: tab.id, handoff: snapshot });
@@ -8203,6 +8149,9 @@ function createBuiltInBrowserWindowService(args: {
     const url = stringOrNull(input.url)
       ?? (requestedTab && !requestedTab.webContents.isDestroyed() ? emptyToNull(requestedTab.webContents.getURL()) : null)
       ?? (byPerson ? status.url : null);
+    // The pane answers by putting the tab in front: never over a sign-in.
+    const front = activeTab();
+    if (!byPerson && front?.handoff && tabId !== front.id) return scopeStatusForInput(status, input);
     emit({
       type: "open-request",
       status,
@@ -8468,7 +8417,7 @@ function createBuiltInBrowserWindowService(args: {
       await loadUrlSafely(wc, targetUrl);
     }
     if (input.openPanel && !isBackground) {
-      requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ url: targetUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return { targetTabId: tab.id, targetTabCreated: createNewTab, ...scopeStatusForInput(getStatus(), input) };
@@ -8516,7 +8465,7 @@ function createBuiltInBrowserWindowService(args: {
       await loadUrlSafely(tab.webContents, normalizedUrl);
     }
     if (input.openPanel && input.background !== true) {
-      requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ url: normalizedUrl, tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return { targetTabId: tab.id, targetTabCreated: true, ...scopeStatusForInput(getStatus(), input) };
@@ -8537,6 +8486,7 @@ function createBuiltInBrowserWindowService(args: {
     if (tab.handoff) throw new Error("Someone is signing in on this tab. Hand it back before attaching it to a chat.");
     const chatSessionId = stringOrNull(input.chatSessionId);
     const laneId = chatSessionId ? stringOrNull(input.laneId) : null;
+    takeFromOutsideApp(tab);
     tab.keptByPerson = true;
     tab.autoCloseAtMs = null;
     // What they typed there is not the chat's to lose. With no chat yet (a
@@ -8568,7 +8518,7 @@ function createBuiltInBrowserWindowService(args: {
     if (wasDifferentTab && !isPersonCall(input) && !agentMayTakeFront(input)) {
       // The agent's own current tab moves; the person's page stays in front.
       if (input.openPanel) {
-        requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+        requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
       }
       emitStatus();
       return { targetTabId: tab.id, ...scopeStatusForInput(getStatus(), input) };
@@ -8585,7 +8535,7 @@ function createBuiltInBrowserWindowService(args: {
     }
     attachViewsToCurrentWindow();
     if (input.openPanel) {
-      requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId });
+      requestOpenPanel({ tabId: tab.id, laneId: input.laneId, chatSessionId: input.chatSessionId, agentCaller: input.agentCaller });
     }
     emitStatus();
     return scopeStatusForInput(getStatus(), input);
@@ -8660,7 +8610,7 @@ function createBuiltInBrowserWindowService(args: {
       // put another lane's in its place while this one still has its own.
       const laneOf = (tab: BrowserTabState): string | null => tab.groupLaneId ?? tab.ownerLaneId;
       const beside = [...tabs.slice(0, index).reverse(), ...tabs.slice(index)];
-      activeTabId = (beside.find((tab) => laneOf(tab) === laneOf(closing)) ?? beside[0])?.id ?? null;
+      activeTabId = (signInTabAfter(closing) ?? beside.find((tab) => laneOf(tab) === laneOf(closing)) ?? beside[0])?.id ?? null;
     }
     releaseUnusedIsolatedSessions();
     attachViewsToCurrentWindow();
@@ -9398,7 +9348,7 @@ function createBuiltInBrowserWindowService(args: {
   const scrollWithProbe = async (
     tab: BrowserTabState,
     point: { x: number; y: number },
-    probeArgs: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
+    probeArgs: ScrollProbeArgs,
   ): Promise<void> => {
     const deltaX = probeArgs.dx;
     const deltaY = probeArgs.dy;
@@ -9425,18 +9375,10 @@ function createBuiltInBrowserWindowService(args: {
     if (probe?.found && !wheelCanScroll) {
       outcome = await runScrollProbe(tab, "script", probeArgs);
     } else if (probe?.found) {
-      // Give the wheel a moment to start moving (smooth scrolling
-      // animates), then scroll the same container directly.
-      const deadline = Date.now() + SCROLL_WHEEL_SETTLE_MS;
-      do {
-        outcome = await runScrollProbe(tab, "check", probeArgs);
-        if (!outcome?.found || outcome.movedX !== 0 || outcome.movedY !== 0) break;
-        await delay(SCROLL_WHEEL_POLL_MS);
-      } while (Date.now() < deadline);
-      if (outcome?.found && outcome.movedX === 0 && outcome.movedY === 0) {
-        logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: outcome.label });
-        outcome = await runScrollProbe(tab, "script", probeArgs);
-      }
+      outcome = await finishWheelScroll((phase) => {
+        if (phase === "script") logger()?.debug("built_in_browser.scroll_wheel_fallback", { tabId: tab.id, container: probe.label });
+        return runScrollProbe(tab, phase, probeArgs);
+      });
     }
     const effectEntry = actionEffectTrackers.get(tab);
     if (effectEntry && probe) effectEntry.scroll = { ...(outcome ?? probe), found: probe.found };
@@ -9445,8 +9387,8 @@ function createBuiltInBrowserWindowService(args: {
   /** One step of `scroll`'s container check; null when the page could not run it (mid-navigation, crashed). */
   const runScrollProbe = async (
     tab: BrowserTabState,
-    phase: "begin" | "check" | "script" | "end",
-    args: { id: string; x: number; y: number; dx: number; dy: number; untargeted?: boolean },
+    phase: ScrollProbePhase,
+    args: ScrollProbeArgs,
   ): Promise<ScrollProbeAnswer | null> => {
     if (tab.webContents.isDestroyed()) return null;
     try {
@@ -9455,13 +9397,7 @@ function createBuiltInBrowserWindowService(args: {
         DEBUGGER_TIMEOUT_MS,
         `scroll ${phase} timed out after ${DEBUGGER_TIMEOUT_MS}ms`,
       ) as unknown;
-      if (!isRecord(value)) return null;
-      return {
-        found: value.found === true,
-        label: stringOrNull(value.label),
-        movedX: finiteNumber(value.movedX) ?? 0,
-        movedY: finiteNumber(value.movedY) ?? 0,
-      };
+      return scrollProbeAnswer(value);
     } catch (error) {
       logger()?.debug("built_in_browser.scroll_probe_failed", {
         tabId: tab.id,
@@ -11616,6 +11552,7 @@ function createBuiltInBrowserWindowService(args: {
      */
     listTabIds: (): string[] => tabs.map((tab) => tab.id),
     hasActiveRecording: (): boolean => tabs.some((tab) => Boolean(tab.recording) || tab.recordingStarting === true),
+    hasSavingRecording: tabCapabilities.hasSavingRecording,
     /** This collection's tab id for a `WebContents`, or null. */
     tabIdForWebContents: (wc: WebContents): string | null => tabForWebContents(wc)?.id ?? null,
     describeTabForWebContents: (wc: WebContents) => {
@@ -11958,7 +11895,7 @@ function tabStatus(
     recording: tab.recording
       ? { startedAt: tab.recording.startedAt, fps: tab.recording.fps }
       : null,
-    handoff: handoffSnapshot(tab.handoff),
+    handoff: handoffSnapshot(tab.handoff, tab),
     pendingHttpAuth: pendingHttpAuthFor(tab.webContents),
   };
 }
@@ -11973,7 +11910,10 @@ function remoteKeyEvents(key: string): ReturnType<typeof surfaceKeyEvents> | nul
 }
 
 /** Strip the runtime-only timer/waiter fields before the state crosses a wire. */
-function handoffSnapshot(handoff: BrowserTabHandoffState | null): BuiltInBrowserTabHandoff | null {
+function handoffSnapshot(
+  handoff: BrowserTabHandoffState | null,
+  shownOn: BrowserTabState | null = handoff?.tab ?? null,
+): BuiltInBrowserTabHandoff | null {
   if (!handoff) return null;
   return {
     reason: handoff.reason,
@@ -11981,7 +11921,8 @@ function handoffSnapshot(handoff: BrowserTabHandoffState | null): BuiltInBrowser
     expiresAt: handoff.expiresAt,
     requestedByChatSessionId: handoff.requestedByChatSessionId,
     requestedByLaneId: handoff.requestedByLaneId,
-    startedAtOrigin: handoff.startedAtOrigin,
+    // Leaving this origin offers "Signed in?". A window the sign-in opened starts on another one.
+    startedAtOrigin: shownOn === handoff.tab ? handoff.startedAtOrigin : null,
     previousOwner: { ...handoff.previousOwner },
   };
 }
@@ -12209,30 +12150,6 @@ function clipFrameToViewport(
     width: Math.max(0, right - x),
     height: Math.max(0, bottom - y),
   };
-}
-
-/**
- * `scroll`'s effect line from what its container did, over the DOM comparison:
- * the fingerprint lists elements, so a panel of plain text that scrolled read
- * as "nothing on screen changed", and a point over nothing scrollable gave no
- * reason at all.
- */
-function scrollEffect(scroll: ScrollProbeAnswer | null, effect: ComputerUseActionEffect): ComputerUseActionEffect {
-  if (!scroll || effect.status === "waiting_for_approval") return effect;
-  if (scroll.movedX !== 0 || scroll.movedY !== 0) {
-    if (effect.status === "observed") return effect;
-    const part = (px: number, plus: string, minus: string): string | null =>
-      px ? `${Math.abs(Math.round(px))} px ${px > 0 ? plus : minus}` : null;
-    const moved = [part(scroll.movedY, "down", "up"), part(scroll.movedX, "right", "left")].filter(Boolean).join(", ");
-    return { status: "observed", reason: `${scroll.label ?? "the page"} scrolled ${moved}` };
-  }
-  if (!scroll.found && effect.status === "unconfirmed") {
-    return {
-      ...effect,
-      reason: "nothing under that point can scroll further in that direction (it is at its end, or the point is over a frame or nothing scrollable)",
-    };
-  }
-  return effect;
 }
 
 function delay(ms: number): Promise<void> {

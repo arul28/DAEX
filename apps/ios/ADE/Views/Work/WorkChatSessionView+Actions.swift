@@ -26,6 +26,8 @@ extension WorkChatSessionView {
     olderHistoryAutomaticContinuationPending = false
     olderRevealRequested = nil
     olderHistoryEmptyPageChain = 0
+    olderHistoryEmptyPageChainLimitReached = false
+    olderHistoryAwaitingHostSnapshot = false
   }
 
   /// True while this timeline row belongs to the turn that is streaming right
@@ -99,18 +101,24 @@ extension WorkChatSessionView {
   }
 
   @MainActor
-  func requestEarlierTimelineEntries(automatically: Bool = false) {
+  func requestEarlierTimelineEntries(
+    automatically: Bool = false,
+    allowImmediateHostSnapshotRetry: Bool = true
+  ) {
     guard !olderHistoryLoadInFlight else { return }
     olderHistoryAutomaticContinuationPending = false
     olderHistoryLoadError = nil
+    olderHistoryEmptyPageChainLimitReached = false
+    olderHistoryAwaitingHostSnapshot = false
     let revealedBufferedEntries = hiddenTimelineCount > 0
     if hiddenTimelineCount > 0 {
       // The paging window is an engine overlay: the next frame carries the
       // revealed rows, and they land above the viewport where the collection
       // view's anchor keeps the reader's row still.
       let nextVisibleCount = (frame?.visibleTimelineCount ?? workTimelinePageSize) + workTimelinePageSize
+      let currentEntries = ctoLive != nil ? visibleTimelineRenderEntries : timelinePresentation.renderEntries
       // Re-armed in `handleFrameApplied` once the revealed rows are on screen.
-      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, before: timelinePresentation)
+      olderRevealRequested = OlderRowsReveal(visibleCount: nextVisibleCount, renderEntries: currentEntries)
       thread.updateOverlays { $0.visibleTimelineCount = nextVisibleCount }
     }
     // Once the locally-buffered timeline is nearly exhausted, pull the next
@@ -121,16 +129,20 @@ extension WorkChatSessionView {
        let onLoadOlderTranscript {
       olderHistoryLoadInFlight = true
       let requestedSessionId = session.id
+      let visibleRowsBefore = visibleTranscriptRowCount
       olderHistoryLoadTask = Task {
         let result = await onLoadOlderTranscript()
         guard !Task.isCancelled, session.id == requestedSessionId else { return }
         olderHistoryLoadTask = nil
         olderHistoryLoadInFlight = false
         let geometry = transcriptScroller.currentGeometry
+        let addedVisibleEntries = ctoLive != nil
+          ? (visibleTranscriptRowCount > visibleRowsBefore)
+          : result.addedTimelineEntries
         ScrollDiagnostics.shared.event("thread.olderTrigger", [
           "succeeded": result.succeeded,
           "hasMore": result.hasMoreHistory,
-          "added": result.addedTimelineEntries,
+          "added": addedVisibleEntries,
           "automatic": automatically,
           "hidden": hiddenTimelineCount,
           "fromTop": Int(geometry?.distanceFromTop ?? -1),
@@ -143,26 +155,78 @@ extension WorkChatSessionView {
         // The request that disarmed the trigger is done: arm it again, so the
         // reader still at the top can keep scrolling back.
         olderHistoryTriggerArmed = true
+        if let deferralReason = result.deferralReason {
+          olderHistoryTriggerArmed = false
+          switch deferralReason {
+          case .awaitingHostSnapshot:
+            if frame?.hostSnapshotReceived == true {
+              olderHistoryAwaitingHostSnapshot = false
+              if allowImmediateHostSnapshotRetry {
+                requestEarlierTimelineEntries(
+                  automatically: automatically,
+                  allowImmediateHostSnapshotRetry: false
+                )
+              } else {
+                olderHistoryEmptyPageChain = 0
+                olderHistoryEmptyPageChainLimitReached = true
+              }
+            } else {
+              olderHistoryAwaitingHostSnapshot = true
+            }
+          case .alreadyLoading:
+            olderHistoryTriggerArmed = true
+            if visibleTranscriptRowCount == 0 {
+              olderHistoryEmptyPageChain = 0
+              olderHistoryEmptyPageChainLimitReached = true
+            }
+          case .noCursor:
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = true
+          }
+          return
+        }
         // A page that added no rows (its events all joined the oldest turn's
         // existing row) leaves the reader parked at the top with nothing new
         // to scroll to: the round-4 "ceiling". Fetch the next page at once,
         // but only then. After a page that DID add rows the geometry is read
         // before layout (it says 0 from the top), so chaining there loaded
         // every page in a burst and threw the reader to the very top.
-        if !result.addedTimelineEntries, !revealedBufferedEntries, result.hasMoreHistory,
-           olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
-          olderHistoryEmptyPageChain += 1
+        if !addedVisibleEntries, !revealedBufferedEntries, result.hasMoreHistory {
+          if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+            olderHistoryEmptyPageChain += 1
+            olderHistoryTriggerArmed = false
+            requestEarlierTimelineEntries(automatically: true)
+            return
+          }
           olderHistoryTriggerArmed = false
-          requestEarlierTimelineEntries(automatically: true)
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = true
           return
         }
-        olderHistoryEmptyPageChain = 0
+        if addedVisibleEntries {
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = false
+        } else if hiddenTimelineCount > 0 || result.hasMoreHistory {
+          // A buffered reveal that added no visible rows still counts toward
+          // the empty-page cap so hidden-only pages cannot loop indefinitely.
+          if olderHistoryEmptyPageChain < workChatOlderHistoryEmptyPageChainLimit {
+            olderHistoryEmptyPageChain += 1
+          } else {
+            olderHistoryTriggerArmed = false
+            olderHistoryEmptyPageChain = 0
+            olderHistoryEmptyPageChainLimitReached = true
+            return
+          }
+        } else {
+          olderHistoryEmptyPageChain = 0
+          olderHistoryEmptyPageChainLimitReached = false
+        }
         guard automatically,
               hiddenTimelineCount > 0 || result.hasMoreHistory
         else { return }
         olderHistoryAutomaticContinuationPending = true
         if !revealedBufferedEntries,
-           !result.addedTimelineEntries,
+           !addedVisibleEntries,
            let geometry = transcriptScroller.currentGeometry {
           continueAutomaticOlderHistoryIfNeeded(
             distanceFromBottom: geometry.distanceFromBottom,

@@ -4,7 +4,7 @@ import { PRODUCT_NAME_PATTERN } from "../../../shared/brandNames";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { AgentChatEventEnvelope } from "../../../shared/types";
 import { isAdeContinuityPrompt } from "../externalSessions/discoveryUtils";
-import { COMPACT_REPLAY_HEADER, CROSS_PROVIDER_REPLAY_HEADER, MISSED_TURNS_REPLAY_HEADER } from "./crossProviderReplayFork";
+import { REPLAY_HEADERS } from "./crossProviderReplayFork";
 import { importedUserText } from "../externalSessions/events/common";
 import { readOriginalAntigravityMessage } from "./acpHost/acpDialects/antigravitySessionLog";
 
@@ -35,8 +35,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 // Cleaning across its launch directive would discard that conversation. Only
 // extend a visible replay, and clean its two parts independently.
 function restoredUserText(raw: string, imported: string): string {
-  if (isAdeContinuityPrompt(raw) || [COMPACT_REPLAY_HEADER, CROSS_PROVIDER_REPLAY_HEADER, MISSED_TURNS_REPLAY_HEADER]
-    .some((header) => raw.startsWith(header))) {
+  if (isAdeContinuityPrompt(raw) || REPLAY_HEADERS.some((header) => raw.startsWith(header))) {
     const boundary = raw.search(new RegExp(`\\n\\n\\[${PRODUCT_NAME_PATTERN} launch directive\\]`, "iu"));
     if (boundary > 0) {
       const replay = importedUserText(raw.slice(0, boundary));

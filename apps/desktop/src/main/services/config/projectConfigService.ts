@@ -1,5 +1,6 @@
 import { normalizeCompactionSettings } from "../../../shared/compactionSettings";
 import { isIanaTimeZone, parseAutomationCloudTarget } from "../../../shared/automationCloud";
+import { PR_POLL_SECONDS } from "../../../shared/adeCloud/projectSettings";
 import { ADE_CLOUD_HOME_DEVICE_ID, ADE_CLOUD_HOME_NAME, isAdeCloudHome } from "../../../shared/automationHome";
 import { LANE_SETUP_PLATFORM_FIELDS } from "../../../shared/laneSetupPlatform";
 import fs from "node:fs";
@@ -2847,8 +2848,8 @@ function validateEffectiveConfig(
   if (prPoll != null) {
     if (!Number.isFinite(prPoll) || prPoll <= 0) {
       issues.push({ path: "effective.github.prPollingIntervalSeconds", message: "prPollingIntervalSeconds must be > 0" });
-    } else if (prPoll < 5 || prPoll > 300) {
-      issues.push({ path: "effective.github.prPollingIntervalSeconds", message: "prPollingIntervalSeconds must be between 5 and 300" });
+    } else if (prPoll < PR_POLL_SECONDS.min || prPoll > PR_POLL_SECONDS.max) {
+      issues.push({ path: "effective.github.prPollingIntervalSeconds", message: `prPollingIntervalSeconds must be between ${PR_POLL_SECONDS.min} and ${PR_POLL_SECONDS.max}` });
     }
   }
 

@@ -22,13 +22,17 @@ import {
   CLOUD_INSTANCE_ID,
   cloudChatRowSettingsOf,
   cloudLaneColorOf,
+  cloudSessionLeadOf,
+  cloudWorkGroupOf,
 } from "./contract";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, pageCursorOf, pageCursorSql, readJson } from "./http";
 import { inList, projectKeysOf } from "./repositoryAddresses";
 import { lastLaneSizes, type PreloadedKeptLanes } from "./lanesWithoutComputer";
 import { macReaches } from "./macSwitch";
 import { payPromoQuietly } from "./promoCodes";
+import type { CloudProvider } from "./provider";
 import { rewardAfterCloudChat } from "./referrals";
+import { releaseComputersOfEndedCopies } from "./runnerComputers";
 import { captureCloudSafety, type CloudWaitUntil } from "./analytics";
 import { drainPages, logCloud, moveQueuedMessagesStatement, ownMachineMoveTarget, ownedComputer, warnCloud, type CloudEnv } from "./store";
 import { digestFor, openBytes, openText, sealBytes, sealText, userKeys, type UserKeys } from "./seal";
@@ -36,10 +40,10 @@ import { deleteCapsule, deleteCapsulesForLane, deleteCapsulesForMachine } from "
 import { deleteGitSummariesForMachineStatement, deleteGitSummaryForLaneStatement } from "./gitSummaries";
 import { deleteMentionSnapshotsForMachineStatement, dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import { deleteAllAccountPrProof } from "./prProof";
-import { callingComputer, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
+import { callingComputer, cliSessionCopy, deleteSessionCopiesForLane, deleteSessionCopiesForMachine, listSessionRows, readCappedJson } from "./sessionCopies";
 import { readBoundedBytes } from "../sinkUtils";
 import { publishedStatement, storageGeneration, sweep, sweepStatement, unclaimedUpload } from "./storageSweeps";
-import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatement, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
+import { editedSinceSave, inComputerLane, laneRowsSql, movePendingEditsStatements, notDeletedSql, pendingValues, pendingValuesAtSave, sessionDeleted, showPendingSettles, type SummaryPatch } from "./sessionEditRows";
 
 /**
  * Saved chats (README, "Saved chats"). After each turn a computer sends the new
@@ -153,7 +157,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "parentKnown">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -193,6 +197,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
   // Ids only: a parent id that isn't one is left out, never a refused part (an older server ignored it).
   const parentChatId = pick("parentChatId");
   const spawnKind = pick("spawnKind");
+  // Null says "none" only when the row says that it knows: an older computer sends null when it doesn't.
+  const saysNone = record.parentKnown === true;
   return {
     title: pick("title"),
     laneId,
@@ -205,8 +211,9 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     projectId: pick("projectId"),
     projectRoot: pick("projectRoot"),
     lastActivityAt: lastActivity,
-    parentChatId: parentChatId && ROW_ID.test(parentChatId) ? parentChatId : null,
-    spawnKind: spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind) ? spawnKind : null,
+    // Null: the chat reports to nobody now. Not said, or not an id: the copy keeps what it has.
+    ...((saysNone && record.parentChatId === null) || (parentChatId && ROW_ID.test(parentChatId)) ? { parentChatId } : {}),
+    ...((saysNone && record.spawnKind === null) || (spawnKind && /^[a-z][a-z0-9_-]{0,39}$/.test(spawnKind)) ? { spawnKind } : {}),
     // Settings that don't check out are left out, never a refused part.
     settings: cloudChatRowSettingsOf(record.settings),
     // Not a `#rrggbb` hex: null, never a refused part.
@@ -219,6 +226,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
           settledAt: isoTimeOf(record.settledAt),
         }
       : {}),
+    workGroup: cloudWorkGroupOf(record.workGroup),
+    lead: cloudSessionLeadOf(record.lead),
   };
 }
 
@@ -226,7 +235,8 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
  * `PUT /cloud/chats/:machine/:chat/parts/:seq`, from the computer. Parts append
  * by sequence, and every path through here can be replayed:
  *
- * - the same part again answers 200 and writes nothing;
+ * - the same part again answers 200; the newest one still brings its row,
+ *   which can be newer than the row of the upload whose answer was lost;
  * - the newest part may be sent again with more text (the computer retries an
  *   upload whose answer it never saw, and by then the chat has grown);
  * - an older part sent with different text, or a gap, answers 409 with the
@@ -277,10 +287,12 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   const key = partKey(prefix, seq);
   const digest = await digestFor(keys, plain);
   let replacedSize = 0;
+  let sameText = false;
   if (seq <= lastSeq) {
     const stored = await bucket.head(key);
-    if (stored?.customMetadata?.digest === digest) {
-      // The same part again: nothing to write. Its answer is what the computer missed. A first-chat
+    sameText = stored?.customMetadata?.digest === digest;
+    if (sameText && seq < lastSeq) {
+      // An older part again: nothing to write. Its answer is what the computer missed. A first-chat
       // note that failed on the first try is tried again here (it is a conditional write).
       await noteFirstCloudChat(env, userId, now, waitUntil);
       return json({ ok: true, lastSeq } satisfies CloudChatPartResponse);
@@ -295,8 +307,9 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     return fail("sequence_conflict", "That part doesn't follow what is saved.", 409);
   }
 
-  const sealed = await sealBytes(keys.aes, partAad(userId, sealKey, chatId, seq), plain);
-  const delta = sealed.byteLength - replacedSize;
+  // The newest part again with the same text: only its row is written.
+  const sealed = sameText ? null : await sealBytes(keys.aes, partAad(userId, sealKey, chatId, seq), plain);
+  const delta = sealed ? sealed.byteLength - replacedSize : 0;
   if (delta > 0 && await accountBytes(env, userId) + delta > CLOUD_CHAT_MAX_ACCOUNT_BYTES) {
     logCloud("cloud.chat_account_full", { userId, machineKey, chatId, limitBytes: CLOUD_CHAT_MAX_ACCOUNT_BYTES });
     return fail("account_full", "This account's saved chats are full. Delete some chats to save new ones.", 413);
@@ -306,7 +319,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
   // clears the record: a save that dies in between leaves parts the tick finds.
   const newPrefix = existing ? null : { key: prefix, exact: false };
   if (newPrefix) await sweepStatement(env, userId, newPrefix, now).run();
-  await bucket.put(key, sealed, { customMetadata: { digest } });
+  if (sealed) await bucket.put(key, sealed, { customMetadata: { digest } });
 
   const row: CloudChatRow = {
     machineKey,
@@ -329,8 +342,13 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     updatedAt: now,
   };
   const lastActivityMs = rowInput.lastActivityAt ? Date.parse(rowInput.lastActivityAt) : null;
-  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs }, now);
+  const pending = await pendingValuesAtSave(env, keys, computer, { userId, machineKey, sessionId: chatId, lastActivityMs, saysGroup: rowInput.workGroup !== undefined }, now);
   const { settledAt: editedSettle, ...edited } = pending.values;
+  // An older computer says nothing about the group or the Lead role: the copy keeps what it has.
+  const keepsGroup = rowInput.workGroup === undefined && !pending.groupEnded;
+  const held = existing && (keepsGroup || rowInput.lead === undefined) ? await openSummary(keys, existing) : null;
+  const workGroup = keepsGroup ? cloudWorkGroupOf(held?.workGroup) : rowInput.workGroup;
+  const lead = rowInput.lead === undefined ? cloudSessionLeadOf(held?.lead) : rowInput.lead;
   const summary = await sealText(keys.aes, summaryAad(userId, sealKey, chatId), encoder.encode(JSON.stringify({
     title: row.title,
     laneName: row.laneName,
@@ -345,6 +363,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
     ...(rowInput.pinned ? { pinned: true } : {}),
     ...(rowInput.snoozedUntil ? { snoozedUntil: rowInput.snoozedUntil } : {}),
+    ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(lead !== undefined ? { lead } : {}),
     ...edited,
   })));
   const settledAt = editedSettle !== undefined ? editedSettle : rowInput.settledAt;
@@ -357,11 +377,12 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
       update cloud_chat_copies set
         instance_id = ?, project_key = coalesce(?, project_key), lane_id = coalesce(?, lane_id), summary_sealed = ?,
         last_activity_at = coalesce(?, last_activity_at), last_seq = max(last_seq, ?), bytes = max(0, bytes + ?), updated_at = ?,
-        parent_chat_id = coalesce(?, parent_chat_id), spawn_kind = coalesce(?, spawn_kind),
+        parent_chat_id = case when ? = 1 then ? else parent_chat_id end, spawn_kind = case when ? = 1 then ? else spawn_kind end,
         settled_at = case when ? = 1 then ? else settled_at end
       where user_id = ? and machine_key = ? and chat_id = ? and r2_key = ?
     `).bind(
-      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now, rowInput.parentChatId ?? null, rowInput.spawnKind ?? null,
+      instanceId, row.projectKey, row.laneId, summary, lastActivityMs, row.lastSeq, delta, now,
+      rowInput.parentChatId !== undefined ? 1 : 0, rowInput.parentChatId ?? null, rowInput.spawnKind !== undefined ? 1 : 0, rowInput.spawnKind ?? null,
       hasSettledAt ? 1 : 0, settledAtMs,
       userId, machineKey, chatId, prefix,
     ).run()
@@ -372,7 +393,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
         select ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? where ${unclaimedUpload(prefix).sql}
         on conflict (user_id, machine_key, chat_id) do nothing
       `).bind(
-        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, sealed.byteLength, now,
+        userId, machineKey, chatId, instanceId, row.projectKey, row.laneId, summary, prefix, lastActivityMs, row.lastSeq, delta, now,
         rowInput.parentChatId ?? null, rowInput.spawnKind ?? null, hasSettledAt ? settledAtMs : null, ...unclaimedUpload(prefix).binds,
       ),
       publishedStatement(env, prefix, {
@@ -594,6 +615,8 @@ async function noteFirstCloudChat(env: CloudEnv, userId: string, now: number, wa
 }
 
 export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null): CloudChatRow {
+  const workGroup = cloudWorkGroupOf(summary?.workGroup);
+  const lead = cloudSessionLeadOf(summary?.lead);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -615,6 +638,8 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     settledAt: row.settled_at != null ? new Date(row.settled_at).toISOString() : null,
     pinned: summary?.pinned === true,
     snoozedUntil: isoTimeOf(summary?.snoozedUntil),
+    ...(workGroup !== undefined ? { workGroup } : {}),
+    ...(lead !== undefined ? { lead } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
     parentChatId: row.parent_chat_id ?? null,
@@ -632,6 +657,19 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
     return null;
   }
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+/** The title of a chat or CLI session as its newest saved copy has it; null when none is saved, or it can't be read. */
+export async function savedChatTitle(env: CloudEnv, userId: string, chatId: string, now: number): Promise<string | null> {
+  const [chat, cli] = await Promise.all([
+    env.DB.prepare("select * from cloud_chat_copies where user_id = ? and chat_id = ? order by updated_at desc limit 1").bind(userId, chatId).first<CopyRow>(),
+    env.DB.prepare("select machine_key from cloud_session_copies where user_id = ? and session_id = ? and kind = 'cli' order by updated_at desc limit 1")
+      .bind(userId, chatId).first<{ machine_key: string }>(),
+  ]);
+  const keys = chat || cli ? await userKeys(env, userId, now) : null;
+  if (!keys) return null;
+  const title = chat ? (await openSummary(keys, chat))?.title : (await cliSessionCopy(env, keys, userId, cli!.machine_key, chatId))?.title;
+  return typeof title === "string" ? title.replace(/\s+/g, " ").trim() || null : null;
 }
 
 /**
@@ -1003,13 +1041,13 @@ async function deleteObjectsUnder(bucket: R2Bucket, prefix: string): Promise<num
  * their own that no list shows (`CLOUD_NATIVE_SUBAGENT_SPAWN_KIND`). Only once
  * the account has no copy of the chat: a move that ran meanwhile keeps both.
  */
-async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string): Promise<void> {
+async function deleteOrphanedSubagentCopies(env: CloudEnv, userId: string, parentChatId: string, allowMissingBucket?: boolean): Promise<void> {
   const rows = await env.DB.prepare(`
     select machine_key, chat_id from cloud_chat_copies
     where user_id = ? and parent_chat_id = ? and spawn_kind = ?
       and not exists (select 1 from cloud_chat_copies where user_id = ? and chat_id = ?)
   `).bind(userId, parentChatId, CLOUD_NATIVE_SUBAGENT_SPAWN_KIND, userId, parentChatId).all<{ machine_key: string; chat_id: string }>();
-  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false });
+  for (const row of rows.results ?? []) await deleteSavedChat(env, userId, row.machine_key, row.chat_id, { followMove: false, allowMissingBucket });
 }
 
 /**
@@ -1032,7 +1070,7 @@ export async function deleteSavedChat(
     ?? (options.followMove === false ? null : await movedRow(env, userId, namedMachineKey, chatId));
   if (!row) {
     // Deleted already; a delete that failed part way leaves its subagents' transcripts to this one.
-    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+    if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId, options.allowMissingBucket);
     return false;
   }
   const machineKey = row.machine_key;
@@ -1060,7 +1098,7 @@ export async function deleteSavedChat(
   await deleteCapsule(env, userId, machineKey, chatId);
   if (row.forked_from_machine_key && row.forked_from_machine_key !== machineKey) await deleteCapsule(env, userId, row.forked_from_machine_key, chatId);
   await sweep(env, [{ key: row.r2_key, exact: false }]);
-  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId);
+  if (options.followMove !== false) await deleteOrphanedSubagentCopies(env, userId, chatId, options.allowMissingBucket);
   logCloud("cloud.chat_deleted", { userId, machineKey, chatId });
   return true;
 }
@@ -1140,10 +1178,10 @@ async function handleMove(request: Request, env: CloudEnv, userId: string, machi
     ),
     moveQueuedMessagesStatement(env, { userId, fromMachineKey: machineKey, toMachineKey, chatId, instanceId: targetInstanceId, now }),
     // Only a cloud computer reads them.
-    ...(targetInstanceId ? [movePendingEditsStatement(env, {
+    ...(targetInstanceId ? movePendingEditsStatements(env, {
       userId, fromMachineKey: machineKey, toMachineKey, sessionId: chatId,
       onlyIf: { sql: "exists (select 1 from cloud_chat_copies where user_id = ? and machine_key = ? and chat_id = ? and forked_from_machine_key = ?)", binds: [userId, toMachineKey, chatId, machineKey] },
-    })] : []),
+    }) : []),
   ]);
   if ((moved[0]?.meta?.changes ?? 0) !== 1) return notFound();
   // Used now. A caller that keeps it reads it from the key the row moved from (`forkedFrom`) until its restore succeeds.
@@ -1193,31 +1231,45 @@ export async function deleteSavedChatsForLane(
 /**
  * Deletes every saved chat, CLI/shell copy, fork capsule, Git summary and queued
  * message saved under one deleted computer's `machineKey` (`@` menus are owned
- * separately by `deleteMenusWithComputer`).
+ * separately by `deleteMenusWithComputer`). With `workedAfter` (another
+ * computer took its place then), only what had work there later: the rest went
+ * along. A change it never read goes with its session's copy; one whose copy
+ * stays has nobody to do it, and the tick ends it (`finishOrphanedSessionEdits`).
  */
 export async function deleteSavedDataForMachine(
   env: CloudEnv,
   userId: string,
   machineKey: string,
+  workedAfter: number | null = null,
 ): Promise<number> {
   const removed = await drainPages(
-    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ? and machine_key = ? limit ?")
-      .bind(userId, machineKey, limit).all<{ chat_id: string }>()).results ?? [],
+    async (limit) => (await env.DB.prepare("select chat_id from cloud_chat_copies where user_id = ?1 and machine_key = ?2 and (?3 is null or last_activity_at > ?3) limit ?4")
+      .bind(userId, machineKey, workedAfter, limit).all<{ chat_id: string }>()).results ?? [],
     async (rows) => {
       let deleted = 0;
       for (const row of rows) {
         if (await deleteSavedChat(env, userId, machineKey, row.chat_id, { followMove: false, keepOwnMenus: true, allowMissingBucket: true })) {
           deleted += 1;
         }
+        if (workedAfter != null) await deleteOrphanedSubagentCopies(env, userId, row.chat_id, true);
       }
       return deleted;
     },
   );
-  await deleteSessionCopiesForMachine(env, userId, machineKey);
+  await deleteSessionCopiesForMachine(env, userId, machineKey, workedAfter);
+  const editsGone = env.DB.prepare(`
+    delete from cloud_session_edits as e where e.user_id = ?1 and e.machine_key = ?2
+      and not exists (select 1 from cloud_chat_copies k where k.user_id = ?1 and k.machine_key = ?2 and k.chat_id = coalesce(e.deleted_with, e.session_id))
+      and not exists (select 1 from cloud_session_copies k where k.user_id = ?1 and k.machine_key = ?2 and k.session_id = coalesce(e.deleted_with, e.session_id))
+  `).bind(userId, machineKey);
+  if (workedAfter != null) {
+    await editsGone.run();
+    return removed;
+  }
   await deleteCapsulesForMachine(env, userId, machineKey);
   await env.DB.batch([
     env.DB.prepare("delete from cloud_chat_messages where user_id = ? and machine_key = ?").bind(userId, machineKey),
-    env.DB.prepare("delete from cloud_session_edits where user_id = ? and machine_key = ?").bind(userId, machineKey),
+    editsGone,
     deleteGitSummariesForMachineStatement(env, userId, machineKey),
   ]);
   return removed;
@@ -1325,7 +1377,7 @@ async function handleSettleChats(
 }
 
 /** The saved-chat routes under `/cloud/chats`. The caller already passed the access gate. */
-export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
+export async function routeSavedChats(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number, waitUntil?: CloudWaitUntil, provider?: CloudProvider | null): Promise<Response> {
   const segments = path.slice(CLOUD_PATHS.chats.length).split("/").filter(Boolean).map((segment) => {
     try {
       return decodeURIComponent(segment);
@@ -1345,7 +1397,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
     if (request.method === "GET") return handleGetChat(url, env, userId, machineKey, second, now);
     if (request.method === "DELETE") {
       if (!bucketFor(env)) return unavailable();
-      return json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
+      return await releaseComputersOfEndedCopies(url, env, userId, { chatId: second }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChat(env, userId, machineKey, second) });
     }
     return notFound();
   }
@@ -1354,7 +1406,7 @@ export async function routeSavedChats(request: Request, url: URL, path: string, 
   }
   if (segments.length === 3 && second === "lanes" && third && ROW_ID.test(third) && request.method === "DELETE") {
     if (!bucketFor(env)) return unavailable();
-    return json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
+    return await releaseComputersOfEndedCopies(url, env, userId, { machineKey, laneId: third }, { provider, now, waitUntil }) ?? json({ deleted: await deleteSavedChatsForLane(env, userId, machineKey, third) });
   }
   if (segments.length === 4 && second && ROW_ID.test(second) && third === "parts" && fourth && SEQ.test(fourth) && request.method === "PUT") {
     return handlePutPart(request, env, userId, machineKey, second, Number(fourth), now, waitUntil);

@@ -20,7 +20,7 @@ import {
   threadCommentsIntendedForSend,
   threadCommentsReadyToSend,
 } from "./threadCommentsSend";
-import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadCommentsForTests, setThreadComments, shownThreadComments, visibleThreadComments } from "./threadCommentsState";
+import { beginSendingThreadComments, changeHostThreadComments, clearHostThreadCommentsForTests, readHostThreadComments, setThreadComments, shownThreadComments, visibleThreadComments } from "./threadCommentsState";
 import {
   changeThreadComment,
   createThreadComment,
@@ -219,7 +219,7 @@ describe("prepareDeviceHeldForSend", () => {
     // The pane is still on the saved copy and misses the live pending-list events.
     const host = createThreadCommentService({ chatSessionsDir: dir, logger: { warn: vi.fn() }, onChanged: () => {} });
     const create = vi.fn(async (args: Parameters<typeof host.create>[0], _pin: OpenProjectBinding) => host.create(args));
-    let saveDuringRead = true;
+    let saveDuringRead = false;
     let queuedReview: ReturnType<typeof host.takeForSend> | undefined;
     const api = withSavedChatReads(
       {
@@ -271,6 +271,7 @@ describe("prepareDeviceHeldForSend", () => {
       expect(create.mock.calls.every(([, callPin]) => callPin === wokePin)).toBe(true);
 
       expect(threadCommentsReadyToSend(sessionId, null)).toHaveLength(2);
+      saveDuringRead = true;
       await api.send({ sessionId, text: "", includeThreadComments: true }, syntheticPin);
       await vi.dynamicImportSettled();
       expect(visibleThreadComments(sessionId).map((comment) => comment.body)).toEqual(["New comment"]);
@@ -619,7 +620,7 @@ describe("prepareDeviceHeldForSend", () => {
     }
   });
 
-  it("cleans up deleted held comments through the woken Cloud pin instead of the stale cloud-saved pin", async () => {
+  it("hands held deletes and ticks to the woken Cloud pin, and reads the comments there again before the send", async () => {
     const sessionId = "chat-cloud-gone-cleanup";
     const syntheticId = `${SAVED_CHATS_MACHINE_PREFIX}mk-gone-1`;
     const syntheticPin: OpenProjectBinding = {
@@ -674,28 +675,92 @@ describe("prepareDeviceHeldForSend", () => {
       if (pin !== wokePin) throw new Error("The saved copy cannot delete.");
       return host.delete(args);
     });
+    const updateSpy = vi.fn(async (args: Parameters<typeof host.update>[0], pin: OpenProjectBinding) => {
+      if (pin !== wokePin) throw new Error("The saved copy cannot update.");
+      return host.update(args);
+    });
     const api = withSavedChatReads(
-      { threadComments: { list: listSpy, delete: deleteSpy } } as unknown as AgentChatApi,
+      { threadComments: { list: listSpy, update: updateSpy, delete: deleteSpy } } as unknown as AgentChatApi,
       {} as never,
       (id) => id === wokePin.targetId,
       { pinFor: vi.fn(async () => wokePin), reached: vi.fn() },
     );
+    const send = () => prepareDeviceHeldForSend({
+      api,
+      sessionId,
+      pin: syntheticPin,
+      attachments: [],
+      carriesComments: true,
+      machineRests: true,
+      machineName: "DAEX Cloud",
+    });
 
     try {
-      await prepareDeviceHeldForSend({
-        api,
-        sessionId,
-        pin: syntheticPin,
-        attachments: [],
-        carriesComments: true,
-        machineRests: true,
-        machineName: "DAEX Cloud",
-      });
+      await send();
       expect(listSpy).toHaveBeenCalledWith({ sessionId }, wokePin);
       expect(deleteSpy).toHaveBeenCalledTimes(1);
       expect(host.list({ sessionId })).toEqual([]);
       expect(heldChat(sessionId).gone).toEqual([]);
+
+      // Resting-Cloud stale guest tick: after wake rejects with revision changed,
+      // applyHeldChanges drops the stale tick AND refreshes host comments through
+      // the woken pin so the guest's new rev 1 text appears immediately on screen.
+      const guestComment = host.create(
+        { sessionId, messageKey: "m2", messageExcerpt: "line", anchor, body: "Safe rev 0" },
+        { author: { kind: "guest", userId: "user_guest", name: "Pat" } },
+      );
+      setThreadComments(sessionId, [guestComment]);
+      changeThreadComment(sessionId, guestComment.id, { includeInNextSend: true }, { pin: syntheticPin, machineRests: true });
+      expect(heldChat(sessionId).changes).toHaveLength(1);
+      // Guest edits the comment to rev 1 on the host before Send wakes the computer.
+      host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 1" });
+      await expect(send()).rejects.toThrow(/guest.*comment.*changed/i);
+      expect(heldChat(sessionId).changes).toEqual([]);
+      expect(visibleThreadComments(sessionId)).toMatchObject([
+        { id: guestComment.id, body: "Edited rev 1", revision: 1, includeInNextSend: false },
+      ]);
+
+      // Nothing is held here now, and the guest edits it once more while the
+      // computer rests: the send still reads it again, so the owner is asked.
+      host.update({ sessionId, commentId: guestComment.id, includeInNextSend: true });
+      setThreadComments(sessionId, host.list({ sessionId }));
+      const atEnter = visibleThreadComments(sessionId);
+      host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 2" });
+      expect((await send()).pin).toBe(wokePin);
+      expect(guestCommentsForNextSend(atEnter, visibleThreadComments(sessionId))).toEqual({ picks: [], changed: true });
+      // Unread, it stops: the host would skip the comment without a word.
+      listSpy.mockRejectedValueOnce(new Error("The computer refused the read."));
+      await expect(send()).rejects.toThrow(/^Not sent\./);
+      // The next send owes that read, also when the pane reads the woken computer at the same time and slower.
+      const newest = host.update({ sessionId, commentId: guestComment.id, body: "Edited rev 3" });
+      let answerPane = () => {};
+      let paneRead: Promise<boolean> | null = null;
+      listSpy.mockImplementationOnce(async (args) => {
+        paneRead = readHostThreadComments(sessionId, async () => {
+          await new Promise<void>((resolve) => { answerPane = resolve; });
+          return host.list(args);
+        });
+        return host.list(args);
+      });
+      let prepared = false;
+      const awake = prepareDeviceHeldForSend({
+        api,
+        sessionId,
+        pin: wokePin,
+        attachments: [],
+        carriesComments: true,
+        machineRests: false,
+        machineName: "DAEX Cloud",
+      }).then(() => { prepared = true; });
+      await vi.waitFor(() => expect(paneRead).not.toBeNull());
+      // The send's own answer is in by now: it still waits for the read that replaced it.
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      expect(prepared).toBe(false);
+      answerPane();
+      await awake;
+      expect(visibleThreadComments(sessionId)).toEqual([newest]);
     } finally {
+      resetThreadCommentsForTests(sessionId);
       fs.rmSync(dir, { recursive: true, force: true });
       replaceCloudConnectionTargets([]);
       replaceSavedChatLocations([]);

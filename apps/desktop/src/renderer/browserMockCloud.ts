@@ -13,6 +13,7 @@
  *  - `blocked`: Free plan refused on this computer (another account used it).
  *  - `idle`: Free plan, one lane unused 2 days (deleted in 1 day, ignored files listed) and one whose computer the idle cleanup removed,
  *    with its saved work; Settings › ADE Cloud also lists saved work from a deleted project's lane.
+ *    `&mockScoutIdle=1` adds a scout's own computer to the ones deleted soon.
  *  - `idlepaid`: Plus, one lane unused 7 days (deleted in 3 days, no ignored-files summary yet).
  *  - `idleheld`: Free plan, one lane ADE didn't delete because it couldn't save its work (over 50 MB).
  *    `&mockCloudHeld=<kind>` stores the reason of that kind instead (`CloudIdleHeldKind`), or `old`:
@@ -39,12 +40,17 @@
  * `&mockMacLane=running|queued|starting|stopped` (with `mockCloudLaneMachine=1`) makes the chat's
  * lane computer (checkout-redesign) a Mac in that state. With `&mockPricing=`, the Mac carries its
  * ad price too and each Mac its price row.
+ * `&mockCloudRunner=mac` (with `mockCloudLaneMachine=1` or `mockCloudChatLane=awake`) attaches a
+ * borrowed DAEX Cloud Mac to that cloud lane's chat (full price by default under `&mockPricing=on`;
+ * add `&mockRunnerAdPrice=1` for the sidebar-card ad-price state). Use `mockCloudRunner=mac:<chatId>`
+ * to attach a borrowed Mac to any specific chat id.
  *
  * It runs after the sign-ins preview (`?mockSignIns=`), keeping its sign-in
  * calls and replacing only the account and computer reads.
  */
 import { mockUpstreamChats, mockUpstreamCredits } from "./browserMockUpstream";
 import { BRAND } from "../shared/brand";
+import { CLOUD_MAC_NAME } from "../shared/cloudMac";
 import {
   CLOUD_MACHINE_DEFAULT_NAME,
   cloudFreeGithubSentence,
@@ -65,6 +71,8 @@ import {
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
 import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
+import { cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot } from "../shared/cloudLaneLife";
+import { cloudAllSizes, cloudShapeOfSizeId, cloudTierKindOf, cloudTierOfMachine } from "../shared/cloudTiers";
 import { githubRepoOf, type CloudLaneMachine, type CloudLaneWithoutComputer } from "../shared/cloudLaneLaunch";
 import {
   CLOUD_MAC_SHAPE,
@@ -160,8 +168,14 @@ function heldReasonPreview(kind: string | null): string {
   }
 }
 
+/** `?mockSizes=all`: a catalog with every size but the retired ones offered, whatever `plans.ts` offers today. */
+function mockSizesOf(catalog: CloudAccountState["catalog"]): CloudAccountState["catalog"] {
+  if (new URLSearchParams(INITIAL_SEARCH).get("mockSizes") !== "all") return catalog;
+  return { ...catalog, sizes: catalog.sizes.map((size) => ({ ...size, offered: !["vm-2x4", "vm-4x32"].includes(size.id!) })) };
+}
+
 /** The server's own catalog (Pricing v2 numbers), with every plan offered. */
-const CATALOG: CloudAccountState["catalog"] = cloudCatalog({ pro: true, max: true });
+const CATALOG: CloudAccountState["catalog"] = mockSizesOf(cloudCatalog({ pro: true, max: true }));
 
 type LaneSpec = {
   id: string;
@@ -201,6 +215,34 @@ function mockLaneIdOf(spec: LaneSpec): string {
   const chatLane = param("mockCloudChatLane");
   if ((chatLane === "awake" && spec.id === "k3j9x0a1") || (chatLane === "asleep" && spec.id === "m2q8w1b2") || (chatLane === "idle" && spec.id === "i9d1l2e3")) return "lane-auth";
   return spec.id === "k3j9x0a1" ? "cloud-lane-checkout" : `lane-${spec.id}`;
+}
+
+/** A size change as the real call answers it: a job, here with every step done (the preview follows none). */
+function mockTierJob(machines: readonly CloudLaneMachine[], args: CloudLaneChangeTierArgs): CloudLaneJobSnapshot {
+  const box = machines.find((entry) => entry.instanceId === args.instanceId) ?? null;
+  const at = new Date().toISOString();
+  const kind = cloudTierKindOf(box?.type) === cloudShapeOfSizeId(args.sizeId).type ? "resize" : "move";
+  return {
+    jobId: `mock-job-${Date.now()}`,
+    kind,
+    timing: args.timing,
+    instanceId: args.instanceId,
+    fromInstanceId: args.instanceId,
+    machineKey: box?.machineKey ?? null,
+    laneId: box?.lane?.laneId ?? null,
+    laneName: box?.lane?.laneName ?? args.instanceId,
+    projectOrigin: box?.lane?.projectOrigin ?? null,
+    ...cloudLaneJobSizeFields(box ? cloudTierOfMachine(box, cloudAllSizes(CATALOG))?.id ?? null : null, args.sizeId),
+    phase: "online",
+    stages: cloudLaneJobStageIds(kind).map((id) => ({ id, status: "done", detail: null, error: null, startedAt: at, endedAt: at })),
+    error: null,
+    requestedByChat: args.requestedByChat ?? null,
+    requestId: args.requestId ?? null,
+    diskGb: args.diskGb ?? null,
+    startedAt: at,
+    updatedAt: at,
+    endedAt: at,
+  };
 }
 
 function machine(spec: LaneSpec, now: number): CloudLaneMachine {
@@ -313,7 +355,7 @@ type Fixture = {
   lanes: LaneSpec[];
   without: Array<{ name: string; reason: "freed" | "inactive" | "idle_cleanup" | "plan_limit" }>;
   /** The idle cleanup's warnings, by lane id in `lanes` (`ignored: null` before the computer reported them). */
-  idle?: Array<{ id: string; inMs: number; days: number; ignored: CloudIgnoredFiles | null; held?: string }>;
+  idle?: Array<{ id: string; inMs: number; days: number; ignored: CloudIgnoredFiles | null; held?: string; scout?: string }>;
   extraHours?: boolean;
   earnedMilli?: number;
   blocked?: boolean;
@@ -519,7 +561,7 @@ function fixture(scenario: Scenario): Fixture {
           days: 3,
           ignored: { checkedAt: Date.now() - 2 * DAY, paths: [".env", ".env.local", "prisma/dev.db"], more: 2, rebuildable: 3 },
           ...(scenario === "idleheld" ? { held: heldReasonPreview(param("mockCloudHeld")) } : {}),
-        }],
+        }, ...(param("mockScoutIdle") === "1" ? [{ id: "s8c0u7t6", inMs: 5 * HOUR, days: 3, ignored: null, scout: "Nova" }] : [])],
       };
     case "idlepaid":
       return {
@@ -656,12 +698,14 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
       const box = machines.find((candidate) => candidate.instanceId === entry.id);
       return {
         instanceId: entry.id,
-        name: box?.name ?? null,
+        name: entry.scout ? `${entry.scout} · ${BRAND.NAME} Scouts` : box?.name ?? null,
+        ...(entry.scout ? { scout: { name: entry.scout } } : {}),
         deletesAt: entry.held ? now + DAY - 2 * HOUR : now + entry.inMs,
         laneName: box?.lane?.laneName ?? null,
         branch: box?.lane ? `ade/${box.lane.laneName}` : null,
         warnedAt: now - DAY,
         idleDays: entry.days,
+        timersDontCount: fix.planId === "free",
         ignoredFiles: entry.ignored,
         held: entry.held ? { at: now - 2 * HOUR, reason: entry.held, kind: idleHeldKindOf(entry.held) } : null,
       };
@@ -819,6 +863,7 @@ export function applyBrowserMockCloud(ade: any): void {
   });
   if (macParam === "1") machines.push(...mockMacMachines(now));
   const runnerParam = param("mockCloudRunner");
+  const runnerIsMac = runnerParam === "mac" || Boolean(runnerParam?.startsWith("mac:"));
   const runnerSpec: LaneSpec | null = runnerParam
     ? {
       id: "r7u9n2e4",
@@ -830,15 +875,30 @@ export function applyBrowserMockCloud(ade: any): void {
       createdAgoMs: 46 * 60_000,
     }
     : null;
+  const runnerOnCloudChat = Boolean(
+    runnerParam && (param("mockCloudLaneMachine") === "1" || param("mockCloudChatLane") === "awake"),
+  );
   if (runnerParam && runnerSpec) {
-    const runnerChatId = runnerParam === "1" ? "demo-chat-tax" : runnerParam;
-    machines.push({
+    const runnerChatId = runnerParam === "mac"
+      ? (param("mockCloudLaneMachine") === "1" ? "cloud-chat-1" : "mock-session-codex-1")
+      : runnerParam.startsWith("mac:")
+        ? (runnerParam.slice(4) || "cloud-chat-1")
+        : runnerParam === "1"
+          ? "demo-chat-tax"
+          : runnerParam;
+    const baseRunner: CloudLaneMachine = {
       ...machine(runnerSpec, now),
-      name: BRAND.CLOUD_NAME,
+      name: runnerIsMac ? CLOUD_MAC_NAME : BRAND.CLOUD_NAME,
       lane: null,
       runnerChatId,
       runnerProjectOrigin: "github.com/acme/web",
-    });
+      runnerChatInstanceIds: runnerOnCloudChat ? [machines[0]!.instanceId] : [],
+    };
+    machines.push(
+      runnerIsMac
+        ? asMockMac(baseRunner, { state: "running", status: "running", usedGb: 8.2, agoMs: 14 * 60_000 }, now)
+        : baseRunner,
+    );
   }
   let state = account(fix, machines, now);
   // `&mockUpstream=`: the account DAEX Upstream is open for (`browserMockUpstream.ts`).
@@ -857,7 +917,7 @@ export function applyBrowserMockCloud(ade: any): void {
     state = { ...state, freePlan: next.freePlan, hours: next.hours, ...(state.freeModels ? { freeModels: { ...state.freeModels, locked: undefined } } : {}) };
     for (const listener of statusListeners) listener();
   };
-  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
+  if (macParam === "1" || macParam === "offer" || macParam === "broke" || macLaneState || runnerIsMac) state = { ...state, catalog: { ...state.catalog, mac: MOCK_MAC_OFFER } };
   // Credits: the iPhone has used some of the balance.
   const withCredits = (next: CloudAccountState): CloudAccountState => {
     let out = next;
@@ -940,7 +1000,10 @@ export function applyBrowserMockCloud(ade: any): void {
       const full = macRate ? macRate.creditMilliPerMinute * 60 : size?.multiplierMilli ?? 0;
       const ad = macRate ? (macRate.adCreditMilliPerMinute ?? macRate.creditMilliPerMinute) * 60 : size?.adMultiplierMilli ?? full;
       const awake = box.state === "running";
-      const picked = awake && reasonsParam ? reasons[awakeIndex++ % reasons.length]! : null;
+      const cloudChatBorrowed = Boolean(box.runnerChatId && runnerOnCloudChat);
+      const picked = cloudChatBorrowed
+        ? (param("mockRunnerAdPrice") === "1" ? null : "not_in_use" as const)
+        : (awake && reasonsParam ? reasons[awakeIndex++ % reasons.length]! : null);
       const reason: CloudFullPriceReason | null = !ads.available ? "no_ads_here" : !ads.on ? "ads_off" : !awake ? "not_in_use" : picked;
       const now = reason == null ? "ad" as const : "full" as const;
       return { instanceId: box.instanceId, now, reason, adUntil: now === "ad" ? Date.now() + 40 * 60_000 : null, rateMilli: now === "ad" ? ad : full, otherRateMilli: now === "ad" ? full : ad };
@@ -968,7 +1031,7 @@ export function applyBrowserMockCloud(ade: any): void {
     const available = pricingKind !== "none";
     const noticeSeen = pricingKind === "on" || pricingKind === "off" || pricingKind === "zero";
     const on = available && (pricingKind === "on" || pricingKind === "zero");
-    const v3 = cloudCatalog({ pro: true, max: true }, state.planId ?? "free", { v3: { discountPct, smallFullMilli: free ? 500 : 0, freeSmallMilli: 500 } });
+    const v3 = mockSizesOf(cloudCatalog({ pro: true, max: true }, state.planId ?? "free", { v3: { discountPct, smallFullMilli: free ? 500 : 0, freeSmallMilli: 500 } }));
     // A Mac offered before keeps its offer, now with its ad price (the server's `adCreditMilliPerMinute`).
     const mac = state.catalog.mac;
     const catalog = mac ? { ...v3, mac: { ...mac, adCreditMilliPerMinute: Math.round((mac.creditMilliPerMinute * (100 - discountPct)) / 100) } } : v3;
@@ -1385,11 +1448,13 @@ export function applyBrowserMockCloud(ade: any): void {
         return { state: "sent", messageId: args.messageId, wake: { state: "launching", launchId: null } };
       },
     } : {}),
-    laneLife: async ({ method }: { method: string }) => {
+    laneLife: async ({ method, args }: { method: string; args?: unknown }) => {
       if (method === "lanesWithoutComputer") return without;
       if (method === "listJobs") return [];
       if (method === "workState") return { unpushed: false, checked: true };
       console.info(`[browser mock] cloud.laneLife ${method}`);
+      if (method === "changeTier") return mockTierJob(machines, args as CloudLaneChangeTierArgs);
+      if (method === "retryJob" || method === "promoteJobNow" || method === "cancelJob" || method === "dismissJob") return null;
       return { ok: true, message: "Done in the preview." };
     },
     onLaneJob: () => () => undefined,

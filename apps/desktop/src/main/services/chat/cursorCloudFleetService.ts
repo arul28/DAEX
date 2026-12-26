@@ -16,6 +16,7 @@ import type { createLaneService } from "../lanes/laneService";
 import { resolveGithubSshAliasUrl } from "../github/githubSshAlias";
 import { redactGitOutput } from "../../utils/redaction";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 export type CursorCloudIngressStatusLike = {
   state: CursorCloudFleetRelayState;
@@ -59,10 +60,6 @@ const ENRICH_CONCURRENCY = 4;
 const ORIGIN_CACHE_TTL_MS = 60_000;
 const FLEET_CACHE_TTL_MS = 2_000;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -100,6 +97,7 @@ function readRunPushedBranches(
 
 function normalizeRunStatus(status: string | null): CursorCloudFleetRunStatus | undefined {
   const lower = status?.toLowerCase();
+  if (lower === "waiting_for_background_work") return "running";
   if (
     lower === "creating"
     || lower === "running"

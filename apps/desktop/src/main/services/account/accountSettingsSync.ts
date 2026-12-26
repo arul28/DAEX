@@ -33,6 +33,7 @@ import {
   type AccountActionPool,
 } from "./accountActionBridge";
 import { BRAND } from "../../../shared/brand";
+import { isRecord } from "../../../shared/guards";
 
 export const ACCOUNT_SETTINGS_UNAVAILABLE_MESSAGE =
   `${BRAND.NAME}'s background service isn't running on this computer, so account settings stay on this machine for now.`;
@@ -50,10 +51,6 @@ export type AccountSettingsSyncOptions = {
   /** Called after a confirmed account-scoped preset write/delete reaches the brain. */
   onHarnessPresetsChanged?: () => void | Promise<void>;
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
 
 function toRow(value: unknown): AccountSettingRow | null {
   if (!isRecord(value)) return null;

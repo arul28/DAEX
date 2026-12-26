@@ -5,7 +5,15 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BotCallError, createBotHostRouter, type BotHostRouterDeps } from "./botHostRouter";
 import { expectedErrorKind } from "../../../../desktop/src/shared/expectedError";
 import { projectCtoBotId } from "./botMigration";
+import { cloudMoveSendRefusal } from "../power/cloudMoveMark";
 import { getSessionInputOrigin } from "../../../../desktop/src/main/services/chat/sessionInputOrigins";
+import {
+  configureExternalChatStore,
+  setExternalParentRouter,
+  spawnDeliveryKey,
+} from "../../../../desktop/src/main/services/chat/externalChats";
+import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
+import { createCrossScopeChats } from "../chat/crossScopeChats";
 import type { BotHome, BotId } from "../../../../desktop/src/shared/types/bots";
 
 const HERE = "device-here";
@@ -22,6 +30,7 @@ const cloudHome = (ids: { instanceId: string | null; deviceId: string | null; ma
 const dirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -30,7 +39,7 @@ type ChatFake = Record<string, (...args: never[]) => unknown>;
 function setup(
   rows: { id: BotId; kind?: "bot" | "cto"; home: BotHome | null; deleted?: boolean; createdBy?: { kind: "person" } | { kind: "bot"; botId: BotId }; status?: { sessionId: string; homeDeviceId?: string; texts?: true } }[],
   chat: ChatFake | null = null,
-  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"] } = {},
+  options: { cloudApi?: unknown; stateDir?: string; projects?: BotHostRouterDeps["projects"]; texts?: BotHostRouterDeps["texts"]; moveRefusal?: BotHostRouterDeps["moveRefusal"] } = {},
 ) {
   const bots = new Map(rows.filter((row) => !row.deleted).map((row) => [row.id, {
     id: row.id,
@@ -81,6 +90,7 @@ function setup(
     cloudApi: async () => (options.cloudApi ?? null) as never,
     serverVersion: "test",
     ...(options.texts ? { texts: options.texts } : {}),
+    ...(options.moveRefusal ? { moveRefusal: options.moveRefusal } : {}),
     stateDir,
     logger: { info: () => {}, warn: () => {} } as never,
   });
@@ -103,6 +113,25 @@ describe("where a scout's calls go", () => {
   ])("%s", (_label, id, home, expected) => {
     const { router } = setup([{ id, home }]);
     expect(router.resolve(id)).toMatchObject(expected);
+  });
+
+  // Opening a project makes its `cto` folder, so a memory that never came would look whole.
+  it("says a project CTO's memory didn't come with a move, also once its project is open", async () => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moved-lead-"));
+    dirs.push(rootPath);
+    const memoryDir = path.join(resolveAdeLayout(rootPath).adeDir, "cto");
+    const { router, scopesGet } = setup([{ id: CTO, home: machineHome(THERE) }], null, {
+      projects: { list: () => [{ projectId: "project-app", rootPath, displayName: "app", gitOriginUrl: ORIGIN, lastOpenedAt: 1 }] },
+    });
+    scopesGet.mockImplementation((async () => {
+      fs.mkdirSync(memoryDir, { recursive: true });
+      return { runtime: { projectRoot: rootPath, agentChatService: {} } };
+    }) as never);
+
+    fs.mkdirSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBe(memoryDir);
+    fs.rmSync(memoryDir, { recursive: true });
+    expect((await router.openMovedScout(CTO)).memoryDir).toBeNull();
   });
 
   it("refuses a deleted or unknown scout, even a project CTO whose checkout is here", () => {
@@ -377,6 +406,35 @@ describe("asks kept for a resting cloud home", () => {
     fs.writeFileSync(file, "");
     const blocked = setup(rows, null, { cloudApi: { sendChatMessage }, stateDir: path.join(file, "state") });
     await expect(blocked.router.port.ask(cloudAsk("r2"))).resolves.toMatchObject({ accepted: false, code: "home_offline" });
+  });
+
+  it("starts no turn while DAEX Cloud moves the scout's computer: the caller hears it is moving, and an ask waits with the files that move", async () => {
+    const adeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ade-moving-"));
+    dirs.push(adeHome);
+    vi.stubEnv("ADE_CLOUD_INSTANCE_ID", "abcde12345");
+    vi.useFakeTimers();
+    const mark = path.join(adeHome, "cloud", "moving.json");
+    fs.mkdirSync(path.dirname(mark));
+    fs.writeFileSync(mark, JSON.stringify({ until: Date.now() + 60 * 60_000 }));
+    const turn = vi.fn(async (input: { requestId?: string }) => ({ accepted: true, requestId: input?.requestId, delivery: "now" }));
+    const chat = new Proxy({} as ChatFake, { get: (_target, name) => (name === "then" ? undefined : turn) });
+    const { router, stateDir } = setup([{ id: SCOUT, home: machineHome(HERE), status: { sessionId: "chat-1", homeDeviceId: HERE } }], chat, { moveRefusal: () => cloudMoveSendRefusal(adeHome) });
+    const person = { role: "cto" as const, userClient: true, remoteBrain: false };
+
+    for (const method of ["ask", "chat.send", "chat.startScout", "chat.steer", "chat.approve", "chat.respondToInput", "chat.recoverTurn", "chat.startCodexRealtime"]) {
+      await expect(router.call({ botId: SCOUT, method, args: cloudAsk("r0") }, person), method).rejects.toMatchObject({ code: "computer_moving" });
+    }
+    await expect(router.port.ask(cloudAsk("r1"))).resolves.toMatchObject({ accepted: true });
+    await router.flushDeferred();
+    const kept = () => JSON.parse(fs.readFileSync(path.join(stateDir, "deferred-asks.json"), "utf8")).map((entry: { ask: { requestId: string } }) => entry.ask.requestId);
+    // A move takes longer than the fast tries go on.
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect([turn.mock.calls.length, kept()]).toEqual([0, ["r1"]]);
+
+    // Nothing else happens on this computer, and the ask goes all the same.
+    fs.rmSync(mark);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect([turn.mock.calls.map(([input]) => input.requestId), kept()]).toEqual([["r1"], []]);
   });
 
   it("uses caller-supplied launchId for chat.startScout and never reuses a cancelled in-flight launch", async () => {
@@ -823,5 +881,304 @@ describe("asks kept for a resting cloud home", () => {
     expect((err as BotCallError).code).toBe("not_found");
     expect((err as Error).message).toBe("That picture is no longer on this computer.");
     expect(expectedErrorKind(err)).toBe("user");
+  });
+
+  it("graduates an unbooted project Lead via findChat and migrates same-project, cross-project children, outbox, and mirrored cards", async () => {
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-adopt-lead-"));
+    dirs.push(stateDir);
+    configureExternalChatStore(path.join(stateDir, "external-chats.json"));
+    const leadId = "lead-unbooted-1";
+    const projARoot = path.join(stateDir, "proj-a");
+    const projBRoot = path.join(stateDir, "proj-b");
+    // Unbooted project A has the Lead's transcript on disk so `findChat` locates it.
+    const transcriptDir = resolveAdeLayout(projARoot).chatTranscriptsDir;
+    fs.mkdirSync(transcriptDir, { recursive: true });
+    fs.writeFileSync(path.join(transcriptDir, `${leadId}.jsonl`), "");
+
+    const reparentedA: unknown[] = [];
+    const reparentedB: unknown[] = [];
+    const leadDeleted: unknown[] = [];
+    let bootedA = false;
+
+    const projARuntime = {
+      projectRoot: projARoot,
+      project: { displayName: "Project A" },
+      sessionService: {
+        get: (id: string) => (id === leadId ? { id: leadId, lead: { childReportMode: "immediate" } } : null),
+      },
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === leadId ? "auto-edit" : null),
+        getSessionSummary: vi.fn(async (id: string) => (id === leadId ? { sessionId: leadId, status: "idle", modelId: "gpt-5.6-sol", title: "Release Lead" } : null)),
+        prepareCloudRestCapsule: vi.fn(async () => ({ capsule: null })),
+        readFullTranscriptEnvelopes: vi.fn(() => []),
+        listSessions: vi.fn(async () => [
+          { sessionId: leadId, archivedAt: null },
+          { sessionId: "child-a1", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A" },
+          { sessionId: "child-a2", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker A2" },
+        ]),
+        listPendingInputs: vi.fn(({ sessionId }: { sessionId: string }) => ({
+          requests: sessionId === "child-a1"
+            ? [
+                {
+                  requestId: "req-a1",
+                  itemId: "req-a1",
+                  source: "codex",
+                  kind: "question",
+                  title: "Confirm migration?",
+                  questions: [{ id: "q1", question: "Confirm migration?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+                {
+                  requestId: "req-perm",
+                  itemId: "req-perm",
+                  source: "codex",
+                  kind: "permissions",
+                  title: "Grant permissions",
+                  questions: [],
+                  allowsFreeform: false,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                },
+              ]
+            : sessionId === "child-a2"
+              ? [{
+                  requestId: "req-a2",
+                  itemId: "req-a2",
+                  source: "codex",
+                  kind: "question",
+                  title: "Already mirrored by setParent",
+                  questions: [{ id: "q2", question: "Already mirrored?" }],
+                  allowsFreeform: true,
+                  blocking: true,
+                  canProceedWithoutAnswer: false,
+                }]
+              : [],
+        })),
+        setParent: vi.fn((args: { sessionId: string; parentSessionId: string }) => {
+          reparentedA.push(args);
+          // Simulate real `agentChatService.setParent` migrating child-a2's card itself.
+          if (args.sessionId === "child-a2") {
+            chats.router.mirrorChildPendingInput?.({
+              kind: "open",
+              parentSessionId: args.parentSessionId,
+              childSessionId: "child-a2",
+              childProjectRoot: projARoot,
+              childItemId: "req-a2",
+              eventKind: "tool_call",
+              requestKind: "question",
+              description: "Already mirrored by setParent",
+              detail: null,
+              request: {
+                requestId: "child_card:child-a2:req-a2",
+                itemId: "child_card:child-a2:req-a2",
+                source: "codex",
+                kind: "question",
+                title: "Already mirrored by setParent",
+                questions: [{ id: "q2", question: "Already mirrored?" }],
+                allowsFreeform: true,
+                blocking: true,
+                canProceedWithoutAnswer: false,
+                turnId: null,
+              },
+            });
+          }
+        }),
+        deleteSession: vi.fn(async (args: unknown) => { leadDeleted.push(args); }),
+      },
+    };
+
+    const projBRuntime = {
+      projectRoot: projBRoot,
+      sessionService: { get: () => null },
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === "child-b1" ? "auto-edit" : null),
+        listSessions: vi.fn(async () => [
+          { sessionId: "child-b1", orchestrationParentSessionId: leadId, spawnKind: "subagent", archivedAt: null, title: "Worker B" },
+        ]),
+        setParent: vi.fn((args: unknown) => { reparentedB.push(args); }),
+      },
+    };
+
+    let createdScoutSessionId = "";
+    const botsDeliveries: unknown[] = [];
+    const botsMirroredEvents: unknown[] = [];
+    const botsRuntime = {
+      agentChatService: {
+        permissionLevelOf: (id: string) => (id === createdScoutSessionId ? "full-auto" : null),
+        restoreSavedCloudChat: vi.fn(async (args: { sessionId: string }) => { createdScoutSessionId = args.sessionId; }),
+        listBotSessions: vi.fn(async () => [{ sessionId: createdScoutSessionId }]),
+        deliverExternalChildCompletion: vi.fn(async (wake: unknown) => {
+          botsDeliveries.push(wake);
+          return "delivered";
+        }),
+        receiveExternalChildPendingInput: vi.fn((event: unknown) => { botsMirroredEvents.push(event); }),
+        deleteSession: vi.fn(async () => undefined),
+      },
+      sessionService: {
+        get: (id: string) => (createdScoutSessionId && id === createdScoutSessionId ? { id: createdScoutSessionId, identityKey: "cto" } : null),
+      },
+    };
+
+    // Seed a backed-off local outbox wake for the unbooted Lead so graduation
+    // migrates and delivers it to the new Scout without pre-booting project A.
+    fs.writeFileSync(path.join(stateDir, "external-parent-wakes.json"), JSON.stringify([{
+      key: spawnDeliveryKey(leadId, "child-b1", "turn-b1"),
+      wake: {
+        parentSessionId: leadId,
+        childSessionId: "child-b1",
+        childTitle: "Worker B",
+        childProvider: "codex",
+        spawnKind: "subagent",
+        resultStatus: "completed",
+        summary: "done",
+        spawnCompletion: { childSessionId: "child-b1", childTitle: "Worker B", spawnKind: "subagent", status: "completed", childTurnId: "turn-b1" },
+        wakeText: "Worker B finished",
+        childProjectRoot: projBRoot,
+      },
+      target: { kind: "local" },
+      attempts: 1,
+      firstQueuedAt: Date.now(),
+      nextAttemptAt: Date.now() + 60_000,
+    }]));
+
+    const chats = createCrossScopeChats({
+      projectRegistry: {
+        list: () => [
+          { projectId: "project-a", rootPath: projARoot },
+          { projectId: "project-b", rootPath: projBRoot },
+        ],
+      },
+      scopeRegistry: {
+        get: async (projectId: string) => {
+          if (projectId === "project-a") {
+            bootedA = true;
+            return { runtime: projARuntime as never };
+          }
+          if (projectId === "project-b") return { runtime: projBRuntime as never };
+          throw new Error(`unexpected project ${projectId}`);
+        },
+        getIfBooted: (projectId: string) => {
+          if (projectId === "project-a" && bootedA) return Promise.resolve({ runtime: projARuntime as never });
+          if (projectId === "project-b") return Promise.resolve({ runtime: projBRuntime as never });
+          return null;
+        },
+        isOpenBlocked: () => false,
+      },
+      personalChatScope: null,
+      botsScope: {
+        stateRoot: path.join(stateDir, "bots"),
+        runtimeForDelivery: async () => botsRuntime as never,
+        peekRuntime: () => Promise.resolve(botsRuntime as never),
+      },
+      stateDir,
+    });
+    const restoreRouter = setExternalParentRouter(chats.router);
+    try {
+      // Seed an existing local cross-project mirrored card from child-b1 -> old leadId.
+      chats.router.mirrorChildPendingInput?.({
+        kind: "open",
+        parentSessionId: leadId,
+        childSessionId: "child-b1",
+        childProjectRoot: projBRoot,
+        childItemId: "item-b1",
+        eventKind: "tool_call",
+        requestKind: "question",
+        description: "Branch name?",
+        detail: null,
+        request: {
+          requestId: "child_card:child-b1:item-b1",
+          itemId: "child_card:child-b1:item-b1",
+          source: "codex",
+          kind: "question",
+          title: "Branch name?",
+          questions: [{ id: "q1", question: "Branch name?" }],
+          allowsFreeform: true,
+          blocking: true,
+          canProceedWithoutAnswer: false,
+          turnId: null,
+        },
+      });
+
+      const registry = {
+        available: () => true,
+        read: () => ({ bots: [], deleted: [], skipped: [] }),
+        write: vi.fn(async () => undefined),
+        onChange: () => () => {},
+        canonicalId: (id: BotId) => id,
+        get: () => null,
+        isDeleted: () => false,
+      };
+      const router = createBotHostRouter({
+        registry: registry as unknown as BotHostRouterDeps["registry"],
+        projects: {
+          list: () => [
+            { projectId: "project-a", rootPath: projARoot, displayName: "Project A", gitOriginUrl: null, lastOpenedAt: 1 },
+            { projectId: "project-b", rootPath: projBRoot, displayName: "Project B", gitOriginUrl: null, lastOpenedAt: 1 },
+          ],
+        },
+        scopes: {
+          get: async (id) => ({ runtime: (id === "project-a" ? projARuntime : projBRuntime) as never }),
+          getIfBooted: (id) => (id === "project-b" ? Promise.resolve({ runtime: projBRuntime as never }) : null),
+        },
+        botsScope: () => ({
+          runtimeForDelivery: async () => botsRuntime as never,
+          bootedRuntime: async () => botsRuntime as never,
+          laneId: async () => "bots-lane-1",
+          hostScout: async () => ({ runtime: botsRuntime as never, set: {} as never }),
+        }),
+        localDeviceId: () => HERE,
+        localMachineKey: () => "machine-here",
+        cloudInstanceId: () => null,
+        crossScopeChats: () => chats,
+        machineBridge: async () => null,
+        cloudApi: async () => null,
+        serverVersion: "test",
+        signedIn: () => true,
+        stateDir,
+        logger: { info: () => {}, warn: () => {} },
+      });
+
+      const adopted = await router.adoptChat(
+        { sessionId: leadId, name: "Release Scout" },
+        { role: "cto", userClient: true, remoteBrain: false },
+      );
+      expect(adopted.sessionId).toBe(createdScoutSessionId);
+      // Unbooted project A was discovered via findChat and booted.
+      expect(bootedA).toBe(true);
+      // Both same-project (child-a1, child-a2) and cross-project (child-b1) children were re-parented to the new Scout.
+      expect(reparentedA).toEqual([
+        { sessionId: "child-a1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+        { sessionId: "child-a2", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true },
+      ]);
+      expect(reparentedB).toEqual([{ sessionId: "child-b1", parentSessionId: adopted.sessionId, spawnKind: "subagent", allowExternalParent: true }]);
+      expect(leadDeleted).toEqual([{ sessionId: leadId, keepSubagents: true, keepCloudRunners: true }]);
+      // Cross-project card (item-b1) and mirrorable same-project cards (req-a1, req-a2) are on the new Scout;
+      // non-mirrorable `permissions` card (`req-perm`) is skipped and `req-a2` is never duplicated.
+      expect(chats.router.collectExternalChildPendingInputs?.(leadId)).toEqual([]);
+      const migratedCards = chats.router.collectExternalChildPendingInputs?.(adopted.sessionId) ?? [];
+      expect(migratedCards).toEqual(expect.arrayContaining([
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a1", childItemId: "req-a1" }),
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
+      ]));
+      expect(migratedCards.some((card) => card.childItemId === "req-perm")).toBe(false);
+      await vi.waitFor(() => expect(botsMirroredEvents).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-b1", childItemId: "item-b1" }),
+        expect.objectContaining({ kind: "open", parentSessionId: adopted.sessionId, childSessionId: "child-a2", childItemId: "req-a2" }),
+      ])));
+      expect(botsMirroredEvents.filter((event) =>
+        (event as { kind?: string; childItemId?: string }).kind === "open"
+        && (event as { childItemId?: string }).childItemId === "req-a2")).toHaveLength(1);
+      // Queued outbox wake for the old Lead was migrated and delivered to the new Scout.
+      await vi.waitFor(() => expect(botsDeliveries).toEqual([
+        expect.objectContaining({ parentSessionId: adopted.sessionId, childSessionId: "child-b1" }),
+      ]));
+    } finally {
+      restoreRouter();
+      configureExternalChatStore(null);
+      chats.stop();
+    }
   });
 });

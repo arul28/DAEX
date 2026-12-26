@@ -13,7 +13,7 @@
  */
 
 import { CloudApiError, type CloudApiClient, type CloudMentionAnswer } from "../cloudApiClient";
-import { isCloudTierId, type CloudTierId } from "../cloudTiers";
+import { cloudSizeFields, cloudSizeIdOf, type CloudSizeId } from "../cloudTiers";
 import {
   ACCOUNT_MODEL_FAVORITE_ID_MAX,
   ACCOUNT_MODEL_FAVORITES_MAX,
@@ -91,7 +91,7 @@ export type AdeCloudAccountCall =
   | { call: "macView"; instanceId: string; control?: boolean }
   /** Starts a scout's DAEX Cloud computer (`POST /cloud/launches`, `kind: "bot"`). Works on web with no local brain. */
   /** `messageId`: the id of the first message it starts for, when the person wrote one. */
-  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null; /** The size picked for it; left out: Small. */ sizeId?: CloudTierId | null }
+  | { call: "botLaunchStart"; launchId: string; botId: string; name: string; projectOrigin?: string | null; messageId?: string | null; /** The size picked for it; left out: Small. */ sizeId?: CloudSizeId | null }
   /** Reads a launch's live stage progress (`GET /cloud/launches/:id`). */
   | { call: "botLaunchStatus"; launchId: string }
   /** A scout's launch in progress or just failed (`GET /cloud/launches?botId=`), so a reopened page shows it again. */
@@ -377,11 +377,12 @@ async function dispatch(api: CloudApiClient, call: Record<string, unknown>): Pro
       const name = required(call.name, 60, "name");
       const projectOrigin = text(call.projectOrigin, ORIGIN_MAX);
       const messageId = text(call.messageId, 64);
+      const size = cloudSizeIdOf(call.sizeId);
       return await api.startLaunch({
         launchId,
         kind: "bot",
         bot: { botId: call.botId, name, projectOrigin: projectOrigin ?? null },
-        ...(isCloudTierId(call.sizeId) ? { sizeId: call.sizeId } : {}),
+        ...(size ? cloudSizeFields(size) : {}),
         ...(messageId ? { adProof: { chatId: launchId, messageId } } : {}),
       });
     }

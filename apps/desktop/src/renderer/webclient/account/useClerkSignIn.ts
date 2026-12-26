@@ -24,7 +24,7 @@ import {
 
 /**
  * What ADE's own sign-in card needs to run a Clerk sign-in on its page.
- * Built by the web shell (`WebClientRoot`), for two callers:
+ * Built by the boot shell (`WebClientBoot`), for two callers:
  *  - ADE Web's signed-out page: `finish` starts ADE Web's OAuth sign-in, which
  *    Clerk completes at once because this page just made the session;
  *  - the page a desktop or CLI sign-in opens (`/sign-in?continue=…`): `finish`

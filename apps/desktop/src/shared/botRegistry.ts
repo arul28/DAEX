@@ -26,7 +26,7 @@
 import { ACCOUNT_SCOPE_ALL, accountRepoScopeKey } from "./accountSettingsScope";
 import { BRAND } from "./brand";
 import { botNoticeLine } from "./botPush";
-import { isCloudTierId } from "./cloudTiers";
+import { cloudSizeFieldsOf } from "./cloudTiers";
 import { CTO_ACCOUNT_COPY_VAULT_KEY, CTO_ACCOUNT_COPY_VAULT_KIND } from "./ctoAccountCopy";
 import type { CtoHomeMachineRecord } from "./ctoHomeMachine";
 import {
@@ -765,7 +765,7 @@ function readHome(value: unknown): BotHome | undefined {
       deviceId,
       machineKey,
       ...(isStringOrNull(value.name) ? { name: value.name } : {}),
-      ...(isCloudTierId(value.sizeId) ? { sizeId: value.sizeId } : {}),
+      ...cloudSizeFieldsOf(value),
       chosenAt: value.chosenAt,
     };
   }

@@ -52,7 +52,6 @@ import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { payPromoQuietly } from "./promoCodes";
 import {
-  CLOUD_DELETED_ACCOUNT_PREFIX,
   CLOUD_PATHS,
   CLOUD_PHONE_BUILD_NEEDS,
   CLOUD_PHONE_DEFAULT_SLOT,
@@ -87,7 +86,7 @@ import {
   type CloudPhoneView,
 } from "./contract";
 import { readBoundedBody } from "../sinkUtils";
-import { sha256Hex } from "../../../worker-common/src/crypto";
+import { ACCOUNT_DELETED_MESSAGE, deletedAccountKey, deletionRecorded, isDeletedAccountKey } from "./deletedAccount";
 import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
@@ -325,9 +324,10 @@ async function savePhone(
   // `enforceMaxPhones`: also fence live commits against concurrent max_phones reductions without
   // exempting an already-inserted webhook row (#12).
   // The spend write checks the account in this transaction, including webhook
-  // and reconciliation updates which do not supply the start's free flag.
-  const spend = spendStatements(env, userId, session.provider ?? "nomac", facts.costMicros, now, session.id,
-    { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [userId, session.id] });
+  // and reconciliation updates which do not supply the start's free flag. The
+  // row says whose it is: a deletion can have moved it to the hash meanwhile.
+  const spend = [...new Set([userId, await deletedAccountKey(userId)])].flatMap((id) => spendStatements(env, id, session.provider ?? "nomac", facts.costMicros, now, session.id,
+    { sql: "exists (select 1 from cloud_phones where user_id = ? and phone_id = ?)", binds: [id, session.id] }));
   const [saved, charge] = await env.DB.batch([
     env.DB.prepare(`
       insert into cloud_phones (phone_id, user_id, device, state, created_at, ready_at, ended_at, billed_seconds, cost_micros, end_reason, free, stop_at, updated_at, provider, provider_ref, credits, rate_milli, slot, max_end_at, provider_seen_at)
@@ -1256,7 +1256,7 @@ export async function stopPhonesDue(env: CloudEnv, now: number): Promise<void> {
       // A deleted account's phone (its start ended after the deletion and its stop failed): its Revyl
       // workspace, kept under the same key, is disconnected first (that stops its phones; a failure is
       // tried again next tick), then the phone is stopped until it is.
-      if (isDeletedAccount(row.user_id)) {
+      if (isDeletedAccountKey(row.user_id)) {
         await forgetRevylAccount(env, row.user_id);
         await stopPhone(env, row.user_id, row.phone_id, now, "account_deleted");
         continue;
@@ -1360,6 +1360,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       access,
       minutes: minutesOf(context.usage),
       phone: context.live ? summaryOfSession(context.live.session, context.live.stopNotice, context.live.personAt, slot) : null,
+      ...(context.liveRowId ? { unreadable: true } : {}),
       recent: recentPhonesOf(context.rows, now, choice !== null),
       abilities: context.live ? [...CLOUD_PHONE_PROVIDER_ABILITIES[context.live.where.provider]] : nextAbilities(env, picked),
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
@@ -1979,6 +1980,8 @@ async function startPhone(
   let provider: CloudPhoneProvider = context.live?.where.provider ?? "nomac";
   // `attach`: a token for the live phone only (a brain keeping it on); never a start. A client that can't
   // drive the live phone's provider (an old brain, a Revyl phone) is told it isn't running.
+  // A live phone whose provider can't answer just now may still run: never told as off.
+  if (body.attach === true && !session && context.liveRowId) return fail("phone_unavailable", "Your DAEX Cloud iPhone isn't answering right now. Try again in a moment.", 503);
   if (body.attach === true && (!session || !drives(provider))) return fail("phone_not_running", "Your DAEX Cloud iPhone isn't running.", 409);
   // A plain start from that client, with such a phone live: it can't drive what it would get (an empty token).
   if (session && !drives(provider)) {
@@ -2054,16 +2057,12 @@ async function startPhone(
       return routed;
     }
     // One start per account at a time, across providers and machines: enforces `count(live) < max_phones` atomically
-    // and fences starts against account deletion (`deleted_at is null`).
+    // and fences starts against account deletion, recorded or run.
     const startingElsewhere = (): Response => fail("phone_starting", "Your DAEX Cloud iPhone is starting. Try again in a moment.", 409);
-    const claimed = await env.DB.prepare("update cloud_accounts set phone_start_claim = ? where user_id = ? and deleted_at is null and (phone_start_claim is null or phone_start_claim < ?)")
+    const claimed = await env.DB.prepare("update cloud_accounts set phone_start_claim = ?1 where user_id = ?2 and deleted_at is null and not exists (select 1 from account_erasures where user_id = ?2) and (phone_start_claim is null or phone_start_claim < ?3)")
       .bind(now, userId, now - PHONE_START_CLAIM_MS).run();
     if ((claimed.meta?.changes ?? 0) !== 1) {
-      const goneAccount = await env.DB.prepare("select deleted_at from cloud_accounts where user_id = ?").bind(userId).first<{ deleted_at: number | null }>();
-      if (!goneAccount || goneAccount.deleted_at != null) {
-        return fail("not_found", "This DAEX account no longer exists.", 404);
-      }
-      return startingElsewhere();
+      return await deletionRecorded(env, userId) ? fail("not_found", ACCOUNT_DELETED_MESSAGE, 404) : startingElsewhere();
     }
     let begun: Awaited<ReturnType<typeof startOnRoute>>;
     let priorLiveCount = 0;
@@ -2084,7 +2083,7 @@ async function startPhone(
         env.DB.prepare("select * from cloud_phones where user_id = ? and (created_at >= ? or ended_at >= ? or state = 'live')").bind(userId, startOfUtcDayMs, startOfUtcDayMs),
       ]);
       const held = (heldRes?.results?.[0] as Pick<AccountRow, "phone_start_unsure" | "phone_start_unsure_at"> | undefined) ?? null;
-      if (!held) return fail("not_found", "This DAEX account no longer exists.", 404);
+      if (!held) return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       const allReservations = (reservationsRes?.results ?? []) as StartReservationRow[];
       const activeReservations = allReservations.filter((r) => r.updated_at > now - UNSURE_START_MS);
       const slotReservation = activeReservations.find((r) => r.slot === slot) ?? null;
@@ -2152,7 +2151,7 @@ async function startPhone(
           env.DB.prepare("select 1 as ok from cloud_accounts where user_id = ? and deleted_at is null").bind(userId),
         ]);
         if (!liveCheck?.results?.[0]) {
-          return fail("not_found", "This DAEX account no longer exists.", 404);
+          return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
         }
       }
       begun = await startOnRoute(
@@ -2325,7 +2324,7 @@ async function startPhone(
           `).bind(context.label, now, retainUntil, now + 60_000));
         }
         if (!stopped.ok || !forgotten) {
-          const hashed = `${CLOUD_DELETED_ACCOUNT_PREFIX}${await sha256Hex(userId)}`;
+          const hashed = await deletedAccountKey(userId);
           cleanupStmts.push(
             env.DB.prepare(`insert into cloud_phones (phone_id, user_id, device, state, created_at, updated_at, provider, provider_ref, stop_at, slot)
               values (?, ?, ?, 'live', ?, ?, ?, ?, ?, ?) on conflict(phone_id) do nothing`)
@@ -2334,7 +2333,7 @@ async function startPhone(
           );
         }
         await env.DB.batch(cleanupStmts);
-        return fail("not_found", "This DAEX account no longer exists.", 404);
+        return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
     } finally {
       await env.DB.prepare("update cloud_accounts set phone_start_claim = null where user_id = ? and phone_start_claim = ?").bind(userId, now).run();
@@ -2835,7 +2834,7 @@ async function retryUnreadableStops(env: CloudEnv, now: number): Promise<void> {
   const rows = await env.DB.prepare("select phone_id, user_id, updated_at, provider, provider_ref, device from cloud_phones where state = 'ended' and end_reason = 'unreadable' and updated_at >= ? limit ?")
     .bind(now - UNREADABLE_STOP_RETRY_MS, CHECK_BATCH).all<CheckedPhone>();
   for (const row of rows.results ?? []) {
-    if (isDeletedAccount(row.user_id)) continue;
+    if (isDeletedAccountKey(row.user_id)) continue;
     try {
       const where = whereOfRow(row);
       const stopped = await PHONE_PROVIDERS[where.provider].stop(env, row.user_id, row.phone_id, where).catch(() => null);
@@ -2848,9 +2847,6 @@ async function retryUnreadableStops(env: CloudEnv, now: number): Promise<void> {
     }
   }
 }
-
-/** A deleted account's rows keep its hash for the cost report; nothing acts for it. */
-const isDeletedAccount = (userId: string): boolean => userId.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX);
 
 /**
  * Every ten minutes: live phones are read from NoMac (a missed webhook can't
@@ -3102,7 +3098,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
   const live = await env.DB.prepare("select phone_id, user_id, created_at, updated_at, provider_seen_at, provider, provider_ref, device from cloud_phones where state = 'live' order by coalesce(provider_seen_at, updated_at) limit ?")
     .bind(CHECK_BATCH).all<Pick<PhoneRow, "phone_id" | "user_id" | "created_at" | "updated_at" | "provider_seen_at" | "provider" | "provider_ref" | "device">>();
   for (const row of live.results ?? []) {
-    if (isDeletedAccount(row.user_id)) continue;
+    if (isDeletedAccountKey(row.user_id)) continue;
     const lastSeen = row.provider_seen_at ?? row.updated_at;
     // A phone read in the last few minutes (a pane open, a webhook) is fresh enough.
     if (now - lastSeen < 5 * 60_000 && now - row.created_at < LIVE_STALE_MS) continue;
@@ -3119,7 +3115,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
   const settling = await env.DB.prepare("select phone_id, user_id, created_at, updated_at, provider, provider_ref, device from cloud_phones where state = 'ended' and provider = 'revyl' and ended_at >= ? limit ?")
     .bind(now - 15 * 60_000, CHECK_BATCH).all<Pick<PhoneRow, "phone_id" | "user_id" | "created_at" | "updated_at" | "provider" | "provider_ref" | "device">>();
   for (const row of settling.results ?? []) {
-    if (isDeletedAccount(row.user_id)) continue;
+    if (isDeletedAccountKey(row.user_id)) continue;
     try {
       const read = await readPhone(env, row.user_id, row.phone_id, whereOfRow(row));
       if (read) await savePhone(env, row.user_id, read.session, now);
@@ -3128,7 +3124,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
     }
   }
   for (const userId of new Set((live.results ?? []).map((row) => row.user_id))) {
-    if (isDeletedAccount(userId)) continue;
+    if (isDeletedAccountKey(userId)) continue;
     try {
       await enforcePhoneAllowance(env, userId, now);
     } catch (error) {
@@ -3138,7 +3134,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
 
   const active = await env.DB.prepare("select distinct user_id from cloud_phones where updated_at >= ? limit ?").bind(now - 24 * 60 * 60_000, CHECK_BATCH).all<{ user_id: string }>();
   for (const { user_id: userId } of active.results ?? []) {
-    if (isDeletedAccount(userId)) continue;
+    if (isDeletedAccountKey(userId)) continue;
     try {
       const account = await loadAccount(env, userId, now);
       if ((await phoneAccess(env, userId)).access !== "on") continue;

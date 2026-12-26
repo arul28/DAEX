@@ -28,6 +28,8 @@ export type OpenCodeSubagent = {
   billedCostUsd: number;
   /** Closing text of the child's latest text part: its result summary. */
   lastText: string | null;
+  /** The input of each tool call that has not ended, by call id. */
+  toolInputs: Map<string, unknown>;
 };
 
 /** A `subagent` call the parent made whose child session has not appeared yet. */
@@ -119,6 +121,7 @@ export function openCodeChildStarted(
     run: 1,
     usage: createOpenCodeTurnUsage(),
     billedCostUsd: 0,
+    toolInputs: new Map(),
     lastText: null,
   });
   return {
@@ -187,6 +190,13 @@ export function mapOpenCodeChildEvent(
     return settled ? [settled] : [];
   };
   switch (event.type) {
+    case "session.tool.called":
+      child.toolInputs.set(event.data.id, event.data.input);
+      return [];
+    case "session.tool.success":
+    case "session.tool.failed":
+      child.toolInputs.delete(event.data.id);
+      return [];
     case "session.text.ended":
       child.lastText = event.data.text;
       return [];

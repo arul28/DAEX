@@ -46,6 +46,9 @@ const SUBCOMMAND_OPTION_VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--session",
   "--launch-id",
   "--size",
+  "--shape",
+  "--type",
+  "--memory",
   "--os",
   "--provider",
   "--model",
@@ -148,7 +151,7 @@ export function withCloudMachineFlag(input: Record<string, unknown>): Record<str
 
 /** Cloud subcommands that act on the local cloud computer rather than account-wide. */
 const CLOUD_LOCAL_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([
-  "prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages", "recommend",
+  "prepare-stop", "unfreeze", "push-work", "work-state", "save-for-rest", "messages", "adopt-scouts", "recommend",
 ]);
 
 function hasFlag(words: readonly string[], names: readonly string[]): boolean {

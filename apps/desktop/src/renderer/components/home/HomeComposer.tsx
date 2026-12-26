@@ -15,6 +15,7 @@ import {
   isFreeModelId,
   pickFreeDefaultModelId,
   pickOpenCodeZenFallbackModelId,
+  zenFreeDefaultModelId,
 } from "../../../shared/freeModels";
 import { getAppDefaultModelDescriptor, resolveProviderGroupForModel, type FastTier } from "../../../shared/modelRegistry";
 import type { AgentChatFileRef, AgentChatLaunchDefaults, AiSettingsStatus, LaneSummary } from "../../../shared/types";
@@ -56,7 +57,7 @@ import { ChatRuntimeScopeProvider } from "../chat/ChatRuntimeScope";
 import { DraftMachinePicker, type DraftMachineOption } from "../chat/DraftMachinePicker";
 import { CloudSizeButton } from "../chat/AdeCloudComposerParts";
 import { cloudCatalogOf, cloudHoursLeftMilli } from "../../../shared/adeCloud";
-import { cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudOfferedSize, cloudTiers, type CloudSizeId } from "../../../shared/cloudTiers";
 import { cloudUnitWords } from "../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../shared/cloudAdPriceWords";
 import { cloudMacOfferOf, type CloudComputerOs } from "../../../shared/cloudMac";
@@ -269,10 +270,12 @@ function resolveHomeDefaultModel(args: {
   webMode: boolean;
   isCloudTarget: boolean;
   preferFreeDefault?: boolean;
+  /** DAEX Cloud's own model list, for a draft bound there; empty for any other. */
+  cloudModelIds: readonly string[];
   /** The chosen computer's DAEX, when it is another one: an older one lacks the newest free model. */
   computerVersion: string | null;
 }): string {
-  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, preferFreeDefault = false, computerVersion } = args;
+  const { seedModelId, recents, aiStatus, freeModels, webMode, isCloudTarget, preferFreeDefault = false, cloudModelIds, computerVersion } = args;
   // Until this computer's model status is read, there is no default: a
   // made-up one (the app's default) would show a model nobody signed in to,
   // and send it. The box says "Loading models..." meanwhile.
@@ -281,8 +284,11 @@ function resolveHomeDefaultModel(args: {
   const availableSet = availableIds.length > 0 ? new Set(availableIds) : null;
   const nothingSignedIn = aiStatus?.freeModels?.nothingSignedIn === true;
 
-  if (preferFreeDefault || nothingSignedIn || (webMode && isCloudTarget && availableIds.length === 0)) {
-    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion));
+  const cloudStartsFree = preferFreeDefault || (webMode && isCloudTarget && availableIds.length === 0);
+  if (cloudStartsFree || nothingSignedIn) {
+    // Once DAEX Cloud's list is read, only a model on it counts, as in Work.
+    const daexFreeIds = ADE_FREE_DEFAULT_MODEL_IDS.filter((id) => computerRunsAdeFreeModel(id, computerVersion)
+      && (cloudModelIds.length === 0 || cloudModelIds.includes(id)));
     const listedIds = [...new Set([...availableIds, ...daexFreeIds])];
     const cloudPick = cloudChatFreeDefaultModelId({ freeModels: freeModels ?? null, listedModelIds: listedIds });
     if (cloudPick) return cloudPick;
@@ -296,12 +302,21 @@ function resolveHomeDefaultModel(args: {
     const zenFallback = pickOpenCodeZenFallbackModelId(listedIds);
     if (zenFallback) return zenFallback;
     if (listedIds.includes(FREE_MODEL_FALLBACK_DEFAULT_ID)) return FREE_MODEL_FALLBACK_DEFAULT_ID;
-    if (!preferFreeDefault) return "";
+    if (!cloudStartsFree) return "";
   }
 
-  // The account's last launch: the model a new Work chat opens on.
+  // The account's last launch: the model a new Work chat opens on, when the
+  // destination has it (DAEX Cloud can't run a model only a computer has).
+  const runnableSet = isCloudTarget && cloudModelIds.length > 0 ? new Set(cloudModelIds) : availableSet;
   for (const candidate of [seedModelId, ...recents]) {
-    if (candidate && (!availableSet || availableSet.has(candidate))) return candidate;
+    if (candidate && (!runnableSet || runnableSet.has(candidate))) return candidate;
+  }
+  // No DAEX Free Model reaches this account (its country, its day's limit, or
+  // the account is not read yet): OpenCode Zen's free model, as Work picks.
+  // The app's default would stop a new person at a sign-in.
+  if (cloudStartsFree) {
+    const zenFree = zenFreeDefaultModelId(cloudModelIds);
+    if (zenFree) return zenFree;
   }
   const appDefault = getAppDefaultModelDescriptor()?.id ?? "";
   if (appDefault && (!availableSet || availableSet.has(appDefault))) return appDefault;
@@ -463,7 +478,7 @@ export default function HomeComposer({
   const [aiStatusFailedScope, setAiStatusFailedScope] = useState<string | null>(null);
   const [machine, setMachine] = useState<HomeMachineChoice | null>(null);
   const [laneChoice, setLaneChoice] = useState<HomeLaneChoice>(() => (selected?.kind === "new" ? "primary" : "new-lane"));
-  const [cloudTierId, setCloudTierId] = useState<CloudTierId>("small");
+  const [pickedCloudTierId, setCloudTierId] = useState<CloudSizeId>("small");
   const [cloudOs, setCloudOs] = useState<CloudComputerOs>("linux");
   const [modelChoice, setModelChoice] = useState<{
     id: string;
@@ -543,6 +558,8 @@ export default function HomeComposer({
   const aiStatus = aiStatusEntry?.scopeKey === destinationScopeKey ? aiStatusEntry.status : null;
   const cloudAccount = useCloudAccount(!webMode || isCloudTarget);
   const availableCloudTiers = useMemo(() => cloudTiers(cloudCatalogOf(cloudAccount)), [cloudAccount]);
+  // A size this account isn't offered (any more) never starts: the nearest one does, as everywhere else.
+  const cloudTierId = cloudOfferedSize(cloudCatalogOf(cloudAccount), pickedCloudTierId)?.id ?? availableCloudTiers[0]?.id ?? pickedCloudTierId;
   const cloudWords = useMemo(() => cloudUnitWords(cloudAccount), [cloudAccount]);
   const cloudHoursLeft = useMemo(() => (cloudAccount ? cloudHoursLeftMilli(cloudAccount) : null), [cloudAccount]);
   const cloudPriced = useMemo(() => (cloudAccount && cloudPricingOf(cloudAccount) ? { view: cloudAdsViewOf(cloudAccount) } : null), [cloudAccount]);
@@ -657,8 +674,9 @@ export default function HomeComposer({
     isCloudTarget: isCloudTarget,
     // On this computer the person's own signed-in model stands; a new cloud project starts on a free one.
     preferFreeDefault: isNewProject && isCloudTarget,
+    cloudModelIds: cloudModels,
     computerVersion,
-  }), [aiStatus, cloudAccount?.freeModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
+  }), [aiStatus, cloudAccount?.freeModels, cloudModels, computerVersion, isCloudTarget, isNewProject, launchDefaults?.modelId, recents, webMode]);
   const effectiveModelId = modelChoice?.id ?? (isCloudTarget && !cloudModels.includes(defaultModelId)
     ? defaultCloudModel(cloudCatalog)?.modelId ?? defaultModelId
     : defaultModelId);

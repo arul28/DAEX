@@ -81,13 +81,16 @@ struct CloudLogo: View {
 }
 
 /// How full a size's cloud is (the desktop's `CloudSizeIcon`): a quarter,
-/// a half, three quarters, full. An unknown size reads as Small.
-func cloudSizeLevel(_ tierId: String?) -> CGFloat {
-  switch tierId {
+/// a half, three quarters, full. A size with no tier goes by its memory; an
+/// unknown one reads as Small.
+func cloudSizeLevel(_ sizeKey: String?) -> CGFloat {
+  switch sizeKey {
   case "medium": return 0.5
   case "large": return 0.75
   case "xlarge": return 1
-  default: return 0.25
+  default:
+    guard let memoryGb = sizeKey.flatMap(cloudShape(ofId:))?.memoryGb else { return 0.25 }
+    return memoryGb > 16 ? 1 : memoryGb > 8 ? 0.75 : memoryGb > 4 ? 0.5 : 0.25
   }
 }
 

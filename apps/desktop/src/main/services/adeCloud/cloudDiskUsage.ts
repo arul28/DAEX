@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CLOUD_DISK_USAGE_MAX_ITEMS } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_DISK_USAGE_MAX_ITEMS, CLOUD_DISK_USAGE_NOT_MOVED } from "../../../../../account-directory/src/cloud/contract";
 import type { CloudDiskUsage, CloudDiskUsageItem, CloudDiskUsageReport, CloudIgnoredFiles, CloudLaneWork } from "../../../shared/adeCloud";
 import { addSentryBreadcrumb } from "../../../shared/sentry/capture";
 import { resolveToolsRootLayout } from "../../../../../ade-cli/src/services/tools/paths";
@@ -66,6 +66,9 @@ function leftOut(part: string): (error: unknown) => string {
 
 /** Folders inside a cache that a tool doesn't fetch again by itself (a browser download): never cleared. */
 const KEEP_IN_CACHES = new Set(["ms-playwright", "puppeteer", "ade"]);
+
+/** Playwright's browsers, relative to the home folder: a part of its own, as neither a clear nor a move to another computer takes them. */
+const PLAYWRIGHT_BROWSERS = path.join(".cache", "ms-playwright");
 
 /** The caches ADE may clear: rebuilt on next use, never work or active npx tools. Relative to the home folder. */
 const CLOUD_CLEARABLE_CACHES: readonly string[] = [
@@ -204,17 +207,21 @@ async function measureCloudDisk(input: {
   // Every part is on the measured disk only (`totalGb` is the home disk's).
   const adeHome = path.resolve(input.adeHome);
   const toolsRoots = [...new Set((input.toolsRoots ?? defaultToolsRoots()).map((root) => path.resolve(root)))].filter((root) => root !== adeHome);
-  const [repoKb, modulesKb, androidKb, cachesKb, adeAndToolsKb, docker] = await Promise.all([
+  const browsers = path.join(home, PLAYWRIGHT_BROWSERS);
+  const [repoKb, modulesKb, androidKb, browsersAndCachesKb, adeAndToolsKb, docker] = await Promise.all([
     duKb(run, roots, homeDisk, ["--exclude=node_modules"]),
     duKb(run, modules, homeDisk),
     duKb(run, androidFolders(home), homeDisk),
-    duKb(run, CLOUD_CLEARABLE_CACHES.map((folder) => path.join(home, folder)), homeDisk),
+    // One call, the browsers first: the caches' line then leaves them out, as with ADE home below.
+    duKb(run, [browsers, ...CLOUD_CLEARABLE_CACHES.map((folder) => path.join(home, folder))], homeDisk),
     // One call, tools first: `du` counts each file once, so ADE home's line
     // leaves out the agent programs when they sit inside it.
     duKb(run, [...toolsRoots, adeHome], homeDisk),
     dockerParts(run),
   ]);
   const sum = (sizes: Map<string, number>) => gbFromKb([...sizes.values()].reduce((total, kb) => total + kb, 0));
+  const browsersKb = new Map([...browsersAndCachesKb].filter(([folder]) => folder === browsers));
+  const cachesKb = new Map([...browsersAndCachesKb].filter(([folder]) => folder !== browsers));
   const toolsKb = new Map([...adeAndToolsKb].filter(([folder]) => folder !== adeHome));
   const adeKb = new Map([...adeAndToolsKb].filter(([folder]) => folder === adeHome));
   const parts = ([
@@ -224,8 +231,10 @@ async function measureCloudDisk(input: {
     { kind: "docker", label: "Docker build cache", gb: docker.buildCacheGb, clearable: true },
     { kind: "android", label: "Android SDK and emulators", gb: sum(androidKb), clearable: false },
     { kind: "caches", label: "Caches", gb: sum(cachesKb), clearable: true },
-    // The server knows six kinds; these two go as `other` with their own names, so older servers keep them.
-    { kind: "other", label: "Agent programs", gb: sum(toolsKb), clearable: false },
+    // The server knows six kinds; these go as `other` with their own names, so older servers keep them. It reads
+    // the names too, for what a move leaves behind (`moveFit.ts`).
+    { kind: "other", label: CLOUD_DISK_USAGE_NOT_MOVED.browsers, gb: sum(browsersKb), clearable: false },
+    { kind: "other", label: CLOUD_DISK_USAGE_NOT_MOVED.agentPrograms, gb: sum(toolsKb), clearable: false },
     { kind: "other", label: `${BRAND.NAME} data (chats and lanes)`, gb: sum(adeKb), clearable: false },
   ] satisfies CloudDiskUsageItem[] as CloudDiskUsageItem[]).filter((part) => part.gb >= MIN_PART_GB);
   const known = parts.reduce((total, part) => total + part.gb, 0);

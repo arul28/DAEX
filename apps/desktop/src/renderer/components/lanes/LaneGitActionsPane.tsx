@@ -15,6 +15,7 @@ import { arePathsEqual } from "../../lib/pathUtils";
 import {
   requestCrossMachineLanesForMachine,
   selectOtherMachineBranchStates,
+  unionSlotIdForBinding,
   useLanesForPin,
   usePinTargetsTab,
 } from "../../state/crossMachineLanes";
@@ -133,16 +134,11 @@ export function formatLaneGitError(err: unknown, pin?: OpenProjectBinding | null
 // cross-machine lane list, it fills the prop.
 
 // Identity for the machine the renderer is running on, so the guard never
-// warns about this machine. The id matches `laneMachines.ts` (THIS_MACHINE_ID)
-// so a caller sourcing `others` from that module lines up without a
-// translation step; display names come from `machineNameForBinding`. Machines
-// are named absolutely — never "remote". Imported, not re-typed: the guard
-// compares machine ids, so a drift here makes it warn that This computer
-// diverged from itself.
-import {
-  THIS_MACHINE_ID as THIS_MACHINE_GUARD_ID,
-  machineNameForBinding,
-} from "../../../shared/machineIdentity";
+// warns about this machine. The id is the checkout's union slot
+// (`unionSlotIdForBinding`), the id `selectOtherMachineBranchStates` gives each
+// of `others`, so two clones on one computer are compared and none is compared
+// with itself. Machines are named absolutely — never "remote".
+import { machineNameForBinding } from "../../../shared/machineIdentity";
 import {
   beginLaneGitActionRuntime,
   clearLaneGitActionRuntimeState,
@@ -1321,8 +1317,7 @@ function LaneGitActionsPaneOnMachine({
     // When pinned, "current" is the chat's machine, not the tab's binding —
     // otherwise the guard warns that a machine diverged from itself.
     const guardBinding = pinRef.current ?? projectBinding;
-    const activeMachineId = currentMachineId
-      ?? (guardBinding?.kind === "remote" ? guardBinding.targetId : THIS_MACHINE_GUARD_ID);
+    const activeMachineId = currentMachineId ?? unionSlotIdForBinding(guardBinding);
     const activeMachineName = currentMachineName ?? machineNameForBinding(guardBinding);
     // The union slice keeps a stable reference while unchanged, so subscribing
     // costs one identity check per store tick and re-renders nothing. The
@@ -1334,7 +1329,7 @@ function LaneGitActionsPaneOnMachine({
           lanes,
           crossMachineLanesByMachineId: useAppStore.getState().crossMachineLanesByMachineId ?? EMPTY_CROSS_MACHINE_LANES,
           projectBinding,
-        }, lane.id);
+        }, lane.id, guardBinding);
     if (others.length === 0) return null;
     return detectPushDivergence({
       current: {

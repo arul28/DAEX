@@ -171,6 +171,7 @@ import { getToolMeta } from "./chatToolAppearance";
 import { deriveChatSources, type ChatSource, type ChatSources } from "../../../shared/chatSources";
 import { ChatSourceIcon } from "./ChatSourcesPanel";
 import { ClaudeLogo, CodexLogo, CursorAgentLogo } from "../terminals/ToolLogos";
+import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS, agentCardForRequest, readAgentCard } from "../../../shared/agentCard";
@@ -189,6 +190,7 @@ import {
   ChatTurnWorkSummary,
   countChatTurnChangedFiles,
   dedupeChatToolActivityEntries,
+  runningToolProgress,
 } from "./ChatWorkLogBlock";
 import { ChatStatusGlyph } from "./chatStatusVisuals";
 import { ChatComputerUseActionRun } from "./ChatComputerUseActions";
@@ -284,11 +286,13 @@ import { liveTranscriptTurnId, parentChatEvents } from "./chatHistoryWindow";
 import { splitOutgoingBubbles } from "./outgoingMessages";
 import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
-import { TurnFailureLine } from "./TurnFailureLine";
+import { TurnFailureCard, type TurnFailureAction } from "./TurnFailureCard";
 import { FreeModelFailureRecovery } from "./FreeModelFailureRecovery";
 import { isFreeModelFailureEvent } from "./freeModelFailure";
+import { freeModelFailureMark } from "./freeModelFailureMark";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
 import { askAdeFreeModelsUnlock } from "../shared/ModelPicker/AdeFreeModelsUnlockDialog";
+import { connectGithubForCloud } from "../../lib/githubConnect";
 import { classifyProviderFailure, foldTurnFailureRows } from "./turnFailureRows";
 import {
   isUsageLimitTurn,
@@ -360,6 +364,9 @@ import { ThinkingIndicator, type DaexActivityKind } from "../ui/ThinkingIndicato
 import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } from "./ScheduledWorkLine";
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
+import { useLeadBackgroundActivityShown } from "../leads/leadApi";
+import { leadTranscriptRows } from "../leads/leadTranscriptFolds";
+import { LeadWorkingFooter, type LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
 import {
   deriveSentSubagentAnswersIncremental,
@@ -2444,6 +2451,7 @@ function WorkingIndicator({
     if (replyWritesScene) return null;
     return latestScenePreviewOutput(toolEntries);
   }, [toolEntries, replyWritesScene]);
+  const progress = runningToolProgress(toolEntries.findLast((entry) => entry.status === "running"));
   const status = (
     <span className="inline-flex min-w-0 items-center gap-2 font-sans text-[length:calc(var(--chat-font-size)*12/14)]">
       <ThinkingIndicator
@@ -2451,6 +2459,12 @@ function WorkingIndicator({
         activity={steadyStatus.kind}
         className="text-violet-300/80"
       />
+      {progress ? (
+        <>
+          <span className="shrink-0 text-fg/28" aria-hidden>·</span>
+          <span className="min-w-0 truncate text-fg/55">{progress}</span>
+        </>
+      ) : null}
       <span className="shrink-0 text-fg/28" aria-hidden>·</span>
       <span className="shrink-0 text-fg/38">
         working for <span ref={attachTimer} className="tabular-nums">0s</span>
@@ -2491,6 +2505,7 @@ function WorkingIndicator({
           >
             <ChatToolActivityDetails
               entries={toolEntries}
+              live
               onNavigateSuggestion={onNavigateSuggestion}
               onInsertDraft={onInsertDraft}
               onRevealChatTerminal={onRevealChatTerminal}
@@ -3263,7 +3278,7 @@ function renderEvent(
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
     onChooseProviderFailureModel?: () => void;
-    onSwitchFreeModel?: () => void;
+    onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
     onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
     onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
     onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -5151,8 +5166,13 @@ function renderEvent(
         />
       );
     }
-    const switchFreeModel = options?.onSwitchFreeModel ?? options?.onChooseProviderFailureModel;
+    // The account's day is over for every DAEX Free Model, so the next one is from OpenCode Zen.
+    const daexDayUsed = freeModelsRefusal === "used_up";
+    const switchFreeModel = options?.onSwitchFreeModel
+      ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
+      : options?.onChooseProviderFailureModel;
     const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
+    const failureMark = freeModelFailureMark(freeModelsRefusal, turnModelId);
     if (isFreeModelFailureEvent(event, turnModelId, freeModelsRefusal)) {
       return (
         <div className="flex flex-col gap-2">
@@ -5160,6 +5180,8 @@ function renderEvent(
             event={event}
             presentation={presentation}
             modelLabel={options?.turnModel?.label ?? null}
+            mark={failureMark}
+            daexDayUsed={daexDayUsed}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
             onTryAnotherFreeModel={switchFreeModel}
@@ -5171,19 +5193,32 @@ function renderEvent(
         </div>
       );
     }
+    const switchModel: TurnFailureAction[] = options?.onChooseProviderFailureModel
+      ? [{ label: "Switch model", onClick: options.onChooseProviderFailureModel }]
+      : [];
+    const failureActions = ((): TurnFailureAction[] => {
+      if (freeModelsRefusal === "locked") return [{ label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() }];
+      if (freeModelsRefusal === "connect_github") {
+        return [
+          { label: "Connect GitHub", icon: <BrandMark brand="github" size={13} />, onClick: () => connectGithubForCloud("free_models", { waitingToast: true }) },
+          ...switchModel,
+        ];
+      }
+      if (freeModelsRefusal === "model_day_over" || freeModelsRefusal === "no_ads") return switchModel;
+      // A send the spend cap refused (`agentChatService` refusedBySpendCap).
+      if (errorCategory === "budget") return [{ label: "Change spend cap", to: settingsRouteFor("agents.budget") }];
+      return [];
+    })();
     return (
       <div className="flex flex-col gap-2">
-        <TurnFailureLine
+        <TurnFailureCard
           presentation={presentation}
           title={recovery?.kind === "capacity" ? "Model at capacity" : undefined}
+          body={freeModelsRefusal ? presentation.body : undefined}
+          mark={failureMark}
           repeatCount={envelope.repeatCount ?? 1}
           disabled={Boolean(options?.sessionTurnActive)}
-          {...(freeModelsRefusal === "locked"
-            ? { action: { label: "Add a card", onClick: () => void askAdeFreeModelsUnlock() } }
-            : errorCategory === "budget"
-              // A send the spend cap refused (`agentChatService` refusedBySpendCap).
-              ? { action: { label: "Change spend cap", to: settingsRouteFor("agents.budget") } }
-              : {})}
+          actions={failureActions}
           onRetry={options?.onRetryProviderFailure
             ? () => options.onRetryProviderFailure!(event.turnId ?? null)
             : undefined}
@@ -6088,7 +6123,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -7106,6 +7141,8 @@ function AgentChatMessageListMain({
   onReactToMessage,
     surfaceMode = "standard",
   surfaceProfile = "standard",
+  leadSurface = false,
+  leadWorkingInfo = null,
   assistantLabel,
   threadTitle = null,
   sessionTurnActive = false,
@@ -7200,7 +7237,7 @@ function AgentChatMessageListMain({
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: () => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -7208,6 +7245,10 @@ function AgentChatMessageListMain({
   onReactToMessage?: AgentChatReactHandler;
   surfaceMode?: ChatSurfaceMode;
   surfaceProfile?: ChatSurfaceProfile;
+  /** A DAEX Lead's own thread: its crew's news and quiet background turns are left out (`leadTranscriptRows`). */
+  leadSurface?: boolean;
+  /** On a Lead's thread, drawn at its end in place of the working indicator, also while only its crew works. */
+  leadWorkingInfo?: LeadWorkingInfo | null;
   assistantLabel?: string;
   /** This thread's name, for the "Back to …" pill after a handoff card opens another thread. */
   threadTitle?: string | null;
@@ -8009,9 +8050,12 @@ function AgentChatMessageListMain({
   const previousAllGroupedOutputRef = useRef<{
     inputRows: readonly TranscriptRenderEnvelope[];
     surfaceProfile: ChatSurfaceProfile | undefined;
-    rows: readonly TranscriptGroupedEnvelope[];
+    hidesLeadBackground: boolean;
+    rows: TranscriptGroupedEnvelope[];
     structureRows: readonly TranscriptGroupedEnvelope[];
   } | null>(null);
+  const leadBackgroundShown = useLeadBackgroundActivityShown(leadSurface ? sessionId : null);
+  const hidesLeadBackground = leadSurface && !leadBackgroundShown;
   const allGroupedStage = useMemo(
     // Drop automatic context-usage snapshots and same-provider "handoffs"
     // before grouping: an empty (null-rendered) row still consumes a
@@ -8021,9 +8065,9 @@ function AgentChatMessageListMain({
     () => {
       const prevOut = previousAllGroupedOutputRef.current;
       const cached = collapseCacheState.cache;
-      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity") {
+      if (cached.grouped && cached.rows === rows && surfaceProfile !== "persistent_identity" && !hidesLeadBackground) {
         previousAllGroupedRowsRef.current = cached.grouped;
-        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: cached.grouped, structureRows: cached.grouped };
+        previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: cached.grouped, structureRows: cached.grouped };
         return { rows: cached.grouped, chipRows: cached.grouped, structureRows: cached.grouped, prevRows: prevOut?.rows ?? null, isTailPatched: false };
       }
       if (
@@ -8032,6 +8076,7 @@ function AgentChatMessageListMain({
         && prevOut
         && prevOut.inputRows === tailGrowthInfo.prevRows
         && prevOut.surfaceProfile === surfaceProfile
+        && prevOut.hidesLeadBackground === hidesLeadBackground
       ) {
         const patchedRaw = patchTailRow(previousAllGroupedRowsRef.current, tailGrowthInfo.nextTail);
         const patchedOut = prevOut.rows === previousAllGroupedRowsRef.current
@@ -8041,8 +8086,15 @@ function AgentChatMessageListMain({
           cached.grouped = patchedRaw;
           previousAllGroupedRowsRef.current = patchedRaw;
           const { structureRows } = prevOut;
-          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: patchedOut, structureRows };
+          previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: patchedOut, structureRows };
           return { rows: patchedOut, chipRows: patchedRaw, structureRows, prevRows: prevOut.rows, isTailPatched: true };
+        }
+        // A Lead's hidden background words grew: nothing on screen did.
+        if (hidesLeadBackground && patchedRaw && leadTranscriptRows([tailGrowthInfo.nextTail]).length === 0) {
+          cached.grouped = patchedRaw;
+          previousAllGroupedRowsRef.current = patchedRaw;
+          previousAllGroupedOutputRef.current = { ...prevOut, inputRows: rows };
+          return { rows: prevOut.rows, chipRows: patchedRaw, structureRows: prevOut.structureRows, prevRows: prevOut.rows, isTailPatched: false };
         }
       }
       const visible = filterVisibleTranscriptRows(rows);
@@ -8050,11 +8102,13 @@ function AgentChatMessageListMain({
       // The grouping pass reuses its own previous output, so it keeps the unfiltered rows.
       cached.grouped = grouped;
       previousAllGroupedRowsRef.current = grouped;
-      const output = surfaceProfile === "persistent_identity" ? ctoTranscriptRows(grouped, visible) : grouped;
-      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, rows: output, structureRows: output };
+      const output = surfaceProfile === "persistent_identity"
+        ? ctoTranscriptRows(grouped, visible)
+        : hidesLeadBackground ? leadTranscriptRows(grouped) : grouped;
+      previousAllGroupedOutputRef.current = { inputRows: rows, surfaceProfile, hidesLeadBackground, rows: output, structureRows: output };
       return { rows: output, chipRows: grouped, structureRows: output, prevRows: prevOut?.rows ?? null, isTailPatched: false };
     },
-    [collapseCacheState, rows, surfaceProfile, tailGrowthInfo],
+    [collapseCacheState, hidesLeadBackground, rows, surfaceProfile, tailGrowthInfo],
   );
   const allGroupedRows = allGroupedStage.rows;
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
@@ -8811,7 +8865,7 @@ function AgentChatMessageListMain({
       turnProofTimelineCacheRef.current = { allGroupedRows, presentedRows, hasOlderHistory, proofArtifacts, answerCitedProofIds, actionShownProofIds, value };
       return value;
     }
-    const loadedTranscriptStart = allGroupedRows.reduce((earliest, env) => {
+    const loadedTranscriptStart = allGroupedRows.reduce<number>((earliest, env) => {
       const at = Date.parse(env.timestamp);
       return Number.isFinite(at) ? Math.min(earliest, at) : earliest;
     }, Number.POSITIVE_INFINITY);
@@ -11651,7 +11705,8 @@ function AgentChatMessageListMain({
   const wakingIndicator = !liveTurnIndicator && !sessionEnded && wakingSinceMs != null;
   // A scout's first computer: its start waits on this line like a wake, and a
   // start that failed reads like a failed turn. The chat's own wake line wins.
-  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator ? scoutStartOfPage?.waiting ?? null : null;
+  const scoutWaits = scoutStartOfPage?.waiting ?? null;
+  const scoutStart = ctoSurface && !sessionEnded && !wakingIndicator && !(liveTurnIndicator && scoutWaits?.yieldsToTurn) ? scoutWaits : null;
   const scoutStartFailure = ctoSurface && !sessionEnded && !liveTurnIndicator && !wakingIndicator ? scoutStartOfPage?.failure ?? null : null;
   // Each line says what the send waits for now: the computer to wake, then
   // the agent to start (or to download), then what the turn does.
@@ -11668,7 +11723,25 @@ function AgentChatMessageListMain({
     wakingIndicator ? EMPTY_WORK_LOG_ENTRIES : transcriptToolActivity.activeEntries,
     { waking: wakingIndicator || Boolean(agentSetupWait), retrying: Boolean(activeProviderRetryActivity) },
   );
-  const streamingIndicator = liveTurnIndicator || wakingIndicator || scoutStart ? (
+  // A Lead's thread has one working line for the Lead and its crew. A turn that
+  // waits on its computer, its agent or its provider keeps the line that says so.
+  const showsLeadFooter = leadSurface && !sessionEnded && !wakingIndicator
+    && !(liveTurnIndicator && (activeProviderRetryActivity || agentSetupWait));
+  const streamingIndicator = showsLeadFooter ? (leadWorkingInfo ? (
+    <motion.div
+      className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
+      initial={rowEntranceGate.opening ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.12, ease: "easeOut" }}
+    >
+      <LeadWorkingFooter
+        {...leadWorkingInfo}
+        toolEntries={liveTurnIndicator ? transcriptToolActivity.activeEntries : EMPTY_WORK_LOG_ENTRIES}
+        // While a tool runs this label is its raw name or command, which the footer words itself.
+        activity={liveTurnIndicator && !/^(tool_calling|running_command)$/.test(latestActivity?.activity ?? "") ? workingActivity : null}
+      />
+    </motion.div>
+  ) : null) : liveTurnIndicator || wakingIndicator || scoutStart ? (
     <motion.div
       className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2"
       // Read when it mounts: shown with the chat it opened with, it does not fade in.
@@ -11702,7 +11775,7 @@ function AgentChatMessageListMain({
     </motion.div>
   ) : scoutStartFailure ? (
     <div className="w-fit max-w-[var(--chat-content-width,52rem)] pt-3 pb-2">
-      <TurnFailureLine
+      <TurnFailureCard
         presentation={{ title: "The computer didn't start", body: scoutStartFailure.reason }}
         disabled={false}
         onRetry={scoutStartFailure.retry}

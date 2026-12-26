@@ -15,28 +15,48 @@
  *   (`agentChatService.ts`).
  */
 
-import fs from "node:fs";
 import os from "node:os";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { BRAND } from "../../../shared/brand";
-import { CLOUD_MAC_SHAPE } from "../../../../../account-directory/src/cloud/contract";
-import { isCloudMacInstanceId } from "../../../shared/cloudMac";
-import { cloudMemoryKillResizeHint } from "./cloudMemoryKillNotice";
+import { CLOUD_MAC_SHAPE, type CloudComputerOs } from "../../../../../account-directory/src/cloud/contract";
+import { canBorrowCloudRunnerOs, isCloudMacInstanceId } from "../../../shared/cloudMac";
+import { cloudMemoryKillResizeHint, isFullCloudComputer } from "./cloudMemoryKillNotice";
 
 /** Whether a cloud computer's id is a DAEX Cloud Mac's. */
 export function isCloudMacId(id: string): boolean {
   return isCloudMacInstanceId(id);
 }
 
+const cloudInstanceIdOf = (env: NodeJS.ProcessEnv): string => (env.DAEX_CLOUD_INSTANCE_ID || env.ADE_CLOUD_INSTANCE_ID)?.trim() ?? "";
+
 /** Whether this ADE runs on an ADE Cloud computer (the machine template sets the variable): a Linux one or a Mac. */
 export function isAdeCloudComputer(env: NodeJS.ProcessEnv = process.env): boolean {
-  const id = env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "";
+  const id = cloudInstanceIdOf(env);
   return /^[a-z0-9]{10}$/.test(id) || isCloudMacInstanceId(id);
 }
 
 /** Whether this ADE runs on a DAEX Cloud Mac (its drive's `boot.sh` sets the id). */
 export function isAdeCloudMac(env: NodeJS.ProcessEnv = process.env): boolean {
-  return isCloudMacInstanceId(env.ADE_CLOUD_INSTANCE_ID?.trim() ?? "");
+  return isCloudMacInstanceId(cloudInstanceIdOf(env));
+}
+
+/** Which OS this DAEX Cloud computer runs, or null on the person's own machine. */
+export function adeCloudComputerOs(env: NodeJS.ProcessEnv = process.env): CloudComputerOs | null {
+  if (!isAdeCloudComputer(env)) return null;
+  return isAdeCloudMac(env) ? "mac" : "linux";
+}
+
+/**
+ * Why this computer refuses borrowing a DAEX Cloud runner of `targetOs`, or
+ * null when it may. `sentence` is the same everywhere (`daex devices use`,
+ * `--machine cloud`, `cloud.runner_ensure`); each caller adds its own way on,
+ * with `borrowOther` where the other OS would do.
+ */
+export function cloudRunnerSameOsRefusal(targetOs: CloudComputerOs): { sentence: string; borrowOther: string } | null {
+  if (canBorrowCloudRunnerOs(targetOs, adeCloudComputerOs())) return null;
+  return targetOs === "mac"
+    ? { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Mac).`, borrowOther: `--os linux to borrow a ${BRAND.CLOUD_NAME} Linux computer` }
+    : { sentence: `This chat already runs on ${BRAND.CLOUD_NAME} (Linux).`, borrowOther: `--os mac to borrow a ${BRAND.CLOUD_NAME} Mac` };
 }
 
 /**
@@ -65,10 +85,11 @@ export function describeAdeCloudComputer(): string | null {
     return `**DAEX Cloud:** you run on this lane's own DAEX Cloud Mac (macOS, Apple silicon, ${memoryGb} GB memory, Xcode). A stop keeps only \`~/drive\`, a fixed ${CLOUD_MAC_SHAPE.driveGb} GB that can't grow: the repository, its dependencies, build output, caches and DAEX's data all share it; \`/\` (\`$TMPDIR\`, \`/tmp\`) has ~60 GB of ephemeral scratch space erased at stop (use it for large temporary downloads or throwaway builds), and Simulator devices live on \`/\` so they do not survive a stop. Check \`~/drive\` with \`df -h ~/drive\`, keep build output and caches small, and clean up before it fills (new agent work pauses when it is nearly full): package download caches, Xcode's DerivedData and build output that git ignores are safe to delete; never delete \`.git\`, \`~/drive/.ade\` or \`~/drive/.daex\`. When only 15% is free, DAEX removes package download caches and old Xcode/iOS Simulator build data by itself, skipping a tool that is running when it checks; at 10% it also removes active Xcode/iOS Simulator build data when no Xcode tool runs (the next build is a full one), and a chat in use hears when it does. You get a note before your next turn as the drive passes 20%, 12% and 7% free. It stops after a few idle minutes; a running build or test counts as work. \`daex apple\` uses this Mac's own simulator, and \`daex screen\` drives this Mac's own screen (including \`--real\` and \`daex screen hover\` with no user approval card); it is the Mac's primary display, the same screen the person watches in the live viewer. Before you launch an app you built here that needs camera, microphone or other macOS privacy access, run \`nomac-permit <bundleId> camera microphone\` (or \`nomac-permit <bundleId> all\`) so macOS grants it without a prompt nobody can answer. Device signing and notarization need the person's own Apple account and aren't set up here. A Mac has one fixed size: if a command runs out of memory, use less memory and tell the person. Details: **daex-cloud**.`;
   }
   // A full computer (Large, X-Large) has KVM: say what it can do, so an agent offers it, and that the person decides.
-  const fullComputer = fs.existsSync("/dev/kvm")
+  const isFull = isFullCloudComputer();
+  const fullComputer = isFull
     ? ` This is a full computer (KVM and Docker): it can run a Windows VM (free 90-day trial) to test a Windows build (**daex-cloud**, \`references/windows-vm.md\`). Offer it when Windows testing would help and no Windows machine is online, and start one only after the person says yes: it takes about 25 minutes the first time, 13–21 GB of disk, and credits while it runs.`
     : "";
-  return `**DAEX Cloud:** you run on this lane's own DAEX Cloud computer (Linux, ${memoryGb} GB memory). When memory runs out, DAEX's memory guard stops the biggest process and a DAEX note says so; "Killed" or exit 137 alone can also be a timeout. After that note: ${cloudMemoryKillResizeHint(memoryGb)} For more disk, \`daex cloud resize --free <GB> --reason "…"\` grows it with no card, up to its size's maximum (the computer restarts).${fullComputer} Details: **daex-cloud**.`;
+  return `**DAEX Cloud:** you run on this lane's own DAEX Cloud computer (Linux, ${memoryGb} GB memory). When memory runs out, DAEX's memory guard stops the biggest process and a DAEX note says so; "Killed" or exit 137 alone can also be a timeout. After that note: ${cloudMemoryKillResizeHint(memoryGb, isFull ? "vm" : "default")} For more disk, \`daex cloud resize --free <GB> --reason "…"\` grows it with no card, up to its size's maximum (the computer restarts).${fullComputer} Details: **daex-cloud**.`;
 }
 
 /** The cloud Mac line for a tracked CLI session's guidance (`buildTrackedCliLaunchCommand`'s `machineGuidance`); null anywhere else. */

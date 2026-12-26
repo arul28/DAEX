@@ -1579,7 +1579,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     });
     const cloudLaneIds = new Set(cloudDeletes.map((entry) => entry.lane.id));
     // The brain still refuses a lane that turned dirty since the dialog.
-    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce);
+    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce, targets.length > 1);
 
     // Close the dialog and reset the transient delete UI before any async work.
     // The delete itself runs in the background: each lane's row shows the live
@@ -1969,12 +1969,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     if (urlLaneDeeplinks.action) return;
     if (urlLaneDeeplinks.laneIdsRaw) return;
 
-    const laneId = urlLaneDeeplinks.laneId?.trim();
+    const linkedLaneId = urlLaneDeeplinks.laneId?.trim();
     const commitSha = urlLaneDeeplinks.commitSha?.trim();
-    if (!laneId || !commitSha) {
+    if (!linkedLaneId || !commitSha) {
       consumedCommitDeepLinkSignatureRef.current = null;
       return;
     }
+    // A link that names another machine means that machine's lane (its row key).
+    const linkedMachineId = urlLaneDeeplinks.machineId?.trim() || null;
+    const foreign = linkedMachineId != null && linkedMachineId !== activeMachineId;
+    const laneId = foreign ? foreignLaneKey(linkedMachineId, linkedLaneId) : linkedLaneId;
     if (deletingLaneIds.has(laneId) || !lanesById.has(laneId)) return;
 
     const signature = `${laneId}:${commitSha}`;
@@ -1984,15 +1988,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     revealLanesUnderMachineFilter([laneId]);
     selectLane(laneId);
 
-    // A deep-linked lane id names a lane of the tab's copy.
-    const pin = tabLanePinRef.current;
+    // Any other deep-linked lane id names a lane of the tab's copy.
+    const target = foreign ? resolveLaneTarget(laneId) : null;
+    const pin = target ? (target.ok ? target.pin : null) : tabLanePinRef.current;
     if (!pin) {
       consumedCommitDeepLinkSignatureRef.current = null;
       return;
     }
     let cancelled = false;
     void window.ade.git
-      .listRecentCommits({ laneId, limit: 500 }, pin)
+      .listRecentCommits({ laneId: linkedLaneId, limit: 500 }, pin)
       .then((rows) => {
         if (cancelled) return;
         const requested = commitSha.toLowerCase();
@@ -2020,13 +2025,16 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [
     active,
+    activeMachineId,
     deletingLaneIds,
     lanesById,
+    resolveLaneTarget,
     selectLane,
     urlLaneDeeplinks.action,
     urlLaneDeeplinks.commitSha,
     urlLaneDeeplinks.laneId,
     urlLaneDeeplinks.laneIdsRaw,
+    urlLaneDeeplinks.machineId,
     revealLanesUnderMachineFilter,
   ]);
 
@@ -2782,6 +2790,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           onStartChatInLane={(realLaneId) => startChatInLane(realLaneId, { machineId: contextMenuForeignRow.machineId })}
           onOpenHistory={(realLaneId) => navigate(historyCommitsPath(realLaneId, contextMenuForeignRow.machineId))}
           runtimePin={contextMenuForeignRow.pin}
+          online={contextMenuForeignRow.online}
         />
       ) : null}
 

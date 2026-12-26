@@ -20,12 +20,15 @@ import {
 } from "../../../shared/applePlan";
 import type { DevicePick, DevicePickHold, DevicePickKind } from "../../../shared/devicePicks";
 import type { PendingInputRequest } from "../../../shared/types/chat";
+import type { ChatSetDeviceSourceArgs } from "../../../shared/types/deviceSources";
 import { isUserOnlyConsentCard } from "../../../shared/types/macDesktop";
 import { openFreshKvDb } from "../../../test/freshKvDb";
 import { createApplePlanPrefsStore } from "../apple/applePlanPrefs";
 import { createApplePlanResolver } from "../apple/applePlanResolver";
 import type { CardRequestChatInput } from "../chat/chatCardRequest";
+import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
 import { createDevicePicks } from "./devicePickRuntime";
+import { listDevicePlaces } from "./devicePlaces";
 import { createDevicePickService, type DevicePickServiceDeps, type WherePlace } from "./devicePickService";
 import { createDevicePickStore } from "./devicePickStore";
 
@@ -217,6 +220,10 @@ describe("the person's device pick", () => {
       await expect(at.use(chat, "here")).resolves.toBe("device_pick_elsewhere");
       await expect(at.use(chat, "cloud-iphone", { approved: true })).resolves.toBe("device_pick_elsewhere");
     }
+    // `daex devices use` hears the same no at once; the picked place itself is fine.
+    const choose = (source: ChatSetDeviceSourceArgs["source"]) => () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source });
+    await expect(choose({ kind: "cloud", os: "mac" })()).rejects.toThrow(/picked Mac Studio/);
+    await expect(choose({ kind: "machine", machineKey: STUDIO, machineName: "Mac Studio" })()).resolves.toBeUndefined();
     // Kept for this chat only: the lane's next chat isn't bound by it.
     await expect(at.use("next", "here")).resolves.toBe("runs");
   });
@@ -240,10 +247,18 @@ describe("the person's device pick", () => {
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("runs");
     expect(at.cards).toHaveLength(2);
     // Asking to change and getting a No holds even the old saved place until the person writes again.
-    const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old" });
-    await (await at.card()).answer(null);
+    await expect(at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "Old Mac" })).rejects.toThrow(/Mac Studio/);
+    const changeAsk = at.service.host.askNow({ sessionId: "main", kind: "ios", change: true, why: "Xcode too old", recommend: "cloud" });
+    const change = await at.card();
+    expect(readApplePlanCard(change.request)?.options.filter((option) => option.recommended).map((option) => option.place)).toEqual(["cloud-iphone"]);
+    await change.answer(null);
     await expect(changeAsk).resolves.toMatchObject({ state: "no" });
     await expect(at.use("main", `machine:${STUDIO}`)).resolves.toBe("device_pick_no");
+    // A No comes before the saved pick for `daex devices use` too. An automation has no No, but its choice would sit under the pick.
+    const useHere = () => at.service.host.refuseAgainstPick({ sessionId: "main", kind: "ios", source: { kind: "here" } });
+    await expect(useHere()).rejects.toMatchObject({ code: "device_pick_no" });
+    at.automations.add("main");
+    await expect(useHere()).rejects.toThrow(/picked Mac Studio.*--machine <name>/);
   });
 
   it("an answer that comes after the agent moved on, or was stopped, still reaches it", async () => {
@@ -462,5 +477,41 @@ describe("the person's device pick", () => {
     });
     expect(runtime.resolve({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1" })).toMatchObject({ place: `machine:${STUDIO}`, scope: "chat" });
     await expect(runtime.authorize({ kind: "ios", chatSessionId: "cli-helper", laneId: "L1", target: "here" })).rejects.toThrow(new RegExp(`--machine ${STUDIO}`));
+  });
+
+  it("offers only the other OS on a cloud computer, at the price with no ads, after the person's own Mac", () => {
+    const cloud = {
+      hours: { left: 10, extraHours: { enabled: false } },
+      computers: { inUse: 1, awake: 1, limit: 3 },
+      mac: { label: "Mac", shape: "", ratePerMinute: 0.5, creditsPerMinute: 4, rate: "4 credits a minute with ads · 5 with no ads" },
+      sizes: [
+        { id: "large", label: "Large", kind: "full", cpu: 4, memoryGb: 16, hoursRate: 2.5, usesHours: true, isDefault: false },
+      ],
+      pricing: {
+        creditScale: 10,
+        ads: { available: true, on: true, discountPct: 20 },
+        sizes: [{ id: "large", price: "20 credits an hour with ads · 25 with no ads" }],
+        computers: [],
+        iphone: null,
+      },
+    } as unknown as CloudAccountStatus;
+    const places = (hostCloudOs: "linux" | "mac", kind: "mac" | "android") => listDevicePlaces({
+      kind,
+      here: { able: kind === "mac" && hostCloudOs === "mac", setUp: false, name: "Cloud", machineKey: SELF },
+      computers: [{ machineKey: STUDIO, name: "Mac Studio", platform: "darwin", online: true, isSelf: false, isCloud: false }],
+      cloud,
+      ownCloud: { linux: null, mac: null },
+      hostCloudOs,
+    });
+    const placeIds = (hostCloudOs: "linux" | "mac", kind: "mac" | "android") => places(hostCloudOs, kind).map((entry) => entry.place);
+    const priceKey = (hostCloudOs: "linux" | "mac", kind: "mac" | "android", place: string) =>
+      places(hostCloudOs, kind).find((entry) => entry.place === place)?.priceKey;
+
+    expect(placeIds("linux", "mac")).toEqual([`machine:${STUDIO}`, "cloud-mac"]);
+    expect(priceKey("linux", "mac", "cloud-mac")).toBe("credits|5|5 credits a minute");
+    expect(placeIds("linux", "android")).not.toContain("cloud-linux");
+    expect(placeIds("mac", "android")).toContain("cloud-linux");
+    expect(priceKey("mac", "android", "cloud-linux")).toContain("25 credits an hour");
+    expect(placeIds("mac", "mac")).not.toContain("cloud-mac");
   });
 });

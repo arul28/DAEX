@@ -25,9 +25,9 @@ import {
   collectNewestSessions,
   compact,
   createSessionReader,
+  isAdeChatOpeningPrompt,
   neutralRecord,
   safeLookupId,
-  startsWithAdeGuidance,
   type NeutralSessionRecord,
   type SessionHistoryFile,
 } from "./discoverAcpShared";
@@ -230,7 +230,7 @@ const readKimiSession = createSessionReader<KimiCandidate>({
       createdAt: asEpochMs(state?.createdAt) ?? times[0],
       updatedAt: Math.max(asEpochMs(state?.updatedAt) ?? 0, times.at(-1) ?? 0),
       launch: kimiLaunch(records, asString(state?.model) ?? asString(custom?.model)),
-      ownChat: startsWithAdeGuidance(openingPrompt),
+      ownChat: isAdeChatOpeningPrompt(openingPrompt),
     };
   },
 });

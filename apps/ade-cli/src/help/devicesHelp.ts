@@ -16,6 +16,8 @@ export const DEVICES_HELP = `${ADE_BANNER}
     $ daex devices --kind screen --text         Desktop screens and read-only per-machine capabilities
     $ daex devices --kind ios --text            Only iPhones
     $ daex devices use "ios@MacBook Pro"        This chat's iPhone is on the MacBook from now on
+    $ daex devices use <kind>@cloud [--os linux|mac] [--size <size>]
+                                                Borrow a ${BRAND.CLOUD_NAME} runner (or ios@cloud for the Cloud iPhone); a cloud chat may borrow the other OS only, at full price
     $ daex devices use ios@here                 Back to this machine
     $ daex devices current --text               This chat's choices
 

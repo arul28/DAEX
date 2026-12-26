@@ -1,4 +1,5 @@
 import { vi } from "vitest";
+import { MOVE_RECEIVED_COMMAND, MOVE_SERVED_COMMAND } from "../src/cloud/computerCommands";
 import { runCloudMinuteCron } from "../src/cloud/cron";
 import { handleCloudRequest } from "../src/cloud/routes";
 import type { CloudEnv } from "../src/cloud/store";
@@ -37,6 +38,8 @@ export function fakeNetwork() {
   /** Runs once after the matching call has its answer, before the caller sees it. */
   const after: Array<{ match: RegExp; run: () => Promise<void> | void }> = [];
   /** A computer's shell, when a test gives it one: what each command prints (else exit 0, nothing). */
+  // Both ends of a move count the same files, unless a test's shell says otherwise.
+  const MOVE_COUNTS: Record<string, string> = { [MOVE_SERVED_COMMAND]: '{"entries":3,"code":0,"errors":[]}', [MOVE_RECEIVED_COMMAND]: "3" };
   const hooks: { exec: ((id: string, command: string) => { exit_code: number; stdout: string } | null) | null } = { exec: null };
 
   const instanceJson = (instance: FakeInstance) => ({ ...instance, resources: instance.resources ?? { cpu: 2, memory: 4, disk: 4 } });
@@ -108,7 +111,7 @@ export function fakeNetwork() {
       instances.delete(id);
       return reply(null, 204);
     }
-    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: "" }) });
+    if (method === "POST" && action === "exec") return reply({ stderr: "", ...(hooks.exec?.(id, String(body?.command ?? "")) ?? { exit_code: 0, stdout: MOVE_COUNTS[String(body?.command)] ?? "" }) });
     if (method === "POST" && action === "signed-url") return reply({ url: `https://serve-${id}.test/?sig=secret-link`, expires_at: null });
     if (method === "POST" && action) {
       const next = ({ sleep: "sleeping", stop: "stopped", start: "running" } as Record<string, string>)[action] ?? instance.status;
@@ -234,8 +237,37 @@ export function provide(data: Harness, id = INSTANCE, status = "running", metada
 /** A computer's row with its bot link (`cloud_bot_computers`), as `withBotLinks` reads it: one query would pass D1's 100 columns. */
 export const computer = (data: Harness, id = INSTANCE): Row => {
   const row = data.row("select * from cloud_computers where instance_id = ?", id);
-  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where instance_id = ?", id)[0];
+  const link = data.rows("select bot_id, bot_project_origin from cloud_bot_computers where unlinked_at is null and instance_id = ?", id)[0];
   return row && { ...row, bot_id: link?.bot_id ?? null, bot_project_origin: link?.bot_project_origin ?? null };
 };
 
 export const providerCalls = (data: Harness, pattern: RegExp) => data.net.calls.filter((call) => pattern.test(`${call.method} ${call.url}`));
+
+/** The race, written down: `run` (the other request) lands just before the first statement matching `match`. */
+export function landBeforeIn(data: Harness, match: RegExp, run: () => Promise<unknown>): void {
+  const db = data.env.DB;
+  let armed = true;
+  const hold = async () => {
+    if (!armed) return;
+    armed = false;
+    await run();
+  };
+  const wrap = (statement: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const hit = () => (match.test(sql) ? hold() : Promise.resolve());
+    return {
+      ...statement,
+      sql,
+      bind: (...values: unknown[]) => wrap(statement.bind(...values), sql),
+      run: async () => { await hit(); return statement.run(); },
+      first: async (...args: []) => { await hit(); return statement.first(...args); },
+      all: async () => { await hit(); return statement.all(); },
+    } as unknown as D1PreparedStatement;
+  };
+  data.env.DB = {
+    prepare: (sql: string) => wrap(db.prepare(sql), sql),
+    batch: async (statements: Array<D1PreparedStatement & { sql?: string }>) => {
+      if (statements.some((statement) => match.test(statement.sql ?? ""))) await hold();
+      return db.batch(statements);
+    },
+  } as unknown as D1Database;
+}

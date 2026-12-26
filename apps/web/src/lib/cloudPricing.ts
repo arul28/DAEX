@@ -24,8 +24,8 @@ import {
   CLOUD_REFERRAL_REWARD_MILLI,
   CLOUD_SMALL_FAIR_USE_SENTENCE,
   CLOUD_SMALL_UNLIMITED_SENTENCE,
+  type CloudCatalog,
   type CloudPlanId,
-  type CloudTierId,
 } from "../../../account-directory/src/cloud/contract";
 import {
   CLOUD_PLANS,
@@ -35,7 +35,7 @@ import {
   SHOWN_CREDIT_MILLI,
   SMALL_NO_CARDS_RATE_MILLI,
   adRateMilli,
-  cloudSizeForTier,
+  cloudCatalog,
   v3FullRateMilli,
 } from "../../../account-directory/src/cloud/plans";
 import { BRAND } from "../../../desktop/src/shared/brand";
@@ -44,9 +44,9 @@ export { CLOUD_SMALL_FAIR_USE_SENTENCE };
 /** Pricing v3's scale, rates and ad rounding, from the server's `plans.ts` (`pricingView.ts` builds the page's numbers from them). */
 export { CREDIT_SCALE, MAC_MILLI_PER_MINUTE, PHONE_MILLI_PER_MINUTE_V3, SHOWN_CREDIT_MILLI, adRateMilli, v3FullRateMilli };
 
-/** The Free plan's ad line, on the pricing page and the home page. */
+/** Which chats show ads, on the pricing page. The Terms and Privacy pages have the full rule. */
 export const ADS_FREE_PLAN_SENTENCE =
-  `With ads enabled, a ${BRAND.CLOUD_NAME} chat may show a sponsored card under a finished reply. Chats on your own computer never show ads.`;
+  `With ads on, a chat that uses ${BRAND.CLOUD_NAME} may show a sponsored card under a finished reply. With ads off, only chats with Free Models show them, on any computer.`;
 
 /**
  * Credits an ADE Cloud iPhone minute uses: one, as `CLOUD_CREDIT_UNIT_SENTENCE`
@@ -165,52 +165,60 @@ export const PAID_IDLE_DAYS = CLOUD_IDLE_CLEANUP_DAYS.paid;
 export const BIG_DISK_IDLE = [...CLOUD_IDLE_DISK_DAYS].reverse();
 
 export type PricingSize = {
-  id: CloudTierId;
+  /** Its tier (`medium`), or its own id (`c-4x16`) when it has none. */
+  id: string;
+  /** "Medium", or its CPU and memory when it has no name of its own. */
   label: string;
+  /** Has a name of its own: the four sizes every page may use as an example. */
+  named: boolean;
   cpu: number;
   memoryGb: number;
   /** Medium-hours (credits) one hour awake uses: 0 (Small never uses any), 1, 2.5, 4. Shown as "2.5 credits an hour", never as "2.5x". */
   rate: number;
   /** A full computer: Docker and the Android emulator. */
   full: boolean;
-  use: string;
   /** What a person would call it: "Medium Linux box". */
   machine: string;
   /** Its specs in words: "4 CPUs, 8 GB", plus "Docker and Android" on a full computer. */
   specs: string;
 };
 
-const SIZE_USES: Record<CloudTierId, string> = {
-  small: "Agents, builds and tests",
-  medium: "Bigger builds and test suites",
-  large: "Docker and the Android emulator",
-  xlarge: "Docker, Android and heavy builds",
-};
+/**
+ * The Linux sizes of a catalog that people can pick: Standard, then Full, each
+ * from least memory to most. The server's catalog is the only list (`offered`
+ * in `plans.ts`), so a size it starts to offer is on the site with the next deploy.
+ */
+export function pricingSizesOf(sizes: CloudCatalog["sizes"]): PricingSize[] {
+  return sizes
+    .filter((size) => size.offered !== false)
+    .map((size): PricingSize => {
+      const full = size.type === "vm";
+      const shape = `${size.cpu} CPUs, ${size.memoryGb} GB`;
+      const name = (size.tier && size.label) || null;
+      return {
+        id: size.tier ?? size.id ?? shape,
+        label: name ?? shape,
+        named: name != null,
+        cpu: size.cpu,
+        memoryGb: size.memoryGb,
+        rate: size.multiplierMilli / 1000,
+        full,
+        machine: name ? `${name} Linux box` : `${full ? "Full" : "Standard"} Linux box, ${shape}`,
+        specs: `${shape}${full ? ", Docker and Android" : ""}`,
+      };
+    })
+    .sort((a, b) => Number(a.full) - Number(b.full) || a.memoryGb - b.memoryGb || a.cpu - b.cpu);
+}
 
-/** The four sizes people pick, Small first: the sizes the server's catalog sends the desktop. */
-export const PRICING_SIZES: readonly PricingSize[] = (["small", "medium", "large", "xlarge"] as const).flatMap((id) => {
-  const size = cloudSizeForTier(id);
-  if (!size) return [];
-  return [{
-    id,
-    label: size.label,
-    cpu: size.cpu,
-    memoryGb: size.memoryGb,
-    rate: size.multiplierMilli / 1000,
-    full: size.type === "vm",
-    use: SIZE_USES[id],
-    machine: `${size.label} Linux box`,
-    specs: `${size.cpu} CPUs, ${size.memoryGb} GB${size.type === "vm" ? ", Docker and Android" : ""}`,
-  }];
-});
+/** The sizes people pick, Small first. */
+export const PRICING_SIZES: readonly PricingSize[] = pricingSizesOf(cloudCatalog({ pro: true, max: true }).sizes);
+/** The sizes with a name (Small to X-Large): the examples outside the rate table, which lists every size. */
+export const NAMED_SIZES: readonly PricingSize[] = PRICING_SIZES.filter((size) => size.named);
 
 /** Credits an hour Free's Small uses without sponsored cards, or outside the US: the server's `SMALL_NO_CARDS_RATE_MILLI`. */
 export const SMALL_NO_ADS_RATE = SMALL_NO_CARDS_RATE_MILLI / 1000;
 
 export const SMALL_SIZE = PRICING_SIZES.find((size) => size.rate === 0) ?? PRICING_SIZES[0]!;
-/** The sizes that use hours, smallest first. */
-export const HOURLY_SIZES: readonly PricingSize[] = PRICING_SIZES.filter((size) => size.rate > 0);
-
 /** How many hours `hours` of the plan last on `size`, whole hours; null for Small, which never uses them. */
 export function hoursOnSize(hours: number, size: PricingSize): number | null {
   return size.rate > 0 ? Math.floor(hours / size.rate) : null;
@@ -220,12 +228,13 @@ export function hoursOnSize(hours: number, size: PricingSize): number | null {
 export const withArticle = (label: string): string => `${/^[AEIOUX]/i.test(label) ? "an" : "a"} ${label}`;
 
 /**
- * A plan's hours as time on each size that uses them, never a multiplier:
+ * A plan's hours as time on each named size that uses them, never a multiplier:
  * "50 hours on a Medium · 20 on a Large · 12 on an X-Large" (or joined by
- * `separator`, such as ", " in a sentence).
+ * `separator`, such as ", " in a sentence). The sizes without a name are in the
+ * rate table only.
  */
-export function hoursOnSizesLine(hours: number, separator = " · "): string {
-  return HOURLY_SIZES.map((size, index) => {
+export function hoursOnSizesLine(hours: number, separator = " · ", sizes: readonly PricingSize[] = PRICING_SIZES): string {
+  return sizes.filter((size) => size.named && size.rate > 0).map((size, index) => {
     const count = hoursOnSize(hours, size) ?? 0;
     const unit = index === 0 ? ` ${count === 1 ? "hour" : "hours"}` : "";
     return `${formatCount(count)}${unit} on ${withArticle(size.label)}`;
@@ -233,7 +242,7 @@ export function hoursOnSizesLine(hours: number, separator = " · "): string {
 }
 
 export const FREE_RULES = {
-  /** A GitHub account is always needed. It must be this many days old, or a card with no charge skips the wait. */
+  /** Free starts without GitHub. A connected GitHub account must be this many days old, or a card with no charge skips the wait. */
   githubMinAgeDays: CLOUD_FREE_GITHUB_MIN_AGE_DAYS,
 } as const;
 

@@ -15,10 +15,16 @@ import { isChatLaunchPending } from "../../../shared/chatLaunch";
 import { isHiddenFromWork, type HiddenChatMarker } from "../../../shared/types/sessions";
 import { parentChatRowId } from "../../../shared/runtimeClientNames";
 import { logRendererDebugEvent } from "../../lib/debugLog";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
 import { focusWorkSession } from "../../lib/workSessionRequests";
 import { scoutRoute } from "../bots/useMainScout";
 import { captureError } from "../../../shared/sentry/capture";
-import { nextScheduledWakeDeadlineMs, scheduledWakeState } from "../../../shared/sessionStatusPresentation";
+import {
+  nextScheduledWakeDeadlineMs,
+  nextSessionStaleDeadlineMs,
+  nextTurnStallDeadlineMs,
+  scheduledWakeState,
+} from "../../../shared/sessionStatusPresentation";
 import { parentsWithAnyBusySubagents } from "../../../shared/sessionSpawnNesting";
 import type { WorkBoardColumn } from "../../../shared/types/chat";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -51,7 +57,6 @@ import {
   invalidateSessionListCache,
   listSessionsCached,
   patchSessionListCacheRow,
-  patchSessionListCacheWorkGroups,
   removeSessionListCacheRow,
   setSessionWorkGroups,
   withSessionWorkGroups,
@@ -60,6 +65,7 @@ import {
 import { isWindowActive, subscribeWindowActive } from "../../lib/windowFocus";
 import { runFirstLoadWithRetry, type FirstLoadFailureStatus } from "../../lib/firstLoadRetry";
 import { ensureHarnessPresetOnBrain } from "../../lib/harnessPresetAccountSync";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import { ensureRootFullAccessFor } from "../chat/rootFullAccessPrompt";
 import {
   canonicalInputFromSummary,
@@ -132,6 +138,7 @@ import {
   applyHeldWorkGroup,
   createWorkGroupWriter,
   holdWorkGroups,
+  keepWorkGroups,
   machineOutsideTab,
   workGroupWriteOrigin,
   type HeldWorkGroup,
@@ -140,6 +147,22 @@ import {
   type WorkGroupWriteTarget,
 } from "../../state/workGroupWrites";
 import { assignSessionWorkGroup } from "./WorkGroupUi";
+import { PartialSavedChatsSettleError, editRestingWorkGroup } from "../../state/cloudSavedSessionEdits";
+import {
+  beginSavedChatRead,
+  cloudMachineKeyAtRest,
+  currentSavedChatsAccountGeneration,
+  hydrateSavedChatRowInUnion,
+  machineOnline,
+} from "../../state/cloudSavedChatsSync";
+import { cloudConnectionMachineKey, savedChatLocation } from "../../state/cloudSavedChats";
+import { scoutsByChatId } from "../../state/botsStore";
+import { adeCloudAccountProjectId, isAccountAnsweredPin, isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import { isNativeSubagentCopy, savedChatsMachineKey, type CloudSavedChatRow } from "../../../shared/cloudSavedChats";
+import { isPeerMissingMethodMessage } from "../../../shared/sentry/expectedFailure";
+import { lookupSavedCopyForSession } from "../../lib/otherMachineNavigation";
+import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
+import { isSavedTerminalSession, savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { showToast } from "../app/toast/toastStore";
 import { plainErrorText } from "../../lib/plainError";
 import { useLaunchesWithoutUpstream } from "../../state/upstreamLanes";
@@ -149,13 +172,19 @@ import { clearChatCompanionUiState } from "../chat/chatCompanionUiState";
 import {
   chatLaunchAwaitingHostRowOn,
   chatLaunchBindingKey,
+  claimChatLaunchWorkGroupFlush,
+  getChatLaunchEntry,
+  getChatLaunchPendingWorkGroup,
   noteChatLaunchSourceRead,
   retireChatLaunchBridges,
+  setChatLaunchPendingWorkGroup,
+  settleChatLaunchWorkGroupFlush,
   useChatLaunchRowSources,
 } from "../../state/chatLaunchStore";
 import {
   mergeChatLaunchRows,
   selectKnownLaunchSessionIds,
+  selectProjectChatLaunches,
   selectRosterChatLaunches,
 } from "../chat/launch/chatLaunchSynthetic";
 import { matchesChatLaunchProjectScope, subscribeChatLaunchClosed } from "../chat/launch/chatLaunchDraftRestore";
@@ -373,7 +402,7 @@ export type WorkBoardBuckets = Record<WorkBoardColumn, TerminalSessionSummary[]>
 import type { WorkBoardWaitingReason } from "../../../shared/types/chat";
 import { lanePrWaitingReason } from "../../../shared/sessionCanonicalState";
 import { useTabCopyPin } from "../../state/repositoryScope";
-import { accountReadStamp } from "../../state/accountScopedStorage";
+import { accountReadStamp, isAccountReadCurrent } from "../../state/accountScopedStorage";
 import { isReadStillOwned, useAccountOwnedReadEpoch, useOnAccountOwnedDrop } from "../../state/accountOwnedCaches";
 import { useRemoteTargetPhase } from "../../state/projectMachines";
 import { noChatMachineError } from "../chat/chatMachinePin";
@@ -417,7 +446,7 @@ export function partitionRosterForBoard(
     // it would otherwise sit in, including Running — but it YIELDS to a raised
     // hand. A needs_you row is filed normally even while snoozed, which
     // keeps "Until I'm asked" honest.
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     const filingBucket = effectiveFilingBuckets.get(session.id)
       ?? sessionFilingBucket(session, nowMs);
     if (filingBucket === "snoozed") {
@@ -498,7 +527,7 @@ export function appendForeignMachinesToBoard(args: {
     const remainingDone: TerminalSessionSummary[] = [];
     for (const session of buckets.done) {
       if (combinedBusyParents.has(session.id)) {
-        const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+        const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, args.nowMs)).phase;
         if (phase === "ready" || phase === "idle") {
           buckets.waiting.push(session);
           waitingReasons.set(session.id, "subagent");
@@ -563,7 +592,7 @@ export function buildWorkBoardModel(args: {
   /** Lane → the PR-derived wait, if any. Injected so the model stays pure. */
   laneWaitingReason: (laneId: string) => WorkBoardWaitingReason | null;
   /**
-   * Chats whose subagent is still busy (`parentsWithBusySubagents`), from the
+   * Chats whose subagent is still busy (`parentsWithAnyBusySubagents`), from the
    * unfiltered roster so a search that hides the subagent cannot file its
    * parent as Done.
    */
@@ -581,14 +610,14 @@ export function buildWorkBoardModel(args: {
   const failed: TerminalSessionSummary[] = [];
   const ended: TerminalSessionSummary[] = [];
   for (const session of args.endedFiltered) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     (phase === "failed" ? failed : ended).push(session);
   }
 
   for (const session of args.snoozedFiltered) {
     // The host never files a failure as snoozed (`buildRosterItems`), so a
     // snoozed failure stays in Needs you here too, or the counts disagree.
-    if (sessionCanonicalUiState(canonicalInputFromSummary(session)).phase === "failed") {
+    if (sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase === "failed") {
       failed.push(session);
       continue;
     }
@@ -995,12 +1024,23 @@ async function changeWorkGroupsOnMachines(args: {
   let firstError: unknown = null;
   await Promise.all([...machines].flatMap(([key, pin]) => args.groupIds.map(async (groupId) => {
     const callKey = `${key}\0${groupId}`;
-    const land = () => {
-      for (const chat of reached) if (chat.callKey === callKey) args.landed.set(chat.sessionId, args.changed(groupId));
+    const next = args.changed(groupId);
+    const land = (ids?: ReadonlySet<string>) => {
+      for (const chat of reached) {
+        if (chat.callKey === callKey && (!ids || ids.has(chat.sessionId))) args.landed.set(chat.sessionId, next);
+      }
     };
     try {
-      if (await args.invoke(groupId, pin ?? args.origin.binding)) land();
+      const targetPin = pin ?? args.origin.binding;
+      const restingIds = reached.filter((chat) => chat.callKey === callKey).map((chat) => chat.sessionId);
+      const resting = await editRestingWorkGroup(targetPin, restingIds, next);
+      if (resting !== null) {
+        if (resting) land();
+      } else if (await args.invoke(groupId, targetPin)) {
+        land();
+      }
     } catch (error) {
+      if (error instanceof PartialSavedChatsSettleError) land(new Set(error.changed));
       const message = error instanceof Error ? error.message : String(error ?? "");
       if (/Workstream group ['"][^'"]+['"] was not found\./i.test(message)) {
         if (args.treatNotFoundAsSuccess) {
@@ -1029,7 +1069,7 @@ function refreshForeignWorkGroups(
   chats: ReadonlyArray<WorkGroupChat>,
   ownerBindings: ReadonlyArray<OpenProjectBinding | null> = [],
 ): void {
-  const machines = new Map<string, { machine: OpenProjectBinding; ids: string[] }>();
+  const machines = new BindingKeyMap<{ machine: OpenProjectBinding; ids: string[] }>();
   const idsOn = (binding: OpenProjectBinding | null): string[] | null => {
     const machine = machineOutsideTab(origin, binding);
     if (!machine) return null;
@@ -1040,6 +1080,53 @@ function refreshForeignWorkGroups(
   for (const { sessionId, binding } of chats) idsOn(binding)?.push(sessionId);
   for (const binding of ownerBindings) idsOn(binding);
   for (const { machine, ids } of machines.values()) refreshCrossMachineSessionsForBinding(machine, ids);
+}
+
+/**
+ * The sessions this tab's copy runs, as a set that changes only when an id
+ * does: the roster is replaced by every poll. A saved copy of another
+ * computer's chat is not one of them.
+ */
+function useOwnSessionIds(rows: readonly TerminalSessionSummary[]): ReadonlySet<string> {
+  const held = useRef<ReadonlySet<string>>(new Set());
+  return useMemo(() => {
+    const next = new Set(rows.filter((row) => row.cloudSavedCopy !== true).map((row) => row.id));
+    if (next.size === held.current.size && [...next].every((id) => held.current.has(id))) return held.current;
+    held.current = next;
+    return next;
+  }, [rows]);
+}
+
+/** Bounded wait for live foreign probes once a parallel saved-cloud lookup already answered. */
+const LIVE_PROBE_PREFERENCE_MS = 4_000;
+
+function isUnsupportedGetSessionError(error: unknown): boolean {
+  if (isUnsupportedRemoteCommandError(error)) return true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return Boolean(message) && isPeerMissingMethodMessage(message);
+}
+
+function projectOriginForSavedLookup(pin: OpenProjectBinding | null | undefined): string | null {
+  if (!pin) return null;
+  const origin = originUrlForBinding(pin);
+  if (origin) return cachedGitRemoteIdentity(origin);
+  if (isAdeCloudBinding(pin)) {
+    const id = adeCloudAccountProjectId(pin.projectId);
+    if (id.startsWith("repo:")) return cachedGitRemoteIdentity(id.slice("repo:".length));
+  }
+  return null;
+}
+
+function savedRowMatchesProjectScope(
+  row: CloudSavedChatRow,
+  scope: { projectOrigin: string | null; projectId: string | null; searchedByProjectOrigin: boolean },
+): boolean {
+  if (scope.projectOrigin) {
+    const rowRepoKey = row.projectKey ? (cachedGitRemoteIdentity(row.projectKey) ?? row.projectKey) : null;
+    if (rowRepoKey) return sameRepositoryNow(rowRepoKey, scope.projectOrigin);
+    return scope.searchedByProjectOrigin || (scope.projectId != null && row.projectId === scope.projectId);
+  }
+  return scope.projectId != null && row.projectId === scope.projectId;
 }
 
 export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSessionsOptions = {}) {
@@ -1085,21 +1172,27 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const launchPins = useMemo(() => {
     const pins = new Map<string, OpenProjectBinding>();
     for (const { snapshot, binding, bridgeRetired } of chatLaunchRowSources) {
-      if (!binding || !snapshot.sessionId || binding.key === activeBindingKey) continue;
+      if (!binding || !snapshot.sessionId || sameBindingKey(binding.key, activeBindingKey)) continue;
       if (bridgeRetired && !isChatLaunchPending(snapshot)) continue;
       pins.set(snapshot.sessionId, binding);
     }
     return pins.size > 0 ? pins : null;
   }, [activeBindingKey, chatLaunchRowSources]);
-  // The router reads bindings only, so it takes the raw slices and does not
-  // re-derive for a pending settle or snooze.
-  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins);
-
   // `hostSessions` is exactly what the active binding's runtime reported (plus
   // the usual optimistic PTY/chat rows); `sessions` below also lists chats whose
   // new-lane launch is still being set up, so they can be opened and grouped
   // before the host has created them.
   const [hostSessions, setHostSessions] = useState<TerminalSessionSummary[]>([]);
+  /** The project whose rows `hostSessions` holds (set where they are seeded). */
+  const hostSessionsKeyRef = useRef<string | null>(null);
+  const hostSessionIds = useOwnSessionIds(hostSessions);
+  // Right after a project switch the rows are still the last project's, and
+  // none of them is this tab's own.
+  const ownSessionIds = hostSessionsKeyRef.current === projectStateKey ? hostSessionIds : null;
+  // The router reads bindings only, so it takes the raw slices and does not
+  // re-derive for a pending settle or snooze.
+  const machineRouter = useWorkMachineRouter(rawCrossMachineSlices, launchPins, ownSessionIds);
+
   const activeChatLaunchBindingKey = chatLaunchBindingKey(projectBinding);
   const activeChatLaunchBindingKeyRef = useRef(activeChatLaunchBindingKey);
   useEffect(() => {
@@ -1238,6 +1331,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   const foreignSettledPaging = useForeignSettledPagingState();
   /** Deduplicated in-flight on-demand `sessions.get` hydrations, keyed by session id. */
   const inFlightHydrationRef = useRef<Map<string, Promise<TerminalSessionSummary | null>>>(new Map());
+  const inFlightHydrationCancelsRef = useRef<Set<() => void>>(new Set());
+  const clearInFlightHydrations = useCallback(() => {
+    for (const cancel of inFlightHydrationCancelsRef.current) {
+      cancel();
+    }
+    inFlightHydrationCancelsRef.current.clear();
+    inFlightHydrationRef.current.clear();
+  }, []);
   /** Per-session invalidation generation bumped on delete/remove/change so stale `sessions.get` reads never resurrect deleted rows. */
   const sessionHydrationGenRef = useRef<Map<string, number>>(new Map());
   const bumpSessionHydrationGen = useCallback((sessionId: string): number => {
@@ -1290,8 +1391,6 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   // The project the rows belong to by its state key: the binding key on a tab
   // on another machine, so two copies of one repository never share rows.
   const projectStateKeyRef = useRef<string | null>(projectStateKey);
-  /** The project whose rows `hostSessions` holds (set where they are seeded). */
-  const hostSessionsKeyRef = useRef<string | null>(null);
   const laneRecoveryRefreshKeyRef = useRef<string | null>(null);
   const isWorkRoute = active && (location.pathname === "/work" || location.pathname.startsWith("/work/"));
   // Read by a request that answers later (`hiddenChatRedirect`).
@@ -1582,21 +1681,36 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   );
   const filingNowMs = useMemo(() => {
     // The epoch is a deadline tick; reading it makes this clock refresh when a
-    // snooze expires even if the roster array retains its identity. Reading the
-    // route also refreshes it when Work is re-entered after a deadline elapsed
-    // while the page was parked on another tab (the timer is intentionally
-    // disabled off-route). Reading the roster refreshes it when a row arrives
-    // after its wake turned overdue, because the timer never fires for a
-    // deadline that has already passed.
+    // snooze expires even if the roster array retains its identity. Reading
+    // `listShown` also refreshes it when Work or the held sidebar becomes
+    // visible after a deadline elapsed while parked off-route (the timer is
+    // intentionally disabled while hidden). Reading the roster refreshes it
+    // when a row arrives after its wake turned overdue, because the timer never
+    // fires for a deadline that has already passed.
     void snoozeEpoch;
-    void isWorkRoute;
+    void listShown;
     void allKnownSessions;
     return Date.now();
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
-  const effectiveFilingBuckets = useMemo(
-    () => effectiveSessionFilingBuckets(allKnownSessions, filingNowMs),
-    [allKnownSessions, filingNowMs],
-  );
+  }, [allKnownSessions, listShown, snoozeEpoch]);
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const prevEffectiveFilingBucketsRef = useRef<Map<string, ReturnType<typeof sessionFilingBucket>> | null>(null);
+  const effectiveFilingBuckets = useMemo(() => {
+    void optimisticLeadMembershipVersion;
+    const next = effectiveSessionFilingBuckets(allKnownSessions, filingNowMs, isEffectiveLeadSession);
+    const prev = prevEffectiveFilingBucketsRef.current;
+    if (prev && prev.size === next.size) {
+      let identical = true;
+      for (const [id, bucket] of next) {
+        if (prev.get(id) !== bucket) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) return prev;
+    }
+    prevEffectiveFilingBucketsRef.current = next;
+    return next;
+  }, [allKnownSessions, filingNowMs, optimisticLeadMembershipVersion]);
   const sessionsByIdRef = useRef(sessionsById);
   useLayoutEffect(() => {
     sessionsByIdRef.current = sessionsById;
@@ -1997,7 +2111,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         const expiresAtMs = Date.now() + PENDING_PIN_TTL_MS;
         const foreignByPinKey = new Map<string, { pin: OpenProjectBinding; ids: Set<string> }>();
         for (const { session, pin } of rows) {
-          if (!pin || pin.key === tabPinKey) {
+          if (!pin || sameBindingKey(pin.key, tabPinKey)) {
             // This tab's machine: held over the host roster's reads below.
             pendingPinsRef.current.set(session.id, { pinned: value, expiresAtMs });
             const hydratedRow = hydratedLocalSessionsRef.current.get(session.id);
@@ -2080,19 +2194,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
   appStoreRef.current = appStore;
   const [workGroupWriter] = useState(() => createWorkGroupWriter({
     tab: () => workGroupWriteOrigin(appStoreRef.current.getState()),
-    keepTabRows: (changes, { projectStateKey: key, binding }) => {
-      patchSessionListCacheWorkGroups(binding, key, changes);
-      // The root store keeps the list of a tab that was dropped from memory.
-      for (const store of new Set([appStoreRef.current, rootAppStoreApi])) {
-        store.setState((prev) => {
-          const rows = key ? prev.sessionsCacheByProject[key] : undefined;
-          const next = rows && withSessionWorkGroups(rows, changes);
-          return !key || !next || next === rows
-            ? prev
-            : { sessionsCacheByProject: { ...prev.sessionsCacheByProject, [key]: next } };
-        });
-      }
-    },
+    keepTabRows: (changes, owner) => keepWorkGroups(appStoreRef.current, changes, owner),
     showTabRows: (changes, state) => {
       holdWorkGroups(pendingWorkGroupsRef.current, changes, state, Date.now());
       setSessionWorkGroups(hydratedLocalSessionsRef.current, changes);
@@ -2134,15 +2236,48 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     [],
   );
 
+  /** A launch whose real chat row is not listed in the roster yet (still booting or awaiting first listing). */
+  const unlistedLaunchForSession = useCallback(
+    (sessionId: string) => {
+      if (listedChatSessionIds.has(sessionId)) return null;
+      const entry = getChatLaunchEntry(sessionId);
+      return entry && entry.snapshot.phase !== "cancelled" ? entry : null;
+    },
+    [listedChatSessionIds],
+  );
+
+  const writeWorkGroupAssignments = useCallback(
+    async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<boolean> => {
+      if (members.length === 0) return false;
+      const origin = workGroupWriteOrigin(appStore.getState());
+      const targets = workGroupTargets(origin, members, () => nextGroup);
+      let landedAny = false;
+      await workGroupWriter.write(origin, targets, async ({ landed }) => {
+        await setWorkGroupOnEach(origin, targets, nextGroup, landed);
+        landedAny = landed.size > 0;
+      });
+      refreshForeignWorkGroups(origin, targets);
+      return landedAny;
+    },
+    [appStore, workGroupTargets, workGroupWriter],
+  );
+
   const assignWorkGroupSessions = useCallback(
     async (members: ReadonlyArray<WorkGroupMember>, nextGroup: SessionWorkGroup | null): Promise<void> => {
       if (members.length === 0) return;
-      const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, members, () => nextGroup);
-      await workGroupWriter.write(origin, targets, ({ landed }) => setWorkGroupOnEach(origin, targets, nextGroup, landed));
-      refreshForeignWorkGroups(origin, targets);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, nextGroup);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0) return;
+      await writeWorkGroupAssignments(persistedMembers, nextGroup);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [unlistedLaunchForSession, writeWorkGroupAssignments],
   );
 
   const dissolveWorkGroupSessions = useCallback(
@@ -2154,7 +2289,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const groupIds = Array.from(new Set(args.groupIds.filter((id) => id.trim().length > 0)));
       if (groupIds.length === 0) return;
       const origin = workGroupWriteOrigin(appStore.getState());
-      const targets = workGroupTargets(origin, args.members, () => null);
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, null);
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
+      const targets = workGroupTargets(origin, persistedMembers, () => null);
       const api = window.ade?.sessions?.dissolveWorkGroup;
       await workGroupWriter.write(origin, targets, ({ confirmed, landed }) => changeWorkGroupsOnMachines({
         origin,
@@ -2176,7 +2321,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       }));
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
 
   const updateWorkGroupSessions = useCallback(
@@ -2192,9 +2337,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       const origin = workGroupWriteOrigin(appStore.getState());
       const { updated } = args;
       const patch = { name: updated.name, icon: updated.icon ?? null, color: updated.color ?? null };
+      const persistedMembers: WorkGroupMember[] = [];
+      for (const member of args.members) {
+        const pendingLaunch = unlistedLaunchForSession(member.sessionId);
+        if (pendingLaunch) {
+          const current = member.currentGroup === undefined
+            ? (getChatLaunchPendingWorkGroup(pendingLaunch.launchId)?.workGroup ?? pendingLaunch.snapshot.workGroup ?? null)
+            : member.currentGroup;
+          const nextId = args.selfHealSplitIds ? updated.id : (current?.id ?? updated.id);
+          setChatLaunchPendingWorkGroup(pendingLaunch.launchId, { id: nextId, ...patch });
+        } else {
+          persistedMembers.push(member);
+        }
+      }
+      if (persistedMembers.length === 0 && args.ownerBindings.length === 0) return;
       // Each chat keeps showing the id it has: an ungroup made before this lands
       // names the ids on screen.
-      const targets = workGroupTargets(origin, args.members, (current) => ({ id: current?.id ?? updated.id, ...patch }));
+      const targets = workGroupTargets(origin, persistedMembers, (current) => ({ id: current?.id ?? updated.id, ...patch }));
       const api = window.ade?.sessions?.updateWorkGroup;
       await workGroupWriter.write(origin, targets, async ({ confirmed, landed, signal }) => {
         await changeWorkGroupsOnMachines({
@@ -2222,8 +2381,51 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       });
       refreshForeignWorkGroups(origin, targets, args.ownerBindings);
     },
-    [appStore, workGroupTargets, workGroupWriter],
+    [appStore, unlistedLaunchForSession, workGroupTargets, workGroupWriter],
   );
+
+  // Flush any Workstream Group edit queued while a launch was booting as soon
+  // as its real chat row appears in the local roster, a cross-machine slice, or
+  // an off-page lookup. Every open project tab runs this, so each sends only its
+  // own project's launches, and one tab at a time sends an edit.
+  useEffect(() => {
+    for (const source of selectProjectChatLaunches(chatLaunchRowSources, activeChatLaunchBindingKey, crossMachineBindingKeys)) {
+      const { launchId, sessionId } = source.snapshot;
+      if (!source.pendingWorkGroup || !sessionId) continue;
+      let realRow = hostSessions.find((row) => row.id === sessionId) ?? null;
+      let targetBinding: OpenProjectBinding | null = null;
+      if (!realRow) {
+        for (const machine of retainedCrossMachineSlices) {
+          const laneIds = new Set(machine.lanes.map((lane) => lane.id));
+          const found = machine.sessions.find((row) => row.id === sessionId && laneIds.has(row.laneId)) ?? null;
+          if (found) {
+            realRow = found;
+            targetBinding = machine.binding ?? source.binding;
+            break;
+          }
+        }
+      }
+      if (!realRow && source.hostRow) {
+        realRow = source.hostRow;
+        targetBinding = source.binding;
+      }
+      if (!realRow) continue;
+      const currentGroup = realRow.workGroup ?? null;
+      const flush = claimChatLaunchWorkGroupFlush(launchId, currentGroup);
+      if (!flush) continue;
+      void writeWorkGroupAssignments([{ sessionId, binding: targetBinding, currentGroup }], flush.workGroup).then(
+        (landed) => settleChatLaunchWorkGroupFlush(flush, landed),
+        () => settleChatLaunchWorkGroupFlush(flush, false),
+      );
+    }
+  }, [
+    activeChatLaunchBindingKey,
+    chatLaunchRowSources,
+    crossMachineBindingKeys,
+    hostSessions,
+    retainedCrossMachineSlices,
+    writeWorkGroupAssignments,
+  ]);
   const togglePinnedSession = useCallback(
     (sessionId: string) => {
       const session = sessionsById.get(sessionId);
@@ -2883,16 +3085,23 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
 
     const requestedStateKey = projectStateKeyRef.current;
     const requestedAccount = accountReadStamp();
+    const requestedSavedChatsGen = currentSavedChatsAccountGeneration();
+    const savedRead = beginSavedChatRead();
     const requestedGen = sessionHydrationGenRef.current.get(sessionId) ?? 0;
     const activePin = tabCopyPinRef.current;
     const resolvedHintPin = binding
       ?? machineRouter.pinForSession({ id: sessionId, sessionId, laneId: laneHint ?? null });
     const targetPin = resolvedHintPin ?? activePin;
-    if (!targetPin) return Promise.resolve(null);
-    const isForeignTarget = targetPin.key !== activePin?.key;
+    if (!targetPin) {
+      savedRead.end();
+      return Promise.resolve(null);
+    }
+    const isForeignTarget = !sameBindingKey(targetPin.key, activePin?.key);
     // When no explicit binding or lane hint resolved the owner, fall back to
     // probing online foreign machines if the active checkout returns null.
     const shouldProbeForeignFallback = !resolvedHintPin;
+    const targetCloudKeyAtRest = cloudMachineKeyAtRest(targetPin);
+    const targetPinIsAccountOrResting = isAccountAnsweredPin(targetPin) || targetCloudKeyAtRest != null;
 
     setHydratingSessionIds((prev) => {
       if (prev.has(sessionId)) return prev;
@@ -2901,8 +3110,44 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return next;
     });
 
-    const probeGetSession = (pin: OpenProjectBinding, foreign: boolean): Promise<TerminalSessionSummary | null> =>
-      Promise.resolve(getSession(sessionId, pin, { authoritative: true })).catch((error) => {
+    type HydrationHit =
+      | { kind: "live"; detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean }
+      | { kind: "saved"; row: CloudSavedChatRow; computerGone?: boolean; ownerPin: OpenProjectBinding }
+      | { kind: "redirect-scout"; scoutId: string; ownerPin: OpenProjectBinding };
+
+    const savedLookupAbort = new AbortController();
+    let cancelHydrationRace: (() => void) | null = null;
+    const cancelHydration = () => {
+      savedLookupAbort.abort();
+      cancelHydrationRace?.();
+      cancelHydrationRace = null;
+    };
+    inFlightHydrationCancelsRef.current.add(cancelHydration);
+    const requestStartedAtMs = Date.now();
+    let targetPinUnsupported = false;
+    let resolveTargetUnsupported: ((unsupported: boolean) => void) | null = null;
+    const targetUnsupportedPromise = new Promise<boolean>((resolve) => {
+      resolveTargetUnsupported = resolve;
+    });
+    const probeGetSession = (
+      pin: OpenProjectBinding,
+      foreign: boolean,
+      isTarget: boolean,
+    ): Promise<TerminalSessionSummary | null> => {
+      // Account-answered pins (`adeCloudSyncClient`) and resting cloud pins
+      // cannot answer `work.getSession` without waking; skip live RPC.
+      if (isAccountAnsweredPin(pin) || cloudMachineKeyAtRest(pin) != null) {
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(getSession(sessionId, pin, { authoritative: true })).catch((error) => {
+        if (isUnsupportedGetSessionError(error)) {
+          if (isTarget) {
+            targetPinUnsupported = true;
+            resolveTargetUnsupported?.(true);
+            resolveTargetUnsupported = null;
+          }
+          return null;
+        }
         captureError(error, {
           level: "warning",
           handled: true,
@@ -2911,59 +3156,166 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         });
         return null;
       });
+    };
+
+    const probeSavedCloudChat = async (): Promise<HydrationHit | null> => {
+      const projectOrigin = projectOriginForSavedLookup(targetPin) ?? projectOriginForSavedLookup(activePin);
+      const projectId = (targetPin.kind === "remote" && !isAdeCloudBinding(targetPin) ? targetPin.projectId : null)
+        ?? (activePin?.kind === "remote" && !isAdeCloudBinding(activePin) ? activePin.projectId : null);
+      // Never hydrate an unscoped saved chat when neither repository origin nor
+      // a non-Cloud remote projectId identifies this tab's project.
+      if (!projectOrigin && !projectId) return null;
+
+      const existing = savedChatLocation(targetPin, sessionId, () => false);
+      let saved: { row: CloudSavedChatRow; computerGone?: boolean } | null = null;
+      if (
+        existing
+        && !isNativeSubagentCopy(existing.sourceRow ?? existing.row)
+        && savedRowMatchesProjectScope(existing.row, { projectOrigin, projectId, searchedByProjectOrigin: false })
+      ) {
+        saved = { row: existing.sourceRow ?? existing.row, computerGone: existing.computerGone };
+      } else {
+        const accountMachineKey = targetCloudKeyAtRest
+          ?? (targetPin.kind === "remote"
+            ? (savedChatsMachineKey(targetPin.targetId) ?? cloudConnectionMachineKey(targetPin.targetId))
+            : null);
+        let hit: Awaited<ReturnType<typeof lookupSavedCopyForSession>> = null;
+        let searchedByProjectOrigin = false;
+        if (accountMachineKey) {
+          hit = await lookupSavedCopyForSession({
+            sessionId,
+            accountMachineKey,
+            signal: savedLookupAbort.signal,
+          }).catch(() => null);
+        }
+        // A chat continued onto a new computer is re-keyed under the new
+        // machine key: fall back to a repo-scoped lookup when the old machine
+        // key has no copy.
+        if (!hit && projectOrigin && !savedLookupAbort.signal.aborted) {
+          searchedByProjectOrigin = true;
+          hit = await lookupSavedCopyForSession({
+            sessionId,
+            repoOrigin: projectOrigin,
+            signal: savedLookupAbort.signal,
+          }).catch(() => null);
+        }
+        if (
+          hit
+          && !isNativeSubagentCopy(hit.row)
+          && savedRowMatchesProjectScope(hit.row, { projectOrigin, projectId, searchedByProjectOrigin })
+        ) {
+          saved = { row: hit.row };
+        }
+      }
+      if (!saved || savedLookupAbort.signal.aborted) return null;
+      const scoutId = (await scoutsByChatId().catch(() => new Map<string, string>())).get(sessionId);
+      if (scoutId) return { kind: "redirect-scout", scoutId, ownerPin: targetPin };
+      return { kind: "saved", row: saved.row, computerGone: saved.computerGone, ownerPin: targetPin };
+    };
 
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const request = Promise.race<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>([
-      (async () => {
+    let liveGraceTimerId: ReturnType<typeof setTimeout> | null = null;
+    const request = Promise.race<HydrationHit | null>([
+      (async (): Promise<HydrationHit | null> => {
         if (!shouldProbeForeignFallback) {
-          const primary = await probeGetSession(targetPin, isForeignTarget);
-          return primary && !primary.archivedAt
-            ? { detail: primary, ownerPin: targetPin, foreign: isForeignTarget }
-            : null;
+          if (targetPinIsAccountOrResting) return await probeSavedCloudChat();
+          const primary = await probeGetSession(targetPin, isForeignTarget, true);
+          if (primary && !primary.archivedAt) {
+            return { kind: "live", detail: primary, ownerPin: targetPin, foreign: isForeignTarget };
+          }
+          return targetPinUnsupported ? await probeSavedCloudChat() : null;
         }
         const foreignBindings = Object.values(rootAppStoreApi.getState().crossMachineLanesByMachineId)
           .filter((slice): slice is typeof slice & { binding: OpenProjectBinding } =>
-            slice.online === true && slice.binding != null && slice.binding.key !== targetPin.key,
+            slice.online === true
+            && slice.binding != null
+            && !sameBindingKey(slice.binding.key, targetPin.key)
+            && !isAccountAnsweredPin(slice.binding)
+            && cloudMachineKeyAtRest(slice.binding) == null,
           )
           .map((slice) => slice.binding);
-        const candidates: Array<{ pin: OpenProjectBinding; foreign: boolean }> = [
-          { pin: targetPin, foreign: isForeignTarget },
-          ...foreignBindings.map((pin) => ({ pin, foreign: true })),
+        const liveCandidates: Array<{ pin: OpenProjectBinding; foreign: boolean; isTarget: boolean }> = [
+          ...(targetPinIsAccountOrResting ? [] : [{ pin: targetPin, foreign: isForeignTarget, isTarget: true }]),
+          ...foreignBindings.map((pin) => ({ pin, foreign: true, isTarget: false })),
         ];
-        return await new Promise<{ detail: TerminalSessionSummary; ownerPin: OpenProjectBinding; foreign: boolean } | null>((resolve) => {
-          let pending = candidates.length;
+        if (liveCandidates.length === 0) {
+          return targetPinIsAccountOrResting ? await probeSavedCloudChat() : null;
+        }
+        const livePromise = new Promise<HydrationHit | null>((resolve) => {
+          let pending = liveCandidates.length;
           let settled = false;
-          for (const candidate of candidates) {
-            void probeGetSession(candidate.pin, candidate.foreign).then((detail) => {
+          for (const candidate of liveCandidates) {
+            void probeGetSession(candidate.pin, candidate.foreign, candidate.isTarget).then((detail) => {
               if (settled) return;
               if (detail && !detail.archivedAt) {
                 settled = true;
-                resolve({ detail, ownerPin: candidate.pin, foreign: candidate.foreign });
+                savedLookupAbort.abort();
+                resolve({ kind: "live", detail, ownerPin: candidate.pin, foreign: candidate.foreign });
                 return;
               }
               pending -= 1;
               if (pending === 0) {
                 settled = true;
+                resolveTargetUnsupported?.(false);
+                resolveTargetUnsupported = null;
                 resolve(null);
               }
             });
           }
         });
+        // Start saved-cloud lookup in parallel when the active tab is ADE Cloud
+        // or a resting cloud computer (or as soon as `targetPin` itself reports
+        // `work.getSession` unsupported), so one stalled foreign machine cannot
+        // exhaust the 15 s hydration budget while a healthy live machine still
+        // wins within the preference grace window measured from request start.
+        const savedPromise = targetPinIsAccountOrResting
+          ? probeSavedCloudChat()
+          : targetUnsupportedPromise.then((unsupported) => (unsupported ? probeSavedCloudChat() : null));
+        const savedAfterGrace = savedPromise.then((savedHit) => {
+          if (!savedHit || savedLookupAbort.signal.aborted) return null;
+          const remainingGraceMs = Math.max(0, LIVE_PROBE_PREFERENCE_MS - (Date.now() - requestStartedAtMs));
+          if (remainingGraceMs === 0) return savedHit;
+          return new Promise<HydrationHit | null>((resolve) => {
+            liveGraceTimerId = setTimeout(() => resolve(savedHit), remainingGraceMs);
+          });
+        });
+        const raced = await Promise.race([
+          livePromise.then((hit) => ({ source: "live" as const, hit })),
+          savedAfterGrace.then((hit) => (hit ? { source: "saved" as const, hit } : new Promise<never>(() => {}))),
+        ]);
+        if (raced.source === "live") {
+          return raced.hit ?? await savedPromise;
+        }
+        return raced.hit;
       })(),
       new Promise<null>((resolve) => {
+        cancelHydrationRace = () => resolve(null);
         timeoutId = setTimeout(() => resolve(null), SESSION_HYDRATION_TIMEOUT_MS);
       }),
     ])
       .then((found) => {
         if (
           !found
-          || found.detail.archivedAt
           || projectStateKeyRef.current !== requestedStateKey
           || !isReadStillOwned(found.ownerPin.key, requestedAccount)
           || (sessionHydrationGenRef.current.get(sessionId) ?? 0) !== requestedGen
         ) {
           return null;
         }
+        if (found.kind === "redirect-scout") {
+          if (!isAccountReadCurrent(requestedAccount)) return null;
+          redirect({ botId: found.scoutId }, null);
+          return null;
+        }
+        if (found.kind === "saved") {
+          if (!isAccountReadCurrent(requestedAccount)) return null;
+          return hydrateSavedChatRowInUnion(found.row, {
+            accountGeneration: requestedSavedChatsGen,
+            startDeleteTick: savedRead.tick,
+            computerGone: found.computerGone,
+          });
+        }
+        if (found.detail.archivedAt) return null;
         // A terminal such a chat opened does get its tab: the chat's own page
         // opens it here. It is no sidebar row (`buildWorkNesting`).
         if (isHiddenFromWork(found.detail) && isChatToolType(found.detail.toolType)) {
@@ -2979,7 +3331,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         return found.detail;
       })
       .finally(() => {
+        inFlightHydrationCancelsRef.current.delete(cancelHydration);
+        cancelHydrationRace = null;
+        savedRead.end();
+        savedLookupAbort.abort();
+        resolveTargetUnsupported?.(false);
+        resolveTargetUnsupported = null;
         if (timeoutId != null) clearTimeout(timeoutId);
+        if (liveGraceTimerId != null) clearTimeout(liveGraceTimerId);
         const isCurrent = inFlightHydrationRef.current.get(sessionId) === request;
         if (isCurrent) {
           inFlightHydrationRef.current.delete(sessionId);
@@ -3071,6 +3430,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3079,12 +3439,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
     pendingHiddenSessionRefreshRef.current = false;
-  }, [appStore, projectStateKey]);
+  }, [appStore, clearInFlightHydrations, projectStateKey]);
+
+  useEffect(() => () => clearInFlightHydrations(), [clearInFlightHydrations]);
+
+  // After the reset above, which drops the last project's holds.
+  useEffect(() => workGroupWriter.attach(), [workGroupWriter, projectStateKey]);
 
   useLayoutEffect(() => {
     if (pendingProjectSwitchRef.current !== projectStateKey) return;
@@ -3147,6 +3512,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     hydratedLocalSessionsRef.current.clear();
     pendingHydratedRevalidationIdsRef.current.clear();
     olderLocalRowsRef.current.clear();
+    boundRestingRowsRef.current = null;
     localSettledPagingEpochRef.current += 1;
     historyBeforeRef.current = undefined;
     historyUnsupportedRef.current = false;
@@ -3155,7 +3521,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     localSettledExhaustedRef.current = false;
     setHasMoreLocalSettled(false);
     setLoadingMoreLocalSettled(false);
-    inFlightHydrationRef.current.clear();
+    clearInFlightHydrations();
     sessionHydrationGenRef.current.clear();
     attemptedUrlHydrationKeyRef.current = null;
     setHydratingSessionIds((prev) => (prev.size === 0 ? prev : new Set()));
@@ -3482,14 +3848,21 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       return decorated;
     };
 
+    const findKnownRow = (id: string): TerminalSessionSummary | undefined => (
+      sessionsRef.current.find((session) => session.id === id)
+      ?? hydratedLocalSessionsRef.current.get(id)
+      ?? olderLocalRowsRef.current.get(id)
+    );
+    const removalNeedsListRefresh = (row: TerminalSessionSummary | undefined): boolean => Boolean(
+      row && ((row.settledSubagentCount ?? 0) > 0 || (row.spawnKind === "subagent" && Boolean(row.settledAt))),
+    );
+
     const unsubscribe = window.ade.sessions.onChanged((event) => {
       const changedId = event?.sessionId?.trim();
+      const previousKnown = changedId ? findKnownRow(changedId) : undefined;
       const inHydrated = Boolean(changedId && hydratedLocalSessionsRef.current.has(changedId));
       const inOlderPage = Boolean(changedId && olderLocalRowsRef.current.has(changedId));
-      const knownInHost = Boolean(
-        changedId
-        && (inHydrated || inOlderPage || sessionsRef.current.some((session) => session.id === changedId)),
-      );
+      const knownInHost = Boolean(previousKnown);
       if (changedId && event.reason === "deleted") {
         bumpSessionHydrationGen(changedId);
         updateRetainedRow(changedId, null);
@@ -3518,6 +3891,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
           hydratedLocalSessionsRef.current.delete(changedId);
           removeSessionListCacheRow(hostPin, changedId);
           setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+          if (removalNeedsListRefresh(previousKnown)) {
+            markSessionListDirtyOrRefresh(80);
+          }
           return;
         }
         const requestedStateKey = projectStateKeyRef.current;
@@ -3533,14 +3909,17 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               return;
             }
             hostSessionMutationRevRef.current += 1;
+            const previous = findKnownRow(changedId) ?? previousKnown;
             if (!fresh || fresh.archivedAt) {
               hydratedLocalSessionsRef.current.delete(changedId);
               updateRetainedRow(changedId, null);
               removeSessionListCacheRow(hostPin, changedId);
               setHostSessions((prev) => prev.filter((session) => session.id !== changedId));
+              if (removalNeedsListRefresh(previous)) {
+                markSessionListDirtyOrRefresh(80);
+              }
               return;
             }
-            const previous = sessionsRef.current.find((session) => session.id === changedId);
             const settledTransitionOnSubagent = Boolean(
               (fresh.spawnKind === "subagent" || previous?.spawnKind === "subagent")
               && Boolean(fresh.settledAt) !== Boolean(previous?.settledAt),
@@ -3557,12 +3936,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
             }
           })
           .catch((error) => {
-            captureError(error, {
-              level: "warning",
-              handled: true,
-              fingerprint: ["work", "revalidate-hydrated-local-session"],
-              extra: { sessionId: changedId },
-            });
+            if (!isUnsupportedGetSessionError(error)) {
+              captureError(error, {
+                level: "warning",
+                handled: true,
+                fingerprint: ["work", "revalidate-hydrated-local-session"],
+                extra: { sessionId: changedId },
+              });
+            }
             markSessionListDirtyOrRefresh(80);
           });
         return;
@@ -3600,12 +3981,14 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
               setHostSessions((prev) => reconcileRowsById(prev, upsertSessionByStartedAt(prev, decorated)));
             })
             .catch((error) => {
-              captureError(error, {
-                level: "warning",
-                handled: true,
-                fingerprint: ["work", "revalidate-hydrated-local-session"],
-                extra: { sessionId: changedId },
-              });
+              if (!isUnsupportedGetSessionError(error)) {
+                captureError(error, {
+                  level: "warning",
+                  handled: true,
+                  fingerprint: ["work", "revalidate-hydrated-local-session"],
+                  extra: { sessionId: changedId },
+                });
+              }
             });
         }
       }
@@ -3792,8 +4175,8 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     settledFiltered,
     snoozedFiltered,
   } = useMemo(
-    () => partitionRosterForBoard(chipFiltered, effectiveFilingBuckets, Date.now()),
-    [chipFiltered, effectiveFilingBuckets],
+    () => partitionRosterForBoard(chipFiltered, effectiveFilingBuckets, filingNowMs),
+    [chipFiltered, effectiveFilingBuckets, filingNowMs],
   );
 
   /**
@@ -3831,25 +4214,32 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     ],
   );
 
-  // Exactly one timer, armed only while something is snoozed or parked on a
-  // scheduled wake, firing at the soonest deadline (clamped so a 100-year
-  // "until I'm asked" snooze can't overflow setTimeout). A wake's deadline is
-  // when it turns overdue, which moves its card out of Waiting. No polling and
-  // no document-level listener.
+  // Exactly one timer, armed only while something is snoozed, parked on a
+  // scheduled wake, mid-turn with a turn-stall deadline, or approaching the 3h
+  // stale bar (`SESSION_STALE_AFTER_MS`), firing at the soonest deadline
+  // (clamped so a 100-year "until I'm asked" snooze can't overflow setTimeout).
+  // A wake's overdue deadline and a subagent's turn-stall / stale deadlines
+  // move the affected card out of Waiting. No polling and no document-level
+  // listener.
   //
   // Reads the complete Work roster, NOT a filtered view, on purpose: a snoozed
-  // row hidden by search, lane, status chips, or a foreign-machine slice must
-  // still schedule its own wake so its filing bucket is fresh when visible.
+  // row or stalled/stale subagent hidden by search, lane, status chips, or a
+  // foreign-machine slice must still schedule its own wake so its filing
+  // bucket and Board Waiting column stay fresh when visible.
   useEffect(() => {
-    if (!isWorkRoute) return undefined;
-    const deadlines = [nextSnoozeDeadlineMs(allKnownSessions), nextScheduledWakeDeadlineMs(allKnownSessions)]
-      .filter((value): value is number => value != null);
+    if (!listShown) return undefined;
+    const deadlines = [
+      nextSnoozeDeadlineMs(allKnownSessions, filingNowMs),
+      nextScheduledWakeDeadlineMs(allKnownSessions, filingNowMs),
+      nextTurnStallDeadlineMs(allKnownSessions, filingNowMs),
+      nextSessionStaleDeadlineMs(allKnownSessions, filingNowMs),
+    ].filter((value): value is number => value != null);
     if (deadlines.length === 0) return undefined;
     const deadlineMs = Math.min(...deadlines);
-    const delay = Math.min(Math.max(deadlineMs - Date.now(), 250), SNOOZE_TICK_MAX_DELAY_MS);
+    const delay = Math.min(Math.max(deadlineMs - Date.now() + 50, 250), SNOOZE_TICK_MAX_DELAY_MS);
     const timer = window.setTimeout(() => setSnoozeEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
-  }, [allKnownSessions, isWorkRoute, snoozeEpoch]);
+  }, [allKnownSessions, filingNowMs, listShown, snoozeEpoch]);
 
   const sessionsGroupedByLane = useMemo(() => {
     if (sessionListOrganization !== "by-lane") return null;
@@ -3888,10 +4278,19 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     const timer = window.setTimeout(() => setUnseenOpenRowGraceOver(true), UNSEEN_OPEN_ROW_GRACE_MS);
     return () => window.clearTimeout(timer);
   }, [projectStateKey]);
+  const wakeCarryPendingRef = useRef(false);
   const canPruneSessionIndex = useCallback(
-    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current,
+    () => pendingProjectSwitchRef.current == null && hasAuthoritativeSessionsRef.current && !wakeCarryPendingRef.current,
     [],
   );
+
+  const boundRestingRowsRef = useRef<{
+    projectStateKey: string;
+    targetId: string;
+    accountStamp: ReturnType<typeof accountReadStamp>;
+    rows: Map<string, TerminalSessionSummary>;
+  } | null>(null);
+  const boundRemoteTargetId = projectBinding?.kind === "remote" ? projectBinding.targetId : null;
 
   useEffect(() => {
     if (!projectStateKey) return;
@@ -3899,12 +4298,133 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // this project. On remount or warm cache hydration, `sessions` can briefly
     // reflect the previous project — pruning then drops the destination tabs.
     if (pendingProjectSwitchRef.current != null) return;
+    // When the active remote cloud tab wakes up, `crossMachineLanes.ts` drops
+    // its resting saved-copy slice so live RPCs take over immediately. Carry any
+    // open/active/grid saved chat from that dropped slice into local hydrated rows
+    // (and remap open/grid saved terminal tabs to their live session ID) and
+    // revalidate against the woken computer so older settled rows outside
+    // page 1 are never closed on wake.
+    wakeCarryPendingRef.current = false;
+    const wakeProtectedIds = new Set<string>();
+    const wakeSwaps = new Map<string, string>();
+    const boundRestingSlice = boundRemoteTargetId
+      ? retainedCrossMachineSlices.find((machine) => machine.machineId === boundRemoteTargetId) ?? null
+      : null;
+    if (boundRemoteTargetId && boundRestingSlice && boundRestingSlice.computerGone !== true) {
+      boundRestingRowsRef.current = {
+        projectStateKey,
+        targetId: boundRemoteTargetId,
+        accountStamp: accountReadStamp(),
+        rows: new Map(boundRestingSlice.sessions.map((row) => [row.id, row])),
+      };
+    } else if (
+      boundRemoteTargetId
+      && !boundRestingSlice
+      && boundRestingRowsRef.current?.projectStateKey === projectStateKey
+      && boundRestingRowsRef.current.targetId === boundRemoteTargetId
+      && isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      && machineOnline(boundRemoteTargetId)
+    ) {
+      const droppedRows = boundRestingRowsRef.current.rows;
+      boundRestingRowsRef.current = null;
+      const openState = appStore.getState().workViewByProject[projectStateKey];
+      if (openState && droppedRows.size > 0) {
+        // Add selected/active tabs last so LRU eviction keeps them protected.
+        const seenCandidateIds = new Set<string>();
+        const orderedOpenIds: string[] = [];
+        const addCandidate = (id: string | null | undefined) => {
+          if (!id || seenCandidateIds.has(id)) return;
+          seenCandidateIds.add(id);
+          orderedOpenIds.push(id);
+        };
+        for (const id of openState.openItemIds) {
+          if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+        }
+        for (const set of openState.gridSets ?? []) {
+          for (const id of set.sessionIds) {
+            if (id !== openState.activeItemId && id !== openState.selectedItemId) addCandidate(id);
+          }
+        }
+        if (openState.selectedItemId && openState.selectedItemId !== openState.activeItemId) {
+          addCandidate(openState.selectedItemId);
+        }
+        addCandidate(openState.activeItemId);
+        const carriedRows: TerminalSessionSummary[] = [];
+        for (const id of orderedOpenIds) {
+          if (sessionsById.has(id)) continue;
+          const dropped = droppedRows.get(id);
+          if (!dropped || dropped.archivedAt) continue;
+          const savedTerminal = isSavedTerminalSession(dropped) ? savedTerminalAddress(id) : null;
+          const targetId = savedTerminal?.sessionId ?? id;
+          if (savedTerminal) wakeSwaps.set(id, targetId);
+          wakeProtectedIds.add(targetId);
+          if (sessionsById.has(targetId)) continue;
+          const { cloudSavedCopy: _saved, ...carriedBase } = dropped;
+          const carried = targetId === id ? carriedBase : { ...carriedBase, id: targetId };
+          touchLruMapEntry(hydratedLocalSessionsRef.current, targetId, carried, MAX_HYDRATED_SESSIONS_PER_SCOPE);
+          pendingHydratedRevalidationIdsRef.current.add(targetId);
+          carriedRows.push(carried);
+        }
+        if (carriedRows.length > 0) {
+          // Hold downstream grid pruning in this same commit until the carried
+          // rows land in `sessionsById` on the next render (which re-runs this
+          // effect and clears the hold).
+          wakeCarryPendingRef.current = true;
+          setHostSessions((prev) => carriedRows.reduce((acc, row) => upsertSessionByStartedAt(acc, row), prev));
+          scheduleBackgroundRefresh(20);
+        }
+      }
+    } else if (
+      !boundRemoteTargetId
+      || boundRestingSlice?.computerGone === true
+      || boundRestingRowsRef.current?.projectStateKey !== projectStateKey
+      || boundRestingRowsRef.current.targetId !== boundRemoteTargetId
+      || !isAccountReadCurrent(boundRestingRowsRef.current.accountStamp)
+      || !boundRestingSlice
+    ) {
+      boundRestingRowsRef.current = null;
+    }
     // Record every session already observed for this project before gating on
     // the local authoritative fetch, so a foreign session that arrived first
     // and later leaves is not misclassified as an unseen row in its grace window.
     const seen = seenSessionIdsRef.current;
     for (const sessionId of sessionsById.keys()) seen.add(sessionId);
-    if (!hasAuthoritativeSessionsRef.current) return;
+    const remapGridSets = (gridSets: typeof projectViewState.gridSets) => {
+      if (!gridSets?.length || wakeSwaps.size === 0) return gridSets;
+      let changed = false;
+      const next = gridSets.map((set) => {
+        if (!set.sessionIds.some((id) => wakeSwaps.has(id))) return set;
+        changed = true;
+        return { ...set, sessionIds: Array.from(new Set(set.sessionIds.map((id) => wakeSwaps.get(id) ?? id))) };
+      });
+      return changed ? next : gridSets;
+    };
+    if (!hasAuthoritativeSessionsRef.current) {
+      if (wakeSwaps.size > 0) {
+        setProjectViewState((prev) => {
+          const nextOpen = Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)));
+          const nextActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+          const nextSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+          const nextGridSets = remapGridSets(prev.gridSets);
+          if (
+            arraysEqual(prev.openItemIds, nextOpen)
+            && prev.activeItemId === nextActive
+            && prev.selectedItemId === nextSelected
+            && nextGridSets === prev.gridSets
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            openItemIds: nextOpen,
+            activeItemId: nextActive,
+            selectedItemId: nextSelected,
+            ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
+          };
+        });
+      }
+      return;
+    }
     // Open Work tabs are the cross-machine union, not just the active
     // project's refresh result. A foreign chat can stay open while the local
     // session list refreshes, so prune against the same combined index used to
@@ -3914,6 +4434,9 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     // with a stale sessionsById in between. Dropping those ids makes the new
     // terminal exist in the roster but never appear as a tab.
     const validIds = new Set(sessionsById.keys());
+    for (const sessionId of wakeProtectedIds) {
+      validIds.add(sessionId);
+    }
     for (const sessionId of pendingOptimisticSessionsRef.current.keys()) {
       validIds.add(sessionId);
     }
@@ -3930,29 +4453,36 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
     }
 
     setProjectViewState((prev) => {
+      const mappedOpen = wakeSwaps.size > 0
+        ? Array.from(new Set(prev.openItemIds.map((id) => wakeSwaps.get(id) ?? id)))
+        : prev.openItemIds;
+      const mappedActive = prev.activeItemId ? (wakeSwaps.get(prev.activeItemId) ?? prev.activeItemId) : null;
+      const mappedSelected = prev.selectedItemId ? (wakeSwaps.get(prev.selectedItemId) ?? prev.selectedItemId) : null;
+      const nextGridSets = remapGridSets(prev.gridSets);
       if (!unseenOpenRowGraceOver) {
-        for (const id of prev.openItemIds) if (!seen.has(id)) validIds.add(id);
-        if (prev.selectedItemId && !seen.has(prev.selectedItemId)) validIds.add(prev.selectedItemId);
+        for (const id of mappedOpen) if (!seen.has(id)) validIds.add(id);
+        if (mappedSelected && !seen.has(mappedSelected)) validIds.add(mappedSelected);
       }
-      const nextOpen = prev.openItemIds.filter((id) => validIds.has(id));
-      const userIsViewingDraft = prev.activeItemId == null && prev.selectedItemId == null;
+      const nextOpen = mappedOpen.filter((id) => validIds.has(id));
+      const userIsViewingDraft = mappedActive == null && mappedSelected == null;
       const nextActive =
         userIsViewingDraft
           ? null
-          : prev.activeItemId && validIds.has(prev.activeItemId) && nextOpen.includes(prev.activeItemId)
-            ? prev.activeItemId
+          : mappedActive && validIds.has(mappedActive) && nextOpen.includes(mappedActive)
+            ? mappedActive
             : nextOpen[0] ?? null;
       const nextSelected =
         userIsViewingDraft
           ? null
-          : prev.selectedItemId && validIds.has(prev.selectedItemId)
-            ? prev.selectedItemId
+          : mappedSelected && validIds.has(mappedSelected)
+            ? mappedSelected
             : nextActive;
 
       if (
         arraysEqual(prev.openItemIds, nextOpen) &&
         prev.activeItemId === nextActive &&
-        prev.selectedItemId === nextSelected
+        prev.selectedItemId === nextSelected &&
+        nextGridSets === prev.gridSets
       ) {
         return prev;
       }
@@ -3962,9 +4492,10 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         openItemIds: nextOpen,
         activeItemId: nextActive,
         selectedItemId: nextSelected,
+        ...(nextGridSets !== prev.gridSets ? { gridSets: nextGridSets } : {}),
       };
     });
-  }, [hydratingSessionIds, knownLaunchSessionIds, projectStateKey, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
+  }, [appStore, boundRemoteTargetId, hydratingSessionIds, knownLaunchSessionIds, projectStateKey, retainedCrossMachineSlices, scheduleBackgroundRefresh, sessionsById, setProjectViewState, unseenOpenRowGraceOver]);
 
   const rememberStoppedRuntime = (ptyId: string, sessionId: string | undefined, endedAt: string) => {
     if (!sessionId) return;
@@ -4195,7 +4726,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
       // active roster's ids as claimed, so the same row is suppressed from the
       // foreign lane group where it does belong.
       const runtimePin = args.pin ?? null;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       if (belongsToActiveBinding) {
         pendingOptimisticSessionsRef.current.set(result.sessionId, {
           session: optimisticSession,
@@ -4268,7 +4799,7 @@ export function useWorkSessions({ active = true, scoutOpen = false }: UseWorkSes
         runtimePin,
       );
       if (!canMutatePinnedProjectUi(runtimePin)) return;
-      const belongsToActiveBinding = !runtimePin || runtimePin.key === activeBindingKey;
+      const belongsToActiveBinding = !runtimePin || sameBindingKey(runtimePin.key, activeBindingKey);
       invalidateSessionListCache();
       if (result.kind === "cli") {
         const startedAt = new Date().toISOString();

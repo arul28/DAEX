@@ -773,7 +773,11 @@ final class PhysicalScreenSession: NSObject {
         try requireAccessibility()
         try requireScreenRecording()
         let size = request.object("fit")
-        if size == nil && fit == nil { return try snapshot() }
+        if size == nil && fit == nil {
+            var result = try snapshot()
+            result["displayUnchanged"] = .bool(true)
+            return result
+        }
         input.cleanupLane(laneId: Self.leaseKey)
         let audio = capture.audioEnabled
         streaming = false

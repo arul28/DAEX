@@ -77,6 +77,7 @@ import { localIpcListenOptions } from "../../../../../ade-cli/src/services/runti
 import { pathComparisonKey } from "../shared/pathCompare";
 import { BRAND } from "../../../shared/brand";
 import { isAdeDirName } from "../../../shared/adeDirNames";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * Per connection: the App Control recordings it started, the demo jobs it
@@ -879,10 +880,6 @@ async function resolveDemoEnginePath(filePath: string | null, extensions: readon
     if (!stat?.isFile()) return refuse();
   }
   return resolved;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
 function normalizedString(value: unknown): string | null {

@@ -6,7 +6,7 @@ import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowClea
 import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
 import { DEFAULT_PROCESS_REGISTRY_LIVENESS_WINDOW_MS, type ProcessRegistryService } from "../runtime/processRegistryService";
 import { RESTART_RESUME_MAX_AGE_MS } from "../../../shared/chatAutoResume";
-import { chatToolProvider, isChatToolType } from "../../../shared/sessionSpawnNesting";
+import { chatToolProvider, isChatToolType, isLiveChatToolType } from "../../../shared/sessionSpawnNesting";
 import { createSettleLifecycleWriter } from "./settleLifecycleWriter";
 import { createAgentShellCleanup } from "./agentShellCleanup";
 import {
@@ -51,6 +51,12 @@ import {
   type SessionWorkGroup,
   type WorkGroupSummary,
 } from "../../../shared/workGroups";
+import {
+  normalizeSessionLeadConfig,
+  parseSessionLeadConfigJson,
+  serializeSessionLeadConfig,
+  type SessionLeadConfig,
+} from "../../../shared/lead";
 import {
   isSessionActivityValue,
   nextAgentActivityReport,
@@ -98,6 +104,7 @@ type SessionRow = {
   settledAt: string | null;
   statusNote: string | null;
   workGroupJson: string | null;
+  leadJson: string | null;
   activityStatusJson: string | null;
   activityStatusChangedAt: string | null;
   attentionRequestedAt: string | null;
@@ -179,6 +186,7 @@ const SESSION_COLUMNS = `
   s.settled_at as settledAt,
   s.status_note as statusNote,
   s.work_group_json as workGroupJson,
+  s.lead_json as leadJson,
   s.activity_status_json as activityStatusJson,
   s.activity_status_changed_at as activityStatusChangedAt,
   s.attention_requested_at as attentionRequestedAt,
@@ -623,6 +631,41 @@ export function createSessionService({
     run(trimmed);
     emitChanged({ sessionId: trimmed, reason: "meta-updated" });
     return true;
+  };
+
+  /**
+   * Notify same-lane ancestor chats when a nested child's Lead or pinned-Lead
+   * state changes so cached `settledSubagentCount` badges refresh in place.
+   */
+  const emitAncestorSubagentCountChanges = (sessionId: string, laneId: string): void => {
+    const visited = new Set<string>([sessionId]);
+    let currentId = sessionId;
+    for (let depth = 0; depth < 8; depth += 1) {
+      const link = db.get<{ parentId: string | null; parentLaneId: string | null }>(
+        `select sl.orchestration_parent_session_id as parentId, p.lane_id as parentLaneId
+           from session_spawn_lineage sl
+           join terminal_sessions p on p.id = sl.orchestration_parent_session_id
+          where sl.session_id = ?
+            and sl.spawn_kind = 'subagent'
+            and p.archived_at is null`,
+        [currentId],
+      );
+      const parentId = link?.parentId?.trim() ?? "";
+      if (!parentId || link?.parentLaneId !== laneId || visited.has(parentId)) break;
+      visited.add(parentId);
+      emitChanged({ sessionId: parentId, reason: "meta-updated" });
+      currentId = parentId;
+    }
+  };
+
+  const writeLeadJson = (id: string, lead: SessionLeadConfig | null): void => {
+    const serialized = serializeSessionLeadConfig(lead);
+    mutateSessionMeta(id, (targetId) => {
+      db.run(
+        "update terminal_sessions set lead_json = ? where id = ?",
+        [serialized, targetId],
+      );
+    });
   };
 
   type ParsedWorkGroupRow = {
@@ -1077,6 +1120,7 @@ export function createSessionService({
       settledAt: normalizeIsoTimestamp(row.settledAt),
       statusNote: normalizeSessionStatusNote(row.statusNote),
       workGroup: parseSessionWorkGroupJson(row.workGroupJson),
+      lead: parseSessionLeadConfigJson(row.leadJson),
       prFollowUpVerdict: prFollowUpVerdicts.get(row.id) ?? null,
       activityStatus,
       activityStatusChangedAt: normalizeIsoTimestamp(row.activityStatusChangedAt) ?? activityStatus?.updatedAt ?? null,
@@ -1276,18 +1320,31 @@ export function createSessionService({
     const placeholders = uniqueIds.map(() => "?").join(", ");
     const rows = db.all<{ parentId: string; settledCount: number }>(
       `
-        with recursive descendants(root_id, session_id, lane_id, is_chat, parent_quiet, is_settled_quiet, path, depth) as (
+        with recursive descendants(root_id, session_id, lane_id, is_chat, is_lead, root_quiet, parent_quiet, is_settled_quiet, path, depth) as (
           select
             s.id,
             s.id,
             s.lane_id,
             1,
+            case when trim(coalesce(s.lead_json, '')) != '' then 1 else 0 end,
             case
               when (
                 s.settled_at is not null
                 and coalesce(s.settle_override, '') != 'active'
                 and s.attention_requested_at is null
                 and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
+              ) or (s.snoozed_until is not null and s.snoozed_until > ?)
+              then 1
+              else 0
+            end,
+            case
+              when (
+                s.settled_at is not null
+                and coalesce(s.settle_override, '') != 'active'
+                and s.attention_requested_at is null
+                and coalesce(s.attention_source, '') != 'provider_structured'
+                and coalesce(s.pinned, 0) = 0
               ) or (s.snoozed_until is not null and s.snoozed_until > ?)
               then 1
               else 0
@@ -1311,12 +1368,15 @@ export function createSessionService({
               then 1
               else 0
             end,
+            case when trim(coalesce(c.lead_json, '')) != '' then 1 else 0 end,
+            d.root_quiet,
             case
               when (
                 c.settled_at is not null
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
+                and coalesce(c.pinned, 0) = 0
               ) or (c.snoozed_until is not null and c.snoozed_until > ?)
               then 1
               else 0
@@ -1326,6 +1386,7 @@ export function createSessionService({
                 and coalesce(c.settle_override, '') != 'active'
                 and c.attention_requested_at is null
                 and coalesce(c.attention_source, '') != 'provider_structured'
+                and not (coalesce(c.pinned, 0) = 1 and trim(coalesce(c.lead_json, '')) != '')
               then 1
               else 0
             end,
@@ -1337,6 +1398,7 @@ export function createSessionService({
           cross join session_spawn_lineage sl on sl.orchestration_parent_session_id = d.session_id
           cross join terminal_sessions c on c.id = sl.session_id
           where d.is_chat = 1
+            and (d.depth = 0 or d.is_lead = 0)
             and sl.spawn_kind = 'subagent'
             and coalesce(sl.is_hidden, 0) = 0
             and c.archived_at is null
@@ -1344,7 +1406,7 @@ export function createSessionService({
             and instr(d.path, ',' || c.id || ',') = 0
             and d.depth < 8
             and not (
-              d.parent_quiet = 1
+              (d.parent_quiet = 1 or d.root_quiet = 1)
               and (
                 c.settled_at is null
                 or coalesce(c.settle_override, '') = 'active'
@@ -1358,7 +1420,7 @@ export function createSessionService({
         where depth > 0 and is_settled_quiet = 1
         group by root_id
       `,
-      [nowIsoStr, ...uniqueIds, nowIsoStr],
+      [nowIsoStr, nowIsoStr, ...uniqueIds, nowIsoStr],
     );
     for (const row of rows) {
       if (row.settledCount > 0) counts.set(row.parentId, row.settledCount);
@@ -1384,6 +1446,7 @@ export function createSessionService({
     coalesce(s.settle_override, '') != 'active'
     and s.attention_requested_at is null
     and coalesce(s.attention_source, '') != 'provider_structured'
+    and not (coalesce(s.pinned, 0) = 1 and trim(coalesce(s.lead_json, '')) != '')
     and exists (
       select 1
       from session_spawn_lineage sl
@@ -2863,6 +2926,14 @@ export function createSessionService({
         params.push(sessionId);
         db.run(`update terminal_sessions set ${sets.join(", ")} where id = ?`, params);
         emitChanged({ sessionId, reason: "meta-updated" });
+        if (
+          typeof args.pinned === "boolean"
+          && currentSession
+          && currentSession.pinned !== args.pinned
+          && Boolean(currentSession.settledAt)
+        ) {
+          emitAncestorSubagentCountChanges(sessionId, currentSession.laneId);
+        }
       }
 
       const updated = this.get(sessionId);
@@ -3590,14 +3661,57 @@ export function createSessionService({
       });
     },
 
-    setStatusNote(sessionId: string, note: string | null): boolean {
+    /**
+     * `recordUpdatedAt: false` is for a clear the host makes: it forgets when the
+     * note was written, so nothing reads the clear as the agent's own.
+     */
+    setStatusNote(sessionId: string, note: string | null, options?: { recordUpdatedAt?: boolean }): boolean {
       return mutateSessionMeta(sessionId, (id) => {
         db.run(
           "update terminal_sessions set status_note = ? where id = ?",
           [normalizeSessionStatusNote(note), id],
         );
-        statusNoteUpdatedAtById.set(id, new Date().toISOString());
+        if (options?.recordUpdatedAt === false) statusNoteUpdatedAtById.delete(id);
+        else statusNoteUpdatedAtById.set(id, new Date().toISOString());
       });
+    },
+
+    setLead(sessionId: string, lead: SessionLeadConfig | null): TerminalSessionSummary | null {
+      const trimmed = sessionId.trim();
+      if (!trimmed) return null;
+      const normalized = lead ? normalizeSessionLeadConfig(lead) : null;
+      if (lead && !normalized) {
+        throw new Error("Invalid lead configuration.");
+      }
+      const existing = this.get(trimmed);
+      if (!existing || existing.archivedAt || !isLiveChatToolType(existing.toolType)) return null;
+      writeLeadJson(existing.id, normalized);
+      if (Boolean(existing.lead) !== Boolean(normalized)) {
+        emitAncestorSubagentCountChanges(existing.id, existing.laneId);
+      }
+      return this.get(existing.id);
+    },
+
+    /**
+     * At startup: no avatar is being drawn yet, so a Lead still marked as
+     * drawing lost its drawing to a restart. Only chats `runsHere` accepts are
+     * touched: another machine's Lead may really be drawing, and this write
+     * would sync over its result.
+     */
+    clearStaleLeadDrawings(runsHere: (sessionId: string) => boolean): number {
+      const rows = db.all<{ id: string; leadJson: string }>(
+        "select id, lead_json as leadJson from terminal_sessions where lead_json like '%\"generating\":true%'",
+      );
+      let cleared = 0;
+      for (const row of rows) {
+        const lead = parseSessionLeadConfigJson(row.leadJson);
+        if (!lead?.avatar.generating || !runsHere(row.id)) continue;
+        const existing = this.get(row.id);
+        if (!existing || !isLiveChatToolType(existing.toolType)) continue;
+        writeLeadJson(existing.id, { ...lead, avatar: { ...lead.avatar, generating: false } });
+        cleared += 1;
+      }
+      return cleared;
     },
 
     setWorkGroup(sessionId: string, group: SessionWorkGroup | null): boolean {

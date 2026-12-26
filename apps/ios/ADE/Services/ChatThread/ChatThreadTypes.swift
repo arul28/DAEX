@@ -205,6 +205,8 @@ struct ChatThreadSummaryContext: Equatable, @unchecked Sendable {
   /// `usageLimitResume.turnId`; part of the timeline fold.
   var usageLimitTurnId: String? = nil
   var hasUsageLimitResume: Bool = false
+  /// The chat is a Lead; part of the timeline fold (`workLeadTimelineEntries`).
+  var isLead: Bool = false
   /// Host pending-input count (summary first, session row fallback).
   var pendingInputItemId: String? = nil
   /// Goal from the summary; the transcript's own goal events override it.
@@ -327,6 +329,11 @@ struct ChatThreadFrame: @unchecked Sendable {
   /// The chat's saved copy was read (or there is none to read). Until then an
   /// empty thread is one that is still opening, with a link or without.
   var diskLoadFinished = false
+  /// True once the engine has applied at least one live host snapshot (distinct
+  /// from `cacheOrigin == .mixed`, which can flip early on a live event).
+  var hostSnapshotReceived = false
+  /// True when the local SQLite log still holds rows older than the in-memory window.
+  var diskHoldsOlderRows = false
   /// The saved place this chat was to open at, when its rows are not on this
   /// phone any more. On every frame after, so a frame replaced before it was
   /// applied loses nothing.

@@ -65,6 +65,52 @@ func cloudLanePower(state: CloudLaneState?, computer: CloudLaneComputerWords, st
   }
 }
 
+/// The power state of a borrowed DAEX Cloud computer, from its account-server row
+/// (never from the chat's own host socket).
+func cloudBorrowedPower(
+  instance: CloudServerInstance,
+  stopAsked: Bool,
+  wakingAsked: Bool = false,
+  signingIn: Bool = false
+) -> CloudLanePower {
+  if instance.signedOut && instance.unavailable == nil {
+    return signingIn ? .waking : .trouble
+  }
+  if stopAsked || instance.idleSaving || instance.isStopping || instance.macStopping {
+    return .stopping
+  }
+  if instance.isAwake {
+    return .awake
+  }
+  if wakingAsked || instance.isComingUp {
+    return .waking
+  }
+  if instance.unavailable != nil {
+    return .trouble
+  }
+  if instance.isMac {
+    let phase = CloudMacPhase(instance.mac, state: cloudPhoneMachineState(serverStatus: instance.status))
+    if phase == .startFailed || phase == .driveLost { return .trouble }
+    if phase == .queued || phase == .starting { return .waking }
+    if phase == .stopping { return .stopping }
+  }
+  if instance.status == "error" || instance.status == "failed" {
+    return .trouble
+  }
+  return .asleep
+}
+
+/// One sentence explaining why a borrowed computer is attached to this chat.
+func cloudBorrowedWhyLine(isMac: Bool, chatRunsOnCloudComputer: Bool) -> String {
+  if chatRunsOnCloudComputer {
+    // The same system is never borrowed, so the chat's own computer is the other one.
+    return isMac
+      ? "This chat runs on its Linux computer and borrowed this one for Mac work. Each has its own price."
+      : "This chat runs on its Mac and borrowed this one for Linux work. Each has its own price."
+  }
+  return "The agent runs on your machine and uses this computer for its tools."
+}
+
 /// One line of the cloud sheet: its text, a quieter detail after it, a tone.
 struct CloudLaneStatusLine: Equatable, Identifiable {
   enum Tone: Equatable { case ok, warn, crit }
@@ -166,10 +212,14 @@ private func cloudMinutesWords(_ minutes: Int) -> String {
 }
 
 /// The lane's running move as the desktop menu titles it, with the server's
-/// sentence after it. Nil with no running move.
+/// sentence after it, or a failed one until the server settled which computer
+/// stays. Nil with neither.
 func cloudLaneMoveLine(_ move: CloudServerMove?, laneName: String, tiers: [CloudPhoneTier]) -> CloudLaneStatusLine? {
-  guard let move, !move.isFinished else { return nil }
-  let to = move.sizeId.flatMap { id in tiers.first { $0.id == id }?.label }
+  guard let move, !move.isSettled else { return nil }
+  if move.isUndoing {
+    return CloudLaneStatusLine(key: "job", text: "The move of \(laneName) stopped. \(Brand.name) is cleaning up", detail: cloudPhoneWords(move.message))
+  }
+  let to = cloudSizeLabel(key: move.sizeKey, in: tiers)
   let title = to.map { "Moving \(laneName) to \(cloudSizeArticle($0)) \($0) computer" } ?? "Moving \(laneName) to \(move.kindWords)"
   return CloudLaneStatusLine(key: "job", text: title, detail: cloudPhoneWords(move.message))
 }
@@ -190,7 +240,11 @@ func cloudLaneStatusModel(
   setup: String? = nil,
   timeText: (Double) -> String,
   /// The sheet sits in a chat (not a CLI session): a next message there can bring the price with ads.
-  inChat: Bool = false
+  inChat: Bool = false,
+  /// True when inspecting a chat's borrowed runner computer rather than a lane's own computer.
+  isBorrowed: Bool = false,
+  /// True when the borrowing chat itself runs on a DAEX Cloud computer (so ads cover the main computer, not the borrowed one).
+  chatRunsOnCloudComputer: Bool = false
 ) -> CloudLaneStatusModel {
   let isMac = instance?.isMac == true
   let macPhase: CloudMacPhase? = isMac ? CloudMacPhase(instance?.mac, state: instance.map { cloudPhoneMachineState(serverStatus: $0.status) }) : nil
@@ -199,13 +253,13 @@ func cloudLaneStatusModel(
   // A move that runs: the computer won't sleep on its idle clock, so that line is left out; the move's line says what happens.
   let changing = job != nil
   let tier: CloudPhoneTier? = isMac ? nil : instance?.resources.flatMap {
-    cloudPhoneTier(type: instance?.type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudPhoneTiers(account?.catalog))
+    cloudPhoneTier(type: instance?.type, cpu: $0.cpu, memoryGb: $0.memory, in: cloudAllSizes(account?.catalog))
   }
 
   // What it is.
   let cpu = isMac ? (instance?.resources?.cpu ?? offer?.cpu) : instance?.resources?.cpu
   let memory = isMac ? (instance?.resources?.memory ?? offer?.memoryGb) : instance?.resources?.memory
-  let identity = cloudMachineIdentity(isMac: isMac, sizeLabel: tier?.label, cpu: cpu, memoryGb: memory, moving: changing)
+  let identity = cloudMachineIdentity(isMac: isMac, sizeLabel: tier?.nameBesideShape, cpu: cpu, memoryGb: memory, moving: changing)
 
   // Its state, with the setup: a computer that is on but still cloning is not ready yet.
   let shownSetup = power == .awake || power == .waking ? setup : nil
@@ -298,6 +352,8 @@ func cloudLaneStatusModel(
   // What it costs when on, from the catalog's prices (both under Pricing v3), for a computer that isn't on now:
   // "4 credits a minute with ads · 5 with no ads", "Free with ads · 5 credits an hour with no ads", "Free", "2.5 credits an hour".
   // The new-computer line's words (`CloudStartWords`), so a size reads one price everywhere.
+  // A second computer borrowed by a cloud-hosted chat runs at full price: these words show no price with ads.
+  let adWords = adWords?.forComputer(borrowedByCloudChat: isBorrowed && chatRunsOnCloudComputer)
   let rateWhenOn: String? = isMac
     ? offer.flatMap { $0.creditMilliPerMinute > 0 ? CloudStartWords.macPrice($0, words: words, ad: adWords) : nil }
     : tier.map { CloudStartWords.linuxPrice($0, words: words, ad: adWords) }
@@ -306,6 +362,12 @@ func cloudLaneStatusModel(
   // Stopped or asleep with nothing wrong: four short lines at most.
   if power == .asleep && unavailable == nil {
     let driveGb = instance?.mac?.drive?.sizeGb ?? offer?.driveGb
+    let startText: String
+    if isBorrowed {
+      startText = isMac ? "Start it here or when the agent needs it." : "Wake it here or when the agent needs it."
+    } else {
+      startText = isMac ? "Your next message starts it." : "Your next message wakes it."
+    }
     var restingLines: [CloudLaneStatusLine] = [
       // The state pill above already says Asleep or Stopped.
       .init(key: "state", text: "Not using credits."),
@@ -316,7 +378,7 @@ func cloudLaneStatusModel(
       ),
       .init(
         key: "start",
-        text: isMac ? "Your next message starts it." : "Your next message wakes it.",
+        text: startText,
         detail: rateWhenOn.map(whenOn)
       ),
     ]

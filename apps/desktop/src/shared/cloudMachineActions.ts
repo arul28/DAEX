@@ -8,9 +8,14 @@
  */
 
 import type { CloudComputerSignInAnswer, CloudInstance } from "../../../account-directory/src/cloud/contract";
-import { cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
+import { cloudInstanceType, cloudMachineKindOf, cloudMachineType, cloudShape, cloudSizeName, readCloudComputerLimitDetail, type CloudMachineActionArgs, type CloudMachineActionResult } from "./adeCloud";
 import { cloudResourcesOfInstance } from "./cloudMachineOfInstance";
+import { cloudResizeRefusal } from "./cloudMac";
+import { cloudSizeRequestOfShape, type cloudSizeRequest } from "./cloudTiers";
 import { BRAND } from "./brand";
+
+/** What a resize sends: the size by its own id beside its CPU and memory, which an older server reads. */
+export type CloudResizeResources = Partial<ReturnType<typeof cloudSizeRequest>> & { cpu?: number; memory?: number; disk?: number };
 
 /** The calls each side makes for an action. `wake` and `resize` return the computer's status after the call. */
 export type CloudMachineLifecycleOps = {
@@ -19,7 +24,7 @@ export type CloudMachineLifecycleOps = {
   /** `origin: "mcp"`: an outside agent asked (the start body's mark). */
   wake(instanceId: string, origin?: "mcp"): Promise<string>;
   /** No `cpu`/`memory`: the size stays as the server has it (a disk-only grow). `origin: "mcp"` as for `wake`. */
-  resize(instanceId: string, resources: { cpu?: number; memory?: number; disk?: number }, computerIdle: boolean, origin?: "mcp"): Promise<string>;
+  resize(instanceId: string, resources: CloudResizeResources, computerIdle: boolean, origin?: "mcp"): Promise<string>;
   backup(instanceId: string): Promise<unknown>;
   update(instanceId: string): Promise<unknown>;
   /** One step of "Sign in again" (`POST .../sign-in`). */
@@ -147,6 +152,8 @@ export async function runCloudMachineLifecycleAction(
       const disk = typeof args.disk === "number" && Number.isInteger(args.disk) && args.disk > 0 ? args.disk : null;
       if ((args.shape !== undefined && !shape) || (!shape && disk == null)) return { ok: false, blocker: null, message: "Pick a size." };
       const instance = await ops.computer(instanceId);
+      const refusal = shape ? cloudResizeRefusal(instance) : null;
+      if (refusal) return { ok: false, blocker: null, message: refusal };
       const current = cloudResourcesOfInstance(instance);
       if (!current) return { ok: false, blocker: null, message: `${BRAND.CLOUD_NAME} didn't say how big this computer is, so ${BRAND.NAME} can't resize it.` };
       const growDisk = disk != null && disk > current.diskGb;
@@ -170,7 +177,13 @@ export async function runCloudMachineLifecycleAction(
       }
       const status = await ops.resize(
         instanceId,
-        { cpu: shape.cpu, memory: shape.memoryGb, ...(growDisk ? { disk } : {}) },
+        {
+          // By its own id too: a server that reads `shapeId` takes exactly that size.
+          ...cloudSizeRequestOfShape({ type: cloudInstanceType(cloudMachineKindOf(cloudMachineType(instance.type))), cpu: shape.cpu, memoryGb: shape.memoryGb }),
+          cpu: shape.cpu,
+          memory: shape.memoryGb,
+          ...(growDisk ? { disk } : {}),
+        },
         computerIdle,
         origin,
       );

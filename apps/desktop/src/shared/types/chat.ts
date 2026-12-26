@@ -25,10 +25,12 @@ import type { AdeCardPayload } from "../adeCard";
 import type { ChatErrorPresentation } from "../chatErrorPresentation";
 import type { ChatThreadComment, ChatThreadCommentSelection } from "../threadComments";
 import type { ClaudePromptCache } from "../claudePromptCache";
+import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
 import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
 import type { ModelId, UpdateChatContinueHold } from "./core";
 import type { CtoCapabilityMode, CtoTidySummary } from "./cto";
@@ -616,6 +618,8 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
 export type AgentChatSpawnCompletion = {
   /** A child explicitly left routine progress in a chat parent's transcript. */
   quietProgress?: true;
+  /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
+  alertParent?: boolean;
   childSessionId: string;
   childTitle: string;
   spawnKind: AgentChatSpawnKind;
@@ -1781,6 +1785,10 @@ export type AgentChatEventMetadata = Record<string, unknown> & {
    * rather than assigning new work, so it never reassigns ownership of a
    * spawned child's current mission. */
   hostContinuation?: AgentChatHostContinuationMetadata;
+  /** Set by the host when a DAEX Lead runs a background/relayed wake in quiet intercom mode. */
+  leadInternal?: boolean;
+  /** Set by the host when a DAEX Lead publishes an explicit user-facing update (`chat.leadUpdate`). */
+  leadUserUpdate?: boolean;
   /** Marks a request the user spoke in a Codex voice conversation. */
   voiceInput?: { realtimeSessionId: string };
   /** Marks a message a side chat sent to its main chat because the user asked it to. */
@@ -2102,6 +2110,7 @@ export type AgentChatEvent =
       userReaction?: ChatReactionEmoji;
       /** Renderer-folded: the person's active reactions on specific parts of this CTO message. */
       partReactions?: ChatAssistantPartReaction[];
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_call";
@@ -2121,6 +2130,7 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "tool_result";
@@ -2142,6 +2152,11 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       status?: "running" | "completed" | "failed" | "interrupted";
+      /**
+       * `result` says how far a tool that still runs is ("Exported 120 of
+       * 400"); it is not the tool's result. Sent live only, never stored.
+       */
+      progress?: true;
       structured?: unknown;
       toolResultMeta?: unknown;
       /** Web results/pages this tool returned (provider web tools). Bounded by the adapter. */
@@ -2165,6 +2180,7 @@ export type AgentChatEvent =
       /** Grep or Glob hit its time limit, so more matches may exist. */
       searchTimedOut?: boolean;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "file_change";
@@ -2223,6 +2239,7 @@ export type AgentChatEvent =
       itemId?: string;
       summaryIndex?: number;
       runtime?: AgentChatRuntime;
+      metadata?: AgentChatEventMetadata | null | undefined;
     }
   | {
       type: "approval_request";
@@ -2423,6 +2440,12 @@ export type AgentChatEvent =
        * was the hidden review turn. The completion chime stays silent for it.
        */
       quiet?: true;
+      /**
+       * On a `quiet` end of a Lead's turn that posted an update to the person
+       * (`leadUserUpdate`): the rest of the turn stays hidden, and the end is
+       * still news.
+       */
+      leadUpdated?: true;
       /**
        * Stamped by the brain when the chat is a subagent another chat spawned
        * (`spawnKind: "subagent"`). The completion chime skips it unless the
@@ -3199,6 +3222,8 @@ export type AgentChatEvent =
       claudeTag?: string | null;
       /** What Claude mods draw for this chat right now, whole. Never stored. */
       claudePluginUi?: ClaudePluginUiSnapshot;
+      /** The plugins Claude left out of this chat, whole; empty when all loaded. Never stored. */
+      claudePluginErrors?: ClaudePluginLoadError[];
       /**
        * The shell password prompts open on this chat right now (what asked,
        * never an answer), whole. Never stored or sent to sync clients.
@@ -4064,6 +4089,8 @@ export type AgentChatSession = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   runtimeMode?: AgentChatRuntimeMode;
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; live-only and cleared when idle. */
@@ -4340,6 +4367,8 @@ export type AgentChatSessionSummary = PersonalAttachmentRootsField & {
   chatGoal?: ChatGoal | null;
   codexTokenUsage?: CodexThreadTokenUsage | null;
   protocolCapabilities?: string[];
+  /** Plugins the running Claude left out. Live only: each turn's `init` names them again. */
+  claudePluginErrors?: ClaudePluginLoadError[];
   status: AgentChatSessionStatus;
   /** Start of the currently active provider turn; null when no turn is running. */
   currentTurnStartedAt?: string | null;
@@ -5421,6 +5450,11 @@ export type AgentChatCreateArgs = PersonalAttachmentRootsField & {
   spawnKind?: AgentChatSpawnKind;
   /** Optional workstream group to join on creation. */
   workGroup?: SessionWorkGroup | null;
+  /**
+   * Create the chat as a DAEX Lead. The host saves this before the first turn
+   * runs, so that turn already has the Lead's instructions and quiet wakes.
+   */
+  lead?: SessionLeadConfig | null;
   /**
    * `--no-parent`: the calling agent asked for a separate top-level chat, so
    * its chat is not recorded as the launcher. Only removes a link; the link
@@ -8542,8 +8576,10 @@ export type AgentChatDisposeArgs = {
 
 export type AgentChatDeleteArgs = {
   sessionId: string;
-  /** Leave the chat's subagents alone: the chat goes on as another one (it became a scout's chat). */
+  /** Leave the chat's subagents alone: a Lead whose threads stay, or a chat that goes on as a scout's. */
   keepSubagents?: boolean;
+  /** Leave the DAEX Cloud computers it borrowed alone: the chat goes on as another one (it became a scout's chat). */
+  keepCloudRunners?: boolean;
   /**
    * Delete only while the chat is this parent's subagent: sent by the machine
    * that deleted the parent, and checked where the chat lives.
@@ -8595,6 +8631,11 @@ export type AgentChatSetParentArgs = {
    * parent is gone. Never taken from the caller.
    */
   actingAgentSessionId?: string;
+  /**
+   * Host-only internal flag used when graduating a project Lead to a bots-scope
+   * Scout so live project children can be re-parented across scopes immediately.
+   */
+  allowExternalParent?: boolean;
 };
 
 export type AgentChatDismissSubagentTakeoverPromptArgs = {
@@ -8999,4 +9040,11 @@ export type AgentChatOpenBundleResult = {
   projectConfig?: ProjectConfigSnapshot;
   slashCommands?: AgentChatSlashCommand[];
   threadComments?: ChatThreadComment[];
+};
+
+export type { GenerateLeadAvatarArgs, SetSessionLeadArgs } from "../lead";
+
+export type PostLeadUserUpdateArgs = {
+  sessionId: string;
+  text: string;
 };

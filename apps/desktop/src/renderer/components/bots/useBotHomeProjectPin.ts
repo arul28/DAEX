@@ -2,10 +2,12 @@ import { useEffect, useMemo, useState } from "react";
 import type { BotSummary } from "../../../shared/types/bots";
 import { BOTS_SCOPE_PROJECT_ID, botScreenPin, type BotComputerSeat } from "../../../shared/botScreen";
 import type { OpenProjectBinding, RecentProjectSummary } from "../../../shared/types";
-import { normalizeGitRemoteIdentity, pickCtoCheckout } from "../../../shared/crossMachineHandoff";
+import { pickCtoCheckoutOf } from "../../../shared/crossMachineHandoff";
 import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
+import { captureError } from "../../../shared/sentry/capture";
 import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { resolveThisMachineBindingForOrigin } from "../../state/crossMachineLanes";
+import { resolveThisMachineCtoBinding } from "../../state/crossMachineLanes";
+import { useWithCatalogFolders } from "../../state/thisComputerCatalog";
 import type { BotHomeView } from "./botHome";
 
 /**
@@ -19,28 +21,27 @@ export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenPr
   // A renamed repository: its home's checkout may be on any of its addresses.
   const addressKey = (bot.kind === "cto" ? bot.project?.addresses ?? [] : []).join(" ");
   const { snapshot } = useRemoteConnectionSnapshot(Boolean(origin) && home.live && home.kind !== "this");
-  const [recent, setRecent] = useState<RecentProjectSummary[] | null>(null);
+  const [recents, setRecents] = useState<readonly RecentProjectSummary[] | null>(null);
+  const localProjects = useWithCatalogFolders(recents, Boolean(origin) && home.kind === "this");
   useEffect(() => {
     if (!origin || home.kind !== "this") return undefined;
     let cancelled = false;
     void window.ade?.project?.listRecent?.()
-      .then((rows) => { if (!cancelled) setRecent(Array.isArray(rows) ? rows : []); })
-      .catch(() => {});
+      .then((rows) => { if (!cancelled) setRecents(Array.isArray(rows) ? rows : []); })
+      .catch((error: unknown) => {
+        // The brain's own folders still answer.
+        if (!cancelled) setRecents([]);
+        captureError(error, { fingerprint: ["bot-home-pin", "recent-projects-read"], level: "warning", handled: true });
+      });
     return () => { cancelled = true; };
   }, [home.kind, origin]);
   return useMemo(() => {
     if (!origin || !home.live) return null;
     const origins = [origin, ...addressKey.split(" ").filter(Boolean).map((address) => `https://${address.slice("repo:".length)}`)];
-    if (home.kind === "this") {
-      const here = (recent ?? []).filter((row) => origins.some((at) => resolveThisMachineBindingForOrigin([row], at)));
-      const folder = here.find((row) => row.holdsCto) ?? here.find((row) => row.isMain) ?? here[0];
-      return folder ? resolveThisMachineBindingForOrigin([folder], folder.gitOriginUrl) : null;
-    }
+    if (home.kind === "this") return resolveThisMachineCtoBinding(localProjects ?? [], origins);
     const targetId = home.target?.machineId ?? null;
     const connection = targetId ? snapshot?.connections.find((entry) => entry.target.id === targetId) ?? null : null;
-    const identities = origins.map(normalizeGitRemoteIdentity);
-    const project = pickCtoCheckout((connection?.projects ?? []).filter((entry) =>
-      entry.exists !== false && identities.includes(normalizeGitRemoteIdentity(entry.gitOriginUrl))));
+    const project = pickCtoCheckoutOf(connection?.projects ?? [], origins);
     if (!connection || !project) return null;
     return {
       kind: "remote",
@@ -54,7 +55,7 @@ export function useBotHomeProjectPin(bot: BotSummary, home: BotHomeView): OpenPr
       displayName: project.displayName,
       gitOriginUrl: project.gitOriginUrl,
     };
-  }, [addressKey, home.kind, home.live, home.target?.machineId, origin, recent, snapshot?.connections]);
+  }, [addressKey, home.kind, home.live, home.target?.machineId, localProjects, origin, snapshot?.connections]);
 }
 
 /**

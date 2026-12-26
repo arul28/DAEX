@@ -2,7 +2,6 @@ import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 
 import {
-  attentionItemNeedsInbox,
   type AttentionItem,
   type AttentionPreferences,
   type AttentionSnapshot,
@@ -49,12 +48,6 @@ export type ActivityStoreState = {
   dismiss: (itemId: string, dismissedAt?: string) => void;
 };
 
-function isExpiredItem(item: AttentionItem, now: number): boolean {
-  if (!item.expiresAt) return false;
-  const expiresAt = Date.parse(item.expiresAt);
-  return Number.isFinite(expiresAt) && expiresAt <= now;
-}
-
 /**
  * Whether Activity surfaces may show agent-authored text. Unloaded preferences
  * resolve to `false` rather than `true`: hide-details is off by default, and
@@ -76,15 +69,6 @@ export function selectDockBadgeScope(
   state: Pick<ActivityStoreState, "preferences">,
 ): "local" | "account" {
   return state.preferences?.account?.dockBadgeScope === "account" ? "account" : "local";
-}
-
-export function selectActivityUnseenCount(
-  state: Pick<ActivityStoreState, "itemsById">,
-): number {
-  const now = Date.now();
-  return Object.values(state.itemsById).filter(
-    (item) => !isExpiredItem(item, now) && item.seenAt === null && attentionItemNeedsInbox(item),
-  ).length;
 }
 
 function createInitialState(): Pick<
@@ -278,18 +262,6 @@ export const activityStore = createStore<ActivityStoreState>((set) => ({
 
 export function useActivityStore<T>(selector: (state: ActivityStoreState) => T): T {
   return useStore(activityStore, selector);
-}
-
-export function applyActivitySnapshot(snapshot: AttentionSnapshot): void {
-  activityStore.getState().applySnapshot(snapshot);
-}
-
-export function upsertActivityItem(item: AttentionItem): void {
-  activityStore.getState().upsertItem(item);
-}
-
-export function removeActivityItem(tombstone: AttentionTombstone): void {
-  activityStore.getState().removeItem(tombstone);
 }
 
 export function resetActivityStoreForTests(): void {

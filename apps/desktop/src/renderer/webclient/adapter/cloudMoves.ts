@@ -1,16 +1,21 @@
 import { cloudCatalogOf, type CloudCatalog } from "../../../shared/adeCloud";
-import type { CloudApiClient } from "../../../shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../shared/cloudApiClient";
 import {
   CLOUD_LANE_CHANGE_RUNNING_MESSAGE,
   CLOUD_LANE_SAVE_WARNING_DETAIL,
+  CLOUD_MOVE_LOST_MESSAGE,
+  CLOUD_MOVE_UNDOING_DETAIL,
+  cloudLaneJobSizeFields,
   cloudLaneJobStageIds,
+  cloudMoveStillUndoing,
   type CloudLaneJobPhase,
   type CloudLaneJobSnapshot,
   type CloudLaneJobStage,
   type CloudLaneJobStageId,
 } from "../../../shared/cloudLaneLife";
 import { cloudTierRequestIdsOf } from "../../../shared/cloudTierRequest";
-import { cloudTier, isCloudTierId, type CloudTier, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudResizeRefusal } from "../../../shared/cloudMac";
+import { cloudAllSizes, cloudSizeIdOf, cloudSizeOfFields, cloudSizeRequest, cloudTier, cloudTierKindOf, cloudTierOfShape, type CloudTier } from "../../../shared/cloudTiers";
 import type { CloudInstance, CloudMoveRecord } from "../../../../../account-directory/src/cloud/contract";
 import { webTierRequestOf, type WebTierRequest, type WebTierRequestInput, type WebTierRequestTeller } from "./cloudLaneLifeWeb";
 import { BRAND } from "../../../shared/brand";
@@ -44,7 +49,8 @@ export type WebCloudResizeInPlace = (args: {
 }) => CloudLaneJobSnapshot;
 
 const iso = (ms: number) => new Date(ms).toISOString();
-const isLive = (record: CloudMoveRecord) => record.state !== "done" && record.state !== "failed" && record.state !== "cancelled";
+const isLive = (record: CloudMoveRecord) =>
+  cloudMoveStillUndoing(record) || (record.state !== "done" && record.state !== "failed" && record.state !== "cancelled");
 
 /** The size request a move answers, as the server keeps it on the move's record (none without one). */
 const moveRequestFields = (request: WebTierRequest | null) =>
@@ -60,10 +66,25 @@ function isWaitingForIdle(record: CloudMoveRecord): boolean {
     && /waiting for the agent to finish/i.test(record.message);
 }
 
-/** The step a move is on, as the desktop's move steps name it. */
+/**
+ * The step a move is on, or stopped at, as the desktop's move steps name it.
+ * Once it stops, `step` only says `undo` or `end`, so what it had reached says
+ * where: the copy when that began or the new computer is all that is left, the
+ * wait for the agent when nothing after it began, else the new computer. Never "Remove old computer": a move that got there
+ * and stopped shows the copy that was undone, or kept.
+ */
 function activeStageOf(record: CloudMoveRecord): CloudLaneJobStageId {
   if (isWaitingForIdle(record)) return "save";
   switch (record.state) {
+    case "failed":
+    case "cancelled": {
+      // The save begins with the new computer, so one that ran says the wait was over.
+      const stillWaited = record.timing === "idle" && record.copyStarted === false && record.targetInstanceId == null && record.saveState == null;
+      if (stillWaited || record.step === "wait_idle") return "save";
+      // An older server doesn't say whether the copy began: it did soon after the new computer joined.
+      const copied = record.copyStarted ?? record.targetMachineKey != null;
+      return copied || record.sourceDeleted === true ? "copy" : "computer";
+    }
     case "making":
     case "joining":
     case "needs_approval":
@@ -81,6 +102,7 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
   const finished = record.state === "done";
   const waitingIdle = isWaitingForIdle(record);
   const active = ids.indexOf(activeStageOf(record));
+  const undoing = cloudMoveStillUndoing(record);
   // `copying` reads from the new computer's sign-in on; the copy itself waits for the save (`copyStarted`).
   const waitingOnSave = record.state === "copying" && record.copyStarted === false;
   return ids.map((id, index) => {
@@ -99,17 +121,24 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
       }
       // The server saves the chats while it makes the new computer (`saveState`). An older server
       // says nothing of its save, which runs right before the copy: not a step this card follows.
-      const status: CloudLaneJobStage["status"] = record.saveState ?? "skipped";
-      return { id, status, detail: status === "warning" ? CLOUD_LANE_SAVE_WARNING_DETAIL : null, error: null, startedAt: null, endedAt: null };
+      const status: CloudLaneJobStage["status"] = index !== active ? record.saveState ?? "skipped" : undoing ? "running" : record.state === "failed" ? "failed" : "skipped";
+      return {
+        id,
+        status,
+        detail: status === "running" && undoing ? CLOUD_MOVE_UNDOING_DETAIL : status === "warning" ? CLOUD_LANE_SAVE_WARNING_DETAIL : null,
+        error: status === "failed" ? record.error ?? record.message : null,
+        startedAt: status === "running" && undoing ? iso(record.createdAt) : null,
+        endedAt: null,
+      };
     }
     let status: CloudLaneJobStage["status"] = index < active ? "done" : index === active ? (waitingOnSave ? "pending" : "running") : "pending";
     if (finished) status = id === "remove" && record.sourceDeleted === false ? "warning" : "done";
-    if (!finished && index === active && record.state === "failed") status = "failed";
-    if (!finished && index === active && record.state === "cancelled") status = "skipped";
+    if (!finished && index === active && record.state === "failed" && !undoing) status = "failed";
+    if (!finished && index === active && record.state === "cancelled" && !undoing) status = "skipped";
     return {
       id,
       status,
-      detail: index === active && isLive(record) && !waitingOnSave ? record.message : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
+      detail: index === active && isLive(record) && !waitingOnSave ? (undoing ? CLOUD_MOVE_UNDOING_DETAIL : record.message) : id === "remove" && status === "warning" ? "The old computer is still there. Delete it from its card." : null,
       error: status === "failed" ? record.error ?? record.message : null,
       startedAt: status === "pending" ? null : index <= active ? iso(record.createdAt) : null,
       endedAt: status === "done" || status === "failed" || status === "warning" ? at : null,
@@ -119,31 +148,41 @@ function stagesOf(record: CloudMoveRecord): CloudLaneJobStage[] {
 
 function phaseOf(record: CloudMoveRecord): CloudLaneJobPhase {
   if (record.state === "done") return "online";
-  if (record.state === "failed") return "failed";
-  if (record.state === "cancelled") return "cancelled";
+  if (record.state === "failed" && !isLive(record)) return "failed";
+  if (record.state === "cancelled" && !isLive(record)) return "cancelled";
   if (isWaitingForIdle(record)) return "waiting";
   return "running";
 }
 
+/** The new computer of a move that failed after the old one was gone: the server kept it, with the lane's files. */
+function moveKeptTarget(record: CloudMoveRecord): CloudLaneJobSnapshot["keptTarget"] {
+  if (record.state !== "failed" || isLive(record) || record.sourceDeleted !== true || !record.targetInstanceId) return null;
+  return { instanceId: record.targetInstanceId, machineKey: record.targetMachineKey ?? null };
+}
+
 /** A move as a lane job; its record names the timing and the size request it answers (an older server, neither: "now", none). */
 export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
-  const toSizeId: CloudTierId = record.sizeId ?? (record.to === "full" ? "large" : "small");
+  // An older server names no size for one outside the four tiers: its kind's smallest, so the card still says the kind.
+  const to = cloudSizeOfFields(record) ?? (record.to === "full" ? "large" : "small");
+  const kept = moveKeptTarget(record);
+  const onTarget = record.targetInstanceId && (record.state === "done" || kept) ? record.targetInstanceId : null;
   const { requestId, requestedByChat } = cloudTierRequestIdsOf(record);
   return {
     jobId: record.moveId,
     kind: "move",
     timing: record.timing === "idle" ? "idle" : "now",
-    instanceId: record.state === "done" && record.targetInstanceId ? record.targetInstanceId : record.sourceInstanceId,
+    instanceId: onTarget ?? record.sourceInstanceId,
     fromInstanceId: record.sourceInstanceId,
-    machineKey: (record.state === "done" ? record.targetMachineKey : record.sourceMachineKey) ?? null,
+    machineKey: (record.state === "done" || kept ? record.targetMachineKey : record.sourceMachineKey) ?? null,
     laneId: null,
     laneName: record.sourceName,
     projectOrigin: null,
-    fromSizeId: null,
-    toSizeId,
+    ...cloudLaneJobSizeFields(null, to),
+    ...(kept ? { keptTarget: kept } : {}),
+    ...(cloudMoveStillUndoing(record) ? { undoing: true } : {}),
     phase: phaseOf(record),
     stages: stagesOf(record),
-    error: record.state === "failed" ? record.error ?? record.message : null,
+    error: phaseOf(record) === "failed" ? record.error ?? record.message : null,
     requestedByChat,
     requestId,
     startedAt: iso(record.createdAt),
@@ -151,6 +190,17 @@ export function laneJobOfMove(record: CloudMoveRecord): CloudLaneJobSnapshot {
     endedAt: isLive(record) ? null : iso(record.updatedAt),
   };
 }
+
+/** A move the server no longer knows: ended, with nothing that says how. Without it a card would wait for ever. */
+function lostMove(record: CloudMoveRecord): CloudMoveRecord {
+  // Always newer than the record it ends, whichever clock is ahead: a view keeps the newest it was given.
+  const updatedAt = Math.max(Date.now(), record.updatedAt + 1);
+  return { ...record, state: "failed", step: undefined, message: CLOUD_MOVE_LOST_MESSAGE, error: CLOUD_MOVE_LOST_MESSAGE, updatedAt };
+}
+
+/** Whether a read says something new: two changes in one millisecond carry the same `updatedAt`. */
+const moveChanged = (before: CloudMoveRecord, next: CloudMoveRecord): boolean =>
+  (["updatedAt", "state", "step", "message", "sourceDeleted", "copyStarted", "saveState"] as const).some((field) => (before[field] ?? null) !== (next[field] ?? null));
 
 export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
   resizeInPlace: WebCloudResizeInPlace;
@@ -166,13 +216,27 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
   const dismissed = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const publish = (record: CloudMoveRecord) => {
+  /** A move as this tab now knows it. Its asking chat hears how it ended, also when the person closed its card, or no tab was open then. */
+  const follow = (record: CloudMoveRecord): CloudLaneJobSnapshot => {
     followed.set(record.moveId, record);
     const job = laneJobOfMove(record);
-    // The chat hears how it ended even when the person closed its card.
     options.teller.note(webTierRequestOf(record), job, record.sourceMachineKey ?? null);
+    return job;
+  };
+
+  const publish = (record: CloudMoveRecord) => {
+    const job = follow(record);
     if (dismissed.has(record.moveId)) return;
     for (const listener of listeners) listener(job);
+  };
+
+  /** Takes a move's card out of every view of this tab. */
+  const closeCard = (record: CloudMoveRecord): CloudLaneJobSnapshot => {
+    dismissed.add(record.moveId);
+    const now = iso(Math.max(Date.now(), record.updatedAt + 1));
+    const job = { ...laneJobOfMove(record), updatedAt: now, dismissedAt: now };
+    for (const listener of listeners) listener(job);
+    return job;
   };
 
   /** A view shows the moves, or a move's asking chat (its record names it) waits to hear how it ends. */
@@ -190,16 +254,29 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
     const client = api();
     if (!client) return;
     for (const record of [...followed.values()].filter(isLive)) {
-      const next = await client.move(record.moveId).catch(() => null);
-      if (next && next.updatedAt !== record.updatedAt) publish(next);
+      const next = await client.move(record.moveId).catch((error: unknown) => (error instanceof CloudApiError && error.status === 404 ? lostMove(record) : null));
+      if (next && moveChanged(record, next)) publish(next);
     }
     schedule();
   };
 
+  /** Computers a move or a Retry is being asked for, before the server's record of it exists: a second confirm is refused. */
+  const reserving = new Set<string>();
   const moving = (instanceId: string): boolean =>
-    [...followed.values()].some((record) => isLive(record) && record.sourceInstanceId === instanceId);
+    reserving.has(instanceId) || [...followed.values()].some((record) => isLive(record) && record.sourceInstanceId === instanceId);
   /** One change of a computer at a time: a move, or this tab's size change. */
   const changing = (instanceId: string): boolean => moving(instanceId) || options.resizing(instanceId);
+
+  /** Runs `ask` with the computer reserved from before its first await, or refuses while a change of it runs. */
+  const reserved = async <T>(instanceId: string, ask: () => Promise<T>): Promise<T> => {
+    if (changing(instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
+    reserving.add(instanceId);
+    try {
+      return await ask();
+    } finally {
+      reserving.delete(instanceId);
+    }
+  };
 
   const need = () => {
     const client = api();
@@ -214,44 +291,52 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
         : {};
       const instanceId = typeof args.instanceId === "string" ? args.instanceId.trim() : "";
       if (!instanceId) throw new Error("Name the computer.");
-      if (!isCloudTierId(args.sizeId)) throw new Error("Pick a size.");
+      const size = cloudSizeIdOf(args.sizeId);
+      if (!size) throw new Error("Pick a size.");
       const client = need();
-      if (changing(instanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
-      const [computer, account] = await Promise.all([client.computer(instanceId), client.account()]);
-      const catalog = cloudCatalogOf(account);
-      const tier = cloudTier(catalog, args.sizeId);
-      if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
-      if ((computer.type === "vm" ? "vm" : "default") === tier.type) {
-        return options.resizeInPlace({
-          computer,
-          tier,
-          catalog,
+      return await reserved(instanceId, async () => {
+        const [computer, account] = await Promise.all([client.computer(instanceId), client.account()]);
+        const refusal = cloudResizeRefusal(computer);
+        if (refusal) throw new Error(refusal);
+        const catalog = cloudCatalogOf(account);
+        const now = cloudTierOfShape({ type: computer.type, cpu: computer.resources?.cpu, memoryGb: computer.resources?.memory }, cloudAllSizes(catalog));
+        // A computer at a size no longer offered can still grow its disk there.
+        const tier = cloudTier(catalog, size) ?? (now?.id === size ? now : null);
+        if (!tier) throw new Error(`${BRAND.CLOUD_NAME} doesn't offer that size now.`);
+        if (cloudTierKindOf(computer.type) === tier.type) {
+          // Its own job holds the computer from its first line, with no await between: it asks `moving` itself.
+          reserving.delete(instanceId);
+          return options.resizeInPlace({
+            computer,
+            tier,
+            catalog,
+            timing: args.timing === "now" ? "now" : "idle",
+            diskGb: args.diskGb,
+            request: { requestId: args.requestId, requestedByChat: args.requestedByChat, requestedByChatPin: args.requestedByChatPin },
+          });
+        }
+        const request = webTierRequestOf(args);
+        const record = await client.startMove(instanceId, {
+          moveId: crypto.randomUUID(),
+          to: tier.type === "vm" ? "full" : "standard",
+          ...cloudSizeRequest(tier.id),
+          origin: "person",
           timing: args.timing === "now" ? "now" : "idle",
-          diskGb: args.diskGb,
-          request: { requestId: args.requestId, requestedByChat: args.requestedByChat, requestedByChatPin: args.requestedByChatPin },
+          // The server keeps the request on the move's record, so any tab that follows it tells the chat.
+          ...moveRequestFields(request),
         });
-      }
-      const request = webTierRequestOf(args);
-      const record = await client.startMove(instanceId, {
-        moveId: crypto.randomUUID(),
-        to: tier.type === "vm" ? "full" : "standard",
-        sizeId: tier.id,
-        origin: "person",
-        timing: args.timing === "now" ? "now" : "idle",
-        // The server keeps the request on the move's record, so any tab that follows it tells the chat.
-        ...moveRequestFields(request),
+        publish(record);
+        schedule();
+        return laneJobOfMove(record);
       });
-      publish(record);
-      schedule();
-      return laneJobOfMove(record);
     },
-    /** A move of this computer runs (as this tab last read it). */
+    /** A move of this computer runs (as this tab last read it), or is being asked for. */
     moving,
     async listJobs(): Promise<CloudLaneJobSnapshot[]> {
       const moves = await api()?.moves().catch(() => null);
-      for (const record of moves ?? []) followed.set(record.moveId, record);
+      const jobs = (moves ?? []).map((record) => follow(record));
       schedule();
-      return (moves ?? []).filter((record) => !dismissed.has(record.moveId)).map((record) => laneJobOfMove(record));
+      return jobs.filter((job) => !dismissed.has(job.jobId));
     },
     async cancelJob(raw: unknown): Promise<CloudLaneJobSnapshot | null> {
       const jobId = raw && typeof raw === "object" ? (raw as { jobId?: unknown }).jobId : null;
@@ -264,33 +349,33 @@ export function createWebCloudMoves(api: () => CloudApiClient | null, options: {
     async retryJob(raw: unknown): Promise<CloudLaneJobSnapshot | null> {
       const jobId = raw && typeof raw === "object" ? (raw as { jobId?: unknown }).jobId : null;
       const old = typeof jobId === "string" ? followed.get(jobId) : null;
-      if (!old || isLive(old) || old.state === "done") return old ? laneJobOfMove(old) : null;
-      // A Retry from a card that still shows an older failure: one change of a computer at a time.
-      if (changing(old.sourceInstanceId)) throw new Error(CLOUD_LANE_CHANGE_RUNNING_MESSAGE);
-      // A move that ended without moving: the same move again, with a new id (the same timing and request).
-      const record = await need().startMove(old.sourceInstanceId, {
-        moveId: crypto.randomUUID(),
-        to: old.to,
-        ...(old.sizeId ? { sizeId: old.sizeId } : {}),
-        origin: "person",
-        ...(old.timing ? { timing: old.timing } : {}),
-        ...moveRequestFields(webTierRequestOf(old)),
+      // Done, or its new computer was kept and there is no old one left to move again from.
+      if (!old || isLive(old) || old.state === "done" || moveKeptTarget(old)) return old ? laneJobOfMove(old) : null;
+      // Reserved: a Retry from a card that still shows an older failure starts no second change.
+      return await reserved(old.sourceInstanceId, async () => {
+        // A move that ended without moving: the same move again, with a new id (the same timing and request).
+        const oldSize = cloudSizeOfFields(old);
+        const record = await need().startMove(old.sourceInstanceId, {
+          moveId: crypto.randomUUID(),
+          to: old.to,
+          ...(oldSize ? cloudSizeRequest(oldSize) : {}),
+          origin: "person",
+          ...(old.timing ? { timing: old.timing } : {}),
+          ...moveRequestFields(webTierRequestOf(old)),
+        });
+        // The new card takes the failed one's place in every view.
+        closeCard(old);
+        publish(record);
+        schedule();
+        return laneJobOfMove(record);
       });
-      dismissed.add(old.moveId);
-      publish(record);
-      schedule();
-      return laneJobOfMove(record);
     },
     async dismissJob(raw: unknown): Promise<CloudLaneJobSnapshot | null> {
       const jobId = raw && typeof raw === "object" ? (raw as { jobId?: unknown }).jobId : null;
       if (typeof jobId !== "string") return null;
       dismissed.add(jobId);
       const record = followed.get(jobId);
-      if (!record) return null;
-      const now = new Date().toISOString();
-      const job = { ...laneJobOfMove(record), updatedAt: now, dismissedAt: now };
-      for (const listener of listeners) listener(job);
-      return job;
+      return record ? closeCard(record) : null;
     },
     onLaneJob(cb: (job: CloudLaneJobSnapshot) => void): () => void {
       listeners.add(cb);

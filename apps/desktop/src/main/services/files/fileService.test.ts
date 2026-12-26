@@ -4,8 +4,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
+import { decode as decodeJpeg } from "jpeg-js";
+import { PNG } from "pngjs";
 import * as git from "../git/git";
 import * as exchange from "../shared/replaceKeepingOriginal";
+import { createDiffService } from "../diffs/diffService";
 import { createFileService } from "./fileService";
 import { expectedErrorKind } from "../../../shared/expectedError";
 import { projectAttachmentsDir } from "../../../shared/chatAttachmentStagingFs";
@@ -98,6 +101,38 @@ describe("fileService", () => {
       expect(expectedErrorKind(caught)).toBe("environment");
     } finally {
       nativeSpy.mockRestore();
+      removeTestTree(rootPath);
+    }
+  });
+
+  // Windows makes file links only with Developer Mode or admin rights.
+  it.skipIf(process.platform === "win32")("refuses a project link into DAEX's runtime folders, also for a diff", async () => {
+    const rootPath = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-data-link-")));
+    const service = createFileService({ laneService: createLaneServiceStub(rootPath) });
+    const diffs = createDiffService({ laneService: createLaneServiceStub(rootPath) });
+    try {
+      for (const folder of [".ade/secrets", ".ade/agent-configs", ".ade/cto", ".ade/skills", "app/.ade/secrets"]) {
+        fs.mkdirSync(path.join(rootPath, folder), { recursive: true });
+        fs.writeFileSync(path.join(rootPath, folder, "key"), "TOKEN");
+      }
+      fs.symlinkSync(path.join("app", ".ade", "secrets", "key"), path.join(rootPath, "inner"));
+      fs.writeFileSync(path.join(rootPath, ".ade", "ade.db.bak"), "TOKEN");
+      fs.symlinkSync(".ade", path.join(rootPath, ".daex"));
+      fs.symlinkSync(path.join(".ade", "secrets", "key"), path.join(rootPath, "notes"));
+      fs.symlinkSync(path.join(".ade", "secrets"), path.join(rootPath, "docs"));
+      fs.symlinkSync(path.join(".ade", "agent-configs"), path.join(rootPath, "conf"));
+      fs.symlinkSync(path.join(".ade", "ade.db.bak"), path.join(rootPath, "old"));
+      fs.symlinkSync(".ade", path.join(rootPath, "all"));
+      // The Files tab opens the first two by their own path, under both names of the folder, and a project shares its skills.
+      for (const file of [".ade/agent-configs/key", ".daex/agent-configs/key", "all/skills/key"]) {
+        expect((await service.readFile({ workspaceId: "workspace-1", path: file })).content).toBe("TOKEN");
+      }
+      for (const file of ["notes", "docs/key", "conf/key", "old", "all/cto/key", "inner"]) {
+        await expect(service.readFile({ workspaceId: "workspace-1", path: file }), file).rejects.toThrow("runtime paths");
+        await expect(diffs.getFileDiff({ laneId: "lane-1", filePath: file, mode: "unstaged" }), file).rejects.toThrow("runtime paths");
+      }
+    } finally {
+      service.dispose();
       removeTestTree(rootPath);
     }
   });
@@ -282,6 +317,30 @@ describe("fileService", () => {
       }
     } finally {
       removeTestTree(projectRoot);
+      removeTestTree(laneRoot);
+    }
+  });
+
+  it("sends a screenshot over the picture limit as a JPEG of the same size, only when asked and never to a guest", async () => {
+    const laneRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ade-file-service-screenshot-")));
+    const service = createFileService({ laneService: createLaneServiceStub(laneRoot) });
+    try {
+      const png = new PNG({ width: 1500, height: 1000 });
+      for (let at = 0; at < png.data.length; at += 4) png.data.set([(at >> 9) & 255, (at >> 14) & 255, 90, 255], at);
+      const bytes = PNG.sync.write(png, { deflateLevel: 0 });
+      expect(bytes.byteLength).toBeGreaterThan(2_500_000);
+      fs.writeFileSync(path.join(laneRoot, "shot.png"), bytes);
+      const read = (more: Record<string, unknown>) => service.readFile({ workspaceId: "workspace-1", path: "shot.png", maxImageBytes: 2_500_000, ...more });
+
+      const copy = await read({ compressPngForInline: true });
+      expect(copy).toMatchObject({ mimeType: "image/jpeg", size: bytes.byteLength, jpegCopyOf: { mimeType: "image/png", width: 1500, height: 1000 } });
+      const shown = decodeJpeg(Buffer.from(copy.content, "base64"), { useTArray: true });
+      expect([shown.width, shown.height]).toEqual([1500, 1000]);
+      for (const refused of [{}, { compressPngForInline: true, refuseIgnored: true }]) {
+        expect(await read(refused)).toMatchObject({ content: "" });
+      }
+      expect(fs.readFileSync(path.join(laneRoot, "shot.png")).equals(bytes)).toBe(true);
+    } finally {
       removeTestTree(laneRoot);
     }
   });

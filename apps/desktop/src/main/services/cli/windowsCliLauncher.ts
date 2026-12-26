@@ -21,6 +21,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { standaloneNativeHelperCandidates } from "../native/nativeHelperPaths";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 export const WINDOWS_CLI_LAUNCHER_BINARY = "ade-cli-launcher.exe";
 /** The env var `ade.cmd` sets so the CLI can warn about cmd.exe's line cut. */
@@ -280,8 +281,6 @@ export type WindowsCliLauncherInstall =
   | { exePath: string; reason: null; reasonCode?: undefined; swappedLocked?: boolean }
   | { exePath: null; reason: string; reasonCode: WindowsCliLauncherInstallReasonCode };
 
-const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
-
 function isLockedFileError(error: unknown): boolean {
   const code = typeof error === "object" && error !== null && "code" in error
     ? String((error as { code?: unknown }).code ?? "")
@@ -421,7 +420,7 @@ export function installWindowsCliLauncher(input: {
         exeTemp = null;
         return {
           exePath: null,
-          reason: `copying the launcher to ${exePath} failed: ${errorText(error)}`,
+          reason: `copying the launcher to ${exePath} failed: ${errorMessage(error)}`,
           reasonCode: "copy_failed",
         };
       }
@@ -448,7 +447,7 @@ export function installWindowsCliLauncher(input: {
         }
         return {
           exePath: null,
-          reason: `writing ${launchPath} failed: ${errorText(error)}`,
+          reason: `writing ${launchPath} failed: ${errorMessage(error)}`,
           reasonCode: "write_failed",
         };
       }
@@ -469,7 +468,7 @@ export function installWindowsCliLauncher(input: {
         }
         return {
           exePath: null,
-          reason: `copying the launcher to ${exePath} failed: ${errorText(error)}`,
+          reason: `copying the launcher to ${exePath} failed: ${errorMessage(error)}`,
           reasonCode: "copy_failed",
         };
       }
@@ -485,7 +484,7 @@ export function installWindowsCliLauncher(input: {
     }
     return {
       exePath: null,
-      reason: `writing the launcher in ${input.dir} failed: ${errorText(error)}`,
+      reason: `writing the launcher in ${input.dir} failed: ${errorMessage(error)}`,
       reasonCode: "write_failed",
     };
   }

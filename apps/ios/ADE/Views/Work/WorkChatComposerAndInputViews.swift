@@ -655,29 +655,70 @@ func workPendingSettingsAfterBackgroundShortLabel(_ settings: [String]?) -> Stri
 /// A setting change the host holds until the chat's background work ends
 /// (desktop's "Effort pending" composer chip). Read-only status in the pill row
 /// above the prompt box, in the Compact first pill's style, so the narrow
-/// control strip never scrolls it out of view.
+/// control strip never scrolls it out of view. Its × hides it, as the desktop's.
 struct WorkPendingSettingsChip: View {
   let model: WorkPendingSettingsChipModel
+  let onHide: () -> Void
 
   var body: some View {
-    HStack(spacing: 6) {
-      Image(systemName: "clock")
-        .font(.system(size: 10, weight: .bold))
-      Text(model.label)
-        .font(.caption2.weight(.semibold))
-        .lineLimit(1)
+    HStack(spacing: 2) {
+      HStack(spacing: 6) {
+        Image(systemName: "clock")
+          .font(.system(size: 10, weight: .bold))
+        Text(model.label)
+          .font(.caption2.weight(.semibold))
+          .lineLimit(1)
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(model.spoken)
+      Button(action: onHide) {
+        Image(systemName: "xmark")
+          .font(.system(size: 9, weight: .bold))
+          .foregroundStyle(ADEColor.textMuted)
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Hide")
     }
     .foregroundStyle(ADEColor.textSecondary)
-    .padding(.horizontal, 10)
+    .padding(.leading, 10)
+    .padding(.trailing, 4)
     .frame(minHeight: workChatComposerChipRowHeight)
     .workChatGlass(in: Capsule(style: .continuous))
     .overlay(
       Capsule(style: .continuous)
         .stroke(ADEColor.textSecondary.opacity(0.22), lineWidth: 0.75)
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(model.spoken)
+    .accessibilityElement(children: .contain)
     .accessibilityIdentifier("Work.Chat.Composer.PendingSettingsChip")
+  }
+}
+
+/// The held-settings chips hidden on this device, one label per chat (the
+/// desktop's `chipHideKey`): another change shows, and so does the same one
+/// after this one applied (`forget`).
+enum WorkHiddenPendingSettings {
+  private static let key = "ade.chat.hiddenPendingSettings.v1"
+
+  private static var hidden: [String: String] {
+    UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+  }
+
+  static func isHidden(_ model: WorkPendingSettingsChipModel, sessionId: String) -> Bool {
+    hidden[sessionId] == model.label
+  }
+
+  static func hide(_ model: WorkPendingSettingsChipModel, sessionId: String) {
+    var next = hidden
+    next[sessionId] = model.label
+    UserDefaults.standard.set(next, forKey: key)
+  }
+
+  static func forget(sessionId: String) {
+    var next = hidden
+    guard next.removeValue(forKey: sessionId) != nil else { return }
+    UserDefaults.standard.set(next, forKey: key)
   }
 }
 
@@ -2235,12 +2276,15 @@ struct WorkStructuredQuestionCard: View {
 }
 
 struct WorkModelSelectionPendingCard: View {
-  /// Not `@EnvironmentObject`: renders inside a transcript cell (see
-  /// `WorkSyncServiceReference`); only the picker sheet needs the object.
-  @Environment(\.workSyncService) private var syncReference
-
   let request: WorkPendingModelSelectionModel
   let busy: Bool
+  let fastModeAllowed: Bool
+  let commandScope: WorkModelPickerScope
+  let personalMachineKey: String?
+  let catalogMachine: WorkFreeModelsMachine
+  let catalogProject: SyncCatalogProject?
+  let cloudCatalog: CloudModelCatalog?
+  let restingCloudChatId: String?
   let onConfirm: @MainActor (String) async -> Void
   let onCancel: @MainActor () async -> Void
 
@@ -2254,11 +2298,25 @@ struct WorkModelSelectionPendingCard: View {
   init(
     request: WorkPendingModelSelectionModel,
     busy: Bool,
+    fastModeAllowed: Bool = true,
+    commandScope: WorkModelPickerScope = .project,
+    personalMachineKey: String? = nil,
+    catalogMachine: WorkFreeModelsMachine = .automatic,
+    catalogProject: SyncCatalogProject? = nil,
+    cloudCatalog: CloudModelCatalog? = nil,
+    restingCloudChatId: String? = nil,
     onConfirm: @escaping @MainActor (String) async -> Void,
     onCancel: @escaping @MainActor () async -> Void
   ) {
     self.request = request
     self.busy = busy
+    self.fastModeAllowed = fastModeAllowed
+    self.commandScope = commandScope
+    self.personalMachineKey = personalMachineKey
+    self.catalogMachine = catalogMachine
+    self.catalogProject = catalogProject
+    self.cloudCatalog = cloudCatalog
+    self.restingCloudChatId = restingCloudChatId
     self.onConfirm = onConfirm
     self.onCancel = onCancel
     _selectedModelId = State(initialValue: "")
@@ -2266,18 +2324,6 @@ struct WorkModelSelectionPendingCard: View {
     _selectedReasoningEffort = State(initialValue: "")
     _selectedCodexFastMode = State(initialValue: false)
     _selectedModel = State(initialValue: nil)
-  }
-
-  private var requestResetKey: String {
-    [
-      request.id,
-      request.role,
-      request.tag,
-      request.workDescription ?? "",
-      request.filesHint.joined(separator: "\u{1F}"),
-      request.dependsOn.joined(separator: "\u{1F}"),
-      request.availableModelIds?.joined(separator: "\u{1F}") ?? ""
-    ].joined(separator: "\u{1E}")
   }
 
   private func resetSelectionState() {
@@ -2297,31 +2343,36 @@ struct WorkModelSelectionPendingCard: View {
     }
     .workPromptCard()
     .sheet(isPresented: $pickerPresented) {
-      if let syncService = syncReference.service {
-        WorkModelPickerSheet(
-          currentModelId: selectedModelId,
-          currentProvider: selectedProvider,
-          currentReasoningEffort: selectedReasoningEffort,
-          currentCodexFastMode: selectedCodexFastMode,
-          availableModelIds: request.availableModelIds,
-          isBusy: busy,
-          onSelect: { option, pickedReasoning, provider, pickedFastMode in
-            selectedModel = option
-            selectedModelId = option.id
-            selectedProvider = provider
-            let nextReasoning = pickedReasoning ?? ""
-            if nextReasoning != selectedReasoningEffort {
-              selectedReasoningEffort = nextReasoning
-            }
-            if pickedFastMode != selectedCodexFastMode {
-              selectedCodexFastMode = pickedFastMode
-            }
+      WorkModelPickerSheet(
+        currentModelId: selectedModelId,
+        currentProvider: selectedProvider,
+        currentReasoningEffort: selectedReasoningEffort,
+        currentCodexFastMode: selectedCodexFastMode,
+        fastModeAllowed: fastModeAllowed,
+        availableModelIds: request.availableModelIds,
+        commandScope: commandScope,
+        personalMachineKey: personalMachineKey,
+        catalogProject: catalogProject,
+        isBusy: busy,
+        cloudCatalog: cloudCatalog,
+        restingCloudChatId: restingCloudChatId,
+        freeModelsMachine: catalogMachine,
+        catalogMachine: catalogMachine,
+        onSelect: { option, pickedReasoning, provider, pickedFastMode in
+          selectedModel = option
+          selectedModelId = option.id
+          selectedProvider = provider
+          let nextReasoning = pickedReasoning ?? ""
+          if nextReasoning != selectedReasoningEffort {
+            selectedReasoningEffort = nextReasoning
           }
-        )
-        .environmentObject(syncService)
-      }
+          if pickedFastMode != selectedCodexFastMode {
+            selectedCodexFastMode = pickedFastMode
+          }
+        }
+      )
     }
-    .onChange(of: requestResetKey) { _, _ in
+    .onChange(of: request) { _, _ in
       resetSelectionState()
     }
   }
@@ -2582,7 +2633,8 @@ struct WorkCloudLaneApprovalCard: View {
   /// With still less room the words scroll, down to about two lines. The
   /// buttons always stay in place.
   private var shownWordsHeight: CGFloat {
-    showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
+    guard maxCardHeight > 0 else { return wordsHeight }
+    return showsScene ? wordsHeight : min(wordsHeight, max(64, room - askerHeight))
   }
 
   private func decline() {
@@ -2629,6 +2681,7 @@ struct WorkCloudLaneApprovalCard: View {
       }
       .frame(height: shownWordsHeight)
       .scrollBounceBehavior(.basedOnSize)
+      .scrollIndicators(wordsHeight > shownWordsHeight ? .visible : .automatic)
 
       controls
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controlsHeight = $0 }

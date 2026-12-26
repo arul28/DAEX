@@ -900,6 +900,11 @@ extension SyncService {
     return laneShareTarget(for: lane)
   }
 
+  /// The same for a chat's lane.
+  func laneShareMenuTarget(for lane: LaneShareChatLane) -> LaneShareTarget? {
+    lane.isArchived ? nil : laneShareMenuTarget(laneId: lane.laneId, laneName: lane.name, isPrimary: lane.isPrimary)
+  }
+
   /// The same for a lane known only by id and name (a chat opened outside Work).
   func laneShareMenuTarget(laneId: String, laneName: String, isPrimary: Bool) -> LaneShareTarget? {
     guard let target = laneShareTarget(laneId: laneId, laneName: laneName, isPrimary: isPrimary),

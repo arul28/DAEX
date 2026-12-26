@@ -125,9 +125,7 @@ fragments and canonical text (iOS, web) reconcile them, so:
 ## Parsing
 
 `parseAgentChatTranscript(raw)` skips malformed lines, fills missing timestamps,
-and keeps only envelopes with a `sessionId` and an `event`. Helpers:
-`hasMaterialWorkerChatEvent`, `hasWorkerChatLifecycleEvent`,
-`deriveAgentChatTranscriptSummary`.
+and keeps only envelopes with a `sessionId` and an `event`.
 
 ## The event union
 
@@ -137,7 +135,7 @@ Read `AgentChatEvent` in `shared/types/chat.ts` for fields. Notes per type:
 |---|---|
 | `user_message` | Text, attachments, `turnId`, optional `steerId` and `deliveryState`: `queued`, `delivered` (sent as its own turn after a queue, or a mid-turn command carrying the open turn's id), `inline` (folded into the live turn), `accepted` ("Steering…", written first by Cursor/OpenCode/Pi before the provider takes it), `failed`. A refused steer never stays `accepted`. `sentAt` shows a held send's real send time. `metadata.boardMove` renders as a divider. Messages a person did not type (`agentRelay`, `automationRun`, `scheduledWake`) fold into one compact row (`resolveUserMessageBody`). |
 | `text` | Streaming assistant text; optional Codex `phase` (below). |
-| `transcript_retraction` | Removes earlier text rows by provider `messageId` (Claude refusal fallback, `supersedes`). JSONL stays append-only. |
+| `transcript_retraction` | Removes earlier text rows by provider `messageId` (a Copilot reply retried after a dropped stream; Claude's refusal fallback and `supersedes` name SDK uuids, which match no stored text yet). Every reader skips them (`retractedMessageIds`). JSONL stays append-only. |
 | `reasoning` | Thought rows. |
 | `tool_call` / `tool_result` | Paired per call. `structured` and `toolResultMeta` are local debug data (bounded on disk, stripped from the wire). MCP calls carry `mcp` (server, tool, plugin/app). Web tools add `sources` (≤ 20, http(s), on every wire). |
 | `file_change`, `command` | File writes; shell commands with output, exit code, duration. |
@@ -227,6 +225,14 @@ old pairs collapse on read (`collapseLegacySubagentEndEvents`; iOS
   Agent SDK `WebSearch`/`WebFetch` results and citations become sources; MCP
   blocks become paired tool events.
 - Codex `mcpToolCall` keeps plugin/app metadata.
+- **How far a running tool is.** Codex `item/mcpToolCall/progress`, Copilot
+  `tool.execution_progress` and Droid `tool_progress` become a running
+  `tool_result` with `progress: true`. It goes out live only, never into the
+  transcript, and at most twice a second for each tool (`queueToolProgress`);
+  the tool's own result always comes after it. The desktop shows the last line
+  in the working line and on the tool's row (`runningToolProgress`), and drops
+  it when the tool ends. Command rows show their output instead. The iPhone
+  shows it inside the opened tool row only.
 - Cursor `updateTodos` folds into `todo_update` + `plan`.
 - Every event uses the provider item id (plus turn id) as its lifecycle key, so
   updates change one row.

@@ -10,6 +10,7 @@
  */
 import { formatCloudHoursRate } from "../../desktop/src/shared/adeCloud";
 import { CLOUD_COMPUTER_SIGNED_OUT_SENTENCE } from "../../desktop/src/shared/cloudMac";
+import { isCloudTierId } from "../../desktop/src/shared/cloudTiers";
 import { CLOUD_CREDIT_WORDS, cloudUnitWords, type CloudUnitWords } from "../../desktop/src/shared/cloudUnitWords";
 import { isRecord } from "./cli";
 import { BRAND } from "../../desktop/src/shared/brand";
@@ -148,7 +149,10 @@ function dollarsText(cents: unknown): string {
 /** The iPhone row: its rate from the credits and what it used this period. */
 function cloudIphoneText(iphone: Record<string, unknown>, words: CloudUnitWords, scale = 1): string {
   const used = typeof iphone.creditsUsed === "number" ? ` · ${cloudHoursText(iphone.creditsUsed * scale, scale !== 1)} credits used this period` : "";
-  return `uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute from your credits${used}`;
+  const rate = typeof iphone.rate === "string" && iphone.rate.trim()
+    ? iphone.rate.trim()
+    : `uses ${words.count(words.phoneMilliPerMinute / 1000)} a minute from your credits`;
+  return `${rate}${used}`;
 }
 
 /**
@@ -254,8 +258,10 @@ export function formatCloudStatus(value: unknown): string {
     const rate = boxMac
       ? typeof box.ratePerMinute === "number" ? `${words.count(box.ratePerMinute)} a minute` : "—"
       : cloudRateText(box.hoursRate, words);
+    const borrower = isRecord(box.borrowedBy) ? box.borrowedBy : null;
+    const usedBy = borrower ? ` used by ${typeof borrower.title === "string" ? `"${borrower.title}"` : `chat ${String(borrower.chatId ?? "")}`.trimEnd()}` : "";
     return [
-      lane ? boxName(box) : `(no lane) ${boxName(box)}`,
+      lane ? boxName(box) : usedBy ? `(borrowed) ${boxName(box)}${usedBy}` : `(no lane) ${boxName(box)}`,
       boxMac ? (size || String(box.sizeLabel ?? "Mac")) : size,
       computerPrices.has(String(box.instanceId)) ? priceNowText(computerPrices.get(String(box.instanceId))!) : rate,
       notJoined && !boxMac ? `${state}, not joined to ${BRAND.NAME} yet` : state,
@@ -267,7 +273,7 @@ export function formatCloudStatus(value: unknown): string {
   const sizes = Array.isArray(status.sizes) ? status.sizes.filter(isRecord) : [];
   const sizeRows = sizes.map((size) => [
     String(size.id ?? ""),
-    `${size.kind === "full" ? "full computer" : "standard"} · ${String(size.cpu ?? "?")} CPU · ${String(size.memoryGb ?? "?")} GB`,
+    `${size.kind === "full" ? "full computer" : "standard"} · ${String(size.cpu ?? "?")} CPU · ${String(size.memoryGb ?? "?")} GB${typeof size.diskMaxGb === "number" ? ` · disk to ${size.diskMaxGb} GB` : ""}`,
     typeof sizePrices.get(String(size.id))?.price === "string"
       ? String(sizePrices.get(String(size.id))!.price)
       : size.usesHours === false || size.hoursRate === 0 ? `unlimited (never uses ${words.noun})` : cloudRateText(size.hoursRate, words),
@@ -316,7 +322,11 @@ export function formatCloudStatus(value: unknown): string {
     ])));
   }
   if (status.lanesComputerDeletedPartial === true) lines.push("  (Read from your newest saved chats only: a lane known only from older chats may be missing.)");
-  if (sizeRows.length) lines.push("", "Sizes (daex chat create --machine cloud --size <id>)", ...table(sizeRows));
+  if (sizeRows.length) {
+    // `--size` names the four tiers; a size with none is named by its kind and memory, or its id.
+    const others = sizes.some((size) => !isCloudTierId(size.id)) ? ", or --shape <id>" : "";
+    lines.push("", `Sizes (daex chat create --machine cloud --size <name>, or --type standard|full --memory <GB>${others})`, ...table(sizeRows));
+  }
   const plans = Array.isArray(status.plans) ? status.plans.filter(isRecord) : [];
   if (plans.length) {
     const smallRule = pricing ? "Small computers are free on paid plans, and on Free with ads" : "Small computers are unlimited on every plan";

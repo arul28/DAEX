@@ -240,6 +240,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "setScheduledWorkItemPaused", "runScheduledWorkNow", "steer",
       "unarchiveSession", "updateSession", "regenerateSessionMetadata", "setSpawnKind", "setParent",
       "dismissSubagentTakeoverPrompt", "warmupModel", "prewarmDraft", "mcpAppRequest", "revokeMcpAppGrant",
+      "leadSilent", "leadUpdate",
     ],
   },
   keybindings: {
@@ -264,7 +265,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "antigravitySignInCancel", "cliLoginStart", "cliLoginSubmitCode", "cliLoginCancel",
       "museSettings", "museSettingsClose",
       "acpProviderDiagnostics", "runAcpProviderDoctor", "storeApiCredential", "removeApiCredential",
-      "verifyApiKeyConnection", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
+      "verifyApiKeyConnection", "loadProviderModels", "verifyProviderSignIn", "storeApiKey", "deleteApiKey", "updateConfig", "setContinueAfterRestart", "setProviderMachineSettings",
       "opencodeOAuthStart", "opencodeOAuthCancel", "setOpencodeProviderKey",
       "clearOpencodeProviderKey", "opencodeAccountActivate", "opencodeAccountRename",
       "opencodeAccountRemove", "opencodeCloudConnect", "refreshModelsDev", "testHarnessRoute", "harnessLaunchEnv",
@@ -323,7 +324,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "reportCliTurnSignal", "requestSessionAttention", "setSessionActivity", "setSessionStatusNote",
       "setSettleOverride", "setWorkGroup", "undoBoardMove", "snoozeSession", "snoozeSessions", "settleSession",
       "settleSessions", "updateLifecycleSettings", "updateWorkGroup", "unsettleSession", "unsettleSessions",
-      "updateMeta", "wakeSession", "wakeSessions",
+      "updateMeta", "wakeSession", "wakeSessions", "setLead", "generateLeadAvatar",
     ],
   },
   operation: {
@@ -474,7 +475,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "getSession",
     ],
     write: [
-      "startSession",
+      "cancelSession", "startSession",
     ],
   },
   linear_agent: {
@@ -1140,6 +1141,7 @@ const NON_WAKING_CLOUD_WRITES = new Set<string>([
   "account_vault.pendingKeys",
   "passwords.sync",
   "passwords.recordUse",
+  "linear_oauth.cancelSession",
   "linear_issue_tracker.fetchIssuesByIds",
   "linear_issue_tracker.updateViewPreferences",
   "linear_issue_tracker.markNotification",

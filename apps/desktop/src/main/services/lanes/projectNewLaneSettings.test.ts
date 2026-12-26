@@ -14,6 +14,16 @@ vi.mock("../../../../../ade-cli/src/services/account/sharedAccountAuthService", 
   getSharedAccountAuthService: () => ({ getStatus: () => ({ signedIn: auth.userId !== null, userId: auth.userId }) }),
 }));
 
+/** The other proved addresses of a repository, by computer: empty until a test says one was renamed. */
+const proved = vi.hoisted(() => ({ keys: new Map<string, string[]>() }));
+vi.mock("../../../../../ade-cli/src/services/projects/accountProjectAliases", async (original) => ({
+  ...await original<typeof import("../../../../../ade-cli/src/services/projects/accountProjectAliases")>(),
+  repositoryKeysOnThisComputer: (own: string) => {
+    const read = proved.keys.get(own) ?? [own];
+    return { own, write: read[0], read, unproven: [], aliasesKnown: true };
+  },
+}));
+
 // Data contract: lane templates and new-lane defaults survive a sign-out, and
 // what a person changes meanwhile reaches the account without replacing
 // another computer's change.
@@ -24,6 +34,7 @@ beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-new-lanes-"));
   rows = new Map();
   auth.userId = "me";
+  proved.keys.clear();
 });
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -76,6 +87,41 @@ describe("new-lane settings of a project", () => {
     expect(desk.getDefaults().templateId).toBe("d");
     expect(laptop.notices()).toEqual([]);
     expect(JSON.stringify([...rows])).not.toContain("secret");
+  });
+
+  it("after a rename, a choice made under the old address reaches every computer, and one made under the new address reaches a computer that can't confirm it yet", () => {
+    let clock = 0;
+    const times = new Map<string, string>();
+    const timed: NewLaneAccountStore = {
+      ...account,
+      set: (scope, key, value) => {
+        times.set(`${scope}|${key}`, new Date((clock += 1000)).toISOString());
+        return account.set(scope, key, value);
+      },
+      list: (scope) => account.list!(scope).map((row) => ({ ...row, updatedAt: times.get(`${scope}|${row.key}`) })),
+      lastOnAccount: (scope, key) => account.get(scope, key),
+    };
+    const [before, now] = ["repo:github.com/acme/app", "repo:github.com/acme/new-app"];
+    proved.keys.set(now, [now, before]);
+    const desk = computer("desk", "https://github.com/acme/new-app.git", timed);
+    // Offline for days: its proof of the old address is stale, so it knows only that one.
+    const laptop = computer("laptop", "https://github.com/acme/app.git", timed);
+
+    desk.setTemplates([template("a", "Web"), template("b", "Api")]);
+    desk.setDefaults({ ...desk.getDefaults(), templateId: "a" });
+    expect(names(laptop)).toEqual(["Api", "Web"]);
+    expect(laptop.getDefaults().templateId).toBe("a");
+
+    laptop.setTemplates([...laptop.getTemplates(), template("c", "Laptop")]);
+    laptop.setDefaults({ ...laptop.getDefaults(), templateId: "c" });
+    desk.adoptLegacySettings();
+    expect(names(desk)).toEqual(["Api", "Laptop", "Web"]);
+    expect(desk.getDefaults().templateId).toBe("c");
+
+    desk.setTemplates(desk.getTemplates().filter((entry) => entry.id !== "b"));
+    desk.adoptLegacySettings();
+    expect(names(desk)).toEqual(["Laptop", "Web"]);
+    expect(names(laptop)).toEqual(["Laptop", "Web"]);
   });
 
   it("keep a default that another computer also changed, until the person answers", () => {

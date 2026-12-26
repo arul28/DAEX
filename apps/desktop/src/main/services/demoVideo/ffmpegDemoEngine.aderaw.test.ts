@@ -14,6 +14,7 @@ import type { Logger } from "../logging/logger";
 import { createDemoEngineSet } from "./demoEngines";
 import { createDemoRawWriter } from "./demoRawFormat";
 import { findDemoRawRecordIndexAtTime, inspectDemoRaw } from "./demoRawReader";
+import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
 import { produceDemoVideo } from "./demoRenderService";
 import { createFfmpegDemoEngine, resolveFfmpegTools, type FfmpegTools } from "./ffmpegDemoEngine";
 
@@ -127,6 +128,64 @@ describe("demoEngines priority for .aderaw", () => {
     expect(findDemoRawRecordIndexAtTime(records, 1.5)).toBe(1);
     expect(findDemoRawRecordIndexAtTime(records, 3.9)).toBe(1);
     expect(findDemoRawRecordIndexAtTime(records, 10.0)).toBe(2);
+  });
+
+  it("attaches only closed Apple domain/code tokens on demo_video.all_engines_failed without leaking filenames", async () => {
+    const dir = makeTempDir("ade-demo-swift-telemetry-");
+    const rawPath = path.join(dir, "capture.aderaw");
+    const outputPath = path.join(dir, "demo.mp4");
+    fs.writeFileSync(rawPath, "placeholder");
+
+    const capturedTags: Record<string, string> = {};
+    let capturedExtras: Record<string, unknown> = {};
+    let capturedCalls = 0;
+    connectSentry({
+      withScope: (cb) => cb({
+        setTag: (key, value) => { capturedTags[key] = value; },
+        setExtras: (extras) => { capturedExtras = { ...capturedExtras, ...extras }; },
+        setFingerprint: () => {},
+        setLevel: () => {},
+      }),
+      captureException: () => {
+        capturedCalls += 1;
+        return "evt-swift";
+      },
+      addBreadcrumb: () => {},
+      logger: { warn: () => {}, error: () => {} },
+    });
+
+    const failingSwift: DemoEngine = {
+      id: "swift",
+      canRead: () => true,
+      analyze: vi.fn(async () => {
+        throw new Error(
+          "Could not decode /Users/alice/com.apple.acme-layoffs 2026.mov: The operation could not be completed [AVFoundationErrorDomain -11800] (underlying NSOSStatusErrorDomain -12909)",
+        );
+      }),
+      render: vi.fn(),
+    };
+    try {
+      await expect(produceDemoVideo({
+        rawPath,
+        outputPath,
+        track: null,
+        plain: false,
+        engines: [failingSwift],
+        logger: silentLogger,
+      })).rejects.toThrow();
+      expect(capturedCalls).toBe(1);
+      expect(capturedTags.swift_failure_kind).toBe("media_error");
+      expect(capturedTags.swift_error_domain).toBe("AVFoundationErrorDomain");
+      expect(capturedTags.swift_error_code).toBe("-11800");
+      expect(capturedExtras.swiftErrors).toEqual([
+        "AVFoundationErrorDomain -11800",
+        "NSOSStatusErrorDomain -12909",
+      ]);
+      expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("acme-layoffs");
+      expect(JSON.stringify({ capturedTags, capturedExtras })).not.toContain("/Users/alice");
+    } finally {
+      connectSentry(null as unknown as SentryApi);
+    }
   });
 });
 

@@ -70,6 +70,7 @@ export type OpenCodeStructuredError = { type: string; message: string; status?: 
 const OPENCODE_USAGE_LIMIT_TYPES = new Set([
   "provider.free-limit",
   "provider.go-limit",
+  "provider.go-active",
   "provider.budget-limit",
   "provider.model-budget-limit",
   "provider.chatgpt-limit",

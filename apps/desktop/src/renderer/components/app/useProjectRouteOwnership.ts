@@ -1,5 +1,5 @@
 import React from "react";
-import type { Location, NavigateFunction } from "react-router-dom";
+import type { Location, NavigateFunction, NavigationType } from "react-router-dom";
 import { onStoredProjectRouteWrite, readStoredProjectRoute, writeStoredProjectRoute } from "./projectRouteStorage";
 import { setBounded } from "../../../shared/boundedMap";
 
@@ -38,6 +38,17 @@ export function serializeStoredProjectRoute(location: Pick<Location, "pathname" 
   for (const key of oneShot) params.delete(key);
   const search = params.toString();
   return `${location.pathname}${search ? `?${search}` : ""}${location.hash ?? ""}`;
+}
+
+/**
+ * True for the URL change with which a tab switch brings back the incoming
+ * project's route. The switch made it, so it says nothing about the person:
+ * who asked for the switch is known from the switch.
+ */
+export function isTabSwitchRestore(location: Pick<Location, "state">, navigationType: NavigationType): boolean {
+  // Going back to that entry later is a move of the person ("POP").
+  return navigationType === "REPLACE"
+    && (location.state as { tabSwitchRestore?: unknown } | null)?.tabSwitchRestore === true;
 }
 
 /** A switch that asked for `route` on `surfaceKey` while `fromKey` was the live history entry. */
@@ -169,7 +180,7 @@ export function useProjectRouteOwnership(args: {
     }
     const nextRoute = routesBySurfaceKey[activeSurfaceKey] ?? readStoredProjectRoute(activeSurfaceKey) ?? "/work";
     pendingRestoreRef.current = { surfaceKey: activeSurfaceKey, route: nextRoute, fromKey: location.key };
-    if (currentRoute !== nextRoute) navigate(nextRoute, { replace: true });
+    if (currentRoute !== nextRoute) navigate(nextRoute, { replace: true, state: { tabSwitchRestore: true } });
     // The entry the switch lands on holds the incoming project's route now.
     ownReplacedEntry(locationOwnerRef.current, activeSurfaceKey);
   }, [activeSurfaceKey, location, navigate, rememberRoute, restorePaused, routesBySurfaceKey]);

@@ -10,6 +10,7 @@ import {
   laneFilterEntryId,
   machineBlockedReason,
   machineChipFor,
+  personMachineCount,
   shouldShowMachineChips,
   useAllMachineLanes,
   type MachineChipModel,
@@ -265,6 +266,7 @@ export function useLanesPageMachines({
           lane,
           machineId: DELETED_CLOUD_COMPUTER_MACHINE_ID,
           machineName: ADE_CLOUD_NAME,
+          checkoutLabel: ADE_CLOUD_NAME,
           online: false,
           isThisMachine: false,
           isActiveBinding: false,
@@ -365,8 +367,10 @@ export function useLanesPageMachines({
   // deleted, count once for the chips.
   const hasDeletedCloudLanes = deletedLaneByKey.size > 0;
   const machineCount = useMemo(() => {
-    const own = liveMachines.filter((machine) => !isCloudMachine(machine)).length;
-    return own + (own < liveMachines.length || hasDeletedCloudLanes ? 1 : 0);
+    // Two checkouts of one computer are that one computer.
+    const own = liveMachines.filter((machine) => !isCloudMachine(machine));
+    return personMachineCount(own)
+      + (own.length < liveMachines.length || hasDeletedCloudLanes ? 1 : 0);
   }, [hasDeletedCloudLanes, isCloudMachine, liveMachines]);
   const multiMachine = shouldShowMachineChips(machineCount);
   /** The tab's own computer while it is offline (its lanes are hidden), for the page's one line. */
@@ -433,12 +437,13 @@ export function useLanesPageMachines({
   /* ---- Machines ---- */
 
   // The machine of each row, for its hover card. Rows show no machine; the
-  // hover card names it while the project has lanes on more than one machine.
+  // hover card names it while the project has lanes on more than one machine,
+  // or in more than one checkout of a machine (then with the folder).
   // An ADE Cloud lane's computer reads "ADE Cloud".
   const cloudMachineLabel = useMachineLabelForMachine();
   const machineChipCacheRef = useRef(new Map<string, MachineChipModel>());
   const machineByLaneId = useMemo(() => {
-    if (!multiMachine) return undefined;
+    if (!multiMachine && liveMachines.length < 2) return undefined;
     const prevChips = machineChipCacheRef.current;
     const byMachineId = new Map<string, MachineChipModel>();
     for (const machine of liveMachines) {
@@ -447,8 +452,8 @@ export function useLanesPageMachines({
       const staleUpdatedAtMs = hasStale ? (staleUpdatedAtByMachineId.get(chip.machineId) ?? null) : undefined;
       const online = chip.online || restingMachineIds.has(chip.machineId);
       const machineName = chip.isThisMachine
-        ? THIS_MACHINE_NAME
-        : cloudMachineLabel({ machineId: chip.machineId, name: chip.machineName });
+        ? machine.checkoutLabel
+        : cloudMachineLabel({ machineId: chip.machineId, name: machine.checkoutLabel });
       const prev = prevChips.get(machine.machineId);
       const nextChip: MachineChipModel = prev
         && prev.machineId === chip.machineId

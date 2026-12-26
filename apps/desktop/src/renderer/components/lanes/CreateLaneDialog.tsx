@@ -36,12 +36,12 @@ import { LinearMark } from "./linearBrand";
 const LinearIssueSelectModal = React.lazy(() =>
   import("../app/LinearIssueSelectModal").then((m) => ({ default: m.LinearIssueSelectModal })),
 );
-import { laneHolderLabel, laneHoldingBranch, startSourceBranch } from "./laneStartOptions";
+import { laneHolderLabel, laneHoldingBranch, startHasNoBranch, startSourceBranch } from "./laneStartOptions";
 import { isMacPlatform, modifierKeyLabel } from "../../lib/platform";
 import type { LaneMachineOption } from "./laneMachines";
 import { ComposerPopover, LaneCloudSizeChip, LaneMachineChip, LaneTemplateChip } from "./createLaneComposerChips";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
-import type { CloudTier, CloudTierId } from "../../../shared/cloudTiers";
+import type { CloudSizeId, CloudTier } from "../../../shared/cloudTiers";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import type { CloudComputerOs, CloudMacOffer } from "../../../shared/cloudMac";
 import { LaneStartBranchField, LaneStartOnSwitch } from "./LaneStartPicker";
@@ -92,8 +92,8 @@ export type CreateLaneAdeCloud = {
   /** The place is ADE Cloud and can't change: no machine row. */
   fixed: boolean;
   tiers: readonly CloudTier[];
-  tierId: CloudTierId;
-  onChooseTier: (tier: CloudTierId) => void;
+  tierId: CloudSizeId;
+  onChooseTier: (tier: CloudSizeId) => void;
   /** The account's words. */
   words: CloudUnitWords;
   /** The DAEX Cloud Mac offer, or null: nothing about a Mac shows. */
@@ -318,10 +318,9 @@ export function CreateLaneDialog({
   const startSource = startSourceBranch(createStart, newLaneDefaults);
   // The folder whose uncommitted changes "Local + uncommitted" copies.
   const startHolder = laneHoldingBranch(startSource, lanes);
-  const startMissing = createStart.from === "primary" && newLaneDefaults !== null && !newLaneDefaults.primaryBranch;
   // A named branch must be picked. Default and Primary are the brain's to
   // resolve, so an unread (or failed) defaults read does not block them.
-  const startBranchMissing = createStart.from === "branch" ? !startSource : newLaneDefaults !== null && !startSource;
+  const startBranchMissing = startHasNoBranch(createStart, newLaneDefaults);
   const uncommittedBlocked = !startHolder;
   // The copy is offered only for a branch open in a lane; a new source without
   // one drops back to its local copy instead of leaving a hidden choice set.
@@ -376,7 +375,7 @@ export function CreateLaneDialog({
     || Boolean(cloudProblem)
     || cloudBranchUnpushed
     || !createLaneName.trim()
-    || (createMode === "new" && (startBranchMissing || startMissing || (createStart.on === "uncommitted" && uncommittedBlocked) || Boolean(createBranchProblem)))
+    || (createMode === "new" && (startBranchMissing || (createStart.on === "uncommitted" && uncommittedBlocked) || Boolean(createBranchProblem)))
     || (createMode === "existing" && (!createImportBranch || Boolean(importHolder)))
     || selectedLinearBranchConflict;
 

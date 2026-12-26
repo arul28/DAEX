@@ -1,11 +1,13 @@
 /*
- * Settings → You → ADE MCP. Built on the integration pages' frame
- * (integrationPage.css: `.ade-ig-hero`, `.ade-ig-card`, steps and rows) in
- * ADE's own violet (ADE_MCP_BRAND in adeMcpApps.tsx), plus the app gallery,
- * the setup sheet and the token dialog. Theme tokens only.
+ * Settings → DAEX MCP: the lead's picture and address, the app gallery, the
+ * connections, the setup sheet and the token dialog. Steps and small rows come
+ * from the integration pages (integrationPage.css). Theme tokens only.
  */
 
-.ade-amcp-page { --ade-mcp-generic-tile: color-mix(in srgb, var(--color-fg) 9%, transparent); }
+.ade-amcp-page {
+  --ig-accent: var(--color-accent);
+  --ade-mcp-generic-tile: color-mix(in srgb, var(--color-fg) 9%, transparent);
+}
 
 /* ── App logos: one rounded tile for every app ── */
 .ade-amcp-logo {
@@ -34,38 +36,26 @@
    (and take the accent from their panel style). */
 .ade-amcp-dialog { --ade-mcp-generic-tile: color-mix(in srgb, var(--color-fg) 9%, transparent); }
 
-/* ── Hero ── */
-.ade-amcp-hero .ade-ig-hero-tagline { max-width: 46ch; }
-
-/* App marks floating on the banner, right of the name. */
-.ade-amcp-hero-art { position: absolute; inset: 0; z-index: 0; pointer-events: none; }
-.ade-amcp-hero-orbit {
-  position: absolute;
-  display: inline-grid;
-  padding: 5px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  opacity: 0.7;
+/* ── The lead: DAEX beside its connected apps, and the address ── */
+.ade-amcp-art { display: flex; align-items: center; gap: 22px; }
+.ade-amcp-art .ade-daex-art[data-off="true"] { opacity: 0.5; }
+.ade-amcp-art-apps { display: flex; flex-direction: column; gap: 7px; }
+.ade-amcp-url {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 10px;
 }
-.ade-amcp-hero-orbit[data-app="claude"] { right: 150px; top: 14px; }
-.ade-amcp-hero-orbit[data-app="chatgpt"] { right: 88px; top: 46px; opacity: 0.85; }
-.ade-amcp-hero-orbit[data-app="grok"] { right: 200px; top: 70px; opacity: 0.6; }
-.ade-amcp-hero-orbit[data-app="cursor"] { right: 36px; top: 96px; opacity: 0.55; }
-.ade-amcp-hero-orbit[data-app="claude-code"] { right: 260px; top: 30px; opacity: 0.45; }
-
-.ade-amcp-hero .ade-ig-hero-panel { gap: 10px 16px; }
-.ade-amcp-hero-url { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 320px; }
-.ade-amcp-hero-url > code {
-  flex: 1 1 auto;
+.ade-amcp-url > code {
   min-width: 0;
   font: 11.5px/1.45 var(--font-mono, ui-monospace, monospace);
+  color: var(--kit-text-2, var(--color-secondary-fg));
   overflow-wrap: anywhere;
   user-select: all;
-  opacity: 0.95;
 }
-/* The switch closes the bar's row. */
-.ade-amcp-hero .ade-ig-hero-panel > .ade-ig-hero-toggle { margin-left: auto; }
+.ade-amcp-url > button { flex: none; }
 
 /* ── Gallery ── */
 .ade-amcp-gallery {
@@ -88,35 +78,41 @@
   cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease, transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
-.ade-amcp-app:hover {
+.ade-amcp-app:disabled { cursor: not-allowed; opacity: 0.5; }
+.ade-amcp-app:hover:not(:disabled) {
   border-color: color-mix(in srgb, var(--ig-accent) 45%, transparent);
   background: color-mix(in srgb, var(--ig-accent) 7%, transparent);
   transform: translateY(-1px);
 }
 .ade-amcp-app:focus-visible { outline: 2px solid var(--ig-accent); outline-offset: 2px; }
 .ade-amcp-app[data-other="true"] { border-style: dashed; background: transparent; }
-@media (prefers-reduced-motion: reduce) { .ade-amcp-app { transition: none; } .ade-amcp-app:hover { transform: none; } }
+@media (prefers-reduced-motion: reduce) { .ade-amcp-app { transition: none; } .ade-amcp-app:hover:not(:disabled) { transform: none; } }
 .ade-amcp-app-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1 1 auto; }
 .ade-amcp-app-text > b { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-amcp-app-text > small { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-amcp-app-caret { flex: none; color: var(--kit-text-3, var(--color-muted-fg)); transition: transform 140ms ease; }
-.ade-amcp-app:hover .ade-amcp-app-caret { transform: translateX(2px); color: var(--color-fg); }
+.ade-amcp-app:hover:not(:disabled) .ade-amcp-app-caret { transform: translateX(2px); color: var(--color-fg); }
+
+/* What the section waits for, over the dimmed gallery or in place of a list. */
+.ade-amcp-wait { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0; font-size: 12.5px; line-height: 1.45; color: var(--kit-text-2, var(--color-secondary-fg)); }
+.ade-ig-steps.ade-amcp-panel { padding: 14px; }
 
 /* ── Rows (computers, connections) ── */
+.ade-modern-rows > .ade-amcp-row + .ade-amcp-row { border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent)); }
 .ade-amcp-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
-  padding: 12px 18px;
+  padding: 12px 14px;
   min-width: 0;
 }
 .ade-amcp-row-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .ade-amcp-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ade-amcp-row-title > b { font-size: 13px; font-weight: 600; color: var(--color-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-amcp-row-detail { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 12px; line-height: 1.45; color: var(--kit-text-2, var(--color-secondary-fg)); }
+.ade-amcp-row-detail { display: flex; flex-wrap: wrap; align-items: baseline; overflow-wrap: anywhere; gap: 4px 10px; font-size: 12px; line-height: 1.45; color: var(--kit-text-2, var(--color-secondary-fg)); }
 .ade-amcp-row-detail-quiet { color: var(--kit-text-3, var(--color-muted-fg)); }
-.ade-amcp-row-detail-quiet > span + span::before { content: "·"; margin-right: 10px; }
+.ade-amcp-row-detail-quiet > span:not(:last-child)::after { content: "·"; margin-left: 10px; }
 .ade-amcp-row-meta { font-size: 11px; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-amcp-row-meta[data-tone="warn"] { color: var(--kit-warn, #B45309); }
 .ade-amcp-row-side { display: flex; align-items: center; gap: 8px; flex: none; }
@@ -136,20 +132,47 @@
 .ade-amcp-state[data-tone="crit"] { color: var(--kit-crit, #DC2626); }
 .ade-amcp-state[data-tone="neutral"] { color: var(--kit-text-2, var(--color-secondary-fg)); }
 
-/* Disconnect and Revoke take the same width, so the access switches line up. */
-.ade-amcp-remove { min-width: 88px; justify-content: center; }
+.ade-amcp-row-meta { overflow-wrap: anywhere; }
+
 .ade-amcp-empty-state {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 22px 12px 8px;
-  text-align: center;
+  gap: 3px;
+  padding: 14px;
   font-size: 12px;
+  line-height: 1.45;
   color: var(--kit-text-3, var(--color-muted-fg));
 }
-.ade-amcp-empty-state > b { font-size: 13px; font-weight: 600; color: var(--color-fg); }
-.ade-amcp-empty-state > button { margin-top: 6px; }
+.ade-amcp-empty-state > b { font-size: 13px; font-weight: 500; color: var(--color-fg); }
+
+/* What else a connection can do. It portals to the body, so it sets no page colours. */
+.ade-amcp-menu {
+  min-width: 190px;
+  padding: 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 11px;
+  background: var(--color-card);
+  box-shadow: var(--shadow-float);
+}
+.ade-amcp-menu > button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.ade-amcp-menu > button:hover:not(:disabled), .ade-amcp-menu > button:focus-visible { background: var(--kit-hover); outline: none; }
+.ade-amcp-menu > button:disabled { opacity: 0.5; cursor: not-allowed; }
+.ade-amcp-menu > button > svg { flex: none; color: var(--color-muted-fg); }
+.ade-amcp-menu > button[data-danger="true"], .ade-amcp-menu > button[data-danger="true"] > svg { color: var(--color-error); }
 
 .ade-amcp-step-detail { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-2, var(--color-secondary-fg)); }
 .ade-amcp-step-detail code,
@@ -157,21 +180,21 @@
 .ade-amcp-hint-text code,
 .ade-amcp-snippet-where code { font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--color-fg); }
 
-/* ── Activity ── */
+/* ── What AI apps did ── */
 .ade-amcp-activity-row {
   display: grid;
-  grid-template-columns: 64px minmax(72px, 140px) minmax(0, 1fr) auto auto;
+  grid-template-columns: 124px minmax(72px, 130px) minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
-  padding: 8px 18px;
+  padding: 8px 14px;
   font-size: 12px;
 }
-.ade-amcp-activity-time { color: var(--kit-text-3, var(--color-muted-fg)); }
+.ade-amcp-activity-row + .ade-amcp-activity-row { border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 7%, transparent)); }
+.ade-amcp-activity-time { font-size: 11.5px; white-space: nowrap; color: var(--kit-text-3, var(--color-muted-fg)); }
 .ade-amcp-activity-app,
 .ade-amcp-activity-cmd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-amcp-activity-hop { color: var(--kit-text-3, var(--color-muted-fg)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 140px; }
+.ade-amcp-activity-hop { color: var(--kit-text-3, var(--color-muted-fg)); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 130px; }
 .ade-amcp-activity-cmd { font-family: var(--font-mono, ui-monospace, monospace); color: var(--kit-text-2, var(--color-secondary-fg)); }
-.ade-amcp-activity-more { align-self: flex-start; font-size: 12px; }
 
 /* ── Menu paths and snippets ── */
 .ade-amcp-path { display: inline; }
@@ -301,18 +324,16 @@
 .ade-amcp-snippet-where { margin: 0; font-size: 12px; color: var(--kit-text-2, var(--color-secondary-fg)); }
 
 /* ── Narrow windows ── */
-/* Narrower than this, the marks would sit on the tagline. */
-@container integrationpage (max-width: 860px) {
-  .ade-amcp-hero-art { display: none; }
-}
-@container integrationpage (max-width: 700px) {
+@container modernpage (max-width: 600px) {
   .ade-amcp-row { grid-template-columns: auto minmax(0, 1fr); }
-  .ade-amcp-row-side { grid-column: 2; flex-wrap: wrap; }
-}
-@container integrationpage (max-width: 560px) {
-  .ade-amcp-activity-row { grid-template-columns: 56px minmax(0, 1fr) auto auto; }
-  .ade-amcp-activity-app { display: none; }
-  .ade-amcp-activity-hop { max-width: 96px; }
+  .ade-amcp-row-side { grid-column: 2; flex-wrap: wrap; justify-content: space-between; }
+  /* Two lines: when and which app, then what it ran. */
+  .ade-amcp-activity-row { grid-template: "time app tag" "cmd cmd hop" / auto minmax(0, 1fr) auto; gap: 4px 12px; }
+  .ade-amcp-activity-time { grid-area: time; }
+  .ade-amcp-activity-app { grid-area: app; }
+  .ade-amcp-activity-row > .kit-tag { grid-area: tag; justify-self: end; }
+  .ade-amcp-activity-cmd { grid-area: cmd; }
+  .ade-amcp-activity-hop { grid-area: hop; justify-self: end; }
 }
 
 /* A local app's connection (ADE-252): the app, an arrow, ADE MCP. */
@@ -326,7 +347,7 @@
   width: 26px;
   height: 26px;
   color: #fff;
-  background: linear-gradient(135deg, var(--ig-accent, #8b7cf6), #3a2a8c);
+  background: linear-gradient(160deg, #7b4df0, #3a12a8);
 }
 .ade-amcp-local-arrow {
   display: inline-grid;
@@ -334,12 +355,17 @@
   color: var(--kit-text-3, var(--color-muted-fg));
 }
 .ade-amcp-local-link[data-active="true"] .ade-amcp-local-arrow {
-  color: var(--ig-accent, #8b7cf6);
+  color: var(--ig-accent);
   animation: ade-amcp-local-pulse 1.6s ease-in-out infinite;
 }
 @keyframes ade-amcp-local-pulse {
   0%, 100% { opacity: 0.45; transform: translateX(-1px); }
   50% { opacity: 1; transform: translateX(1px); }
+}
+@container modernpage (max-width: 420px) {
+  /* The row has no room for both marks: keep the app's own, so its menu stays beside the access control. */
+  .ade-amcp-row .ade-amcp-local-arrow,
+  .ade-amcp-row .ade-amcp-local-ade { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ade-amcp-local-link[data-active="true"] .ade-amcp-local-arrow { animation: none; }

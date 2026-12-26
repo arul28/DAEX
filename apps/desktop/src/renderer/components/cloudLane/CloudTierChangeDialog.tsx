@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
-import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import { useCloudMachines } from "../remoteTargets/useCloudMachines";
 import { Dialog } from "../ui/dialog";
 import { Banner } from "../ui/notice";
@@ -10,7 +10,7 @@ import { BRAND } from "../../../shared/brand";
 
 /**
  * A person's tier change for one cloud lane, from the dashboard or the chat's
- * ADE Cloud chip: the tier-change card with the four sizes (with
+ * ADE Cloud chip: the tier-change card with the size picker (with
  * `initialMode` "disk", a disk grow at the size it has). Once it starts,
  * the dialog closes and the change shows where it doesn't hold the app: the
  * corner panel (`CloudLaneJobsSlideOut`), the lane's row on the dashboard and
@@ -25,18 +25,17 @@ export function CloudTierChangeDialog({
   laneName,
   onClose,
   initialMode = "size",
-  sameKindOnly = false,
 }: {
   instanceId: string;
   laneName: string;
   onClose: () => void;
   /** "disk" (Grow disk): the disk at the size it has, with the sizes a link away. */
   initialMode?: CloudSizeDialogMode;
-  /** A scout's computer (`CloudTierChangeCard`). */
-  sameKindOnly?: boolean;
 }) {
   // Grow disk opens on the disk; its "Pick a bigger size" turns the dialog into the size change (one mode, owned here).
   const [mode, setMode] = useState<CloudSizeDialogMode>(initialMode);
+  // The size picked is of the other kind: the change is a move, and the title says so.
+  const [moving, setMoving] = useState(false);
   const machines = useCloudMachines(true);
   const result = machines.result?.state === "ok" ? machines.result : null;
   const read = result?.machines.find((entry) => entry.instanceId === instanceId) ?? null;
@@ -45,8 +44,8 @@ export function CloudTierChangeDialog({
   if (read && result && (kept?.machine !== read || kept.account !== result.account)) setKept({ machine: read, account: result.account });
   const machine = read ?? kept?.machine ?? null;
   const account = result?.account ?? kept?.account ?? null;
-  const fromSizeId = useMemo<CloudTierId | null>(
-    () => (machine ? cloudTierOfMachine(machine, cloudTiers(cloudCatalogOf(account)))?.id ?? null : null),
+  const fromSizeId = useMemo<CloudSizeId | null>(
+    () => (machine ? cloudTierOfMachine(machine, cloudAllSizes(cloudCatalogOf(account)))?.id ?? null : null),
     [account, machine],
   );
   const computer = useMemo(() => (machine ? tierChangeComputerOf(machine) : null), [machine]);
@@ -65,8 +64,8 @@ export function CloudTierChangeDialog({
     <Dialog
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
-      title={mode === "disk" ? `Grow the disk of ${laneName}` : `Change the size of ${laneName}`}
-      size={mode === "disk" ? "md" : "lg"}
+      title={mode === "disk" ? `Grow the disk of ${laneName}` : moving ? `Move ${laneName} to a new computer` : `Change the size of ${laneName}`}
+      size="md"
       actions={[]}
     >
       {!showCard && unreachable ? (
@@ -91,8 +90,9 @@ export function CloudTierChangeDialog({
           computer={computer}
           pickable
           headless
+          className="adecl-tier-dialog"
+          onMoveChange={setMoving}
           diskOnly={mode === "disk"}
-          sameKindOnly={sameKindOnly}
           onShowSizes={() => setMode("size")}
           onStarted={onClose}
           onNotNow={onClose}

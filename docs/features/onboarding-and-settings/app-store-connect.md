@@ -75,7 +75,8 @@ remote sync so Apple ID passwords never travel over a relay):
 
 - Multi-team selection: `--team <name|issuerId>` / `DAEX_ASC_TEAM` wins, then
   the current project's bound team in `projectTeams` (honoring `--project-root`
-  and active account project aliases), then the default team.
+  and active account project aliases), then the default team. A release reads
+  the bound team under every address of the repository this computer proved.
 - Standard REST API subcommands receive fresh on-demand ES256 JWTs via an
   authenticated loopback `ASC_BEARER_TOKEN_COMMAND` (`withAscBearerTokenEnv`) so
   the raw `.p8` key and plaintext JWTs never touch disk and long-running runs
@@ -141,7 +142,8 @@ it is sent):
   and Apple ID actions are user-only (`setAllowLocalAscLogin` and `appleId*` are
   also this-desktop-only); `connect`, `appleIdStart`, and `appleIdSubmitCode` are
   secret-bearing; `IPC.appStoreConnectCall` redacts `args`.
-- **In-chat connect card**: leads with 1-click **Sign in with Apple ID**, a
+- **In-chat connect card**: leads with 1-click **Sign in with Apple ID** (also
+  for a chat on another computer with the same account), a
   clean **Use .p8 key** tab with always-visible field labels, an **Open guided
   setup** button in the banner, and (strictly on the local desktop) the
   default-OFF **Use this Mac's/computer's local `asc` login** opt-in switch.

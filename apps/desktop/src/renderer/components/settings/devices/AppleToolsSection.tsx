@@ -1,9 +1,11 @@
 import React from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import { ArrowClockwise, CheckCircle, CircleNotch, DeviceMobile, DeviceTablet, Hammer, Stack, Watch } from "@phosphor-icons/react";
 import type { OpenProjectBinding } from "../../../../shared/types";
 import type {
   AppleRuntimeDeleteResult,
   AppleRuntimeEntry,
+  AppleRuntimeInventory,
   AppleRuntimeSimulatorDisposition,
   XcodeDerivedDataEntry,
 } from "../../../../shared/types/iosSimulator";
@@ -14,18 +16,20 @@ import { showToast } from "../../app/toast/toastStore";
 import { openExternalUrl } from "../../../lib/openExternal";
 import { confirmRemoval, XCODE_APP_STORE_URL } from "../../apple/AppleRuntimesSection";
 import { readRuntimesUntilGone, showRuntimeRemoval } from "../../apple/appleStorageNotices";
-import { ModernRow, ModernRows, ModernSection, SettingsSelect } from "../primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsMoreRow, SettingsSelect } from "../primitives";
+import { SkyWindow } from "../art/SettingsSky";
+import { AppleDevState } from "../art/DevToolsArt";
 import { captureError } from "../../../../shared/sentry/capture";
 import { useSettingsProjectPin } from "../ProjectCopyScope";
 import { appleSimulatorModelChoices } from "../../../../shared/appleRuntimeVersions";
 import { DevToolsSpaceBar, readyTotal, type SpaceSegment } from "./DevToolsSpaceBar";
-import { DevToolRow, DevToolsListSection, LIST_PREVIEW, ListSkeleton, PartError, RowAction, ShowAll, SizeCell, useDevToolHues } from "./devToolsList";
+import { DevToolRow, DevToolsEmpty, DevToolsListSection, LIST_PREVIEW, ListSkeleton, PartError, RowAction, ShowAll, SizeCell, useDevToolHues } from "./devToolsList";
 import { captureDevToolsCleanup } from "./devToolsAnalytics";
-import { devToolsSizes, type DevToolsStorage, type SimulatorRow } from "./useDevToolsStorage";
+import { devToolsSizes, type DevToolsPartSize, type DevToolsStorage, type SimulatorRow } from "./useDevToolsStorage";
 import { BRAND } from "../../../../shared/brand";
 
 /**
- * Settings › Apple devices, the machine's half: the Xcode it has, what
+ * Settings › iPhone simulators, the machine's half: the Xcode it has, what
  * simulators, runtimes and Xcode's build data cost on its disk, and the safe
  * way to remove each. Every call carries `pin`, the machine the page is on.
  * One row is the project's own: Default simulator (the `sim_model` plan
@@ -79,38 +83,33 @@ export function AppleToolsSection({
   /** "this Mac" or the machine's name. */
   machineName: string;
 }) {
+  const location = useLocation();
+  const navigate = useNavigate();
   const hues = useDevToolHues();
   const sizes = devToolsSizes(storage);
-  const scrollTo = (anchor: string) => document.getElementById(anchor)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  // Navigating with a hash opens the matching `SettingsMoreRow`, scrolls to it,
+  // and highlights it via SettingsPage's shared landing effect.
+  const openAnchor = (anchor: string) => {
+    navigate({ pathname: location.pathname, search: location.search, hash: `#${anchor}` }, { replace: true });
+  };
   const segments: SpaceSegment[] = [
-    { key: "simulators", label: "Simulators", size: sizes.simulators, hue: hues.simulators, onSelect: () => scrollTo("apple-simulators") },
-    { key: "runtimes", label: "Runtimes", size: sizes.runtimes, hue: hues.runtimes, onSelect: () => scrollTo("apple-runtimes") },
-    { key: "build", label: "Build data", size: sizes.buildData, hue: hues.buildData, onSelect: () => scrollTo("apple-build-data") },
+    { key: "simulators", label: "Simulators", size: sizes.simulators, hue: hues.simulators, onSelect: () => openAnchor("apple-simulators") },
+    { key: "runtimes", label: "Runtimes", size: sizes.runtimes, hue: hues.runtimes, onSelect: () => openAnchor("apple-runtimes") },
+    { key: "build", label: "Build data", size: sizes.buildData, hue: hues.buildData, onSelect: () => openAnchor("apple-build-data") },
   ];
   const total = readyTotal(segments);
   const measuring = segments.some((segment) => segment.size.state === "measuring");
   const freeBytes = storage.runtimes.data?.freeBytes ?? null;
+  const xcode = storage.runtimes.data?.xcode ?? null;
 
   return (
     <>
-      <ModernSection
-        group={GROUP}
-        anchor="apple-xcode"
-        title="Xcode"
-        hint={`The Xcode simulators and builds use on ${machineName}.`}
-        actions={
-          <button type="button" className="kit-icon-btn" aria-label="Check again" title="Check again" onClick={storage.refreshApple}>
-            <ArrowClockwise size={13} className={storage.runtimes.loading ? "animate-spin" : undefined} />
-          </button>
-        }
-      >
-        <XcodeCard storage={storage} pin={pin} />
-      </ModernSection>
+      <XcodeLead storage={storage} pin={pin} machineName={machineName} total={total} />
 
       <ModernSection
         group={GROUP}
         anchor="apple-space"
-        title="Space"
+        title="Disk space"
         hint="What simulators and Xcode builds keep on the disk, outside your projects. Build data and runtimes come back when they are needed; a deleted simulator takes its apps and data with it."
       >
         <div className="ade-dev-card">
@@ -129,34 +128,105 @@ export function AppleToolsSection({
 
       <DefaultSimulatorBlock storage={storage} machineName={machineName} />
       <SimulatorsBlock storage={storage} pin={pin} />
-      <RuntimesBlock storage={storage} pin={pin} />
-      <BuildDataBlock storage={storage} pin={pin} />
+
+      <SettingsMore>
+        <RuntimesMoreRow storage={storage} pin={pin} runtimeSize={sizes.runtimes} />
+        <BuildDataMoreRow storage={storage} pin={pin} buildSize={sizes.buildData} />
+        {xcode && (xcode.appPath || xcode.developerDir) ? <XcodeLocationsMoreRow xcode={xcode} /> : null}
+      </SettingsMore>
     </>
   );
 }
 
-/* ── Xcode ───────────────────────────────────────────────────────────── */
+/* ── Xcode lead ──────────────────────────────────────────────────────── */
 
-function XcodeCard({ storage, pin }: { storage: DevToolsStorage; pin: OpenProjectBinding | null }) {
+function XcodeLead({
+  storage,
+  pin,
+  machineName,
+  total,
+}: {
+  storage: DevToolsStorage;
+  pin: OpenProjectBinding | null;
+  machineName: string;
+  total: number | null;
+}) {
   const { data, loading, error } = storage.runtimes;
   const [settingUp, setSettingUp] = React.useState(false);
-  if (loading && !data) return <div className="ade-dev-card ade-dev-xcode" aria-busy="true"><span className="ade-dev-shimmer" /></div>;
-  // simctl refuses without Xcode, so on a Mac with only the command line tools the read fails with an install hint.
-  const missing = error != null && !data && /install xcode|xcode-select|simctl|xcrun/i.test(error);
-  if (error && !data && !missing) return <PartError id="apple-xcode-read" title="Couldn't read Xcode" error={error} onRetry={storage.refreshApple} />;
-  const xcode = data?.xcode ?? null;
-  if (missing || !xcode?.version) {
+
+  const refreshButton = (
+    <button
+      type="button"
+      className="ade-modern-btn"
+      data-variant="ghost"
+      disabled={loading}
+      onClick={storage.refreshApple}
+    >
+      <ArrowClockwise size={13} className={loading ? "animate-spin" : undefined} />
+      Check again
+    </button>
+  );
+
+  if (loading && !data) {
     return (
-      <div className="ade-dev-card ade-dev-xcode" data-state="missing">
-        <span className="ade-dev-xcode-glyph" aria-hidden><Hammer size={22} weight="duotone" /></span>
-        <div className="ade-dev-xcode-text">
-          <div className="ade-dev-xcode-title">Xcode isn't installed</div>
-          <div className="ade-dev-xcode-sub">Simulators and iOS builds need it. It comes from the Mac App Store.</div>
-        </div>
-        <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => openExternalUrl(XCODE_APP_STORE_URL)}>Get Xcode</button>
+      <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+        <SettingsLead
+          tone="slate"
+          window={<SkyWindow at="26% 42%"><AppleDevState state="loading" kind="xcode" /></SkyWindow>}
+          fact="Checking Xcode…"
+          sub={`On ${machineName}`}
+        />
       </div>
     );
   }
+
+  // simctl refuses without Xcode, so on a Mac with only the command line tools the read fails with an install hint.
+  const missing = error != null && !data && /install xcode|xcode-select|simctl|xcrun/i.test(error);
+  if (error && !data && !missing) {
+    return (
+      <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+        <SettingsLead
+          tone="slate"
+          window={<SkyWindow at="26% 42%"><AppleDevState state="warn" kind="xcode" /></SkyWindow>}
+          fact="Couldn't read Xcode"
+          sub={`On ${machineName} · ${error}`}
+          action={(
+            <button type="button" className="ade-modern-btn" onClick={storage.refreshApple}>
+              Try again
+            </button>
+          )}
+        />
+      </div>
+    );
+  }
+
+  const xcode = data?.xcode ?? null;
+  if (missing || !xcode?.version) {
+    return (
+      <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+        <SettingsLead
+          tone="slate"
+          window={<SkyWindow at="26% 42%"><AppleDevState state="missing" kind="xcode" /></SkyWindow>}
+          fact="Xcode isn't installed"
+          sub="Simulators and iOS builds need it. It comes from the Mac App Store."
+          action={(
+            <>
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-tone="primary"
+                onClick={() => openExternalUrl(XCODE_APP_STORE_URL)}
+              >
+                Get Xcode
+              </button>
+              {refreshButton}
+            </>
+          )}
+        />
+      </div>
+    );
+  }
+
   const runFirstLaunch = async () => {
     setSettingUp(true);
     try {
@@ -169,39 +239,58 @@ function XcodeCard({ storage, pin }: { storage: DevToolsStorage; pin: OpenProjec
       setSettingUp(false);
     }
   };
+
   const latest = xcode.updateAvailable ? xcode.latest : null;
   const status = xcode.firstLaunchPending
     ? { tone: "warn", text: "Setup not finished" }
     : latest
       ? { tone: "info", text: `${latest.version} is out` }
       : { tone: "ok", text: "Up to date" };
+  const artState = xcode.firstLaunchPending || latest ? "warn" : "ready";
+
   return (
-    <div className="ade-dev-card ade-dev-xcode">
-      <span className="ade-dev-xcode-glyph" aria-hidden><Hammer size={22} weight="duotone" /></span>
-      <div className="ade-dev-xcode-text">
-        <div className="ade-dev-xcode-title">
-          Xcode {xcode.version}
-          {xcode.build ? <span className="ade-dev-xcode-build">{xcode.build}</span> : null}
-          <span className="ade-dev-chip" data-tone={status.tone}>
-            {status.tone === "ok" ? <CheckCircle size={11} weight="fill" aria-hidden /> : null}
-            {status.text}
+    <div id="apple-xcode" data-settings-anchor="apple-xcode" className="ade-dev-lead-wrap">
+      <SettingsLead
+        tone="slate"
+        window={<SkyWindow at="26% 42%"><AppleDevState state={artState} kind="xcode" /></SkyWindow>}
+        fact={(
+          <span className="ade-dev-lead-title">
+            <span>Xcode {xcode.version}</span>
+            {xcode.build ? <span className="ade-dev-xcode-build">{xcode.build}</span> : null}
+            <span className="ade-dev-chip" data-tone={status.tone}>
+              {status.tone === "ok" ? <CheckCircle size={11} weight="fill" aria-hidden /> : null}
+              {status.text}
+            </span>
           </span>
-        </div>
-        <dl className="ade-dev-xcode-paths">
-          {xcode.appPath ? (<><dt>App</dt><dd title={xcode.appPath}>{xcode.appPath}</dd></>) : null}
-          {xcode.developerDir ? (<><dt>Tools</dt><dd title={xcode.developerDir}>{xcode.developerDir}</dd></>) : null}
-        </dl>
-      </div>
-      {xcode.firstLaunchPending ? (
-        <button type="button" className="ade-modern-btn" data-size="sm" disabled={settingUp} onClick={() => void runFirstLaunch()}>
-          {settingUp ? <CircleNotch size={12} className="animate-spin" /> : null}
-          Finish setup
-        </button>
-      ) : latest ? (
-        <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => openExternalUrl(latest.url || XCODE_APP_STORE_URL)}>
-          Get {latest.version}
-        </button>
-      ) : null}
+        )}
+        sub={total != null ? `On ${machineName} · ${formatMac(total)} used` : `On ${machineName}`}
+        action={(
+          <>
+            {xcode.firstLaunchPending ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-tone="primary"
+                disabled={settingUp}
+                onClick={() => void runFirstLaunch()}
+              >
+                {settingUp ? <CircleNotch size={12} className="animate-spin" /> : null}
+                Finish setup
+              </button>
+            ) : latest ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-tone="primary"
+                onClick={() => openExternalUrl(latest.url || XCODE_APP_STORE_URL)}
+              >
+                Get {latest.version}
+              </button>
+            ) : null}
+            {refreshButton}
+          </>
+        )}
+      />
     </div>
   );
 }
@@ -297,22 +386,24 @@ function DefaultSimulatorPicker({ storage, machineName, pin }: { storage: DevToo
   };
 
   return (
-    <ModernRows>
-      <ModernRow
-        anchor="apple-default-simulator"
-        title="Default simulator"
-        hint="New simulators in this project start as this model. Automatic picks the last one used."
-        control={(
-          <SettingsSelect
-            ariaLabel="Default simulator"
-            value={saved?.value ?? AUTOMATIC_MODEL}
-            options={options}
-            disabled={busy || read.state === "loading"}
-            onChange={(value) => void choose(value)}
-          />
-        )}
-      />
-    </ModernRows>
+    <ModernSection group={GROUP} title="New simulators">
+      <ModernRows>
+        <ModernRow
+          anchor="apple-default-simulator"
+          title="Default simulator"
+          hint="New simulators in this project start as this model. Automatic picks the last one used."
+          control={(
+            <SettingsSelect
+              ariaLabel="Default simulator"
+              value={saved?.value ?? AUTOMATIC_MODEL}
+              options={options}
+              disabled={busy || read.state === "loading"}
+              onChange={(value) => void choose(value)}
+            />
+          )}
+        />
+      </ModernRows>
+    </ModernSection>
   );
 }
 
@@ -412,7 +503,7 @@ function SimulatorsBlock({ storage, pin }: { storage: DevToolsStorage; pin: Open
     >
       {error && !data ? <PartError id="apple-settings-sims" title="Couldn't read the simulators" error={error} onRetry={storage.refreshApple} /> : null}
       {loading && !data ? <ListSkeleton /> : null}
-      {data && rows.length === 0 ? <div className="ade-dev-empty">No simulators on this Mac. Start one from a lane's Apple pane.</div> : null}
+      {data && rows.length === 0 ? <DevToolsEmpty>No simulators on this Mac. Start one from a lane's Apple pane.</DevToolsEmpty> : null}
       {rows.length > 0 ? (
         <>
           <ul className="ade-dev-list" aria-label="Simulators">
@@ -435,14 +526,22 @@ function SimulatorsBlock({ storage, pin }: { storage: DevToolsStorage; pin: Open
   );
 }
 
-/* ── Runtimes ────────────────────────────────────────────────────────── */
+/* ── Simulator runtimes (More) ───────────────────────────────────────── */
 
 function runtimeSub(entry: AppleRuntimeEntry): string {
   const simulators = entry.simulators.length ? pluralCount(entry.simulators.length, "simulator") : "No simulators";
   return [simulators, usedWhen(entry.lastUsedAt)].filter(Boolean).join(" · ");
 }
 
-function RuntimesBlock({ storage, pin }: { storage: DevToolsStorage; pin: OpenProjectBinding | null }) {
+function RuntimesMoreRow({
+  storage,
+  pin,
+  runtimeSize,
+}: {
+  storage: DevToolsStorage;
+  pin: OpenProjectBinding | null;
+  runtimeSize: DevToolsPartSize;
+}) {
   const { data, loading, error } = storage.runtimes;
   const [busy, setBusy] = React.useState(false);
   const runtimes = data?.runtimes ?? [];
@@ -493,75 +592,110 @@ function RuntimesBlock({ storage, pin }: { storage: DevToolsStorage; pin: OpenPr
     }
   };
 
+  const sizeSummary = runtimeSize.state === "ready" && runtimeSize.bytes != null
+    ? formatMac(runtimeSize.bytes)
+    : runtimeSize.state === "measuring"
+      ? "Measuring…"
+      : null;
+  const closedValue = loading && !data
+    ? "Checking…"
+    : error && !data
+      ? "Couldn't read"
+      : runtimes.length === 0
+        ? "None"
+        : [
+            String(runtimes.length),
+            sizeSummary,
+            replaceable.length > 0 ? `${replaceable.length} replaced` : null,
+          ].filter(Boolean).join(" · ");
+
   return (
-    <DevToolsListSection
-      group={GROUP}
+    <SettingsMoreRow
+      title="Simulator runtimes"
+      value={closedValue}
       anchor="apple-runtimes"
-      title="Runtimes"
-      count={data ? runtimes.length : null}
-      hint="The iOS versions simulators run. Removing one moves its simulators to a newer version, or erases them if you choose."
-      actions={replaceable.length > 0 ? (
-        <button
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          disabled={busy}
-          onClick={() => void run((simulators) => removeEach(replaceable, simulators), replaceable, `Remove ${pluralCount(replaceable.length, "replaced runtime")}?`)}
-        >
-          {busy ? <CircleNotch size={12} className="animate-spin" /> : null}
-          Remove replaced{replaceableBytes ? ` · ${formatMac(replaceableBytes)}` : ""}
-        </button>
-      ) : undefined}
+      entryIds={["apple.runtimes"]}
     >
-      {error && !data ? <PartError id="apple-settings-runtimes" title="Couldn't read the runtimes" error={error} onRetry={storage.refreshApple} /> : null}
-      {loading && !data ? <ListSkeleton rows={2} /> : null}
-      {data && runtimes.length === 0 ? <div className="ade-dev-empty">No simulator runtimes yet. A lane's Apple pane installs the one Xcode needs.</div> : null}
-      {runtimes.length > 0 ? (
-        <ul className="ade-dev-list" aria-label="Runtimes">
-          {runtimes.map((entry) => {
-            const id = entry.deletable ? entry.id : null;
-            return (
-              <DevToolRow
-                key={entry.runtimeIdentifier}
-                glyph={<Stack size={16} />}
-                title={entry.name}
-                chips={entry.newest ? <span className="ade-dev-chip">Newest</span> : entry.superseded ? <span className="ade-dev-chip" data-tone="muted">Replaced</span> : null}
-                sub={runtimeSub(entry)}
-                size={<SizeCell value={entry.sizeBytes} format={formatMac} />}
-                action={(
-                  <RowAction
-                    label="Remove"
-                    ariaLabel={`Remove ${entry.name}`}
-                    disabled={busy}
-                    blockedWhy={id ? null : "macOS manages this runtime"}
-                    onClick={() => {
-                      if (id) void run((simulators) => window.ade.iosSimulator.runtimeDelete({ id, simulators, confirmedByUser: true }, pin), [entry], `Remove ${entry.name}?`);
-                    }}
-                  />
-                )}
-              />
-            );
-          })}
-        </ul>
-      ) : null}
-      {leftovers.length > 0 ? (
-        <div className="ade-dev-note">
-          {pluralCount(leftovers.length, "old runtime download is", "old runtime downloads are")} still on the disk
-          {leftoverBytes ? ` (${formatMac(leftoverBytes)})` : ""}. macOS protects {them}: restart the Mac, then remove {them} in Xcode › Settings › Components.
+      <div className="ade-dev-more-stack">
+        <div className="ade-dev-more-head">
+          <p className="ade-dev-more-hint">
+            The iOS versions simulators run. Removing one moves its simulators to a newer version, or erases them if you choose.
+          </p>
+          {replaceable.length > 0 ? (
+            <div className="ade-dev-more-actions">
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                disabled={busy}
+                onClick={() => void run((simulators) => removeEach(replaceable, simulators), replaceable, `Remove ${pluralCount(replaceable.length, "replaced runtime")}?`)}
+              >
+                {busy ? <CircleNotch size={12} className="animate-spin" /> : null}
+                Remove replaced{replaceableBytes ? ` · ${formatMac(replaceableBytes)}` : ""}
+              </button>
+            </div>
+          ) : null}
         </div>
-      ) : null}
-    </DevToolsListSection>
+        {error && !data ? <PartError id="apple-settings-runtimes" title="Couldn't read the runtimes" error={error} onRetry={storage.refreshApple} /> : null}
+        {loading && !data ? <ListSkeleton rows={2} /> : null}
+        {data && runtimes.length === 0 ? <DevToolsEmpty>No simulator runtimes yet. A lane's Apple pane installs the one Xcode needs.</DevToolsEmpty> : null}
+        {runtimes.length > 0 ? (
+          <ul className="ade-dev-list" aria-label="Runtimes">
+            {runtimes.map((entry) => {
+              const id = entry.deletable ? entry.id : null;
+              return (
+                <DevToolRow
+                  key={entry.runtimeIdentifier}
+                  glyph={<Stack size={16} />}
+                  title={entry.name}
+                  chips={entry.newest ? <span className="ade-dev-chip">Newest</span> : entry.superseded ? <span className="ade-dev-chip" data-tone="muted">Replaced</span> : null}
+                  sub={runtimeSub(entry)}
+                  size={<SizeCell value={entry.sizeBytes} format={formatMac} />}
+                  action={(
+                    <RowAction
+                      label="Remove"
+                      ariaLabel={`Remove ${entry.name}`}
+                      disabled={busy}
+                      blockedWhy={id ? null : "macOS manages this runtime"}
+                      onClick={() => {
+                        if (id) void run((simulators) => window.ade.iosSimulator.runtimeDelete({ id, simulators, confirmedByUser: true }, pin), [entry], `Remove ${entry.name}?`);
+                      }}
+                    />
+                  )}
+                />
+              );
+            })}
+          </ul>
+        ) : null}
+        {leftovers.length > 0 ? (
+          <div className="ade-modern-note">
+            <div className="ade-modern-note-body">
+              {pluralCount(leftovers.length, "old runtime download is", "old runtime downloads are")} still on the disk
+              {leftoverBytes ? ` (${formatMac(leftoverBytes)})` : ""}. macOS protects {them}: restart the Mac, then remove {them} in Xcode › Settings › Components.
+            </div>
+          </div>
+        ) : null}
+      </div>
+    </SettingsMoreRow>
   );
 }
 
-/* ── Xcode build data ────────────────────────────────────────────────── */
+/* ── Xcode build data (More) ─────────────────────────────────────────── */
 
 function buildDataSub(entry: XcodeDerivedDataEntry): string {
   if (entry.kind === "module-cache") return "Shared by every project";
   return [usedWhen(entry.lastUsedAt), homeRelative(entry.workspacePath)].filter(Boolean).join(" · ");
 }
 
-function BuildDataBlock({ storage, pin }: { storage: DevToolsStorage; pin: OpenProjectBinding | null }) {
+function BuildDataMoreRow({
+  storage,
+  pin,
+  buildSize,
+}: {
+  storage: DevToolsStorage;
+  pin: OpenProjectBinding | null;
+  buildSize: DevToolsPartSize;
+}) {
   const { data, loading, error } = storage.buildData;
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState<string | null>(null);
@@ -610,56 +744,105 @@ function BuildDataBlock({ storage, pin }: { storage: DevToolsStorage; pin: OpenP
     }
   };
 
+  const sizeSummary = buildSize.state === "ready" && buildSize.bytes != null
+    ? formatMac(buildSize.bytes)
+    : buildSize.state === "measuring"
+      ? "Measuring…"
+      : null;
+  const closedValue = blocked
+    ? "Xcode open or building"
+    : loading && !data
+      ? "Checking…"
+      : error && !data
+        ? "Couldn't read"
+        : !data?.exists || entries.length === 0
+          ? "None"
+          : [pluralCount(entries.length, "project"), sizeSummary].filter(Boolean).join(" · ");
+
   const shown = open ? entries : entries.slice(0, LIST_PREVIEW);
   return (
-    <DevToolsListSection
-      group={GROUP}
-      anchor="apple-build-data"
+    <SettingsMoreRow
       title="Xcode build data"
-      count={data?.supported ? entries.length : null}
-      hint="DerivedData: what Xcode keeps per project to build faster. Safe to delete; it is rebuilt."
-      actions={stale.length > 0 ? (
-        <button
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          disabled={busy != null || blocked}
-          title={blockedWhy ?? undefined}
-          onClick={() => void remove(stale, `Delete build data for ${pluralCount(stale.length, "project")}?`, "stale")}
-        >
-          {busy === "stale" ? <CircleNotch size={12} className="animate-spin" /> : null}
-          Delete unused{staleBytes ? ` · ${formatMac(staleBytes)}` : ""}
-        </button>
-      ) : undefined}
+      value={closedValue}
+      anchor="apple-build-data"
+      entryIds={["apple.build-data"]}
     >
-      {error && !data ? <PartError id="apple-settings-build-data-read" title="Couldn't read Xcode build data" error={error} onRetry={storage.refreshApple} /> : null}
-      {loading && !data ? <ListSkeleton /> : null}
-      {blocked ? (
-        <Banner
-          layout="inline"
-          model={{ id: "apple-build-data-busy", tone: "warning", title: "Xcode is open or building", detail: "Build data can't be deleted while a build may be writing to it. Quit Xcode, then check again.", actions: [{ label: "Check again", onClick: storage.refreshApple }] }}
-        />
-      ) : null}
-      {data && (!data.exists || entries.length === 0) ? <div className="ade-dev-empty">No build data. Xcode makes it the first time it builds a project.</div> : null}
-      {entries.length > 0 ? (
-        <>
-          <ul className="ade-dev-list" aria-label="Xcode build data">
-            {shown.map((entry) => (
-              <DevToolRow
-                key={entry.path}
-                glyph={<Hammer size={16} />}
-                title={entry.name}
-                chips={entry.workspaceMissing ? <span className="ade-dev-chip" data-tone="muted">Project gone</span> : null}
-                sub={buildDataSub(entry)}
-                subTitle={entry.workspacePath ?? entry.path}
-                size={<SizeCell value={entry.sizeBytes} measuring={loading} format={formatMac} />}
-                action={<RowAction label="Delete" ariaLabel={`Delete build data: ${entry.name}`} busy={busy === entry.path} disabled={busy != null} blockedWhy={blockedWhy} onClick={() => void remove([entry], `Delete ${entry.name}'s build data?`, entry.path)} />}
-              />
-            ))}
-          </ul>
-          <ShowAll total={entries.length} open={open} onToggle={() => setOpen((value) => !value)} />
-        </>
-      ) : null}
-    </DevToolsListSection>
+      <div className="ade-dev-more-stack">
+        <div className="ade-dev-more-head">
+          <p className="ade-dev-more-hint">
+            DerivedData: what Xcode keeps per project to build faster. Safe to delete; it is rebuilt.
+          </p>
+          {stale.length > 0 ? (
+            <div className="ade-dev-more-actions">
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-size="sm"
+                disabled={busy != null || blocked}
+                title={blockedWhy ?? undefined}
+                onClick={() => void remove(stale, `Delete build data for ${pluralCount(stale.length, "project")}?`, "stale")}
+              >
+                {busy === "stale" ? <CircleNotch size={12} className="animate-spin" /> : null}
+                Delete unused{staleBytes ? ` · ${formatMac(staleBytes)}` : ""}
+              </button>
+            </div>
+          ) : null}
+        </div>
+        {error && !data ? <PartError id="apple-settings-build-data-read" title="Couldn't read Xcode build data" error={error} onRetry={storage.refreshApple} /> : null}
+        {loading && !data ? <ListSkeleton /> : null}
+        {blocked ? (
+          <Banner
+            layout="inline"
+            model={{ id: "apple-build-data-busy", tone: "warning", title: "Xcode is open or building", detail: "Build data can't be deleted while a build may be writing to it. Quit Xcode, then check again.", actions: [{ label: "Check again", onClick: storage.refreshApple }] }}
+          />
+        ) : null}
+        {data && (!data.exists || entries.length === 0) ? <DevToolsEmpty>No build data. Xcode makes it the first time it builds a project.</DevToolsEmpty> : null}
+        {entries.length > 0 ? (
+          <>
+            <ul className="ade-dev-list" aria-label="Xcode build data">
+              {shown.map((entry) => (
+                <DevToolRow
+                  key={entry.path}
+                  glyph={<Hammer size={16} />}
+                  title={entry.name}
+                  chips={entry.workspaceMissing ? <span className="ade-dev-chip" data-tone="muted">Project gone</span> : null}
+                  sub={buildDataSub(entry)}
+                  subTitle={entry.workspacePath ?? entry.path}
+                  size={<SizeCell value={entry.sizeBytes} measuring={loading} format={formatMac} />}
+                  action={<RowAction label="Delete" ariaLabel={`Delete build data: ${entry.name}`} busy={busy === entry.path} disabled={busy != null} blockedWhy={blockedWhy} onClick={() => void remove([entry], `Delete ${entry.name}'s build data?`, entry.path)} />}
+                />
+              ))}
+            </ul>
+            <ShowAll total={entries.length} open={open} onToggle={() => setOpen((value) => !value)} />
+          </>
+        ) : null}
+      </div>
+    </SettingsMoreRow>
+  );
+}
+
+/* ── Xcode locations (More) ──────────────────────────────────────────── */
+
+function XcodeLocationsMoreRow({ xcode }: { xcode: NonNullable<AppleRuntimeInventory["xcode"]> }) {
+  return (
+    <SettingsMoreRow
+      title="Xcode locations"
+      value={xcode.appPath ?? xcode.developerDir ?? undefined}
+    >
+      <dl className="ade-modern-facts">
+        {xcode.appPath ? (
+          <>
+            <dt>App</dt>
+            <dd className="ade-modern-path">{xcode.appPath}</dd>
+          </>
+        ) : null}
+        {xcode.developerDir ? (
+          <>
+            <dt>Tools</dt>
+            <dd className="ade-modern-path">{xcode.developerDir}</dd>
+          </>
+        ) : null}
+      </dl>
+    </SettingsMoreRow>
   );
 }

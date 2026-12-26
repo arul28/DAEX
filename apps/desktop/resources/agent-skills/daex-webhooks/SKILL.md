@@ -16,6 +16,7 @@ when armed. Do not add a cron, a polling loop, a safety-net job or a saved rule.
 - Both PRs merge into main: `daex prs watch 3608,3610 --on merge --base main --prompt "Cut stable"`.
   MCP arguments are `{"event":"github.pr_merged","numbers":[3608,3610],"targetBranch":"main","prompt":"Cut stable"}`.
   Add `--any` for the first match. `--on close` means closed without merging.
+- GitHub Actions workflow run completes (release/deploy/non-PR CI): `daex chat wait-event github.workflow_run_completed --workflow ci.yml --branch main --sha <sha>` (or `--run-id <id>`). Requires at least one of `--run-id`, `--workflow`, `--branch`, or `--sha`.
 - Linear: `daex chat wait-event linear.issue_status_changed --issue ENG-8 --state Done --timeout 6h`.
 - Other services: `daex chat wait-event webhook --title "Build finished"`.
   Give the returned private, single-use URL only to the intended sender.

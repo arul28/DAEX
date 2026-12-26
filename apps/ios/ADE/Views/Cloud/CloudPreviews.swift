@@ -14,6 +14,9 @@ import SwiftUI
 /// - `duo-providers-cloud`: Settings › Providers with ADE Cloud as the place;
 /// - `duo-provider-signin`: the sign-in sheet at its approve step;
 /// - `duo-cloud-tier-request`: an agent's size request in its chat, with its buttons;
+/// - `duo-cloud-tier-request-untold`: two that leave out the size the computer has now, one of a computer the phone knows;
+/// - `duo-cloud-idle[-scout]`: a computer that is deleted soon because nobody
+///   uses it; `-scout`: a scout's own computer beside it.
 /// - `duo-cloud-held-<kind>[-why|-nolane|-machine|-old]`: a computer the idle
 ///   cleanup kept (ADE-223), see `idleHeldView`.
 /// - `duo-cloud-mac`: the page with the DAEX Cloud Mac offered and a Mac lane in
@@ -25,7 +28,7 @@ import SwiftUI
 ///   wait on GitHub (the server sends 0 of them): the connect card.
 enum CloudPreviews {
   static let names: Set<String> = [
-    "duo-cloud", "duo-cloud-sizes", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request",
+    "duo-cloud", "duo-cloud-sizes", "duo-cloud-new-computer", "duo-cloud-mac-new-computer", "duo-cloud-move-kept", "duo-cloud-move-kept-settings", "duo-cloud-upgraded", "duo-cloud-invite", "duo-cloud-limits", "duo-cloud-limits-sheet", "duo-cloud-computer-limit", "duo-cloud-machine", "duo-providers-cloud", "duo-provider-signin", "duo-cloud-tier-request", "duo-cloud-tier-request-untold",
     "duo-cloud-sponsored-consent", "duo-cloud-sponsored-small", "duo-cloud-sponsored-notice", "duo-cloud-sponsored-again", "duo-cloud-sponsored-ad", "duo-cloud-sponsored-pick", "duo-cloud-sponsored-settings", "duo-cloud-sponsored-settings-gpc", "duo-cloud-sponsored-settings-lapsed", "duo-cloud-sponsored-settings-abroad",
     "duo-cloud-sponsored-ad-below", "duo-cloud-sponsored-ad-above-prompt", "duo-cloud-sponsored-ad-inline",
     "duo-cloud-sponsored-ad-question", "duo-cloud-sponsored-ad-midturn",
@@ -53,6 +56,8 @@ enum CloudPreviews {
     if name.hasPrefix("duo-cloud-cards-") { return AnyView(WorkPromptCardsFixture(set: String(name.dropFirst("duo-cloud-cards-".count)))) }
     if name.hasPrefix("duo-cloud-v3-") { return pricingV3View(name) }
     if name.hasPrefix("duo-cloud-held-") { return idleHeldView(name) }
+    if name == "duo-cloud-idle" { return idleDeletingView() }
+    if name == "duo-cloud-idle-scout" { return idleDeletingView(withScout: true) }
     if name.hasPrefix("duo-cloud-promo-") { return promoView(name) }
     guard names.contains(name) else { return nil }
     let sync = SyncService.shared ?? SyncService()
@@ -70,6 +75,8 @@ enum CloudPreviews {
       return AnyView(ProviderSignInSheet(fixture: controller, machineName: "Mac Studio", expected: "arul@example.com"))
     case "duo-cloud-tier-request":
       return AnyView(CloudTierRequestChatFixture())
+    case "duo-cloud-tier-request-untold":
+      return AnyView(CloudTierRequestChatFixture(untold: true))
     default:
       break
     }
@@ -197,7 +204,8 @@ enum CloudPreviews {
         nextPlan: .init(planId: "pro", computerLimit: 10)
       )))
     case "duo-cloud-machine":
-      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") })
+      // Its "Delete lane" asks through the app's root, which a preview does not have.
+      return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "k2p8a1b2c3") }.cloudLaneActionsHost())
     case "duo-cloud-mac-machine":
       return AnyView(NavigationStack { CloudMachineScreen(store: store, instanceId: "mac0stopped") })
     case "duo-cloud-invite":
@@ -211,6 +219,13 @@ enum CloudPreviews {
         .navigationTitle(Brand.cloudName)
         .navigationBarTitleDisplayMode(.inline)
       })
+    case "duo-cloud-new-computer", "duo-cloud-mac-new-computer":
+      return AnyView(CloudNewComputerFixture(account: store.account))
+    case "duo-cloud-move-kept", "duo-cloud-move-kept-settings":
+      // A move that failed after the old computer went: its card opens the new one.
+      let move = #"{"moveId":"m1","sourceInstanceId":"gone","sourceName":"android-emulator-suite","targetInstanceId":"k2p8a1b2c3","to":"full","state":"failed","message":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","error":"The copy stopped partway. android-emulator-suite was deleted meanwhile, so DAEX kept the new computer with the files that arrived.","sourceDeleted":true}"#
+      guard let kept = try? JSONDecoder().decode(CloudServerMove.self, from: Data(move.utf8)) else { return nil }
+      return AnyView(CloudKeptMoveFixture(store: store, move: kept, settings: name.hasSuffix("-settings")))
     case "duo-cloud-sizes":
       return AnyView(NavigationStack {
         ScrollView {
@@ -358,8 +373,10 @@ enum CloudPreviews {
       })
     }
     let named = name.dropFirst("duo-cloud-v3-".count).split(separator: "-").map(String.init)
-    let withMac = named.dropFirst(2).contains("mac")
-    let parts = named.filter { $0 != "mac" }
+    // `borrowed`: the Mac that is on was borrowed by a chat instead of having its own lane.
+    let borrowed = named.contains("borrowed")
+    let withMac = borrowed || named.dropFirst(2).contains("mac")
+    let parts = named.filter { $0 != "mac" && $0 != "borrowed" }
     guard parts.count >= 2 else { return nil }
     let plan = parts[0], state = parts[1], surface = parts.count > 2 ? parts[2] : "page"
     let free = plan == "free"
@@ -377,6 +394,13 @@ enum CloudPreviews {
       json = withMacJSON(json)
         .replacingOccurrences(of: #""creditMilliPerMinute":500,"#, with: #""creditMilliPerMinute":500,"adCreditMilliPerMinute":\#(state == "zero" ? 500 : 400),"#)
     }
+    if borrowed {
+      json = json.replacingOccurrences(
+        of: #""lane":{"laneId":"l-mac0running","laneName":"ios-snapshot-tests","projectOrigin":"github.com/arul/ade"}"#,
+        with: #""runnerChatId":"preview-borrowing-chat","runnerProjectOrigin":"github.com/arul/ade","runnerChatInstanceIds":["preview-lane-computer"]"#
+      )
+      CloudBorrowedPreviews.seed(chatId: "preview-borrowing-chat", laneId: "l-borrowing")
+    }
     let included = ["free": 50_000, "plus": 100_000, "pro": 600_000, "max": 2_000_000][plan] ?? 600_000
     json = json
       .replacingOccurrences(of: #""plan":"paid","planId":"pro","rules":"paid""#, with: free ? #""plan":"free","planId":"free","rules":"free""# : #""plan":"paid","planId":"\#(plan)","rules":"paid""#)
@@ -392,11 +416,14 @@ enum CloudPreviews {
     let reason: String? = !available ? "no_ads_here" : state == "adtime" ? nil : !on ? "ads_off" : reasons[state]
     let ad = reason == nil
     let medium = CloudPricingState.Price(now: ad ? "ad" : "full", reason: reason, rateMilli: ad ? (pct == 0 ? 1000 : 800) : 1000, otherRateMilli: !available ? 1000 : (pct == 0 ? 1000 : (ad ? 1000 : 800)), instanceId: "zodqsue74s")
+    // The On Mac's row, an hour (its minute rate times 60), as the server sends it. No ad pays for a borrowed one.
+    let macPrice = borrowed
+      ? CloudPricingState.Price(now: "full", reason: "not_in_use", rateMilli: 30_000, otherRateMilli: 24_000, instanceId: "mac0running")
+      : CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")
     account.pricing = CloudPricingState(
       creditScale: 10,
       ads: .init(available: available, on: on, startsOn: state != "asked" && !adsOffAnswer, noticeSeen: noticeSeen, discountPct: pct, windowMinutes: 60),
-      // The On Mac's row, an hour (its minute rate times 60), as the server sends it.
-      computers: [medium] + (withMac ? [CloudPricingState.Price(now: medium.now, reason: medium.reason, rateMilli: medium.rateMilli * 30, otherRateMilli: medium.otherRateMilli * 30, instanceId: "mac0running")] : []),
+      computers: [medium] + (withMac ? [macPrice] : []),
       phone: nil
     )
     if !available { account.sponsored = nil }
@@ -444,6 +471,30 @@ enum CloudPreviews {
     default:
       return AnyView(NavigationStack { CloudDashboardScreen(store: store, onClose: nil, pushes: true) })
     }
+  }
+
+  /// The DAEX Cloud page with one Free computer the idle cleanup deletes tomorrow.
+  @MainActor private static func idleDeletingView(withScout: Bool = false) -> AnyView? {
+    let entry: [String: Any] = [
+      "instanceId": "a9x7c6v5b4", "name": "\(Brand.cloudName) computer", "laneName": "perf-pass-lanes-tab",
+      "deletesAt": nowMs + 23 * 3_600_000, "idleDays": 3, "timersDontCount": true,
+      "ignoredFiles": ["paths": [".env", ".env.local", "prisma/dev.db"], "more": 2, "rebuildable": 1, "incomplete": false] as [String: Any],
+    ]
+    let scout: [String: Any] = [
+      "instanceId": "n8o7v6a5s4", "name": "Nova · \(Brand.name) Scouts", "scout": ["name": "Nova"],
+      "deletesAt": nowMs + 5 * 3_600_000, "idleDays": 3, "timersDontCount": true,
+    ]
+    guard let entryData = try? JSONSerialization.data(withJSONObject: withScout ? [entry, scout] : [entry], options: [.sortedKeys]),
+          let entriesJSON = String(data: entryData, encoding: .utf8) else { return nil }
+    let json = listJSON().replacingOccurrences(of: #""dueForDeletion":[]"#, with: #""dueForDeletion":\#(entriesJSON)"#)
+    guard let list = try? JSONDecoder().decode(CloudPhoneList.self, from: Data(json.utf8)) else { return nil }
+    let store = CloudPaneStore(syncService: SyncService.shared ?? SyncService(), fixtureList: list, alwaysAllow: [], signIns: signInsFixture(), now: fixtureNow)
+    return AnyView(NavigationStack {
+      ScrollView { CloudNotices(store: store).padding(16) }
+        .background(ADEColor.pageBackground.ignoresSafeArea())
+        .navigationTitle(Brand.cloudName)
+        .navigationBarTitleDisplayMode(.inline)
+    })
   }
 
   // MARK: A computer the idle cleanup kept (ADE-223)
@@ -624,10 +675,14 @@ enum CloudPreviews {
           "pro":{"includedMilli":600000,"diskGb":120,"priceUsd":20,"extraHourCents":2,"computerLimit":10,"outsideAgents":true},
           "max":{"includedMilli":1500000,"diskGb":240,"priceUsd":50,"extraHourCents":2,"computerLimit":20,"outsideAgents":true}},
         "sizes":[
-          {"type":"default","cpu":2,"memoryGb":4,"multiplierMilli":0,"tier":"small","label":"Small","diskMaxGb":12},
-          {"type":"default","cpu":4,"memoryGb":8,"multiplierMilli":1000,"tier":"medium","label":"Medium","diskMaxGb":20},
-          {"type":"vm","cpu":4,"memoryGb":8,"multiplierMilli":2500,"tier":"large","label":"Large","diskMaxGb":50},
-          {"type":"vm","cpu":4,"memoryGb":16,"multiplierMilli":4000,"tier":"xlarge","label":"X-Large","diskMaxGb":100}],
+          {"id":"c-2x4","type":"default","cpu":2,"memoryGb":4,"multiplierMilli":0,"tier":"small","label":"Small","diskMaxGb":12,"offered":true},
+          {"id":"c-4x8","type":"default","cpu":4,"memoryGb":8,"multiplierMilli":1000,"tier":"medium","label":"Medium","diskMaxGb":20,"offered":true},
+          {"id":"c-4x16","type":"default","cpu":4,"memoryGb":16,"multiplierMilli":1650,"tier":null,"label":"Standard 4 CPU, 16 GB","diskMaxGb":40,"offered":true},
+          {"id":"c-4x32","type":"default","cpu":4,"memoryGb":32,"multiplierMilli":2900,"tier":null,"label":"Standard 4 CPU, 32 GB","diskMaxGb":60,"offered":true},
+          {"id":"vm-2x8","type":"vm","cpu":2,"memoryGb":8,"multiplierMilli":2000,"tier":null,"label":"Full 2 CPU, 8 GB","diskMaxGb":40,"offered":true},
+          {"id":"vm-4x8","type":"vm","cpu":4,"memoryGb":8,"multiplierMilli":2500,"tier":"large","label":"Large","diskMaxGb":48,"offered":true},
+          {"id":"vm-4x16","type":"vm","cpu":4,"memoryGb":16,"multiplierMilli":4000,"tier":"xlarge","label":"X-Large","diskMaxGb":60,"offered":true},
+          {"id":"vm-8x32","type":"vm","cpu":8,"memoryGb":32,"multiplierMilli":8000,"tier":null,"label":"Full 8 CPU, 32 GB","diskMaxGb":80,"offered":true}],
         "diskStepGb":10,"paidPriceUsd":5,"extraHourCents":2}}}
     """
   }
@@ -1112,7 +1167,31 @@ private struct ProvidersCloudFixture: View {
 /// An agent's size request in its chat (sample data, as `cloud.tier_request`
 /// writes it): an X-Large computer the agent asks to move down to Medium.
 private struct CloudTierRequestChatFixture: View {
+  /// Requests of computers whose size now has no tier, so their cards don't name it.
+  var untold = false
   private let sessionId = "fixture-chat"
+
+  private func untoldCard(_ computer: String) -> WorkAdeCardModel {
+    workAdeCardModel(from: [
+      "cardId": "cloud-tier-request:\(computer)",
+      "variant": "cloud_tier_request",
+      "state": "live",
+      "title": "Change \(computer) to Medium?",
+      "rows": [
+        ["key": "tier_request_computer", "icon": "info", "text": computer, "detail": computer],
+        ["key": "tier_request_size", "icon": "info", "text": "8 credits an hour on Medium", "detail": "medium"],
+        ["key": "tier_request_to_label", "icon": "info", "text": "Medium"],
+        ["key": "tier_request_reason", "icon": "info", "text": "The build is done; the tests run fine on a Medium."],
+      ],
+      "fallbackText": "The agent asks to change \(computer) to Medium.",
+    ], sessionId: sessionId, timestamp: "2026-11-26T10:00:00Z", sequence: 2, turnId: "turn-2")
+  }
+
+  private func seedKnownComputer() {
+    let known = #"{"id":"known-computer","name":"known-computer","status":"running","pastDue":false,"type":"vm","resources":{"cpu":8,"memory":32,"disk":30}}"#
+    guard untold, let box = try? JSONDecoder().decode(CloudServerInstance.self, from: Data(known.utf8)) else { return }
+    SyncMenuSafePublisher.shared.service.cloudServerInstances = [box]
+  }
 
   private var card: WorkAdeCardModel {
     workAdeCardModel(from: [
@@ -1144,12 +1223,12 @@ private struct CloudTierRequestChatFixture: View {
       "variant": "cloud_tier_request",
       "state": "resolved",
       "title": "Change fix-login-redirect to X-Large?",
-      "subtitle": "You said do it now. The change failed: ADE Cloud has no full computer free right now.",
+      "subtitle": "You said do it now. The change failed: DAEX Cloud has no full computer free right now.",
       "rows": [
         ["key": "tier_request_computer", "icon": "info", "text": "fix-login-redirect", "detail": "zodqsue74s"],
-        ["key": "tier_request_size", "icon": "info", "text": "4 credits an hour on X-Large (1 now)", "detail": "xlarge"],
+        ["key": "tier_request_size", "icon": "info", "text": "4 credits an hour on X-Large (2.5 now)", "detail": "xlarge"],
         ["key": "tier_request_to_label", "icon": "info", "text": "X-Large"],
-        ["key": "tier_request_from", "icon": "info", "text": "Now Medium", "detail": "medium"],
+        ["key": "tier_request_from", "icon": "info", "text": "Now Large", "detail": "large"],
         ["key": "tier_request_answer", "icon": "info", "text": "Do it now", "detail": "now"],
         ["key": "tier_request_outcome", "icon": "info", "text": "Failed", "detail": "failed"],
       ],
@@ -1161,6 +1240,10 @@ private struct CloudTierRequestChatFixture: View {
     NavigationStack {
       ScrollView {
         VStack(alignment: .leading, spacing: 14) {
+          if untold {
+            WorkCloudTierRequestCard(card: untoldCard("known-computer"), sessionId: sessionId)
+            WorkCloudTierRequestCard(card: untoldCard("unread-computer"), sessionId: sessionId)
+          }
           WorkCloudTierRequestCard(card: failedCard, sessionId: sessionId)
           Text("The tests pass. I don't need the big computer any more, so I asked to go back to Medium.")
             .font(.system(size: 15))
@@ -1174,6 +1257,7 @@ private struct CloudTierRequestChatFixture: View {
       .navigationTitle("fix-login-redirect")
       .navigationBarTitleDisplayMode(.inline)
     }
+    .onAppear(perform: seedKnownComputer)
   }
 }
 
@@ -1311,6 +1395,63 @@ private struct CloudLaneApprovalChatFixture: View {
         CloudAlwaysAllowedSheet(store: store)
       }
     }
+  }
+}
+/// The new-chat page with every size, on the fixture account.
+private struct CloudNewComputerFixture: View {
+  let account: CloudPhoneAccount?
+  @State private var mac = false
+  @State private var sizeId = cloudDefaultStartSizeId
+  @State private var sizePicked = false
+
+  var body: some View {
+    NavigationStack {
+      CloudComputerPage(choice: CloudComputerChoice(
+        offer: account?.macOffer,
+        tiers: cloudPhoneTiers(account?.catalog),
+        mac: $mac,
+        sizeId: $sizeId,
+        sizePicked: $sizePicked,
+        words: CloudBalanceWords(account),
+        leftMilli: account?.displayHoursLeftMilli,
+        refusal: nil,
+        ad: CloudAdPriceWords(account)
+      ))
+    }
+  }
+}
+
+/// The card of a failed move that kept its new computer, opening that computer.
+private struct CloudKeptMoveFixture: View {
+  let store: CloudPaneStore
+  let move: CloudServerMove
+  /// As in Settings: the page is itself pushed on a path of Settings' own pages.
+  let settings: Bool
+  @State private var path: [String]
+
+  init(store: CloudPaneStore, move: CloudServerMove, settings: Bool) {
+    self.store = store
+    self.move = move
+    self.settings = settings
+    _path = State(initialValue: settings ? ["cloud"] : [])
+  }
+
+  var body: some View {
+    NavigationStack(path: $path) {
+      page
+        .navigationDestination(for: String.self) { value in
+          if settings { page } else { CloudMachineScreen(store: store, instanceId: value) }
+        }
+    }
+  }
+
+  private var page: some View {
+    ScrollView {
+      CloudMoveCard(store: store, move: move, onOpenKept: settings ? nil : { path = [$0] }, linksKept: settings).padding(16)
+    }
+    .background(ADEColor.pageBackground.ignoresSafeArea())
+    .navigationTitle(Brand.cloudName)
+    .navigationBarTitleDisplayMode(.inline)
   }
 }
 #endif

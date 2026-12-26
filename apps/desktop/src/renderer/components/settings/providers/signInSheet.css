@@ -6,8 +6,20 @@
  * and on the chat card's dark plane.
  */
 
-.ade-sis {
+/* The fill is also on the sheet's dialog, so its footer's filled button is the same as the ones in the body. */
+.ade-sis,
+[role="dialog"]:has(> * > .ade-sis[data-sheet="true"]) {
   --sis-accent: var(--provider-accent, var(--color-accent));
+  /* A filled control, and the ink that reads on it: black on a light maker (Grok's grey), white on the rest. */
+  --sis-fill: color-mix(in srgb, var(--sis-accent) 78%, black 22%);
+  --sis-on-fill: oklch(from var(--sis-fill) clamp(0, (0.66 - l) * 1000, 1) 0 0);
+}
+[role="dialog"]:has(> * > .ade-sis[data-sheet="true"]) .ade-notice-btn[data-variant="solid"] {
+  color: var(--sis-on-fill) !important;
+  background: var(--sis-fill) !important;
+}
+
+.ade-sis {
   --sis-rule: color-mix(in srgb, var(--color-fg) 9%, transparent);
   --sis-soft: color-mix(in srgb, var(--color-fg) 4%, transparent);
   --sis-text-2: color-mix(in srgb, var(--color-fg) 72%, transparent);
@@ -36,6 +48,8 @@
   overflow-y: auto;
   overflow-x: hidden;
   padding-bottom: 14px;
+  /* A list that goes on fades at the edge it scrolls under; the last 14px are padding. */
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
 }
 
 /* The chat card sits in the composer, which centers its text. */
@@ -138,6 +152,7 @@
 .ade-sis-close {
   position: relative;
   z-index: 1;
+  flex: none;
   align-self: flex-start;
   display: inline-grid;
   place-items: center;
@@ -153,6 +168,8 @@
 .ade-sis-banner[data-light="true"] .ade-sis-close { background: rgba(255, 255, 255, 0.6); }
 .ade-sis-close:hover { opacity: 1; background: rgba(0, 0, 0, 0.38); }
 .ade-sis-banner[data-light="true"] .ade-sis-close:hover { background: rgba(255, 255, 255, 0.9); }
+/* On the brand's own art the brand's ring would not show. */
+.ade-sis-close:focus-visible { opacity: 1; outline: 2px solid currentColor; outline-offset: 2px; }
 
 /* ── The body ── */
 .ade-sis-body {
@@ -208,8 +225,8 @@
   box-shadow: inset 0 0 0 1px var(--sis-rule);
 }
 .ade-sis-step[data-state="active"] .ade-sis-step-mark {
-  color: #fff;
-  background: color-mix(in srgb, var(--sis-accent) 82%, black 18%);
+  color: var(--sis-on-fill);
+  background: var(--sis-fill);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--sis-accent) 18%, transparent);
 }
 .ade-sis-step[data-state="done"] .ade-sis-step-mark {
@@ -281,14 +298,15 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.ade-sis-button:hover:not(:disabled) { background: var(--sis-soft); }
+/* Not the filled one: it would lose its color under the pointer. */
+.ade-sis-button:not([data-primary="true"]):hover:not(:disabled) { background: var(--sis-soft); }
 .ade-sis-button:disabled { opacity: 0.5; cursor: default; }
 .ade-sis-button:focus-visible { outline: 2px solid var(--sis-accent); outline-offset: 2px; }
 .ade-sis-button[data-primary="true"] {
-  color: #fff;
+  color: var(--sis-on-fill);
   background:
     linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0) 55%),
-    color-mix(in srgb, var(--sis-accent) 78%, black 22%);
+    var(--sis-fill);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
 }
 .ade-sis-button[data-primary="true"]:hover:not(:disabled) { filter: brightness(1.08); }

@@ -4,6 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDirectoryLink, symlinksSupported } from "../../../test/symlinks";
+import { nonAsarFs } from "../shared/nonAsarFs";
+import * as removeTreeOffProcessMod from "../shared/removeTreeOffProcess";
+import { removeTreeOffProcess } from "../shared/removeTreeOffProcess";
+import { removeWorktreeDirectoryWithRecovery } from "./laneFolderRemoval";
 import {
   classifyPureLockfileNodeInstallCommand,
   cloneEntryPreservingSymlinks,
@@ -19,6 +23,7 @@ import {
   npmInstallTime,
   npmSettingsChangeInstall,
   readSpareSlotMeta,
+  removeGitAdminDirSafe,
   removeStaleLockFile,
   STALE_CLAIM_LOCK_MS,
 } from "./hotSpareFs";
@@ -599,6 +604,242 @@ describe("a lock that another worker takes over", () => {
     expect(refused).toBe(1);
     // Only the lock is left, not the marker beside it.
     expect(fs.readdirSync(path.dirname(lockPath))).toEqual(["warm.lock"]);
+  });
+
+  it("stops removing locks, markers, and trees when stillInPlace flips false or target realpath changes", async () => {
+    // 1. removeStaleLockFile returns false (and preserves marker/lock) if stillInPlace flips false mid-retry,
+    //    even if the lock path looks missing in a redirected directory.
+    const dir = tempDir();
+    const lockPath = path.join(dir, "warm.lock");
+    fs.utimesSync(write(dir, "warm.lock", { pid: 99_999_999, token: "stale" }), OLD, OLD);
+    let inPlace = true;
+    const rmSync = fs.rmSync;
+    let firstBusy = true;
+    vi.spyOn(fs, "rmSync").mockImplementation((target, options) => {
+      if (target === lockPath && firstBusy) {
+        firstBusy = false;
+        inPlace = false;
+        rmSync(lockPath, { force: true });
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      rmSync(target, options);
+    });
+    expect(removeStaleLockFile(lockPath, () => inPlace)).toBe(false);
+    // Marker wasn't deleted through the redirected folder once inPlace flipped false.
+    expect(fs.readdirSync(dir).some((name) => name.startsWith("warm.lock."))).toBe(true);
+    vi.restoreAllMocks();
+
+    // 2. holdLockFile release() does not read/create markers in a redirected directory once stillInPlace is false.
+    const dir2 = tempDir();
+    const lock2Path = path.join(dir2, "slot.claim.lock");
+    let lock2InPlace = true;
+    const lock2 = holdLockFile(lock2Path, { laneId: "evict" }, process.platform, undefined, () => lock2InPlace);
+    expect(lock2).not.toBeNull();
+    lock2InPlace = false;
+    const readSpy = vi.spyOn(fs, "readFileSync");
+    lock2!.release();
+    expect(readSpy).not.toHaveBeenCalled();
+    expect(fs.existsSync(lock2Path)).toBe(true);
+    vi.restoreAllMocks();
+
+    // 3. removeTreeOffProcess refuses with ECHANGED when a parent folder was swapped for a link to elsewhere.
+    const root = tempDir();
+    const elsewhere = tempDir();
+    const quarantine = path.join(root, "quarantine");
+    const entry = path.join(quarantine, "trash-1");
+    fs.mkdirSync(entry, { recursive: true });
+    fs.writeFileSync(path.join(entry, "a.txt"), "pool");
+    const expectedRealPath = fs.realpathSync.native(entry);
+    const outsideEntry = path.join(elsewhere, "quarantine", "trash-1");
+    fs.mkdirSync(outsideEntry, { recursive: true });
+    fs.writeFileSync(path.join(outsideEntry, "keep.txt"), "keep");
+    fs.renameSync(quarantine, path.join(root, "old-quarantine"));
+    createTestDirectoryLink(path.join(elsewhere, "quarantine"), quarantine);
+    await expect(removeTreeOffProcess(entry, { expectedRealPath })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(fs.readFileSync(path.join(outsideEntry, "keep.txt"), "utf8")).toBe("keep");
+
+    // 4. makeTreeWritableForRemoval aborts with ECHANGED (without calling chmod on outsideEntry or
+    //    sync realpathSync on the event loop) if quarantine is swapped to a link during lstat.
+    const root4 = tempDir();
+    const elsewhere4 = tempDir();
+    const q4 = path.join(root4, "quarantine");
+    const entry4 = path.join(q4, "trash-chmod");
+    fs.mkdirSync(path.join(entry4, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(entry4, "nested", "a.txt"), "pool");
+    const expected4 = fs.realpathSync.native(entry4);
+    const outside4 = path.join(elsewhere4, "quarantine", "trash-chmod");
+    fs.mkdirSync(path.join(outside4, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(outside4, "nested", "keep.txt"), "keep");
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+      Object.assign(new Error("permission denied"), { code: "EPERM" }),
+    );
+    const realLstat = nonAsarFs.promises.lstat;
+    let swapped = false;
+    vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+      const res = await realLstat(...args);
+      if (!swapped && String(args[0]) === entry4) {
+        swapped = true;
+        fs.renameSync(q4, path.join(root4, "old-quarantine"));
+        createTestDirectoryLink(path.join(elsewhere4, "quarantine"), q4);
+      }
+      return res;
+    });
+    const chmodSpy = vi.spyOn(nonAsarFs.promises, "chmod");
+    const realpathSyncSpy = vi.spyOn(nonAsarFs.realpathSync, "native");
+    await expect(removeWorktreeDirectoryWithRecovery(entry4, { expectedRealPath: expected4 })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(swapped).toBe(true);
+    expect(chmodSpy).not.toHaveBeenCalled();
+    expect(realpathSyncSpy).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(outside4, "nested", "keep.txt"), "utf8")).toBe("keep");
+    vi.restoreAllMocks();
+
+    // 5. Nested subfolder swap during lstat also aborts with ECHANGED before chmod touches outside target.
+    const root5 = tempDir();
+    const elsewhere5 = tempDir();
+    const entry5 = path.join(root5, "trash-nested");
+    const nested5 = path.join(entry5, "nested");
+    fs.mkdirSync(nested5, { recursive: true });
+    fs.writeFileSync(path.join(nested5, "a.txt"), "pool");
+    const expected5 = fs.realpathSync.native(entry5);
+    const outsideNested5 = path.join(elsewhere5, "outside-nested");
+    fs.mkdirSync(outsideNested5, { recursive: true });
+    fs.writeFileSync(path.join(outsideNested5, "keep.txt"), "keep");
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+      Object.assign(new Error("permission denied"), { code: "EPERM" }),
+    );
+    let swappedNested = false;
+    vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+      const res = await realLstat(...args);
+      if (!swappedNested && String(args[0]) === nested5) {
+        swappedNested = true;
+        fs.renameSync(nested5, path.join(root5, "old-nested"));
+        createTestDirectoryLink(outsideNested5, nested5);
+      }
+      return res;
+    });
+    const chmodSpy5 = vi.spyOn(nonAsarFs.promises, "chmod");
+    await expect(removeWorktreeDirectoryWithRecovery(entry5, { expectedRealPath: expected5 })).rejects.toMatchObject({ code: "ECHANGED" });
+    expect(swappedNested).toBe(true);
+    expect(chmodSpy5.mock.calls.some(([p]) => String(p) === nested5 || String(p).startsWith(`${nested5}${path.sep}`))).toBe(false);
+    expect(fs.readFileSync(path.join(outsideNested5, "keep.txt"), "utf8")).toBe("keep");
+    vi.restoreAllMocks();
+
+    // 6. A single transient EPERM on realpath.native does NOT abort removal retries.
+    const root6 = tempDir();
+    const entry6 = path.join(root6, "trash-transient");
+    fs.mkdirSync(entry6, { recursive: true });
+    fs.writeFileSync(path.join(entry6, "a.txt"), "pool");
+    const expected6 = fs.realpathSync.native(entry6);
+    const realRemoveOff = removeTreeOffProcessMod.removeTreeOffProcess;
+    vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess")
+      .mockRejectedValueOnce(Object.assign(new Error("permission denied"), { code: "EPERM" }))
+      .mockImplementationOnce((...args: Parameters<typeof realRemoveOff>) => realRemoveOff(...args));
+    const realRealpathNative = nonAsarFs.realpath.native;
+    let failedRealpathOnce = false;
+    vi.spyOn(nonAsarFs.realpath, "native").mockImplementation(((p: fs.PathLike, ...rest: unknown[]) => {
+      const cb = rest[rest.length - 1] as (err: NodeJS.ErrnoException | null, resolved?: string) => void;
+      if (!failedRealpathOnce && String(p) === entry6) {
+        failedRealpathOnce = true;
+        cb(Object.assign(new Error("transient eperm"), { code: "EPERM" }));
+        return;
+      }
+      return (realRealpathNative as (...a: unknown[]) => void)(p, ...rest);
+    }) as never);
+    await expect(removeWorktreeDirectoryWithRecovery(entry6, { expectedRealPath: expected6 })).resolves.toBeUndefined();
+    expect(failedRealpathOnce).toBe(true);
+    expect(fs.existsSync(entry6)).toBe(false);
+    vi.restoreAllMocks();
+
+    // 7. Swapping the removal root to a junction DURING a regular read-only file's lstat aborts
+    //    with ECHANGED before chmod can clear the read-only flag on the outside file.
+    const root7 = tempDir();
+    const elsewhere7 = tempDir();
+    const q7 = path.join(root7, "quarantine");
+    const entry7 = path.join(q7, "trash-ro-file");
+    const file7 = path.join(entry7, "readonly.txt");
+    fs.mkdirSync(entry7, { recursive: true });
+    fs.writeFileSync(file7, "pool");
+    fs.chmodSync(file7, 0o444);
+    const expected7 = fs.realpathSync.native(entry7);
+    const outside7 = path.join(elsewhere7, "quarantine", "trash-ro-file");
+    const outsideFile7 = path.join(outside7, "readonly.txt");
+    fs.mkdirSync(outside7, { recursive: true });
+    fs.writeFileSync(outsideFile7, "keep");
+    fs.chmodSync(outsideFile7, 0o444);
+    try {
+      vi.spyOn(removeTreeOffProcessMod, "removeTreeOffProcess").mockRejectedValueOnce(
+        Object.assign(new Error("permission denied"), { code: "EPERM" }),
+      );
+      let swappedDuringFileLstat = false;
+      vi.spyOn(nonAsarFs.promises, "lstat").mockImplementation(async (...args: Parameters<typeof realLstat>) => {
+        const res = await realLstat(...args);
+        if (!swappedDuringFileLstat && String(args[0]) === file7) {
+          swappedDuringFileLstat = true;
+          fs.renameSync(q7, path.join(root7, "old-quarantine"));
+          createTestDirectoryLink(path.join(elsewhere7, "quarantine"), q7);
+        }
+        return res;
+      });
+      const chmodSpy7 = vi.spyOn(nonAsarFs.promises, "chmod");
+      await expect(removeWorktreeDirectoryWithRecovery(entry7, { expectedRealPath: expected7 })).rejects.toMatchObject({ code: "ECHANGED" });
+      expect(swappedDuringFileLstat).toBe(true);
+      expect(chmodSpy7.mock.calls.some(([p]) => String(p) === file7)).toBe(false);
+      expect(fs.statSync(outsideFile7).mode & 0o200).toBe(0);
+    } finally {
+      try { fs.chmodSync(outsideFile7, 0o666); } catch { /* ignore */ }
+      try { fs.chmodSync(path.join(root7, "old-quarantine", "trash-ro-file", "readonly.txt"), 0o666); } catch { /* ignore */ }
+    }
+    vi.restoreAllMocks();
+
+    // 8. removeGitAdminDirSafe refuses when .git/worktrees is linked elsewhere, while deleting a real admin dir.
+    const root8 = tempDir();
+    const elsewhere8 = tempDir();
+    const gitDir8 = path.join(root8, ".git");
+    fs.mkdirSync(gitDir8, { recursive: true });
+    const outsideAdmin8 = path.join(elsewhere8, "worktrees", "ade-spare-1");
+    fs.mkdirSync(outsideAdmin8, { recursive: true });
+    fs.writeFileSync(path.join(outsideAdmin8, "keep.txt"), "keep");
+    createTestDirectoryLink(path.join(elsewhere8, "worktrees"), path.join(gitDir8, "worktrees"));
+    removeGitAdminDirSafe(gitDir8, "ade-spare-1");
+    expect(fs.readFileSync(path.join(outsideAdmin8, "keep.txt"), "utf8")).toBe("keep");
+    fs.unlinkSync(path.join(gitDir8, "worktrees"));
+    const realAdmin8 = path.join(gitDir8, "worktrees", "ade-spare-1");
+    fs.mkdirSync(realAdmin8, { recursive: true });
+    fs.writeFileSync(path.join(realAdmin8, "HEAD"), "abc\n");
+    removeGitAdminDirSafe(gitDir8, "ade-spare-1");
+    expect(fs.existsSync(realAdmin8)).toBe(false);
+
+    // 9. cloneEntryPreservingSymlinks with stillInPlace aborts mid-copy if destination parent is redirected.
+    const root9 = tempDir();
+    const elsewhere9 = tempDir();
+    const src9 = path.join(root9, "src");
+    fs.mkdirSync(src9, { recursive: true });
+    fs.writeFileSync(path.join(src9, "a.txt"), "from-src-a");
+    fs.writeFileSync(path.join(src9, "b.txt"), "from-src-b");
+    const slotParent9 = path.join(root9, "slot");
+    fs.mkdirSync(slotParent9, { recursive: true });
+    const dst9 = path.join(slotParent9, "node_modules");
+    const outsideSlot9 = path.join(elsewhere9, "slot");
+    fs.mkdirSync(path.join(outsideSlot9, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(outsideSlot9, "node_modules", "a.txt"), "keep-outside-a");
+    fs.writeFileSync(path.join(outsideSlot9, "node_modules", "b.txt"), "keep-outside-b");
+    const realCopyFile = nonAsarFs.promises.copyFile;
+    let swappedMidCopy = false;
+    vi.spyOn(nonAsarFs.promises, "copyFile").mockImplementation((async (...args: Parameters<typeof realCopyFile>) => {
+      const res = await realCopyFile(...args);
+      if (!swappedMidCopy) {
+        swappedMidCopy = true;
+        fs.renameSync(slotParent9, path.join(root9, "old-slot"));
+        createTestDirectoryLink(outsideSlot9, slotParent9);
+      }
+      return res;
+    }) as never);
+    await expect(
+      cloneEntryPreservingSymlinks(src9, dst9, { concurrency: 1, stillInPlace: () => true }),
+    ).rejects.toThrow("no longer at its own place");
+    expect(swappedMidCopy).toBe(true);
+    expect(fs.readFileSync(path.join(outsideSlot9, "node_modules", "a.txt"), "utf8")).toBe("keep-outside-a");
+    expect(fs.readFileSync(path.join(outsideSlot9, "node_modules", "b.txt"), "utf8")).toBe("keep-outside-b");
   });
 
   it("is not renewed by the first worker, which closes its own file", () => {

@@ -1,4 +1,5 @@
 import { newCloudLaunchId } from "../../../shared/accountCloudLaunches";
+import type { CloudSizeId } from "../../../shared/cloudTiers";
 import { upstreamChatRoute } from "../../../shared/upstreamRoutes";
 import { runAccountCall } from "../../lib/adeCloudAccountRead";
 import { extractError } from "../../lib/format";
@@ -24,7 +25,7 @@ export async function launchUpstreamTask(input: {
   issue: GitHubIssueDetail;
   text: string;
   config: SessionLaunchModelConfig;
-  cloud: { sizeId: string; sizePicked: boolean; os: "linux" | "mac" };
+  cloud: { sizeId: CloudSizeId; sizePicked: boolean; os: "linux" | "mac" };
   /** False once the person left the page: nothing starts then. */
   here: () => boolean;
   navigate: (route: string) => void;

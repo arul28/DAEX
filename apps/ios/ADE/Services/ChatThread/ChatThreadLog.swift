@@ -252,6 +252,12 @@ extension ChatThreadEngine {
     }
 
     noteLogChange(outcomes: outcomes, appended: appended)
+    // An empty resumed snapshot (`events: []`) still transitions cacheOrigin
+    // from `.disk` to `.mixed`/`.host` and arms `hostSupportsChatLogV2`, so
+    // always publish at least a presentation frame on the first host snapshot.
+    if firstHostSnapshot {
+      pendingTimeline = max(pendingTimeline, .presentationOnly)
+    }
     pendingUrgent = true
   }
 

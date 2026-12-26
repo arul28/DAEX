@@ -440,11 +440,14 @@ thinner row, never a throw) and stop once enough rows survive.
 
 | Provider | Store | DAEX-launched test |
 |---|---|---|
-| Qwen | `<QWEN_RUNTIME_DIR or QWEN_HOME or ~/.qwen>/projects/<cwd>/chats/<id>.jsonl` | No `attribution_snapshot` row and an `## DAEX` (older: `## ADE`) first prompt |
+| Qwen | `<QWEN_RUNTIME_DIR or QWEN_HOME or ~/.qwen>/projects/<cwd>/chats/<id>.jsonl` | `## DAEX` (older: `## ADE`) first prompt |
 | Kimi | `KIMI_CODE_HOME` (`~/.kimi-code`) `sessions/wd_<slug>_<hash12>/<id>/` | `## DAEX` (older: `## ADE`) first prompt; archived, deleted and child sessions dropped |
 | Grok | `$GROK_HOME/sessions/<encoded cwd>/<id>/` | `session_kind` `subagent` or `headless`, or an `## DAEX` (older: `## ADE`) first prompt |
 | Copilot | `$COPILOT_HOME/session-state/<uuid>/` | `client_name` starting with `ade` (older SDK chats: DAEX's prompt in the first system message) |
 | Antigravity | `~/.gemini/antigravity-cli/conversations/<id>.db` | ACP system prompt opening with `## DAEX` (older: `## ADE`); subagent conversations dropped |
+
+DAEX puts that block after the person's text and a `---` rule, or first in older
+chats (`isAdeChatOpeningPrompt`).
 
 Copilot discovery reads files, not the SDK's `listSessions()` (which needs a
 running runtime and lacks the fields).
@@ -464,6 +467,25 @@ captured: a wrong resume is worse than none.
 
 **Cursor, Pi and Muse** resume only by a captured id; "most recent" can be
 another terminal's.
+
+**After `/clear`.** The CLI goes on under a new session id (Codex: `/new` too;
+an in-app `/resume` or fork the same), and the stored id follows it, so a
+restart reopens the conversation the person was last in.
+
+- **Claude and Codex** (`pty/turnSignals/cliConversation.ts`): from the hooks
+  DAEX already adds, once the new conversation holds a message: Claude's
+  `UserPromptSubmit`, Codex's `Stop`. So a Codex terminal moves when the first
+  turn after `/new` ends. Never followed: a report with an `agent_id` (a
+  subagent; its `session_id` is the parent's), a Claude background session
+  (`CLAUDE_JOB_DIR`), a Codex side chat (`thread_source` in its rollout), and a
+  report older than the last one taken.
+- **Droid** (`droidSessionAfterClears`): no hook, so its session files are read
+  when the terminal ends, resumes or is handed off. A `/clear` fork names its `parent` and has
+  `forkedAtMessageId: null`. Any doubt keeps the stored id.
+- The other CLIs keep the id they started with.
+- **Claude's own wakes** (`chat/claudeCliScheduledWork.ts`) stay with the
+  conversation that made them: DAEX does not send one while the terminal is in
+  another conversation, and an expired job in an old one is not armed again.
 
 **Handle ownership.** `inspectLiveProviderSessions` finds which process holds
 each session file. The holder is usually a PTY descendant, so handles carry

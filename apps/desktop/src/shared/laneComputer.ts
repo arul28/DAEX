@@ -39,6 +39,8 @@ export type LaneComputer = CloudMachineLaneFacts & {
   updateFailed?: string;
   /** What the server refuses on it (`CloudInstance.unsupported`); absent: nothing. */
   unsupported?: CloudComputerAction[];
+  /** Previous machine keys replaced by this lane computer during a move/resize (contract C3). */
+  formerMachineKeys?: readonly string[];
 };
 
 /** A lane's computer changed: same lane, same chats, another computer. */
@@ -62,7 +64,7 @@ export type LaneFollowResult =
  * lane stays there (a move's new computer holds the lane's facts before its
  * files arrive).
  */
-export type LaneComputerSource = Pick<CloudLaneMachine, "instanceId" | "machineKey" | "state" | "lane" | "replacesInstanceId"> & {
+export type LaneComputerSource = Pick<CloudLaneMachine, "instanceId" | "machineKey" | "state" | "lane" | "replacesInstanceId" | "formerMachineKeys"> & {
   createdAtMs?: number | null;
   status?: string;
   os?: CloudLaneMachine["os"];
@@ -97,6 +99,7 @@ export function laneComputersOf(machines: readonly LaneComputerSource[]): LaneCo
       ...(machine.signedOut ? { signedOut: true as const } : {}),
       ...(restart ? { restart } : {}),
       ...(machine.update?.state === "failed" ? { updateFailed: machine.update.error?.trim() || "The last update failed." } : {}),
+      ...(machine.formerMachineKeys?.length ? { formerMachineKeys: [...machine.formerMachineKeys] } : {}),
     };
     const createdAtMs = machine.createdAtMs ?? 0;
     const current = byLane.get(computer.laneId);
@@ -155,14 +158,27 @@ export function parseSavedLaneComputers(raw: unknown): LaneComputer[] {
       // A saved Mac row is old too: stopped, never on.
       ...(value.os === "mac" ? { os: "mac" as const, macPhase: "stopped" as const } : {}),
       ...(Array.isArray(value.unsupported) ? { unsupported: value.unsupported.filter((entry): entry is CloudComputerAction => typeof entry === "string") } : {}),
+      ...(Array.isArray(value.formerMachineKeys)
+        ? (() => {
+            const keys = value.formerMachineKeys.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0);
+            return keys.length ? { formerMachineKeys: keys } : {};
+          })()
+        : {}),
     }];
   });
 }
 
 /** The rows `parseSavedLaneComputers` reads back: everything but the state. */
 export function savedLaneComputers(computers: readonly LaneComputer[]): Array<Omit<LaneComputer, "state" | "macPhase">> {
-  return computers.map(({ laneId, laneName, projectOrigin, instanceId, machineKey, os, unsupported }) => ({
-    laneId, laneName, projectOrigin, instanceId, machineKey, ...(os ? { os } : {}), ...(unsupported?.length ? { unsupported } : {}),
+  return computers.map(({ laneId, laneName, projectOrigin, instanceId, machineKey, os, unsupported, formerMachineKeys }) => ({
+    laneId,
+    laneName,
+    projectOrigin,
+    instanceId,
+    machineKey,
+    ...(os ? { os } : {}),
+    ...(unsupported?.length ? { unsupported } : {}),
+    ...(formerMachineKeys?.length ? { formerMachineKeys } : {}),
   }));
 }
 

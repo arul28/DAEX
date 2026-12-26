@@ -3,6 +3,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { replaceMachineCopies } from "../src/accountProjects/store";
 import { CLOUD_AUTOMATION_HOOK_HEADERS as headers, type CloudLaunchRecord } from "../src/cloud/contract";
 import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import { deletedAccountKey } from "../src/cloud/deletedAccount";
+import { blockAccount, unblockAccount } from "../src/cloud/safety";
 import worker from "../src/index";
 import { blockEmailHash, identityBlocked } from "../src/cloud/blocks";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
@@ -396,6 +398,23 @@ it.each(["failed", "retrying"])("makes no computer for a launch that another Ret
   expect(rows("select state, error from cloud_launches")).toEqual([{ state, error: "Refused." }]);
 });
 
+it("makes no computer for a launch whose account is deleted while it starts", async () => {
+  const { env, exec, rows, project, starts, launch } = await setup();
+  // The deletion lands after every check let the launch in, as its computer is reserved. The next launch is refused at once.
+  const prepare = env.DB.prepare.bind(env.DB);
+  env.DB.prepare = (sql) => {
+    if (sql.includes("insert into cloud_computers")) exec("insert into account_erasures (user_id, deleted_at) values (?, 1)", owner);
+    return prepare(sql);
+  };
+  for (const answer of [await launch(project.origin), await launch(project.origin)]) {
+    expect([answer.status, await answer.json()]).toMatchObject([404, { error: { code: "not_found" } }]);
+  }
+  expect(rows("select * from account_erasures")).toHaveLength(1);
+  expect(starts).toHaveLength(0);
+  expect(rows("select instance_id from cloud_computers")).toEqual([]);
+  expect(rows("select * from cloud_launches where state <> 'failed'")).toEqual([]);
+});
+
 it("refuses a new iPhone after ten creates from the same IPv6 /64", async () => {
   const { env, exec, send, token } = await unverifiedProject();
   env.CLOUD_PHONE_ACCESS = "all";
@@ -445,18 +464,33 @@ it("retries Clerk failures and caches only the email hash while checking current
   expect(lookups).toBe(3);
 });
 
-it("expires a shared IP block and drops the prefix on deletion while keeping the email ban", async () => {
+it("deleting a blocked account lifts neither its email ban nor its network's, which ends a week after the block", async () => {
   const { DB, exec, rows } = sqliteD1();
   const env = { DB } as CloudEnv;
   const request = new Request("https://directory.test", { headers: { "cf-connecting-ip": "192.0.2.1" } });
-  exec("insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at) values (?, 'test', 'ban', ?, ?)",
-    owner, await clientPrefixHash(env, request), Date.now());
+  const network = await clientPrefixHash(env, request);
+  exec("insert into cloud_blocks (user_id, reason, email_hash, ip_prefix_hash, created_at) values (?, 'test', 'ban', ?, ?)", owner, network, Date.now());
+  expect(await identityBlocked(env, other, request)).toBe(true);
+  for (let run = 0; run < 2; run += 1) {
+    await deleteCloudAccount({
+      DB, DIRECTORY_AUTH_SECRET: "test", PUSH_RELAY_URL: "https://relay.test",
+      ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+    }, owner);
+  }
+  expect(rows("select user_id, email_hash, ip_prefix_hash from cloud_blocks")).toEqual([{ user_id: await deletedAccountKey(owner), email_hash: "ban", ip_prefix_hash: network }]);
   expect(await identityBlocked(env, other, request)).toBe(true);
   exec("update cloud_blocks set created_at = ?", Date.now() - 7 * 86_400_000);
   expect(await identityBlocked(env, other, request)).toBe(false);
-  await deleteCloudAccount({
-    DB, DIRECTORY_AUTH_SECRET: "test", PUSH_RELAY_URL: "https://relay.test",
-    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
-  }, owner);
-  expect(rows("select email_hash, ip_prefix_hash from cloud_blocks")).toEqual([{ email_hash: "ban", ip_prefix_hash: null }]);
+  // The owner's unblock and block still take the account's own ID, and a block finds the network of an account that was
+  // deleted before it. It is listed under the hash, while the deletion still repeats too.
+  exec("insert into cloud_accounts (user_id, plan, included_milli, period_start, period_end, created_at, updated_at, deleted_at) values (?, 'free', 0, 0, 0, 1, 1, 1)", owner);
+  exec("insert into cloud_free_ip_accounts (ip_prefix_hash, user_id, seen_at, counts) values (?, ?, ?, 1)", network, await deletedAccountKey(owner), Date.now());
+  exec("insert into account_erasures (user_id, deleted_at, runs, next_run_at) values (?, 1, 0, 1)", owner);
+  for (let run = 0; run < 2; run += 1) {
+    await unblockAccount(env, null, owner, Date.now());
+    expect(rows("select * from cloud_blocks")).toEqual([]);
+    await blockAccount(env, null, owner, "test", Date.now(), undefined, { blockIp: true });
+    expect(rows("select user_id, ip_prefix_hash from cloud_blocks")).toEqual([{ user_id: await deletedAccountKey(owner), ip_prefix_hash: network }]);
+    exec("delete from account_erasures");
+  }
 });

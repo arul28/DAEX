@@ -670,6 +670,7 @@ struct RemoteProjectDirectoryBrowser: View {
       .frame(maxWidth: 640)
       .frame(maxWidth: .infinity)
     }
+    .scrollIndicators(.hidden)
     .safeAreaInset(edge: .bottom) {
       ProjectPinnedCTABar {
         VStack(spacing: 8) {

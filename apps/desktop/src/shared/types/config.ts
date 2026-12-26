@@ -10,7 +10,7 @@ import type { BudgetCapConfig } from "./usage";
 import type { ModelConfig, ThinkingLevel } from "./models";
 import type { LinearSyncConfig } from "./linearSync";
 import type { LocalProviderFamily } from "../modelRegistry";
-import type { CloudTierId } from "../cloudTiers";
+import type { CloudOwnSizeId, CloudTierId } from "../cloudTiers";
 import { LANE_SETUP_PLATFORM_FIELDS } from "../laneSetupPlatform";
 
 export type TestRunStatus = "running" | "passed" | "failed" | "canceled" | "timed_out";
@@ -1056,6 +1056,8 @@ export type AutomationLaneNamePreset =
 export type AutomationCloudTarget = {
   /** The computer's size; null or absent = the size the person saved for new lanes. */
   sizeId?: CloudTierId | null;
+  /** That size's own id when it has no tier (`cloudSizeFields`): it wins over `sizeId`, then the nearest tier. */
+  shapeId?: CloudOwnSizeId | null;
   /** With ADE Cloud as the home (C9): most runs an hour before the rule pauses (default 6). */
   maxRunsPerHour?: number;
   /** With ADE Cloud as the home: keep a run's computer after it (default: freed, its lane kept). */
@@ -1631,6 +1633,21 @@ export type AiApiKeyVerificationResult = {
   statusCode?: number | null;
   verifiedAt: string;
 };
+
+/** Settings › "Load models": the model list of a custom provider's server. */
+export type AiProviderModelListArgs = {
+  /** The endpoint as typed. The only address asked. */
+  baseUrl: string;
+  protocol?: "openai-compatible" | "openai-responses" | "anthropic" | null;
+  /** A key typed in the form. Named so that every IPC trace redacts it (`shouldRedactIpcKey`). */
+  apiKey?: string;
+  /** No typed key: use the key saved for this provider id, at its own address only. */
+  provider?: string;
+};
+/** Never carries a key. `message` is one plain sentence for the person. */
+export type AiProviderModelListResult =
+  | { ok: true; models: string[] }
+  | { ok: false; message: string };
 
 export type CursorCloudRepository = {
   url: string;

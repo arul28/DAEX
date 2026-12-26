@@ -234,7 +234,7 @@ final class BotCloudStartController: ObservableObject {
         activeLaunchRecord = record
         store.updateFirstMessageLaunchId(record.launchId, for: bot.id)
         if record.state == "failed" {
-          store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
+          store.noteFirstMessageFailure(cloudPhoneWords(nonEmptyTrimmed(record.error)) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
         }
         await store.reload()
       } catch {
@@ -523,7 +523,7 @@ final class BotCloudStartController: ObservableObject {
         store.updateFirstMessageLaunchId(discovered.launchId, for: bot.id)
       }
       if discovered.state == "failed" {
-        store.noteFirstMessageFailure(nonEmptyTrimmed(discovered.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
+        store.noteFirstMessageFailure(cloudPhoneWords(nonEmptyTrimmed(discovered.error)) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
         setPhase(.firstMessage)
         return
       }
@@ -544,7 +544,7 @@ final class BotCloudStartController: ObservableObject {
             guard !Task.isCancelled else { return }
             activeLaunchRecord = record
             if record.state == "failed" {
-              store.noteFirstMessageFailure(nonEmptyTrimmed(record.error) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
+              store.noteFirstMessageFailure(cloudPhoneWords(nonEmptyTrimmed(record.error)) ?? "\(Brand.cloudName) couldn't start the computer.", for: bot.id)
               setPhase(.firstMessage)
               return
             }
@@ -718,7 +718,7 @@ struct BotFirstMessageView: View {
   var body: some View {
     let pendingMessages = store.pendingFirstMessages(for: bot.id)
     let launchError = start.activeLaunchRecord?.state == "failed"
-      ? (nonEmptyTrimmed(start.activeLaunchRecord?.error) ?? "\(Brand.cloudName) couldn't start the computer.")
+      ? (cloudPhoneWords(nonEmptyTrimmed(start.activeLaunchRecord?.error)) ?? "\(Brand.cloudName) couldn't start the computer.")
       : nil
     let hasPendingOrLaunch = !pendingMessages.isEmpty || start.activeLaunchRecord != nil || phase == .starting
     let hasActiveMessage = pendingMessages.contains { ($0.failureMessage ?? launchError) == nil }

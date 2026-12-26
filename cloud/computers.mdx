@@ -22,7 +22,7 @@ You never set up or manage these computers. One sleeps when its work stops and w
     In a new chat, click the computer name under the message box (it says **This computer** by default). Pick **DAEX Cloud**.
   </Step>
   <Step title="Pick a size">
-    Leave it on **Small** (2 CPUs, 4 GB) for most work. Pick **Medium** for bigger builds. **Large** and **X-Large** are full computers for Docker or an Android emulator.
+    Pick **Standard** (4 sizes from **Small** at 2 CPUs / 4 GB up to 4 CPUs / 32 GB) for agents, builds and tests, or **Full** (4 sizes from 2 CPUs / 8 GB up to 8 CPUs / 32 GB, including **Large** and **X-Large**) for Docker, the Android emulator or Windows VMs (from Large).
   </Step>
   <Step title="Send your message">
     A setup card shows each step: the computer starts, DAEX clones your repository, then your message goes to the agent. If this agent isn't signed in on DAEX Cloud yet, the chat asks you to sign in once.
@@ -39,7 +39,7 @@ From a terminal, or from an agent in another chat:
 daex chat create --machine cloud --provider codex --model openai/gpt-5.6-sol --prompt "Fix the flaky login test"
 ```
 
-Add `--size small|medium|large|xlarge` to pick a size.
+Add `--size small|medium|large|xlarge`, `--type standard|full --memory <GB>` or `--shape <id>` to pick a size.
 
 ## Close the laptop
 
@@ -74,7 +74,7 @@ A chat on your own computer can borrow a DAEX Cloud computer for heavy builds, t
 ## Details
 
 - **How many computers.** Free allows 2 cloud computers at a time, Plus 3, Pro 10 and Max 20, asleep or not. Each cloud lane has one, and so does each computer that a chat on your own machine borrows. When they're all in use, DAEX offers the three choices above, or a bigger plan.
-- **Unused computers are removed.** After 3 days on Free or 10 days on a paid plan, with a warning first (**Keep it** stops it). Files git ignores, such as `.env`, are not kept.
+- **Unused computers are removed.** After 3 days on Free or 10 days on a paid plan (4 days with a disk over 20 GB, or 2 days over 40 GB), with a warning first (**Keep it** stops it). Files git ignores, such as `.env`, are not kept.
 - **Faster second lanes.** After your first cloud lane in a repository, DAEX saves a warm copy for free: the repository and its packages, with no keys or sign-ins. Later lanes start from it and get the newest code first. After a new DAEX version, the first lane starts without the copy, so it takes longer.
 - **Agents ask first.** An agent asks in its chat before starting a cloud lane, unless you allow it in **Settings > DAEX Cloud > What agents may do**.
 

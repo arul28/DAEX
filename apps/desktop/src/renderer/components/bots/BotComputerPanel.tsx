@@ -4,7 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { BRAND } from "../../../shared/brand";
 import { cloudAccountComputers } from "../../../shared/cloudComputerLimit";
 import { cloudCatalogOf } from "../../../shared/adeCloud";
-import { cloudTierOfMachine, cloudTiers, type CloudTierId } from "../../../shared/cloudTiers";
+import { cloudAllSizes, cloudOfferedSize, cloudTierOfMachine, type CloudSizeId } from "../../../shared/cloudTiers";
 import type { BotHome, BotMachineTarget, BotSummary } from "../../../shared/types/bots";
 import type { BotComputerScreen, BotComputerSeat } from "../../../shared/botScreen";
 import type { AgentChatRemoteWorkUse, AgentChatSessionSummary, OpenProjectBinding } from "../../../shared/types";
@@ -26,7 +26,7 @@ import { Dialog } from "../ui/dialog";
 import { cn } from "../ui/cn";
 import { useBotHomeResolver, type BotHomeView } from "./botHome";
 import { botWhereIdOf, useBotWhereOptions } from "./botWhereOptions";
-import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizeKept, ScoutCloudSizePick, scoutCloudSizeBlock, useScoutCloudComputer } from "./ScoutCloudSize";
+import { SCOUT_CLOUD_SIZE_DEFAULT, ScoutCloudSizeKept, ScoutCloudSizePick, scoutCloudSizeBlock, useScoutCloudComputer, withScoutCloudSize } from "./ScoutCloudSize";
 import { useBotHomeProjectPin, useBotSeatPin } from "./useBotHomeProjectPin";
 import { BotToolEmpty, BotToolPane, botToolPanelProps, isBotComputerTool, type BotToolSeat } from "./BotComputerTools";
 import { BotAvatar } from "./avatar/BotAvatar";
@@ -515,7 +515,7 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
           ? "known"
           : cloudReadFailed ? "failed" : "reading";
   const cloudFull = !kept && (cloudLine?.full ?? false);
-  const [cloudSizeId, setCloudSizeId] = useState<CloudTierId>(SCOUT_CLOUD_SIZE_DEFAULT);
+  const [cloudSizeId, setCloudSizeId] = useState<CloudSizeId>(SCOUT_CLOUD_SIZE_DEFAULT);
   const moveDisabled = !picked || busy || cloudFull || cloudState !== "known" || (cloudPicked && !kept && scoutCloudSizeBlock(cloudAccount, cloudSizeId) != null);
   const tint = botLookTintVar(bot.look);
 
@@ -524,8 +524,12 @@ export function BotMoveSheet({ bot, onClose }: { bot: BotSummary; onClose: () =>
     setBusy(true);
     setError(null);
     const home = picked.home();
-    const keptSize = kept ? cloudTierOfMachine(kept, cloudTiers(cloudCatalogOf(cloudAccount)))?.id : null;
-    const next: BotHome = home.kind === "cloud" ? { ...home, sizeId: keptSize ?? cloudSizeId } : home;
+    // The size its next new computer starts at: the kept one's, or the nearest offered when that one is no longer.
+    const catalog = cloudCatalogOf(cloudAccount);
+    const keptSize = kept ? cloudTierOfMachine(kept, cloudAllSizes(catalog)) : null;
+    const next: BotHome = home.kind === "cloud"
+      ? withScoutCloudSize(home, (keptSize && cloudOfferedSize(catalog, keptSize.id)?.id) ?? cloudSizeId)
+      : home;
     try {
       const target = resolve({ home: next }).target;
       const previous = resolve({ home: bot.home });

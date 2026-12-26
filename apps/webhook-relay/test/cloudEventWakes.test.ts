@@ -187,4 +187,77 @@ describe("githubEventFacts + routineEventFiltersMatch number/targetBranch precis
       numbers: Array.from({ length: ROUTINE_EVENT_NUMBERS_MAX + 1 }, (_, index) => index + 1),
     })).toBeNull();
   });
+
+  it("emits github.workflow_run_completed only on completed runs and enforces fork/skipped/branch precision", () => {
+    const fullSha = "0123456789abcdef0123456789abcdef01234567";
+    const workflowPayload = (overrides: Record<string, unknown> = {}, action = "completed") => ({
+      action,
+      repository: { full_name: "Acme/Widgets" },
+      workflow_run: {
+        id: 51820141613,
+        run_attempt: 2,
+        name: "CI",
+        path: ".github/workflows/ci.yml",
+        head_branch: "main",
+        head_sha: fullSha,
+        conclusion: "success",
+        html_url: "https://github.com/Acme/Widgets/actions/runs/51820141613",
+        head_repository: { full_name: "Acme/Widgets" },
+        pull_requests: [{ number: 42 }],
+        ...overrides,
+      },
+    });
+
+    // requested and in_progress emit only raw github-webhook so sleeping Cloud computers stay quiet.
+    expect(githubEventFacts("workflow_run", workflowPayload({}, "requested"))).toHaveLength(1);
+    expect(githubEventFacts("workflow_run", workflowPayload({}, "in_progress"))).toHaveLength(1);
+
+    const completed = githubEventFacts("workflow_run", workflowPayload());
+    expect(completed).toHaveLength(2);
+    expect(completed[1]).toMatchObject({
+      type: "github.workflow_run_completed",
+      repo: "Acme/Widgets",
+      runId: "51820141613",
+      runAttempt: 2,
+      workflowName: "CI",
+      workflowPath: ".github/workflows/ci.yml",
+      branch: "main",
+      sha: fullSha,
+      conclusion: "success",
+      headRepo: "Acme/Widgets",
+    });
+    expect(completed[1]!.number).toBeUndefined();
+
+    const wait: RoutineEventFilter = {
+      type: "github.workflow_run_completed",
+      repo: "acme/widgets",
+      workflow: "ci.yml",
+      branch: "main",
+      sha: fullSha,
+      waitUntil: "2099-01-01T00:00:00Z",
+    };
+    expect(completed.some((fact) => routineEventFiltersMatch([wait], clipRoutineEventFacts(fact)))).toBe(true);
+    // Fork PR cannot spoof branch: main, SHA-only, or runId+branch.
+    const fork = githubEventFacts("workflow_run", workflowPayload({ head_repository: { full_name: "evil/Widgets" } }));
+    expect(fork.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+    expect(fork.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", repo: "acme/widgets", sha: fullSha, waitUntil: wait.waitUntil }], fact))).toBe(false);
+    expect(fork.some((fact) => routineEventFiltersMatch([{ ...wait, runId: "51820141613" }], fact))).toBe(false);
+    // Display names containing '@' compare literally (never stripping '@...' from names).
+    const scopedName = githubEventFacts("workflow_run", workflowPayload({ name: "Publish @daex-dev/sdk", path: ".github/workflows/publish.yml" }));
+    expect(scopedName.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", workflow: "Publish @daex-dev/sdk", waitUntil: wait.waitUntil }], fact))).toBe(true);
+    const plainName = githubEventFacts("workflow_run", workflowPayload({ name: "Publish", path: ".github/workflows/other.yml" }));
+    expect(plainName.some((fact) => routineEventFiltersMatch([{ type: "github.workflow_run_completed", workflow: "Publish @daex-dev/sdk", waitUntil: wait.waitUntil }], fact))).toBe(false);
+    // minRunAttempt blocks delayed older attempts before waking Cloud.
+    expect(completed.some((fact) => routineEventFiltersMatch([{ ...wait, minRunAttempt: 3 }], fact))).toBe(false);
+    expect(completed.some((fact) => routineEventFiltersMatch([{ ...wait, minRunAttempt: 2 }], fact))).toBe(true);
+    // Skipped runs are ignored unless explicitly targeted by runId.
+    const skipped = githubEventFacts("workflow_run", workflowPayload({ conclusion: "skipped" }));
+    expect(skipped.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+    expect(skipped.some((fact) => routineEventFiltersMatch([{ ...wait, runId: "51820141613" }], fact))).toBe(true);
+    // Missing head_branch (tag/detached) never matches a branch wait.
+    const detached = githubEventFacts("workflow_run", workflowPayload({ head_branch: null }));
+    expect(detached.some((fact) => routineEventFiltersMatch([wait], fact))).toBe(false);
+    // Selector-less workflow_run_completed filters normalize to null (cannot broaden into wildcard).
+    expect(normalizeRoutineEventFilter({ type: "github.workflow_run_completed", waitUntil: "2099-01-01T00:00:00Z" })).toBeNull();
+  });
 });

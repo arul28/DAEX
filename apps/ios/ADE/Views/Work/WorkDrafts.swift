@@ -803,6 +803,7 @@ struct WorkDraftListSheet: View {
                 }
               }
               .listStyle(.plain)
+              .scrollIndicators(.hidden)
             }
           }
         }

@@ -557,9 +557,9 @@ struct CloudSegmentBar: View {
   }
 }
 
-/// What uses the disk: one bar in parts and an even legend under it, one
-/// column per part in the bar's colours. "Clear" sits on the column that
-/// holds the caches, when they can be cleared now.
+/// What uses the disk: one bar in parts and an even legend under it, each
+/// part in the bar's colours. "Clear" sits on the part that holds the caches,
+/// when they can be cleared now.
 struct CloudDiskLegendView: View {
   let parts: [CloudDiskLegendPart]
   /// Clears the caches; nil shows no "Clear".
@@ -570,21 +570,17 @@ struct CloudDiskLegendView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       CloudSegmentBar(segments: parts.map(\.share), height: 8)
-      let layout = dynamicTypeSize.isAccessibilitySize
-        ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-        : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
-      layout {
+      // Two columns, so "Repository and lanes" reads whole; one at the largest text sizes.
+      let column = GridItem(.flexible(), spacing: 12, alignment: .topLeading)
+      LazyVGrid(columns: dynamicTypeSize.isAccessibilitySize ? [column] : [column, column], alignment: .leading, spacing: 10) {
         ForEach(Array(parts.enumerated()), id: \.element.id) { index, part in
           VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
               Circle().fill(CloudDiskColors.color(index)).frame(width: 7, height: 7).accessibilityHidden(true)
-              // One line, shrunk a little before it truncates: a narrow column never breaks a word.
               Text(part.label)
                 .font(.caption)
                 .foregroundStyle(ADEColor.textSecondary)
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-                .minimumScaleFactor(0.75)
-                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
             }
             Text(cloudGb(part.gb))
               .font(.footnote.weight(.semibold))

@@ -66,6 +66,7 @@ import {
   type SessionFilingBucket,
 } from "../../lib/terminalAttention";
 import { nextSnoozeDeadlineMs } from "../../lib/sessionSnooze";
+import { isEffectiveLeadSession, useOptimisticLeadMembershipVersion } from "../leads/leadApi";
 import {
   ENTITY_SECTION_PREVIEW,
   SearchResultRow,
@@ -286,10 +287,13 @@ export function CommandPalette({
   open,
   onOpenChange,
   intent = "default",
+  repoUrl,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  /** The repository that the "project-clone" intent starts with. */
+  repoUrl?: string;
 }) {
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on whether a project tab is bound —
@@ -320,6 +324,7 @@ export function CommandPalette({
       open={open}
       onOpenChange={onOpenChange}
       intent={intent}
+      repoUrl={repoUrl}
       onExitComplete={handleExitComplete}
     />
   );
@@ -329,11 +334,13 @@ function CommandPaletteBody({
   open,
   onOpenChange,
   intent = "default",
+  repoUrl,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
+  repoUrl?: string;
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -1364,10 +1371,11 @@ function CommandPaletteBody({
     const timer = window.setTimeout(() => setFilingEpoch((value) => value + 1), delay);
     return () => window.clearTimeout(timer);
   }, [filingEpoch, mode, open, threadSessionsForFiling]);
-  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(
-    () => effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs),
-    [filingNowMs, threadSessionsForFiling],
-  );
+  const optimisticLeadMembershipVersion = useOptimisticLeadMembershipVersion();
+  const effectiveFilingBuckets = useMemo<ReadonlyMap<string, SessionFilingBucket>>(() => {
+    void optimisticLeadMembershipVersion;
+    return effectiveSessionFilingBuckets(threadSessionsForFiling, filingNowMs, isEffectiveLeadSession);
+  }, [filingNowMs, optimisticLeadMembershipVersion, threadSessionsForFiling]);
   const threadMatches = useMemo(
     () =>
       open && mode === "default" && searchWork && !indexFilters && !scope.projectFilter
@@ -2658,6 +2666,7 @@ function CommandPaletteBody({
                       createProjectForm(() => (addFlowEnteredDirectly ? onOpenChange(false) : setMode("project-add")))
                     ) : mode === "project-clone" ? (
                       <AddProjectForm
+                        initialUrl={repoUrl}
                         initialMachineIds={
                           selectedProjectLocation
                             ? [
@@ -3376,7 +3385,7 @@ function BrowsePreview({
           <div className="truncate font-mono text-[11px] text-[var(--color-muted-fg)]">
             {highlightedPath}
           </div>
-          {showingDetailForPath?.worktreeOf ? (
+          {showingDetailForPath?.worktreeOf && !showingDetailForPath.worktreeOf.missing ? (
             <div className="text-[11px] leading-relaxed text-[var(--color-muted-fg)]">
               Opening will offer to add it as a lane in{" "}
               {showingDetailForPath.worktreeOf.displayName}.

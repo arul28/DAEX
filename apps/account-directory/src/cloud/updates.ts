@@ -8,6 +8,7 @@ export type { CloudRollbackOutcome };
 import { isCloudBlocked } from "./blocks";
 import { AWAKE_COMPUTER_CAP, SMALL_NO_CARDS_RATE_MILLI, isMeteredStatus, isRestingStatus } from "./plans";
 import { computersSigningIn, foundSignedOut, recordIfSignedOut } from "./computerSignIn";
+import { COMPUTER_UPDATING_MESSAGE, deleteClaimCutoff, notDeletingSql, notInJobSql } from "./jobs";
 import { smallUsesNoHours } from "./sponsoredSmall";
 import { CloudProviderError, type CloudProvider } from "./provider";
 import {
@@ -653,7 +654,7 @@ function startedStatements(env: CloudEnv, computer: ComputerRow, status: string,
 
 export class CloudUpdateInProgressError extends Error {
   constructor() {
-    super("This computer is already updating. Try again in a few minutes.");
+    super(COMPUTER_UPDATING_MESSAGE);
     this.name = "CloudUpdateInProgressError";
   }
 }
@@ -662,7 +663,9 @@ export class CloudUpdateInProgressError extends Error {
  * Moves a computer to `target`. The old image goes to `previous_template`
  * first, and one update at a time: a second one while this computer waits for
  * its boot report, or one that ended since `computer` was read, throws
- * `CloudUpdateInProgressError`. A provider failure puts
+ * `CloudUpdateInProgressError`. So does one of a computer that a move, a
+ * server job, a resize or a delete works on (`jobStartRefusal` says which):
+ * the restart would cut it, and a wake goes on without it. A provider failure puts
  * the row back and throws; an automatic one is tried again an hour later.
  * `expectsReport`: the target is an image a passed check allowed (it sends a
  * boot report), as the settings read now. Saved on the row, so the rollback
@@ -713,7 +716,8 @@ export async function startCloudUpdate(
     where instance_id = ? and deleted_at is null${claimsRest ? " and status in ('sleeping', 'stopped')" : ""}
       and template_version is ? and update_started_at is ?
       and coalesce(update_state, '') <> 'updating'${rollbackClaimGuard}
-  `).bind(target, now, reason, expects, computer.instance_id, computer.template_version, computer.update_started_at, ...(reason === "manual" ? [now] : [])).run();
+      and ${notInJobSql("cloud_computers")} and disk_reserved_at is null and ${notDeletingSql("cloud_computers")}
+  `).bind(target, now, reason, expects, computer.instance_id, computer.template_version, computer.update_started_at, ...(reason === "manual" ? [now] : []), deleteClaimCutoff(now)).run();
   if (claimed.meta.changes !== 1) throw new CloudUpdateInProgressError();
   const before = { ...computer };
   if (claimsRest) computer.status = "updating";
@@ -1211,6 +1215,14 @@ async function deferUpdate(env: CloudEnv, computer: ComputerRow): Promise<void> 
 }
 
 /**
+ * SQL: no server job (`notInJobSql`), resize or delete works on the computer: a
+ * rollback restarts it, which would cut a copy, so it waits for their end. A
+ * move that only waits for its agents waits the rollback out itself. Binds
+ * `deleteClaimCutoff`.
+ */
+const rollbackMayRunSql = (): string => `${notInJobSql("cloud_computers", { waitingMoveOk: true })} and disk_reserved_at is null and ${notDeletingSql("cloud_computers")}`;
+
+/**
  * No boot report (or an explicit `dbHealthy: false` boot report): roll back
  * once to the image before, ONLY when the earlier image is compatible with the
  * persistent disk's recorded `DB_COMPAT_LEVEL`. An image no passed check let
@@ -1278,6 +1290,7 @@ async function failUpdate(
     update cloud_computers set update_state = 'failed', update_reason = 'rollback', update_failed_template = ?,
       template_version = ?, update_started_at = ?, update_error = ?
     where instance_id = ? and update_state = 'updating' and update_started_at = ?
+      and ${rollbackMayRunSql()}
       and not exists (
         select 1 from cloud_computer_update_meta
          where instance_id = ?
@@ -1285,7 +1298,7 @@ async function failUpdate(
            and previous_db_compat_level is not null
            and db_compat_level > previous_db_compat_level
       )
-  `).bind(failed, previous, now, ROLLED_BACK, computer.instance_id, startedAt, computer.instance_id).run();
+  `).bind(failed, previous, now, ROLLED_BACK, computer.instance_id, startedAt, deleteClaimCutoff(now), computer.instance_id).run();
   if (claimed.meta.changes !== 1) {
     const meta = await readComputerUpdateMeta(env, computer.instance_id);
     const diskDbCompat = meta?.db_compat_level ?? null;
@@ -1406,6 +1419,7 @@ export async function rollbackFailedRestingUpdate(
        and update_failed_template = ?
        and previous_template = ?
        and status in ('sleeping', 'stopped')
+       and ${rollbackMayRunSql()}
        and not exists (
          select 1 from cloud_computer_update_meta
           where instance_id = ?
@@ -1413,7 +1427,7 @@ export async function rollbackFailedRestingUpdate(
             and previous_db_compat_level is not null
             and db_compat_level > previous_db_compat_level
        )
-  `).bind(previous, now, ROLLED_BACK, computer.instance_id, computer.update_started_at, failed, failed, previous, computer.instance_id).run();
+  `).bind(previous, now, ROLLED_BACK, computer.instance_id, computer.update_started_at, failed, failed, previous, deleteClaimCutoff(now), computer.instance_id).run();
 
   if (claimed.meta.changes !== 1) {
     const meta = await readComputerUpdateMeta(env, computer.instance_id);
@@ -1781,7 +1795,8 @@ export async function runCloudAutoUpdates(
         }
         const applied = await applyUpdateBootStatements(env, computer, status, now);
         if (!applied) {
-          const fallback = statusChangeStatements(env, computer, status, now, "wake");
+          // As the update's: a person's wake counted as use when it came, and a timer's never does (`timerIdle.ts`).
+          const fallback = statusChangeStatements(env, computer, status, now, "update");
           if (fallback.length) await env.DB.batch(fallback);
         }
         logCloud(reconciled ? "cloud.wake_update_cron_reconciled" : "cloud.wake_update_cron_started", {

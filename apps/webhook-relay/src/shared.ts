@@ -9,6 +9,7 @@ export type RelayEnv = {
   RELAY_ACCESS_TOKEN?: string;
   /** The Email Routing domain whose catch-all sends to this Worker (inbound-email doorbells). Unset: off. */
   INBOUND_EMAIL_DOMAIN?: string;
+  /** Days GitHub events are kept (`eventRetention.ts` has the default, and the other tables' days). */
   EVENT_RETENTION_DAYS?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
@@ -78,7 +79,6 @@ export type AccountMappingRow = {
 
 const DEFAULT_EVENT_LIMIT = 100;
 const MAX_EVENT_LIMIT = 500;
-export const DEFAULT_RETENTION_DAYS = 7;
 
 const lastRunByTask = new WeakMap<object, Map<string, number>>();
 
@@ -273,6 +273,41 @@ export function parseSequenceCursor(after: string): number | null {
   if (!match) return null;
   const value = Number(match[1]);
   return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+type SequencedTable = "github_events" | "linear_events" | "cursor_events";
+
+/**
+ * SQL for the row number that a page of `table` starts after, for a client at
+ * `seq:<n>`: bind `n` twice. It is `n`, or 0 when `n` is past the newest row.
+ *
+ * SQLite numbers a new row after the table's highest one. Retention and the
+ * account purge keep the numbers going up, but until December 2026 they did not,
+ * and a restored database is behind its clients too. A cursor past the newest
+ * row is from before such a step back, so every stored row can be new to its
+ * client. ADE skips a delivery it has recorded.
+ */
+export function pageStartSql(table: SequencedTable): string {
+  return `(case when ? > (select coalesce(max(rowid), 0) from ${table}) then 0 else ? end)`;
+}
+
+/**
+ * Reads `page`, a statement that uses `pageStartSql`, for a client at `sequence`.
+ * `after`, where the page started, is the client's next cursor when the page is
+ * empty: with an old cursor past the newest row, it would miss each event stored
+ * until the numbers pass it. One batch, so no event is stored between the two reads.
+ */
+export async function readPageAfter<Row>(
+  db: D1Database,
+  table: SequencedTable,
+  sequence: number,
+  page: D1PreparedStatement,
+): Promise<{ rows: Row[]; after: string }> {
+  const [start, rows] = await db.batch([
+    db.prepare(`select ${pageStartSql(table)} as seq`).bind(sequence, sequence),
+    page,
+  ]) as [D1Result<{ seq: number }>, D1Result<Row>];
+  return { rows: rows.results, after: `seq:${start.results[0]!.seq}` };
 }
 
 // GitHub-style `sha256=<hex>` HMAC webhook signatures (GitHub and Cursor).

@@ -847,7 +847,7 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
     "cancelled", "timeout", "expired", "denied", "refused", "network", "auth",
     "permission", "rate_limited", "unavailable", "unsupported", "signed_out",
     "out_of_hours", "github_missing", "github_too_new", "github_used",
-    "github_checking", "computer_limit", "tier_limit", "owner_limit",
+    "github_checking", "computer_limit", "disk_limit", "tier_limit", "owner_limit",
     "over_plan_limits", "creates_paused", "free_cap", "missing_origin",
     "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
     "no_destination", "cloud_gate", "account_notice", "project_create_failed",

@@ -4,7 +4,8 @@
  * - `createOpenCodeCarryWriter`: apply writes the carried opencode.ai row
  *   into ADE's own OpenCode store through OpenCode's `credential` API on the
  *   shared server. OpenCode makes and migrates its store and checks the
- *   value, and a running server has the row at once; no SQL is written.
+ *   value, and a running server has the row at once. SQL writes only when a
+ *   row leaves (`removeOpenCodeCredentialHere`).
  * - `renewOpenCodeLogin`: the owner computer's renewal ahead of expiry.
  *
  * What OpenCode 2.0.29 does, checked against the pinned binary on 2026-11-17
@@ -23,6 +24,10 @@
  * - `credential.create` with an id that exists answers 409. Each copy is a
  *   new row instead: created and made the one in use first, then the copy
  *   before is removed, so a failed write never leaves no sign-in.
+ *
+ * Since 2.6.0 `credential.remove` also revokes an opencode.ai login at the
+ * server. A copy that leaves one computer must keep working on the others, so
+ * the row is detached before it is removed (2.6.7, same stand-in: no revoke).
  */
 
 import fs from "node:fs";
@@ -35,9 +40,13 @@ import { resolveAdeOpenCodeRuntimeRoot } from "../../../shared/opencodeDataHome"
 import type { OpenCodeCredentialWriter } from "../providerLogins/providerLoginApply";
 import { resolveOpenCodeBinaryPath } from "./openCodeBinaryManager";
 import { SHARED_OPENCODE_PROFILE } from "./openCodeConfig";
-import { loadNodeSqlite } from "../projects/readOnlySqlite";
 import { credentialsChanged } from "./openCodeAccounts";
-import { readOpenCodeCredentialValue, resolveAdeOpenCodeDbPath } from "./openCodeCredentials";
+import {
+  deleteOpenCodeCredentialRow,
+  readOpenCodeCredentialValue,
+  removeOpenCodeCredentialHere,
+  resolveAdeOpenCodeDbPath,
+} from "./openCodeCredentials";
 import { acquireOpenCodeServer } from "./openCodeServer";
 import { BRAND } from "../../../shared/brand";
 
@@ -81,18 +90,6 @@ function hasCredential(dbPath: string, id: string): boolean {
   return value !== null;
 }
 
-/** One row out by SQL, for a store with no OpenCode to ask. Nothing else is ever written by SQL. */
-function deleteCredentialRow(dbPath: string, id: string): void {
-  const { DatabaseSync } = loadNodeSqlite();
-  const db = new DatabaseSync(dbPath);
-  try {
-    db.exec("PRAGMA busy_timeout = 2000");
-    db.prepare("DELETE FROM credential WHERE id = ?").run(id);
-  } finally {
-    db.close();
-  }
-}
-
 /** The shared server writes ADE's own store only: a write meant for another store is refused, never sent there. */
 function assertAdeStore(dbPath: string): void {
   if (path.resolve(dbPath) !== path.resolve(resolveAdeOpenCodeDbPath())) {
@@ -122,11 +119,11 @@ export function createOpenCodeCarryWriter(logger: Logger | null): OpenCodeCreden
       assertAdeStore(dbPath);
       if (!hasCredential(dbPath, id)) return;
       const done = await withSharedClient(logger, async (client) => {
-        await client.credential.remove({ credentialID: id });
+        await removeOpenCodeCredentialHere(client, id, dbPath);
         return true;
       }, { oneOff: true });
       // No OpenCode here (it was removed): the row still goes, so an ADE sign-out never leaves an account's sign-in.
-      if (!done) deleteCredentialRow(dbPath, id);
+      if (!done) deleteOpenCodeCredentialRow(dbPath, id);
       credentialsChanged("opencode");
     },
   };

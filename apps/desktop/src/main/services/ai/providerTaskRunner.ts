@@ -8,6 +8,7 @@ import { claudeFallForwardNotice, handleClaudeVersionRejection } from "./claudeF
 import { resolveClaudeCliModel } from "./claudeModelUtils";
 import { claudeReplacedModelFallback } from "../../../shared/claudeCliModels";
 import { resolveCodexExecutable } from "./codexExecutable";
+import { codexPersonReviewerArgs } from "./codexPersonReviewer";
 import { codexFallForwardNotice, handleCodexVersionRejection } from "./codexFallForward";
 import {
   detectClaudeVersionRejectionInMessage,
@@ -84,6 +85,27 @@ function extractCodexExecFinalMessage(jsonl: string): string | null {
   return text;
 }
 
+
+/**
+ * What failed a `codex exec --json` run: its last top-level `turn.failed` or
+ * `error` event. stderr can hold only Codex's own warnings then. A warning in
+ * the events is an `error` item, so it never counts, and neither does the
+ * "Reconnecting..." Codex reports before each retry.
+ */
+function extractCodexExecError(jsonl: string): string | null {
+  let message: string | null = null;
+  for (const line of jsonl.split(/\r?\n/)) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const event = JSON.parse(line) as { type?: unknown; message?: unknown; error?: { message?: unknown } | null };
+      const text = event.type === "error" ? event.message : event.type === "turn.failed" ? event.error?.message : null;
+      if (typeof text === "string" && text.trim() && !text.startsWith("Reconnecting...")) message = text.trim();
+    } catch {
+      continue;
+    }
+  }
+  return message;
+}
 
 function isSchemaRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -332,6 +354,7 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
     "--color",
     "never",
     ...codexSandboxCliArgs(buildCodexSandbox(args.permissionMode)),
+    ...codexPersonReviewerArgs({ ...userProcessEnv(), ...args.accountEnv }),
     "--cd",
     // A background helper (a title, a status line) gets every word it needs in
     // its prompt; in the lane, Codex would also send the lane's AGENTS.md.
@@ -409,7 +432,8 @@ async function runCodexTask(args: ProviderTaskRunnerArgs): Promise<ProviderTaskR
       ? fs.readFileSync(outPath, "utf8").trim()
       : (extractCodexExecFinalMessage(result.stdout) ?? result.stdout).trim();
     if (result.exitCode !== 0) {
-      throw new Error(describeCliFailure("Codex", result));
+      const reportedError = extractCodexExecError(result.stdout);
+      throw new Error(reportedError ? `Codex failed: ${reportedError}` : describeCliFailure("Codex", result));
     }
     const usage = extractCodexExecUsage(result.stdout);
     return {

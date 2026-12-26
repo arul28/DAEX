@@ -114,6 +114,26 @@ enum AXWindowBridge {
     }
 }
 
+/// `responsibility_get_pid_responsible_for_pid`, resolved at runtime.
+///
+/// Private, and the only thing that names the app a system service works for: launchd
+/// starts the service, so its parent process does not tell. An app that a shell or DAEX
+/// started has that one as its responsible process, and its services do too.
+enum ResponsibleProcess {
+    private typealias GetPid = @convention(c) (pid_t) -> pid_t
+    private static let getPid: GetPid? = {
+        let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let symbol = dlsym(rtldDefault, "responsibility_get_pid_responsible_for_pid") else { return nil }
+        return unsafeBitCast(symbol, to: GetPid.self)
+    }()
+
+    /// The process that a process works for, or nil when it works for none.
+    static func pid(of pid: pid_t) -> pid_t? {
+        guard let host = getPid?(pid), host > 0, host != pid else { return nil }
+        return host
+    }
+}
+
 /// What an app answered when asked for its windows.
 enum AXWindowsRead {
     case listed([AXUIElement])
@@ -165,6 +185,8 @@ final class WindowControl {
     private var originalFrames: [CGWindowID: CGRect] = [:]
     var reparkAttempts: [CGWindowID: Int] = [:]
     private var windowOrigins: [CGWindowID: String] = [:]
+    /// The app of each held window, for when the window server names it no more.
+    private var windowPids: [CGWindowID: pid_t] = [:]
     var observers: [pid_t: AXObserver] = [:]
     /// The watched pids, and which of their windows the sweep still has to
     /// park. See `NewWindowTracker`.
@@ -184,6 +206,9 @@ final class WindowControl {
     /// user's screen, by window id. Read by `observe` as a warning, and
     /// dropped as soon as the window ends or reaches the lane's display.
     var offLaneWindows: [CGWindowID: OffLaneWindow] = [:]
+    /// The windows that left the screen while a lane held them, but did not end: a palette
+    /// that its app hides, or a window on another Space. See `returnHiddenWindows`.
+    var hiddenWindows: [CGWindowID: (laneId: String, pid: pid_t)] = [:]
     private var placements: [String: DisplayPlacement] = [:]
     private var displayIds: [String: CGDirectDisplayID] = [:]
     /// Lanes bound to the Mac's primary display (DAEX Cloud Mac). Their
@@ -194,9 +219,10 @@ final class WindowControl {
     /// `LanePlacement`: a park compares it across its wait.
     private var placementGenerations: [String: UInt64] = [:]
     private var nextPlacementGeneration: UInt64 = 1
+    /// The windows that a park waits for. Their lane does not have them yet.
+    private var parking: Set<CGWindowID> = []
     let lock = NSRecursiveLock()
-    /// Each app's sheet map, kept until the app's window set changes. See
-    /// `sheetParents(pid:windowIds:candidate:)`.
+    /// Each app's sheets, kept while it shows the same windows. See `knownSheets`.
     private var sheetMaps: [pid_t: SheetMap] = [:]
     /// The user's apps that were asked for their page; see `PageContents.swift`.
     var pageRequests: [pid_t: String] = [:]
@@ -205,17 +231,33 @@ final class WindowControl {
     /// the observation walk, so a stall one of them sees is skipped by the
     /// other instead of paid for again. See `AXWalkBudget.swift`.
     let stalls: AXStallRegistry
+    /// The window server's entries for a set of options, front to back.
+    let windowInfo: (CGWindowListOption) -> [[String: Any]]
+    /// The active displays and their global frames.
+    private let activeDisplays: () -> [(id: CGDirectDisplayID, bounds: CGRect)]
+    private let runningApplication: (pid_t) -> NSRunningApplication?
+    private let responsibleProcess: (pid_t) -> pid_t?
 
     init(
         ownership: OwnershipRegistry,
         log: @escaping (String) -> Void,
         emit: @escaping (DriverEvent) -> Void,
-        stalls: AXStallRegistry = AXStallRegistry()
+        stalls: AXStallRegistry = AXStallRegistry(),
+        windowInfo: @escaping (CGWindowListOption) -> [[String: Any]] = {
+            CGWindowListCopyWindowInfo($0, kCGNullWindowID) as? [[String: Any]] ?? []
+        },
+        activeDisplays: @escaping () -> [(id: CGDirectDisplayID, bounds: CGRect)] = WindowControl.activeDisplayBounds,
+        runningApplication: @escaping (pid_t) -> NSRunningApplication? = { NSRunningApplication(processIdentifier: $0) },
+        responsibleProcess: @escaping (pid_t) -> pid_t? = ResponsibleProcess.pid(of:)
     ) {
         self.ownership = ownership
         self.log = log
         self.emit = emit
         self.stalls = stalls
+        self.windowInfo = windowInfo
+        self.activeDisplays = activeDisplays
+        self.runningApplication = runningApplication
+        self.responsibleProcess = responsibleProcess
     }
 
     // -----------------------------------------------------------------------
@@ -272,13 +314,14 @@ final class WindowControl {
 
     func clearPlacement(laneId: String) {
         lock.lock()
-        defer { lock.unlock() }
         placements.removeValue(forKey: laneId)
         displayIds.removeValue(forKey: laneId)
         primaryDisplayLanes.remove(laneId)
         placementGenerations.removeValue(forKey: laneId)
+        hiddenWindows = hiddenWindows.filter { $0.value.laneId != laneId }
+        lock.unlock()
         for (pid, lane) in newWindows.watchedPids where lane == laneId {
-            stopWatching(pid: pid)
+            stopWatching(pid: pid, forLane: laneId)
         }
     }
 
@@ -329,41 +372,62 @@ final class WindowControl {
         pid: pid_t? = nil,
         windowIds: Set<CGWindowID>? = nil
     ) -> [DesktopWindow] {
-        let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-        guard let raw = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return []
-        }
+        let raw = windowInfo([.optionAll, .excludeDesktopElements])
         let scope = WindowListScope(laneId: laneId, pid: pid, windowIds: windowIds)
         lock.lock()
         let laneDisplay = laneId.flatMap { displayIds[$0] }
+        let neighbors = laneDisplay == nil ? [] : displayIds.filter { $0.key != laneId && $0.value == laneDisplay }.map(\.key)
         let origins = windowOrigins
         lock.unlock()
         // The apps a lane launched or holds a window of: only theirs are
-        // listed at a panel layer. See `WindowLayerPolicy`.
-        let lanePids = Set(newWindows.watchedPids.keys)
+        // listed at a panel layer. See `WindowLayerPolicy`. The watch alone does not
+        // tell: it can end while a lane still holds a window of the app. A lane's own
+        // listing asks for that lane only: the alert of an app of another lane on the
+        // same display is not this one's to see or to answer. A watch of an app that the
+        // lane did not launch, and holds no window of, tells nothing either.
+        func apps(ofLanes isIncluded: (String) -> Bool) -> Set<pid_t> {
+            let watched = newWindows.watchedPids.filter { pid, watcher in
+                isIncluded(watcher) && (laneId == nil || newWindows.isLaunched(pid: pid))
+            }.keys
+            return Set(watched).union(Self.apps(of: ownership.all.filter { isIncluded($0.laneId) }, in: raw).map(\.pid))
+        }
+        let lanePids = apps { laneId == nil || $0 == laneId }
+        // Not a `lazy var`: the Swift compiler of the release build refuses one that calls a
+        // local function which uses `self`.
+        let neighborPids = neighbors.isEmpty ? [] : apps(ofLanes: neighbors.contains).subtracting(lanePids)
         var windows: [DesktopWindow] = []
         // One AX read per app, at most, and only for apps that have an entry the
         // window server says is not on screen. See `axWindowMinimizedState`.
         var axStateByPid: [pid_t: [CGWindowID: Bool]?] = [:]
-        // Sheets per app, read only when a panel-layer entry is not one of the
-        // app's windows and sits where a sheet would: that is rare.
-        var sheetParentsByPid: [pid_t: [CGWindowID: CGWindowID]] = [:]
-        // Each app's entries below the menu band, built on the first panel
-        // entry that might be a sheet: its window set (the sheet map's cache
-        // key) and the frames a sheet could hang from.
-        var appEntries: [pid_t: [(id: CGWindowID, frame: CGRect, onScreen: Bool)]]?
+        // The sheets of each app that this listing asked for them.
+        var sheetsRead: [pid_t: [CGWindowID: CGWindowID]] = [:]
+        // What each app shows below the menu band: the frames that a sheet could
+        // hang from.
+        lazy var shownByPid = Self.shownWindows(raw)
+        /// The window that an on-screen entry hangs from as a sheet. The app is
+        /// asked only when the entry sits where a sheet would.
+        func sheetParent(of windowId: CGWindowID, frame: CGRect, pid: pid_t) -> CGWindowID? {
+            let shown = shownByPid[pid] ?? [:]
+            let others = shown.filter { $0.key != windowId }.map(\.value)
+            guard WindowLayerPolicy.couldBeSheet(frame: frame, otherWindowFrames: others) else { return nil }
+            if let read = sheetsRead[pid] { return read[windowId] }
+            if let known = knownSheets(pid: pid, shown: shown, candidate: windowId) { return known[windowId] }
+            let read = readSheets(pid: pid, shown: shown)
+            sheetsRead[pid] = read
+            return read[windowId]
+        }
         // One icon per app per reply: the renderer joins it across the app's
         // other rows, so forty windows of eight apps cost eight PNGs.
         var iconSentFor: Set<String> = []
         // Snapshot active display bounds once per listing instead of querying
         // WindowServer (`CGGetActiveDisplayList` + `CGDisplayBounds`) for every
         // entry in `raw`.
-        let activeDisplays = Self.activeDisplayBounds()
+        let activeDisplays = activeDisplays()
         // Reuse `NSRunningApplication` lookups across windows of the same pid.
         var runningAppsByPid: [pid_t: NSRunningApplication?] = [:]
         func runningApp(for pid: pid_t) -> NSRunningApplication? {
             if let cached = runningAppsByPid[pid] { return cached }
-            let app = NSRunningApplication(processIdentifier: pid)
+            let app = runningApplication(pid)
             runningAppsByPid[pid] = app
             return app
         }
@@ -402,13 +466,25 @@ final class WindowControl {
             // Only in a lane's listing, where the scope has already kept just
             // what sits on the lane's display: the panel service's windows on
             // the user's screen are another app's business.
-            let isOpenSavePanel = laneId != nil
-                && !lanePids.contains(ownerPid)
-                && WindowLayerPolicy.isOpenSavePanelService(bundleId: bundleId)
+            let isOpenSavePanel = laneId != nil && WindowLayerPolicy.isOpenSavePanelService(bundleId: bundleId)
+            // On a display that lanes share, the panel is of the lanes of its app: each
+            // other lane read its files, and pressed its buttons. One shell can have started
+            // the apps of two lanes, and then nothing tells whose panel it is.
+            let panelApp = isOpenSavePanel ? responsibleProcess(ownerPid) : nil
+            if isOpenSavePanel, !neighbors.isEmpty {
+                func canShowPanel(_ pid: pid_t) -> Bool { pid == panelApp || responsibleProcess(pid) == panelApp }
+                guard panelApp != nil, lanePids.contains(where: canShowPanel),
+                      !neighborPids.contains(where: canShowPanel) else { continue }
+            }
+            // An app that another lane launched, and that this one has no window of, is not
+            // asked for its sheets: one that hangs held up this lane.
+            if let laneId, !lanePids.contains(ownerPid),
+               let launcher = launcher(ofApp: ownerPid), launcher != laneId { continue }
             guard WindowLayerPolicy.admits(
                 layer: layer,
                 ownerIsLaneApp: lanePids.contains(ownerPid),
-                lookupById: windowIds != nil,
+                // In the listing of a lane an id names no window of the app of another one.
+                lookupById: windowIds != nil && laneId == nil,
                 isOpenSavePanelInLaneListing: isOpenSavePanel
             ) else { continue }
             let appName = (entry[kCGWindowOwnerName as String] as? String)
@@ -441,28 +517,13 @@ final class WindowControl {
                     state = axWindowMinimizedState(pid: ownerPid)
                     axStateByPid[ownerPid] = state
                 }
-                let isAXWindow = state?[windowId] != nil
-                var sheetParent: CGWindowID?
-                if !isAXWindow, state != nil {
-                    if appEntries == nil { appEntries = Self.entriesByPid(raw) }
-                    let entries = appEntries?[ownerPid] ?? []
-                    let others = entries.filter { $0.id != windowId && $0.onScreen }.map(\.frame)
-                    if WindowLayerPolicy.couldBeSheet(frame: frame, otherWindowFrames: others) {
-                        if sheetParentsByPid[ownerPid] == nil {
-                            sheetParentsByPid[ownerPid] = sheetParents(
-                                pid: ownerPid,
-                                windowIds: Set(entries.map(\.id)),
-                                candidate: windowId
-                            )
-                        }
-                        sheetParent = sheetParentsByPid[ownerPid]?[windowId]
-                    }
-                }
                 switch WindowLayerPolicy.panelAdmission(
                     layer: layer,
                     axKnown: state != nil,
-                    isAXWindow: isAXWindow,
-                    sheetParent: sheetParent,
+                    isAXWindow: state?[windowId] != nil,
+                    // Also asked for a window of an app, which can publish its sheet as one,
+                    // and for an app that stalls: it can have told before.
+                    sheetParent: sheetParent(of: windowId, frame: frame, pid: ownerPid),
                     ownerIsLaneApp: lanePids.contains(ownerPid),
                     isPanelSized: WindowLayerPolicy.isPanelSized(frame)
                 ) {
@@ -470,7 +531,23 @@ final class WindowControl {
                 case .sheet(let parent): sheetOf = parent
                 case .none: continue
                 }
+            } else if onScreen, ownedBy == nil, !scope.isUnscoped {
+                // A sheet has the layer of its window: 0 on an ordinary one. No lane
+                // needs to hold that window: the user can drag it onto a lane's display.
+                // The scope keeps the other apps of the Mac out of this.
+                sheetOf = sheetParent(of: windowId, frame: frame, pid: ownerPid)
             }
+            // Nothing tells whose a new sheet is while its app hangs.
+            if let laneId, ownedBy == nil, sheetOf == nil, stalls.isStalled(pid: ownerPid),
+               WindowLayerPolicy.couldBeSheet(
+                   frame: frame,
+                   otherWindowFrames: (shownByPid[ownerPid] ?? [:]).filter {
+                       ownership.owner(ofWindow: Int($0.key)).map { $0 != laneId } == true
+                   }.map(\.value)
+               ) { continue }
+            // Lanes on a DAEX Cloud Mac share the primary display.
+            if let laneId, let owner = lane(ofWindow: windowId, sheetOf: sheetOf, pid: panelApp ?? ownerPid),
+               owner != laneId { continue }
             /*
               Off screen is three different facts, and reporting them as one is
               what put an app in the claim picker twice.
@@ -616,28 +693,30 @@ final class WindowControl {
         return state.isEmpty ? nil : state
     }
 
-    /// Each app's entries below the menu band in one window-server listing.
-    private static func entriesByPid(
-        _ raw: [[String: Any]]
-    ) -> [pid_t: [(id: CGWindowID, frame: CGRect, onScreen: Bool)]] {
-        var entries: [pid_t: [(id: CGWindowID, frame: CGRect, onScreen: Bool)]] = [:]
-        for entry in raw {
+    /// What each app has on screen below the menu band in one window-server listing.
+    private static func shownWindows(_ raw: [[String: Any]]) -> [pid_t: [CGWindowID: CGRect]] {
+        var shown: [pid_t: [CGWindowID: CGRect]] = [:]
+        for entry in raw where (entry[kCGWindowIsOnscreen as String] as? Bool) == true {
             guard let layer = entry[kCGWindowLayer as String] as? Int, layer >= 0, layer < WindowLayerPolicy.menuBand,
                   let windowNumber = entry[kCGWindowNumber as String] as? UInt32,
                   let ownerPid = entry[kCGWindowOwnerPID as String] as? Int32 else { continue }
             let boundsDict = entry[kCGWindowBounds as String] as? [String: Any]
-            let frame = boundsDict.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
-            let onScreen = (entry[kCGWindowIsOnscreen as String] as? Bool) ?? false
-            entries[ownerPid, default: []].append((CGWindowID(windowNumber), frame, onScreen))
+            shown[ownerPid, default: [:]][CGWindowID(windowNumber)]
+                = boundsDict.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) } ?? .zero
         }
-        return entries
+        return shown
     }
 
-    /// One app's sheet map as of a window set.
+    /// One app's sheets: sheet window id → the id of the window it hangs from.
     private struct SheetMap {
-        let windowIds: Set<CGWindowID>
+        /// What the app had on screen. An app hides a panel and shows it again as
+        /// the sheet of another window, so only the same windows at the same
+        /// places have the same sheets.
+        let shown: [CGWindowID: CGRect]
         let parents: [CGWindowID: CGWindowID]
-        /// When this window set was first seen.
+        /// The ids of its ordinary windows, which are no sheets.
+        let windows: Set<CGWindowID>
+        /// When the app first showed this.
         let since: Date
     }
 
@@ -646,66 +725,82 @@ final class WindowControl {
     /// after the window server lists it.
     private static let sheetPublishGrace: TimeInterval = 3
 
-    /// `axSheetParents`, cached per app until its window set changes, so the
-    /// watcher's sweep every second does not re-read the children and roles
-    /// of every window of an app that keeps a popover open. A `candidate`
-    /// missing from the cached map is asked about again only while the window
-    /// set is new (`sheetPublishGrace`); after that the map is trusted.
-    private func sheetParents(
-        pid: pid_t,
-        windowIds: Set<CGWindowID>,
-        candidate: CGWindowID
-    ) -> [CGWindowID: CGWindowID] {
-        let now = Date()
+    /// The cached sheets of an app, so the watcher's sweep every second does not
+    /// read the children and roles of every window of an app that keeps a popover
+    /// open. Nil when the app must be asked: it shows something else now, or it
+    /// shows the `candidate` for so short a time that it may not have published it.
+    private func knownSheets(
+        pid: pid_t, shown: [CGWindowID: CGRect], candidate: CGWindowID
+    ) -> [CGWindowID: CGWindowID]? {
         lock.lock()
-        let cached = sheetMaps[pid].flatMap { $0.windowIds == windowIds ? $0 : nil }
+        defer { lock.unlock() }
+        guard let map = sheetMaps[pid], map.shown == shown,
+              map.parents[candidate] != nil || map.windows.contains(candidate)
+                || Date().timeIntervalSince(map.since) >= Self.sheetPublishGrace else { return nil }
+        return map.parents
+    }
+
+    /// Asks an app for its sheets. A sheet (`AXSheet`) is a child of its window in
+    /// the Accessibility tree, not one of the app's `AXWindows`, though the window
+    /// server lists it as a window of its own.
+    private func readSheets(pid: pid_t, shown: [CGWindowID: CGRect]) -> [CGWindowID: CGWindowID] {
+        lock.lock()
+        let last = sheetMaps[pid]
         lock.unlock()
-        if let cached,
-           cached.parents[candidate] != nil || now.timeIntervalSince(cached.since) >= Self.sheetPublishGrace {
-            return cached.parents
+        // What an app that stops answering told before is used now and not cached:
+        // the next listing after the cooldown asks it again. A sheet that is no longer
+        // over its window can be the sheet of another one now.
+        let known = (last?.parents ?? [:]).filter { sheet, parent in
+            guard let frame = shown[sheet], let window = shown[parent] else { return false }
+            return WindowLayerPolicy.couldBeSheet(frame: frame, otherWindowFrames: [window])
         }
-        // An app that could not be read is asked again next time.
-        guard let parents = axSheetParents(pid: pid) else { return cached?.parents ?? [:] }
+        guard AXWindowBridge.isAvailable, let elements = axWindowElements(pid: pid) else { return known }
+        let windows = elements.compactMap { element in AXWindowBridge.windowId(of: element).map { (element, $0) } }
+        var windowIds: Set<CGWindowID> = []
+        var below: [(window: CGWindowID, sheets: [CGWindowID])] = []
+        for (window, windowId) in windows {
+            guard let sheets = sheets(below: window, pid: pid) else { return known }
+            below.append((windowId, sheets.map(\.id).filter { $0 != windowId }))
+            // An app can list a new sheet before the window of it does.
+            if Self.stringAttribute(window, kAXRoleAttribute) != kAXSheetRole { windowIds.insert(windowId) }
+        }
+        // Some apps list a sheet among their windows too. It is no parent: what hangs from
+        // it hangs from its window as well.
+        let sheets = Set(below.flatMap(\.sheets))
+        let parents = below.filter { !sheets.contains($0.window) }.reduce(into: [CGWindowID: CGWindowID]()) { parents, entry in
+            for sheet in entry.sheets { parents[sheet] = entry.window }
+        }
         lock.lock()
-        sheetMaps[pid] = SheetMap(windowIds: windowIds, parents: parents, since: cached?.since ?? now)
+        defer { lock.unlock() }
+        sheetMaps[pid] = SheetMap(shown: shown, parents: parents, windows: windowIds, since: last.flatMap { $0.shown == shown ? $0.since : nil } ?? Date())
         // Apps that quit leave their map behind; sweep them out now and then.
         if sheetMaps.count > 32 {
             sheetMaps = sheetMaps.filter { kill($0.key, 0) == 0 }
         }
-        lock.unlock()
         return parents
     }
 
-    /// The sheets attached to one app's windows: sheet window id → the id of
-    /// the window it hangs from. Empty when the app has none; nil when it
-    /// cannot be read.
-    ///
-    /// A sheet (`AXSheet`) is a child of its window in the Accessibility tree,
-    /// not one of the app's `AXWindows`, though the window server lists it as
-    /// a window of its own.
-    private func axSheetParents(pid: pid_t) -> [CGWindowID: CGWindowID]? {
-        guard AXWindowBridge.isAvailable, let elements = axWindowElements(pid: pid) else { return nil }
-        var parents: [CGWindowID: CGWindowID] = [:]
-        for element in elements {
-            guard let parentId = AXWindowBridge.windowId(of: element) else { continue }
-            for sheet in Self.sheetChildren(of: element, pid: pid, control: self) {
-                if let sheetId = AXWindowBridge.windowId(of: sheet) { parents[sheetId] = parentId }
+    /// Every sheet that hangs from a window, nested ones too: "Replace?" hangs from
+    /// a Save sheet. Each is visited once, because a wrong tree can have a sheet in
+    /// itself. Nil when the app stops answering, after one short timeout.
+    private func sheets(below window: AXUIElement, pid: pid_t) -> [(id: CGWindowID, element: AXUIElement)]? {
+        var found: [(id: CGWindowID, element: AXUIElement)] = [], queue = [window]
+        var reader = AXWalkReader(deadline: .distantFuture)
+        while let parent = queue.popLast() {
+            AXUIElementSetMessagingTimeout(parent, AXTimeouts.walkRead)
+            for child in reader.children(parent) {
+                AXUIElementSetMessagingTimeout(child, AXTimeouts.walkRead)
+                guard reader.string(child, kAXRoleAttribute) == kAXSheetRole, let id = AXWindowBridge.windowId(of: child),
+                      !found.contains(where: { $0.id == id }) else { continue }
+                found.append((id, child))
+                queue.append(child)
+            }
+            guard !reader.timedOut else {
+                noteStall(pid: pid, during: "reading a window's sheets")
+                return nil
             }
         }
-        return parents
-    }
-
-    /// A window's attached sheets, read with the walk's short timeout.
-    static func sheetChildren(of window: AXUIElement, pid: pid_t, control: WindowControl) -> [AXUIElement] {
-        AXUIElementSetMessagingTimeout(window, AXTimeouts.walkRead)
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(window, kAXChildrenAttribute as CFString, &value)
-        if AXCallResult.classify(rawError: result.rawValue) == .timedOut {
-            control.noteStall(pid: pid, during: "reading a window's sheets")
-            return []
-        }
-        guard result == .success, let children = value as? [AXUIElement] else { return [] }
-        return children.filter { stringAttribute($0, kAXRoleAttribute) == (kAXSheetRole as String) }
+        return found
     }
 
     /// Whether a CoreGraphics entry is a window a person could point at.
@@ -757,12 +852,116 @@ final class WindowControl {
     }
 
     /// One window by id. Scoped to that id, so the lookup reads only its
-    /// own app through Accessibility, and only when it is off screen.
+    /// own app through Accessibility, and only when it is off screen or can be a sheet.
     func window(withId windowId: CGWindowID) -> DesktopWindow? {
         listWindows(windowIds: [windowId]).first
     }
 
-    private static func activeDisplayBounds() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
+    /// The window of the macOS service that draws the files and the buttons of an Open
+    /// or Save panel; nil for any other window. It is hidden, has the frame of the
+    /// panel, and the first element in the panel names it. The panel passes no posted
+    /// event on: a click on a file did nothing.
+    func panelService(behind panel: WindowHitCandidate) -> WindowHitCandidate? {
+        guard let listed = window(withId: panel.windowId), let element = axWindow(for: listed) else { return nil }
+        AXUIElementSetMessagingTimeout(element, AXTimeouts.walkRead)
+        var children: CFArray?
+        guard AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, 1, &children) == .success,
+              let content = (children as? [AXUIElement])?.first,
+              let id = AXWindowBridge.windowId(of: content), id != panel.windowId,
+              let owner = hiddenWindow(id)?.pid,
+              WindowLayerPolicy.isOpenSavePanelService(bundleId: runningApplication(owner)?.bundleIdentifier)
+        else { return nil }
+        return WindowHitCandidate(pid: owner, frame: panel.frame, windowId: id)
+    }
+
+    /// A window by its id. The window server names no window that is off screen when it
+    /// is asked for that one alone.
+    func hiddenWindow(_ id: CGWindowID) -> WindowHitCandidate? {
+        guard let entry = windowInfo([.optionAll, .excludeDesktopElements])
+                .first(where: { $0[kCGWindowNumber as String] as? UInt32 == id }),
+              let owner = entry[kCGWindowOwnerPID as String] as? pid_t,
+              let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+              let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+        return WindowHitCandidate(pid: owner, frame: frame, windowId: id)
+    }
+
+    /// Whether another lane with the same display holds a window of an app, or launched it
+    /// and waits for the first one. Only then can a popover of the app on that display be
+    /// of another lane.
+    func sharesApp(_ pid: pid_t, onDisplayOf laneId: String) -> Bool {
+        lock.lock()
+        let displays = displayIds
+        lock.unlock()
+        guard let display = displays[laneId] else { return false }
+        if let launcher = launcher(ofApp: pid), launcher != laneId, displays[launcher] == display { return true }
+        let others = ownership.all.filter { $0.laneId != laneId && displays[$0.laneId] == display }
+        return !holds(others, ofApp: pid).isEmpty
+    }
+
+    /// The lane that launched an app and did not give it to the user.
+    private func launcher(ofApp pid: pid_t) -> String? {
+        launchedApps.laneId(forPid: pid) ?? (newWindows.isLaunched(pid: pid) ? newWindows.laneId(forPid: pid) : nil)
+    }
+
+    /// The lane that a window is of. No lane holds a sheet: it is of the lane that holds its
+    /// window. One that nobody holds, such as a new window that waits to be parked, is of
+    /// the lane that launched its app.
+    private func lane(ofWindow windowId: CGWindowID, sheetOf: CGWindowID?, pid: pid_t) -> String? {
+        ownership.owner(ofWindow: Int(windowId))
+            ?? sheetOf.flatMap { ownership.owner(ofWindow: Int($0)) }
+            ?? launcher(ofApp: pid)
+    }
+
+    /// The lane, besides one, that took a window of an app last and still holds it.
+    func lastHolder(ofApp pid: pid_t, besides laneId: String) -> String? {
+        lock.lock()
+        let taken = ownership.all.filter { $0.laneId != laneId && !parking.contains(CGWindowID($0.windowId)) }
+        lock.unlock()
+        return holds(taken, ofApp: pid).max { $0.holdSerial < $1.holdSerial }?.laneId
+    }
+
+    private func holds(_ holds: [WindowOwnership], ofApp pid: pid_t) -> [WindowOwnership] {
+        guard !holds.isEmpty else { return [] }
+        return Self.apps(of: holds, in: windowInfo([.optionAll, .excludeDesktopElements]))
+            .filter { $0.pid == pid }.map(\.hold)
+    }
+
+    /// The app of each held window. A hold does not know it, but the window server's
+    /// entry does.
+    private static func apps(
+        of holds: [WindowOwnership], in entries: [[String: Any]]
+    ) -> [(pid: pid_t, hold: WindowOwnership)] {
+        let holds = Dictionary(uniqueKeysWithValues: holds.map { (UInt32($0.windowId), $0) })
+        guard !holds.isEmpty else { return [] }
+        return entries.compactMap { entry in
+            guard let hold = (entry[kCGWindowNumber as String] as? UInt32).flatMap({ holds[$0] }),
+                  let pid = entry[kCGWindowOwnerPID as String] as? pid_t else { return nil }
+            return (pid, hold)
+        }
+    }
+
+    /// Whether one of these windows is of another lane; see `lane(ofWindow:sheetOf:pid:)`.
+    func isHeldByAnotherLane(_ ids: [CGWindowID], than laneId: String) -> Bool {
+        let owners = Dictionary(uniqueKeysWithValues: ownership.all.map { (CGWindowID($0.windowId), $0.laneId) })
+        guard !ids.contains(where: { owners[$0].map { $0 != laneId } == true }) else { return true }
+        lock.lock()
+        let isAlone = displayIds.keys.allSatisfy { $0 == laneId }
+        lock.unlock()
+        let unowned = Set(ids.filter { owners[$0] == nil })
+        return !isAlone && !unowned.isEmpty && listWindows(windowIds: unowned).contains {
+            lane(ofWindow: $0.id, sheetOf: $0.sheetOf, pid: $0.pid).map { $0 != laneId } == true
+        }
+    }
+
+    /// Whether a frame is on a lane's display: its centre is, or it hangs over an
+    /// edge that no other display is behind.
+    func isOnDisplay(ofLane laneId: String, _ frame: CGRect) -> Bool {
+        guard let display = placement(forLane: laneId)?.frame else { return false }
+        return display.contains(CGPoint(x: frame.midX, y: frame.midY))
+            || display.intersects(frame) && displayId(containing: frame) == nil
+    }
+
+    static func activeDisplayBounds() -> [(id: CGDirectDisplayID, bounds: CGRect)] {
         var displays = [CGDirectDisplayID](repeating: 0, count: 16)
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(16, &displays, &count) == .success else { return [] }
@@ -788,7 +987,7 @@ final class WindowControl {
     }
 
     private func displayId(containing frame: CGRect) -> CGDirectDisplayID? {
-        Self.displayId(containing: frame, in: Self.activeDisplayBounds())
+        Self.displayId(containing: frame, in: activeDisplays())
     }
 
     private func isSingleInstanceCached(bundleId: String?, application: NSRunningApplication?) -> Bool {
@@ -856,28 +1055,29 @@ final class WindowControl {
     func axWindow(for window: DesktopWindow, cachedElements: [AXUIElement]? = nil) -> AXUIElement? {
         guard let elements = cachedElements ?? axWindowElements(pid: window.pid) else { return nil }
 
-        if AXWindowBridge.isAvailable {
-            for element in elements where AXWindowBridge.windowId(of: element) == window.id {
-                return element
-            }
-            // A sheet is a child of its parent window, not one of `AXWindows`.
-            if let parentId = window.sheetOf,
-               let parent = elements.first(where: { AXWindowBridge.windowId(of: $0) == parentId }) {
-                return Self.sheetChildren(of: parent, pid: window.pid, control: self)
-                    .first { AXWindowBridge.windowId(of: $0) == window.id }
-            }
+        let named = elements.map { (element: $0, id: AXWindowBridge.windowId(of: $0)) }
+        if let own = named.first(where: { $0.id == window.id }) { return own.element }
+        // A sheet is a child of its parent window, not one of `AXWindows`.
+        if let parentId = window.sheetOf {
+            guard let parent = named.first(where: { $0.id == parentId }) else { return nil }
+            return sheets(below: parent.element, pid: window.pid)?.first { $0.id == window.id }?.element
         }
         // Fallback: title first, then frame. Two identical untitled windows in
         // one app are genuinely ambiguous here, and that is reported by picking
-        // nothing rather than picking wrong.
+        // nothing rather than picking wrong. An element that names a window is that
+        // one and no other: a new window has no element yet, and a park of it moved
+        // the user's window with the same title.
+        let unnamed = named.filter { $0.id == nil }.map(\.element)
         if let title = window.title, !title.isEmpty {
-            let titled = elements.filter { Self.stringAttribute($0, kAXTitleAttribute) == title }
+            let titled = unnamed.filter { Self.stringAttribute($0, kAXTitleAttribute) == title }
             if titled.count == 1 { return titled[0] }
         }
-        let matching = elements.filter { element in
+        let matching = unnamed.filter { element in
             guard let frame = Self.frame(of: element) else { return false }
             return abs(frame.origin.x - window.frame.origin.x) < 2
                 && abs(frame.origin.y - window.frame.origin.y) < 2
+                && abs(frame.width - window.frame.width) < 2
+                && abs(frame.height - window.frame.height) < 2
         }
         return matching.count == 1 ? matching[0] : nil
     }
@@ -922,19 +1122,9 @@ final class WindowControl {
     }
 
     static func frame(of element: AXUIElement) -> CGRect? {
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success
-        else { return nil }
-        var origin = CGPoint.zero
-        var size = CGSize.zero
-        guard let positionValue, let sizeValue else { return nil }
-        // swiftlint:disable:next force_cast
-        AXValueGetValue(positionValue as! AXValue, .cgPoint, &origin)
-        // swiftlint:disable:next force_cast
-        AXValueGetValue(sizeValue as! AXValue, .cgSize, &size)
-        return CGRect(origin: origin, size: size)
+        // The reader checks the type of what the app answers.
+        var reader = AXWalkReader(deadline: .distantFuture)
+        return reader.frame(element)
     }
 
     @discardableResult
@@ -1010,11 +1200,18 @@ final class WindowControl {
             originalFrames[windowId] = window.frame
         }
         windowOrigins[windowId] = origin
+        windowPids[windowId] = window.pid
         reparkAttempts[windowId] = 0
+        hiddenWindows.removeValue(forKey: windowId)
+        parking.insert(windowId)
         lock.unlock()
 
         let element: AXUIElement
-        switch axWindowWhenReady(for: window) {
+        let ready = axWindowWhenReady(for: window)
+        lock.lock()
+        parking.remove(windowId)
+        lock.unlock()
+        switch ready {
         case .success(let resolved):
             element = resolved
         case .failure(let failure):
@@ -1092,7 +1289,7 @@ final class WindowControl {
         /// had already ended.
         var window: DesktopWindow?
         /// Every window that left the lane: the one asked for, and for a
-        /// launched app every other window of that instance.
+        /// launched app every other window of that instance that no other lane holds.
         var releasedWindowIds: [CGWindowID]
         /// The launched app instance the user now owns, if the release handed
         /// one over. The lane no longer watches it and `stop` never quits it.
@@ -1113,9 +1310,16 @@ final class WindowControl {
     func release(windowId: CGWindowID) -> ReleaseResult? {
         guard let record = ownership.ownership(ofWindow: Int(windowId)) else { return nil }
         let laneId = record.laneId
-        guard let window = window(withId: windowId) else {
+        let current = window(withId: windowId)
+        lock.lock()
+        // The hidden windows of the app stay with the user too.
+        if let pid = current?.pid ?? windowPids[windowId] {
+            hiddenWindows = hiddenWindows.filter { $0.value.laneId != laneId || $0.value.pid != pid }
+        }
+        lock.unlock()
+        guard let window = current else {
             // The window ended; only the hold on it is left to drop.
-            forgetParked(windowId: windowId)
+            forgetEnded(windowId: windowId, laneId: laneId)
             emitWindowsChanged(laneId: laneId)
             return ReleaseResult(window: nil, releasedWindowIds: [windowId], handedOverPid: nil)
         }
@@ -1139,6 +1343,10 @@ final class WindowControl {
                 released.insert(windowId, at: 0)
             }
             log("released \(window.appName) (pid \(pid)) to the user with \(released.count) window(s); lane \(laneId) no longer watches or quits it")
+            // A lane can take a window of the app before this one adopts the app back.
+            if let next = lastHolder(ofApp: pid, besides: laneId) {
+                startWatching(pid: pid, laneId: next, launched: false)
+            }
             emitWindowsChanged(laneId: laneId)
             var now = self.window(withId: windowId) ?? window
             now.laneId = nil
@@ -1152,15 +1360,26 @@ final class WindowControl {
                 _ = Self.setFrame(element, target)
                 returned.frame = Self.frame(of: element) ?? target
             }
-            if stopWatchingApp, newWindows.laneId(forPid: pid) == laneId {
-                stopWatching(pid: pid)
-            }
+            if stopWatchingApp { stopWatching(pid: pid, forLane: laneId) }
             returned.laneId = nil
             returned.minimized = false
             returned.onDisplayId = displayId(containing: returned.frame)
             emitWindowsChanged(laneId: laneId)
             return ReleaseResult(window: returned, releasedWindowIds: [windowId], handedOverPid: nil)
         }
+    }
+
+    /// Drops a lane's hold on a window that ended. The lane's watch of an app that the
+    /// user started ends with the last window that the lane holds of it: a watch that
+    /// stayed parked the next windows of the user or of another lane.
+    func forgetEnded(windowId: CGWindowID, laneId: String) {
+        lock.lock()
+        let pid = windowPids[windowId]
+        lock.unlock()
+        forgetParked(windowId: windowId)
+        guard let pid, !newWindows.isLaunched(pid: pid),
+              holds(ownership.windows(forLane: laneId), ofApp: pid).isEmpty else { return }
+        stopWatching(pid: pid, forLane: laneId)
     }
 
     /// Drops the lane's hold on a window and the driver's notes about it.
@@ -1172,6 +1391,7 @@ final class WindowControl {
         defer { lock.unlock() }
         reparkAttempts.removeValue(forKey: windowId)
         windowOrigins.removeValue(forKey: windowId)
+        windowPids.removeValue(forKey: windowId)
         return originalFrames.removeValue(forKey: windowId)
     }
 
@@ -1355,9 +1575,10 @@ final class WindowControl {
         return report
     }
 
-    /// Moves every window of `pid` that the lane holds or that sits on the
-    /// lane's display to the user's main screen, and drops the lane's hold on
-    /// them. Returns the windows that left the lane.
+    /// Moves every window of `pid` that the lane holds, or that sits on the
+    /// lane's display and no lane holds, to the user's main screen, and drops the
+    /// lane's hold on them. Returns the windows that left the lane, without the sheets,
+    /// which go with their windows.
     @discardableResult
     func moveWindowsToMainScreen(pid: pid_t, laneId: String) -> [CGWindowID] {
         let main = Self.mainScreenPlacement()
@@ -1369,9 +1590,11 @@ final class WindowControl {
         var left: [CGWindowID] = []
         var moved = 0
         for window in listWindows(pid: pid) {
-            let owned = ownership.owner(ofWindow: Int(window.id)) == laneId
-            guard owned || (laneDisplay != nil && window.onDisplayId == laneDisplay) else { continue }
+            let owner = ownership.owner(ofWindow: Int(window.id)), owned = owner == laneId
+            guard owned || (owner == nil && laneDisplay != nil && window.onDisplayId == laneDisplay) else { continue }
             if owned { forgetParked(windowId: window.id) }
+            // A sheet moves and leaves with its window, which another lane can hold.
+            guard window.sheetOf == nil else { continue }
             left.append(window.id)
             guard let element = axWindow(for: window) else { continue }
             let size = CGSize(

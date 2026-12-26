@@ -1,7 +1,7 @@
 name: Runtime binaries
 
 # Standalone ADE runtime binary build and smoke-test matrix. ci.yml calls it
-# with the matrix picked by runtime-binaries-gate (all five targets on push to
+# with the matrix picked by scope (all five targets on push to
 # main, packaging changes, or PRs carrying `runtime-binaries`; linux-x64 only
 # on ordinary PRs). runtime-binaries-label.yml calls it with all five targets
 # when the `runtime-binaries` label is added to an open PR, so `daex prs create
@@ -23,6 +23,7 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(inputs.matrix) }}
@@ -66,7 +67,11 @@ jobs:
         run: echo "PYTHON=$(python3 -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
 
       - name: Install ADE CLI dependencies
-        run: cd apps/ade-cli && npm ci --no-audit --no-fund --maxsockets=50
+        shell: bash
+        # A second try: npm does not repeat a download that stops in the middle.
+        run: |
+          cd apps/ade-cli
+          npm ci --no-audit --no-fund --maxsockets=50 || npm ci --no-audit --no-fund --maxsockets=50
 
       - name: Delete retired Linux npm download caches on main
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'

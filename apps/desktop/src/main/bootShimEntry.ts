@@ -43,6 +43,9 @@ export type DesktopBootHandle = DaexBootHandle & {
   desktopCrashReferee?: DesktopCrashReferee | null;
 };
 
+/** On in the dev launcher's build only, and written out where it is used: see the same name in `main.ts`. */
+declare const __ADE_DEV_HARNESS__: boolean | undefined;
+
 function computeLockedNodeModulesPaths(appDir: string): string[] {
   if (app.isPackaged && process.resourcesPath) {
     return buildPackagedRuntimeNodeModulePaths({ resourcesPath: process.resourcesPath });
@@ -54,6 +57,26 @@ export function bootDesktop(options: {
   appDir: string;
   builtinMainPath: string;
 }): void {
+  // Before the shim notes this launch under ADE_HOME. `main.ts`, which turns the
+  // mode on, asks again; it also folds `DAEX_*` names into `ADE_*`, which has not
+  // happened yet here. The rule is loaded by path because an import would put its
+  // files in `shellNativeHash`, though no shipped shell holds them, and `fs` here
+  // because an import would change the shipped bundle.
+  if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && !app.isPackaged
+    && (process.env.ADE_DEV_HARNESS === "1" || process.env.DAEX_DEV_HARNESS === "1")) {
+    try {
+      const { assertHarnessIsolationPaths } = require(path.join(__dirname, "harnessIsolation.cjs")) as typeof import("./harnessIsolation");
+      assertHarnessIsolationPaths({
+        env: process.env,
+        appDataPath: app.getPath("appData"),
+        checkoutRoot: path.resolve(options.appDir, "..", ".."),
+      });
+    } catch (error) {
+      (require("node:fs") as typeof import("node:fs")).writeSync(2, `[ade] ${error instanceof Error ? error.message : String(error)}\n`);
+      app.exit(1);
+      throw error;
+    }
+  }
   const shellVersion = app.getVersion();
   const { adeHome, channel: bootChannel } = resolveDesktopBootAdeHome({
     appDir: options.appDir,

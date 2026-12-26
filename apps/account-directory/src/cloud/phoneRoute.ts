@@ -39,6 +39,7 @@ import {
   type CloudPhoneDevice,
   type CloudPhoneProvider,
 } from "./contract";
+import { ACCOUNT_DELETED_MESSAGE } from "./deletedAccount";
 import { fail } from "./http";
 import { NOMAC_PHONE } from "./phoneNomac";
 import type { PhoneProviderServer, PhoneSession } from "./phoneProvider";
@@ -502,12 +503,12 @@ async function startAlongRoute(
         return fail("phone_starting", "Your DAEX Cloud iPhone start is being reconciled. Try again in a moment.", 409);
       }
       if ((accountFence?.meta?.changes ?? 0) !== 1) {
-        return fail("not_found", "This DAEX account no longer exists.", 404);
+        return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
       }
       return fail("phone_starting", "Your DAEX Cloud iPhone is already starting. Try again in a moment.", 409);
     }
     if (!persisted || persisted.deleted_tombstone === 1) {
-      return fail("not_found", "This DAEX account no longer exists.", 404);
+      return fail("not_found", ACCOUNT_DELETED_MESSAGE, 404);
     }
     const effectiveProvider: CloudPhoneProvider = isCloudPhoneProvider(persisted.provider) ? persisted.provider : provider;
     const authIdempotencyKey = persisted.idempotency_key;

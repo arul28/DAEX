@@ -24,7 +24,10 @@
  *    deleted or flagged internal since, has no address, already ran an agent
  *    (`accountWorkSql`: work the server sees, or a computer saying an agent
  *    ran on it), or whose row came due more than two days ago (a late
- *    webhook, or a Worker that had no Resend key).
+ *    webhook, or a Worker that had no Resend key). It can wait, so it gives
+ *    way to the emails that can't: once the day's emails reach the soft cap,
+ *    or Resend's quota is used up, the rest wait for midnight UTC
+ *    (`cloud/resendBudget.ts`), and the wait costs no try.
  * 3. A sent email is also one `ade_welcome_email_sent` PostHog event on the
  *    account's distinct id, so a dashboard can compare who came back. Links in
  *    the email carry `utm_campaign=welcome_day2`.
@@ -47,12 +50,12 @@ import {
   FROM_ADDRESS,
   isExampleAddress,
   lookupClerkUser,
-  readResendRefusal,
-  REQUEST_TIMEOUT_MS,
+  postToResend,
   type ClerkUserLookup,
-  RESEND_URL,
+  type ResendAnswer,
   type ResendRefusal,
 } from "./cloud/email";
+import { lowPriorityHold, type LowPriorityHold } from "./cloud/resendBudget";
 import { logCloud, reportCloudFailure, warnCloud } from "./cloud/store";
 import { BAND_IMAGE_URL, COLORS, escapeHtml, FONT, LOGO_URL, renderEmailPage, SITE_URL, type EmailAction } from "./emailFrame";
 import { accountDistinctId, uuidFromSeed } from "./sinkUtils";
@@ -187,15 +190,20 @@ export async function runWelcomeEmails(env: WelcomeEmailEnv, scheduledMs: number
   `).bind(now, now - CLAIM_TIMEOUT_MS).all<DueRow>();
   if (!results.length) return;
   const settings = readSender(env);
+  let hold: LowPriorityHold | null = null;
   for (const row of results) {
     // Waiting rows still end as stale once they are too old to say "yesterday".
     if (Date.now() - row.due_at > STALE_AFTER_MS) {
       await finish(env.DB, row.user_id, "skipped_stale");
       continue;
     }
-    if (settings.kind === "ready") await sendOne(env, env.DB, row, settings.sender);
+    if (settings.kind !== "ready" || hold) continue;
+    // Asked before each claim: the last email may have been the one that reached the cap.
+    hold = await lowPriorityHold(env.DB, Date.now());
+    if (!hold) await sendOne(env, env.DB, row, settings.sender);
   }
   if (settings.kind === "blocked") warnCloud("welcome_email.waiting", { reason: settings.reason, due: results.length });
+  else if (hold) warnCloud("welcome_email.waiting", { ...hold, due: results.length });
 }
 
 async function finish(db: D1Database, userId: string, outcome: Outcome, variant?: WelcomeVariant): Promise<void> {
@@ -274,39 +282,36 @@ async function sendOne(env: WelcomeEmailEnv, db: D1Database, row: DueRow, sender
   const unsubscribe = await unsubscribeUrl(env, sender.origin, row.user_id);
   const email = renderWelcomeEmail({ variant, firstName: user.firstName, signedUpAtMs: row.signed_up_at, unsubscribeUrl: unsubscribe });
 
-  let response: Response;
+  let answer: ResendAnswer;
   try {
-    response = await fetch(RESEND_URL, {
-      method: "POST",
+    answer = await postToResend(env, sender.resendKey, {
+      from: FROM_ADDRESS,
+      to: [user.email],
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
       headers: {
-        authorization: `Bearer ${sender.resendKey}`,
-        "content-type": "application/json",
-        "idempotency-key": `welcome-day2/${await uuidFromSeed(`ade-welcome-email-v1:${row.user_id}`)}`,
+        "List-Unsubscribe": `<${unsubscribe}>`,
+        "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
       },
-      body: JSON.stringify({
-        from: FROM_ADDRESS,
-        to: [user.email],
-        subject: email.subject,
-        text: email.text,
-        html: email.html,
-        headers: {
-          "List-Unsubscribe": `<${unsubscribe}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-        },
-        tags: [{ name: "kind", value: "welcome_day2" }, { name: "variant", value: variant }],
-      }),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
+      tags: [{ name: "kind", value: "welcome_day2" }, { name: "variant", value: variant }],
+    }, `welcome-day2/${await uuidFromSeed(`ade-welcome-email-v1:${row.user_id}`)}`);
   } catch {
     return retryLater("resend_unreachable");
   }
   // 409: an earlier try under the same idempotency key already reached
   // Resend (its answer was lost), so that email is the one that went.
-  if (!response.ok && response.status !== 409) {
-    const refusal = await readResendRefusal(response);
-    warnCloud("welcome_email.refused", { variant, status: response.status, attempt, ...refusal });
-    if (retryableResendStatus(response.status)) return retryLater(`resend_${response.status}`, refusal);
-    reportCloudFailure("welcome_email.failed", { code: `resend_${response.status}` }, "welcome_email", refusal);
+  if (!answer.ok && answer.status !== 409) {
+    const { status, refusal } = answer;
+    warnCloud("welcome_email.refused", { variant, status, attempt, ...refusal });
+    if (answer.quotaSpent) {
+      // Not this email's fault: the row is as it was before the claim, and goes out once the quota is back.
+      await db.prepare("update welcome_emails set claimed_at = null, attempts = attempts - 1 where user_id = ? and claimed_at = ? and finished_at is null")
+        .bind(row.user_id, claimedAt).run();
+      return;
+    }
+    if (retryableResendStatus(status)) return retryLater(`resend_${status}`, refusal);
+    reportCloudFailure("welcome_email.failed", { code: `resend_${status}` }, "welcome_email", refusal);
     return finish(db, row.user_id, "failed", variant);
   }
   await finish(db, row.user_id, "sent", variant);

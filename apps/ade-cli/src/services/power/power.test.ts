@@ -37,7 +37,6 @@ import {
   type SuspendGapDetector,
 } from "./suspendGapDetector";
 import { createBrainKeepAwakeService } from "./brainKeepAwakeService";
-import { prWatchRestWakeAfterMs } from "./cloudRestWake";
 import {
   CLOUD_MAC_WAITING_ON_PERSON_GRACE_MS,
   CLOUD_OVERDUE_TIMER_IGNORE_MS,
@@ -54,7 +53,6 @@ import {
 } from "./cloudKeepAwake";
 import { createCloudRemoteWorkHold } from "./cloudRemoteWorkHold";
 import { createCloudDiskGrower } from "./cloudDiskGrow";
-import { createCloudSetupUpsizer } from "./cloudSetupUpsize";
 import { CloudProviderError } from "../../../../desktop/src/main/services/adeCloud/cloudProvider";
 import { cloudDiskGrowStatePath } from "./cloudDiskGuard";
 import { cloudCatalogOf } from "../../../../desktop/src/shared/adeCloud";
@@ -2202,12 +2200,13 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
   // 48. An older server's Large held 50, which a 4 GB start in 4 GB steps can't land on, so its last whole step is 48. Last: what the next boot (a new
   // grower on the same state file, as after the grow's restart) tells the chat: the size grown to, and the `--disk`
   // asked for when it stopped short of it, so its card can say why.
-  it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null]>([
+  it.each<[string, number, number, number, { needFreeBytes: number } | { toGb: number }, string, number[], RegExp | null, { toGb: number; askedToGb: number | null } | null, string?]>([
     ["--free grows to the smallest step that frees what was asked, with nothing to ask", 16, 8, 2.7, { needFreeBytes: 7.2 * GB }, "grown", [16], null, { toGb: 16, askedToGb: null }],
     ["--disk at a maximum off the step ladder grows to its last whole step, and says why", 8, 4, 3.4, { toGb: 50 }, "grown", [48], /48 GB is the most this size's disk grows to/, { toGb: 48, askedToGb: 50 }],
     ["--disk at the maximum on a disk already at its last step grows nothing, and says so", 8, 48, 3, { toGb: 50 }, "limit", [], /already 48 GB, the most/, null],
     ["--disk past the maximum is refused", 8, 4, 3.4, { toGb: 60 }, "limit", [], /grows to 50 GB/, null],
-  ])("%s", async (_label, memoryGb, diskGb, freeGb, want, state, grows, message, nextBoot) => {
+    ["a grow the provider has no room for says so at once, and leaves nothing to wait on", 16, 8, 2.7, { needFreeBytes: 7.2 * GB }, "unavailable", [], /no room for it right now/, null, "no_capacity"],
+  ])("%s", async (_label, memoryGb, diskGb, freeGb, want, state, grows, message, nextBoot, refusedWith) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-disk-fit-"));
     try {
       const statfs = vi.spyOn(fs, "statfsSync").mockReturnValue(disk(freeGb, diskGb));
@@ -2223,6 +2222,7 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
           catalog: { ...catalog, sizes: catalog.sizes.map((size) => (size.tier === "large" ? { ...size, diskMaxGb: 50 } : size)) },
         }),
         resizeInstance: async (_id: string, resources: { disk?: number }) => {
+          if (refusedWith) throw new CloudProviderError("DAEX Cloud has no room for it right now.", refusedWith, 503);
           resized.push(resources.disk ?? 0);
           // The bigger disk lands (here without the restart that would end the brain).
           statfs.mockReturnValue(disk(10.5, resources.disk ?? diskGb));
@@ -2240,70 +2240,6 @@ describe("cloud disk grow an agent or the Android emulator asks for", () => {
       if (message) expect(result.message).toMatch(message);
       const told = createCloudDiskGrower({ instanceId: "i-1", client: async () => client as never, path: home, adeHome: home }).afterRestart();
       expect(told ? { toGb: told.toGb, askedToGb: told.askedToGb } : null).toEqual(nextBoot);
-    } finally {
-      fs.rmSync(home, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("cloud setup upsize for a lane setup that ran out of memory", () => {
-  const OUT_OF_MEMORY = "Setup used nearly all of this computer's memory (4 GB), so ADE stopped it before the computer had to restart. Use a bigger size, or make setup use less memory, then retry.";
-
-  // How the launch's record reads its size choice, what the account server answers the ask (a move it starts, its
-  // 409 `size_kept`, a refusal, a lost answer), whether that run's setup moved up, and whether the next run of the
-  // same launch on the same Small may ask again.
-  it.each<[string, "default" | "picked" | "unreadable", "starts" | "kept" | "out_of_hours" | "lost", "growing" | "refused", boolean]>([
-    ["a move the server starts", "default", "starts", "growing", false],
-    ["a lost answer (the move may have happened)", "default", "lost", "growing", false],
-    ["a size the server keeps (picked for the launch)", "unreadable", "kept", "refused", true],
-    ["a size the launch's record says was picked: never asked", "picked", "starts", "refused", true],
-    ["a move refused for hours", "default", "out_of_hours", "refused", true],
-  ])("%s", async (_label, choice, answer, state, asksAgain) => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-upsize-"));
-    try {
-      const resizes: unknown[] = [];
-      const server = {
-        getInstance: async () => ({ resources: { cpu: 2, memory: 4, disk: 8 }, metadata: {} }),
-        getAccount: async () => { throw new Error("no catalog here"); },
-        resizeInstance: async (...args: unknown[]) => {
-          resizes.push(args);
-          if (answer === "kept") throw new CloudProviderError("Small was picked for this launch, so ADE didn't move it up.", "size_kept", 409, { reason: "picked" });
-          if (answer === "out_of_hours") throw new CloudProviderError("You're out of hours.", "out_of_hours", 402);
-          if (answer === "lost") throw new CloudProviderError("ADE Cloud did not answer in time. Try again.", "timeout", 0);
-          return "updating";
-        },
-      };
-      const readLaunch = async () => {
-        if (choice === "unreadable") throw new Error("network down");
-        return { request: { sizeChoice: choice } };
-      };
-      const upsizer = createCloudSetupUpsizer({ instanceId: "i-1", client: async () => server as never, adeHome: home, memTotalMb: () => 3_900, readLaunch });
-      const setup = upsizer.setupMemory(() => true);
-      const controller = new AbortController();
-
-      expect(setup.outOfMemory({ launchId: "launch-1", error: OUT_OF_MEMORY })).toEqual({ upsize: true });
-      const room = await setup.moreMemory({ launchId: "launch-1", laneId: "lane-1", signal: controller.signal });
-      controller.abort();
-
-      expect(room?.state).toBe(state);
-      // The move asked for is Medium, for this launch, as the computer's own; a picked size is never asked to move.
-      expect(resizes).toEqual(choice === "picked" ? [] : [["i-1", { cpu: 4, memory: 8 }, { computerIdle: true, origin: "auto", launchId: "launch-1" }]]);
-      if (room?.state === "refused") expect(room.error).toMatch(/^Setup used nearly all of this computer's memory .*\. \S/);
-      // A move that started counts (one step per launch); one that didn't is taken back, so a Retry asks again.
-      expect(createCloudSetupUpsizer({ instanceId: "i-1", client: async () => server as never, adeHome: home, memTotalMb: () => 3_900 })
-        .setupMemory(() => true).outOfMemory({ launchId: "launch-1", error: OUT_OF_MEMORY }).upsize).toBe(asksAgain);
-    } finally {
-      fs.rmSync(home, { recursive: true, force: true });
-    }
-  });
-
-  it("a computer already bigger than a Small never asks to move", () => {
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-cloud-upsize-"));
-    try {
-      const client = vi.fn(async () => null);
-      const setup = createCloudSetupUpsizer({ instanceId: "i-1", client, adeHome: home, memTotalMb: () => 7_800 }).setupMemory(() => true);
-      expect(setup.outOfMemory({ launchId: "launch-1", error: OUT_OF_MEMORY })).toEqual({ upsize: false, error: OUT_OF_MEMORY });
-      expect(client).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(home, { recursive: true, force: true });
     }
@@ -2372,6 +2308,30 @@ describe("cloud prepare-stop before a delete", () => {
     expect(cloudDeleteFreezeRefusal(Date.now() + CLOUD_DELETE_FREEZE_MS + 1)).toBeNull();
     // The stopped chat's saved row reads Stopped while the computer rests; a kept question's never does.
     expect(cloudChatStoppedForRest(input.waiting ? "chat-2" : "chat-1")).toBe(!input.waiting);
+  });
+
+  // What a Scout's next home reads when this computer is gone.
+  it("saves each Scout's account copy once its turn is stopped and uploads them, and never waits on an account that hangs", async () => {
+    const log: string[] = [];
+    const copyOf = (id: string, save = async () => {}) => ({ save: vi.fn(async (reason: string) => { log.push(`${id}:${reason}`); await save(); }) });
+    const cto = copyOf("cto");
+    const scouts = { ...(runtimeWith({ busy: () => 0, onInterrupt: () => log.push("stopped") }) as object), botServices: { list: () => [{ accountCopy: copyOf("scout") }, { accountCopy: null }] } };
+    // A project's CTO is in both of its lists.
+    const project = { ...(runtimeWith({ busy: () => 0 }) as object), botServices: { list: () => [{ accountCopy: cto }] }, ctoAccountCopyService: cto };
+    const runtimes = [scouts, project] as never;
+
+    await prepareCloudComputerToStop({ runtimes, timeoutMs: 40_000, syncAccount: async () => { log.push("uploaded"); } });
+    // Twice: the first may join an upload that began before the copies were written.
+    expect(log).toEqual(["stopped", "scout:move_out", "cto:move_out", "uploaded", "uploaded"]);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const stopping = prepareCloudComputerToStop({ runtimes, timeoutMs: 40_000, syncAccount: () => new Promise(() => {}) });
+      await vi.advanceTimersByTimeAsync(40_000);
+      await expect(stopping).resolves.toMatchObject({ interruptedChats: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a prepare that fails part way leaves nothing frozen", async () => {
@@ -2822,23 +2782,6 @@ describe("cloud Mac drive care", () => {
 
     expect(started != null).toBe(runs);
     await started;
-  });
-});
-
-describe("prWatchRestWakeAfterMs", () => {
-  const running = [{ checksPending: true }];
-  const quiet = [{ checksPending: false }];
-  // Blind self-wake PR polling is disabled; resting PR watches rely on server-side ETag checks.
-  it.each([
-    ["no watches", { watches: [], serverWatched: false, onMac: false }, null],
-    ["the server watches them", { watches: running, serverWatched: true, onMac: false }, null],
-    ["CI running", { watches: running, serverWatched: false, onMac: false }, null],
-    ["no CI running", { watches: quiet, serverWatched: false, onMac: false }, null],
-    ["on a Mac", { watches: running, serverWatched: false, onMac: true }, null],
-    ["a failed read with nothing read", { watches: [], readFailed: true, serverWatched: false, onMac: false }, null],
-    ["a failed read on a Mac", { watches: [], readFailed: true, serverWatched: false, onMac: true }, null],
-  ])("%s", (_label, args, expected) => {
-    expect(prWatchRestWakeAfterMs(args)).toBe(expected);
   });
 });
 

@@ -1,3 +1,4 @@
+import type { FolderPresence } from "./projectFolderState";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "./crossMachineHandoff";
 import type { OpenProjectBinding, RecentProjectSummary } from "./types/core";
 
@@ -59,6 +60,7 @@ export function pickMachineProject<T extends {
   projectId: string;
   rootPath: string;
   exists?: boolean;
+  folderState?: FolderPresence["folderState"];
   accountProjectId?: string | null;
   gitOriginUrl?: string | null;
 }>(

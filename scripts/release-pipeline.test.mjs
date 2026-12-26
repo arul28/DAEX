@@ -669,6 +669,8 @@ test("every platform packages the JS built once and proves the app holds the sig
   assert.match(layers, /npm run build/);
   assert.match(layers, /inject-debug-ids\.mjs/);
   assert.match(layers, /build-signed-layers\.mjs/);
+  // Last look at the exact bytes that get signed, after the last step that writes them.
+  assert.match(layers, /inject-debug-ids\.mjs[^]*run: cd apps\/desktop && node scripts\/validate-packaged-tree\.mjs[^]*build-signed-layers\.mjs/);
   assert.match(layers, /REQUIRE_SIGNING: \$\{\{ !inputs\.windows_proof && !inputs\.preview \}\}/);
   assert.match(layers, /--dist shared/);
   for (const name of ["build-mac-release", "build-linux-release", "build-win-release"]) {

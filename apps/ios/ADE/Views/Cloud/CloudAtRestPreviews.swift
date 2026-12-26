@@ -354,7 +354,7 @@ private struct CloudWorkFixture: View {
     NavigationStack {
       List {
         Section {
-          CloudLaneStateLinesContent(state: .asleep, deletingDays: nil)
+          CloudLaneStateLinesContent(state: .asleep)
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
         }

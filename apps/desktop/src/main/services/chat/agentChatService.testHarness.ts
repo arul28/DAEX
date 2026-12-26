@@ -411,7 +411,7 @@ vi.mock("node:child_process", () => ({
       proc.stdin = null;
       proc.stdout = stdout;
       proc.stderr = stderr;
-      proc.pid = 99998;
+      proc.pid = undefined;
       proc.exitCode = null;
       proc.signalCode = null;
       proc.kill = vi.fn();
@@ -553,7 +553,12 @@ vi.mock("node:child_process", () => ({
         return proc;
       }),
       kill: vi.fn(),
-      pid: 99999,
+      // Only the tree-signal tests stub process.kill. A bare spy still calls
+      // the OS, and the exit hook can run after the stub has been restored.
+      get pid() {
+        const kill = process.kill;
+        return vi.isMockFunction(kill) && kill.getMockImplementation() ? 99999 : undefined;
+      },
     };
     return proc;
   }),
@@ -1791,6 +1796,7 @@ function createMockLaneService() {
 function createMockSessionService() {
   const sessions = mockState.sessions;
   const claudePointers = new Map<string, any>();
+  const statusNoteUpdatedAt = new Map<string, string>();
   return {
     create: vi.fn((args: any) => {
       sessions.set(args.sessionId, {
@@ -1898,13 +1904,22 @@ function createMockSessionService() {
         if (args.toolType !== undefined) row.toolType = args.toolType;
         if (args.resumeCommand !== undefined) row.resumeCommand = args.resumeCommand;
       }
+      return row ?? null;
     }),
-    setStatusNote: vi.fn((sessionId: string, note: string | null) => {
+    setLead: vi.fn((sessionId: string, lead: any) => {
+      const row = sessions.get(sessionId);
+      if (!row) return null;
+      row.lead = lead ?? null;
+      return row;
+    }),
+    setStatusNote: vi.fn((sessionId: string, note: string | null, options?: { recordUpdatedAt?: boolean }) => {
       const row = sessions.get(sessionId);
       if (row) row.statusNote = note;
+      if (options?.recordUpdatedAt === false) statusNoteUpdatedAt.delete(sessionId);
+      else statusNoteUpdatedAt.set(sessionId, new Date().toISOString());
       return Boolean(row);
     }),
-    getStatusNoteUpdatedAt: vi.fn(() => null),
+    getStatusNoteUpdatedAt: vi.fn((sessionId: string) => statusNoteUpdatedAt.get(sessionId) ?? null),
     setHeadShaStart: vi.fn(),
     setHeadShaEnd: vi.fn(),
     setImportedTimestamps: vi.fn((sessionId: string, timestamps: {

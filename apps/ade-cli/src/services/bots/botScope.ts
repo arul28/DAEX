@@ -52,6 +52,7 @@ import { resolveBotsStateRoot, resolveBotsWorkspacesRoot, resolveMachineAdeLayou
 import type { BotsScopeHandle, ScoutsLink } from "./botHostRouter";
 import type { BotRegistryStore } from "./botRegistryStore";
 import type { BotSeatOwners } from "./botsScopeRouting";
+import { answerCloudTierRequestIn } from "../cloudTierRequestAnswer";
 import type { BotScreenSyncHost, BotToolsSyncHost } from "../sync/botRemoteCommands";
 import type { ChatToolCommands } from "../sync/syncRemoteCommandService";
 import {
@@ -175,6 +176,17 @@ export async function purgeBotVaultCopy(
   return { removed, ok };
 }
 
+/** What a scout's files on this computer hold, wherever its home is (`BotsScope.openMoved`, the router's `openMovedScout`). */
+export type MovedScoutFiles = {
+  runtime: Pick<AdeRuntime, "sessionService">;
+  chat: Pick<NonNullable<AdeRuntime["agentChatService"]>, "getChatEventHistory">;
+  /** Its `cto/` folder: notes, archive, story, skills, open work. Null when it wasn't here before something made an empty one. */
+  memoryDir: string | null;
+  accountCopy: Pick<NonNullable<BotServiceSet["accountCopy"]>, "noteFilesMoved"> | null;
+  /** Lets go of what was opened only to look. */
+  close: () => Promise<void>;
+};
+
 export type BotsScopeOptions = {
   registry: BotRegistryStore;
   link: () => ScoutsLink | null;
@@ -186,6 +198,8 @@ export type BotsScopeOptions = {
   localDeviceName?: () => string | null;
   localMachineKey?: () => string | null;
   cloudInstanceId?: () => string | null;
+  /** True while DAEX Cloud moves this computer to a new one (`cloudMovingOut`). */
+  movingOut?: () => boolean;
   logger: Logger;
   /**
    * The brain's own endpoint. A scout's chat tells its `daex` commands to call
@@ -541,6 +555,30 @@ export class BotsScope implements BotsScopeHandle {
     this.moveIns.set(botId, moveIn);
   }
 
+  /**
+   * The files a scout has in this scope while its home is still another
+   * computer (a DAEX Cloud move brought them, `cloudScoutHandoff.ts`): read
+   * and noted before its home changes. Boots the scope, hosts nothing.
+   */
+  async openMoved(botId: BotId): Promise<MovedScoutFiles> {
+    const runtime = await this.getRuntime();
+    this.assertNotDisposed();
+    const bot = this.options.registry.get(botId);
+    const chat = runtime.agentChatService;
+    if (!bot || !chat) throw new Error(`The ${BRAND.BOTS_NOUN}' chat service isn't running here.`);
+    const memoryDir = path.join(botMemoryRoot(runtime.projectRoot, botId), "cto");
+    const hosted = this.services.get(botId);
+    // Building one makes its folder: only what arrived is opened.
+    const set = hosted ?? (fs.existsSync(memoryDir) ? this.buildSet(bot, runtime, chat) : null);
+    return {
+      runtime,
+      chat,
+      memoryDir,
+      accountCopy: set?.accountCopy ?? null,
+      close: async () => { if (set && set !== hosted) await disposeBotServices(set); },
+    };
+  }
+
   /** Boots the scope when needed and hosts the scout: its services, then its chat. */
   async hostScout(
     botId: BotId,
@@ -680,6 +718,7 @@ export class BotsScope implements BotsScopeHandle {
       deviceName: this.options.localDeviceName ?? (() => null),
       ...(this.options.localMachineKey ? { machineKey: this.options.localMachineKey } : {}),
       ...(this.options.cloudInstanceId ? { cloudInstanceId: this.options.cloudInstanceId } : {}),
+      ...(this.options.movingOut ? { movingOut: this.options.movingOut } : {}),
       chat: {
         // On a DAEX Cloud home: also what screens show while it rests (tools, models).
         readSources: withRestingCopySources({
@@ -817,10 +856,7 @@ export class BotsScope implements BotsScopeHandle {
       chatSessionId,
       run: async (action, payload, context) => {
         if (action !== "cloud.answerTierRequest") return await commands.run(action, payload, context);
-        const { getAdeActionDomainServices } = await import("../../../../desktop/src/main/services/adeActions/registry");
-        const cloud = getAdeActionDomainServices(runtime).cloud as Record<string, unknown> | null | undefined;
-        if (typeof cloud?.tier_request_answer !== "function") throw new Error(`${BRAND.CLOUD_NAME} isn't available on this computer.`);
-        return await cloud.tier_request_answer({ ...payload, approval: { by: "person" } });
+        return await answerCloudTierRequestIn(runtime, payload);
       },
     };
   }

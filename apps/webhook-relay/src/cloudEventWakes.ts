@@ -1,6 +1,6 @@
 import type { RelayEnv } from "./shared";
 import { CHAT_WAIT_EVENTS } from "../../desktop/src/shared/chatEventWait";
-import { clipRoutineEventFacts, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
+import { clipRoutineEventFacts, workflowRunWaitFact, type RoutineEventFacts } from "../../desktop/src/shared/routineEventFilter";
 import { buildLinearAutomationDispatches, linearWaitFacts } from "../../desktop/src/main/services/automations/linearAutomationDispatch";
 
 /**
@@ -268,6 +268,12 @@ function typedGithubFacts(githubEvent: string, payload: Record<string, unknown>,
       targetBranch: baseRef ?? null,
       draftState: pr?.draft === true ? "draft" : "ready",
     };
+  }
+  if (githubEvent === "workflow_run") {
+    const fact = workflowRunWaitFact(payload);
+    if (!fact) return null;
+    const { htmlUrl: _htmlUrl, ...cloudFacts } = fact;
+    return repo && !cloudFacts.repo ? { ...cloudFacts, repo } : cloudFacts;
   }
   return null;
 }

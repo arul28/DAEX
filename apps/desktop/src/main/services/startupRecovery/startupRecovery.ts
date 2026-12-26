@@ -24,6 +24,7 @@ import {
 import { chooseGoBackPlan, type GoBackPlan } from "./goBackPlan";
 import { BRAND } from "../../../shared/brand";
 import { scrubFreeTextThenCut } from "../../../shared/sentry/scrub";
+import { errorMessage } from "../../../shared/runtimeErrors";
 
 /**
  * The "ADE could not start" window: what makes it appear, and "Go back to the
@@ -162,10 +163,6 @@ export type StartupRecoveryDeps = {
   now?: () => number;
 };
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function errorCodeOf(error: unknown): AdeRecoveryErrorCode | null {
   return toAdeRecoveryErrorCode((error as { code?: unknown } | null)?.code);
 }
@@ -254,7 +251,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         failedDbPath: failed?.dbPath ?? null,
       });
     } catch (error) {
-      logger.warn("startupRecovery.plan_failed", { error: errorText(error) });
+      logger.warn("startupRecovery.plan_failed", { error: errorMessage(error) });
       return null;
     }
   };
@@ -351,7 +348,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         reason,
         fromVersion: runningVersion,
         toVersion: pending.target.targetVersion,
-        error: scrubFreeTextThenCut(errorText(error), 300),
+        error: scrubFreeTextThenCut(errorMessage(error), 300),
       });
     }
     if (ok && pending.undoWentBack) {
@@ -363,7 +360,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
           reason,
           fromVersion: runningVersion,
           toVersion: pending.target.targetVersion,
-          error: scrubFreeTextThenCut(errorText(error), 300),
+          error: scrubFreeTextThenCut(errorMessage(error), 300),
         });
       }
     }
@@ -401,7 +398,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     try {
       raw = await deps.fetchReleaseManifest(target.targetVersion);
     } catch (error) {
-      logger.warn("startupRecovery.go_back_manifest_failed", { version: target.targetVersion, error: errorText(error) });
+      logger.warn("startupRecovery.go_back_manifest_failed", { version: target.targetVersion, error: errorMessage(error) });
       return {
         ok: false,
         message: `${BRAND.NAME} couldn't reach GitHub to get ${target.targetVersion}.`,
@@ -479,7 +476,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
       (error) => {
         const rolledBack = rollbackPendingBeforeInstall("quit_and_install_rejected");
         if (currentPhase().state === "failed") return;
-        failAfterHandoffAbort(version, rolledBack, { error: errorText(error) });
+        failAfterHandoffAbort(version, rolledBack, { error: errorMessage(error) });
       },
     );
   };
@@ -643,7 +640,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
       if (projectOpened || trigger) return;
       const code = errorCodeOf(args.error)
         ?? toAdeRecoveryErrorCode(deps.classifyDatabaseError(args.error, args.projectRoot));
-      const detail = errorText(args.error);
+      const detail = errorMessage(args.error);
       if (code === "brain_crash_looping") {
         if (deps.openedOnRunningVersion(null)) return;
         show({ kind: "brain", code, detail, failedStep: null }, { needsUpdate: true });
@@ -732,7 +729,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
       if (installing !== target.targetVersion) return;
       if (lastBeforeInstallRollbackOk === false) {
         const error = new Error("A previous install rollback did not finish cleanly; refusing to retry go-back restore.");
-        failAfterHandoffAbort(target.targetVersion, false, { error: errorText(error) });
+        failAfterHandoffAbort(target.targetVersion, false, { error: errorMessage(error) });
         throw error;
       }
       lastBeforeInstallRollbackOk = null;
@@ -749,7 +746,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
           if (typeof maybeUndo === "function") undoWentBack = maybeUndo;
         } catch (error) {
           // Only costs the skip: the older build may offer this one again.
-          logger.warn("startupRecovery.went_back_record_failed", { error: errorText(error) });
+          logger.warn("startupRecovery.went_back_record_failed", { error: errorMessage(error) });
         }
         pendingBeforeInstallRollback = { target, restored, undoWentBack };
         // The beta gate reads this: a machine left this build because it
@@ -772,13 +769,13 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
           failGoBack(
             `${BRAND.NAME} couldn't finish putting your data back. Nothing was deleted: your data is in copies on this computer.`,
             `Don't use ${BRAND.NAME} yet. ${SUPPORT}`,
-            { reason: "restore_partial", error: errorText(error) },
+            { reason: "restore_partial", error: errorMessage(error) },
           );
         } else {
           failGoBack(
             `${BRAND.NAME} couldn't put your data back, so it stayed on ${runningVersion}. Nothing was changed.`,
             `Close any other copy of ${BRAND.NAME}, and any terminal running the ${BRAND.CLI} command. ${AGAIN}`,
-            { reason: "restore", error: errorText(error) },
+            { reason: "restore", error: errorMessage(error) },
           );
         }
         throw error;

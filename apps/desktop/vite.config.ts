@@ -111,6 +111,10 @@ export default defineConfig(({ command, mode }) => ({
     asciiChunksPlugin(),
   ],
   worker: workerOptions,
+  define: {
+    // `dev:desktop --harness`: the dev server only, so every built renderer drops its code.
+    __ADE_DEV_HARNESS__: JSON.stringify(command === "serve" && mode !== "demo"),
+  },
   optimizeDeps: {
     // Loaded lazily by the first terminal, so the dep scan misses it; found at
     // runtime, Vite re-optimizes and the open page's import fails with

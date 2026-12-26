@@ -9,6 +9,7 @@ import type { ProviderCompactionSettings } from "../../../shared/compactionSetti
 import type { AgentChatUsageAccountKind } from "../../../shared/types/chat";
 import type { CallerMcpServers } from "../../../shared/callerMcpServers";
 import { PI_THINKING_LEVELS } from "../../../shared/piThinkingLevels";
+import { isRecord } from "../../../shared/guards";
 
 export const PI_SDK_PROTOCOL_VERSION = 2 as const;
 export const PI_SDK_MIN_NODE = "22.19.0" as const;
@@ -111,6 +112,8 @@ export type PiSdkWorkerInit = PiSdkPackageLocation & {
    * that once declared `bash` cannot call it.
    */
   readOnly?: boolean;
+  /** With `readOnly`, a side chat: its shells refuse the chat's own status commands (`daex chat note`) too. */
+  refuseOwnStatus?: boolean;
   /**
    * Load the user's Pi extensions and bind them to ADE's UI bridge. Off by
    * default: extensions run arbitrary code, so ADE chat opts in explicitly and
@@ -474,10 +477,6 @@ export type PiSdkWorkerResponse =
     }
   | { protocolVersion: typeof PI_SDK_PROTOCOL_VERSION; type: "log"; level: "debug" | "info" | "warn" | "error"; message: string; detail?: JsonValue };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
 function nonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -507,11 +506,14 @@ export function isPiSdkAccount(value: unknown): value is PiSdkAccount {
  */
 export type PiSdkSignInRefusal = { providerId: string; providerName: string };
 
-// pi-ai (1.4 and 1.7): `OAuth refresh failed for <provider id>: <the provider's own error>`.
-const PI_OAUTH_REFRESH_FAILURE = /\bOAuth refresh failed for ([A-Za-z0-9._-]+):\s*([^\n]*)/;
+// pi-ai: `OAuth refresh failed for <provider id>: <the provider's own error>`,
+// and since 1.11 the same after `OAuth auth derivation failed for`, when a
+// saved sign-in belongs to another Radius gateway.
+const PI_OAUTH_REFRESH_FAILURE = /\bOAuth (?:refresh|auth derivation) failed for ([A-Za-z0-9._-]+):\s*([^\n]*)/;
 // What a token endpoint answers when the saved sign-in is dead (RFC 6749 §5.2,
-// Kimi's "token refresh unauthorized", a revoked or reused refresh token).
-const PI_OAUTH_REFUSED_WORDS = /\b(?:invalid_grant|invalid_token|invalid_client|unauthorized_client|access_denied|expired_token|token_expired|refresh_token_reused|unauthori[sz]ed|revoked)\b/i;
+// Kimi's "token refresh unauthorized", a revoked or reused refresh token),
+// and the sentences Pi writes itself for Google AI Ultra and Radius (1.12).
+const PI_OAUTH_REFUSED_WORDS = /\b(?:invalid_grant|invalid_token|invalid_client|unauthorized_client|access_denied|expired_token|token_expired|refresh_token_reused|unauthori[sz]ed|revoked|sign-in is no longer valid|sign in to radius again)\b/i;
 // The status a refusal comes with, in each provider's wording: xAI `(HTTP 400)`,
 // Anthropic `status=400`, Kimi `(status 401)`, OpenAI `failed (400)`. A
 // timeout, a 429, a 5xx or no network carries neither, so it stays Pi's error.
@@ -704,6 +706,9 @@ export function validatePiSdkWorkerRequest(raw: unknown): string | null {
     }
     if (payload.readOnly != null && typeof payload.readOnly !== "boolean") {
       return "Pi SDK readOnly must be a boolean.";
+    }
+    if (payload.refuseOwnStatus != null && typeof payload.refuseOwnStatus !== "boolean") {
+      return "Pi SDK refuseOwnStatus must be a boolean.";
     }
     if (payload.approvalTools != null && (!Array.isArray(payload.approvalTools)
       || payload.approvalTools.some((tool) => !nonEmptyString(tool)))) {

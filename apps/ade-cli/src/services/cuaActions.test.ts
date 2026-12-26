@@ -174,6 +174,10 @@ it("normalizes unified batch actions across web, desktop, and mobile with struct
     .rejects.toThrow(/unexpected field "durationMs"/);
   await expect(browserBatch([{ action: "click", handle: "h1", ref: "r1" }]))
     .rejects.toThrow(/pass either "handle" or "ref", not both/);
+  for (const [scroll, why] of [[{ deltaY: 5, x: 1, y: 2, selector: "#feed" }, /not both/], [{ deltaY: 100_001 }, /at most 100000 px/]] as const) {
+    await expect(runCuaAction({}, "caller", { domain: "app_control", action: "batch", args: { steps: [{ action: "scroll", ...scroll }] } }, async () => ({ result: {} })))
+      .rejects.toThrow(why);
+  }
   const settleTimeout = await runCuaAction({}, "caller", {
     domain: "mac_desktop",
     action: "batch",

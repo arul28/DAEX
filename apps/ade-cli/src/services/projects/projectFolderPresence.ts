@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { withTimeout } from "../../../../desktop/src/main/services/shared/withTimeout";
+import { worktreeParentFromPath } from "../../../../desktop/src/shared/linkedWorktree";
+import type { FolderPresence } from "../../../../desktop/src/shared/projectFolderState";
+import type { WorktreeParentRef } from "../../../../desktop/src/shared/types/core";
+import { readLinkedWorktreeParentRoot } from "./projectRoots";
 
 /**
  * Whether registered projects' folders are on this machine, without ever
@@ -35,7 +39,8 @@ type PresenceEntry = {
   /** When the check settled, and its answer; null while it is pending. */
   settledAt: number | null;
   state: ProjectFolderState | null;
-  check: Promise<ProjectFolderState>;
+  /** Resolves once `state` is set. */
+  check: Promise<void>;
 };
 
 /**
@@ -45,6 +50,28 @@ type PresenceEntry = {
  * other file, crypto and zlib work.
  */
 const folderPresence = new Map<string, PresenceEntry>();
+
+/** A healthy disk answers well within this. Past it, a check that is still out counts as not answering. */
+const FOLDER_ANSWER_MS = 50;
+/** Folders whose last check failed or did not answer in time. One leaves only once a check does. */
+const notAnswering = new Set<string>();
+
+/** Folders whose last answer is kept past its time; the oldest go first. */
+const LAST_ANSWER_LIMIT = 512;
+/**
+ * What each folder's last check found, `unknown` aside, for a project list
+ * only (`readProjectFolderMarks`). A caller that acts on "gone" never reads it.
+ */
+const lastFolderStates = new Map<string, Exclude<ProjectFolderState, "unknown">>();
+
+function rememberFolderState(rootPath: string, state: ProjectFolderState): void {
+  if (state === "unknown") return;
+  lastFolderStates.delete(rootPath);
+  lastFolderStates.set(rootPath, state);
+  if (lastFolderStates.size <= LAST_ANSWER_LIMIT) return;
+  const oldest = lastFolderStates.keys().next().value;
+  if (oldest !== undefined) lastFolderStates.delete(oldest);
+}
 
 function isMissing(error: NodeJS.ErrnoException | null | undefined): boolean {
   return error?.code === "ENOENT" || error?.code === "ENOTDIR";
@@ -122,35 +149,44 @@ function entryFresh(entry: PresenceEntry, now: number): boolean {
   return now - entry.settledAt < ttl;
 }
 
+/**
+ * What a settled check says to a caller that waits `budgetMs`. "No folder"
+ * after a longer wait is what a dead network share says once the system gives
+ * up on it, so it is no answer about the folder, whoever started the check.
+ */
+function answerWithin(entry: PresenceEntry, budgetMs: number): ProjectFolderState {
+  if (entry.settledAt === null || entry.state === null) return "unknown";
+  if (entry.state !== "present" && entry.settledAt - entry.startedAt >= budgetMs) return "unknown";
+  return entry.state;
+}
+
 function startCheck(rootPath: string): PresenceEntry {
-  const entry: PresenceEntry = {
-    startedAt: Date.now(),
-    settledAt: null,
-    state: null,
-    check: fs.promises.stat(rootPath).then(
-      (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
-      (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
-    ),
-  };
-  folderPresence.set(rootPath, entry);
-  void entry.check.then((state) => {
+  const entry: PresenceEntry = { startedAt: Date.now(), settledAt: null, state: null, check: Promise.resolve() };
+  entry.check = fs.promises.stat(rootPath).then(
+    (stat): ProjectFolderState | Promise<ProjectFolderState> => (stat.isDirectory() ? "present" : "gone"),
+    (error: NodeJS.ErrnoException) => (isMissing(error) ? absentFolderState(rootPath) : "unknown"),
+  ).then((state) => {
     entry.state = state;
     entry.settledAt = Date.now();
+    // By the usual wait, not `FOLDER_ANSWER_MS`: a busy brain alone takes that long to hear of a deleted folder.
+    const answer = answerWithin(entry, FOLDER_CHECK_BUDGET_MS);
+    rememberFolderState(rootPath, answer);
+    if (answer === "unknown") notAnswering.add(rootPath);
+    else notAnswering.delete(rootPath);
   });
+  folderPresence.set(rootPath, entry);
   return entry;
 }
 
-function checkFolderState(rootPath: string, budgetMs: number, fresh: boolean): Promise<ProjectFolderState> {
+async function checkFolderState(rootPath: string, budgetMs: number, fresh: boolean): Promise<ProjectFolderState> {
   const cached = folderPresence.get(rootPath);
   const now = Date.now();
-  if (cached && cached.settledAt === null) {
-    // One stat at a time per folder. One still pending past the budget is on
-    // a hung mount: answer unknown at once instead of waiting it out again.
-    if (now - cached.startedAt >= budgetMs) return Promise.resolve("unknown");
-    return cached.check;
-  }
-  if (cached && !fresh && entryFresh(cached, now)) return cached.check;
-  return startCheck(rootPath).check;
+  // One stat at a time per folder. One still pending past the budget is on
+  // a hung mount: answer unknown at once instead of waiting it out again.
+  if (cached && cached.settledAt === null && now - cached.startedAt >= budgetMs) return "unknown";
+  const entry = cached && (cached.settledAt === null || (!fresh && entryFresh(cached, now))) ? cached : startCheck(rootPath);
+  await entry.check;
+  return answerWithin(entry, budgetMs);
 }
 
 /**
@@ -173,9 +209,28 @@ export async function readProjectFolderStates(
   const checks = Promise.all(records.map((record, index) =>
     checkFolderState(record.rootPath, budgetMs, options.fresh === true).then((value) => { states[index] = value; })));
   await withTimeout(checks, budgetMs);
+  for (const { rootPath } of records) {
+    if (folderPresence.get(rootPath)?.settledAt === null) notAnswering.add(rootPath);
+  }
   // A copy, so a stat that lands after the deadline can't change an answer
   // that was already sent.
   return [...states];
+}
+
+/**
+ * Whether a blocking read of the folder could hold the whole brain now: its
+ * last check failed or did not answer in time, or one is out for longer than a
+ * healthy disk takes. Never waits. A folder nobody asked about reads as
+ * answering; one that did not answer is asked again here once that is old, so
+ * it is read again soon after its disk comes back.
+ */
+export function folderIsNotAnswering(rootPath: string): boolean {
+  const entry = folderPresence.get(rootPath);
+  const now = Date.now();
+  if (entry && entry.settledAt === null && now - entry.startedAt >= FOLDER_ANSWER_MS) return true;
+  if (!notAnswering.has(rootPath)) return false;
+  if (!entry || !entryFresh(entry, now)) startCheck(rootPath);
+  return true;
 }
 
 /**
@@ -190,4 +245,89 @@ export async function readProjectFolderPresence(
 ): Promise<Array<boolean | undefined>> {
   const states = await readProjectFolderStates(records, options);
   return states.map((state) => (state === "present" ? true : state === "gone" ? false : undefined));
+}
+
+type WorktreeEntry = {
+  startedAt: number;
+  settledAt: number | null;
+  /** The last answer a read gave: the main checkout, or null for a folder that is no worktree. Undefined: none yet. */
+  known: string | null | undefined;
+  check: Promise<void>;
+};
+
+/**
+ * How long the first read of a folder may take. A folder with no answer yet
+ * would be listed as a checkout of its own, so a busy disk gets longer here
+ * than a folder whose last answer still stands.
+ */
+const FIRST_WORKTREE_READ_BUDGET_MS = 1_000;
+
+/** One read per folder at a time, as `folderPresence`: a hung drive holds one thread, not one per list. */
+const folderWorktrees = new Map<string, WorktreeEntry>();
+
+/** Starts a read when the last answer is old. Resolves once the answer is current, and never rejects. */
+function refreshWorktreeParent(rootPath: string, now: number): Promise<void> {
+  const cached = folderWorktrees.get(rootPath);
+  if (cached && (cached.settledAt === null || now - cached.settledAt < FOLDER_PRESENCE_TTL_MS)) return cached.check;
+  const entry: WorktreeEntry = { startedAt: now, settledAt: null, known: cached?.known, check: Promise.resolve() };
+  entry.check = readLinkedWorktreeParentRoot(rootPath).then((parent) => {
+    entry.settledAt = Date.now();
+    // Files that can't be read say nothing, so the last answer stands.
+    if (parent !== undefined) entry.known = parent;
+  });
+  folderWorktrees.delete(rootPath);
+  folderWorktrees.set(rootPath, entry);
+  for (const [oldest, { settledAt }] of folderWorktrees) {
+    if (folderWorktrees.size <= LAST_ANSWER_LIMIT) break;
+    if (settledAt !== null) folderWorktrees.delete(oldest);
+  }
+  return entry.check;
+}
+
+/**
+ * What a project list says of each folder, by index: whether it is there
+ * (`exists`, `folderState`), and the main checkout
+ * when it is a Git worktree of one (`worktreeOf`, null for a folder that was
+ * read and is none). Such a folder is not a checkout of its own, so a list of a
+ * repository's checkouts leaves it out. A check that runs out of time is no
+ * answer: the folder's last one stands, so a sleeping disk does not reorder a
+ * repository's checkouts. Only a folder that answered just now as there is read.
+ * The same goes for that read: without a last answer, what the path says
+ * (`worktreeParentFromPath`), and the read goes on for the next list.
+ * Nothing blocks the event loop.
+ */
+export async function readProjectFolderMarks(
+  records: readonly { rootPath: string }[],
+  options: { budgetMs?: number } = {},
+): Promise<Array<FolderPresence & { worktreeOf?: WorktreeParentRef | null }>> {
+  const budgetMs = options.budgetMs ?? FOLDER_CHECK_BUDGET_MS;
+  const states = await readProjectFolderStates(records, { budgetMs });
+  const now = Date.now();
+  const known: Promise<void>[] = [];
+  const first: Promise<void>[] = [];
+  records.forEach((record, index) => {
+    if (states[index] !== "present") return;
+    const check = refreshWorktreeParent(record.rootPath, now);
+    const entry = folderWorktrees.get(record.rootPath);
+    if (entry?.known !== undefined) known.push(check);
+    // One still pending past the long wait is on a hung mount: do not wait it out again.
+    else if (entry && now - entry.startedAt < FIRST_WORKTREE_READ_BUDGET_MS) first.push(check);
+  });
+  await Promise.all([
+    withTimeout(Promise.all(known), budgetMs),
+    withTimeout(Promise.all(first), options.budgetMs ?? FIRST_WORKTREE_READ_BUDGET_MS),
+  ]);
+  return records.map((record, index) => {
+    const answered = states[index]!;
+    const state = answered === "unknown" ? lastFolderStates.get(record.rootPath) ?? answered : answered;
+    const parent = folderWorktrees.get(record.rootPath)?.known;
+    const worktreeOf = parent
+      ? { rootPath: parent, displayName: path.basename(parent) }
+      : parent === undefined ? worktreeParentFromPath(record.rootPath) ?? undefined : null;
+    const presence: FolderPresence = state === "driveMissing" || state === "unknown"
+      ? { folderState: state }
+      // Still ranked as there, and a caller that would read the folder itself hears that its disk is not answering.
+      : state === "present" ? { exists: true, ...(answered === "unknown" ? { folderState: answered } : {}) } : { exists: false };
+    return { ...presence, ...(worktreeOf === undefined ? {} : { worktreeOf }) };
+  });
 }

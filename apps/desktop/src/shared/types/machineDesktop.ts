@@ -174,6 +174,8 @@ export type MachineDesktopSession = {
   viewOnly?: boolean;
   /** Physical only: the computer is locked, so it takes no input. */
   locked?: boolean;
+  /** Physical only: current mode of a full display that supports live switching. */
+  displayMode?: "virtual" | "shared";
 };
 
 export type MachineDesktopCapabilities = {

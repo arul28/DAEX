@@ -19,7 +19,9 @@ function fakeAppServer(): FakeAppServer {
   Object.assign(proc, {
     stdout,
     stderr,
-    pid: 4242,
+    // The process-exit hook uses real tree cleanup. Keep it on this fake child.
+    pid: undefined,
+    kill: () => true,
     exitCode: null,
     stdin: {
       writable: true,

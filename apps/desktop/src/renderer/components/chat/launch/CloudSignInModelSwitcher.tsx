@@ -10,6 +10,9 @@ import { ModelPicker } from "../../shared/ModelPicker/ModelPicker";
 import { cn } from "../../ui/cn";
 import { Banner } from "../../ui/notice";
 
+/** The model a switch asked for. `declined`: they said no to DAEX Free Models on the way, so the server started another free model. */
+export type CloudSignInModelChoice = { modelId: string; label: string; declined: boolean };
+
 /**
  * Allows switching a waiting DAEX Cloud sign-in launch to ANY available
  * model/provider on the same already-booted cloud computer without losing the
@@ -32,12 +35,12 @@ export function CloudSignInModelSwitcher({
   freeModelLabel?: string | null;
   emphasize?: boolean;
   disabled?: boolean;
-  onSwitched?: (modelLabel: string) => void;
+  /** The server took the switch: the caller shows it in this step's place. */
+  onSwitched: (choice: CloudSignInModelChoice) => void;
 }) {
   const { catalog } = useCloudModelCatalog(true);
   const availableModelIds = useMemo(() => resolveAdeCloudDraftModelIds(catalog), [catalog]);
   const [busy, setBusy] = useState(false);
-  const [switchedLabel, setSwitchedLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const labelForModel = (modelId: string): string => {
@@ -59,7 +62,7 @@ export function CloudSignInModelSwitcher({
 
   const handleSelectModel = async (nextModelId: string) => {
     const trimmed = nextModelId.trim();
-    if (!trimmed || trimmed === currentModelId || busy || switchedLabel) return;
+    if (!trimmed || trimmed === currentModelId || busy) return;
     setBusy(true);
     setError(null);
     try {
@@ -75,17 +78,22 @@ export function CloudSignInModelSwitcher({
       const matchesLegacyFreeDefault = Boolean(freeModelId && trimmed === freeModelId);
       if ((!answer || (!answer.ok && answer.code === "unsupported")) && matchesLegacyFreeDefault && freeCall) {
         let freeAnswer = await freeCall({ launchId });
+        let consent: string | null = null;
+        // After a saved no, this route moves the chat to OpenCode Zen's free model instead.
         if (!freeAnswer.ok && freeAnswer.code === "free_models_consent") {
-          if (!(await askAdeFreeModelsConsentAnswer())) return;
+          consent = await askAdeFreeModelsConsentAnswer();
+          if (!consent) return;
           freeAnswer = await freeCall({ launchId });
         }
         if (!freeAnswer.ok) {
           setError(freeAnswer.message);
           return;
         }
-        const label = freeModelLabel?.trim() || labelForModel(trimmed);
-        setSwitchedLabel(label);
-        onSwitched?.(label);
+        onSwitched({
+          modelId: trimmed,
+          label: freeModelLabel?.trim() || labelForModel(trimmed),
+          declined: consent === "declined",
+        });
         return;
       }
 
@@ -94,7 +102,8 @@ export function CloudSignInModelSwitcher({
       }
 
       if (!answer.ok && answer.code === "free_models_consent" && isAdeFreeModelId(trimmed)) {
-        if (!(await askAdeFreeModelsConsentAnswer())) return;
+        // This route runs only the model asked for, so after a no the sign-in stays as it is.
+        if (await askAdeFreeModelsConsentAnswer() !== "granted") return;
         answer = await switchCall!({ launchId, provider, modelId: trimmed });
       }
 
@@ -103,9 +112,7 @@ export function CloudSignInModelSwitcher({
         return;
       }
 
-      const label = labelForModel(trimmed);
-      setSwitchedLabel(label);
-      onSwitched?.(label);
+      onSwitched({ modelId: trimmed, label: labelForModel(trimmed), declined: false });
     } catch (cause) {
       setError(extractError(cause));
     } finally {
@@ -114,7 +121,7 @@ export function CloudSignInModelSwitcher({
   };
 
   const catalogReady = catalog != null && availableModelIds.length > 0;
-  const triggerDisabled = Boolean(disabled) || busy || Boolean(switchedLabel) || !catalogReady;
+  const triggerDisabled = Boolean(disabled) || busy || !catalogReady;
 
   return (
     <div className="inline-flex flex-col items-start gap-1.5" data-testid="cloud-sign-in-model-switcher">
@@ -134,20 +141,14 @@ export function CloudSignInModelSwitcher({
             type="button"
             className={cn(
               "kit-btn inline-flex items-center gap-1.5",
-              emphasize && !switchedLabel && "kit-btn-primary",
+              emphasize && "kit-btn-primary",
             )}
             data-size="sm"
             data-testid="cloud-sign-in-switch-model-btn"
             disabled={triggerDisabled}
           >
             <ArrowsLeftRight size={13} aria-hidden />
-            <span>
-              {switchedLabel
-                ? `Switched to ${switchedLabel}…`
-                : busy
-                  ? "Switching model…"
-                  : "Switch model"}
-            </span>
+            <span>{busy ? "Switching model…" : "Switch model"}</span>
           </button>
         )}
       />

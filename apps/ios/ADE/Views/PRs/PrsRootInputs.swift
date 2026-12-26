@@ -70,6 +70,8 @@ struct PrsRootInputs: Equatable {
     focusedMachineName = sync.focusedMachineDisplayName
     focusedRunningCount = sync.activeProject.flatMap { sync.rosterProject(for: $0) }?.runningCount ?? 0
     liveMachineKeys = fleet.liveMachineKeys
+    // The open computer's other folders of the repository are read with them.
+    if isConnected { liveMachineKeys += sync.focusedMachineOtherCheckouts().map(\.id) }
     offlineMachineKeys = fleet.machines.filter(\.showsOffline).map(\.machineKey).sorted()
     focusedMachineIsOffline = sync.focusedMachineShowsOffline
     // Not connected covers a computer the phone is still trying to reach: an

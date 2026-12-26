@@ -4,9 +4,13 @@ import { createCloudServerProvider } from "./cloudServerProvider";
 import { createCloudBrainAccess } from "./cloudBrainAccess";
 import { cloudAccessDepsFor } from "./cloudAccess";
 import { CloudProviderError } from "./cloudProvider";
+import { adeWithheldAgentSkills, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
 
-const createProvider = ({ fetch }: { fetch: (url: string, init?: RequestInit) => Promise<Response> }) =>
-  createCloudServerProvider({ accessToken: async () => "account-token", baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
+const createProvider = ({ fetch, accessToken = async () => "account-token" }: {
+  fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  accessToken?: () => Promise<string>;
+}) =>
+  createCloudServerProvider({ accessToken, baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
 import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { createCloudMachines } from "./cloudMachines";
@@ -271,6 +275,42 @@ describe("which machines are cloud computers", () => {
   });
 });
 
+describe("the account's answer that agents' skills follow", () => {
+  afterEach(() => setAgentSkillAccessRefresh(null));
+
+  // Each answer works out the skills again. Asking there for the next answer
+  // stopped the whole brain, because these answers come without a wait.
+  it.each([
+    ["nobody is signed in", false, 0],
+    ["the account server does not answer", true, 1],
+  ])("does not ask for the next answer when %s", async (_case, signedIn, serverAsks) => {
+    let looks = 0;
+    let asks = 0;
+    const access = createCloudBrainAccess({
+      signedIn: () => {
+        looks += 1;
+        // An endless round would never reach the checks below.
+        if (looks > 100) throw new Error("The answer asks again without an end.");
+        return signedIn;
+      },
+      accountId: () => `skills-${serverAsks}`,
+      accessToken: async () => "account-token",
+      directoryBaseUrl: () => "https://directory.invalid",
+      fetch: async () => {
+        asks += 1;
+        throw new TypeError("fetch failed");
+      },
+    });
+
+    await expect(access.client()).resolves.toBeNull();
+    adeWithheldAgentSkills();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(looks).toBeLessThan(10);
+    expect(asks).toBe(serverAsks);
+  });
+});
+
 describe("a computer made or deleted from another device", () => {
   type Box = { id: string; status: string; metadata: Record<string, string> };
   /** Lets every check a read started finish (they run after the read answers). */
@@ -517,6 +557,55 @@ describe("a push on a Mac it just started", () => {
     expect(fake.calls.filter((call) => call === "GET /instances")).toHaveLength(4);
   });
 
+  it("dates a shared computer list by its own request, not by who joined it or asked first", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-09-01T12:00:00.000Z"));
+    const answers: Array<(id: string) => void> = [];
+    const tokens: Array<() => void> = [];
+    let holdToken = false;
+    const provider = createProvider({
+      accessToken: () => holdToken
+        ? new Promise((resolve) => tokens.push(() => resolve("account-token")))
+        : Promise.resolve("account-token"),
+      fetch: () => new Promise((resolve) => answers.push((id) => resolve(new Response(
+        JSON.stringify({ data: [{ id, status: "running", metadata: {} }] }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )))),
+    });
+    const ids = async (list: ReturnType<typeof provider.listInstances>) => (await list).map((item) => item.id);
+
+    // Someone joins a read 15 s after it went out: its answer is 15 s old for them too.
+    const first = provider.listInstances();
+    await vi.advanceTimersByTimeAsync(15_000);
+    const joined = provider.listInstances();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answers).toHaveLength(1);
+    answers[0]!("read-1");
+    expect(await ids(first)).toEqual(["read-1"]);
+    expect(await ids(joined)).toEqual(["read-1"]);
+    await vi.advanceTimersByTimeAsync(6_000);
+    const afterTtl = provider.listInstances({ maxAgeMs: 20_000 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(answers).toHaveLength(2);
+    answers[1]!("read-2");
+    expect(await ids(afterTtl)).toEqual(["read-2"]);
+
+    // The caller who asked first waits for its token, so its request goes out last: its list is the newer one.
+    holdToken = true;
+    const askedFirst = provider.listInstances();
+    await vi.advanceTimersByTimeAsync(1_000);
+    holdToken = false;
+    const askedSecond = provider.listInstances();
+    await vi.advanceTimersByTimeAsync(1_000);
+    answers[2]!("read-3");
+    expect(await ids(askedSecond)).toEqual(["read-3"]);
+    tokens[0]!();
+    await vi.advanceTimersByTimeAsync(0);
+    answers[3]!("read-4");
+    expect(await ids(askedFirst)).toEqual(["read-4"]);
+    expect(await ids(provider.listInstances({ maxAgeMs: 20_000 }))).toEqual(["read-4"]);
+  });
+
   it("retries cloudBrainAccess.checkRemoteWorkTarget once on transient list failure and fails closed if both attempts fail", async () => {
     let instanceCalls = 0;
     const originalFetch = globalThis.fetch;
@@ -566,7 +655,7 @@ describe("a push on a Mac it just started", () => {
           { machineKey: "mk-new-cloud", name: "Fresh Cloud Lane", cloud: { provider: "daex", instanceId: "inst-new", region: "us-east", size: "2x4" } as never },
           "chat-1",
         ),
-      ).rejects.toThrow(/lane's own computer/);
+      ).rejects.toThrow(/private DAEX Cloud computer/);
       expect(instanceCalls).toBe(3);
 
       // Fail closed when both attempts fail.
@@ -597,6 +686,84 @@ describe("a push on a Mac it just started", () => {
       ).rejects.toThrow(/Couldn't verify/);
     } finally {
       vi.stubGlobal("fetch", originalFetch);
+    }
+  });
+
+  it.each<[string, { firstAfterMs: number | null; secondAfterMs: number | null }]>([
+    ["never answers", { firstAfterMs: null, secondAfterMs: 0 }],
+    ["answers slowly and the retry hangs", { firstAfterMs: 7_000, secondAfterMs: null }],
+  ])("lets every waiting check pass with one more request when the first list read %s", async (_how, { firstAfterMs, secondAfterMs }) => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let lists = 0;
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      lists += 1;
+      const afterMs = lists === 1 ? firstAfterMs : secondAfterMs;
+      return await new Promise((resolve) => {
+        if (afterMs !== null) setTimeout(() => resolve(json({ data: [] })), afterMs);
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: `user-slow-${firstAfterMs}`, email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-slow",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      // Answers the account check first, so every check below reads through one client.
+      expect(await access.client()).not.toBeNull();
+      const check = () => access.checkRemoteWorkTarget({ machineKey: "mk-laptop", name: "My Laptop", cloud: null }, "chat-1");
+      const checks = [check(), check()];
+      while (lists === 0) await new Promise(setImmediate);
+      await vi.advanceTimersByTimeAsync(2_000);
+      checks.push(check());
+      const settled = Promise.allSettled(checks);
+      // Past every retry's own limit.
+      await vi.advanceTimersByTimeAsync(13_000);
+      expect(await settled).toEqual(checks.map(() => ({ status: "fulfilled", value: { allowAutoClone: false } })));
+      expect(lists).toBe(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("keeps the newer list of computers when an older read answers after it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const answers: Array<(ids: string[]) => void> = [];
+    vi.stubGlobal("fetch", async (input: string | URL): Promise<Response> => {
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+      if (!String(input).endsWith("/cloud/instances")) return json({ enabled: true, readOnly: false });
+      return await new Promise((resolve) => {
+        answers.push((ids) => resolve(json({ data: ids.map((id) => ({ id, name: id, status: "running" })) })));
+      });
+    });
+    try {
+      const access = createCloudBrainAccess(cloudAccessDepsFor({
+        account: () => ({
+          getStatus: () => ({ signedIn: true, userId: "user-late-list", email: null, name: null, expiresAt: null }),
+          getAccessToken: async () => "tok-late-list",
+        }),
+        directoryBaseUrl: () => "https://directory.invalid",
+        logger: quiet,
+      }));
+      const cloud = (await access.client())!;
+      const overdue = new AbortController();
+      const older = cloud.listInstances({ overdue: overdue.signal });
+      await vi.waitFor(() => expect(answers).toHaveLength(1));
+      overdue.abort();
+      vi.setSystemTime(Date.now() + 5_000);
+      const newer = cloud.listInstances();
+      await vi.waitFor(() => expect(answers).toHaveLength(2));
+      answers[1]!(["new"]);
+      await newer;
+      answers[0]!(["old"]);
+      await older;
+      expect((await cloud.listInstances({ maxAgeMs: 15_000 })).map((instance) => instance.id)).toEqual(["new"]);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

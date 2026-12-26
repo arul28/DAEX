@@ -594,7 +594,7 @@ export type FastLayerHost = {
    * Captures what a relaunch must carry (drafts, workspace, live chats) before
    * the pending install is written. Not called for a renderer-only layer.
    */
-  prepare?: (args: { resumeChats: boolean; automatic: boolean }) => Promise<UpdateInterruptedChat[]>;
+  prepare?: (args: { resumeChats: boolean; automatic: boolean; requestedRemotely?: boolean }) => Promise<UpdateInterruptedChat[]>;
   /**
    * Activates the staged layers and swaps them in. A renderer-only layer reloads
    * the windows in place; a Brain layer restarts the Brain via launchd; a Desktop
@@ -3969,7 +3969,9 @@ export function createAutoUpdateService({
     if (relaunches) {
       let resumedChats: UpdateInterruptedChat[] = [];
       try {
-        resumedChats = (await fastLayer.prepare?.({ resumeChats, automatic })) ?? [];
+        resumedChats = (await fastLayer.prepare?.({
+          resumeChats, automatic, ...(options.requestedRemotely ? { requestedRemotely: true } : {}),
+        })) ?? [];
       } catch (error) {
         if (error instanceof InstallOnQuitDeferredError) {
           logger.info("autoUpdate.fast_layer_prepare_deferred", { version: staged.version });

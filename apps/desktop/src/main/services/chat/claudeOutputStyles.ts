@@ -7,6 +7,7 @@ import type { AgentChatClaudeOutputStyle, AgentChatClaudePlugin } from "../../..
 import { pathKey, pathsEqual } from "../shared/pathCompare";
 import { claudeConfigHome } from "../shared/providerConfigHomes";
 import { writeTextAtomic } from "../shared/utils";
+import { isRecord } from "../../../shared/guards";
 
 const MAX_ANCESTOR_DEPTH = 25;
 const MAX_PLUGIN_DEPTH = 6;
@@ -75,10 +76,6 @@ function readFrontmatter(markdown: string): Record<string, unknown> {
 
 function maybeString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function styleKey(value: string): string {

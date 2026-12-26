@@ -219,9 +219,9 @@ export function formatSpend(usd: number): string {
   return usd > 0 ? formatCost(usd) : "$0.00";
 }
 
-/** Extract a human-readable error message from an unknown thrown value. */
+/** What was thrown, as text for a person: a refusal's code is left out (`withoutRefusalCode`). */
 export function extractError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return withoutRefusalCode(err instanceof Error ? err.message : String(err));
 }
 
 /**
@@ -235,7 +235,7 @@ export function ipcErrorMessage(err: unknown): string {
   const text = err instanceof Error ? stripElectronErrorWrapper(err.message) : "";
   // The bridge's own timeout ("IPC handler for '…' timed out after 30000ms (callId=…)")
   // is for logs; a person reads what it means.
-  return IPC_TIMEOUT_TEXT.test(text) ? `${BRAND.NAME} didn't hear back in time. Try again in a moment.` : withoutRefusalCode(text);
+  return IPC_TIMEOUT_TEXT.test(text) ? `${BRAND.NAME} didn't hear back in time. Try again in a moment.` : text;
 }
 
 /**
@@ -247,7 +247,7 @@ export function ipcErrorMessage(err: unknown): string {
  */
 export function personErrorText(err: unknown): string {
   if (isUnsupportedAdeActionError(err)) return OLDER_COMPUTER_TEXT;
-  return withoutRefusalCode(extractError(err));
+  return extractError(err);
 }
 
 /**

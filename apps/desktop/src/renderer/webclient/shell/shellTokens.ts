@@ -12,34 +12,3 @@ export {
   primaryButton,
   dangerButton,
 } from "../../components/lanes/laneDesignTokens";
-
-import type { SyncConnectionState } from "../sync";
-import { COLORS } from "../../components/lanes/laneDesignTokens";
-
-export type ConnectionTone = {
-  label: string;
-  color: string;
-  /** True while the socket is live enough to keep the app interactive. */
-  live: boolean;
-  /** True when saved authorization is invalid and must be replaced. */
-  fatal: boolean;
-};
-
-export function connectionTone(state: SyncConnectionState): ConnectionTone {
-  switch (state) {
-    case "connected":
-      return { label: "Connected", color: COLORS.success, live: true, fatal: false };
-    case "connecting":
-    case "restoring":
-    case "reconnecting":
-      return { label: "Reconnecting", color: COLORS.warning, live: false, fatal: false };
-    case "auth_failed":
-      return { label: "Can't reach this computer", color: COLORS.danger, live: false, fatal: true };
-    case "error":
-      return { label: "Can't reach this computer", color: COLORS.danger, live: false, fatal: false };
-    case "disconnected":
-    case "idle":
-    default:
-      return { label: "Can't reach this computer", color: COLORS.textMuted, live: false, fatal: false };
-  }
-}

@@ -208,6 +208,10 @@ struct WorkChatMessage: Identifiable, Equatable {
   /// Set for a message a scout wrote (its answer, or its ask): drawn with
   /// that scout's face and name.
   var botAuthor: WorkBotAuthor? = nil
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// Who sent it, when another scout, chat, agent or the CTO did, named on
   /// its own row (`WorkProvenanceMessageRow`).
   var provenance: WorkChatProvenance? = nil
@@ -312,6 +316,32 @@ struct WorkAgentCardModel: Hashable {
   /// `false` when no provider option fits a plain Allow (Droid's spec
   /// choices): the strip draws only the choices and Deny.
   var allow: Bool = true
+  /// `approve`: what the command does, in the provider's own words.
+  var summary: WorkAgentCardCommandSummary? = nil
+  /// `approve`: what the ask is about, for the drawing on the card. Nil from an
+  /// older host: the card shows who asks.
+  var about: WorkApprovalAbout? = nil
+}
+
+/// `ApprovalAbout` in approvalAbout.ts, where one reading of the request picks
+/// it for every provider.
+struct WorkApprovalAbout: Hashable {
+  /// `agent` also stands for a kind this app does not know yet.
+  enum Kind: String { case command, delete, edit, read, folder, web, app, screen, agent }
+  let kind: Kind
+  /// The one word the drawing carries: the program, the file's name, the site.
+  var label: String? = nil
+}
+
+/// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
+/// always the full command, and leaves out the request's description, which
+/// repeats the command.
+struct WorkAgentCardCommandSummary: Hashable {
+  /// Whose words these are: "Copilot's summary", "Claude's description".
+  let label: String
+  let text: String
+  /// The request's other words, such as why it asks.
+  var note: String? = nil
 }
 
 /// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).
@@ -345,7 +375,7 @@ enum WorkAgentCardLabels {
   static let planKeepPlanning = "Keep planning"
   static let planHeadline = "Plan ready for review"
   static func answerHeadline(_ asker: String) -> String { "\(asker) needs your input" }
-  static func approveHeadline(_ subject: String) -> String { "Allow \(subject)?" }
+  static func approveHeadline(_ agent: String, _ wants: String?) -> String { "\(agent) \(wants ?? "needs your OK")" }
   static let sending = "Sending…"
   static let restarting = "Restarting…"
   static let receiptWaiting = "Waiting on you"
@@ -2048,11 +2078,29 @@ func workLatestTurnEndTurnId(in timeline: [WorkTimelineEntry]) -> String? {
 /// question every collapsible card asks — "is my turn still going?" — and it
 /// answers "no" for the whole transcript when nothing is streaming, which is
 /// what makes a reopened chat render entirely collapsed.
-func workEntryIdsAfterLatestTurnEnd(in timeline: [WorkTimelineEntry]) -> Set<String> {
+func workEntryIdsAfterLatestTurnEnd(
+  in timeline: [WorkTimelineEntry],
+  endedTurnIds: Set<String> = []
+) -> Set<String> {
   var ids = Set<String>()
   for entry in timeline.reversed() {
     if case .turnEndMarker = entry.payload {
       return ids
+    }
+    if !endedTurnIds.isEmpty {
+      if let turnId = normalizedWorkTurnId(entry.turnId), endedTurnIds.contains(turnId) {
+        return ids
+      }
+      if case .message(let message) = entry.payload,
+         let turnId = normalizedWorkTurnId(message.turnId),
+         endedTurnIds.contains(turnId) {
+        return ids
+      }
+    }
+    // `leadUserUpdate` is always a finished user-facing status update, never a
+    // live streaming turn body — even when `endedTurnIds` is empty.
+    if case .message(let message) = entry.payload, message.leadUserUpdate {
+      continue
     }
     ids.insert(entry.id)
   }
@@ -2117,6 +2165,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   /// from the child's own Work row, not the parent's transcript, so the row
   /// says "Needs you" even after the spawn result landed.
   var needsInput: Bool = false
+  /// The child chat's own status line, from its Work row.
+  var childStatusNote: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
@@ -2244,7 +2294,7 @@ func workCanPromoteChatToSubagent(
 }
 
 /// The menu labels for the reporting switch, named after the parent chat:
-/// "Stop reports to <parent>" and "Report back to <parent>". A long title is
+/// "Release from <parent>" and "Report back to <parent>". A long title is
 /// cut in the middle; with no title the label says "parent".
 enum WorkReportingMenuAction {
   case stopReports
@@ -2252,7 +2302,7 @@ enum WorkReportingMenuAction {
 
   var prefix: String {
     switch self {
-    case .stopReports: return "Stop reports to"
+    case .stopReports: return "Release from"
     case .reportBack: return "Report back to"
     }
   }
@@ -2522,6 +2572,10 @@ struct WorkEventCardModel: Identifiable, Hashable {
   /// `kind == "error"`: the chat's model can't go on, so the card offers the
   /// model picker (desktop "Switch model").
   var offersModelSwitch = false
+  /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
+  var offersGitHubConnect = false
+  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
+  var stopsEveryFreeModel = false
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1
@@ -2914,6 +2968,10 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var statusOpenPendingInputItemIds: [String]? = nil
   /// True on a `done` the brain stamped `quiet`: the turn told the person nothing.
   var doneQuiet = false
+  /// True on events emitted during a Lead's quiet background wake.
+  var leadInternal = false
+  /// True on explicit user-facing updates emitted by a Lead.
+  var leadUserUpdate = false
   /// The other person on a shared lane who wrote this user message (`metadata.author`).
   var userMessageGuestAuthorName: String? = nil
   var userMessageBotAuthor: WorkBotAuthor? = nil

@@ -3,10 +3,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestDirectoryLink } from "../../../test/symlinks";
 import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
-import { EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
+import { ElectronSafeStorageCredentialStore, EncryptedFileCredentialStore } from "../../../../../ade-cli/src/services/credentials/credentialStore";
 import {
   createLinearOAuthService,
   LINEAR_MOBILE_OAUTH_REDIRECT_URI,
@@ -289,7 +290,7 @@ describe("linearCredentialService", () => {
       "integration",
       "linear",
       linearVaultConnection({ token: "at", authMode: "oauth", refreshToken: "rt-account" }),
-      { refreshOwner: "device-a" },
+      { refreshOwner: "device-a", expectedAccountUserId: "account-a" },
     );
   });
 
@@ -312,7 +313,7 @@ describe("linearCredentialService", () => {
 
     expect(store.getSync("linear.token.v1")).toBeNull();
     expect(store.getSync("linear.refreshToken.v1")).toBeNull();
-    expect(vault.remove).toHaveBeenCalledWith(LINEAR_REPO_SCOPE, "integration", "linear");
+    expect(vault.remove).toHaveBeenCalledWith(LINEAR_REPO_SCOPE, "integration", "linear", { expectedAccountUserId: "account-a" });
   });
 
   it("does not block or throw when the account vault is unavailable", async () => {
@@ -394,31 +395,54 @@ const activeServices: Array<ReturnType<typeof createLinearOAuthService>> = [];
 // The service binds Linear's callback on one fixed port (19836, the redirect
 // URI Linear has on file). Another process on a shared CI runner can hold it,
 // so in this file a bind of 19836 lands on a free port picked before each test;
-// every bind in the same test (another service's, a restart's, the free-port
-// probe's) asks for that same port, so they collide exactly as two binds of
-// 19836 would. The port is below the range the OS hands out by itself, so no
-// other process gets it between a close and the next bind.
+// every bind in the same test (another service's, a restart's) asks for that
+// same port, so they collide exactly as two binds of 19836 would. The port is
+// below the range the OS hands out by itself, so no other process gets it
+// between a close and the next bind.
 const LINEAR_CALLBACK_PORT = 19836;
 let boundCallbackPort = 0;
+// The open listener that found the port free. The next bind takes it over: after
+// a close the system can hold the port for a moment, and a new bind then fails.
+let openCallbackPort: http.Server | null = null;
 const realListen = http.Server.prototype.listen;
 beforeAll(() => {
   http.Server.prototype.listen = function (this: http.Server, ...listenArgs: unknown[]) {
-    if (listenArgs[0] === LINEAR_CALLBACK_PORT) listenArgs[0] = boundCallbackPort;
+    if (listenArgs[0] === LINEAR_CALLBACK_PORT) {
+      listenArgs[0] = boundCallbackPort;
+      // A bind of another address does not take it over, so it collides and fails.
+      if (openCallbackPort && listenArgs[1] === "127.0.0.1") {
+        listenArgs.splice(0, 2, openCallbackPort);
+        openCallbackPort = null;
+      }
+    }
     return Reflect.apply(realListen, this, listenArgs) as http.Server;
   } as typeof realListen;
 });
 afterAll(() => {
   http.Server.prototype.listen = realListen;
 });
+/** Opens the port and keeps it open for the next bind. False when it is not free. */
+async function openPort(port: number): Promise<boolean> {
+  const listener = http.createServer();
+  const free = await new Promise<boolean>((resolve) => {
+    listener.once("error", () => resolve(false));
+    Reflect.apply(realListen, listener, [port, "127.0.0.1", () => resolve(true)]);
+  });
+  if (free) openCallbackPort = listener;
+  return free;
+}
+async function closeOpenPort(): Promise<void> {
+  const open = openCallbackPort;
+  openCallbackPort = null;
+  if (!open) return;
+  const closed = new Promise<void>((resolve) => open.close(() => resolve()));
+  open.closeAllConnections();
+  await closed;
+}
 beforeEach(async () => {
   for (let attempt = 0; attempt < 50; attempt += 1) {
     const port = 20_000 + Math.floor(Math.random() * 12_000);
-    const free = await new Promise<boolean>((resolve) => {
-      const probe = http.createServer();
-      probe.once("error", () => resolve(false));
-      probe.listen(port, "127.0.0.1", () => probe.close(() => resolve(true)));
-    });
-    if (!free) continue;
+    if (!(await openPort(port))) continue;
     boundCallbackPort = port;
     return;
   }
@@ -431,22 +455,11 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Waits until the port is free, then keeps it open for the next bind. */
 async function waitForCallbackPortFree(): Promise<void> {
   const deadline = Date.now() + 3000;
   while (Date.now() < deadline) {
-    const free = await new Promise<boolean>((resolve) => {
-      const probe = http.createServer();
-      const finish = (ok: boolean) => {
-        probe.removeAllListeners();
-        resolve(ok);
-      };
-      probe.once("error", () => finish(false));
-      probe.listen(LINEAR_CALLBACK_PORT, "127.0.0.1", () => {
-        probe.closeAllConnections();
-        probe.close(() => finish(true));
-      });
-    });
-    if (free) return;
+    if (await openPort(boundCallbackPort)) return;
     await waitMs(10);
   }
   throw new Error("Linear OAuth callback port 19836 stayed in use after disposing test servers.");
@@ -471,7 +484,9 @@ async function waitForSessionStatus(
 afterEach(async () => {
   await Promise.all(activeServices.map((service) => service.dispose()));
   activeServices.length = 0;
-  await waitForCallbackPortFree();
+  // Still open here: no service of this test had the port at the end.
+  if (!openCallbackPort) await waitForCallbackPortFree();
+  await closeOpenPort();
 });
 
 describe("linearOAuthService", () => {
@@ -792,6 +807,58 @@ describe("linearOAuthService", () => {
     });
   });
 
+  it.each(["user", "agent-install"] as const)("a cancelled %s sign-in saves nothing, and a late approval reaches nothing", async (purpose) => {
+    const credentials = createCredentialsMock({ clientSecret: null, clientSource: "ade-app" });
+    const installAgent = vi.fn(async () => undefined);
+    let answerExchange!: (response: unknown) => void;
+    // Ignores the abort, as a reply that was already on its way does.
+    const mockFetch = vi.fn(() => new Promise((resolve) => { answerExchange = resolve; }));
+    const service = createLinearOAuthService({
+      credentials: credentials as any,
+      logger: createLogger(),
+      fetchImpl: mockFetch as any,
+    });
+    service.setAgentTokenHandler(installAgent);
+    activeServices.push(service);
+    const callbackOf = (session: { authUrl: string; redirectUri: string }) =>
+      `${session.redirectUri}?code=test-code&state=${new URL(session.authUrl).searchParams.get("state")}`;
+
+    const exchanging = await service.startSession({ purpose });
+    const callback = httpGet(callbackOf(exchanging));
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+    await expect(service.cancelSession(exchanging.sessionId)).resolves.toMatchObject({ status: "expired" });
+    answerExchange({ ok: true, status: 200, json: async () => ({ access_token: "late-token" }) });
+    expect((await callback).statusCode).toBe(0);
+
+    // The port is free for the next one, and nobody listens once that is cancelled too.
+    const waiting = await service.startSession({ purpose });
+    await service.cancelSession(waiting.sessionId);
+    expect((await httpGet(callbackOf(waiting))).statusCode).toBe(0);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(credentials.setOAuthToken).not.toHaveBeenCalled();
+    expect(installAgent).not.toHaveBeenCalled();
+  });
+
+  it("does not call an agent install cancelled while its token is being saved", async () => {
+    let finishInstall!: () => void;
+    const installAgent = vi.fn(() => new Promise<void>((resolve) => { finishInstall = resolve; }));
+    const service = createLinearOAuthService({
+      credentials: createCredentialsMock({ clientSecret: null, clientSource: "ade-app" }) as any,
+      logger: createLogger(),
+      fetchImpl: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ access_token: "app-token" }) })) as any,
+    });
+    service.setAgentTokenHandler(installAgent);
+    activeServices.push(service);
+    const { sessionId, authUrl, redirectUri } = await service.startSession({ purpose: "agent-install" });
+    const callback = httpGet(`${redirectUri}?code=test-code&state=${new URL(authUrl).searchParams.get("state")}`);
+    await vi.waitFor(() => expect(installAgent).toHaveBeenCalledTimes(1));
+
+    await expect(service.cancelSession(sessionId)).resolves.toMatchObject({ status: "pending" });
+    finishInstall();
+    expect((await callback).statusCode).toBe(200);
+    expect(service.getSession(sessionId).status).toBe("completed");
+  });
+
   it("dispose clears all sessions and closes servers", async () => {
     const credentials = createCredentialsMock();
     const service = createLinearOAuthService({
@@ -842,7 +909,7 @@ describe("linearOAuthService", () => {
     expect(authUrl.searchParams.get("code_challenge")).toBeNull();
   });
 
-  it("coalesces concurrent external OAuth completions onto one code exchange", async () => {
+  it("exchanges an external OAuth code once, also when a client that lost the answer asks again", async () => {
     const credentials = createCredentialsMock({ clientSecret: null, clientSource: "ade-app" });
     let resolveExchange!: (response: {
       ok: boolean;
@@ -861,8 +928,10 @@ describe("linearOAuthService", () => {
 
     const started = await service.startExternalSession({
       redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI,
+      stateMark: "web-ade",
     });
     const state = new URL(started.authorizeUrl).searchParams.get("state")!;
+    expect(state).toMatch(/^web-ade\.[0-9a-f-]{36}$/);
     const firstCompletion = service.completeExternalSession({
       sessionId: started.sessionId,
       code: "mobile-authorization-code",
@@ -887,8 +956,38 @@ describe("linearOAuthService", () => {
 
     expect(firstResult).toEqual({ ok: true });
     expect(duplicateResult).toEqual({ ok: true });
+    const again = { sessionId: started.sessionId, code: "mobile-authorization-code" };
+    await expect(service.completeExternalSession({ ...again, state })).resolves.toEqual({ ok: true });
+    await expect(service.completeExternalSession({ ...again, state: "another-state" })).resolves.toMatchObject({ ok: false });
     expect(mockFetch).toHaveBeenCalledTimes(1);
     expect(credentials.setOAuthToken).toHaveBeenCalledTimes(1);
+  });
+
+  it("a disconnect ends the sign-ins before it, also one whose code Linear exchanges now", async () => {
+    let disconnects = 0;
+    let duringExchange = () => {};
+    const credentials = { ...createCredentialsMock({ clientSecret: null, clientSource: "ade-app" }), getDisconnects: () => disconnects };
+    const mockFetch = vi.fn(async () => {
+      duringExchange();
+      return { ok: true, status: 200, json: async () => ({ access_token: "late-token" }) };
+    });
+    const service = createLinearOAuthService({ credentials: credentials as any, logger: createLogger(), fetchImpl: mockFetch as any });
+    activeServices.push(service);
+    const start = async () => {
+      const { sessionId, authorizeUrl } = await service.startExternalSession({ redirectUri: LINEAR_MOBILE_OAUTH_REDIRECT_URI });
+      return { sessionId, code: "code", state: new URL(authorizeUrl).searchParams.get("state")! };
+    };
+    const ended = { ok: false, message: expect.stringContaining("Linear was disconnected") };
+
+    const waiting = await start();
+    disconnects += 1;
+    await expect(service.completeExternalSession(waiting)).resolves.toEqual(ended);
+    expect(mockFetch).not.toHaveBeenCalled();
+    duringExchange = () => { disconnects += 1; };
+    await expect(service.completeExternalSession(await start())).resolves.toEqual(ended);
+    expect(credentials.setOAuthToken).not.toHaveBeenCalled();
+    duringExchange = () => {};
+    await expect(service.completeExternalSession(await start())).resolves.toEqual({ ok: true });
   });
 
 });
@@ -928,6 +1027,20 @@ describe("linearClient", () => {
 describe("linearCredentialService OAuth token refresh", () => {
   const ENV_KEYS = ["ADE_LINEAR_API", "LINEAR_API_KEY", "ADE_LINEAR_TOKEN", "LINEAR_TOKEN"] as const;
   let savedEnv: Record<string, string | undefined> = {};
+  const removableProjects: string[] = [];
+
+  function removableProject(prefix: string) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    removableProjects.push(scratch);
+    const drive = path.join(scratch, "drive");
+    fs.mkdirSync(drive);
+    if (process.platform !== "win32") return drive;
+    // Windows cannot move a directory with the renewal lock held open.
+    // Detach the path to the drive while the data and real lock stay put.
+    const root = path.join(scratch, "project");
+    createTestDirectoryLink(drive, root);
+    return root;
+  }
 
   beforeEach(() => {
     savedEnv = {};
@@ -938,10 +1051,12 @@ describe("linearCredentialService OAuth token refresh", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     for (const key of ENV_KEYS) {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
+    for (const scratch of removableProjects.splice(0)) fs.rmSync(scratch, { recursive: true, force: true });
   });
 
   function makeService(fetchImpl: unknown) {
@@ -979,7 +1094,7 @@ describe("linearCredentialService OAuth token refresh", () => {
   });
 
   it.each(["the disk is full", "the drive goes away"])("keeps a renewed grant when %s during the exchange, and does not send the spent token again", async (fault) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refused-"));
+    const root = removableProject("ade-linear-refused-");
     const adeDir = path.join(root, ".ade");
     const store = new EncryptedFileCredentialStore({ secretsDir: path.join(adeDir, "secrets"), projectRoot: root });
     let repair = () => {};
@@ -1009,15 +1124,177 @@ describe("linearCredentialService OAuth token refresh", () => {
     service.clearToken();
     await service.ensureFreshToken();
     expect(service.getToken()).toBeNull();
-    fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it("does not refresh a Linear grant owned by another machine", async () => {
+  /** A project whose connection came from the account, with a refresh token that is due, over the Electron store of the desktop. */
+  async function signedInFromAccount(fetchImpl: () => Promise<unknown>) {
+    const root = removableProject("ade-linear-signed-out-");
+    withGitRemote(root);
+    const store = new ElectronSafeStorageCredentialStore({ secretsDir: path.join(root, ".ade", "secrets"), projectRoot: root, safeStorage: safeStorageMock });
+    const connection = {
+      ok: true,
+      value: linearVaultConnection({ token: "at_1", authMode: "oauth", refreshToken: "rt_1", expiresAt: new Date(Date.now() - 60_000).toISOString() }),
+    };
+    const vault = createVaultMock();
+    vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("this-device")] } as never);
+    vault.get.mockResolvedValue(connection as never);
+    const account = { userId: "account-a" as string | null };
+    const linear = vi.fn(fetchImpl);
+    const start = () => createLinearCredentialService({
+      adeDir: path.join(root, ".ade"),
+      logger: createLogger(),
+      credentialStore: store,
+      fetchImpl: linear as unknown as typeof fetch,
+      getAccountVault: () => vault as never,
+      getAccountUserId: () => account.userId,
+      getDeviceId: () => "this-device",
+    });
+    const service = start();
+    await service.hydrateFromVault();
+    expect([service.getToken(), service.getRefreshToken()]).toEqual(["at_1", "rt_1"]);
+    const signOut = (how: "clearToken" | "purgeAccountCredentials") => {
+      if (how === "purgeAccountCredentials") account.userId = null;
+      service[how]();
+    };
+    return { root, store, vault, account, linear, connection, start, service, signOut };
+  }
+
+  it.each([
+    { how: "clearToken", fault: "the disk is full" },
+    { how: "clearToken", fault: "the drive is away" },
+    { how: "purgeAccountCredentials", fault: "the disk is full" },
+    { how: "purgeAccountCredentials", fault: "the drive is away" },
+  ] as const)("stays signed out after $how while $fault", async ({ how, fault }) => {
+    const { root, store, vault, linear, start, service, signOut } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", expires_in: 86399 }));
+    let repair = () => fs.renameSync(`${root}-away`, root);
+    // No read follows this sign-in, so the sign-out must know by itself what it replaces.
+    if (how === "clearToken") service.setOAuthToken({ accessToken: "at_own", refreshToken: "rt_own", expiresAt: new Date(Date.now() - 60_000).toISOString() });
+    if (fault === "the drive is away") {
+      fs.renameSync(root, `${root}-away`);
+      expect(start().getToken()).toBeNull();
+    } else {
+      const writes = (["setSync", "deleteSync"] as const).map((write) => vi.spyOn(store, write).mockImplementation(() => {
+        throw new Error("ENOSPC: no space left on device");
+      }));
+      repair = () => writes.forEach((write) => write.mockRestore());
+    }
+    // The person sees that a disconnect is not saved. An account sign-out goes on.
+    if (how === "purgeAccountCredentials" && fault === "the drive is away") signOut(how);
+    else expect(() => signOut(how)).toThrow(fault === "the disk is full" ? "ENOSPC" : "isn't there");
+    await service.ensureFreshToken();
+    expect([service.getToken(), service.getRefreshToken(), service.getStatus().tokenStored]).toEqual([null, null, false]);
+    expect(() => service.setToken("lin_early")).toThrow(fault === "the disk is full" ? "ENOSPC" : "isn't there");
+    // Nothing made the folder of the missing drive again, and a disconnect reaches the account.
+    expect(fs.existsSync(root)).toBe(fault === "the disk is full");
+    expect(vault.remove).toHaveBeenCalledTimes(how === "clearToken" ? 1 : 0);
+
+    repair();
+    // A plain read saves it: a signed-out project sends Linear no request.
+    expect(service.getToken()).toBeNull();
+    expect([start().getToken(), start().getRefreshToken()]).toEqual([null, null]);
+    service.setToken("lin_new");
+    expect([service.getToken(), start().getToken()]).toEqual(["lin_new", "lin_new"]);
+    expect(linear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { how: "clearToken", during: "the account sync" },
+    { how: "clearToken", during: "the wait for another computer's renewal" },
+    { how: "clearToken", during: "the exchange" },
+    { how: "clearToken", during: "the publish" },
+    { how: "purgeAccountCredentials", during: "the exchange" },
+    { how: "purgeAccountCredentials", during: "the exchange, with the drive away" },
+    { how: "account switch", during: "the exchange, with the drive away" },
+  ] as const)("a $how during $during stays", async ({ how, during }) => {
+    const signOut = () => {
+      if (how !== "account switch") return project.signOut(how);
+      project.account.userId = "account-b";
+      project.service.purgeAccountCredentials();
+    };
+    const project = await signedInFromAccount(async () => {
+      if (during === "the exchange, with the drive away") fs.renameSync(project.root, `${project.root}-away`);
+      if (during.startsWith("the exchange")) signOut();
+      return okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 });
+    });
+    const { root, vault, linear, connection, start, service } = project;
+    if (during === "the wait for another computer's renewal") {
+      vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", new Date().toISOString())] } as never);
+      vault.get.mockResolvedValueOnce(connection as never).mockImplementationOnce(async () => {
+        signOut();
+        return { ok: true, value: linearVaultConnection({ token: "at_2", authMode: "oauth", refreshToken: "rt_2", expiresAt: new Date(Date.now() + 3_600_000).toISOString() }) } as never;
+      });
+    }
+    if (during === "the account sync") {
+      vault.get.mockImplementation(async () => {
+        signOut();
+        return connection as never;
+      });
+    }
+    if (during === "the publish") {
+      vault.set.mockImplementation(async () => {
+        signOut();
+        return { ok: false, message: "offline" } as never;
+      });
+    }
+    if (during === "the account sync") await service.hydrateFromVault();
+    // The renewal of a connection that is gone ends without an error, also while the drive is away.
+    else await service.ensureFreshToken();
+    expect(service.getToken()).toBeNull();
+    if (during === "the exchange, with the drive away") fs.renameSync(`${root}-away`, root);
+    expect([service.getToken(), start().getToken()]).toEqual([null, null]);
+    expect(linear).toHaveBeenCalledTimes(during.startsWith("the exchange") || during === "the publish" ? 1 : 0);
+    // No second try after the sign-out, and nothing for the next account.
+    expect(vault.set).toHaveBeenCalledTimes(during === "the publish" ? 1 : 0);
+  });
+
+  it("a moment without an account or a drive loses no removal, no shared grant and no connection", async () => {
+    const { root, vault, account, linear, connection, start, service } = await signedInFromAccount(async () => okResponse({ access_token: "at_2", refresh_token: "rt_2", expires_in: 86399 }));
+    vault.get.mockImplementationOnce(async () => {
+      account.userId = null;
+      return connection as never;
+    });
+    await service.ensureFreshToken();
+    expect(linear).not.toHaveBeenCalled();
+    account.userId = "account-a";
+    await service.ensureFreshToken();
+    expect([service.getToken(), linear.mock.calls.length, vault.set.mock.calls.length]).toEqual(["at_2", 1, 1]);
+
+    // An empty answer while the drive is away does not stay after it is back.
+    const opened = start();
+    fs.renameSync(root, `${root}-away`);
+    expect(opened.getToken()).toBeNull();
+    fs.renameSync(`${root}-away`, root);
+    expect(opened.getToken()).toBe("at_2");
+
+    vi.useFakeTimers({ now: Date.parse("2026-12-25T00:00:00.000Z") });
+    vault.remove.mockResolvedValue({ ok: false, message: "offline" } as never);
+    service.clearToken();
+    await service.hydrateFromVault();
+    expect(service.getToken()).toBeNull();
+    account.userId = null;
+    await vi.advanceTimersByTimeAsync(5_000);
+    account.userId = "account-a";
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(vault.remove).toHaveBeenCalledTimes(2);
+
+    // Each try failed, so the next sync tries again. It keeps a connection that another computer saved later.
+    vault.list.mockResolvedValue({ ok: true, value: [{ ...linearVaultItem("this-device"), revision: "r1" }] } as never);
+    await Promise.all([service.hydrateFromVault(), service.hydrateFromVault()]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect([service.getToken(), vault.remove.mock.calls.length]).toEqual([null, 5]);
+    expect(vault.remove).toHaveBeenLastCalledWith(LINEAR_REPO_SCOPE, "integration", "linear", { expectedAccountUserId: "account-a", expectedRevision: "r1" });
+    vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", "2026-12-26T00:00:00.000Z")] } as never);
+    await service.hydrateFromVault();
+    expect([service.getToken(), vault.remove.mock.calls.length]).toEqual(["at_1", 5]);
+  });
+
+  it("does not refresh a Linear grant owned by another machine, also after the DAEX session expired", async () => {
     const fetchImpl = vi.fn(async () => okResponse({ access_token: "at_stolen" }));
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refresh-owner-"));
     withGitRemote(root);
     const expiresAt = new Date(Date.now() + 30_000).toISOString();
     const vault = createVaultMock();
+    const account = { userId: "account-a" as string | null };
     vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", new Date().toISOString())] } as never);
     vault.get.mockResolvedValue({
       ok: true,
@@ -1029,7 +1306,7 @@ describe("linearCredentialService OAuth token refresh", () => {
       credentialStore: new MemoryCredentialStore(),
       fetchImpl: fetchImpl as unknown as typeof fetch,
       getAccountVault: () => vault as never,
-      getAccountUserId: () => "account-a",
+      getAccountUserId: () => account.userId,
       getDeviceId: () => "this-device",
     });
     service.setOAuthToken({
@@ -1039,6 +1316,8 @@ describe("linearCredentialService OAuth token refresh", () => {
     });
 
     await service.ensureFreshToken();
+    account.userId = null;
+    await service.ensureFreshToken({ force: true });
 
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(service.getToken()).toBe("at_old");

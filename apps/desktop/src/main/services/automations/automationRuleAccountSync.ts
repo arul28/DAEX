@@ -6,7 +6,7 @@ import type {
   AutomationTrigger,
   ConfigAutomationRule,
 } from "../../../shared/types";
-import { ADE_CLOUD_HOME_DEVICE_ID, ADE_CLOUD_HOME_NAME, AUTOMATION_HOME_HANDOVER_MS, isAdeCloudHome } from "../../../shared/automationHome";
+import { ADE_CLOUD_HOME_DEVICE_ID, ADE_CLOUD_HOME_NAME, AGENT_CLOUD_HOME_FORBIDDEN, AUTOMATION_HOME_HANDOVER_MS, isAdeCloudHome } from "../../../shared/automationHome";
 import { automationCloudHomeProblem, localTimeZone } from "../../../shared/automationCloud";
 import type { Logger } from "../logging/logger";
 import { isAllowedAdeAction } from "../adeActions/actionPolicy";
@@ -213,16 +213,18 @@ export function createAutomationRuleAccountSync(args: {
     current: AutomationRuleHome | undefined,
   ): AutomationRuleHome => {
     let home: AutomationRuleHome | null;
-    if (requested === "ade-cloud" || (typeof requested === "object" && isAdeCloudHome(requested))) {
+    if (isAdeCloudHome(requested)) {
       home = { kind: "cloud", deviceId: ADE_CLOUD_HOME_DEVICE_ID, name: ADE_CLOUD_HOME_NAME, chosenAt: new Date(now()).toISOString(), checkout: null };
     } else if (requested === "this-computer") {
       home = store.thisComputerHome();
       if (!home) throw new AdeExpectedError("This computer is still being identified. Try again in a moment.", "environment");
-    } else {
+    } else if (typeof requested === "object" && requested !== null) {
       home = args.coerceHome({ ...requested, chosenAt: new Date(now()).toISOString() }) ?? null;
       if (!home) throw new AdeExpectedError("A rule's computer needs a device id and a name.", "user");
       // The checkout on another computer is that computer's to claim.
       home = { ...home, checkout: home.deviceId === store.thisDeviceId() ? store.checkout : null };
+    } else {
+      throw new AdeExpectedError("A rule's computer needs a device id and a name.", "user");
     }
     if (!home) throw new AdeExpectedError("A rule's computer needs a device id and a name.", "user");
     // Choosing the same computer again keeps the home as it is, wait
@@ -273,6 +275,14 @@ export function createAutomationRuleAccountSync(args: {
         if (!home || entry.needsNewerAde) continue;
         const version = entry.version ?? home.chosenAt;
         if (isAdeCloudHome(home)) {
+          if (entry.rule.savedBy === "agent") {
+            released.set(automationRuleAccountId(entry.rule.id), {
+              version,
+              hookId: webhookIdOf(entry.rule),
+              leftCloud: false,
+            });
+            continue;
+          }
           onCloud.push({ rule: entry.rule, version });
           continue;
         }
@@ -431,7 +441,15 @@ export function createAutomationRuleAccountSync(args: {
             movedIds.push(rule.id);
             continue;
           }
-          const home = existing?.rule.home ? null : rule.home ?? here;
+          if (rule.savedBy === "agent" && isAdeCloudHome(existing?.rule.home)) {
+            // An offline agent edit cannot overwrite a rule the person moved to
+            // DAEX Cloud, and keeping the stale local copy under the same id
+            // would shadow the cloud rule and let this computer run it too.
+            movedIds.push(rule.id);
+            logger.warn("projectConfig.agent_offline_cloud_edit_discarded", { automationId: rule.id });
+            continue;
+          }
+          const home = existing?.rule.home ? null : (rule.savedBy === "agent" && isAdeCloudHome(rule.home) ? here : rule.home ?? here);
           if (!fileInAccount(rule, home)) {
             kept.push(rule);
             continue;
@@ -552,10 +570,13 @@ export function createAutomationRuleAccountSync(args: {
         throw new AdeExpectedError(`'${existing.rule.name ?? saved.id}' was made with a newer ${BRAND.NAME}. Update ${BRAND.NAME} on this computer to change it.`, "environment");
       }
       // ADE Cloud as the home (asked for now, or kept): the rule must be one its server can run.
-      const toCloud = options.home === "ade-cloud" || (typeof options.home === "object" && isAdeCloudHome(options.home));
+      const toCloud = isAdeCloudHome(options.home);
       const staysOnCloud = !options.home && isAdeCloudHome(existing?.rule.home);
       let rule = saved;
       if (toCloud || staysOnCloud) {
+        if (saved.savedBy === "agent") {
+          throw new AdeExpectedError(AGENT_CLOUD_HOME_FORBIDDEN, "user");
+        }
         if (isChatScopedAutomationRule(saved)) {
           throw new AdeExpectedError(`This rule belongs to one chat, which lives on its computer, so it can't run on ${BRAND.CLOUD_NAME}.`, "user");
         }

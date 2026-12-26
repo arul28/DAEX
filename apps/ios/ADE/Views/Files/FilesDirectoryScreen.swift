@@ -78,6 +78,7 @@ struct FilesNoFileOpenView: View {
       .padding(.vertical, 32)
       .frame(maxWidth: .infinity, minHeight: proxy.size.height)
     }
+    .scrollIndicators(.hidden)
     .scrollBounceBehavior(.basedOnSize)
     }
     .background(ADEColor.pageBackground)

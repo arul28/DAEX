@@ -39,6 +39,7 @@
 import os from "node:os";
 import { isPairedRuntimeSupersededError } from "../../../../desktop/src/main/services/remoteRuntime/pairedRuntimeErrors";
 import { normalizeGitRemoteIdentity, pickLiveCheckout } from "../../../../desktop/src/shared/crossMachineHandoff";
+import { isLinkedWorktree } from "../../../../desktop/src/shared/linkedWorktree";
 import type { AccountProjectView } from "../../../../desktop/src/shared/accountProject";
 import { sameRepository } from "../../../../desktop/src/shared/repositoryAliases";
 import { EXPECTED_REPOSITORY_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
@@ -221,7 +222,8 @@ export function createCtoCrossMachineBridge(
   /**
    * DAEX Scouts: the checkout of a project a tool named (not this brain's
    * own), by its origin, else by its name on that machine. Never recorded in
-   * the roster, which is about this brain's project only.
+   * the roster, which is about this brain's project only. A Git worktree is no
+   * copy of a repository, so an origin never finds one; its own name does.
    */
   const findNamedProject = async (
     entry: PooledConnection,
@@ -231,7 +233,8 @@ export function createCtoCrossMachineBridge(
     const origin = wanted.origin ? normalizeGitRemoteIdentity(wanted.origin) : null;
     if (origin) {
       const projects = entry.capabilities?.expectedRepositoryCheck === true ? options.accountProjects?.() ?? null : null;
-      return pickLiveCheckout(records.filter((record) => sameRepository(normalizeGitRemoteIdentity(record.gitOriginUrl), origin, projects)));
+      return pickLiveCheckout(records.filter((record) =>
+        !isLinkedWorktree(record) && sameRepository(normalizeGitRemoteIdentity(record.gitOriginUrl), origin, projects)));
     }
     const name = (wanted.name ?? wanted.origin ?? "").trim().toLowerCase();
     if (!name) return null;
@@ -262,7 +265,7 @@ export function createCtoCrossMachineBridge(
     // Another address of the repository (a rename) only on a machine that
     // proves it itself before running a call (`EXPECTED_REPOSITORY_PARAM`).
     const projects = entry.capabilities?.expectedRepositoryCheck === true ? options.accountProjects?.() ?? null : null;
-    const matches = records.filter((record) => sameRepository(normalizeGitRemoteIdentity(record.gitOriginUrl), origin, projects));
+    const matches = records.filter((record) => !isLinkedWorktree(record) && sameRepository(normalizeGitRemoteIdentity(record.gitOriginUrl), origin, projects));
     hasProjectByMachine.set(machine.machineKey, matches.length > 0);
     return pickLiveCheckout(matches);
   };

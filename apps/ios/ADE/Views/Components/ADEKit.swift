@@ -348,6 +348,32 @@ struct ADEProviderMark: View {
   }
 }
 
+/// Whose thing a card is about: its mark in a small well, with a status dot on
+/// the corner where it needs one (desktop `.ade-tfc-mark`).
+struct ADEKitMarkWell<Mark: View>: View {
+  var dot: ADEKitTone?
+  @ViewBuilder var mark: () -> Mark
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    mark()
+      .frame(width: 36, height: 36)
+      .background(ADEKit.track, in: shape)
+      .overlay(shape.strokeBorder(ADEKit.edge, lineWidth: 0.5))
+      .overlay(alignment: .bottomTrailing) {
+        if let dot {
+          Circle()
+            .fill(dot.color)
+            .frame(width: 9, height: 9)
+            .padding(1.5)
+            .background(ADEKit.surface, in: Circle())
+            .offset(x: 3, y: 3)
+        }
+      }
+      .accessibilityHidden(true)
+  }
+}
+
 /// A chart legend item (`.kit-legend`): swatch, label, tabular value.
 struct ADEKitLegendItem: View {
   let color: Color

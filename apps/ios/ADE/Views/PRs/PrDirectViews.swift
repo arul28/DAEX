@@ -305,7 +305,7 @@ struct GitHubStateCard: View {
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, openedGitHubLink else { return }
       openedGitHubLink = false
-      GitHubDirectClient.shared.invalidateDiagnoses()
+      GitHubDirectClient.invalidateDiagnosesIfInitialized()
       onReturnFromGitHub?()
     }
   }
@@ -338,7 +338,7 @@ struct GitHubStateCard: View {
     case .link(let label, let url):
       Button(label) {
         openedGitHubLink = true
-        GitHubDirectClient.shared.invalidateDiagnoses()
+        GitHubDirectClient.invalidateDiagnosesIfInitialized()
         openURL(url)
       }
       .buttonStyle(ADEKitButtonStyle(prominent: prominent))

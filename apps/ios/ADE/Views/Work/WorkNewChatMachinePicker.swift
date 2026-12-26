@@ -91,8 +91,10 @@ func workNewChatMachineOptions(syncService: SyncService, fleet: MachineFleet) ->
       isLive: syncService.presentedLink.showsLive
     ))
   }
+  // One option a computer: it starts in the main checkout, the first of its.
+  var listed = Set<String>()
   let others = syncService.remoteReposForActiveProject()
-    .filter { !syncService.isCloudFleetKey($0.machineKey) }
+    .filter { !syncService.isCloudFleetKey($0.machineKey) && listed.insert($0.machineKey).inserted }
     .map { repo in
     WorkNewChatMachineOption(
       machineKey: repo.machineKey,
@@ -654,6 +656,7 @@ struct WorkRunOnSheet: View {
         .frame(maxWidth: .infinity)
         .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
       }
+      .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
       .background(ADEColor.pageBackground.ignoresSafeArea())
       .navigationTitle("Run on")

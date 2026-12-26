@@ -1,4 +1,6 @@
 import { captureError } from "../sentry/capture";
+import { isExpectedOutcome } from "../sentry/expectedFailure";
+import { isTransientNetworkError } from "../fetchTransportFailure";
 import { parseCodeHostRemote } from "../codeHost";
 import type { AccountProjectListResult } from "../accountProject";
 /**
@@ -89,6 +91,8 @@ export type AdeCloudAccountReaderDeps = {
   github: () => AdeCloudGithubRequest | null;
   /** Account calls (Linear and Jira reads). Optional: an older bridge has none. */
   accountCall?: () => AdeCloudAccountCallFn | null;
+  /** This app can take the callback of Linear's browser sign-in (the desktop app; never the web). */
+  takesLinearSignIn?: boolean;
   now?: () => number;
 };
 
@@ -249,8 +253,10 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   const overviews = new Map<string, Cached<CloudProjectOverview | null>>();
   const summaries = new Map<string, Cached<CloudGitSummary | null>>();
   const fileContents = new Map<string, Cached<GithubDirectData["getFileContent"]>>();
+  /** Deduplicate Sentry captures across FilesWorkbench's bounded retry loop per origin. */
+  const reportedHostedLaneOrigins = new Set<string>();
   // Linear and Jira reads of the account (`integrationReads.ts`); writes stay unhandled.
-  const integrations = createAdeCloudIntegrationReads(() => deps.accountCall?.() ?? null);
+  const integrations = createAdeCloudIntegrationReads(() => deps.accountCall?.() ?? null, deps.takesLinearSignIn === true);
 
   /** One read in flight per key, kept a short while: every surface of a tab asks at once. */
   const cachedRead = <T>(cache: Map<string, Cached<T>>, key: string, ttlMs: number, run: () => Promise<T>): Promise<T> => {
@@ -336,11 +342,36 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
   };
 
   const workspaces = async (scope: AdeCloudReadScope): Promise<FilesWorkspace[]> => {
-    const lanes: FilesWorkspace[] = (await lanesOf(scope).catch((error) => {
+    const rawLanes = await lanesOf(scope).catch((error) => {
       if (!hosted(scope)) throw error;
-      captureError(new Error("Hosted workspace lane listing failed"));
-      return [];
-    }))
+      const transient = isTransientNetworkError(error);
+      const expected = isExpectedOutcome(error);
+      if (!expected && !transient) {
+        const dedupeKey = scope.origin ?? "__unknown__";
+        if (!reportedHostedLaneOrigins.has(dedupeKey)) {
+          reportedHostedLaneOrigins.add(dedupeKey);
+          if (reportedHostedLaneOrigins.size > 50) {
+            reportedHostedLaneOrigins.delete(reportedHostedLaneOrigins.values().next().value as string);
+          }
+          captureError(new Error("Hosted workspace lane listing failed", { cause: error }), {
+            tags: { area: "ade_cloud_account_reader", action: "list_workspaces" },
+            fingerprint: ["ade_cloud", "hosted_workspace_lanes_failed"],
+            handled: true,
+          });
+        }
+      }
+      // Surface the failure to Files instead of returning an empty lane list
+      // that makes a failed read indistinguishable from zero lanes (ADE-WEB-1S).
+      if (expected) throw error;
+      const detail = transient
+        ? "Couldn't load this project's lanes. Check your connection and try again."
+        : (error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : "Couldn't load this project's lanes. Try again.");
+      throw markExpected(new Error(detail, { cause: error }), "network");
+    });
+    if (scope.origin) reportedHostedLaneOrigins.delete(scope.origin);
+    const lanes: FilesWorkspace[] = rawLanes
       .filter((lane) => lane.branch)
       .map((lane) => ({
         id: adeCloudWorkspaceId(lane.laneId),
@@ -590,6 +621,7 @@ export function createAdeCloudAccountReader(deps: AdeCloudAccountReaderDeps) {
     overviews.clear();
     summaries.clear();
     fileContents.clear();
+    reportedHostedLaneOrigins.clear();
   };
 
   return { answer, readOverview, laneSummary: (scope: AdeCloudReadScope, laneId: string) => laneFor(scope, laneId).then(summaryOf), clear };

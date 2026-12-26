@@ -271,7 +271,7 @@ describe("clearRemovedAccountData", () => {
       },
       getAccountUserId: () => "user_1",
       lookupRepo: async () => ({ kind: "not_found" }),
-      readFolderStates: async () => [],
+      readFolderMarks: async () => [],
       isDevTestMachine: () => false,
       fetchImpl: () => {
         if (!resolveProjectsFetch) {

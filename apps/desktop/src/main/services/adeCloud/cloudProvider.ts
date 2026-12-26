@@ -15,6 +15,7 @@ import type {
   CloudSavedChatPage,
   CloudSavedChatReadArgs,
   CloudSavedChatsListArgs,
+  CloudSavedLaneDeleteArgs,
 } from "../../../shared/cloudSavedChats";
 import type {
   CloudCheckoutResult,
@@ -44,6 +45,8 @@ import type {
   CloudPlanCleanupPick,
   CloudPlanId,
   CloudReferralSummary,
+  CloudRunnerChatMoveRequest,
+  CloudRunnerChatMoveResponse,
   CloudSponsoredIndexAnswer,
   CloudSponsoredIndexRequest,
   CloudSurveyRewardRequest,
@@ -53,7 +56,7 @@ import type {
   CloudComputerSignInAnswer,
 } from "../../../../../account-directory/src/cloud/contract";
 
-import type { CloudSignInAsk } from "../../../shared/cloudMachineActions";
+import type { CloudResizeResources, CloudSignInAsk } from "../../../shared/cloudMachineActions";
 
 export type { CloudExecResult, CloudInstance, CloudLaneWithoutComputer, CloudUpdateChannel, CloudUpdateCheck };
 
@@ -111,13 +114,15 @@ export type CloudProvider = {
    * Lists the account's cloud computers. Defaults to a fresh conditional GET
    * (`maxAgeMs = 0`); callers that tolerate a short in-memory TTL across bursts
    * (e.g. parallel remote-work target checks) opt in explicitly via `maxAgeMs`.
+   * Parallel reads share one request. Once `overdue` aborts, later reads don't
+   * join that request, so a retry sends its own.
    */
-  listInstances(options?: { maxAgeMs?: number }): Promise<CloudInstance[]>;
+  listInstances(options?: { maxAgeMs?: number; overdue?: AbortSignal }): Promise<CloudInstance[]>;
   /**
    * Authoritative lowercased machine keys of the account's live DAEX Cloud computers
    * from `/cloud/bootstrap?instances=0` (allowed even for blocked/read-only accounts).
    */
-  listCloudMachineKeys?(): Promise<Set<string>>;
+  listCloudMachineKeys?(options?: { overdue?: AbortSignal }): Promise<Set<string>>;
   getInstance(id: string): Promise<CloudInstance>;
   /** Resolves once the machine is running. `signal` stops waiting; the caller finds the machine by its `ade_request_id` tag and deletes it. */
   createInstance(input: CloudCreateInstanceInput, signal?: AbortSignal): Promise<CloudInstance>;
@@ -126,6 +131,8 @@ export type CloudProvider = {
    * lane the computer was made for as a lane without a computer.
    */
   deleteInstance(id: string, context?: { who?: string | null; reason?: string; keepLane?: { branchRef: string | null } | null; keepChats?: boolean; onlyIfRestedAt?: number }): Promise<void>;
+  /** What a chat borrowed follows it to its new chat id. A server from before it answers 404. */
+  moveRunnerChat(ask: CloudRunnerChatMoveRequest): Promise<CloudRunnerChatMoveResponse>;
   /** The account's lanes whose computer is gone while the lane stays. Needs no wake. */
   listLanesWithoutComputer(): Promise<CloudLaneWithoutComputer[]>;
   /** Ends a lane without a computer (the person deleted the lane). True when there was one. */
@@ -193,7 +200,7 @@ export type CloudProvider = {
    * `origin: "mcp"`: an outside agent asked, refused on the free plan
    * (`outside_agent_free_plan`).
    */
-  resizeInstance(id: string, resources: { cpu?: number; memory?: number; disk?: number }, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
+  resizeInstance(id: string, resources: CloudResizeResources, options?: { computerIdle?: boolean; origin?: "auto" | "mcp"; launchId?: string }): Promise<string>;
   createBackup(id: string): Promise<{ id: string | null; created: number | null; sizeBytes: number | null }>;
   setAutoSleep(id: string, policy: { autoSleep: boolean; idleTimeoutSeconds?: number }): Promise<void>;
   addPublicPort(id: string, input: { port: number; label: string }): Promise<{ port: number; url: string }>;
@@ -279,7 +286,7 @@ export type CloudProvider = {
   readSavedChat(args: CloudSavedChatReadArgs): Promise<CloudSavedChatPage | null>;
   deleteSavedChat(args: CloudSavedChatDeleteArgs): Promise<void>;
   /** Deletes a lane's saved chats, CLI/shell copies, capsules, Git summary and `@` menu under one machine key. */
-  deleteSavedChatsForLane(args: { machineKey: string; laneId: string }): Promise<void>;
+  deleteSavedChatsForLane(args: CloudSavedLaneDeleteArgs): Promise<void>;
   settleSavedChats(args: { machineKey: string; chatIds: string[]; settled: boolean }): Promise<{ ok: true; chatIds: string[]; settledAt: string | null }>;
   /** The ADE Cloud iPhone (`/cloud/phone`): who may use it, the plan's minutes, the live phone. */
   /** `chat`: also what that chat's phones used this period (`CloudPhoneState.chatUse`, from a server that keeps it). */

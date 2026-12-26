@@ -30,7 +30,7 @@ import { isGravityUrl, type CloudMacViewLink, type CloudFreeModelsSeenRequest, t
 import type { CloudPhoneState } from "../../../../../account-directory/src/cloud/contract";
 import { CloudApiError, cloudSponsoredRefusalOf, createCloudApiClient } from "../../../shared/cloudApiClient";
 import { CLOUD_CHAT_MESSAGE_ID_PATTERN, droppedControlsAnswer, type CloudChatSendAnswer } from "../../../shared/adeCloudMachine";
-import { isCloudTierId } from "../../../shared/cloudTiers";
+import { cloudSizeIdOf, cloudSizeRequest } from "../../../shared/cloudTiers";
 import { isCloudPhoneProviderChoice, type CloudPhoneProviderChoiceAnswer } from "../../../shared/cloudPhone";
 import { CLOUD_CHAT_MESSAGE_MAX_CHARS, cloudChatMessageSettingsOf, isCloudRefusalCode, type CloudCarriedSignIns, type CloudLaneBackup, type CloudLaunchRecord, type CloudModelCatalog } from "../../../../../account-directory/src/cloud/contract";
 import {
@@ -524,7 +524,7 @@ export function registerCloudIpc(args: {
     const provider = text(arg?.provider, 64);
     const modelId = text(arg?.modelId, 256);
     const settings = cloudChatMessageSettingsOf(arg?.settings);
-    const sizeId = isCloudTierId(arg?.sizeId) ? arg.sizeId : null;
+    const size = cloudSizeIdOf(arg?.sizeId);
     try {
       const api = accountApi();
       const result = await api.sendChatMessage(machineKey, chatId, {
@@ -533,7 +533,7 @@ export function registerCloudIpc(args: {
         ...(provider ? { provider } : {}),
         ...(modelId ? { modelId } : {}),
         ...(settings ? { settings } : {}),
-        ...(sizeId ? { sizeId } : {}),
+        ...(size ? cloudSizeRequest(size) : {}),
       });
       const dropped = await droppedControlsAnswer(api, { machineKey, chatId, messageId, settings }, result, (event, meta) => logger.warn(event, meta));
       if (dropped) return dropped;

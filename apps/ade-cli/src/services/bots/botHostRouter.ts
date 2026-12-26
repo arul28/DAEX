@@ -42,6 +42,7 @@ import {
   parseSyncGeminiVoiceArgs,
 } from "../sync/voiceCommandArgs";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { cloudSizeFieldsOf } from "../../../../desktop/src/shared/cloudTiers";
 import { markExpected } from "../../../../desktop/src/shared/expectedError";
 import { ctoIdentityPatchPersonOnlyFields } from "../../../../desktop/src/shared/adeActionAccess";
 import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
@@ -105,6 +106,8 @@ import { CLOUD_BOT_COMPUTER_GONE_CODE } from "../../../../account-directory/src/
 import { writeFileAtomic } from "../../../../desktop/src/main/services/state/durableFile";
 import { botComputerScreenOf, type BotComputerScreen, type BotComputerSeat } from "../../../../desktop/src/shared/botScreen";
 import { BOTS_SCOPE_PROJECT_ID } from "./botsScopeRouting";
+import type { MovedScoutFiles } from "./botScope";
+import { isScoutTurnStart } from "../power/cloudMoveMark";
 import type { BotRegistryStore } from "./botRegistryStore";
 import { projectCtoBotId } from "./botMigration";
 import { createBotComputerReleaser } from "./botComputerRelease";
@@ -162,6 +165,8 @@ export type BotsScopeHandle = {
   laneId(runtime: AdeRuntime): Promise<string>;
   /** The runtime, booting it when needed (a plain chat made a scout lands there before its rows). */
   runtimeForDelivery?(): Promise<AdeRuntime>;
+  /** What a move brought here for a scout whose home isn't this computer yet. */
+  openMoved?(botId: BotId): Promise<MovedScoutFiles>;
 };
 
 type ProjectRecordLike = { projectId: string; rootPath: string; displayName: string; gitOriginUrl: string | null; lastOpenedAt: number }
@@ -211,6 +216,9 @@ export type BotHostRouterDeps = {
       sessionId: string,
       options: { boot: boolean; hint?: ExternalChatScope | null },
     ): Promise<{ scope: ExternalChatScope; runtime?: AdeRuntime } | null>;
+    findChat?(sessionId: string): Promise<ExternalChatScope | null>;
+    runtimesForParentChildren(parentSessionId: string): Promise<AdeRuntime[]>;
+    rebindRemoteChildrenParent?(fromParentSessionId: string, toParentSessionId: string, toScope: ExternalChatScope | null): number;
   } | null;
   /** The agents' machine bridge: `machines.call` and the account's machine list. */
   machineBridge: () => Promise<{ call: MachineCallLike; listAccountMachines(): Promise<AccountMachineLike[]> } | null>;
@@ -224,6 +232,10 @@ export type BotHostRouterDeps = {
    * (`botPush.ts`). Absent or null: no push.
    */
   sendPush?: ((notice: BotPushNotice) => Promise<unknown>) | null;
+  /** Why no scout's turn may start here now: DAEX Cloud moves this computer to a new one (`cloudMoveSendRefusal`). Null: none does. */
+  moveRefusal?: () => Error | null;
+  /** True while a move has brought scouts' files here whose homes aren't written yet (`cloudScoutsArriving`). */
+  scoutsArriving?: () => boolean;
   /** What texting a scout from Messages needs (`botTexting.ts`). Absent: no scout here takes texts. */
   texts?: Pick<BotTextingDeps, "readAccountToken" | "relayBaseUrl" | "fetchImpl" | "logger">;
   /** `<ADE home>/bots`: the asks waiting for a new DAEX Cloud computer are kept here. */
@@ -580,6 +592,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
   };
 
   const runLocal = async (botId: BotId, host: LocalHost, method: string, rawArgs: unknown, caller: LocalCaller): Promise<unknown> => {
+    // On every way in (a paired app, sync, an agent here): the move would cut the turn.
+    const moving = isScoutTurnStart(method) ? deps.moveRefusal?.() : null;
+    if (moving) throw moving;
     const args = isRecord(rawArgs) ? rawArgs : {};
     const text = (key: string): string | null => (typeof args[key] === "string" && (args[key] as string).trim() ? (args[key] as string).trim() : null);
     const required = (key: string): string => {
@@ -1500,6 +1515,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         await recordWaitingParent(input, deps.localMachineKey() ?? "", BRAND.NAME).catch((error: unknown) => {
           logger.warn("bots.ask_record_failed", { botId: input.botId, error: errorText(error) });
         });
+        // Kept with this computer's files: the scout gets it where it lives after the move.
+        if (deps.moveRefusal?.()) return keptForLater(retry ?? { ask: input, at: now() }, retry !== null);
         const host = await localHost(input.botId, resolution);
         return done(await host.chat.acceptBotAsk(input));
       }
@@ -1588,7 +1605,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
           deviceId: null,
           machineKey: null,
           name: current.name ?? goneHome.name ?? BRAND.CLOUD_NAME,
-          ...(current.sizeId ? { sizeId: current.sizeId } : {}),
+          ...cloudSizeFieldsOf(current),
           chosenAt: new Date(now()).toISOString(),
         },
       }]);
@@ -1645,8 +1662,9 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
    * computer, sync the account registry on a short bounded cadence (2s, up to
    * 3 min for asks, or up to 15 min while a person's start is held and its
    * launch is still alive) instead of waiting up to 30s for background sync.
-   * After that a person's message whose scout has its chat is tried once a
-   * minute: nothing else may happen there, and newer messages wait behind it.
+   * After that a message or ask whose scout has its chat is tried once a
+   * minute: nothing else may happen there (its computer moved, or its server
+   * was busy for a moment), and newer messages wait behind a person's.
    */
   const DEFERRED_FAST_SYNC_MS = 2_000;
   const DEFERRED_FAST_SYNC_MAX_MS = 3 * 60_000;
@@ -1762,7 +1780,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     const elapsed = now() - deferredSyncStartedAt;
     if (elapsed <= DEFERRED_FAST_SYNC_MAX_MS
       || (elapsed <= DEFERRED_START_FAST_SYNC_MAX_MS && await hasLiveStartLaunch(entries))) return DEFERRED_FAST_SYNC_MS;
-    return entries.some((entry) => entry.personStart) ? DEFERRED_SLOW_RETRY_MS : null;
+    return entries.some((entry) => entry.personStart || canTakeStart(entry.ask.botId)) ? DEFERRED_SLOW_RETRY_MS : null;
   };
 
   const ensureDeferredFastSync = (refreshWindow = false): void => {
@@ -1780,7 +1798,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       deferredSyncRunning = true;
       try {
         // While no scout can take its message yet, a slow look only ends those that waited a day.
-        if (!deferredSyncSlow || kept.some((entry) => entry.personStart && canTakeStart(entry.ask.botId))) {
+        if (!deferredSyncSlow || kept.some((entry) => canTakeStart(entry.ask.botId))) {
           if (typeof registry.synced === "function") await registry.synced().catch(() => false);
           await deferred.flush().catch(() => undefined);
         }
@@ -1877,7 +1895,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
             launchId: id,
             kind: "bot",
             bot: { botId: bot.id, name: bot.name, projectOrigin: bot.project?.origin ?? null },
-            ...(bot.home?.kind === "cloud" && bot.home.sizeId ? { sizeId: bot.home.sizeId } : {}),
+            ...(bot.home?.kind === "cloud" ? cloudSizeFieldsOf(bot.home) : {}),
             ...(adProof ? { adProof: { ...adProof, chatId: id } } : {}),
           } as Parameters<CloudApiClient["startLaunch"]>[0]);
           let started = await startOne(launchId);
@@ -1956,6 +1974,7 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       // Readied for the person's queued message(s): a local home takes each
       // message cleanly (never dropping a 2nd message typed while booting).
       if (resolution.kind === "local") {
+        if (deps.moveRefusal?.()) return "kept";
         const sent = await localHost(entry.ask.botId, resolution).then(async (host) => {
           const sessionId = await scoutSessionId(entry.ask.botId, host, { create: true }) as string;
           const sendId = entry.clientSendId || entry.ask.requestId;
@@ -2265,6 +2284,8 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
       },
       api: deps.cloudApi,
       stateDir: deps.stateDir,
+      movingOut: () => Boolean(deps.moveRefusal?.()),
+      ...(deps.scoutsArriving ? { arriving: deps.scoutsArriving } : {}),
       now,
     })
     : null;
@@ -2747,9 +2768,20 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
         cloudInstanceId: deps.cloudInstanceId,
         locateChat: async (sessionId) => {
           const chats = deps.crossScopeChats();
-          // Boots only the project-less chats' scope to look, never a project.
-          return chats ? await chats.locateChat(sessionId, { boot: true, hint: { kind: "personal" } }) : null;
+          if (!chats) return null;
+          // Try personal and already-booted scopes first; fall back to `findChat`
+          // so an unbooted project Lead can still graduate without booting every project.
+          const found = await chats.locateChat(sessionId, { boot: true, hint: { kind: "personal" } });
+          if (found) return found;
+          const scope = await chats.findChat?.(sessionId);
+          if (!scope) return null;
+          return await chats.locateChat(sessionId, { boot: true, hint: scope });
         },
+        otherLocalRuntimes: async (parentSessionId) => {
+          const chats = deps.crossScopeChats();
+          return chats ? await chats.runtimesForParentChildren(parentSessionId) : [];
+        },
+        rebindRemoteChildren: (from, to) => deps.crossScopeChats()?.rebindRemoteChildrenParent?.(from, to, { kind: "bots" }) ?? 0,
         botsScope: () => {
           const scope = deps.botsScope();
           const boot = scope?.runtimeForDelivery?.bind(scope);
@@ -2763,8 +2795,53 @@ export function createBotHostRouter(deps: BotHostRouterDeps) {
     }
   };
 
+  /**
+   * What this computer holds of a scout whose home is still the computer that
+   * moved here (`cloudScoutHandoff.ts`): a project's CTO in its project, any
+   * other in the bots scope.
+   */
+  const openMovedScout = async (botId: BotId): Promise<MovedScoutFiles & { host: "project" | "bots" }> => {
+    const project = localProjectOf(botId, registry.get(botId));
+    if (!project) {
+      const files = await deps.botsScope()?.openMoved?.(botId);
+      if (!files) throw new BotCallError(`This computer has no ${BRAND.BOTS_NAME} host.`, "unavailable");
+      return { ...files, host: "bots" };
+    }
+    const memoryDir = path.join(resolveAdeLayout(project.rootPath).adeDir, "cto");
+    // Looked at first: opening the project makes the folder. One that is open already has it anyway: the server counted the
+    // files that came, and what the account copy has and this folder lacks comes from there (`noteFilesMoved`).
+    const arrived = fs.existsSync(memoryDir);
+    const host = await localHost(botId, { kind: "local", host: "project", projectId: project.projectId, bot: registry.get(botId) });
+    return {
+      host: "project",
+      runtime: host.runtime,
+      chat: host.chat,
+      memoryDir: arrived ? memoryDir : null,
+      accountCopy: arrived ? host.set.accountCopy : null,
+      close: async () => {},
+    };
+  };
+
+  /**
+   * A moved scout's home names this computer now: its services and chat run
+   * here, and its account copy says so. `fromHome`: its files didn't come
+   * whole, so they are taken from that copy.
+   */
+  const hostMovedScout = async (botId: BotId, fromHome: CtoAdoptFromHomeHint | null): Promise<void> => {
+    const resolution = resolve(botId);
+    // It moved on meanwhile, or was deleted: not this computer's to host.
+    if (resolution.kind !== "local") return;
+    const { set } = await localHost(botId, resolution);
+    if (fromHome) await set.accountCopy?.adopt({ fromHome });
+    else await set.accountCopy?.save("computer_moved");
+  };
+
   return {
     resolve,
+    openMovedScout,
+    hostMovedScout,
+    /** Reads the texted scout's home again and connects its line, when it is here. */
+    refreshTexting: (): void => { texting?.refresh(); },
     chatScope,
     subscribeChat,
     adoptChat,

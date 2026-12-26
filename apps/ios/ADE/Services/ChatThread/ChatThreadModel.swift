@@ -209,6 +209,7 @@ final class ChatThreadModel {
 
   /// Called by the registry for every frame the engine emits.
   func receive(_ frame: ChatThreadFrame) {
+    guard !frame.ingestDiagnostics.awaitingBoundaryPage else { return }
     guard frame.revision > (self.frame?.revision ?? 0) else { return }
     if frame.isUrgent {
       pendingFrame = nil
@@ -238,6 +239,7 @@ final class ChatThreadModel {
   var hasPendingFrame: Bool { pendingFrame != nil }
 
   private func apply(_ next: ChatThreadFrame) {
+    guard !next.ingestDiagnostics.awaitingBoundaryPage else { return }
     guard next.revision > (frame?.revision ?? 0) else { return }
     let state = chatThreadSignposter.beginInterval("thread.apply", id: chatThreadSignposter.makeSignpostID())
     lastAppliedAt = CACurrentMediaTime()

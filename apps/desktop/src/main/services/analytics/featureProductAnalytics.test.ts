@@ -23,9 +23,11 @@ import {
   capturePasswordsAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
+  captureLeadModeAnalytics,
   captureFeatureUsedAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
+  captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   captureSecretRequestedAnalytics,
   captureAgentCardAnalytics,
@@ -325,6 +327,7 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["secrets exec failed", (analytics: FeatureAnalytics) => capturePasswordsAnalytics({ analytics, surface: "api", action: "secrets_exec", outcome: "failed" }), "passwords", "secrets_exec", "failed"],
     ["fallback chain saved", (analytics: FeatureAnalytics) => captureFallbackChainAnalytics({ analytics, surface: "api", action: "fallback_chain_set", outcome: "enabled", provider: "anthropic" }), "chat", "fallback_chain_set", "enabled", "claude"],
     ["fallback chain cleared", (analytics: FeatureAnalytics) => captureFallbackChainAnalytics({ analytics, surface: "api", action: "fallback_chain_set", outcome: "disabled", provider: "codex" }), "chat", "fallback_chain_set", "disabled", "codex"],
+    ["chat made a Lead", (analytics: FeatureAnalytics) => captureLeadModeAnalytics({ analytics, surface: "api", outcome: "enabled", provider: "claude" }), "chat", "lead_mode_set", "enabled", "claude"],
     ["turn resumed", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "completed", provider: "cursor" }), "chat", "turn_resumed", "completed", "cursor"],
     ["turn resume refused, re-asked", (analytics: FeatureAnalytics) => captureTurnResumedAnalytics({ analytics, surface: "api", outcome: "re_asked", provider: "cursor" }), "chat", "turn_resumed", "re_asked", "cursor"],
     ["quiet turn restarted", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "restart_resume", outcome: "completed", provider: "claude" }), "chat", "turn_restarted", "completed", "claude"],
@@ -334,6 +337,9 @@ describe("webhook, secret-card, provider CLI update, and custom notification ana
     ["T3 Code import completed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "completed", copied: 40 }), "projects", "t3_import", "completed", undefined, { count_bucket: "6_plus" }],
     ["T3 Code import failed", (analytics: FeatureAnalytics) => captureT3ImportAnalytics({ analytics, outcome: "failed", copied: 0 }), "projects", "t3_import", "failed", undefined, { count_bucket: "0" }],
     ["stalled Codex turn retried", (analytics: FeatureAnalytics) => captureTurnRecoveryAnalytics({ analytics, surface: "api", action: "retry_same_runtime", outcome: "completed", provider: "codex" }), "chat", "turn_retried", "completed", "codex"],
+    ["lost Copilot chat continued with a recap", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "continued" }), "chat", "copilot_session_recovery", "continued"],
+    ["lost Copilot chat started fresh", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "refreshed" }), "chat", "copilot_session_recovery", "refreshed"],
+    ["lost Copilot chat cancelled", (analytics: FeatureAnalytics) => captureCopilotSessionRecoveryAnalytics({ analytics, surface: "api", outcome: "cancelled" }), "chat", "copilot_session_recovery", "cancelled"],
   ] as const)("%s survives the allowlist with only closed values", (_label, capture, feature, action, outcome, provider?: string, extra?: Record<string, string>) => {
     const { analytics, captured } = recorder();
     capture(analytics);

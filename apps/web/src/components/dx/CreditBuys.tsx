@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { FREE_PLAN, PRICING_PLANS, PRICING_SIZES, formatCount, type PricingPlan } from "../../lib/cloudPricing";
+import { FREE_PLAN, NAMED_SIZES, PRICING_PLANS, formatCount, type PricingPlan } from "../../lib/cloudPricing";
 import type { Machine, PricingView } from "../../lib/pricingView";
 import { PLAN_SCOUTS } from "./rateComparison";
 import { MachineMark } from "./MachineMark";
@@ -24,7 +24,7 @@ function tilesFor(view: PricingView, plan: PricingPlan): Tile[] {
   };
   // Only the Free plan pays for Small, and only with no ads.
   const smallRate = plan.priceUsd === 0 ? view.freeSmallStoredRate : 0;
-  const sizes = PRICING_SIZES.map((size) => {
+  const sizes = NAMED_SIZES.map((size) => {
     const machine = view.machines.find((m) => m.id === size.id);
     const hours = machine ? view.timeOn(plan.hours, machine) : smallRate > 0 ? Math.floor(plan.hours / smallRate + 1e-9) : null;
     return { label: size.label, time: hours == null ? "Unlimited" : `${formatCount(hours)} hrs` };
@@ -71,7 +71,7 @@ export function CreditBuys({ view, adsToggle }: { view: PricingView; adsToggle: 
             </div>
             <div className="credit-buys-copy">
               <h3>
-                <MachineMark kind={tile.kind} size="large" className="h-7 w-7 rounded-[9px]" />
+                <MachineMark kind={tile.kind} step={2} className="h-7 w-7 rounded-[9px]" />
                 {tile.name}
               </h3>
               {"sizes" in tile ? (

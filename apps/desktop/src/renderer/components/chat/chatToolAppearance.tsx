@@ -175,7 +175,8 @@ for (const [alias, canonical, label] of [
   const base = TOOL_META[canonical]!;
   TOOL_META[alias] ??= label ? { ...base, label } : base;
 }
-// Droid (Factory) tool names, as `droid exec --list-tools` 1.23 lists them.
+// Droid (Factory) tool names, as `droid exec --list-tools` 1.42 lists them
+// (`WaitForScript` is from before 1.40, kept for older chats).
 // Each takes the look of the closest existing tool; a different label is set
 // only where the existing one would describe the call wrongly.
 for (const [alias, canonical, label] of [
@@ -195,6 +196,7 @@ for (const [alias, canonical, label] of [
   ["SendMessage", "send_message", null],
   ["Script", "Bash", "Script"],
   ["WaitForScript", "BashOutput", "Wait for Script"],
+  ["WaitFor", "BashOutput", "Wait"],
   ["loop_create", "CronCreate", null],
   ["loop_list", "CronList", null],
   ["loop_cancel", "CronDelete", null],
@@ -205,57 +207,6 @@ for (const [alias, canonical, label] of [
 ] as const) {
   const base = TOOL_META[canonical]!;
   TOOL_META[alias] ??= label ? { ...base, label } : base;
-}
-
-export function isCodeChangeTool(toolName: string): boolean {
-  return getToolMeta(toolName).category === "write";
-}
-
-type DoneStatus = "completed" | "failed" | "interrupted";
-
-function pastTense(status: DoneStatus): "complete" | "failed" | "interrupted" {
-  switch (status) {
-    case "failed":
-      return "failed";
-    case "interrupted":
-      return "interrupted";
-    case "completed":
-      return "complete";
-  }
-}
-
-export function describeToolVerb(
-  toolName: string,
-  status: "running" | "completed" | "failed" | "interrupted",
-): string {
-  const meta = getToolMeta(toolName);
-  const isShell = meta.category === "exec" || meta.label === "Shell";
-  const isRead = meta.category === "read"
-    || meta.label === "Read"
-    || meta.label === "List Files"
-    || meta.label === "List"
-    || meta.label === "Find Files";
-  const isSearch = meta.label === "Search" || meta.label === "Find Files";
-  const isWeb = meta.category === "web";
-  const isPlan = meta.category === "plan";
-
-  if (status === "running") {
-    if (isShell) return "Running command…";
-    if (isWeb) return "Fetching…";
-    if (isSearch && !isRead) return "Searching…";
-    if (isRead) return "Reading…";
-    if (isPlan) return "Planning…";
-    return "Running…";
-  }
-
-  const past = pastTense(status);
-  if (isShell) return past === "complete" ? "Command run complete" : `Command ${past}`;
-  if (isWeb) return past === "complete" ? "Fetch complete" : `Fetch ${past}`;
-  if (isSearch && !isRead) return past === "complete" ? "Search complete" : `Search ${past}`;
-  if (isRead) return past === "complete" ? "Read complete" : `Read ${past}`;
-  if (isPlan) return past === "complete" ? "Plan updated" : `Plan ${past}`;
-  if (past === "complete") return "Complete";
-  return past.charAt(0).toUpperCase() + past.slice(1);
 }
 
 export function getToolMeta(toolName: string): ToolMeta {

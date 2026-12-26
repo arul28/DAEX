@@ -227,6 +227,7 @@ export const IPC = {
   projectAccountMetadata: "ade.project.accountMetadata",
   projectAccountAdd: "ade.project.accountAdd",
   projectAccountRemove: "ade.project.accountRemove",
+  projectAccountPublish: "ade.project.accountPublish",
   projectFindForRepo: "ade.project.findForRepo",
   projectCreateLocal: "ade.project.createLocal",
   projectsCopyOperation: "ade.projects.copyOperation",
@@ -536,6 +537,8 @@ export const IPC = {
   sessionsUpdateWorkGroup: "ade.sessions.updateWorkGroup",
   sessionsDissolveWorkGroup: "ade.sessions.dissolveWorkGroup",
   sessionsListWorkGroups: "ade.sessions.listWorkGroups",
+  sessionsSetLead: "ade.sessions.setLead",
+  sessionsGenerateLeadAvatar: "ade.sessions.generateLeadAvatar",
   // A Work-board drag: the lifecycle write plus the host-authored message the
   // agent reacts to, and the 5s reversal for both.
   sessionsMoveOnBoard: "ade.sessions.moveOnBoard",
@@ -1220,6 +1223,7 @@ export const IPC = {
   apiCredentialsRemove: "ade.apiCredentials.remove",
   apiCredentialsGet: "ade.apiCredentials.get",
   aiVerifyApiKey: "ade.ai.verifyApiKey",
+  aiLoadProviderModels: "ade.ai.loadProviderModels",
   aiVerifyProviderSignIn: "ade.ai.verifyProviderSignIn",
   aiUpdateConfig: "ade.ai.updateConfig",
   aiGetContinueAfterRestart: "ade.ai.getContinueAfterRestart",
@@ -1441,6 +1445,8 @@ export const IPC = {
   adeCloudChatMessages: "ade.adeCloud.chatMessages.list",
   adeCloudChatMessageCancel: "ade.adeCloud.chatMessages.cancel",
   adeCloudAccountCall: "ade.adeCloud.accountCall",
+  /** Linear and Jira connections of a project with no computer on (`accountProjectConnections.ts`). */
+  adeCloudProjectConnection: "ade.adeCloud.projectConnection",
   cloudListMachines: "ade.cloud.listMachines",
   cloudMachineAction: "ade.cloud.machineAction",
   cloudGetAgentLimits: "ade.cloud.getAgentLimits",
@@ -1766,6 +1772,7 @@ export const IPC = {
   ctoClearLinearOAuthClient: "ade.cto.clearLinearOAuthClient",
   ctoStartLinearOAuth: "ade.cto.startLinearOAuth",
   ctoGetLinearOAuthSession: "ade.cto.getLinearOAuthSession",
+  ctoCancelLinearOAuth: "ade.cto.cancelLinearOAuth",
   ctoRunProjectScan: "ade.cto.runProjectScan",
   keepAwakeGet: "ade.keepAwake.get",
   keepAwakeSetLevel: "ade.keepAwake.setLevel",

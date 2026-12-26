@@ -4,6 +4,7 @@ import type { CrossMachineMachineLanes } from "./appStore";
 import { accountScope, accountScopedCopy, onAccountScope } from "./accountScopedStorage";
 import { isWebClientMode } from "../lib/webClientMode";
 import { formatUpdatedAgo } from "../lib/format";
+import { sameBindingKey } from "../lib/pathUtils";
 import { setBounded } from "../../shared/boundedMap";
 import { machineIdOfSlot, THIS_MACHINE_ID } from "../../shared/machineIdentity";
 import { reconcileRowsByKey } from "../lib/stableIdentity";
@@ -476,7 +477,7 @@ function keptSliceFitsScope(slice: CrossMachineMachineLanes, scope: CrossMachine
     return false;
   }
   if (scope.boundTargetId && slice.machineId === scope.boundTargetId) return false;
-  if (scope.tabBinding && slice.binding?.key === scope.tabBinding.key) return false;
+  if (sameBindingKey(slice.binding?.key, scope.tabBinding?.key)) return false;
   return true;
 }
 

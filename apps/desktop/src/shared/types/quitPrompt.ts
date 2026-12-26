@@ -13,6 +13,12 @@ export type QuitPromptAppOwnedService = {
   repair: "restart" | "system_settings" | "wait";
 };
 
+/**
+ * A recording this quit would end: `recording` is still running, `saving`
+ * has stopped and its video is still being made.
+ */
+export type QuitPromptRecording = "recording" | "saving";
+
 /** The quit confirmation main asks a window to show. */
 export type QuitPromptRequest = {
   requestId: string;
@@ -32,6 +38,8 @@ export type QuitPromptRequest = {
   } | null;
   /** Number of unsaved Monaco editor buffers across open desktop windows. */
   unsavedEditors?: number;
+  /** A recording that ends with the desktop app; absent when there is none. */
+  recording?: QuitPromptRecording;
 };
 
 /**

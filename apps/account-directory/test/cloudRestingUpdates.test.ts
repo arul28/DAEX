@@ -110,6 +110,30 @@ describe("a wake update whose computer went to rest", () => {
     expect(await computer()).toMatchObject({ template_version: "ade@60", update_state: "failed", update_failed_template: "ade@70" });
   });
 
+  const COPY = [`insert into cloud_jobs (job_id, kind, user_id, source_instance_id, state, step, params_json, facts_json, next_at, created_at, updated_at, expires_at)
+    values ('job-1', 'copy', 'user_1', '${ID}', 'copying', 'copy', '{}', '{}', ${NOW}, ${NOW}, ${NOW}, ${NOW + 24 * HOUR})`, "update cloud_jobs set state = 'done', step = 'end'"] as const;
+  const held = (column: string) => [`update cloud_computers set ${column} = ${NOW + 24 * MINUTE}`, `update cloud_computers set ${column} = null`] as const;
+  // A rollback restarts the computer, which would cut a server job's copy of it, its resize or its delete.
+  it.each<[string, () => Promise<unknown>, (now: number) => Promise<unknown>]>([
+    ["at the end of its report time", async () => { await wake(NOW); await setStatus("running", NOW + MINUTE, "seen_by_tick"); }, (now) => tick(now)],
+    ["at the wake after a failed start", async () => {
+      await wake(NOW);
+      await setStatus("running", NOW + MINUTE, "seen_by_tick");
+      await setStatus("sleeping", NOW + 12 * MINUTE, "seen_by_tick");
+      await tick(NOW + 21 * MINUTE);
+    }, async (now) => rollbackFailedRestingUpdate(env, provider, await computer(), now)],
+  ])("rolls back %s only once nothing else works on the computer", async (_label, fail, rollBack) => {
+    await fail();
+    for (const [begins, ends] of [COPY, held("disk_reserved_at"), held("idle_deleting_at")]) {
+      await run(begins);
+      await rollBack(NOW + 25 * MINUTE);
+      expect(updates, begins).toEqual(["ade@70"]);
+      await run(ends);
+    }
+    await rollBack(NOW + 26 * MINUTE);
+    expect(updates).toEqual(["ade@70", "ade@60"]);
+  });
+
   it("still rolls back, with an alert, when the retry never reports", async () => {
     await wake(NOW);
     await setStatus("sleeping", NOW + MINUTE, "user");
@@ -504,15 +528,15 @@ describe("a wake update whose computer went to rest", () => {
     await setStatus("sleeping", newer + 70 * MINUTE, "user");
     await channelImage("ade@102");
 
-    // Two wakes at once, and the provider refuses all that the first one asks: the second starts the computer, and does not only say so.
+    // Two wakes at once, and the provider refuses all that the one that gets the update asks: the other one starts the computer, and does not only say so.
     refused = ["ade@102", "start"];
     starts = 0;
-    other = prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(await computer(), newer + 80 * MINUTE).then((outcome) => {
-      refused = [];
-      return outcome;
-    });
-    expect(await realWake(newer + 80 * MINUTE)).toEqual(["ade@102"]);
-    expect([await other, starts, (await computer()).status]).toEqual(["failed", 2, "running"]);
+    updates = [];
+    const row = await computer();
+    const both = [0, 1].map(() => prWakeComputer({ ...env, AGENT37_API_KEY: "key" } as CloudEnv)(row, newer + 80 * MINUTE));
+    other = Promise.race(both).then(() => { refused = []; });
+    expect((await Promise.all(both)).sort()).toEqual(["failed", "woken"]);
+    expect([updates, starts, (await computer()).status]).toEqual([["ade@102"], 2, "running"]);
     other = null;
     await setStatus("sleeping", newer + 90 * MINUTE, "user");
     expect(await realWake(newer + 150 * MINUTE)).toEqual(["ade@102"]);

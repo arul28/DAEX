@@ -9,15 +9,19 @@ import {
   printDevIsolationReport,
   assertRuntimeFresh,
   canConnectToSocket,
-  defaultDevSocketPath,
   devRuntimeEnv,
   ensureRuntime,
+  isInterrupted,
+  killSpawnedTree,
+  resolveDefaultFirstRunSocketPath,
   resolveDevAdeHome,
   resolveDevSocketPath,
   resolveProjectRoot,
   runNpm,
+  runUntilInterrupted,
   repoRoot,
   shutdownRuntime,
+  terminateSpawnedTree,
 } from "./dev-shared.mjs";
 import { devDesktopUserDataFolder, pruneStaleDevUserData, userDataInUse } from "./dev-user-data.mjs";
 
@@ -35,7 +39,11 @@ function usage() {
     "  --home                     Open on Home with no project, as an installed ADE does (first-run checks).",
     "  --first-run                Walk setup as a brand-new user, isolated from your ADE (see below).",
     "  --keep                     With --first-run: keep the last run's state (a later visit).",
-    "  --socket <path>            Dev runtime socket. Defaults to /tmp/ade-runtime-dev.sock.",
+    "  --harness                  Signed out on scratch folders, for a test that drives the app (see below).",
+    "  --harness-root <path>      With --harness: keep its folders here, for a later run. A",
+    "                             --project-root inside it can be opened again too.",
+    "  --socket <path>            Dev runtime socket. Defaults to /tmp/ade-runtime-dev.sock, or a",
+    "                             named pipe on Windows, where any /tmp/<name>.sock also becomes one.",
     "  --clean                    Use desktop dev:clean instead of dev.",
     "  --skip-runtime-build       Launch without rebuilding apps/ade-cli.",
     "  -h, --help                 Show this help.",
@@ -50,6 +58,12 @@ function usage() {
     "example one started with `serve --dev-test-machine` to test the account sync.",
     "Sign it in once: ADE_HOME=~/.ade-dev-first-run ade --socket <socket> login",
     "(or through the app's own sign-in card); later launches keep that sign-in.",
+    "",
+    "--harness opens past the sign-in screen without an account: nothing signs in, so",
+    "sync, Cloud and the Lead stay off. It never touches your DAEX: a new temp folder",
+    "holds its home, app data and empty project, and goes when the app closes. It opens",
+    "on Home (or a throwaway --project-root), with its own brain and a free CDP port,",
+    "which it prints, and quits without asking unless a file has unsaved edits.",
   ].join("\n");
 }
 
@@ -63,6 +77,8 @@ function parseArgs(argv) {
     home: false,
     firstRun: false,
     keep: false,
+    harness: false,
+    harnessRoot: null,
     remoteDebuggingPort: null,
     forwardedDebugFlags: [],
   };
@@ -87,6 +103,20 @@ function parseArgs(argv) {
     }
     if (arg === "--keep") {
       options.keep = true;
+      continue;
+    }
+    if (arg === "--harness") {
+      options.harness = true;
+      continue;
+    }
+    if (arg === "--harness-root") {
+      options.harnessRoot = argv[++i] ?? "";
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
+      continue;
+    }
+    if (arg.startsWith("--harness-root=")) {
+      options.harnessRoot = arg.slice("--harness-root=".length);
+      if (!options.harnessRoot.trim()) throw new Error("--harness-root requires a path.");
       continue;
     }
     if (arg === "--clean") {
@@ -128,21 +158,23 @@ function parseArgs(argv) {
       continue;
     }
     if (arg === "--project-root") {
-      options.projectRoot = argv[++i] ?? null;
-      if (!options.projectRoot) throw new Error("--project-root requires a path.");
+      options.projectRoot = argv[++i] ?? "";
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg.startsWith("--project-root=")) {
       options.projectRoot = arg.slice("--project-root=".length);
+      if (!options.projectRoot.trim()) throw new Error("--project-root requires a path.");
       continue;
     }
     if (arg === "--socket") {
-      options.socketPath = argv[++i] ?? null;
-      if (!options.socketPath) throw new Error("--socket requires a path.");
+      options.socketPath = argv[++i] ?? "";
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg.startsWith("--socket=")) {
       options.socketPath = arg.slice("--socket=".length);
+      if (!options.socketPath.trim()) throw new Error("--socket requires a path.");
       continue;
     }
     if (arg === "-h" || arg === "--help") {
@@ -151,15 +183,15 @@ function parseArgs(argv) {
     }
     throw new Error(`Unknown option: ${arg}`);
   }
+  // It picks its own project and socket (`prepareHarness`), never this checkout's.
+  if (options.harness) return options;
   return {
     ...options,
     projectRoot: resolveProjectRoot(options.projectRoot),
-    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? FIRST_RUN_SOCKET : null)),
+    socketPath: resolveDevSocketPath(options.socketPath ?? (options.firstRun ? resolveDefaultFirstRunSocketPath() : null)),
   };
 }
 
-/** The default dev socket's first-run twin (a named pipe on Windows). */
-const FIRST_RUN_SOCKET = defaultDevSocketPath.replace("ade-runtime-dev", "ade-runtime-first-run");
 /** What a --first-run launch keeps: the home's account sign-in, nothing else. */
 const FIRST_RUN_KEPT = new Set(["secrets", "account-settings.json", "account-vault.json.enc", "account-migration.json"]);
 
@@ -269,9 +301,50 @@ function devToolsEnv() {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
+  // Never from the shell: only `--harness` below hands it to the app, and nothing hands it to a brain.
+  delete process.env.ADE_DEV_HARNESS;
+  delete process.env.DAEX_DEV_HARNESS;
   if (options.keep && !options.firstRun) throw new Error("--keep only applies with --first-run.");
+  if (options.harnessRoot && !options.harness) throw new Error("--harness-root only applies with --harness.");
+  if (options.harness && (options.mode === "attach" || options.firstRun)) {
+    throw new Error("--harness starts a brain and folders of its own; it does not go with --attach or --first-run.");
+  }
+  // Read before a harness clears the launching agent's names from this process.
+  const devTools = devToolsEnv();
+  /** What a second signal still has to clean up. */
+  const session = { harness: null, runtime: null };
+  await runUntilInterrupted(async (signal) => {
+    if (options.harness) {
+      // Loaded here: it reads the app's own TypeScript, which the other modes do without.
+      const { prepareHarness } = await import("./dev-harness.mjs");
+      session.harness = await prepareHarness(options);
+      options.projectRoot = session.harness.projectRoot;
+      options.socketPath = session.harness.socketPath;
+      options.home = session.harness.home;
+    }
+    let failed = false;
+    try {
+      await launch(options, session, devTools, signal);
+    } catch (error) {
+      failed = !isInterrupted(error) && !signal.aborted;
+      throw error;
+    } finally {
+      session.harness?.finish(!failed);
+    }
+  }, {
+    leaveNow: () => {
+      // Any other brain is on a home that stays, and closes by itself once this process is gone (`exitWithLauncher`).
+      if (!session.harness) return;
+      killSpawnedTree(session.runtime?.child);
+      session.harness.finish(true);
+    },
+  });
+}
+
+async function launch(options, session, devTools, signal) {
+  const { harness } = session;
   if (options.firstRun) await prepareFirstRun(options.socketPath, { keep: options.keep, attach: options.mode === "attach" });
-  if (!fs.existsSync(`${options.projectRoot}/.ade`)) {
+  if (!harness && !fs.existsSync(`${options.projectRoot}/.ade`)) {
     process.stderr.write(`[ade] warning: ${options.projectRoot} does not contain .ade; desktop may open the project picker.\n`);
   }
   process.stdout.write(`[ade] desktop mode: ${options.mode}\n`);
@@ -280,36 +353,21 @@ async function main() {
   if (options.mode === "attach" && !(await canConnectToSocket(options.socketPath))) {
     throw new Error(`No dev runtime is listening at ${options.socketPath}. Start it with npm run dev:runtime.`);
   }
-  await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath);
-  let runtimeStartedByLauncher = false;
-  let runtimeStopPromise = null;
-  const stopOwnedRuntime = () => {
-    if (!runtimeStartedByLauncher) return Promise.resolve();
-    if (runtimeStopPromise) return runtimeStopPromise;
-    runtimeStopPromise = shutdownRuntime(options.socketPath)
-      .catch((error) => {
-        process.stderr.write(
-          `[ade] failed to stop owned dev runtime: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      });
-    return runtimeStopPromise;
+  await buildRuntimeCliForDevClient(options.skipRuntimeBuild, options.socketPath, { signal });
+  const stopOwnedRuntime = async () => {
+    const { runtime } = session;
+    if (!runtime?.started) return;
+    try {
+      // A harness knows its brain's pid: it stops that one, never whatever holds the socket by then.
+      await shutdownRuntime(options.socketPath, { pid: runtime.pid });
+    } catch (error) {
+      process.stderr.write(
+        `[ade] dev runtime did not stop when asked: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      // Only the process this launcher spawned, and only while it runs.
+      await terminateSpawnedTree(runtime.child);
+    }
   };
-  let signalCount = 0;
-  const handleSignal = () => {
-    // Ctrl+C is also delivered to the npm/Electron child. Keep this launcher
-    // alive just long enough to stop the detached runtime it created. A second
-    // signal means the user wants out now: the brain watches this process
-    // (exitWithLauncher), so exiting does not leak it.
-    signalCount += 1;
-    if (signalCount > 1) process.exit(130);
-    void stopOwnedRuntime();
-  };
-  // App Control stops an app with SIGINT, then SIGTERM, then closes its
-  // terminal (SIGHUP). Each must reach the handler, or the launcher dies before
-  // it stops its brain.
-  process.on("SIGINT", handleSignal);
-  process.on("SIGTERM", handleSignal);
-  process.on("SIGHUP", handleSignal);
   // Before anything starts: a dev app on somebody else's state root boots
   // cleanly and then shows a different database.
   assertDevAdeHome();
@@ -318,10 +376,15 @@ async function main() {
     if (options.mode === "attach") {
       await assertRuntimeFresh(options.socketPath, options.projectRoot);
     } else {
-      runtimeStartedByLauncher = await ensureRuntime(options.socketPath, options.projectRoot, { exitWithLauncher: true });
+      session.runtime = await ensureRuntime(options.socketPath, options.projectRoot, {
+        exitWithLauncher: true,
+        // A harness runs on a brain it started, and stops no other.
+        exclusive: harness != null,
+        signal,
+      });
     }
     printDevIsolationReport(options.socketPath, options.projectRoot, {
-      ownsRuntime: runtimeStartedByLauncher,
+      ownsRuntime: session.runtime?.started ?? false,
     });
     const desktopScript = options.clean ? "dev:clean" : "dev";
     // The desktop dev script reads its Electron CDP port from the environment
@@ -340,21 +403,20 @@ async function main() {
       ...devRuntimeEnv(options.socketPath, options.projectRoot),
       ...laneUserDataEnv(),
       ...appControlDebugEnv,
-      ...devToolsEnv(),
+      ...devTools,
+      ...(harness ? { ADE_DEV_HARNESS: "1" } : {}),
     };
     // `--home`: no startup project, so the window opens on Home the way an
     // installed ADE does. The runtime above still uses the project root.
     if (options.home) desktopEnv.ADE_PROJECT_ROOT = "";
-    await runNpm(["--prefix", "apps/desktop", "run", desktopScript], desktopEnv);
+    await runNpm(["--prefix", "apps/desktop", "run", desktopScript], desktopEnv, { signal });
   } finally {
-    process.off("SIGINT", handleSignal);
-    process.off("SIGTERM", handleSignal);
-    process.off("SIGHUP", handleSignal);
     await stopOwnedRuntime();
   }
 }
 
 main().catch((error) => {
+  if (isInterrupted(error)) process.exit(130);
   process.stderr.write(`[ade] dev desktop failed: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 });

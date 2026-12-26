@@ -39,6 +39,8 @@ export type IntegrationConnectionState = {
    * computer): the request ends at once with this sentence, no card.
    */
   blocked?: string | null;
+  /** The card's `signInAccount`: set when `checkSignIn` finds a key that another computer just saved to the account. */
+  signInAccount?: string | null;
 };
 
 /**
@@ -161,6 +163,7 @@ async function askToConnect(
     ...(savedNote ? { savedNote } : {}),
     ...(offered.length < spec.methods.length ? { methods: offered.map((method) => method.id) } : {}),
     ...(current ? { current } : {}),
+    ...(before?.signInAccount ? { signInAccount: before.signInAccount } : {}),
   };
   const keyMethods = offered.filter((method) => !isSelfRunConnectMethod(method));
 

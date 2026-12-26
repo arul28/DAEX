@@ -41,7 +41,6 @@ import {
   showFileAsCtoProof,
   type CtoProofBroker,
 } from "../../cto/ctoProofShare";
-import { CLOUD_TIER_IDS, type CloudTierId } from "../../../../shared/cloudTiers";
 import { createEventWaitSchema } from "../../chat/eventWaitInput";
 import { CHAT_WAIT_EVENTS, type EventWaitApi } from "../../../../shared/chatEventWait";
 import type { ArmChatWaitArgs, ChatWaiter } from "../../../../shared/chatWait";
@@ -75,6 +74,8 @@ import type {
 } from "../../../../shared/types";
 import { CTO_ARCHIVE_KINDS, CTO_TIDY_STALE_DAYS, PROOF_LISTING_ARTIFACT_FILTER } from "../../../../shared/types";
 import { ctoSentByMetadata } from "../../../../shared/types/chat";
+import { isProviderInstanceProvider } from "../../../../shared/types/providerInstances";
+import { getMachineProviderInstanceStore } from "../../../../../../ade-cli/src/services/providerInstances/providerInstanceStore";
 import { botMayRunOnProvider } from "../../../../shared/botBrain";
 import type {
   TerminalUnwatchArgs,
@@ -548,10 +549,16 @@ const laneMachineArgSchema = machineArgSchema.describe(
   + "The person approves it in this chat, with the size and its credits rate.",
 );
 
+/** A tier, a size's own id, or its kind and memory (`cloudSizeOfWord`): the brain that starts the lane reads it against the account's sizes. */
 const cloudSizeArgSchema = z
-  .enum(CLOUD_TIER_IDS as unknown as [CloudTierId, ...CloudTierId[]])
+  .string()
+  .regex(/^(?:small|medium|large|xlarge|(?:c|vm)-\d{1,3}x\d{1,4}|(?:standard|full)(?:-\d{1,4}gb)?|\d{1,4}gb)$/)
   .optional()
-  .describe("machine \"cloud\" only: the computer's size. Omit for the person's saved size. Large or X-Large only for Android or Docker.");
+  .describe(
+    "machine \"cloud\" only: the computer's size. Omit for the person's saved size. small, medium, large or xlarge; "
+    + "or a kind with its memory (\"standard-16gb\", \"full-32gb\"), when DAEX Cloud offers it (a refusal lists the sizes). "
+    + "A full computer (Large, X-Large) only for Android, Docker or a Windows VM.",
+  );
 
 /** The home machine's own clamp on one action call: the approval card can outlast it, and the launch goes on. */
 const CLOUD_LANE_START_TIMEOUT_MS = 180_000;
@@ -1235,6 +1242,34 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
   };
 
   /**
+   * The login whose limit a chat on `account` spends, as the spawn guard
+   * compares it: an email names its account, and a copy of a login counts as
+   * that login. A new chat for an account that is gone runs on the default one
+   * (`newChatAccountId` in the chat service); a chat already stopped on that
+   * account keeps its name, because the limit was that account's.
+   */
+  const limitAccountId = (
+    provider: string,
+    account: string | null | undefined,
+    options: { newChat: boolean },
+  ): string | null => {
+    const named = account?.trim();
+    if (!named) return null;
+    if (!isProviderInstanceProvider(provider)) return named;
+    try {
+      const store = getMachineProviderInstanceStore();
+      const { instance, fellBack } = store.resolve(provider, named);
+      // An email this computer does not hold is no account here: starting the chat refuses it.
+      if (fellBack && (!options.newChat || named.includes("@"))) return named;
+      const used = fellBack ? store.getDefault(provider) : instance;
+      return used.sameLoginAs ?? used.id;
+    } catch (error) {
+      deps.logger.warn("cto.spawn_guard.read_failed", { what: "account", error: getErrorMessage(error) });
+      return named;
+    }
+  };
+
+  /**
    * The spawn guard's read of now: the CTO's live children and lanes here,
    * and the usage snapshot. A read that fails counts as nothing found, so a
    * broken read never blocks work; the kv counts still hold.
@@ -1257,7 +1292,9 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
     return {
       liveChildren: ctoLiveChildren({
         ctoSessionId: deps.currentSessionId,
-        chats,
+        chats: chats
+          .filter((chat) => chat.orchestrationParentSessionId?.trim() === deps.currentSessionId)
+          .map((chat) => ({ ...chat, instanceId: limitAccountId(chat.provider, chat.instanceId, { newChat: false }) ?? undefined })),
         settled: (sessionId) => Boolean(readSessionLifecycle(deps, sessionId)?.settledAt),
         primaryLaneIds,
         nowMs: Date.now(),
@@ -1323,7 +1360,7 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
    * the approval card (or a saved always-allow rule) decides. Returns as
    * soon as the launch starts; the computer, the clone and the chat follow.
    */
-  const startCloudLane = async (launch: Record<string, unknown>, size: CloudTierId | undefined, project?: string | null) => {
+  const startCloudLane = async (launch: Record<string, unknown>, size: string | undefined, project?: string | null) => {
     const cross = deps.crossMachine;
     if (!cross) {
       throw new Error("A lane on DAEX Cloud starts where DAEX runs in the background. Ask the person to start it in the DAEX app (Run on: DAEX Cloud).");
@@ -1698,7 +1735,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         tool: "spawnChat",
         title: title?.trim() || null,
         modelId: selectedModelId,
-        instanceId: instanceId?.trim() || null,
+        // Another machine's account ids are its own, but an email names the same login everywhere.
+        instanceId: !isRemote || instanceId?.includes("@")
+          ? limitAccountId(resolved.provider, instanceId, { newChat: true })
+          : instanceId?.trim() || null,
         targetLaneId: !isRemote ? (trimmedLaneId || null) : null,
         // A read-only helper in the CTO's own workspace: no new worktree.
         readOnlyHelper: isPrimaryHelperTarget,
@@ -2402,11 +2442,16 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
 
   defineLazyTool(tools, "waitForEvent", () => core({
     description: "Wake this chat once on a connected GitHub or Linear event or a new private webhook URL. "
-      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. Returns immediately. "
+      + "For both PRs merging use event github.pr_merged, numbers [12,13], targetBranch main. "
+      + "For a GitHub Actions workflow run use event github.workflow_run_completed with at least one of runId, workflow, branch, or sha. Returns immediately. "
       + "End the turn. No cron, repeated checks or saved automation needed. A webhook URL is private and accepts one unsigned callback.",
     inputSchema: createEventWaitSchema.omit({ sessionId: true }).extend({
       event: z.enum(CHAT_WAIT_EVENTS as [string, ...string[]]),
       numbers: createEventWaitSchema.shape.numbers.describe("GitHub PR or issue numbers in this project."),
+      runId: createEventWaitSchema.shape.runId.describe("GitHub Actions workflow run ID (decimal string) for github.workflow_run_completed."),
+      workflow: createEventWaitSchema.shape.workflow.describe("Workflow display name, path, or filename (e.g. ci.yml) for github.workflow_run_completed."),
+      branch: createEventWaitSchema.shape.branch.describe("Exact branch name for github.workflow_run_completed."),
+      sha: createEventWaitSchema.shape.sha.describe("Commit SHA (7-40 hex chars) for github.workflow_run_completed."),
       issue: createEventWaitSchema.shape.issue.describe("Linear issue ID or identifier."),
       state: createEventWaitSchema.shape.state.describe("New Linear status."),
       prompt: createEventWaitSchema.shape.prompt.describe("What to do on waking."),
@@ -5168,8 +5213,10 @@ export function createCtoOperatorTools(deps: CtoOperatorToolDeps): CtoOperatorTo
         });
         if (declined) return declined;
       }
+      const { savedBy: _ignoredSavedBy, ...cleanDraft } = draft;
       return attempt(() => automationPlanner.saveDraft({
-        draft,
+        draft: cleanDraft,
+        savedBy: "agent",
         ...(confirmations?.length ? { confirmations } : {}),
       }));
     },

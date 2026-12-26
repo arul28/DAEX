@@ -29,7 +29,7 @@ import { takePendingVoiceCall } from "./pendingVoiceCallRequests";
 import { endScoutCallWake, useScoutCallWakes } from "./scoutCallWake";
 import { playVoiceCue } from "./voiceCues";
 import { useLiveSurfaceWatch } from "./useLiveSurfaceWatch";
-import "../settings/VoiceSettingsSection.css";
+import "./voiceCallBar.css";
 import { connectGeminiVoiceWebRTC } from "./geminiVoiceTransport";
 import {
   callInOtherWindow,

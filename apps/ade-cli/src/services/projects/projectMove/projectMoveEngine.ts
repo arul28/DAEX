@@ -504,7 +504,7 @@ function finishSwitch(record: ProjectMoveRecord): void {
       if (fs.existsSync(lane.lanePath)) pointOutsideLaneAt({ ...lane, relativePath: null, exists: true }, finalRoot);
     });
   }
-  attempt(`${BRAND.NAME} couldn't update its project list`, () => new ProjectRegistry().relocate(resume.sourceSpellings, finalRoot));
+  attempt(`${BRAND.NAME} couldn't update its project list`, () => new ProjectRegistry().relocate(resume.sourceSpellings, finalRoot, { listAnyway: true }));
   attempt(`${BRAND.NAME} couldn't update the lane simulators`, () => {
     const simulators = rewriteSimulatorMarkers(resume.sourceSpellings, finalRoot);
     if (simulators) record.followUps.push(`${plural(simulators, "lane simulator")} now point at the new location.`);

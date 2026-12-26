@@ -17,7 +17,12 @@
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.ade-ap-head > :first-child {
+  flex: 1 1 200px;
+  min-width: 0;
 }
 .ade-ap-head h2 {
   margin: 0;
@@ -41,9 +46,8 @@
   line-height: 1.45;
   color: var(--color-muted-fg);
 }
-/* Header actions and meta sit on the title line: a box exactly the heading's
-   line height, with everything centred in it (taller buttons overflow evenly). */
-.ade-ap-actions { display: flex; align-items: center; gap: 4px; flex: none; height: 20px; }
+/* Header actions and meta sit on the title line, wrapping cleanly on narrow views. */
+.ade-ap-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: none; min-height: 20px; }
 
 /* `ModernSection size="step"`: a step inside a page whose tab is the heading. */
 .ade-modern-step { display: flex; flex-direction: column; gap: 10px; min-width: 0; scroll-margin-top: 16px; }

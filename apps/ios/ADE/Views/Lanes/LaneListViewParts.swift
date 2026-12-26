@@ -157,8 +157,9 @@ extension LanesTabView {
       // The focused machine's rows keep their saved data and stay open while
       // its link reconnects.
       focused: LaneMachineChip(name: focusedMachineName, isLive: true),
+      focusedMachineKey: syncService.focusedMachineKey,
       byMachineKey: Dictionary(
-        remoteLanes.machines.map { machine in
+        remoteLanes.otherMachines.map { machine in
           (machine.machineKey, LaneMachineChip(
             name: machine.name, isLive: machine.isLive, isCloud: machine.isCloud, rowState: machine.rowState
           ))
@@ -171,7 +172,7 @@ extension LanesTabView {
   /// Each computer that is dialed again says so once, on its first shown row.
   private var laneReconnectNotes: [String: LaneReconnectNote] {
     var waiting: [String: LaneReconnectNote] = [:]
-    for machine in remoteLanes.machines where machine.rowState != .connected {
+    for machine in remoteLanes.otherMachines where machine.rowState != .connected {
       waiting[machine.machineKey] = LaneReconnectNote(updatedAt: machine.lastUpdateAt)
     }
     guard !waiting.isEmpty else { return [:] }
@@ -186,8 +187,9 @@ extension LanesTabView {
   }
 
   /// What a lane's row says about its computer.
-  private func laneRowComputer(_ laneId: String, chips: LaneMachineChips) -> LaneRowComputer {
-    var computer = LaneRowComputer(deletingSoon: laneDeletingSoon(laneId))
+  private func laneRowComputer(_ snapshot: LaneListSnapshot, chips: LaneMachineChips) -> LaneRowComputer {
+    let laneId = snapshot.lane.id
+    var computer = LaneRowComputer(deletingSoon: laneDeletingSoon(laneId), copyFolder: snapshot.copyFolder)
     guard let machine = chips.chip(forLaneId: laneId) else { return computer }
     computer.name = machine.isCloud ? ADECloudMachine.name : machine.name
     computer.isCloud = machine.isCloud
@@ -255,7 +257,7 @@ extension LanesTabView {
             machineFilter = machineFilter == .focused ? .all : .focused
           }
         }
-        ForEach(remoteLanes.machines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
+        ForEach(remoteLanes.otherMachines.filter { !syncService.isCloudFleetKey($0.machineKey) }) { machine in
           LaneMachineFilterChip(
             title: machine.name,
             symbol: machineSymbol(machineKey: machine.machineKey, name: machine.name),
@@ -290,7 +292,7 @@ extension LanesTabView {
 
   /// "Show only <machine>" for a lane's machine, from its long-press menu.
   func showOnlyMachine(ofLaneId laneId: String) {
-    if let remote = workParseRemoteLaneId(laneId) {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != syncService.focusedMachineKey {
       machineFilter = .machine(syncService.isCloudFleetKey(remote.machineKey) ? ADECloudMachine.id : remote.machineKey)
     } else if syncService.isCloudFleetKey(syncService.focusedMachineKey) {
       machineFilter = .machine(ADECloudMachine.id)
@@ -348,7 +350,7 @@ extension LanesTabView {
           )
       } else {
         laneDetail(
-          snapshot, siblings: machine.snapshots, machineName: machine.name, showsBackButton: showsBackButton
+          snapshot, siblings: machine.snapshots, machineName: snapshot.placeName(machine.name) ?? machine.name, showsBackButton: showsBackButton
         ) {
           // A read that was already running may have been asked before the change.
           await remoteLanes.refresh(sync: syncService, fleet: machineFleet, asksAgain: true)
@@ -430,12 +432,12 @@ extension LanesTabView {
     LaneTreeRow(
       snapshot: snapshot,
       pullRequest: pullRequest,
-      machineName: machine?.name,
+      machineName: snapshot.placeName(machine?.name),
       isPinned: pinned,
       isOpen: openLaneIds.contains(laneId),
       transitionNamespace: transitionNamespace,
       computerDeleted: computerDeleted,
-      computer: laneRowComputer(laneId, chips: chips),
+      computer: laneRowComputer(snapshot, chips: chips),
       onContextMenu: { snapshot in AnyView(laneContextMenu(snapshot: snapshot)) },
       onOpen: { computerDeleted ? openDeletedComputerLane(laneId) : openLane(laneId) }
     )
@@ -1086,19 +1088,22 @@ extension LanesTabView {
       let visibleIds = Set(loadedSnapshots.map(\.lane.id))
       // A remote id is dropped only once its machine's lanes are loaded and
       // no longer hold it; a machine not read yet keeps its ids.
+      // By the plain ids: a lane's own id changes when a second copy of the
+      // project comes or goes, and a pin does not name the copy.
       let remoteIdsByMachine = Dictionary(
-        remoteLanes.machines.map { ($0.machineKey, Set($0.snapshots.map(\.lane.id))) },
+        remoteLanes.machines.map { ($0.machineKey, Set($0.snapshots.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId })) },
         uniquingKeysWith: { first, _ in first }
       )
       let isStillHere = { (id: String) -> Bool in
         guard let remote = workParseRemoteLaneId(id) else { return visibleIds.contains(id) }
-        return remoteIdsByMachine[remote.machineKey]?.contains(id) ?? true
+        return remoteIdsByMachine[remote.machineKey]?.contains(remote.laneId) ?? true
       }
-      let nextOpenLaneIds = openLaneIds.filter(isStillHere)
+      let nextOpenLaneIds = openLaneIds.filter(isStillHere).map { remoteLanes.listedId($0) ?? $0 }
       if nextOpenLaneIds != openLaneIds {
         openLaneIds = nextOpenLaneIds
       }
-      let nextPinnedLaneIds = Set(pinnedLaneIds.filter(isStillHere))
+      var nextPinnedLaneIds = pinnedLaneIds
+      nextPinnedLaneIds.keep(where: isStillHere)
       if nextPinnedLaneIds != pinnedLaneIds {
         pinnedLaneIds = nextPinnedLaneIds
       }
@@ -1139,13 +1144,9 @@ extension LanesTabView {
 
   func togglePin(_ laneId: String) {
     var next = pinnedLaneIds
-    if next.contains(laneId) {
-      next.remove(laneId)
-    } else {
-      next.insert(laneId)
-      if !openLaneIds.contains(laneId) {
-        openLaneIds.insert(laneId, at: 0)
-      }
+    next.toggle(laneId)
+    if next.contains(laneId), !openLaneIds.contains(laneId) {
+      openLaneIds.insert(laneId, at: 0)
     }
     pinnedLaneIds = next
     ADEHaptics.light()
@@ -1169,24 +1170,44 @@ extension LanesTabView {
     syncService.requestedLaneNavigation = nil
   }
 
-  /// The id this tab lists a requested lane under.
-  private func knownLaneId(for requestedId: String) -> String? {
-    let remoteRequest = workParseRemoteLaneId(requestedId)
-    let plainId = remoteRequest?.laneId ?? requestedId
-    let remoteRows = remoteLanes.machines.lazy.flatMap(\.snapshots).map(\.lane.id)
-    // The exact id first: it carries the computer, so another computer's copy
-    // of the same lane never takes its place.
-    if laneSnapshots.contains(where: { $0.lane.id == requestedId }) || remoteRows.contains(requestedId) {
-      return requestedId
-    }
-    // This computer's own copy, unless the request names another computer.
-    if remoteRequest == nil || remoteRequest?.machineKey == syncService.focusedMachineKey,
-       laneSnapshots.contains(where: { $0.lane.id == plainId }) {
-      return plainId
-    }
+  /// The id this tab lists a requested lane under. Nil also when two copies on
+  /// a computer have it and the request names neither: the page's actions
+  /// would change the wrong one. Until the open project's lanes were read
+  /// (`readsOwnLanes`), a lane that can be one of them has no answer yet.
+  private func knownLaneId(for requestedId: String, readsOwnLanes: Bool = false) -> String? {
+    if !readsOwnLanes, requestCanMeanUnreadLane(requestedId) { return nil }
+    let ids = laneIds(forRequest: requestedId)
+    return ids.count == 1 ? ids[0] : nil
+  }
+
+  /// The request names the focused computer but no copy, and that computer has
+  /// not sent the open project's lanes yet.
+  private func requestCanMeanUnreadLane(_ requestedId: String) -> Bool {
+    guard let request = workParseRemoteLaneId(requestedId), request.checkoutProjectId == nil,
+          request.machineKey == syncService.focusedMachineKey else { return false }
+    return !model.lanesAreSent && !laneSnapshots.contains { $0.lane.id == request.laneId }
+  }
+
+  /// The ids this tab lists that a request can mean.
+  private func laneIds(forRequest requestedId: String) -> [String] {
+    // The lane's own row first: its id carries the computer, so another
+    // computer's copy of the same lane never takes its place.
+    if laneSnapshots.contains(where: { $0.lane.id == requestedId }) { return [requestedId] }
     // Any computer's copy only when the request names none.
-    guard remoteRequest == nil else { return nil }
-    return remoteRows.first { workParseRemoteLaneId($0)?.laneId == plainId }
+    guard let request = workParseRemoteLaneId(requestedId) else {
+      return remoteLanes.rows(ofLane: requestedId).map(\.lane.id)
+    }
+    if request.checkoutProjectId != nil, let listed = remoteLanes.listedId(requestedId) { return [listed] }
+    // Where a short id was listed before does not count: a request is new.
+    let others = remoteLanes.rows(ofLane: requestedId).map(\.lane.id)
+    // The open project's row, when the id means this computer. Beside another
+    // copy's, its lane counts before this tab lists it.
+    let isListed = laneSnapshots.contains { $0.lane.id == request.laneId }
+    let isOwn = request.machineKey == syncService.focusedMachineKey
+      && (others.isEmpty
+        ? isListed && !syncService.isLaneOfOtherCheckout(requestedId)
+        : isListed || syncService.openProjectLaneIds().contains(request.laneId))
+    return others + (isOwn ? [request.laneId] : [])
   }
 
   /// A requested lane this phone does not list yet: its machine is asked.
@@ -1204,6 +1225,13 @@ extension LanesTabView {
       // machine once when missing, and wait briefly if its fleet link is still
       // coming up.
       let remoteMachineKey = workParseRemoteLaneId(request.laneId)?.machineKey
+      if laneId == nil, remoteMachineKey == syncService.focusedMachineKey {
+        // It can be the open project's own lane, which only this read lists.
+        await reload(refreshRemote: syncService.presentedConnectionState == .connected)
+        guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
+        lastRefreshError = errorMessage
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
+      }
       let captureRemoteError: () -> Void = {
         if let remoteMachineKey,
            let machineError = remoteLanes.machines.first(where: { $0.machineKey == remoteMachineKey })?.error {
@@ -1215,7 +1243,7 @@ extension LanesTabView {
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
         captureRemoteError()
-        laneId = knownLaneId(for: request.laneId)
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
       }
       if laneId == nil,
          let remoteMachineKey,
@@ -1225,7 +1253,7 @@ extension LanesTabView {
         await remoteLanes.refresh(sync: syncService, fleet: machineFleet)
         guard !Task.isCancelled, syncService.requestedLaneNavigation?.id == request.id else { return }
         captureRemoteError()
-        laneId = knownLaneId(for: request.laneId)
+        laneId = knownLaneId(for: request.laneId, readsOwnLanes: true)
       }
     } else {
       if laneId == nil {
@@ -1266,6 +1294,11 @@ extension LanesTabView {
     }
 
     guard let laneId else {
+      if laneIds(forRequest: request.laneId).count > 1 {
+        errorMessage = "Two copies of this project have that lane. Open it from the list."
+        syncService.requestedLaneNavigation = nil
+        return
+      }
       // An ADE Cloud lane whose computer is gone (a PR's or a chat's "Go to
       // lane"): its kept page, with New computer and Delete.
       let accountLaneId = rawRequestedLaneId
@@ -1459,7 +1492,7 @@ struct UnavailableLaneDestination: View {
         // What happened and what makes the new computer (or why ADE
         // can't), in the top inset as on every cloud lane page.
         .safeAreaInset(edge: .top, spacing: 0) {
-          CloudLaneStateLinesContent(state: .deleted, deletingDays: nil, deleted: facts, context: .lane)
+          CloudLaneStateLinesContent(state: .deleted, deleted: facts, context: .lane)
         }
         .refreshable { await cloudStore.refreshLanesWithoutComputer(using: syncPublishes.service, force: true) }
         .background(ADEColor.pageBackground.ignoresSafeArea())

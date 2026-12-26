@@ -40,6 +40,7 @@ const CODEX_ERROR_KINDS: Readonly<Record<string, TurnFailureKind>> = {
   apikeyspendlimitexceeded: "budget",
   projectspendlimitexceeded: "budget",
   organizationspendlimitexceeded: "budget",
+  gatewayspendlimitexceeded: "budget",
   unauthorized: "permission",
 };
 
@@ -80,6 +81,8 @@ const FREE_MODELS_REFUSAL_KINDS: Readonly<Record<string, TurnFailureKind>> = {
   free_models_country: "plan",
   free_models_off: "plan",
   free_models_no_cards: "plan",
+  free_models_no_ads: "plan",
+  free_models_connect_github: "rate_limit",
   free_models_consent: "permission",
   free_models_not_watched: "permission",
 };

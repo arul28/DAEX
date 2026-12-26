@@ -712,7 +712,7 @@ describe("createAgentChatService", () => {
           notes: "mobile",
         },
         awaitingInput: true,
-        requestedCwd: "apps/ios/ADE",
+        requestedCwd: "example/mobile/client",
         updatedAt: "2026-03-25T00:00:05.000Z",
       });
 
@@ -727,7 +727,7 @@ describe("createAgentChatService", () => {
           },
           awaitingInput: true,
           pendingInputItemId: "cursor-card-1",
-          requestedCwd: "apps/ios/ADE",
+          requestedCwd: "example/mobile/client",
         }),
       ]);
     });

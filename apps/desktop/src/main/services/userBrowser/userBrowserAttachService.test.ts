@@ -123,6 +123,31 @@ describe("userBrowserAttachService attach lifecycle", () => {
   });
 });
 
+describe("userBrowserAttachService scroll", () => {
+  it("turns the wheel at the middle of the view with no point, and refuses half a point", async () => {
+    const browser = fakeBrowserConnection({ targetId: "t-1", title: "Docs", url: "https://docs.test/" });
+    const page = browser.client.session("session-t-1");
+    const answer = page.send.bind(page);
+    const wheels: unknown[] = [];
+    vi.spyOn(page, "send").mockImplementation((async (method: string, params?: { type?: string; x?: number; y?: number; deltaY?: number }) => {
+      if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { clientWidth: 801, clientHeight: 600 } };
+      if (method === "Input.dispatchMouseEvent" && params?.type === "mouseWheel") wheels.push([params.x, params.y, params.deltaY]);
+      return await answer(method);
+    }) as typeof page.send);
+    vi.spyOn(CdpClient, "connect").mockResolvedValue(browser.client);
+    const service = createService();
+    await service.attach({ chatSessionId: "chat-1", userDataDir: chromeProfileWithDebugging() });
+    const scroll = (point: { x?: number; y?: number }) => service.dispatch("scroll", { chatSessionId: "chat-1", deltaY: 90, ...point });
+
+    for (const half of [{ x: 120 }, { y: 120 }]) await expect(scroll(half)).rejects.toThrow(/both x and y/);
+    expect(wheels).toEqual([]);
+    await scroll({});
+    await scroll({ x: 120, y: 40 });
+    expect(wheels).toEqual([[401, 300, 90], [120, 40, 90]]);
+    service.dispose();
+  });
+});
+
 describe("userBrowserAttachService lane screen takeover", () => {
   it("holds page-changing commands while a person drives the lane screen, even for an attach by directory", async () => {
     const userDataDir = chromeProfileWithDebugging();

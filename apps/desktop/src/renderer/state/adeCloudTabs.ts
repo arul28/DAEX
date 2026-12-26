@@ -23,7 +23,7 @@ import type { OpenProjectBinding, RemoteOpenProjectBinding } from "../../shared/
 import { getHomeSendCover, subscribeHomeSendCover } from "../lib/homePromptHandoff";
 import { useAppStore } from "./appStore";
 import { canonicalAccountProjectOrigin, publishedOriginOf } from "./publishedOrigin";
-import { useActiveRepositoryCopies } from "./repositoryScope";
+import { isOnlineOwnCopy, useActiveRepositoryCopies } from "./repositoryScope";
 import { readAccountProjectList, useAccountProjectList } from "./useRepositoryCopies";
 
 export { canonicalAccountProjectOrigin };
@@ -193,10 +193,7 @@ export function useAdeCloudTabFollowsCopy(): void {
       if (!online.has(key)) tried.current.delete(key);
     }
     if (!onAdeCloud || busy || sending) return undefined;
-    const copy = copies.find((entry) => (
-      entry.online && entry.address && !entry.isAdeCloud && !isAdeCloudBinding(entry.address) && !tried.current.has(entry.address.key)
-    ));
-    const address = copy?.address;
+    const address = copies.find((entry) => isOnlineOwnCopy(entry) && !tried.current.has(entry.address?.key ?? ""))?.address;
     if (!address) return undefined;
     // One task later: a tab opened for a message gets it right after it opens.
     const timer = setTimeout(() => {

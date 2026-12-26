@@ -248,7 +248,7 @@ describe("account settings store", () => {
 
   // The account server frees a scout's DAEX Cloud computer on these facts (its `botComputerRelease.ts`):
   // a scout is deleted only by its tombstone, and a home counts unless its scout is deleted by row or record.
-  it("answers the directory's scout release check: tombstones, and only live scouts' cloud homes", async () => {
+  it("answers the directory's scout release check: tombstones, and only live scouts' homes, on DAEX Cloud and by device", async () => {
     const id = (letter: string) => `bot_${letter.repeat(26)}`;
     const home = (instanceId: string) => ({ kind: "cloud", instanceId, deviceId: null, machineKey: `key-${instanceId}`, chosenAt: "2026-12-03T00:00:00.000Z" });
     const tombstone = { v: 1, deletedAt: "2026-12-03T00:00:00.000Z" };
@@ -267,12 +267,12 @@ describe("account settings store", () => {
     ])).status).toBe(200);
     // Another account's tombstone is never this account's answer.
     expect((await put([{ scope: "all", key: `bots.deleted.${id("c")}`, value: tombstone }], OTHER_USER)).status).toBe(200);
-    const ask = (body: unknown, auth = "directory-secret") => handleDirectoryScoutReleaseFacts(
+    const ask = (body: unknown, auth = "directory-secret", accountKeys: string[] | null = null) => handleDirectoryScoutReleaseFacts(
       new Request("https://relay.test/directory/scouts/release-facts", { method: "POST", headers: { "x-ade-directory-auth": auth }, body: JSON.stringify(body) }),
       env,
       new URL("https://relay.test/directory/scouts/release-facts"),
       (request) => request.headers.get("x-ade-directory-auth") === "directory-secret" ? { ok: true } : { response: new Response(null, { status: 403 }) },
-      async (_env, clerkUserId) => [clerkUserId],
+      async (_env, clerkUserId) => accountKeys ?? [clerkUserId],
     );
 
     const answer = await ask({ accounts: [{ userId: USER, botIds: [id("a"), id("b"), id("c")] }] });
@@ -280,9 +280,12 @@ describe("account settings store", () => {
       userId: USER,
       deleted: [id("a")],
       cloudHomes: [{ botId: id("c"), instanceId: "i-c", machineKey: "key-i-c" }],
+      machineHomes: [{ botId: id("d"), deviceId: "dev-1" }],
     }] });
     expect((await ask({ accounts: [{ userId: USER, botIds: [id("a")] }] }, "wrong"))!.status).toBe(403);
     expect((await ask({ accounts: [{ userId: USER, botIds: ["bot_not-an-id"] }] }))!.status).toBe(400);
+    // An account it can't look up isn't one with no scouts: a computer is deleted on that answer.
+    expect((await ask({ accounts: [{ userId: USER, botIds: [id("a")] }] }, "directory-secret", []))!.status).toBe(503);
   });
 
   it("rejects a key that carries structure and a value that is too large", async () => {

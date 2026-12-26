@@ -20,7 +20,11 @@ import {
   parseMcpOAuthToken,
   type McpLaunchScope,
   type McpRegistryWithheld,
+  sameMcpServerTarget,
+  type McpServerTarget,
 } from "../../../shared/mcpRegistry";
+import { isRecord } from "../../../shared/guards";
+import { mcpServerDefinitionFromConfig, type McpServerDefinition } from "../../../shared/mcpServerImport";
 import type { BotId } from "../../../shared/types/bots";
 import type { AgentChatProvider } from "../../../shared/types/chat";
 import { readCachedMcpRegistry, readScoutProjectScope } from "../mcp/mcpRegistryCache";
@@ -217,18 +221,6 @@ function stripDaexLauncherPrefix(args: readonly string[] | null | undefined): re
   return null;
 }
 
-/** True only when `args` match DAEX's exact secret-free registry stdio bridge invocation (direct or known launcher wrapper). */
-export function isDaexMcpRegistryBridgeArgs(args: readonly string[] | null | undefined): boolean {
-  const sub = stripDaexLauncherPrefix(args);
-  return sub !== null
-    && sub.length === 4
-    && sub[0] === "mcp"
-    && sub[1] === "stdio-bridge"
-    && sub[2] === "registry"
-    && typeof sub[3] === "string"
-    && isValidMcpRegistryName(sub[3]);
-}
-
 /** True when `args` invoke any DAEX stdio bridge (`mcp stdio-bridge ...` or `apps mcp`), direct or known launcher wrapper. */
 export function isDaexStdioBridgeArgs(args: readonly string[] | null | undefined): boolean {
   const sub = stripDaexLauncherPrefix(args);
@@ -273,49 +265,6 @@ export function isDaexMcpRegistryBridgeEntry(
   if (matchesInvocation(expectedSpawn.command, expectedSpawn.prefixArgs)) return true;
   const resolvedCli = resolveDaexCliCommand(cliCommand);
   return matchesInvocation(resolvedCli, []);
-}
-
-/**
- * Rewrite matching remote (`http`/`sse`) registry servers in `servers` into
- * DAEX's secret-free `daex mcp stdio-bridge registry <name>` stdio server so
- * providers without native transport support (e.g. SSE on Codex/Pi/Muse) can
- * still run them seamlessly. Non-registry caller servers are left unchanged.
- */
-export function bridgeRegistryRemoteServers(
-  servers: CallerMcpServers | null,
-  registryNames: ReadonlySet<string>,
-  options: {
-    transports: readonly ("http" | "sse")[];
-    cliCommand?: string | null;
-    adeHome?: string | null;
-    projectRoot?: string | null;
-    isPersonalChat?: boolean;
-  },
-): CallerMcpServers | null {
-  if (!servers || !registryNames.size || !options.transports.length) return servers;
-  let changed = false;
-  const out: CallerMcpServers = {};
-  for (const [name, server] of Object.entries(servers)) {
-    if (
-      registryNames.has(name)
-      && server.type !== "stdio"
-      && options.transports.includes(server.type)
-    ) {
-      out[name] = mcpRegistryBridgeServer({
-        serverName: name,
-        cliCommand: options.cliCommand,
-        adeHome: options.adeHome,
-        projectRoot: options.projectRoot,
-        isPersonalChat: options.isPersonalChat,
-        allowedTools: server.allowedTools,
-        disallowedTools: server.disallowedTools,
-      });
-      changed = true;
-    } else {
-      out[name] = server;
-    }
-  }
-  return changed ? out : servers;
 }
 
 // Provenance is object identity, never a caller-supplied name or command.
@@ -382,7 +331,7 @@ const NONE: McpRegistryLaunch = { servers: null, missing: [], unsupported: [], w
 
 function readScopedMcpRegistry(args: {
   adeHome: string;
-  projectRoot: string;
+  projectRoot: string | null;
   isPersonalChat?: boolean;
   scoutBotId?: BotId | null;
 }) {
@@ -446,6 +395,74 @@ export function resolveMcpRegistryForLaunch(args: {
     : resolved.servers;
   const ownKeyed = deliverable.filter((server) => mcpOwnAuthHeaderHeld(server, args.readSecret)).map((server) => server.name);
   return { servers, missing: resolved.missing, unsupported, withheld: resolved.withheld, ownKeyed };
+}
+
+/**
+ * Whether the provider's own copy of a server (its name and entry in the
+ * CLI's config) must stay out of a launch. `configNames` are all the server
+ * names of the config that copy is in.
+ */
+export type NativeMcpBlock = (name: string, entry: unknown, configNames: ReadonlySet<string>) => boolean;
+
+/** Does this entry of a CLI's config bring values of its own (a key, a token, an account)? */
+function bringsOwnValues(entry: unknown, own: McpServerDefinition): boolean {
+  if ([...Object.values(own.env), ...Object.values(own.headers)].some((value) => value.trim())) return true;
+  if (!isRecord(entry)) return false;
+  // Codex names the env variables that hold them, and Claude a command that prints the headers.
+  return [entry.bearer_token_env_var, entry.env_http_headers, entry.env_vars, entry.headersHelper]
+    .some((value) => (typeof value === "string" ? value.trim() !== "" : isRecord(value) || Array.isArray(value) ? Object.keys(value).length > 0 : false));
+}
+
+/**
+ * The registry's "off here" for the copies the provider CLIs keep themselves.
+ * A server the person switched off for this project, this computer or their
+ * account is left out of the launch, and the same server in `~/.claude.json`
+ * or `config.toml` would bring it back.
+ *
+ * The same name is the same server. A copy under another name, matched by what
+ * it runs or dials, counts only while that config has no server of the
+ * switched-off one's own name and the copy brings no values of its own: with
+ * `github-work` off, a `github-personal` with its own token is another account.
+ *
+ * A server that is on here, or that the caller passed, keeps its name and its
+ * target: with `sentry-work` off and `sentry-personal` on at one URL, only a
+ * copy named `sentry-work` is blocked. Null when nothing is off here.
+ */
+export function resolveNativeMcpBlock(args: {
+  adeHome: string;
+  /** Null for a chat outside any project. */
+  projectRoot: string | null;
+  isPersonalChat?: boolean;
+  scoutBotId?: BotId | null;
+  /** The servers the chat's caller passed (`session.mcpServers`). */
+  callerServers?: Readonly<Record<string, unknown>> | null;
+}): NativeMcpBlock | null {
+  const { cached, launchScope, off } = readScopedMcpRegistry(args);
+  if (!cached || !off) return null;
+  const blocked: Array<McpServerTarget & { name: string }> = [];
+  const kept: Array<McpServerTarget & { name: string }> = Object.entries(args.callerServers ?? {})
+    .flatMap(([name, entry]) => mcpServerDefinitionFromConfig(name, entry) ?? []);
+  for (const server of cached.servers) {
+    const state = mcpRegistryState(server, off, launchScope);
+    // With no project known, "only these projects" reads as off for all of
+    // them. That is right for handing a server over, and no reason to take
+    // away the copy the person set up. A personal chat is not unknown: it has
+    // no project, and `personalChats` says whether the server is on in it.
+    const projectUnknown = state === "off-project" && !launchScope.isPersonalChat
+      && !launchScope.projectKeys?.length && !off.project.includes(server.name);
+    (state === "on" || projectUnknown ? kept : blocked).push(server);
+  }
+  if (!blocked.length) return null;
+  const keptNames = new Set([...Object.keys(args.callerServers ?? {}), ...kept.map((server) => server.name)]);
+  const blockedNames = new Set(blocked.map((server) => server.name));
+  return (name, entry, configNames) => {
+    if (keptNames.has(name)) return false;
+    if (blockedNames.has(name)) return true;
+    const own = mcpServerDefinitionFromConfig(name, entry);
+    if (!own || bringsOwnValues(entry, own)) return false;
+    return blocked.some((server) => !configNames.has(server.name) && sameMcpServerTarget(own, server))
+      && !kept.some((server) => sameMcpServerTarget(own, server));
+  };
 }
 
 /**

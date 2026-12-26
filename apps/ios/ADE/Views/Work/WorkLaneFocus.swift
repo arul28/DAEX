@@ -47,6 +47,10 @@ struct WorkRowFocus: Equatable {
   /// may be lifted to Waiting by work it is waiting on: a failed or stopped
   /// chat still needs the user. Mirrors desktop `resting`.
   var resting = false
+  /// The row's last turn failed (files under `.done`, but Workstream Groups
+  /// hold out unseen failures while allowing unseen clean finishes to fold).
+  /// Mirrors desktop `WorkRowFocus.failed`.
+  var failed = false
 }
 
 /// Has the user left this row since it last finished?
@@ -63,6 +67,22 @@ func workIsRowSeen(session: TerminalSessionSummary, seenAt: Date?) -> Bool {
 /// Mirrors desktop `TURN_STALL_AFTER_MS`.
 let workTurnStallAfterSeconds: TimeInterval = 5 * 60
 
+/// When a live turn known to own no open work will cross `workTurnStallAfterSeconds`,
+/// or nil when the turn cannot stall (missing turn start or open work unknown / > 0).
+/// Silence counts from the later of the last output and the turn's start, so a turn
+/// never inherits the previous turn's quiet stretch. Mirrors desktop
+/// `turnSilenceAnchorMs + TURN_STALL_AFTER_MS`.
+func workTurnStallDeadline(
+  currentTurnStartedAt: String?,
+  lastActivityAt: String?,
+  turnOpenWorkCount: Int?
+) -> Date? {
+  guard turnOpenWorkCount == 0, let turnStart = workParsedDate(currentTurnStartedAt) else { return nil }
+  var silentSince = turnStart
+  if let activity = workParsedDate(lastActivityAt), activity > silentSince { silentSince = activity }
+  return silentSince.addingTimeInterval(workTurnStallAfterSeconds)
+}
+
 /// A live turn known to own no open work, silent past the stall bar. Silence
 /// counts from the later of the last output and the turn's start, so a turn
 /// never inherits the previous turn's quiet stretch. A missing open-work count
@@ -74,10 +94,40 @@ func workTurnIsStalled(
   turnOpenWorkCount: Int?,
   now: Date
 ) -> Bool {
-  guard turnOpenWorkCount == 0, let turnStart = workParsedDate(currentTurnStartedAt) else { return false }
-  var silentSince = turnStart
-  if let activity = workParsedDate(lastActivityAt), activity > silentSince { silentSince = activity }
-  return now.timeIntervalSince(silentSince) >= workTurnStallAfterSeconds
+  guard let deadline = workTurnStallDeadline(
+    currentTurnStartedAt: currentTurnStartedAt,
+    lastActivityAt: lastActivityAt,
+    turnOpenWorkCount: turnOpenWorkCount
+  ) else { return false }
+  return now >= deadline
+}
+
+/// Live scheduled-wake timestamp for a row, preferring a fresh chat summary
+/// over the session projection.
+func workEffectiveNextWakeAt(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> String? {
+  summary?.nextWakeAt ?? session?.nextWakeAt
+}
+
+/// Live turn open-work count for a row, preferring a fresh chat summary over
+/// the session projection.
+func workEffectiveTurnOpenWorkCount(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> Int? {
+  summary?.turnOpenWorkCount ?? session?.turnOpenWorkCount
+}
+
+/// Whether a resting chat carries a live Jev `awaitingOwnWorkAt` verdict,
+/// preferring a fresh chat summary over the session projection.
+func workEffectiveAwaitingOwnWork(
+  session: TerminalSessionSummary?,
+  summary: AgentChatSessionSummary?
+) -> Bool {
+  let raw = summary?.awaitingOwnWorkAt ?? session?.awaitingOwnWorkAt
+  return !(raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 }
 
 /// One row's place in its lane's focus, or nil for a snoozed, settled or
@@ -86,7 +136,6 @@ func workRowFocus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
   archived: Bool,
-  laneWaiting: Bool,
   seen: Bool,
   now: Date
 ) -> WorkRowFocus? {
@@ -94,6 +143,7 @@ func workRowFocus(
   if session.isFiledAsSnoozed(summary: summary, now: now) { return nil }
   let state = workCanonicalSessionState(session: session, summary: summary, now: now)
   let phase = state.phase
+  let effectiveNextWakeAt = workEffectiveNextWakeAt(session: session, summary: summary)
   switch phase {
   case .needsYou:
     return WorkRowFocus(status: .needsYou, holdsOut: true, missedWake: false)
@@ -101,40 +151,50 @@ func workRowFocus(
     // A PR watch must not hide a wake that came due and never ran. Mirrors
     // desktop `workRowFocus`.
     if state.restingOnPrWatch,
-       workParsedDate(summary?.nextWakeAt) != nil,
-       !workScheduledWakeIsPending(summary?.nextWakeAt, now: now) {
+       workParsedDate(effectiveNextWakeAt) != nil,
+       !workScheduledWakeIsPending(effectiveNextWakeAt, now: now) {
       return WorkRowFocus(status: .working, holdsOut: true, missedWake: true)
     }
     // A live turn that went silent with no open work may be stuck. It stays
     // filed as running, but like a stale run it holds its lane out of the
     // fold, so the user sees it instead of trusting a dead "Working".
     if workTurnIsStalled(
-      currentTurnStartedAt: summary?.currentTurnStartedAt,
+      currentTurnStartedAt: summary?.currentTurnStartedAt ?? session.currentTurnStartedAt,
       // Same clock as the stale check: the chat summary moves on every event.
       lastActivityAt: summary?.lastActivityAt ?? session.lastActivityAt,
-      turnOpenWorkCount: summary?.turnOpenWorkCount,
+      turnOpenWorkCount: workEffectiveTurnOpenWorkCount(session: session, summary: summary),
       now: now
     ) {
       return WorkRowFocus(status: .working, holdsOut: true, missedWake: false)
     }
-    return WorkRowFocus(status: laneWaiting ? .waiting : .working, holdsOut: false, missedWake: false)
+    // Working, as the row's own status says; a lane PR wait does not
+    // override a live turn (same rule as desktop `workLaneFocus.ts`).
+    return WorkRowFocus(status: .working, holdsOut: false, missedWake: false)
   case .stale:
     // Still filed as running, but it may be stuck: never hide it.
     return WorkRowFocus(status: .working, holdsOut: true, missedWake: false)
   case .settled:
     return nil
   case .ready, .idle:
-    if workScheduledWakeIsPending(summary?.nextWakeAt, now: now) {
+    if workScheduledWakeIsPending(effectiveNextWakeAt, now: now) {
       return WorkRowFocus(status: .waiting, holdsOut: false, missedWake: false)
     }
     // Same rule as desktop `scheduledWakeState`: only a wake that parses can be
     // missed; an unreadable value is no wake at all.
-    if workParsedDate(summary?.nextWakeAt) != nil {
+    if workParsedDate(effectiveNextWakeAt) != nil {
       return WorkRowFocus(status: .done, holdsOut: true, missedWake: true)
     }
-    return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false, resting: true)
-  case .failed, .stopped, .ended:
-    return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false)
+    // A clean finish does not hold a busy lane out of the Working shelf
+    // ("Done is not a request", matching desktop `workLaneFocus.ts` and
+    // `docs/features/terminals-and-sessions/ui-surfaces.md`).
+    return WorkRowFocus(status: .done, holdsOut: false, missedWake: false, resting: true)
+  case .failed:
+    // An unacknowledged failure holds its lane out until the user leaves it.
+    return WorkRowFocus(status: .done, holdsOut: !seen, missedWake: false, failed: true)
+  case .stopped, .ended:
+    // The turn is over by the user's own choice or the runtime's own exit:
+    // rides along like a clean finish without holding a busy lane out.
+    return WorkRowFocus(status: .done, holdsOut: false, missedWake: false)
   }
 }
 
@@ -163,7 +223,6 @@ func workCountedRowFocus(
   session: TerminalSessionSummary,
   summary: AgentChatSessionSummary?,
   archived: Bool,
-  laneWaiting: Bool,
   seen: Bool,
   busySubagentParent: Bool,
   nestedChild: Bool,
@@ -173,7 +232,6 @@ func workCountedRowFocus(
     session: session,
     summary: summary,
     archived: archived,
-    laneWaiting: laneWaiting,
     seen: seen,
     now: now
   ) else { return nil }
@@ -207,13 +265,12 @@ struct WorkLaneRosterRow {
 /// (`awaitingOwnWorkAt`, read by Jev at turn end) is Waiting, but only while a
 /// chat it launched is busy in this lane; the verdict alone never folds a lane.
 /// Mirrors desktop `laneFocusRows`.
-func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], laneWaiting: Bool, now: Date) -> [WorkRowFocus?] {
+func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], now: Date) -> [WorkRowFocus?] {
   var rows: [WorkRowFocus?] = roster.map { row in
     workCountedRowFocus(
       session: row.session,
       summary: row.summary,
       archived: row.archived,
-      laneWaiting: laneWaiting,
       seen: row.seen,
       busySubagentParent: row.busySubagentParent,
       nestedChild: row.nestedChild,
@@ -236,7 +293,7 @@ func workLaneCountedFocus(_ roster: [WorkLaneRosterRow], laneWaiting: Bool, now:
   }
   for index in roster.indices {
     let row = roster[index]
-    guard !(row.summary?.awaitingOwnWorkAt ?? "").isEmpty,
+    guard workEffectiveAwaitingOwnWork(session: row.session, summary: row.summary),
       busyLauncherIds.contains(row.session.id),
       let focus = rows[index], focus.resting
     else { continue }
@@ -259,7 +316,7 @@ func workRollUpLaneFocus(_ rows: [WorkRowFocus?]) -> WorkLaneFocusStatus? {
   rows.compactMap { $0?.status }.min()
 }
 
-/// Every live row busy or already-seen Done, and at least one actually busy.
+/// Every live row busy or cleanly finished/seen, and at least one actually busy.
 func workLaneFoldsIntoWorking(_ rows: [WorkRowFocus?]) -> Bool {
   var busy = 0
   for row in rows {
@@ -268,6 +325,34 @@ func workLaneFoldsIntoWorking(_ rows: [WorkRowFocus?]) -> Bool {
     if (row.status == .working || row.status == .waiting) && row.countsAsBusy { busy += 1 }
   }
   return busy > 0
+}
+
+/// Count top-level finished/done agent chats (clean finishes, stopped, ended)
+/// in `visibleSessions` for a folded lane, using its precomputed
+/// `workLaneCountedFocus` rows so deferred busy-launcher helpers, resting
+/// Waiting coordinators, nested rows, failures, missed wakes, and plain shells
+/// are excluded. Mirrors desktop `countDoneAgentSessions`.
+func workCountDoneAgentSessions(
+  visibleSessions: [TerminalSessionSummary],
+  roster: [WorkLaneRosterRow],
+  focusRows: [WorkRowFocus?],
+  nestedChildIds: Set<String>
+) -> Int {
+  guard !visibleSessions.isEmpty else { return 0 }
+  var focusById: [String: WorkRowFocus?] = [:]
+  focusById.reserveCapacity(roster.count)
+  for (index, row) in roster.enumerated() where index < focusRows.count {
+    focusById[row.session.id] = focusRows[index]
+  }
+  var count = 0
+  for session in visibleSessions {
+    guard isWorkAgentToolType(session.toolType), !nestedChildIds.contains(session.id) else { continue }
+    guard let entry = focusById[session.id], let focus = entry else { continue }
+    if focus.status == .done && !focus.failed && !focus.missedWake {
+      count += 1
+    }
+  }
+  return count
 }
 
 /// Lanes that came back out of the Working shelf, and when this phone saw it.
@@ -308,7 +393,7 @@ func workFloatReturnedLanes<Item>(
   returnedAt: [String: Date],
   canFloat: (Item) -> Bool
 ) -> [Item] {
-  guard !returnedAt.isEmpty else { return ordered }
+  guard !returnedAt.isEmpty, let firstFloatable = ordered.firstIndex(where: canFloat) else { return ordered }
   func returnTime(_ item: Item) -> Date? { laneId(item).flatMap { returnedAt[$0] } }
   let returnedIndices = ordered.indices
     .filter { canFloat(ordered[$0]) && returnTime(ordered[$0]) != nil }
@@ -316,7 +401,7 @@ func workFloatReturnedLanes<Item>(
   guard !returnedIndices.isEmpty else { return ordered }
   let returnedSet = Set(returnedIndices)
   var rest = ordered.indices.filter { !returnedSet.contains($0) }.map { ordered[$0] }
-  let insertAt = rest.firstIndex(where: canFloat) ?? rest.count
+  let insertAt = rest.firstIndex(where: canFloat) ?? firstFloatable
   rest.insert(contentsOf: returnedIndices.map { ordered[$0] }, at: insertAt)
   return rest
 }

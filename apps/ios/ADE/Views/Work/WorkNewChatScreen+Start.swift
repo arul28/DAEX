@@ -179,6 +179,7 @@ extension WorkNewChatScreen {
         rawText: rawText,
         opener: opener,
         cli: sessionMode == .cli,
+        lead: startChoice == .lead,
         namingSurface: .workNewChat
       )
     } catch {
@@ -216,7 +217,8 @@ extension WorkNewChatScreen {
       hostCanStartLaunch: phoneLaunchSource.machineMayOwnStart(
         remoteRepo == nil && wakeLane == nil && syncService.canStartChatLaunch && request.issues.isEmpty
       ),
-      instanceId: request.accountId
+      instanceId: request.accountId,
+      lead: request.lead
     ) {
       let calls = WorkChatStartCalls(sync: syncService, request: request)
       let snapshot = syncService.beginChatLaunch(launch) {

@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { eraseAccountData, recordAccountErasure, runAccountErasureRepeats } from "../src/accountErasure";
 import { githubAppRuntime, saveGrant } from "../src/githubApp/grants";
 import { afterEach, expect, it, vi } from "vitest";
@@ -14,10 +15,26 @@ import { runHostedRepoCleanupCron } from "../src/artifacts/cleanup";
 import { FIRST_COMMIT, type HostedCreateResponse, type GitTokenResponse } from "../src/artifacts/contract";
 import { loadAccount, type CloudEnv } from "../src/cloud/store";
 import { readCloudSettings, writeCloudSetting } from "../src/cloud/settings";
-import { evaluateUnverifiedSpendBackstop, spendStatements, tightenedBar, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { clientPrefixHash, evaluateUnverifiedSpendBackstop, freeAccountLimits, pruneUnverifiedSpend, spendStatements, tightUnverifiedCreates, unverifiedLimit, unverifiedSummary } from "../src/cloud/unverifiedBackstop";
+import { noteFreeNetwork } from "../src/cloud/freeNetworks";
+import type { GravityEnv } from "../src/cloud/gravity";
+import { blockAccount, unblockAccount } from "../src/cloud/safety";
+import { deleteCloudAccount } from "../src/cloud/accountDeletion";
+import { onFreeUnlockCompleted } from "../src/cloud/billing";
+import { unlockFreePlanWithCard } from "../src/cloud/freePlanGithub";
+import { settleHold, takeParkedHolds } from "../src/cloud/freeModelsBar";
+import { recordRevylDayCosts } from "../src/cloud/phoneRevyl";
+import { handleNomacWebhook } from "../src/cloud/phones";
+import { computeCostMicrosFor } from "../src/cloud/plans";
+import { handleCloudRequest } from "../src/cloud/routes";
+import { handleSignupAnalyticsRequest } from "../src/signupAnalytics";
+import { alertSignupBurst, recordSignupIp } from "../src/cloud/abuseSignals";
+import { blockedUsersAmong, isCloudBlocked, newWorkRefusal, sendOwnerAlert } from "../src/cloud/blocks";
+import { deletedAccountKey } from "../src/cloud/deletedAccount";
 import { handleSurveyRequest } from "../src/surveys/routes";
 import type { SurveyOffer } from "../src/surveys/contract";
 import { ISSUER, jwksEndpoint, mintToken, OAUTH_CLIENT_ID } from "./jwks";
+import { d1Over, migratedDb, migrationFiles } from "../../worker-common/test/sqliteD1";
 import { sqliteD1 } from "./sqliteD1";
 
 const user = "user_sync";
@@ -305,11 +322,580 @@ it("closes the gate across midnight, meters only unverified spend and groups an 
   ]);
   await evaluateUnverifiedSpendBackstop(env, now + 120_000);
   expect((await readCloudSettings(env)).free_github_gate).toBe("on");
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(true);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(true);
   exec("insert into cloud_free_github_claims values (123,?,?)", user, now);
   await env.DB.batch(spendStatements(env, user, "artifacts", 500, now + 120_000));
   expect((await unverifiedSummary(env, now + 120_000)).totalMicros).toBe(50_000_000);
-  expect(await tightenedBar(env, user, now + 120_000)).toBe(false);
+  expect(await tightUnverifiedCreates(env, user, now + 120_000)).toBe(false);
+});
+
+it("more than three Free accounts on one network in a week share the small bar, with GitHub too, and an owner's block covers that network; a paid or exempt account is never counted or held", async () => {
+  const { env, exec, rows } = await setup();
+  const now = Date.now();
+  const from = (ip: string) => new Request(site, { headers: { "cf-connecting-ip": ip } });
+  const seen = async (id: string, ip = "203.0.113.50", at = now) => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, from(ip), account, at);
+  };
+  const tight = async (id: string) => (await freeAccountLimits(env, id, now)).tight;
+  await loadAccount(env, "paid_1", now);
+  exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus' where user_id = 'paid_1'");
+  await seen("paid_1");
+  for (let index = 1; index <= 3; index += 1) {
+    await seen(`free_${index}`);
+    exec("insert into cloud_free_github_claims values (?, ?, ?)", 900 + index, `free_${index}`, now);
+  }
+  expect([await tight("free_1"), await tight("paid_1")]).toEqual([false, false]);
+  await seen("free_4");
+  await seen("elsewhere", "198.51.100.77");
+  exec("update cloud_accounts set free_github_exempt = 1 where user_id = 'free_4'");
+  expect(await Promise.all(["free_1", "free_3", "free_4", "elsewhere", "paid_1"].map(tight))).toEqual([true, true, false, false, false]);
+  // New computers keep their usual rules for an account with GitHub.
+  expect(await tightUnverifiedCreates(env, "free_1", now)).toBe(false);
+  // Away for ten minutes and back: the block is for the network it is on, not the one it left.
+  await seen("free_1", "192.0.2.10", now + 600_000);
+  await seen("free_1", "203.0.113.50", now + 1_200_000);
+  await blockAccount(env, null, "free_1", "test", now + 1_200_000, undefined, { blockIp: true });
+  expect(rows("select ip_prefix_hash from cloud_blocks where ip_prefix_hash is not null")).toEqual([{ ip_prefix_hash: await clientPrefixHash(env, from("203.0.113.50")) }]);
+
+  // Anyone can report a computer on this network, so a stranger's report changes nothing. One that joined from it does:
+  // its accounts still crowd each other, and no block covers an address that may be DAEX Cloud's own.
+  const online = (id: string, ip: string, asn: number) => loadAccount(env, id, now).then((account) =>
+    noteFreeNetwork(env as GravityEnv, Object.defineProperty(from(ip), "cf", { value: { asn } }), account, now));
+  const computer = (id: string, column: "net_asn" | "join_asn", asn: number) => exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli,
+    status, status_changed_at, created_at, ${column}) values (?, ?, 'default', 1, 2, 8, 1000, 'running', ?, ?, ?)`, `i_${id}`, id, now, now, asn);
+  computer("stranger", "net_asn", 7922);
+  computer("neighbour", "join_asn", 24940);
+  const blockedNetwork = async (id: string) => {
+    await blockAccount(env, null, id, "test", now, undefined, { blockIp: true });
+    return rows("select ip_prefix_hash from cloud_blocks where user_id = ?", id)[0]!.ip_prefix_hash != null;
+  };
+  for (const [name, ip, asn, covered] of [["home", "203.0.113.60", 7922, true], ["vpn", "203.0.113.61", 24940, false]] as const) {
+    for (let index = 1; index <= 4; index += 1) await online(`${name}_${index}`, ip, asn);
+    expect([name, await tight(`${name}_1`), await blockedNetwork(`${name}_2`)]).toEqual([name, true, covered]);
+  }
+
+  // An account last seen before the upgrade keeps its network, unless it had a cloud computer by then: that address may be DAEX Cloud's own.
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0156"))());
+  for (const [id, at] of [["home", now], ["cloud", now - 60_000]] as const) {
+    older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", `net_${id}`, id, now);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: id, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "sleeping", status_changed_at: at, created_at: at });
+  }
+  const shared = ["old_1", "old_2", "old_3", "old_4"];
+  for (const id of shared) older.exec("insert into cloud_unverified_ip_accounts values (?, ?, ?)", (await clientPrefixHash(env, from("203.0.113.50")))!, id, now);
+  for (const file of files.filter((name) => basename(name) >= "0156")) older.native.exec(readFileSync(file, "utf8"));
+  const upgraded = { ...env, DB: older.DB };
+  for (const id of ["home", "cloud"]) await blockAccount(upgraded, null, id, "test", now, undefined, { blockIp: true });
+  // Those rows may be of requests that named no address, all under one hash: they crowd nobody until a device is seen there.
+  const held = async () => {
+    const limits = [];
+    for (const [index, id] of shared.entries()) {
+      const account = await loadAccount(upgraded, id, now);
+      older.exec("insert or ignore into cloud_free_github_claims values (?, ?, ?)", 950 + index, id, now);
+      limits.push((await freeAccountLimits(upgraded, id, now)).tight);
+      await noteFreeNetwork(upgraded as GravityEnv, from("203.0.113.50"), account, now);
+    }
+    return limits;
+  };
+  expect([await held(), await held()]).toEqual([[false, false, false, false], [true, true, true, true]]);
+  expect(older.rows("select user_id, ip_prefix_hash from cloud_blocks order by user_id")).toEqual([{ user_id: "cloud", ip_prefix_hash: null }, { user_id: "home", ip_prefix_hash: "net_home" }]);
+});
+
+it("deleting an account and making a new one never empties its network's week or a sign-up burst; what stays names no account and goes when its week ends", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, {
+    PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+    ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+  });
+  const now = Date.now();
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.50" } });
+  const use = async (id: string, at = now) => {
+    const account = await loadAccount(env, id, now);
+    await noteFreeNetwork(env as GravityEnv, request, account, at);
+    return unverifiedLimit(env, request, account, "free_model_turn", at);
+  };
+  const ids = Array.from({ length: 19 }, (_, index) => `user_made_${index}`);
+  const first = ids[0]!;
+  const alert = () => sendOwnerAlert(env, { key: `card_reused:${first}:c`, kind: "card_reused", userId: first, subject: "s", reason: "r" }, now);
+  await alert();
+  for (const id of ids) {
+    await recordSignupIp(env, id, "203.0.113.50", now);
+    expect((await use(id)).refusal).toBeNull();
+    expect(await eraseAccountData(env, id)).toBeNull();
+  }
+  // Once deleted, the account's own requests and a webhook sent again add no second row for it. A request already under
+  // way at the deletion can: the next run moves it to the same rows, at the later time.
+  const late = now + 2 * 3_600_000;
+  const deleted = await loadAccount(env, first, now);
+  const signupHash = (await recordSignupIp(env, first, "203.0.113.50", now))!;
+  await noteFreeNetwork(env as GravityEnv, request, deleted, late);
+  for (const table of ["cloud_free_ip_accounts", "cloud_signup_ips"]) expect(rows(`select * from ${table} where user_id not like 'deleted:%'`)).toEqual([]);
+  for (const at of [late, now]) {
+    await noteFreeNetwork(env as GravityEnv, request, { ...deleted, deleted_at: null }, at);
+    exec("insert into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", first, at);
+    // Its token can claim a second computer too: the first claim is the one that stays.
+    exec("insert into cloud_free_plan_claims (computer_hash, user_id, claimed_at) values (?, ?, ?)", `computer_${at}`, first, at);
+    expect(await eraseAccountData(env, first)).toBeNull();
+  }
+  expect(rows("select computer_hash, user_id from cloud_free_plan_claims")).toEqual([{ computer_hash: `computer_${late}`, user_id: await deletedAccountKey(first) }]);
+  // An event the owner was told of before the deletion isn't told again.
+  await alert();
+  expect(rows("select user_id from cloud_owner_alerts")).toEqual([{ user_id: await deletedAccountKey(first) }]);
+  const kept = (await Promise.all(ids.map(async (id) => ({ user_id: await deletedAccountKey(id), at: id === first ? late : now })))).sort((a, b) => a.user_id.localeCompare(b.user_id));
+  const network = (table: string, at: string) => rows(`select user_id, ${at} as at from ${table} order by user_id`);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual(kept);
+  expect(network("cloud_unverified_ip_accounts", "created_at")).toEqual(kept);
+  expect(network("cloud_signup_ips", "signed_up_at")).toEqual(kept.map((row) => ({ ...row, at: now })));
+
+  // The twentieth account on that network in a day meets the limit, and the small bar of a crowded one.
+  expect((await use("user_again")).refusal?.status).toBe(429);
+  exec("update cloud_unverified_ip_accounts set ip_prefix_hash = user_id");
+  expect((await freeAccountLimits(env, "user_again", now)).tight).toBe(true);
+  // The owner still hears of the burst, and the address in that alert's key goes with the sign-ups.
+  await alertSignupBurst(env, "user_again", signupHash, now);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toHaveLength(1);
+
+  await use("user_again", now + day);
+  await pruneUnverifiedSpend(env, now + 7 * day + 1);
+  expect(rows("select * from cloud_owner_alerts where instr(alert_key, ?)", signupHash)).toEqual([]);
+  expect(network("cloud_free_ip_accounts", "seen_at")).toEqual([{ user_id: await deletedAccountKey(first), at: late }, { user_id: "user_again", at: now + day }]);
+  expect(rows("select * from cloud_signup_ips")).toEqual([]);
+  await pruneUnverifiedSpend(env, now + 9 * day);
+  expect([...rows("select * from cloud_free_ip_accounts"), ...rows("select * from cloud_unverified_ip_accounts")]).toEqual([]);
+});
+
+/** What the deletion needs besides the database: the push relay it purges last. */
+const relay = {
+  PUSH_RELAY_URL: "https://relay.test", DIRECTORY_AUTH_SECRET: "test",
+  ACTIVITY_RELAY: { fetch: async () => new Response(null, { status: 204 }) },
+};
+
+it("a deleted account's sign-in that still works never writes its ID by a network, counts there once, and meets the same limits", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const now = Date.now();
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.70" } });
+  const use = async (id: string, kind: "cloud_create" | "hosted_create" | "free_model_turn" = "cloud_create") =>
+    unverifiedLimit(env, request, await loadAccount(env, id, now), kind, now);
+  // One the network counted before its deletion, one that had GitHub (its claim is under its hash by then), and one with no row until after it.
+  const ids = ["user_plain", "user_github", "user_new_after"];
+  exec("insert into cloud_free_github_claims values (77, 'user_github', ?)", now);
+  for (const id of ids.slice(0, 2)) await use(id);
+  for (const id of ids) {
+    await recordAccountErasure(env.DB, id, now);
+    // The app's own delete waits up to a minute for the tick that runs it: the row under its ID doesn't count beside the hash's.
+    expect([id, await use(id), rows("select * from cloud_unverified_ip_accounts where user_id = ?", id)]).toEqual([id, { refusal: null, soft: false }, []]);
+    expect(await eraseAccountData(env, id)).toBeNull();
+    for (const kind of ["cloud_create", "hosted_create", "free_model_turn"] as const) expect(await use(id, kind)).toEqual({ refusal: null, soft: false });
+  }
+  expect(rows("select user_id from cloud_unverified_ip_accounts order by user_id"))
+    .toEqual((await Promise.all(ids.map(deletedAccountKey))).sort().map((user_id) => ({ user_id })));
+  expect(rows("select user_id from cloud_free_ip_accounts where user_id not like 'deleted:%'")).toEqual([]);
+  // Deleting the account is no way around the tripped spending cap, a crowded network, then a full one.
+  exec("insert into cloud_settings (key, value, updated_at) values ('unverified_backstop_tripped_at', '1', ?)", now);
+  for (const id of ids) expect(await use(id)).toEqual({ refusal: null, soft: true });
+  exec("delete from cloud_settings");
+  const crowd = (count: number) => {
+    for (let index = 0; index < count; index += 1) exec("insert or ignore into cloud_unverified_ip_accounts select ip_prefix_hash, ?, ? from cloud_unverified_ip_accounts limit 1", `user_crowd_${index}`, now);
+  };
+  crowd(1);
+  expect(await use("user_plain")).toEqual({ refusal: null, soft: true });
+  // Its day on DAEX Free Models is held by that network too.
+  expect(await freeAccountLimits(env, "user_plain", now)).toEqual({ unverified: true, tight: true });
+  crowd(17);
+  expect((await use("user_plain")).refusal?.status).toBe(429);
+  // The deletion removed the launches the hourly limit counts, so it starts nothing at all: from the moment it is recorded, and after the list forgets it.
+  await loadAccount(env, "user_going", now);
+  await recordAccountErasure(env.DB, "user_going", now);
+  exec("delete from account_erasures where user_id = 'user_plain'");
+  for (const id of ["user_going", "user_plain"]) {
+    for (const what of ["create", "move", "copy", "launch"] as const) expect([id, what, (await newWorkRefusal(env, id, what, now))?.status]).toEqual([id, what, 404]);
+  }
+});
+
+it("a deleted account's sign-in opens no card page, and a card it has on file unlocks nothing", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const now = Date.now();
+  const account = "user_card_on_file";
+  const authorization = "Bearer " + await mintToken({ sub: account });
+  const savedCard = () => Response.json({ id: "x", url: "https://checkout.stripe.test/x", data: [{ id: "pm", card: { fingerprint: "fp_saved" } }] });
+  const stripe = vi.fn(async () => savedCard());
+  const network = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => String(input).includes("stripe") ? stripe() : network(input, init));
+  const ask = async (path: string) => {
+    const answer = await handleCloudRequest(new Request("https://directory.test/cloud/billing/" + path, {
+      method: "POST", headers: { authorization, "content-type": "application/json" }, body: "{}",
+    }), env);
+    return [answer.status, ((await answer.json()) as { error?: { code: string } }).error?.code];
+  };
+  await loadAccount(env, account, now);
+  exec("update cloud_accounts set stripe_customer_id = 'cus', free_github_hold = 'no_github', included_milli = 0");
+  const before = await loadAccount(env, account, now);
+  Object.assign(env, { STRIPE_SECRET_KEY: "sk_test", STRIPE_PLAN_PRICE_ID: "price_plus", STRIPE_EXTRA_HOURS_PRICE_ID: "price_extra" });
+  // Deleted while Stripe is asked for its card.
+  stripe.mockImplementationOnce(async () => {
+    await recordAccountErasure(env.DB, account, now);
+    return savedCard();
+  });
+  expect(await ask("free-unlock")).toEqual([404, "not_found"]);
+  stripe.mockClear();
+  // Recorded and not run yet, then run and forgotten by the list.
+  for (const run of [false, true]) {
+    if (run) {
+      await deleteCloudAccount(env, account);
+      exec("delete from account_erasures");
+    }
+    for (const path of ["free-unlock", "checkout", "portal"]) expect([run, path, await ask(path)]).toEqual([run, path, [404, "not_found"]]);
+    // A request that read the account before its deletion gets no further.
+    expect(await unlockFreePlanWithCard(env, { ...before }, "card_on_file", { now, waitUntil: () => undefined })).toBe(false);
+  }
+  expect(stripe).not.toHaveBeenCalled();
+  expect(rows("select free_card_unlocked_at, free_github_hold, included_milli from cloud_accounts")).toEqual([{ free_card_unlocked_at: null, free_github_hold: "no_github", included_milli: 0 }]);
+  expect(rows("select user_id from cloud_free_card_claims")).toEqual([{ user_id: await deletedAccountKey(account) }]);
+});
+
+/** Accounts with a computer awake for two hours and an iPhone, their deletion, and what the spending backstop counts of them. `broken`: the provider calls that fail. */
+async function deletionCosts() {
+  const { env, exec, rows } = await setup();
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  Object.assign(env, relay, { AGENT37_API_KEY: "test", NOMAC_API_KEY: "test", NOMAC_WEBHOOK_SECRET: "whsec_test", REVYL_PARTNER_API_KEY: "test", STRIPE_SECRET_KEY: "test" });
+  const providers: { broken: RegExp | null; buildSeconds: number } = { broken: null, buildSeconds: 100 };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (providers.broken?.test(`${init?.method} ${url}`)) return Response.json({}, { status: 500 });
+    // Seconds of iPhone builds a day, at $0.001.
+    return Response.json({ meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }], usage: [{ feature: "ios_build_seconds", seconds: providers.buildSeconds }] });
+  });
+  const start = now - 2 * 3_600_000;
+  const add = async (id: string, change = "plan = 'free'") => {
+    await loadAccount(env, id, now);
+    exec(`update cloud_accounts set ${change} where user_id = ?`, id);
+    exec(`insert into cloud_computers (instance_id, user_id, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at, awake_since)
+      values (?, ?, 'default', 2, 4, 4, 1000, 'running', ?, ?, ?)`, `inst_${id}`, id, start, start, start);
+    exec("insert into cloud_phones (phone_id, user_id, state, created_at, free, updated_at) values (?, ?, 'live', ?, 1, ?)", `ph_${id}`, id, start, start);
+  };
+  const erase = async (id: string) => {
+    await recordAccountErasure(env.DB, id, now);
+    return eraseAccountData(env, id);
+  };
+  /** NoMac's bill for the account's iPhone. */
+  const bill = async (id: string, micros: number) => {
+    const at = new Date(start).toISOString();
+    const raw = JSON.stringify({ id: `evt_${id}_${micros}`, type: "phone.ended", data: { session: {
+      id: `ph_${id}`, state: "ended", label: `ade:${id}`, device: "iphone", created_at: at, ready_at: at, cost: { billed_seconds: 60, accrued_microunits: String(micros) },
+    } } });
+    const t = Math.floor(now / 1000);
+    const signature = createHmac("sha256", "whsec_test").update(`${t}.${raw}`).digest("hex");
+    expect((await handleNomacWebhook(new Request("https://directory.test/cloud/nomac/webhook", { method: "POST", headers: { "nomac-signature": `t=${t},v1=${signature}` }, body: raw }), env, now)).status).toBe(200);
+  };
+  const counted = async () => (await unverifiedSummary(env, now)).breakdown;
+  return { env, exec, rows, now, start, providers, add, erase, bill, counted, compute: computeCostMicrosFor(now - start, { type: "default", cpu: 2, memoryGb: 4 }) };
+}
+
+it("deleting an account doesn't hide what it cost from the spending backstop, which counts it once and names nobody", async () => {
+  const { env, exec, rows, now, start, providers, add, erase, bill, counted, compute } = await deletionCosts();
+  // Deleted before any tick counted it: the whole stretch, and the phone's bill, which comes later.
+  await add("user_unticked");
+  expect(await erase("user_unticked")).toBeNull();
+  await bill("user_unticked", 70_000);
+  expect(await counted()).toMatchObject({ compute, nomac: 70_000 });
+  // Counted in part before: the rest of it. A bill is only what the last one left out.
+  await add("user_ticked");
+  await env.DB.batch(spendStatements(env, "user_ticked", "compute", compute - 1_000, now, `inst_user_ticked:${start}`));
+  await bill("user_ticked", 40_000);
+  expect(await erase("user_ticked")).toBeNull();
+  for (const micros of [70_000, 70_001]) await bill("user_ticked", micros);
+  expect(await counted()).toMatchObject({ compute: 2 * compute, nomac: 140_001 });
+
+  // Its iPhone builds are read once more before its workspace goes, again on each try while Revyl refuses. The daily job had read the days before.
+  await add("user_builder");
+  exec("insert into cloud_phone_revyl (user_id, external_id, created_at, updated_at) values ('user_builder', 'ade-user_builder', ?, ?)", now, now);
+  await recordRevylDayCosts(env, [3, 2].map((back) => new Date(now - back * day).toISOString().slice(0, 10)), now);
+  // A call on DAEX Free Models that stopped without its cost: the cron asks for that later.
+  exec("insert into cloud_free_model_holds (id, day, user_id, micros, created_at, alias, stopped_at) values ('hold', '2026-12-25', 'user_builder', 1, ?, 'model', ?)", now, now);
+  providers.broken = /DELETE .*revyl/;
+  for (const seconds of [100, 120]) {
+    providers.buildSeconds = seconds;
+    expect(await erase("user_builder")).toMatchObject({ error: "cloud_delete_failed" });
+  }
+  providers.broken = null;
+  expect(await erase("user_builder")).toBeNull();
+  await bill("user_builder", 9);
+  const [hold] = await takeParkedHolds(env as GravityEnv, now, 1);
+  await settleHold(env as GravityEnv, hold!, "model", 250_000, await readCloudSettings(env), now, () => undefined);
+  expect(await counted()).toMatchObject({ compute: 3 * compute, nomac: 140_010, revyl: 480_000, free_models: 250_000 });
+
+  // The deletion lands while a bill is being written.
+  await add("user_crossing");
+  const [prepare, batch] = [env.DB.prepare.bind(env.DB), env.DB.batch.bind(env.DB)];
+  let writing = false;
+  env.DB.prepare = (sql) => {
+    writing ||= sql.includes("insert into cloud_phones ");
+    return prepare(sql);
+  };
+  env.DB.batch = async (statements) => {
+    if (writing) {
+      Object.assign(env.DB, { prepare, batch });
+      expect(await erase("user_crossing")).toBeNull();
+    }
+    return batch(statements);
+  };
+  await bill("user_crossing", 5);
+  expect(await counted()).toMatchObject({ compute: 4 * compute, nomac: 140_015 });
+  expect(rows("select * from cloud_unverified_account_spend")).toEqual([]);
+  expect(rows("select * from cloud_unverified_meters where user_id not like 'deleted:%'")).toEqual([]);
+});
+
+it.each([
+  ["a paid plan", "plan = 'paid', stripe_status = 'active', stripe_subscription_id = 'sub'"],
+  ["a gifted plan", "comp_plan = 'pro'"],
+  ["GitHub", undefined],
+])("deleting an account with %s adds nothing to the spending backstop, also when its steps fail and run again", async (_name, change) => {
+  const { exec, providers, now, start, add, erase, bill, counted } = await deletionCosts();
+  const id = "user_not_counted";
+  await add(id, change);
+  if (!change) exec("insert into cloud_free_github_claims values (78, ?, ?)", id, now);
+  // What was counted while it had none of these.
+  exec("insert into cloud_unverified_meters values (?1, 'nomac', 'ph_' || ?1, 1, ?3), (?1, 'compute', 'inst_' || ?1 || ':' || ?2, 1, ?3)", id, start, now);
+  // What says that it isn't counted goes while its computer, then its phone, is still under its ID.
+  for (const [index, broken] of [/agent37/, /nomac/, null].entries()) {
+    providers.broken = broken;
+    expect(await erase(id)).toEqual(broken ? expect.objectContaining({ error: "cloud_delete_failed" }) : null);
+    await bill(id, 40_000 + index);
+  }
+  expect(Object.values(await counted()).filter(Boolean)).toEqual([]);
+});
+
+it("a blocked account that deletes itself stays blocked for the sign-in that still works, through the deletion's repeats and until the owner unblocks it", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const blocked = "user_blocked_then_gone";
+  const authorization = "Bearer " + await mintToken({ sub: blocked });
+  const launch = async () => {
+    const answer = await handleCloudRequest(new Request("https://directory.test/cloud/launches", {
+      method: "POST", headers: { authorization, "content-type": "application/json" }, body: "{}",
+    }), env);
+    return ((await answer.json()) as { error: { code: string } }).error.code;
+  };
+  await loadAccount(env, blocked, Date.now());
+  await blockAccount(env, null, blocked, "spam", Date.now());
+  expect(await launch()).toBe("account_blocked");
+  await recordAccountErasure(env.DB, blocked, Date.now());
+  expect(await eraseAccountData(env, blocked)).toBeNull();
+  expect(await launch()).toBe("account_blocked");
+  exec("update account_erasures set next_run_at = 1");
+  await runAccountErasureRepeats(env, Date.now());
+  expect([await launch(), rows("select user_id from cloud_blocks")]).toEqual(["account_blocked", [{ user_id: await deletedAccountKey(blocked) }]]);
+  // The minute tick finds it too, for a computer whose stop or delete failed.
+  expect(await blockedUsersAmong(env, [blocked, "user_other"])).toEqual(new Set([blocked]));
+  await unblockAccount(env, null, blocked, Date.now());
+  expect(await launch()).not.toBe("account_blocked");
+});
+
+it("Clerk's sign-up webhook sent again after the account's deletion raises the burst alarm under its hash: no alert, event or email has its ID", async () => {
+  const { env, exec, rows } = await setup();
+  const signingKey = Buffer.from("clerk-webhook-secret-for-this-test");
+  Object.assign(env, relay, { CLERK_WEBHOOK_SIGNING_SECRET: `whsec_${signingKey.toString("base64")}`, RESEND_API_KEY: "resend", CLOUD_ALERT_EMAIL: "owner@example.test" });
+  const emails: string[] = [];
+  vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    emails.push(String(init?.body));
+    return Response.json({ id: "email" });
+  });
+  const now = Date.now();
+  const signUp = async (id: string, createdAt = now) => {
+    const body = JSON.stringify({ type: "user.created", data: { id, created_at: createdAt }, event_attributes: { http_request: { client_ip: "203.0.113.71" } } });
+    const at = String(Math.floor(now / 1000));
+    const signature = createHmac("sha256", signingKey).update(`msg_${id}.${at}.${body}`).digest("base64");
+    await handleSignupAnalyticsRequest(new Request("https://directory.test/webhooks/clerk", {
+      method: "POST", headers: { "svix-id": `msg_${id}`, "svix-timestamp": at, "svix-signature": `v1,${signature}` }, body,
+    }), env as never);
+  };
+  const gone = "user_deleted_before_retry";
+  for (let index = 0; index < 4; index += 1) await signUp(`user_burst_${index}`);
+  await loadAccount(env, gone, now);
+  // Past the day the deletion repeats: nothing cleans what is written from here on.
+  expect(await eraseAccountData(env, gone)).toBeNull();
+  expect(rows("select * from account_erasures")).toEqual([]);
+  await signUp(gone);
+  const key = await deletedAccountKey(gone);
+  expect(rows("select user_id from cloud_owner_alerts where kind = 'signup_burst'")).toEqual([{ user_id: key }]);
+  expect(rows("select user_id from cloud_abuse_events")).toEqual([{ user_id: key }]);
+  expect(emails).toHaveLength(1);
+  expect(emails[0]).toContain(key);
+  expect(JSON.stringify([emails, rows("select * from cloud_owner_alerts"), rows("select * from cloud_abuse_events")])).not.toContain(gone);
+
+  // The command in that email blocks the account it names, under the same key, though it never had a DAEX Cloud row.
+  exec("delete from cloud_accounts where user_id = ?", gone);
+  for (const named of [gone, key]) await blockAccount(env, null, named, "signup_burst", now);
+  expect(rows("select user_id from cloud_blocks")).toEqual([{ user_id: key }]);
+  // A row made for it now is a deleted account's from the start, by the sign-up kept under its hash.
+  expect((await loadAccount(env, gone, now)).deleted_at).toBe(now);
+
+  // More than a day late, nothing may know any more that the account is deleted: the address isn't stored.
+  await signUp("user_day_late", now - day - 60_000);
+  expect(rows("select * from cloud_signup_ips where user_id = 'user_day_late'")).toEqual([]);
+});
+
+it("an alert the account's deletion overlaps goes out once and is kept once, under the hash", async () => {
+  const { env, rows } = await setup();
+  Object.assign(env, relay, { RESEND_API_KEY: "resend", CLOUD_ALERT_EMAIL: "owner@example.test" });
+  const now = Date.now();
+  const emails: string[] = [];
+  let answer = async () => Response.json({ id: "email" });
+  vi.stubGlobal("fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
+    emails.push(String(init?.body));
+    return answer();
+  });
+  const alert = (id: string, at = now) => sendOwnerAlert(env, {
+    key: `card_reused:${id}:c`, kind: "card_reused", userId: id, subject: "s", reason: `Tried again for account ${id}.`, counts: { Holder: id }, abuse: true,
+  }, at);
+  const keptOnce = async (id: string) => {
+    const key = await deletedAccountKey(id);
+    expect(rows("select alert_key, user_id, sent_at is not null as sent from cloud_owner_alerts where user_id in (?, ?)", id, key)).toEqual([{ alert_key: `card_reused:${key}:c`, user_id: key, sent: 1 }]);
+    expect(rows("select user_id from cloud_abuse_events where user_id in (?, ?)", id, key)).toEqual([{ user_id: key }]);
+    expect(JSON.stringify(rows("select * from cloud_abuse_events"))).not.toContain(id);
+  };
+
+  // Sent, and seen again once the deletion is recorded but hasn't run.
+  await alert("user_sent");
+  await recordAccountErasure(env.DB, "user_sent", now);
+  await alert("user_sent");
+  expect(emails).toHaveLength(1);
+  expect(await eraseAccountData(env, "user_sent")).toBeNull();
+  await keptOnce("user_sent");
+
+  // Its email fails, before the deletion and while it waits to run; the try after it is the one that lands, and it names no ID.
+  answer = async () => new Response("{}", { status: 500 });
+  await alert("user_failed");
+  await recordAccountErasure(env.DB, "user_failed", now);
+  await alert("user_failed");
+  answer = async () => Response.json({ id: "email" });
+  expect(await eraseAccountData(env, "user_failed")).toBeNull();
+  emails.length = 0;
+  await alert("user_failed");
+  expect(emails).toHaveLength(1);
+  expect(emails[0]).not.toContain("user_failed");
+  await keptOnce("user_failed");
+
+  // The deletion runs while the email is on its way. One that landed: a later look, past the time an unsent try is given
+  // up, sends no second. One that failed: the next look sends it at once.
+  for (const [id, status, sends] of [["user_during", 200, 1], ["user_during_failed", 500, 2]] as const) {
+    answer = async () => {
+      answer = async () => Response.json({ id: "email" });
+      await recordAccountErasure(env.DB, id, now);
+      expect(await eraseAccountData(env, id)).toBeNull();
+      return Response.json({ id: "email" }, { status });
+    };
+    emails.length = 0;
+    await alert(id);
+    await alert(id, status === 200 ? now + 3_600_000 : now);
+    expect(emails).toHaveLength(sends);
+    await keptOnce(id);
+  }
+});
+
+it("a card page Stripe reports after the account's deletion claims no card and alarms nobody, its own earlier claim included", async () => {
+  const { env, exec, rows } = await setup();
+  const stripe = vi.fn(async () => Response.json({ id: "seti", status: "succeeded", payment_method: { id: "pm", card: { fingerprint: "fp_new" } } }));
+  vi.stubGlobal("fetch", stripe);
+  Object.assign(env, { STRIPE_SECRET_KEY: "sk_test" });
+  const now = Date.now();
+  const finish = (id: string) => onFreeUnlockCompleted(env, {
+    id: `cs_${id}`, status: "complete", setup_intent: "seti", client_reference_id: id, metadata: { ade_user_id: id, ade_purpose: "free_unlock" },
+  }, now, undefined);
+  const written = () => [rows("select card_fingerprint, user_id from cloud_free_card_claims"), rows("select * from cloud_owner_alerts"), rows("select * from cloud_abuse_events")];
+  // Deleted for good, deleted a moment ago (its row not marked yet), and one with no row left.
+  for (const id of ["user_long_gone", "user_just_gone"]) await loadAccount(env, id, now);
+  exec("update cloud_accounts set deleted_at = 1 where user_id = 'user_long_gone'");
+  exec("insert into account_erasures (user_id, deleted_at) values ('user_just_gone', ?)", now);
+  for (const id of ["user_long_gone", "user_just_gone", "user_no_row"]) expect([id, await finish(id), written()]).toEqual([id, false, [[], [], []]]);
+  const own = { card_fingerprint: "fp_new", user_id: await deletedAccountKey("user_long_gone") };
+  exec("insert into cloud_free_card_claims (card_fingerprint, user_id, claimed_at) values (?, ?, 1)", own.card_fingerprint, own.user_id);
+  expect([await finish("user_long_gone"), written()]).toEqual([false, [[own], [], []]]);
+  expect(stripe).not.toHaveBeenCalled();
+  expect(rows("select user_id from cloud_accounts order by user_id")).toEqual([{ user_id: "user_just_gone" }, { user_id: "user_long_gone" }]);
+});
+
+it("an owner's block of a deleted account finds the block it has, adds the network to it, and never leaves the ID", async () => {
+  const { env, exec, rows } = await setup();
+  Object.assign(env, relay);
+  const now = Date.now();
+  const id = "user_blocked_twice";
+  const key = await deletedAccountKey(id);
+  const request = new Request(site, { headers: { "cf-connecting-ip": "203.0.113.72" } });
+  const block = (userId = id) => blockAccount(env, null, userId, "spam", now, undefined, { blockIp: true });
+  const listed = () => rows("select user_id, ip_prefix_hash is not null as network from cloud_blocks");
+  const events = () => rows("select user_id from cloud_abuse_events where kind = 'account_blocked'");
+  await blockAccount(env, null, id, "spam", now);
+  await noteFreeNetwork(env as GravityEnv, request, await loadAccount(env, id, now), now);
+  await recordAccountErasure(env.DB, id, now);
+  expect(await eraseAccountData(env, id)).toBeNull();
+  // The deletion still repeats: the same block, now with its network, and no second event.
+  expect(await block()).toMatchObject({ alreadyBlocked: true, networkBlocked: true });
+  expect([listed(), events()]).toEqual([[{ user_id: key, network: 1 }], [{ user_id: key }]]);
+  // First blocked while it repeats: under the hash at once. A row an earlier version left under the ID moves there.
+  exec("delete from cloud_blocks");
+  expect(await block()).toMatchObject({ alreadyBlocked: false });
+  expect(listed()).toEqual([{ user_id: key, network: 1 }]);
+  exec("update cloud_blocks set user_id = ?", id);
+  expect(await block()).toMatchObject({ alreadyBlocked: true });
+  expect(listed()).toEqual([{ user_id: key, network: 1 }]);
+
+  // Clerk no longer has it and DAEX Cloud never had a row for it: under the hash. One with a row is read by its ID until its deletion comes.
+  exec("delete from cloud_blocks");
+  exec("delete from cloud_abuse_events");
+  Object.assign(env, { CLERK_SECRET_KEY: "sk_test_clerk" });
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 404 }));
+  await loadAccount(env, "user_has_row", now);
+  for (const missing of ["user_never_had_row", "user_has_row"]) await blockAccount(env, null, missing, "spam", now);
+  // Clerk can't say: one with no row is listed as if it were gone, and is refused all the same.
+  vi.stubGlobal("fetch", async () => new Response("{}", { status: 503 }));
+  await blockAccount(env, null, "user_clerk_down", "spam", now);
+  expect(await isCloudBlocked(env, "user_clerk_down")).toBe(true);
+  // Alive after all: its late sign-up and its row are its own, and with a row a block goes by its ID again, whatever is still kept under its hash.
+  await recordSignupIp(env, "user_clerk_down", "203.0.113.73", now);
+  expect((await loadAccount(env, "user_clerk_down", now)).deleted_at).toBeNull();
+  await blockAccount(env, null, "user_clerk_down", "spam", now);
+  const expected = [{ user_id: await deletedAccountKey("user_never_had_row") }, { user_id: "user_has_row" }];
+  expect(rows("select user_id from cloud_blocks order by id")).toEqual([...expected, { user_id: "user_clerk_down" }]);
+  expect(events()).toEqual([...expected, { user_id: await deletedAccountKey("user_clerk_down") }]);
+});
+
+it("migration 0160 takes the ID of an account deleted before it out of what its deletion kept", async () => {
+  const files = migrationFiles(join(__dirname, "../migrations"));
+  const older = d1Over(migratedDb(files.filter((file) => basename(file) < "0160"))());
+  const [first, second, live] = ["user_first", "user_second", "user_live"];
+  const [firstGone, secondGone] = [await deletedAccountKey(first), await deletedAccountKey(second)];
+  for (const id of [first, second, live]) {
+    await loadAccount({ DB: older.DB } as CloudEnv, id, 1);
+    if (id !== live) older.exec("update cloud_accounts set deleted_at = 1 where user_id = ?", id);
+  }
+  const alert = (key: string, user: string | null) => older.insert("cloud_owner_alerts", { alert_key: key, kind: "card_reused", user_id: user, created_at: 1 });
+  const event = (user: string, holder: string, name: string) => older.insert("cloud_abuse_events", { user_id: user, kind: "card_reused", created_at: 1,
+    detail_json: JSON.stringify({ reason: `held by ${holder}, tried by ${name}`, "Account that holds the card": holder }) });
+  alert(`card_reused:${first}:c`, firstGone);
+  alert(`card_reused:${live}:c`, live);
+  alert("free_cap:2026-12:5:50", null);
+  event(secondGone, first, second);
+  event(live, first, live);
+  event(firstGone, live, first);
+  event(live, live, live);
+  for (const [id, listed] of [[first, firstGone], [second, second], [live, live]] as const) {
+    older.exec("insert into cloud_mac_testers values (?, 'person@example.com', 1)", id);
+    older.exec("insert into cloud_mac_sessions (session_id, instance_id, user_id, created_at, cost_micros) values (?, ?, ?, 1, 7)", `s_${id}`, `i_${id}`, id);
+    older.insert("cloud_computers", { instance_id: `i_${id}`, user_id: listed, type: "default", cpu: 1, memory_gb: 2, disk_gb: 8, multiplier_milli: 1000, status: "stopped", status_changed_at: 1, created_at: 1 });
+  }
+  for (let run = 0; run < 2; run += 1) older.native.exec(readFileSync(files.find((file) => basename(file).startsWith("0160"))!, "utf8"));
+  expect(older.rows("select alert_key as key from cloud_owner_alerts order by key")).toEqual(
+    [`card_reused:${firstGone}:c`, `card_reused:${live}:c`, "free_cap:2026-12:5:50"].map((key) => ({ key })));
+  expect(older.rows("select json_extract(detail_json, '$.reason') as reason from cloud_abuse_events order by id")).toEqual(
+    [["(deleted)", secondGone], ["(deleted)", live], [live, firstGone], [live, live]].map(([holder, name]) => ({ reason: `held by ${holder}, tried by ${name}` })));
+  // A Mac whose computer still has the account's ID is left to the deletion that is still running.
+  expect(older.rows("select user_id, cost_micros from cloud_mac_sessions order by session_id")).toEqual([firstGone, live, second].map((user_id) => ({ user_id, cost_micros: 7 })));
+  expect(older.rows("select user_id from cloud_mac_testers")).toEqual([{ user_id: live }]);
 });
 
 it("serializes competing survey surfaces, redelivers one receipt and never stores the submitted text", async () => {

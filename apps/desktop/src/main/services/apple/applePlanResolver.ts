@@ -45,7 +45,7 @@ import {
 } from "../../../shared/applePlan";
 import { isPlaceholderBundleId, type AscAppRecordLookup, type AscSigningQuestion } from "../appStoreConnect/ascAppRecordLookup";
 import { BRAND } from "../../../shared/brand";
-import { quoteShellArg } from "../../../shared/shell";
+import { quotePrintedWord } from "../../../shared/shell";
 import { AdeExpectedError } from "../../../shared/expectedError";
 import { isPathInside } from "../shared/pathCompare";
 import { isForeignUncPath } from "../shared/utils";
@@ -59,7 +59,8 @@ import {
   type DevicePickScope,
 } from "../../../shared/devicePicks";
 import type { DevicePickService, WherePlace } from "../devicePicks/devicePickService";
-import { borrowedCloudOff } from "../devicePicks/devicePlaces";
+import { borrowedCloudNeeds, borrowedCloudOff } from "../devicePicks/devicePlaces";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import {
   cardTimeoutMs,
   cardWasDeclined,
@@ -417,7 +418,7 @@ export async function defaultProbeHost(input: {
       : process.platform === "linux"
         ? "linux"
         : "unknown";
-  const isCloudHost = Boolean(process.env.ADE_CLOUD_INSTANCE_ID?.trim() || process.env.DAEX_CLOUD_INSTANCE_ID?.trim());
+  const isCloudHost = adeCloudComputerOs() !== null;
   const machineName = tidyHostName(os.hostname()) || null;
 
   if (platform === "win32") {
@@ -690,9 +691,10 @@ function cloudIphoneNeeds(cloud: MobilePlanFacts["cloudIphone"], eligibility?: C
   // A running phone reports its own idle time; the next one's depends on where it starts.
   const idleMinutes = eligibility?.activeSession ? Math.max(1, Math.round(eligibility.activeSession.idleSeconds / 60)) : null;
   const perMin = cloudRate(cloud);
+  const tenMinMax = perMin != null ? Math.ceil(Number((perMin * 10).toFixed(6))) : null;
   return [
-    ...(perMin != null
-      ? [`${perMin} credits a minute, only while it runs.`, `10 minutes is about ${Math.round(perMin * 10)} credits.`]
+    ...(perMin != null && tenMinMax != null
+      ? [`Up to ${perMin} credits a minute, only while it runs.`, `10 minutes is at most ${tenMinMax} credits.`]
       : ["Charged by the minute, only while it runs."]),
     idleMinutes ? `Stops after ${idleMinutes} idle minutes.` : "Stops by itself when idle.",
     "Your agent stops it when it’s done.",
@@ -1428,15 +1430,21 @@ export function resolveMobilePlan(input: {
     // A Mac of this chat's own, made for it when picked. Another lane's cloud
     // Mac is that lane's: its files and its bill are not this chat's to use.
     const cloudMac = facts.cloudMac;
-    if (cloudMac && !facts.host.isCloudHost) {
+    if (cloudMac) {
       const name = `${BRAND.CLOUD_NAME} Mac`;
       const off = borrowedCloudOff(cloudMac);
+      const preferCloudPhone = !cloudMac.ownRunning && options.some((option) => option.id === "cloud-iphone" && !option.unavailable);
       options.push({
         id: DEVICE_PLACE_CLOUD_MAC,
         label: name,
-        subtitle: intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
+        subtitle: preferCloudPhone
+          ? "Only if you can’t use Cloud iPhone."
+          : intent === "test" ? "Tests on a Mac in the cloud." : "Simulator on a cloud Mac.",
         eta: cloudMac.ownRunning ? "About 1 min" : "5–10 min",
-        needs: [`${BRAND.NAME} starts one just for this chat.`, "It uses credits while it runs.", "It stops by itself when it’s idle."],
+        needs: [
+          ...(preferCloudPhone ? ["Cloud iPhone starts faster and uses fewer credits."] : []),
+          ...borrowedCloudNeeds(facts.host.isCloudHost),
+        ],
         recommended: !off && lead(),
         cost: {
           kind: "credits",
@@ -3432,7 +3440,7 @@ export function createApplePlanResolver(deps: ApplePlanResolverDeps) {
       ...(replayPath ? ["--path", replayPath] : []),
       ...(where ? [] : targetFlags(rawArgs.targetPreference)),
       ...buildFlags(rawArgs.build),
-      "--ask"].map((word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : quoteShellArg(word, { platform: process.platform }))).join(" ");
+      "--ask"].map((word) => quotePrintedWord(word)).join(" ");
 
     // A preview or a test asks through the one "Where should iPhone work run?" card.
     if (rawArgs.intent === "preview" || rawArgs.intent === "test") {

@@ -3,6 +3,7 @@ import {
   PendingInputRequest,
   createAgentChatService,
   createService,
+  mapPermissionToCodex,
   mockState,
   readPersistedChatState,
   waitFor,
@@ -1130,6 +1131,182 @@ describe("createAgentChatService", () => {
         objective: "Updated from UI",
       });
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/steer")).toBe(false);
+    });
+
+    // Codex 0.180 makes its AI reviewer the default, and a `/goal` can run
+    // before a turn names anyone else.
+    it.each([
+      ["names the person", "default", {}, "user"],
+      ["keeps the reviewer the person's own Codex config names", "default", { approvals_reviewer: "auto_review" }, undefined],
+      ["names the person in Config mode", "config-toml", {}, "user"],
+    ] as const)("a new thread on Codex 0.180 %s", async (_label, permissionMode, config, expectedReviewer) => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => (
+        mode === "config-toml" ? null : { approvalPolicy: "on-request", sandbox: "workspace-write" }
+      ));
+      mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
+      mockState.codexResponseOverrides.set("config/read", () => ({ config }));
+      const { service } = createService();
+      const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode });
+
+      await service.sendMessage({ sessionId: session.id, text: "Start." });
+
+      await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true));
+      const start = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
+      expect((start?.params as { approvalsReviewer?: unknown }).approvalsReviewer).toBe(expectedReviewer);
+    });
+
+    // Codex runs a goal's turns itself, on the thread's own settings.
+    const openAutoChatWithGoal = async (overrides: Parameters<typeof createService>[0] = {}) => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => ({
+        approvalPolicy: mode === "auto" ? "auto-review" : "on-request",
+        sandbox: mode === "plan" ? "read-only" : "workspace-write",
+      }));
+      mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
+      mockState.codexResponseOverrides.set("config/read", () => ({ config: {} }));
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "thread-1" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" }));
+      const { service } = createService(overrides);
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "auto" });
+      await service.setCodexGoal({ sessionId, objective: "Ship it" });
+      mockState.codexRequestPayloads = [];
+      return { service, sessionId };
+    };
+
+    it.each([
+      ["/goal resume", (service, sessionId) => service.sendMessage({ sessionId, text: "/goal resume" }, { awaitDispatch: true })],
+      ["the goal control", (service, sessionId) => service.setCodexGoal({ sessionId, objective: "Ship it" })],
+      ["a goal that keeps running", async () => undefined],
+    ] as Array<[string, (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>]>)("a chat that leaves Auto takes its goal along: %s", async (_label, act) => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+
+      await service.updateSession({ sessionId, permissionMode: "default" });
+      await act(service, sessionId);
+
+      const sent = mockState.codexRequestPayloads.filter((payload) => /^thread\/(settings\/update|goal\/set)$/.test(String(payload.method)));
+      expect(sent[0]).toMatchObject({
+        method: "thread/settings/update",
+        params: { threadId: "thread-1", approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" }, approvalsReviewer: "user" },
+      });
+    });
+
+    it("puts the chat's mode on the thread at a cold resume, and at a change with no goal", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      await service.updateSession({ sessionId, permissionMode: "default" });
+      mockState.codexRequestPayloads = [];
+      const { service: reopened } = createService();
+
+      await reopened.clearCodexGoal({ sessionId });
+      // Codex runs a message in its own queue without a `turn/start` from DAEX.
+      await reopened.updateSession({ sessionId, permissionMode: "auto" });
+
+      expect(mockState.codexRequestPayloads.filter(({ method }) => method === "thread/resume" || method === "thread/settings/update"))
+        .toMatchObject([
+          { method: "thread/resume", params: { approvalPolicy: "on-request", approvalsReviewer: "user" } },
+          { method: "thread/settings/update", params: { approvalPolicy: "on-request", approvalsReviewer: "user" } },
+          { method: "thread/settings/update", params: { approvalPolicy: "on-request", approvalsReviewer: "auto_review" } },
+        ]);
+    });
+
+    // Codex answers null for a key the config does not set, so a throwaway thread says what Config means here.
+    it.each(["full-auto", "plan"] as const)("a chat that goes from %s to Config gets the mode of the person's own config", async (from) => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      const configSandbox = { type: "workspaceWrite", writableRoots: ["/extra"], networkAccess: false };
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "throwaway" }, approvalPolicy: "on-request", sandbox: configSandbox }));
+
+      await service.updateSession({ sessionId, permissionMode: from });
+      await service.updateSession({ sessionId, permissionMode: "config-toml" });
+
+      expect(mockState.codexRequestPayloads.filter(({ method }) => method === "thread/settings/update").at(-1)).toMatchObject({
+        params: {
+          threadId: "thread-1", approvalPolicy: "on-request", sandboxPolicy: configSandbox, approvalsReviewer: "user",
+          ...(from === "plan" ? { collaborationMode: { mode: "default" } } : {}),
+        },
+      });
+      expect(mockState.codexRequestPayloads.find(({ method }) => method === "thread/unsubscribe")).toMatchObject({ params: { threadId: "throwaway" } });
+    });
+
+    // The `sandbox` of a permissions profile is a wider copy: it drops denied paths.
+    it("names the config's permissions profile, and starts no MCP server to read it", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal({ resolveCodexConfiguredMcpServerNames: () => ["slow"] });
+      mockState.codexResponseOverrides.set("thread/start", () => ({
+        thread: { id: "throwaway" }, approvalPolicy: "on-request", sandbox: { type: "workspaceWrite" }, activePermissionProfile: { id: "dev" },
+      }));
+
+      await service.updateSession({ sessionId, permissionMode: "config-toml" });
+
+      const params = (method: string) => mockState.codexRequestPayloads.filter((payload) => payload.method === method).at(-1)?.params;
+      expect(params("thread/start")).toMatchObject({ ephemeral: true });
+      expect((params("thread/start") as { config: { mcp_servers: unknown } }).config.mcp_servers).toEqual({ slow: { enabled: false } });
+      expect(params("thread/settings/update")).toMatchObject({ approvalPolicy: "on-request", permissions: "dev" });
+      expect(params("thread/settings/update")).not.toHaveProperty("sandboxPolicy");
+    });
+
+    it.each(["plan", "config-toml"] as const)("keeps a mode picked while the first thread is still starting: %s", async (picked) => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => (mode === "config-toml" ? null : {
+        approvalPolicy: mode === "plan" ? "on-request" : "never", sandbox: mode === "plan" ? "read-only" : "danger-full-access",
+      }));
+      mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
+      mockState.codexResponseOverrides.set("config/read", () => ({ config: {} }));
+      mockState.delayedCodexMethods.add("thread/start");
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "full-auto" });
+      const sent = (method: string) => mockState.codexRequestPayloads.filter((payload) => payload.method === method);
+
+      await service.sendMessage({ sessionId, text: "Start." });
+      await vi.waitFor(() => expect(sent("thread/start")).toHaveLength(1));
+      await service.updateSession({ sessionId, permissionMode: picked });
+      mockState.delayedCodexMethods.delete("thread/start");
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "throwaway" }, approvalPolicy: "on-request", sandbox: { type: "readOnly" } }));
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0", id: sent("thread/start")[0]!.id,
+        result: { thread: { id: "thread-1" }, approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } },
+      });
+      await vi.waitFor(() => expect(sent("turn/start")).toHaveLength(1));
+
+      expect((await service.getSessionSummary(sessionId))?.permissionMode).toBe(picked);
+      expect(sent("thread/settings/update").at(-1)).toMatchObject({
+        params: { threadId: "thread-1", approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly" } },
+      });
+      expect((sent("turn/start")[0]!.params as { approvalPolicy?: string }).approvalPolicy).not.toBe("never");
+    });
+
+    it.each([
+      ["clearCodexGoal", "auto", "default"],
+      ["resumeSession", "config-toml", "plan"],
+    ] as const)("keeps a mode picked while the thread is still resuming: %s, from %s to %s", async (resumeWith, saved, picked) => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "throwaway" }, approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } }));
+      await service.updateSession({ sessionId, permissionMode: saved });
+      mockState.codexRequestPayloads = [];
+      const { service: reopened } = createService();
+      mockState.delayedCodexMethods.add("thread/resume");
+
+      const resuming = reopened[resumeWith]({ sessionId });
+      const resume = () => mockState.codexRequestPayloads.find(({ method }) => method === "thread/resume");
+      await vi.waitFor(() => expect(resume()).toBeDefined());
+      await reopened.updateSession({ sessionId, permissionMode: picked });
+      mockState.emitCodexPayload({
+        jsonrpc: "2.0", id: resume()!.id,
+        result: { thread: { id: "thread-1" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review", sandbox: { type: "workspaceWrite" } },
+      });
+      await resuming;
+
+      expect((await reopened.getSessionSummary(sessionId))?.permissionMode).toBe(picked);
+      expect(mockState.codexRequestPayloads.filter(({ method }) => method === "thread/settings/update").at(-1))
+        .toMatchObject({ params: { approvalPolicy: "on-request", approvalsReviewer: "user" } });
+    });
+
+    it("pauses a running goal when Codex refuses the chat's new mode", async () => {
+      const { service, sessionId } = await openAutoChatWithGoal();
+      mockState.delayedCodexMethods.add("thread/settings/update");
+
+      const update = service.updateSession({ sessionId, permissionMode: "default" });
+      const settings = () => mockState.codexRequestPayloads.find((payload) => payload.method === "thread/settings/update");
+      await vi.waitFor(() => expect(settings()).toBeDefined());
+      mockState.emitCodexPayload({ jsonrpc: "2.0", id: settings()!.id, error: { code: -32600, message: "refused" } });
+      await update;
+
+      expect(mockState.codexRequestPayloads.filter((payload) => payload.method === "thread/goal/set"))
+        .toMatchObject([{ params: { status: "paused" } }]);
     });
   });
 });

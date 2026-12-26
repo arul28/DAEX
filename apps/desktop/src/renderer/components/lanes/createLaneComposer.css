@@ -566,6 +566,8 @@ button.cl-var:focus-visible { outline: 1px solid var(--bv); outline-offset: 1px;
   font-variant-numeric: tabular-nums;
 }
 .cl-pop-empty { padding: 10px 8px; font-size: 12px; color: var(--kit-text-3); }
+/* The size picker needs room for its kinds side by side. */
+.cl-pop:has(.cl-pop-size) { min-width: min(380px, calc(100vw - 24px)); }
 .cl-pop-rule { height: 1px; margin: 6px 2px; background: var(--kit-rule); }
 
 .cl-item {

@@ -642,14 +642,17 @@ export function discardFailedThreadComment(sessionId: string, commentId: string,
 
 // ── Reading the host's list ──
 
-/** A send can take comments, and a cancel can bring them back, while the live feed is not connected. */
-export async function reconcileThreadComments(sessionId: string, pin: OpenProjectBinding, api: ThreadCommentsApi): Promise<void> {
+/**
+ * A send can take comments, and a cancel can bring them back, while the live
+ * feed is not connected. False when the host's list could not be shown.
+ */
+export async function reconcileThreadComments(sessionId: string, pin: OpenProjectBinding, api: ThreadCommentsApi): Promise<boolean> {
   const read = async () => {
     const list = await api.list({ sessionId }, pin);
     return Array.isArray(list) ? list : null;
   };
   // A save can overtake the read. Ask once more instead of losing that save.
-  if (!await readHostThreadComments(sessionId, read)) await readHostThreadComments(sessionId, read);
+  return await readHostThreadComments(sessionId, read) || await readHostThreadComments(sessionId, read);
 }
 
 export async function refreshThreadComments(

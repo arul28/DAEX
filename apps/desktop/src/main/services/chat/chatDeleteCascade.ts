@@ -27,6 +27,18 @@ export type ChatDeleteCascadeDeps = {
   lineageOf(sessionId: string): SpawnLineage | null;
   /** The CTO's or a scout's chat, or one that continues on another machine. */
   isWorkOfItsOwn(sessionId: string): boolean;
+  /**
+   * True for a CTO/scout chat whose own deletion should cancel provisioning Cloud
+   * launches and prune mirrored cards without cascading into project subagents.
+   * False for moved-away cross-machine copies whose work continues elsewhere.
+   */
+  shouldCancelProvisioningOnOwnDelete?(sessionId: string): boolean;
+  /**
+   * True when this row is a moved-away local copy of a chat continuing on
+   * another machine. Moved copies skip host mirrored-card pruning on delete so
+   * `keepForwardingForDeletedMovedCopy` can still route answers to the live chat.
+   */
+  isCrossMachineMovedCopy?(sessionId: string): boolean;
   exists(sessionId: string): boolean;
   /** Names the parents of chats older than the lineage index. */
   indexLineage(): void;
@@ -40,6 +52,10 @@ export type ChatDeleteCascadeDeps = {
   awaitStep(sessionId: string, step: string, work: Promise<unknown>, timeoutMs?: number): Promise<unknown>;
   /** Best effort, in the background: subagents of these deleted chats in other projects and on other machines. */
   deleteSubagentsElsewhere(parentSessionIds: string[]): void;
+  /** Best effort: cancel still-provisioning Cloud launches and prune mirrored cards for deleted CTO/scout chats. */
+  cancelProvisioningForDeletedParents?(parentSessionIds: string[]): void;
+  /** Best effort: prune host-level mirrored cards when a parent is deleted with `keepSubagents: true`. */
+  pruneMirroredCardsForDeletedParents?(parentSessionIds: string[]): void;
   logger: { warn(event: string, meta?: Record<string, unknown>): void };
 };
 
@@ -128,7 +144,38 @@ export function createChatDeleteCascade(deps: ChatDeleteCascadeDeps) {
       const expectedParent = args?.onlyIfSubagentOf?.trim();
       const released = (): boolean => Boolean(expectedParent) && !isSubagentOf(id, expectedParent!);
       if (released()) return { recoverable: false };
-      if (!id || args.keepSubagents || !deps.exists(id) || deps.isWorkOfItsOwn(id)) return await deleteOnce(args);
+      const exists = Boolean(id) && deps.exists(id);
+      const ownWork = exists && !args.keepSubagents && deps.isWorkOfItsOwn(id);
+      if (!exists || args.keepSubagents || ownWork) {
+        // Must be read before `deleteOnce` removes the session row / persisted state.
+        // Cancelling is destructive (opt-in `=== true`); pruning is harmless cleanup
+        // for non-cascade deletes, so a missing `isCrossMachineMovedCopy` dep prunes by default.
+        const cancelProvisioning = ownWork && deps.shouldCancelProvisioningOnOwnDelete?.(id) === true;
+        const pruneMirroredCards = exists
+          && Boolean(args.keepSubagents)
+          && deps.isCrossMachineMovedCopy?.(id) !== true;
+        const result = await deleteOnce(args);
+        if (cancelProvisioning) {
+          try {
+            deps.cancelProvisioningForDeletedParents?.([id]);
+          } catch (error) {
+            deps.logger.warn("agent_chat.cancel_provisioning_for_deleted_parents_failed", {
+              sessionId: id,
+              error: getErrorMessage(error),
+            });
+          }
+        } else if (pruneMirroredCards) {
+          try {
+            deps.pruneMirroredCardsForDeletedParents?.([id]);
+          } catch (error) {
+            deps.logger.warn("agent_chat.prune_mirrored_cards_for_deleted_parents_failed", {
+              sessionId: id,
+              error: getErrorMessage(error),
+            });
+          }
+        }
+        return result;
+      }
       deps.indexLineage();
       if (subagentIdsOf(id).length > 0) await stopFirst(id);
       try {

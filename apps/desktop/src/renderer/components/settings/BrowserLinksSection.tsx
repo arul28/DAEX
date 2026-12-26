@@ -6,7 +6,7 @@ import { refreshLinkOpenMode, setLinkOpenMode } from "../../lib/openExternal";
 import { BrowserArt } from "./art/BrowserArt";
 import { SavedFlash, SettingsLead, SettingsSegmented, useSavedFlash } from "./primitives";
 import { saveProjectLocalConfig } from "../../lib/projectLocalConfig";
-import { useThisComputerCopyPin } from "./ProjectCopyScope";
+import { useThisComputerCopyPin } from "../../state/repositoryScope";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
 

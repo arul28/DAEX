@@ -28,6 +28,7 @@ extension WorkChatStartRequest {
     rawText: String,
     opener: String,
     cli: Bool,
+    lead: Bool,
     namingSurface: WorkAutoLaneNamingSurface
   ) throws -> WorkChatStartRequest {
     let cliProvider: String? = try cli ? workCliProviderForStart(modelId: modelId, provider: provider) : nil
@@ -56,7 +57,8 @@ extension WorkChatStartRequest {
       rawText: rawText,
       opener: opener,
       cliProvider: cliProvider,
-      namingSurface: namingSurface
+      namingSurface: namingSurface,
+      lead: lead && !cli ? newLeadStartConfig() : nil
     )
   }
 }
@@ -138,9 +140,15 @@ struct WorkChatStartCalls {
       pendingDisplayName: request.opener,
       presetId: request.presetId,
       instanceId: request.accountId,
+      lead: request.lead,
       commandId: commandId
     )
     noteChat(summary.sessionId, target: target)
+    // A host may take `work.setLead` but not `lead` on a create. Setting it
+    // again changes nothing on one that took both, and a miss never costs the chat.
+    if let lead = request.lead, sync.currentLead(sessionId: summary.sessionId) == nil {
+      try? await sync.setSessionLead(sessionId: summary.sessionId, lead: lead, projectKey: scope.projectId)
+    }
     return summary
   }
 

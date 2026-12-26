@@ -4,7 +4,7 @@ import type { CloudAdProofAnswer } from "./contract";
 import { blockedReason, freeModelAdGate, honorGpc, ownCloudComputer, ownLivePhone, type GravityEnv } from "./gravity";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, badRequest, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { isMeteredStatus, isRestingStatus, type CloudSize, type V3Rate } from "./plans";
-import { isActiveRunnerStatus } from "./runnerComputers";
+import { borrowedComputerAdPlace, chatHasOwnCloudComputer } from "./runnerComputers";
 import { readCloudSettings } from "./settings";
 import { readConsent, requestNetwork, sponsoredRequester } from "./sponsoredConsent";
 import { adTerms, pricingV3Mode, pricingV3Reaches } from "./sponsoredSwitch";
@@ -91,16 +91,9 @@ async function proveSent(
     if (off) return refused(off);
   }
   const computer = await ownCloudComputer(env, userId, input.instanceId);
-  const runnerActive = Boolean(
-    computer?.runner_chat_id
-    && computer.runner_chat_id === input.chatId
-    && isActiveRunnerStatus(computer.status),
-  );
-  const place = computer
-    ? (computer.runner_chat_id
-        ? (runnerActive ? "here" : "elsewhere")
-        : await chatPlace(env, userId, input.chatId, computer.instance_id))
-    : null;
+  const place = !computer ? null
+    : (computer.runner_chat_id ? await borrowedComputerAdPlace(env, userId, computer.instance_id, input.chatId) : null)
+      ?? await chatPlace(env, userId, input.chatId, computer.instance_id);
   const instanceId = computer && (place === "here" || (place === "unsaved" && !freeModel)) ? computer.instance_id : null;
   const phoneId = await ownLivePhone(env, userId, input.phoneId);
   if (!instanceId && !phoneId) return refused("not_cloud");
@@ -177,6 +170,8 @@ export async function handleStarted(request: Request, env: GravityEnv, userId: s
   if (off) return answer({ counted: false, reason: off });
   const computer = await ownCloudComputer(env, userId, body.instanceId);
   if (!computer) return answer({ counted: false, reason: "not_cloud" });
+  // Borrowed by a chat on a cloud computer: always at full price, a press of Start too.
+  if (computer.runner_chat_id && await chatHasOwnCloudComputer(env, userId, computer.runner_chat_id)) return answer({ counted: false, reason: "not_cloud" });
   // Awake a while already: no start of the person's (an agent's or an automation's wake, another device's earlier).
   if (computer.awake_since != null && isMeteredStatus(computer.status) && now - computer.status_changed_at > PERSON_START_GRACE_MS) {
     return answer({ counted: false, reason: "awake" });

@@ -23,7 +23,7 @@ Unqualified files are in `apps/desktop/src/renderer/components/chat/`.
 | `CrossMachineHandoffModal.tsx`, `ChatHandoffDialogs.tsx`, `renderer/lib/chatHandoffIntent.ts`, `renderer/lib/handoffLaunchJobs.ts` | Handoff surfaces. |
 | `ProviderSignInCard.tsx`, `ProviderSignInSlot.tsx`, `useProviderStatusRefresh.ts`, `renderer/lib/aiDiscoveryCache.ts` | Sign-in card and provider status for the chat's machine. |
 | `ComposerDrafts.tsx`, `DraftSchedulePopover.tsx` | Drafts and scheduled send ([drafts doc](drafts-and-scheduled-send.md)). |
-| `TurnFailureLine.tsx`, `UsageLimitChip.tsx`, `usageLimitResumePresentation.ts`, `chatTurnState.ts` | Failed turns, usage limits, turn state. |
+| `TurnFailureCard.tsx`, `FreeModelFailureRecovery.tsx`, `UsageLimitChip.tsx`, `usageLimitResumePresentation.ts`, `chatTurnState.ts` | Failed turns, usage limits, turn state. |
 | `chatSendStarts.ts`, `useComposerSendStart.ts` | A send this window made that the transcript does not show started yet (a slow machine, a DAEX Cloud computer waking for it): the composer and transcript show it starting until its first turn mark, its own failure, a Stop or its time limit. |
 | `chatUnconfirmedSends.ts`, `unsentMessageToast.tsx` | Unconfirmed send tracking (deduped arrival check and exact comment-batch matching) and actionable unsent-message / off-chat toasts (chat/lane/machine chips, plain-English failure reason, `Open chat` across project surfaces, replay masking). |
 | `fallbackChain/` (`FallbackChainEditor.tsx`, `FallbackChainMark.tsx`, `fallbackChainPresentation.ts`) | A chat's fallback chain: the editor (session menu, usage-limit chip) and the composer mark ([chain doc](README.md#fallback-chain-per-chat)). |
@@ -225,12 +225,50 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 ## Composer
 
+### The status row
+
+One `StatusStrip` of `StatusChip`s sits on the prompt box's top edge
+(`composerStatusStrip` in `AgentChatPane.tsx`). A chip that only informs has an
+X (`hide`): it hides the chip for this chat, on this device, across reloads,
+until it says something else, or until what it said ended and happens again
+(`useChipHideReset`). The hides live in `renderer/lib/bannerDismiss.ts` under
+`chip:` keys, which do not expire (newest 500 kept).
+
+| Chip | X |
+|---|---|
+| Settled, Snoozed; Reconnects on send; New integration added / Integration changed; an effort or fast-mode change that waits (`PendingSettingsChips.tsx`); Setup failed | Hidden for this chat |
+| Lines changed (`+12 -3`) | Hidden for this chat for good: the count moves with every edit |
+| `<server> needs sign-in` | Hidden for that server in every chat, until it is signed in and needs a sign-in again |
+| Plugin didn't load | Hidden in every chat on that computer, per plugin and reason |
+| Compact first, Slow connection, Now on `<branch>` | Their own X, with their own rule |
+| Usage limit, On another branch, Send is off, Setup running | None: something runs, or the person must decide |
+
+**Plugin X didn't load · Details** (`ClaudePluginErrorsChip.tsx`): Claude Code
+names the plugins it left out in `plugin_errors` of the `init` that opens each
+turn. `readClaudePluginErrors` (`shared/claudeAgentSdkFields.ts`) keeps up to 20
+as plain text, without a plugin that loaded but lost one part, and the brain
+carries them as `claudePluginErrors` on the session summary and
+`session_meta_updated` (live only). Claude Code 2.1.354 names a missing or
+disabled dependency and a plugin folder that would not load. It says nothing in
+`init` about an installed marketplace plugin whose manifest is broken or whose
+folder is gone (`claude plugin list` does). A running chat keeps its answer
+until its agent restarts.
+
+The iPhone draws the waiting effort / fast-mode change with the same X
+(`WorkPendingSettingsChip`); it has no plugin or integration pill.
+
 ### Turns, failures and limits
 
-- A failed turn is one `TurnFailureLine` with **Retry** (resends the original
-  prompt in the same thread). Usage limits have no Retry; `UsageLimitChip`
-  owns them from `AgentChatSessionSummary.usageLimitResume`: resume countdown,
-  Cancel / Resume, and **Continue on <account>** when another account has room.
+- A failed turn is one `TurnFailureCard`. With nothing to fix it is a quiet row:
+  the title, **Retry** (resends the original prompt in the same thread) and
+  Details. With a way out (a DAEX Free Models refusal, a free model's failure)
+  it is a card: the mark of whose failure it is, one sentence, and that step as
+  the one filled button. The words are never amber; only the glyph or the
+  mark's dot is. Usage limits have no Retry; `UsageLimitChip` owns them from
+  `AgentChatSessionSummary.usageLimitResume`: resume countdown, Cancel /
+  Resume, and **Continue on <account>** when another account has room. A DAEX
+  Free Model has no chip (nor the iPhone's pill): its card says which limit it
+  was, when it ends and what to do.
 - **Deferred model handoffs:** a new model in an existing chat changes only the
   composer until the next send. A `model_handoff` divider appears only when the
   provider group changes.
@@ -260,8 +298,8 @@ lane. Contract: `shared/types/chatLaunch.ts`; words: `shared/chatLaunch.ts`.
 
 - **`@`**: recent rows by kind (chats, lanes, terminals, PRs, machines, MCP
   servers, people, files); a kind word (`@pr`, `@mac`, `@mcp`, `@people`, …)
-  narrows; any other query is one ranked mixed list
-  (`rankComposerAtMenuItems`). Selection inserts an opaque pointer
+  narrows; any other query ranks the rows inside each kind and puts the kind
+  with the best match first. Selection inserts an opaque pointer
   (`@chat:<id>`, `@lane:<id>`, `@term:<id>`, `@pr:<id>`, `@mac:<id>`,
   `@mcp:<name>`, `@person:<source>.<id>`) shown as a chip
   (`shared/chatMentions.ts`).
@@ -729,7 +767,11 @@ it.
     prompt box (`AdeFreeModelsComposerNote.tsx`); a refused turn
     (`free_models_locked`, `free_models_no_cards`, `adeFreeModelsRefusal.ts`)
     reads plainly in the transcript, and a reply refused for no ads still
-    asks for its ad so the chat can run again (`lastFinishedTurn`). The
+    asks for its ad so the chat can run again (`lastFinishedTurn`).
+    `free_models_no_ads` (Terra and Sol on a connection that gets no ads) has
+    a **Switch model** button on its row, and `free_models_connect_github`
+    (the smaller day without GitHub) **Connect GitHub** and **Switch model**
+    (`failureActions` in `AgentChatMessageList.tsx`). The
     brain keeps the server's refusal (`adeFreeModelsRefusalOfError` in
     `classifyOpenCodeError`): its sentence is the error event's message and
     its `free_models_*` code the detail, never "Authentication failed" or a
@@ -775,7 +817,8 @@ module-scoped lifecycle in `voiceCallConnection.ts`), configured in **Settings
 
 1. **DAEX Voice (default, `gemini-live-1` over WebRTC):** Included on paid DAEX
    plans (`plus`, `pro`, `max`) via `apps/account-directory/src/daexVoice.ts`
-   (with silent daily user/fleet safety caps and per-session settlement in
+   and `daexVoiceLedger.ts` (with silent daily user/fleet safety caps, confirmed
+   token-revocation spend floors, and per-session settlement in
    `voice_usage_days` / `voice_sessions`), or with a user's own Gemini API key
    stored in the OS credential store (macOS Keychain, Windows DPAPI, Linux
    keyring) via `daexVoiceMainService.ts`. Desktop Main exchanges the single
@@ -1159,6 +1202,12 @@ behind it declines it like any card.
 
 ### Private secret card
 
+In the composer, **Add secret** checks the name again on the computer saving
+the secret. **Save** can only create a new entry. For a name already in use,
+**Use existing** inserts just the name into the draft. **Replace value** needs
+an explicit click. If the computer cannot check the name, retry the check or
+choose **Save or replace** to allow an overwrite.
+
 Agents never ask for a secret in chat. `daex secrets request NAME --reason "…"
 [--generate] [--timeout 30m]` (`project_secret.request`) shows a card with a
 password field; the value saves to the project's secrets and the agent sees only
@@ -1178,11 +1227,25 @@ the name.
 `daex integrations connect <provider> --reason "…"`
 (`integration_connect.request`) for GitHub, Linear, Jira or App Store Connect
 ([app-store-connect.md](../onboarding-and-settings/app-store-connect.md)). Methods in
-`shared/integrationConnect.ts`; browser sign-in only when the chat's machine is
-the computer in front of the person. Keys are verified with the provider first
-(`integrationConnectAdapters.ts`) and saved in `beforeAccept`
-(`requestIntegrationConnect`). User-only. `daex integrations status` lists
-connections, never credentials.
+`shared/integrationConnect.ts`; browser sign-in in the desktop app, also for a
+chat on another computer, and in DAEX Web (`linearBrowserSignInAvailable`).
+
+The card wears the integration's color (`.ade-icc-connect`, `promptCard.css`).
+While a sign-in runs it shows only that: what to do on the page, GitHub's code,
+**Open again**, **Copy link** (not for Linear in DAEX Web, whose answer comes
+back to the same browser) and **Cancel**; Escape cancels first, then says not now.
+A sign-in that ends never takes the focus from another part of the app. The last
+line says where the credential goes: the host's `savedNote` when it stays on one
+computer, else `savedWhere`.
+
+Apple ID sign-in runs on the
+computer in front of the person and saves to the account, so a chat on another
+computer offers it when both have the same account (`signInAccount`); that
+computer then reads the account again for up to 10 s before it answers. Local
+asc login only when the chat runs on the computer in front of the person. Keys are verified
+with the provider first (`integrationConnectAdapters.ts`) and saved in
+`beforeAccept` (`requestIntegrationConnect`). User-only. `daex integrations
+status` lists connections, never credentials.
 
 ### Approval vs question
 

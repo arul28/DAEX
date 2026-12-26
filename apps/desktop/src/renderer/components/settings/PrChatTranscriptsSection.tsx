@@ -9,6 +9,8 @@ import { requirePin } from "../../state/repositoryScope";
 import { AccountSettingNotices } from "./AccountSettingNotices";
 import { plainErrorText } from "../../lib/plainError";
 import { BRAND } from "../../../shared/brand";
+import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
+import type { AccountProjectSettingValues } from "../../../shared/adeCloud/projectSettings";
 import { ACCOUNT_SCOPE_ALL, accountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import { fetchAccountStatus } from "../../lib/account";
 import { WhereButton, useWhereComputers } from "./where/WhereButton";
@@ -29,11 +31,14 @@ const DEFAULT_CHECK_SECONDS = 60;
 /**
  * What pull requests carry and how often they are checked: read once here,
  * drawn by `PullRequestRows` and `PullRequestCheckRow`.
+ *
+ * They follow the ADE account for this repository, read and saved through the
+ * machine the page shows. With no computer on, the page is the account's own
+ * (a DAEX Cloud pin) and they are read and saved there directly.
  */
 export function usePullRequestSettings() {
-  // Follows the ADE account for this repository; read and saved through the
-  // machine the page shows.
   const { pin } = useSettingsMachineScope();
+  const accountPin = isAdeCloudBinding(pin) ? pin : null;
   const { computers } = useWhereComputers();
   const [configBusy, setConfigBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -57,15 +62,23 @@ export function usePullRequestSettings() {
     setDeeplinkFooterEnabled(null);
     setCheckSecondsRead(false);
     setLoadFailed(false);
-    Promise.resolve()
-      .then(() => window.ade.projectConfig.get(requirePin(pin)))
-      .then((snapshot) => {
+    const read = accountPin
+      ? () => window.ade.projectConfig.getAccountValues(accountPin).then((values) => {
+        if (!cancelled) showAccountValues(values);
+      })
+      : () => window.ade.projectConfig.get(requirePin(pin)).then((snapshot) => {
         if (cancelled) return;
         setTranscriptGistsEnabled(snapshot.effective.github?.prTranscriptGists?.enabled === true);
         setDeeplinkFooterEnabled(snapshot.effective.github?.prDeeplinkFooter !== false);
         setCheckSeconds(snapshot.effective.github?.prPollingIntervalSeconds ?? DEFAULT_CHECK_SECONDS);
         setCheckSecondsRead(true);
-      })
+      });
+    // Another computer can change the account's rows while this page shows them.
+    const stopRows = accountPin
+      ? window.ade.accountSettings?.onChanged?.(() => { void read().catch(() => undefined); })
+      : undefined;
+    Promise.resolve()
+      .then(read)
       .catch((error: unknown) => {
         captureError(error, {
           tags: { feature: "pr_transcripts", action: "load" },
@@ -76,10 +89,17 @@ export function usePullRequestSettings() {
       });
     return () => {
       cancelled = true;
+      stopRows?.();
     };
     // Keyed on the pin's key: a rebuilt pin for the same machine is no reason to reload.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pinKey, attempt]);
+
+  const showAccountValues = (values: AccountProjectSettingValues) => {
+    setTranscriptGistsEnabled(values["prs.transcriptGists"] === true);
+    setCheckSeconds(values["prs.pollIntervalSeconds"] ?? DEFAULT_CHECK_SECONDS);
+    setCheckSecondsRead(true);
+  };
 
   const loadComputerOverrides = useCallback(async () => {
     try {
@@ -122,15 +142,19 @@ export function usePullRequestSettings() {
     return () => { stopRows?.(); };
   }, [loadComputerOverrides, attempt]);
 
+  /** The switch as it shows: this copy's value, or the account's default on the account's own page. */
+  const footerShown = accountPin ? (accountUserId ? deeplinkFooterDefault : null) : deeplinkFooterEnabled;
   const handleToggleDeeplinkFooter = async (enabled: boolean) => {
     setConfigBusy(true);
     setActionError(null);
     try {
-      const hasPerComputerDiff = computers.some((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== (deeplinkFooterEnabled ?? true));
+      const hasPerComputerDiff = computers.some((c) => (deeplinkFooterByComputer[c.id] ?? deeplinkFooterDefault) !== (footerShown ?? true));
       // A refused removal leaves that computer on its old value, so report the
       // partial save instead of showing the cleanup as complete.
       let clearFailure: string | null = null;
-      if (accountUserId && !hasPerComputerDiff && window.ade.accountSettings?.set) {
+      if (accountPin && !accountUserId) throw new Error(`Sign in to your ${BRAND.NAME} account to change this.`);
+      // The account's page is no computer's: it saves the default, and a computer with its own value keeps it.
+      if (accountUserId && (accountPin || !hasPerComputerDiff) && window.ade.accountSettings?.set) {
         const res = await window.ade.accountSettings.set({
           scope: ACCOUNT_SCOPE_ALL,
           key: PR_DEEPLINK_FOOTER_KEY,
@@ -139,7 +163,7 @@ export function usePullRequestSettings() {
         });
         if (!res?.ok) throw new Error(res?.message || `${BRAND.NAME} couldn't save the setting.`);
         // Clear any stale explicit per-computer rows so every computer follows the new account default.
-        if (window.ade.accountSettings.remove) {
+        if (!hasPerComputerDiff && window.ade.accountSettings.remove) {
           const removed = await Promise.all(
             Object.keys(deeplinkFooterByComputer).map(async (computerId) => {
               const key = accountDeviceSettingKey(computerId, PR_DEEPLINK_FOOTER_KEY);
@@ -159,16 +183,18 @@ export function usePullRequestSettings() {
         }
         setDeeplinkFooterDefault(enabled);
         setDeeplinkFooterDefaultSaved(true);
-        if (!clearFailure) setDeeplinkFooterByComputer({});
+        if (!clearFailure && !hasPerComputerDiff) setDeeplinkFooterByComputer({});
       }
-      const next = await saveProjectLocalConfig((snapshot) => ({
-        ...snapshot.local,
-        github: {
-          ...(snapshot.local.github ?? {}),
-          prDeeplinkFooter: enabled,
-        },
-      }), pin);
-      setDeeplinkFooterEnabled(next.effective.github?.prDeeplinkFooter !== false);
+      if (!accountPin) {
+        const next = await saveProjectLocalConfig((snapshot) => ({
+          ...snapshot.local,
+          github: {
+            ...(snapshot.local.github ?? {}),
+            prDeeplinkFooter: enabled,
+          },
+        }), pin);
+        setDeeplinkFooterEnabled(next.effective.github?.prDeeplinkFooter !== false);
+      }
       await loadComputerOverrides();
       if (clearFailure) setActionError(clearFailure);
     } catch (error) {
@@ -224,6 +250,10 @@ export function usePullRequestSettings() {
     setConfigBusy(true);
     setActionError(null);
     try {
+      if (accountPin) {
+        showAccountValues(await window.ade.projectConfig.setAccountValue({ key: "prs.transcriptGists", value: enabled }, accountPin));
+        return;
+      }
       const next = await saveProjectLocalConfig((snapshot) => ({
         ...snapshot.local,
         github: {
@@ -243,6 +273,10 @@ export function usePullRequestSettings() {
     setConfigBusy(true);
     setActionError(null);
     try {
+      if (accountPin) {
+        showAccountValues(await window.ade.projectConfig.setAccountValue({ key: "prs.pollIntervalSeconds", value: seconds }, accountPin));
+        return;
+      }
       const next = await saveProjectLocalConfig((snapshot) => ({
         ...snapshot.local,
         github: { ...(snapshot.local.github ?? {}), prPollingIntervalSeconds: seconds },
@@ -261,14 +295,15 @@ export function usePullRequestSettings() {
 
   const reload = () => setAttempt((value) => value + 1);
   return {
-    pin,
+    /** The computer that can have a notice about its own old value; null on the account's page. */
+    noticePin: accountPin ? null : pin,
     reload,
     loadFailed,
     actionError,
     busy: configBusy,
     computers,
     accountUserId,
-    deeplinkFooterEnabled,
+    deeplinkFooterEnabled: footerShown,
     footerOn: (computerId: string) => deeplinkFooterByComputer[computerId] ?? deeplinkFooterDefault,
     setDeeplinkFooter: handleToggleDeeplinkFooter,
     setDeeplinkFooterOn: handleToggleDeeplinkFooterComputer,
@@ -284,10 +319,10 @@ export type PullRequestSettings = ReturnType<typeof usePullRequestSettings>;
 
 /** What a pull request carries: the link back to DAEX, and the chats behind it. */
 export function PullRequestRows({ settings }: { settings: PullRequestSettings }) {
-  const { pin, busy, computers, accountUserId, deeplinkFooterEnabled, footerOn, transcriptGistsEnabled } = settings;
+  const { noticePin, busy, computers, accountUserId, deeplinkFooterEnabled, footerOn, transcriptGistsEnabled } = settings;
   return (
     <>
-      <AccountSettingNotices pin={pin} keys={PR_ACCOUNT_KEYS} onResolved={settings.reload} />
+      <AccountSettingNotices pin={noticePin} keys={PR_ACCOUNT_KEYS} onResolved={settings.reload} />
       {settings.actionError ? (
         <Banner layout="inline" model={{ id: "pr-settings-error", tone: "error", title: settings.actionError }} />
       ) : null}
@@ -301,7 +336,7 @@ export function PullRequestRows({ settings }: { settings: PullRequestSettings })
           <ModernRow
             anchor="pr-deeplink-footer"
             title={`${BRAND.NAME} link on pull requests`}
-            hint={`Adds "Open in ${BRAND.NAME}" to pull requests made or linked here.`}
+            hint={`Adds "Open in ${BRAND.NAME}" to pull requests that ${BRAND.NAME} makes or links.`}
             control={(
               <>
                 {accountUserId && computers.length > 1 ? (

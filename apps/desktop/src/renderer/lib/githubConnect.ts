@@ -120,9 +120,11 @@ export function connectGithubForCloud(
     mode?: "auto" | "authorize";
     /** The same connect again ("Sign in instead" after coming back): not a new start in the funnel. */
     continueFlow?: boolean;
+    /** Says where to finish even for an `entry` whose sheet does (`free_models` from a chat's line has no sheet). */
+    waitingToast?: boolean;
   } = {},
 ): void {
-  const { onDone, mode, continueFlow } = options;
+  const { onDone, mode, continueFlow, waitingToast = entry !== "settings" && entry !== "free_models" } = options;
   if (githubConnectInProgress()) {
     showWaitingToast(onDone);
     return;
@@ -143,7 +145,7 @@ export function connectGithubForCloud(
   }, { mode }).then((outcome) => {
     if (outcome === "started") {
       // Settings › GitHub and the Free Models sheet show their own waiting state.
-      if (!isWebClientMode() && entry !== "settings" && entry !== "free_models") showWaitingToast(onDone);
+      if (!isWebClientMode() && waitingToast) showWaitingToast(onDone);
       return;
     }
     if (outcome === "failed") {

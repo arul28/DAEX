@@ -136,6 +136,7 @@ struct CloudLaneStatusLineRow: View {
     if line.tone == .warn || line.tone == .crit { return "exclamationmark.triangle.fill" }
     switch line.key {
     case "job", "setup": return "icloud"
+    case "borrowed": return "info.circle"
     case "work": return "checkmark.circle.fill"
     case "disk": return "internaldrive"
     case "credits": return "circle.hexagongrid"

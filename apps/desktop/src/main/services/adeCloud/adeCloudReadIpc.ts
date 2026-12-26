@@ -145,10 +145,11 @@ export function registerAdeCloudReadIpc(args: {
     return read(event, IPC.adeCloudGitSummary, (api) => (machineKey && laneId ? api.gitSummary(machineKey, laneId) : Promise.resolve(null)));
   });
 
-  ipcMain.handle(IPC.adeCloudSavedSessions, (event, arg: { machineKey?: unknown; projectKey?: unknown; cursor?: unknown }) =>
+  ipcMain.handle(IPC.adeCloudSavedSessions, (event, arg: { machineKey?: unknown; projectKey?: unknown; laneId?: unknown; cursor?: unknown }) =>
     read(event, IPC.adeCloudSavedSessions, (api) => api.savedSessions({
       machineKey: text(arg?.machineKey),
       projectKey: text(arg?.projectKey, 500),
+      laneId: text(arg?.laneId),
       cursor: text(arg?.cursor, 500),
     })));
 

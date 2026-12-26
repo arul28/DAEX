@@ -18,7 +18,7 @@ import "../cto/ctoPage.css";
 
 /**
  * Ready-to-go setup screen shown on `/cto` when a project has no main scout yet.
- * Keeps the StartModeSwitch at the top so switching back to Chat or CLI is
+ * Keeps the StartModeSwitch at the top so switching to Chat, CLI or Lead is
  * seamless, and creates the project's main scout only when the person asks.
  */
 export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; ctoDeleted: boolean }) {
@@ -51,7 +51,7 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
     // Reset the project's remembered route off `/cto` so clicking the project
     // tab back from `/bots/<id>` lands on `/work` instead of bouncing back here.
     writeStoredProjectRouteForProject(routeBindingKey, projectRootPath, "/work");
-    // Respect a Chat/CLI/Scouts navigation the person made while creation was in flight.
+    // Respect a Chat/CLI/Lead/Scouts navigation the person made while creation was in flight.
     if (!leftSetupRef.current) {
       navigate(scoutRoute(summary.id), { replace: true });
     }
@@ -72,7 +72,6 @@ export function ProjectScoutSetup({ active, ctoDeleted }: { active: boolean; cto
             <StartModeSwitch
               mode="scout"
               visible={active}
-              onPickScout={() => {}}
               onPickDraft={(kind) => {
                 if (!scopeKey) return;
                 leftSetupRef.current = true;

@@ -662,6 +662,32 @@ describe("ADE MCP across the account's computers", () => {
     expect(JSON.stringify(status)).not.toContain(bearerFixture);
     expect(status.connections[0]?.webhook?.host).toBe("hooks.example.com");
 
+    // Re-saving the same URL and authMode with no secret keeps the saved secret,
+    // while switching authMode on the same URL never reuses the old secret across modes.
+    expect(studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+    }).webhook).toEqual(saved.webhook);
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "standard_webhooks",
+    })).toThrow(/whsec_/i);
+
+    const signingFixture = `whsec_${randomBytes(32).toString("base64")}`;
+    expect(studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "standard_webhooks",
+      secret: signingFixture,
+    }).webhook).toMatchObject({ authMode: "standard_webhooks", hasSecret: true });
+    expect(() => studio.setConnectionWebhook({
+      id: connection.id,
+      url: "https://hooks.example.com/daex",
+      authMode: "bearer",
+    })).toThrow(/Bearer token/i);
+
     const cleared = studio.setConnectionWebhook({ id: connection.id, url: null });
     expect(cleared.webhook).toBeNull();
 

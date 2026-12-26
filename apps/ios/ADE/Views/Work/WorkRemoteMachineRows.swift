@@ -1,20 +1,24 @@
 import Foundation
 
 // The Work tab's cross-machine rows: the
-// focused project plus the SAME repository's chats on every other paired
-// machine, the way the desktop Work board unions machines
+// focused project plus the SAME repository's chats in every other checkout, on
+// this and every other paired machine, the way the desktop Work board unions machines
 // (`crossMachineLanes.ts`). Checkouts match by `fleetProjectsMatch`, the
 // same rule as the Hub.
 
-/// One other machine's checkout of the focused repository, as its roster
-/// reports it.
-struct WorkRemoteMachineRepo: Equatable {
+/// One other checkout of the focused repository, as its machine's roster
+/// reports it. Another folder on the focused machine is one too, under that
+/// machine's own key (`SyncService.focusedMachineOtherCheckouts`).
+struct WorkRemoteMachineRepo: Equatable, Identifiable {
   let machineKey: String
   let machineName: String
   let projectId: String
   let rootPath: String?
   let lanes: [RemoteRosterLane]
   let chats: [RemoteRosterChat]
+
+  /// One checkout: a machine can hold several of the repository.
+  var id: String { "\(machineKey)|\(projectId)" }
 
   /// The project id a command for this checkout carries: routed to its machine.
   var markedProjectId: String {
@@ -68,27 +72,42 @@ func fleetProjectsMatch(
 
 /// Lane ids of another machine live in the list under a namespaced id, so a
 /// lane never merges with a focused-machine lane (or another machine's).
-func workRemoteLaneId(machineKey: String, laneId: String) -> String {
-  "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+/// `checkoutProjectId` names the lane's checkout too, for a lane id that two
+/// copies of the project on that machine have (`SyncCopyLaneIds`).
+func workRemoteLaneId(machineKey: String, laneId: String, checkoutProjectId: String? = nil) -> String {
+  let tagged = "\(workRemoteLaneIdPrefix)\(machineKey)|\(laneId)"
+  return checkoutProjectId.map { "\(tagged)\(workRemoteLaneCheckoutSeparator)\($0)" } ?? tagged
 }
 
 private let workRemoteLaneIdPrefix = "fleet|"
+private let workRemoteLaneCheckoutSeparator: Character = "\u{1}"
 
 /// Whether a lane id is another machine's namespaced lane id.
 func isWorkRemoteLaneId(_ laneId: String) -> Bool {
   laneId.hasPrefix(workRemoteLaneIdPrefix)
 }
 
-/// The machine and the plain lane id of a namespaced lane id, or nil for a
-/// focused-machine lane id.
-func workParseRemoteLaneId(_ laneId: String) -> (machineKey: String, laneId: String)? {
+/// What a namespaced lane id says.
+struct WorkRemoteLaneRef: Equatable {
+  let machineKey: String
+  /// The lane's id on its machine.
+  let laneId: String
+  /// The project of the checkout the id names, when it names one.
+  var checkoutProjectId: String?
+}
+
+/// The parts of a namespaced lane id, or nil for a focused-machine lane id.
+func workParseRemoteLaneId(_ laneId: String) -> WorkRemoteLaneRef? {
   guard laneId.hasPrefix(workRemoteLaneIdPrefix) else { return nil }
   let rest = laneId.dropFirst(workRemoteLaneIdPrefix.count)
   guard let bar = rest.firstIndex(of: "|") else { return nil }
   let machineKey = String(rest[..<bar])
-  let plain = String(rest[rest.index(after: bar)...])
+  let lane = rest[rest.index(after: bar)...]
+  let separator = lane.firstIndex(of: workRemoteLaneCheckoutSeparator)
+  let plain = String(lane[..<(separator ?? lane.endIndex)])
   guard !machineKey.isEmpty, !plain.isEmpty else { return nil }
-  return (machineKey, plain)
+  let projectId = separator.map { String(lane[lane.index(after: $0)...]) }
+  return WorkRemoteLaneRef(machineKey: machineKey, laneId: plain, checkoutProjectId: projectId.flatMap(nonEmptyTrimmed))
 }
 
 /// The machine name of another machine's namespaced lane id, for a picker
@@ -114,31 +133,69 @@ func workSessionMachineName(laneId: String, options: [WorkMachineFilterOption]) 
 func workRemoteChatRow(
   _ chat: RemoteRosterChat,
   in repo: WorkRemoteMachineRepo,
-  laneById: [String: RemoteRosterLane]? = nil
+  laneById: [String: RemoteRosterLane]? = nil,
+  copyLaneIds: SyncCopyLaneIds? = nil
 ) -> TerminalSessionSummary {
   let laneName = (laneById?[chat.laneId] ?? repo.lanes.first { $0.id == chat.laneId })?.name ?? "Lane"
   var session = chat.asTerminalSessionSummary(laneName: laneName)
-  session.laneId = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: chat.laneId)
+  session.laneId = copyLaneIds?.laneId(tagged, in: repo) ?? tagged
+  session.checkoutProjectId = repo.projectId
   return session
 }
 
-/// The other machines' checkouts of the repository `identity`, one per machine.
+/// The copy of a project a Work row is in. A chat id says it alone only while
+/// no folder was copied with its `.ade`.
+struct WorkSessionCopy: Equatable {
+  /// Nil while no computer is focused.
+  var machineKey: String?
+  /// The open project, whose rows have plain lane ids.
+  var isOpenProject: Bool
+  /// Another copy's project; nil when the row does not say which.
+  var projectId: String?
+
+  /// Whether rows of the two can be in one list of a chat's subagents: a copy
+  /// that is not known counts as the same one.
+  func mayBe(_ other: WorkSessionCopy) -> Bool {
+    machineKey == other.machineKey && isOpenProject == other.isOpenProject
+      && (projectId == nil || other.projectId == nil || projectId == other.projectId)
+  }
+}
+
+func workSessionCopy(_ session: TerminalSessionSummary, focusedMachineKey: String?) -> WorkSessionCopy {
+  guard let lane = workParseRemoteLaneId(session.laneId) else {
+    return WorkSessionCopy(machineKey: focusedMachineKey, isOpenProject: true)
+  }
+  return WorkSessionCopy(
+    machineKey: lane.machineKey,
+    isOpenProject: false,
+    projectId: lane.checkoutProjectId ?? session.checkoutProjectId
+  )
+}
+
+/// The other machines' checkouts of the repository `identity`: every one of
+/// them, each machine's main one first.
 ///
 /// A machine can register the same repository more than once (a second clone,
-/// a sandbox copy). Matching by origin alone took every one of them, so another
-/// checkout's chats landed in this Work list under the same machine name. Each
-/// machine contributes the ONE checkout desktop routes to for this repository
+/// a sandbox copy). The Hub draws all of them as one card, so a chat of a clone
+/// that is left out here is on no screen. Each checkout is its own entry with
+/// its own project id and folder, and a row's commands go to the entry it came
+/// from (`SyncRemoteMachineChat`, `SyncService.remoteLaneRepo(laneId:)`).
+///
+/// The first entry of a machine is where new work goes
+/// (`SyncService.remoteLaneRepo(machineKey:)`): the account's main copy
+/// (Location shows it as "Used for new lanes"), else the one desktop routes to
 /// (`pickLiveCheckout` in `apps/desktop/src/shared/crossMachineHandoff.ts`):
-/// the most recently opened, roster order on a tie. The roster already leaves
-/// out projects ADE registered on its own (`catalogVisibility == "system"`), so
-/// that part of desktop's rule is applied on the host. The Hub still lists
-/// every project separately.
+/// the most recently opened, roster order on a tie, an account copy before a
+/// folder that matches only by address. The others follow in roster order. The
+/// roster already leaves out projects DAEX registered on its own
+/// (`catalogVisibility == "system"`).
+///
 /// `account` names the folders the account knows as copies of the project:
 /// they match even when the computer still names the repository by an old
-/// GitHub address. An account copy wins over a folder that matches only by
-/// address, and the account's main copy wins over the others, because new
-/// lanes go there (Location shows it as "Used for new lanes"). An address
-/// match on another GitHub host does not count for an account project.
+/// GitHub address. An address match on another GitHub host does not count for
+/// an account project. A folder that matches by its name alone is never a
+/// second checkout: two unrelated folders can share a name.
 func workRemoteMachineRepos(
   machines: [MachineFleet.Machine],
   identity: String?,
@@ -170,51 +227,73 @@ func workRemoteMachineRepos(
       isFresh: { $0.liveMetaRevision == machine.liveMetaRevision }
     ) {
       // Keep checkout selection memoized on the structural key so a
-      // `liveMetaRevision` advance only refreshes the matched project's chats
-      // without rescanning every project on the machine.
-      let selectedProjectId = workRemoteCheckoutMemo.value(id: machine.machineKey, key: memoKey) {
-        workPickRemoteMachineProject(
-          machine: machine,
+      // `liveMetaRevision` advance only refreshes the matched projects' chats
+      // without matching every project on the machine again.
+      let projectIds = workRemoteCheckoutMemo.value(id: machine.machineKey, key: memoKey) {
+        workMatchedCheckouts(
+          machine.projects,
           identity: identity,
           folderKey: folderKey,
           account: account,
           copies: copies
-        )?.projectId
+        ).map(\.projectId)
       }
-      let repo = selectedProjectId
-        .flatMap { projectId in machine.projects.first { $0.projectId == projectId } }
-        .map { project in
-          WorkRemoteMachineRepo(
-            machineKey: machine.machineKey,
-            machineName: machine.name,
-            projectId: project.projectId,
-            rootPath: project.rootPath,
-            lanes: project.lanes,
-            chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
-          )
+      return WorkRemoteRepoMemoEntry(
+        liveMetaRevision: machine.liveMetaRevision,
+        repos: projectIds.compactMap { projectId in
+          machine.projects.first { $0.projectId == projectId }.map {
+            workRemoteMachineRepo($0, machineKey: machine.machineKey, machineName: machine.name)
+          }
         }
-      return WorkRemoteRepoMemoEntry(liveMetaRevision: machine.liveMetaRevision, repo: repo)
+      )
     }
-    if let repo = entry.repo { repos.append(repo) }
+    repos += entry.repos
   }
   return repos
 }
 
-/// One machine's matched checkout of the repository for `workRemoteMachineRepos`.
-private func workPickRemoteMachineProject(
-  machine: MachineFleet.Machine,
+/// One project of a machine's roster as a checkout of the open repository.
+func workRemoteMachineRepo(
+  _ project: RemoteRosterProject,
+  machineKey: String,
+  machineName: String
+) -> WorkRemoteMachineRepo {
+  WorkRemoteMachineRepo(
+    machineKey: machineKey,
+    machineName: machineName,
+    projectId: project.projectId,
+    rootPath: project.rootPath,
+    lanes: project.lanes,
+    chats: project.chats.filter { $0.archived != true && !$0.isIdentityChat }
+  )
+}
+
+/// One machine's checkouts of the repository, the one new work goes to first
+/// (see `workRemoteMachineRepos`).
+func workMatchedCheckouts(
+  _ projects: [RemoteRosterProject],
   identity: String?,
   folderKey: String?,
   account: WorkAccountCopies?,
   copies: (ids: Set<String>, main: String?)
-) -> RemoteRosterProject? {
-  let matches = machine.projects.filter { project in
-    if copies.ids.contains(project.projectId) { return true }
+) -> [RemoteRosterProject] {
+  /// The account or the origin says it is this repository, and not only the
+  /// folder's name.
+  var known: Set<String> = []
+  let matches = projects.filter { project in
+    if copies.ids.contains(project.projectId) {
+      known.insert(project.projectId)
+      return true
+    }
     let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
     if let account, let otherIdentity {
       if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
-      if account.identities.contains(otherIdentity) { return true }
+      if account.identities.contains(otherIdentity) {
+        known.insert(project.projectId)
+        return true
+      }
     }
+    if let identity, otherIdentity == identity { known.insert(project.projectId) }
     return fleetProjectsMatch(
       identity: identity,
       folder: folderKey,
@@ -224,10 +303,22 @@ private func workPickRemoteMachineProject(
   }
   let accountMatches = matches.filter { copies.ids.contains($0.projectId) }
   let mainCopy = copies.main.flatMap { main in accountMatches.first { $0.projectId == main } }
-  return mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches)
+  guard let first = mainCopy ?? workPickLiveCheckout(accountMatches.isEmpty ? matches : accountMatches) else {
+    return []
+  }
+  return [first] + matches.filter { $0.projectId != first.projectId && known.contains($0.projectId) }
 }
 
-/// Everything one machine's `workRemoteMachineRepo` reads. Keyed on the
+/// The plain ids of every lane a checkout is known to have: its roster names
+/// the lane or a chat in it, or a reply about the lane came from it
+/// (`SyncLaneCheckouts`: an archived lane, or one made a moment ago).
+func workKnownLaneIds(_ repo: WorkRemoteMachineRepo) -> Set<String> {
+  Set(repo.lanes.map(\.id))
+    .union(repo.chats.map(\.laneId))
+    .union(SyncLaneCheckouts.shared.laneIds(machineKey: repo.machineKey, projectId: repo.projectId))
+}
+
+/// Everything one machine's `workRemoteMachineRepos` read uses. Keyed on the
 /// monotonic `rosterRevision` instead of `[RemoteRosterProject]` so unchanged
 /// live machines compare in O(1) on every `WorkRootSyncInputs.init` instead of
 /// deep-comparing thousands of `RemoteRosterChat` structs. Resting/saved cloud
@@ -250,14 +341,14 @@ private struct WorkRemoteRepoMemoKey: Equatable {
 
 private struct WorkRemoteRepoMemoEntry {
   let liveMetaRevision: Int
-  let repo: WorkRemoteMachineRepo?
+  let repos: [WorkRemoteMachineRepo]
 }
 
 /// Structural checkout-selection memo per machine (survives `liveMetaRevision`
-/// updates so only the matched project's chats refresh on live metadata changes).
-private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, String?>(capacity: 16)
+/// updates so only the matched projects' chats refresh on live metadata changes).
+private let workRemoteCheckoutMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, [String]>(capacity: 16)
 
-/// The last built repo per machine: `WorkRootSyncInputs` asks on every
+/// The last built repos per machine: `WorkRootSyncInputs` asks on every
 /// SyncService publish.
 private let workRemoteRepoMemo = WorkKeyedLastValueMemo<WorkRemoteRepoMemoKey, WorkRemoteRepoMemoEntry>(capacity: 16)
 
@@ -311,6 +402,45 @@ struct WorkRemoteMachineMerge {
   var remoteChats: [String: SyncRemoteMachineChat]
 }
 
+/// Qualifies remote `fetchRemoteLaneSnapshots` rows with their checkout id (so
+/// `LaneManageSheet` actions route back to the exact checkout on shared lanes)
+/// and locates the snapshot matching `targetLaneId`.
+func workResolveManageLaneSnapshots(
+  _ raw: [LaneListSnapshot],
+  targetLaneId: String,
+  repo: WorkRemoteMachineRepo?,
+  copyIds: SyncCopyLaneIds?
+) -> (snapshots: [LaneListSnapshot], target: LaneListSnapshot)? {
+  guard let repo else {
+    guard let target = raw.first(where: { $0.lane.id == targetLaneId }) else { return nil }
+    return (raw, target)
+  }
+  let targetRef = workParseRemoteLaneId(targetLaneId)
+  let snapshots = raw.map { snapshot -> LaneListSnapshot in
+    var next = snapshot
+    next.checkoutProjectId = repo.projectId
+    if let targetRef,
+       targetRef.checkoutProjectId == repo.projectId,
+       let snapRef = workParseRemoteLaneId(snapshot.lane.id),
+       snapRef.machineKey == targetRef.machineKey,
+       snapRef.laneId == targetRef.laneId {
+      next.lane.id = targetLaneId
+    } else if let copyIds {
+      next.lane.id = copyIds.laneId(snapshot.lane.id, in: repo)
+    }
+    return next
+  }
+  let target = snapshots.first(where: { $0.lane.id == targetLaneId })
+    ?? targetRef.flatMap { ref in
+      snapshots.first { snapshot in
+        guard let snapRef = workParseRemoteLaneId(snapshot.lane.id) else { return false }
+        return snapRef.machineKey == ref.machineKey && snapRef.laneId == ref.laneId
+      }
+    }
+  guard let target else { return nil }
+  return (snapshots, target)
+}
+
 /// Add the other machines' sessions and lanes to the focused project's rows:
 /// chats, CLI sessions and shells. The Work filters then decide which rows
 /// show, by the same rules as focused-machine rows.
@@ -324,11 +454,15 @@ struct WorkRemoteMachineMerge {
 /// it is not live (its reconnect window), the copy stays as the fallback.
 /// `focused` is nil while the focused roster has not loaded: then no copy is
 /// dropped, and only an id that a live remote roster lists is replaced.
+/// `archivedLanes` are the open project's, which its roster does not list: a
+/// lane of another checkout with one of those ids has to name its checkout.
 func workMergeRemoteMachineRows(
   sessions: [TerminalSessionSummary],
   lanes: [LaneSummary],
+  archivedLanes: [LaneSummary] = [],
   remote: [WorkRemoteMachineRepo],
-  focused: RemoteRosterProject? = nil
+  focused: RemoteRosterProject? = nil,
+  focusedMachineKey: String? = nil
 ) -> WorkRemoteMachineMerge {
   guard !remote.isEmpty else {
     return WorkRemoteMachineMerge(sessions: sessions, lanes: lanes, remoteChats: [:])
@@ -358,6 +492,13 @@ func workMergeRemoteMachineRows(
   var mergedLanes = focused == nil ? lanes : lanes.filter { lane in
     focusedLaneIds.contains(lane.id) || remoteLaneOwner[lane.id] == nil
   }
+  var openLaneIds = Set(focused?.lanes.map(\.id) ?? [])
+  openLaneIds.formUnion(focused?.chats.map(\.laneId) ?? [])
+  openLaneIds.formUnion((lanes + archivedLanes).map(\.id))
+  openLaneIds.formUnion(mergedSessions.map(\.laneId))
+  let copyLaneIds = SyncCopyLaneIds(ofCopies: Dictionary(grouping: remote, by: \.machineKey).mapValues { copies in
+    copies.map(workKnownLaneIds) + (copies[0].machineKey == focusedMachineKey ? [openLaneIds] : [])
+  })
   var seenLaneIds = Set(lanes.map(\.id))
   var remoteChats: [String: SyncRemoteMachineChat] = [:]
   for repo in remote {
@@ -366,7 +507,7 @@ func workMergeRemoteMachineRows(
     var usedLaneIdSet = Set<String>()
     for chat in repo.chats {
       guard seenSessionIds.insert(chat.id).inserted else { continue }
-      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById))
+      mergedSessions.append(workRemoteChatRow(chat, in: repo, laneById: laneById, copyLaneIds: copyLaneIds))
       if usedLaneIdSet.insert(chat.laneId).inserted { usedLaneIds.append(chat.laneId) }
       remoteChats[chat.id] = SyncRemoteMachineChat(
         machineKey: repo.machineKey,
@@ -375,7 +516,8 @@ func workMergeRemoteMachineRows(
       )
     }
     for laneId in usedLaneIds {
-      let namespaced = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let tagged = workRemoteLaneId(machineKey: repo.machineKey, laneId: laneId)
+      let namespaced = copyLaneIds.laneId(tagged, in: repo)
       guard seenLaneIds.insert(namespaced).inserted else { continue }
       var summary = (laneById[laneId] ?? RemoteRosterLane(id: laneId, name: "Lane", color: nil, icon: nil, laneType: nil, branchRef: nil)).asLaneSummary()
       summary.id = namespaced
@@ -593,7 +735,9 @@ struct WorkMachineFilterOption: Identifiable, Equatable {
 }
 
 /// The focused machine first, then every other machine with a checkout of the
-/// focused repository: live ones before the ones that are not connected.
+/// focused repository: live ones before the ones that are not connected. One
+/// choice per machine, however many checkouts it has: `primaryMachineKey`'s
+/// other checkouts belong to the focused machine's own choice.
 func workMachineFilterOptions(
   primaryName: String,
   primaryIsLive: Bool,
@@ -604,6 +748,7 @@ func workMachineFilterOptions(
   /// True when the focused machine itself is a DAEX Cloud computer: fold it
   /// into the single "DAEX Cloud" choice so DAEX Cloud never shows twice.
   primaryIsCloud: Bool = false,
+  primaryMachineKey: String? = nil,
   /// False in account-only project scope (no own computer's copy).
   includePrimary: Bool = true
 ) -> [WorkMachineFilterOption] {
@@ -616,7 +761,12 @@ func workMachineFilterOptions(
   if includePrimary && primaryIsCloud {
     cloudKeys.insert(workPrimaryMachineFilterId)
   }
+  var primaryKeys: Set<String> = []
   for repo in remote where seen.insert(repo.machineKey).inserted {
+    if includePrimary, !primaryIsCloud, repo.machineKey == primaryMachineKey {
+      primaryKeys.insert(repo.machineKey)
+      continue
+    }
     if isCloud(repo.machineKey) {
       cloudKeys.insert(repo.machineKey)
       continue
@@ -631,7 +781,12 @@ func workMachineFilterOptions(
     return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
   }
   if includePrimary && !primaryIsCloud {
-    return [WorkMachineFilterOption(id: workPrimaryMachineFilterId, name: primaryName, isLive: primaryIsLive)] + others
+    return [WorkMachineFilterOption(
+      id: workPrimaryMachineFilterId,
+      name: primaryName,
+      isLive: primaryIsLive,
+      machineKeys: primaryKeys
+    )] + others
   }
   return others
 }

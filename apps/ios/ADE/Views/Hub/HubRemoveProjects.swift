@@ -314,6 +314,7 @@ struct HubRemoveProjectsSheet: View {
       .padding(.top, 28)
       .padding(.bottom, 24)
     }
+    .scrollIndicators(.hidden)
     .background(ADEColor.pageBackground.ignoresSafeArea())
     .presentationDragIndicator(.visible)
     .interactiveDismissDisabled(phase == .running)

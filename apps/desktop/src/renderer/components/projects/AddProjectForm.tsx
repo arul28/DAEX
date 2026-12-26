@@ -10,6 +10,7 @@ import { useThisMachineKey } from "../../state/accountProjectListStore";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { useAccountMachineConnects } from "../remoteTargets/useAccountMachineConnects";
 import { useAppStore } from "../../state/appStore";
+import { useWithCatalogFolders } from "../../state/thisComputerCatalog";
 import { showToast } from "../app/toast/toastStore";
 import { Banner } from "../ui/notice";
 import { CopyDestinationRow } from "./CopyDestinationRow";
@@ -200,7 +201,8 @@ export function AddProjectForm({
   const webMode = isWebClientMode();
   const { snapshot } = useRemoteConnectionSnapshot(true);
   const { status: accountStatus, loading: accountLoading } = useAccountStatus();
-  const [recents, setRecents] = useState<RecentProjectSummary[] | null>(null);
+  const [recents, setRecents] = useState<readonly RecentProjectSummary[] | null>(null);
+  const localProjects = useWithCatalogFolders(recents, true);
   const [urlInput, setUrlInput] = useState(initialUrl ?? "");
   /** By `rowKey` (or a row id from `initialMachineIds`). The desktop starts with this computer ticked; it can be unticked. */
   const [ticked, setTicked] = useState<Set<string>>(() => new Set(initialMachineIds ?? (webMode ? [] : [THIS_MACHINE_ID])));
@@ -268,8 +270,8 @@ export function AddProjectForm({
   const jobByMachine = useMemo(() => new Map(jobs.map((job) => [job.machine.machineId, job])), [jobs]);
 
   const existing = useMemo(
-    () => existingCopiesForRepo(repoKey, { recents: recents ?? [], snapshot }),
-    [recents, repoKey, snapshot],
+    () => existingCopiesForRepo(repoKey, { recents: localProjects ?? [], snapshot }),
+    [localProjects, repoKey, snapshot],
   );
   // This computer first, then the connected computers as saved, then the
   // computers the account sees awake that are not connected here. One that is

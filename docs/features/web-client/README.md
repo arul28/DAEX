@@ -60,9 +60,18 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   importing the sync client, `WebMachineSessionManager`, or workspace shell.
   Returning signed-in sessions preload `WebClientRoot`, the federated adapter,
   and `App` in parallel with `accountClient.bootstrap()`.
-- `shell/WebClientRoot.tsx`: signed-in workspace host (retired `/pair`, `/hub`
-  routes go to `/work`), the lease monitor, the federated adapter, `/open`
-  targets, owned links.
+  It also reads the address each page load starts on: retired `/pair` and
+  `/hub`, `/sign-in` and `/sign-in/return` (with `?continue=` for a computer's
+  sign-in), `/account/callback`, `/open` and the app's own routes.
+  A failed callback shows its reason on the sign-in card until the next try.
+- `shell/WebClientRoot.tsx`: signed-in workspace host: the lease monitor, the
+  federated adapter, the pending link, owned links. It has
+  no cold sign-in screen; after a sign-out or an expired session it stays
+  mounted and `LaunchGate` shows the card.
+- `shell/appRoutes.ts`: `WELCOME_PATH`, the paths the mounted App owns and
+  `isPlainStart`, which the boot shell and the workspace host share. A plain
+  start (`/`, or `/work` with no query) keeps a stored link; any other route
+  replaces it.
 - `account/cloudApi.ts`: lazy-loaded DAEX Cloud server API client factory
   (`webAccountCloudApi`) backed by `accountClient.cloudApiTransport()`, kept
   out of `account/client.ts` so signed-out startup never pulls `cloudApiClient`
@@ -71,6 +80,12 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `ownedLinkResolution.ts`, `WebOwnedLinkBanner.tsx`, `cloudPlanLink.ts`,
   `githubCloudLink.ts`, `WebCloudPlanLink.tsx`: deeplinks and post-OAuth
   GitHub-to-cloud return state.
+  `pendingTarget.ts` also keeps a page that has no deeplink target (Settings
+  with its tab and card, `/bots`, `/activity`, Upstream) across the sign-in for
+  10 minutes. `pendingPageOf` builds the kept path from known parts, so no other
+  query or hash value is stored. A sign-out drops the kept link. An
+  expired session or a change of account drops it too, unless another tab saved
+  a newer one.
 - `shell/ScreenShell.tsx`, `sessionLifecycleChrome.ts`: the startup/error frame
   and touch styling.
 - `webclient.html`, `gate.css`, `apps/desktop/tailwind.gate.config.cjs`: the
@@ -94,6 +109,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `account/devTestSession.ts`: dev-only test sign-in.
 - `linkStatus/main.ts`, `link-status.html`: the hidden `/link-status` page that
   `apps/web` frames.
+- `linearReturn/main.ts`, `linear-return.html`: `/linear-return`, where Linear's
+  sign-in ends. It loads nothing else of the app, reaches no server and hands the
+  answer to the tab that started it
+  ([Linear](../linear-integration/README.md#connecting-from-daex-web)).
 
 **Sync client**
 
@@ -133,7 +152,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   `account.ts`, `accountSettings.ts` (session-fenced 15 s read cache, in-flight
   `GET` deduplication, and microtask-batched `PUT` writes via `itemResults`),
   `attention.ts`, `analytics.ts`, `providerAccounts.ts`,
-  `macDesktop.ts`, `appControl.ts` (watch only), `githubStub.ts`, `search.ts`,
+  `macDesktop.ts`, `appControl.ts` (watch only), `githubStub.ts`,
+  `linearSignIn.ts` (Linear's browser sign-in), `search.ts`,
   `remoteRuntime.ts`, `reconnectHold.ts`, `sessionLifecycleSupport.ts`
   (the lifecycle overlay is `renderer/lib/sessionLifecycleOverlay.ts`, shared
   with the desktop).
@@ -158,7 +178,7 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `apps/desktop/src/shared/adeCloud/accountReader.ts`
   (`createAdeCloudAccountReader`): reads from the account and Git host.
 - `renderer/state/adeCloudTabs.ts`, `cloudSavedChats.ts`,
-  `cloudSavedChatsSync.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
+  `cloudSavedChatsSync.ts`, `savedChatHelpers.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
   `adeCloudLaneWake.ts`, `ownComputers.ts`, `renderer/lib/cloudMachineWake.ts`,
   `renderer/components/app/useWebTabsFollowComputers.ts`.
 
@@ -180,7 +200,8 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `apps/desktop/vite.webclient.config.ts`: the build (writes
   `apps/desktop/dist/web-client`) and dev-server proxies. Uses
   `vite.webclientBootChunks.ts` (static-closure signed-in `webclient-app-boot`
-  chunk with a `generateBundle` check that signed-out chunks never reach it),
+  chunk with a `generateBundle` check that signed-out chunks never reach it;
+  a root file that moved fails the build),
   `vite.phosphorPrune.ts` (shared with the desktop Vite build to strip unused
   `light`/`thin` Phosphor SVG variants), and explicit `webclient-boot` /
   `webclient-gate` / `webclient-sync` chunk groups.
@@ -191,7 +212,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
   imports that bring each one in (`vite.startupReport.ts`).
 - `webclient/public/_headers` (CSP, caching), `_redirects` (SPA fallback),
   `_worker.js` + `_routes.json` (a removed chunk 404s with `no-store`, and
-  `lib/staleChunkReload.ts` reloads once).
+  `lib/staleChunkReload.ts` performs one immediate reload plus one bounded
+  25 s delayed edge-propagation retry from full-screen recovery boundaries,
+  while `withOptionalChunkImport` suppresses `vite:preloadError` reloads for
+  optional background chunks).
 - `apps/desktop/src/renderer/public/scene-frame.html`: the page chat scenes load
   in.
 
@@ -221,6 +245,10 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - **Remote-command descriptors are the host's authority.** A method runs only
   when the host lists the action in `hello_ok.features.commandRouting.actions`;
   a write with no descriptor throws `UnsupportedRemoteCommandError`.
+- **An account-wide call goes to any connected computer.** With no computer in
+  front (Home), or on a tab the account answers, `federated.ts` sends
+  `ACCOUNT_WIDE_MEMBERS` and `appStoreConnect.*` to one that is connected. With
+  none, App Store Connect says that it needs a computer online.
 - **The browser has no DAEX database.** It sends `dbVersion: 0` with
   `invalidationOnlyV1` and `compactInvalidationV1`; the host replays no CRR rows
   and sends only table hints (capped at 16 KB). A host that does not confirm
@@ -462,7 +490,8 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
 - After deploy: the SPA serves with `_headers`' CSP, immutable `/assets/*` and
   `no-cache` on `/`; a signed-out visit shows only the sign-in card; sign-in
   returns to `/account/callback` and leaves no token in the address bar;
-  `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home.
+  `/open?type=lane&id=<uuid>` parses; `/pair` and `/hub` land on Home;
+  `/linear-return` says "Nothing to finish here".
 
 ## Known limitations
 
@@ -472,6 +501,24 @@ npm --prefix apps/desktop run dev:webclient    # Vite on port 5174
   needs a Mac host.
 - No file watcher; file changes come from invalidation.
 - Passwords show only a notice; open DAEX desktop or the iPhone.
+- Sign-ins to services, in Settings on this page:
+
+  | Service | A computer online | No computer online |
+  |---|---|---|
+  | GitHub | the account's GitHub App; a token only in the desktop app | the same |
+  | Linear | browser sign-in and Disconnect; a pasted key only in the desktop app | status and reads |
+  | Jira | connect and disconnect | status and reads |
+  | App Store Connect | connect, check and disconnect, through any connected computer | says that it needs one |
+  | OpenCode, MCP servers | only in the desktop app | the same |
+
+  A Linear or Jira change goes to the computer that Settings shows, or to another
+  online computer with the project (`adapter/connectionWrites.ts`). A computer
+  whose own command policy does not let a browser do it is an older DAEX: the page
+  says to update it, and the key is not sent. After a lost answer the page reads
+  the connection again.
+
+  An agent's connect card in a chat takes a Linear, Jira or GitHub key here too:
+  the chat's computer checks and saves it.
 - Lane delete, size and freeing a cloud computer stay in the desktop app.
   Moving a lane or chat onto DAEX Cloud is not built; owner lane sharing is
   desktop-only (`laneShare.*` answers `lane_share_desktop_only`), the guest side

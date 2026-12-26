@@ -7,10 +7,11 @@
 import {
   CLOUD_LANE_JOB_STAGE_LABELS,
   cloudLaneJobGrowsDiskOnly,
+  cloudLaneJobSizes,
   type CloudLaneJobSnapshot,
 } from "../../../shared/cloudLaneLife";
 import { cloudCatalogOf, type CloudAccountState } from "../../../shared/adeCloud";
-import { cloudTier } from "../../../shared/cloudTiers";
+import { cloudSizeNameOf, type CloudSizeId } from "../../../shared/cloudTiers";
 import type { NoticeTone } from "../ui/notice/noticeTones";
 import { BRAND } from "../../../shared/brand";
 
@@ -19,10 +20,9 @@ function withArticle(label: string): string {
   return /^(?:[aeiou]|x-)/i.test(label) ? `an ${label}` : `a ${label}`;
 }
 
-/** A size's name in the account's catalog ("Large"), else its id; null for none. */
-export function cloudSizeLabel(account: CloudAccountState | null, id: string | null): string | null {
-  if (!id) return null;
-  return cloudTier(cloudCatalogOf(account), id)?.label ?? id;
+/** A size's name in the account's catalog ("Large", "Standard 16 GB"), offered or not; null for none. */
+export function cloudSizeLabel(account: CloudAccountState | null, id: CloudSizeId | null): string | null {
+  return id && cloudSizeNameOf(cloudCatalogOf(account), id);
 }
 
 /**
@@ -44,7 +44,8 @@ export type CloudLaneJobPresentation = {
 };
 
 export function cloudLaneJobPresentation(job: CloudLaneJobSnapshot, account: CloudAccountState | null): CloudLaneJobPresentation {
-  const to = cloudSizeLabel(account, job.toSizeId) ?? "the new size";
+  const sizes = cloudLaneJobSizes(job);
+  const to = cloudSizeLabel(account, sizes.to) ?? "the new size";
   const move = job.kind === "move";
   // The same size with a bigger disk: a disk grow (the Android pane's Grow the disk).
   if (cloudLaneJobGrowsDiskOnly(job)) {
@@ -105,12 +106,12 @@ export function cloudLaneJobPresentation(job: CloudLaneJobSnapshot, account: Clo
         title: move ? `The move to ${to} stopped` : `The change to ${to} stopped`,
         stepLine: job.error ?? job.stages.find((stage) => stage.status === "failed")?.error ?? null,
         tone: "error",
-        note: null,
+        note: job.keptTarget ? "The old computer is gone. The new computer has this lane's files and stays." : null,
         row: { state: "failed", label: move ? "Move stopped" : "Size change stopped" },
       };
     case "cancelled":
       return {
-        title: `Kept ${job.laneName} at ${cloudSizeLabel(account, job.fromSizeId) ?? "its size"}`,
+        title: `Kept ${job.laneName} at ${cloudSizeLabel(account, sizes.from) ?? "its size"}`,
         stepLine: null,
         tone: "neutral",
         note: null,

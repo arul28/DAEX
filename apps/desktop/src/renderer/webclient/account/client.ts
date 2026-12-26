@@ -454,7 +454,7 @@ export class BrowserAccountClient {
   private persistedSessionLoadPromise: Promise<PersistedBrowserAccountSession | null> | null = null;
   private readonly directoryEtagCache = new ConditionalEtagCache<unknown>({ maxEntries: 16 });
   private readonly bootstrapSeedStore = new BootstrapCloudSeedStore();
-  private readonly sessionClearListeners = new Set<() => void>();
+  private readonly sessionClearListeners = new Set<(signedOut: boolean) => void>();
   private currentSnapshot: BrowserAccountSnapshot;
   private readonly options: BrowserAccountClientOptions;
   private readonly sessionStore: BrowserAccountSessionPersistence;
@@ -675,6 +675,7 @@ export class BrowserAccountClient {
       return this.getSnapshot();
     }
 
+    let exchanged = false;
     try {
       const token = await this.postToken(config, {
         grant_type: "authorization_code",
@@ -683,11 +684,19 @@ export class BrowserAccountClient {
         code_verifier: pending.verifier,
         redirect_uri: `${this.location.origin}/account/callback`,
       }, null);
+      exchanged = true;
       await this.setSession(token, config);
       this.writeSignedOutByUser(false);
       return await this.loadStartupMachines();
-    } catch {
-      await this.expireSession(`${BRAND.NAME} account sign-in expired or was rejected. Try again.`);
+    } catch (error) {
+      let reason = `${BRAND.NAME} account sign-in couldn't finish. Check your connection and try again.`;
+      if (exchanged) {
+        // The account said yes; this browser refused to store the session.
+        reason = `This browser couldn't save your ${BRAND.NAME} account sign-in. Allow site data for this page, or use another browser.`;
+      } else if (error instanceof TokenExchangeError && error.invalidatesSession) {
+        reason = `${BRAND.NAME} account sign-in expired or was rejected. Try again.`;
+      }
+      await this.expireSession(reason);
       return this.getSnapshot();
     }
   }
@@ -781,12 +790,20 @@ export class BrowserAccountClient {
     authorizeUrl.searchParams.set("scope", "openid profile email offline_access");
     if (!options.clerkSessionReady && this.signedOutByUser()) authorizeUrl.searchParams.set("prompt", "login");
     const url = options.decorateAuthorizeUrl?.(authorizeUrl.toString()) ?? authorizeUrl.toString();
+    // The last attempt's failure is over: a card that polls this one while the
+    // browser leaves must not show it again.
+    if (this.snapshot.state === "auth_expired") {
+      this.snapshot = { ...this.snapshot, state: "signed_out", message: null };
+    }
     this.location.assign(url);
     return url;
   }
 
-  /** Subscribe to session clear events (sign-out, expiry, account switch) so dependent caches drop eagerly. */
-  onSessionCleared(listener: () => void): () => void {
+  /**
+   * Subscribe to session clear events (sign-out, expiry, account switch) so dependent caches drop eagerly.
+   * `signedOut` is true only when the person signed out in this tab.
+   */
+  onSessionCleared(listener: (signedOut: boolean) => void): () => void {
     this.sessionClearListeners.add(listener);
     return () => {
       this.sessionClearListeners.delete(listener);
@@ -808,14 +825,14 @@ export class BrowserAccountClient {
     this.invalidateBootstrapCloudSeed();
   }
 
-  private clearSessionCaches(): void {
+  private clearSessionCaches(signedOut = false): void {
     this.machinesApplyEpoch += 1;
     this.invalidateBootstrapCloudSeed();
     this.directoryEtagCache.clear();
     clearAccountDirectoryEtagCache();
     for (const listener of [...this.sessionClearListeners]) {
       try {
-        listener();
+        listener(signedOut);
       } catch {
         // Cache cleanup listeners must never disrupt sign-out.
       }
@@ -826,7 +843,7 @@ export class BrowserAccountClient {
     this.session = null;
     this.sessionGeneration += 1;
     this.refreshPromise = null;
-    this.clearSessionCaches();
+    this.clearSessionCaches(true);
     this.clearAllPendingOAuth();
     this.writeSignedOutByUser(true);
     this.snapshot = {
@@ -1728,7 +1745,7 @@ export class BrowserAccountClient {
         }
       } catch (cause) {
         if (parseCodedErrorMessage(cause).code === "signed_out") throw cause;
-        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."));
+        throw new Error(encodeCodedErrorMessage("unavailable", "The account directory could not be reached."), { cause });
       }
       const { response, subject, startEpoch, lookup } = attempt;
       if (response.status === 304 && lookup) {
@@ -1840,7 +1857,7 @@ export class BrowserAccountClient {
     } catch {
       return { state: "signed_out", projects: [] };
     }
-    const { ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
+    const { ACCOUNT_PROJECT_LIST_MAX_BYTES, ACCOUNT_PROJECT_PATHS, coerceAccountProjectListResult } = await import("../../../shared/accountProject");
     const cached = () => this.cachedAccountProjects(userId, coerceAccountProjectListResult);
     const failed = () => {
       if (options?.requireFresh) throw new Error("Could not read your projects.");
@@ -1880,7 +1897,7 @@ export class BrowserAccountClient {
         await response.body?.cancel().catch(() => undefined);
         return response.status === 401 ? { state: "signed_out", projects: [] } : failed();
       }
-      body = await readBoundedAccountDirectoryJson(response, 24 * 1024 * 1024);
+      body = await readBoundedAccountDirectoryJson(response, ACCOUNT_PROJECT_LIST_MAX_BYTES);
     } catch {
       return failed();
     }

@@ -14,8 +14,11 @@ import {
   type CloudChatMessageSettings,
 } from "../../../../account-directory/src/cloud/contract";
 import { isAccountAnsweredPin } from "../../shared/adeCloud/binding";
+import { sendCarriesFiles } from "../../shared/adeCloud/chatQueue";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
+import { normalizeSessionLeadConfig } from "../../shared/lead";
+import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
 import type {
@@ -83,6 +86,8 @@ export type SavedChatLocation = {
   /** True when no connection target exists any more: nothing can be sent there. */
   computerGone: boolean;
   row: CloudSavedChatRow;
+  /** Original un-routed saved row as received from the server (preserves `readMachineKey` across repeated moves). */
+  sourceRow?: CloudSavedChatRow;
 };
 
 /**
@@ -187,14 +192,29 @@ export function replaceSavedChatLocations(next: Array<{ pinKey: string; location
 
 /** Register one saved-copy location on demand (e.g., paginated deeplink recovery beyond page 10 or on a connected machine). */
 export function registerSavedChatLocation(pinKey: string, location: SavedChatLocation): void {
-  locations.set(locationKey(pinKey, location.chatId), location.pinKey ? location : { ...location, pinKey });
+  const nextKey = locationKey(pinKey, location.chatId);
+  // One computer owns a saved chat at a time: drop any stale prior-pin entry
+  // for this chat (e.g. from before a lane move) so `savedChatLocationForSession`
+  // always returns the current computer's location.
+  for (const [key, existing] of locations) {
+    if (key !== nextKey && existing.chatId === location.chatId) {
+      locations.delete(key);
+    }
+  }
+  locations.set(nextKey, location.pinKey ? location : { ...location, pinKey });
   for (const listener of locationListeners) listener();
 }
 
 /** A change made to saved copies here: a chat pane reads its title and settings from these rows (`savedChatSummary`). */
 export function patchSavedChatLocations(sessionIds: ReadonlySet<string>, patch: Partial<CloudSavedChatRow>): void {
   for (const [key, location] of locations) {
-    if (sessionIds.has(location.chatId)) locations.set(key, { ...location, row: { ...location.row, ...patch } });
+    if (sessionIds.has(location.chatId)) {
+      locations.set(key, {
+        ...location,
+        row: { ...location.row, ...patch },
+        ...(location.sourceRow ? { sourceRow: { ...location.sourceRow, ...patch } } : {}),
+      });
+    }
   }
 }
 
@@ -220,6 +240,7 @@ const answeredSavedCopies = new Map<string, SavedChatLocation>();
 const MAX_ANSWERED_SAVED_COPIES = 200;
 
 registerAccountOwnedCache("cloud: saved chats locations and picks", () => {
+  replaceCloudConnectionTargets([]);
   locations.clear();
   answeredSavedCopies.clear();
   queuedChatPicks.clear();
@@ -234,6 +255,15 @@ function noteSavedCopyAnswered(location: SavedChatLocation): void {
   }
 }
 
+/** The saved cloud chats known in these lanes (in-memory index only, never blocks). */
+export function savedChatIdsForLanes(laneIds: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (const { chatId, row } of locations.values()) {
+    if (row.laneId && laneIds.has(row.laneId)) out.push(chatId);
+  }
+  return out;
+}
+
 /**
  * The saved copy of a chat by its id alone, whatever pin asked. For a read
  * whose pin names a connection this window no longer has ("Remote target was
@@ -242,6 +272,14 @@ function noteSavedCopyAnswered(location: SavedChatLocation): void {
 export function savedChatLocationForSession(sessionId: string): SavedChatLocation | null {
   for (const location of locations.values()) {
     if (location.chatId === sessionId) return location;
+  }
+  return null;
+}
+
+/** The account key of a deleted computer whose saved chats show under a connection this window still has. */
+export function goneSavedChatsMachineKey(machineId: string): string | null {
+  for (const location of locations.values()) {
+    if (location.computerGone && location.machineId === machineId) return location.machineKey;
   }
   return null;
 }
@@ -297,6 +335,10 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     cloudSavedCopy: true,
     ...(row.settledAt ? { settledAt: row.settledAt } : {}),
     ...(row.snoozedUntil ? { snoozedUntil: row.snoozedUntil } : {}),
+    // In its Workstream Group while its computer rests, beside the group's live chats.
+    workGroup: normalizeSessionWorkGroup(row.workGroup),
+    // Still a Lead at rest: it stays in Leads with its avatar, and its threads stay under it.
+    lead: normalizeSessionLeadConfig(row.lead),
     // It waits on the person's answer, which wakes its computer: Needs you, as live.
     ...(waiting && !computerGone ? { attentionSource: "provider_structured" as const } : {}),
     // Its computer saved it after a turn that died on an error: Failed, as live.
@@ -791,11 +833,6 @@ function cloudConnectionQueueTarget(pin: OpenProjectBinding | null | undefined, 
   const machineKey = chatQueueMachineKey(pin, saved);
   // With no saved copy here, the server reads the chat's agent and model from its own.
   return machineKey ? { machineKey, chatId: sessionId, pinKey: saved?.pinKey ?? pin?.key, row: saved?.row ?? { provider: null, model: null } } : null;
-}
-
-/** Files, context or thread comments ride this send: the account's queue takes text only. */
-function sendCarriesFiles(args: Parameters<AgentChatApi["send"]>[0]): boolean {
-  return (args.attachments?.length ?? 0) > 0 || (args.contextAttachments?.length ?? 0) > 0 || args.includeThreadComments === true;
 }
 
 /**

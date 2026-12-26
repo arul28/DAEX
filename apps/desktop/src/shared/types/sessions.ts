@@ -28,8 +28,18 @@ import type { ModelId } from "./core";
 import type { LaneLinearIssue, LaneType } from "./lanes";
 import type { SessionBackgroundWork } from "../sessionCanonicalState";
 import type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary } from "../workGroups";
+import type { LeadAvatarConfig, LeadAvatarMaterial, LeadAvatarSpec, LeadChildReportMode, SessionLeadConfig } from "../lead";
 
-export type { SessionPrFollowUpVerdict, SessionWorkGroup, WorkGroupSummary };
+export type {
+  SessionPrFollowUpVerdict,
+  SessionWorkGroup,
+  WorkGroupSummary,
+  LeadAvatarConfig,
+  LeadAvatarMaterial,
+  LeadAvatarSpec,
+  LeadChildReportMode,
+  SessionLeadConfig,
+};
 
 /**
  * Fixed activity labels for a live turn. ADE detects them from the turn's tool
@@ -187,6 +197,16 @@ export function isTrackedAgentCliToolType(
     || toolType === "claude-orchestrated"
     || toolType === "codex-orchestrated"
     || toolType === "opencode-orchestrated";
+}
+
+/**
+ * Whether `toolType` represents an agent chat (Cursor or any `*-chat` tool);
+ * tracked CLIs and plain shells return false.
+ */
+export function isChatToolType(toolType: string | null | undefined): boolean {
+  if (!toolType) return false;
+  const normalized = toolType.trim().toLowerCase();
+  return normalized === "cursor" || normalized.endsWith("-chat");
 }
 
 export type TerminalRuntimeState = "running" | "waiting-input" | "idle" | "exited" | "killed";
@@ -454,6 +474,8 @@ export type TerminalSessionSummary = {
   statusNote?: string | null;
   /** Optional cross-lane / cross-machine workstream group metadata (`terminal_sessions.work_group_json`). */
   workGroup?: SessionWorkGroup | null;
+  /** Optional DAEX Lead coordinator configuration (`terminal_sessions.lead_json`). */
+  lead?: SessionLeadConfig | null;
   /** Optional in-memory Jev verdict for merged-PR follow-up triage (falls back to deterministic cues). */
   prFollowUpVerdict?: SessionPrFollowUpVerdict | null;
   /** Optional for older peers and project databases that predate this report. */
@@ -571,9 +593,9 @@ export type TerminalSessionSummary = {
   spawnKind?: AgentChatSpawnKind;
   /**
    * Host-computed count of settled same-lane nested subagents (including
-   * grandchildren flattened to this root parent) when a compact session list
-   * omits settled nested subagents (`excludeSettledSubagents: true`). Absent on
-   * older hosts or when 0.
+   * grandchildren flattened to this root parent, stopping below any non-root
+   * DAEX Lead) when a compact session list omits settled nested subagents
+   * (`excludeSettledSubagents: true`). Absent on older hosts or when 0.
    */
   settledSubagentCount?: number;
   /**

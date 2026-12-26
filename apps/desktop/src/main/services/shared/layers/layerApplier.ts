@@ -32,6 +32,7 @@ import {
   zstdDecompress,
   type TarLimits,
 } from "./zstdPatch";
+import { readRecord } from "../../../../shared/guards";
 
 /**
  * App-agnostic fast-layer downloader, patch reconstructor and stager.
@@ -171,12 +172,6 @@ export type StageLayerOfferResult =
 
 export type LayerFetch = (url: string, init: RequestInit) => Promise<Response>;
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
-}
-
 function str(value: unknown, max = 2048): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -197,7 +192,7 @@ function parseKind(value: unknown): LayerUpdateKind | null {
 
 /** Parses the unsigned Traffic Cop `layerOffer`; returns null for anything malformed. */
 export function parseLayerOffer(raw: unknown): LayerOffer | null {
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   if (!rec) return null;
   const kind = parseKind(rec.kind);
   const version = str(rec.version, 64);
@@ -220,7 +215,7 @@ export function parseLayerOffer(raw: unknown): LayerOffer | null {
 }
 
 function parseArtifact(raw: unknown): LayerReleaseArtifact | null {
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   const url = str(rec?.url);
   const sha256 = str(rec?.sha256, 64)?.toLowerCase() ?? null;
   const size = posInt(rec?.size);
@@ -230,7 +225,7 @@ function parseArtifact(raw: unknown): LayerReleaseArtifact | null {
 
 function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" {
   if (raw == null) return null;
-  const rec = asRecord(raw);
+  const rec = readRecord(raw);
   const layerId = str(rec?.layerId, 128);
   const tarSha256 = str(rec?.tarSha256, 64)?.toLowerCase() ?? null;
   const tarSize = posInt(rec?.tarSize);
@@ -242,7 +237,7 @@ function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" 
   if (Array.isArray(rec?.patches)) {
     for (const entry of rec.patches.slice(0, 16)) {
       const artifact = parseArtifact(entry);
-      const fromTarSha256 = str(asRecord(entry)?.fromTarSha256, 64)?.toLowerCase() ?? null;
+      const fromTarSha256 = str(readRecord(entry)?.fromTarSha256, 64)?.toLowerCase() ?? null;
       if (artifact && fromTarSha256 && SHA256_RE.test(fromTarSha256)) patches.push({ ...artifact, fromTarSha256 });
     }
   }
@@ -253,7 +248,7 @@ function parseComponent(raw: unknown): LayerReleaseComponent | null | "invalid" 
 export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   let rec: Record<string, unknown> | null;
   try {
-    rec = asRecord(JSON.parse(bytes.toString("utf8")) as unknown);
+    rec = readRecord(JSON.parse(bytes.toString("utf8")) as unknown);
   } catch {
     return null;
   }
@@ -279,7 +274,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
     }
     platforms = parsedPlatforms.length > 0 ? parsedPlatforms : null;
   }
-  const compat = asRecord(rec.shellCompat);
+  const compat = readRecord(rec.shellCompat);
   const minShellVersion = compat?.minShellVersion == null ? null : str(compat.minShellVersion, 64);
   const maxShellVersion = compat?.maxShellVersion == null ? null : str(compat.maxShellVersion, 64);
   if (compat?.minShellVersion != null && !minShellVersion) return null;
@@ -289,7 +284,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   const schemaFingerprint = str(compat?.schemaFingerprint, 256);
   const dbCompat = nonNegInt(compat?.dbCompat);
   const syncProtocol = parseShellSyncProtocol(compat?.syncProtocol);
-  const components = asRecord(rec.components);
+  const components = readRecord(rec.components);
   const desktop = parseComponent(components?.desktop);
   const brain = parseComponent(components?.brain);
   if (
@@ -306,7 +301,7 @@ export function parseLayerRelease(bytes: Buffer): LayerRelease | null {
   let media: LayerRelease["media"] = null;
   if (rec.media != null) {
     const artifact = parseArtifact(rec.media);
-    const mediaRec = asRecord(rec.media);
+    const mediaRec = readRecord(rec.media);
     const tarSha256 = str(mediaRec?.tarSha256, 64)?.toLowerCase() ?? null;
     const tarSize = posInt(mediaRec?.tarSize);
     if (!artifact || !tarSha256 || !SHA256_RE.test(tarSha256) || tarSize === null || !desktop) return null;
@@ -457,7 +452,7 @@ class LayerDownloadError extends Error {
 function isDownloadTimeoutError(error: unknown, signal: AbortSignal, depth = 0): boolean {
   if (signal.aborted) return true;
   if (depth >= 8) return false;
-  const rec = asRecord(error);
+  const rec = readRecord(error);
   if (!rec) return false;
   if (rec.name === "TimeoutError" || rec.name === "AbortError") return true;
   if (
@@ -665,7 +660,7 @@ export async function stageLayerOffer(options: StageLayerOfferOptions): Promise<
   }
   let keyId: string | null = null;
   try {
-    keyId = str(asRecord(JSON.parse(releaseBytes.toString("utf8")) as unknown)?.keyId, 128);
+    keyId = str(readRecord(JSON.parse(releaseBytes.toString("utf8")) as unknown)?.keyId, 128);
   } catch {
     keyId = null;
   }
@@ -1060,7 +1055,7 @@ function readLayerVersion(layerDir: string): string | null {
   try {
     const bytes = fs.readFileSync(path.join(layerDir, LAYER_MANIFEST_FILENAME));
     if (bytes.length > MAX_RELEASE_BYTES) return null;
-    return str(asRecord(JSON.parse(bytes.toString("utf8")) as unknown)?.version, 64);
+    return str(readRecord(JSON.parse(bytes.toString("utf8")) as unknown)?.version, 64);
   } catch {
     return null;
   }

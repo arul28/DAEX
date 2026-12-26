@@ -16,6 +16,12 @@ daex prs checks <pr-id-or-number-or-url> --text
 daex prs comments <pr-id-or-number-or-url> --text
 ```
 
+Leave the PR out of `show`, `checks`, `comments`, `reply` and `resolve-thread` and
+they use the PR of the lane you are in (or `--lane <lane>`), and print which PR
+that was. They refuse when the lane has no PR, or when the linked PR belongs to
+another branch: name the PR then. Commands that change the PR itself (`merge`,
+`close`, `comment`, `body`, `title`) always need it named.
+
 Use `daex help prs` and `daex help git rebase` before guessing PR or rebase flags.
 
 ## Open a PR with `daex prs create`
@@ -189,6 +195,7 @@ a thread:
 daex prs comments <pr> --text                                  # the open threads and their ids
 daex prs reply <pr> --thread <id> --body "Fixed in <sha>. <what changed>"
 daex prs resolve-thread <pr> --thread <id>
+daex prs resolve-thread --thread <id>                          # the same, on your lane's PR
 ```
 
 Every `daex prs` command that posts text takes `--body "<text>"` or

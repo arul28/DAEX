@@ -17,6 +17,114 @@ enum WorkFreeModelsMachine {
   case unreachable
 }
 
+/// Resolves the explicit `SyncCatalogProject` for `chat.modelCatalog` when an
+/// in-chat model picker queries the focused computer (`ADE-IOS-45`). Returns
+/// nil for personal chats, remote-machine chats (which query their own host via
+/// `catalogMachine`), and chats belonging to the focused computer's active open
+/// project. Returns the chat's own project when an account project is focused
+/// or the chat belongs to another project/checkout on the focused computer.
+func workModelPickerCatalogProject(
+  isPersonalChat: Bool,
+  isFocusedHost: Bool,
+  focusedMachineKey: String?,
+  chatContext: WorkChatCrossProjectContext?,
+  commandScope: (projectId: String?, rootPath: String?),
+  isAccountProjectScope: Bool,
+  isActiveProject: (String, String?) -> Bool
+) -> SyncCatalogProject? {
+  guard !isPersonalChat, isFocusedHost else { return nil }
+  func focusedProject(_ rawId: String, rootPath: String?) -> (projectId: String, rootPath: String?)? {
+    let parsed = syncFleetParseMarkedProjectId(rawId)
+    if let parsed, parsed.machineKey != focusedMachineKey { return nil }
+    let plainId = (parsed?.projectId ?? rawId).trimmingCharacters(in: .whitespacesAndNewlines)
+    return plainId.isEmpty ? nil : (plainId, rootPath)
+  }
+  let candidate: (projectId: String, rootPath: String?)? = {
+    if let context = chatContext,
+       context.machineKey == nil || context.machineKey == focusedMachineKey,
+       let resolved = focusedProject(context.projectId, rootPath: context.projectRootPath) {
+      return resolved
+    }
+    if let rawId = commandScope.projectId,
+       let resolved = focusedProject(rawId, rootPath: commandScope.rootPath) {
+      return resolved
+    }
+    return nil
+  }()
+  guard let candidate else { return nil }
+  if !isAccountProjectScope, isActiveProject(candidate.projectId, candidate.rootPath) {
+    return nil
+  }
+  return SyncCatalogProject(id: candidate.projectId, rootPath: candidate.rootPath)
+}
+
+/// Resolves the model picker's target machine and focused-computer project for
+/// a chat session opened from a sheet outside `WorkChatSessionView` (handoff
+/// sheets).
+@MainActor
+func workChatModelPickerTarget(
+  syncService: SyncService,
+  sessionId: String
+) -> (machine: WorkFreeModelsMachine, project: SyncCatalogProject?) {
+  if let remote = syncService.remoteChatConnection(for: sessionId) {
+    return (.host(remote), nil)
+  }
+  if syncService.isRemoteMachineChat(sessionId: sessionId) {
+    return (.unreachable, nil)
+  }
+  let project = workModelPickerCatalogProject(
+    isPersonalChat: false,
+    isFocusedHost: true,
+    focusedMachineKey: syncService.focusedMachineKey,
+    chatContext: nil,
+    commandScope: syncService.chatCommandScope(for: sessionId),
+    isAccountProjectScope: syncService.isAccountProjectScope,
+    isActiveProject: { syncService.isActiveProject(id: $0, rootPath: $1) }
+  )
+  return (.host(syncService), project)
+}
+
+/// True when a catalog read ended due to cancellation or an expected scoping /
+/// link condition (`ADE` error codes `14` not connected / unsupported, `15`
+/// offline / action unavailable on this machine, `24` socket-close / transport
+/// abort, `26` account-project scope refusal / switching project / connection
+/// closed). Stops per-provider refresh loops without capturing Sentry noise
+/// (`ADE-IOS-45`).
+func workModelPickerShouldStopRefresh(_ error: Error, taskCancelled: Bool = false) -> Bool {
+  if taskCancelled || error is CancellationError { return true }
+  let nsError = error as NSError
+  return nsError.domain == "ADE" && (nsError.code == 14 || nsError.code == 15 || nsError.code == 24 || nsError.code == 26)
+}
+
+/// Whether the host serving `WorkModelPickerSheet`'s main catalog currently has
+/// a live link, checking remote `.personal` chats against their own machine's
+/// fleet connection instead of the focused computer.
+@MainActor
+func workModelPickerCatalogHostConnected(
+  commandScope: WorkModelPickerScope,
+  catalogOffPrimary: Bool,
+  catalogMachine: WorkFreeModelsMachine,
+  personalMachineKey: String?,
+  focusedMachineKey: String?,
+  focusedConnected: Bool,
+  fleetConnectionConnected: (String) -> Bool
+) -> Bool {
+  if commandScope == .personal {
+    let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !key.isEmpty && key != focusedMachineKey {
+      return fleetConnectionConnected(key)
+    }
+    return focusedConnected
+  }
+  if catalogOffPrimary {
+    if case .host(let host) = catalogMachine {
+      return host.providerAccountsConnected
+    }
+    return false
+  }
+  return focusedConnected
+}
+
 /// Mobile model picker — desktop-shaped Favorites / Recents / Providers layout.
 /// Mirrors `apps/desktop/src/renderer/components/shared/ModelPicker/`: a
 /// vertical rail on the leading edge picks the section (Favorites, Recents,
@@ -173,6 +281,10 @@ struct WorkModelPickerSheet: View {
   @State private var consentModel: WorkModelOption?
   /// A tap on an ADE Free Model in a chat that reports to its parent: the reason, nothing picked.
   @State private var blockedFreeModelNotice = false
+  /// Incremented by the fleet observer only when the target remote host's
+  /// connected boolean actually flips, so reconnect retries fire without
+  /// re-rendering on unrelated fleet updates.
+  @State private var fleetHostLinkTick = 0
   @State private var selection: ModelPickerRailSelection = .favorites
   @State private var searchText: String = ""
   /// `scopedCatalog` is O(models) and `catalog` is read ~10x per body pass, which
@@ -186,6 +298,7 @@ struct WorkModelPickerSheet: View {
   @State private var rawCatalogGroups: [WorkModelCatalogGroup]?
   @State private var scoped = PickerCatalog(groups: [], freeGroups: [])
   @State private var isLoadingCatalog = false
+  @State private var catalogRetryNonce = 0
   /// Why ADE Cloud's model list didn't load (the account server failed).
   @State private var cloudCatalogError: String?
   /// When a resting chat's picker stops waiting for the models its computer saved (`loadCloudCatalog`).
@@ -365,6 +478,41 @@ struct WorkModelPickerSheet: View {
     }
   }
 
+  /// True when the active catalog target reads from a remote `MachineFleet`
+  /// connection rather than the focused primary `SyncService` link or a static
+  /// saved cloud catalog.
+  private var catalogObservesFleet: Bool {
+    guard cloudCatalog == nil else { return false }
+    if catalogOffPrimary { return true }
+    if commandScope == .personal {
+      let key = personalMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      return !key.isEmpty && key != syncService.focusedMachineKey
+    }
+    return false
+  }
+
+  private var catalogFleetWatchKey: String {
+    guard catalogObservesFleet else { return "none" }
+    let fleetId = syncService.machineFleet.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+    return "\(catalogMachineKey)|\(fleetId)"
+  }
+
+  /// Whether the host serving the main catalog currently has a live link.
+  private var catalogHostConnected: Bool {
+    let _ = fleetHostLinkTick
+    return workModelPickerCatalogHostConnected(
+      commandScope: commandScope,
+      catalogOffPrimary: catalogOffPrimary,
+      catalogMachine: catalogMachine,
+      personalMachineKey: personalMachineKey,
+      focusedMachineKey: syncService.focusedMachineKey,
+      focusedConnected: syncService.connectionState == .connected,
+      fleetConnectionConnected: { key in
+        syncService.machineFleet?.connection(for: key)?.providerAccountsConnected == true
+      }
+    )
+  }
+
   /// Whose models the page lists: the machine, then the project they are read
   /// in. A change of either starts the lists over.
   private var catalogMachineKey: String {
@@ -380,7 +528,7 @@ struct WorkModelPickerSheet: View {
       case .host(let host): machine = "host:\(WorkFreeModelsStatusStore.key(for: host))"
       }
     }
-    guard commandScope == .project else { return machine }
+    guard commandScope == .project, !catalogOffPrimary else { return machine }
     let project = catalogProject.map { [$0.id, $0.rootPath ?? ""] }
       ?? [syncService.activeProjectId ?? "", syncService.activeProjectRootPath ?? ""]
     return ([machine] + project).joined(separator: "|")
@@ -599,38 +747,38 @@ struct WorkModelPickerSheet: View {
         picker.load(syncService: syncService)
       }
     }
-    .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)") {
+    .task(id: "\(currentModelId)\u{0}\(currentProvider)\u{0}\(cloudCatalog.map { "\($0.version ?? "")/\($0.providers.count)" } ?? "")\u{0}\(catalogMachineKey)\u{0}\(catalogRetryNonce)") {
       // Another machine now (the CTO's home moved): its list replaces the old one's, never joins it.
       if loadedCatalogMachineKey != catalogMachineKey {
         if loadedCatalogMachineKey != nil { resetHostGroupsForNewMachine() }
         loadedCatalogMachineKey = catalogMachineKey
       }
-      await loadLiveCatalog()
-      pickInitialSelectionIfNeeded()
-      if case .providerGroup(let key, _) = selection {
-        await refreshCatalog(for: key)
+      await loadAndRefreshCatalog()
+    }
+    // The computer is back: read its models without a tap on Retry.
+    .task(id: catalogFleetWatchKey) {
+      guard catalogObservesFleet, let fleet = syncService.machineFleet else { return }
+      // Catch a link flip that happened between initial render and task start.
+      var last = catalogHostConnected
+      if last && machineCatalogError != nil && catalog.isEmpty {
+        fleetHostLinkTick &+= 1
+        retryCatalog()
       }
-      // The host lists a provider whose models come from its own CLI or a
-      // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
-      // has read them. A group that is not listed has no tile to tap, so its
-      // per-group refresh never runs: ask for each missing one here. One at a
-      // time, so the last catalog applied is the most complete. An OpenCode
-      // group with only the chat's own DAEX Free Model has no tile either.
-      if cloudCatalog == nil {
-        for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key && $0.withoutAdeFreeModels != nil }) != true {
-          guard !Task.isCancelled else { return }
-          await refreshCatalog(for: key)
+      for await _ in fleet.$machines.values {
+        let now = catalogHostConnected
+        if now != last {
+          last = now
+          fleetHostLinkTick &+= 1
         }
       }
+    }
+    .onChange(of: catalogHostConnected) { wasConnected, connected in
+      guard !wasConnected, connected, machineCatalogError != nil, catalog.isEmpty else { return }
+      retryCatalog()
     }
     // The scoped catalog is cached, so a change to either scoping input must
     // re-scope it. Both are `let`s the parent can replace while this `@State`
     // survives, so neither can be assumed constant for the sheet's lifetime.
-    // The computer is back: read its models without a tap on Retry.
-    .onChange(of: syncService.connectionState == .connected) { _, connected in
-      guard connected, machineCatalogError != nil, catalog.isEmpty else { return }
-      Task { await retryCatalog() }
-    }
     .onChange(of: availableModelIds) { _, _ in rescopeCatalog() }
     .onChange(of: cursorAvailabilityMode) { _, _ in rescopeCatalog() }
     // The account's ADE Free Models answer (a consent, a country) and the computer's version move their rows.
@@ -957,7 +1105,7 @@ struct WorkModelPickerSheet: View {
     ScrollView {
       ADEEmptyStateView(symbol: "exclamationmark.icloud", title: title, message: message, tint: ADEColor.warning) {
         Button("Retry") {
-          Task { await retryCatalog() }
+          retryCatalog()
         }
         .buttonStyle(ADEKitButtonStyle())
       }
@@ -1006,6 +1154,7 @@ struct WorkModelPickerSheet: View {
       }
     }
     .defaultScrollAnchor(presets.isEmpty ? .center : .top, for: .alignment)
+    .scrollIndicators(.hidden)
   }
 
   @ViewBuilder
@@ -1070,17 +1219,43 @@ struct WorkModelPickerSheet: View {
   // MARK: Behavior
 
   @MainActor
-  private func retryCatalog() async {
+  private func retryCatalog() {
     guard !isLoadingCatalog else { return }
-    await loadLiveCatalog()
+    catalogRetryNonce &+= 1
+  }
+
+  /// Loads the base catalog and, once it succeeds, refreshes the selected
+  /// provider group plus any unlisted probe-only providers. Shared by initial
+  /// open, manual Retry, and reconnect so a recovered load never stays missing
+  /// probe-only groups.
+  @MainActor
+  private func loadAndRefreshCatalog() async {
+    let loaded = await loadLiveCatalog()
     pickInitialSelectionIfNeeded()
+    guard loaded else { return }
+    if case .providerGroup(let key, _) = selection {
+      guard await refreshCatalog(for: key) else { return }
+    }
+    // The host lists a provider whose models come from its own CLI or a
+    // probe (OpenCode, Cursor, Droid, Pi, the ACP providers…) only once it
+    // has read them. A group that is not listed has no tile to tap, so its
+    // per-group refresh never runs: ask for each missing one here. One at a
+    // time, so the last catalog applied is the most complete. An OpenCode
+    // group with only the chat's own DAEX Free Model has no tile either.
+    if cloudCatalog == nil {
+      for key in Self.refreshableGroupKeys where rawCatalogGroups?.contains(where: { $0.key == key && $0.withoutAdeFreeModels != nil }) != true {
+        guard !Task.isCancelled else { return }
+        guard await refreshCatalog(for: key) else { break }
+      }
+    }
   }
 
   @MainActor
-  private func loadLiveCatalog() async {
+  @discardableResult
+  private func loadLiveCatalog() async -> Bool {
     if let cloudCatalog {
       await loadCloudCatalog(cloudCatalog)
-      return
+      return true
     }
     let scope = catalogMachineKey
     isLoadingCatalog = true
@@ -1101,12 +1276,14 @@ struct WorkModelPickerSheet: View {
         // A computer still opening the project answers the second read.
         hostCatalog = try await modelCatalog(mode: "cached")
       }
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
       apply(hostCatalog: hostCatalog)
+      return true
     } catch {
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
-      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": String(describing: error)])
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
+      CrashReporting.breadcrumb("model-picker", message: "catalog read failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
       machineCatalogError = error.localizedDescription
+      return false
     }
   }
 
@@ -1284,7 +1461,9 @@ struct WorkModelPickerSheet: View {
         guard !Task.isCancelled, loadedCatalogMachineKey == scope, catalogMachineKey == scope else { return }
         apply(hostCatalog: fresh)
       } catch {
-        CrashReporting.capture(error, context: ["area": "model_picker.free_refresh"], withText: false)
+        if !workModelPickerShouldStopRefresh(error, taskCancelled: Task.isCancelled) {
+          CrashReporting.capture(error, context: ["area": "model_picker.free_refresh"], withText: false)
+        }
         return
       }
     }
@@ -1308,7 +1487,9 @@ struct WorkModelPickerSheet: View {
     do {
       read = try await workReadModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider)
     } catch {
-      CrashReporting.capture(error, context: ["area": "model_picker.free_catalog", "mode": mode], withText: false)
+      if !workModelPickerShouldStopRefresh(error, taskCancelled: Task.isCancelled) {
+        CrashReporting.capture(error, context: ["area": "model_picker.free_catalog", "mode": mode], withText: false)
+      }
       return false
     }
     guard let hostCatalog = read, !Task.isCancelled, freeModelsHostKey == key else { return false }
@@ -1329,22 +1510,29 @@ struct WorkModelPickerSheet: View {
     "copilot", "devin", "antigravity", "lmstudio", "ollama",
   ]
 
-  private func refreshCatalog(for groupKey: String) async {
-    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return }
+  @MainActor
+  @discardableResult
+  private func refreshCatalog(for groupKey: String) async -> Bool {
+    guard cloudCatalog == nil, Self.refreshableGroupKeys.contains(groupKey) else { return true }
     let refreshProvider = groupKey
     let scope = catalogMachineKey
     do {
       let hostCatalog = try await modelCatalog(mode: "refresh-stale", refreshProvider: refreshProvider)
-      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+      guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
       apply(hostCatalog: hostCatalog)
       if hostCatalog.stale == true {
         let freshCatalog = try await modelCatalog(mode: "force", refreshProvider: refreshProvider)
-        guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return }
+        guard !Task.isCancelled, loadedCatalogMachineKey == scope else { return false }
         apply(hostCatalog: freshCatalog)
       }
+      return true
     } catch {
+      if workModelPickerShouldStopRefresh(error, taskCancelled: Task.isCancelled) {
+        return false
+      }
       // Keep stale catalog visible.
       CrashReporting.capture(error, context: ["area": "model_picker.refresh", "provider": groupKey], withText: false)
+      return true
     }
   }
 
@@ -1375,7 +1563,12 @@ struct WorkModelPickerSheet: View {
       guard case .host(let host) = catalogMachine else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer isn't connected. Connect it, then try again."])
       }
-      guard let catalog = await workModelCatalog(on: host, mode: mode, refreshProvider: refreshProvider) else {
+      guard let catalog = try await workReadModelCatalog(
+        on: host,
+        mode: mode,
+        refreshProvider: refreshProvider,
+        cursorSource: cursorSource
+      ) else {
         throw NSError(domain: "ADE", code: 14, userInfo: [NSLocalizedDescriptionKey: "That computer's models could not be read. Try again."])
       }
       return catalog
@@ -1885,6 +2078,7 @@ struct ModelPickerContentPane: View {
       .adeKitCard(padding: nil)
       .padding(12)
     }
+    .scrollIndicators(.hidden)
     .id(isSearching)
   }
 

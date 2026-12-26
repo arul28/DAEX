@@ -1,16 +1,15 @@
 import type { AdeFreeModel } from "../../../desktop/src/shared/adeFreeModels";
 import type { CloudWaitUntil } from "./analytics";
 import { sendOwnerAlert } from "./blocks";
-import { barLimitMicros, barReportLine, holdAllowance, parkHold, parkedHolds, releaseHold, settleHold, usdMicros, type AllowanceHold } from "./freeModelsBar";
+import { barReportLine, holdAllowance, isHold, parkHold, releaseHold, settleHold, takeParkedHolds, usdMicros, type AllowanceHold, type HoldCost, type HoldRefusal } from "./freeModelsBar";
 import { ALL, type GravityEnv } from "./gravity";
 import { utcDay } from "./plans";
-import { type CloudSettings } from "./settings";
 import { fallbackMode } from "./sponsoredSwitch";
 export { fallbackMode };
-import { readCloudSettings } from "./settings";
+import { CLOUD_SETTINGS, readCloudSettings, type CloudSettings } from "./settings";
 import { countInSettings, logCloud, readTimeSetting, reportCloudFailure, reportOutage, writeSetting } from "./store";
 import { fallbackAnswerReader, readRefusal, relayHeaders, relayPlain, tokenCount, watchedStream, type UpstreamRefusal } from "./freeModelsStream";
-import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttachmentNotes } from "./freeModelsContent";
+import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, maxInputTokens, textOnly, withAttachmentNotes } from "./freeModelsContent";
 
 /**
  * DAEX Free Models on DAEX's own key: OpenRouter's OpenAI-compatible API
@@ -35,8 +34,11 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttach
  * its cost (the person stopped it) is settled by the minute cron from the
  * upstream's own record (`settleStoppedCalls`). A plain call whose answer was
  * lost, or an answered call that could not be counted, keeps its hold (its
- * work may have been done). There is no limit for every account together: the owner
- * gets one email a day when that passes `free_models_fallback_daily_usd`.
+ * work may have been done). Every account together has a hard limit a UTC day,
+ * `free_models_fallback_hard_daily_usd`, held in the same write: past it no
+ * call goes on this key until midnight. The owner gets one email a day when
+ * the spending passes `free_models_fallback_daily_usd`, and one when the hard
+ * limit first refuses a call.
  */
 
 /**
@@ -55,13 +57,20 @@ import { BYTES_PER_TOKEN, estimatedInputTokens, imagesOnly, textOnly, withAttach
  * by list price, $0.0015 to $0.0020 on these; 1214 $0.0062 and $0.0018. GLM's
  * lowest list price was also its cheapest turn.
  */
-type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[] };
+type FallbackPrices = { model: string; prompt: number; completion: number; hosts?: readonly string[]; extra?: typeof OPENAI_EXTRA };
+/**
+ * What OpenAI's models can cost over their list price, as OpenRouter lists it (2026-12-25): input written to the
+ * cache, and a call with more input than `longOver` tokens, all of it. `max_price` isn't documented to count either.
+ */
+const OPENAI_EXTRA = { cacheWrite: 1.25, longOver: 272_000, longPrompt: 2, longCompletion: 1.5 };
+/** The longest input any of these models takes: the upstream refuses more. */
+const MAX_CONTEXT_TOKENS = 1_050_000;
 const FALLBACK_MODELS: Record<string, FallbackPrices> = {
   "deepseek-v4.1-flash-1214": { model: "deepseek/deepseek-v4.1-flash-1214", prompt: 0.15, completion: 0.6, hosts: ["pearl-research/fp4", "wafer/us", "inferact-vllm"] },
   "deepseek-v4.1-flash": { model: "deepseek/deepseek-v4.1-flash-1017", prompt: 0.15, completion: 0.6, hosts: ["cohere/fp8", "modelrun/fp4", "tenstorrent/fp8", "sail-research/fp4", "pearl-research/fp4"] },
   "glm-5.3-flash": { model: "z-ai/glm-5.3-flash", prompt: 0.15, completion: 0.5 },
-  "gpt-6.1-terra": { model: "openai/gpt-6.1-terra", prompt: 1, completion: 5 },
-  "gpt-6.2-sol": { model: "openai/gpt-6.2-sol", prompt: 2, completion: 10 },
+  "gpt-6.1-terra": { model: "openai/gpt-6.1-terra", prompt: 1, completion: 5, extra: OPENAI_EXTRA },
+  "gpt-6.2-sol": { model: "openai/gpt-6.2-sol", prompt: 2, completion: 10, extra: OPENAI_EXTRA },
 };
 
 /** Whether DAEX's own key has a host for the model. */
@@ -104,17 +113,15 @@ const PASSED_FIELDS = [
   "frequency_penalty", "presence_penalty", "repetition_penalty", "response_format", "reasoning_effort", "include_reasoning",
 ] as const;
 
-export type FallbackLimits = { accountMicros: number; settings: CloudSettings };
-
 /**
- * The account's limit while DAEX's own key may take calls (the switch at `on`
- * or `only`), or null while it is off (`fallbackMode`) or the key was refused
- * in the last `KEY_REFUSED_PAUSE_MS`.
+ * Whether DAEX's own key may take calls: the switch at `on` or `only`
+ * (`fallbackMode`), and the key not refused in the last `KEY_REFUSED_PAUSE_MS`.
+ * Still true on a day whose hard limit is reached: the models stay listed, and
+ * `holdAllowance` refuses each call with that reason, so the person reads a
+ * sentence and not "no such model".
  */
-export async function fallbackLimits(env: GravityEnv, now: number, settings: CloudSettings): Promise<FallbackLimits | null> {
-  if (fallbackMode(env, settings) === "off") return null;
-  if (now - (await readTimeSetting(env, KEY_REFUSED_AT)) < KEY_REFUSED_PAUSE_MS) return null;
-  return { accountMicros: barLimitMicros(settings), settings };
+export async function ownKeyTakesCalls(env: GravityEnv, now: number, settings: CloudSettings): Promise<boolean> {
+  return fallbackMode(env, settings) !== "off" && now - (await readTimeSetting(env, KEY_REFUSED_AT)) >= KEY_REFUSED_PAUSE_MS;
 }
 
 /* ---- Gravity's health, shared by every isolate (`cloud_settings`) ---- */
@@ -161,24 +168,37 @@ export function fallbackCeilingLabel(env: GravityEnv): string {
   return keySet(env) ? env.FREE_MODELS_FALLBACK?.trim().toLowerCase() || "off" : "off (no key)";
 }
 
+/** What tokens of the model cost at the highest price they can get. */
+const highestMicros = (prices: FallbackPrices, inputTokens: number, outputTokens: number): number => {
+  const { cacheWrite, longOver, longPrompt, longCompletion } = prices.extra ?? { cacheWrite: 1, longOver: Infinity, longPrompt: 1, longCompletion: 1 };
+  const long = inputTokens > longOver;
+  return Math.ceil(inputTokens * prices.prompt * cacheWrite * (long ? longPrompt : 1) + outputTokens * prices.completion * (long ? longCompletion : 1));
+};
+
 /**
  * What a call may cost, in micros, held before it goes: its text at
  * `BYTES_PER_TOKEN` and its images, at the price ceiling with nothing cached,
  * and a usual answer, or the longest it may write. The longest is many times
  * a usual one: holding it for a call alone would refuse people with a third
  * of their day left, so it is held only beside other running calls
- * (`holdAllowance`). The settle corrects it either way.
+ * (`holdAllowance`). The settle corrects it either way. `ceiling` is what no
+ * bill for the call can pass, for the day of every account together: every
+ * byte a token, every image the largest, at the highest price its size can get.
  */
-function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxTokens: number }): { usual: number; most: number } {
+function estimateMicros(prices: FallbackPrices, sent: { inputTokens: number; maxInputTokens: number; maxTokens: number }): HoldCost {
   const withAnswer = (tokens: number) => Math.ceil(sent.inputTokens * prices.prompt + tokens * prices.completion);
-  return { usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)), most: withAnswer(sent.maxTokens) };
+  return {
+    usual: withAnswer(Math.min(sent.maxTokens, USUAL_ANSWER_TOKENS)),
+    most: withAnswer(sent.maxTokens),
+    ceiling: highestMicros(prices, Math.min(sent.maxInputTokens, MAX_CONTEXT_TOKENS), sent.maxTokens),
+  };
 }
 
 /** The call ended: its hold becomes `realMicros`. The owner hears once a day when every account together passed the amount set. */
 async function settleFallback(env: GravityEnv, hold: AllowanceHold, alias: string, realMicros: number, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   const all = await settleHold(env, hold, alias, realMicros, settings, now, waitUntil);
   const warnAt = usdMicros(settings.free_models_fallback_daily_usd);
-  if (all >= warnAt) await alertSpend(env, hold.day, all, warnAt, now, waitUntil);
+  if (all >= warnAt) await alertSpend(env, hold.day, all, warnAt, usdMicros(settings.free_models_fallback_hard_daily_usd), now, waitUntil);
 }
 
 /** The upstream's id of an answer, to read its cost later (`settleStoppedCalls`). */
@@ -188,7 +208,8 @@ const generationIdOf = (answer: Response): string | null => {
 };
 
 /** What the upstream billed for an answer, in micros; null: it has no record of it (yet). Throws when it couldn't say. */
-async function billedMicros(env: GravityEnv, generationId: string): Promise<number | null> {
+async function billedMicros(env: GravityEnv, generationId: string | null): Promise<number | null> {
+  if (!generationId) throw new Error("the answer named no record");
   const answer = await fetch(`${FALLBACK_BASE}/generation?id=${encodeURIComponent(generationId)}`, {
     headers: { authorization: `Bearer ${env.OPENROUTER_FREE_MODELS_KEY!.trim()}`, accept: "application/json" },
     signal: AbortSignal.timeout(RECORD_TIMEOUT_MS),
@@ -202,39 +223,65 @@ async function billedMicros(env: GravityEnv, generationId: string): Promise<numb
 /**
  * The minute cron: each answer that ended without its cost, settled to what
  * the upstream billed for it. With no record after `RECORD_WAIT_MS` it was
- * never billed, and costs nothing; while the upstream can't say, it waits as
- * long, then counts at its guess.
+ * never billed, and costs nothing. While the upstream can't say, the bill is
+ * unknown and not small: the hold keeps its whole room in that day of every
+ * account, and is read again each minute until the day is over. Only then does
+ * it count at its guess.
  */
 export async function settleStoppedCalls(env: GravityEnv, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   if (!keySet(env)) return;
-  const parked = await parkedHolds(env, RECORDS_PER_TICK);
+  const parked = await takeParkedHolds(env, now, RECORDS_PER_TICK);
   if (!parked.length) return;
   const settings = await readCloudSettings(env);
+  let unread = 0;
   await Promise.all(parked.map(async (hold) => {
     const waited = now - hold.stoppedAt >= RECORD_WAIT_MS;
     let micros: number | null;
     try {
       micros = (await billedMicros(env, hold.generationId)) ?? (waited ? 0 : null);
-    } catch (error) {
+    } catch {
       if (!waited) return;
-      reportCloudFailure("cloud.free_models.record_unread", { message: error instanceof Error ? error.message : "unknown" });
+      unread += 1;
+      if (hold.day === utcDay(now)) return;
       micros = hold.micros;
     }
     if (micros !== null) await settleFallback(env, hold, hold.alias, micros, settings, now, waitUntil);
   }));
+  if (!unread) return;
+  logCloud("cloud.free_models.record_unread", { holds: unread });
+  await reportOutage(env, "cloud.free_models.record_unread", { holds: unread, provider: "openrouter" }, now, { key: "free_models_records", windowMs: RECORD_WAIT_MS });
 }
 
 const dollars = (micros: number): string => `$${(micros / 1_000_000).toFixed(2)}`;
 
-/** One email per day and amount: a raised amount alerts again. It stops nobody. */
-async function alertSpend(env: GravityEnv, day: string, micros: number, warnMicros: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+/** One email per day and amount: a raised amount alerts again. The hard limit stops calls (`alertHardCap`), never this. */
+async function alertSpend(env: GravityEnv, day: string, micros: number, warnMicros: number, hardMicros: number, now: number, waitUntil: CloudWaitUntil): Promise<void> {
   await sendOwnerAlert(env, {
     key: `free_models_fallback_spend:${day}:${warnMicros}`,
     kind: "free_models_fallback_spend",
     userId: null,
     subject: `DAEX Free Models: DAEX's own key spent ${dollars(warnMicros)} today`,
-    reason: "Every account together passed the amount set in `free_models_fallback_daily_usd`. Nobody is stopped: each account still has its own daily limit. Check the OpenRouter balance.",
-    counts: { Day: day, Spent: dollars(micros), "Warn at": dollars(warnMicros) },
+    reason: `Every account together passed the amount set in \`free_models_fallback_daily_usd\`. Nobody is stopped yet: calls on DAEX's own key stop for the day at ${dollars(hardMicros)} (\`free_models_fallback_hard_daily_usd\`). Check the OpenRouter balance.`,
+    counts: { Day: day, Spent: dollars(micros), "Warn at": dollars(warnMicros), "Stops at": dollars(hardMicros) },
+  }, now, waitUntil);
+}
+
+/** The day's hard limit refused a call: one email per day and amount, so a raised limit alerts again when it is reached. */
+async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+  const day = utcDay(now);
+  const cap = usdMicros(settings.free_models_fallback_hard_daily_usd);
+  const higher = CLOUD_SETTINGS.free_models_fallback_hard_daily_usd.filter((usd) => usdMicros(usd) > cap);
+  await sendOwnerAlert(env, {
+    key: `free_models_fallback_hard_cap:${day}:${cap}`,
+    kind: "free_models_fallback_hard_cap",
+    userId: null,
+    subject: `DAEX Free Models: DAEX's own key reached its ${dollars(cap)} limit for today`,
+    reason: "What is left of `free_models_fallback_hard_daily_usd` today can't cover the most the next call could cost. Until midnight UTC a call goes on DAEX's own key only if it is short enough to fit: GPT-6.2 Sol and GPT-6.1 Terra (and every model for a viewer in the UK or Australia) are refused with a sentence, and Gravity's models go on at Gravity.",
+    counts: {
+      Day: day,
+      Limit: dollars(cap),
+      ...(higher.length ? { "Raise it": `node apps/account-directory/scripts/cloud-owner.mjs settings free_models_fallback_hard_daily_usd <${higher.join("|")}>` } : {}),
+    },
   }, now, waitUntil);
 }
 
@@ -261,7 +308,9 @@ async function noteFallbackRefused(env: GravityEnv, status: number, code: string
  * The call as DAEX's own key sends it, or null when it can't go (an alias it
  * doesn't serve, content the model doesn't read here unless
  * `attachmentsAsNotes`, a request past the size limit). Only the listed
- * fields pass; the output limit is held to the alias's and always sent; hosts
+ * fields pass, and of the tools only the client's own: OpenRouter would run its
+ * server tools (a web search, an image, another model) at DAEX's cost, past any
+ * estimate. The output limit is held to the alias's and always sent; hosts
  * that keep or train on prompts are refused, and no host above the price
  * ceiling is used. Nothing of the account or the person goes: `sessionId` is
  * the chat's scrambled id, which keeps the chat on one host so its earlier
@@ -272,13 +321,14 @@ function fallbackRequest(
   model: AdeFreeModel,
   prices: FallbackPrices,
   how: { only: boolean; attachmentsAsNotes: boolean; images: boolean; sessionId: string },
-): { json: string; inputTokens: number; stream: boolean; maxTokens: number } | null {
+): { json: string; inputTokens: number; maxInputTokens: number; stream: boolean; maxTokens: number } | null {
   const readable = textOnly(body.messages) || (how.images && imagesOnly(body.messages));
   const messages = readable ? body.messages : how.attachmentsAsNotes ? withAttachmentNotes(body.messages, how.images) : null;
   if (!messages) return null;
   const out: Record<string, unknown> = {};
   for (const field of PASSED_FIELDS) if (body[field] !== undefined) out[field] = body[field];
   out.messages = messages;
+  if (Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => (tool as { type?: unknown } | null)?.type === "function");
   const reasoning = body.reasoning && typeof body.reasoning === "object" ? (body.reasoning as Record<string, unknown>).effort : undefined;
   if (typeof reasoning === "string") out.reasoning = { effort: reasoning };
   // A model only this key runs starts at its own level, not at its maker's: that one can cost several times as much.
@@ -295,7 +345,7 @@ function fallbackRequest(
   const json = JSON.stringify(out);
   const bytes = new TextEncoder().encode(json).byteLength;
   if (bytes > (how.images ? OWN_KEY_MAX_REQUEST_BYTES : FALLBACK_MAX_REQUEST_BYTES)) return null;
-  return { json, inputTokens: estimatedInputTokens(bytes, messages), stream, maxTokens };
+  return { json, inputTokens: estimatedInputTokens(bytes, messages), maxInputTokens: maxInputTokens(bytes, messages), stream, maxTokens };
 }
 
 /** The fallback's chat completions endpoint and headers. */
@@ -317,16 +367,17 @@ const costMicros = (usd: number): number => Math.ceil(Math.round(usd * 1e9) / 1_
 
 /**
  * A call's real cost in micros: the cost the upstream reported in its usage
- * (`usage.cost`, dollars), or with none its tokens at the price ceiling.
- * With no usage at all (a stream stopped or broken): the request's estimated
- * input tokens and the answer's text bytes (a stream's content, reasoning
- * and tool calls; a plain answer's whole body) as tokens, at the ceiling.
+ * (`usage.cost`, dollars), or with none its tokens at the highest price they
+ * can get. With no usage at all (a stream stopped or broken), a guess until
+ * the upstream's record says more (`settleStoppedCalls`): the request's
+ * estimated input tokens and the answer's text bytes (a stream's content,
+ * reasoning and tool calls; a plain answer's whole body) as tokens.
  */
 function realCostMicros(prices: FallbackPrices, usage: Record<string, unknown> | null, sent: { inputTokens: number; answerBytes: number }): number {
   if (usage && typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) return costMicros(usage.cost);
   if (usage) {
     reportCloudFailure("cloud.free_models.cost_missing", { model: prices.model });
-    return Math.ceil(tokenCount(usage.prompt_tokens ?? usage.input_tokens) * prices.prompt + tokenCount(usage.completion_tokens ?? usage.output_tokens) * prices.completion);
+    return highestMicros(prices, tokenCount(usage.prompt_tokens ?? usage.input_tokens), tokenCount(usage.completion_tokens ?? usage.output_tokens));
   }
   return Math.ceil(sent.inputTokens * prices.prompt + (sent.answerBytes / BYTES_PER_TOKEN) * prices.completion);
 }
@@ -353,7 +404,7 @@ export async function fallbackReportLines(env: GravityEnv, day: string): Promise
   const topLine = (top.results ?? []).map((row) => `${row.user_id} ${dollars(row.micros)} (${row.calls} calls)`).join(", ");
   return [
     ...(bar ? [bar] : []),
-    `DAEX Free Models on DAEX's own key (${mode}; warns at ${dollars(usdMicros(settings.free_models_fallback_daily_usd))} a day, stops nobody): `
+    `DAEX Free Models on DAEX's own key (${mode}; warns at ${dollars(usdMicros(settings.free_models_fallback_daily_usd))} a day, stops at ${dollars(usdMicros(settings.free_models_fallback_hard_daily_usd))}): `
     + `${dollars(all?.micros ?? 0)} on ${all?.calls ?? 0} calls from ${accounts?.total ?? 0} accounts${topLine ? `; most: ${topLine}` : ""}; `
     + `${dollars(month?.micros ?? 0)} this month (UTC) so far.`,
   ];
@@ -371,7 +422,7 @@ export type FallbackCall = {
   chatId: string;
   body: Record<string, unknown>;
   model: AdeFreeModel;
-  limits: FallbackLimits;
+  settings: CloudSettings;
   now: number;
   /** The person's request: stopping it stops the call. */
   signal: AbortSignal | undefined;
@@ -399,14 +450,14 @@ export type FallbackCall = {
  * (`unavailable`); or, after Gravity couldn't answer the call, a refusal
  * of the request itself (400, 413, 422) for the person, or any refusal when
  * this is the model's only upstream. Null: it couldn't take the call.
- * `no_room`: the account's day is spent, or held by its other running calls.
+ * `no_room`: a limit on DAEX's own key is spent, or held by running calls (`HoldRefusal`).
  */
 export type FallbackResult =
   | { kind: "answer"; response: Response }
   | { kind: "cancelled" }
   | { kind: "unavailable" }
   | { kind: "refused"; refusal: UpstreamRefusal }
-  | { kind: "no_room" }
+  | { kind: "no_room"; refusal: HoldRefusal }
   | null;
 
 /**
@@ -433,10 +484,11 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     ? fallbackRequest(call.body, model, prices, { only, attachmentsAsNotes: only || call.gravity === "failed", images: only && model.capabilities.vision, sessionId: call.sessionId })
     : null;
   if (!prices || !sent) return null;
-  const hold = await holdAllowance(env, call.userId, estimateMicros(prices, sent), call.limits.accountMicros, now);
-  if (!hold) {
-    logFallback("no_room");
-    return { kind: "no_room" };
+  const hold = await holdAllowance(env, call.userId, estimateMicros(prices, sent), call.settings, now);
+  if (!isHold(hold)) {
+    logFallback("no_room", { limit: hold.limit, spent: hold.spent });
+    if (hold.limit === "fleet" && hold.spent) await call.keep(alertHardCap(env, call.settings, now, defer));
+    return { kind: "no_room", refusal: hold };
   }
   let answer: Response;
   try {
@@ -485,9 +537,9 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
   const generationId = generationIdOf(answer);
   const ended = (usage: Record<string, unknown> | null, answerBytes: number) => call.keep((async () => {
     const micros = realCostMicros(prices, usage, { inputTokens: sent.inputTokens, answerBytes });
-    await (!usage && generationId
+    await (!usage
       ? parkHold(env, hold, model.alias, generationId, micros, Date.now())
-      : settleFallback(env, hold, model.alias, micros, call.limits.settings, Date.now(), defer))
+      : settleFallback(env, hold, model.alias, micros, call.settings, Date.now(), defer))
       .catch((error: unknown) => {
         // The hold stays, and counts as spent at its estimate.
         reportCloudFailure("cloud.free_models.settle_failed", { message: error instanceof Error ? error.message : "unknown" });

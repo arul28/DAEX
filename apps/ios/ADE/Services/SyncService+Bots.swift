@@ -72,7 +72,7 @@ struct BotRecord: Hashable {
 /// Where a scout lives (`BotHome`).
 enum BotHome: Hashable {
   case machine(deviceId: String, name: String, hostname: String?, chosenAt: String)
-  /// `sizeId`: the size the person picked for its computer; nil is Small.
+  /// `sizeId`: the key of the size the person picked for its computer (`cloudSizeKey`); nil is Small.
   case cloud(instanceId: String?, deviceId: String?, machineKey: String?, name: String?, sizeId: String? = nil, chosenAt: String)
 
   var isCloud: Bool {
@@ -101,7 +101,11 @@ enum BotHome: Hashable {
         "chosenAt": chosenAt,
       ]
       if let name { out["name"] = name }
-      if let sizeId { out["sizeId"] = sizeId }
+      // A size with no tier goes with its nearest one, for an app that reads only tiers.
+      var size = cloudSizeFields(sizeId, in: [], orNearest: true)
+      // A shape id this app can't read is kept as it is: the launch asks the catalog for it.
+      if size.isEmpty, let sizeId { size["shapeId"] = sizeId }
+      out.merge(size) { _, picked in picked }
       return out
     }
   }
@@ -741,7 +745,9 @@ enum BotRegistry {
       let machineKey = stringOrNull(object["machineKey"])
       guard instanceId.ok, deviceId.ok, machineKey.ok else { return nil }
       let name = stringOrNull(object["name"])
-      let sizeId = nonEmpty(object["sizeId"]).flatMap { cloudPhoneTierLabel(id: $0) == nil ? nil : $0 }
+      let shapeId = nonEmpty(object["shapeId"])
+      let sizeId = cloudSizeKey(shapeId: shapeId, sizeId: nonEmpty(object["sizeId"]))
+        .flatMap { shapeId == nil && cloudSizeKind(key: $0) == nil ? nil : $0 }
       return .cloud(instanceId: instanceId.value, deviceId: deviceId.value, machineKey: machineKey.value, name: name.ok ? name.value : nil, sizeId: sizeId, chosenAt: chosenAt)
     default:
       return nil
@@ -1498,7 +1504,8 @@ extension SyncService {
     madeByPerson: Bool,
     launchId: String,
     clientSendId: String?,
-    sizeId: String? = nil
+    sizeId: String? = nil,
+    in sizes: [CloudPhoneTier] = []
   ) -> RemoteJSONValue {
     var botBody: [String: RemoteJSONValue] = ["botId": .string(botId), "name": .string(name)]
     if let origin = projectOrigin.flatMap({ nonEmptyTrimmed($0) }) { botBody["projectOrigin"] = .string(origin) }
@@ -1507,7 +1514,7 @@ extension SyncService {
       "kind": .string("bot"),
       "bot": .object(botBody),
     ]
-    if let sizeId { body["sizeId"] = .string(sizeId) }
+    body.merge(cloudSizeFields(sizeId, in: sizes, orNearest: true).mapValues(RemoteJSONValue.string)) { _, asked in asked }
     if madeByPerson {
       body["madeBy"] = .object(["kind": .string("person")])
       if let messageId = nonEmptyTrimmed(clientSendId) {
@@ -1539,7 +1546,8 @@ extension SyncService {
       madeByPerson: bot.record.createdBy == .person,
       launchId: launchId,
       clientSendId: clientSendId,
-      sizeId: bot.home?.cloudSizeId
+      sizeId: bot.home?.cloudSizeId,
+      in: AccountCloudStore.shared.allSizes
     )
     return try await client.startLaunch(body)
   }
@@ -1718,6 +1726,7 @@ final class BotsStore: ObservableObject {
   }
   /// False while `init` restores the cache: nothing may reach `shared` then.
   private var isMade = false
+  /// The account's scouts were read this launch. A read that failed leaves it as it was: `lastError` says why.
   @Published private(set) var loaded = false
   @Published private(set) var loading = false
   @Published private(set) var lastError: String?
@@ -1736,6 +1745,8 @@ final class BotsStore: ObservableObject {
   private var rows: [BotRegistryRowInput] = []
   private var generation = 0
   private var readTask: Task<Void, Never>?
+  /// Counts the reads that ended, well or not (`loadOnce`).
+  private var readsEnded = 0
   private var cacheSaveTask: Task<Void, Never>?
   private let client = BotRegistryClient()
   /// When set (unit tests only), overrides the signed-in account id and keeps
@@ -1797,6 +1808,13 @@ final class BotsStore: ObservableObject {
       }
       return false
     }
+  }
+
+  /// Whether a computer is surely no scout's, so it may be deleted on its own: a scout's goes with
+  /// its scout. No until the account's scouts are read, and after a read that failed. `botId` is
+  /// the scout the account server says it was made for.
+  func surelyNoScout(instanceId: String, machineKey: String?, botId: String?) -> Bool {
+    botId == nil && loaded && lastError == nil && cloudScout(instanceId: instanceId, machineKey: machineKey) == nil
   }
 
   /// Short note when a person is about to remove a computer that hosts one or
@@ -1892,6 +1910,7 @@ final class BotsStore: ObservableObject {
     if !loaded || lastError != nil { loading = true }
     let task = Task { @MainActor in
       defer {
+        readsEnded += 1
         if loading { loading = false }
         // Cleared before anyone awaiting it resumes, so a read asked for
         // after this one ends always starts a new one.
@@ -1902,25 +1921,33 @@ final class BotsStore: ObservableObject {
         guard started == generation else { return }
         apply(rows: BotRegistry.keepingNewestStatus(held: rows, next: fresh))
         if lastError != nil { lastError = nil }
+        if !loaded { loaded = true }
       } catch {
         guard started == generation else { return }
         let message = error.localizedDescription
         if lastError != message { lastError = message }
       }
-      if !loaded { loaded = true }
     }
     readTask = task
     await task.value
   }
 
+  /// Reads the registry after something changed it on the server: a read already out may have started before.
+  func reloadAfterChange() async {
+    await readTask?.value
+    await reload()
+  }
+
   /// Reads the registry when this launch has not yet (events keep it current
-  /// after that). Waits a short time: a slow account must not hold up the caller.
+  /// after that). Waits a short time: a slow account must not hold up the caller,
+  /// and a read that failed ends the wait.
   func loadOnce() async {
     guard !loaded else { return }
+    let ended = readsEnded
     Task { await reload() }
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: .seconds(3))
-    while !loaded, clock.now < deadline, !Task.isCancelled {
+    while !loaded, readsEnded == ended, clock.now < deadline, !Task.isCancelled {
       try? await Task.sleep(for: .milliseconds(100))
     }
   }
@@ -1939,7 +1966,7 @@ final class BotsStore: ObservableObject {
     if fixtureMode { return }
     #endif
     // Never read yet (the Scouts tab was not opened): its first read covers it.
-    guard loaded || readTask != nil || restoredFromCache else { return }
+    guard loaded || lastError != nil || readTask != nil || restoredFromCache else { return }
     if kind == "status",
        let botId = event["botId"] as? String,
        let status = event["status"] as? [String: Any],

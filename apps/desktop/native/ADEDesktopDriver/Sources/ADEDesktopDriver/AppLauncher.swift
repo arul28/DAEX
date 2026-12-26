@@ -223,7 +223,8 @@ extension WindowControl {
                 && !self.stopGate.isStopping(laneId)
         }
         while isLanes, stillLanes(), Date() < windowDeadline, parked.isEmpty {
-            for window in listWindows(pid: pid) where window.laneId == nil {
+            // A sheet is parked with its window.
+            for window in listWindows(pid: pid) where window.laneId == nil && window.sheetOf == nil {
                 // Checked per window as well: each park that is not ready yet
                 // waits about 1.5 s, and a dozen restored windows would have
                 // run this past the dispatcher's watchdog.
@@ -607,7 +608,8 @@ extension WindowControl {
         }
         let wanted = Set(recorded.map(\.id))
         var parked: [DesktopWindow] = []
-        for window in listWindows(pid: pid) where window.laneId == nil && (launched || wanted.contains(window.id)) {
+        for window in listWindows(pid: pid)
+        where window.laneId == nil && window.sheetOf == nil && (launched || wanted.contains(window.id)) {
             guard !stopGate.isStopping(laneId),
                   !launched || launchedApps.isLaunched(pid: pid, byLane: laneId)
             else { break }

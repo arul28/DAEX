@@ -946,6 +946,19 @@ extension CloudAccountRequestTests {
     XCTAssertEqual(newerPhone.toolchains.first?.lacks, ["metal"])
     XCTAssertEqual(newerPhone.chatUse?.phones, 1)
     XCTAssertEqual(newerPhone.recent.map(\.minutes), [14], "odd entries drop alone; the valid run stays")
+
+    // Borrowed computers: older servers omit `runnerChatId`; newer ones send it, and where the chat lives.
+    let instance = { (json: String) in try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8)) }
+    let own = try instance(#"{"id":"inst-lane","name":"Fix wake","status":"running","pastDue":false,"metadata":{"ade_lane_id":"lane-1"}}"#)
+    XCTAssertFalse(own.isBorrowed)
+    let borrowed = try instance(#"{"id":"inst-mac-1","name":"DAEX Cloud Mac","status":"running","pastDue":false,"metadata":{},"os":"mac","resources":{"cpu":6,"memory":8,"disk":20},"runnerChatId":"chat-borrowed-1","runnerProjectOrigin":"github.com/Acme/App","runnerChatInstanceIds":["inst-lane"]}"#)
+    let machine = try XCTUnwrap(cloudPhoneMachine(from: borrowed))
+    XCTAssertEqual(machine.runnerChatId, "chat-borrowed-1")
+    XCTAssertEqual(machine.runnerProjectOrigin, "github.com/acme/app")
+    XCTAssertEqual(machine.runnerChatInstanceIds, ["inst-lane"])
+    XCTAssertNil(own.runnerChatInstanceIds)
+    XCTAssertTrue(machine.isBorrowed)
+    XCTAssertFalse(machine.noLane, "a borrowed computer must not read as a legacy no-lane computer")
   }
 
   /// Contract: a chat link or push notification for a resting (asleep/stopped)
@@ -953,8 +966,16 @@ extension CloudAccountRequestTests {
   func testRestingCloudChatLinkOpensSavedCopyWithoutWaking() throws {
     let saved = try JSONDecoder().decode(
       CloudSavedChatRow.self,
-      from: Data(#"{"machineKey":"mk-cloud-1","chatId":"chat-1","laneId":"lane-1","laneName":"Fix wake","projectId":"proj-1","projectKey":"github.com/acme/app","title":"Fix wake","provider":"claude","toolType":"claude-chat","status":"idle","updatedAt":1700000000000}"#.utf8)
+      from: Data(#"{"machineKey":"mk-cloud-1","chatId":"chat-1","laneId":"lane-1","laneName":"Fix wake","projectId":"proj-1","projectKey":"github.com/acme/app","title":"Fix wake","provider":"claude","toolType":"claude-chat","status":"idle","updatedAt":1700000000000,"lead":{"v":1,"promotedAt":"2026-12-25T10:00:00.000Z","avatar":{"color":"teal"}}}"#.utf8)
     )
+    // A Lead stays one at rest; a newer or broken role never costs the row, and only null says "no Lead".
+    XCTAssertEqual(saved.lead?.promotedAt, "2026-12-25T10:00:00.000Z")
+    XCTAssertTrue(saved.saysLead)
+    for (field, says) in [(#","lead":"later""#, false), ("", false), (#","lead":null"#, true)] {
+      let row = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"mk","chatId":"c","updatedAt":1\#(field)}"#.utf8))
+      XCTAssertNil(row.lead)
+      XCTAssertEqual(row.saysLead, says, field)
+    }
     let lookup = CloudSavedChatLookup(copy: saved, computerDeleted: false, failed: false)
     XCTAssertEqual(
       ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: true),

@@ -321,10 +321,6 @@ extension WorkSessionDestinationContent {
             chatSessionId: sessionId
           )
           updateLocalEchoAttachments(echoId: echoId, attachments: liveRefs.isEmpty ? nil : liveRefs)
-          // The woken computer may have sent a newer list meanwhile.
-          if let sendingCommentsToken {
-            try syncService.confirmThreadCommentsForSend(sendingCommentsToken, hasOtherContent: true)
-          }
           do {
             delivery = try await syncService.sendChatMessage(
               sessionId: sessionId,
@@ -665,11 +661,8 @@ extension WorkSessionDestinationContent {
     syncService.routedRemoteMachineChat(sessionId)?.machineKey ?? syncService.focusedMachineKey ?? "focused"
   }
 
-  /// The sign-in card may run here: a same-machine quick look at another
-  /// project's chat stays read-only until it activates, like its composer.
-  var providerSignInAllowed: Bool {
-    !(isCrossProject && !isRemoteMachineChat)
-  }
+  /// The sign-in card may run here.
+  var providerSignInAllowed: Bool { !isReadOnlyQuickLook }
 
   /// The chat machine's connection, where a signed-out agent signs in again;
   /// nil for a chat on a machine the phone has no connection to, which must
@@ -678,6 +671,12 @@ extension WorkSessionDestinationContent {
     // Resting DAEX Cloud chats read at rest and must never probe live provider
     // auth on a sleeping cloud computer (or on another focused machine).
     if savedCloudCopyAccountKey != nil { return nil }
+    // A chat opened on a machine that is no longer focused must resolve through
+    // the fleet connection for its own machine, never falling back to `syncService`.
+    if let contextMachineKey = personalChat ? personalChatMachineKey : chatContext?.machineKey,
+       contextMachineKey != syncService.focusedMachineKey {
+      return syncService.machineFleet?.connection(for: contextMachineKey)
+    }
     let remote = syncService.remoteChatConnection(for: sessionId)
     if remote == nil && syncService.isRemoteMachineChat(sessionId: sessionId) { return nil }
     return remote ?? syncService
@@ -728,9 +727,7 @@ extension WorkSessionDestinationContent {
 
   /// The account row's switch, when this device may move the chat.
   var chatAccountSwitchAction: (@MainActor (String) async -> String?)? {
-    // A same-machine quick look at another project's chat stays read-only
-    // until it activates, like its composer.
-    if isCrossProject && !isRemoteMachineChat { return nil }
+    if isReadOnlyQuickLook { return nil }
     guard syncService.canInvokeChatRemoteAction("chat.switchAccount", sessionId: sessionId) else { return nil }
     return { instanceId in await switchChatAccount(to: instanceId) }
   }
@@ -1722,12 +1719,24 @@ extension WorkSessionDestinationContent {
       errorMessage = "Open \(machine)'s projects from the Hub to browse its files."
       return
     }
+    guard !isReadOnlyQuickLook else {
+      errorMessage = "Open this chat's project to browse its files."
+      return
+    }
     guard let session else { return }
 
     do {
-      let workspaces = try await syncService.listWorkspaces()
-      guard let workspace = workFilesWorkspace(for: session.laneId, in: workspaces) else {
-        errorMessage = "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
+      // As the header names it: never the open project's lane for a chat of
+      // another checkout that carries the same plain id.
+      let isOtherCheckout = isOtherCheckoutChatOfOpenProject
+      let laneId = isOtherCheckout ? syncService.laneId(headerMenuLaneId, ofChat: session.id) : session.laneId
+      let found = isOtherCheckout
+        ? try await filesWorkspaceOfOtherCheckout(laneId: laneId, sync: syncService)
+        : workFilesWorkspace(for: laneId, in: try await syncService.listWorkspaces())
+      guard let workspace = found else {
+        errorMessage = isOtherCheckout
+          ? "This chat's lane is no longer in its copy of the project."
+          : "This lane does not have a matching Files workspace on this phone yet. Refresh Files and try again."
         return
       }
 
@@ -1756,20 +1765,20 @@ extension WorkSessionDestinationContent {
       case .file(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath
         )
       case .directory(let resolvedPath):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: resolvedPath,
           pathKind: .directory
         )
       case .ambiguous(let name):
         syncService.requestedFilesNavigation = FilesNavigationRequest(
           workspaceId: workspace.id,
-          laneId: session.laneId,
+          laneId: laneId,
           relativePath: nil,
           searchQuery: name
         )
@@ -1781,7 +1790,7 @@ extension WorkSessionDestinationContent {
         if relativePath.contains("/") {
           syncService.requestedFilesNavigation = FilesNavigationRequest(
             workspaceId: workspace.id,
-            laneId: session.laneId,
+            laneId: laneId,
             relativePath: relativePath
           )
         } else {
@@ -1838,9 +1847,10 @@ extension WorkSessionDestinationContent {
   }
 
   func openSessionLane() {
-    guard let currentSession = session ?? initialSession else { return }
-    let laneId = resolvedWorkNavigationLaneId(for: currentSession, lanes: lanes)
-    syncService.requestedLaneNavigation = LaneNavigationRequest(laneId: laneId)
+    guard let current = session ?? initialSession else { return }
+    syncService.requestedLaneNavigation = LaneNavigationRequest(
+      laneId: syncService.laneId(headerMenuLaneId, ofChat: current.id)
+    )
   }
 
   /// Routes a standalone spawned chat back to its parent through the same
@@ -1856,8 +1866,9 @@ extension WorkSessionDestinationContent {
       // active one. Its project CTO is not this project's CTO, so the link
       // opens the Hub's Scout list instead of naming the wrong CTO.
       let activeProjectId = syncService.activeProjectId
-      let chatProjectId = syncService.fleetChatLocation(sessionId: row.id)?.projectId
-      let sameProject = activeProjectId != nil && (chatProjectId == nil || chatProjectId == activeProjectId)
+      let inActiveProject = syncService.relatedChatLocation(row.id, of: row.id)
+        .map { syncService.isActiveProject(id: $0.projectId, rootPath: $0.rootPath) } ?? true
+      let sameProject = activeProjectId != nil && inActiveProject
       // A project page needs an open project: with none, the link goes to the
       // Hub's Scouts list (as `daex://bot/<id>` does) instead of a page the
       // root cannot open.
@@ -1872,16 +1883,24 @@ extension WorkSessionDestinationContent {
       !rawParentId.isEmpty,
       let parentId = workParentChatRowId(rawParentId)
     else { return }
-    let isForeignParent = workParseForeignCallerSessionId(rawParentId) != nil
+    let foreignParent = workParseForeignCallerSessionId(rawParentId)
     let laneId: String?
-    if let location = syncService.fleetChatLocation(sessionId: parentId) {
-      laneId = location.machineKey == syncService.focusedMachineKey
-        ? location.chat.laneId
-        : workRemoteLaneId(machineKey: location.machineKey, laneId: location.chat.laneId)
+    // A plain parent id is a chat of this chat's own copy of the project;
+    // `remote:<device>:<chat>` names the parent's machine.
+    let parentLocation = foreignParent.map {
+      syncService.fleetChatLocation(
+        sessionId: parentId,
+        preferredMachineKey: HiddenMachineStore.fleetKey(deviceId: $0.peerDeviceId)
+      )
+    } ?? syncService.relatedChatLocation(parentId, of: sessionId)
+    if let location = parentLocation {
+      laneId = syncService.navigationLaneId(of: location)
     } else if let remote = syncService.remoteMachineChat(sessionId: parentId),
               let rosterChat = syncService.remoteMachineRosterChat(sessionId: parentId) {
-      laneId = workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId)
-    } else if isForeignParent {
+      laneId = syncService.laneId(
+        workRemoteLaneId(machineKey: remote.machineKey, laneId: rosterChat.laneId), ofChat: parentId
+      )
+    } else if foreignParent != nil {
       // Parent lives on another machine not currently in the fleet roster: let
       // external owner resolution locate its machine rather than opening on the
       // child's lane.
@@ -1971,26 +1990,142 @@ extension WorkSessionDestinationContent {
     }
   }
 
+  // MARK: Lead
+
+  /// The chat's row with its newest Lead config and title, for the Lead sheets and calls.
+  private var leadRow: TerminalSessionSummary? {
+    // The phone's own rows are the open project's: another copy's chat is not there.
+    guard var row = session
+      ?? (isRemoteOnlyChat ? nil : syncService.localSession(id: sessionId))
+      ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: "")
+      ?? initialSession
+    else { return nil }
+    row.lead = rawChatLead
+    if let title = composerChatSummary?.title, !title.isEmpty { row.title = title }
+    return row
+  }
+
+  /// The header's Lead avatar opens its editor, where the computer takes changes.
+  /// Nil at rest too: only the chat's own computer changes its Lead role, as in the list's menu.
+  var customizeLeadAction: (() -> Void)? {
+    guard chatLead != nil, syncService.cloudSessionRest(sessionId) == nil else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
+    return { customizeLeadTarget = leadRow }
+  }
+
+  var makeScoutAction: (() -> Void)? {
+    if personalChat { return { makeScoutPresented = true } }
+    guard chatLead != nil, syncService.canSaveLeadAsScout(sessionId: sessionId) else { return nil }
+    return { scoutLeadTarget = leadRow }
+  }
+
+  var leadPresentations: WorkLeadPresentations {
+    WorkLeadPresentations(
+      customizing: $customizeLeadTarget,
+      savingAsScout: $scoutLeadTarget,
+      deleting: $leadDeletePlan,
+      errorMessage: $leadErrorMessage,
+      onChanged: { _ in await refreshChatStateAfterAction(forceRemote: false) },
+      onDelete: { plan, keepsThreads in await deleteCurrentLead(plan, keepsThreads: keepsThreads) },
+      // The Lead's chat is gone: leave it.
+      onMadeScout: leaveDeletedChat
+    )
+  }
+
+  /// What the promotion card offers; nil when there is nothing to offer.
+  var leadPromotion: WorkLeadPromotionOffer? {
+    let count = effectiveChatChildRoster.managed.count
+    guard count >= WorkLeadPromotionCard.threadThreshold, chatLead == nil, !personalChat else { return nil }
+    let toolType = (session ?? initialSession)?.toolType
+    guard workCanBeLead(toolType: toolType),
+          syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
+    return WorkLeadPromotionOffer(title: composerChatSummary?.title ?? session?.title, threadCount: count)
+  }
+
+  @MainActor
+  func makeLead() async {
+    guard workCanBeLead(toolType: leadRow?.toolType) else { return }
+    do {
+      try await syncService.promoteToLead(sessionId: sessionId, title: leadRow?.title)
+      ADEHaptics.success()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
+    }
+    await refreshChatStateAfterAction(forceRemote: false)
+  }
+
+  /// A thread's lane as every list names it: the main checkout never reads "Primary".
+  func threadLaneName(_ thread: TerminalSessionSummary) -> String {
+    let plainId = workParseRemoteLaneId(thread.laneId)?.laneId ?? thread.laneId
+    let lane = lanes.first { $0.id == thread.laneId || $0.id == plainId }
+    if syncService.laneShareLaneIsPrimary(laneId: thread.laneId, laneName: thread.laneName, loaded: lane) {
+      return "Main checkout"
+    }
+    return lane?.displayName ?? laneShareDisplayLaneName(thread.laneName)
+  }
+
+  @MainActor
+  private func deleteCurrentLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
+    do {
+      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
+      leaveDeletedChat()
+    } catch {
+      ADEHaptics.error()
+      leadErrorMessage = error.localizedDescription
+    }
+  }
+
+  /// A column chat has nothing to dismiss: hand the empty column back to the
+  /// wide layout, which is what Back does.
+  @MainActor
+  private func leaveDeletedChat() {
+    if let onDuoBack {
+      onDuoBack()
+    } else {
+      dismiss()
+    }
+  }
+
   @MainActor
   func deleteCurrentChatSession(confirmed: Bool = false) async {
-    // With its computer deleted there is no Recently deleted to come back from.
-    if !confirmed, syncService.cloudSessionRest(sessionId) == .deleted {
+    let isDeletedCopy = syncService.cloudSessionRest(sessionId) == .deleted
+    // A Lead's delete is also about its threads: evaluate the Lead delete plan
+    // BEFORE the saved-copy shortcut so deleting a Lead from Hub, notifications,
+    // or deep links always surfaces the thread-cascade & permanent-loss warning
+    // (and any borrowed computers) across local, hub-roster, fleet, and resting
+    // Cloud threads.
+    if !confirmed, let lead = leadRow, lead.isLead {
+      let listed = (try? await syncService.fetchSessions()) ?? []
+      let candidates = syncService.leadDeleteCandidateSessions(
+        of: lead,
+        additional: Array(effectiveChatChildRoster.childrenById.values) + listed
+      )
+      let summaries = syncService.chatSummaryCache.merging(effectiveChatChildRoster.summaries) { _, roster in roster }
+      if let plan = syncService.leadDeletePlan(
+        for: lead,
+        sessions: candidates,
+        chatSummaries: summaries,
+        listedCount: lead.settledSubagentCount ?? 0
+      ) {
+        leadDeletePlan = plan
+        return
+      }
+    }
+    // Ask first when its computer was deleted (no Recently deleted) or when deleting
+    // this chat also deletes a borrowed DAEX Cloud computer.
+    if !confirmed, isDeletedCopy || !syncService.cloudBorrowedInstances(deletingChats: [sessionId]).isEmpty {
       savedCopyDeleteConfirmPresented = true
       return
     }
     do {
-      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed)
+      try await syncService.deleteChatSession(sessionId: sessionId, permanent: confirmed && isDeletedCopy)
       if personalChat {
         syncService.removePersonalChatFromCache(sessionId: sessionId)
       }
       errorMessage = nil
-      // A column chat has nothing to dismiss: hand the empty column back to the
-      // wide layout, which is what Back does.
-      if let onDuoBack {
-        onDuoBack()
-      } else {
-        dismiss()
-      }
+      leaveDeletedChat()
     } catch {
       ADEHaptics.error()
       errorMessage = error.localizedDescription
@@ -2010,9 +2145,7 @@ extension WorkSessionDestinationContent {
 
   @MainActor
   func copyCurrentSessionDeepLink() {
-    let laneId = (session ?? initialSession).map {
-      resolvedWorkNavigationLaneId(for: $0, lanes: lanes)
-    }
+    let laneId = nonEmptyTrimmed(headerMenuLaneId)
     let lane = laneId.flatMap { id in lanes.first(where: { $0.id == id }) }
     // A personal chat belongs to a machine, not a project: no owner pair.
     let ownership = personalChat
@@ -2163,8 +2296,7 @@ extension WorkSessionDestinationContent {
     // session's lane name when a remote-machine chat opens before `lanes` loads.
     let resolvedLane: LaneSummary? = {
       if let found = lanes.first(where: { $0.id == trimmed }) { return found }
-      if let remote = workParseRemoteLaneId(trimmed),
-         let repo = syncService.remoteLaneRepo(machineKey: remote.machineKey),
+      if let repo = syncService.remoteLaneRepo(laneId: trimmed),
          let rosterLane = laneRemoteRosterSnapshots(repo).map(\.lane).first(where: { $0.id == trimmed }) {
         return rosterLane
       }

@@ -1,7 +1,7 @@
 import type { AgentChatUsageLimitResume, SessionSettleOverride, TerminalRuntimeState, TerminalSessionStatus, TerminalSessionSummary, TerminalToolType } from "../../shared/types";
 import {
   backgroundWorkFromSummary,
-  canonicalSessionState,
+  canonicalStateFromSummary,
   canonicalStatusBucket,
   isSessionFiledAsSnoozed,
   type CanonicalSessionState,
@@ -18,6 +18,7 @@ import {
 } from "../../shared/sessionStatusPresentation";
 import type { CanonicalSessionPhase } from "../../shared/sessionCanonicalState";
 import { cutTextAtCodePoint } from "../../shared/codePointText";
+import { isLeadSession } from "../../shared/lead";
 import { isChatToolType, stripTerminalLabelControls } from "./sessions";
 
 export type TerminalRunIndicatorState = "none" | "running-active" | "running-needs-attention";
@@ -144,7 +145,10 @@ export type SessionCanonicalUiInput = {
  * that knows which summary fields feed the state machine, so call sites can't
  * drift as fields are added.
  */
-export function canonicalInputFromSummary(session: TerminalSessionSummary): SessionCanonicalUiInput {
+export function canonicalInputFromSummary(
+  session: TerminalSessionSummary,
+  nowMs?: number,
+): SessionCanonicalUiInput {
   return {
     status: session.status,
     lastOutputPreview: session.lastOutputPreview,
@@ -170,28 +174,12 @@ export function canonicalInputFromSummary(session: TerminalSessionSummary): Sess
     signInNeeded: session.signInNeeded ?? null,
     awaitingFirstPrompt: session.awaitingFirstPrompt === true,
     ...(session.lastTurnInterrupted ? { lastTurnInterrupted: true } : {}),
+    ...(nowMs !== undefined ? { nowMs } : {}),
   };
 }
 
 export function sessionCanonicalUiState(session: SessionCanonicalUiInput): CanonicalSessionState {
-  return canonicalSessionState({
-    status: session.status,
-    runtimeState: session.runtimeState ?? null,
-    toolType: session.toolType ?? null,
-    pendingInputItemId: session.pendingInputItemId ?? null,
-    attentionSource: session.attentionSource ?? null,
-    lastOutputPreview: session.lastOutputPreview,
-    lastActivityAt: session.lastActivityAt ?? null,
-    exitCode: session.exitCode ?? null,
-    settledAt: session.settledAt ?? null,
-    settleOverride: session.settleOverride ?? null,
-    attentionRequestedAt: session.attentionRequestedAt ?? null,
-    lastTurnFailedAt: session.lastTurnFailedAt ?? null,
-    backgroundWork: backgroundWorkFromSummary(session),
-    prWatchActive: Boolean(session.activePrWatch),
-    nowMs: session.nowMs,
-    isChatTool: isChatToolType,
-  });
+  return canonicalStateFromSummary(session, session.nowMs);
 }
 
 /**
@@ -301,13 +289,13 @@ export function sessionStatusDisplay(
  */
 export function sessionStalledPresentation(
   session: SessionCanonicalUiInput,
-  nowMs: number = Date.now(),
+  nowMs: number = session.nowMs ?? Date.now(),
 ): SessionStatusPresentation | null {
   // The cheap timestamp check first: most rows have no live turn at all, and
   // this runs for every sidebar row on every render.
   if (session.toolType === "shell") return null;
   if (sessionTurnStallMs(session, nowMs) === null) return null;
-  const state = sessionCanonicalUiState(session);
+  const state = sessionCanonicalUiState({ ...session, nowMs });
   if (state.phase !== "running" || (state.liveness && state.liveness !== "turn")) return null;
   const silentSinceMs = turnSilenceAnchorMs(session);
   return {
@@ -345,11 +333,22 @@ export function sessionFilingBucket(
   session: TerminalSessionSummary,
   nowMs: number = Date.now(),
 ): SessionFilingBucket {
-  const input = canonicalInputFromSummary(session);
+  const input = canonicalInputFromSummary(session, nowMs);
   const phase = sessionCanonicalUiState(input).phase;
   return isSessionFiledAsSnoozed(session, phase, nowMs)
     ? "snoozed"
     : canonicalStatusBucket(phase);
+}
+
+/**
+ * Whether a row files on the Settled shelf. A pin outranks settling, as it
+ * does for a lane: a pinned chat stays up in the active run.
+ */
+export function filesAsSettled(
+  bucket: SessionFilingBucket | null | undefined,
+  session: Pick<TerminalSessionSummary, "pinned">,
+): boolean {
+  return bucket === "settled" && !session.pinned;
 }
 
 /**
@@ -360,13 +359,14 @@ export function sessionFilingBucket(
 export function effectiveSessionFilingBuckets(
   sessions: readonly TerminalSessionSummary[],
   nowMs: number = Date.now(),
+  isLead: (session: TerminalSessionSummary) => boolean = isLeadSession,
 ): Map<string, SessionFilingBucket> {
   const byId = new Map(sessions.map((session) => [session.id, session]));
   const buckets = new Map<string, SessionFilingBucket>();
   const phases = new Map<string, CanonicalSessionPhase>();
 
   for (const session of sessions) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     phases.set(session.id, phase);
     buckets.set(
       session.id,
@@ -382,8 +382,8 @@ export function effectiveSessionFilingBuckets(
     if (phases.get(session.id) === "needs_you") continue;
     // Walk up same-lane ended subagent chat parents so a shell attached to an
     // ended nested subagent inherits its snoozed/settled root chat's quietness
-    // too. Stop if an intermediate subagent is itself live/asking/failed/stale
-    // so a running subagent's shell never inherits a quiet grandparent.
+    // too. Stop at Leads, pinned parents, or live/asking/failed/stale
+    // intermediates so an active parent's shell never inherits a quiet ancestor.
     let parent = byId.get(parentId);
     const seen = new Set<string>([session.id]);
     let inheritedBucket: "settled" | "snoozed" | null = null;
@@ -391,13 +391,15 @@ export function effectiveSessionFilingBuckets(
       seen.add(parent.id);
       if (parent.laneId !== session.laneId || !isChatToolType(parent.toolType)) break;
       const parentBucket = buckets.get(parent.id);
-      if (parentBucket === "settled" || parentBucket === "snoozed") {
-        inheritedBucket = parentBucket;
+      if (parentBucket === "snoozed" || filesAsSettled(parentBucket, parent)) {
+        inheritedBucket = parentBucket === "snoozed" ? "snoozed" : "settled";
         break;
       }
       const parentPhase = phases.get(parent.id);
       if (
         parent.spawnKind !== "subagent"
+        || isLead(parent)
+        || Boolean(parent.pinned)
         || parentPhase === "starting"
         || parentPhase === "running"
         || parentPhase === "needs_you"
@@ -522,13 +524,16 @@ function legacySessionStatusDot(phase: CanonicalSessionPhase): SessionStatusDot 
  * special case — which is the whole point of promoting background work into
  * the phase rather than only into the row's label.
  */
-export function summarizeTerminalAttention(sessions: TerminalSessionSummary[]): TerminalAttentionSummary {
+export function summarizeTerminalAttention(
+  sessions: TerminalSessionSummary[],
+  nowMs: number = Date.now(),
+): TerminalAttentionSummary {
   let runningCount = 0;
   let activeCount = 0;
   let needsAttentionCount = 0;
 
   for (const session of sessions) {
-    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session)).phase;
+    const phase = sessionCanonicalUiState(canonicalInputFromSummary(session, nowMs)).phase;
     const isLoud = phase === "needs_you";
     const isWorking = phase === "starting" || phase === "running" || phase === "stale";
     if (!isLoud && !isWorking) continue;

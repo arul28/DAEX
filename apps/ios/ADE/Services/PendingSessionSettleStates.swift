@@ -335,7 +335,8 @@ struct PendingSessionSettleStates: Equatable {
 }
 
 /// Changes the account took for a session while its own computer slept, from
-/// this phone or another device: a name, a pin, a snooze or a settle. Shown
+/// this phone or another device: a name, a pin, a snooze, a settle, a
+/// Workstream Group (`groupValue`) or a Lead role (`leadValue`). Shown
 /// over the focused computer's rows, which are this phone's own copy, until
 /// that computer makes the change.
 ///
@@ -345,7 +346,7 @@ struct PendingSessionSettleStates: Equatable {
 /// that. A row that merely moved ends nothing: a change from before the sleep
 /// can still arrive before the computer makes this one.
 struct AccountSessionEdits: Codable, Equatable {
-  enum Field: String, Codable, CaseIterable { case title, pinned, snoozedUntil, settledAt }
+  enum Field: String, Codable, CaseIterable { case title, pinned, snoozedUntil, settledAt, workGroup, lead }
 
   private struct Edit: Codable, Equatable {
     let value: String?
@@ -360,8 +361,12 @@ struct AccountSessionEdits: Codable, Equatable {
 
   private var edits: [String: [Field: Edit]] = [:]
   /// What the account's list said of each chat when this phone last had a live
-  /// link to its computer, so when the phone's own copy was up to date.
+  /// link to its computer, so when the phone's own copy was up to date. A field
+  /// that the account changed at rest since then holds `changedSince`.
   private var heard: [String: [Field: String]] = [:]
+  /// No list says this, so each later list is compared with the copy: the
+  /// change can be taken back, and the copy can come later than the list.
+  private static let changedSince = "\u{0}"
 
   var isEmpty: Bool { edits.isEmpty }
 
@@ -381,10 +386,13 @@ struct AccountSessionEdits: Codable, Equatable {
   /// computer at rest makes none: what a row of the open computer
   /// (`machineKey`) says differently since the last live link is newer than
   /// this phone's copy (`copy`). A chat never heard over a live link has only
-  /// that copy to differ from: there a pin, snooze or settle the account has
-  /// counts. A missing one doesn't (an older DAEX saved rows without it), nor
-  /// does a name, which the two can word differently. Returns whether what
-  /// shows here changed.
+  /// that copy to differ from: there a pin, snooze, settle, group or role the
+  /// account has counts. A missing one doesn't (an older DAEX saved rows without
+  /// it), nor does a name, which the two can word differently. A row that says
+  /// nothing of a group or a role changes none. What says the same as the copy
+  /// again, or is empty with no copy on this phone to take it from, leaves no
+  /// edit: it would hide what the chat gets later. Returns whether what shows
+  /// here changed.
   mutating func hear(
     _ rows: [CloudSavedChatRow],
     openMachineKey machineKey: String,
@@ -402,12 +410,17 @@ struct AccountSessionEdits: Codable, Equatable {
       guard ofOpenComputer || edits[row.chatId] != nil else { continue }
       // A chat that moved is answered by the computer that has it now.
       for field in Field.allCases { edits[row.chatId]?[field]?.machineKey = rowMachineKey }
-      let says = Self.values(title: row.title, pinned: row.pinned, snoozedUntil: row.snoozedUntil, settledAt: row.settledAt)
+      let says = Self.values(
+        title: row.title, pinned: row.pinned, snoozedUntil: row.snoozedUntil, settledAt: row.settledAt,
+        group: row.saysWorkGroup ? Self.groupValue(row.workGroup) : nil,
+        lead: row.saysLead ? Self.leadValue(row.lead) : nil
+      )
       let before = heard[row.chatId]
       if ofOpenComputer, live || (before == nil && resting) { heard[row.chatId] = says }
       // The computer itself is the newest word now; the edits run out.
       if ofOpenComputer, live { continue }
       let changed = Field.allCases.filter { field in
+        if field == .workGroup || field == .lead, says[field] == nil { return false }
         if let edit = edits[row.chatId]?[field] { return edit.value != says[field] }
         guard ofOpenComputer, resting else { return false }
         guard let before else { return field != .title && says[field] != nil }
@@ -415,10 +428,18 @@ struct AccountSessionEdits: Codable, Equatable {
       }
       guard !changed.isEmpty else { continue }
       let copied = copy(row.chatId).map {
-        Self.values(title: $0.title, pinned: $0.pinned, snoozedUntil: $0.snoozedUntil, settledAt: $0.settledAt)
+        Self.values(
+          title: $0.title, pinned: $0.pinned, snoozedUntil: $0.snoozedUntil, settledAt: $0.settledAt,
+          group: Self.groupValue($0.workGroup), lead: Self.leadValue($0.lead)
+        )
       }
-      for field in changed where edits[row.chatId]?[field] != nil || copied == nil || copied?[field] != says[field] {
-        edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
+      for field in changed {
+        if ofOpenComputer, resting, let before, before[field] != says[field] { heard[row.chatId]?[field] = Self.changedSince }
+        if !ofOpenComputer || (copied.map { $0[field] != says[field] } ?? (says[field]?.isEmpty == false)) {
+          edits[row.chatId, default: [:]][field] = Edit(value: says[field], madeAt: now, machineKey: rowMachineKey)
+        } else {
+          drop(field, for: row.chatId)
+        }
       }
     }
     return edits != editsBefore
@@ -477,16 +498,32 @@ struct AccountSessionEdits: Codable, Equatable {
     case .snoozedUntil(let until): return (.snoozedUntil, until)
     case .settled(let settled):
       return (.settledAt, settled ? now.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) : nil)
+    case .workGroup(let group): return (.workGroup, groupValue(group))
     case .deleted: return nil
     }
   }
 
-  private static func values(title: String?, pinned: Bool, snoozedUntil: String?, settledAt: String?) -> [Field: String] {
+  /// A group as an edit's value: its stored text, or "" for "in no group",
+  /// which a row that says nothing of groups is not.
+  private static func groupValue(_ group: SessionWorkGroup?) -> String {
+    SessionWorkGroupCoding.encode(group) ?? ""
+  }
+
+  /// A Lead role as an edit's value, said the way a group is.
+  private static func leadValue(_ lead: SessionLeadConfig?) -> String {
+    SessionLeadConfigCoding.encode(lead) ?? ""
+  }
+
+  private static func values(
+    title: String?, pinned: Bool, snoozedUntil: String?, settledAt: String?, group: String?, lead: String?
+  ) -> [Field: String] {
     var values: [Field: String] = [:]
     values[.title] = title
     values[.pinned] = pinned ? "1" : nil
     values[.snoozedUntil] = snoozedUntil
     values[.settledAt] = settledAt
+    values[.workGroup] = group
+    values[.lead] = lead
     return values
   }
 
@@ -499,6 +536,8 @@ struct AccountSessionEdits: Codable, Equatable {
     case .snoozedUntil: return row.snoozedUntil == value
     case .settledAt:
       return (row.settledAt != nil) == (value != nil) && row.settleOverride != (value == nil ? "settled" : "active")
+    case .workGroup: return groupValue(row.workGroup) == value
+    case .lead: return leadValue(row.lead) == value
     }
   }
 
@@ -516,6 +555,8 @@ struct AccountSessionEdits: Codable, Equatable {
       // unsettle clears only a "settled" one.
       next.settledAt = value
       if value != nil || row.settleOverride == "settled" { next.settleOverride = nil }
+    case .workGroup: next.workGroup = SessionWorkGroupCoding.decode(value)
+    case .lead: next.lead = SessionLeadConfigCoding.decode(value)
     }
     return next
   }

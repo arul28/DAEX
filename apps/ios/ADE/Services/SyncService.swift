@@ -1117,6 +1117,8 @@ enum SyncRequestTimeout {
   /// A launch cancel waits up to 15 s for an in-flight checkout, then runs a
   /// full lane delete — the desktop gives it 5 minutes for the same reason.
   static let chatLaunchCancelTimeoutNanoseconds: UInt64 = 300_000_000_000
+  /// The host gives the model up to 45 s to draw a Lead's avatar.
+  static let leadAvatarTimeoutNanoseconds: UInt64 = 65_000_000_000
   /// Its own code, never 24: that is the socket-close and transport-silence
   /// error, and code alone must never classify a running write.
   static let stillRunningErrorCode = 39
@@ -1153,6 +1155,8 @@ enum SyncRequestTimeout {
       // Waits out an in-flight checkout, then deletes the lane (worktree,
       // local and remote branch) on the host.
       return chatLaunchCancelTimeoutNanoseconds
+    case "work.generateLeadAvatar":
+      return leadAvatarTimeoutNanoseconds
     case "prs.refresh", "prs.getGitHubSnapshot":
       // These fan out to the GitHub API on the host and routinely take
       // longer than the default budget; a short timeout here surfaced as
@@ -1173,7 +1177,8 @@ enum SyncRequestTimeout {
 }
 
 private struct LaneDeletionFailure: Equatable {
-  let projectId: String
+  /// The project on screen when the delete started: where the error shows.
+  let projectId: String?
   let projectRootPath: String?
   let message: String
 }
@@ -4320,10 +4325,13 @@ struct LaneNavigationRequest: Equatable, Identifiable {
 struct WorkLaneNavigationRequest: Equatable, Identifiable {
   let id: String
   let laneId: String
+  /// Opens the new-chat page in the lane, not the lane in the list.
+  let startsChat: Bool
 
-  init(laneId: String) {
+  init(laneId: String, startsChat: Bool = false) {
     self.id = UUID().uuidString
     self.laneId = laneId
+    self.startsChat = startsChat
   }
 }
 
@@ -5767,6 +5775,27 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// roster activity from agents running in other projects. Values are local
   /// monotonic revisions, not protocol sequence numbers.
   private var rosterProjectRevisions: [String: Int] = [:]
+
+  /// What `focusedMachineCheckouts` matched last, and the checkouts it built.
+  private struct FocusedCheckoutsKey: Equatable {
+    let machineKey: String
+    let rosterRevision: Int
+    let projectCount: Int
+    let activeProjectId: String?
+    let activeRootPath: String?
+    let identity: String?
+    let accountHost: String?
+    let accountIdentities: Set<String>?
+    let copyIds: Set<String>
+  }
+  private struct FocusedCheckoutStamp: Equatable {
+    let machineKey: String
+    let machineName: String
+    let revision: Int
+    let liveMetaRevision: Int
+  }
+  private var focusedCheckoutIds: (key: FocusedCheckoutsKey, projectIds: [String])?
+  private var focusedCheckoutRepos: [String: (stamp: FocusedCheckoutStamp, repo: WorkRemoteMachineRepo)] = [:]
   /// Machine-scoped conversations. Unlike Work sessions these never hydrate
   /// through the active project's CRR database; the runtime command surface is
   /// authoritative and this bounded cache keeps the list useful offline.
@@ -5833,6 +5862,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var rosterSeq: Int?
   /// Whether `roster_subscribe` has been sent on the current connection.
   var rosterSubscribed = false
+  /// The `focusProjectId` of the last `roster_subscribe` built.
+  private var sentRosterFocusProjectId: String?
   /// Whether the host has sent a roster snapshot or delta on the current
   /// connection: the roster is live, not the copy saved from an earlier one.
   @Published private(set) var rosterLiveOnConnection = false
@@ -6141,6 +6172,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// events after a replay. Events without `seq` (older hosts) bypass this
   /// entirely, preserving today's behavior.
   private(set) var chatEventLastSeqBySession: [String: Int] = [:]
+  /// Per-session monotonic counter bumped on every local Lead mutation
+  /// (`setSessionLead` promote/customize/demote) so a late `generateLeadAvatar`
+  /// reply can never overwrite a newer mutation or resurrect a demoted Lead.
+  private var leadMutationGenerationBySessionId: [String: UInt64] = [:]
   /// Latest known chat summary keyed by session id. Populated by the Work
   /// list and chat detail screens so the LA reconcile can read `modelId`
   /// + a real `lastActivityAt` without round-tripping for each running chat.
@@ -6350,7 +6385,21 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   private let keychain: KeychainService
   private let database: DatabaseService
   private let socketSessionDelegate: SyncSocketSessionDelegate
-  private let socketSession: URLSession
+  private var _socketSession: URLSession?
+  /// Lazily initialized so `SyncService.init` stays off the main-thread
+  /// `URLSession` cold-start path (`ADE-IOS-3D`) until the first WebSocket dial.
+  private var socketSession: URLSession {
+    if let existing = _socketSession { return existing }
+    let configuration = URLSessionConfiguration.default
+    configuration.waitsForConnectivity = false
+    let session = URLSession(
+      configuration: configuration,
+      delegate: socketSessionDelegate,
+      delegateQueue: nil
+    )
+    _socketSession = session
+    return session
+  }
   private let pathMonitor = NWPathMonitor()
   private let pathMonitorQueue = DispatchQueue(label: "com.ade.sync.network-path")
   private let tailnetDiscovery = SyncTailnetProbe()
@@ -6441,6 +6490,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// them to this phone itself (`readCloudServer`); empty when it could not
   /// tell. A wake with no connected computer finds its computer here.
   var cloudServerInstances: [CloudServerInstance] = [] {
+    willSet {
+      // A chat's header, its size card and its delete question say what it borrowed.
+      if newValue.filter(\.isBorrowed) != cloudServerInstances.filter(\.isBorrowed) { objectWillChange.send() }
+    }
     didSet {
       if !cloudRestAnnouncedAt.isEmpty { markAnnouncedCloudRests() }
       // A wake that failed because the computer was signed out: over once it is signed in, from any app.
@@ -6478,6 +6531,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   var cloudServerReadAt: Date?
   var cloudServerReadCompletedAt: Date?
   var cloudServerReadTask: Task<Void, Never>?
+  /// The read a delete asked for (`refreshBorrowedAfterDelete`): several deletes share one.
+  var borrowedDeleteRefreshTask: Task<Void, Never>?
+  /// Chats that own a borrowed computer and are in no list here, such as a finished subagent, with their parents
+  /// (`readUnlistedBorrowers`).
+  var unlistedBorrowers: [String: UnlistedBorrower] = [:]
+  /// Answered or out now: each is read once.
+  var unlistedBorrowersAsked: Set<UnlistedBorrowerAsk> = []
   /// Fresh instances seeded by `GET /cloud/bootstrap` so `readCloudServer()`
   /// in the same cold-launch/foreground burst skips a duplicate `/cloud/instances`.
   var bootstrappedCloudInstances: [CloudServerInstance]?
@@ -6502,8 +6562,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Why the last wake of an ADE Cloud computer failed, by fleet key. The
   /// screen that opened its work says so; a new wake or a live link clears it.
   @Published private(set) var cloudWakeFailures: [String: String] = [:]
+  /// The scout whose DAEX Cloud computer a text from the person's phone wakes
+  /// now (`watchScoutTextWake`). One at most: a person texts one scout.
+  @Published var scoutTextWake: ScoutTextWake?
+  /// Ends that mark when the wake never comes up.
+  var scoutTextWakeEnd: Task<Void, Never>?
+  /// The last text each scout's mark is done with: no news when its page comes back.
+  var scoutTextsDone: [String: Date] = [:]
   /// Moves on each account change, so a wake answer that arrives after it is dropped.
-  private var cloudWakeAccountEpoch: UInt64 = 0
+  private(set) var cloudWakeAccountEpoch: UInt64 = 0
   #if DEBUG
   private var capturesOutboundEnvelopesForTesting = false
   private var capturedOutboundEnvelopesForTesting: [(type: String, requestId: String?, projectId: String?)] = []
@@ -6905,7 +6972,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// Work tab's same-repo rows). Every read, write and stream for these goes
   /// through that machine's `MachineConnection`, never the focused socket.
   private var remoteMachineChatsBySession: [String: SyncRemoteMachineChat] = [:]
-  /// Lane details of other machines' lanes, by namespaced lane id. Memory
+  /// Lane details of other checkouts' lanes, by `remoteLaneDetailKey`. Memory
   /// only: `ade.db` holds the focused machine's project.
   private var remoteLaneDetails: [String: LaneDetailPayload] = [:]
   /// Remote chats registered by an open chat screen, and by the Work list's
@@ -9924,15 +9991,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   init(database: DatabaseService = DatabaseService(), keychain: KeychainService = KeychainService()) {
     self.keychain = keychain
     let socketSessionDelegate = SyncSocketSessionDelegate()
-    let socketSessionConfiguration = URLSessionConfiguration.default
-    socketSessionConfiguration.waitsForConnectivity = false
-    let socketSession = URLSession(
-      configuration: socketSessionConfiguration,
-      delegate: socketSessionDelegate,
-      delegateQueue: nil
-    )
     self.socketSessionDelegate = socketSessionDelegate
-    self.socketSession = socketSession
     self.database = database
     // This flag survives app updates and blocks auto-reconnect forever, so a
     // build that ever set it as FAILURE fallout leaves users opening the app on
@@ -10434,7 +10493,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     discoveryBrowser.stop()
     tailnetDiscovery.stop()
     pathMonitor.cancel()
-    socketSession.invalidateAndCancel()
+    _socketSession?.invalidateAndCancel()
     if let databaseObserver {
       NotificationCenter.default.removeObserver(databaseObserver)
     }
@@ -12763,15 +12822,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// A lane as a shared link names it: the plain lane id (another machine's
   /// lane is listed under a namespaced id) and the machine and project it
-  /// lives on.
+  /// lives on. A lane two copies list gets no owner: the link must not name the
+  /// wrong one.
   func laneDeeplinkTarget(laneId: String) -> (laneId: String, ownership: ADEDeeplinkOwnership?) {
     guard let remote = workParseRemoteLaneId(laneId) else {
       return (laneId, deeplinkOwnership())
     }
-    let ownership = remoteLaneRepo(machineKey: remote.machineKey).flatMap {
-      deeplinkOwnership(fleetMachineKey: remote.machineKey, projectId: $0.projectId)
+    do {
+      guard let checkout = try laneRepo(laneId: laneId) else { return (remote.laneId, deeplinkOwnership()) }
+      return (remote.laneId, deeplinkOwnership(fleetMachineKey: remote.machineKey, projectId: checkout.projectId))
+    } catch {
+      return (remote.laneId, nil)
     }
-    return (remote.laneId, ownership)
   }
 
   /// The project an owned link names, from the attached machine's catalog.
@@ -14381,6 +14443,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       clearPendingChatCreations()
       resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
+      leadMutationGenerationBySessionId.removeAll()
       resetChatEventState(clearHistory: true)
       resetTerminalSubscriptionState(clearHistory: true)
       clearPullRequestCaches()
@@ -14690,6 +14753,17 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     rosterPersistTask = nil
     rosterPersistDirty = false
     forgetAccountAutoPairAttempts()
+    // Where its chats and work copies live, and who opened its lanes.
+    chatCommandScopeBySession = [:]
+    remoteMachineChatsBySession = [:]
+    viewOwnedRemoteChatIds = []
+    workListRemoteChats = [:]
+    focusedCheckoutIds = nil
+    focusedCheckoutRepos = [:]
+    remoteLaneDetails = [:]
+    SyncRemoteWorkCopyProjects.shared.clear()
+    LaneShareStatusStore.shared.clear()
+    leadMutationGenerationBySessionId.removeAll()
     forgetThreadComments()
     // Starts this phone runs name the account's machines, lanes and chats.
     WorkPhoneLaunches.shared.removeAll(store: chatLaunchStore)
@@ -16659,15 +16733,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     await readDatabaseOffMain { $0.fetchLaneListSnapshots(includeArchived: includeArchived) }
   }
 
-  func refreshLaneDetail(laneId: String) async throws -> LaneDetailPayload {
-    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey {
-      // Routed to the lane's machine by its namespaced id; the reply comes
+  func refreshLaneDetail(laneId rawLaneId: String) async throws -> LaneDetailPayload {
+    if let key = remoteLaneDetailKey(rawLaneId) {
+      // Routed to the lane's checkout by its namespaced id; the reply comes
       // back with namespaced lane ids. No signature: nothing is cached on disk.
-      let raw = try await sendCommand(action: "lanes.getDetail", args: ["laneId": laneId])
+      let raw = try await sendCommand(action: "lanes.getDetail", args: ["laneId": rawLaneId])
       let detail = try decodeHydrationPayload(raw, as: LaneDetailPayload.self, domainLabel: "lane detail", decoder: decoder)
-      remoteLaneDetails[laneId] = detail
+      remoteLaneDetails[key] = detail
       return detail
     }
+    let laneId = workParseRemoteLaneId(rawLaneId)?.laneId ?? rawLaneId
     let scope = try captureHydrationProjectScope()
     try requireCurrentHydrationProjectScope(scope)
     let statusAttempt = beginDomainHydrationAttempt([.lanes])
@@ -16746,8 +16821,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   func fetchLaneDetail(laneId: String) async throws -> LaneDetailPayload? {
-    if workParseRemoteLaneId(laneId) != nil { return remoteLaneDetails[laneId] }
-    return await readDatabaseOffMain { $0.fetchLaneDetail(laneId: laneId) }
+    if let key = remoteLaneDetailKey(laneId) { return remoteLaneDetails[key] }
+    let plainLaneId = workParseRemoteLaneId(laneId)?.laneId ?? laneId
+    return await readDatabaseOffMain { $0.fetchLaneDetail(laneId: plainLaneId) }
   }
 
   func listWorkspaces() async throws -> [FilesWorkspace] {
@@ -16885,6 +16961,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func localSession(id sessionId: String) -> TerminalSessionSummary? {
     guard let row = database.fetchSession(id: sessionId) else { return nil }
     return overlayLocalSession(row)
+  }
+
+  /// All lane ids in the focused computer's open project (archived included).
+  func localLaneIds() -> [String] {
+    database.fetchLaneIds()
+  }
+
+  /// Whether the focused computer's open project has the lane, archived or not.
+  func hasLocalLane(id laneId: String) -> Bool {
+    localLaneIds().contains(laneId)
   }
 
   private func overlayLocalSession(_ row: TerminalSessionSummary) -> TerminalSessionSummary {
@@ -17598,8 +17684,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// Whether every computer holding one of these chats takes Workstream
   /// Group edits (a group header's "…"), asked of each chat's own computer as
-  /// the row menu is. Older desktop builds omit the actions; the UI then hides
-  /// the control instead of offering one that fails on some members.
+  /// the row menu is. For a chat whose computer rests, the account takes the
+  /// edit. Older desktop builds omit the actions; the UI then hides the control
+  /// instead of offering one that fails on some members.
   func supportsWorkGroupEditing(memberSessionIds: [String]) -> Bool {
     supportsWorkGroupAction("session.updateWorkGroup", memberSessionIds: memberSessionIds)
   }
@@ -17610,7 +17697,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func supportsWorkGroupAction(_ action: String, memberSessionIds: [String]) -> Bool {
     !memberSessionIds.isEmpty
-      && memberSessionIds.allSatisfy { supportsChatRemoteAction(action, sessionId: $0) }
+      && memberSessionIds.allSatisfy { savedCloudSession($0) != nil || supportsChatRemoteAction(action, sessionId: $0) }
   }
 
   /// Put chats in a Workstream Group, or take them out with `nil`.
@@ -17618,12 +17705,52 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The group is chat-carried metadata (`terminal_sessions.work_group_json`),
   /// so every id moves through the same host command desktop's drag-and-drop
   /// uses. Rows are written locally first for instant feedback; the rows of a
-  /// computer that refuses the change are restored.
+  /// computer that refuses the change are restored. A chat whose DAEX Cloud
+  /// computer rests changes on the account instead, and nothing wakes.
   func setSessionWorkGroup(_ sessionIds: [String], group: SessionWorkGroup?) async throws {
-    let uniqueIds = Array(Set(sessionIds
+    let ids = Array(Set(sessionIds
       .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
       .filter { !$0.isEmpty }))
-    guard !uniqueIds.isEmpty else { return }
+    let resting = ids.filter { savedCloudSession($0) != nil }
+    let live = ids.filter { !resting.contains($0) }
+    try await changeWorkGroups(resting: resting.map { (sessionId: $0, group: group) }, live: live) {
+      try await self.setLiveWorkGroup(live, group: group)
+    }
+  }
+
+  /// Both halves of a group change, so one refusing never leaves the other
+  /// half in the old group. Throws the first refusal.
+  private func changeWorkGroups(
+    resting: [(sessionId: String, group: SessionWorkGroup?)],
+    live: [String],
+    changeLive: () async throws -> Void
+  ) async throws {
+    var firstError: Error?
+    if !live.isEmpty {
+      do { try await changeLive() } catch { firstError = error }
+    }
+    for (sessionId, group) in resting {
+      do {
+        if try await editSavedCloudSession(sessionId, .workGroup(group)) { continue }
+        // Its computer woke since the tap: it takes the change itself now.
+        try await setLiveWorkGroup([sessionId], group: group)
+      } catch {
+        if firstError == nil { firstError = error }
+      }
+    }
+    if let firstError { throw firstError }
+  }
+
+  /// A change these chats' own computers take wins over what the account took
+  /// earlier. Run the result with the chats whose computer refused it.
+  private func replaceAccountWorkGroups(_ sessionIds: [String]) -> ([String]) -> Void {
+    let showAgain = Dictionary(uniqueKeysWithValues: sessionIds.map { ($0, replaceAccountEdit(.workGroup, for: $0)) })
+    return { failedIds in
+      for id in failedIds { showAgain[id]?() }
+    }
+  }
+
+  private func setLiveWorkGroup(_ uniqueIds: [String], group: SessionWorkGroup?) async throws {
     guard uniqueIds.allSatisfy({ supportsChatRemoteAction("session.setWorkGroup", sessionId: $0) }) else {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
@@ -17631,6 +17758,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       result[id] = database.fetchSession(id: id)?.workGroup
     }
     try database.setSessionWorkGroup(sessionIds: uniqueIds, group: group)
+    let showAccountGroupsAgain = replaceAccountWorkGroups(uniqueIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     var failedIds: [String] = []
     var firstError: Error?
@@ -17650,6 +17778,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         if firstError == nil { firstError = error }
       }
     }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline,
       written: Dictionary(uniqueKeysWithValues: uniqueIds.map { ($0, group) }),
@@ -17674,11 +17803,54 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw sessionLifecycleUnsupportedError("workstream group editing")
     }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let split = splitWorkGroupMembers(memberIds, rawGroupIds: rawGroupIds)
+    try await changeWorkGroups(
+      resting: split.resting.map { (sessionId: $0.sessionId, group: $0.group.renamed(like: group)) },
+      live: split.live
+    ) {
+      try await self.updateLiveWorkGroup(group, rawGroupIds: rawGroupIds, memberIds: split.live)
+    }
+  }
+
+  /// The Workstream Group the Work row of a session at rest shows: the phone's
+  /// own copy of the open computer's row with what the account took since,
+  /// else the saved copy's.
+  private func savedCloudWorkGroup(_ rowId: String) -> SessionWorkGroup? {
+    if cloudSessionCopyRef(rowId: rowId) != nil { return CloudAtRestStore.shared.session(rowId: rowId)?.workGroup }
+    guard let saved = savedCloudSession(rowId) else { return nil }
+    if cloudFleetKey(accountMachineKey: saved.accountKey) == focusedMachineKey, let row = database.fetchSession(id: rowId) {
+      return accountSessionEdits.apply(to: row).workGroup
+    }
+    let accountKey = saved.accountKey.lowercased()
+    return cloudSavedChats.first { $0.chatId == saved.sessionId && $0.machineKey.lowercased() == accountKey }?.workGroup
+  }
+
+  /// A group's members by who takes the change: their own computers, or the
+  /// account for one whose computer rests. A resting chat moved into another
+  /// group since the sheet opened is in neither, and keeps that group.
+  private func splitWorkGroupMembers(
+    _ memberIds: [String],
+    rawGroupIds: [String]
+  ) -> (resting: [(sessionId: String, group: SessionWorkGroup)], live: [String]) {
+    var resting: [(sessionId: String, group: SessionWorkGroup)] = []
+    var live: [String] = []
+    for id in memberIds {
+      if savedCloudSession(id) == nil {
+        live.append(id)
+      } else if let group = savedCloudWorkGroup(id), rawGroupIds.contains(group.id) {
+        resting.append((sessionId: id, group: group))
+      }
+    }
+    return (resting, live)
+  }
+
+  private func updateLiveWorkGroup(_ group: SessionWorkGroup, rawGroupIds: [String], memberIds: [String]) async throws {
     let baseline = try database.updateSessionWorkGroupMeta(
       sessionIds: memberIds,
       groupIds: rawGroupIds,
       group: group
     )
+    let showAccountGroupsAgain = replaceAccountWorkGroups(memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.updateWorkGroup",
@@ -17696,6 +17868,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         "color": group.color ?? NSNull(),
       ]
     }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
       written: baseline.mapValues { Optional($0.renamed(like: group)) },
@@ -17717,7 +17890,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw sessionLifecycleUnsupportedError("workstream groups")
     }
     let rawGroupIds = Array(Set(([group.id] + groupIds).filter { !$0.isEmpty }))
+    let split = splitWorkGroupMembers(memberIds, rawGroupIds: rawGroupIds)
+    try await changeWorkGroups(resting: split.resting.map { (sessionId: $0.sessionId, group: nil) }, live: split.live) {
+      try await self.dissolveLiveWorkGroup(rawGroupIds: rawGroupIds, memberIds: split.live)
+    }
+  }
+
+  private func dissolveLiveWorkGroup(rawGroupIds: [String], memberIds: [String]) async throws {
     let baseline = try database.dissolveSessionWorkGroup(sessionIds: memberIds, groupIds: rawGroupIds)
+    let showAccountGroupsAgain = replaceAccountWorkGroups(memberIds)
     scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
     let (failedIds, firstError) = await fanOutWorkGroupCommand(
       action: "session.dissolveWorkGroup",
@@ -17728,6 +17909,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // dissolve wants.
       zeroIsFailure: false
     ) { groupId in ["groupId": groupId] }
+    showAccountGroupsAgain(failedIds)
     try settleWorkGroupWrite(
       baseline: baseline.mapValues { Optional($0) },
       written: baseline.mapValues { _ -> SessionWorkGroup? in nil },
@@ -17920,6 +18102,470 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         )
       }
     }
+  }
+
+  /// Whether the host holding `sessionId` can accept Lead promote/customize/demote commands.
+  /// `work.setLead` is the only command that takes them; an older host ignores the
+  /// field anywhere else, so its Lead actions stay hidden.
+  /// Pass `knownToolType` when the caller already has the row so hot list/body
+  /// paths never hit SQLite just to re-check `toolType`.
+  func supportsLeadActions(sessionId: String, knownToolType: String? = nil) -> Bool {
+    let toolType = knownToolType
+      ?? ownLocalSession(id: sessionId)?.toolType
+      ?? remoteMachineRosterChat(sessionId: sessionId)?.toolType
+    guard workCanBeLead(toolType: toolType) else { return false }
+    return supportsChatRemoteAction("work.setLead", sessionId: sessionId)
+  }
+
+  /// Whether a new chat on that machine (nil: the focused one) can start as a Lead.
+  func supportsLeadStart(machineKey: String?) -> Bool {
+    guard let machineKey, machineKey != focusedMachineKey else { return supportsRemoteAction("work.setLead") }
+    return machineFleet?.connection(for: machineKey)?.supportsAction("work.setLead") == true
+  }
+
+  /// Whether `sessionId` is present in the phone's currently open project
+  /// (either in local SQLite or the focused machine's open-project roster).
+  func hasOpenProjectSessionRow(sessionId: String) -> Bool {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty, activeProject != nil || activeProjectId != nil else { return false }
+    if localSession(id: trimmedId) != nil { return true }
+    let openProjectId = activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId ?? ""
+    return rosterChat(
+      trimmedId,
+      machineKey: focusedMachineKey,
+      projectId: openProjectId.isEmpty ? nil : openProjectId,
+      rootPath: activeProjectRootPath
+    ) != nil
+  }
+
+  /// The Lead as it is now: this phone's row, else the roster that lists the
+  /// chat. Distinguishes confirmed demotion (`.listed(nil)`) from an absent or
+  /// sleeping saved-copy roster (`.unlisted`), and never leaks a copied folder's
+  /// row across checkouts.
+  func currentLeadSnapshot(sessionId: String) -> WorkRemoteRosterLeadSnapshot {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return .unlisted }
+    let owner = leadOwner(of: trimmedId)
+    if owner.keepsPhoneRow {
+      if let local = localSession(id: trimmedId) {
+        return .listed(local.lead)
+      }
+      if let openRoster = rosterChat(
+        trimmedId,
+        machineKey: owner.machineKey,
+        projectId: owner.projectId.isEmpty ? nil : owner.projectId,
+        rootPath: activeProjectRootPath
+      ) {
+        return .listed(openRoster.chat.lead)
+      }
+      if owner.projectId.isEmpty && activeProjectRootPath == nil,
+         let fallback = remoteMachineRosterChatLookup(sessionId: trimmedId) {
+        return workRemoteRosterLeadSnapshot(
+          rosterLead: fallback.chat.lead,
+          fromSavedCloudCopy: fallback.usesSavedProjects
+        )
+      }
+      return .unlisted
+    }
+    guard let lookup = remoteMachineRosterChatLookup(sessionId: trimmedId) else {
+      return .unlisted
+    }
+    return workRemoteRosterLeadSnapshot(
+      rosterLead: lookup.chat.lead,
+      fromSavedCloudCopy: lookup.usesSavedProjects
+    )
+  }
+
+  /// The Lead as it is now: this phone's row, else the roster that lists the
+  /// chat. The phone's rows are the open project's, so a chat of another
+  /// checkout is never answered from one with the same id.
+  func currentLead(sessionId: String) -> SessionLeadConfig? {
+    if case .listed(let lead) = currentLeadSnapshot(sessionId: sessionId) {
+      return lead
+    }
+    return nil
+  }
+
+  /// This phone's row of the chat, unless the chat open under this id is of
+  /// another copy of the project.
+  func ownLocalSession(id: String) -> TerminalSessionSummary? {
+    leadOwner(of: id).keepsPhoneRow ? localSession(id: id) : nil
+  }
+
+  /// The one copy of a project whose rows a Lead change is about. A folder
+  /// copied with its `.ade` has chats with the same ids, so the id alone never
+  /// says which rows to change.
+  struct LeadOwner {
+    /// Nil before a computer is focused.
+    let machineKey: String?
+    let projectId: String
+    /// Whether it is the open project, whose rows are in the phone's database.
+    let keepsPhoneRow: Bool
+  }
+
+  /// Where a command about this chat goes (`sendCommand`), as the rows it changes.
+  func leadOwner(of sessionId: String, projectKey: String? = nil) -> LeadOwner {
+    let scope = chatCommandScope(for: sessionId)
+    let open = LeadOwner(
+      machineKey: focusedMachineKey,
+      projectId: activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId ?? "",
+      keepsPhoneRow: true
+    )
+    if let named = projectKey ?? scope.projectId {
+      let marked = syncFleetParseMarkedProjectId(named)
+      let machineKey = marked?.machineKey ?? focusedMachineKey
+      let projectId = marked?.projectId ?? named
+      if machineKey == focusedMachineKey, isActiveProject(id: projectId, rootPath: scope.rootPath) { return open }
+      return LeadOwner(machineKey: machineKey, projectId: projectId, keepsPhoneRow: false)
+    }
+    if let rootPath = normalizedProjectRoot(scope.rootPath) {
+      if rootPath == activeProjectRootPath { return open }
+      let listed = rosterProjects.first { normalizedProjectRoot($0.rootPath) == rootPath }
+      return LeadOwner(machineKey: focusedMachineKey, projectId: listed?.projectId ?? "", keepsPhoneRow: false)
+    }
+    if let other = focusedOtherCheckoutChat(["sessionId": sessionId]) {
+      return LeadOwner(machineKey: other.machineKey, projectId: other.projectId, keepsPhoneRow: false)
+    }
+    return open
+  }
+
+  /// Whether the host holding `sessionId` can generate a custom `open-bot-avatar` for a Lead.
+  func supportsLeadAvatarGeneration(sessionId: String) -> Bool {
+    supportsChatRemoteAction("work.generateLeadAvatar", sessionId: sessionId)
+  }
+
+  /// Promote, customize, or demote a Lead. Persists the authoritative returned
+  /// `SessionLeadConfig` to both local SQLite and in-memory focused/fleet rosters
+  /// so remote and foreign-project Leads update immediately without clobbering.
+  @discardableResult
+  func setSessionLead(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    clearLead: Bool = false,
+    generateAvatar: Bool = false,
+    avatarPrompt: String? = nil,
+    projectKey: String? = nil
+  ) async throws -> SessionLeadConfig? {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else { return nil }
+    guard supportsLeadActions(sessionId: trimmedId) else {
+      throw sessionLifecycleUnsupportedError("\(Brand.name) Leads")
+    }
+    let effectiveClear = clearLead || lead == nil
+    let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
+    leadMutationGenerationBySessionId[trimmedId] = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
+    let scope = chatCommandScope(for: trimmedId)
+    let targetProjectId = projectKey ?? scope.projectId
+    let owner = leadOwner(of: trimmedId, projectKey: projectKey)
+    let baselineLocalRow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    let baselineRosterRow = rosterChat(
+      trimmedId,
+      machineKey: owner.machineKey,
+      projectId: owner.projectId,
+      rootPath: nil
+    )?.chat
+    if owner.keepsPhoneRow {
+      try database.updateSessionMeta(
+        sessionId: trimmedId,
+        lead: effectiveLead,
+        clearLead: effectiveClear
+      )
+    }
+    let showReplacedEdit: () -> Void = owner.keepsPhoneRow ? replaceAccountEdit(.lead, for: trimmedId) : {}
+    applyLocalSessionLead(sessionId: trimmedId, lead: effectiveLead, to: owner)
+    scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    let leadPayload = leadCommandPayload(effectiveLead)
+
+    do {
+      var args: [String: Any] = [
+        "sessionId": trimmedId,
+        "lead": leadPayload,
+      ]
+      if effectiveClear {
+        args["clearLead"] = true
+      }
+      if generateAvatar {
+        args["generateAvatar"] = true
+      }
+      if let prompt = avatarPrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+        args["avatarPrompt"] = prompt
+      }
+      let raw = try await sendCommand(
+        action: "work.setLead",
+        args: args,
+        targetProjectId: targetProjectId,
+        targetProjectRootPath: scope.rootPath
+      )
+      let authoritative: SessionLeadConfig? = effectiveClear
+        ? nil
+        : (decodeSessionLead(fromCommandResult: raw, action: "work.setLead") ?? effectiveLead)
+      if authoritative != effectiveLead {
+        var dbChanged = false
+        var dbFailed = false
+        do {
+          // Guard with `ifStill: effectiveLead` (same CAS semantics as rollback)
+          // so an out-of-order `work.setLead` reply can never clobber a newer
+          // `generateLeadAvatar` result or resurrect a demoted Lead.
+          if owner.keepsPhoneRow {
+            dbChanged = try database.restoreSessionLead(
+              sessionId: trimmedId,
+              to: authoritative,
+              ifStill: effectiveLead
+            )
+          }
+        } catch {
+          dbFailed = true
+          syncChatLog.error("lead_persist_authoritative_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+          CrashReporting.capture(error, context: ["area": "lead.persist_authoritative"])
+        }
+        let rosterChanged = applyLocalSessionLead(
+          sessionId: trimmedId,
+          lead: authoritative,
+          to: owner,
+          ifStill: .some(effectiveLead)
+        )
+        if !dbFailed, (baselineLocalRow != nil && !dbChanged) || (baselineLocalRow == nil && !rosterChanged) {
+          syncChatLog.info("lead_persist_cas_skipped session=\(trimmedId, privacy: .public)")
+        }
+        if dbChanged || rosterChanged {
+          scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+        }
+      }
+      return authoritative
+    } catch {
+      showReplacedEdit()
+      var dbChanged = false
+      var dbFailed = false
+      do {
+        if owner.keepsPhoneRow {
+          dbChanged = try database.restoreSessionLead(
+            sessionId: trimmedId,
+            to: baselineLocalRow?.lead,
+            ifStill: effectiveLead
+          )
+        }
+      } catch let restoreError {
+        dbFailed = true
+        syncChatLog.error("lead_restore_local_failed session=\(trimmedId, privacy: .public) error=\(restoreError.localizedDescription, privacy: .public)")
+        CrashReporting.capture(restoreError, context: ["area": "lead.rollback"])
+      }
+      var rosterChanged = false
+      if let baselineRosterRow {
+        rosterChanged = applyLocalSessionLead(
+          sessionId: trimmedId,
+          lead: baselineRosterRow.lead,
+          to: owner,
+          ifStill: .some(effectiveLead)
+        )
+      }
+      if !dbFailed, (baselineLocalRow != nil && !dbChanged) || (baselineLocalRow == nil && baselineRosterRow != nil && !rosterChanged) {
+        syncChatLog.info("lead_persist_cas_skipped session=\(trimmedId, privacy: .public)")
+      }
+      if dbChanged || rosterChanged {
+        scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+      }
+      throw error
+    }
+  }
+
+  /// Asks the host to make a new avatar for a Lead, persists it locally and in
+  /// in-memory rosters, and returns the updated Lead config. Throws if the host
+  /// reply carries no decodable `lead` payload so callers never signal success
+  /// on a malformed response.
+  @discardableResult
+  func generateLeadAvatar(
+    sessionId: String,
+    request: LeadAvatarGenerationRequest,
+    projectKey: String? = nil
+  ) async throws -> SessionLeadConfig {
+    let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedId.isEmpty else {
+      throw NSError(domain: "ADE", code: 50, userInfo: [
+        NSLocalizedDescriptionKey: "Missing chat session id for Lead avatar generation.",
+      ])
+    }
+    guard supportsChatRemoteAction("work.generateLeadAvatar", sessionId: trimmedId)
+      || supportsRemoteAction("work.generateLeadAvatar") else {
+      throw sessionLifecycleUnsupportedError("Lead avatar generation")
+    }
+    let startGeneration = leadMutationGenerationBySessionId[trimmedId] ?? 0
+    let scope = chatCommandScope(for: trimmedId)
+    let targetProjectId = projectKey ?? scope.projectId
+    // An absent prompt means "the one it had", so an empty one goes along too.
+    let owner = leadOwner(of: trimmedId, projectKey: projectKey)
+    let localRowBefore = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    // Distinguish "SQLite row absent" from "SQLite row exists with authoritative
+    // CRDT `lead_json = NULL`" so a remotely demoted Lead never coalesces to a
+    // stale `rosterChat.lead` and resurrects in `rosterProjects`. Made a Lead by
+    // another device while its computer slept: only the account's edit says so yet.
+    let baselineLead = syncEffectiveLeadForGeneration(
+      localRowExists: localRowBefore != nil,
+      localLead: localRowBefore.flatMap { accountSessionEdits.apply(to: $0).lead },
+      rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    )
+    var args: [String: Any] = ["sessionId": trimmedId, "prompt": request.prompt]
+    if let color = request.color {
+      args["color"] = color
+    }
+    if let material = request.material {
+      args["material"] = material.rawValue
+    }
+    let raw = try await sendCommand(
+      action: "work.generateLeadAvatar",
+      args: args,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: scope.rootPath
+    )
+    guard let decoded = decodeSessionLead(fromCommandResult: raw, action: "work.generateLeadAvatar") else {
+      syncChatLog.error("lead_generate_missing_payload session=\(trimmedId, privacy: .public)")
+      throw NSError(domain: "ADE", code: 50, userInfo: [
+        NSLocalizedDescriptionKey: "Couldn’t read the generated Lead avatar from the host. Try again.",
+      ])
+    }
+    guard (leadMutationGenerationBySessionId[trimmedId] ?? 0) == startGeneration else {
+      syncChatLog.info("lead_generate_persist_skipped_stale_generation session=\(trimmedId, privacy: .public)")
+      return decoded
+    }
+    let localRowNow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
+    let currentLead = syncEffectiveLeadForGeneration(
+      localRowExists: localRowNow != nil,
+      localLead: localRowNow.flatMap { accountSessionEdits.apply(to: $0).lead },
+      rosterLead: rosterChat(trimmedId, machineKey: owner.machineKey, projectId: owner.projectId, rootPath: nil)?.chat.lead
+    )
+    guard let currentLead else {
+      syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
+      return decoded
+    }
+    if currentLead != baselineLead && currentLead != decoded {
+      syncChatLog.info("lead_generate_persist_skipped_remote_changed session=\(trimmedId, privacy: .public)")
+      return decoded
+    }
+    var dbChanged = false
+    var dbFailed = false
+    do {
+      if let localRowNow {
+        // `currentLead` is set and the row has none: the account's edit alone says so.
+        if localRowNow.lead == nil {
+          try database.updateSessionMeta(sessionId: trimmedId, lead: decoded, clearLead: false)
+          dbChanged = true
+        } else {
+          dbChanged = try database.updateSessionLeadIfNonNil(sessionId: trimmedId, to: decoded)
+        }
+        if dbChanged { replaceAccountEdit(.lead, for: trimmedId) }
+      }
+    } catch {
+      dbFailed = true
+      syncChatLog.error("lead_persist_generated_failed session=\(trimmedId, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "lead.persist_generated"])
+    }
+    let rosterChanged: Bool
+    if syncShouldUpdateRosterAfterGeneratedLead(
+      localRowExisted: localRowNow != nil,
+      dbChanged: dbChanged,
+      dbFailed: dbFailed
+    ) {
+      rosterChanged = applyLocalSessionLead(
+        sessionId: trimmedId,
+        lead: decoded,
+        to: owner,
+        ifNonNil: true
+      )
+    } else {
+      rosterChanged = false
+    }
+    if dbChanged || rosterChanged {
+      scheduleProjectionRevisionBumpAfterDatabaseChange(touchedTables: ["terminal_sessions"])
+    } else if !dbFailed && localRowNow != nil && !dbChanged {
+      syncChatLog.info("lead_generate_persist_skipped_not_lead session=\(trimmedId, privacy: .public)")
+    }
+    return decoded
+  }
+
+  private func decodeSessionLead(fromCommandResult raw: Any, action: String) -> SessionLeadConfig? {
+    guard let lead = (raw as? [String: Any])?["lead"] as? [String: Any] else {
+      if let dict = raw as? [String: Any], dict["lead"] != nil, !(dict["lead"] is NSNull) {
+        syncChatLog.error("lead_decode_unexpected_shape action=\(action, privacy: .public)")
+      }
+      return nil
+    }
+    do {
+      let data = try JSONSerialization.data(withJSONObject: lead)
+      return try JSONDecoder().decode(SessionLeadConfig.self, from: data)
+    } catch {
+      syncChatLog.error("lead_decode_failed action=\(action, privacy: .public) error=\(error.localizedDescription, privacy: .public)")
+      CrashReporting.capture(error, context: ["area": "lead.decode", "action": action])
+      return nil
+    }
+  }
+
+  /// Shows a Lead change in the roster row of `owner`'s copy only.
+  @discardableResult
+  private func applyLocalSessionLead(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    to owner: LeadOwner,
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
+  ) -> Bool {
+    if let machineKey = owner.machineKey, machineKey != focusedMachineKey {
+      return machineFleet?.applyLocalSessionLeadUpdate(
+        sessionId: sessionId,
+        lead: lead,
+        machineKey: machineKey,
+        projectId: owner.projectId,
+        ifStill: expectedLead,
+        ifNonNil: ifNonNil
+      ) ?? false
+    }
+    return applyLocalSessionLeadToFocusedRoster(
+      sessionId: sessionId,
+      lead: lead,
+      projectId: owner.projectId,
+      ifStill: expectedLead,
+      ifNonNil: ifNonNil
+    )
+  }
+
+  @discardableResult
+  func applyLocalSessionLeadToFocusedRoster(
+    sessionId: String,
+    lead: SessionLeadConfig?,
+    projectId: String,
+    ifStill expectedLead: SessionLeadConfig?? = nil,
+    ifNonNil: Bool = false
+  ) -> Bool {
+    func changes(_ chat: RemoteRosterChat) -> Bool {
+      chat.id == sessionId
+        && chat.lead != lead
+        && (!ifNonNil || chat.lead != nil)
+        && (expectedLead.map { $0 == chat.lead } ?? true)
+    }
+    var changed = false
+    if let pIndex = rosterProjects.firstIndex(where: { $0.projectId == projectId }),
+       let cIndex = rosterProjects[pIndex].chats.firstIndex(where: changes) {
+      var next = rosterProjects
+      next[pIndex].chats[cIndex].lead = lead
+      rosterProjects = next
+      changed = true
+    }
+    if var older = rosterOlderChats[projectId], let cIndex = older.chats.firstIndex(where: changes) {
+      older.chats[cIndex].lead = lead
+      rosterOlderChats[projectId] = older
+      changed = true
+    }
+    guard changed else { return false }
+    rosterRevision &+= 1
+    markRosterProjectsChanged([projectId])
+    schedulePersistRoster()
+    return true
+  }
+
+  private func leadCommandPayload(_ lead: SessionLeadConfig?) -> Any {
+    guard let lead,
+          let data = try? JSONEncoder().encode(lead),
+          let object = try? JSONSerialization.jsonObject(with: data)
+    else { return NSNull() }
+    return object
   }
 
   // MARK: - Session lifecycle (settle / settle override / snooze / woke marker)
@@ -20156,11 +20802,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     guard !trimmedSessionId.isEmpty else { return }
     chatCommandScopeBySession[trimmedSessionId] = .bot(botId: botId)
     viewOwnedRemoteChatIds.insert(trimmedSessionId)
+    let previousKey = remoteMachineChatsBySession[trimmedSessionId]?.machineKey
     remoteMachineChatsBySession[trimmedSessionId] = SyncRemoteMachineChat(
       machineKey: homeFleetKey,
       projectId: "",
       rootPath: ""
     )
+    if previousKey != homeFleetKey {
+      objectWillChange.send()
+    }
   }
 
   /// The focused machine's link as a scout chat stream needs it; nil while
@@ -21000,6 +21650,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func deleteWorkSession(sessionId: String, permanent: Bool = false) async throws {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
+    defer { refreshBorrowedAfterDelete() }
     if try await deleteSavedCloudSession(trimmed, permanent: permanent) {
       evictWorkExtraRetainedSession(id: trimmed)
       return
@@ -21225,13 +21876,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws {
+    defer { refreshBorrowedAfterDelete() }
     // Deletes run in the background; the project may change before this answers.
     let shownInProjectId = activeProjectId
     var keptProjectId = targetProjectId ?? activeProjectId
     var keptRootPath = targetProjectRootPath ?? (targetProjectId == nil ? activeProjectRootPath : nil)
-    if let laneTarget = try? syncRemoteLaneTarget(args: ["laneId": laneId]),
-       laneTarget.machineKey != focusedMachineKey,
-       let repo = try? requireRemoteLaneRepo(machineKey: laneTarget.machineKey) {
+    let repo = remoteLaneRepo(laneId: laneId)
+    if let repo {
       keptProjectId = repo.markedProjectId
       keptRootPath = repo.rootPath
     }
@@ -21242,6 +21893,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       "remoteName": remoteName,
       "force": force,
     ], targetProjectId: targetProjectId, targetProjectRootPath: targetProjectRootPath)
+    if let repo { SyncLaneCheckouts.shared.forget(laneId: laneId, projectId: repo.projectId) }
     // A queued delete or an older host answers without it.
     guard let payload = response as? [String: Any], let savedWork = payload["savedWork"], !(savedWork is NSNull) else { return }
     let snapshot: DeletedLaneSnapshot
@@ -21408,6 +22060,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     targetProjectId: String? = nil,
     targetProjectRootPath: String? = nil
   ) async throws -> ArchiveActionResult {
+    defer { refreshBorrowedAfterDelete() }
     var args: [String: Any] = ["items": items.map { ["kind": $0.kind, "id": $0.id] }]
     if force { args["force"] = true }
     // A lane's folder removal can take minutes; a timeout must not drop the link.
@@ -21444,7 +22097,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     force: Bool = false
   ) -> Bool {
     guard !pendingLaneDeletionIds.contains(laneId) else { return false }
-    guard let scope = try? captureHydrationProjectScope() else { return false }
+    // A namespaced lane names its own machine and copy. The open project beside
+    // it would send the delete to another copy, and it needs no open project.
+    let scope = try? captureHydrationProjectScope()
+    let target = isWorkRemoteLaneId(laneId) ? nil : scope
+    guard isWorkRemoteLaneId(laneId) || scope != nil else { return false }
+    let shownIn = (projectId: activeProjectId, rootPath: activeProjectRootPath)
 
     laneDeletionFailure = nil
     pendingLaneDeletionIds.insert(laneId)
@@ -21462,18 +22120,19 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           deleteRemoteBranch: deleteRemoteBranch,
           remoteName: remoteName,
           force: force,
-          targetProjectId: scope.projectId,
-          targetProjectRootPath: scope.rootPath
+          targetProjectId: target?.projectId,
+          targetProjectRootPath: target?.rootPath
         )
       } catch {
         self.laneDeletionFailure = LaneDeletionFailure(
-          projectId: scope.projectId,
-          projectRootPath: scope.rootPath,
+          projectId: shownIn.projectId,
+          projectRootPath: shownIn.rootPath,
           message: "Couldn’t delete lane: \(SyncUserFacingError.message(for: error))"
         )
       }
       // Restore the optimistic lane UI on failure, or converge promptly after
       // success when CRR delivery is delayed.
+      guard let scope else { return }
       try? await self.refreshLaneSnapshots(
         includeStatus: true,
         includeDecorations: true,
@@ -21926,11 +22585,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return catalog
     } catch {
       chatModelCatalogInFlight[cacheKey] = nil
-      if let cached = chatModelCatalogCache[cacheKey] {
-        return cached.catalog
-      }
-      if let cached = cachedChatModelCatalog(project: project) {
-        return cached
+      if !workModelPickerShouldStopRefresh(error) {
+        if let cached = chatModelCatalogCache[cacheKey] {
+          return cached.catalog
+        }
+        if let cached = cachedChatModelCatalog(project: project) {
+          return cached
+        }
       }
       throw error
     }
@@ -22078,6 +22739,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     pendingDisplayName: String? = nil,
     presetId: String? = nil,
     instanceId: String? = nil,
+    lead: SessionLeadConfig? = nil,
     /// A start's own id for this create, kept across its Retry: the host's
     /// ledger answers a repeat by the first create's result. Nil makes one.
     commandId requestedCommandId: String? = nil
@@ -22110,7 +22772,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       computerUse: computerUse,
       requestedCwd: requestedCwd,
       presetId: presetId,
-      instanceId: instanceId
+      instanceId: instanceId,
+      lead: lead
     )
     // Offline: queue the create with a stable command id and record a snapshot
     // so the Work list shows a "Pending sync" row until the queued command
@@ -22296,7 +22959,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     computerUse: RemoteJSONValue?,
     requestedCwd: String?,
     presetId: String?,
-    instanceId: String? = nil
+    instanceId: String? = nil,
+    lead: SessionLeadConfig? = nil
   ) -> ([String: Any], String) {
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
     var args: [String: Any] = [
@@ -22314,6 +22978,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // crosses. Claude and Codex are the only providers with more than one.
     if let instanceId, !instanceId.isEmpty {
       args["instanceId"] = instanceId
+    }
+    // The chat is a Lead before its first turn.
+    if let lead {
+      args["lead"] = leadCommandPayload(lead)
     }
     if let reasoningEffort, !reasoningEffort.isEmpty {
       args["reasoningEffort"] = reasoningEffort
@@ -22524,10 +23192,15 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     return nil
   }
 
+  /// The project a bundle's cached parts belong to: the chat's own, else the
+  /// open one. Two copies of a project have lanes with the same ids.
+  private func openBundleProjectScope(sessionId: String?) -> String {
+    let scope = sessionId.map { chatCommandScope(for: $0) }
+    return scope?.projectId ?? scope?.rootPath ?? activeProjectId ?? ""
+  }
+
   private func openBundleAiStatusCacheKey(machineKey: String, sessionId: String) -> String {
-    let scope = chatCommandScope(for: sessionId)
-    let projectScope = scope.projectId ?? scope.rootPath ?? ""
-    return "\(machineKey)|\(projectScope)"
+    "\(machineKey)|\(openBundleProjectScope(sessionId: sessionId))"
   }
 
   /// Fresh `ai.getStatus` payload bundled by a recent `chat.openBundle`, scoped
@@ -22545,12 +23218,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private static func openBundleSlashCacheKey(
     machineKey: String,
+    projectScope: String,
     provider: String?,
     laneId: String?
   ) -> String {
     let normalizedProvider = provider?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let normalizedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return "\(machineKey)|\(normalizedProvider)|\(normalizedLaneId)"
+    return "\(machineKey)|\(projectScope)|\(normalizedProvider)|\(normalizedLaneId)"
   }
 
   /// Fresh slash commands bundled by a recent `chat.openBundle`, if any.
@@ -22559,14 +23233,14 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     provider: String,
     laneId: String?
   ) -> [HostSlashCommand]? {
-    let machineKey: String?
-    if let sessionId, !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      machineKey = openBundleMachineKey(for: sessionId)
-    } else {
-      machineKey = focusedMachineKey
-    }
-    guard let machineKey else { return nil }
-    let key = Self.openBundleSlashCacheKey(machineKey: machineKey, provider: provider, laneId: laneId)
+    let sessionId = nonEmptyTrimmed(sessionId)
+    guard let machineKey = sessionId.map({ openBundleMachineKey(for: $0) }) ?? focusedMachineKey else { return nil }
+    let key = Self.openBundleSlashCacheKey(
+      machineKey: machineKey,
+      projectScope: openBundleProjectScope(sessionId: sessionId),
+      provider: provider,
+      laneId: laneId
+    )
     guard let entry = bundledSlashCommandsByKey[key] else { return nil }
     guard Date().timeIntervalSince(entry.fetchedAt) < Self.openBundleAuxCacheTTL else {
       bundledSlashCommandsByKey.removeValue(forKey: key)
@@ -22601,6 +23275,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     let normalizedLaneId = laneId?.trimmingCharacters(in: .whitespacesAndNewlines)
     let slashCacheKey = Self.openBundleSlashCacheKey(
       machineKey: targetMachineKey,
+      projectScope: openBundleProjectScope(sessionId: trimmed),
       provider: normalizedProvider,
       laneId: normalizedLaneId
     )
@@ -22871,21 +23546,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let attachments, !attachments.isEmpty {
       args["attachments"] = chatAttachmentArgs(attachments)
     }
-    // Only a composer send that shows pending comments sets this; the key is
-    // left out otherwise so older hosts see the payload they always did.
     if let compactFirst { args["compactFirst"] = compactFirst }
     let includeThreadComments = sendingThreadComments != nil
-    if let sendingThreadComments {
-      args["includeThreadComments"] = true
-      let guestPicks = guestCommentsForNextSend(sendingThreadComments)
-      if !guestPicks.isEmpty {
-        args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
-      }
-      let excludedClientIds = threadCommentClientIdsToExclude(sendingThreadComments)
-      if !excludedClientIds.isEmpty {
-        args["excludeThreadCommentClientIds"] = excludedClientIds
-      }
-    }
     // A chat on an ADE Cloud computer with no live link (asleep, or deleted):
     // the server holds the message, wakes the lane's own computer (or makes
     // a new one that continues this chat), and delivers it once. The phone
@@ -22920,11 +23582,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       case .refused(let message), .failed(let message):
         throw NSError(domain: "ADE", code: 46, userInfo: [NSLocalizedDescriptionKey: message])
       case .routeMissing:
+        // An older computer with no queue.
         await wakeSavedCloudChatComputer(key, reason: .userMessage)
-        try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
-        // An older computer with no queue: the caller uploads the files over
-        // its now-live link and sends again.
-        if !cloudFiles.isEmpty { throw CloudChatFilesNeedLiveLink() }
       }
     } else if let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil {
       // Files and thread comments ride a live link only: wake the computer first.
@@ -22938,12 +23597,37 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
             ?? "This chat's \(Brand.cloudName) computer didn't wake. Your message is still here; try again.",
         ])
       }
+    }
+    // No queue took the picks. Also when `flushThreadCommentsForSend` woke the
+    // computer already, and the chat reads live by now.
+    if let key = chatThreadKey(for: sessionId) {
       try await applyCloudChatPicksAfterWake(sessionId: sessionId, key: key, picks: cloudPicks)
     }
-    // Files read for the queue, but the computer came back meanwhile: the
-    // caller uploads them over the live link instead of sending text alone.
+    if let sendingThreadComments {
+      try await readThreadCommentsAfterWake(sessionId: sessionId)
+      try confirmThreadCommentsForSend(
+        sendingThreadComments,
+        hasOtherContent: !text.isEmpty || !(attachments ?? []).isEmpty || !cloudFiles.isEmpty
+      )
+    }
+    // Files read for the queue, but the computer came back meanwhile or has no
+    // queue: the caller uploads them over the live link instead of sending text alone.
     if (attachments ?? []).isEmpty, !cloudFiles.isEmpty {
       throw CloudChatFilesNeedLiveLink()
+    }
+    // Only a composer send that shows pending comments sets these; the keys are
+    // left out otherwise so older hosts see the payload they always did. Read
+    // after the wait above: the comments, and what other sends take, change meanwhile.
+    if let sendingThreadComments {
+      args["includeThreadComments"] = true
+      let guestPicks = guestCommentsForNextSend(sendingThreadComments)
+      if !guestPicks.isEmpty {
+        args["includeGuestComments"] = guestPicks.map { ["id": $0.id, "revision": $0.revision] }
+      }
+      let excludedClientIds = threadCommentClientIdsToExclude(sendingThreadComments)
+      if !excludedClientIds.isEmpty {
+        args["excludeThreadCommentClientIds"] = excludedClientIds
+      }
     }
     let commentThread = includeThreadComments ? chatThreadKey(for: sessionId) : nil
     let sendDirect: () async throws -> Any = { [self] in
@@ -24433,15 +25117,28 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   /// `permanent`: as for `deleteWorkSession`.
-  func deleteChatSession(sessionId: String, permanent: Bool = false) async throws {
-    if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
+  /// `keepSubagents`: a deleted Lead's threads stay; without it the host deletes them too.
+  func deleteChatSession(sessionId: String, permanent: Bool = false, keepSubagents: Bool = false) async throws {
+    defer { refreshBorrowedAfterDelete() }
+    if keepSubagents {
+      // Saved-copy deletion on the account server cascades to every subagent,
+      // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
+      if cloudSessionRest(sessionId) == .deleted {
+        throw NSError(domain: "ADE", code: 50, userInfo: [
+          NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
+        ])
+      }
+      if cloudSessionRest(sessionId) == .asleep {
+        try await wakeCloudComputerForChat(sessionId: sessionId)
+      }
+    } else if try await deleteSavedCloudSession(sessionId, permanent: permanent) {
       evictWorkExtraRetainedSession(id: sessionId.trimmingCharacters(in: .whitespacesAndNewlines))
       return
     }
     let scope = chatCommandScope(for: sessionId)
     _ = try await sendChatCommand(
       action: chatActionName("chat.delete", sessionId: sessionId),
-      payload: AgentChatSessionIdRequest(sessionId: sessionId),
+      payload: AgentChatDeleteRequest(sessionId: sessionId, keepSubagents: keepSubagents ? true : nil),
       targetProjectId: scope.projectId,
       targetProjectRootPath: scope.rootPath
     )
@@ -34061,11 +34758,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       try Task.checkCancellation()
     }
     var args = args
+    var laneProjectId: String?
     // A lane whose machine became the focused one: the focused host knows it
-    // by its plain id.
+    // by its plain id. One of that machine's other checkouts is another project.
     if let raw = args["workspaceId"] as? String,
        let remote = workParseRemoteLaneId(raw),
        remote.machineKey == focusedMachineKey {
+      laneProjectId = try laneRepo(laneId: raw, namedProjectId: targetProjectId)?.projectId
       args["workspaceId"] = remote.laneId
     }
     // Files of a lane on another machine: that machine, in the project that
@@ -34082,7 +34781,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return try await route.connection.fileRequest(action: action, args: args, projectId: route.projectId)
     }
     // The chat's machine became the focused one: still the chat's project.
-    let targetProjectId = targetProjectId ?? SyncFleetTaskRoute.project ?? SyncFleetTaskRoute.chat?.projectId
+    let targetProjectId = laneProjectId ?? targetProjectId
+      ?? SyncFleetTaskRoute.project ?? SyncFleetTaskRoute.chat?.projectId
     try await waitForResumingLink(targetProjectId: targetProjectId)
     guard canSendLiveRequests() else {
       throw NSError(domain: "ADE", code: Self.fileRequestOfflineErrorCode, userInfo: [NSLocalizedDescriptionKey: "Can’t reach this computer right now."])
@@ -34112,7 +34812,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           let remote = workParseRemoteLaneId(raw),
           remote.machineKey != focusedMachineKey
     else { return nil }
-    let repo = try requireRemoteLaneRepo(machineKey: remote.machineKey)
+    let repo = try requireRemoteLaneRepo(laneId: raw)
     guard let route = try fleetRoute(machineKey: remote.machineKey, projectId: repo.projectId, rootPath: repo.rootPath) else {
       return nil
     }
@@ -34315,6 +35015,9 @@ extension SyncService {
 
   private func performCommandRequestSafe(action: String, args rawArgs: [String: Any]) async throws -> Any {
     let args: [String: Any]
+    // A chat of this computer's other checkout: the open project does not have it.
+    let projectId: String?
+    let projectRootPath: String?
     switch try await routeOrStripFleetTarget(
       action: action,
       args: rawArgs,
@@ -34323,7 +35026,10 @@ extension SyncService {
       timeoutNanoseconds: nil
     ) {
     case .routed(let result): return result
-    case .focused(_, _, let focusedArgs): args = focusedArgs
+    case .focused(let id, let rootPath, let focusedArgs):
+      projectId = id
+      projectRootPath = rootPath
+      args = focusedArgs
     }
     guard supportsRemoteAction(action) else {
       throw NSError(
@@ -34348,7 +35054,13 @@ extension SyncService {
     let commandId = makeRequestId()
     if canSendLiveRequests() {
       do {
-        return try await performCommandRequest(action: action, args: args, commandId: commandId)
+        return try await performCommandRequest(
+          action: action,
+          args: args,
+          commandId: commandId,
+          targetProjectId: projectId,
+          targetProjectRootPath: projectRootPath
+        )
       } catch {
         let stillLive = canSendLiveRequests()
         if syncShouldQueueCommandAfterSendFailure(
@@ -34356,7 +35068,10 @@ extension SyncService {
           canSendLiveRequests: stillLive,
           queueable: commandPolicy(for: action)?.queueable == true
         ) {
-          try enqueueOperation(kind: "command", action: action, args: args, id: commandId)
+          try enqueueOperation(
+            kind: "command", action: action, args: args, id: commandId,
+            targetProjectId: projectId, targetProjectRootPath: projectRootPath
+          )
           if stillLive, isSyncRequestTimeoutError(error) {
             verifyTransportAliveAfterSilence(trigger: "request_timeout")
           }
@@ -34371,7 +35086,10 @@ extension SyncService {
     guard let policy = commandPolicy(for: action), policy.queueable == true else {
       throw NSError(domain: "ADE", code: 15, userInfo: [NSLocalizedDescriptionKey: "Offline — command dropped."])
     }
-    try enqueueOperation(kind: "command", action: action, args: args, id: commandId)
+    try enqueueOperation(
+      kind: "command", action: action, args: args, id: commandId,
+      targetProjectId: projectId, targetProjectRootPath: projectRootPath
+    )
     return ["queued": true, "commandId": commandId]
   }
 
@@ -36386,8 +37104,10 @@ extension SyncService {
     syncRosterCacheKey(host: activeHostStorageKey() ?? "unpaired")
   }
 
+  /// Nil on the Hub, and while another folder here is a checkout of the open
+  /// project too: Work and Lanes list it, so its rows must keep coming.
   private var currentRosterFocusProjectId: String? {
-    shouldShowProjectHub ? nil : normalizedProjectId(activeProjectId)
+    shouldShowProjectHub || !focusedMachineOtherCheckouts().isEmpty ? nil : normalizedProjectId(activeProjectId)
   }
 
   /// Payload for `roster_subscribe`: carries `sinceSeq` when known and scopes
@@ -36397,10 +37117,20 @@ extension SyncService {
     if includeSinceSeq, let rosterSeq {
       payload["sinceSeq"] = rosterSeq
     }
-    if let projectId = currentRosterFocusProjectId {
-      payload["focusProjectId"] = projectId
+    let focus = currentRosterFocusProjectId
+    sentRosterFocusProjectId = focus
+    if let focus {
+      payload["focusProjectId"] = focus
     }
     return payload
+  }
+
+  /// Asks the focused computer for the feed again when what it is to cover
+  /// changed: another folder of the open project was found or left, which only
+  /// a roster or the account's list tells after the first subscribe.
+  func syncFocusedRosterFocusScope() {
+    guard currentRosterFocusProjectId != sentRosterFocusProjectId else { return }
+    updateRosterFocusScopeIfLive()
   }
 
   /// Notify the brain when the phone moves between the Hub and a single project
@@ -36461,6 +37191,8 @@ extension SyncService {
     let changedProjectIds = rosterChangedProjectIds(previous: rosterProjects, next: nextProjects)
     RosterChatLiveMetaStore.shared.ingest(nextProjects)
     rosterSeq = snapshot.seq
+    // Its first lists on this connection count as new: only now can it be asked.
+    let previous = rosterLiveOnConnection ? rosterProjects : []
     if !rosterLiveOnConnection { rosterLiveOnConnection = true }
     rosterOlderChatsGeneration &+= 1
     let olderChats = rosterOlderChatsAfterSnapshot(rosterOlderChats, previous: rosterProjects, next: nextProjects)
@@ -36471,6 +37203,7 @@ extension SyncService {
     applyChatThreadRosterFreshness(nextProjects)
     applyRosterToolUse(nextProjects)
     readStaleOlderRosterChatsAgain()
+    readUnlistedBorrowers(after: previous, now: nextProjects)
   }
 
   /// Keeps `next`, and publishes it only when a screen can draw it
@@ -36498,6 +37231,7 @@ extension SyncService {
     rosterRevision &+= 1
     markRosterProjectsChanged(changedProjectIds.union(changedOlderChats))
     schedulePersistRoster()
+    syncFocusedRosterFocusScope()
   }
 
   func applyRosterDelta(_ delta: RemoteRosterDeltaPayload) {
@@ -36510,7 +37244,8 @@ extension SyncService {
     case .dropped:
       break // duplicate / out-of-order replay
     case let .applied(nextProjects, seq):
-      if !rosterLiveOnConnection {
+      let firstOnConnection = !rosterLiveOnConnection
+      if firstOnConnection {
         rosterLiveOnConnection = true
         // Older chats whose read again the last link did not finish.
         readStaleOlderRosterChatsAgain()
@@ -36524,7 +37259,10 @@ extension SyncService {
       // an unconditional write here was ~6 SyncService publishes a second.
       let delivered = delta.deliveredChatRows(in: nextProjects)
       RosterChatLiveMetaStore.shared.ingest(delivered)
+      // As a snapshot: its first lists on this connection all count as new.
+      let previous = firstOnConnection ? [] : rosterProjects.filter { changedProjectIds.contains($0.projectId) }
       storeRoster(nextProjects, changedProjectIds: changedProjectIds)
+      readUnlistedBorrowers(after: previous, now: firstOnConnection ? nextProjects : nextProjects.filter { changedProjectIds.contains($0.projectId) })
       applyChatThreadRosterFreshness(delivered)
       applyRosterToolUse(delivered)
     }
@@ -36813,6 +37551,79 @@ extension SyncService {
     return rosterProjectRevisions[rosterProjectId] ?? rosterProjectRevisions[project.id] ?? 0
   }
 
+  /// The focused computer's checkouts of a repository other than the open
+  /// project, in roster order (`focusedMachineOtherCheckouts`). Read on every
+  /// publish: matching runs again only when the roster or the account changed,
+  /// and a checkout is built again only when its own rows did.
+  func focusedMachineCheckouts(
+    machineKey: String,
+    machineName: String,
+    identity: String?,
+    account: WorkAccountCopies?
+  ) -> [WorkRemoteMachineRepo] {
+    let projects = rosterProjects
+    guard projects.count > 1 else { return [] }
+    let copies = account?.onMachine(machineKey) ?? (ids: [], main: nil)
+    let matchKey = FocusedCheckoutsKey(
+      machineKey: machineKey,
+      rosterRevision: rosterRevision,
+      projectCount: projects.count,
+      activeProjectId: activeProjectId,
+      activeRootPath: activeProjectRootPath,
+      identity: identity,
+      accountHost: account?.host,
+      accountIdentities: account?.identities,
+      copyIds: copies.ids
+    )
+    let projectIds: [String]
+    if let known = focusedCheckoutIds, known.key == matchKey {
+      projectIds = known.projectIds
+    } else {
+      // Without a folder name: only the account or the origin makes another
+      // folder here a checkout of this repository.
+      projectIds = workMatchedCheckouts(projects, identity: identity, folderKey: nil, account: account, copies: copies)
+        .filter { !isActiveProject(id: $0.projectId, rootPath: $0.rootPath) }
+        .map(\.projectId)
+      focusedCheckoutIds = (matchKey, projectIds)
+    }
+    var built: [String: (stamp: FocusedCheckoutStamp, repo: WorkRemoteMachineRepo)] = [:]
+    let repos = projectIds.compactMap { projectId -> WorkRemoteMachineRepo? in
+      let stamp = FocusedCheckoutStamp(
+        machineKey: machineKey,
+        machineName: machineName,
+        revision: rosterProjectRevisions[projectId] ?? 0,
+        liveMetaRevision: rosterLiveMetaRevision
+      )
+      if let known = focusedCheckoutRepos[projectId], known.stamp == stamp {
+        built[projectId] = known
+        return known.repo
+      }
+      guard let index = rosterProjectIndexById[projectId], index < projects.count else { return nil }
+      let repo = workRemoteMachineRepo(
+        projects[index].mergingOlderChats(rosterOlderChats[projectId]),
+        machineKey: machineKey,
+        machineName: machineName
+      )
+      built[projectId] = (stamp, repo)
+      return repo
+    }
+    focusedCheckoutRepos = built
+    return repos
+  }
+
+  /// Older chats of a focused-computer project that are still to load, as
+  /// `MachineConnection.hasMoreOlderRosterChats` says it for another computer.
+  func hasMoreOlderRosterChats(projectId: String) -> Bool {
+    guard presentedLink.showsLive,
+          let project = rosterProjects.first(where: { $0.projectId == projectId })
+    else { return false }
+    if let older = rosterOlderChats[projectId] {
+      if older.reachedEnd { return false }
+      return older.next != nil || project.unloadedChatCount > 0
+    }
+    return project.unloadedChatCount > 0
+  }
+
   /// Resolve a display/subscription seed for a chat in the active project
   /// without waiting for its replicated `terminal_sessions` row. This is used
   /// by deep links and navigation races where the machine-wide roster has
@@ -36848,7 +37659,9 @@ extension SyncService {
   func navigationDestination(
     _ request: WorkSessionNavigationRequest
   ) -> WorkSessionNavigationDestination {
-    let target = rosterNavigationTarget(for: request)
+    // A chat of this computer's other checkout is a row of the open Work list.
+    let listedInWork = request.laneId.map(isLaneOfOtherCheckout) == true && !request.hasCanonicalScope
+    let target = listedInWork ? nil : rosterNavigationTarget(for: request)
     return workSessionNavigationDestination(
       hasActiveSession: database.fetchSession(id: request.sessionId) != nil,
       targetIsActiveProject: target.map { isActiveProject($0.project) },
@@ -36980,6 +37793,8 @@ extension SyncService {
     }
     let chats: [RemoteRosterChat] = visibleSessions.map { session in
       let status = rosterStatus(forSession: session)
+      let summary = chatSummaryCache[session.id]
+      let liveTurn = status == .running
       return RemoteRosterChat(
         id: session.id,
         laneId: session.laneId,
@@ -37017,15 +37832,22 @@ extension SyncService {
         attentionRequestedAt: session.attentionRequestedAt,
         attentionMessage: session.attentionMessage,
         lastTurnFailedAt: session.lastTurnFailedAt,
-        // Carried so a fresher local row keeps its group: the roster merge
-        // reads a nil here as "left the group".
+        // Carried so a fresher local row keeps its group and its Lead role:
+        // the roster merge reads a nil here as "left the group", "no Lead".
         workGroup: session.workGroup,
+        lead: session.lead,
         exitCode: session.exitCode,
         settleOverride: session.settleOverride,
         snoozedUntil: session.snoozedUntil,
         snoozedAt: session.snoozedAt,
         wokeAt: session.wokeAt,
-        wokeReason: session.wokeReason
+        wokeReason: session.wokeReason,
+        nextWakeAt: session.nextWakeAt ?? (status == .ended ? nil : summary?.nextWakeAt),
+        currentTurnStartedAt: session.currentTurnStartedAt ?? (liveTurn ? summary?.currentTurnStartedAt : nil),
+        startedAt: session.startedAt.isEmpty ? summary?.startedAt : session.startedAt,
+        launchedBySessionId: session.launchedBySessionId ?? summary?.launchedBySessionId,
+        awaitingOwnWorkAt: session.awaitingOwnWorkAt ?? (status == .idle ? summary?.awaitingOwnWorkAt : nil),
+        turnOpenWorkCount: session.turnOpenWorkCount ?? (liveTurn ? summary?.turnOpenWorkCount : nil)
       )
     }
     let rosterLanes: [RemoteRosterLane] = lanes.map { lane in
@@ -37452,6 +38274,7 @@ extension SyncService {
     sessionId: String,
     machineKey: String? = nil
   ) async throws {
+    defer { if action == .delete { refreshBorrowedAfterDelete() } }
     if let machineKey, machineKey != focusedMachineKey {
       guard let connection = machineFleet?.connection(for: machineKey), connection.presentedLink.showsLive,
             connection.supportsAction("personalChats.\(action.rawValue)") else {
@@ -37562,6 +38385,12 @@ extension SyncService: ChatThreadTransport {
     return await AccountCloudStore.shared.savedProof(accountMachineKey: accountKey, chatId: key.sessionId, artifactId: artifactId, fresh: fresh, using: self)
   }
 
+  /// The same picture from the copy one of the chat's helpers saved, for a
+  /// proof this chat's own places don't have. On any machine the chat runs on.
+  func helperCloudChatProof(sessionId: String, artifactId: String, fresh: Bool = false) async -> CloudSavedChatProof? {
+    await AccountCloudStore.shared.helperSavedProof(chatId: chatThreadKey(for: sessionId)?.sessionId ?? sessionId, artifactId: artifactId, fresh: fresh, using: self)
+  }
+
   /// Wakes the chat's own computer (a saved video's "Wake to play").
   func wakeSavedCloudChatComputer(sessionId: String, reason: CloudWakeReason = .userButton) async {
     guard let key = chatThreadKey(for: sessionId), savedCloudChatAccountKey(forThreadKey: key) != nil else { return }
@@ -37573,6 +38402,7 @@ extension SyncService: ChatThreadTransport {
   /// computer and wait for it. The focused computer wakes through its own
   /// link; the fleet never dials it.
   func wakeSavedCloudChatComputer(_ key: ChatThreadKey, reason: CloudWakeReason) async {
+    noteThreadCommentsUnreadAfterWake(sessionId: key.sessionId)
     _ = await wakeCloudComputer(
       fleetKey: key.machineKey,
       reason: reason,
@@ -38025,11 +38855,17 @@ extension SyncService {
     let trimmedSessionId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedSessionId.isEmpty else { return }
     if machineKey == focusedMachineKey {
-      remoteMachineChatsBySession.removeValue(forKey: trimmedSessionId)
       setCrossProjectChatScope(sessionId: trimmedSessionId, projectId: projectId, projectRootPath: projectRootPath)
-      return
+      guard case .foreignProject = chatCommandScopeBySession[trimmedSessionId] else {
+        viewOwnedRemoteChatIds.remove(trimmedSessionId)
+        remoteMachineChatsBySession.removeValue(forKey: trimmedSessionId)
+        return
+      }
+      // A chat of another checkout here keeps its entry, as the Work list's
+      // rows do: it still names this computer when the focus moves away.
+    } else {
+      chatCommandScopeBySession.removeValue(forKey: trimmedSessionId)
     }
-    chatCommandScopeBySession.removeValue(forKey: trimmedSessionId)
     viewOwnedRemoteChatIds.insert(trimmedSessionId)
     remoteMachineChatsBySession[trimmedSessionId] = SyncRemoteMachineChat(
       machineKey: machineKey,
@@ -38038,11 +38874,14 @@ extension SyncService {
     )
   }
 
-  /// The Work list's cross-machine rows: their row actions (archive, pin,
-  /// settle, rename) must reach the chat's own machine too.
+  /// The Work list's rows of other checkouts: their row actions (archive, pin,
+  /// settle, rename) must reach the chat's own machine and project too. A chat
+  /// of the open project needs no entry.
   func setWorkListRemoteChats(_ chats: [String: SyncRemoteMachineChat]) {
     let focusedKey = focusedMachineKey
-    let next = chats.filter { $0.value.machineKey != focusedKey }
+    let next = chats.filter { _, chat in
+      chat.machineKey != focusedKey || !isActiveProject(id: chat.projectId, rootPath: chat.rootPath)
+    }
     guard next != workListRemoteChats else { return }
     for sessionId in workListRemoteChats.keys where next[sessionId] == nil && !viewOwnedRemoteChatIds.contains(sessionId) {
       remoteMachineChatsBySession.removeValue(forKey: sessionId)
@@ -38053,28 +38892,100 @@ extension SyncService {
     workListRemoteChats = next
   }
 
-  /// The roster row of a chat that lives on another connected machine: the
-  /// machine its routing names first, else any connected machine listing it.
-  /// Chats there never fetch a host summary, so this row is what names their
-  /// provider and model.
-  func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
+  /// The roster row of a chat, paired with whether it came from a resting DAEX
+  /// Cloud computer's saved-copy projects (whose rows omit `lead` and must never
+  /// be mistaken for an explicit demote).
+  ///
+  /// A chat that is routed (to another machine, or to another project on the
+  /// focused computer) has its own project's row or none: a copied folder has
+  /// chats with the same ids. Only a chat of a DAEX Cloud computer that is not
+  /// live is looked for elsewhere too: a size change moves it to a new computer.
+  /// Live rosters come before saved copies, so an old saved copy of a moved chat
+  /// never hides its live row.
+  func remoteMachineRosterChatLookup(
+    sessionId: String,
+    fleetMachines: [MachineFleet.Machine]? = nil
+  ) -> (chat: RemoteRosterChat, usesSavedProjects: Bool)? {
     let trimmed = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, let fleet = machineFleet else { return nil }
-    func find(in machine: MachineFleet.Machine) -> RemoteRosterChat? {
-      for project in machine.projects {
-        if let chat = project.chats.first(where: { $0.id == trimmed }) { return chat }
-      }
-      return nil
+    guard !trimmed.isEmpty else { return nil }
+    var routedSavedRow: RemoteRosterChat?
+    if let entry = remoteMachineChatsBySession[trimmed] {
+      let row = rosterChat(
+        trimmed,
+        machineKey: entry.machineKey,
+        projectId: entry.projectId,
+        rootPath: nil,
+        fleetMachines: fleetMachines
+      )
+      guard mayHaveMovedToAnotherCloudComputer(entry, fleetMachines: fleetMachines) else { return row }
+      routedSavedRow = row?.chat
+    } else if case let .foreignProject(projectId, projectRootPath) = chatCommandScopeBySession[trimmed] {
+      return rosterChat(trimmed, machineKey: focusedMachineKey, projectId: projectId, rootPath: projectRootPath)
+    } else if let other = focusedOtherCheckoutChat(["sessionId": trimmed]) {
+      return rosterChat(trimmed, machineKey: other.machineKey, projectId: other.projectId, rootPath: nil)
     }
-    if let key = remoteMachineChatsBySession[trimmed]?.machineKey,
-       let machine = fleet.machine(for: key),
-       let chat = find(in: machine) {
-      return chat
+    func find(in projects: [RemoteRosterProject]) -> RemoteRosterChat? {
+      projects.lazy.compactMap { $0.chats.first { $0.id == trimmed } }.first
     }
-    for machine in fleet.machines where machine.machineKey != focusedMachineKey {
-      if let chat = find(in: machine) { return chat }
+    let liveMachines = fleetMachines ?? machineFleet?.machines ?? []
+    let others = (liveMachines + (machineFleet?.restingCloudMachines ?? []))
+      .filter { $0.machineKey != focusedMachineKey }
+    for machine in others where !machine.usesSavedProjects {
+      if let chat = find(in: machine.projects) { return (chat, false) }
+    }
+    if let chat = find(in: rosterProjectsIncludingOlderChats) { return (chat, false) }
+    if let routedSavedRow { return (routedSavedRow, true) }
+    for machine in others where machine.usesSavedProjects {
+      if let chat = find(in: machine.projects) { return (chat, true) }
     }
     return nil
+  }
+
+  /// Whether a chat's route names a DAEX Cloud computer the phone holds only
+  /// saved copies of, or no longer lists: the chat may be on another one now.
+  func mayHaveMovedToAnotherCloudComputer(
+    _ chat: SyncRemoteMachineChat,
+    fleetMachines: [MachineFleet.Machine]? = nil
+  ) -> Bool {
+    guard chat.machineKey != focusedMachineKey, isCloudFleetKey(chat.machineKey) else { return false }
+    let machine = fleetMachines?.first(where: { $0.machineKey == chat.machineKey })
+      ?? (fleetMachines == nil ? machineFleet?.machine(for: chat.machineKey) : nil)
+    return machine?.usesSavedProjects != false
+  }
+
+  /// A chat's row in one project of one machine's roster (nil: the focused
+  /// machine's). A project with no id is found by its folder.
+  private func rosterChat(
+    _ sessionId: String,
+    machineKey: String?,
+    projectId: String?,
+    rootPath: String?,
+    fleetMachines: [MachineFleet.Machine]? = nil
+  ) -> (chat: RemoteRosterChat, usesSavedProjects: Bool)? {
+    let askedRoot = normalizedProjectRoot(rootPath)
+    func isAsked(_ project: RemoteRosterProject) -> Bool {
+      projectId.map { $0 == project.projectId }
+        ?? (askedRoot != nil && normalizedProjectRoot(project.rootPath) == askedRoot)
+    }
+    if let machineKey, machineKey != focusedMachineKey {
+      let resolvedMachine = fleetMachines?.first(where: { $0.machineKey == machineKey })
+        ?? (fleetMachines == nil ? machineFleet?.machine(for: machineKey) : nil)
+      guard let machine = resolvedMachine else { return nil }
+      // Saved copies can name a project by its repository instead of its id.
+      let projects = machine.projects.filter(isAsked)
+      let searched = projects.isEmpty && machine.usesSavedProjects ? machine.projects : projects
+      return searched.lazy.compactMap { $0.chats.first { $0.id == sessionId } }.first
+        .map { ($0, machine.usesSavedProjects) }
+    }
+    guard let project = rosterProjects.first(where: isAsked) else { return nil }
+    return project.mergingOlderChats(rosterOlderChats[project.projectId]).chats.first { $0.id == sessionId }
+      .map { ($0, false) }
+  }
+
+  /// `remoteMachineRosterChatLookup`'s row. It names the provider, the model and
+  /// the Lead of a chat the phone keeps no row of.
+  func remoteMachineRosterChat(sessionId: String) -> RemoteRosterChat? {
+    remoteMachineRosterChatLookup(sessionId: sessionId)?.chat
   }
 
   func isRemoteMachineChat(sessionId: String) -> Bool {
@@ -38224,19 +39135,42 @@ extension SyncService {
       return try fleetRoute(machineKey: marked.machineKey, projectId: marked.projectId, rootPath: targetProjectRootPath)
     }
     guard !remoteMachineChatsBySession.isEmpty else { return nil }
-    var sessionIds: [String] = []
-    if let sessionId = args["sessionId"] as? String { sessionIds.append(sessionId) }
-    if let many = args["sessionIds"] as? [String] { sessionIds.append(contentsOf: many) }
-    if (args["ownerKind"] as? String) == "chat_session", let ownerId = args["ownerId"] as? String {
-      sessionIds.append(ownerId)
-    }
-    for sessionId in sessionIds {
+    for sessionId in namedSessionIds(args) {
       if let remote = routedRemoteMachineChat(sessionId.trimmingCharacters(in: .whitespacesAndNewlines)) {
         return try fleetRoute(machineKey: remote.machineKey, projectId: remote.projectId, rootPath: remote.rootPath)
       }
     }
     if let remote = SyncFleetTaskRoute.chat, remote.machineKey != focusedMachineKey {
       return try fleetRouteForTaskChat(remote)
+    }
+    return nil
+  }
+
+  private func namedSessionIds(_ args: [String: Any]) -> [String] {
+    var sessionIds: [String] = []
+    if let sessionId = args["sessionId"] as? String { sessionIds.append(sessionId) }
+    if let many = args["sessionIds"] as? [String] { sessionIds.append(contentsOf: many) }
+    if (args["ownerKind"] as? String) == "chat_session", let ownerId = args["ownerId"] as? String {
+      sessionIds.append(ownerId)
+    }
+    return sessionIds
+  }
+
+  /// The focused computer's other checkout a command's chat is in, for a
+  /// command whose caller names no project: the open project does not have it.
+  /// The roster answers too: an approval from a notification can run before the
+  /// Work tab has listed any chat.
+  private func focusedOtherCheckoutChat(_ args: [String: Any]) -> SyncRemoteMachineChat? {
+    guard let focusedMachineKey else { return nil }
+    let sessionIds = namedSessionIds(args).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    guard !sessionIds.isEmpty else { return nil }
+    let checkouts = focusedMachineOtherCheckouts()
+    let open = checkouts.isEmpty ? nil : activeProject.flatMap { rosterProject(for: $0) }
+    for sessionId in sessionIds {
+      if let chat = workListRemoteChats[sessionId], chat.machineKey == focusedMachineKey { return chat }
+      guard open?.chats.contains(where: { $0.id == sessionId }) != true,
+            let checkout = checkouts.first(where: { $0.chats.contains { $0.id == sessionId } }) else { continue }
+      return SyncRemoteMachineChat(machineKey: focusedMachineKey, projectId: checkout.projectId, rootPath: checkout.rootPath ?? "")
     }
     return nil
   }
@@ -38282,7 +39216,7 @@ extension SyncService {
     var targetProjectRootPath = targetProjectRootPath
     // A lane of another machine carries its machine in its id
     // (`workRemoteLaneId`). The host gets the plain lane id, and the command
-    // goes to the lane's machine in the project that machine holds.
+    // goes to the lane's machine in the checkout that holds the lane.
     let laneTarget = try syncRemoteLaneTarget(args: args)
     // A chat's work copy on another machine (`registerRemoteWorkCopyLane`) lives in
     // the project the chat's brain named, which need not be the checkout the
@@ -38295,11 +39229,59 @@ extension SyncService {
           ? workCopyProject.projectId
           : syncFleetMarkedProjectId(machineKey: laneTarget.machineKey, projectId: workCopyProject.projectId)
         targetProjectRootPath = workCopyProject.rootPath
-      } else if laneTarget.machineKey != focusedMachineKey {
-        let repo = try requireRemoteLaneRepo(machineKey: laneTarget.machineKey)
-        targetProjectId = repo.markedProjectId
-        targetProjectRootPath = repo.rootPath
+      } else {
+        let marked = syncFleetParseMarkedProjectId(targetProjectId)
+        // Two clones can hold a lane with the same id: the project the caller
+        // names says which. Without a marker it is one of the focused
+        // computer's (`chatCommandScope`). A caller that names none still names
+        // the chat, and with it the checkout.
+        let named = marked.map { $0.machineKey == laneTarget.machineKey ? $0.projectId : nil }
+          ?? (laneTarget.machineKey == focusedMachineKey
+            ? targetProjectId ?? focusedOtherCheckoutChat(args)?.projectId : nil)
+        if let checkout = try laneCheckout(for: laneTarget, namedProjectId: named) {
+          targetProjectId = checkout.markedProjectId
+          targetProjectRootPath = checkout.rootPath
+        }
       }
+    } else if targetProjectId == nil, let chat = focusedOtherCheckoutChat(args) {
+      targetProjectId = chat.projectId
+      targetProjectRootPath = nonEmptyTrimmed(chat.rootPath)
+    }
+    // Chat replies stay plain: the Work tab namespaces their lanes itself. A
+    // `lanes.*` or `prs.*` command sent to a machine-marked project (create,
+    // import, the PRs tab's PR list) names lanes in its reply.
+    let marked = syncFleetParseMarkedProjectId(targetProjectId)
+    let replyNamesLanes = laneTarget != nil || action.hasPrefix("lanes.") || action.hasPrefix("prs.")
+    // A deleted lane is in no copy, so its list says nothing about who has it.
+    let replyListsHeldLanes = action != "lanes.listDeleted"
+    // The reply's lanes name the copy that answered when another copy there has
+    // them too, as the lists do. A list read names them itself (`copyLaneIds`).
+    let namedLaneIds = marked.map { marked -> Set<String> in
+      guard replyNamesLanes, workCopyProject == nil, !syncListReadActions.contains(action) else { return [] }
+      return laneIdsOfOtherCopies(machineKey: marked.machineKey, projectId: marked.projectId)
+        .union(laneTarget?.lanes.filter { $0.checkoutProjectId != nil }.map(\.laneId) ?? [])
+    } ?? []
+    // Another checkout on the focused machine: the focused link carries it, in
+    // that project. Sent now or not at all, as to another machine, and tagged.
+    if let marked, replyNamesLanes, marked.machineKey == focusedMachineKey,
+       !isActiveProject(id: marked.projectId, rootPath: targetProjectRootPath) {
+      let result = try await performCommandRequest(
+        action: action,
+        args: args,
+        commandId: commandId,
+        disconnectOnTimeout: false,
+        timeoutNanoseconds: timeoutNanoseconds,
+        targetProjectId: marked.projectId,
+        targetProjectRootPath: targetProjectRootPath,
+        fallbackToActiveProjectScope: false,
+        keepsProjectForRuntimeAction: true
+      )
+      return .routed(syncTagRemoteLaneIds(
+        in: result,
+        machineKey: marked.machineKey,
+        projectId: replyListsHeldLanes ? marked.projectId : nil,
+        namedLaneIds: namedLaneIds
+      ))
     }
     if let route = try syncFleetRoute(
       action: action,
@@ -38316,15 +39298,16 @@ extension SyncService {
         commandId: commandId
       )
       // Lane replies from another machine carry its lanes: tag them, so the
-      // next command on one of them goes back to that machine. A `lanes.*` or
-      // `prs.*` command sent to a machine-marked project (create, import, the
-      // PRs tab's PR list) counts too. Chat replies stay plain: the Work tab
-      // namespaces their lanes itself.
-      let replyNamesLanes = action.hasPrefix("lanes.") || action.hasPrefix("prs.")
-      let replyMachineKey = laneTarget?.machineKey
-        ?? (replyNamesLanes ? syncFleetParseMarkedProjectId(targetProjectId)?.machineKey : nil)
+      // next command on one of them goes back to that machine and checkout.
+      let replyMachineKey = laneTarget?.machineKey ?? (replyNamesLanes ? marked?.machineKey : nil)
       guard let replyMachineKey, replyMachineKey != focusedMachineKey else { return .routed(result) }
-      return .routed(syncTagRemoteLaneIds(in: result, machineKey: replyMachineKey))
+      return .routed(syncTagRemoteLaneIds(
+        in: result,
+        machineKey: replyMachineKey,
+        // A work copy's project is no checkout of this repository.
+        projectId: workCopyProject == nil && replyListsHeldLanes ? route.projectId : nil,
+        namedLaneIds: namedLaneIds
+      ))
     }
     try await waitForResumingLink(targetProjectId: targetProjectId)
     return .focused(
@@ -38380,7 +39363,7 @@ extension SyncService {
   /// when the phone attached to that machine.
   @discardableResult
   /// The machine is already primary and live, so a focus switch to it is a no-op.
-  private func isFocusedAndLive(_ machineKey: String) -> Bool {
+  func isFocusedAndLive(_ machineKey: String) -> Bool {
     machineKey == focusedMachineKey && connectionState == .connected
   }
 
@@ -39089,6 +40072,8 @@ extension SyncService {
     var args: [String: Any] = ["sessionId": mainId, "text": text]
     if let reuse { args["reuse"] = reuse.rawValue }
     if let expected = syncNonEmpty(expectedSideSessionId) { args["expectedSideSessionId"] = expected }
+    // It ends the old side chat first, also when the new one then fails.
+    defer { if reuse == .fresh { refreshBorrowedAfterDelete() } }
     let result = try await sendDecodableCommand(
       action: chatActionName("chat.startSideChat", sessionId: mainId),
       args: args,
@@ -39166,6 +40151,7 @@ extension SyncService {
       as: AgentChatEndSideChatResult.self
     )
     noteSideChatPointer(mainSessionId: mainId, sideSessionId: nil)
+    refreshBorrowedAfterDelete()
     return result.endedSessionId
   }
 
@@ -39659,6 +40645,8 @@ extension SyncService {
     // own wake and does not take the old mark for a wake on its way.
     wakingCloudMachineKeys = []
     cloudWakeWaiters = [:]
+    endScoutTextWake()
+    scoutTextsDone = [:]
   }
 
   /// One open that waited on a waking ADE Cloud computer is done.
@@ -39763,4 +40751,27 @@ func syncIsSocketOpenTimeout(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE" && nsError.code == 25
     && nsError.localizedDescription == syncSocketOpenTimeoutMessage
+}
+
+/// Resolves the effective Lead config for a `generateLeadAvatar` guard: an
+/// existing SQLite row is authoritative even when its `lead_json` is `NULL`
+/// (remotely demoted via CRDT), so a stale `rosterChat.lead` never resurrects it.
+func syncEffectiveLeadForGeneration(
+  localRowExists: Bool,
+  localLead: SessionLeadConfig?,
+  rosterLead: SessionLeadConfig?
+) -> SessionLeadConfig? {
+  localRowExists ? localLead : rosterLead
+}
+
+/// Whether `generateLeadAvatar` may apply the generated Lead to in-memory
+/// rosters after attempting the conditional SQLite write. Skips only when an
+/// existing SQLite row cleanly rejected the write (`lead_json IS NULL`); a
+/// failed/unavailable database still allows the in-memory roster update.
+func syncShouldUpdateRosterAfterGeneratedLead(
+  localRowExisted: Bool,
+  dbChanged: Bool,
+  dbFailed: Bool
+) -> Bool {
+  !(localRowExisted && !dbChanged && !dbFailed)
 }

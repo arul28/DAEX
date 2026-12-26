@@ -17,6 +17,8 @@
  * Only a successful result is read, so a refused call leaves no row.
  */
 
+import { readRecord } from "../../../shared/guards";
+
 export type DroidLoopToolAction = "create" | "cancel" | "pause" | "resume";
 
 export type DroidLoopMirror =
@@ -53,12 +55,6 @@ export function droidLoopToolAction(toolName: unknown): DroidLoopToolAction | nu
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value != null && typeof value === "object" && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null;
-}
-
 function text(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -69,7 +65,7 @@ function parseJsonRecord(raw: string): Record<string, unknown> | null {
   const end = trimmed.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
   try {
-    return asRecord(JSON.parse(trimmed.slice(start, end + 1)));
+    return readRecord(JSON.parse(trimmed.slice(start, end + 1)));
   } catch {
     return null;
   }
@@ -80,11 +76,11 @@ function resultRecord(result: unknown): Record<string, unknown> | null {
   if (typeof result === "string") return parseJsonRecord(result);
   if (Array.isArray(result)) {
     const joined = result
-      .map((block) => (typeof block === "string" ? block : text(asRecord(block)?.text) ?? ""))
+      .map((block) => (typeof block === "string" ? block : text(readRecord(block)?.text) ?? ""))
       .join("");
     return parseJsonRecord(joined);
   }
-  const record = asRecord(result);
+  const record = readRecord(result);
   if (!record) return null;
   if (record.loop != null || record.loopId != null) return record;
   for (const key of ["result", "output", "data", "content"] as const) {
@@ -109,18 +105,18 @@ export function readDroidLoopToolResult(
 ): DroidLoopMirror | null {
   const action = droidLoopToolAction(toolName);
   if (!action) return null;
-  const args = asRecord(input) ?? {};
+  const args = readRecord(input) ?? {};
   const output = resultRecord(result) ?? {};
-  const loop = asRecord(output.loop);
+  const loop = readRecord(output.loop);
   const loopId = text(loop?.id) ?? text(output.loopId) ?? text(args.loopId);
   if (!loopId) return null;
   if (action !== "create") return { action, loopId };
   if (!loop) return null;
   const status = text(loop.status);
   if (status === "cancelled" || status === "expired") return null;
-  const schedule = asRecord(loop.schedule);
+  const schedule = readRecord(loop.schedule);
   const cron = text(schedule?.expression) ?? text(args.cron);
-  const prompt = text(asRecord(loop.payload)?.prompt) ?? text(args.prompt);
+  const prompt = text(readRecord(loop.payload)?.prompt) ?? text(args.prompt);
   if (!cron || !prompt) return null;
   return {
     action,

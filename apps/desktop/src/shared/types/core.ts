@@ -4,6 +4,7 @@
 
 import type { DeeplinkEnvelope, DeeplinkOwnership } from "../deeplinks";
 import type { AppPackageChannel } from "../packageChannel";
+import type { FolderPresence } from "../projectFolderState";
 import type { ProjectStarterTemplate } from "../projectStarterTemplate";
 import type { UpdateTrack } from "../updateTrack";
 import type { AttentionItem } from "./attention";
@@ -741,6 +742,8 @@ export type ProjectInfo = {
 export type WorktreeParentRef = {
   rootPath: string;
   displayName: string;
+  /** The main checkout's folder is not there: deleted, or on a drive that is not plugged in. Set only by a reader that looked. */
+  missing?: boolean;
 };
 
 export type WorktreeParentInfo = WorktreeParentRef & {
@@ -1139,6 +1142,8 @@ export type RecentProjectSummary = {
   displayName: string;
   lastOpenedAt: string;
   exists: boolean;
+  /** This computer's brain can't tell that the folder is there: its drive is not plugged in, or its disk is slow. */
+  folderState?: FolderPresence["folderState"];
   worktreeOf?: WorktreeParentRef;
   laneCount?: number;
   /** Defaults to "local" when absent (back-compat with older callers). */

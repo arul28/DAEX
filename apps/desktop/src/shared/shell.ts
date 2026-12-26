@@ -42,19 +42,97 @@ export function quoteShellArg(arg: string, options: { platform?: ShellPlatform }
   if (isWindowsPlatform(options.platform)) {
     return quoteWindowsArg(arg);
   }
-  if (/^[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
-  if (/[\n\r\t\v\f]/.test(arg)) {
-    const escaped = arg
-      .replace(/\\/g, "\\\\")
-      .replace(/'/g, "\\'")
-      .replace(/\n/g, "\\n")
-      .replace(/\r/g, "\\r")
-      .replace(/\t/g, "\\t")
-      .replace(/\v/g, "\\v")
-      .replace(/\f/g, "\\f");
-    return `$'${escaped}'`;
-  }
+  // zsh, the macOS shell, reads a leading `=` as a program to look up (`=ls`).
+  if (/^(?!=)[a-zA-Z0-9_.:@%+=,-]+$/.test(arg)) return arg;
+  if (/[\n\r\t\v\f]/.test(arg)) return quoteAnsiCArg(arg);
   return `"${arg.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+/** `arg` as a POSIX shell's `$'…'`, which keeps line breaks on one line. */
+function quoteAnsiCArg(arg: string): string {
+  const escaped = arg
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")
+    .replace(/\v/g, "\\v")
+    .replace(/\f/g, "\\f");
+  return `$'${escaped}'`;
+}
+
+/**
+ * One word of a command that is printed for a person or an agent to run: bare
+ * when no shell on `platform` acts on it, so a plain command reads as typed. A
+ * `\` separates folders on Windows only; a POSIX shell takes it off, and its
+ * interactive line also recalls history at `!` (`quoteTypedPosixArg`).
+ */
+export function quotePrintedWord(word: string, platform: ShellPlatform = currentShellPlatform()): string {
+  if (isWindowsPlatform(platform)) return WINDOWS_PLAIN_WORD.test(word) ? word : quotePrintedWindowsWord(word);
+  return /^(?!=)[\w@%+=:,./-]+$/.test(word) ? word : quoteTypedPosixArg(word);
+}
+
+/**
+ * A word that needs quotes, for a line pasted at cmd.exe or PowerShell: which
+ * one is not known. Double quotes, spaces or not: `C:\r&d` is two commands to
+ * cmd.exe, and `a,b` two arguments to PowerShell. Inside them PowerShell still
+ * runs `$(…)`, and ends the text at a typographic quote, so it gets its
+ * backtick there.
+ *
+ * What no spelling carries through both is replaced, so the word stays one
+ * argument (measured on cmd.exe, PowerShell 5.1 and 7.7). A `"` is a `'`:
+ * cmd.exe needs `""`, which 5.1 hands on as a bare `"` that splits the word
+ * and swallows the ones after it. A line break or another control character is
+ * a space. So is an empty word: PowerShell can drop `""`, and the flag after it
+ * would become the value.
+ */
+function quotePrintedWindowsWord(word: string): string {
+  return quoteWindowsArg((word || " ").replace(/\p{Cc}/gu, " ").replace(/"/gu, "'").replace(/[`$“”„]/gu, "`$&"), true);
+}
+
+/**
+ * An id that goes into a suggested command as it is. It can come from another
+ * computer, and a person or an agent pastes the command into a shell this app
+ * does not know: no spaces or quotes, nothing a shell acts on, and never a
+ * leading dash, which would read as a flag.
+ */
+const COMMAND_ID = /^\w[\w.:/@+-]{0,255}$/;
+
+export function isCommandId(value: string): boolean {
+  return COMMAND_ID.test(value);
+}
+
+/**
+ * The values cmd.exe and PowerShell both read as they are, bare or (with a
+ * space) in double quotes: letters and digits of any script, and the marks of
+ * ids, names and paths. The list names what is safe, because what is not goes
+ * on: PowerShell splits a bare `a,b` in two arguments, starts a comment at `#`
+ * and a splat at `@`, and ends a string at the typographic quotes “ ” „; cmd.exe
+ * splits a batch file's arguments at `=`.
+ */
+const WINDOWS_PLAIN_VALUE = /^[\p{L}\p{N}_.\\/][\p{L}\p{M}\p{N}_.:@+~\\/ -]*$/u;
+
+/**
+ * The same marks in one bare word, which can also be a flag. Not a bare `--`,
+ * which PowerShell can take for itself, nor a flag with a `.` or `:`:
+ * PowerShell reads `-foo.bar` as `-foo` and `.bar`, and gives a script the
+ * word after `-foo:` as its value.
+ */
+const WINDOWS_PLAIN_WORD = /^(?!--$|-[^.:]*[.:])[\p{L}\p{N}_.\\/-][\p{L}\p{M}\p{N}_.:@+~\\/-]*$/u;
+
+/** A terminal acts on these before any shell quoting counts. */
+const CONTROL_CHARACTER = /\p{Cc}/u;
+
+/**
+ * `flag value` for a command a person or an agent runs, or null when nothing
+ * makes the value safe: it would read as a flag, it holds a control character,
+ * or it is no plain value on Windows, where the shell is not known and cmd.exe
+ * and PowerShell quote in different ways.
+ */
+export function commandFlag(flag: string, value: string, platform: ShellPlatform = currentShellPlatform()): string | null {
+  if (!value || value.startsWith("-") || CONTROL_CHARACTER.test(value)) return null;
+  if (isWindowsPlatform(platform) && !WINDOWS_PLAIN_VALUE.test(value)) return null;
+  return `${flag} ${isWindowsPlatform(platform) ? quoteWindowsArg(value) : quoteTypedPosixArg(value)}`;
 }
 
 /** Join an array of command args into a shell-safe command line. */
@@ -161,23 +239,58 @@ function needsPowerShellCallOperator(command: string): boolean {
 const POWERSHELL_OUTPUT_COMMAND = /^(?:echo|write|write-output)$/iu;
 
 /**
- * PowerShell runs a script, a cmdlet or a function itself. It builds no native
- * command line, so text escaped for one arrives changed. `Verb-Noun` counts only
- * with its capitals: `docker-compose` is a program.
+ * The aliases that Windows PowerShell 5.1 and PowerShell 7 both have on Windows.
+ * PowerShell reads an alias before it looks for a program.
  */
-function isPowerShellOwnCommand(command: string): boolean {
-  return /\.ps1$/iu.test(command)
-    || POWERSHELL_OUTPUT_COMMAND.test(command)
-    || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
-}
-
-/** The other names of a cmdlet that Windows has from the start: an alias, or `Verb-Noun` without its capitals. */
-const POWERSHELL_CMDLET_NAME = new RegExp(
-  "^(?:cat|clc|clear|copy|cp|cpi|del|dir|erase|gc|gci|kill|ls|md|mi|mkdir|move|mv|ni|rd|ren|ri|rm|rmdir|rni|rp|saps|sort|sp|spps|spsv|start|tee|type"
-  + "|(?:add|clear|compress|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove|rename|resolve"
-  + "|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+)$",
+const POWERSHELL_ALIAS = new RegExp(
+  "^(?:ac|cat|cd|chdir|clc|clear|clhy|cli|clp|clv|compare|copy|cp|cpi|cpp|cvpa|del|diff|dir|epal|epcsv|erase|fc|fhx|fl|foreach|ft|fw|gal|gc|gci"
+  + "|gcm|gdr|gi|gl|gm|gmo|gp|gps|gpv|group|gsv|gu|gv|help|history|icm|iex|ii|ipal|ipcsv|ipmo|irm|iwr|kill|ls|man|md|measure|mi|mkdir|mount|move"
+  + "|mp|mv|nal|ndr|ni|nmo|nv|ogv|oh|popd|ps|pushd|pwd|rd|rdr|ren|ri|rm|rmdir|rmo|rni|rnp|rp|rv|rvpa|sajb|sal|saps|sasv|scb|select|set|si|sl|sleep"
+  + "|sls|sort|sp|spps|spsv|start|sv|tee|type|where)$",
   "iu",
 );
+
+/** The aliases that only 5.1 has. In 7, `curl`, `sc` and `wget` are programs. */
+const POWERSHELL_FIVE_ALIAS = /^(?:curl|gwmi|iwmi|rwmi|sc|swmi|wget)$/iu;
+
+/** `Verb-Noun` without its capitals, for the cmdlets that Windows has from the start. */
+const POWERSHELL_BUILT_IN_CMDLET = new RegExp(
+  "^(?:(?:convertfrom|convertto)-[a-z]+|(?:out|unblock)-file|read-host|send-mailmessage|select-(?:string|xml)|format-(?:custom|hex|list|table|wide)"
+  + "|write-(?:debug|error|eventlog|host|information|progress|verbose|warning)"
+  + "|(?:add|checkpoint|clear|compare|compress|copy|debug|disable|enable|enter|exit|expand|export|foreach|get|group|import|install|invoke|join"
+  + "|measure|move|new|out|pop|push|receive|register|remove|rename|resolve|restart|resume|save|select|set|sort|split|start|stop|suspend|tee|test"
+  + "|uninstall|unregister|update|wait|where)-(?:acl|alias|archive|childitem|cimclass|ciminstance|cimmethod|clipboard|clixml|command|computer"
+  + "|computerinfo|connection|content|counter|credential|csv|culture|date|(?:engine|object)?event|eventlog|executionpolicy|expression|filehash|formatdata|guid|help"
+  + "|history|host|item|itemproperty|itempropertyvalue|job|local(?:group|groupmember|user)|location|member|module|net(?:adapter|connection|firewall|ip|nat|route|tcp|udp)[a-z]*|null|object|path|printer|process|psdrive"
+  + "|pssession|random|restmethod|scheduledtask[a-z]*|service|sleep|string|timespan|timezone|transcript|type|typedata|unique|uptime|variable"
+  + "|webrequest|winevent|wmiobject))$",
+  "iu",
+);
+
+/**
+ * `Verb-Noun` without its capitals and with a verb of PowerShell: a cmdlet of
+ * any module, or a program such as npm's `test-storybook`.
+ */
+const POWERSHELL_VERB_NAME = new RegExp(
+  "^(?:add|clear|compress|copy|disable|enable|expand|export|get|import|install|invoke|join|move|new|out|register|remove|rename|resolve"
+  + "|restart|set|split|start|stop|test|uninstall|unregister|update)-[a-z]+$",
+  "iu",
+);
+
+/**
+ * PowerShell runs a script, a cmdlet or a function itself. It builds no native
+ * command line, so text escaped for one arrives changed. Any `Verb-Noun` with
+ * its capitals counts. Without them only a cmdlet of Windows itself does:
+ * `docker-compose` and npm's `test-storybook` are programs.
+ */
+function isPowerShellOwnCommand(command: string, isFive: boolean): boolean {
+  return /\.ps1$/iu.test(command)
+    || POWERSHELL_OUTPUT_COMMAND.test(command)
+    || POWERSHELL_ALIAS.test(command)
+    || (isFive && POWERSHELL_FIVE_ALIAS.test(command))
+    || POWERSHELL_BUILT_IN_CMDLET.test(command)
+    || /^[A-Z][A-Za-z]*-[A-Z][A-Za-z0-9]*$/u.test(command);
+}
 
 /** `-Force`, `-Level:3`, `-Confirm:$false`: the name, and the value when it is `$true` or `$false`. */
 const POWERSHELL_PARAMETER = /^-([A-Za-z][A-Za-z0-9_-]*)(?::(?:(\$(?:true|false))|[A-Za-z0-9_]+))?$/i;
@@ -194,13 +307,13 @@ const POWERSHELL_PARAMETER = /^-([A-Za-z][A-Za-z0-9_-]*)(?::(?:(\$(?:true|false)
  * - The other parameters are for each command, because a user can give each
  *   cmdlet an alias. A program gets the same text with or without the quotes.
  */
-function isPowerShellParameter(command: string, arg: string): boolean {
+function isPowerShellParameter(command: string, isOwnCommand: boolean, arg: string): boolean {
   const [, name, switchValue] = POWERSHELL_PARAMETER.exec(arg) ?? [];
   if (!name) return false;
   if (POWERSHELL_OUTPUT_COMMAND.test(command)) {
     return /^write-output$/iu.test(command) && /^(?:InputObject|NoEnumerate)$/iu.test(name);
   }
-  return !switchValue || isPowerShellOwnCommand(command) || POWERSHELL_CMDLET_NAME.test(command);
+  return !switchValue || isOwnCommand || POWERSHELL_VERB_NAME.test(command);
 }
 
 /**
@@ -215,9 +328,11 @@ const POWERSHELL_FIVE_NATIVE_ARGS_ENV = "ADE_NATIVE_ARGS";
 function commandArrayToPowerShellLine(command: readonly string[], shellPath: string | null | undefined): string {
   const [executable, ...rest] = command;
   if (executable == null) return "";
-  const mode: PowerShellNativeArgMode = isPowerShellOwnCommand(executable)
+  const isFive = isWindowsPowerShellFive(shellPath);
+  const isOwnCommand = isPowerShellOwnCommand(executable, isFive);
+  const mode: PowerShellNativeArgMode = isOwnCommand
     ? "standard"
-    : isWindowsPowerShellFive(shellPath)
+    : isFive
     ? "legacy-five"
     : /\.(?:cmd|bat)$/iu.test(executable) ? "legacy-pwsh" : "standard";
   const head = needsPowerShellCallOperator(executable)
@@ -227,7 +342,7 @@ function commandArrayToPowerShellLine(command: readonly string[], shellPath: str
     const nativeArgs = rest.map(quoteCrtCommandLineArg).join(" ");
     return `$env:${POWERSHELL_FIVE_NATIVE_ARGS_ENV} = ${quotePowerShellArg(nativeArgs, "standard")}; ${head} --% %${POWERSHELL_FIVE_NATIVE_ARGS_ENV}%`;
   }
-  return [head, ...rest.map((arg) => isPowerShellParameter(executable, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
+  return [head, ...rest.map((arg) => isPowerShellParameter(executable, isOwnCommand, arg) ? arg : quotePowerShellArg(arg, mode))].join(" ");
 }
 
 /**
@@ -248,13 +363,17 @@ function commandArrayToCmdLine(command: readonly string[]): string {
 }
 
 /**
- * A line typed at Git Bash is an interactive one, where `!` recalls history
- * inside double quotes, and after a `\'` inside `$'…'`.
+ * A line typed or pasted at bash or zsh is an interactive one, where `!`
+ * recalls history inside double quotes, and after a `\'` inside `$'…'`. The
+ * terminal acts on a control character (Ctrl+C, Escape) before any quoting
+ * counts, so each is written as its bytes.
  */
-function quoteGitBashArg(arg: string): string {
-  const quoted = quoteShellArg(arg, { platform: "linux" });
-  if (!arg.includes("!")) return quoted;
-  return quoted.startsWith("$'") ? quoted.replace(/!/gu, "\\x21") : `'${arg.replace(/'/gu, "'\\''")}'`;
+function quoteTypedPosixArg(arg: string): string {
+  if (CONTROL_CHARACTER.test(arg)) {
+    return quoteAnsiCArg(arg).replace(/[!\p{Cc}]/gu, (char) =>
+      [...new TextEncoder().encode(char)].map((byte) => `\\x${byte.toString(16).padStart(2, "0")}`).join(""));
+  }
+  return arg.includes("!") ? `'${arg.replace(/'/gu, "'\\''")}'` : quoteShellArg(arg, { platform: "linux" });
 }
 
 /**
@@ -276,7 +395,7 @@ export function commandArrayToWindowsShellLine(
 ): string {
   if (!command.length) return "";
   if (target.kind === "cmd") return commandArrayToCmdLine(command);
-  if (target.kind === "git-bash") return command.map(quoteGitBashArg).join(" ");
+  if (target.kind === "git-bash") return command.map(quoteTypedPosixArg).join(" ");
   return commandArrayToPowerShellLine(command, target.shellPath);
 }
 

@@ -54,6 +54,21 @@ describe("GET /linear/oauth/callback", () => {
     expect(params.has("code")).toBe(false);
   });
 
+  it("sends only a state the computer marked for DAEX Web to that page, with the code in the fragment", async () => {
+    const answer = async (query: string) => (await handleRequest(
+      new Request(`https://relay.example/linear/oauth/callback?${query}`),
+      env,
+    )).headers.get("location");
+
+    expect(await answer("code=a%2Fb%20c&state=web-ade.s1")).toBe("https://app.ade-app.dev/linear-return#code=a%2Fb%20c&state=web-ade.s1");
+    expect(await answer("error=access_denied&state=web-daex.s1")).toBe("https://app.daex.dev/linear-return#error=access_denied&state=web-daex.s1");
+    // An address in the query, an unknown mark and an object's own member names all stay with the phone app.
+    for (const state of ["https%3A%2F%2Fevil.example.s1", "web-evil.s1", "constructor.s1", "__proto__.s1", "web-ade", ".s1", "s1"]) {
+      expect(await answer(`code=abc&redirect_uri=https%3A%2F%2Fevil.example&origin=https%3A%2F%2Fevil.example&state=${state}`))
+        .toMatch(/^ade:\/\/linear-oauth\?code=abc&state=/);
+    }
+  });
+
   it("rejects non-GET methods", async () => {
     const response = await handleRequest(
       new Request("https://relay.example/linear/oauth/callback", { method: "POST" }),

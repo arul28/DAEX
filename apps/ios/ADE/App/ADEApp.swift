@@ -102,6 +102,7 @@ struct ADEApp: App {
       // branch is compiled out of release.
       if let duoPreview = DuoPreviewRouter.requestedName {
         DuoPreviewHost(name: duoPreview)
+          .modifier(CloudBorrowedPreviewSeed())
           .liveStageHost()
           .duoLayoutRoot()
           .environmentObject(syncService)
@@ -111,6 +112,7 @@ struct ADEApp: App {
           .onOpenURL { DeepLinkRouter.shared.handle($0) }
       } else if let previewScreen = ADEPreviewScreen.requested {
         ADEPreviewScreenHost(screen: previewScreen)
+          .modifier(CloudBorrowedPreviewSeed())
           .preferredColorScheme(ProcessInfo.processInfo.arguments.contains("-adePreviewDark") ? .dark : nil)
           .liveStageHost()
           .duoLayoutRoot()

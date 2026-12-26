@@ -120,6 +120,7 @@ extension HubInlineComposer {
         rawText: rawText,
         opener: opener,
         cli: sessionMode == .cli,
+        lead: startChoice == .lead,
         namingSurface: .hubComposer
       )
     } catch {
@@ -156,7 +157,8 @@ extension HubInlineComposer {
       isChatSession: sessionMode == .chat,
       cursorCloudMode: false,
       // Issue links need a call after the create; the machine's start has none.
-      hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty
+      hostCanStartLaunch: cloudLane == nil && syncService.canStartChatLaunch && issues.isEmpty,
+      lead: request.lead
     ) {
       let calls = WorkChatStartCalls(sync: syncService, request: request)
       let snapshot = syncService.beginChatLaunch(launch) {
@@ -168,6 +170,7 @@ extension HubInlineComposer {
         cloudNoteOpeningMessageSent(machineKey: target.machineKey, chatId: snapshot.chatSessionId, sync: syncService)
       }
       ADEHaptics.success()
+      picksLead = false
       collapse()
       onCreated(HubCreatedChat(
         projectId: project.id,
@@ -222,6 +225,7 @@ extension HubInlineComposer {
       saveLastDestination(projectId: project.id, laneId: isAutoCreateLane ? workAutoCreateLaneSentinelId : selectedLaneId)
     }
     ADEHaptics.success()
+    picksLead = false
     collapse()
     // The start's page, under its launch id: it paints at once, and a CLI
     // start becomes its terminal there.
@@ -316,6 +320,7 @@ extension HubInlineComposer {
     func opened(_ chat: HubCreatedChat) {
       saveLastDestination(projectId: project.id, laneId: isAutoCreateLane ? workAutoCreateLaneSentinelId : selectedLaneId)
       ADEHaptics.success()
+      picksLead = false
       collapse()
       onCreated(chat)
     }

@@ -4,10 +4,11 @@ import { installBrowserMockCards } from "./browserMockCards";
 import { SCOUT_TEXTING_ASK, SCOUT_TEXTING_QUESTION_ID, SCOUT_TEXTING_REQUEST_METADATA_KEY } from "../shared/scoutTexting";
 
 /**
- * `?mockScoutTexts=<off|flow|pending|problem|expired|on|other|hidden>`: texting a scout
+ * `?mockScoutTexts=<off|flow|pending|problem|expired|on|other|wake|hidden>`: texting a scout
  * (`adeCloud.accountCall({ call: "scoutTexts" })`). Set up, switch and turn off
  * work, and asking the scout raises its setup card in the chat. `flow` is `off`
- * whose first text comes in 5 s after a number is given.
+ * whose first text comes in 5 s after a number is given. `wake`: the resting
+ * DAEX Cloud scout is the one texted, and a text comes in 6 s after its page opens.
  */
 export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, sessionIdOf, emit }: {
   scoutId: string;
@@ -24,11 +25,12 @@ export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, 
   let texts: CloudScoutTexts = mode === "pending" ? pending(scoutId)
     : mode === "problem" ? { ...pending(scoutId), problem: { kind: "wrong_sender", at: Date.now() } } as CloudScoutTexts
       : mode === "on" ? on(scoutId)
-        : mode === "other" ? on(otherScoutId)
+        : mode === "other" || mode === "wake" ? on(otherScoutId)
           : mode === "hidden" ? { state: "hidden" }
             : mode === "expired" ? { state: "off", problem: { kind: "expired", at: Date.now() } }
               : { state: "off" };
   let givenAt = 0;
+  let firstReadAt = 0;
 
   const chatSend = ade.agentChat?.send;
   if (ade.agentChat) ade.agentChat.send = async (args: any) => {
@@ -68,6 +70,9 @@ export function installBrowserMockScoutTexts(ade: any, { scoutId, otherScoutId, 
         return typeof previousCall === "function" ? await previousCall(call) : null;
       } else if (mode === "flow" && texts.state === "pending" && Date.now() - givenAt > 5_000) {
         texts = on(texts.botId, texts.phoneLast4);
+      } else if (mode === "wake" && texts.state === "on" && !texts.lastTextAt) {
+        firstReadAt ||= Date.now();
+        if (Date.now() - firstReadAt > 6_000) texts = { ...texts, lastTextAt: Date.now() };
       }
       return { ok: true, result: texts };
     },

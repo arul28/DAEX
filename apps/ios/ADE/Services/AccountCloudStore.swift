@@ -85,6 +85,8 @@ final class AccountCloudStore: ObservableObject {
   @Published private(set) var lanesWithoutComputerUnread = false
   /// Held messages by chat (`chatKey`), oldest first.
   @Published private(set) var queued: [String: [CloudChatQueuedMessage]] = [:]
+  /// Every size in the account's catalog (`cloudAllSizes`); empty before it is read.
+  var allSizes: [CloudPhoneTier] { cloudAllSizes(account?.catalog) }
   /// The size picked for the computer that replaces a deleted one, by the
   /// deleted computer's machine key (lowercased; its chats share the one new
   /// computer), until a send carries it. None: ADE's size.
@@ -163,6 +165,10 @@ final class AccountCloudStore: ObservableObject {
   private var savedProofReads: [String: Task<(proof: CloudSavedChatProof?, answered: Bool), Never>] = [:]
   private static let savedProofKeptBytes = 24 * 1024 * 1024
   private static let savedProofNoneKept: TimeInterval = 300
+  /// The account's saved chats, read to find a chat's helpers (`helperSavedProof`).
+  private var helperChatsRead: (at: Date, read: Task<[CloudSavedChatRow]?, Never>)?
+  private static let helperChatsKept: TimeInterval = 60
+  private static let helpersAsked = 12
 
   /// Where a saved chat's scroll-back stands.
   private struct TranscriptPaging {
@@ -379,7 +385,7 @@ final class AccountCloudStore: ObservableObject {
     do {
       for machineKey in machineKeys.sorted() {
         do {
-          try await client.deleteSavedChats(machineKey: machineKey, laneId: lane.laneId)
+          try await client.deleteSavedChats(machineKey: machineKey, laneId: lane.laneId, ended: true)
         } catch CloudServerClient.Failure.noAccess {
           // Nothing saved under that computer.
         }
@@ -499,8 +505,14 @@ final class AccountCloudStore: ObservableObject {
     }
     guard generation == accountGeneration else { return .failed("The account changed. Send the message again.") }
     let sizeId = newComputerSizes[machineKey.lowercased()]
+    // No pick: the server makes the lane's last size again, but one with no tier
+    // only when the app names it (`continueOnNewComputer`). The line says that size.
+    let lastSizeId = sizeId != nil ? nil : cloudDeletedComputerFacts(
+      fleetKey: ADECloudMachine.savedFleetKeyPrefix + machineKey, sync: sync, store: self
+    )?.laneSizeId.flatMap { cloudPhoneTierLabel(id: $0) == nil ? $0 : nil }
+    let size = cloudSizeFields(sizeId ?? lastSizeId, in: allSizes, orNearest: true)
     do {
-      let result = try await client.queueMessage(machineKey: machineKey, chatId: chatId, messageId: messageId, text: text, attachments: attachments, sizeId: sizeId, compactFirst: compactFirst, picks: picks?.isEmpty == false ? picks : nil)
+      let result = try await client.queueMessage(machineKey: machineKey, chatId: chatId, messageId: messageId, text: text, attachments: attachments, size: size, compactFirst: compactFirst, picks: picks?.isEmpty == false ? picks : nil)
       guard generation == accountGeneration else { return .failed("The account changed. Send the message again.") }
       upsert(result.message, key: key)
       // A size picked while the send was out stays for the next send.
@@ -529,7 +541,7 @@ final class AccountCloudStore: ObservableObject {
       }
       // An older computer the server can't update on wake: today's path.
       if code == "update_needed" { return .routeMissing }
-      return .refused(cloudFreeGithubHoldRefusal(code: code) ?? message)
+      return .refused(cloudFreeGithubHoldRefusal(code: code) ?? cloudPhoneWords(message) ?? "\(Brand.cloudName) couldn't do that right now.")
     } catch CloudServerClient.Failure.computerLimit(let limit) {
       // The lane needs a new computer and the plan's are all taken.
       CloudLaneActions.shared.showComputerLimit(limit)
@@ -836,6 +848,37 @@ final class AccountCloudStore: ObservableObject {
     return result.proof
   }
 
+  /// A proof the chat's own places don't have, from the copy one of its
+  /// helpers saved: a chat it started, or one of theirs, on any DAEX Cloud
+  /// computer. Account reads only, so no computer wakes. `fresh` as in `savedProof`.
+  func helperSavedProof(chatId: String, artifactId: String, fresh: Bool = false, using sync: SyncService) async -> CloudSavedChatProof? {
+    let generation = accountGeneration
+    let read: Task<[CloudSavedChatRow]?, Never>
+    if let kept = helperChatsRead, Date().timeIntervalSince(kept.at) < Self.helperChatsKept {
+      read = kept.read
+    } else {
+      read = Task { @MainActor [weak sync] in
+        guard let client = await sync?.cloudServerClient() else { return nil }
+        return try? await client.savedChats(maxPages: 10)
+      }
+      helperChatsRead = (Date(), read)
+    }
+    let chats = await read.value
+    guard generation == accountGeneration else { return nil }
+    guard let chats else {
+      // No answer: the next citation asks again.
+      if helperChatsRead?.read == read { helperChatsRead = nil }
+      return nil
+    }
+    for row in cloudSavedHelperCopies(chatId, chats: chats).prefix(Self.helpersAsked) {
+      if let proof = await savedProof(accountMachineKey: row.machineKey, chatId: row.chatId, artifactId: artifactId, fresh: fresh, using: sync) {
+        return proof
+      }
+      guard generation == accountGeneration, !Task.isCancelled else { return nil }
+    }
+    return nil
+  }
+
   private func keepSavedProof(id: String, proof: CloudSavedChatProof?) {
     savedProofOrder.removeAll { $0 == id }
     savedProofOrder.append(id)
@@ -1115,6 +1158,8 @@ final class AccountCloudStore: ObservableObject {
     savedProofOrder = []
     for task in savedProofReads.values { task.cancel() }
     savedProofReads = [:]
+    helperChatsRead?.read.cancel()
+    helperChatsRead = nil
     CloudSponsoredStore.shared.reset()
   }
 

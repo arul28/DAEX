@@ -97,6 +97,8 @@ export type ClientSendLedger = {
   claimSteerSend(sessionId: string, steerId: string): { clientSendId: string; sentAt: string | null } | null;
   /** The steer `steerId` reached the agent: its send is taken, also when the call for it fails after this. */
   noteSteerDelivered(sessionId: string, steerId: string): void;
+  /** The steer `steerId` failed or went unprocessed before delivery: drop any cached queued receipt so retries run. */
+  noteSteerFailed(sessionId: string, steerId: string): void;
   /** Runs `work` outside any send, so a message it writes (a `/compact` before the send) is not the send's. */
   outsideSend<T>(work: () => T): T;
 };
@@ -116,6 +118,7 @@ export type ClientSendExtras<T> = {
 };
 
 type SendScope = {
+  key: string;
   sessionId: string;
   id: string;
   writtenAt: number | null;
@@ -128,14 +131,16 @@ type SendScope = {
   wroteSteerRow: boolean;
   /** The agent got that steer (`noteSteerDelivered`). */
   steerDelivered: boolean;
+  /** That steer failed before the agent got it (`noteSteerFailed`): nothing took the message, whatever the send answers. */
+  steerFailed: boolean;
 };
 
 /** The newest steers, whose rows can still come; far more than any chat holds at once. */
 const MAX_STEERS = 256;
 
 type LedgerEntry =
-  | { state: "running"; settled: Promise<void> }
-  | { state: "taken"; at: number; result: { value: unknown } | null };
+  | { state: "running"; settled: Promise<void>; scope: SendScope }
+  | { state: "taken"; at: number; result: { value: unknown } | null; scope: SendScope };
 
 export function createClientSendLedger(options: {
   ttlMs: number;
@@ -148,6 +153,10 @@ export function createClientSendLedger(options: {
   const entries = new Map<string, LedgerEntry>();
   const scopes = new AsyncLocalStorage<SendScope>();
   const steers = new Map<string, SendScope>();
+  /** Forgets the steer of a send whose own entry is gone; a later send may use the same id. */
+  const forgetSteer = (scope: SendScope): void => {
+    if (scope.steerId && steers.get(scope.steerId) === scope) steers.delete(scope.steerId);
+  };
 
   const expired = (entry: LedgerEntry): boolean => entry.state === "taken" && entry.at < now() - options.ttlMs;
 
@@ -165,6 +174,7 @@ export function createClientSendLedger(options: {
       if (oldEntry.state === "running") continue;
       if (!expired(oldEntry) && entries.size <= maxEntries) break;
       entries.delete(oldKey);
+      forgetSteer(oldEntry.scope);
     }
   };
 
@@ -181,8 +191,12 @@ export function createClientSendLedger(options: {
       const key = `${sessionId}\u0000${extras?.guestId ?? ""}\u0000${id}`;
       for (;;) {
         const entry = entries.get(key);
-        if (entry && expired(entry)) entries.delete(key);
-        if (!entry || expired(entry)) break;
+        if (!entry) break;
+        if (entry.state === "taken" && expired(entry)) {
+          entries.delete(key);
+          forgetSteer(entry.scope);
+          break;
+        }
         if (entry.state === "running") {
           await entry.settled;
           continue;
@@ -191,19 +205,22 @@ export function createClientSendLedger(options: {
         return entry.result ? entry.result.value as T : whenTakenWithoutResult();
       }
       let settle = (): void => {};
-      put(key, { state: "running", settled: new Promise<void>((resolve) => { settle = resolve; }) });
-      const scope: SendScope = { sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false };
+      const scope: SendScope = { key, sessionId, id, writtenAt: null, claimed: false, sentAt: extras?.sentAt ?? null, namesSteer: extras?.namesSteer === true, steerId: null, wroteSteerRow: false, steerDelivered: false, steerFailed: false };
+      put(key, { state: "running", settled: new Promise<void>((resolve) => { settle = resolve; }), scope });
       try {
         const value = await scopes.run(scope, send);
-        if (extras?.taken?.(value) === false) entries.delete(key);
-        else put(key, { state: "taken", at: now(), result: { value } });
+        // A steer can fail while its send is still answering "queued".
+        if (scope.steerFailed || extras?.taken?.(value) === false) {
+          entries.delete(key);
+          forgetSteer(scope);
+        } else put(key, { state: "taken", at: now(), result: { value }, scope });
         return value;
       } catch (error) {
         // A steer that failed before the agent got it left its row as failed:
         // nothing took the message, so the same id can go again. One the agent
         // got first (Codex can start a queued message before it answers the
         // call that queued it) is taken, whatever the call said.
-        if (scope.steerDelivered || (scope.writtenAt != null && !scope.wroteSteerRow)) put(key, { state: "taken", at: now(), result: null });
+        if (scope.steerDelivered || (scope.writtenAt != null && !scope.wroteSteerRow)) put(key, { state: "taken", at: now(), result: null, scope });
         else entries.delete(key);
         throw error;
       } finally {
@@ -234,9 +251,11 @@ export function createClientSendLedger(options: {
       if (!scope?.namesSteer || scope.sessionId !== sessionId || scope.steerId || scope.claimed) return;
       scope.steerId = steerId;
       steers.set(steerId, scope);
-      for (const oldest of steers.keys()) {
+      for (const [oldId, oldScope] of steers) {
         if (steers.size <= MAX_STEERS) break;
-        steers.delete(oldest);
+        // Still behind a send this ledger answers for: its failure must find it.
+        if (entries.get(oldScope.key)?.scope === oldScope) continue;
+        steers.delete(oldId);
       }
     },
     claimSteerSend(sessionId, steerId) {
@@ -251,6 +270,15 @@ export function createClientSendLedger(options: {
     noteSteerDelivered(sessionId, steerId) {
       const scope = steers.get(steerId);
       if (scope?.sessionId === sessionId) scope.steerDelivered = true;
+    },
+    noteSteerFailed(sessionId, steerId) {
+      const scope = steers.get(steerId);
+      if (!scope || scope.sessionId !== sessionId || scope.steerDelivered) return;
+      scope.steerFailed = true;
+      steers.delete(steerId);
+      // Only its own receipt: a retry of the same id may already have been taken.
+      const existing = entries.get(scope.key);
+      if (existing?.state === "taken" && existing.scope === scope) entries.delete(scope.key);
     },
     outsideSend(work) {
       return scopes.exit(work);

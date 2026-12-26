@@ -8,6 +8,8 @@ import { gitStatusRecordsZ, normalizeNativeRelative, parseNumstatRecordsZ, PATH_
 import { AdeExpectedError } from "../../../shared/expectedError";
 import type { BranchDiffChanges, DiffChanges, DiffLineStats, DiffMode, FileDiff, FileChange, FilePatch } from "../../../shared/types";
 import { isAdeDirName } from "../../../shared/adeDirNames";
+import { linkLeadsToAdeState } from "../../../shared/adeLayout";
+import { BRAND } from "../../../shared/brand";
 
 export const MAX_DIFF_SIDE_TEXT_BYTES = 192 * 1024;
 export const MAX_DIFF_PATCH_BYTES = 512 * 1024;
@@ -444,6 +446,10 @@ export function createDiffService({ laneService }: { laneService: ReturnType<typ
     const gitPath = normalizeNativeRelative(path.relative(root, absPath));
     if (!gitPath || gitPath.startsWith("../") || gitPath === "..") {
       throw new Error(PATH_ESCAPES_ROOT_MESSAGE);
+    }
+    // A link of the project can lead into DAEX's data (`docs/x -> ../.ade/secrets/key`).
+    if (linkLeadsToAdeState(path.relative(root, path.resolve(root, filePath)), gitPath)) {
+      throw new AdeExpectedError(`Refusing to access ${BRAND.NAME} runtime paths`, "user");
     }
     return { absPath, gitPath };
   };

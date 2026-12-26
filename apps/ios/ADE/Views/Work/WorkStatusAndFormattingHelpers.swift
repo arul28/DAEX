@@ -1103,7 +1103,7 @@ func workChatStatusTone(_ status: String) -> ActivityTone {
 }
 
 func workChatStatusTint(_ status: String) -> Color {
-  activityToneColor(workChatStatusTone(status))
+  ADEColor.activityText(for: workChatStatusTone(status))
 }
 
 func workChatStatusIcon(_ status: String) -> String {

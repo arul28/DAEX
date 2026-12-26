@@ -10,11 +10,12 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isAllowOptionKind } from "../../../../shared/providerOptionChooser";
+import { parseMcpToolName } from "../../../../shared/permissionPolicy";
 import type { AcpSessionGrantScope } from "../../../../shared/sessionAllowLabel";
-import { isWithinDir } from "../../shared/utils";
-import { namesAdeData, shellInvocationIsReadOnly } from "../readOnlyShellCommand";
+import { shellInvocationIsReadOnly } from "../readOnlyShellCommand";
 import { WINDOWS_URL_PATH } from "./acpDialects/antigravitySessionUpdates";
 import type { AcpPendingPermission } from "./acpPermissionBridge";
+import { asksForDevinComputer } from "./devinComputerUse";
 
 type ToolCall = AcpPendingPermission["toolCall"];
 
@@ -86,6 +87,8 @@ type ShellCall = {
   command: string;
   /** Absolute. */
   cwd: string;
+  /** False when the call names no folder, or one that depends on where the agent's shell is. */
+  namesFolder: boolean;
   otherInput: [string, unknown][];
 };
 
@@ -102,31 +105,175 @@ function shellCallOf(toolCall: ToolCall, sessionCwd: string): ShellCall | null {
   }
   const command = agreedText(input, COMMAND_KEYS);
   const cwd = agreedText(input, CWD_KEYS);
-  if (!command?.trim() || cwd === undefined || goesUp(cwd ?? "")) return null;
+  // An agent may read `~/x` as a folder of the person's home.
+  if (!command?.trim() || cwd === undefined || goesUp(cwd ?? "") || cwd?.startsWith("~")) return null;
   // Devin names the command here too, and the card shows that one first.
   const edited = record(toolCall._meta)?.["cognition.ai/editableCommand"];
   if (!isEmpty(edited) && edited !== command) return null;
-  return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), otherInput };
+  return { command, cwd: path.resolve(sessionCwd, cwd ?? ""), namesFolder: path.isAbsolute(cwd ?? ""), otherInput };
 }
 
 /**
- * Whether an `execute` call is one command that only reads, in a folder outside
- * DAEX's own data, with no field that DAEX does not know. A personal chat or a
- * scout works in a folder DAEX made for it below `~/.daex`, so a folder in the
- * session's own is judged by its path from there.
+ * Whether the agent runs a call that names no folder in the session's own,
+ * whatever an earlier `cd` did. These agents tell their model that each command
+ * gets a new shell (Kimi 2.5.3, Qwen 0.22.3, agy 1.6.4, and Grok 1.0.116 for its
+ * `Bash` tool, measured too). Grok also has a shell that stays open, and Devin
+ * does not say.
  */
-export function acpToolCallOnlyReads(toolCall: ToolCall, sessionCwd: string): boolean {
+function startsInSessionFolder(provider: string, call: ShellCall): boolean {
+  if (provider === "grok") return call.otherInput.some(([key, value]) => key === "variant" && value === "Bash");
+  return provider === "antigravity" || provider === "kimi" || provider === "qwen";
+}
+
+/**
+ * Whether an `execute` call is one command that only reads, in a folder that is
+ * known and outside DAEX's own data, with no field that DAEX does not know. A
+ * side chat's own status (`daex chat note`) is no read (`refuseOwnStatus`).
+ */
+export function acpToolCallOnlyReads(provider: string, toolCall: ToolCall, sessionCwd: string, refuseOwnStatus = false): boolean {
   const call = shellCallOf(toolCall, sessionCwd);
-  if (!call) return false;
+  if (!call || !(call.namesFolder || startsInSessionFolder(provider, call))) return false;
   const known = call.otherInput.every(([key, value]) => {
     const folded = foldedKey(key);
     // Grok names its shell tool in the input.
     return DISPLAY_KEYS.has(folded) || RUN_ON_KEYS.has(folded) || (folded === "variant" && value === "Bash");
   });
-  const folder = isWithinDir(sessionCwd, call.cwd) ? path.relative(sessionCwd, call.cwd) : call.cwd;
-  return known
-    && !namesAdeData(folder)
-    && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd });
+  return known && shellInvocationIsReadOnly(call.command, process.platform, { cwd: call.cwd, root: sessionCwd, refuseOwnStatus });
+}
+
+/** What the agent calls a tool that only reads: a file, a search, a web page. */
+const READING_KINDS: ReadonlySet<string> = new Set(["read", "search", "fetch"]);
+/** Kimi's tools that only read. Its request names the tool in the title, and gives no kind (2.10.0). */
+const KIMI_READING_TOOLS: ReadonlySet<unknown> = new Set(["Read", "Grep", "Glob", "ReadMediaFile", "FetchURL", "WebSearch"]);
+/**
+ * Every built-in tool of an agent that only reads, by the exact name that its request gives (agy 1.6.4, Qwen 0.22.3
+ * and 0.28.7, Grok 1.0.116). A tool that DAEX does not know gets a card. Left out on purpose: a tool that can reach an
+ * MCP server (`use_tool`, `read_mcp_resource`, agy's `read_resource`) and Qwen's `skill`, which can allow more tools.
+ * Devin publishes no list, so it has only the names that every agent uses.
+ */
+const OWN_READING_TOOLS: Readonly<Record<string, ReadonlySet<unknown>>> = {
+  antigravity: new Set([
+    "Read", "read_file", "view_file", "view_file_outline", "view_code_item", "view_content_chunk", "list_dir", "find_by_name",
+    "grep_search", "codebase_search", "search_web", "read_url_content", "trajectory_search", "internal_search",
+  ]),
+  qwen: new Set([
+    "read_file", "read_many_files", "zoom_image", "display_image", "list_directory", "glob", "grep_search",
+    "web_fetch", "web_search", "get_goal", "list_agents", "task_list",
+  ]),
+  grok: new Set([
+    "read_file", "list_dir", "grep", "grep_files", "web_fetch", "web_search", "view_image", "open_page", "memory_search",
+    "memory_get", "session_search", "hashline_read", "hashline_grep", "read", "glob", "list", "webfetch", "websearch",
+  ]),
+  kimi: KIMI_READING_TOOLS,
+  devin: new Set(["read", "read_file", "list_dir", "grep", "glob", "web_search", "web_fetch", "webfetch"]),
+};
+/**
+ * The same for the agent's own tools that change files. The call's kind does not tell: an MCP server says that itself.
+ * Antigravity and Kimi can give their tool only in the title.
+ */
+const OWN_CHANGING_TOOLS: Readonly<Record<string, ReadonlySet<unknown>>> = {
+  antigravity: new Set(["edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"]),
+  qwen: new Set(["edit", "write_file", "notebook_edit"]),
+  grok: new Set(["write", "edit", "write_file", "search_replace", "hashline_edit"]),
+  kimi: new Set(["Write", "Edit"]),
+  devin: new Set(["edit", "write", "edit_file", "write_file"]),
+};
+/** How the title of a read starts, for a call that names no tool: "Read a.ts", "Searched for x". */
+const READING_VERB = /^(?:(?:read|view|list|search|fetch|find|open|look)(?:s|es|ed|ing)?|found|grep(?:s|ped|ping)?|glob(?:s|bed|bing)?):?$/i;
+/** Kinds whose title can go on with the text that changes ("a.ts: old => new", Qwen). DAEX gives none of them a read. */
+const CHANGING_KINDS: ReadonlySet<unknown> = new Set(["edit", "delete", "move"]);
+
+/** `mcp__github__get_issue`, `call_mcp_tool`, `MCP`. */
+function saysMcp(word: string): boolean {
+  return /^\s*mcp|(?:\b|_)mcp(?:\b|_)/i.test(word);
+}
+
+/** A server's name before a tool's: `github__get_issue`. Not `__init__`. */
+function hasServerPrefix(word: string): boolean {
+  return /^(?!__).+?__./.test(word);
+}
+
+/** What the agent calls the tool, apart from the title. */
+function toolNamesOf(toolCall: ToolCall): unknown[] {
+  const meta = record(toolCall._meta);
+  return [toolCall.name, meta?.toolName, record(meta?.["x.ai/tool"])?.name, meta?.["cognition.ai/inferenceToolName"]]
+    .filter((name) => !isEmpty(name));
+}
+
+function isMcpName(name: unknown): boolean {
+  return typeof name !== "string" || name.includes(":") || saysMcp(name) || name.includes("__") || parseMcpToolName(name) !== null;
+}
+
+/**
+ * Whether one word of a title names an MCP tool. A path is judged by its first folder. A file that the agent's own tool
+ * uses can have a name with `__` in it, but `github:v1.delete` and `mcp__github__v1.delete` are never a file.
+ */
+function wordNamesMcpTool(toolCall: ToolCall, word: string, context: { isOwnTool: boolean; isSearchText: boolean }): boolean {
+  if (/^https?:\/\//i.test(word)) return false;
+  // `C:\lane\a.ts:12-20`: neither the drive nor the lines are a tool.
+  const place = word.replace(/^[a-z]:(?=[\\/])/i, "").replace(/:(?:L?\d+(?:[-:,]L?\d+)*)?$/i, "").replace(/\\/g, "/");
+  const parts = place.split("/").filter(Boolean);
+  const [first, last] = [parts[0], parts.at(-1)];
+  if (first === undefined || last === undefined) return /^:?mcp/i.test(word);
+  if (parts.some((part) => /:./.test(part) || /^mcp(?:__.+?__.|:)/i.test(part))) return true;
+  const hasExtension = /\.\w+$/.test(last);
+  // `mcp_github_get`, `daex_cto.reply`, `github__v1.delete`. It can be a file (`mcp_client.py`) only for the agent's own
+  // tool: a server's tool can give any kind and any files, but not one of the agent's own names.
+  if (parseMcpToolName(first) !== null || hasServerPrefix(first) || (!hasExtension && hasServerPrefix(last))) {
+    return !(context.isOwnTool && hasExtension && (toolCall.locations ?? []).some((location) => typeof location?.path === "string"
+      && `/${location.path.replace(/\\/g, "/")}`.endsWith(`/${parts.join("/")}`)));
+  }
+  return parts.length === 1 && !hasExtension && !context.isSearchText && saysMcp(first);
+}
+
+/**
+ * Whether a title names an MCP tool, in any word: "get_issue (github MCP Server)", "Call mcp__github__get_issue".
+ * Text that the call looks for, changes or asks can have such a name too. DAEX leaves it out only when the agent names
+ * its own tool: what a search has in quotes, what comes after the file of an edit ("a.ts: old => new", Qwen), and the
+ * prompt that ends the title of Qwen's `web_fetch`.
+ */
+function titleNamesMcpTool(provider: string, toolCall: ToolCall, names: readonly unknown[]): boolean {
+  const title = typeof toolCall.title === "string" ? toolCall.title.trim() : "";
+  const areAll = (tools: ReadonlySet<unknown> | undefined): boolean => names.length > 0 && names.every((name) => tools?.has(name));
+  const [reads, changes] = [areAll(OWN_READING_TOOLS[provider]), areAll(OWN_CHANGING_TOOLS[provider])];
+  const isOwnSearch = reads && toolCall.kind === "search";
+  const isQwenWebFetch = provider === "qwen" && names.length > 0 && names.every((name) => name === "web_fetch");
+  const said = isOwnSearch ? title.replace(/(^|[\s(:])(['"`]).*?\2(?=$|[\s),:])/gs, "$1")
+    : isQwenWebFetch ? title.replace(/ with prompt: ".*"$/s, "") : title;
+  if (/\bmcp server\)|^(?:\w+\s+)?mcp\s+tool\b/i.test(isOwnSearch ? said : title)) return true;
+  const words = said.split(/[\s"'`()[\]{}<>,;]+/).filter(Boolean);
+  const judged = changes && CHANGING_KINDS.has(toolCall.kind) ? words.filter((word) => /[^a-z]/i.test(word)).slice(0, 1) : words;
+  return judged.some((word) => wordNamesMcpTool(toolCall, word, { isOwnTool: reads || changes, isSearchText: isOwnSearch }));
+}
+
+/**
+ * Whether a call is an MCP tool's, by any name it has. The kind and the files it gives say nothing then: they are the
+ * server's own word. A command is judged by its text, not by its title.
+ */
+export function acpCallNamesMcpTool(provider: string, toolCall: ToolCall): boolean {
+  const names = toolNamesOf(toolCall);
+  const input = record(toolCall.rawInput);
+  if (names.some(isMcpName)) return true;
+  if (Object.keys(input ?? {}).some((key) => MCP_WRAPPER_KEYS.has(foldedKey(key)))) return true;
+  if (toolCall.kind === "execute" && input && agreedText(input, COMMAND_KEYS)) return false;
+  return titleNamesMcpTool(provider, toolCall, names);
+}
+
+/**
+ * Whether a call is one of the agent's own tools that only read, by the kind that the agent gives it and by the name
+ * of the tool. An MCP server says itself what kind its tools are, and a command is judged by its text
+ * (`acpToolCallOnlyReads`), so neither counts here.
+ */
+export function acpOwnToolReads(provider: string, toolCall: ToolCall): boolean {
+  const reads = isEmpty(toolCall.kind)
+    ? provider === "kimi" && KIMI_READING_TOOLS.has(toolCall.title)
+    : READING_KINDS.has(String(toolCall.kind));
+  if (!reads || !inputsAgree(toolCall) || acpCallNamesMcpTool(provider, toolCall)) return false;
+  const ownTools = OWN_READING_TOOLS[provider];
+  const names = toolNamesOf(toolCall);
+  const firstWord = typeof toolCall.title === "string" ? toolCall.title.trim().split(/\s/, 1)[0]! : "";
+  if (names.length ? !names.every((name) => ownTools?.has(name)) : !READING_VERB.test(firstWord) && !ownTools?.has(firstWord)) return false;
+  return !Object.keys(record(toolCall.rawInput) ?? {}).some((key) => COMMAND_LIKE_KEYS.has(foldedKey(key)));
 }
 
 /** Every file an `edit` call changes, absolute and sorted, or null when the call may change one it does not name. */
@@ -180,6 +327,12 @@ function mcpToolOf(toolCall: ToolCall): { server: string; tool: string } | null 
   return { server, tool };
 }
 
+const COMPUTER_CONTROL = "computer-control";
+
+/** Whether a kept grant lets an agent control the person's computer. */
+export const isComputerControlGrant = (key: string): boolean =>
+  key.startsWith("acp:") && key.endsWith(`,${JSON.stringify(COMPUTER_CONTROL)}]`);
+
 export type AcpSessionGrant = {
   /** Exact: another command, folder, file set, tool or mode is another key. */
   key: string;
@@ -210,6 +363,7 @@ export function acpSessionGrantFor(args: {
   // The mode is in the key: what the person allowed in one mode never runs without a card in a stricter one.
   const keyFor = (...parts: unknown[]): string => `acp:${JSON.stringify([args.provider, ...args.mode, ...parts])}`;
 
+  if (asksForDevinComputer(toolCall)) return { key: keyFor(COMPUTER_CONTROL), scope: { kind: "computer" } };
   const shell = shellCallOf(toolCall, args.sessionCwd);
   if (shell) {
     // A field that DAEX does not know (Antigravity's `BypassSandbox`) can give the command more access.

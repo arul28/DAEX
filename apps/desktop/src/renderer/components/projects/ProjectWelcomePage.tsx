@@ -35,7 +35,7 @@ import type { ProjectIconDialogTarget } from "./ProjectIconDialog";
 import type { CloneLocallyTarget } from "./CloneLocallyDialog";
 import { openProjectCopy } from "./AddProjectForm";
 import { refreshAccountProjectList } from "../../state/accountProjectListClient";
-import { useAddProjectRequest, type AddProjectIntent } from "../../state/addProjectRequest";
+import { useAddProjectRequest, type AddProjectIntent, type AddProjectRequest } from "../../state/addProjectRequest";
 import { useAppStore } from "../../state/appStore";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { WorkToolPickerBackdrop } from "../terminals/WorkToolPickerBackdrop";
@@ -84,6 +84,7 @@ import { useAccountStatus } from "../../lib/account";
 import { AdeWordmark } from "../ui/AdeWordmark";
 import { useBackgroundContextMenu } from "../../scene/BackgroundContextMenu";
 import {
+  useDirectoryUnavailableAutoRetry,
   WebZeroMachines,
   webZeroMachinesNotice,
 } from "./ProjectWelcomeWebNotices";
@@ -213,11 +214,12 @@ export function ProjectWelcomePage() {
   );
   // The first recents read finished (or failed): Home's catalog read waits for it.
   const [recentsLoaded, setRecentsLoaded] = useState(false);
-  const [projectIntent, setProjectIntent] = useState<AddProjectIntent | null>(null);
+  const [projectRequest, setProjectRequest] = useState<AddProjectRequest | null>(null);
   const webTwilight = useAppearanceStore((s) => webMode && !s.interfacePreferences.scene?.choiceMade);
   const [composerReady, setComposerReady] = useState(false);
-  const openAddProject = useCallback(() => setProjectIntent("project-add"), []);
-  useAddProjectRequest(setProjectIntent);
+  const openProjectWindow = useCallback((intent: AddProjectIntent) => setProjectRequest({ intent }), []);
+  const openAddProject = useCallback(() => openProjectWindow("project-add"), [openProjectWindow]);
+  useAddProjectRequest(setProjectRequest);
   const [remoteSnapshot, setRemoteSnapshot] =
     useState<RemoteRuntimeConnectionSnapshot | null>(null);
   const applyRemoteSnapshot = useCallback(
@@ -514,6 +516,27 @@ export function ProjectWelcomePage() {
 
   // Lanes shared with this account: they need no computer of its own.
   const sharedRows = useLaneShareHomeRows();
+  const retryWebDirectory = useCallback(() => {
+    if (!workspace) return;
+    setDirectoryRetryError(null);
+    void workspace.retryDirectory().catch((error) => {
+      setDirectoryRetryError(
+        plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
+      );
+    });
+  }, [workspace]);
+
+  const { resetAttempts: resetDirectoryAutoRetry } = useDirectoryUnavailableAutoRetry({
+    active: Boolean(
+      webMode
+      && workspace
+      && webMachines.length === 0
+      && workspace.account.state === "directory_unavailable",
+    ),
+    busy: Boolean(workspace?.directoryLoading),
+    onRetry: retryWebDirectory,
+  });
+
   // Why the hosted client is showing no machines, in the account's own words.
   // Only computed when there is nothing to list — a populated list speaks for
   // itself even when the last directory read failed.
@@ -524,12 +547,8 @@ export function ProjectWelcomePage() {
           directoryLoading: workspace.directoryLoading,
           retryError: directoryRetryError,
           onRetry: () => {
-            setDirectoryRetryError(null);
-            void workspace.retryDirectory().catch((error) => {
-              setDirectoryRetryError(
-                plainErrorText(error, `${BRAND.NAME} couldn't reload the computers.`),
-              );
-            });
+            resetDirectoryAutoRetry();
+            retryWebDirectory();
           },
           onSignIn: () => {
             setDirectoryRetryError(null);
@@ -537,7 +556,7 @@ export function ProjectWelcomePage() {
           },
         })
       : null
-  ), [directoryRetryError, webMachines.length, webMode, workspace]);
+  ), [directoryRetryError, resetDirectoryAutoRetry, retryWebDirectory, webMachines.length, webMode, workspace]);
 
   const openWebChats = useCallback(() => {
     if (!workspace || !activeWebMachine) return;
@@ -871,7 +890,7 @@ export function ProjectWelcomePage() {
         return;
       }
       if (target.kind === "new") {
-        setProjectIntent("project-create");
+        setProjectRequest({ intent: "project-create" });
         return;
       }
       if (target.kind === "local-folder") {
@@ -1388,7 +1407,7 @@ export function ProjectWelcomePage() {
                   webMode={webMode}
                   hasOwnComputer={hasOwnComputer}
                   showChatWithoutProject={showChatWithoutProject}
-                  onProjectAction={setProjectIntent}
+                  onProjectAction={openProjectWindow}
                   onSubmit={handleHomeComposerSubmit}
                   draft={composerDraft}
                   onDraftChange={setComposerDraft}
@@ -1596,7 +1615,7 @@ export function ProjectWelcomePage() {
                     webMode={webMode}
                     hasOwnComputer={hasOwnComputer}
                     showChatWithoutProject={showChatWithoutProject}
-                      onProjectAction={setProjectIntent}
+                      onProjectAction={openProjectWindow}
                     onSubmit={handleHomeComposerSubmit}
                     draft={composerDraft}
                     onDraftChange={setComposerDraft}
@@ -1659,12 +1678,13 @@ export function ProjectWelcomePage() {
         </Suspense>
       ) : null}
 
-      {projectIntent ? (
+      {projectRequest ? (
         <Suspense fallback={null}>
           <CommandPalette
             open
-            onOpenChange={(open) => { if (!open) setProjectIntent(null); }}
-            intent={projectIntent}
+            onOpenChange={(open) => { if (!open) setProjectRequest(null); }}
+            intent={projectRequest.intent}
+            repoUrl={projectRequest.repoUrl}
           />
         </Suspense>
       ) : null}

@@ -23,6 +23,7 @@ import {
 } from "./services/projects/projectRootAccessMonitor";
 import { setSentryEventMirror, setSentryUserResolver } from "../../desktop/src/shared/sentry/eventFilter";
 import type { RemoteWorkChatEnded, RemoteWorkTurnRelease } from "../../desktop/src/shared/chatRemoteWork";
+import { cloudRunnerReleaser } from "../../desktop/src/main/services/adeCloud/cloudRunnerRelease";
 import { connectCuaAnalytics } from "../../desktop/src/main/services/analytics/cuaProductAnalytics";
 import { createExceptionAnalyticsMirror } from "../../desktop/src/main/services/analytics/exceptionProductAnalytics";
 import { defaultCliShimsRoot } from "../../desktop/src/main/services/shared/cliShimsRoot";
@@ -137,6 +138,7 @@ import { createOAuthRedirectService } from "../../desktop/src/main/services/lane
 import { createRuntimeDiagnosticsService } from "../../desktop/src/main/services/lanes/runtimeDiagnosticsService";
 import { createDiskPressureMonitor } from "../../desktop/src/main/services/storage/diskPressure";
 import { cloudLaneOfMainCheckout, isAdeCloudComputer } from "../../desktop/src/main/services/adeCloud/cloudComputerRules";
+import { cloudMovingOut } from "./services/power/cloudMoveMark";
 import { DAEX_CLOUD_WHERE_KEY } from "../../desktop/src/shared/whereScope";
 import { fallbackCommitIdentity } from "./services/github/cloudGitIdentity";
 import {
@@ -183,6 +185,7 @@ import {
 import { createPrPollingService } from "../../desktop/src/main/services/prs/prPollingService";
 import { createPrWatchService, type PrWatchService } from "../../desktop/src/main/services/prs/prWatchService";
 import { createTerminalWatchService, type TerminalWatchService } from "../../desktop/src/main/services/pty/terminalWatchService";
+import { getExternalParentRouter } from "../../desktop/src/main/services/chat/externalChats";
 import { createPrShellLinkWatcher, shellPrBodyRepairVia } from "../../desktop/src/main/services/prs/prShellLinkWatcher";
 import { createSettledLaneReleaseActions, createSettledLaneReleaseService } from "../../desktop/src/main/services/sessions/settledLaneReleaseService";
 import { chatLivenessReader, createPrMergeAutoSettlementService } from "../../desktop/src/main/services/prs/prMergeAutoSettlementService";
@@ -301,9 +304,11 @@ import {
   captureAutomationRunOnChangedAnalytics,
   captureChatAccountSwitchedAnalytics,
   captureFallbackChainAnalytics,
+  captureLeadModeAnalytics,
   captureModelFallbackAnalytics,
   captureTurnResumedAnalytics,
   captureTurnRecoveryAnalytics,
+  captureCopilotSessionRecoveryAnalytics,
   captureNewLaneLaunchAnalytics,
   capturePendingInputDismissedAnalytics,
   captureSessionImportAnalytics,
@@ -419,7 +424,9 @@ import { repointMovedDataFolders } from "./services/projects/dataFolderRepoint";
 import { captureProblem } from "../../desktop/src/shared/sentry/capture";
 import { isAtOwnPlace, resolveDefaultAdeHome, resolveProjectAdeDir } from "../../desktop/src/shared/adeDirNames";
 import { redactSecrets, sha256Hex } from "../../desktop/src/main/services/shared/utils";
-import { cloudChatStoppedForRest, createCloudChatUploader } from "./services/cloudChats/cloudChatUploader";
+import { redactedSessionLead } from "../../desktop/src/shared/lead";
+import { redactedWorkGroup } from "../../desktop/src/shared/workGroups";
+import { cloudChatStoppedForRest, createCloudChatUploader, noteCloudChatPublishedProof } from "./services/cloudChats/cloudChatUploader";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import { SAVED_CHAT_STOPPED_STATUS, SAVED_CHAT_WAITING_STATUS, cloudChatRowSettingsOf, cloudLaneColorOf } from "../../desktop/src/shared/cloudSavedChats";
 import { noteAccountLanesChanged } from "./services/account/accountLaneIndexPublisher";
@@ -493,6 +500,7 @@ import { createHeadlessLinearServices } from "./headlessProjectServices";
 import { EncryptedFileCredentialStore } from "./services/credentials/credentialStore";
 import { watchCredentialsForRelayRepair } from "./services/credentials/credentialChangeRelayRepair";
 import {
+  absentAccountUserId,
   getSignedInAccountAccessToken,
   type AccountAuthService,
 } from "./services/account/accountAuthService";
@@ -1780,6 +1788,7 @@ export async function createAdeRuntime(args: {
     sessionService.onChanged((event) => {
       pushEvent("runtime", { type: "terminal_session_changed", event });
       const session = sessionService.get(event.sessionId);
+      if (session) cloudChatUploaderRef.current?.noteFiling(session.id, session);
       // Lane sharing: guests of the lane see a new or removed session at once,
       // other updates at most every few seconds; nothing runs with no guest.
       syncService?.getLaneShareService().noteLaneChanged(session?.laneId ?? null, event.reason !== "meta-updated");
@@ -2756,9 +2765,15 @@ export async function createAdeRuntime(args: {
       onEvent: (event) => {
         pushEvent("runtime", { type: "computer_use_event", event });
         // DAEX MCP Events: a picture or video filed in a chat is `chat.proof` (the hub keeps only chat-owned proof).
-        if (event.type !== "artifact-ingested") return;
+        const ingested = event.type === "artifact-ingested";
+        // Posted to a pull request: its chat's saved copy on the account gets it too.
+        const posted = event.type === "artifact-linked" && event.owner?.kind === "github_pr" && cloudChatUploaderRef.current != null;
+        if (!ingested && !posted) return;
         const [artifact] = computerUseArtifactBrokerService.listArtifacts({ artifactId: event.artifactId, limit: 1 });
-        if (artifact) noteChatProofForMcp(mcpProjectId, artifact);
+        if (artifact && ingested) noteChatProofForMcp(mcpProjectId, artifact);
+        for (const link of posted ? artifact?.links ?? [] : []) {
+          if (link.ownerKind === "chat_session") noteCloudChatPublishedProof(link.ownerId);
+        }
       },
     });
     /**
@@ -3779,6 +3794,7 @@ export async function createAdeRuntime(args: {
       getAccountAccessToken,
       getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       getAccountDirectoryBaseUrl: () => getSharedAccountDirectoryBaseUrl() || null,
       getAccountSetting: (scope, key) => effectiveSettingsStore?.get(scope, key),
       productAnalyticsService,
@@ -3805,6 +3821,7 @@ export async function createAdeRuntime(args: {
       projectRoot,
       getAccountVault: getEffectiveAccountVault,
       getAccountUserId: () => accountAuthService.getStatus().userId,
+      getAbsentAccountUserId: () => absentAccountUserId(accountAuthService),
       logger,
     });
     jiraServiceRef = createJiraService({
@@ -3970,8 +3987,11 @@ export async function createAdeRuntime(args: {
               lastActivityAt: row.lastActivityAt ?? row.startedAt ?? null,
               // A chat another chat spawned (`ade chat spawn`, a CTO child):
               // the saved Work tree nests it under its parent.
-              parentChatId: summary?.orchestrationParentSessionId ?? row.orchestrationParentSessionId ?? null,
-              spawnKind: summary?.spawnKind ?? row.spawnKind ?? null,
+              // Null says that it reports to nobody now. With no summary that
+              // isn't known: left out, so the copy keeps what it has.
+              parentChatId: summary ? summary.orchestrationParentSessionId ?? null : row.orchestrationParentSessionId || undefined,
+              spawnKind: summary ? summary.spawnKind ?? null : row.spawnKind || undefined,
+              ...(summary ? { parentKnown: true } : {}),
               // The composer's settings (thinking level, Fast, access mode):
               // a client shows them while this computer rests.
               settings: cloudChatRowSettingsOf(summary),
@@ -3979,6 +3999,8 @@ export async function createAdeRuntime(args: {
               settledAt: row.settledAt ?? null,
               pinned: row.pinned === true,
               snoozedUntil: row.snoozedUntil ?? null,
+              workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
+              lead: redactedSessionLead(row.lead, redactSecrets),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
@@ -4009,6 +4031,7 @@ export async function createAdeRuntime(args: {
               else sessionService.updateMeta({ sessionId, title: edit.title, manuallyNamed: true });
             }
             if (edit.pinned !== undefined) sessionService.updateMeta({ sessionId, pinned: edit.pinned });
+            if (edit.workGroup !== undefined) sessionService.setWorkGroup(sessionId, edit.workGroup);
             if (edit.snoozedUntil) {
               if (Date.parse(edit.snoozedUntil) > Date.now()) sessionService.snoozeSession(sessionId, edit.snoozedUntil);
               // It ended while the computer slept, and so does the longer snooze it took the place of.
@@ -4498,6 +4521,12 @@ export async function createAdeRuntime(args: {
         ...(typeof args !== "string" && args.releaseRemoteWorkOfEndedChat
           ? { onRemoteWorkChatEnded: args.releaseRemoteWorkOfEndedChat }
           : {}),
+        // The brain registers one releaser (`brainCloudRunnerRelease.ts`), so project, personal and scout chats all reach it.
+        cloudRunnerChats: {
+          ended: (event) => cloudRunnerReleaser()?.chatsEnded(event),
+          reopened: (sessionId) => cloudRunnerReleaser()?.chatReopened(sessionId),
+          moved: (fromSessionId, toSessionId) => cloudRunnerReleaser()?.chatMoved(fromSessionId, toSessionId),
+        },
         onRemoteWorkStarted: (event) => captureRemoteWorkAnalytics({
           analytics: productAnalyticsService,
           projectId,
@@ -4541,6 +4570,12 @@ export async function createAdeRuntime(args: {
           outcome,
           provider,
         }),
+        onLeadModeSet: ({ provider, outcome }) => captureLeadModeAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          outcome,
+          provider,
+        }),
         onTurnResumed: ({ provider, outcome }) => captureTurnResumedAnalytics({
           analytics: productAnalyticsService,
           surface: "api",
@@ -4552,6 +4587,11 @@ export async function createAdeRuntime(args: {
           surface: "api",
           outcome,
           provider,
+        }),
+        onCopilotSessionRecovery: ({ outcome }) => captureCopilotSessionRecoveryAnalytics({
+          analytics: productAnalyticsService,
+          surface: "api",
+          outcome,
         }),
         onTurnRecovered: ({ provider, action, outcome }) => captureTurnRecoveryAnalytics({
           analytics: productAnalyticsService,
@@ -4661,6 +4701,7 @@ export async function createAdeRuntime(args: {
             }
           },
           cloudInstanceId: () => (isAdeCloudComputer() ? process.env.ADE_CLOUD_INSTANCE_ID?.trim() ?? null : null),
+          movingOut: () => isAdeCloudComputer() && cloudMovingOut(resolveMachineAdeDir()),
           ctoState: ctoStateService,
           ctoMemory: ctoMemoryService,
           // The project's CTO by its scout id (the same chat as no id).
@@ -5099,6 +5140,8 @@ export async function createAdeRuntime(args: {
         disposeForLane: (laneId, options) => agentChatService.disposeForLane(laneId, options),
         releaseDeletingChats: (laneId) => agentChatService.releaseDeletingChats(laneId),
         releaseRemoteWorkForLane: (laneId, ended) => agentChatService.releaseRemoteWorkForLane(laneId, ended),
+        prepareCloudRunnerRelease: (laneId, ended) => agentChatService.prepareCloudRunnerRelease(laneId, ended),
+        cancelCloudRunnerReleaseForSessions: (sessionIds) => agentChatService.cancelCloudRunnerReleaseForSessions(sessionIds),
       };
       lateSettle.bind(createSettleWiring({
         agentChatService,
@@ -5676,6 +5719,19 @@ export async function createAdeRuntime(args: {
         onPresence: (active) => noteProjectWatch(projectRoot, "terminal", active),
         // The headless chat stand-in (no agent chat runtime) has no move locks.
         isChatMovedAway: (sessionId) => Boolean(chatForTerminalWatch.getCrossMachineMoveLock?.(sessionId, "terminal_watch")),
+        deliverRemoteWake: async (target) => {
+          const router = getExternalParentRouter();
+          if (!router?.deliverRemoteTerminalWatchWake) return "failed";
+          return await router.deliverRemoteTerminalWatchWake(target);
+        },
+        enqueueRemoteFinalWake: (target) => {
+          getExternalParentRouter()?.enqueueRemoteTerminalWatchFinalWake?.(target);
+        },
+        remoteWatches: {
+          list: (args) => getExternalParentRouter()?.listRemoteTerminalWatches?.(args) ?? [],
+          count: (chatSessionId) => getExternalParentRouter()?.countActiveRemoteTerminalWatches?.(chatSessionId) ?? 0,
+          unwatch: (args) => getExternalParentRouter()?.unwatchRemoteTerminalWatches?.(args) ?? [],
+        },
       })
       : null;
     if (terminalWatchService) teardown.push(() => terminalWatchService.dispose());

@@ -620,6 +620,7 @@ describe("GitHub App sign-in", () => {
       env.GITHUB_APP_INSTALL_CALLBACK_ORIGIN = BASE;
       env.CLERK_SECRET_KEY = "sk_test_clerk";
       env.WEB_CLIENT_ORIGIN = "https://app.daex.test";
+      Object.assign(env, { CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") });
     });
 
     async function startAuth(body: Record<string, unknown>) {
@@ -753,6 +754,8 @@ describe("GitHub App sign-in", () => {
         githubLogin: "octo",
       });
       expect(github.createdClerkUsers).toHaveLength(0);
+      // Only a new account's address is kept, for the sign-up burst alarm.
+      expect(db.raw.prepare("select * from cloud_signup_ips").all()).toEqual([]);
 
       // Matched account with 2FA enabled must NEVER receive a 1-step ticket (must fall back to Clerk MFA).
       db.raw.prepare("delete from github_app_grants").run();
@@ -787,6 +790,7 @@ describe("GitHub App sign-in", () => {
       const crossJson = await crossRedeem.json() as { status: string; ticket?: string; isNewAccount?: boolean };
       expect(crossJson.status).toBe("done");
       expect(crossJson.isNewAccount).toBe(true);
+      expect(db.raw.prepare("select count(distinct ip_hash) as addresses, count(*) as accounts from cloud_signup_ips").get()).toEqual({ addresses: 1, accounts: 1 });
       expect(crossJson.ticket).not.toContain("user_victim");
     });
 

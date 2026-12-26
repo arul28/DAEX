@@ -365,7 +365,7 @@ final class LaneShareSheetModel {
 
   /// A DAEX Cloud lane: guests may ask to wake its computer.
   func isCloudLane(sync: SyncService) -> Bool {
-    sync.isCloudFleetKey(target.machine.isFocused ? sync.focusedMachineKey : target.machine.id)
+    sync.isCloudFleetKey(target.machine.machineKey ?? sync.focusedMachineKey)
   }
 
   /// Collaborators, default rights (on cold open), and, on a cloud lane,

@@ -1,4 +1,5 @@
 import type { FastTier } from "../../shared/modelRegistry";
+import type { CloudSizeId } from "../../shared/cloudTiers";
 import type { AgentChatFileRef } from "../../shared/types";
 import type { QuickPromptProjectPick } from "../../shared/quickPrompt";
 import type { ModelPickerSelection } from "../components/shared/ModelPicker/ModelPickerContent";
@@ -42,7 +43,7 @@ export type HomePromptLaunch = ModelPickerSelection & {
   /** Explicit execution destination chosen in Home, independent of storage preference. */
   executionDestination?: "local" | "cloud" | null;
   /** Explicit DAEX Cloud size pinned from Home (e.g. "small" on Enter #1). */
-  cloudSizeId?: string | null;
+  cloudSizeId?: CloudSizeId | null;
   /** Explicit DAEX Cloud OS pinned from Home ("linux" or "mac"). */
   cloudOs?: "linux" | "mac" | null;
   reasoningEffort: string | null;

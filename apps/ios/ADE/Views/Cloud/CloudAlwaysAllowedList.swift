@@ -130,6 +130,7 @@ struct CloudAlwaysAllowedSheet: View {
           .padding(.bottom, 16)
           .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowsHeight = $0 }
       }
+      .scrollIndicators(.hidden)
       .scrollBounceBehavior(.basedOnSize)
     }
     .presentationDetents([.height(min(headHeight + rowsHeight + 12, 520)), .large])

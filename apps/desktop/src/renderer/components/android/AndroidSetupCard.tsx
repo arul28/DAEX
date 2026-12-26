@@ -27,11 +27,11 @@ import { BRAND } from "../../../shared/brand";
  */
 
 /** Below this, a new device (about 6–8 GB with its data) may not fit. */
-const AVD_HOME_LOW_BYTES = 10e9;
+export const AVD_HOME_LOW_BYTES = 10e9;
 
-const ACCEL_HELP_URL = "https://developer.android.com/studio/run/emulator-acceleration";
+export const ACCEL_HELP_URL = "https://developer.android.com/studio/run/emulator-acceleration";
 
-type ChecklistRow = {
+export type ChecklistRow = {
   id: string;
   label: string;
   /** Null when it cannot be checked yet: acceleration needs the emulator to check it. "working": the install is on it now. */
@@ -43,13 +43,13 @@ type ChecklistRow = {
 };
 
 /** `API 37 google_apis_playstore` → `API 37 · Google Play`. */
-function readableImageVersion(version: string): string {
+export function readableImageVersion(version: string): string {
   return version
     .replace(/\s+google_apis_playstore\b/u, " · Google Play")
     .replace(/\s+google_apis\b/u, " · Google APIs");
 }
 
-function partValue(part: AndroidSdkSetupPart): string {
+export function partValue(part: AndroidSdkSetupPart): string {
   if (!part.missing && part.installedVersion) {
     return part.id === "system-image" ? readableImageVersion(part.installedVersion) : part.installedVersion;
   }
@@ -58,12 +58,12 @@ function partValue(part: AndroidSdkSetupPart): string {
   return (part.detail && part.id === "system-image" ? part.detail : target) || "missing";
 }
 
-function partSize(part: AndroidSdkSetupPart): string | null {
+export function partSize(part: AndroidSdkSetupPart): string | null {
   return part.missing && part.downloadBytes > 0 ? formatAndroidBytes(part.downloadBytes) : null;
 }
 
 /** The rows before the plan arrives (or when Google's repository is unreachable): from the SDK status alone. */
-function statusRows(sdk: AndroidSdkStatus): ChecklistRow[] {
+export function statusRows(sdk: AndroidSdkStatus): ChecklistRow[] {
   const tool = (id: "platform-tools" | "emulator" | "cmdline-tools" | "system-image", label: string): ChecklistRow => {
     const entry = androidSdkTool(sdk, id);
     return {
@@ -82,7 +82,7 @@ function statusRows(sdk: AndroidSdkStatus): ChecklistRow[] {
   ];
 }
 
-function accelerationRow(sdk: AndroidSdkStatus, plan: AndroidSdkSetupPlan | null): ChecklistRow {
+export function accelerationRow(sdk: AndroidSdkStatus, plan: AndroidSdkSetupPlan | null): ChecklistRow {
   const accel = plan?.acceleration ?? sdk.acceleration;
   // `emulator -accel-check` answers this, so without the emulator it is unknown, not missing.
   const checkable = androidSdkTool(sdk, "emulator")?.available === true;
@@ -97,11 +97,33 @@ function accelerationRow(sdk: AndroidSdkStatus, plan: AndroidSdkSetupPlan | null
   };
 }
 
+/** Pick or prompt for an Android SDK folder (native picker on this machine, prompt on another). */
+export async function pickAndroidSdkFolder(options: {
+  purpose: "install" | "existing";
+  current: string;
+  remoteMachine: boolean;
+  machineName: string | null;
+}): Promise<string | null> {
+  const title = options.purpose === "install" ? "Install the Android SDK in" : "Use the Android SDK in";
+  if (!options.remoteMachine && window.ade?.project?.chooseDirectory) {
+    return window.ade.project.chooseDirectory({ title, defaultPath: options.current || undefined });
+  }
+  const typed = await promptDialog({
+    title: options.machineName ? `${title} on ${options.machineName}` : title,
+    message: options.purpose === "install"
+      ? `The full path of a folder on that machine. ${BRAND.NAME} makes it if it is missing.`
+      : "The full path of the SDK folder on that machine (it holds platform-tools or emulator).",
+    defaultValue: options.current,
+    confirmLabel: options.purpose === "install" ? "Use folder" : "Use this SDK",
+  });
+  return typed?.trim() ? typed.trim() : null;
+}
+
 function RowIcon({ ok }: { ok: ChecklistRow["ok"] }) {
-  if (ok === "working") return <span className="flex size-[13px] shrink-0 items-center justify-center text-accent" aria-label="Installing"><Spinner /></span>;
-  if (ok) return <Check size={13} weight="bold" aria-label="Found" className="shrink-0 text-success" />;
+  if (ok === "working") return <span className="flex size-[13px] shrink-0 items-center justify-center text-[var(--color-accent-text)]" aria-label="Installing"><Spinner /></span>;
+  if (ok) return <Check size={13} weight="bold" aria-label="Found" className="shrink-0 text-[var(--kit-ok)]" />;
   if (ok === null) return <Minus size={13} weight="bold" aria-label="Not checked yet" className="shrink-0 text-muted-fg" />;
-  return <X size={13} weight="bold" aria-label="Missing" className="shrink-0 text-[var(--color-error)]" />;
+  return <X size={13} weight="bold" aria-label="Missing" className="shrink-0 text-[var(--kit-crit)]" />;
 }
 
 function Row({ row, trailing }: { row: ChecklistRow; trailing?: React.ReactNode }) {
@@ -114,7 +136,7 @@ function Row({ row, trailing }: { row: ChecklistRow; trailing?: React.ReactNode 
       <span className="flex min-w-0 items-center gap-2 font-sans text-xs leading-5">
         <RowIcon ok={row.ok} />
         <span className="w-32 shrink-0 text-fg">{row.label}</span>
-        <span className={cn("kit-num min-w-0 flex-1 truncate", row.ok === false || row.ok === "working" ? "text-fg/80" : "text-muted-fg")} title={row.value}>
+        <span className={cn("kit-num min-w-0 flex-1 truncate", row.ok === false || row.ok === "working" ? "text-[var(--kit-text-2)]" : "text-muted-fg")} title={row.value}>
           {row.value}
         </span>
         {row.size ? <span className="kit-num shrink-0 text-right text-muted-fg">{row.size}</span> : null}
@@ -128,9 +150,8 @@ function Row({ row, trailing }: { row: ChecklistRow; trailing?: React.ReactNode 
 }
 
 /**
- * The card's buttons: the pane's `Button`, or the `.kit-btn` family on the
- * Settings page so the card sits in its card language (Settings › Apple
- * devices draws with the same kit).
+ * The card's buttons: the pane's `Button`, or the `.ade-modern-btn` family on
+ * Settings so the card sits in its unified Settings language.
  */
 function SetupButton({
   settings,
@@ -145,8 +166,18 @@ function SetupButton({
   onClick?: () => void;
 } & Record<`data-${string}`, string>) {
   if (!settings) return <Button variant={variant} size="sm" {...rest}>{children}</Button>;
-  const kind = variant === "primary" ? "kit-btn kit-btn-primary" : variant === "ghost" ? "kit-btn kit-btn-ghost" : "kit-btn";
-  return <button type="button" className={kind} data-size="sm" {...rest}>{children}</button>;
+  return (
+    <button
+      type="button"
+      className="ade-modern-btn"
+      data-size="sm"
+      data-tone={variant === "primary" ? "primary" : undefined}
+      data-variant={variant === "ghost" ? "ghost" : undefined}
+      {...rest}
+    >
+      {children}
+    </button>
+  );
 }
 
 export function AndroidSetupCard({
@@ -218,30 +249,23 @@ export function AndroidSetupCard({
       : statusRows(sdk)),
   ];
 
-  const pickFolder = async (purpose: "install" | "existing"): Promise<string | null> => {
-    const title = purpose === "install" ? "Install the Android SDK in" : "Use the Android SDK in";
-    const current = purpose === "install" ? plan?.sdkRoot ?? "" : sdk.root ?? "";
-    if (!remoteMachine && window.ade?.project?.chooseDirectory) {
-      return window.ade.project.chooseDirectory({ title, defaultPath: current || undefined });
-    }
-    const typed = await promptDialog({
-      title: machineName ? `${title} on ${machineName}` : title,
-      message: purpose === "install"
-        ? `The full path of a folder on that machine. ${BRAND.NAME} makes it if it is missing.`
-        : "The full path of the SDK folder on that machine (it holds platform-tools or emulator).",
-      defaultValue: current,
-      confirmLabel: purpose === "install" ? "Use folder" : "Use this SDK",
-    });
-    return typed?.trim() ? typed.trim() : null;
-  };
-
   const changeInstallFolder = async () => {
-    const folder = await pickFolder("install");
+    const folder = await pickAndroidSdkFolder({
+      purpose: "install",
+      current: plan?.sdkRoot ?? "",
+      remoteMachine,
+      machineName,
+    });
     if (folder) setup.setChosenRoot(folder);
   };
 
   const pickOwnSdk = async () => {
-    const folder = await pickFolder("existing");
+    const folder = await pickAndroidSdkFolder({
+      purpose: "existing",
+      current: sdk.root ?? "",
+      remoteMachine,
+      machineName,
+    });
     if (!folder) return;
     if (await setup.useExistingSdk(folder)) onRefresh();
   };
@@ -260,7 +284,7 @@ export function AndroidSetupCard({
       </div>
 
       {plan && !plan.hostSupported ? (
-        <p className="min-w-0 break-words font-sans text-xs leading-5 text-fg/85">{plan.unsupportedReason}</p>
+        <p className="min-w-0 break-words font-sans text-xs leading-5 text-[var(--kit-text-2)]">{plan.unsupportedReason}</p>
       ) : null}
 
       <ul className="flex min-w-0 flex-col gap-1.5" aria-label="What the emulator needs">
@@ -269,7 +293,7 @@ export function AndroidSetupCard({
             key={row.id}
             row={row}
             trailing={row.id === "acceleration" && row.ok === false ? (
-              <a href={ACCEL_HELP_URL} target="_blank" rel="noreferrer" className="shrink-0 font-sans text-[11px] text-accent hover:underline">
+              <a href={ACCEL_HELP_URL} target="_blank" rel="noreferrer" className="shrink-0 font-sans text-[11px] text-[var(--color-accent-text)] hover:underline">
                 How to fix
               </a>
             ) : null}
@@ -278,7 +302,7 @@ export function AndroidSetupCard({
         {cli ? (
           <li data-android-setup-row="android-cli" className="flex min-w-0 items-center gap-2 font-sans text-xs leading-5">
             {cli.installedVersion ? (
-              <Check size={13} weight="bold" aria-label="Found" className="shrink-0 text-success" />
+              <Check size={13} weight="bold" aria-label="Found" className="shrink-0 text-[var(--kit-ok)]" />
             ) : (
               <input
                 type="checkbox"
@@ -303,7 +327,7 @@ export function AndroidSetupCard({
       {plan && somethingMissing && plan.hostSupported ? (
         <div className="flex min-w-0 flex-col gap-1 font-sans text-[11px] leading-4 text-muted-fg">
           <span className="flex min-w-0 items-center gap-1.5">
-            <span className="shrink-0 text-fg/80">Installs to</span>
+            <span className="shrink-0 text-[var(--kit-text-2)]">Installs to</span>
             <span className="min-w-0 truncate font-mono" title={plan.sdkRoot}>{plan.sdkRoot}</span>
             <button
               type="button"
@@ -325,8 +349,8 @@ export function AndroidSetupCard({
             </span>
           )}
           {plan.avdHome ? (
-            <span className={cn("min-w-0 truncate", avdLow && "text-[var(--kit-warn)]")} title={plan.avdHome}>
-              Devices go to <span className="font-mono">{plan.avdHome}</span>
+            <span className={cn("min-w-0 break-words", avdLow && "text-[var(--kit-warn)]")} title={plan.avdHome}>
+              Devices go to <span className="break-all font-mono">{plan.avdHome}</span>
               {plan.avdHomeFreeBytes !== null ? <span className="kit-num"> · {formatAndroidBytes(plan.avdHomeFreeBytes)} free</span> : null}
               {avdLow ? " · each device needs about 8 GB" : ""}
             </span>
@@ -428,7 +452,7 @@ export function AndroidSetupCard({
                   <span style={{ width: `${Math.max(2, line.fraction * 100)}%` }} />
                 </div>
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="kit-num min-w-0 flex-1 truncate font-sans text-[11px] text-fg/85">{line.text}</span>
+                  <span className="kit-num min-w-0 flex-1 truncate font-sans text-[11px] text-[var(--kit-text-2)]">{line.text}</span>
                   <SetupButton settings={inSettings} variant="ghost" disabled={install.cancelling} onClick={setup.cancelInstall} data-android-setup-cancel="">
                     {install.cancelling ? "Stopping…" : "Cancel"}
                   </SetupButton>

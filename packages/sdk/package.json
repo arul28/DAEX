@@ -88,7 +88,7 @@
   },
   "scripts": {
     "build": "tsup",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "node ../../scripts/run-ts7-sized.mjs -p tsconfig.json --noEmit",
     "test": "vitest run",
     "test:live": "vitest run test/live.integration.test.ts",
     "prepack": "npm run build"
@@ -106,6 +106,7 @@
     "@types/node": "^20.11.30",
     "tsup": "^8.3.5",
     "typescript": "^5.7.3",
+    "typescript-native": "npm:typescript@7.1.2",
     "vitest": "^0.34.6"
   }
 }

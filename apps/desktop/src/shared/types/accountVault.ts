@@ -28,10 +28,19 @@ export type AccountVaultItem = {
   deleted?: boolean;
   /**
    * What a write passes as `expectedRevision` to replace this item only while
-   * it is still what the caller read. Opaque. Absent from an older brain.
+   * it is still what the caller read. Opaque, except for
+   * `isAccountVaultItemUploaded`. Absent from an older brain.
    */
   revision?: string;
 };
+
+/** The start of the revision of a write that this computer still has to upload. */
+export const ACCOUNT_VAULT_LOCAL_REVISION_PREFIX = "local:";
+
+/** False while the item is a write of this computer that the account does not have yet. True from an older brain, which does not say. */
+export function isAccountVaultItemUploaded(item: Pick<AccountVaultItem, "revision">): boolean {
+  return !item.revision?.startsWith(ACCOUNT_VAULT_LOCAL_REVISION_PREFIX);
+}
 
 /**
  * The revision of an item the vault does not have: a write that names it is

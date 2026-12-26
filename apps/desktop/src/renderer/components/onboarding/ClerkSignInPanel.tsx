@@ -74,9 +74,12 @@ function useCountdown(seconds: number, key: string | null): number {
 export function ClerkSignInPanel({
   setup,
   onUnavailable,
+  onAttempt,
 }: {
   setup: ClerkSignInSetup;
   onUnavailable: () => void;
+  /** The person started a sign-in here. */
+  onAttempt?: () => void;
 }) {
   const streamerMode = useStreamerMode();
   const flow = useClerkSignIn(setup);
@@ -102,6 +105,11 @@ export function ClerkSignInPanel({
   useEffect(() => {
     if (step.kind === "unavailable") onUnavailable();
   }, [onUnavailable, step.kind]);
+
+  const attempting = busy !== null || step.kind === "finishing";
+  useEffect(() => {
+    if (attempting) onAttempt?.();
+  }, [attempting, onAttempt]);
 
   useEffect(() => {
     if (codeKey) {

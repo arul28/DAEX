@@ -656,7 +656,9 @@ host was reached.
   inside a single project so steady-state `roster_delta` pushes suppress
   background preview/timestamp churn while still delivering turn-state and
   attention transitions for Activity and widgets; returning to the Hub clears
-  `focusProjectId` with `sinceSeq` to catch up in one delta. Fleet sockets
+  `focusProjectId` with `sinceSeq` to catch up in one delta. It is also left out
+  while the computer has another checkout of the open repository, whose rows the
+  Work and Lanes tabs list too. Fleet sockets
   declare `commandRoutingGroupsV1`, send `commandRoutingDigest`, pipeline
   `roster_subscribe`, and cap concurrent cellular dials (2 concurrent, across
   initial connects and retries) so foreground resume does not starve the focused
@@ -766,6 +768,35 @@ tabs or a tab gets new content.
   acted on. Activity, widgets and automatic failover keep the 20 s window (45 s on
   cellular/expensive links). DAEX Cloud rows always list and never wake. Older remote roster chats load on demand when
   searching or filtering instead of downloading all historical chats on open.
+- **Several checkouts on one machine.** A second clone of the open repository
+  is one Hub card with the first, so Work, Lanes, Files and PRs list it too:
+  `workRemoteMachineRepos` returns every checkout of each other machine, and
+  `focusedMachineOtherCheckouts()` the focused machine's (matched by account
+  copy or Git origin, never by folder name). Their lane ids carry the machine
+  (`fleet|<machineKey>|<laneId>`, the focused one's key too).
+  `remoteLaneRepo(laneId:)` finds the checkout that holds a lane, and every
+  command, file read and chat route uses that checkout's project id and root.
+  A lane id that two copies on one machine have (a folder copied with its
+  `.ade`), also when one has it archived (`workKnownLaneIds`), is refused,
+  unless the caller names the project or the id names it. A named copy is never
+  changed for another one. Chat ids repeat in such a folder too: a Lead's
+  delete takes only the threads of its own copy (`workLeadThreads`), and a chat
+  asked for in one copy is there or nowhere (`fleetChatLocation`). A lane or
+  file that a launch reopens under the focused computer's name keeps that id
+  until the computer says which copies it has (`ownLaneId`).
+  Lists that show both copies (Lanes, Files, the PR links and lane picker) add
+  the copy's project id to just those ids, after a U+0001 character:
+  `fleet|<machineKey>|<laneId>\u{1}<projectId>` (`SyncCopyLaneIds`, made once
+  for a list). A command goes to the copy its lane id names; when that copy is
+  gone it fails, and no other copy stands in. A lane's id gains or loses that
+  part when a second copy comes or goes, so a kept id (an open lane or file) is
+  matched by machine, plain lane id and copy, never by its text alone. A request
+  to open a lane that two copies have and that names neither opens no page. A
+  pin never names the copy, as Work's rows do not: it counts in both. Files and
+  the PR picker add the folder to a machine's second copy.
+  `remoteLaneRepo(machineKey:)`, the main copy, is only for new work. The
+  Machine filter shows a machine once. A CLI or shell row of the focused
+  machine's second checkout opens that project first.
 - **Safety.** Chat commands go to the chat's machine and fail while it is
   offline; they never queue or fall back to the focused machine. Profiles never
   merge across device identities. Bonjour matches a saved machine by device id
@@ -1033,15 +1064,17 @@ device. Sections receive plain snapshots from
 
 - **Grouping** (`WorkSessionGrouping.swift`): the list groups by Lane, Status
   or Time, with the Working/Snoozed/Settled shelves, quiet lanes, pinned lanes
-  and nested subagents the desktop sidebar has. By Lane, Workstream Groups sit
-  above the lane folders (`WorkStreamGroupBuckets.swift`): a group is a
-  chat-carried `work_group_json` record, so it spans lanes and machines with no
-  table to replicate. The group header carries the glyph and colour, the
-  attention/working roll-up while folded and the member count; its "…" menu
-  edits or dissolves it. Inside a group, a lane with several chats becomes a
-  recessed lane cluster with its own small heading, while a one-chat lane stays
-  a plain row with its lane chip. Snoozed and settled members fold into the
-  group's own Snoozed/Settled tails, which start closed
+  and nested subagents the desktop sidebar has. By Lane, Workstream Groups span
+  all four shelves (`WorkStreamGroupBuckets.swift`): active groups sit above the
+  lane folders, busy groups fold intact into the Working shelf when Focus
+  folding is on, and fully quiet groups move intact into the Snoozed or Settled
+  shelf (while mixed groups keep snoozed and settled members in their own closed
+  Snoozed/Settled tails). A group is a chat-carried `work_group_json` record, so
+  it spans lanes and machines with no table to replicate. The group header
+  carries the glyph and colour, the attention/working roll-up while folded and
+  the member count; its "…" menu edits or dissolves it. Inside a group, a lane
+  with several chats becomes a recessed lane cluster with its own small heading,
+  while a one-chat lane stays a plain row with its lane chip
   (`buildWorkStreamGroupItems` in `WorkStreamGroupUi.swift`, matching desktop's
   `renderWorkGroups`). A row's long-press menu assigns, creates or removes a
   group (`session.setWorkGroup`, `session.updateWorkGroup`,

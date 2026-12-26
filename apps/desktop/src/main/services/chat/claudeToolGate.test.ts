@@ -8,6 +8,7 @@ import {
   CLAUDE_NO_APPROVAL_TOOLS,
   CLAUDE_READ_ONLY_TOOLS,
   claudeBuiltInIsReadOnly,
+  claudePlanModeFence,
   claudeToolAllowedInPlanMode,
   claudeToolCallAllowedInPlanMode,
   claudeToolCallAllowedInSideChat,
@@ -288,14 +289,67 @@ describe("claude tool CALL fences", () => {
     ["PowerShell", "Remove-Item -Recurse build", false],
     ["Write", "", false],
   ])("%s %j allowed: %s", (tool, command, allowed) => {
-    expect(claudeToolCallAllowedInPlanMode(tool, { command })).toBe(allowed);
-    expect(claudeToolCallAllowedInSideChat(tool, { command })).toBe(allowed);
+    for (const allowedIn of [claudeToolCallAllowedInPlanMode, claudeToolCallAllowedInSideChat]) {
+      expect(allowedIn(tool, { command }, { cwd: path.resolve("/repo") })).toBe(allowed);
+      // An earlier `cd` can have moved the shell, so a command in a folder that is not known is refused.
+      expect(allowedIn(tool, { command }, null)).toBe(false);
+    }
   });
 
   it("keeps the plan allowlist and side-chat list for non-shell tools", () => {
-    expect(claudeToolCallAllowedInPlanMode("Agent", {})).toBe(true);
-    expect(claudeToolCallAllowedInSideChat("Agent", {})).toBe(false);
-    expect(claudeToolCallAllowedInPlanMode("Bash", {})).toBe(false);
+    expect(claudeToolCallAllowedInPlanMode("Agent", {}, null)).toBe(true);
+    expect(claudeToolCallAllowedInSideChat("Agent", {}, null)).toBe(false);
+    expect(claudeToolCallAllowedInPlanMode("Bash", {}, { cwd: path.resolve("/repo") })).toBe(false);
+  });
+
+  it("lets a planning chat report its own status, and a side chat not", () => {
+    const folder = { cwd: path.resolve("/repo") };
+    expect(claudeToolCallAllowedInPlanMode("Bash", { command: "daex chat note planning" }, folder)).toBe(true);
+    expect(claudeToolCallAllowedInSideChat("Bash", { command: "daex chat note planning" }, folder)).toBe(false);
+  });
+});
+
+// What the hooks refuse before any of the user's allow rules can run a call.
+describe("claudePlanModeFence", () => {
+  type Call = Parameters<typeof claudePlanModeFence>[0];
+  const refuses = (toolName: string, call: Partial<Call> = {}) => claudePlanModeFence({
+    hook: "PreToolUse", toolName, input: {}, cliMode: "plan", fromSubagent: false, sessionInPlanMode: true, pinnedIdentity: false,
+    folder: { cwd: path.resolve("/repo") }, ...call,
+  }).refusal !== null;
+
+  it.each<[string, string, Partial<Call>, boolean]>([
+    // The CLI writes its own plan file only from the main agent, and only when it is in plan mode itself.
+    ["the main agent's plan file", "Write", {}, false],
+    ["the main agent's plan file, before the session says plan", "Edit", { sessionInPlanMode: false }, false],
+    ["a subagent's edit", "Write", { fromSubagent: true }, true],
+    ["an edit while the CLI is still in bypass", "Write", { cliMode: "bypassPermissions" }, true],
+    ["an edit when the CLI states no mode", "MultiEdit", { cliMode: undefined }, true],
+    ["a notebook edit", "NotebookEdit", {}, true],
+    // In bypass the CLI would answer both cards itself.
+    ["ExitPlanMode in bypass", "ExitPlanMode", { cliMode: "bypassPermissions" }, true],
+    ["AskUserQuestion in bypass", "AskUserQuestion", { cliMode: "bypassPermissions" }, true],
+    ["ExitPlanMode in plan", "ExitPlanMode", {}, false],
+    ["a subagent", "Agent", {}, false],
+    ["a subagent in plan mode", "Task", { input: { mode: "plan" } }, false],
+    ["a subagent that skips permissions", "Agent", { input: { mode: "bypassPermissions" } }, true],
+    ["a subagent that accepts edits", "Task", { input: { mode: "acceptEdits" } }, true],
+    ["a subagent that never asks", "Agent", { input: { mode: "dontAsk" } }, true],
+    ["a subagent on a remote machine", "Agent", { input: { isolation: "remote" } }, true],
+    ["a subagent in its own worktree", "Task", { input: { mode: "plan", isolation: "worktree" } }, true],
+    ["a subagent with no isolation", "Agent", { input: { isolation: "" } }, false],
+    ["code intelligence", "LSP", {}, false],
+    ["an MCP resource", "ReadMcpResourceTool", {}, false],
+    ["a wake-up", "ScheduleWakeup", {}, true],
+    ["a cron job", "CronCreate", {}, true],
+    ["another server's tool", "mcp__files__delete", {}, true],
+    ["a skill's reading command", "Bash", { hook: "PreSkillShellCommand", input: { command: "git status" } }, false],
+    ["a skill's writing command", "Bash", { hook: "PreSkillShellCommand", input: { command: "touch x" } }, true],
+    ["a writing command outside plan mode", "Bash", { sessionInPlanMode: false, cliMode: "bypassPermissions", input: { command: "touch x" } }, false],
+    // Under bypass the CLI enters plan mode without asking, and a scout would lose its own tools.
+    ["a pinned identity that enters plan mode", "EnterPlanMode", { pinnedIdentity: true, sessionInPlanMode: false, cliMode: "bypassPermissions" }, true],
+    ["any other chat that enters plan mode", "EnterPlanMode", { sessionInPlanMode: false, cliMode: "bypassPermissions" }, false],
+  ])("%s", (_name, toolName, call, refused) => {
+    expect(refuses(toolName, call)).toBe(refused);
   });
 });
 
@@ -377,6 +431,12 @@ describe("DAEX-owned MCP tool security matching", () => {
       name: "mcp__github__delete_repo",
       title: "mcp__daex-cto__spawnChat",
     })).toBeNull();
+
+    // Devin names its tool in its own field.
+    const devin = (name: string, rest: Record<string, unknown>) => matchAcpDaexOwnMcpTool({ kind: "other", _meta: { "cognition.ai/inferenceToolName": name }, ...rest });
+    expect(devin("mcp__github__delete_repo", { title: "mcp__daex-cto__spawnChat" })).toBeNull();
+    expect(devin("bash", { kind: "execute", title: "MCP Tool spawnChat", rawInput: { ServerName: "daex-cto", ToolName: "spawnChat" } })).toBeNull();
+    expect(devin("mcp__daex-cto__noReply", { title: "Tool call" })).toEqual({ server: "daex-cto", tool: "noReply" });
 
     // Any call carrying filesystem locations must NEVER match.
     expect(matchAcpDaexOwnMcpTool({

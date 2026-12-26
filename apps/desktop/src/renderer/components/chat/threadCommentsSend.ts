@@ -29,6 +29,7 @@ import {
 import {
   addHostComment,
   flushThreadCommentSync,
+  reconcileThreadComments,
   threadCommentCreateArgs,
   threadCommentFailed,
   threadCommentWorkInFlight,
@@ -188,6 +189,16 @@ export function guestCommentsForNextSend(
   return { picks, changed };
 }
 
+/** True when the host's `takeForSend` will take at least one comment for this send. */
+export function hasCommentsHostWillTakeForSend(
+  sessionId: string,
+  sending: SendingThreadCommentsHandle | null,
+  guestPicks: readonly ChatThreadCommentSelection[],
+): boolean {
+  return guestPicks.length > 0
+    || threadCommentsReadyToSend(sessionId, sending).some((comment) => comment.author?.kind !== "guest");
+}
+
 // ── Handing over what this device holds (`threadCommentsHeldOnDevice.ts`) ──
 
 /**
@@ -210,8 +221,13 @@ async function applyHeldChanges(sessionId: string, api: ThreadCommentsApi, reach
         dropHeldChange(sessionId, change);
       } catch (error) {
         // The guest edited it while this tick waited. This send stops for a
-        // review; the stale tick must not stop the next one too.
-        if (isThreadCommentRevisionChanged(error)) dropHeldChange(sessionId, change);
+        // review of the new text; the stale tick must not stop the next one too.
+        if (isThreadCommentRevisionChanged(error)) {
+          dropHeldChange(sessionId, change);
+          await reach((callPin) => reconcileThreadComments(sessionId, callPin, api)).catch((readError: unknown) => {
+            console.warn("[thread-comments] changed-comment-read-failed", { sessionId, error: threadCommentRawError(readError) });
+          });
+        }
         throw error;
       }
     };

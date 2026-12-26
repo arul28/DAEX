@@ -33,6 +33,13 @@ export type CreateComputerExtras = {
   onMade?: (instance: CloudInstance) => D1PreparedStatement[];
   /** The disk this launch's repository's setup grew to before: a plain create starts there, inside its size's disk (`setupStartDiskGb`). */
   setupDiskGb?: number | null;
+  /**
+   * A server move onto a smaller disk than its source has: the new disk. Set
+   * only by the move job (`moves.ts`), which checked that the files fit and
+   * checks again before it copies. A move an app runs itself has no such
+   * check, so its body can't ask for one and its disk is the source's.
+   */
+  moveDiskGb?: number;
   /** Pricing v3: a person's first message for the new computer, its proof (`adProof.ts` `firstMessageRate`). */
   adProof?: FirstMessageProof;
   /**

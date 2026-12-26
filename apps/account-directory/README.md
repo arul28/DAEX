@@ -125,7 +125,14 @@ Remove also signs the computer out: the revocation is written with
 `reason = 'removed'` and `sign_out = 1`, the relay purge goes with
 `?signOut=1`, any forget marker is deleted, and the grants the server keeps
 for that key (`machine_grants`, `src/machineGrants.ts`) are handed to Clerk's
-revoke endpoint, with failures retried by the minute cron. The answer adds
+revoke endpoint, with failures retried by the minute cron. Clerk's 404 there
+ends the grant only when Clerk also has the OAuth app and its client id is the
+one the grant was made with (the token is what's gone, logged as
+`directory.grant_already_gone`). A grant from an earlier app than
+`CLERK_OAUTH_CLIENT_ID` is an ordinary failure: it may still be live there. With
+the Clerk key or the app unset, or the app unknown or neither of those two, the
+grant is kept and tried every 2 hours without running out of tries, and Sentry
+hears `directory.grant_revoke_misconfigured` at most once a day. The answer adds
 `grantsRevoked` and `grantsUnknown`. A live DAEX Cloud computer answers `409
 cloud_computer`.
 
@@ -606,7 +613,9 @@ wake-up, an automation's cron) can't fire there.
 
 **Timed wakes** (`src/cloudWake.ts`, `cloud_wakes`). Before its ADE lets it
 sleep, the computer sends its next time, and the minute cron wakes it two
-minutes early (a DAEX Cloud Mac four minutes early, for its boot).
+minutes early (a DAEX Cloud Mac four minutes early, for its boot). On the
+Free plan the wake is not use: the idle cleanup keeps its clock from before it
+(`src/cloud/timerIdle.ts`, `cloud_timer_idle`).
 
 - `PUT /cloud/wake` `{instanceId, url, at}` (account bearer) records the
   computer's one row. A Linux computer's `url` must be its own
@@ -742,8 +751,13 @@ account bearer. The plan rules, hours, disk and cleanups are in
 - A create ignores the client's template and uses the channel's image in
   `cloud_settings` (an exact `ade@N`). Sizes are those in
   `src/cloud/plans.ts` (`askedSize`; a `legacy` one is refused, except for a lane kept without the computer that had it); disk is 4 GB on create (or the repository's
-  remembered setup disk), and grows to the size's `diskMaxGb`: there is no
-  account-wide disk and no extra disk (Pricing v2). Each plan allows a
+  remembered setup disk), and grows to the size's `diskMaxGb`; no extra disk
+  is sold (Pricing v2). A Free account's computers hold 60 GB together, asleep
+  or not (`FREE_PLAN_DISK_GB`): a create, a copy or a grow past it is 403
+  `disk_limit` with the reason `plan_disk`, checked in the same write that takes
+  the disk. What the account has already stays, and a move goes (it replaces its
+  computer's disk). Paid and gifted plans, `past_due` included, have no such
+  limit. Each plan allows a
   number of computers (`computerLimit`: Free 2, Plus 3, Pro 10, Max 20);
   asleep ones count. `reserveComputer` counts them in its one conditional
   insert (pending reservations until they time out; a move's pair once), so
@@ -753,6 +767,14 @@ account bearer. The plan rules, hours, disk and cleanups are in
   can't leave the account over, and an account over its plan gets
   `over_plan_limits` for a move as for a create. About 25 may be awake at once
   (`AWAKE_COMPUTER_CAP`).
+- A resize, a disk grow or an update, the computer's own too, answers 409
+  `computer_busy` while its computer moves (either end) or is part of a server job
+  (`computerJobBusy`); a move doesn't start on such a computer, nor beside an
+  update, a resize or a delete (`moveCollision`). A person's delete of a
+  computer in a server's move or copy, and its sleep or stop in a move, answer
+  the same 409 (`serverJobHolds`). What fits a move to a
+  smaller disk, how its copy is checked and who pays meanwhile:
+  [the feature doc](../../docs/features/ade-cloud/README.md), "Size change".
 - An outside agent (ADE MCP: lane metadata `ade_made_by_agent: "mcp"`, a
   launch's `madeBy.agent: "mcp"`, or `origin: "mcp"` on a copy, move, start or
   sent message) on the free plan (`past_due` included) is refused with 403
@@ -806,6 +828,32 @@ a send, the line (`cloud.email_refused`, `lane_share.email_refused`,
 (`resendError`, `resendMessage`, `readResendRefusal`), with every address in the
 message replaced by `<address>`; the Sentry warnings carry them as extra data.
 
+**The day's emails** (`src/cloud/resendBudget.ts`). Resend's free plan sends 100
+emails a UTC day for everything together, then refuses until midnight UTC. Every
+email goes through `postToResend` (`src/cloud/email.ts`), which keeps the day's
+count in `cloud_settings` (`resend_day`): Resend's own (`x-resend-daily-quota`,
+free plan only), so emails sent elsewhere count too, or one more when an answer
+has none. The welcome email and the lifecycle campaigns can wait, so they stop
+until the next UTC day once the count reaches the switch `resend_daily_soft_cap`
+(start: 50; `off` lifts it), or once Resend says the daily or monthly quota is
+used up. The wait spends no try (`welcome_email.waiting`,
+`lifecycle_email.waiting`, warn, with the reason); a row still ends as stale two
+days past due, and a campaign with a time window can miss it. The owner's
+campaign send answers 503 `emails_paused`, or stops on the way with `paused`: the
+same page is the next one, and a list's accounts it didn't reach are
+`retry_later`. Every other email (new device, credits, billing,
+deletion warnings, invites, owner alerts) is always tried. A used-up quota is one
+Sentry warning a UTC day, `cloud.email_quota_spent`, in place of each sender's
+own. An email Resend takes later the same day ends that wait (its new day can
+start a moment after DAEX's). A paid plan's answers have no daily count: the
+first one clears the row, so the cap holds nothing there.
+
+A credits warning (80%, 95%, out) that failed is due again, at most 4 more tries
+an hour for one account (`cloud.hours_warning_not_sent`). Its `warned_*_at` stays
+set, negated, so credits that come back still restart the idle clock, and every
+try has that time in its idempotency key: one warning is one email. The owner's ten-minute
+alert is tried at the next check (`cloud.owner_alert_not_sent`).
+
 **The day-2 getting-started email** (`src/welcomeEmail.ts`, migration
 `0053_welcome_emails.sql`). Clerk's `user.created` webhook writes one
 `welcome_emails` row per new account (none for an internal one), due a day
@@ -816,7 +864,7 @@ Small computers, or the desktop app), `first_chat` (steps 1 and 2
 shown done) when it has either. A row ends once, as `sent`,
 `failed`, or `skipped_*`. A Clerk or Resend answer a later try can change
 (Clerk unreachable or not 404; Resend 401, 403, 429 or 5xx) frees the claim
-for the next run, up to three tries; another Resend 4xx fails at once, and
+for the next run, up to three tries (a used-up quota spends none, see above); another Resend 4xx fails at once, and
 Resend's 409 (the same idempotency key after a lost answer) counts as sent.
 Each retry and each `failed` is a Sentry warning (`welcome_email.retrying`,
 `welcome_email.failed`: the closed code as a tag, Resend's refusal as extra
@@ -1062,7 +1110,9 @@ least 30 days old, one free plan per GitHub account).
   `rate_limited`.
 - **The owner's cap counts free use only.** `owner_cost_limit_usd` is compared
   with this month's free-rules cost (`free_cost_mtd_micros`; each stretch
-  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`). A
+  stamps `cloud_computer_days.free_cost_micros` and `cloud_disk_days.free`,
+  and what DAEX's own model key spent counts unless the account is on paid
+  rules now). A
   disk-day is free only if the account was on free rules at every write that
   day. At the cap, free accounts get no new computer, copy or disk grow (503,
   no reason given); paid accounts are never refused. The backfill `update`s at
@@ -1073,7 +1123,9 @@ least 30 days old, one free plan per GitHub account).
   public price only when Agent 37 gives no amount; NoMac and Revyl phones carry
   the cost the provider reports per phone; Revyl's other charges (app builds,
   mostly) are read per workspace each day from its partner usage into
-  `cloud_revyl_days` (`recordRevylDayCosts`). All of it counts toward the cap
+  `cloud_revyl_days` (`recordRevylDayCosts`); DAEX Free Models on DAEX's own
+  key cost what OpenRouter reported per call (`cloud_free_model_spend`). All
+  of it counts toward the cap
   and the daily report. The report also has an all-costs line: Cloudflare's
   newest invoice (secret `CLOUDFLARE_BILLING_TOKEN`, a read-only token with
   billing read) and the owner's fixed monthly costs, a JSON object of dollars by
@@ -1085,8 +1137,11 @@ least 30 days old, one free plan per GitHub account).
   send gives the key back). Each names the account, plan, ages, GitHub login,
   reason, counts and the `curl` that blocks it. The alerts:
   - a sign-up burst from one hashed IP (`SIGNUP_BURST_PER_IP_HOUR`, on each
-    Clerk `user.created`)
+    Clerk `user.created`; an account DAEX's one-step GitHub sign-in made is
+    counted when its browser takes the sign-in, since Clerk saw only this
+    Worker's address)
   - free use at 50%, 80% and 100% of the cap (once each a month per cap value)
+  - DAEX's own model key past its daily warning, and at its hard daily cap
   - a card used again for a free unlock
   - a blocked GitHub account or card on a new account
 - **Logging.** `reportCloudAbuse` (`store.ts`) logs, sends a Sentry error each
@@ -1101,7 +1156,8 @@ least 30 days old, one free plan per GitHub account).
   conditional claim before the send).
 - **The daily run** writes `cloud_account_days` (cost and income per
   account, the cost split into `compute_cost_micros` (a Mac's minutes too),
-  `disk_cost_micros`, `snapshot_cost_micros` and `phone_micros`, and how many
+  `disk_cost_micros`, `snapshot_cost_micros`, `phone_micros` and
+  `model_cost_micros` (DAEX Free Models on DAEX's own key), and how many
   standard and full computers it had), raises alarms (a paid account that costs more than it pays, a
   free one past $3 a month, a day at twice the week's mean), and emails the
   owner the daily report, with the same split on each total and alarm. The day
@@ -1167,7 +1223,7 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 
 | Route | What it holds | Caps |
 | --- | --- | --- |
-| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
+| `GET/PUT/DELETE /cloud/chats[/:m/:c]` (`chats.ts`) | Saved chats, one R2 object per part. Parts append by sequence and every upload can be replayed: the same part answers 200, the newest part may be resent with more text, anything else is `409 sequence_conflict` and the computer starts that chat over. Each part carries the chat's row; its `settings` (model, preset, thinking level, Fast, access modes; `cloudChatRowSettingsOf` keeps only known fields) are sealed in the summary and come back on the row, so a client shows them while the computer rests. So is the chat's Workstream Group (below). | 8 MiB a part; 2 GiB an account (`cloud.chat_account_full`) |
 | `POST /cloud/chats/:m/:c/move` (`chats.ts`) | From the new computer after a continue: the D1 row takes the new machine key and keeps its R2 key, so old parts stay readable. It records `forked_from_*`, deletes the old capsule, and moves the queued messages. A GET of the old key finds the moved row; a PUT to it answers 409. The same move again answers `moved: false`. | |
 | `POST /cloud/chats/:m/settle` (`chats.ts`) | Settles or unsettles saved chats with `{ chatIds, settled }` (at most 200 ids) without dialing or waking a computer. Sets `settled_at` on the rows under `:m` only, so a chat a move re-keyed to another computer is never changed through its old address, and answers the ids it changed so a client files only what the server took. | |
 | `GET/PUT/DELETE /cloud/sessions[/:m/:s]` (`sessionCopies.ts`) | CLI and shell copies, one sealed object each. A shell keeps its last 5,000 lines. | 2 MiB a copy; 512 MiB an account; 50 copies a computer |
@@ -1176,6 +1232,21 @@ under the prefixes `chats/`, `sessions/`, `capsules/` and `backups/`.
 | `PUT /cloud/capsules/:m/:c/parts/:n`, `POST .../commit`, `GET` (`forkCapsules.ts`) | A provider's native history for a continue on a new computer. Part 1 starts a new upload; parts come in order (409 `capsule_out_of_order`). The commit checks each part and deletes the old parts. | 6 MiB a part; 20 MiB a capsule; 1 GiB an account |
 | `/cloud/backups[/:m/:lane[/...]]` (`laneBackups.ts`) | One lane backup per lane and machine key: the lane's work that is not on GitHub (a sealed git bundle and a sealed patch). An upload goes to its own prefix (`backups/<user>/<m>/<lane>/<upload>/`) and replaces the row only at its commit, so the old backup stays whole until then. Every delete changes the row first and records the objects to delete in the same write (`storageSweeps.ts`): a row never names objects that are gone, and the minute tick deletes what a failed call left. Only a computer whose machine key is `:m` writes. A browser (`Origin`) gets the list, the manifest and the patch, never the bundle, and writes nothing. `POST /cloud/backups/report` records the computer's state after each save. | 6 MiB a part; 50 MiB a lane (bundle and patch); 1 GiB an account (413 `backup_too_large`, `backup_account_full`, with the sentence) |
 | `GET /cloud/projects/overview?origin=` (`projectOverview.ts`) | One project's view: computers, lanes without a computer, the first 50 chats, 100 sessions and the Git summaries. Each lane has its pull requests (`lanes[].prs`, at most 10; the Git summaries here leave them out) from three sources: its Git summary, its Upstream task (also a pull request from a fork, which comes first so a full saved list never drops it, and a merge while the computer sleeps), and the number in the account lane index when the summary has no `prs`. One fixed set of indexed reads, no provider call. | |
+
+**Workstream Group** (`workGroup` on saved chats and on CLI and shell copies;
+`cloudWorkGroupOf`). The id, name, icon and color are sealed in the summary,
+never plain in D1 or in a log. A row says one of three things: a group, `null`
+(in no group), or nothing (no key: saved by an older computer). A save that says
+nothing, or holds a malformed group, keeps the group the copy has. A client
+changes it at rest with `POST /cloud/chats/:m/edits` (`{ workGroup }`, `null` to
+take it out; malformed is a 400). A group edit waits in `title_sealed` as a
+sealed `{ title?, workGroup? }`; a title alone stays a plain sealed string, which
+older server versions read. A computer that does groups answers
+`/edits/applied` with `workGroup: true`. Without it, the rest of the edit ends
+and the group waits until that computer updates, or until the session is used
+there again: a save that says nothing of a group, with a `lastActivityAt` later
+than the edit, ends the waiting group (`cloud.session_group_outlived`), and the
+copy says nothing of one either, as its computer.
 
 Deleting a computer keeps its copies. Deleting a chat removes its parts,
 messages and capsule. Deleting a lane removes its sessions, capsules, Git
@@ -1350,9 +1421,21 @@ OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 setting may go: unset or `off` is a hard off, then `on`, then `only`, which
 sends every call it serves there first). Its spend is bounded by each
 account's bar, kept in `cloud_free_model_spend` with running calls held in
-`cloud_free_model_holds`; nothing bounds every account together. Past
-`free_models_fallback_daily_usd` (default $20) in a UTC day the owner gets one
-email. It is not part of the month's cost estimate; the daily report has its own line.
+`cloud_free_model_holds`, and for every account together by the instant
+`free_models_fallback_hard_daily_usd` setting (default $40 a UTC day, one
+owner email when it stops a call; until its real cost is in, a call counts at
+what no bill for it can pass: `estimateMicros` in `freeModelsFallback.ts`). Past `free_models_fallback_daily_usd`
+(default $20) the owner gets one email and nothing stops. It is part of the
+month's cost estimate, and the daily report has its own line. An account with
+neither GitHub nor a card may use $0.50 a day of it (a call goes only when a
+usual answer still fits, so one very long answer can end past it), and ten ad
+requests in a row with no ad to show, a long turn's timed ones too, pause these
+calls for the account until one comes (migration `0156`). Before a rollback to a Worker from before 0156, set
+`free_models_fallback` to `off`, and check that Terra and Sol answer nobody:
+that Worker has no cap for every account together. Its minute cron also settles
+a stopped answer whose cost it can't read at a guess, which gives that call's
+room in the cap away. So once the new one is back, turn the setting on again
+only after the next midnight UTC, when a new day's cap starts.
 
 ## The account lane index
 
@@ -1574,9 +1657,8 @@ account texts one scout over Photon's shared iMessage lines. How it works:
 - Off until the var `SCOUT_TEXTS` is set (`all`, or user ids with commas).
   `SCOUT_TEXTS_SEATS` caps the people (25).
 - `SCOUT_CALL_CARDS` = `on` puts the scout's call address and a “Call in DAEX”
-  link on the contact card it texts. Leave it off until the iPhone app that
-  opens call links is out: an older app lands on a broken link. A card already
-  saved on a phone never changes.
+  link on the contact card it texts. An iPhone app from before voice calls
+  can't open that link. A card already saved on a phone never changes.
 - Secrets: `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET` (the
   destination's `whsec_…`, shown once when it is made). Also needs the
   `WEBHOOK_RELAY` binding and `CLOUD_CHAT_MASTER_KEY`.
@@ -1820,14 +1902,26 @@ the account (`accountErasure.ts`: lane shares, the getting-started email,
 projects, the GitHub App grant, then `cloud/accountDeletion.ts`, which ends
 with the push relay's purge). The machine list and the computers' logs go too
 (`forgetDeletedAccountComputers`). Some rows stay under the one-way hash
-`deleted:<sha256>`: the anti-abuse claims, blocks, referrals and paid promo
-codes (with the hashes of the computers the account was seen on), and the
-computers' usage and cost rows for the cost report. The `cloud_accounts` row
-stays under the account ID, marked deleted, so the minute cron deletes a
-computer whose create was still running.
+`deleted:<sha256>`: the anti-abuse claims, blocks (with their email and
+network hashes), abuse events, owner alerts, referrals, survey rewards and
+paid promo codes (with the hashes of the computers the account was seen on),
+and the computers', iPhones' and DAEX Free Models' usage and cost rows for the
+cost report. Its network rows (`cloud_free_ip_accounts`,
+`cloud_unverified_ip_accounts`) and its sign-up address (`cloud_signup_ips`)
+stay under that hash too, but only for the rest of their seven days
+(`pruneUnverifiedSpend`, hourly), so deleting an account doesn't empty its
+network's counts. How much of each charge the spending backstop has counted
+(`cloud_unverified_meters`) stays there for up to three days, so a late bill
+adds only the rest to the hourly total, which names nobody. An account with a
+plan, a gift or GitHub is not on that count, and its deletion adds nothing to
+it (`deletionMeterStatements`). The `cloud_accounts` row stays under the
+account ID, marked deleted, so the minute cron deletes a computer whose create
+was still running.
 
 Tokens are checked offline, so a computer still signed in can write again
-until its token expires (about an hour for a device sign-in). The webhook
+until its token expires (about an hour for a device sign-in). Until then the
+account is refused a new computer, launch, iPhone or card page (404
+`not_found`), and its model calls keep the limits it had. The webhook
 records the account in `account_erasures` first, and the minute cron runs the
 whole deletion again at 15 min, 75 min, 3 h and 24 h; the row goes after the
 last run. While the row is there, a machine register call for the account
@@ -1835,7 +1929,9 @@ answers `403 machine_revoked`, re-pair included: the deletion also deleted the
 account's revocations, and the brain stops its heartbeat on that code. The webhook relay reads that list (`GET
 /cloud/internal/deleted-accounts`, secret `CLOUD_EVENT_WAKE_SECRET`) on each
 cron run after the deletion and after each repeat, and purges its own rows
-for each account. The privacy
+for each account. Nothing cleans up after the last repeat, so a Clerk
+`user.created` or `user.updated` about a day old or older writes only once Clerk
+confirms the account (`signupAnalytics.ts` `accountIsGone`). The privacy
 policy's Retention section lists what stays; change it with this code.
 
 ## Sentry

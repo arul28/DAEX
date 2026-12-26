@@ -145,6 +145,8 @@ export type DevicesSubcommand = {
   why: string | null;
   /** `--change` on `ask`: the saved pick can't do it. */
   change: boolean;
+  /** `--recommend`'s place for `ask`, or null: the one the card highlights. */
+  recommend: string | null;
   /** Every other flag, as typed. */
   otherFlags: string[];
 };
@@ -161,6 +163,7 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
   let os: string | null = null;
   let size: string | null = null;
   let why: string | null = null;
+  let recommend: string | null = null;
   let change = false;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
@@ -171,6 +174,11 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
       index += 1;
     } else if (token.startsWith("--why=")) {
       why = token.slice("--why=".length);
+    } else if (token === "--recommend") {
+      recommend = args[index + 1] ?? "";
+      index += 1;
+    } else if (token.startsWith("--recommend=")) {
+      recommend = token.slice("--recommend=".length);
     } else if (token === "--kind") {
       kind = args[index + 1] ?? "";
       index += 1;
@@ -203,9 +211,9 @@ export function devicesSubcommand(args: readonly string[]): DevicesSubcommand {
     }
   }
   const first = words[0]?.toLowerCase() ?? null;
-  if (first === null) return { sub: "list", first, rest: [], kind, os, size, why, change, otherFlags };
+  if (first === null) return { sub: "list", first, rest: [], kind, os, size, why, change, recommend, otherFlags };
   const sub = Object.hasOwn(DEVICES_SUBCOMMANDS, first) ? DEVICES_SUBCOMMANDS[first]! : null;
-  return { sub, first, rest: words.slice(1), kind, os, size, why, change, otherFlags };
+  return { sub, first, rest: words.slice(1), kind, os, size, why, change, recommend, otherFlags };
 }
 
 export type CloudDeviceRunnerOs = "linux" | "mac";

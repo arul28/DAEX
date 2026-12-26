@@ -50,6 +50,55 @@ struct WorkChatCrossProjectContext: Hashable {
   var machineKey: String? = nil
 }
 
+extension WorkChatCrossProjectContext {
+  /// A chat of another checkout, by where it lives.
+  init(remote: SyncRemoteMachineChat) {
+    self.init(
+      projectId: remote.projectId,
+      projectRootPath: remote.rootPath.isEmpty ? nil : remote.rootPath,
+      displayName: "",
+      machineKey: remote.machineKey
+    )
+  }
+}
+
+extension SyncService {
+  /// The checkout a Work row or a link with a namespaced lane id opens its chat
+  /// through: another machine's, or another folder's on the focused one. Nil
+  /// for a chat of the open project. The rosters answer for a chat the Work
+  /// list does not hold (an archived one, or one of another project).
+  func otherCheckoutChatContext(sessionId: String, laneId: String?) -> WorkChatCrossProjectContext? {
+    guard let lane = laneId.flatMap(workParseRemoteLaneId) else { return nil }
+    // A lane id that names its copy opens the chat there: another copy can have
+    // a chat with the same id, and a route to it may still be open.
+    if let remote = remoteMachineChat(sessionId: sessionId),
+       lane.checkoutProjectId == nil || (remote.machineKey == lane.machineKey && remote.projectId == lane.checkoutProjectId) {
+      return WorkChatCrossProjectContext(remote: remote)
+    }
+    if let projectId = lane.checkoutProjectId,
+       let checkout = checkoutsOfActiveProject(on: lane.machineKey).first(where: { $0.projectId == projectId }) {
+      return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
+        machineKey: checkout.machineKey,
+        projectId: checkout.projectId,
+        rootPath: checkout.rootPath ?? ""
+      ))
+    }
+    guard let location = fleetChatLocation(
+            sessionId: sessionId,
+            preferredMachineKey: lane.machineKey,
+            preferredProjectId: lane.checkoutProjectId
+          ),
+          location.machineKey != focusedMachineKey
+            || !isActiveProject(id: location.projectId, rootPath: location.rootPath)
+    else { return nil }
+    return WorkChatCrossProjectContext(remote: SyncRemoteMachineChat(
+      machineKey: location.machineKey,
+      projectId: location.projectId,
+      rootPath: location.rootPath ?? ""
+    ))
+  }
+}
+
 /// How the hub decided to open a chat: still switching/hydrating its project,
 /// activated and ready to open, or failed with a Retry affordance.
 private enum HubChatOpenMode: Equatable {

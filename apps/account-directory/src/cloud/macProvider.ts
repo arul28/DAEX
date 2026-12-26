@@ -380,7 +380,9 @@ export function macObservedStatements(env: CloudEnv, row: ComputerRow, session: 
   }
   // A session NoMac ended itself is billed to its own end, not to when DAEX heard of it (a late webhook or tick).
   const endedAt = ended && session ? isoMs(session.shutdown_at) : null;
-  const at = endedAt != null ? Math.max(Math.min(endedAt, now), row.awake_since ?? endedAt) : now;
+  // Never before its stretch began, nor after now: in a free window (`free_wake_started_at`) the meter waits at the
+  // window's end, a year ahead for a Mac that owes its delete.
+  const at = endedAt != null ? Math.min(now, Math.max(endedAt, row.free_wake_started_at ?? row.awake_since ?? 0)) : now;
   statements.push(...statusChangeStatements(env, row, macStatusOf(state), at, reason));
   row.mac_state = state;
   if (ended) row.mac_session_id = null;
@@ -772,7 +774,7 @@ const MAC_SESSION_READ_CLIENT_MS = 1_500;
 const MAC_CLIENT_READ_HOLD_MS = 10_000;
 
 export async function bootMac(env: CloudEnv, row: ComputerRow, sessionId: string, now: number, waitSeconds = 50): Promise<"booted" | "taken" | "failed"> {
-  const claimed = await env.DB.prepare("update cloud_computers set mac_booted_session = ?, mac_boot_job_id = ? where instance_id = ? and mac_session_id = ? and coalesce(mac_booted_session, '') <> ?")
+  const claimed = await env.DB.prepare("update cloud_computers set mac_booted_session = ?, mac_boot_job_id = ? where instance_id = ? and mac_session_id = ? and coalesce(mac_booted_session, '') <> ? and mac_delete_after_save_at is null")
     .bind(sessionId, `${MAC_BOOT_PENDING}${now}`, row.instance_id, sessionId, sessionId).run();
   if ((claimed.meta?.changes ?? 0) !== 1) return "taken";
   await followAccountTrack(env, row, now);
@@ -1117,7 +1119,8 @@ export async function runMacTick(env: CloudEnv, now: number): Promise<void> {
             ...statusChangeStatements(env, row, "stopped", now, "mac_queue_expired"),
           ]);
         } else if (retries++ < MAC_RETRY_PER_TICK) {
-          await startMac(env, row, now, row.instance_id, { retry: true });
+          // Observed, not asked: a person's own start already counted as use, and a timer's never does (`timerIdle.ts`).
+          await startMac(env, row, now, row.instance_id, { retry: true, reason: "start_watch_retry" });
         }
         return;
       }

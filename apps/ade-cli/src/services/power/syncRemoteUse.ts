@@ -11,6 +11,8 @@ import type { CloudKeepAwake, cloudRemoteUseKind, isStillWatchingCall } from "./
  * terminal is in the activity report; a live screen a person drives and a file
  * they save are told to the server here, because nothing else reports them:
  * unreported, a wait that ends could delete the computer with the saved file.
+ * All other use is told too, but never ends that wait (`signInUse: false`): the
+ * idle cleanup on Free counts a person's use only (`cloudComputerRest.ts`).
  * Only a paired person's client reaches this channel, never an agent, the
  * setup or DAEX itself.
  */
@@ -29,6 +31,7 @@ export function createSyncRemoteUse(deps: {
       if (use === "terminal_input") {
         noteInteraction();
         void keepAwake?.noteUse(use);
+        void rest?.noteRemoteWork({ signInUse: false });
         return;
       }
       const dot = use.action.indexOf(".");
@@ -38,7 +41,7 @@ export function createSyncRemoteUse(deps: {
       if (kind === "work") {
         noteInteraction();
         void keepAwake?.noteUse(use.action);
-        if (rules.isStillWatchingCall(domain, action)) void rest?.noteRemoteWork();
+        void rest?.noteRemoteWork({ signInUse: rules.isStillWatchingCall(domain, action) });
       } else if (kind === "typing") {
         noteInteraction();
         keepAwake?.noteTyping();

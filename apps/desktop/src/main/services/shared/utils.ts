@@ -939,27 +939,6 @@ export function secureWriteAtomicWithinRoot(root: string, candidate: string, tex
   }
 }
 
-export function secureCopyFileIntoRoot(root: string, candidate: string, sourcePath: string): string {
-  const initialTarget = prepareMutationTargetWithinRoot(root, candidate);
-  const tmpPath = path.join(
-    initialTarget.parentPath,
-    `.${path.basename(initialTarget.targetPath) || "tmp"}.${randomUUID()}.tmp`,
-  );
-  nonAsarFs.copyFileSync(sourcePath, tmpPath);
-  try {
-    const { targetPath } = prepareMutationTargetWithinRoot(root, candidate);
-    nonAsarFs.renameSync(tmpPath, targetPath);
-    return targetPath;
-  } catch (error) {
-    try {
-      nonAsarFs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup errors
-    }
-    throw error;
-  }
-}
-
 /**
  * Copy a file or folder into `root`, off the event loop.
  *
@@ -1246,38 +1225,6 @@ export function normalizeSet(values: string[] | undefined): Set<string> {
 
 export function quoteIfNeeded(value: string): string {
   return /\s/.test(value) ? JSON.stringify(value) : value;
-}
-
-// ── Template rendering helpers ──────────────────────────────────────
-
-/** Walk a dotted path like "a.b.c" into a nested object. */
-export function getPathValue(source: Record<string, unknown>, dottedPath: string): unknown {
-  const segments = dottedPath
-    .split(".")
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
-  if (segments.length === 0) return null;
-  let cursor: unknown = source;
-  for (const segment of segments) {
-    if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)) return null;
-    cursor = (cursor as Record<string, unknown>)[segment];
-  }
-  return cursor;
-}
-
-/** Render {{ path }} placeholders against a values object. */
-export function renderTemplateString(template: string, values: Record<string, unknown>): string {
-  return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_match, rawPath) => {
-    const value = getPathValue(values, String(rawPath));
-    if (value == null) return "";
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-      return String(value);
-    }
-    if (Array.isArray(value)) {
-      return value.map((entry) => String(entry)).join(", ");
-    }
-    return JSON.stringify(value);
-  });
 }
 
 // ── Text clipping helpers ──────────────────────────────────────────

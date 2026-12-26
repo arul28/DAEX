@@ -41,6 +41,7 @@ import { DAEX_CLOUD_WHERE_KEY } from "../../../shared/whereScope";
 import { isAdeCloudComputer } from "../adeCloud/cloudComputerRules";
 import { cardTimeoutMs, joinInFlight, type CardRequestChatInput } from "../chat/chatCardRequest";
 import type { ProjectSettingReach } from "../config/projectConfigAccountLayer";
+import { isRecord } from "../../../shared/guards";
 
 /**
  * Reads and changes the settings in `shared/settingValues.ts`, for
@@ -166,10 +167,6 @@ function need<T>(service: T | null, what: string): T {
 
 function settingLink(entry: SettingValueSpec): string {
   return `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.entryId}`;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 function readPath(source: unknown, path: readonly string[]): Value {

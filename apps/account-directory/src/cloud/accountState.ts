@@ -15,6 +15,7 @@ import { RECENT_USE_DAYS, recentUsedMilli } from "./diskUsage";
 import { freePlanOf } from "./freePlan";
 import { freePlanGithubOf } from "./freePlanGithub";
 import { idleCleanupEntries, withEventWakes } from "./idleCleanup";
+import { withTimerIdle } from "./timerIdle";
 import { planCleanupState } from "./planCleanup";
 import { cloudCatalog, cloudMacOffer, isMeteredStatus, nextPlanOffer } from "./plans";
 import { macIdleStopMinutes, macReaches } from "./macSwitch";
@@ -148,11 +149,16 @@ export async function buildAccountState(
   // The same total the wake rule and the limits use: a move's source stays out while the move runs.
   const diskUsed = countedDiskGb(computers);
   const offers = cloudOffers(env);
-  // The idle cleanup's warnings, and computers it kept because their work couldn't be saved.
-  await withEventWakes(env, computers.filter((computer) => computer.idle_warned_at != null || computer.idle_held_at != null), now).catch((error: unknown) => {
-    reportCloudFailure("cloud.idle_cleanup_event_wakes_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
-  });
-  const due = idleCleanupEntries(account, computers, live, now);
+  // The idle cleanup's warnings, and computers it kept because their work couldn't be saved. A warned computer a timer
+  // woke since keeps its warning on Free (`timerIdle.ts`). A read that fails never costs the account read.
+  const cleanup = computers.filter((computer) => computer.idle_warned_at != null || computer.idle_held_at != null);
+  await Promise.all([
+    withEventWakes(env, cleanup, now).catch((error: unknown) =>
+      reportCloudFailure("cloud.idle_cleanup_event_wakes_failed", { userId, message: error instanceof Error ? error.message : "unknown" })),
+    withTimerIdle(env, cleanup).catch((error: unknown) =>
+      reportCloudFailure("cloud.timer_idle_read_failed", { userId, message: error instanceof Error ? error.message : "unknown" })),
+  ]);
+  const due = await idleCleanupEntries(env, account, computers, live, now);
   // Sponsored cards (`gravity.ts`): left out while the switch doesn't reach the account. A read that fails never costs the account read.
   const who = sponsoredRequester(request ?? null);
   // Read before Pricing v3's state below: an older app (no `X-ADE-Pricing: 3`) gets today's Free rule.
@@ -261,7 +267,7 @@ export async function buildAccountState(
     freePlan: { ...freePlanOf(account, growth?.has_claim === 1, creditScale), ...(freeGithub ? { github: freeGithub } : {}) },
     ...(referral ? { referral } : {}),
     phone,
-    // No account-wide disk since Pricing v2: each size has its own maximum.
+    // Null on every plan: an older app would show it as the plan's shared disk. Free's own limit is in its refusal (`planDiskRefusal`).
     disk: { usedGb: diskUsed, limitGb: null },
     computers: {
       // What the computer limit counts (`accountComputerCountSql`), so the count and a refusal agree.

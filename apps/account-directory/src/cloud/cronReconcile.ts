@@ -75,7 +75,7 @@ export async function reconcileDays(
       // A computer whose delete waits (a cancel's owed delete, `markDeleteOwed`) is free from that delete on, and that
       // free time reaches `free_ms` only when its stretch closes (the server's stop, a stop the tick sees, the delete).
       // While that window is still open the day is passed over, and the daily pass never comes back to it: in the
-      // person's favour. Once stopped, it reconciles on its day like any computer.
+      // person's favour. Once stopped, it reconciles on its day, which only ever gives back (`deleteOwed` below).
       if (row.delete_waits_at != null && row.deleted_at == null && row.awake_since != null) continue;
       const meteredMs = row.metered_ms ?? 0;
       const meteredMilli = row.metered_milli ?? 0;
@@ -83,7 +83,10 @@ export async function reconcileDays(
       const freeMs = row.free_ms ?? 0;
       // Charged: only awake minutes nothing explains (`unexplainedAwakeMinutes`), never the provider's
       // rounding and never free time. A day the provider bills less than the meter counted gives that back.
-      const gapMinutes = unexplainedAwakeMinutes(entry.awakeMinutes, meteredMs, freeMs, row.sessions ?? 0);
+      // From the day a delete was owed on, no minute is charged here either: a computer that finished its start while its
+      // delete ran closes with the row read before, which writes no free time.
+      const deleteOwed = row.delete_waits_at != null && day >= utcDay(row.delete_waits_at);
+      const gapMinutes = deleteOwed ? 0 : unexplainedAwakeMinutes(entry.awakeMinutes, meteredMs, freeMs, row.sessions ?? 0);
       // Never below 0: free time the provider didn't bill (it counted no awake minute for it) gives back at most the meter.
       const billedMs = Math.max(0, entry.awakeMinutes * 60_000 - freeMs);
       const correctionMs = gapMinutes > 0 ? gapMinutes * 60_000 : Math.min(0, billedMs - meteredMs);

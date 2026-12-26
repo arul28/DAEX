@@ -11,8 +11,9 @@
  */
 
 import type { AutomationAction, AutomationExecution, AutomationCloudTarget, AutomationTrigger } from "./types/config";
-import { isCloudTierId } from "./cloudTiers";
+import { cloudSizeFields, cloudSizeFieldsOf, type CloudSizeId } from "./cloudTiers";
 import { CLOUD_AUTOMATION_PROMPT_VARIABLE } from "../../../account-directory/src/cloud/contract";
+import { AGENT_CLOUD_HOME_FORBIDDEN } from "./automationHome";
 import { BRAND } from "./brand";
 
 /** Why ADE Cloud can't be a rule's home on an account without it (the editor and the action say the same). */
@@ -51,6 +52,7 @@ export function localTimeZone(): string {
 }
 
 type CloudHomeRule = {
+  savedBy?: "person" | "agent" | null;
   scope?: { sessionId?: string | null } | null;
   prompt?: string | null;
   triggers?: ReadonlyArray<AutomationTrigger> | null;
@@ -67,6 +69,9 @@ type CloudHomeRule = {
  * computer (a chat, a lane, a secret, its files) can come along.
  */
 export function automationCloudHomeProblem(rule: CloudHomeRule): string | null {
+  if (rule.savedBy === "agent") {
+    return AGENT_CLOUD_HOME_FORBIDDEN;
+  }
   if (typeof rule.scope?.sessionId === "string" && rule.scope.sessionId.trim()) {
     return `This rule belongs to one chat, which lives on its computer, so it can't run on ${BRAND.CLOUD_NAME}.`;
   }
@@ -119,13 +124,19 @@ export function automationCloudHomeProblem(rule: CloudHomeRule): string | null {
 /** The stored target, or undefined when the value isn't one. An unknown size reads as the saved size. */
 export function parseAutomationCloudTarget(value: unknown): AutomationCloudTarget | undefined {
   if (value == null || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const { sizeId, maxRunsPerHour, keepComputer } = value as { sizeId?: unknown; maxRunsPerHour?: unknown; keepComputer?: unknown };
+  const { maxRunsPerHour, keepComputer } = value as { maxRunsPerHour?: unknown; keepComputer?: unknown };
   const perHour = typeof maxRunsPerHour === "number" && Number.isInteger(maxRunsPerHour) && maxRunsPerHour >= 1 && maxRunsPerHour <= 60 ? maxRunsPerHour : null;
   return {
-    ...(isCloudTierId(sizeId) ? { sizeId } : {}),
+    ...cloudSizeFieldsOf(value),
     ...(perHour ? { maxRunsPerHour: perHour } : {}),
     ...(keepComputer === true ? { keepComputer: true } : {}),
   };
+}
+
+/** The target with another size, or with none (`null`: the account's saved one). Its run cap and its kept computer stay. */
+export function automationCloudWithSize(target: AutomationCloudTarget | null, size: CloudSizeId | null): AutomationCloudTarget {
+  const { sizeId: _sizeId, shapeId: _shapeId, ...rest } = target ?? {};
+  return { ...rest, ...(size ? cloudSizeFields(size) : {}) };
 }
 
 /** The rule's ADE Cloud target, or null when its runs stay on its machine. */

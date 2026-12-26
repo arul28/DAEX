@@ -406,6 +406,8 @@ function findRealGh() {
     : ["gh"];
   const self = realDir(__dirname);
   for (const raw of entries) {
+    // An empty entry is the current folder, which can have a \`gh.exe\` of the project.
+    if (isWin && !raw) continue;
     const dir = raw || ".";
     if (realDir(dir) === self) continue;
     if (fs.existsSync(path.join(dir, MARKER))) continue;

@@ -1,9 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
 import {
   type AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
   createAcpSessionPool,
   createMockAcpAgent,
   createService,
+  installRealTranscriptParser,
   mockState,
   respondWithSession,
   tmpRoot,
@@ -61,6 +64,33 @@ async function sendWhoseStartNeverAnswers(service: ChatService, sessionId: strin
 
 const isSessionMetaUpdated = (envelope: AgentChatEventEnvelope): boolean =>
   envelope.event.type === "session_meta_updated";
+
+describe("a remote terminal watch's wake that may already be in the chat", () => {
+  it.each([
+    ["failed", 1],
+    ["delivered", 0],
+  ] as const)("reads back to the row that settles its queued steer as %s, then writes the wake %i time(s)", async (settled, writes) => {
+    const events: AgentChatEventEnvelope[] = [];
+    const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+    const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+    const clientSendId = "remote-tw:watch-1";
+    const rows: AgentChatEventEnvelope["event"][] = [
+      { type: "user_message", text: "The build ended.", steerId: "steer-1", deliveryState: settled },
+      // Longer than the newest window that is read first.
+      { type: "text", text: "x".repeat(2_100_000) },
+      { type: "user_message", text: "The build ended.", steerId: "steer-1", deliveryState: "queued", clientSendId },
+    ];
+    fs.writeFileSync(path.join(tmpRoot, "transcripts", `${sessionId}.chat.jsonl`), rows.map((event, index) =>
+      `${JSON.stringify({ sessionId, timestamp: `2026-04-23T10:0${index}:00.000Z`, event, sequence: index + 1 })}\n`).join(""));
+    installRealTranscriptParser();
+
+    await expect(service.messageSession({
+      sessionId, clientSendId, text: "The build ended.", kind: "wake",
+      metadata: { terminalWatchWake: { watchId: "watch-1", terminalId: "term-1", card: { cardId: "watch-1", variant: "terminal_watch_wake", state: "terminal", title: "Build", fallbackText: "The build ended." } } },
+    })).resolves.toMatchObject({ delivery: "sent" });
+    expect(events.filter(({ event }) => event.type === "user_message" && event.clientSendId === clientSendId)).toHaveLength(writes);
+  });
+});
 
 describe("an accepted send whose provider start never completes", () => {
   it("stops reading as in flight once the bound passes, and still reports a start error that lands later", async () => {

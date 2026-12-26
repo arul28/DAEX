@@ -46,9 +46,20 @@ export function shouldListChatLaunchRow(snapshot: ChatLaunchSnapshot): boolean {
 }
 
 /**
- * The launches the Work roster lists: the active binding's, plus those pinned
- * to the same project on another machine (`sameProjectBindingKeys`). Another
- * project's launch never shows here.
+ * A project tab's own launches: the active binding's, plus those pinned to the
+ * same project on another machine (`sameProjectBindingKeys`). The store holds
+ * every open project's launches, so a tab that shows or writes one asks this.
+ */
+export function selectProjectChatLaunches(
+  sources: readonly ChatLaunchRowSource[],
+  activeBindingKey: string,
+  sameProjectBindingKeys: ReadonlySet<string>,
+): ChatLaunchRowSource[] {
+  return sources.filter((source) => source.bindingKey === activeBindingKey || sameProjectBindingKeys.has(source.bindingKey));
+}
+
+/**
+ * The project's launches (`selectProjectChatLaunches`) that the Work roster lists.
  *
  * A started chat stays listed while its bridge is open (`chatLaunchAwaitsHostRow`).
  * The agent is up, but the chat's machine has not listed the chat yet: the active
@@ -64,8 +75,7 @@ export function selectRosterChatLaunches(
   activeBindingKey: string,
   sameProjectBindingKeys: ReadonlySet<string>,
 ): ChatLaunchRowSource[] {
-  return sources
-    .filter((source) => source.bindingKey === activeBindingKey || sameProjectBindingKeys.has(source.bindingKey))
+  return selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)
     .filter((source) => shouldListChatLaunchRow(source.snapshot) || chatLaunchAwaitsHostRow(source));
 }
 
@@ -83,18 +93,21 @@ export function selectKnownLaunchSessionIds(
   sameProjectBindingKeys: ReadonlySet<string>,
 ): Set<string> {
   const ids = new Set<string>();
-  for (const source of sources) {
-    if (source.bindingKey !== activeBindingKey && !sameProjectBindingKeys.has(source.bindingKey)) continue;
-    const { snapshot } = source;
+  for (const { snapshot } of selectProjectChatLaunches(sources, activeBindingKey, sameProjectBindingKeys)) {
     if (snapshot.kind !== "chat" || snapshot.phase === "cancelled") continue;
     ids.add(snapshot.sessionId ?? snapshot.launchId);
   }
   return ids;
 }
 
-export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): TerminalSessionSummary {
+export function buildChatLaunchSessionRow(
+  snapshot: ChatLaunchSnapshot,
+  pendingWorkGroup?: ChatLaunchRowSource["pendingWorkGroup"],
+): TerminalSessionSummary {
   const toolType = chatToolTypeForProvider(launchProvider(snapshot));
   const title = snapshot.title?.trim() || snapshot.prompt.displayText?.trim() || snapshot.prompt.text.trim() || "New chat";
+  const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
+  const failed = snapshot.phase === "failed";
   return {
     id: snapshot.sessionId ?? snapshot.launchId,
     laneId: snapshot.laneId,
@@ -106,7 +119,7 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
     goal: snapshot.prompt.text || null,
     toolType,
     title,
-    status: "running",
+    status: failed ? "failed" : "running",
     startedAt: snapshot.startedAt,
     endedAt: null,
     archivedAt: null,
@@ -117,11 +130,12 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
     lastOutputPreview: null,
     lastActivityAt: snapshot.updatedAt,
     summary: null,
-    runtimeState: "running",
+    runtimeState: failed ? "exited" : "running",
     resumeCommand: null,
     resumeMetadata: null,
     chatSessionId: null,
     ...(snapshot.modelId ? { modelId: snapshot.modelId as TerminalSessionSummary["modelId"] } : {}),
+    ...(effectiveWorkGroup ? { workGroup: effectiveWorkGroup } : {}),
   };
 }
 
@@ -132,17 +146,21 @@ export function buildChatLaunchSessionRow(snapshot: ChatLaunchSnapshot): Termina
  */
 export function mergeChatLaunchRows(
   sessions: TerminalSessionSummary[],
-  launches: readonly Pick<ChatLaunchRowSource, "snapshot" | "hostRow">[],
+  launches: readonly Pick<ChatLaunchRowSource, "snapshot" | "hostRow" | "pendingWorkGroup">[],
   knownIds?: ReadonlySet<string>,
 ): TerminalSessionSummary[] {
   if (launches.length === 0) return sessions;
   const present = new Set(sessions.map((session) => session.id));
   const additions: TerminalSessionSummary[] = [];
-  for (const { snapshot, hostRow } of launches) {
+  for (const { snapshot, hostRow, pendingWorkGroup } of launches) {
     const id = snapshot.sessionId ?? snapshot.launchId;
     if (present.has(id) || knownIds?.has(id)) continue;
     present.add(id);
-    additions.push(hostRow ?? buildChatLaunchSessionRow(snapshot));
+    if (hostRow) {
+      additions.push(pendingWorkGroup ? { ...hostRow, workGroup: pendingWorkGroup.workGroup } : hostRow);
+    } else {
+      additions.push(buildChatLaunchSessionRow(snapshot, pendingWorkGroup));
+    }
   }
   if (additions.length === 0) return sessions;
   return [...additions, ...sessions].sort((left, right) => {

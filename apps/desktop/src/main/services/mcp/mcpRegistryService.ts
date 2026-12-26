@@ -433,9 +433,13 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
   };
 
   return {
-    /** Where this computer and this project keep their "switched off here" lists. */
-    context(projectRoot: string | null | undefined): McpRegistryContext {
-      return readCachedMcpRegistry(options.adeHome, projectRoot?.trim() || null);
+    /**
+     * Where this computer and this project keep their "switched off here" lists.
+     * A project whose checkout is on another computer has no root here;
+     * `remoteOrigin`, its git address, names it.
+     */
+    context(projectRoot: string | null | undefined, remoteOrigin?: string | null): McpRegistryContext {
+      return readCachedMcpRegistry(options.adeHome, projectRoot?.trim() || null, remoteOrigin?.trim() || null);
     },
 
     /** What this computer holds and can start, for the servers given. */
@@ -797,7 +801,7 @@ export function createMcpRegistryService(options: McpRegistryServiceOptions) {
         headerNames: Object.keys(found.headers),
         enabled: true,
         ...(where && where.mode !== "everywhere" ? { where } : {}),
-        ...(projects && projects.mode !== "all" ? { projects } : {}),
+        ...(projects && (projects.mode !== "all" || projects.personalChats === false) ? { projects } : {}),
       }) : null;
       if (!found || !server) {
         return { ok: false, rejected: true, message: "That server is no longer in a provider's settings on this computer." };

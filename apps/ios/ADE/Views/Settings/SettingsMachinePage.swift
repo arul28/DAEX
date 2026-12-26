@@ -481,6 +481,7 @@ struct SettingsMachinePageContent<Screens: View>: View {
       .padding(.top, 2)
       .padding(.bottom, 36)
     }
+    .scrollIndicators(.hidden)
     .adeAtmosphericBackground(.ambient)
     .toolbar {
       if hasManagementMenu {

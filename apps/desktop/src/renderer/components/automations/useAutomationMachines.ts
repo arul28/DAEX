@@ -14,7 +14,7 @@ import {
   type MachineReadLoad,
 } from "../../state/foreignMachineReads";
 import type { RuleMachineView } from "./list/RuleList";
-import { followsAccount, ruleElsewhereReason } from "./ruleSync";
+import { followsAccount, ruleElsewhereReason, ruleReadFrom } from "./ruleSync";
 
 /**
  * One rule on one machine. Rules come from every machine that holds the
@@ -118,8 +118,10 @@ export function useAutomationMachines({
     // copy shown is another machine's: its chip would name the wrong
     // computer, so the row names the home itself (see `ruleSyncLine`).
     const homeUnreached = followsAccount(rule) && rule.runsHere === false;
+    const readFrom = ruleReadFrom(entry.machine);
     return {
-      elsewhereReason: ruleElsewhereReason(rule),
+      readFrom,
+      elsewhereReason: ruleElsewhereReason(rule, readFrom),
       chip: homeUnreached ? null : rowMachineChip(entry.machine),
       offlineMessage: machineBlockedReason(entry.machine),
       isActiveBinding: entry.machine.isActiveBinding,

@@ -164,8 +164,9 @@ struct CloudPaneSheet: View {
           .frame(maxWidth: .infinity)
           .padding(16)
         }
+        .scrollIndicators(.hidden)
         .adeAtmosphericBackground(.sheet, accent: CloudBrandColor.mark)
-        .navigationTitle(store.selected?.displayName ?? "\(Brand.cloudName)")
+        .navigationTitle(store.selected.map { store.displayName(for: $0) } ?? "\(Brand.cloudName)")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
           ToolbarItem(placement: .topBarTrailing) {
@@ -191,6 +192,7 @@ struct CloudPaneSheet: View {
           .frame(maxWidth: .infinity)
           .padding(16)
         }
+        .scrollIndicators(.hidden)
         .adeAtmosphericBackground(.subtle, accent: CloudBrandColor.mark)
         .toolbar(.hidden, for: .navigationBar)
       }
@@ -358,7 +360,17 @@ final class CloudPaneStore: ObservableObject {
 
   func machine(_ id: String) -> CloudPhoneMachine? { machines.first { $0.instanceId == id } }
 
+  /// Display name for a computer on the Cloud page: for a borrowed computer,
+  /// uses its borrowing chat's title when this phone knows it.
+  func displayName(for machine: CloudPhoneMachine) -> String {
+    let chatTitle = machine.runnerChatId.flatMap { syncService.cloudChatTitle(chatId: $0) }
+    return machine.displayName(chatTitle: chatTitle)
+  }
+
+  /// The sizes the account is offered.
   var tiers: [CloudPhoneTier] { cloudPhoneTiers(account?.catalog) }
+  /// Every size in the catalog, for a computer that already runs at one.
+  var allSizes: [CloudPhoneTier] { cloudAllSizes(account?.catalog) }
   /// The account's unit (`CloudBalanceWords`).
   var words: CloudBalanceWords { CloudBalanceWords(account) }
   /// The hours left now, earned hours too (what the sizes card counts); nil before the account is read or during a GitHub hold.
@@ -394,6 +406,15 @@ final class CloudPaneStore: ObservableObject {
 
   func reload() async {
     if isFixture { return }
+    await readPage()
+    // A computer with no lane may be one a scout just moved to: until the scouts say so, it reads as nobody's.
+    let scouts = BotsStore.shared
+    if machines.contains(where: { $0.noLane && scouts.cloudScout(instanceId: $0.instanceId, machineKey: $0.machineKey) == nil }) {
+      await scouts.reload()
+    }
+  }
+
+  private func readPage() async {
     if Self.readsDirect(syncService) {
       await reloadDirect()
       return
@@ -512,10 +533,16 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
-  /// Lanes first (awake, then the most recent), then computers with no lane.
+  /// Lanes first, then borrowed computers, then computers with no lane (awake and most recent first in each group).
   static func ordered(_ machines: [CloudPhoneMachine], now: Date) -> [CloudPhoneMachine] {
-    machines.sorted { lhs, rhs in
-      if lhs.noLane != rhs.noLane { return !lhs.noLane }
+    func group(_ machine: CloudPhoneMachine) -> Int {
+      if machine.lane != nil { return 0 }
+      if machine.isBorrowed { return 1 }
+      return machine.noLane ? 2 : 0
+    }
+    return machines.sorted { lhs, rhs in
+      let lg = group(lhs), rg = group(rhs)
+      if lg != rg { return lg < rg }
       if lhs.isAwake != rhs.isAwake { return lhs.isAwake }
       let left = lhs.lastActiveAtMs ?? 0
       let right = rhs.lastActiveAtMs ?? 0
@@ -602,6 +629,11 @@ final class CloudPaneStore: ObservableObject {
     serverInstances[instanceId] ?? syncService.cloudServerInstances.first { $0.id == instanceId }
   }
 
+  /// The scout a computer was made for: an older machine's list doesn't say, the phone's own does.
+  func botId(of machine: CloudPhoneMachine) -> String? {
+    machine.botId ?? serverInstance(machine.instanceId)?.botId
+  }
+
   /// Macs this phone stopped (its own Stop now), for the stop's words.
   @Published private(set) var stoppedByYou: Set<String> = []
 
@@ -634,21 +666,23 @@ final class CloudPaneStore: ObservableObject {
 
   /// Deletes a computer that holds no lane, and takes it off the account's machines.
   func deleteComputer(_ machine: CloudPhoneMachine) async {
+    if !machine.isBorrowed {
+      busy.insert(machine.instanceId)
+      let refusal = await cloudScoutDeleteRefusal(instanceId: machine.instanceId, machineKey: machine.machineKey, botId: botId(of: machine))
+      busy.remove(machine.instanceId)
+      if let refusal {
+        actionError = refusal
+        ADEHaptics.error()
+        return
+      }
+    }
     if writesThroughComputer {
       await run("delete", on: machine)
       if actionError == nil { CloudLaneActions.shared.deleted(instanceId: machine.instanceId) }
       return
     }
-    await act(on: machine, title: "Deleted \(machine.displayName)", gone: true) { client in
-      guard try await client.deleteInstanceConfirmed(machine.instanceId) else {
-        return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
-      }
-      // The account server takes a deleted computer off the account's
-      // machines itself; drop this phone's copy of the row to match.
-      if let key = machine.machineKey {
-        AccountService.shared.dropMachineLocally(machineKey: key)
-      }
-      return CloudComputerOutcome(ok: true, message: "Deleted on \(Brand.cloudName) and removed from \(Brand.name).")
+    await act(on: machine, title: "Deleted \(displayName(for: machine))", gone: true) { client in
+      try await cloudDeleteComputer(instanceId: machine.instanceId, machineKey: machine.machineKey, isBorrowed: machine.isBorrowed, client: client)
     }
   }
 
@@ -810,11 +844,8 @@ final class CloudPaneStore: ObservableObject {
     moves.values.sorted { ($0.createdAt ?? 0, $0.moveId) < ($1.createdAt ?? 0, $1.moveId) }
   }
 
-  /// The move this computer is part of (from it or onto it), a running one first.
-  func move(for instanceId: String) -> CloudServerMove? {
-    let mine = moves.values.filter { $0.involves(instanceId) }
-    return mine.first { !$0.isFinished } ?? mine.first
-  }
+  /// The move this computer is part of (from it or onto it), one that isn't settled first.
+  func move(for instanceId: String) -> CloudServerMove? { cloudMove(of: instanceId, in: moves.values) }
 
   /// The move that took this computer to a new one and ended well, once the
   /// lists show the new computer.
@@ -822,10 +853,8 @@ final class CloudPaneStore: ObservableObject {
     endedMoves.values.first { $0.sourceInstanceId == instanceId }
   }
 
-  /// The computer is part of a running move: its other actions wait.
-  func isMoving(_ instanceId: String) -> Bool {
-    moves.values.contains { !$0.isFinished && $0.involves(instanceId) }
-  }
+  /// The computer is part of a move that runs, or failed and still settles which computer stays: its other actions wait.
+  func isMoving(_ instanceId: String) -> Bool { move(for: instanceId)?.isSettled == false }
 
   /// The account's moves, once per open and per pull to refresh. Moves that
   /// ended well or were cancelled aren't news; a failed one shows its reason.
@@ -851,32 +880,21 @@ final class CloudPaneStore: ObservableObject {
 
   /// Starts the server's move of a computer to `tier`, of the other kind.
   func startMove(_ machine: CloudPhoneMachine, to tier: CloudPhoneTier) async {
-    let instanceId = machine.instanceId
-    guard !busy.contains(instanceId), !isMoving(instanceId) else { return }
-    busy.insert(instanceId)
-    defer { busy.remove(instanceId) }
-    actionError = nil
-    let kind = tier.full ? "a full computer" : "a standard computer"
-    guard let client = await syncService.cloudServerClient() else {
-      actionError = "Sign in to \(Brand.name), then try again."
-      ADEHaptics.error()
-      return
-    }
-    do {
-      let record = try await client.startMove(instanceId: instanceId, to: tier.full ? "full" : "standard", sizeId: tier.id, moveId: UUID().uuidString.lowercased())
-      moves[record.moveId] = record
-      moveReadAt[record.moveId] = Date()
-      ADEHaptics.success()
-      CloudLaneActions.shared.toast = ADEToastMessage(text: "Moving \(machine.displayName) to \(kind)", kind: .info, detail: cloudPhoneWords(record.message))
-    } catch CloudServerClient.Failure.noAccess {
-      movesUnsupported = true
-      actionError = cloudPhoneKindChangeReason(to: tier)
-      ADEHaptics.error()
-    } catch {
-      let why = cloudPhoneWords(cloudServerFailureMessage(error)) ?? "\(Brand.cloudName) couldn't start the move."
-      actionError = why
-      ADEHaptics.error()
-      CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't move \(machine.displayName)", kind: .failure, detail: why)
+    guard !isMoving(machine.instanceId) else { return }
+    await act(
+      on: machine,
+      title: "Moving \(machine.displayName) to \(tier.full ? "a full computer" : "a standard computer")",
+      failureTitle: "Couldn't move \(machine.displayName)"
+    ) { client in
+      do {
+        let record = try await client.startMove(instanceId: machine.instanceId, to: tier.full ? "full" : "standard", size: cloudSizeFields(tier.id, in: allSizes), moveId: UUID().uuidString.lowercased())
+        moves[record.moveId] = record
+        moveReadAt[record.moveId] = Date()
+        return CloudComputerOutcome(ok: true, message: record.message)
+      } catch CloudServerClient.Failure.noAccess {
+        movesUnsupported = true
+        return CloudComputerOutcome(ok: false, message: cloudPhoneKindChangeReason(to: tier))
+      }
     }
   }
 
@@ -904,9 +922,9 @@ final class CloudPaneStore: ObservableObject {
     }
   }
 
-  /// A failed move the person has read.
+  /// A failed move the person has read, once the server settled it.
   func dismissMove(_ moveId: String) {
-    guard moves[moveId]?.isFinished == true else { return }
+    guard let move = moves[moveId], move.isSettled else { return }
     moves[moveId] = nil
   }
 
@@ -915,7 +933,7 @@ final class CloudPaneStore: ObservableObject {
   /// Two screens following one move read it once.
   func followMove(_ moveId: String) async {
     while !Task.isCancelled {
-      guard let current = moves[moveId], !current.isFinished else { return }
+      guard let current = moves[moveId], !current.isSettled else { return }
       try? await Task.sleep(for: .seconds(5))
       if Task.isCancelled { return }
       guard UIApplication.shared.applicationState == .active else { continue }
@@ -924,7 +942,9 @@ final class CloudPaneStore: ObservableObject {
       guard let client = await syncService.cloudServerClient() else { continue }
       do {
         let fresh = try await client.move(moveId)
-        await apply(fresh, was: moves[moveId])
+        // Dismissed during the read: it stays away.
+        guard let was = moves[moveId] else { return }
+        await apply(fresh, was: was)
       } catch CloudServerClient.Failure.noAccess {
         // The server keeps it no more.
         moves[moveId] = nil
@@ -940,7 +960,7 @@ final class CloudPaneStore: ObservableObject {
   /// "Moved"; failed keeps the move to show its reason; cancelled leaves.
   private func apply(_ fresh: CloudServerMove, was: CloudServerMove?) async {
     moves[fresh.moveId] = fresh
-    guard fresh.isFinished, was?.isFinished != true, moveEndings[fresh.moveId] == nil else {
+    guard fresh.isSettled, was?.isSettled != true, moveEndings[fresh.moveId] == nil else {
       await moveEndings[fresh.moveId]?.value
       return
     }
@@ -949,8 +969,7 @@ final class CloudPaneStore: ObservableObject {
       let name = fresh.sourceName ?? "The computer"
       switch fresh.state {
       case "done":
-        await self.syncService.refreshCloudServerInstances()
-        await AccountService.shared.loadMachines()
+        await cloudReadAfterMove(sync: self.syncService)
         await self.reload()
         ADEHaptics.success()
         CloudLaneActions.shared.toast = ADEToastMessage(
@@ -961,7 +980,13 @@ final class CloudPaneStore: ObservableObject {
         )
       case "failed":
         ADEHaptics.error()
-        CloudLaneActions.shared.toast = ADEToastMessage(text: "Couldn't move \(name)", kind: .failure, detail: cloudPhoneWords(fresh.error ?? fresh.message))
+        CloudLaneActions.shared.toast = ADEToastMessage(
+          text: fresh.keptTargetId == nil ? "Couldn't move \(name)" : "The move stopped, and the new computer stays",
+          kind: .failure,
+          detail: cloudPhoneWords(fresh.error ?? fresh.message)
+        )
+        // The lane is the new computer's now.
+        if fresh.keptTargetId != nil { await cloudReadAfterMove(sync: self.syncService) }
         await self.reload()
       default:
         CloudLaneActions.shared.toast = ADEToastMessage(text: "Cancelled the move", detail: cloudPhoneWords(fresh.message))
@@ -1100,6 +1125,10 @@ func cloudPhoneMachine(from instance: CloudServerInstance) -> CloudPhoneMachine?
   // What it used this period: the computer page's own line.
   if let usedMilli = instance.usedMilli { object["usedMilli"] = usedMilli }
   if instance.isUpdating { object["updating"] = true }
+  if let runnerChatId = instance.runnerChatId { object["runnerChatId"] = runnerChatId }
+  if let runnerProjectOrigin = instance.runnerProjectOrigin { object["runnerProjectOrigin"] = runnerProjectOrigin }
+  if let runnerChatInstanceIds = instance.runnerChatInstanceIds { object["runnerChatInstanceIds"] = runnerChatInstanceIds }
+  if let botId = instance.botId { object["botId"] = botId }
   guard let data = try? JSONSerialization.data(withJSONObject: object) else { return nil }
   return try? JSONDecoder().decode(CloudPhoneMachine.self, from: data)
 }

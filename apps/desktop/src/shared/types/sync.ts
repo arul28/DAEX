@@ -1,6 +1,7 @@
 import type { SessionToolUse } from "../sessionToolUse";
 import type { ChatThreadComment } from "../threadComments";
 import type { SessionWorkGroup } from "../workGroups";
+import type { SessionLeadConfig } from "../lead";
 import type {
   AgentChatCodexApprovalPolicy,
   AgentChatCodexConfigSource,
@@ -1392,6 +1393,8 @@ export type SyncMobileProjectSummary = {
   iconDataUrl?: string | null;
   laneCount: number;
   isAvailable: boolean;
+  /** False only for a folder that was deleted: one on a drive that is not plugged in may come back. Additive. */
+  exists?: boolean;
   isCached: boolean;
   isOpen: boolean;
   /**
@@ -1490,6 +1493,7 @@ export type SyncRosterChat = {
   settledAt?: string | null;
   statusNote?: string | null;
   workGroup?: SessionWorkGroup | null;
+  lead?: SessionLeadConfig | null;
   activityStatus?: SessionActivityReport | null;
   attentionRequestedAt?: string | null;
   attentionMessage?: string | null;
@@ -1523,6 +1527,30 @@ export type SyncRosterChat = {
    */
   toolUse?: SessionToolUse[];
   currentTurnStartedAt?: string | null;
+  /**
+   * Stable chat creation timestamp (`TerminalSessionSummary.startedAt`), so
+   * Created-mode sort order does not mutate on every message. Optional: older
+   * hosts omit it.
+   */
+  startedAt?: string | null;
+  /**
+   * Passive attribution for `--no-parent` launched chats (`launchedBySessionId`),
+   * so cross-machine coordinator deferral and launcher folding match local lists.
+   * Optional: older hosts omit it.
+   */
+  launchedBySessionId?: string | null;
+  /**
+   * Live Jev coordinator verdict (`awaitingOwnWorkAt`) on booted hosts, so
+   * cross-machine coordinators fold while waiting on busy launched chats.
+   * Optional: older hosts omit it.
+   */
+  awaitingOwnWorkAt?: string | null;
+  /**
+   * Open work count for a live foreground turn (`turnOpenWorkCount`, where `0`
+   * enables 5-minute silent-turn stall detection on cross-machine chats).
+   * Absent when not in a live turn or on older hosts.
+   */
+  turnOpenWorkCount?: number | null;
 };
 
 export type SyncRosterLane = {
@@ -2955,6 +2983,8 @@ export type SyncMacDesktopStreamSubscribeResult = {
   liveDrag?: boolean;
   /** Actual mode of a display that accepts in-place changes from its controller. */
   displayMode?: "virtual" | "shared";
+  /** True when the requested display mode was already active and no new stream config will follow. */
+  displayUnchanged?: boolean;
   canSetCursor?: boolean;
   systemAudioEnabled?: boolean;
   ok: true;
@@ -3400,6 +3430,12 @@ export type CtoStartLinearMobileOAuthResult = {
   expiresAt: string;
 };
 
+/** Answers `CtoStartLinearMobileOAuthResult`, and `cto.completeLinearMobileOAuth` finishes it. */
+export type CtoStartLinearWebOAuthArgs = {
+  /** The DAEX Web origin the person is on. Only a known one is taken (`shared/linearWebSignIn.ts`). */
+  returnOrigin: string;
+};
+
 export type CtoCompleteLinearMobileOAuthArgs = {
   sessionId: string;
   code: string;
@@ -3566,6 +3602,8 @@ export type SyncRemoteCommandAction =
   | "session.wakeSessions"
   | "session.setSettleOverride"
   | "session.setWorkGroup"
+  | "work.setLead"
+  | "work.generateLeadAvatar"
   | "session.updateWorkGroup"
   | "session.dissolveWorkGroup"
   | "session.listWorkGroups"
@@ -3758,6 +3796,7 @@ export type SyncRemoteCommandAction =
   | "cto.setHomeMachine"
   | "cto.getLinearConnectionStatus"
   | "cto.startLinearMobileOAuth"
+  | "cto.startLinearWebOAuth"
   | "cto.completeLinearMobileOAuth"
   | "cto.setLinearToken"
   | "cto.clearLinearToken"
@@ -4296,6 +4335,8 @@ export type SyncCommandAckPayload = {
   accepted: boolean;
   status: "accepted" | "rejected";
   message: string | null;
+  /** Why it was rejected, when the project could not be opened (`storage_io_failed`). Absent from every other rejection and from older brains. */
+  code?: string;
 };
 
 export type SyncCommandResultPayload = {

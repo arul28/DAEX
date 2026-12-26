@@ -1,28 +1,43 @@
 /*
- * Settings › Projects: one line per account project that opens to its
- * copies. Kit tokens only.
+ * Settings › Your projects: account projects accordion with flush nested copy
+ * rows. Kit tokens only.
  */
 
-.ade-projects-page { display: flex; flex-direction: column; gap: 10px; }
+.ade-projects-lead { scroll-margin-top: 16px; }
+.ade-projects-lead .ade-lead-text { flex-wrap: wrap; row-gap: 10px; }
+.ade-projects-lead .ade-lead-action,
+.ade-projects-lead .ade-lead-action > .ade-modern-btn { max-width: 100%; min-width: 0; }
 
-.ade-projects-search { position: relative; display: flex; align-items: center; }
-.ade-projects-search > svg { position: absolute; left: 9px; color: var(--kit-text-3); pointer-events: none; }
-.ade-projects-search > input { width: 100%; padding-left: 28px; }
+.ade-projects-page { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 
-.ade-projects-list {
-  display: flex;
-  flex-direction: column;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--kit-panel-edge);
-  background: var(--kit-panel-bg);
-  overflow: hidden;
+.ade-projects-search { position: relative; display: flex; align-items: center; min-width: 0; }
+.ade-projects-search-icon { position: absolute; left: 10px; color: var(--kit-text-3); pointer-events: none; }
+.ade-projects-search > .ade-modern-field { width: 100%; height: 30px; padding-left: 30px; padding-right: 30px; }
+.ade-projects-search-clear {
+  position: absolute;
+  right: 5px;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--kit-text-3);
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
 }
-.ade-projects-row + .ade-projects-row { border-top: 1px solid var(--kit-panel-edge); }
+.ade-projects-search-clear:hover { background: var(--kit-hover); color: var(--color-fg); }
+.ade-projects-search-clear:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+
+.ade-projects-row { min-width: 0; }
+.ade-modern-rows > .ade-projects-row + .ade-projects-row { border-top: 1px solid var(--kit-rule); }
 
 .ade-projects-row-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
   min-width: 0;
   padding: 10px 14px;
@@ -32,11 +47,10 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background-color 100ms ease;
 }
 .ade-projects-row-head:hover { background: var(--kit-hover); }
 .ade-projects-row-head:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
-.ade-projects-caret { flex: none; color: var(--kit-text-3); transition: transform 120ms ease; }
-.ade-projects-row[data-open="true"] .ade-projects-caret { transform: rotate(90deg); }
 .ade-projects-row-text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
 .ade-projects-row-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ade-projects-row-repo {
@@ -47,8 +61,33 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ade-projects-row-count {
+  flex: none;
+  font-size: 12.5px;
+  color: var(--kit-text-3);
+  white-space: nowrap;
+}
+.ade-projects-caret { flex: none; color: var(--kit-text-3); transition: transform 140ms ease; }
+.ade-projects-row[data-open="true"] .ade-projects-caret { transform: rotate(180deg); }
 
-.ade-projects-copies { padding: 0 14px 12px 35px; }
+.ade-projects-copies {
+  border-top: 1px solid var(--kit-rule);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+}
+.ade-projects-copies > .ade-ap-rowcard {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding-left: 14px;
+}
+.ade-projects-copies > .ade-ap-rowcard + .ade-ap-rowcard { border-top: 1px solid var(--kit-rule); }
+.ade-projects-copies-empty {
+  margin: 0;
+  padding: 12px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--kit-text-3);
+}
 
 .ade-projects-copy-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .ade-projects-ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -56,3 +95,8 @@
 .ade-projects-path { display: block; min-width: 0; max-width: 100%; }
 .ade-projects-copy-meta { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .ade-projects-size { display: inline-flex; align-items: center; gap: 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .ade-projects-caret,
+  .ade-projects-row-head { transition: none; }
+}

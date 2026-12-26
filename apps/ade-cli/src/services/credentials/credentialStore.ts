@@ -2014,13 +2014,15 @@ export class EncryptedFileCredentialStore implements SyncCredentialStore {
 
   /** A write must never make a missing project folder again. */
   private assertProjectFolderPresent(): void {
-    if (this.projectFolderPresent()) return;
-    const error = new Error(
-      `The project folder ${this.projectRoot} isn't there. ${BRAND.NAME} did not save this credential and has not created a replacement.`,
-    ) as Error & { code?: string };
-    error.code = "project_data_missing";
-    throw error;
+    if (!this.projectFolderPresent()) throw projectFolderMissingError(this.projectRoot);
   }
+}
+
+function projectFolderMissingError(projectRoot: string | null): Error {
+  return Object.assign(
+    new Error(`The project folder ${projectRoot} isn't there. ${BRAND.NAME} did not save this credential and has not created a replacement.`),
+    { code: "project_data_missing" },
+  );
 }
 
 export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
@@ -2043,6 +2045,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
   private lastReadFailureReason: CredentialStoreReadFailureReason | null = null;
   /** See the constructor option. */
   private readonly allowKeyLossRecovery: boolean;
+  /** See the same constructor option of {@link EncryptedFileCredentialStore}. */
+  private readonly projectRoot: string | null;
 
   constructor(args: {
     safeStorage: SafeStorageLike;
@@ -2055,6 +2059,7 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     allowKeyLossRecovery?: boolean;
     credentialsPath?: string;
     secretsDir?: string;
+    projectRoot?: string | null;
     legacyCredentialsPath?: string;
     legacyMachineKeyPath?: string;
     lockPath?: string;
@@ -2064,6 +2069,7 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
   }) {
     this.safeStorage = args.safeStorage;
     this.allowKeyLossRecovery = args.allowKeyLossRecovery ?? true;
+    this.projectRoot = args.projectRoot ? path.resolve(args.projectRoot) : null;
     const secretsDir = args.secretsDir ?? resolveMachineAdeLayout().secretsDir;
     this.credentialsPath = args.credentialsPath ?? path.join(secretsDir, DEFAULT_SAFE_STORAGE_CREDENTIALS_FILE);
     this.legacyCredentialsPath = args.legacyCredentialsPath ?? path.join(secretsDir, DEFAULT_CREDENTIALS_FILE);
@@ -2076,6 +2082,7 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
         machineKeyPath: legacyMachineKeyPath,
         lockPath: this.legacyLockPath,
         keyMaterial: args.keyMaterial,
+        projectRoot: this.projectRoot,
       })
       : args.legacyStore;
   }
@@ -2281,6 +2288,8 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
       payload = readSafeStoragePayload(this.credentialsPath);
     } catch (error: unknown) {
       if (isEnoent(error)) {
+        // The lock would make the project folder again.
+        if (!this.projectFolderPresent()) return this.recordRead({}, "missing");
         if (!args.safeLockHeld) return readAgainUnderLock();
         const legacyValues = this.migrateLegacyStore();
         if (legacyValues) return this.recordRead(legacyValues, "available");
@@ -2464,12 +2473,18 @@ export class ElectronSafeStorageCredentialStore implements SyncCredentialStore {
     }
   }
 
+  private projectFolderPresent(): boolean {
+    return !this.projectRoot || fs.existsSync(this.projectRoot);
+  }
+
   private withLock<T>(fn: () => T): T {
+    if (!this.projectFolderPresent()) throw projectFolderMissingError(this.projectRoot);
     return withCredentialFileLock(this.lockPath, fn);
   }
 
-  private withLockAsync<T>(fn: () => T): Promise<T> {
-    return withCredentialFileLockAsync(this.lockPath, fn);
+  private async withLockAsync<T>(fn: () => T): Promise<T> {
+    if (!this.projectFolderPresent()) throw projectFolderMissingError(this.projectRoot);
+    return await withCredentialFileLockAsync(this.lockPath, fn);
   }
 }
 

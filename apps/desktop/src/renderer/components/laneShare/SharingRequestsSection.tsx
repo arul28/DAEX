@@ -1,24 +1,31 @@
 import React from "react";
 import { GitBranch } from "@phosphor-icons/react";
 import type { LaneShareGiverRequestView } from "../../../shared/types/laneShare";
-import type { OpenProjectBinding, RemoteRuntimeConnectionStatus } from "../../../shared/types";
+import type { OpenProjectBinding } from "../../../shared/types";
 import type { AccountProjectView } from "../../../shared/accountProject";
 import { BRAND } from "../../../shared/brand";
-import { accountRepoScopeKey } from "../../../shared/accountSettingsScope";
 import { sameRepository } from "../../../shared/repositoryAliases";
 import { sameMachineKey } from "../../../shared/machineAddress";
-import { remoteProjectBindingKey } from "../../../shared/projectIdentity";
-import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { THIS_MACHINE_NAME } from "../../../shared/machineIdentity";
-import { localProjectBindingForRoot, rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
-import { useActiveRepositoryReader } from "../../state/repositoryScope";
-import { useAccountProjectList, useThisMachineKey } from "../../state/accountProjectListStore";
-import { useRemoteConnectionSnapshot } from "../../state/projectMachines";
-import { originUrlForBinding } from "../lanes/laneMachines";
+import { rootAppStoreApi, useAppStore, useRootAppStore } from "../../state/appStore";
 import { ModernRows, ModernSection } from "../settings/primitives";
+import { Banner } from "../ui/notice";
 import { logRendererDebugEvent } from "../../lib/debugLog";
-import { formatLaneShareAgo, laneShareProblem } from "./laneShareModel";
+import { BindingKeyMap, sameBindingKey } from "../../lib/pathUtils";
+import { formatLaneShareAgo, laneShareProblem, type LaneShareProblem } from "./laneShareModel";
 import { forgetLaneShareRequest, laneShareListKey } from "./laneShareStore";
+import {
+  connectionForMachine,
+  connectionOf,
+  laneShareTopologyKey,
+  laneTypeOnCheckouts,
+  openTabPins,
+  pinsForRequest,
+  useBoundRuntimeReady,
+  useLaneShareTopology,
+  type LaneShareTopology,
+  type ReachablePin,
+} from "./laneShareRoutes";
 import { RolePicker } from "./LaneSharePanel";
 import { LaneSharePrimaryWarning } from "./laneShareUi";
 import {
@@ -36,14 +43,6 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function useBoundRuntimeReady(): { boundKey: string | null; active: boolean; pin: OpenProjectBinding | null } {
-  const boundKey = useAppStore((s) => s.projectBinding?.key ?? null);
-  const activeKey = useRootAppStore((s) => s.projectBinding?.key ?? null);
-  const tabActive = Boolean(boundKey) && boundKey === activeKey;
-  const pin = useActiveRepositoryReader(tabActive);
-  return { boundKey, active: tabActive && pin != null, pin };
-}
-
 /** Facts on one line, set apart by space (and their own icons), never a chain of dots. Empty parts are skipped. */
 function RequestFacts({ parts }: { parts: Array<React.ReactNode | null | false | undefined> }) {
   const shown = parts.filter((part): part is React.ReactNode => part != null && part !== false && part !== "");
@@ -55,112 +54,8 @@ function RequestFacts({ parts }: { parts: Array<React.ReactNode | null | false |
   );
 }
 
-/** A project this window can reach now, and the computer and repository it is on. */
-type ReachablePin = {
-  pin: OpenProjectBinding;
-  /** The account machine key of its computer, when known. */
-  machineKey: string | null;
-  /** The repository it holds (`repo:<host>/<owner>/<name>`), when known. */
-  repoKey: string | null;
-};
-
-type RequestTopology = {
-  activePin: OpenProjectBinding | null;
-  thisMachineKey: string | null;
-  connections: readonly RemoteRuntimeConnectionStatus[];
-  projects: readonly AccountProjectView[] | null;
-  machineNames: Readonly<Record<string, string>>;
-};
-
-function connectionOf(connections: readonly RemoteRuntimeConnectionStatus[], targetId: string): RemoteRuntimeConnectionStatus | null {
-  return connections.find((entry) => entry.target.id === targetId) ?? null;
-}
-
-function connectionForMachine(connections: readonly RemoteRuntimeConnectionStatus[], machineKey: string): RemoteRuntimeConnectionStatus | null {
-  return connections.find((entry) => sameMachineKey(entry.target.pairedMachine?.machineKey, machineKey)) ?? null;
-}
-
-/** This window's open projects (every tab, local and remote) whose computer answers now. */
-function openTabPins(topology: RequestTopology): ReachablePin[] {
-  const root = rootAppStoreApi.getState();
-  const bindings: OpenProjectBinding[] = [];
-  if (topology.activePin) bindings.push(topology.activePin);
-  if (root.projectBinding) bindings.push(root.projectBinding);
-  bindings.push(...root.openRemoteProjectTabs);
-  for (const rootPath of root.openProjectTabRoots) {
-    const info = root.projectInfoByRoot[rootPath];
-    const binding = localProjectBindingForRoot(rootPath, info?.displayName ?? rootPath.split(/[\\/]/).filter(Boolean).pop() ?? rootPath);
-    const origin = originUrlForBinding(binding);
-    bindings.push(origin ? { ...binding, gitOriginUrl: origin } : binding);
-  }
-  const pins: ReachablePin[] = [];
-  for (const binding of bindings) {
-    // DAEX Cloud's tab answers through the account, not a computer's lane store.
-    if (isAdeCloudBinding(binding)) continue;
-    if (pins.some((entry) => entry.pin.key === binding.key)) continue;
-    if (binding.kind === "local") {
-      pins.push({ pin: binding, machineKey: topology.thisMachineKey, repoKey: accountRepoScopeKey(originUrlForBinding(binding)) });
-      continue;
-    }
-    const connection = connectionOf(topology.connections, binding.targetId);
-    if (connection?.state !== "connected") continue;
-    const project = connection.projects.find((entry) => entry.projectId === binding.projectId);
-    pins.push({
-      pin: binding,
-      machineKey: connection.target.pairedMachine?.machineKey ?? null,
-      repoKey: accountRepoScopeKey(originUrlForBinding(binding) ?? project?.gitOriginUrl ?? null),
-    });
-  }
-  return pins;
-}
-
-/**
- * Every copy of `request`'s project on its computer (main copy first) when no
- * open tab holds it, or all matching copies on that machine when multiple
- * checkouts exist so approve can fall back past a checkout that lacks the lane.
- */
-function pinsForRequest(request: LaneShareGiverRequestView, topology: RequestTopology): ReachablePin[] {
-  const projects = topology.projects;
-  const project = projects?.find((entry) => sameRepository(entry.repoKey, request.repoKey, projects)) ?? null;
-  if (topology.thisMachineKey && sameMachineKey(request.machineKey, topology.thisMachineKey)) {
-    const copies = (project?.copies ?? [])
-      .filter((copy) => sameMachineKey(copy.machineKey, topology.thisMachineKey))
-      .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
-    return copies.map((copy) => ({
-      pin: localProjectBindingForRoot(copy.rootPath, project?.name ?? request.projectLabel ?? "Project"),
-      machineKey: topology.thisMachineKey,
-      repoKey: project?.repoKey ?? request.repoKey,
-    }));
-  }
-  const connection = connectionForMachine(topology.connections, request.machineKey);
-  if (connection?.state !== "connected") return [];
-  const candidates = connection.projects
-    .filter((entry) => entry.exists !== false && (
-      (project != null && entry.accountProjectId === project.id)
-      || sameRepository(accountRepoScopeKey(entry.gitOriginUrl), request.repoKey, projects)
-    ))
-    .sort((a, b) => Number(Boolean(b.isMain)) - Number(Boolean(a.isMain)));
-  const target = connection.target;
-  return candidates.map((found) => ({
-    pin: {
-      kind: "remote" as const,
-      key: remoteProjectBindingKey(target.id, found.projectId),
-      targetId: target.id,
-      runtimeName: target.name,
-      transport: target.transport ?? "paired",
-      ...(target.hostname ? { hostname: target.hostname } : {}),
-      projectId: found.projectId,
-      rootPath: found.rootPath,
-      displayName: found.displayName,
-      gitOriginUrl: found.gitOriginUrl,
-    },
-    machineKey: target.pairedMachine?.machineKey ?? request.machineKey,
-    repoKey: accountRepoScopeKey(found.gitOriginUrl) ?? request.repoKey,
-  }));
-}
-
 /** The name of a computer of the account, or null when unnamed. */
-function machineNameOf(machineKey: string, topology: RequestTopology): string | null {
+function machineNameOf(machineKey: string, topology: LaneShareTopology): string | null {
   if (topology.thisMachineKey && sameMachineKey(machineKey, topology.thisMachineKey)) return THIS_MACHINE_NAME;
   const connection = connectionForMachine(topology.connections, machineKey);
   if (connection?.target.name) return connection.target.name;
@@ -186,33 +81,12 @@ type RequestAnswer =
   /** Its computer can't be reached: say which, and let a no go through any computer of the owner's. */
   | { kind: "away"; text: string; denyPin: OpenProjectBinding | null };
 
-function storeLaneTypeFor(
-  laneId: string,
-  pins: readonly OpenProjectBinding[],
-  activeBindingKey: string | null,
-  activeLanes: readonly { id: string; laneType?: string | null }[],
-  crossMachineSlices: Readonly<Record<string, { binding?: { key: string } | null; lanes: readonly { id: string; laneType?: string | null }[] }>>,
-): string | null {
-  for (const target of pins) {
-    if (activeBindingKey && target.key === activeBindingKey) {
-      const own = activeLanes.find((lane) => lane.id === laneId);
-      if (own) return own.laneType ?? null;
-    }
-    for (const slice of Object.values(crossMachineSlices)) {
-      if (slice.binding?.key === target.key) {
-        const matched = slice.lanes.find((lane) => lane.id === laneId);
-        if (matched) return matched.laneType ?? null;
-      }
-    }
-  }
-  const fallbackOwn = activeLanes.find((lane) => lane.id === laneId);
-  if (fallbackOwn) return fallbackOwn.laneType ?? null;
-  for (const slice of Object.values(crossMachineSlices)) {
-    const found = slice.lanes.find((lane) => lane.id === laneId);
-    if (found) return found.laneType ?? null;
-  }
-  return null;
-}
+export type RequestsSummary = {
+  ready: boolean;
+  count: number;
+  failed: boolean;
+  signedOut: boolean;
+};
 
 /**
  * People asking for a lane of yours (a knock link, an upgrade, a wake), on
@@ -220,41 +94,20 @@ function storeLaneTypeFor(
  * computer that holds its lane, wherever this window reaches it: an open
  * tab, a connected computer, or this computer's own copy of the project.
  */
-export function RequestsForYou() {
+export function RequestsForYou({ onSummary, reloadNonce = 0 }: { onSummary?: (summary: RequestsSummary) => void; reloadNonce?: number } = {}) {
   const { boundKey, active, pin } = useBoundRuntimeReady();
   const activePin = active ? pin : null;
   const activeLanes = useAppStore((s) => s.lanes);
   const crossMachineLanesByMachineId = useRootAppStore((s) => s.crossMachineLanesByMachineId);
-  const thisMachineKey = useThisMachineKey(true);
-  const { snapshot } = useRemoteConnectionSnapshot(true);
-  const accountList = useAccountProjectList();
-  const tabKeys = useRootAppStore((s) => [
-    s.projectBinding?.key ?? "",
-    ...s.openRemoteProjectTabs.map((tab) => tab.key),
-    ...s.openProjectTabRoots,
-  ].join("|"));
 
-  const connections = React.useMemo(() => snapshot?.connections ?? [], [snapshot]);
-  const topology = React.useMemo<RequestTopology>(() => ({
-    activePin,
-    thisMachineKey,
-    connections,
-    projects: accountList.state === "ready" ? accountList.projects : null,
-    machineNames: accountList.machineNames ?? {},
-  }), [accountList, activePin, connections, thisMachineKey]);
+  const topology = useLaneShareTopology(activePin);
   const topologyRef = React.useRef(topology);
   topologyRef.current = topology;
-  // Read again only when a computer comes or goes, a tab opens or closes, or the account list changes.
-  const topologyKey = [
-    activePin?.key ?? "",
-    thisMachineKey ?? "",
-    tabKeys,
-    connections.filter((entry) => entry.state === "connected").map((entry) => `${entry.target.id}:${entry.projects.length}`).join(","),
-    accountList.state,
-    accountList.projects.length,
-  ].join("\n");
+  // Read again only when a computer, a tab or a copy of a project comes or goes.
+  const topologyKey = React.useMemo(() => laneShareTopologyKey(topology), [topology]);
 
   const [requests, setRequests] = React.useState<LaneShareGiverRequestView[] | null>(null);
+  const [readProblem, setReadProblem] = React.useState<LaneShareProblem | null>(null);
   const [routes, setRoutes] = React.useState<ReadonlyMap<string, readonly OpenProjectBinding[]>>(() => new Map());
   const [primaryRequestIds, setPrimaryRequestIds] = React.useState<ReadonlySet<string>>(() => new Set());
   const [unresolvedLaneTypeIds, setUnresolvedLaneTypeIds] = React.useState<ReadonlySet<string>>(() => new Set());
@@ -267,9 +120,11 @@ export function RequestsForYou() {
     const seq = ++loadSeq.current;
     const current = topologyRef.current;
     let account: LaneShareGiverRequestView[] | null = null;
+    let accountProblem: LaneShareProblem | null = null;
     try {
       account = await window.ade.laneShareGuest.givenRequests();
     } catch (error) {
+      accountProblem = laneShareProblem(error);
       logRendererDebugEvent("lane_share.requests_account_list_failed", { error: errorText(error) });
     }
     if (seq !== loadSeq.current) return;
@@ -280,7 +135,7 @@ export function RequestsForYou() {
     const reachable = openTabPins(current);
     for (const request of pending) {
       for (const extra of pinsForRequest(request, current)) {
-        if (!reachable.some((route) => route.pin.key === extra.pin.key)) reachable.push(extra);
+        if (!reachable.some((route) => sameBindingKey(route.pin.key, extra.pin.key))) reachable.push(extra);
       }
     }
     // Ask the computers that hold a request (and the tab's own, which also
@@ -288,7 +143,7 @@ export function RequestsForYou() {
     const askedMachines = pending.map((request) => request.machineKey);
     const asked = account == null
       ? reachable
-      : reachable.filter((route) => route.pin.key === current.activePin?.key
+      : reachable.filter((route) => sameBindingKey(route.pin.key, current.activePin?.key)
         || (route.machineKey != null && askedMachines.some((key) => sameMachineKey(key, route.machineKey)))
         || pending.some((request) => request.kind === "wake" && answerScore(request, route, current.projects) > 0));
     const answers = await Promise.allSettled(asked.map((route) => window.ade.laneShare.listRequests(route.pin)));
@@ -312,7 +167,7 @@ export function RequestsForYou() {
         const score = answerScore(request, { ...route, machineKey: route.machineKey ?? request.machineKey }, current.projects);
         if (score <= 0) continue;
         const list = candidatesById.get(request.id) ?? [];
-        if (!list.some((entry) => entry.pin.key === route.pin.key)) list.push({ pin: route.pin, score });
+        if (!list.some((entry) => sameBindingKey(entry.pin.key, route.pin.key))) list.push({ pin: route.pin, score });
         candidatesById.set(request.id, list);
       }
     });
@@ -324,19 +179,13 @@ export function RequestsForYou() {
     const sortedRequests = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
     const nextPrimaryIds = new Set<string>();
     const rootState = rootAppStoreApi.getState();
-    const pinsToLookup = new Map<string, OpenProjectBinding>();
+    const pinsToLookup = new BindingKeyMap<OpenProjectBinding>();
     const unresolvedRequests: LaneShareGiverRequestView[] = [];
     for (const request of sortedRequests) {
       if (request.kind === "wake") continue;
       const routedPins = nextRoutes.get(request.id);
       if (!routedPins || routedPins.length === 0) continue;
-      const knownType = storeLaneTypeFor(
-        request.laneId,
-        routedPins,
-        rootState.projectBinding?.key ?? null,
-        rootState.lanes,
-        rootState.crossMachineLanesByMachineId,
-      );
+      const knownType = laneTypeOnCheckouts(request.laneId, routedPins, rootState);
       if (knownType != null) {
         if (knownType === "primary") nextPrimaryIds.add(request.id);
         continue;
@@ -349,12 +198,13 @@ export function RequestsForYou() {
     setPrimaryRequestIds(nextPrimaryIds);
     setUnresolvedLaneTypeIds(shouldLookupLanes ? new Set(unresolvedRequests.map((entry) => entry.id)) : new Set());
     setListened(fulfilledPins);
+    setReadProblem(account === null ? accountProblem : null);
     setRequests(sortedRequests);
     if (shouldLookupLanes) {
       const lookupPins = [...pinsToLookup.values()];
       void Promise.allSettled(lookupPins.map((target) => window.ade.lanes.list(undefined, target))).then((laneResults) => {
         if (seq !== loadSeq.current) return;
-        const lanesByPinKey = new Map<string, readonly { id: string; laneType?: string | null }[]>();
+        const lanesByPinKey = new BindingKeyMap<readonly { id: string; laneType?: string | null }[]>();
         laneResults.forEach((result, index) => {
           if (result.status === "fulfilled" && Array.isArray(result.value)) {
             lanesByPinKey.set(lookupPins[index]!.key, result.value);
@@ -387,7 +237,7 @@ export function RequestsForYou() {
   React.useEffect(() => {
     void load();
     return () => { loadSeq.current += 1; };
-  }, [load, topologyKey]);
+  }, [load, reloadNonce, topologyKey]);
 
   // New or answered requests on any computer asked: read again (once per burst).
   const listenKey = listened.map((entry) => entry.key).sort().join("|");
@@ -469,7 +319,7 @@ export function RequestsForYou() {
         await window.ade.laneShare.denyRequest({ requestId: request.id }, first);
       }
       forgetLaneShareRequest(laneShareListKey(usedTarget, boundKey), request.id);
-      if (usedTarget.key !== boundKey) forgetLaneShareRequest(laneShareListKey(pin, boundKey), request.id);
+      if (!sameBindingKey(usedTarget.key, boundKey)) forgetLaneShareRequest(laneShareListKey(pin, boundKey), request.id);
       setRequests((current) => (current ?? []).filter((entry) => entry.id !== request.id));
       const who = laneShareRequester(request).name;
       if (approve && wake === "refused") {
@@ -497,10 +347,23 @@ export function RequestsForYou() {
   const isPrimaryFor = (request: LaneShareGiverRequestView, answer: RequestAnswer): boolean => {
     if (primaryRequestIds.has(request.id)) return true;
     if (answer.kind !== "here") return false;
-    return storeLaneTypeFor(request.laneId, answer.pins, boundKey, activeLanes, crossMachineLanesByMachineId) === "primary";
+    return laneTypeOnCheckouts(request.laneId, answer.pins, {
+      projectBinding: boundKey ? { key: boundKey } : null,
+      lanes: activeLanes,
+      crossMachineLanesByMachineId,
+    }) === "primary";
   };
 
-  if (!requests || requests.length === 0) return null;
+  const requestsReady = requests !== null;
+  const requestsCount = requests?.length ?? 0;
+  const readFailed = readProblem !== null;
+  const signedOut = readProblem?.code === "signed_out";
+  React.useEffect(() => {
+    onSummary?.({ ready: requestsReady, count: requestsCount, failed: readFailed, signedOut });
+  }, [onSummary, readFailed, requestsCount, requestsReady, signedOut]);
+
+  const showReadProblem = readProblem !== null && !signedOut;
+  if (!requests || (requests.length === 0 && !showReadProblem)) return null;
   return (
     <ModernSection
       group="Sharing"
@@ -509,24 +372,38 @@ export function RequestsForYou() {
       hint="Approve or deny access requests."
     >
       <div className="ade-modern-stack" data-testid="sharing-requests">
+        {showReadProblem ? (
+          <Banner
+            layout="inline"
+            model={{
+              id: "sharing-requests-problem",
+              tone: readProblem.blocking ? "warning" : "error",
+              title: readProblem.message,
+              report: false,
+              actions: [{ label: "Try again", onClick: () => { void load(); } }],
+            }}
+          />
+        ) : null}
         {line ? <div className="ade-shr-line-note" data-tone={line.tone ?? undefined} role={line.tone === "crit" ? "alert" : "status"}>{line.text}</div> : null}
-        <ModernRows>
-          {requests.map((request) => {
-            const answer = answerOf(request);
-            return (
-              <RequestItem
-                key={request.id}
-                request={request}
-                answer={answer}
-                isPrimary={isPrimaryFor(request, answer)}
-                laneTypePending={unresolvedLaneTypeIds.has(request.id)}
-                disabled={busy != null}
-                busy={busy === request.id}
-                onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
-              />
-            );
-          })}
-        </ModernRows>
+        {requests.length > 0 ? (
+          <ModernRows>
+            {requests.map((request) => {
+              const answer = answerOf(request);
+              return (
+                <RequestItem
+                  key={request.id}
+                  request={request}
+                  answer={answer}
+                  isPrimary={isPrimaryFor(request, answer)}
+                  laneTypePending={unresolvedLaneTypeIds.has(request.id)}
+                  disabled={busy != null}
+                  busy={busy === request.id}
+                  onDecide={(approve, targets, role) => { void decide(request, approve, targets, role); }}
+                />
+              );
+            })}
+          </ModernRows>
+        ) : null}
       </div>
     </ModernSection>
   );

@@ -80,8 +80,12 @@ echo $! > "$WORKTREE_ROOT/.ade/cache/ade-web-vite.pid"
 Wait for `ready` in the log, then open `http://localhost:<port>/work` (the port
 is in `.ade/cache/ade-web-vite.port`). Mock
 switches go in the URL (for example `?mockCloud=free`; see `browserMockCloud.ts`,
-and `browserMockProjectFlows.ts` for project copies, Publish to GitHub and
-account projects). `mockTheme` applies from the second load.
+`browserMockProjectFlows.ts` for project copies, Publish to GitHub and
+account projects, `browserMockOpenCodeSignIn.ts` and
+`browserMockAntigravitySignIn.ts` for sign-ins, and `browserMockConnectCard.ts`
+for the connect card). `mockCard=<kind>` raises a chat card
+(`browserMockCards.ts`). `mockTheme` and `mockScene` (a bundled picture, or
+`plain`) apply from the second load.
 
 To open straight on one chat, add its id: `/work?sessionId=<id>`. Take the id from
 the snapshot of step 3 (its `sessions`). Without a snapshot, the built-in fallback
@@ -90,12 +94,13 @@ not have opens the plain Work tab.
 
 ### 5. Open in the DAEX browser and capture proof
 
-Load the page, switch to the tab and show the panel BEFORE verifying content or
-capturing proof — a hidden `--background --no-panel` tab can stay stuck on the
-`"Starting DAEX..."` splash until focused and rendered:
+Pass `--keep-rendering` when you open the tab in the background: an idle hidden tab
+stops drawing after a few seconds, and the app can stay stuck on the
+`"Starting DAEX..."` splash. Then switch to the tab and show the panel BEFORE
+verifying content or capturing proof:
 
 ```bash
-daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --text   # prints the tab id
+daex browser open "http://localhost:<port>/work?sessionId=<id>" --new-tab --background --no-panel --keep-rendering --text   # prints the tab id
 daex browser wait --tab <tab-id> --load-state network-idle --text
 daex browser switch --tab <tab-id> --text
 daex browser panel --text

@@ -312,6 +312,8 @@ export type PersonalChatCallOptions = {
   signal?: AbortSignal;
   /** True only when the person's own desktop, web or phone client made the call. */
   userClient?: boolean;
+  /** The chat the calling connection runs in. A row report (`setSessionStatusNote`, …) may name only that chat. */
+  callerSessionId?: string | null;
 };
 
 export type PersonalChatScopeContract = {
@@ -320,4 +322,9 @@ export type PersonalChatScopeContract = {
   streamEvents(args: unknown): Promise<PersonalChatStreamEventsResult>;
   transcriptPath(sessionId: unknown): Promise<string | null>;
   isTurnActive(sessionId: unknown): Promise<boolean>;
+  /**
+   * The person's answer to a DAEX Cloud size request in a personal chat, or how
+   * its change ended (`cloud.tier_request_answer`). Only from their own device.
+   */
+  answerCloudTierRequest(args: unknown): Promise<unknown>;
 };

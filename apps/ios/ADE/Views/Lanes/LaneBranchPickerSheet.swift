@@ -125,6 +125,7 @@ struct LaneBranchPickerSheet: View {
       }
       .padding(EdgeInsets(top: 14, leading: 16, bottom: 24, trailing: 16))
     }
+    .scrollIndicators(.hidden)
   }
 
   private var currentBranchCard: some View {
@@ -260,6 +261,7 @@ struct LaneBranchPickerSheet: View {
           }
         }
       }
+      .scrollIndicators(.hidden)
       .frame(maxHeight: startPointOptions.count > 4 ? 220 : nil)
       .accessibilityLabel(title)
       .accessibilityValue(startPointDisplayLabel(for: selection.wrappedValue))
@@ -289,6 +291,7 @@ struct LaneBranchPickerSheet: View {
           }
         }
       }
+      .scrollIndicators(.hidden)
       .frame(maxHeight: baseRefOptions.count > 4 ? 220 : nil)
       .accessibilityLabel(title)
       .accessibilityValue(selection.wrappedValue)

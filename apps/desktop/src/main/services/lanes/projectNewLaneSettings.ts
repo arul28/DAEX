@@ -25,6 +25,7 @@ import {
   newLaneChoiceRows,
   PROJECT_NEW_LANE_KEYS,
   repositoryKeysOf,
+  settleNewLaneRows,
   signedInAccount,
   type NewLaneAccountStore,
   type NewLaneChoices,
@@ -393,6 +394,7 @@ export function createProjectNewLaneSettings(args: {
           return nothing;
         }
         giveRowsTo(user);
+        settleNewLaneRows(accountRows!, repositoryKeysOf(readOriginUrl())?.read ?? []);
         // The newest first: what an older version kept then differs from it, and asks.
         if (changedHere()) {
           const rows = Object.fromEntries(Object.entries(file.rows()).filter(([row]) => row.startsWith(`${HERE_SCOPE}|`)));

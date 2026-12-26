@@ -854,7 +854,7 @@ describe("multi-project RPC server", () => {
     await expect(laptop(action("mac_desktop", "startStream", { laneId: hostedScout }))).resolves.toMatchObject({ result: { laneId: hostedScout } });
     // A shell with no chat may be an agent's: the trusted role alone does not make it the person. Never a remote brain.
     const chatless = await connect({ callerId: "ade-cli:2", role: "cto" });
-    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession")]) await denied(chatless, call);
+    for (const call of [action("mac_desktop", "start", { laneId: hostedScout }), action("linear_oauth", "startSession"), action("linear_oauth", "cancelSession", { sessionId: "oauth-1" })]) await denied(chatless, call);
     expect([startStream, start, startSession].map((call) => call.mock.calls.length)).toEqual([2, 1, 1]);
     const brain = await connect({ callerId: "desktop", role: "cto" }, CTO_REMOTE_CLIENT_NAME);
     await expect(brain(action("mac_desktop", "startStream", { laneId: hostedScout }))).rejects.toMatchObject({ code: JsonRpcErrorCode.invalidRequest });
@@ -1773,7 +1773,7 @@ describe("calls from another machine's agents", () => {
           chatSessionId: "chat-1",
           machineKey: "machine-a",
           machineName: "MacBook Pro",
-          permissionLevel: "auto-edit",
+          permissionLevel: "auto-edit", childReportMode: "on_milestone",
           wakeToken: "token-for-child-1",
         },
         name: "run_ade_action",
@@ -1796,7 +1796,7 @@ describe("calls from another machine's agents", () => {
     expect(externalChatContext("remote:device-a:chat-1")).toMatchObject({
       machineKey: "machine-a",
       machineName: "MacBook Pro",
-      permissionLevel: "auto-edit",
+      permissionLevel: "auto-edit", childReportMode: "on_milestone",
     });
     expect(childWakeToken("child-1")).toBe("token-for-child-1");
     remote.handler.dispose();
@@ -1949,7 +1949,7 @@ describe("calls from another machine's agents", () => {
         method: "personalChats.call",
         params: { action: "respondToInput", args: { itemId: "item-1" } },
       });
-      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" });
+      expect(personalCall).toHaveBeenLastCalledWith("respondToInput", { itemId: "item-1" }, { callerSessionId: "scout-chat-1" });
       await agent({ jsonrpc: "2.0", id: 5, method: "bots.call", params: cardAnswer });
       expect(botsCall).toHaveBeenLastCalledWith(cardAnswer, expect.objectContaining({ userClient: false, thisDesktop: false }));
       agent.dispose();

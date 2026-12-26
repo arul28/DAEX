@@ -76,14 +76,6 @@ export function summarizePipelineStates(
   return buckets;
 }
 
-/**
- * States that should be surfaced to the user rather than folded into "done":
- * anything failing, unresolved, or still moving.
- */
-export function isAttentionState(state: PrPipelineState): boolean {
-  return state === "failed" || state === "unknown" || state === "running" || state === "queued";
-}
-
 /** True when nothing is queued or running — the pipeline has settled. */
 export function isPipelineTerminal(buckets: PrCheckBuckets): boolean {
   return buckets.running === 0 && buckets.queued === 0;
@@ -261,52 +253,9 @@ export function buildUnifiedChecks(checks: PrCheck[], actionRuns: PrActionRun[])
   return items;
 }
 
-export function findUnifiedCheckId(check: PrCheck, checks: PrCheck[], actionRuns: PrActionRun[]): string | null {
-  const unified = buildUnifiedChecks(checks, actionRuns);
-  if (unified.length === 0) return null;
-
-  const actionsJobId = extractActionsJobId(check.detailsUrl);
-  if (actionsJobId) {
-    const byJobId = unified.find((item) => item.id === `job-${actionsJobId}`);
-    if (byJobId) return byJobId.id;
-  }
-
-  const normalizedName = normalizeCheckName(check.name);
-  const exact = unified.find(
-    (item) =>
-      normalizeCheckName(item.name) === normalizedName
-      || normalizeCheckName(item.displayName) === normalizedName,
-  );
-  if (exact) return exact.id;
-
-  const slashIdx = check.name.indexOf("/");
-  if (slashIdx > 0) {
-    const workflowPart = check.name.slice(0, slashIdx).trim();
-    const jobPart = check.name.slice(slashIdx + 1).trim();
-    const composite = normalizeCheckComposite(workflowPart, jobPart);
-    const byComposite = unified.find((item) => normalizeCheckName(item.name) === composite);
-    if (byComposite) return byComposite.id;
-  }
-
-  const fallback = unified.find((item) => item.id === unifiedCheckRowId(check));
-  return fallback?.id ?? null;
-}
-
 export function formatCheckDuration(seconds: number): string {
   if (seconds < 60) return `${seconds}s`;
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
-}
-
-export function unifiedChecksToPrChecks(checks: PrCheck[], actionRuns: PrActionRun[]): PrCheck[] {
-  return buildUnifiedChecks(checks, actionRuns).map((c): PrCheck => ({
-    name: c.displayName,
-    status: c.status,
-    conclusion: c.conclusion,
-    detailsUrl: c.detailsUrl,
-    // Carried through, not nulled: consumers compute live elapsed from these.
-    startedAt: c.startedAt,
-    completedAt: c.completedAt,
-  }));
 }

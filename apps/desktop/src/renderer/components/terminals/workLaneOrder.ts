@@ -11,20 +11,19 @@
  * and hand over plain data — so the ordering rules are unit-testable without
  * mounting a sidebar.
  */
-import { compareTextNatural } from "../../../shared/formatting";
+import {
+  compareBySortMode,
+  compareDescNullsLast,
+  normalizeWorkLaneSortMode,
+  WORK_LANE_SORT_MODES,
+  type WorkLaneSortMode,
+} from "../../../shared/workSort";
 import { parseIsoTimestampCached } from "../../lib/isoTimestampCache";
 
 /** MIME type for a lane-header drag. Distinguishes it from a session-card drag. */
 export const ADE_WORK_LANE_DND_MIME = "application/x-ade-work-lane";
 
-export type WorkLaneSortMode = "activity" | "name" | "created" | "manual";
-
-export const WORK_LANE_SORT_MODES: readonly WorkLaneSortMode[] = [
-  "activity",
-  "name",
-  "created",
-  "manual",
-];
+export { normalizeWorkLaneSortMode, WORK_LANE_SORT_MODES, type WorkLaneSortMode };
 
 /**
  * Filing tier. Pins outrank quietness: a pinned lane stays up top even when
@@ -47,12 +46,6 @@ export type WorkLaneOrderInput = {
   pinned: boolean;
 };
 
-export function normalizeWorkLaneSortMode(value: unknown): WorkLaneSortMode {
-  return WORK_LANE_SORT_MODES.includes(value as WorkLaneSortMode)
-    ? value as WorkLaneSortMode
-    : "created";
-}
-
 export function workLaneTier(input: Pick<WorkLaneOrderInput, "pinned" | "quiet">): WorkLaneTier {
   if (input.pinned) return "pinned";
   return input.quiet ? "quiet" : "active";
@@ -64,39 +57,6 @@ const TIER_RANK: Record<WorkLaneTier, number> = { pinned: 0, active: 1, quiet: 2
 function createdAtMs(value: string): number | null {
   const parsed = parseIsoTimestampCached(value);
   return Number.isNaN(parsed) ? null : parsed;
-}
-
-/** Descending numeric compare that always sorts `null` last, in either direction. */
-function compareDescNullsLast(a: number | null, b: number | null): number {
-  if (a === b) return 0;
-  if (a === null) return 1;
-  if (b === null) return -1;
-  return b - a;
-}
-
-function compareByMode(
-  a: WorkLaneOrderInput,
-  b: WorkLaneOrderInput,
-  mode: WorkLaneSortMode,
-  manualIndex: ReadonlyMap<string, number>,
-): number {
-  switch (mode) {
-    case "activity":
-      return compareDescNullsLast(a.lastActivityMs, b.lastActivityMs);
-    case "name":
-      return compareTextNatural(a.name, b.name);
-    case "manual": {
-      // Lanes with no recorded position sort after every placed lane, in the
-      // fallback order below — so a newly created lane appears predictably
-      // rather than jumping to an arbitrary slot.
-      const ai = manualIndex.get(a.id) ?? Number.POSITIVE_INFINITY;
-      const bi = manualIndex.get(b.id) ?? Number.POSITIVE_INFINITY;
-      return ai === bi ? 0 : ai - bi;
-    }
-    case "created":
-    default:
-      return compareDescNullsLast(createdAtMs(a.createdAt), createdAtMs(b.createdAt));
-  }
 }
 
 /**
@@ -125,10 +85,17 @@ export function compareWorkLanes(
   const tierDelta = TIER_RANK[workLaneTier(a)] - TIER_RANK[workLaneTier(b)];
   if (tierDelta !== 0) return tierDelta;
 
-  const modeDelta = compareByMode(a, b, mode, manualIndex);
+  const aCreatedMs = createdAtMs(a.createdAt);
+  const bCreatedMs = createdAtMs(b.createdAt);
+  const modeDelta = compareBySortMode(
+    { id: a.id, name: a.name, createdMs: aCreatedMs, latestMs: a.lastActivityMs },
+    { id: b.id, name: b.name, createdMs: bCreatedMs, latestMs: b.lastActivityMs },
+    mode,
+    manualIndex,
+  );
   if (modeDelta !== 0) return modeDelta;
 
-  const createdDelta = compareDescNullsLast(createdAtMs(a.createdAt), createdAtMs(b.createdAt));
+  const createdDelta = compareDescNullsLast(aCreatedMs, bCreatedMs);
   if (createdDelta !== 0) return createdDelta;
 
   return a.id.localeCompare(b.id);

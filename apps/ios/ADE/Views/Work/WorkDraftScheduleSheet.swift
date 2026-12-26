@@ -189,6 +189,7 @@ struct WorkDraftScheduleSheet: View {
         summarySection
       }
       .listStyle(.insetGrouped)
+      .scrollIndicators(.hidden)
       .navigationTitle("Schedule send")
       .navigationBarTitleDisplayMode(.inline)
       .toolbar {

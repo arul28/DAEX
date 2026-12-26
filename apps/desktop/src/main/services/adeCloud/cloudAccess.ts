@@ -7,7 +7,7 @@
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { cloudStatusAwake, type CloudStatus } from "../../../shared/adeCloud";
 import { clearCloudApiEtagCache } from "../../../shared/cloudApiClient";
-import { adeWithheldAgentSkills, setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
+import { lastKnownWithheldAgentSkills, setAdeCloudIphoneSkillVisible, setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../../shared/agentSkillRoots";
 import { adePromptAgentSkillRoots, warmFilteredAgentSkillRootsAsync } from "../skills/agentSkillRuntimeService";
 import type { AccountVaultResult } from "../../../shared/types/accountVault";
 import {
@@ -310,12 +310,14 @@ export async function readCloudAccessView(deps: CloudAccessDeps): Promise<CloudA
 let lastWarmedWithheldSkillsKey: string | null = null;
 
 function warmWithheldSkillMirrors(): void {
-  if (process.env.VITEST) return;
-  const withheld = adeWithheldAgentSkills();
+  // This runs on each answer, so it must not ask for the next one.
+  const withheld = lastKnownWithheldAgentSkills();
   if (!withheld.length) return;
   const key = [...withheld].sort().join(",");
   if (lastWarmedWithheldSkillsKey === key) return;
   lastWarmedWithheldSkillsKey = key;
+  // A test run must not copy skills into this computer's own DAEX home.
+  if (process.env.VITEST) return;
   void warmFilteredAgentSkillRootsAsync(adePromptAgentSkillRoots({ includeWithheld: true }), withheld);
 }
 
@@ -326,12 +328,18 @@ function warmWithheldSkillMirrors(): void {
  */
 export function watchCloudAccessForSkills(deps: CloudAccessDeps): void {
   warmWithheldSkillMirrors();
+  // One ask at a time, until all that its answer starts has run. Signed out, or
+  // soon after a failed ask, the answer comes at once with no server question.
+  let asking = false;
   setAgentSkillAccessRefresh(() => {
     const fresh = accessCache?.key === accessKey(deps) && Date.now() - accessCache.at < ACCESS_TTL_MS;
-    if (fresh || accessAsking) return;
-    void cloudAccessEnabled(deps).catch((error: unknown) => {
-      deps.logger?.warn("cloud.skill_access_read_failed", { error: getErrorMessage(error) });
-    });
+    if (fresh || asking) return;
+    asking = true;
+    void cloudAccessEnabled(deps)
+      .catch((error: unknown) => {
+        deps.logger?.warn("cloud.skill_access_read_failed", { error: getErrorMessage(error) });
+      })
+      .finally(() => { asking = false; });
   });
 }
 

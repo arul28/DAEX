@@ -23,6 +23,7 @@ struct PrRemoteLaneLink: Equatable {
   let repoName: String
   let githubPrNumber: Int
   /// Namespaced lane id (`fleet|<machineKey>|<laneId>`).
+  /// It names its checkout too when another copy there has the same id.
   let laneId: String
   let laneName: String?
   let machineKey: String
@@ -53,6 +54,7 @@ struct PrLaneMachine: Identifiable, Equatable {
 /// What the PR screens know about the machines holding the focused repository.
 struct PrMachineContext: Equatable {
   var focusedName: String
+  var focusedMachineKey: String? = nil
   /// Names of the other machines with a checkout, by machine key. Empty when
   /// the project is on one machine only: then no screen names a machine.
   var remoteNames: [String: String] = [:]
@@ -61,6 +63,9 @@ struct PrMachineContext: Equatable {
   /// The other machines that are off (`showsOffline`).
   var offlineKeys: Set<String> = []
   var focusedIsOffline = false
+  /// By lane id, for the lanes of a machine's second copy of the project: the
+  /// machine and the copy's folder (`ProjectCopyMachine.secondCopyFolders`).
+  var laneCopyNames: [String: String] = [:]
 
   static let single = PrMachineContext(focusedName: "This machine")
 
@@ -70,14 +75,21 @@ struct PrMachineContext: Equatable {
   /// machine or there is no lane.
   func machineName(forLaneId laneId: String?) -> String? {
     guard spansMachines, let laneId, !laneId.isEmpty else { return nil }
-    if let remote = workParseRemoteLaneId(laneId) { return remoteNames[remote.machineKey] }
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey != focusedMachineKey { return remoteNames[remote.machineKey] }
     return focusedName
+  }
+
+  /// What the lane picker adds to a lane: its machine, and its folder when that
+  /// machine has another copy of the project with the same lanes.
+  func pickerPlace(forLaneId laneId: String) -> String? {
+    laneCopyNames[laneId] ?? machineName(forLaneId: laneId)
   }
 
   /// That name, only while the machine is off: the lane then takes no actions.
   func offlineMachineName(forLaneId laneId: String?) -> String? {
     guard let laneId, let name = machineName(forLaneId: laneId) else { return nil }
-    let isOffline = workParseRemoteLaneId(laneId).map { offlineKeys.contains($0.machineKey) } ?? focusedIsOffline
+    let key = workParseRemoteLaneId(laneId)?.machineKey
+    let isOffline = key == nil || key == focusedMachineKey ? focusedIsOffline : key.map(offlineKeys.contains) == true
     return isOffline ? name : nil
   }
 }
@@ -153,7 +165,8 @@ func prApplyRemoteLaneLinks(
 }
 
 /// The PRs tab's view of the other paired machines: each machine's PR ↔ lane
-/// links for its checkout of the focused repository, and a live one's lanes
+/// links for its checkouts of the focused repository (the focused machine's
+/// too, for the ones that are not the open project), and a live one's lanes
 /// (for linking a PR to one). Reads run only while the tab is visible, at most
 /// one per machine at a time, each bounded, and never hold up the GitHub list.
 @MainActor
@@ -161,15 +174,19 @@ final class PrRemoteMachinesModel: ObservableObject {
   struct Machine: Equatable, Identifiable {
     let machineKey: String
     let name: String
-    /// The project id and root of the repository's checkout on that machine.
+    /// The project id and root of the repository's main checkout on that machine.
     let projectId: String
     let rootPath: String?
     let isLive: Bool
-    let runningCount: Int
+    /// The open computer: only its other checkouts' lanes and links.
+    let isFocused: Bool
+    var runningCount: Int
     /// Its lanes from the last roster, with namespaced ids. Empty when not live.
-    let lanes: [LaneSummary]
+    var lanes: [LaneSummary]
+    /// By lane id: the name of the second copy a lane is in.
+    var laneCopyNames: [String: String] = [:]
     /// Its PR ↔ lane links, from its last answer when it is not live.
-    let links: [PrRemoteLaneLink]
+    var links: [PrRemoteLaneLink]
     var id: String { machineKey }
     /// The project id a command for this checkout carries.
     var markedProjectId: String { syncFleetMarkedProjectId(machineKey: machineKey, projectId: projectId) }
@@ -179,9 +196,11 @@ final class PrRemoteMachinesModel: ObservableObject {
   static let refreshIntervalNanoseconds: UInt64 = LaneRemoteMachinesModel.refreshIntervalNanoseconds
 
   @Published private(set) var machines: [Machine] = []
+  /// `machines` without the open computer, which every list names already.
+  var otherMachines: [Machine] { machines.filter { !$0.isFocused } }
   /// The last successful read of each machine: kept while a read fails, and
   /// for a day after the machine's last answer.
-  /// Keyed by `laneRemoteReadKey`: a read belongs to one machine's checkout.
+  /// Keyed by the checkout's `id`: a read belongs to one machine's checkout.
   private var lastRead: [String: [PrRemoteSummaryRow]] = [:]
   /// Bumped by `reset()`: a refresh from before it publishes nothing.
   private var generation = 0
@@ -250,17 +269,17 @@ final class PrRemoteMachinesModel: ObservableObject {
   }
 
   private func refreshRead(sync: SyncService, fleet: MachineFleet, generation runGeneration: Int) async {
-    let repos = sync.remoteReposForActiveProject()
+    let repos = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
     var results: [String: [PrRemoteSummaryRow]] = [:]
     await withTaskGroup(of: (String, [PrRemoteSummaryRow]?).self) { group in
-      for repo in repos where fleet.isLive(repo.machineKey) {
+      for repo in repos where sync.isFocusedAndLive(repo.machineKey) || fleet.isLive(repo.machineKey) {
         group.addTask { @MainActor in
           // A failed read keeps the last one; an offline machine is not an error.
           let rows = try? await sync.fetchRemotePullRequestRows(
             repo: repo,
             timeoutNanoseconds: LaneRemoteMachinesModel.readTimeoutNanoseconds
           )
-          return (laneRemoteReadKey(repo), rows)
+          return (repo.id, rows)
         }
       }
       for await (key, rows) in group {
@@ -271,20 +290,32 @@ final class PrRemoteMachinesModel: ObservableObject {
     // The project or the fleet may have changed while the reads ran; build
     // from the repos as they are now. A read of another checkout (the project
     // switched) matches no current key and is dropped.
-    let current = sync.remoteReposForActiveProject()
-    let currentKeys = Set(current.map(laneRemoteReadKey))
+    let current = sync.focusedMachineOtherCheckouts() + sync.remoteReposForActiveProject()
+    let currentKeys = Set(current.map(\.id))
     lastRead = lastRead.filter { currentKeys.contains($0.key) }
     for (key, rows) in results where currentKeys.contains(key) {
       lastRead[key] = rows
     }
     var next: [Machine] = []
+    // A PR's lane can be an archived one, which no roster lists.
+    let ids = sync.copyLaneIds(of: current) { [lastRead] repo in
+      (lastRead[repo.id] ?? []).compactMap(\.laneId).map { workParseRemoteLaneId($0)?.laneId ?? $0 }
+    }
+    let folders = ProjectCopyMachine.secondCopyFolders(of: current, focusedMachineKey: sync.focusedMachineKey)
     for repo in current {
-      let machine = fleet.machine(for: repo.machineKey)
-      let isLive = machine?.state == .live
-      let key = laneRemoteReadKey(repo)
-      if !isLive, machine?.answeredRecently() != true { lastRead[key] = nil }
-      let lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
+      let isFocused = repo.machineKey == sync.focusedMachineKey
+      let machine = isFocused ? nil : fleet.machine(for: repo.machineKey)
+      let isLive = isFocused ? sync.isFocusedAndLive(repo.machineKey) : machine?.state == .live
+      let key = repo.id
+      if !isLive, !isFocused, machine?.answeredRecently() != true { lastRead[key] = nil }
+      var lanes = laneRemoteRosterSnapshots(repo).map(\.lane)
       let names = Dictionary(lanes.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+      // Two copies on one machine can hold a lane with one id: the picker
+      // lists both, and a pick or a PR's lane goes to its own.
+      for index in lanes.indices { lanes[index].id = ids.laneId(lanes[index].id, in: repo) }
+      let laneCopyNames = folders[repo.id].map { folder in
+        Dictionary(lanes.map { ($0.id, "\(repo.machineName) (\(folder))") }, uniquingKeysWith: { first, _ in first })
+      } ?? [:]
       let links: [PrRemoteLaneLink] = (lastRead[key] ?? []).compactMap { row in
         guard row.unmapped != true, let laneId = row.laneId, !laneId.isEmpty else { return nil }
         // The router namespaced the reply's lane ids; do it here too when an
@@ -296,11 +327,22 @@ final class PrRemoteMachinesModel: ObservableObject {
           repoOwner: row.repoOwner,
           repoName: row.repoName,
           githubPrNumber: row.githubPrNumber,
-          laneId: tagged,
+          laneId: ids.laneId(tagged, in: repo),
           laneName: names[tagged],
           machineKey: repo.machineKey,
           machineName: repo.machineName
         )
+      }
+      let runningCount = machine?.projects.first { $0.projectId == repo.projectId }?.runningCount ?? 0
+      // Another checkout of a listed machine joins that machine's entry.
+      if let index = next.firstIndex(where: { $0.machineKey == repo.machineKey }) {
+        next[index].runningCount += runningCount
+        if isLive {
+          next[index].lanes += lanes
+          next[index].laneCopyNames.merge(laneCopyNames) { first, _ in first }
+        }
+        next[index].links += links
+        continue
       }
       next.append(Machine(
         machineKey: repo.machineKey,
@@ -308,8 +350,10 @@ final class PrRemoteMachinesModel: ObservableObject {
         projectId: repo.projectId,
         rootPath: repo.rootPath,
         isLive: isLive,
-        runningCount: machine?.projects.first { $0.projectId == repo.projectId }?.runningCount ?? 0,
+        isFocused: isFocused,
+        runningCount: runningCount,
         lanes: isLive ? lanes : [],
+        laneCopyNames: isLive ? laneCopyNames : [:],
         links: links
       ))
     }

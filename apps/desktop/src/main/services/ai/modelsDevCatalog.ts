@@ -8,6 +8,8 @@
 // usage cost) goes through `pickModelsDevEntries`.
 // ---------------------------------------------------------------------------
 
+import { isRecord } from "../../../shared/guards";
+
 export const MODELS_DEV_API_URL = "https://models.dev/api.json";
 
 export type ModelsDevRateBlock = {
@@ -61,10 +63,6 @@ function vendorForModel(modelId: string): string | null {
     if (pattern.test(lower)) return vendor;
   }
   return null;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Strip a reseller's vendor path (`anthropic/claude-x`) down to the model id. */

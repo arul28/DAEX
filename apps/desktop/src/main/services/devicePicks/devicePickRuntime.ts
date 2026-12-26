@@ -9,6 +9,7 @@ import { isChatToolType } from "../../../shared/sessionSpawnNesting";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
 import { devicePickSettingKey, type DevicePickKind } from "../../../shared/devicePicks";
 import type { CloudAccountStatus } from "../adeCloud/cloudAccountStatus";
+import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import { captureFeatureUsedAnalytics } from "../analytics/featureProductAnalytics";
 import { createApplePlanPrefsStore, type ApplePlanPrefsDb } from "../apple/applePlanPrefs";
 import { saveSimulatorModelPick } from "../apple/applePlanSimulatorLine";
@@ -33,7 +34,7 @@ type DevicePickRuntimeHost = {
   /** This computer's account key. */
   selfKey: () => string | null;
   computers: () => Promise<AccountComputer[]>;
-  /** Null on a cloud computer's own chat: it has nothing to borrow. */
+  /** Null with no cloud account: nothing to borrow. */
   cloudStatus: () => Promise<CloudAccountStatus | null>;
   /** This chat's own borrowed cloud computers. */
   ownCloud: (chatSessionId: string) => Promise<{ linux: "running" | "asleep" | null; mac: "running" | "asleep" | null }>;
@@ -136,6 +137,7 @@ export function createDevicePicks(host: DevicePickRuntimeHost): DevicePickServic
         computers,
         cloud,
         ownCloud,
+        hostCloudOs: adeCloudComputerOs(),
       });
     })();
     recent.delete(key);

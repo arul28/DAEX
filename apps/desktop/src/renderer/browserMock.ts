@@ -147,6 +147,7 @@ import {
   type LaneListSnapshot,
   type LaneSummary,
   type OpenProjectBinding,
+  type RemoteOpenProjectBinding,
   type AgentChatRestoreCancelledQueueResult,
   type AgentChatResolveUnprocessedMessageArgs,
   type AgentChatResolveUnprocessedMessageResult,
@@ -165,7 +166,7 @@ import {
 } from "../shared/types";
 import { installTimingFromPatch, switchesFromInstallTiming } from "../shared/updateInstallTiming";
 import type { ChatLaunchEvent, ChatLaunchSnapshot } from "../shared/types/chatLaunch";
-import type { LaneEnvInitStep } from "../shared/types/config";
+import type { AiProviderModelListArgs, AiProviderModelListResult, LaneEnvInitStep } from "../shared/types/config";
 import type { AccountSettingRow } from "../shared/types/accountSettings";
 import { THIS_MACHINE_NAME } from "../shared/machineIdentity";
 import { BOT_GROUPS_SETTING_KEY, BOT_PINS_SETTING_KEY, BOT_SETTING_SCOPE, botSettingKey, ctoBotIdFor, ctoBotScopeFor, parseBotRows, type BotRegistryRowInput } from "../shared/botRegistry";
@@ -235,6 +236,10 @@ import { applyBrowserMockProjectFlows } from "./browserMockProjectFlows";
 import { applyBrowserMockProjectMove } from "./browserMockProjectMove";
 import { applyBrowserMockProviderLogins } from "./browserMockProviderLogins";
 import { applyBrowserMockComputerSignIns } from "./browserMockComputerSignIns";
+import { applyBrowserMockAntigravitySignIn } from "./browserMockAntigravitySignIn";
+import { applyBrowserMockConnectCard } from "./browserMockConnectCard";
+import { applyBrowserMockOpenCodeSignIn } from "./browserMockOpenCodeSignIn";
+import { applyBrowserMockTrackers } from "./browserMockTrackers";
 import { browserMockCtoSpawnEvents } from "./browserMockCtoSpawns";
 import { installBrowserMockScoutTexts } from "./browserMockScoutTexts";
 import { browserMockScoutChatPolishEvents, browserMockScoutNotesEvents, browserMockScoutStallEvents } from "./browserMockScoutChatPolish";
@@ -1433,8 +1438,24 @@ if (typeof window !== "undefined") {
       prefs.themeFollowsSystem = false;
       window.localStorage.setItem(key, JSON.stringify(prefs));
     }
+    // `?mockScene=twilight-sky` (any bundled picture) or `?mockScene=plain`: what fills the window behind the app.
+    const mockScene = new URLSearchParams(window.location.search).get("mockScene")?.trim();
+    if (mockScene) {
+      const key = "ade.userPreferences.v1";
+      const prefs = JSON.parse(window.localStorage.getItem(key) ?? "{}") ?? {};
+      prefs.interfacePreferences = {
+        ...prefs.interfacePreferences,
+        scene: {
+          ...DEFAULT_SCENE_PREFERENCES,
+          mode: mockScene === "plain" ? "plain" : "image",
+          imageId: mockScene === "plain" ? null : `ade:${mockScene}`,
+          choiceMade: true,
+        },
+      };
+      window.localStorage.setItem(key, JSON.stringify(prefs));
+    }
   } catch {
-    // A preview without storage keeps the default theme.
+    // A preview without storage keeps the default theme and scene.
   }
 }
 
@@ -5271,8 +5292,8 @@ const BROWSER_MOCK_DEVICE_PLACES: Record<DevicePickKind, Array<DevicePickPlace &
   ios: [
     { id: "machine:mock-macbook", label: "MacBook", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your MacBook on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-macbook" },
     { id: "machine:mock-mac-studio", label: "Mac Studio", subtitle: "Runs an iPhone simulator.", needs: ["Streams here so you can tap around.", "Just keep your Mac Studio on."], eta: "2–4 min", costKind: "free", costBadge: "Free", recommended: false, requiresSpendConsent: false, machineKey: "mock-mac-studio" },
-    { id: "cloud-iphone", label: `${BRAND.CLOUD_NAME} iPhone`, subtitle: "A virtual iPhone in the cloud.", needs: ["5 credits a minute, only while it runs."], eta: "About 1 min", costKind: "credits", costBadge: "5 credits/min", recommended: false, requiresSpendConsent: true, price: "credits|5|5 credits/min" },
-    { id: "cloud-mac", label: `${BRAND.CLOUD_NAME} Mac`, subtitle: "A Mac in the cloud, just for this chat.", needs: ["It uses credits while it runs.", "It stops by itself when it’s idle."], eta: "5–10 min", costKind: "credits", costBadge: "4 credits/min", recommended: false, requiresSpendConsent: true, price: "credits|4|4 credits/min" },
+    { id: "cloud-iphone", label: `${BRAND.CLOUD_NAME} iPhone`, subtitle: "A virtual iPhone in the cloud.", needs: ["Up to 5 credits a minute, only while it runs."], eta: "1–2 min", costKind: "credits", costBadge: "4 credits a minute with ads · 5 with no ads", recommended: false, requiresSpendConsent: true, price: "credits|5|4 credits a minute with ads · 5 with no ads" },
+    { id: "cloud-mac", label: `${BRAND.CLOUD_NAME} Mac`, subtitle: "Only if you can’t use Cloud iPhone.", needs: ["Cloud iPhone starts faster and uses fewer credits.", "It uses credits while it runs.", "It stops by itself when it’s idle."], eta: "5–10 min", costKind: "credits", costBadge: "4 credits a minute with ads · 5 with no ads", recommended: false, requiresSpendConsent: true, price: "credits|5|4 credits a minute with ads · 5 with no ads" },
   ],
   android: [
     { id: "here", label: "Windows PC", subtitle: "Android emulator, live here.", costKind: "free", costBadge: "Free", recommended: true, requiresSpendConsent: false, machineKey: "mock-pc", platform: "win32" },
@@ -6350,6 +6371,13 @@ function setMockFallbackChain(args: any = {}): any {
   return mockFallbackChainView(sessionId, notes);
 }
 
+/** As Claude Code 2.1.354 words them. */
+const MOCK_PLUGIN_ERRORS = [
+  { plugin: "deploy-tools@acme", reason: "Dependency \"release-notes@acme\" is not installed — run `claude plugin install release-notes@acme`, or check that its marketplace is added" },
+  { plugin: "db-helpers@acme", reason: "Dependency \"sql-format@acme\" is disabled — enable it or remove the dependency" },
+  { plugin: "house-style", reason: "Path not found: /Users/ada/plugins/house-style" },
+];
+
 /** Fixed on the first read, so the pause chip counts down to one reset. */
 let mockUsageLimitResetAt: string | null = null;
 
@@ -6444,6 +6472,10 @@ function mockAgentChatSummaryFromSession(session: any): any | null {
     requestedCwd: session.resumeMetadata?.requestedCwd ?? null,
     orchestrationParentSessionId: session.orchestrationParentSessionId ?? undefined,
     spawnKind: session.spawnKind ?? undefined,
+    // `?mockPluginErrors=3`: Claude left out that many plugins (1 with no number).
+    ...(provider === "claude" && browserMockFlag("mockPluginErrors")
+      ? { claudePluginErrors: MOCK_PLUGIN_ERRORS.slice(0, Number(new URLSearchParams(window.location.search).get("mockPluginErrors")) || 1) }
+      : {}),
     fallbackChain: MOCK_FALLBACK_CHAINS.get(String(session.id))?.chain ?? null,
     fallbackChainState: MOCK_FALLBACK_CHAINS.get(String(session.id))?.state ?? null,
     usageLimitResume: mockUsageLimitResume(String(session.id)),
@@ -9350,7 +9382,19 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           ];
       return {
         // `?mockNewIntegration`: every chat's agent started before this integration was added.
-        chatStatus: async () => ({ missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [], changed: [], removed: [] }),
+        // `?mockMcpSignIn=HIGGSFIELD,linear`: these servers need a sign-in in every chat;
+        // another `mockMcpSignInKey` is a later sign-in that ended, so a hidden chip is back.
+        chatStatus: async () => {
+          const params = new URLSearchParams(window.location.search);
+          const needsSignIn = (params.get("mockMcpSignIn") ?? "").split(",").filter(Boolean);
+          return {
+            missing: browserMockFlag("mockNewIntegration") ? ["Notion"] : [],
+            changed: [],
+            removed: [],
+            needsSignIn,
+            signInKeys: Object.fromEntries(needsSignIn.map((name) => [name, params.get("mockMcpSignInKey") ?? ""])),
+          };
+        },
         context: async () => ({
           deviceOffKey: "device.browser-mock.mcp.off",
           machineKey: "mk_studio",
@@ -10499,7 +10543,8 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         };
       },
       listMyGitHubRepos: resolvedArg2({ repos: [] }),
-      openProject: async (id: string, projectId: string) => ({
+      // A DAEX Cloud tab opens with the binding it brings, as in preload.
+      openProject: async (id: string, projectId: string, adeCloud?: RemoteOpenProjectBinding | null) => adeCloud ?? {
         kind: "remote" as const,
         key: remoteProjectBindingKey(id, projectId),
         targetId: id,
@@ -10507,7 +10552,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         projectId,
         rootPath: "/Users/ade/mock-project",
         displayName: "mock-project",
-      }),
+      },
       callAction: async (
         _id: string,
         _projectId: string,
@@ -10658,6 +10703,15 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
         cursorAuthLogin: { ok: false, error: "browser" }, cursorAuthLogout: { ok: false, error: "browser" },
         cursorAuthCancel: undefined, cursorCloudWatchMirror: undefined,
       }),
+      // A gateway with a long list. A key or endpoint with "bad" in it fails like a real one.
+      loadProviderModels: async (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const { host } = new URL(args.baseUrl);
+        if (args.apiKey?.includes("bad")) return { ok: false, message: `${host} refused the key. Check the key and try again.` };
+        if (host.includes("bad")) return { ok: false, message: `${BRAND.NAME} could not reach ${host}. Check the endpoint and try again.` };
+        const makers = ["anthropic/claude", "deepseek/chat", "google/gemini", "meta/llama", "mistral/large", "moonshot/kimi", "openai/gpt", "qwen/coder", "xai/grok"];
+        return { ok: true, models: makers.flatMap((maker) => Array.from({ length: 36 }, (_, i) => `${maker}-${(i + 10) / 10}`)) };
+      },
       ...stubEvents<Ade["ai"]>("onOpencodeOAuthStatus", "onPiAuthStatus", "onCursorAuthStatus"),
       verifyProviderSignIn: async (args: { provider: string }) => ({
         provider: args.provider,
@@ -15202,6 +15256,10 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
   applyBrowserMockUpdateGate(w.ade, { lanes: MOCK_LANES, sessions: MOCK_SESSIONS });
   applyBrowserMockProviderLogins(w.ade); // `?mockSignIns=`: ADE Cloud sign-ins
   applyBrowserMockComputerSignIns(w.ade); // `?mockWhere=`: sign-ins on each computer
+  applyBrowserMockOpenCodeSignIn(w.ade); // `?mockOpenCode=1`: the providers inside OpenCode and their sign-ins
+  applyBrowserMockConnectCard(w.ade); // `?mockConnect=`: how connecting from the chat card goes
+  applyBrowserMockAntigravitySignIn(w.ade); // `?mockAntigravitySignIn=`: the Antigravity sign-in states
+  applyBrowserMockTrackers(w.ade); // `?mockTracker=`: states of the Linear and Jira pages
   applyBrowserMockCloud(w.ade); // `?mockCloud=`: the ADE Cloud dashboard
   applyBrowserMockUpstream(w.ade); // `&mockUpstream=`: DAEX Upstream
   applyBrowserMockGithubConnect(w.ade); // `?mockGithubConnect=`: Connect GitHub and its repositories

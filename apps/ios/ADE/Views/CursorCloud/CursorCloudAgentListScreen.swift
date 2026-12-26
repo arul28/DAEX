@@ -77,6 +77,7 @@ struct CursorCloudAgentListScreen: View {
           .listRowSeparator(.hidden)
       }
     }
+    .scrollIndicators(.hidden)
     .listStyle(.plain)
     .listSectionSpacing(.compact)
     .scrollContentBackground(.hidden)

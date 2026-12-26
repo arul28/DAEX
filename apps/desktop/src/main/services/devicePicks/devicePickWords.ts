@@ -93,3 +93,9 @@ export function devicePickConflictMessage(pick: ResolvedDevicePick, kind: Device
     `If ${pick.label} can't do this, ask them to change it: \`${BRAND.CLI} devices ask ${kind} --change --why "<reason>"\`.`,
   ].join(" ");
 }
+
+/** An automation saved another place than the one the person picked. Nobody is there to ask, and one command may still name its own place. */
+export function devicePickAutomationMessage(pick: ResolvedDevicePick, kind: DevicePickKind): string {
+  return `Not kept: the person picked ${pick.label} for ${DEVICE_PICK_NOUN[kind]}, ${DEVICE_PICK_SCOPE_PHRASE[pick.scope]}, and an automation doesn't change that. `
+    + "To run one command somewhere else, add `--machine <name>` to that command.";
+}

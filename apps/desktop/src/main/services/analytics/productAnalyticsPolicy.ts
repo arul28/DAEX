@@ -673,6 +673,8 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // down it (automatic). Never the models, accounts or steps.
   "fallback_chain_set",
   "fallback_chain_moved",
+  // A chat became a DAEX Lead or a normal chat again. Never its avatar or crew.
+  "lead_mode_set",
   // Claude answered on its fallback model (outcome completed: the chat moved
   // to it | kept). Automatic. Never the models or the chat.
   "model_fallback",
@@ -686,6 +688,10 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   "turn_kept_waiting",
   "turn_nudged",
   "turn_retried",
+  // A person chose how to go on when Copilot lost a chat's conversation
+  // (outcome continued: with a recap | refreshed: started fresh | cancelled).
+  // Never the chat, the recap, or the message.
+  "copilot_session_recovery",
   "new_lane_launch",
   // One event after Codex realtime or DAEX Voice (Gemini Live 1) starts/ends a
   // chat voice call. Scoped to a chat session locally; closed enums and counts
@@ -1228,8 +1234,10 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
     "box_sleep", "box_wake", "box_sign_in", "box_resize", "box_backup", "box_delete", "box_set_sleep", "box_copy", "box_move", "box_reconnect", "box_push_all_work",
     // ADE Cloud's plan: the Stripe pages opened and the extra-hours switch.
     "plan_checkout", "plan_portal", "extra_on", "extra_off",
-    // The size an ADE Cloud lane starts with by default (`CLOUD_TIER_IDS`).
+    // The size a DAEX Cloud lane starts with by default (`CloudSizeId`): the
+    // four tiers and the server's sizes with no tier. Any other is dropped.
     "size_small", "size_medium", "size_large", "size_xlarge",
+    "size_c-4x16", "size_c-4x32", "size_vm-2x8", "size_vm-8x32",
     // The provider of a sign-in saved for cloud machines (`CLOUD_SIGN_INS`).
     "signin_claude", "signin_codex", "signin_cursor", "signin_droid", "signin_grok",
     "signin_copilot", "signin_devin", "signin_muse", "signin_openrouter", "signin_qwen",
@@ -1498,7 +1506,7 @@ export const FEATURE_FAILURE_REASONS: ReadonlySet<string> = new Set([
   "cancelled", "timeout", "expired", "denied", "refused", "network", "auth", "permission",
   "rate_limited", "unavailable", "unsupported", "signed_out", "out_of_hours",
   "github_missing", "github_too_new", "github_used", "github_checking",
-  "computer_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
+  "computer_limit", "disk_limit", "tier_limit", "owner_limit", "over_plan_limits", "creates_paused",
   "free_cap", "missing_origin", "start_failed", "wrong_account", "cli_missing", "requested", "in_progress",
   // Voice call end reasons (`voice_conversation_ended`, feature "chat").
   "idle_timeout", "ceiling_timeout", "system_sleep", "voice", "user", "error", "other",

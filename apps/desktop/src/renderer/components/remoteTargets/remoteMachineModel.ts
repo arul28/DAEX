@@ -39,11 +39,6 @@ import {
   thisComputerAction,
   type ThisComputerAction,
 } from "../../../shared/types/sync";
-import { appPackageChannelDisplayName, normalizeAppPackageChannel, type AppPackageChannel } from "../../../shared/packageChannel";
-import {
-  readAccountRefusalCode,
-  type AccountMachineRefusalCode,
-} from "../../../shared/accountMachineRefusal";
 import { BRAND } from "../../../shared/brand";
 import { resolveMachineUpdatingState } from "../../../shared/machineUpdating";
 import { accountMachinePresence } from "../../../shared/machinePresence";
@@ -254,47 +249,6 @@ export type LocalPublishHealth = {
   failedLeg?: SyncAccountDirectoryFailedLeg | null;
 };
 
-/**
- * A refusal the directory answered with, decoded for the Machine banner. Null
- * when the failure is an ordinary transport/server error or nothing at all —
- * those keep the reachability wording.
- */
-export type PublishRefusal = {
-  code: AccountMachineRefusalCode;
-  /** Lowercase, as the shared advice table words it. */
-  summary: string;
-  actionLabel: string;
-};
-
-export function describePublishRefusal(
-  publishHealth: LocalPublishHealth | null | undefined,
-): PublishRefusal | null {
-  if (!publishHealth) return null;
-  const code = readAccountRefusalCode(createSyncAccountDirectoryHealth(
-    publishHealth.state,
-    null,
-    {
-      lastHttpStatus: publishHealth.lastHttpStatus ?? null,
-      lastHttpReason: publishHealth.lastHttpReason ?? null,
-    },
-  ));
-  if (code === "machine_revoked") {
-    return {
-      code,
-      summary: `this computer was removed from your ${BRAND.NAME} account`,
-      actionLabel: "Reconnect this computer",
-    };
-  }
-  if (code === "pairing_authentication_required") {
-    return {
-      code,
-      summary: "confirm it's you to reconnect this computer",
-      actionLabel: "Confirm it's you",
-    };
-  }
-  return null;
-}
-
 export type PublishHealthDisplay =
   | { kind: "none" }
   | { kind: "healthy" }
@@ -389,39 +343,6 @@ export function describeThisComputerCard(
     summary: describeUnpublishedAccountDirectory(publishHealth.state, health).summary,
     action: thisComputerAction(publishHealth.state, health),
   };
-}
-
-/**
- * The product word in front of a build: "ADE", "ADE Alpha", or "ADE Beta"
- * for a stable-channel build on the Beta track (read from its version).
- */
-export function channelProductName(
-  channel: AppPackageChannel | string | null | undefined,
-  version?: string | null,
-): string {
-  const normalized = normalizeAppPackageChannel(channel);
-  if (normalized !== "stable") return appPackageChannelDisplayName(normalized);
-  return updateTrackOfVersion(version) === "beta" ? BRAND.BETA_NAME : BRAND.NAME;
-}
-
-/**
- * This computer's own version line, channel first: "ADE Alpha 1.2.75-alpha.…".
- * The brain's reported version is the one that matches what actually runs;
- * the desktop package version is only a fallback for a brain that cannot
- * answer, and the caller is told which one it got so it can say so.
- */
-export function formatThisComputerVersion(args: {
-  brainVersion: string | null | undefined;
-  packageVersion: string | null | undefined;
-  channel: AppPackageChannel | string | null | undefined;
-}): { text: string; source: "brain" | "package" } | null {
-  const brain = args.brainVersion?.trim();
-  const packageVersion = args.packageVersion?.trim();
-  const product = channelProductName(args.channel, args.brainVersion ?? args.packageVersion);
-  // When the brain and this app differ, both: "ADE 1.2.123 · brain 1.2.125".
-  if (brain) return { text: `${product} ${formatMachineVersions({ brainVersion: brain, appVersion: packageVersion })}`, source: "brain" };
-  if (packageVersion) return { text: `${product} ${packageVersion}`, source: "package" };
-  return null;
 }
 
 /**

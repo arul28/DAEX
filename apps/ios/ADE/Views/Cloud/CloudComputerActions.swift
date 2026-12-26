@@ -47,25 +47,75 @@ final class CloudComputerActions: ObservableObject {
     _ body: (CloudServerClient) async throws -> CloudComputerOutcome
   ) async -> CloudComputerOutcome? {
     guard begin(instanceId) else { return nil }
-    var background = UIBackgroundTaskIdentifier.invalid
-    background = UIApplication.shared.beginBackgroundTask(withName: "ade.cloud.computer-action") {
-      UIApplication.shared.endBackgroundTask(background)
-      background = .invalid
-    }
-    defer {
-      end(instanceId)
-      if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
-    }
-    guard let client = await sync.cloudServerClient() else {
-      return CloudComputerOutcome(ok: false, message: "Sign in to \(Brand.name), then try again.")
-    }
-    do {
-      return try await body(client)
-    } catch {
-      CrashReporting.breadcrumb("cloud.computer_action", message: "failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
-      return CloudComputerOutcome(ok: false, message: cloudServerFailureMessage(error))
+    defer { end(instanceId) }
+    return await cloudKeptRunning("ade.cloud.computer-action") {
+      guard let client = await sync.cloudServerClient() else {
+        return CloudComputerOutcome(ok: false, message: "Sign in to \(Brand.name), then try again.")
+      }
+      do {
+        return try await body(client)
+      } catch {
+        CrashReporting.breadcrumb("cloud.computer_action", message: "failed", data: ["error": CrashReporting.redactedErrorDescription(error)])
+        return CloudComputerOutcome(ok: false, message: cloudServerFailureMessage(error))
+      }
     }
   }
+}
+
+/// Runs `body` to its end for as long as the system allows once the app leaves the front.
+@MainActor
+func cloudKeptRunning<Result>(_ name: String, _ body: @MainActor () async -> Result) async -> Result {
+  var background = UIBackgroundTaskIdentifier.invalid
+  background = UIApplication.shared.beginBackgroundTask(withName: name) {
+    UIApplication.shared.endBackgroundTask(background)
+    background = .invalid
+  }
+  defer {
+    if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
+  }
+  return await body()
+}
+
+/// A move left only the new computer: the account's computers, its machines (how the new one is
+/// reached) and the scouts (a moved scout's home) are read again. Until the scouts are, the new
+/// computer reads as nobody's, and its page would offer to delete it.
+@MainActor
+func cloudReadAfterMove(sync: SyncService) async {
+  await sync.refreshCloudServerInstances()
+  await AccountService.shared.loadMachines()
+  await BotsStore.shared.reloadAfterChange()
+}
+
+/// Why a computer that holds no lane isn't deleted on its own: it is a scout's, or the phone can't
+/// tell. The scouts are read again first: one may have moved there since the page was drawn.
+@MainActor
+func cloudScoutDeleteRefusal(instanceId: String, machineKey: String?, botId: String?) async -> String? {
+  let scouts = BotsStore.shared
+  await scouts.reloadAfterChange()
+  if scouts.surelyNoScout(instanceId: instanceId, machineKey: machineKey, botId: botId) { return nil }
+  if let scout = scouts.cloudScout(instanceId: instanceId, machineKey: machineKey) {
+    return "This is \(scout.name)'s computer. To remove it, move or delete \(scout.name) in its settings."
+  }
+  return botId == nil
+    ? "\(Brand.name) couldn't check whether this is a \(Brand.botNoun)'s computer, so nothing was deleted. Try again in a moment."
+    : "This is a \(Brand.botNoun)'s computer. To remove it, move or delete the \(Brand.botNoun) in its settings."
+}
+
+/// Deletes one computer on the account and waits until the server says it is gone.
+@MainActor
+func cloudDeleteComputer(instanceId: String, machineKey: String?, isBorrowed: Bool, client: CloudServerClient) async throws -> CloudComputerOutcome {
+  guard try await client.deleteInstanceConfirmed(instanceId) else {
+    return CloudComputerOutcome(ok: false, message: "\(Brand.cloudName) took the delete but hasn't finished it yet. Check again in a minute; if the computer is still there, delete it again.")
+  }
+  // The account server takes a deleted computer off the account's
+  // machines itself; drop this phone's copy of the row to match.
+  if let machineKey { AccountService.shared.dropMachineLocally(machineKey: machineKey) }
+  return CloudComputerOutcome(
+    ok: true,
+    message: isBorrowed
+      ? CloudBorrowedDeleteWords.borrowerStays
+      : "Deleted on \(Brand.cloudName) and removed from \(Brand.name)."
+  )
 }
 
 /// "Sign in again" on a computer that lost its DAEX sign-in, from any screen:
@@ -94,6 +144,14 @@ func signInCloudComputerAgain(instanceId: String, name: String, sync: SyncServic
 func signInCloudComputerAgain(_ box: CloudServerInstance, sync: SyncService) async -> Bool {
   let name = box.laneName.map { "\($0)'s \(box.isMac ? "Mac" : "computer")" } ?? box.name ?? "The computer"
   return await signInCloudComputerAgain(instanceId: box.id, name: name, sync: sync)
+}
+
+/// The "Delete anyway" question of a computer kept after a failed save. One with no lane takes
+/// its chats along, and what they borrowed; with a lane, the chats stay.
+@MainActor
+func cloudHeldDeleteBody(_ words: CloudIdleHeldWords, instanceId: String, sync: SyncService) -> String {
+  guard !words.hasLane else { return words.confirmBody }
+  return cloudPrependingBorrowedDelete(sync.cloudBorrowedInstances(onComputer: instanceId), subject: .computer, to: words.confirmBody)
 }
 
 /// What the Clear caches and Free computer confirms say, on every screen.

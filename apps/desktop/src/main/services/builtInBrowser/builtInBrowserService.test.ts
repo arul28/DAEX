@@ -2164,13 +2164,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const firstTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: secondTabId } = await service.createTab({
       url: "http://localhost:4202/second",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const secondTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: secondTabId! });
 
     expect(firstTabId).toEqual(expect.any(String));
     expect(secondTabId).toEqual(expect.any(String));
@@ -2333,13 +2332,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const firstTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: secondTabId } = await service.createTab({
       url: "https://second.test",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const secondTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: secondTabId! });
 
     let status = await service.navigate({
       url: "https://reused.test",
@@ -2376,8 +2374,8 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
 
     expect(status.tabs).toHaveLength(3);
-    expect(status.url).toBe("https://fresh.test/");
     expect(status.tabs.at(-1)).toMatchObject({
+      id: status.targetTabId,
       url: "https://fresh.test/",
       ownerLaneId: "lane-3",
       ownerChatSessionId: "chat-3",
@@ -2429,7 +2427,7 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     // A lane-only caller sees its lane's chat-owned tab (so it can tell why the
     // browser is full) but must not reuse it: the open landed in a new tab.
     expect(status.tabs).toHaveLength(2);
-    expect(status.activeTabId).not.toBe(firstTabId);
+    expect(status.targetTabId).not.toBe(firstTabId);
     expect(status.tabs.find((tab) => tab.id === firstTabId)).toMatchObject({
       url: "https://chat-owned.test/",
       ownerChatSessionId: "chat-1",
@@ -2456,13 +2454,12 @@ describe("createBuiltInBrowserService — bounds and status dedupe", () => {
     });
     const ownedTabId = service.getStatus().activeTabId;
 
-    await service.createTab({
+    const { targetTabId: visibleTabId } = await service.createTab({
       url: "https://visible.test",
-      activate: true,
       laneId: "lane-2",
       chatSessionId: "chat-2",
     });
-    const visibleTabId = service.getStatus().activeTabId;
+    await service.switchTab({ tabId: visibleTabId! });
 
     let status = await service.navigate({
       url: "https://background.test",

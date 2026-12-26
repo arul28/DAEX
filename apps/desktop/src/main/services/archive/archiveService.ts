@@ -66,6 +66,7 @@ type ArchivedSessionRow = {
   archivedAt: string;
   transcriptPath: string | null;
   chatSessionId: string | null;
+  subagentOf: string | null;
 };
 
 
@@ -201,9 +202,11 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
                s.tracked as tracked,
                s.archived_at as archivedAt,
                s.transcript_path as transcriptPath,
-               s.chat_session_id as chatSessionId
+               s.chat_session_id as chatSessionId,
+               sl.orchestration_parent_session_id as subagentOf
           from terminal_sessions s
           left join lanes l on l.id = s.lane_id
+          left join session_spawn_lineage sl on sl.session_id = s.id and sl.spawn_kind = 'subagent'
          where s.archived_at is not null
            ${sessionId ? "and s.id = ?" : ""}
       `,
@@ -229,7 +232,7 @@ export function createArchiveService(deps: ArchiveServiceDeps) {
       archivedAt: row.archivedAt,
       sizeBytes: await transcriptBytes(row.transcriptPath),
       toolType: row.toolType ?? null,
-      ...(kind === "shell" ? { parentChatId: row.chatSessionId ?? null } : {}),
+      parentChatId: row.subagentOf ?? (kind === "shell" ? row.chatSessionId : null) ?? null,
     };
   };
 

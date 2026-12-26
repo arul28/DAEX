@@ -4,6 +4,7 @@ import type { Logger } from "../../../../desktop/src/main/services/logging/logge
 import type { AccountVaultBridge } from "../../../../desktop/src/main/services/account/accountVaultBridge";
 import {
   createLinearAccountSync,
+  LINEAR_SHARED_WITH_KEY,
   type LinearAccountCredential,
 } from "../../../../desktop/src/main/services/cto/linearAccountSync";
 import { ADE_LINEAR_APP_CLIENT_ID, type LinearOAuthClientSource } from "../../../../desktop/src/main/services/cto/linearAppClient";
@@ -11,6 +12,7 @@ import type { createLinearCredentialService } from "../../../../desktop/src/main
 import { createCredentialProvenanceStore } from "../../../../desktop/src/shared/credentialProvenanceStore";
 import { deviceCredentialProvenance, type CredentialProvenance } from "../../../../desktop/src/shared/types/credentialProvenance";
 import { createLinearTokenRefresher } from "../../../../desktop/src/main/services/cto/linearTokenRefresher";
+import { createLinearUnsavedDisconnect } from "../../../../desktop/src/main/services/cto/linearHomeFile";
 import { createLinearUnsavedChange } from "../../../../desktop/src/main/services/cto/linearUnsavedChange";
 import { EncryptedFileCredentialStore } from "../credentials/credentialStore";
 
@@ -58,6 +60,8 @@ export function createHeadlessLinearCredentialService(args: {
   logger?: Logger;
   getAccountVault?: () => AccountVaultBridge | null | undefined;
   getAccountUserId?: () => string | null;
+  /** See `LinearAccountSyncArgs`. */
+  getAbsentAccountUserId?: () => string | null | undefined;
   getDeviceId?: () => string | null;
 }): HeadlessLinearCredentialService {
   const secretsDir = path.join(args.adeDir, "secrets");
@@ -147,7 +151,22 @@ export function createHeadlessLinearCredentialService(args: {
     };
   };
 
-  const unsavedChange = createLinearUnsavedChange({ readStored: readStoredCredential, storeIsUnreadable });
+  /** All of the connection leaves the store. */
+  const writeDisconnect = (): void => {
+    writeCredentials({ [tokenKey]: null, [authModeKey]: null, [refreshTokenKey]: null, [tokenClientIdKey]: null, [tokenExpiresAtKey]: null });
+    for (const key of [tokenKey, refreshTokenKey, LINEAR_SHARED_WITH_KEY]) deleteCredentialProvenance(key);
+  };
+
+  const unsavedChange = createLinearUnsavedChange({
+    readStored: readStoredCredential,
+    storeIsUnreadable,
+    disconnect: createLinearUnsavedDisconnect({
+      projectRoot: path.dirname(args.adeDir),
+      store: "brain",
+      onFailure: (operation, error) => args.logger?.warn("linear_sync.unsaved_disconnect_failed", { operation, error: error instanceof Error ? error.message : String(error) }),
+    }),
+    writeDisconnect,
+  });
 
   /** Changes the connection in memory, then in the store. If the store refuses, the one in memory stays in use. */
   const replaceCredential = (credential: LinearAccountCredential | null, write: () => void): void => {
@@ -171,17 +190,16 @@ export function createHeadlessLinearCredentialService(args: {
   };
 
   const clearStoredCredential = (): void => {
-    replaceCredential(null, () => {
-      writeCredentials({ [tokenKey]: null, [authModeKey]: null, [refreshTokenKey]: null, [tokenClientIdKey]: null, [tokenExpiresAtKey]: null });
-      deleteCredentialProvenance(tokenKey);
-      deleteCredentialProvenance(refreshTokenKey);
-    });
+    accountSync.connectionReplaced();
+    replaceCredential(null, writeDisconnect);
   };
 
   const accountSync = createLinearAccountSync({
     projectRoot: path.dirname(args.adeDir),
+    store: "brain",
     getAccountVault: args.getAccountVault,
     getAccountUserId: args.getAccountUserId,
+    getAbsentAccountUserId: args.getAbsentAccountUserId,
     getDeviceId: args.getDeviceId,
     logger: args.logger,
     readLocal: () => {
@@ -189,7 +207,12 @@ export function createHeadlessLinearCredentialService(args: {
       unsavedChange.assertSaved();
       return readStoredCredential();
     },
-    localIsFromAccount: () => getCredentialProvenance(tokenKey).source === "account",
+    localAccountUserId: () => getCredentialProvenance(tokenKey).accountUserId,
+    holdsAccountCredential: () => [tokenKey, refreshTokenKey].some((key) => getCredentialProvenance(key).source === "account"),
+    sharedWith: () => getCredentialProvenance(LINEAR_SHARED_WITH_KEY).accountUserId,
+    setSharedWith: (accountUserId) => accountUserId
+      ? setCredentialProvenance(LINEAR_SHARED_WITH_KEY, accountProvenance(accountUserId))
+      : deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY),
     hasEnvToken: () => envToken("ADE_LINEAR_API", "LINEAR_API_KEY", "ADE_LINEAR_TOKEN", "LINEAR_TOKEN") !== null,
     writeFromAccount: (record, accountUserId) => {
       // Ownership first, so a failed value write cannot leave an account
@@ -266,13 +289,16 @@ export function createHeadlessLinearCredentialService(args: {
     }
     const purgeRefreshToken = (): void => {
       if (getCredentialProvenance(refreshTokenKey).source !== "account") return;
+      accountSync.connectionReplaced();
       writeCredentials({ [refreshTokenKey]: null, [tokenClientIdKey]: null });
       deleteCredentialProvenance(refreshTokenKey);
     };
     if (tokenSource !== "account") return purgeRefreshToken();
+    accountSync.connectionReplaced();
     replaceCredential(null, () => {
       writeCredentials({ [tokenKey]: null, [authModeKey]: null, [tokenExpiresAtKey]: null });
       purgeRefreshToken();
+      deleteCredentialProvenance(LINEAR_SHARED_WITH_KEY);
       // Last: a purge that stopped halfway starts again from here.
       deleteCredentialProvenance(tokenKey);
     });
@@ -311,15 +337,9 @@ export function createHeadlessLinearCredentialService(args: {
     };
   };
 
-  /** The account's copy goes also when the store refuses, or the next sync would connect this computer again. */
-  const clearEverywhere = (): void => {
-    try {
-      clearStoredCredential();
-    } finally {
-      accountSync.publish(null);
-    }
-  };
+  const clearEverywhere = (): void => accountSync.disconnect(clearStoredCredential);
 
+  let disconnects = 0;
   const disconnect = (): void => {
     tokenRefresher.forgetOtherOwner();
     clearEverywhere();
@@ -329,6 +349,7 @@ export function createHeadlessLinearCredentialService(args: {
   const saveDeviceCredential = (record: LinearAccountCredential): void => {
     if (!record.token) return disconnect();
     tokenRefresher.forgetOtherOwner();
+    accountSync.connectionReplaced();
     purgeWhenReadable = false;
     writeStoredCredential(record, () => {
       setCredentialProvenance(tokenKey, deviceCredentialProvenance());
@@ -343,7 +364,8 @@ export function createHeadlessLinearCredentialService(args: {
     logger: args.logger,
     accountSync,
     store: {
-      read: syncStoredCredential,
+      // No renewal while the project folder is away: the lock would make it again.
+      read: () => fs.existsSync(path.dirname(args.adeDir)) ? syncStoredCredential() : null,
       reload: syncStoredCredential,
       readClient: readOAuthClientCredentials,
       waitUntilWritable: () => credentialStore.waitUntilWritable(refreshTokenKey),
@@ -420,7 +442,12 @@ export function createHeadlessLinearCredentialService(args: {
         clientId: args.clientId?.trim() || null,
       });
     },
-    clearToken: disconnect,
+    clearToken() {
+      disconnects += 1;
+      disconnect();
+    },
+    /** How often the person disconnected here. A sign-in that started before the last time must not connect again (`linearOAuthService.ts`). */
+    getDisconnects: () => disconnects,
     hydrateFromVault,
     setOAuthClientCredentials(args: {
       clientId: string;
@@ -441,7 +468,10 @@ export function createHeadlessLinearCredentialService(args: {
     clearOAuthClientCredentials() {
       writeCredential(oauthClientKey, null);
     },
-    purgeAccountCredentials,
+    purgeAccountCredentials() {
+      accountSync.accountLeft();
+      purgeAccountCredentials();
+    },
     getOAuthClientCredentials() {
       // Resolution order lives in readOAuthClientCredentials: user-configured
       // client, then the bundled ADE Linear app (PKCE — no secret ships).

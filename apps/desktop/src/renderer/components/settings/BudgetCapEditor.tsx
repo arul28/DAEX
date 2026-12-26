@@ -8,6 +8,7 @@ import {
   deviceTimeZone,
   formatUsd,
   isDollarKind,
+  normalizeSpendCapRule,
   normalizeSpendCapSettings,
   percentWindowOf,
   ruleSpent,
@@ -22,7 +23,7 @@ import {
   type SpendCapSettings,
 } from "../../../shared/spendCap";
 import { ACCOUNT_SCOPE_ALL } from "../../../shared/accountSettingsScope";
-import { COLORS, SANS_FONT, recessedStyle } from "../lanes/laneDesignTokens";
+import { COLORS, SANS_FONT } from "../lanes/laneDesignTokens";
 import { ModernRow, ModernRows, ModernSection, SettingsNumber, SettingsSelect } from "./primitives";
 import { ProjectCopyBlock, useSettingsProjectPin, withProjectSettingsBound } from "./ProjectCopyScope";
 import { useSettingsMachineScope } from "./SettingsMachineScope";
@@ -57,7 +58,6 @@ const CHOICE_OPTIONS: Array<{ value: SpendCapChoice; label: string }> = [
 ];
 
 const fieldLabelStyle: React.CSSProperties = { fontFamily: SANS_FONT, fontSize: 11, color: COLORS.textMuted };
-const noteStyle: React.CSSProperties = { fontFamily: SANS_FONT, fontSize: 11, color: COLORS.textDim, lineHeight: 1.5 };
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
@@ -99,6 +99,33 @@ function notCountedLine(kind: SpendCapKind): string | null {
     : `Can't be capped in dollars: ${names}. ${missing.length === 1 ? "It runs" : "They run"} on a plan or ${missing.length === 1 ? "doesn't" : "don't"} report what a turn costs.`;
 }
 
+/** A cap in one line: "$20.00 a week", "80% of the weekly window". */
+function capTitle(cap: CapDraft): string {
+  const limit = Number(cap.limit) || 0;
+  switch (cap.kind) {
+    case "usd-per-day": return `${formatUsd(limit)} a day`;
+    case "usd-per-week": return `${formatUsd(limit)} a week`;
+    case "usd-per-run": return `${formatUsd(limit)} a run`;
+    case "five-hour-percent": return `${limit}% of the 5-hour window`;
+    case "weekly-percent": return `${limit}% of the weekly window`;
+    case "monthly-percent": return `${limit}% of the monthly window`;
+  }
+}
+
+/** What the cap counts and what it does, under its title. */
+function capSummary(cap: CapDraft, allowAllProjects: boolean): string {
+  const does = cap.chats === cap.automations
+    ? `${cap.chats === "block" ? "Blocks" : "Warns"} your chats and automations`
+    : cap.chats === "block"
+      ? "Blocks your chats, warns automations"
+      : "Warns your chats, blocks automations";
+  return [
+    spendCapProviderLabel(cap.provider),
+    ...(allowAllProjects ? [cap.counts === "all-projects" ? "All projects" : "This project"] : []),
+    does,
+  ].join(" · ");
+}
+
 /** Spend so far: the totals each row's rules count in (one zone per row, usually the same). */
 type SpendView = { project: AccountSpendTotals["project"]; allProjects: AccountSpendTotals["allProjects"] | null } | null;
 
@@ -121,6 +148,7 @@ export function BudgetCapEditor({
   className,
   saving = false,
   saveError = null,
+  onResetError = null,
   onSave,
 }: {
   rules: CountedSpendCapRule[];
@@ -134,22 +162,35 @@ export function BudgetCapEditor({
   className?: string;
   saving?: boolean;
   saveError?: string | null;
+  onResetError?: (() => void) | null;
   onSave?: ((rules: CountedSpendCapRule[]) => Promise<void> | void) | null;
 }) {
   const [caps, setCaps] = useState<CapDraft[]>(() => toDrafts(rules));
   const [dirty, setDirty] = useState(false);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  // The caps whose fields are open, by rule id, so a reload of the same caps keeps them open.
+  const [openIds, setOpenIds] = useState<ReadonlySet<string>>(() => new Set());
   // The draft the last Save sent, while no edit has followed it. The store
   // keeps a cleaned copy (a zero limit dropped, a limit rounded), so the
   // saved caps can differ from it and still be this save.
   const submitted = useRef<CapDraft[] | null>(null);
 
   // The stored caps changed (a save here, or another computer, the phone or
-  // the web): show them, unless this draft has edits the person has not saved.
+  // the web): show them, unless a save is in flight or failed, or this draft
+  // has edits the person has not saved.
   useEffect(() => {
+    if (saving) return;
+    if (saveError) {
+      submitted.current = null;
+      return;
+    }
     if (dirty && caps !== submitted.current && !sameCaps(rules, caps)) return;
+    // This save is stored: its fields close again.
+    if (submitted.current) setOpenIds(new Set());
     submitted.current = null;
     setCaps(toDrafts(rules));
     setDirty(false);
+    setValidationError(null);
     // Only a new `rules` resets the draft; an edit must not.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rules]);
@@ -170,6 +211,7 @@ export function BudgetCapEditor({
       if (patch.kind !== undefined && next.provider !== "any" && !canCap(next.kind, next.provider)) next.provider = "any";
       return next;
     }));
+    setValidationError(null);
     setDirty(true);
   };
 
@@ -177,32 +219,98 @@ export function BudgetCapEditor({
     ? `Days start at midnight and weeks on Monday, in ${timeZone}.`
     : `Days start at midnight and weeks on Monday, in each computer's own time zone until the cap is saved (then ${deviceTimeZone()}).`;
 
-  const summary = rules.length === 0
-    ? "No spend cap yet: agents run without one."
-    : `${rules.length} cap${rules.length === 1 ? "" : "s"}.`;
+  // Not `dirty`: a value typed and put back is not a change.
+  const changed = !sameCaps(rules, caps);
+
+  const toggleOpen = (id: string) => {
+    setOpenIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const addCap = () => {
+    const id = `cap-${Date.now().toString(36)}`;
+    setCaps((current) => [
+      ...current,
+      {
+        rowId: `new-${draftSeq++}`,
+        id,
+        counts: "project",
+        kind: "usd-per-week",
+        provider: "any",
+        limit: 20,
+        chats: "block",
+        automations: "block",
+      },
+    ]);
+    setOpenIds((current) => new Set(current).add(id));
+    setDirty(true);
+  };
 
   return (
     <div className={className}>
       <ModernSection
         group="Budget"
-        anchor="budget-cap"
         title="Spend cap"
-        hint="Warn or block agents once this project spends what you set: dollars for pay-per-use turns (an API key, or a turn routed away from a plan), or a percent of a plan's window."
+        hint={(
+          <>
+            Warn or block agents once this project spends what you set: dollars for pay-per-use turns (an API key, or a turn routed away from a plan), or a percent of a plan&apos;s window.
+            {spendHint ? <span style={{ display: "block", marginTop: 4 }}>{spendHint}</span> : null}
+          </>
+        )}
+        actions={changed ? <span className="kit-tag" data-tone="warn">Unsaved</span> : null}
       >
+        {note ? <p className="ade-modern-muted" data-testid="spend-cap-note">{note}</p> : null}
         <ModernRows>
-          <ModernRow
-            title="Caps"
-            hint={spendHint ? `${summary} ${spendHint}` : summary}
-            control={dirty ? <span className="kit-tag" data-tone="warn">Unsaved</span> : null}
-          >
-            <div style={{ display: "grid", gap: 12, marginTop: 12 }}>
-              {note ? <div style={noteStyle} data-testid="spend-cap-note">{note}</div> : null}
-              {caps.map((cap) => {
-                const spent = spentLine(cap, spend);
-                const notCounted = notCountedLine(cap.kind);
-                const kindOptions = [...KIND_OPTIONS, ...(KIND_OPTIONS.includes(cap.kind) ? [] : [cap.kind])];
-                return (
-                  <div key={cap.rowId} data-testid="spend-cap-rule" style={recessedStyle({ padding: 12, borderRadius: 10, display: "grid", gap: 12 })}>
+          {caps.map((cap) => {
+            const spent = spentLine(cap, spend);
+            const notCounted = notCountedLine(cap.kind);
+            const kindOptions = [...KIND_OPTIONS, ...(KIND_OPTIONS.includes(cap.kind) ? [] : [cap.kind])];
+            const open = openIds.has(cap.id);
+            const title = capTitle(cap);
+            return (
+              <ModernRow
+                key={cap.rowId}
+                title={title}
+                hint={(
+                  <>
+                    {capSummary(cap, allowAllProjects)}
+                    {spent ? <span style={{ display: "block" }} data-testid="spend-cap-spent">{spent}</span> : null}
+                    {cap.automationRuleId ? <span style={{ display: "block" }}>Only the automation rule {cap.automationRuleId}.</span> : null}
+                    {cap.kind === "usd-per-run" ? <span style={{ display: "block" }}>Per-run caps aren&apos;t counted yet: {BRAND.NAME} doesn&apos;t track one run&apos;s dollars, so this cap never stops a run. New caps can&apos;t be per-run.</span> : null}
+                  </>
+                )}
+                control={(
+                  <>
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      aria-expanded={open}
+                      aria-label={`${open ? "Close" : "Edit"} the cap of ${title}`}
+                      onClick={() => toggleOpen(cap.id)}
+                    >
+                      {open ? "Close" : "Edit"}
+                    </button>
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      aria-label={`Remove the cap of ${title}`}
+                      onClick={() => {
+                        setCaps((current) => current.filter((entry) => entry.rowId !== cap.rowId));
+                        setValidationError(null);
+                        setDirty(true);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </>
+                )}
+              >
+                {open ? (
+                  <div data-testid="spend-cap-rule" style={{ display: "grid", gap: 12 }}>
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
                       {allowAllProjects ? (
                         <Field label="Counts">
@@ -237,6 +345,7 @@ export function BudgetCapEditor({
                           min={0}
                           max={percentWindowOf(cap.kind) ? 100 : undefined}
                           step={percentWindowOf(cap.kind) ? 1 : 0.5}
+                          commitOnBlur
                           onChange={(next) => updateCap(cap.rowId, { limit: next })}
                         />
                       </Field>
@@ -257,91 +366,80 @@ export function BudgetCapEditor({
                         />
                       </Field>
                     </div>
-                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12 }}>
-                      <div style={{ display: "grid", gap: 4 }}>
-                        {spent ? <span style={{ ...noteStyle, color: COLORS.textMuted }} data-testid="spend-cap-spent">{spent}</span> : null}
-                        {cap.automationRuleId ? <span style={noteStyle}>Only the automation rule {cap.automationRuleId}.</span> : null}
-                        {cap.kind === "usd-per-run" ? <span style={noteStyle}>Per-run caps aren't counted yet: {BRAND.NAME} doesn't track one run's dollars, so this cap never stops a run. New caps can't be per-run.</span> : null}
-                        {cap.counts === "all-projects" && isDollarKind(cap.kind) ? <span style={noteStyle}>Counts projects on GitHub only: a folder with no GitHub repository doesn't report its dollars.</span> : null}
-                        {notCounted ? <span style={noteStyle}>{notCounted}</span> : null}
-                      </div>
-                      <button
-                        type="button"
-                        className="ade-modern-btn"
-                        onClick={() => {
-                          setCaps((current) => current.filter((entry) => entry.rowId !== cap.rowId));
-                          setDirty(true);
-                        }}
-                      >
-                        Remove
-                      </button>
-                    </div>
+                    {cap.counts === "all-projects" && isDollarKind(cap.kind) ? <p className="ade-modern-muted">Counts projects on GitHub only: a folder with no GitHub repository doesn&apos;t report its dollars.</p> : null}
+                    {notCounted ? <p className="ade-modern-muted">{notCounted}</p> : null}
                   </div>
-                );
-              })}
-
-              <div style={noteStyle}>
-                {allowAllProjects
-                  ? `Counts every computer, ${BRAND.CLOUD_NAME} included. Two computers spending at once may go a little over: each checks before a turn, and a turn already running always finishes.`
-                  : "Counts one computer's turns of this project. A turn already running always finishes."}
-                {" "}CLI sessions are warned, not stopped, and {BRAND.NAME} can't see what a CLI turn costs. Local models are free and never capped. {zoneLine}
-              </div>
-
-              {saveError ? <InlineErrorNotice id="settings-budget-cap-save" message={saveError} /> : null}
-
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <button
-                  type="button"
-                  className="ade-modern-btn"
-                  onClick={() => {
-                    setCaps((current) => [
-                      ...current,
-                      {
-                        rowId: `new-${draftSeq++}`,
-                        id: `cap-${Date.now().toString(36)}`,
-                        counts: "project",
-                        kind: "usd-per-week",
-                        provider: "any",
-                        limit: 20,
-                        chats: "block",
-                        automations: "block",
-                      },
-                    ]);
-                    setDirty(true);
-                  }}
-                  disabled={!onSave}
-                >
-                  Add cap
-                </button>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="ade-modern-btn"
-                    onClick={() => {
-                      setCaps(toDrafts(rules));
-                      setDirty(false);
-                    }}
-                    disabled={saving || !dirty}
-                  >
-                    Reset
-                  </button>
-                  <button
-                    type="button"
-                    className="ade-modern-btn"
-                    data-tone="primary"
-                    onClick={() => {
-                      submitted.current = caps;
-                      void onSave?.(caps.map(({ rowId: _rowId, ...cap }) => ({ ...cap, limit: Number(cap.limit) })));
-                    }}
-                    disabled={!dirty || saving || !onSave}
-                  >
-                    {saving ? "Saving..." : "Save"}
-                  </button>
-                </div>
-              </div>
-            </div>
-          </ModernRow>
+                ) : null}
+              </ModernRow>
+            );
+          })}
+          <ModernRow
+            title={caps.length === 0 ? "No spend cap" : "Another cap"}
+            hint={caps.length === 0 ? "Agents run without one." : "Each cap is checked on its own."}
+            control={<button type="button" className="ade-modern-btn" onClick={addCap} disabled={!onSave}>Add a cap</button>}
+          />
         </ModernRows>
+
+        {validationError || saveError ? <InlineErrorNotice id="settings-budget-cap-save" message={validationError ?? saveError!} /> : null}
+
+        {/* Only while the draft differs, or when a failed save/cleanup can be retried:
+            a half-typed cap must not stop agents, so it is saved by hand. */}
+        {changed || saving || Boolean(saveError) ? (
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+            {changed ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                onClick={() => {
+                  setCaps(toDrafts(rules));
+                  setOpenIds(new Set());
+                  setValidationError(null);
+                  setDirty(false);
+                  submitted.current = null;
+                  onResetError?.();
+                }}
+                disabled={saving}
+              >
+                Reset
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-tone="primary"
+              onClick={() => {
+                const invalid = caps.filter((cap) => {
+                  const limit = Number(cap.limit);
+                  const percent = percentWindowOf(cap.kind) != null;
+                  if (!Number.isFinite(limit) || (percent && limit > 100)) return true;
+                  return normalizeSpendCapRule({ ...cap, limit }) == null;
+                });
+                if (invalid.length > 0) {
+                  setOpenIds((current) => {
+                    const next = new Set(current);
+                    for (const cap of invalid) next.add(cap.id);
+                    return next;
+                  });
+                  setValidationError("Every spend cap must be at least $0.01 (or 0.1% for plan windows). Remove a cap if you no longer want it.");
+                  return;
+                }
+                setValidationError(null);
+                submitted.current = caps;
+                void onSave?.(caps.map(({ rowId: _rowId, ...cap }) => ({ ...cap, limit: Number(cap.limit) })));
+              }}
+              disabled={saving || !onSave}
+            >
+              {saving ? "Saving…" : changed ? "Save" : "Try again"}
+            </button>
+          </div>
+        ) : null}
+
+        <p className="ade-modern-muted">
+          {allowAllProjects
+            ? `Counts every computer, ${BRAND.CLOUD_NAME} included. Two computers spending at once may go a little over: each checks before a turn, and a turn already running always finishes.`
+            : "Counts one computer's turns of this project. A turn already running always finishes."}
+          {" "}CLI sessions are warned, not stopped, and {BRAND.NAME} can&apos;t see what a CLI turn costs. Local models are free and never capped. {zoneLine}
+        </p>
       </ModernSection>
     </div>
   );
@@ -383,13 +481,20 @@ export function BudgetCapSettings() {
   const web = isWebClientMode();
   const { status, loading } = useAccountStatus();
   const signedIn = web || status.signedIn;
-  // Keyed on the repository: another project starts from its own caps, never this draft.
-  if (repoKeys?.length && signedIn) return <AccountSpendCap key={repoKeys.join("\n")} repoKeys={repoKeys} />;
-  // The web keeps no cap of its own: it edits the account's, for a GitHub project.
-  if (web) return <BudgetSection hint={tab ? "This project has no GitHub repository, so its spend cap lives on the computer that has it. Set it there." : "Open a project to set its spend cap."} />;
-  if (!tab) return <BudgetSection hint="Open a project to set its spend cap." />;
-  if (loading && repoKeys?.length) return <BudgetSection hint="Loading the spend cap…" />;
-  return <ComputerSpendCap reason={repoKeys?.length ? "signed_out" : "no_repository"} />;
+  let content: React.ReactNode;
+  if (repoKeys?.length && signedIn) content = <AccountSpendCap key={repoKeys.join("\n")} repoKeys={repoKeys} />;
+  else if (web) content = <BudgetSection hint={tab ? "This project has no GitHub repository, so its spend cap lives on the computer that has it. Set it there." : "Open a project to set its spend cap."} />;
+  else if (!tab) content = <BudgetSection hint="Open a project to set its spend cap." />;
+  else if (loading && repoKeys?.length) content = <BudgetLoading />;
+  else content = <ComputerSpendCap reason={repoKeys?.length ? "signed_out" : "no_repository"} />;
+
+  // Keep one stable anchor wrapper across loading and loaded states so links to `#budget-cap`
+  // never lose their scroll target or flash when the cap data arrives.
+  return (
+    <div id="budget-cap" data-settings-anchor="budget-cap" style={{ scrollMarginTop: 16 }}>
+      {content}
+    </div>
+  );
 }
 
 /**
@@ -459,14 +564,18 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "failed" | "unavailable">("loading");
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [pendingAliasCleanup, setPendingAliasCleanup] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const savingRef = useRef(false);
+  const deferredReloadRef = useRef(false);
 
   useEffect(() => {
     const store = window.ade?.accountSettings;
     if (!store) {
       setStatus("failed");
-      setError(`${BRAND.NAME} can't reach your account settings here.`);
+      setLoadError(`${BRAND.NAME} can't reach your account settings here.`);
       return;
     }
     let cancelled = false;
@@ -499,19 +608,30 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
           projectZone: project?.timeZone ?? null,
           allZone: everywhere?.timeZone ?? null,
         });
+        setLoadError(null);
         setStatus("ready");
       } catch (caught) {
-        if (cancelled) return;
-        setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not load the spend cap.`);
-        setStatus("failed");
+        if (cancelled || savingRef.current) return;
+        setLoadError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not load the spend cap.`);
+        // Once the editor has loaded, keep status "ready" across transient refresh
+        // failures (for example after a partial save) so Save retries still work.
+        setStatus((current) => (current === "ready" ? "ready" : "failed"));
       }
     })();
     return () => { cancelled = true; };
   }, [keysId, reloadNonce]);
 
   // Another computer, the phone or the web changed it: read again.
+  // Defer notifications while a multi-scope save is in flight so an intermediate
+  // write never reloads half-saved state and clobbers the user's draft.
   useEffect(() => {
-    const off = window.ade?.accountSettings?.onChanged?.(() => setReloadNonce((value) => value + 1));
+    const off = window.ade?.accountSettings?.onChanged?.(() => {
+      if (savingRef.current) {
+        deferredReloadRef.current = true;
+        return;
+      }
+      setReloadNonce((value) => value + 1);
+    });
     return () => off?.();
   }, []);
 
@@ -520,8 +640,14 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
   const onSave = useCallback(async (rules: CountedSpendCapRule[]) => {
     const store = window.ade?.accountSettings;
     if (!store || status !== "ready") return;
+    savingRef.current = true;
+    deferredReloadRef.current = false;
     setSaving(true);
-    setError(null);
+    setSaveError(null);
+    setLoadError(null);
+    let wroteAny = false;
+    let inAliasCleanup = false;
+    let triggeredReload = false;
     try {
       const before = loaded?.rules ?? [];
       const rowsOf = (list: readonly CountedSpendCapRule[], counts: SpendCapCounts) => list.filter((rule) => rule.counts === counts);
@@ -529,35 +655,77 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       // zone and any newer value another computer saved.
       const changed = (counts: SpendCapCounts) => !sameCaps(rowsOf(before, counts), rowsOf(rules, counts));
       const projectChanged = changed("project");
-      for (const [scope, counts, zone] of [[writeKey, "project", loaded?.projectZone], [ACCOUNT_SCOPE_ALL, "all-projects", loaded?.allZone]] as const) {
-        if (!changed(counts)) continue;
-        const value = settingsOf(rules, counts, zone);
+      // Write non-empty scopes before removing empty ones so a partial save
+      // failure never leaves the account uncapped while replacing a scope.
+      const writes = (
+        [
+          { scope: writeKey, counts: "project" as const, zone: loaded?.projectZone },
+          { scope: ACCOUNT_SCOPE_ALL, counts: "all-projects" as const, zone: loaded?.allZone },
+        ]
+      )
+        .filter((entry) => changed(entry.counts))
+        .map((entry) => ({ ...entry, value: settingsOf(rules, entry.counts, entry.zone) }))
+        .sort((left, right) => Number(left.value == null) - Number(right.value == null));
+      for (const { scope, value } of writes) {
         const answer = value
           ? await store.set({ scope, key: SPEND_CAP_SETTING_KEY, value })
           : store.remove
             ? await store.remove({ scope, key: SPEND_CAP_SETTING_KEY })
             : await store.set({ scope, key: SPEND_CAP_SETTING_KEY, value: { v: 1, caps: [] } });
         if (!answer.ok) throw new Error(answer.message);
+        wroteAny = true;
       }
       // Older addresses of a renamed repository hold no cap of their own any
       // more. One left behind comes back when the new address is empty, so a
-      // failed removal fails the save, and Save tries again.
-      for (const scope of projectChanged ? keysId.split("\n").slice(1) : []) {
-        const removed = await store.remove?.({ scope, key: SPEND_CAP_SETTING_KEY });
-        if (removed && !removed.ok) throw new Error(removed.message);
+      // failed removal fails the save, and Save/Try again retries cleanup.
+      const legacyScopes = projectChanged || pendingAliasCleanup ? keysId.split("\n").slice(1) : [];
+      if (legacyScopes.length > 0) {
+        inAliasCleanup = true;
+        for (const scope of legacyScopes) {
+          const removed = await store.remove?.({ scope, key: SPEND_CAP_SETTING_KEY });
+          if (removed && !removed.ok) throw new Error(removed.message);
+          if (removed) wroteAny = true;
+        }
+        inAliasCleanup = false;
       }
+      setPendingAliasCleanup(false);
       void store.sync?.();
+      triggeredReload = true;
       setReloadNonce((value) => value + 1);
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
+      if (inAliasCleanup) setPendingAliasCleanup(true);
+      setSaveError(caught instanceof Error ? caught.message : `${BRAND.NAME} could not save the spend cap.`);
+      // If an earlier scope write succeeded before a later one failed, reload
+      // the true server state so Reset and dirty checks stay accurate.
+      if (wroteAny) {
+        triggeredReload = true;
+        setReloadNonce((value) => value + 1);
+      }
     } finally {
+      savingRef.current = false;
       setSaving(false);
+      if (deferredReloadRef.current && !triggeredReload) {
+        setReloadNonce((value) => value + 1);
+      }
+      deferredReloadRef.current = false;
     }
-  }, [keysId, loaded, status, writeKey]);
+  }, [keysId, loaded, pendingAliasCleanup, status, writeKey]);
+
+  const error = saveError ?? loadError;
 
   if (status === "unavailable") return <ComputerSpendCap reason="account_unavailable" />;
-  if (status === "loading" && !loaded) return <BudgetSection hint="Loading the spend cap…" />;
-  if (status === "failed" && !loaded) return <BudgetLoadFailed message={error} onRetry={() => setReloadNonce((value) => value + 1)} />;
+  if (status === "loading" && !loaded) return <BudgetLoading />;
+  if (status === "failed" && !loaded) {
+    return (
+      <BudgetLoadFailed
+        message={error}
+        onRetry={() => {
+          setLoadError(null);
+          setReloadNonce((value) => value + 1);
+        }}
+      />
+    );
+  }
   return (
     <BudgetCapEditor
       rules={loaded?.rules ?? []}
@@ -568,6 +736,10 @@ function AccountSpendCap({ repoKeys }: { repoKeys: readonly string[] }) {
       spendHint={spendHint}
       saving={saving}
       saveError={error}
+      onResetError={!pendingAliasCleanup ? () => {
+        setSaveError(null);
+        setLoadError(null);
+      } : null}
       onSave={onSave}
     />
   );
@@ -649,7 +821,7 @@ function CopySpendCap({ reason }: { reason: ComputerCapReason }) {
   if (!projectPin) {
     return <BudgetSection hint={`${why} ${scope.online ? "Open this project on a computer to set it." : `${scope.machineName} is offline.`}`} />;
   }
-  if (status === "loading") return <BudgetSection hint="Loading the spend cap…" />;
+  if (status === "loading") return <BudgetLoading />;
   if (status === "failed") return <BudgetLoadFailed message={saveError} onRetry={() => setReloadNonce((value) => value + 1)} />;
   return (
     <BudgetCapEditor
@@ -661,17 +833,27 @@ function CopySpendCap({ reason }: { reason: ComputerCapReason }) {
       spendHint={why}
       saving={saving}
       saveError={saveError}
+      onResetError={() => setSaveError(null)}
       onSave={onSave}
     />
   );
 }
 
 /** The spend cap's settings row, for the states before the editor can render. */
-function BudgetSection({ hint, children }: { hint: string; children?: React.ReactNode }) {
+function BudgetSection({ hint, children }: { hint?: string; children?: React.ReactNode }) {
   return (
-    <ModernSection group="Budget" anchor="budget-cap" title="Spend cap" hint={hint}>
+    <ModernSection group="Budget" title="Spend cap" hint={hint}>
       {children ?? null}
     </ModernSection>
+  );
+}
+
+/** The spend cap's settings row while its cap is read. */
+function BudgetLoading() {
+  return (
+    <BudgetSection>
+      <div role="status" aria-label="Loading the spend cap" className="h-14 w-full animate-pulse rounded-lg bg-muted/20 motion-reduce:animate-none" />
+    </BudgetSection>
   );
 }
 
@@ -680,7 +862,7 @@ function BudgetLoadFailed({ message, onRetry }: { message: string | null; onRetr
   return (
     <BudgetSection hint="Couldn't load the spend cap.">
       <InlineErrorNotice id="settings-budget-cap-load" message={message ?? `${BRAND.NAME} could not load the spend cap.`} />
-      <button type="button" className="ade-modern-btn" onClick={onRetry}>Try again</button>
+      <button type="button" className="ade-modern-btn" style={{ alignSelf: "flex-start" }} onClick={onRetry}>Try again</button>
     </BudgetSection>
   );
 }

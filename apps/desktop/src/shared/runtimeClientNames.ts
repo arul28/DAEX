@@ -123,17 +123,24 @@ export type RemoteCallerClaim = {
    */
   permissionLevel?: string | null;
   /**
+   * How the calling chat wants its children's reports (`leadReportModeOf`):
+   * this machine can't read whether it is a DAEX Lead. Absent from older callers.
+   */
+  childReportMode?: string | null;
+  /**
    * The calling chat's current turn. The target keeps the latest one per
    * calling chat, so an end-of-turn release that arrives after the chat's next
    * turn already called there lets go of nothing. Absent from older callers.
    */
   turnId?: string | null;
   /**
-   * Sent only with a request that starts the caller's own child. The target
-   * stores it with the child and returns it with every report, so the calling
-   * machine accepts the report from that machine and no other.
+   * Sent only with a request that starts the caller's own child or arms a
+   * remote terminal watch. The target stores it and returns it with every
+   * report/wake, so the calling machine accepts wakes only from that target.
    */
   wakeToken?: string | null;
+  /** Caller-minted provisional grant id for a remote terminal watch (`terminal.watch`). */
+  grantId?: string | null;
 };
 
 /**

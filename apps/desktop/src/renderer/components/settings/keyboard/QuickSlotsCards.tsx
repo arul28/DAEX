@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { ArrowCounterClockwise, Cpu, Plus, SquaresFour, Trash } from "@phosphor-icons/react";
+import { ArrowCounterClockwise, Plus, Trash, WarningCircle } from "@phosphor-icons/react";
 import {
   QUICK_SLOT_COMMAND_IDS,
   reasoningEffortLabel,
@@ -21,8 +21,16 @@ import {
 } from "../../../quickSlots/commands";
 import { newModelProfileId, useQuickSlotsStore } from "../../../quickSlots/quickSlotsStore";
 import { confirmDialog, Dialog, promptDialog } from "../../ui/dialog";
-import { IntegrationCard } from "../integrations/IntegrationChrome";
-import { SettingsSelect, SettingsTextField, SettingsToggle } from "../primitives/SettingsControls";
+import {
+  ModernRow,
+  ModernRows,
+  ModernSection,
+  SettingsMore,
+  SettingsMoreRow,
+  SettingsSelect,
+  SettingsTextField,
+  SettingsToggle,
+} from "../primitives";
 import { KeyCaps, leaderKeyCaps } from "./keyboardParts";
 import "../../../quickSlots/quickSlots.css";
 import { markFoundHere } from "../../../onboarding/foundFeatures";
@@ -63,20 +71,7 @@ const QUICK_SLOT_GROUP_DETAIL: Record<QuickSlotCommand["group"], string> = {
   Navigate: "Opens this page or panel.",
 };
 
-/** A settings row inside a card: title and hint on the left, the control on the right. */
-function SettingRow({ title, hint, control, warn }: { title: React.ReactNode; hint?: React.ReactNode; control?: React.ReactNode; warn?: boolean }) {
-  return (
-    <div className="ade-kbp-setting">
-      <div className="ade-kbp-setting-text">
-        <b>{title}</b>
-        {hint ? <small className={warn ? "ade-kbp-warn" : undefined}>{hint}</small> : null}
-      </div>
-      {control ? <div className="ade-kbp-setting-control">{control}</div> : null}
-    </div>
-  );
-}
-
-/** Settings › Keyboard › Quick slots and Model profiles. */
+/** Settings › Keyboard › Quick slots, plus Model profiles and Quick slot options under More. */
 export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsSnapshot; platform: KeyboardPlatform }) {
   const {
     slots,
@@ -165,11 +160,17 @@ export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsS
       ]
     : [{ value: "default" as const, label: "Ctrl+Shift" }];
 
+  const leaderLabel = mac ? quickSlotLeaderLabel(leader, true) : "Ctrl+Shift";
+  const profilesValue = profiles.length === 0 ? "None" : profiles.length === 1 ? "1 profile" : `${profiles.length} profiles`;
+  const optionsValue = shadowed.length > 0
+    ? `${leaderLabel} · ${shadowed.length === 1 ? "1 key is hidden" : `${shadowed.length} keys are hidden`}`
+    : leaderLabel;
+
   return (
     <>
-      <IntegrationCard
+      <ModernSection
+        group="Quick slots"
         anchor="quick-slots"
-        icon={<SquaresFour size={16} weight="duotone" />}
         title="Quick slots"
         hint={<>Hold <KeyCaps keys={leaderKeys} /> and tap 1–9 to run a slot on the chat, lane or tool in front of you.</>}
         actions={(
@@ -221,7 +222,7 @@ export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsS
               >
                 <KeyCaps keys={[String(slot.index)]} />
                 <span className="ade-kbp-slot-text">
-                  <b>{label}</b>
+                  <b title={label}>{label}</b>
                   <small>{detail}</small>
                 </span>
                 {Icon ? <Icon size={16} weight="duotone" className="ade-kbp-slot-icon" aria-hidden /> : null}
@@ -229,99 +230,127 @@ export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsS
             );
           })}
         </div>
+      </ModernSection>
 
-        <div className="ade-ig-rows">
-          <SettingRow
-            title="Leader keys"
-            hint={shadowed.length
-              ? `With these keys, ${shadowed.join("; ")}. Change the leader or that shortcut.`
-              : mac ? "Option+Command is the default. Slot 8 can collide with macOS Zoom when zoom is on." : "Ctrl+Shift keeps Ctrl+Alt (AltGr) free."}
-            warn={shadowed.length > 0}
-            control={
-              <SettingsSelect
-                value={leader}
-                options={leaderOptions}
-                onChange={setLeader}
-                ariaLabel="Quick slots leader keys"
-              />
-            }
-          />
-          <SettingRow
-            title="Keep the panel open"
-            hint="Release the keys without choosing. Useful when holding two modifiers is hard."
-            control={
-              <SettingsToggle
-                checked={keepOpenAfterRelease}
-                onChange={setKeepOpenAfterRelease}
-                label="Keep quick slots open after release"
-              />
-            }
-          />
-          <SettingRow
-            title="A model profile with the caret in the prompt"
-            hint="The other case always sets this chat's model. A mention names the model in the instruction instead."
-            control={
-              <SettingsSelect
-                value={profileCaretBehavior}
-                options={[
-                  { value: "insert" as const, label: "Insert a mention" },
-                  { value: "set" as const, label: "Set this chat" },
-                ]}
-                onChange={setProfileCaretBehavior}
-                ariaLabel="Model profile behavior in the prompt"
-              />
-            }
-          />
-        </div>
-      </IntegrationCard>
-
-      <IntegrationCard
-        anchor="model-profiles"
-        icon={<Cpu size={16} weight="duotone" />}
-        title="Model profiles"
-        hint="A model and a thinking level, for a Quick slot. Permissions stay in the composer."
-        actions={(
-          <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => setAddProfileOpen(true)}>
-            <Plus size={12} />
-            Add profile
-          </button>
-        )}
-      >
-        {profiles.length === 0 ? (
-          <p className="ade-kbp-empty">
-            No profiles yet. Save one from a chat with the “Save this chat's model as a profile” slot, or add one by model id.
-          </p>
-        ) : (
-          <div className="ade-ig-rows">
-            {profiles.map((profile) => (
-              <SettingRow
-                key={profile.id}
-                title={profile.name}
-                hint={<span className="kit-num">{profile.modelId} · {reasoningEffortLabel(profile.reasoningEffort)}</span>}
-                control={(
-                  <button
-                    type="button"
-                    className="kit-icon-btn"
-                    aria-label={`Delete profile ${profile.name}`}
-                    title="Delete profile"
-                    onClick={async () => {
-                      const ok = await confirmDialog({
-                        title: `Delete ${profile.name}?`,
-                        message: "Slots using this profile become empty.",
-                        confirmLabel: "Delete",
-                        destructive: true,
-                      });
-                      if (ok) removeProfile(profile.id);
-                    }}
-                  >
-                    <Trash size={13} />
-                  </button>
-                )}
-              />
-            ))}
+      <SettingsMore>
+        <SettingsMoreRow
+          title="Model profiles"
+          value={profilesValue}
+          entryIds={["keyboard.model-profiles"]}
+        >
+          <div id="model-profiles" data-settings-anchor="model-profiles" className="ade-kbp-more-pane">
+            <div className="ade-kbp-more-head">
+              <p className="ade-modern-muted">
+                A model and a thinking level, for a Quick slot. Permissions stay in the composer.
+              </p>
+              <button type="button" className="ade-modern-btn" data-size="sm" onClick={() => setAddProfileOpen(true)}>
+                <Plus size={12} />
+                Add profile
+              </button>
+            </div>
+            {profiles.length === 0 ? (
+              <p className="ade-kbp-empty">
+                No profiles yet. Save one from a chat with the “Save this chat's model as a profile” slot, or add one by model id.
+              </p>
+            ) : (
+              <ModernRows>
+                {profiles.map((profile) => (
+                  <ModernRow
+                    key={profile.id}
+                    title={profile.name}
+                    hint={<span className="kit-num">{profile.modelId} · {reasoningEffortLabel(profile.reasoningEffort)}</span>}
+                    control={(
+                      <button
+                        type="button"
+                        className="ade-modern-btn"
+                        data-variant="ghost"
+                        data-icon="true"
+                        data-size="sm"
+                        aria-label={`Delete profile ${profile.name}`}
+                        title="Delete profile"
+                        onClick={async () => {
+                          const ok = await confirmDialog({
+                            title: `Delete ${profile.name}?`,
+                            message: "Slots using this profile become empty.",
+                            confirmLabel: "Delete",
+                            destructive: true,
+                          });
+                          if (ok) removeProfile(profile.id);
+                        }}
+                      >
+                        <Trash size={13} />
+                      </button>
+                    )}
+                  />
+                ))}
+              </ModernRows>
+            )}
           </div>
-        )}
-      </IntegrationCard>
+        </SettingsMoreRow>
+
+        <SettingsMoreRow
+          title="Quick slot options"
+          value={optionsValue}
+        >
+          <ModernRows>
+            <ModernRow
+              title="Leader keys"
+              hint={
+                mac
+                  ? "Option+Command is the default. Slot 8 can collide with macOS Zoom when zoom is on."
+                  : "Ctrl+Shift keeps Ctrl+Alt (AltGr) free."
+              }
+              control={
+                leaderOptions.length > 1 ? (
+                  <SettingsSelect
+                    value={leader}
+                    options={leaderOptions}
+                    onChange={setLeader}
+                    ariaLabel="Quick slots leader keys"
+                  />
+                ) : (
+                  <span className="ade-kbp-plain-value">{leaderLabel}</span>
+                )
+              }
+            >
+              {shadowed.length > 0 ? (
+                <div className="ade-modern-note" data-tone="warn" aria-live="polite">
+                  <WarningCircle size={14} weight="fill" />
+                  <div className="ade-modern-note-body">
+                    With these keys, {shadowed.join("; ")}. Change the leader or that shortcut.
+                  </div>
+                </div>
+              ) : null}
+            </ModernRow>
+            <ModernRow
+              title="Keep the panel open"
+              hint="Release the keys without choosing. Useful when holding two modifiers is hard."
+              control={(
+                <SettingsToggle
+                  checked={keepOpenAfterRelease}
+                  onChange={setKeepOpenAfterRelease}
+                  label="Keep quick slots open after release"
+                />
+              )}
+            />
+            <ModernRow
+              title="A model profile with the caret in the prompt"
+              hint="The other case always sets this chat's model. A mention names the model in the instruction instead."
+              control={(
+                <SettingsSelect
+                  value={profileCaretBehavior}
+                  options={[
+                    { value: "insert" as const, label: "Insert a mention" },
+                    { value: "set" as const, label: "Set this chat" },
+                  ]}
+                  onChange={setProfileCaretBehavior}
+                  ariaLabel="Model profile behavior in the prompt"
+                />
+              )}
+            />
+          </ModernRows>
+        </SettingsMoreRow>
+      </SettingsMore>
 
       <Dialog
         open={pickerSlot != null}
@@ -332,7 +361,7 @@ export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsS
           }
         }}
         title={`Slot ${pickerSlot ?? ""}`}
-        description="Pick one action. Empty slots go back to the dashed state."
+        description="Pick an action for this slot, or choose Empty slot to leave it unassigned."
         size="md"
       >
         <div className="ade-qs-picker">
@@ -414,7 +443,8 @@ export function QuickSlotsCards({ snapshot, platform }: { snapshot: KeybindingsS
           <div className="ade-qs-form-actions">
             <button
               type="button"
-              className="kit-btn kit-btn-primary"
+              className="ade-modern-btn"
+              data-tone="primary"
               data-size="sm"
               disabled={!profileName.trim() || !profileModel.trim()}
               onClick={() => {

@@ -82,8 +82,9 @@ route through the same multi-project JSON-RPC surface. See
 
 Git moves source between checkouts. A synced starter project without GitHub
 gets a private Cloudflare Artifacts repository behind `git.ade-app.dev`.
-The account list also tracks local-only projects by name, path and computer.
-Listing a folder never copies its source.
+A project with no Git remote stays on its computer and is not on the account.
+(An older DAEX could add a row for one; clients still read it.) The account
+lists the folders that hold a project, never their source.
 
 ### 1.1 No computer of your own: DAEX Cloud and the account
 
@@ -134,7 +135,8 @@ machine. No surface shows these computers as machines.
 Only cloud computers upload chats and sessions. Own computers never do. Proof
 is never uploaded.
 
-**Idle cleanup** deletes an unused cloud computer after a warning, in the order
+**Idle cleanup** deletes an unused cloud computer after a warning (on Free a
+timed wake is not use, `timerIdle.ts`), in the order
 prepare, push to the project's origin, save for rest, check (`planCleanup.ts`,
 `idleCleanup.ts`). The lane's chats show a "deleting soon" band with **Keep it**
 (`components/cloudLane/CloudLaneDeletingSoonBand.tsx`). The next message to a
@@ -528,9 +530,12 @@ Code that more than one Worker needs lives in `apps/worker-common/src/`: the
 Sentry options and scrubber, the PostHog Logs sender, the check for transient
 Cloudflare errors, the guest relay token, and the hash, secret compare and
 display text helpers. It has no package: a Worker imports it by a relative path
-and Wrangler bundles it. A Worker that imports it must list
-`apps/worker-common/**` in its `deploy-web.yml` filter
-(`check-repo-invariants.mjs` checks this).
+and Wrangler bundles it.
+
+`deploy-web.yml` deploys a Worker, the public site or the web client only when
+a path in its filter changed. Each filter must list every file that the surface
+bundles, also the ones from another app (`check-repo-invariants.mjs` follows
+the imports and checks this).
 
 Worker tests run their SQL on `apps/worker-common/test/sqliteD1.ts`: D1 over
 `node:sqlite` with the Worker's real migrations, which each Worker binds in its
@@ -1217,8 +1222,9 @@ Related: [artifact-broker](./features/computer-use/artifact-broker.md),
   status read never takes `.git/index.lock`.
 - `shared/codeHost.ts` parses `origin` and selects capabilities. GitHub and
   GitHub Enterprise support pull requests and partial clones. DAEX origins
-  (`https://git.ade-app.dev/p/<slug>.git`) use full clones. A local-only
-  project has a `local:<machineKey>:<checkoutId>` key and no clone URL.
+  (`https://git.ade-app.dev/p/<slug>.git`) use full clones. A project with
+  no remote has no clone URL and no account row; a `local:<machineKey>:<checkoutId>`
+  key is a row from an older DAEX, read but never made.
 - `runGitWithGithubAuthFallback` (`git/gitTransportAuth.ts`) routes by host.
   GitHub HTTPS normally tries Git's credential first, then the GitHub token.
   For DAEX HTTPS, `codeHosts/daexCodeHostDriver.ts` requests a machine-bound
@@ -1443,7 +1449,7 @@ An `install` job restores or installs each dependency group, then parallel
 jobs: secret scan, typecheck (desktop and CLI), `lint-desktop`
 (`npm run lint:ci`, the `ade-ui/*` ratchet), sharded desktop tests, CLI tests,
 `packages`, runtime binaries (it calls `runtime-binaries.yml`; `runtime-binaries-label.yml` runs all five targets when the `runtime-binaries` label is added to an open PR targeting `main`, outside `ci-pass`), `native-helpers` (compiles the macOS and Windows
-helpers on every push to main, and on a pull request that changes one), `build`, and the label-gated `windows-foundation` (it calls
+helpers on every push to main, and on a pull request that changes one), `build` (it also starts the built brain and checks that it still answers some seconds later, `scripts/check-brain-start.mjs`), and the label-gated `windows-foundation` (it calls
 `windows-foundation.yml`). The `ci-pass` gate requires every job; a skipped job
 counts as a failure except the unlabeled Windows job. `windows-label.yml` runs
 the same Windows matrix when the `windows` label is added to an open PR,

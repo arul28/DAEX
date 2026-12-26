@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   collectWorkGroups,
   createSessionWorkGroupId,
-  evaluateWorkGroupFocus,
   sameWorkGroup,
+  workGroupFolds,
 } from "./workGroups";
 import {
   indexNestedSubagents,
@@ -46,7 +46,7 @@ function makeSession(overrides: Partial<CrossLaneSpawnSession> & { id: string })
 }
 
 describe("workGroups cross-machine identity and Focus folding", () => {
-  it("unifies cross-machine group ids and resolves cross-lane / remote:<device>:<chat> coordinators without altering same-lane visual nesting", () => {
+  it("unifies cross-machine group ids, resolves cross-lane / remote:<device>:<chat> coordinators, and excludes stale subagents without altering same-lane visual nesting", () => {
     const detId = createSessionWorkGroupId("DAEX Cloud Machine Cards");
     expect(detId).toMatch(/^grp_daex-cloud-machine-cards_[0-9a-f]{12}$/);
     expect(createSessionWorkGroupId("  daex   cloud machine cards ")).toBe(detId);
@@ -80,48 +80,112 @@ describe("workGroups cross-machine identity and Focus folding", () => {
       runtimeState: "running",
     });
 
+    const staleCrossLaneChild = makeSession({
+      id: "child-stale-local",
+      laneId: "lane-child-3",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "coord-1",
+      runtimeState: "running",
+      lastActivityAt: "2026-12-09T10:00:00.000Z",
+    });
+    const staleRemoteChild = makeSession({
+      id: "child-stale-remote",
+      laneId: "lane-child-4",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "remote:device-win-1:coord-1",
+      runtimeState: "running",
+      lastActivityAt: "2026-12-09T10:00:00.000Z",
+    });
+
+    // A live turn silent past the stall bar (5 min) with no open work, long
+    // before the three-hour stale bar would move its phase off `running`.
+    const stalledCrossLaneChild = makeSession({
+      id: "child-stalled-local",
+      laneId: "lane-child-5",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "coord-1",
+      runtimeState: "running",
+      currentTurnStartedAt: "2026-12-09T13:50:00.000Z",
+      turnOpenWorkCount: 0,
+      lastActivityAt: "2026-12-09T13:55:00.000Z",
+    });
+    // Same silence, but the turn owns open work, so it is a long-running
+    // operation and not a stall.
+    const workingCrossLaneChild = makeSession({
+      id: "child-working-local",
+      laneId: "lane-child-6",
+      spawnKind: "subagent",
+      orchestrationParentSessionId: "coord-1",
+      runtimeState: "running",
+      currentTurnStartedAt: "2026-12-09T13:50:00.000Z",
+      turnOpenWorkCount: 1,
+      lastActivityAt: "2026-12-09T13:55:00.000Z",
+    });
+
     const sessions = [coordinator, crossLaneChild, remoteChild];
     expect(indexNestedSubagents(sessions, { nowMs }).nestedChildIds.size).toBe(0);
     expect(parentsWithAnyBusySubagents(sessions, nowMs).has("coord-1")).toBe(true);
     expect(parentsWithAnyBusySubagents([coordinator, remoteChild], nowMs).has("coord-1")).toBe(true);
+    // Stale cross-lane/cross-machine subagents must NOT lift a resting coordinator into Waiting/Working.
+    expect(parentsWithAnyBusySubagents([coordinator, staleCrossLaneChild], nowMs).has("coord-1")).toBe(false);
+    expect(parentsWithAnyBusySubagents([coordinator, staleRemoteChild], nowMs).has("coord-1")).toBe(false);
+    // Neither may a stalled one, well before the stale bar.
+    expect(parentsWithAnyBusySubagents([coordinator, stalledCrossLaneChild], nowMs).has("coord-1")).toBe(false);
+    // Open work is not a stall: a long-running child still keeps its parent busy.
+    expect(parentsWithAnyBusySubagents([coordinator, workingCrossLaneChild], nowMs).has("coord-1")).toBe(true);
   });
 
-  it("folds multi-hop coordinator+subagent groups while keeping hold-outs and independent peers anchored", () => {
-    // Coordinator waiting on 2 running subagents + 1 finished subagent + 1 finished grandchild -> folds
+  it("matches normal-lane Focus folding: folds when busy with no hold-outs, stays upstairs when idle or held out", () => {
+    // Zero members -> stays upstairs
+    expect(workGroupFolds([])).toBe(false);
+
+    // Busy agent alongside independent cleanly finished / stopped Done sibling -> folds ("Done is not a request")
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-3", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "grandchild", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "sub-3" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
     ).toBe(true);
 
-    // Cycle among finished non-busy nodes stays anchored without looping
+    // Waiting-only member (e.g. pending scheduled wake or awaitingOwnWorkAt coordinator) + Done sibling -> folds
     expect(
-      evaluateWorkGroupFocus([
-        { id: "busy", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "cyc-a", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "cyc-b" },
-        { id: "cyc-b", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: "cyc-a" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
+    ).toBe(true);
+
+    // Coordinator waiting on running subagents + finished descendants -> folds
+    expect(
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
+    ).toBe(true);
+
+    // All Done (zero busy agents) -> stays upstairs so finished work stays visible
+    expect(
+      workGroupFolds([
+        { isRunning: false, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: false },
+      ]),
     ).toBe(false);
 
-    // Any subagent holding out (Needs you / unacknowledged failure) -> stays upstairs
+    // Any member holding out (Needs you, unacknowledged failure, stale/stalled, overdue wake, nested hold-out, or pinned lane) -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "coord", isRunning: false, isWaiting: true, holdsOut: false, parentSessionId: null },
-        { id: "sub-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: "coord" },
-        { id: "sub-2", isRunning: false, isWaiting: false, holdsOut: true, parentSessionId: "coord" },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: false, isWaiting: true, holdsOut: false },
+        { isRunning: true, isWaiting: false, holdsOut: false },
+        { isRunning: false, isWaiting: false, holdsOut: true },
+      ]),
     ).toBe(false);
 
-    // Independent Done peer chat alongside 1 running chat -> stays upstairs
+    // Pinned live running member marked holdsOut -> stays upstairs
     expect(
-      evaluateWorkGroupFocus([
-        { id: "peer-1", isRunning: true, isWaiting: false, holdsOut: false, parentSessionId: null },
-        { id: "peer-2", isRunning: false, isWaiting: false, holdsOut: false, parentSessionId: null },
-      ]).folds,
+      workGroupFolds([
+        { isRunning: true, isWaiting: false, holdsOut: true },
+      ]),
     ).toBe(false);
   });
 });

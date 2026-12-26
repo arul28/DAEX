@@ -1,5 +1,5 @@
 import path from "node:path";
-import { ADE_DIR_NAME, LEGACY_ADE_DIR_NAME, resolveProjectAdeDir, withCurrentAdeDirName } from "./adeDirNames";
+import { ADE_DIR_NAME, ADE_DIR_NAME_PATTERN, LEGACY_ADE_DIR_NAME, resolveProjectAdeDir, withCurrentAdeDirName } from "./adeDirNames";
 import { resolveAdeRuntimeIpcPath } from "./adeRuntimeIpc";
 
 export type AdePathEntryDefinition = {
@@ -254,4 +254,17 @@ export function isVolatileAdeRuntimePath(relPath: string, scope: VolatileAdePath
   if (scope === "live") return LIVE_ADE_FILES.some((file) => inner.startsWith(file));
   if (scope === "watcher") return inner === "ade.db" || inner === "ade.sock" || inner.startsWith("ade.db-");
   return (VOLATILE_ADE_FILES as readonly string[]).includes(inner);
+}
+
+/** A data folder, also one of a project inside this one, except the folders that a project shares (`buildAdeGitignore`). */
+const PRIVATE_ADE_PATH = new RegExp(`(^|/)${ADE_DIR_NAME_PATTERN}/(?!(skills|templates|workflows|project-icons)(/|$))`);
+
+/**
+ * Whether a link of the project leads from one project-relative path to DAEX's
+ * own state (`docs/x` to `.daex/logs/x`). The two names of the data folder are
+ * one place, and so are two letter cases of a name.
+ */
+export function linkLeadsToAdeState(named: string, real: string): boolean {
+  const place = (relPath: string): string => withCurrentAdeDirName(relPath.replace(/\\/g, "/")).toLowerCase();
+  return place(named) !== place(real) && PRIVATE_ADE_PATH.test(place(real));
 }

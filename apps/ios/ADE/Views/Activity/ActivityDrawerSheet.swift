@@ -221,6 +221,7 @@ struct ActivityDrawerSheet: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
     }
 
     private var inboxList: some View {
@@ -234,6 +235,7 @@ struct ActivityDrawerSheet: View {
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
+        .scrollIndicators(.hidden)
     }
 
     private func entryCell(_ entry: ActivityListEntry) -> some View {
@@ -345,7 +347,7 @@ struct ActivityDrawerSheet: View {
             symbol: filter.systemImage,
             title: "No matching sessions",
             message: "Show all states to see sessions outside “\(filter.label)”.",
-            tint: activityToneColor(filter.tone),
+            tint: ADEColor.activityText(for: filter.tone),
             centered: true
         ) {
             Button("Show all states") { drawer.stateFilter = nil }
@@ -530,7 +532,7 @@ private struct ActivitySectionHeader: View {
         HStack(spacing: 7) {
             Image(systemName: column.systemImage)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(activityToneColor(column.tone))
+                .foregroundStyle(ADEColor.activityText(for: column.tone))
             Text(column.label)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(ADEColor.textPrimary)
@@ -572,7 +574,7 @@ private struct ActivityCollapsedDoneRow: View {
             HStack(spacing: 7) {
                 Image(systemName: ActivityBoardColumn.done.systemImage)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(activityToneColor(ActivityBoardColumn.done.tone))
+                    .foregroundStyle(ADEColor.activityText(for: ActivityBoardColumn.done.tone))
                 Text(ActivityBoardColumn.done.label)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(ADEColor.textPrimary)
@@ -700,7 +702,7 @@ struct ActivityActionButtons: View {
                 ActivityActionLabel(
                     action.label,
                     systemImage: "arrowshape.turn.up.left",
-                    variant: .primary(activityToneColor(.amber))
+                    variant: .primary(ADEColor.activityText(for: .amber))
                 )
             }
             .buttonStyle(.plain)

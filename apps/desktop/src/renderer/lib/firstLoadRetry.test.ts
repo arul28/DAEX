@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureProblem } from "../../shared/sentry/capture";
+import { forwardSignalToSentry } from "../../shared/sentry/logBridge";
+import { runtimeActionReplyError } from "../../shared/runtimeActionReplyError";
 import {
   classifyFirstLoadError,
   runFirstLoadWithRetry,
@@ -13,6 +15,16 @@ vi.mock("../../shared/sentry/capture", () => ({
 vi.mock("../../shared/sentry/logBridge", () => ({
   forwardSignalToSentry: vi.fn(),
 }));
+
+/** What the window receives of a brain's coded reply: Electron IPC keeps the message and drops `code`. */
+function overIpc(code: string, message: string): string {
+  return `Error invoking remote method 'ade.localRuntime.callAction': ${runtimeActionReplyError({ code, message }, "")}`;
+}
+
+/** What the web client throws: the reply's code beside its message. */
+function overWeb(code: string, message: string): Error {
+  return Object.assign(new Error(message), { code });
+}
 
 describe("firstLoadRetry", () => {
   const originalDocument = globalThis.document;
@@ -88,6 +100,84 @@ describe("firstLoadRetry", () => {
     } finally {
       stop();
     }
+  });
+
+  it.each([
+    // ADE-DESKTOP-KQ, as the message crossed Electron IPC.
+    ["error", "Error invoking remote method 'ade.localRuntime.callAction': Error: Remote DAEX service method ade/actions/call failed (code -32603): storage_read_failed: DAEX can't read /Volumes/Dev/app on this Mac (it did not answer within 15 seconds). Details: {\"code\":\"storage_read_failed\"}"],
+    ["error", "disk I/O error [sql=select id from sessions where timeout_ms > ?]"],
+    ["error", "SQLITE_CANTOPEN: unable to open database file"],
+    ["error", overIpc("storage_read_failed", "DAEX refused the read.")],
+    ["error", overIpc("project_data_missing", "Nothing is stored here.")],
+    ["error", overWeb("command_failed", "storage_read_failed: DAEX refused the read.")],
+    ["error", overWeb("EIO", "i/o error, read")],
+    ["error", 'Internal error. Details: {"errorId":"e1","errorName":"Error","errorCode":"ENXIO","syscall":"read"}'],
+    // A brain from before the code crossed.
+    ["error", "DAEX can't read /Volumes/Dev/app right now: it is not answering."],
+    ["waiting", overIpc("db_busy", "Try again.")],
+    ["waiting", "db_busy: Another DAEX process is still using this project's data."],
+    ["waiting", "database table is locked [sql=select id from sessions]"],
+  ] as const)("never files an issue for a drive or lock this computer is waiting on (%s: %s)", async (kind, failure) => {
+    const statuses: Array<FirstLoadFailureStatus | null> = [];
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw failure instanceof Error ? failure : new Error(failure); },
+      onStatusChange: (status) => statuses.push(status),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(statuses.map((status) => status?.kind)).toEqual([kind]);
+      expect(captureProblem).not.toHaveBeenCalled();
+      expect(forwardSignalToSentry).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it.each([
+    ["damaged data", "SQLITE_IOERR_SHORT_READ: disk I/O error", 1_000],
+    ["damaged data a query met", "disk I/O error (sqlite_ioerr_short_read) [sql=select 1]", 1_000],
+    ["damaged data an older brain could not open", "db_open_failed: DAEX could not open the project data store (sqlite_ioerr).", 1_000],
+    ["a socket that failed with a drive's errno", 'Internal error. Details: {"errorCode":"EHOSTDOWN","syscall":"connect"}', 1_000],
+    ["a socket's errno kept as the code", overWeb("EHOSTDOWN", "Sync failed: connect EHOSTDOWN 10.0.0.2:8787"), 1_000],
+    // The other KQ event: a window whose project was still opening.
+    ["a project that never opens", "Local runtime project is not available for this window.", 60_000],
+  ])("still files an issue for %s", async (_name, failure, reportedWithinMs) => {
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw failure instanceof Error ? failure : new Error(failure); },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(reportedWithinMs / 10);
+      expect(captureProblem).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(reportedWithinMs);
+      expect(captureProblem).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
+  it("reports nothing for a load that was stopped while its details were read", async () => {
+    let answer: (info: unknown) => void = () => {};
+    const capture = vi.fn(async () => {});
+    const getInfo = vi.fn(() => new Promise((resolve) => { answer = resolve; }));
+    (globalThis as unknown as { window: unknown }).window = { ade: { analytics: { capture }, app: { getInfo } } };
+    const stop = runFirstLoadWithRetry({
+      surface: "sessions",
+      targetId: null,
+      load: async () => { throw new Error("no such table: sessions"); },
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(getInfo).toHaveBeenCalled();
+
+    stop();
+    answer({ localRuntime: { connectionState: "connected" } });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(captureProblem).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
   });
 
   it("keeps transient errors in waiting state and clears status once load recovers", async () => {

@@ -3,6 +3,7 @@ import { isAdeCloudBinding } from "../../../shared/adeCloud/binding";
 import { CircleNotch } from "@phosphor-icons/react";
 import type {
   AgentChatSession,
+  ChatSurfacePresentation,
   LaneLinearIssue,
   LaneSummary,
 } from "../../../shared/types";
@@ -22,6 +23,7 @@ import { memoWithLatestHandlers } from "../../lib/stableIdentity";
 
 type WorkStartSurfaceProps = {
   draftKind: WorkDraftKind;
+  draftIsLead?: boolean;
   draftLaneId?: string | null;
   draftMachineId?: string | null;
   draftContextTargetId?: string | null;
@@ -61,6 +63,7 @@ type WorkStartSurfaceProps = {
 
 function WorkStartSurfaceUnmemoized({
   draftKind,
+  draftIsLead = false,
   draftLaneId = null,
   draftMachineId = null,
   draftContextTargetId = null,
@@ -204,6 +207,13 @@ function WorkStartSurfaceUnmemoized({
     }
   };
 
+  const draftPresentation = useMemo<ChatSurfacePresentation | undefined>(
+    () => (draftIsLead && draftKind === "chat"
+      ? { mode: "standard", messagePlaceholder: "What should your Lead run?" }
+      : undefined),
+    [draftIsLead, draftKind],
+  );
+
   if (!lanes.length && !foreignDraft) {
     return (
       <div className="flex h-full items-center justify-center px-6">
@@ -239,6 +249,8 @@ function WorkStartSurfaceUnmemoized({
           popupHost={popupHost}
           composerHandleRef={composerHandleRef}
           workDraftKind={draftKind}
+          draftIsLead={draftIsLead}
+          presentation={draftPresentation}
           initialLinearIssueContext={initialLinearIssueContext}
           initialLinearIssueContextSource={initialLinearIssueContextSource}
           initialModelId={initialModelId}

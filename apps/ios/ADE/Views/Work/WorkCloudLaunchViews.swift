@@ -741,7 +741,7 @@ struct WorkCloudLaunchSetupCard: View {
             // GitHub access is the blocker: one tap to the page that fixes it, then Retry.
             WorkChatLaunchCapsuleButton(title: github.label, symbol: "arrow.up.right.square", primary: true) {
               openedGitHubInstallURL = true
-              GitHubDirectClient.shared.invalidateDiagnoses()
+              GitHubDirectClient.invalidateDiagnosesIfInitialized()
               openURL(url)
             }
           }
@@ -792,7 +792,7 @@ struct WorkCloudLaunchSetupCard: View {
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, openedGitHubInstallURL else { return }
       openedGitHubInstallURL = false
-      GitHubDirectClient.shared.invalidateDiagnoses()
+      GitHubDirectClient.invalidateDiagnosesIfInitialized()
     }
     .alert(
       workCloudLaunchCancelTitle(entry),
@@ -826,7 +826,12 @@ struct WorkCloudLaunchSetupCard: View {
       if record?.keptComputerId != nil, let kept = record?.error.flatMap({ nonEmptyTrimmed($0) }) { return kept + endNote }
       return (entry.isLane ? "Making this computer was stopped." : "This chat was cancelled. Its messages were not sent.") + endNote
     }
-    if entry.failed { return (entry.startError ?? record?.error ?? "\(Brand.cloudName) didn't say why.") + (entry.startError == nil ? endNote : "") }
+    if entry.failed {
+      let raw = entry.startError ?? record?.error
+      let fallback = raw == nil ? "\(Brand.cloudName) didn't say why." : "\(Brand.cloudName) couldn't start this right now."
+      let reason = cloudPhoneWords(raw) ?? fallback
+      return reason + (entry.startError == nil ? endNote : "")
+    }
     guard entry.isLane else { return nil }
     return running
       ? "Back in your lanes, on the same branch."
@@ -864,7 +869,7 @@ struct WorkCloudLaunchSetupCard: View {
   }
 
   private var header: some View {
-    let showsSubtitleRows = running || record?.autoSize != nil
+    let showsSubtitleRows = running || record?.autoSizeNote != nil
     return HStack(alignment: showsSubtitleRows ? .top : .center, spacing: 10) {
       WorkChatLaunchStageTile(symbol: headerSymbol, status: phaseStatus, size: 28)
       VStack(alignment: .leading, spacing: 6) {
@@ -904,8 +909,8 @@ struct WorkCloudLaunchSetupCard: View {
             }
           }
         }
-        if let autoSize = record?.autoSize {
-          Text(autoSize.sentence)
+        if let note = record?.autoSizeNote {
+          Text(note)
             .font(.caption)
             .foregroundStyle(ADEColor.textMuted)
             .fixedSize(horizontal: false, vertical: true)
@@ -956,10 +961,8 @@ struct WorkCloudLaunchSetupCard: View {
   /// recorded (after its own auto-size rule), not the one the phone asked for.
   private var sizeChip: (label: String, id: String?, mac: Bool)? {
     if record?.os == "mac" { return ("Mac", nil, true) }
-    guard let id = record?.sizeId else { return nil }
-    let tier = cloudPhoneTiers(AccountCloudStore.shared.account?.catalog).first { $0.id == id }
-    guard let label = tier?.label ?? cloudPhoneTierLabel(id: id) else { return nil }
-    return (label, id, false)
+    guard let key = record?.sizeKey, let label = cloudSizeLabel(key: key, in: AccountCloudStore.shared.allSizes) else { return nil }
+    return (label, key, false)
   }
 
   // MARK: Steps

@@ -5,6 +5,7 @@ import { isAtOwnPlace } from "../../../shared/adeDirNames";
 import type { Logger } from "../logging/logger";
 import { refreshNewWorktreeIndexSoon, resolveGitCommit, runGit } from "../git/git";
 import { GIT_ENGLISH_MESSAGES_ENV } from "../git/gitReadEnv";
+import { deletingTrashName } from "../shared/deletingTrash";
 import { nonAsarFs } from "../shared/nonAsarFs";
 import { execFileOffThread } from "../shared/offThreadSpawn";
 import { isPathInside, pathsEqual } from "../shared/pathCompare";
@@ -43,9 +44,12 @@ import {
   HOT_SPARE_POOL_DIR_NAME,
   installedDepRoot,
   isAlreadyExistsBranchError,
+  isExistingPoolInPlace,
   isHotSparePoolInPlace,
   isPathInsideHotSparePool,
+  isPoolDirInPlace,
   laneIdOfManifest,
+  lstatSafe,
   lockfileHashesMatch,
   lockfilesDifferOnlyInLineEndings,
   MANIFEST_WRITING_SUFFIX,
@@ -352,7 +356,7 @@ export type RecycleLaneArgs = {
   laneId: string;
   trashPath: string;
   /** Fallback off-process remover invoked whenever recycling is skipped or rejected. */
-  fallbackRemove: (trashPath: string) => void;
+  fallbackRemove: (trashPath: string, options?: { expectedRealPath?: string }) => void;
   /** Override wait before post-recycle index refresh (set 0 in unit tests). */
   racyWaitMs?: number;
 };
@@ -487,9 +491,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
   const laneManifestPath = (laneId: string) => path.join(laneManifestsDir, `${laneId}.dep-manifest.json`);
   const recycleIndexPath = (laneId: string) => path.join(recycleIndexDir, `${laneId}.index`);
 
-  const quarantineAndRemoveInBackground = (dirToRemove: string, label: string): void => {
-    quarantineAndRemoveDir(dirToRemove, quarantineDir, label, renameSyncFn, logger);
-  };
+  const quarantineAndRemoveInBackground = (
+    dirToRemove: string,
+    label: string,
+    guards: { isSourceInPlace?: () => boolean; isQuarantineInPlace?: () => boolean; noInPlaceFallback?: boolean } = {
+      isSourceInPlace: () => isAtOwnPlace(projectRoot, dirToRemove),
+      isQuarantineInPlace: () => isPoolDirInPlace(projectRoot, quarantineDir),
+    },
+  ): boolean => quarantineAndRemoveDir(dirToRemove, quarantineDir, label, renameSyncFn, logger, guards);
 
   /**
    * Move a dependency folder of a worktree, given by its real path, out of the
@@ -498,22 +507,40 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
    */
   const moveDepRootAside = async (worktreePath: string, depRoot: string, label: string): Promise<boolean> => {
     const folder = path.join(worktreePath, ...depRoot.split("/"));
-    const trash = path.join(quarantineDir, `${label}-${randomBytes(4).toString("hex")}`);
+    const trashName = `${label}-${randomBytes(4).toString("hex")}`;
+    const trash = path.join(quarantineDir, trashName);
+    let expectedTrashRealPath: string;
     try {
-      if (!fs.lstatSync(folder, { throwIfNoEntry: false })) return true;
+      const st = lstatSafe(folder);
+      if (!st) return true;
+      if (st === "error" || st.isSymbolicLink()) return false;
       if (!isAtOwnPlace(safeRealpathSync(projectRoot), folder)) return false;
+      if (!isPoolDirInPlace(projectRoot, quarantineDir)) return false;
       fs.mkdirSync(quarantineDir, { recursive: true });
-      await renameWithWindowsRetry(folder, trash, { platform, renameSyncFn, sleepFn });
+      if (!isPoolDirInPlace(projectRoot, quarantineDir)) return false;
+      expectedTrashRealPath = path.join(fs.realpathSync.native(quarantineDir), trashName);
+      await renameWithWindowsRetry(folder, trash, {
+        platform,
+        renameSyncFn: (src, dst) => {
+          if (!isAtOwnPlace(safeRealpathSync(projectRoot), src) || !isPoolDirInPlace(projectRoot, quarantineDir)) {
+            throw Object.assign(new Error("Pool folder is no longer at its own place."), { code: "ECHANGED" });
+          }
+          renameSyncFn(src, dst);
+        },
+        sleepFn,
+      });
     } catch (error) {
       logger.warn("lane.hot_spare.dep_root_move_failed", { depRoot, error: errorMessageOf(error) });
       return false;
     }
-    removeLaneTrashInBackground(trash, logger);
+    if (isPoolDirInPlace(projectRoot, quarantineDir)) {
+      removeLaneTrashInBackground(trash, logger, { expectedRealPath: expectedTrashRealPath });
+    }
     return true;
   };
 
   const listSlotMetas = (): SpareSlotMeta[] => {
-    if (!fs.existsSync(slotsDir)) return [];
+    if (!fs.existsSync(slotsDir) || !isAtOwnPlace(projectRoot, slotsDir)) return [];
     let names: string[];
     try {
       names = fs.readdirSync(slotsDir);
@@ -550,23 +577,35 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return null;
   };
 
-  const primeWorktreeIndex = async (wtPath: string, racyWaitMs?: number): Promise<void> => {
+  const primeWorktreeIndex = async (wtPath: string, racyWaitMs?: number, poolPath: string = wtPath): Promise<void> => {
     await waitPastRacySecond(racyWaitMs);
+    if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, poolPath)) {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
     await runGit(["-c", "core.fsmonitor=false", "update-index", "-q", "--really-refresh"], {
       cwd: wtPath,
       timeoutMs: 60_000,
     });
     if (platform === "win32") {
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, poolPath)) {
+        throw new Error("The hot spare pool is no longer at its own place.");
+      }
       const configured = await runGit(["config", "--type=bool", "--get", "core.untrackedCache"], {
         cwd: wtPath,
         timeoutMs: 10_000,
       });
       if (!(configured.exitCode === 0 && configured.stdout.trim() === "false")) {
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, poolPath)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
         const enabled = await runGit(["-c", "core.fsmonitor=false", "update-index", "--untracked-cache"], {
           cwd: wtPath,
           timeoutMs: 30_000,
         });
         if (enabled.exitCode === 0) {
+          if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, poolPath)) {
+            throw new Error("The hot spare pool is no longer at its own place.");
+          }
           await runGit(["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"], {
             cwd: wtPath,
             timeoutMs: 60_000,
@@ -590,6 +629,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const removeFromSlot = async (entry: string): Promise<void> => {
       if (isAtOwnPlace(projectRoot, entry)) await nonAsarFs.promises.rm(entry, { recursive: true, force: true });
     };
+    const ensureSlotWritable = (dstPath: string, depRoot: string): "ok" | "skip" => {
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotDir)) {
+        throw new Error("The hot spare pool is no longer at its own place.");
+      }
+      // A tracked folder is the commit's own: never copied over, and never
+      // removed with a copy that failed.
+      if (isThere(dstPath)) return "skip";
+      let dstParent = path.dirname(dstPath);
+      while (!isThere(dstParent)) dstParent = path.dirname(dstParent);
+      if (!isAtOwnPlace(projectRoot, dstParent)) {
+        logger.info("lane.hot_spare.dep_clone_skipped_linked_folder", { depRoot });
+        return "skip";
+      }
+      return "ok";
+    };
     for (const root of rawDepRoots) {
       signal.throwIfAborted();
       const rel = normalizeDepRootRelPath(typeof root === "string" ? root : root.path);
@@ -597,15 +651,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       const srcPath = path.join(sourceRoot, ...rel.split("/"));
       const dstPath = path.join(slotDir, ...rel.split("/"));
       if (!fs.existsSync(srcPath)) continue;
-      // A tracked folder is the commit's own: never copied over, and never
-      // removed with a copy that failed.
-      if (isThere(dstPath)) continue;
-      let dstParent = path.dirname(dstPath);
-      while (!isThere(dstParent)) dstParent = path.dirname(dstParent);
-      if (!isAtOwnPlace(projectRoot, dstParent)) {
-        logger.info("lane.hot_spare.dep_clone_skipped_linked_folder", { depRoot: rel });
-        continue;
-      }
+      if (ensureSlotWritable(dstPath, rel) !== "ok") continue;
 
       const npmInstall = typeof root === "string" ? null : root.npmInstall;
       if (npmInstall) {
@@ -652,7 +698,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         });
         continue;
       }
+      // Re-verify after multi-second async lockfile/npm/safety scans before creating dirs or copying.
+      if (ensureSlotWritable(dstPath, rel) !== "ok") continue;
       await nonAsarFs.promises.mkdir(path.dirname(dstPath), { recursive: true });
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, path.dirname(dstPath))) {
+        throw new Error("The hot spare pool is no longer at its own place.");
+      }
+      if (isThere(dstPath)) continue;
       try {
         // An npm install in the lane would not bring the main checkout's caches.
         const leaveOut = npmInstall ? NODE_MODULES_CACHE_NAMES : undefined;
@@ -667,14 +719,35 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           const unwanted = cloned ? [...(leaveOut ?? [])].map((name) => path.join(dstPath, name)) : [dstPath];
           for (const extra of unwanted) await removeFromSlot(extra);
         }
-        if (!cloned) await cloneEntryPreservingSymlinks(srcPath, dstPath, { signal, leaveOut });
+        if (!cloned) {
+          if (
+            !isExistingPoolInPlace(projectRoot, poolRoot) ||
+            !isAtOwnPlace(projectRoot, path.dirname(dstPath)) ||
+            isThere(dstPath)
+          ) {
+            throw new Error("The hot spare pool is no longer at its own place.");
+          }
+          await cloneEntryPreservingSymlinks(srcPath, dstPath, {
+            signal,
+            leaveOut,
+            stillInPlace: () => isExistingPoolInPlace(projectRoot, poolRoot) && isAtOwnPlace(projectRoot, path.dirname(dstPath)),
+          });
+        }
         if (npmInstall && (await npmInstallTime(path.dirname(srcPath), npmInstall)) !== installedAt) {
           throw new Error("The main checkout's packages changed during the copy.");
         }
       } catch (error) {
         // The spare is still a fast worktree without the packages, but never one with half of them.
         if (isAtOwnPlace(projectRoot, dstPath)) quarantineAndRemoveInBackground(dstPath, "partial-dep");
-        if (signal.aborted || isThere(dstPath) || !isThere(path.join(slotDir, ".git"))) throw error;
+        if (
+          signal.aborted ||
+          !isExistingPoolInPlace(projectRoot, poolRoot) ||
+          !isAtOwnPlace(projectRoot, slotDir) ||
+          isThere(dstPath) ||
+          !isThere(path.join(slotDir, ".git"))
+        ) {
+          throw error;
+        }
         logger.warn("lane.hot_spare.dep_clone_dropped", { depRoot: rel, error: errorMessageOf(error) });
         continue;
       }
@@ -688,9 +761,12 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     return { depRoots: manifest.roots, verifiedInstalls, manifest };
   };
 
-  /** A slot may be given out only by the worker that still has its lock, and while its folder is there. */
+  /** A slot may be given out only by the worker that still has its lock, and while its folder is at its own place. */
   const assertPublishable = (dir: string, locks: HeldLock[]): void => {
     if (!locks.every((lock) => lock.isOurs())) throw new Error("Another worker took over the hot spare's lock.");
+    if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+      throw new Error("The hot spare pool is no longer at its own place.");
+    }
     if (!fs.existsSync(path.join(dir, ".git"))) throw new Error("The hot spare's folder is gone.");
   };
 
@@ -705,6 +781,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       if (!cfg.enabled) return { warmed: false, reason: "disabled" };
 
       const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
+      if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return { warmed: false, reason: "disabled" };
       if (!eligibility.eligible) {
         logger.info("lane.hot_spare.warm_skipped_ineligible", {
           spare_fallback_reason: eligibility.reason,
@@ -725,6 +802,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       }
 
       const freeBytes = await getFreeDiskBytesFn(worktreesDir);
+      if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return { warmed: false, reason: "disabled" };
       if (freeBytes !== null && freeBytes < cfg.minFreeDiskBytes) {
         logger.info("lane.hot_spare.warm_skipped_low_disk", {
           freeDiskBytes: freeBytes,
@@ -735,14 +813,16 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       const baseSha = options.baseSha ?? (await resolveDefaultBaseSha());
       if (!baseSha) return { warmed: false, reason: "no-base-sha" };
+      if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return { warmed: false, reason: "disabled" };
 
       ensurePoolDirs();
-      removeStaleLockFile(warmLockPath);
+      if (!isExistingPoolInPlace(projectRoot, poolRoot)) return { warmed: false, reason: "disabled" };
+      removeStaleLockFile(warmLockPath, () => isExistingPoolInPlace(projectRoot, poolRoot));
       /** Ends the warm when the pool stops, or when another worker takes one of its locks over. */
       const lockLost = new AbortController();
       const signal = AbortSignal.any([copyAbort.signal, lockLost.signal]);
       const onLockLost = (): void => lockLost.abort(new Error("Another worker took over the hot spare's lock."));
-      const warmLock = holdLockFile(warmLockPath, {}, platform, onLockLost);
+      const warmLock = holdLockFile(warmLockPath, {}, platform, onLockLost, () => isExistingPoolInPlace(projectRoot, poolRoot));
       if (!warmLock) return { warmed: false, reason: "warm-in-progress" };
 
       const slotId = `spare-${randomBytes(4).toString("hex")}`;
@@ -752,9 +832,18 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       let slotLock: HeldLock | null = null;
 
       try {
+        if (!isExistingPoolInPlace(projectRoot, poolRoot)) {
+          return { warmed: false, reason: "disabled" };
+        }
         // Hold the slot lock through publication so maintenance never treats
         // this in-progress warm folder or its git admin record as an orphan.
-        slotLock = holdLockFile(slotClaimLockPath(slotId), { laneId: "warm", targetWorktreePath: dir }, platform, onLockLost);
+        slotLock = holdLockFile(
+          slotClaimLockPath(slotId),
+          { laneId: "warm", targetWorktreePath: dir },
+          platform,
+          onLockLost,
+          () => isAtOwnPlace(projectRoot, slotsDir),
+        );
         if (!slotLock) {
           return { warmed: false, reason: "slot-lock-contended" };
         }
@@ -771,10 +860,20 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
               ["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=normal"],
               { cwd: cloneSrc.root, timeoutMs: 15_000 },
             );
+            if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) {
+              throw new Error("The hot spare pool is no longer at its own place.");
+            }
             if (cleanProbe.exitCode === 0 && cleanProbe.stdout.trim().length === 0) {
               const adminCandidate = `ade-${slotId}`;
               const adminDir = path.join(eligibility.commonGitDir, "worktrees", adminCandidate);
-              await cloneWorktreeTreeCow(cloneSrc.root, dir, platform);
+              await cloneWorktreeTreeCow(cloneSrc.root, dir, platform, () => {
+                if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) return false;
+                const dirStat = lstatSafe(dir);
+                return !dirStat || (dirStat !== "error" && !dirStat.isSymbolicLink() && isAtOwnPlace(projectRoot, dir));
+              });
+              if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+                throw new Error("The hot spare pool is no longer at its own place.");
+              }
               fs.mkdirSync(adminDir, { recursive: true });
               adminId = adminCandidate;
               const canonDir = safeRealpathSync(dir);
@@ -808,6 +907,14 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
               }
             }
           } catch (cloneErr) {
+            const dirStat = lstatSafe(dir);
+            if (
+              !isExistingPoolInPlace(projectRoot, poolRoot) ||
+              !isAtOwnPlace(projectRoot, slotsDir) ||
+              (dirStat && dirStat !== "error" && dirStat.isSymbolicLink())
+            ) {
+              throw cloneErr;
+            }
             const reason = errnoCodeOf(cloneErr) ?? "clone_failed";
             logger.info("lane.hot_spare.cow_clone_failed_fallback", {
               reason,
@@ -825,17 +932,31 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
               removeGitAdminDirSafe(eligibility.commonGitDir, adminId);
               adminId = null;
             }
-            quarantineAndRemoveInBackground(dir, slotId);
+            quarantineAndRemoveInBackground(dir, slotId, {
+              isSourceInPlace: () => isAtOwnPlace(projectRoot, dir),
+              isQuarantineInPlace: () => isPoolDirInPlace(projectRoot, quarantineDir),
+              noInPlaceFallback: true,
+            });
           }
         }
 
         if (method === "worktree-add") {
+          if (
+            !isExistingPoolInPlace(projectRoot, poolRoot) ||
+            !isAtOwnPlace(projectRoot, slotsDir) ||
+            lstatSafe(dir) !== undefined
+          ) {
+            throw new Error("The hot spare pool is no longer at its own place.");
+          }
           const addRes = await runGit(
             ["-c", "checkout.workers=0", "-c", "core.fsmonitor=false", "worktree", "add", "--detach", dir, baseSha],
             { cwd: projectRoot, timeoutMs: 15 * 60 * 1000 },
           );
           if (addRes.exitCode !== 0) {
             throw new Error(`git worktree add --detach failed: ${(addRes.stderr || addRes.stdout).trim()}`);
+          }
+          if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+            throw new Error("The hot spare pool is no longer at its own place.");
           }
           const ownRecord = findOwnWorktreeRecord(dir, projectRoot);
           if (!ownRecord) {
@@ -846,12 +967,21 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           await primeWorktreeIndex(dir, options.racyWaitMs);
         }
 
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
         const depSourceRoot = options.depSourceRoot ?? projectRoot;
         const depRootsToClone = options.depRootsToClone ?? getConfiguredDepRoots?.() ?? [];
         const { depRoots, verifiedInstalls, manifest } = await cloneSafeDepsIntoSlot(dir, depSourceRoot, depRootsToClone, signal);
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
+        }
         let depManifestFile: string | undefined;
         let lockfileHashes: Record<string, string> = {};
         if (manifest) {
+          if (!isAtOwnPlace(projectRoot, manifestsDir)) {
+            throw new Error("The hot spare pool is no longer at its own place.");
+          }
           depManifestFile = `${slotId}.dep-manifest.json`;
           writeFileAtomic(slotManifestPath(slotId), JSON.stringify(manifest));
           lockfileHashes = manifest.lockfileHashes;
@@ -887,8 +1017,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       } catch (error) {
         if (adminId) removeGitAdminDirSafe(eligibility.commonGitDir, adminId);
         quarantineAndRemoveInBackground(dir, slotId);
-        fs.rmSync(metaFile, { force: true });
-        fs.rmSync(slotManifestPath(slotId), { force: true });
+        if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaFile, { force: true });
+        if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
         logger.warn("lane.hot_spare.warm_failed", {
           slotId,
           error: error instanceof Error ? error.message : String(error),
@@ -951,6 +1081,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
+    if (!isExistingPoolInPlace(projectRoot, poolRoot)) return { hit: false, fallbackReason: "disabled" };
     if (!eligibility.eligible) {
       logger.info("lane.hot_spare.claim_fallback", {
         spare_pool_hit: false,
@@ -966,6 +1097,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     }
 
     const targetSha = await resolveGitCommit(args.startPoint, projectRoot);
+    if (!isExistingPoolInPlace(projectRoot, poolRoot)) return { hit: false, fallbackReason: "disabled" };
     if (!targetSha) {
       logger.info("lane.hot_spare.claim_fallback", {
         spare_pool_hit: false,
@@ -1000,18 +1132,43 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
     /** Claim the slot that `lock` is for. Null when that didn't work and the next one may. */
     const claimSlot = async (slotId: string, lock: HeldLock): Promise<ClaimSpareResult | null> => {
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) {
+        lastFailureReason = "disabled";
+        lastSignalReason = "disabled";
+        return null;
+      }
       const dir = slotDirPath(slotId);
       const metaFile = slotMetaPath(slotId);
       const freshMeta = readSpareSlotMeta(slotsDir, slotId);
       const oldAdminDir = freshMeta
         ? path.join(eligibility.commonGitDir, "worktrees", freshMeta.gitWorktreeId)
         : null;
-
-      if (!freshMeta || freshMeta.state !== "ready" || !fs.existsSync(dir) || !oldAdminDir || !fs.existsSync(oldAdminDir)) {
+      const dirStat = lstatSafe(dir);
+      if (dirStat === "error" || (dirStat && !dirStat.isSymbolicLink() && !isAtOwnPlace(projectRoot, dir))) {
+        lastFailureReason = "disabled";
+        lastSignalReason = "disabled";
+        return null;
+      }
+      if (dirStat?.isSymbolicLink()) {
         cleanUp(slotId, () => {
+          if (!isAtOwnPlace(projectRoot, slotsDir)) return;
+          fs.unlinkSync(dir);
           if (freshMeta) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
-          quarantineAndRemoveInBackground(dir, slotId);
-          fs.rmSync(metaFile, { force: true });
+          if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaFile, { force: true });
+          if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
+        });
+        lastFailureReason = "slot-corrupted";
+        lastSignalReason = "slot-corrupted";
+        return null;
+      }
+
+      if (!freshMeta || freshMeta.state !== "ready" || !dirStat || !dirStat.isDirectory() || !oldAdminDir || !fs.existsSync(oldAdminDir)) {
+        cleanUp(slotId, () => {
+          if (!isAtOwnPlace(projectRoot, slotsDir)) return;
+          if (freshMeta) removeGitAdminDirSafe(eligibility.commonGitDir, freshMeta.gitWorktreeId);
+          if (dirStat && isAtOwnPlace(projectRoot, dir)) quarantineAndRemoveInBackground(dir, slotId);
+          if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaFile, { force: true });
+          if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
         });
         lastFailureReason = "slot-corrupted";
         lastSignalReason = "slot-corrupted";
@@ -1019,6 +1176,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       }
 
       let movedFolder = false;
+      let movedTargetRealPath: string | undefined;
       let movedAdmin = false;
       let branchCreatedByThisClaim = false;
       let newAdminId: string | null = null;
@@ -1029,6 +1187,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
         await args.onClaimStep?.("validate_target");
         if (args.signal?.aborted) throw new Error("Lane creation aborted.");
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+          throw new Error("Hot spare pool is no longer at its own place.");
+        }
         if (fs.existsSync(args.targetWorktreePath)) {
           throw new Error(`Target worktree path already exists: ${args.targetWorktreePath}`);
         }
@@ -1038,12 +1199,22 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
         await args.onClaimStep?.("move_folder");
         if (!lock.isOurs()) throw new Error("Another worker took over the hot spare's lock.");
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, dir)) {
+          throw new Error("Hot spare pool is no longer at its own place.");
+        }
         await renameWithWindowsRetry(dir, args.targetWorktreePath, {
           platform,
-          renameSyncFn,
+          renameSyncFn: (src, dst) => {
+            const st = lstatSafe(src);
+            if (!st || st === "error" || st.isSymbolicLink() || !isAtOwnPlace(projectRoot, src)) {
+              throw Object.assign(new Error("Hot spare folder is no longer at its own place."), { code: "ECHANGED" });
+            }
+            renameSyncFn(src, dst);
+          },
           sleepFn,
         });
         movedFolder = true;
+        movedTargetRealPath = safeRealpathSync(args.targetWorktreePath);
 
         await args.onClaimStep?.("rewire_git_admin");
         const canonicalTarget = safeRealpathSync(args.targetWorktreePath);
@@ -1128,7 +1299,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         // If the target commit changed lockfiles relative to the spare's cached
         // dep dirs, move stale dep dirs aside (~1 ms) so setup starts clean and
         // never merges new packages on top of stale ones.
-        ensurePoolDirs();
+        if (isHotSparePoolInPlace(projectRoot, poolRoot)) ensurePoolDirs();
         let activeDepRoots = freshMeta.depRoots;
         let activeVerifiedInstalls = freshMeta.verifiedInstalls ?? [];
         let activeLockfileHashes = freshMeta.lockfileHashes;
@@ -1143,7 +1314,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
                 throw Object.assign(new Error("The spare's old packages could not be moved out of the way."), { code: "EBUSY" });
               }
             }
-            if (freshMeta.depManifestFile) {
+            if (freshMeta.depManifestFile && isAtOwnPlace(projectRoot, manifestsDir)) {
               fs.rmSync(path.join(manifestsDir, freshMeta.depManifestFile), { force: true });
             }
             activeDepRoots = [];
@@ -1152,23 +1323,39 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           }
         }
 
-        if (activeDepRoots.length > 0 && freshMeta.depManifestFile) {
+        if (activeDepRoots.length > 0) {
+          if (
+            !freshMeta.depManifestFile ||
+            !isExistingPoolInPlace(projectRoot, poolRoot) ||
+            !isPoolDirInPlace(projectRoot, manifestsDir) ||
+            !isPoolDirInPlace(projectRoot, laneManifestsDir)
+          ) {
+            throw new Error("The hot spare pool's dependency manifest is missing or out of place.");
+          }
           const srcManifest = path.join(manifestsDir, freshMeta.depManifestFile);
-          if (fs.existsSync(srcManifest)) {
-            laneManifestFileName = `${args.laneId}.dep-manifest.json`;
-            try {
-              renameSyncFn(srcManifest, laneManifestPath(args.laneId));
-            } catch {
-              fs.copyFileSync(srcManifest, laneManifestPath(args.laneId));
-              fs.rmSync(srcManifest, { force: true });
+          if (!fs.existsSync(srcManifest)) {
+            throw new Error("The hot spare slot's dependency manifest is missing.");
+          }
+          laneManifestFileName = `${args.laneId}.dep-manifest.json`;
+          try {
+            renameSyncFn(srcManifest, laneManifestPath(args.laneId));
+          } catch {
+            if (
+              !isExistingPoolInPlace(projectRoot, poolRoot) ||
+              !isPoolDirInPlace(projectRoot, manifestsDir) ||
+              !isPoolDirInPlace(projectRoot, laneManifestsDir)
+            ) {
+              throw new Error("The hot spare pool is no longer at its own place.");
             }
-            try {
-              // For maintenance it is as new as the lane. A rename doesn't say so on every disk, such as exFAT.
-              const now = new Date();
-              fs.utimesSync(laneManifestPath(args.laneId), now, now);
-            } catch {
-              // Its `ctime` says so on the others.
-            }
+            fs.copyFileSync(srcManifest, laneManifestPath(args.laneId));
+            if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(srcManifest, { force: true });
+          }
+          try {
+            // For maintenance it is as new as the lane. A rename doesn't say so on every disk, such as exFAT.
+            const now = new Date();
+            if (isPoolDirInPlace(projectRoot, laneManifestsDir)) fs.utimesSync(laneManifestPath(args.laneId), now, now);
+          } catch {
+            // Its `ctime` says so on the others.
           }
         }
 
@@ -1184,7 +1371,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           lockfileHashes: activeLockfileHashes,
           ...(laneManifestFileName ? { depManifestFile: laneManifestFileName } : {}),
         };
-        saveLaneProvenance(provenance);
+        const savedProvenance = saveLaneProvenance(provenance);
+        if (!savedProvenance && (activeDepRoots.length > 0 || activeVerifiedInstalls.length > 0)) {
+          throw new Error("Could not persist hot spare package provenance for claimed lane.");
+        }
 
         if (activeDepRoots.length > 0) {
           freshClaimDepHandoffs.set(args.laneId, {
@@ -1194,7 +1384,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           });
         }
 
-        fs.rmSync(metaFile, { force: true });
+        if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaFile, { force: true });
 
         const totalMs = Math.round((performance.now() - totalT0) * 100) / 100;
         logger.info("lane.hot_spare.claimed", {
@@ -1229,8 +1419,106 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         // The lane gets an ordinary worktree now, which has nothing from this spare.
         cleanUp(slotId, () => cleanupLaneRecycleArtifacts(args.laneId));
 
+        let occupiedTargetError: Error | null = null;
+        const inspectMovedTarget = (): "ours" | "absent" | "other" | "unknown" => {
+          const st = lstatSafe(args.targetWorktreePath);
+          if (st === undefined) return "absent";
+          if (st === "error") return "unknown";
+          if (st.isSymbolicLink()) return "other";
+          try {
+            const live = fs.realpathSync.native(args.targetWorktreePath);
+            return !movedTargetRealPath || pathsEqual(live, movedTargetRealPath) ? "ours" : "other";
+          } catch (inspectErr) {
+            return (inspectErr as NodeJS.ErrnoException | undefined)?.code === "ENOENT" ? "absent" : "unknown";
+          }
+        };
         if (movedFolder) {
-          cleanUp(slotId, () => quarantineAndRemoveInBackground(args.targetWorktreePath, `${slotId}-target`));
+          let renameCleanupErr: unknown = null;
+          try {
+            const quarantined =
+              isPoolDirInPlace(projectRoot, quarantineDir) &&
+              quarantineAndRemoveInBackground(args.targetWorktreePath, `${slotId}-target`, {
+                isSourceInPlace: () => inspectMovedTarget() === "ours",
+                isQuarantineInPlace: () => isPoolDirInPlace(projectRoot, quarantineDir),
+                noInPlaceFallback: true,
+              });
+            if (!quarantined && inspectMovedTarget() === "ours") {
+              // Synchronously vacate `args.targetWorktreePath` into a sibling `.ade-deleting-*`
+              // path before returning so the next slot or fallback `git worktree add` never
+              // collides with an occupied path or a racing background delete on the target path.
+              const siblingTrash = path.join(
+                path.dirname(args.targetWorktreePath),
+                deletingTrashName(path.basename(args.targetWorktreePath)),
+              );
+              let movedToSibling = false;
+              let siblingRealPath: string | undefined;
+              try {
+                if (args.signal?.aborted) {
+                  if (inspectMovedTarget() !== "ours") {
+                    throw Object.assign(new Error("Claim rollback target changed before rename."), { code: "ECHANGED" });
+                  }
+                  renameSyncFn(args.targetWorktreePath, siblingTrash);
+                } else {
+                  await renameWithWindowsRetry(args.targetWorktreePath, siblingTrash, {
+                    platform,
+                    renameSyncFn: (src, dst) => {
+                      if (inspectMovedTarget() !== "ours") {
+                        throw Object.assign(new Error("Claim rollback target changed before rename."), { code: "ECHANGED" });
+                      }
+                      renameSyncFn(src, dst);
+                    },
+                    sleepFn,
+                  });
+                }
+                movedToSibling = true;
+                siblingRealPath = safeRealpathSync(siblingTrash);
+              } catch (err) {
+                movedToSibling = false;
+                renameCleanupErr = err;
+              }
+              if (movedToSibling) {
+                removeLaneTrashInBackground(
+                  siblingTrash,
+                  logger,
+                  siblingRealPath ? { expectedRealPath: siblingRealPath } : undefined,
+                );
+              } else if (args.signal?.aborted && inspectMovedTarget() === "ours") {
+                // Cancelled create: never stall the worktree mutex waiting on a busy folder.
+                removeLaneTrashInBackground(
+                  args.targetWorktreePath,
+                  logger,
+                  movedTargetRealPath ? { expectedRealPath: movedTargetRealPath } : undefined,
+                );
+              }
+            }
+          } catch (cleanupErr) {
+            renameCleanupErr = cleanupErr;
+          }
+          if (renameCleanupErr) {
+            logger.warn("lane.hot_spare.claim_rollback_cleanup_failed", {
+              slotId,
+              error: renameCleanupErr instanceof Error ? renameCleanupErr.message : String(renameCleanupErr),
+            });
+          }
+          if (!args.signal?.aborted) {
+            const postState = inspectMovedTarget();
+            // When both renames fail (e.g. a busy handle holds the folder open) or target
+            // inspection is inconclusive, do NOT run an in-process recursive `rm` under the
+            // worktree mutex and do NOT return a normal claim miss: propagate `occupiedTargetError`
+            // so the slot loop stops (preserving other spares) and `laneService` handles cleanup
+            // off-process outside `claimSpare`.
+            if (postState === "ours" || postState === "unknown") {
+              const detail = renameCleanupErr
+                ? renameCleanupErr instanceof Error
+                  ? renameCleanupErr.message
+                  : String(renameCleanupErr)
+                : "";
+              occupiedTargetError = new Error(
+                `Could not vacate rolled-back lane folder ${args.targetWorktreePath}${detail ? `: ${detail}` : "."}`,
+                { cause: error },
+              );
+            }
+          }
         }
         if (ownsSlot) {
           cleanUp(slotId, () => quarantineAndRemoveInBackground(dir, `${slotId}-slot`));
@@ -1270,12 +1558,15 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
 
         if (ownsSlot) {
-          cleanUp(slotId, () => fs.rmSync(metaFile, { force: true }));
-          cleanUp(slotId, () => fs.rmSync(slotManifestPath(slotId), { force: true }));
+          cleanUp(slotId, () => {
+            if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(metaFile, { force: true });
+          });
+          cleanUp(slotId, () => {
+            if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(slotId), { force: true });
+          });
         }
 
         if (args.signal?.aborted) throw error;
-        if (isAlreadyExistsBranchError(error)) throw error;
 
         lastFailureReason = error instanceof Error ? error.message : String(error);
         lastSignalReason = claimRollbackSignalReason(error);
@@ -1291,12 +1582,43 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         } else {
           logger.error("lane.hot_spare.claim_rollback", rollbackMeta);
         }
+        if (isAlreadyExistsBranchError(error)) {
+          // Keep throwing the branch-conflict error so `laneService` recognizes it as a
+          // conflict and never deletes the other process's existing branch. Because
+          // `laneService` skips failure cleanup on conflicts, schedule pinned off-process
+          // background removal for our moved spare folder if both renames failed.
+          if (movedFolder && inspectMovedTarget() === "ours") {
+            removeLaneTrashInBackground(
+              args.targetWorktreePath,
+              logger,
+              movedTargetRealPath ? { expectedRealPath: movedTargetRealPath } : undefined,
+            );
+          }
+          throw error;
+        }
+        if (occupiedTargetError) throw occupiedTargetError;
         return null;
       }
     };
 
     for (const { slotId } of readyMetas) {
-      const lock = holdLockFile(slotClaimLockPath(slotId), { laneId: args.laneId, targetWorktreePath: args.targetWorktreePath }, platform);
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) {
+        lastFailureReason = "disabled";
+        lastSignalReason = "disabled";
+        break;
+      }
+      if (lstatSafe(args.targetWorktreePath) !== undefined) {
+        lastFailureReason = `Target worktree path already exists: ${args.targetWorktreePath}`;
+        lastSignalReason = "target-exists";
+        break;
+      }
+      const lock = holdLockFile(
+        slotClaimLockPath(slotId),
+        { laneId: args.laneId, targetWorktreePath: args.targetWorktreePath },
+        platform,
+        undefined,
+        () => isAtOwnPlace(projectRoot, slotsDir),
+      );
       if (!lock) continue;
       try {
         const claimed = await claimSlot(slotId, lock);
@@ -1342,8 +1664,13 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     throw new Error(`DAEX can't read its record of the packages in this lane: ${file}. Close any program that has this file open, or delete the file, then run the lane's setup again.`);
   };
 
-  const saveLaneProvenance = (provenance: LaneSpareProvenance): void =>
+  const saveLaneProvenance = (provenance: LaneSpareProvenance): boolean => {
+    if (!isPoolDirInPlace(projectRoot, laneManifestsDir)) {
+      return false;
+    }
     writeFileAtomic(laneMetaPath(provenance.laneId), JSON.stringify(provenance, null, 2));
+    return true;
+  };
 
   /** "unreadable" when the manifest is damaged, or a program holds it. */
   const readSavedManifest = (provenance: LaneSpareProvenance): DepTreeManifest | "missing" | "unreadable" => {
@@ -1418,10 +1745,10 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     if (!lockfileHashesMatch(relevantExpected, currentHashes)) return false;
 
     /** From now on the copy is the lane's own: no later install takes it away. */
-    const markUsed = (): true => {
+    const markUsed = (): boolean => {
       const now = getLaneProvenance(laneId);
       if (now?.unusedInstalls && hasDepRoot(now.unusedInstalls, norm)) {
-        saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls.filter((root) => !pathsEqual(root, norm)) });
+        return saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls.filter((root) => !pathsEqual(root, norm)) });
       }
       return true;
     };
@@ -1439,8 +1766,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       !handoff.usedKeys.has(consumeKey) &&
       Date.now() - handoff.claimedAtMs <= FRESH_CLAIM_HANDOFF_TTL_MS
     ) {
+      if (!markUsed()) return false;
       handoff.usedKeys.add(consumeKey);
-      return markUsed();
+      return true;
     }
 
     return (await compareWithSavedManifest(worktreePath, provenance, norm, relevantExpected)) === "same" && markUsed();
@@ -1497,20 +1825,25 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
     // First, so whatever happens to the folder, no step is skipped for it.
     const isStaying = (root: string): boolean => !hasDepRoot(going, root);
-    saveLaneProvenance({
+    if (!saveLaneProvenance({
       ...provenance,
       depRoots: provenance.depRoots.filter(isStaying),
       verifiedInstalls: provenance.verifiedInstalls?.filter((entry) => isStaying(entry.path)),
-    });
+    })) {
+      throw new Error(`DAEX can't update its record of the packages in this lane: ${laneMetaPath(laneId)}. Check the lane's pool folder and run the lane's setup again.`);
+    }
 
     const outcomes: Record<string, "cleared" | "not-the-copy" | "stuck"> = {};
     for (const root of going) outcomes[root] = await clearUnusedCopy(provenance, root, isNewLane && handoff.depRoots.has(root));
     const stuck = going.filter((root) => outcomes[root] === "stuck");
     const now = getLaneProvenance(laneId);
-    if (now) saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls?.filter((root) => isStaying(root) || stuck.includes(root)) });
+    const updatedUnused = !now || saveLaneProvenance({ ...now, unusedInstalls: now.unusedInstalls?.filter((root) => isStaying(root) || stuck.includes(root)) });
     logger.info("lane.hot_spare.dep_copy_declined", { laneId, outcomes });
     if (stuck.length > 0) {
       throw new Error(`The packages in ${stuck.join(", ")} could not be cleared for a fresh install. Another program may have them open: close it, or delete the folder, then run the lane's setup again.`);
+    }
+    if (!updatedUnused) {
+      throw new Error(`DAEX can't update its record of the packages in this lane: ${laneMetaPath(laneId)}. Check the lane's pool folder and run the lane's setup again.`);
     }
   };
 
@@ -1636,16 +1969,17 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const token = randomUUID();
     manifestWritersInUse.add(token);
     try {
+      if (!isPoolDirInPlace(projectRoot, laneManifestsDir)) return;
       writeFileAtomic(markerPath, JSON.stringify({ pid: process.pid, token }));
       writeFileAtomic(manifestPath, JSON.stringify(manifest));
-      saveLaneProvenance(provenance);
-      isSaved = true;
+      isSaved = saveLaneProvenance(provenance);
     } finally {
       // From here on maintenance may remove the marker, should a program hold it now.
       manifestWritersInUse.delete(token);
       if (!isSaved) removeLaneFile(laneId, manifestPath);
       removeLaneFile(laneId, markerPath);
     }
+    if (!isSaved) return;
     // Only the one this record took the place of. Any other can be the one that another process's record names by
     // now; what a crash left, maintenance removes.
     const old = existing?.depManifestFile;
@@ -1687,7 +2021,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     const srcIndex = path.join(adminDir, "index");
     if (!fs.existsSync(srcIndex)) return;
     try {
+      if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return;
       ensurePoolDirs();
+      if (!isAtOwnPlace(projectRoot, recycleIndexDir)) return;
       fs.copyFileSync(srcIndex, recycleIndexPath(laneId));
     } catch {
       // Best-effort acceleration only; recycle works fine without it.
@@ -1712,22 +2048,85 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     let movedToSlot = false;
     let newSlotId = "";
     let newSlotDir = "";
+    let slotExpectedRealPath: string | undefined;
     let slotLock: HeldLock | null = null;
+    let trashExpectedRealPath: string | undefined;
+    {
+      const st = lstatSafe(trashPath);
+      if (st && st !== "error" && st.isSymbolicLink()) {
+        // Never move a symlink/junction into `slots/` (it would leak as a linked slot) and never
+        // recursively delete its target. Unlink only the link itself and reject cleanly.
+        try {
+          fs.unlinkSync(trashPath);
+        } catch {
+          // Best-effort unlink of the link itself.
+        }
+        cleanupLaneRecycleArtifacts(laneId);
+        logger.info("lane.hot_spare.recycle_rejected", {
+          laneId,
+          spare_recycle_hit: false,
+          spare_recycle_reject_reason: "linked-trash",
+        });
+        return { recycled: false, reason: "linked-trash" };
+      }
+      if (st && st !== "error") {
+        try {
+          trashExpectedRealPath = fs.realpathSync.native(trashPath);
+        } catch {
+          trashExpectedRealPath = undefined;
+        }
+      }
+    }
 
     const handoffSlotToFallbackRemove = (): void => {
-      if (movedToSlot && fs.existsSync(newSlotDir)) {
+      if (movedToSlot) {
+        const st = lstatSafe(newSlotDir);
+        if (!st || st === "error" || st.isSymbolicLink() || !isAtOwnPlace(projectRoot, newSlotDir)) return;
+        let liveRealPath: string;
         try {
-          fs.mkdirSync(quarantineDir, { recursive: true });
-          const quarantined = path.join(quarantineDir, `${newSlotId}-recycle-reject-${randomBytes(4).toString("hex")}`);
-          renameSyncFn(newSlotDir, quarantined);
-          fallbackRemove(quarantined);
-          return;
+          liveRealPath = fs.realpathSync.native(newSlotDir);
         } catch {
-          fallbackRemove(newSlotDir);
+          return;
+        }
+        if (slotExpectedRealPath && liveRealPath !== slotExpectedRealPath) return;
+        if (isPoolDirInPlace(projectRoot, quarantineDir)) {
+          try {
+            fs.mkdirSync(quarantineDir, { recursive: true });
+            if (isPoolDirInPlace(projectRoot, quarantineDir)) {
+              const quarantineRealPath = fs.realpathSync.native(quarantineDir);
+              const targetName = `${newSlotId}-recycle-reject-${randomBytes(4).toString("hex")}`;
+              const quarantined = path.join(quarantineDir, targetName);
+              const expectedTargetRealPath = path.join(quarantineRealPath, targetName);
+              renameSyncFn(newSlotDir, quarantined);
+              if (isPoolDirInPlace(projectRoot, quarantineDir)) {
+                fallbackRemove(quarantined, { expectedRealPath: expectedTargetRealPath });
+              }
+              return;
+            }
+          } catch {
+            // Fall through to in-place fallbackRemove on `newSlotDir` below if still at its own place.
+          }
+        }
+        const retryStat = lstatSafe(newSlotDir);
+        if (!retryStat || retryStat === "error" || retryStat.isSymbolicLink() || !isAtOwnPlace(projectRoot, newSlotDir)) return;
+        try {
+          if (fs.realpathSync.native(newSlotDir) !== liveRealPath) return;
+        } catch {
+          return;
+        }
+        fallbackRemove(newSlotDir, { expectedRealPath: liveRealPath });
+        return;
+      }
+      const trashStat = lstatSafe(trashPath);
+      if (!trashStat || trashStat === "error" || trashStat.isSymbolicLink()) return;
+      if (trashExpectedRealPath) {
+        try {
+          if (fs.realpathSync.native(trashPath) !== trashExpectedRealPath) return;
+        } catch {
           return;
         }
       }
-      if (fs.existsSync(trashPath)) fallbackRemove(trashPath);
+      fallbackRemove(trashPath, trashExpectedRealPath ? { expectedRealPath: trashExpectedRealPath } : undefined);
     };
 
     const reject = (reason: string, extra: Record<string, unknown> = {}): RecycleLaneResult => {
@@ -1767,7 +2166,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     let createdAdmin = false;
 
     try {
+      if (!isHotSparePoolInPlace(projectRoot, poolRoot)) return reject("disabled");
       ensurePoolDirs();
+      if (!isExistingPoolInPlace(projectRoot, poolRoot)) return reject("disabled");
       // Hold the slot lock through publication AND move the renamed-aside
       // folder out of `.ade-deleting-*` BEFORE any slow async check so neither
       // `sweepLaneDeletingTrash` nor `runHotSpareRecoveryAndMaintenance` can
@@ -1776,6 +2177,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         slotClaimLockPath(newSlotId),
         { laneId: `recycle:${laneId}`, targetWorktreePath: newSlotDir },
         platform,
+        undefined,
+        () => isAtOwnPlace(projectRoot, slotsDir),
       );
       if (!slotLock) {
         return reject("slot-lock-contended");
@@ -1783,20 +2186,49 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       try {
         await stopWorktreeFsmonitorBestEffort(trashPath, platform);
-        await renameWithWindowsRetry(trashPath, newSlotDir, { platform, renameSyncFn, sleepFn });
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) {
+          return reject("disabled");
+        }
+        await renameWithWindowsRetry(trashPath, newSlotDir, {
+          platform,
+          renameSyncFn: (src, dst) => {
+            if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, slotsDir)) {
+              throw Object.assign(new Error("Hot spare pool is no longer at its own place."), { code: "ECHANGED" });
+            }
+            const srcStat = lstatSafe(src);
+            if (!srcStat || srcStat === "error" || srcStat.isSymbolicLink()) {
+              throw Object.assign(new Error("Recycle trash source changed before rename."), { code: "ELINKEDTRASH" });
+            }
+            if (trashExpectedRealPath && fs.realpathSync.native(src) !== trashExpectedRealPath) {
+              throw Object.assign(new Error("Recycle trash source changed before rename."), { code: "ELINKEDTRASH" });
+            }
+            renameSyncFn(src, dst);
+          },
+          sleepFn,
+        });
         movedToSlot = true;
+        slotExpectedRealPath = safeRealpathSync(newSlotDir);
       } catch (renameErr) {
+        const code = (renameErr as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "ECHANGED") return reject("disabled");
+        if (code === "ELINKEDTRASH") return reject("linked-trash");
         return reject("rename-in-use", {
           error: renameErr instanceof Error ? renameErr.message : String(renameErr),
         });
       }
 
       const freeBytes = await getFreeDiskBytesFn(worktreesDir);
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        return reject("disabled");
+      }
       if (freeBytes !== null && freeBytes < cfg.minFreeDiskBytes) {
         return reject("low-disk", { freeDiskBytes: freeBytes });
       }
 
       const eligibility = await checkHotSpareEligibility(projectRoot, { enabled: cfg.enabled });
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        return reject("disabled");
+      }
       if (!eligibility.eligible) return reject(`ineligible:${eligibility.reason}`);
       commonGitDir = eligibility.commonGitDir;
 
@@ -1806,6 +2238,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       const provenance = getLaneProvenance(laneId) ?? claimed;
       if (provenance.depRoots.length > 0) {
         if (!provenance.depManifestFile) return reject("missing-dep-manifest");
+        if (!isAtOwnPlace(projectRoot, laneManifestsDir)) return reject("disabled");
         const manifestFilePath = path.join(laneManifestsDir, provenance.depManifestFile);
         const saved = readJsonFileSafe<unknown>(manifestFilePath);
         if (!isDepTreeManifest(saved)) return reject("unreadable-dep-manifest");
@@ -1814,6 +2247,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         const manifest = pickDepTreeRoots(saved, provenance.depRoots.filter((root) =>
           lockfileHashesMatch(lockfileHashesOf(provenance.lockfileHashes, root), lockfileHashesOf(saved.lockfileHashes, root))));
         const verify = await verifyDepTreeManifest(newSlotDir, manifest);
+        if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+          return reject("disabled");
+        }
         if (!verify.ok) {
           return reject(`dep-integrity:${verify.reason}`, {
             offendingPath: verify.path,
@@ -1827,6 +2263,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
 
       const baseSha = await resolveDefaultBaseSha();
       if (!baseSha) return reject("no-base-sha");
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        return reject("disabled");
+      }
 
       const newAdminDir = path.join(commonGitDir, "worktrees", newAdminId);
       fs.mkdirSync(newAdminDir, { recursive: true });
@@ -1839,7 +2278,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       fs.writeFileSync(path.join(newAdminDir, "locked"), SPARE_RECYCLE_LOCK_REASON, "utf8");
 
       const capturedIndex = recycleIndexPath(laneId);
-      if (fs.existsSync(capturedIndex)) {
+      if (isAtOwnPlace(projectRoot, recycleIndexDir) && fs.existsSync(capturedIndex)) {
         try {
           fs.copyFileSync(capturedIndex, path.join(newAdminDir, "index"));
         } catch {
@@ -1855,6 +2294,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       );
       if (resetRes.exitCode !== 0) {
         throw new Error(`git reset --hard failed: ${(resetRes.stderr || resetRes.stdout).trim()}`);
+      }
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        throw new Error("The hot spare pool is no longer at its own place.");
       }
 
       // Compare the lane's verified dependency lockfile hashes against the
@@ -1874,6 +2316,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         }
       }
 
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        throw new Error("The hot spare pool is no longer at its own place.");
+      }
       const cleanArgs = ["-c", "core.fsmonitor=false", "clean", "-ffdx"];
       for (const depRoot of verifiedDepRoots) cleanArgs.push("-e", `/${depRoot}`);
       const cleanRes = await runGit(cleanArgs, { cwd: canonSlot, timeoutMs: 10 * 60 * 1000 });
@@ -1881,7 +2326,7 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
         throw new Error(`git clean -ffdx failed: ${(cleanRes.stderr || cleanRes.stdout).trim()}`);
       }
 
-      await primeWorktreeIndex(canonSlot, args.racyWaitMs);
+      await primeWorktreeIndex(canonSlot, args.racyWaitMs, newSlotDir);
 
       const statusRes = await runGit(
         ["-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all"],
@@ -1889,6 +2334,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
       );
       if (statusRes.exitCode !== 0 || statusRes.stdout.trim().length > 0) {
         throw new Error(`Recycled worktree not clean after reset+clean: ${statusRes.stdout.trim().slice(0, 200)}`);
+      }
+      if (!isExistingPoolInPlace(projectRoot, poolRoot) || !isAtOwnPlace(projectRoot, newSlotDir)) {
+        throw new Error("The hot spare pool is no longer at its own place.");
       }
 
       let newManifestFile: string | undefined;
@@ -1898,6 +2346,9 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
           if (!fs.existsSync(path.join(canonSlot, ...depRoot.split("/")))) {
             throw new Error(`Preserved dep root missing after git clean: ${depRoot}`);
           }
+        }
+        if (!isAtOwnPlace(projectRoot, manifestsDir)) {
+          throw new Error("The hot spare pool is no longer at its own place.");
         }
         // Preserve the original verified manifest & lockfileHashes verbatim
         // (already proven equal to `baseSha`'s lockfiles above).
@@ -1939,8 +2390,8 @@ export function createLaneHotSparePool(deps: CreateLaneHotSparePoolDeps) {
     } catch (error) {
       if (createdAdmin && commonGitDir) removeGitAdminDirSafe(commonGitDir, newAdminId);
       handoffSlotToFallbackRemove();
-      fs.rmSync(slotMetaPath(newSlotId), { force: true });
-      fs.rmSync(slotManifestPath(newSlotId), { force: true });
+      if (isAtOwnPlace(projectRoot, slotsDir)) fs.rmSync(slotMetaPath(newSlotId), { force: true });
+      if (isAtOwnPlace(projectRoot, manifestsDir)) fs.rmSync(slotManifestPath(newSlotId), { force: true });
       cleanupLaneRecycleArtifacts(laneId);
       const reason = error instanceof Error ? error.message : String(error);
       logger.info("lane.hot_spare.recycle_rejected", {

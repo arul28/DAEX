@@ -1,4 +1,5 @@
 import {
+  CLOUD_AUTO_SIZE,
   CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT,
   CLOUD_MAC_SHAPE,
   cloudAutoSizeSentence,
@@ -13,7 +14,7 @@ import { isChatLaunchCloudStageId } from "./chatLaunch";
 import { CloudApiError } from "./cloudApiClient";
 import { repositoryLabel } from "./codeHost";
 import { cloudLaunchAppArgs, cloudLaunchLaneFields } from "./cloudLaneLaunch";
-import type { CloudTier } from "./cloudTiers";
+import { CLOUD_KIND_LABELS, cloudShapeOfSizeId, cloudSizeOfFields, isCloudTierId, type CloudTier } from "./cloudTiers";
 import { trustedGithubPageUrl } from "./github/githubDirectStateCopy";
 import { launchPermissionWord } from "./permissionLadder";
 import type {
@@ -56,9 +57,10 @@ export const COMPUTER_DELETED_SENTENCE = `This lane's ${BRAND.CLOUD_NAME} comput
 export const LEFT_COMPUTER_RETRY_MS = [30_000, 60_000, 2 * 60_000, 3 * 60_000, 4 * 60_000] as const;
 
 /** The DAEX Cloud part of a launch that has no computer yet. An `os` that is not a Mac is the default, and stays out. */
-export function newCloudLaunchState(target: Pick<ChatLaunchCloudState, "sizeId" | "sizeChoice" | "os">, projectOrigin: string): ChatLaunchCloudState {
+export function newCloudLaunchState(target: Pick<ChatLaunchCloudState, "sizeId" | "shapeId" | "sizeChoice" | "os">, projectOrigin: string): ChatLaunchCloudState {
   return {
     sizeId: target.sizeId,
+    ...(target.shapeId ? { shapeId: target.shapeId } : {}),
     ...(target.sizeChoice ? { sizeChoice: target.sizeChoice } : {}),
     ...(target.os === "mac" ? { os: "mac" as const } : {}),
     projectOrigin,
@@ -143,26 +145,67 @@ export function markCloudLaunchCancelled(snapshot: ChatLaunchSnapshot, nowIso: s
   snapshot.endedAt = nowIso;
 }
 
-/** The computer row's words: its size, and why it is bigger than the size asked for. */
-export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" | "sizeNote">, tier: CloudTier | null): string | null {
+/** The computer row's words: its size (`cloudKnownSize` of the card's), and why it is bigger than the size asked for. */
+export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" | "sizeNote" | "sizeId" | "shapeId">, known: CloudTier | null): string | null {
   // A DAEX Cloud Mac has one shape, and no size note.
   if (cloud.os === "mac") return `Mac · ${CLOUD_MAC_SHAPE.cpu} CPU, ${CLOUD_MAC_SHAPE.memoryGb} GB`;
-  const words = tier ? `${tier.label} · ${tier.cpu} CPU, ${tier.memoryGb} GB` : null;
+  const size = cloudSizeOfFields(cloud);
+  const tier = known?.id === size ? known : null;
+  // A size with no tier says its own CPU and memory, never the nearest tier's.
+  const shape = tier ?? (size && !isCloudTierId(size) ? cloudShapeOfSizeId(size) : null);
+  const words = shape ? `${tier && isCloudTierId(tier.id) ? tier.label : CLOUD_KIND_LABELS[shape.type]} · ${shape.cpu} CPU, ${shape.memoryGb} GB` : null;
   const note = cloud.sizeNote?.trim();
   return note ? (words ? `${words}. ${note}` : note) : words;
 }
 
 /**
- * The server started a default Small at Medium (this repository's setup
+ * The server started a default-size launch bigger (this repository's setup
  * needed it before) or moved it up since: the snapshot takes the computer's
- * real size, and why. True when the size changed.
+ * real size, and why, and keeps the one first asked for. True when the size changed.
  */
 export function takeCloudLaunchSize(snapshot: CloudChatLaunchSnapshot, server: CloudLaunchRecord): boolean {
-  if (!server.sizeId || server.sizeId === snapshot.cloud.sizeId) return false;
-  snapshot.cloud.sizeId = server.sizeId;
-  snapshot.cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;
+  const { cloud } = snapshot;
+  const shape = server.autoSizeShape;
+  const asked = cloud.askedSize ?? { sizeId: cloud.sizeId, ...(cloud.shapeId ? { shapeId: cloud.shapeId } : {}) };
+  if (shape) {
+    if (shape.shapeId === cloud.shapeId) return false;
+    cloud.askedSize = asked;
+    cloud.sizeId = shape.sizeId;
+    cloud.shapeId = shape.shapeId;
+    cloud.sizeNote = shape.note;
+    return true;
+  }
+  // A shape nobody moved it to (`shapeId` alone) is the one its request asked for; its `sizeId` is only the nearest tier.
+  if (!server.sizeId || server.shapeId || (server.sizeId === cloud.sizeId && !cloud.shapeId)) return false;
+  cloud.askedSize = asked;
+  cloud.sizeId = server.sizeId;
+  delete cloud.shapeId;
+  cloud.sizeNote = server.autoSize ? cloudAutoSizeSentence(server.autoSize.why) : null;
   return true;
 }
+
+/**
+ * The size setup moved the computer to that this card doesn't have yet, so
+ * it is due a read from the server; null when it has it. The brain's stage names the size
+ * (`autoSize`); an older brain only says it, in the exact words of the one
+ * step it knew.
+ */
+export function setupSizePastCard(cloud: Pick<ChatLaunchCloudState, "sizeId" | "shapeId">, brain: Pick<ChatLaunchSnapshot, "stages">): string | null {
+  const environment = brain.stages.find((stage) => stage.id === "environment");
+  const to = environment?.autoSize?.to
+    ?? (environment?.detail === cloudAutoSizeSentence("setup_memory") ? CLOUD_AUTO_SIZE.to : null);
+  return to !== (cloud.shapeId ?? cloud.sizeId) ? to : null;
+}
+
+/** How often one size is asked for again: the brain sends many snapshots, and the server may not have it yet. */
+const SIZE_READ_EVERY_MS = 60_000;
+
+/** A read of the size setup moved the computer to: which size it was for, and when. */
+export type SetupSizeRead = { to: string; at: number };
+
+/** Whether that size is due a read now: at once for a new one, however soon it follows the last. */
+export const setupSizeReadDue = (to: string, last: SetupSizeRead | null | undefined, now: number): boolean =>
+  last?.to !== to || now - last.at >= SIZE_READ_EVERY_MS;
 
 /** The computer's project is there once its clone is done (or the launch went on past it). */
 export function isCloudLaunchCloned(server: CloudLaunchRecord): boolean {
@@ -242,6 +285,8 @@ export function cloudServerLaunchRequestOf(
     // A CLI launch goes as the lane (`cli` stays in `launch.kind`): a server or computer before it runs the lane alone.
     kind: kind === "cli" ? "lane" : kind,
     sizeId: cloud.sizeId as CloudServerLaunchRequest["sizeId"],
+    // A size with no tier, by its own id. One the launch moved itself up to (it has a `sizeNote`) is the server's to keep on a Retry.
+    ...(cloud.os !== "mac" && cloud.shapeId && !cloud.sizeNote ? { shapeId: cloud.shapeId } : {}),
     // A Mac has one size: `sizeId` still goes (the server ignores it) and the choice is `picked`.
     ...(cloud.os === "mac" ? { os: "mac" as const } : cloud.sizeChoice ? { sizeChoice: cloud.sizeChoice } : {}),
     project: { origin: cloud.projectOrigin },
@@ -419,9 +464,12 @@ export function adoptBrainLaunchSnapshot(
   }
   // An older ADE on the computer drops the opening message's issues: keep this launch's.
   const contextAttachments = next.prompt.contextAttachments ?? local.prompt.contextAttachments;
+  // An older ADE on the computer has no workGroup on its launch snapshot: keep this launch's.
+  const workGroup = next.workGroup !== undefined ? next.workGroup : local.workGroup;
   return {
     ...next,
     prompt: { ...next.prompt, ...(contextAttachments?.length ? { contextAttachments } : {}) },
+    ...(workGroup !== undefined ? { workGroup } : {}),
     // An older ADE on the computer has no picked settings to show: keep this launch's.
     chatSettings: next.chatSettings ?? local.chatSettings ?? null,
     sequence: Math.max(local.sequence, options.sequenceBase + brain.sequence),

@@ -27,7 +27,7 @@ import { BrandMark } from "../terminals/workToolBrandMarks";
 import "./projectFlow.css";
 import "./PublishToGitHubDialog.css";
 import { useAppStore } from "../../state/appStore";
-import { useOnlineCopyPins } from "../../state/repositoryScope";
+import { useOwnCopyPin } from "../../state/repositoryScope";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { BRAND } from "../../../shared/brand";
 import type {
@@ -38,7 +38,7 @@ import type {
 import { githubStatusHasWriteCredential } from "../../lib/githubIntegrationStatus";
 import { validateGithubOwner, validateGithubRepoName } from "../../lib/projectActions";
 import { reportQuietFailure } from "../../lib/quietFailure";
-import { PUBLISH_NOT_FINISHED_CODE, PUBLISH_UNCONFIRMED_CODE } from "../../lib/publishOutcome";
+import { PUBLISH_NOT_FINISHED_CODE, PUBLISH_UNCONFIRMED_CODE } from "../../../shared/accountProjectPublish";
 import { useGithubAccountApp } from "../../lib/useGithubAccountApp";
 import { GithubConnectBox, GithubRepoFields, ProjectGithubAvatar } from "./GithubRepoFields";
 import { GITHUB_REPO_APPROVAL_CODE, GithubRepoApprovalBanner, githubRepoApprovalOf, type GithubRepoApproval } from "./GithubRepoApprovalBanner";
@@ -47,6 +47,7 @@ import {
   classifyPublishFailureKind,
   normalizePublishCredentialSource,
 } from "./publishAnalytics";
+import { publishProject } from "./publishProject";
 
 const GITHUB_CLASSIC_TOKEN_NEW_URL =
   `https://github.com/settings/tokens/new?description=${BRAND.NAME}%20desktop%20PR%20workflows&scopes=repo,workflow`;
@@ -59,7 +60,7 @@ export type PublishToGitHubDialogProps = {
   onPublished: (result: PublishProjectResult, pin: OpenProjectBinding) => void;
   /** Current project storage backing before publish (`daex` vs `local`). */
   storageKind?: PublishStorageKind;
-  /** A DAEX-hosted project the account publishes from the web, by its account id. No computer has to be on. */
+  /** A DAEX-hosted project the account publishes, by its account id. No computer has to be on. */
   hostedBinding?: OpenProjectBinding | null;
   /** What the person typed before "Connect GitHub" left the page. */
   restoredForm?: PublishFormDraft | null;
@@ -93,9 +94,18 @@ const TOKEN_TYPE_LABEL: Record<ReturnType<typeof detectTokenType>, string> = {
 const DESTINATION_NOT_EMPTY: PublishProjectErrorCode = "destination_not_empty";
 const PUBLIC_NEEDS_DESKTOP: PublishProjectErrorCode = "public_publish_requires_desktop";
 
-/** The web can't read the whole history for secrets, so a public publish starts on a computer. */
-const PUBLIC_NEEDS_DESKTOP_NOTE =
-  `To publish publicly, open this project in ${BRAND.NAME} on your computer. It checks the full history for secrets first. You can publish privately from here.`;
+/** The account can't read the whole history for secrets, so a public publish needs a computer with a copy. */
+function publicNeedsComputer(): { title: string; note: string } {
+  return isWebClientMode()
+    ? {
+        title: `Publishing publicly needs ${BRAND.NAME} on your computer`,
+        note: `To publish publicly, open this project in ${BRAND.NAME} on your computer. It checks the full history for secrets first. You can publish privately from here.`,
+      }
+    : {
+        title: "Publishing publicly needs a copy on a computer",
+        note: `To publish publicly, first add a copy on this computer. ${BRAND.NAME} checks the full history for secrets there. You can publish privately now.`,
+      };
+}
 
 /**
  * Answers about the project or the chosen name, not failures: the project
@@ -132,16 +142,18 @@ export function PublishToGitHubDialog({
   restoredForm = null,
   trigger = "dialog",
 }: PublishToGitHubDialogProps) {
-  // Publish is offered for a project with no GitHub remote, which has one
-  // copy: the tab's. Every call goes to that copy's machine. On the web the
+  // Every call goes to one copy's machine: the tab's, else another online own
+  // computer. On the web, and here when no such computer is online, the
   // account itself publishes a project synced with DAEX, with the account's
   // GitHub connection: no computer has to be on, and `hostedBinding` names the project.
-  const accountPublishes = isWebClientMode() && (hostedBinding != null || storageKind === "daex");
-  const onlinePin = useOnlineCopyPins(open)[0] ?? null;
+  const accountPublishes = hostedBinding != null || (isWebClientMode() && storageKind === "daex");
+  const onlinePin = useOwnCopyPin(open);
   const openBinding = useAppStore((state) => state.projectBinding);
   const pin = hostedBinding ?? onlinePin ?? (accountPublishes ? openBinding : null);
   const pinRef = useRef(pin);
   pinRef.current = pin;
+  /** Where the GitHub CLI and a pasted token are used: the computer that publishes. */
+  const publishesOn = pin?.kind === "remote" ? pin.runtimeName : "this computer";
   const [owner, setOwner] = useState("");
   const [name, setName] = useState(defaultRepoName);
   const [description, setDescription] = useState("");
@@ -280,7 +292,7 @@ export function PublishToGitHubDialog({
       trigger,
     });
     try {
-      const result = await window.ade.github.publishCurrentProject({
+      const result = await publishProject({
         ...(existingEmptyRepo ? { existingEmptyRepo } : {}),
         ...(trimmedOwner ? { owner: trimmedOwner } : {}),
         name: trimmedName,
@@ -320,7 +332,8 @@ export function PublishToGitHubDialog({
           ...(openApproval ? { approval: openApproval } : {}),
         });
       } else if (code === PUBLIC_NEEDS_DESKTOP) {
-        setError({ code, message: `Publishing publicly needs ${BRAND.NAME} on your computer`, detail: PUBLIC_NEEDS_DESKTOP_NOTE });
+        const { title, note } = publicNeedsComputer();
+        setError({ code, message: title, detail: note });
       } else if (code === "github_not_connected" && accountPublishes) {
         setConnection("disconnected");
       } else if (code === "github_not_connected") {
@@ -437,7 +450,7 @@ export function PublishToGitHubDialog({
 
   // On the web the connect leaves this page: keep what was typed for the way back.
   const handleConnectGithub = useCallback((entry: "tool_gate" | "repo_picker") => {
-    if (hostedBinding?.kind === "remote") {
+    if (isWebClientMode() && hostedBinding?.kind === "remote") {
       keepGithubReturnForm(accountStatus.userId, {
         kind: "publish",
         form: { accountProjectId: hostedBinding.projectId, owner: trimmedOwner, name: trimmedName, description, isPrivate },
@@ -576,7 +589,7 @@ export function PublishToGitHubDialog({
       },
       cli_only: {
         title: "Sign in with GitHub CLI",
-        detail: "Creating a new repository needs the GitHub CLI. Run gh auth login (repo and workflow scopes) on this computer, then check again.",
+        detail: `Creating a new repository needs the GitHub CLI. Run gh auth login (repo and workflow scopes) on ${publishesOn}, then check again.`,
       },
       cli_or_pat: {
         title: "Connect GitHub to publish",
@@ -832,7 +845,7 @@ export function PublishToGitHubDialog({
           onDescriptionChange={setDescription}
           isPrivate={isPrivate}
           onPrivateChange={setIsPrivate}
-          visibilityNote={publicNeedsDesktop ? PUBLIC_NEEDS_DESKTOP_NOTE : null}
+          visibilityNote={publicNeedsDesktop ? publicNeedsComputer().note : null}
           disabled={pending}
         />
 
@@ -843,7 +856,7 @@ export function PublishToGitHubDialog({
               id: "publish-github-offline",
               tone: "warning",
               report: false,
-              title: "This computer is offline",
+              title: "The project's computer is offline",
               detail: "Publish works once the computer with this project is back online.",
             }}
           />
@@ -896,7 +909,7 @@ export function PublishToGitHubDialog({
               tone: "info",
               report: false,
               title: error.message,
-              detail: "Create an empty repository with this name on GitHub and publish again, or use the gh CLI or a token on this computer.",
+              detail: `Create an empty repository with this name on GitHub and publish again, or use the gh CLI or a token on ${publishesOn}.`,
               actions: [
                 {
                   label: "Create on GitHub",

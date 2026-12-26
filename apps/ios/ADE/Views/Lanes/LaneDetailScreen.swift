@@ -352,7 +352,7 @@ private struct LaneDetailContent: View, Equatable {
       .modifier(LaneDetailReads(laneId: laneId, sync: sync, model: model, inputs: inputs) {
         openTiming.mark("laneDetail.fresh")
       })
-      .modifier(LaneDetailPresentations(content: self))
+      .modifier(LaneDetailPresentations { self })
   }
 
   /// The page's reads, only in the tab on screen. The tab is read here, so a
@@ -387,13 +387,14 @@ private struct LaneDetailContent: View, Equatable {
 
   /// The sheets and alerts. A modifier so the body's type stays small enough
   /// to type-check quickly.
+  ///
+  /// It holds a closure, not the page: SwiftUI compares a page with its `==`,
+  /// which leaves out its `@State`, and would skip the sheet that opened.
   private struct LaneDetailPresentations: ViewModifier {
-    let page: LaneDetailContent
-
-    init(content: LaneDetailContent) { page = content }
+    let page: () -> LaneDetailContent
 
     func body(content: Content) -> some View {
-      page.presentations(content)
+      page().presentations(content)
     }
   }
 
@@ -802,22 +803,29 @@ private struct LaneDetailContent: View, Equatable {
 
   // MARK: - New lane with these changes
 
-  /// The lanes of this lane's machine (namespaced ids for another machine):
+  /// The lanes of this lane's checkout (namespaced ids for another machine):
   /// the new lane goes there, and this lane is where the changes are copied from.
   private var sameMachineLanes: [LaneSummary] {
     let machineKey = workParseRemoteLaneId(laneId)?.machineKey
-    var lanes = allLaneSnapshots.map(\.lane).filter { workParseRemoteLaneId($0.id)?.machineKey == machineKey }
-    if !lanes.contains(where: { $0.id == laneId }) {
-      lanes.append(currentSnapshot.lane)
+    var lanes = allLaneSnapshots.filter { workParseRemoteLaneId($0.lane.id)?.machineKey == machineKey }
+    if let checkoutProjectId = snapshot.checkoutProjectId {
+      lanes = lanes.filter { $0.checkoutProjectId == checkoutProjectId }
+    } else if machineKey != nil, let checkout = sync.remoteLaneRepo(laneId: laneId) {
+      // Work's lanes do not say their checkout: its roster does.
+      let listed = Set(checkout.lanes.map(\.id))
+      lanes = lanes.filter { workParseRemoteLaneId($0.lane.id).map { listed.contains($0.laneId) } == true }
     }
-    return lanes
+    var shown = lanes.map(\.lane)
+    if !shown.contains(where: { $0.id == laneId }) {
+      shown.append(currentSnapshot.lane)
+    }
+    return shown
   }
 
-  /// Where `lanes.create` goes: nil for the focused machine, else this lane's
-  /// machine's checkout of the project.
+  /// Where `lanes.create` goes: nil for the open project, else this lane's
+  /// own checkout.
   private var newLaneTarget: LaneCreateTarget? {
-    guard let machineKey = workParseRemoteLaneId(laneId)?.machineKey,
-          let repo = sync.remoteLaneRepo(machineKey: machineKey) else { return nil }
+    guard let repo = sync.remoteLaneRepo(laneId: laneId) else { return nil }
     return LaneCreateTarget(projectId: repo.markedProjectId, rootPath: repo.rootPath)
   }
 

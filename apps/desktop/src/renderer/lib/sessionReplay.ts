@@ -35,7 +35,7 @@ import { productAnalyticsScreenForPathname } from "../components/app/AppShell";
 import { rootAppStoreApi, workViewStoreForProject, type AppState } from "../state/appStore";
 import { captureError } from "../../shared/sentry/capture";
 import { subscribeAccountStatus } from "./account";
-import { isChunkLoadFailure, isStaleChunkReloading } from "./staleChunkReload";
+import { isChunkLoadFailure, isStaleChunkReloading, withOptionalChunkImport } from "./staleChunkReload";
 import { isWebClientMode } from "./webClientMode";
 import { noteSessionReplayActive } from "./rendererMemorySnapshot";
 import {
@@ -500,7 +500,11 @@ function buildConfig(
 }
 
 async function createClient(config: ProductAnalyticsReplayConfig, endpointKey: string): Promise<void> {
-  const { posthog, SessionReplayExtensions, FeatureFlagsExtensions } = await import("./sessionReplaySdk");
+  // Suppress `vite:preloadError` auto-reload for this optional background chunk
+  // via a boolean/counter flag (Safari omits the URL from dynamic import errors).
+  const { posthog, SessionReplayExtensions, FeatureFlagsExtensions } = await withOptionalChunkImport(
+    () => import("./sessionReplaySdk"),
+  );
   const allowed = { value: true };
   const distinctIdRef = { value: config.distinctId };
   const instance = posthog.init(
@@ -552,7 +556,7 @@ async function syncOnce(forcePublish: boolean): Promise<void> {
       client = null;
       startFailed = true;
       const chunkFailure = isChunkLoadFailure(error);
-      if (chunkFailure && isStaleChunkReloading()) return;
+      if (chunkFailure && (isStaleChunkReloading() || isWebClientMode())) return;
       captureError(error, {
         ...(chunkFailure ? { level: "warning" as const } : {}),
         fingerprint: ["session-replay", "start"],

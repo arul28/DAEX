@@ -39,6 +39,7 @@ import {
 import {
   bumpOpenCodeCredentialsGeneration,
   readOpenCodeCredentials,
+  removeOpenCodeCredentialHere,
   type OpenCodeCredentialSummary,
 } from "./openCodeCredentials";
 import {
@@ -288,7 +289,7 @@ export async function removeOpenCodeAccount(
     return { ok: false, error: `${BRAND.NAME} could not remove ${credential.label} from your ${BRAND.NAME} account, so it stays signed in. Try again.` };
   }
   try {
-    await withCredentialClient(deps, (client) => client.credential.remove({ credentialID: credential.id }));
+    await withCredentialClient(deps, (client) => removeOpenCodeCredentialHere(client, credential.id));
   } catch (err) {
     // Already gone from the account: this machine's next sync removes it.
     return { ok: false, error: `OpenCode could not sign ${credential.label} out: ${errorMessage(err)}` };

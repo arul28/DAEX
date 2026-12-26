@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
+import type { AdeCardPayload, AdeCardRead } from "../../../shared/adeCard";
 import type { CloudAccountState, CloudAgentAlwaysAllowRule } from "../../../shared/adeCloud";
 import { CLOUD_LANE_APPROVAL_METADATA_KEY, type CloudLaneApprovalCardMetadata } from "../../../shared/cloudLaneApprovalCard";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import type { PermissionLevel } from "../../../shared/permissionLadder";
+import type { SessionWorkGroup } from "../../../shared/workGroups";
 import { CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { buildCloudAgentActionsBundle, type CloudAgentActionDeps, type CloudApproval, type CloudCallerIdentity } from "./cloudAgentActions";
 import { createCloudExternalApprovalBroker } from "./cloudExternalApprovalBroker";
@@ -32,11 +35,19 @@ describe("ADE Cloud agent actions: approvals", () => {
     alwaysAllow?: readonly CloudAgentAlwaysAllowRule[];
     /** Caller identity resolver (e.g. a scout with a canonical botId). */
     callerIdentity?: (chatSessionId: string) => CloudCallerIdentity | null;
+    /** Workstream Group planned for a cloud child launch. */
+    plannedWorkGroup?: { group: SessionWorkGroup; createdForParent: boolean } | null;
+    /** Override the phase returned by `host.start` (e.g. "failed"). */
+    startPhase?: "running" | "failed" | "cancelled";
+    /** Override `created` returned by `host.start` (e.g. race with an earlier start). */
+    startCreated?: boolean;
     spendUnreadable?: boolean;
     /** A lane launch this brain holds, already in this phase. */
     launchPhase?: "failed" | "running";
-    /** The size that launch was started with. */
+    noCredits?: boolean;
+    /** The size that launch was started with, and the one first asked for when the server moved it up since. */
     savedSize?: string;
+    askedSize?: string;
     /** How that size was chosen. */
     savedChoice?: "default" | "picked";
     /** The catalog offers the DAEX Cloud Mac (`catalog.mac`). */
@@ -51,6 +62,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     signedOut?: true;
     /** Attach a real native out-of-chat approval broker (desktop modal + phone push). */
     withExternalApprovals?: boolean;
+    /** Optional hooks invoked before resolving `permissionLevel` / `requestChatInput` (e.g. to advance fake clocks). */
+    onPermissionLevel?: () => void;
+    onRequestChatInput?: () => void;
   } = {}) {
     const ran: string[] = [];
     const cards: string[] = [];
@@ -59,7 +73,9 @@ describe("ADE Cloud agent actions: approvals", () => {
     const notices: string[] = [];
     /** Lane work checks: each may wake an asleep computer, which uses hours. */
     const checks: string[] = [];
-    const starts: Array<{ args: { cloud?: unknown } }> = [];
+    const starts: Array<{ args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } }; requestedAt?: number }> = [];
+    const parentWorkGroupsSet: Array<{ chatSessionId: string; group: SessionWorkGroup }> = [];
+    const workGroupPlanCalls: Array<{ chatSessionId: string; originUrl: string | null }> = [];
     let rules: CloudAgentAlwaysAllowRule[] = [...(options.alwaysAllow ?? [])];
     const box = {
       instanceId: "inst_1",
@@ -75,7 +91,7 @@ describe("ADE Cloud agent actions: approvals", () => {
     };
     const accountState = options.macOffered
       ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
-      : { hours: { state: "none" } };
+      : { hours: { state: options.noCredits ? "zero" : "none" } };
     const externalApprovals = options.withExternalApprovals ? createCloudExternalApprovalBroker() : null;
     const externalPushes: string[] = [];
     if (externalApprovals) {
@@ -111,12 +127,15 @@ describe("ADE Cloud agent actions: approvals", () => {
       } satisfies CloudAgentActionDeps["alwaysAllow"],
       laneLaunch: () => ({
         status: async (launchId: string) => (options.launchPhase
-          ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
+          ? { launch: { launchId, kind: "chat", phase: options.launchPhase, cloud: { handedOff: false, sizeId: options.savedSize ?? "small", sizeChoice: options.savedChoice, ...(options.askedSize ? { askedSize: { sizeId: options.askedSize } } : {}), ...(options.savedOs ? { os: options.savedOs } : {}) } }, madeByChat: "chat_1" }
           : null),
-        start: async (input: { args: { cloud?: unknown } }) => {
+        start: async (input: { args: { cloud?: unknown; chat?: { create?: Record<string, unknown> } }; requestedAt?: number }) => {
           starts.push(input);
           ran.push("lane_launch");
-          return { status: { launch: { phase: "running" } }, created: !options.launchPhase };
+          return {
+            status: { launch: { phase: options.startPhase ?? "running" } },
+            created: options.startCreated ?? !options.launchPhase,
+          };
         },
       }),
       // The computer's grower: an 8 GB disk growing to 16 GB.
@@ -146,6 +165,7 @@ describe("ADE Cloud agent actions: approvals", () => {
       },
       approvals: {
         requestChatInput: async (card: { title: string; body: string; providerMetadata?: Record<string, unknown>; questions?: Array<{ options?: Array<{ label: string; value?: string; recommended?: boolean }> }> }) => {
+          options.onRequestChatInput?.();
           cards.push(card.title);
           cardBodies.push(card.body);
           cardRequests.push(card);
@@ -155,9 +175,19 @@ describe("ADE Cloud agent actions: approvals", () => {
             ...(options.byPerson === false ? {} : { byPerson: true }),
           };
         },
-        permissionLevel: () => options.level ?? null,
+        permissionLevel: () => {
+          options.onPermissionLevel?.();
+          return options.level ?? null;
+        },
         callerIdentity: async (chatSessionId: string) => options.callerIdentity?.(chatSessionId) ?? { kind: "chat", id: chatSessionId, label: "Fix login chat" },
         isAutomationRun: async () => options.automation ?? false,
+        planWorkGroup: async (chatSessionId: string, opts: { originUrl: string | null }) => {
+          workGroupPlanCalls.push({ chatSessionId, originUrl: opts.originUrl });
+          return options.plannedWorkGroup ?? null;
+        },
+        setParentWorkGroup: async (chatSessionId: string, group: SessionWorkGroup) => {
+          parentWorkGroupsSet.push({ chatSessionId, group });
+        },
         notice: (_chatSessionId: string, message: string) => {
           notices.push(message);
         },
@@ -176,6 +206,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       notices,
       starts,
       checks,
+      parentWorkGroupsSet,
+      workGroupPlanCalls,
       getRules: () => rules,
       externalApprovals,
       externalPushes,
@@ -250,6 +282,50 @@ describe("ADE Cloud agent actions: approvals", () => {
     expect(checks).toHaveLength(verb === "lane_delete" ? expectedCards : 0);
   });
 
+  // The server starts such a Retry at the size first asked for when there are no credits for the bigger one.
+  it.each([
+    ["a Small that setup had moved up to Medium starts again with no credits", "default", "small", true],
+    ["a Medium somebody picked doesn't", "picked", undefined, false],
+  ] as const)("a Retry of a failed launch: %s", async (_label, savedChoice, askedSize, starts) => {
+    const { actions, ran, cardBodies } = setup({ level: "full-auto", answer: "yes", noCredits: true, launchPhase: "failed", savedSize: "medium", savedChoice, askedSize });
+    const call = actions.lane_launch!({ ...laneLaunchArgs, approval: agent } as never);
+    await (starts ? expect(call).resolves.toBeTruthy() : expect(call).rejects.toThrow(/credits/));
+    expect(ran).toEqual(starts ? ["lane_launch"] : []);
+    expect(cardBodies).toEqual(starts ? [expect.stringContaining("new Small computer")] : []);
+  });
+
+  // `large` named 4 CPU and 16 GB of either kind before sizes had names of their own. Read as today's Large, an older
+  // command would halve an X-Large's memory; whatever does lower it says so where the person decides.
+  it.each([
+    ["the older `large` never lowers an X-Large's memory", 16, { shape: "large" }, null, null],
+    ["the older `large` on a Large gives 16 GB", 8, { shape: "large" }, "4x16", null],
+    ["the older `4x8` on an X-Large says the memory goes down", 16, { shape: "4x8" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+    ["the size Large on an X-Large says the memory goes down", 16, { size: "large" }, "4x8", /memory goes down from 16 GB to 8 GB/],
+  ] as const)("resize: %s", async (_label, memoryGb, asked, expected, says) => {
+    const { actions, deps, cardBodies } = setup({ level: "ask", answer: "yes" });
+    const shapes: string[] = [];
+    const list = await deps.machines.list();
+    Object.assign(deps.machines, {
+      list: async () => ({ ...list, machines: list.machines.map((box) => ({ ...box, type: "vm", shapeId: `4x${memoryGb}`, resources: { cpu: 4, memoryGb, diskGb: 20 } })) }),
+      run: async (action: { shape: string }) => {
+        shapes.push(action.shape);
+        return { ok: true, message: "Resizing." };
+      },
+    });
+    const call = actions.resize!({ machine: "lane box", ...asked, approval: agent } as never) as Promise<{ message: string }>;
+    if (!expected) {
+      await expect(call).rejects.toThrow(/already X-Large/);
+      expect([shapes, cardBodies]).toEqual([[], []]);
+      return;
+    }
+    const { message } = await call;
+    expect(shapes).toEqual([expected]);
+    for (const text of [cardBodies[0]!, message]) {
+      if (says) expect(text).toMatch(says);
+      else expect(text).not.toMatch(/goes down/);
+    }
+  });
+
   // Only the start that names a Mac makes one: a launch without `os` goes to Linux, whatever the person saved.
   it.each([
     ["a launch that names a Mac starts a Mac", macLaunchArgs, "mac"],
@@ -289,6 +365,226 @@ describe("ADE Cloud agent actions: approvals", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("strips chat.create.lead for non-person callers, preserves it for person callers, and captures requestedAt before pre-start awaits", async () => {
+    const leadConfig = createDefaultLeadConfig({ seed: "cloud-lead-authz" });
+    const makeLaunch = () => ({
+      ...laneLaunchArgs,
+      launch: {
+        ...laneLaunchArgs.launch,
+        kind: "chat",
+        prompt: "Coordinate release",
+        chat: {
+          create: { provider: "claude", model: "claude-opus-5-5", lead: leadConfig },
+          message: { text: "Coordinate release" },
+        },
+      },
+    });
+
+    // Person caller preserves `lead`.
+    const personEnv = setup();
+    await personEnv.actions.lane_launch!({ ...makeLaunch(), approval: person } as never);
+    expect(personEnv.starts[0]!.args.chat?.create?.lead).toEqual(leadConfig);
+
+    // Agent, automation, and CLI callers strip `lead` even after approval.
+    for (const nonPerson of [
+      agent,
+      rule,
+      { by: "agent", chatSessionId: null, viaCli: true } as CloudApproval,
+    ]) {
+      const env = setup({ level: "full-auto", answer: "yes", withExternalApprovals: true });
+      const call = env.actions.lane_launch!({ ...makeLaunch(), approval: nonPerson } as never);
+      if (nonPerson.by === "agent" && nonPerson.viaCli) {
+        const pending = await vi.waitFor(() => {
+          const list = env.externalApprovals!.listPending();
+          expect(list).toHaveLength(1);
+          return list[0]!;
+        });
+        env.externalApprovals!.respond(pending.id, { decision: "accept" });
+      }
+      await call;
+      expect(env.starts[0]!.args.chat?.create).not.toHaveProperty("lead");
+    }
+
+    // `requestedAt` is stamped BEFORE async pre-start awaits (permissionLevel / approval card / planWorkGroup).
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(1_700_000_000_000);
+    try {
+      const env = setup({
+        level: "full-auto",
+        answer: "yes",
+        onPermissionLevel: () => { vi.advanceTimersByTime(5_000); },
+        onRequestChatInput: () => { vi.advanceTimersByTime(10_000); },
+      });
+      await env.actions.lane_launch!({ ...makeLaunch(), approval: agent } as never);
+      expect(env.starts).toHaveLength(1);
+      expect(Date.now()).toBeGreaterThanOrEqual(1_700_000_015_000);
+      expect(env.starts[0]!.requestedAt).toBe(1_700_000_000_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  describe("cloud lane launch Workstream Group propagation", () => {
+    const inheritedGroup: SessionWorkGroup = { id: "grp_cloud_perf", name: "Cloud & Repo Perf", icon: "layers" };
+    const mintedGroup: SessionWorkGroup = { id: "grp_auto_parent", name: "Parent Chat", icon: "layers" };
+    const explicitGroup: SessionWorkGroup = { id: "grp_explicit", name: "Explicit Group" };
+    const chatLaunchWith = (createExtra: Record<string, unknown> = {}, extraLaunch: Record<string, unknown> = {}) => ({
+      ...laneLaunchArgs,
+      launch: {
+        ...laneLaunchArgs.launch,
+        kind: "chat",
+        prompt: "Audit cloud",
+        ...extraLaunch,
+        chat: {
+          create: { provider: "claude", model: "claude-opus-5-6", ...createExtra },
+          message: { text: "Audit cloud" },
+        },
+      },
+    });
+
+    it("propagates the caller's Workstream Group on Linux and Mac launches and persists newly minted groups only after start succeeds", async () => {
+      // Existing group on parent: propagates to cloud launch without rewriting parent.
+      const existing = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await existing.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(existing.starts[0]!.args.chat?.create?.workGroup).toEqual(inheritedGroup);
+      expect(existing.parentWorkGroupsSet).toEqual([]);
+      expect(existing.workGroupPlanCalls).toEqual([{ chatSessionId: "chat_1", originUrl: "https://github.com/acme/widgets.git" }]);
+
+      // Auto-minted group on Mac launch: propagates and persists on parent once created.
+      const macAuto = setup({ level: "full-auto", answer: "yes", macOffered: true, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await macAuto.actions.lane_launch!({ ...chatLaunchWith({}, { cloud: { os: "mac" } }), approval: agent } as never);
+      expect(macAuto.starts[0]!.args.chat?.create?.workGroup).toEqual(mintedGroup);
+      expect(macAuto.parentWorkGroupsSet).toEqual([{ chatSessionId: "chat_1", group: mintedGroup }]);
+
+      // Declined approval or failed/raced start never mutates the parent chat.
+      const declined = setup({ level: "full-auto", answer: "no", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await expect(declined.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never)).rejects.toMatchObject({ code: "cloud_declined" });
+      expect(declined.workGroupPlanCalls).toEqual([]);
+      expect(declined.parentWorkGroupsSet).toEqual([]);
+
+      const failedStart = setup({ level: "full-auto", answer: "yes", startPhase: "failed", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await failedStart.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(failedStart.parentWorkGroupsSet).toEqual([]);
+
+      const racedStart = setup({ level: "full-auto", answer: "yes", startCreated: false, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await racedStart.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(racedStart.parentWorkGroupsSet).toEqual([]);
+    });
+
+    it("honors --no-parent, explicit workGroup overrides, explicit ungrouping, retries, automations, and lane-only launches", async () => {
+      // --no-parent strips the control flag and skips Workstream Group inheritance.
+      const noParent = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await noParent.actions.lane_launch!({ ...chatLaunchWith({ noParent: true }), approval: agent } as never);
+      expect(noParent.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(noParent.starts[0]!.args.chat?.create?.noParent).toBeUndefined();
+      expect(noParent.workGroupPlanCalls).toEqual([]);
+
+      // Explicit workGroup wins and does not call planWorkGroup.
+      const explicit = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: true } });
+      await explicit.actions.lane_launch!({ ...chatLaunchWith({ workGroup: { id: " grp_explicit ", name: " Explicit Group " } }), approval: agent } as never);
+      expect(explicit.starts[0]!.args.chat?.create?.workGroup).toEqual(explicitGroup);
+      expect(explicit.workGroupPlanCalls).toEqual([]);
+      expect(explicit.parentWorkGroupsSet).toEqual([]);
+
+      // Explicit workGroup: null opts out of inheritance.
+      const ungrouped = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await ungrouped.actions.lane_launch!({ ...chatLaunchWith({ workGroup: null }), approval: agent } as never);
+      expect(ungrouped.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(ungrouped.workGroupPlanCalls).toEqual([]);
+
+      // Retries of existing failed launches and automation runs do not re-plan or mutate parent.
+      const retry = setup({ level: "full-auto", answer: "yes", launchPhase: "failed", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await retry.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(retry.workGroupPlanCalls).toEqual([]);
+      expect(retry.parentWorkGroupsSet).toEqual([]);
+
+      const autoRun = setup({ level: "full-auto", automation: true, plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await autoRun.actions.lane_launch!({ ...chatLaunchWith(), approval: agent } as never);
+      expect(autoRun.starts[0]!.args.chat?.create?.workGroup).toBeUndefined();
+      expect(autoRun.workGroupPlanCalls).toEqual([]);
+
+      const laneOnly = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: mintedGroup, createdForParent: true } });
+      await laneOnly.actions.lane_launch!({ ...laneLaunchArgs, launch: { ...laneLaunchArgs.launch, kind: "lane" }, approval: agent } as never);
+      expect(laneOnly.workGroupPlanCalls).toEqual([]);
+
+      // Malformed non-null workGroup fails loudly instead of silently inheriting the caller's group.
+      const malformed = setup({ level: "full-auto", answer: "yes", plannedWorkGroup: { group: inheritedGroup, createdForParent: false } });
+      await expect(malformed.actions.lane_launch!({ ...chatLaunchWith({ workGroup: { name: "Missing id" } }), approval: agent } as never))
+        .rejects.toThrow(/Invalid workGroup/i);
+      expect(malformed.workGroupPlanCalls).toEqual([]);
+    });
+
+    it("serializes parallel cloud launches from an ungrouped parent across rebuilt action bundles so both share one minted Workstream Group", async () => {
+      let parentGroup: SessionWorkGroup | null = null;
+      let parentTitle = "Initial title";
+      let firstStartEntered!: () => void;
+      const firstStarted = new Promise<void>((resolve) => { firstStartEntered = resolve; });
+      let releaseFirstStart!: () => void;
+      const firstStartWaiting = new Promise<void>((resolve) => { releaseFirstStart = resolve; });
+      const starts: Array<{ launchId: string; workGroup: unknown }> = [];
+      const base = setup({ level: "full-auto", answer: "yes" });
+      let startCalls = 0;
+      const deps: CloudAgentActionDeps = {
+        ...base.deps,
+        accountScope: () => "acct_parallel_wg",
+        laneLaunch: () => ({
+          status: async () => null,
+          cancel: async () => null,
+          start: async (input) => {
+            startCalls += 1;
+            const currentCall = startCalls;
+            starts.push({
+              launchId: input.args.launchId,
+              workGroup: input.args.chat?.create?.workGroup,
+            });
+            if (currentCall === 1) {
+              // Parent gets retitled while the first start is still in flight.
+              parentTitle = "Better AI title";
+              firstStartEntered();
+              await firstStartWaiting;
+            }
+            return {
+              status: { launch: { launchId: input.args.launchId, phase: "running" } } as never,
+              created: true,
+            };
+          },
+        }),
+        approvals: {
+          ...base.deps.approvals!,
+          planWorkGroup: async () => {
+            if (parentGroup) return { group: parentGroup, createdForParent: false };
+            const id = parentTitle === "Initial title" ? "grp_initial_1" : "grp_better_2";
+            return { group: { id, name: parentTitle, icon: "layers" }, createdForParent: true };
+          },
+          setParentWorkGroup: async (_chatId, group) => {
+            if (!parentGroup) parentGroup = group;
+          },
+        },
+      };
+      // Each RPC call builds a fresh bundle; serialization must hold across bundles.
+      const bundleA = buildCloudAgentActionsBundle(deps);
+      const bundleB = buildCloudAgentActionsBundle(deps);
+      const first = bundleA.actions.lane_launch!({
+        ...chatLaunchWith({}, { launchId: "11111111-1111-4111-8111-111111111111" }),
+        approval: agent,
+      } as never);
+      await firstStarted;
+      const second = bundleB.actions.lane_launch!({
+        ...chatLaunchWith({}, { launchId: "22222222-2222-4222-8222-222222222222" }),
+        approval: agent,
+      } as never);
+      // Let the second launch finish approval and block on the queue before releasing the first start.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      releaseFirstStart();
+      await Promise.all([first, second]);
+
+      expect(starts).toHaveLength(2);
+      expect(parentGroup).toEqual({ id: "grp_initial_1", name: "Initial title", icon: "layers" });
+      expect(starts[0]!.workGroup).toEqual(parentGroup);
+      expect(starts[1]!.workGroup).toEqual(parentGroup);
+    });
   });
 
   describe("always-allow options on cloud lane approval cards", () => {
@@ -750,9 +1046,19 @@ describe("ADE Cloud agent actions: approvals", () => {
         runnerChatId: string;
       }>;
       savedDefaultTier?: "small" | "medium" | "large" | "xlarge";
+      macAdCreditMilliPerMinute?: number;
+      pricing?: Record<string, unknown>;
+      chatEnded?: (chatSessionId: string) => boolean;
+      devicePicks?: CloudAgentActionDeps["devicePicks"];
+      apiOverrides?: {
+        startLaunch?: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        launchStatus?: (launchId: string) => Promise<Record<string, unknown>>;
+        cancelLaunch?: (launchId: string) => Promise<{ keptComputerId?: string | null }>;
+      };
     } = {}) {
       const env = setup(options);
       const launchPayloads: Array<Record<string, unknown>> = [];
+      const cancelledLaunches: string[] = [];
       const machinesList: Array<Record<string, unknown>> = (options.runners ?? []).map((runner) => ({
         instanceId: runner.instanceId,
         name: runner.os === "mac" ? CLOUD_MAC_NAME : "DAEX Cloud",
@@ -767,18 +1073,35 @@ describe("ADE Cloud agent actions: approvals", () => {
         status: runner.state,
         runnerChatId: runner.runnerChatId,
       }));
-      const accountState = options.macOffered
-        ? { hours: { state: "none" }, catalog: { ...cloudCatalog({ pro: false, max: false }), mac: MAC_OFFER } }
-        : { hours: { state: "none" }, catalog: cloudCatalog({ pro: false, max: false }) };
+      const macOffer = options.macAdCreditMilliPerMinute != null
+        ? { ...MAC_OFFER, adCreditMilliPerMinute: options.macAdCreditMilliPerMinute }
+        : MAC_OFFER;
+      const accountState = {
+        hours: { state: "none" },
+        catalog: options.macOffered
+          ? { ...cloudCatalog({ pro: false, max: false }), mac: macOffer }
+          : cloudCatalog({ pro: false, max: false }),
+        ...(options.pricing ? { pricing: options.pricing } : {}),
+      };
       const runnerDeps: CloudAgentActionDeps = {
         ...env.deps,
         ...(options.savedDefaultTier ? { savedDefaultTier: () => options.savedDefaultTier } : {}),
+        ...(options.chatEnded ? { chatEnded: options.chatEnded } : {}),
+        ...(options.devicePicks ? { devicePicks: options.devicePicks } : {}),
         machines: {
           ...env.deps.machines,
           list: async () => ({ state: "ok", runningCount: machinesList.filter((m) => m.state === "running").length, machines: machinesList, account: accountState }) as never,
           account: async () => accountState as unknown as CloudAccountState,
           run: async (action: { action: string; instanceId?: string; machineKey?: string | null }) => {
             env.ran.push(`${action.action}:${action.instanceId ?? ""}:${action.machineKey ?? ""}`);
+            if (action.action === "wake") {
+              const target = machinesList.find((m) => m.instanceId === action.instanceId);
+              if (target) {
+                target.state = "running";
+                target.status = "running";
+                target.machineKey = target.machineKey ?? "mk_woken";
+              }
+            }
             return { ok: true, message: "ok" } as never;
           },
         },
@@ -787,6 +1110,7 @@ describe("ADE Cloud agent actions: approvals", () => {
           api: () => ({
             startLaunch: async (payload: Record<string, unknown>) => {
               launchPayloads.push(payload);
+              if (options.apiOverrides?.startLaunch) return await options.apiOverrides.startLaunch(payload);
               machinesList.push({
                 instanceId: "inst_runner_new",
                 name: String(payload.name ?? "DAEX Cloud"),
@@ -803,12 +1127,20 @@ describe("ADE Cloud agent actions: approvals", () => {
               });
               return { launchId: payload.launchId, state: "done", instanceId: "inst_runner_new" };
             },
-            launchStatus: async (launchId: string) => ({ launchId, state: "done", instanceId: "inst_runner_new" }),
+            launchStatus: async (launchId: string) => (
+              options.apiOverrides?.launchStatus
+                ? await options.apiOverrides.launchStatus(launchId)
+                : { launchId, state: "done", instanceId: "inst_runner_new" }
+            ),
+            cancelLaunch: async (launchId: string) => {
+              cancelledLaunches.push(launchId);
+              return options.apiOverrides?.cancelLaunch ? await options.apiOverrides.cancelLaunch(launchId) : {};
+            },
           }) as never,
         },
       };
       const bundle = buildCloudAgentActionsBundle(runnerDeps);
-      return { ...env, actions: bundle.actions, launchPayloads };
+      return { ...env, actions: bundle.actions, launchPayloads, cancelledLaunches };
     }
 
     it("requires approval to start a new paid runner and blocks start when declined", async () => {
@@ -858,17 +1190,84 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(delApproved.ran).toEqual(["delete:r_1:mk_r1"]);
     });
 
-    it("refuses starting a runner when this brain is itself running on DAEX Cloud", async () => {
+    it("refuses a runner of its own OS on DAEX Cloud and lends the other OS at full price", async () => {
+      const setupWithAds = (options: Parameters<typeof setupRunner>[0] = {}) => setupRunner({
+        level: "ask",
+        answer: "yes",
+        macOffered: true,
+        macAdCreditMilliPerMinute: 400,
+        pricing: {
+          creditScale: 10,
+          ads: { available: true, on: true, startsOn: true, noticeSeen: true, discountPct: 20, windowMinutes: 30 },
+          computers: [],
+          phone: null,
+        },
+        ...options,
+      });
+      const priceLine = (env: ReturnType<typeof setupRunner>) =>
+        (env.cardRequests[0]?.providerMetadata?.[CLOUD_LANE_APPROVAL_METADATA_KEY] as CloudLaneApprovalCardMetadata).specsLine;
       const prev = process.env.ADE_CLOUD_INSTANCE_ID;
-      process.env.ADE_CLOUD_INSTANCE_ID = "inst_cloud_self";
       try {
-        const env = setupRunner({ level: "ask", answer: "yes" });
-        await expect(env.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
-        expect(env.launchPayloads).toEqual([]);
+        // On a cloud Linux computer: a Mac only, at its price with no ads, to start or to wake.
+        process.env.ADE_CLOUD_INSTANCE_ID = "abcde12345";
+        const onLinux = setupWithAds();
+        await expect(onLinux.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
+        expect(onLinux.launchPayloads).toEqual([]);
+        await expect(onLinux.actions.runner_ensure({ os: "mac", approval: agent })).resolves.toMatchObject({ os: "mac", created: true });
+        expect(priceLine(onLinux)).toContain("5 credits a minute");
+        expect(priceLine(onLinux)).not.toContain("4 credits");
+
+        const asleep = setupWithAds({
+          runners: [{ instanceId: "mac_asleep", machineKey: "mk_mac_1", os: "mac", state: "stopped", runnerChatId: "chat_1" }],
+        });
+        await asleep.actions.runner_ensure({ os: "mac", approval: agent });
+        expect(priceLine(asleep)).toContain("5 credits a minute");
+        expect(priceLine(asleep)).not.toContain("4 credits");
+
+        // The person's device pick already said yes: no second card.
+        const picked = setupWithAds({
+          answer: "no",
+          devicePicks: async () => ({ authorize: async () => ({ picked: true }), resolve: () => null }) as never,
+        });
+        await expect(picked.actions.runner_ensure({ os: "mac", deviceKind: "ios", approval: agent })).resolves.toMatchObject({ created: true });
+        expect(picked.cards).toEqual([]);
+
+        // On a cloud Mac: Linux only.
+        process.env.ADE_CLOUD_INSTANCE_ID = `mac${"0123456789abcdef".repeat(2)}`;
+        const onMac = setupWithAds();
+        await expect(onMac.actions.runner_ensure({ os: "mac", approval: agent })).rejects.toThrow(/already runs on DAEX Cloud/i);
+        expect(onMac.launchPayloads).toEqual([]);
+        await expect(onMac.actions.runner_ensure({ os: "linux", size: "medium", approval: agent })).resolves.toMatchObject({ os: "linux", created: true });
+        expect(priceLine(onMac)).toContain("10 credits an hour");
+        expect(priceLine(onMac)).not.toContain("with ads");
+
+        // On the person's own computer the ads still discount it.
+        delete process.env.ADE_CLOUD_INSTANCE_ID;
+        const onOwnComputer = setupWithAds();
+        await onOwnComputer.actions.runner_ensure({ os: "mac", approval: agent });
+        expect(priceLine(onOwnComputer)).toContain("4 credits a minute with ads");
       } finally {
         if (prev === undefined) delete process.env.ADE_CLOUD_INSTANCE_ID;
         else process.env.ADE_CLOUD_INSTANCE_ID = prev;
       }
+    });
+
+    it("cancels a launch in progress when the chat ends", async () => {
+      let ended = false;
+      const pollEnv = setupRunner({
+        level: "ask",
+        answer: "yes",
+        chatEnded: () => ended,
+        apiOverrides: {
+          startLaunch: async (payload) => {
+            ended = true;
+            return { launchId: payload.launchId, state: "making", instanceId: null };
+          },
+        },
+      });
+      await expect(pollEnv.actions.runner_ensure({ os: "linux", approval: agent })).rejects.toThrow(/chat ended/i);
+      expect(pollEnv.cancelledLaunches).toHaveLength(1);
+      expect(pollEnv.ran).toEqual([]);
     });
   });
 
@@ -876,22 +1275,19 @@ describe("ADE Cloud agent actions: approvals", () => {
     const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
     const { buildCloudTierRequestCard, cloudTierRequestToldOfCard } = await import("../../../shared/cloudTierRequest");
     const requestId = "req_late_wake";
-    let storedCard = buildCloudTierRequestCard(
-      {
-        requestId,
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-      },
-      { from: "Medium", rate: "2×" },
-    );
-    const tellAgent = vi.fn(async () => undefined);
+    const asked = { instanceId: "inst_1", computerName: "DAEX Cloud Approval Flow", fromSizeId: "medium", toSizeId: "xlarge", toLabel: "X-Large", reason: "Needs more memory", chatSessionId: "chat_1" } as const;
+    const specs = { from: "Medium", rate: "2×" };
+    let storedCard = buildCloudTierRequestCard({ ...asked, requestId, ownComputer: true }, specs);
+    // What the card says was told while the agent is being told: a crash then must leave it untold.
+    const saidToldMeanwhile: Array<string | null> = [];
+    let writesMeanwhile = false;
+    let personWroteSince = false;
+    const tellAgent = vi.fn(async () => {
+      saidToldMeanwhile.push(cloudTierRequestToldOfCard(storedCard));
+      personWroteSince = writesMeanwhile;
+    });
     const notices: string[] = [];
-    let resumed = true;
+    const notes: string[] = [];
     const { actions } = buildCloudTierRequestActions({
       resolveMachine: async () => { throw new Error("unused"); },
       logger: {},
@@ -900,38 +1296,28 @@ describe("ADE Cloud agent actions: approvals", () => {
         permissionLevel: () => null,
         isAutomationRun: async () => false,
         notice: (_id, message) => { notices.push(message); },
-        readCard: async () => storedCard,
-        postCard: async (_id, card) => { storedCard = card; },
+        noteForNextTurn: vi.fn(async (_id: string, note: string) => { notes.push(note); }).mockRejectedValueOnce(new Error("The chat can't be reached.")),
+        readCards: async () => [{ card: storedCard, personWroteSince }],
+        postCard: async (_id, card) => { storedCard = card; personWroteSince = false; },
         tellAgent,
-        chatResumedSince: async () => resumed,
+        chatResumedSince: async () => true,
       },
     });
 
-    const skipped = await actions.tier_request_answer({
-      chatSessionId: "chat_1",
-      requestId,
-      answer: "idle",
-      outcome: "online",
-    });
-    expect(skipped).toEqual({ answered: true, toldAgent: false });
+    // A note that the chat didn't take fails, and the next report tells it.
+    const report = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId, answer: "idle", outcome: "online" });
+    await expect(report()).rejects.toThrow(/reached/);
+    expect(cloudTierRequestToldOfCard(storedCard)).toBeNull();
+    await expect(report()).resolves.toEqual({ answered: true, toldAgent: true });
+    await expect(report()).resolves.toEqual({ answered: true, toldAgent: false });
     expect(tellAgent).not.toHaveBeenCalled();
     expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
     expect(notices).toEqual(["DAEX Cloud Approval Flow now runs at X-Large."]);
+    // The notice is the person's: the agent learns it with its next message.
+    expect(notes).toEqual([expect.stringContaining("X-Large")]);
 
-    resumed = false;
-    storedCard = buildCloudTierRequestCard(
-      {
-        requestId: "req_normal_wake",
-        instanceId: "inst_1",
-        computerName: "DAEX Cloud Approval Flow",
-        fromSizeId: "medium",
-        toSizeId: "xlarge",
-        toLabel: "X-Large",
-        reason: "Needs more memory",
-        chatSessionId: "chat_1",
-      },
-      { from: "Medium", rate: "2×" },
-    );
+    // Another computer's change: what the person wrote here meanwhile says nothing about its end.
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_normal_wake" }, specs);
     const woke = await actions.tier_request_answer({
       chatSessionId: "chat_1",
       requestId: "req_normal_wake",
@@ -940,5 +1326,118 @@ describe("ADE Cloud agent actions: approvals", () => {
     });
     expect(woke).toEqual({ answered: true, toldAgent: true });
     expect(tellAgent).toHaveBeenCalledTimes(1);
+    expect(saidToldMeanwhile).toEqual([null]);
+    expect(cloudTierRequestToldOfCard(storedCard)).toBe("idle:online");
+
+    // Two screens keep the size while the person writes: the agent is told once, and what they wrote stays the newest.
+    storedCard = buildCloudTierRequestCard({ ...asked, requestId: "req_two_screens" }, specs);
+    writesMeanwhile = true;
+    const keep = () => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_two_screens", answer: "dismiss" });
+    await expect(Promise.all([keep(), keep()])).resolves.toEqual([{ answered: true, toldAgent: true }, { answered: true, toldAgent: false }]);
+    expect(tellAgent).toHaveBeenCalledTimes(2);
+    expect(personWroteSince).toBe(true);
+  });
+
+  it("keeps one open size request per computer, and lets one answer end them all", async () => {
+    const { buildCloudTierRequestActions } = await import("./cloudTierRequestActions");
+    const { buildCloudTierRequestCard, cloudTierRequestAnswerOfCard, cloudTierRequestCardId } = await import("../../../shared/cloudTierRequest");
+    // The chat's transcript: each card's newest emit, in the order first posted.
+    const transcript = new Map<string, AdeCardRead>();
+    const postCard = async (_chatId: string, card: AdeCardPayload) => {
+      await Promise.resolve();
+      transcript.set(card.cardId, { card: { ...card, updatedAt: new Date().toISOString() }, personWroteSince: false });
+    };
+    const told: string[] = [];
+    const box = { instanceId: "inst_1", name: "lane box", type: "box", shapeId: "2x4", state: "running", lane: { laneName: "Fix login" } };
+    const { actions } = buildCloudTierRequestActions({
+      resolveMachine: async () => ({
+        box,
+        all: { state: "ok", machines: [box], account: { hours: { state: "none" }, catalog: cloudCatalog({ pro: true, max: true }) } },
+      }) as unknown as Awaited<ReturnType<Parameters<typeof buildCloudTierRequestActions>[0]["resolveMachine"]>>,
+      logger: {},
+      approvals: {
+        requestChatInput: async () => ({ decision: "decline", answers: {} }),
+        permissionLevel: () => null,
+        isAutomationRun: async () => false,
+        notice: () => undefined,
+        readCards: async () => [...transcript.values()],
+        postCard,
+        tellAgent: async (_chatId, message) => {
+          await whileTelling?.();
+          if (chatUnreachable) throw new Error("The chat can't be reached.");
+          told.push(message);
+        },
+      },
+    });
+    let chatUnreachable = false;
+    let whileTelling: (() => Promise<unknown>) | null = null;
+    const open = () => [...transcript.values()].filter(({ card }) => !cloudTierRequestAnswerOfCard(card)).map(({ card }) => card.cardId);
+    const ask = (size: string, reason = "Ran out of memory") => actions.tier_request({ size, reason, approval: agent });
+
+    // Two at once, and a later one with another reason: one card, which says the newest reason.
+    const [first, second] = await Promise.all([ask("large"), ask("large")]);
+    const again = await ask("large", "The tests need more");
+    expect([second.requestId, again.requestId]).toEqual([first.requestId, first.requestId]);
+    expect(transcript.size).toBe(1);
+    expect(JSON.stringify([...transcript.values()])).toContain("The tests need more");
+
+    // Another size replaces it, and a late report about the old one leaves the new one open.
+    const bigger = await ask("xlarge");
+    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: first.requestId, answer: "now", outcome: "failed" });
+    expect(open()).toEqual([cloudTierRequestCardId(bigger.requestId)]);
+    told.length = 0;
+
+    // One no closes every open card, and the agent hears it once. A change that stops after it changes nothing.
+    const leftOpen = buildCloudTierRequestCard(
+      { requestId: "req_older", instanceId: "inst_1", computerName: "Fix login", fromSizeId: null, toSizeId: "xlarge", toLabel: "X-Large", reason: "Older", chatSessionId: "chat_1" },
+      { from: null, rate: null },
+    );
+    const answered = [...transcript];
+    transcript.clear();
+    await postCard("chat_1", leftOpen);
+    for (const [cardId, read] of answered) transcript.set(cardId, read);
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "dismiss" });
+    expect(open()).toEqual([]);
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: "req_older", answer: "dismiss" });
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: bigger.requestId, answer: "idle", outcome: "failed" });
+    expect(told).toHaveLength(1);
+
+    // The no stands for a repeat until the person writes in the chat again, also over a card an older DAEX left open behind it.
+    await postCard("chat_1", leftOpen);
+    await expect(ask("xlarge")).resolves.toMatchObject({ requested: false, requestId: bigger.requestId, message: told[0] });
+    expect(open()).toEqual([]);
+    for (const read of transcript.values()) read.personWroteSince = true;
+    let last = await ask("xlarge");
+    expect(last.requested).toBe(true);
+    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
+
+    // A no the agent never heard asks again. After a yes, a no from a screen that still shows the card changes nothing.
+    const answerLast = (answer: string) => actions.tier_request_answer({ chatSessionId: "chat_1", requestId: last.requestId, answer });
+    chatUnreachable = true;
+    await expect(answerLast("dismiss")).rejects.toThrow(/reached/);
+    expect(open()).toEqual([cloudTierRequestCardId(last.requestId)]);
+
+    // The agent asks while that no is on its way. For the same size it hears the no, so the no stands; for another one, the new card alone is open.
+    let repeated: Promise<unknown> | null = null;
+    whileTelling = async () => { repeated = ask("xlarge"); };
+    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: true });
+    await expect(repeated).resolves.toMatchObject({ requested: false });
+    expect(open()).toEqual([]);
+    for (const read of transcript.values()) read.personWroteSince = true;
+    const old = await ask("xlarge");
+    let replacedBy = "";
+    whileTelling = async () => { replacedBy = (await ask("large")).requestId; };
+    await expect(actions.tier_request_answer({ chatSessionId: "chat_1", requestId: old.requestId, answer: "dismiss" })).rejects.toThrow(/reached/);
+    expect(open()).toEqual([cloudTierRequestCardId(replacedBy)]);
+    whileTelling = null;
+    chatUnreachable = false;
+    await actions.tier_request_answer({ chatSessionId: "chat_1", requestId: replacedBy, answer: "dismiss" });
+    told.length = 1;
+    last = await ask("xlarge");
+    await answerLast("now");
+    await expect(answerLast("dismiss")).resolves.toEqual({ answered: true, toldAgent: false });
+    expect(cloudTierRequestAnswerOfCard(transcript.get(cloudTierRequestCardId(last.requestId))!.card)).toMatchObject({ answer: "now" });
+    expect(told).toHaveLength(1);
   });
 });
