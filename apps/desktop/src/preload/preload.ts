@@ -140,6 +140,7 @@ import { SENTRY_ENABLED_ARGV } from "../shared/sentry/config";
 import { setBounded } from "../shared/boundedMap";
 import { createKeyedPromiseCache } from "../shared/expiringPromiseCache";
 import { createWindowBindingChanges } from "./windowBindingChanges";
+import { isLocalRuntimeRootRefusal } from "../shared/localRuntimeRootRefusal";
 import type { GitHubIssueTemplateSet } from "../shared/githubIssueTemplates";
 import type { JevAnswers, JevDecideRequest, JevQuestions, JevStatus } from "../shared/types/jev";
 import type {
@@ -2995,6 +2996,62 @@ async function localizeRemoteLanePreviewInfo(
   };
 }
 
+type PendingLocalSwitch = {
+  key: string;
+  dispatched: boolean;
+  whenDispatched: Promise<void>;
+  settled: Promise<"succeeded" | "failed">;
+};
+
+const pendingLocalSwitches = new Map<string, PendingLocalSwitch>();
+
+function normalizeLocalSwitchKey(rootPath: string | null | undefined): string {
+  const trimmed = typeof rootPath === "string" ? rootPath.trim() : "";
+  if (!trimmed) return "";
+  const withoutTrailing = trimmed.replace(/[\\/]+$/, "") || trimmed;
+  return process.platform === "win32"
+    ? withoutTrailing.replace(/\//g, "\\").toLowerCase()
+    : withoutTrailing;
+}
+
+/**
+ * Invokes a local-runtime IPC channel for `rootPath`. If main refuses with
+ * `LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE` while a local tab switch to that exact
+ * root is in flight (e.g. queued behind a previous switch or raced ahead of
+ * `IPC.projectSwitchToPath`), waits for the switch to dispatch / settle and
+ * retries once instead of surfacing a transient refusal. Refusals for any
+ * other root propagate immediately without retry.
+ */
+async function invokeLocalRuntime<T>(
+  channel: string,
+  rootPath: string | null | undefined,
+  payload: unknown,
+): Promise<T> {
+  const key = normalizeLocalSwitchKey(rootPath);
+  const switchBefore = key ? pendingLocalSwitches.get(key) ?? null : null;
+  const wasDispatchedBefore = switchBefore?.dispatched === true;
+  try {
+    return (await ipcRenderer.invoke(channel, payload)) as T;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!key || !isLocalRuntimeRootRefusal(message)) throw error;
+    const switchEntry = pendingLocalSwitches.get(key) ?? switchBefore;
+    if (!switchEntry) throw error;
+    if (!wasDispatchedBefore && !switchEntry.dispatched) {
+      await switchEntry.whenDispatched;
+      try {
+        return (await ipcRenderer.invoke(channel, payload)) as T;
+      } catch (retryError) {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        if (!isLocalRuntimeRootRefusal(retryMessage)) throw retryError;
+      }
+    }
+    const outcome = await switchEntry.settled;
+    if (outcome !== "succeeded") throw error;
+    return (await ipcRenderer.invoke(channel, payload)) as T;
+  }
+}
+
 async function callLocalProjectActionIfBound<T>(
   domain: string,
   action: string,
@@ -3009,10 +3066,14 @@ async function callLocalProjectActionIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding(guardBinding);
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3029,10 +3090,14 @@ async function callLocalProjectActionStrictIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: binding.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    binding.rootPath,
+    {
+      rootPath: binding.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   checkAfterInvoke();
   return { handled: true, result: response.result as T };
 }
@@ -3318,10 +3383,14 @@ async function callPinnedRuntimeAction<T>(
     });
     return response.result as T;
   }
-  const response = (await ipcRenderer.invoke(IPC.localRuntimeCallAction, {
-    rootPath: pin.rootPath,
-    request: { domain, action, ...request },
-  })) as RemoteRuntimeActionResult;
+  const response = await invokeLocalRuntime<RemoteRuntimeActionResult>(
+    IPC.localRuntimeCallAction,
+    pin.rootPath,
+    {
+      rootPath: pin.rootPath,
+      request: { domain, action, ...request },
+    },
+  );
   return response.result as T;
 }
 
@@ -3415,11 +3484,11 @@ async function callPinnedRuntimeSync<T>(
       params,
     });
   }
-  return (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  return invokeLocalRuntime<T>(IPC.localRuntimeCallSync, pin.rootPath, {
     rootPath: pin.rootPath,
     method,
     params,
-  })) as T;
+  });
 }
 
 /**
@@ -4147,11 +4216,11 @@ async function callLocalProjectSyncIfBound<T>(
   checkBeforeBind();
   if (!binding) return { handled: false };
   const checkAfterInvoke = captureProjectBinding();
-  const result = (await ipcRenderer.invoke(IPC.localRuntimeCallSync, {
+  const result = await invokeLocalRuntime<T>(IPC.localRuntimeCallSync, binding.rootPath, {
     rootPath: binding.rootPath,
     method,
     params,
-  })) as T;
+  });
   checkAfterInvoke();
   return { handled: true, result };
 }
@@ -4921,10 +4990,14 @@ async function pollRemoteRuntimeEvents(): Promise<void> {
             request,
             ...(remoteRuntimeEventCatchUpInProgress ? { forceResync: true } : {}),
           })) as RemoteRuntimeStreamEventsResult)
-        : ((await ipcRenderer.invoke(IPC.localRuntimeStreamEvents, {
-            rootPath: binding.rootPath,
-            request,
-          })) as RemoteRuntimeStreamEventsResult);
+        : await invokeLocalRuntime<RemoteRuntimeStreamEventsResult>(
+            IPC.localRuntimeStreamEvents,
+            binding.rootPath,
+            {
+              rootPath: binding.rootPath,
+              request,
+            },
+          );
 
     if (
       currentProjectBinding?.key !== pollingBindingKey ||
@@ -7298,21 +7371,40 @@ const adeBridge = {
       return runProjectRuntimeTransition(async () => {
         const previousBinding = currentProjectBinding;
         const nextBinding = localProjectBindingForRoot(normalizedRootPath);
+        const switchKey = normalizeLocalSwitchKey(normalizedRootPath);
         // This press replaces every remote open still on its way, and does
         // not wait for them (`abandonPendingRemoteChanges`).
         windowBindingChanges.supersedePendingRemoteOpen();
         windowBindingChanges.abandonPendingRemoteChanges();
-        // Binding listeners run synchronously. Guard mutations before
-        // publishing the optimistic target, through success or rollback.
-        rememberProjectBinding(nextBinding);
-        return windowBindingChanges.queue(
+        let markDispatched = () => {};
+        const whenDispatched = new Promise<void>((resolve) => {
+          markDispatched = resolve;
+        });
+        let finishSettled: (outcome: "succeeded" | "failed") => void = () => {};
+        const settled = new Promise<"succeeded" | "failed">((resolve) => {
+          finishSettled = resolve;
+        });
+        const pendingEntry: PendingLocalSwitch = {
+          key: switchKey,
+          dispatched: false,
+          whenDispatched,
+          settled,
+        };
+        pendingLocalSwitches.set(switchKey, pendingEntry);
+        // Queue (and synchronously dispatch when idle) BEFORE notifying
+        // binding listeners so IPC.projectSwitchToPath is ahead of any local
+        // runtime reads triggered synchronously by `rememberProjectBinding`.
+        const queued = windowBindingChanges.queue(
           "local",
           (binding) => binding.kind === "local" && binding.rootPath === normalizedRootPath,
           async (isLatest) => {
             try {
               // No clear around the switch: the read caches are per copy, and
               // none keeps an answer read while this change is on its way.
-              const project = await ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as ProjectInfo;
+              const invokePromise = ipcRenderer.invoke(IPC.projectSwitchToPath, { rootPath: normalizedRootPath }) as Promise<ProjectInfo>;
+              pendingEntry.dispatched = true;
+              markDispatched();
+              const project = await invokePromise;
               // A later press owns the binding now; this answer is only its project.
               if (isLatest()) {
                 rememberProjectBinding(
@@ -7321,15 +7413,27 @@ const adeBridge = {
                     : localProjectBindingForRoot(project?.rootPath ?? normalizedRootPath),
                 );
               }
+              finishSettled("succeeded");
               return project;
             } catch (error) {
+              pendingEntry.dispatched = true;
+              markDispatched();
               // Exactly what main holds, never this switch's optimistic binding
               // (or an earlier one's that nobody confirmed).
               if (isLatest()) await windowBindingChanges.adoptMainBinding(isLatest, previousBinding);
+              finishSettled("failed");
               throw error;
+            } finally {
+              if (pendingLocalSwitches.get(switchKey) === pendingEntry) {
+                pendingLocalSwitches.delete(switchKey);
+              }
             }
           },
         );
+        // Binding listeners run synchronously. Guard mutations before
+        // publishing the optimistic target, through success or rollback.
+        rememberProjectBinding(nextBinding);
+        return queued;
       });
     },
     inspectRemoval: async (rootPath: string): Promise<ProjectRemovalReport> =>
@@ -8812,7 +8916,11 @@ const adeBridge = {
         });
       }
       if (pin) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, { rootPath: pin.rootPath });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          pin.rootPath,
+          { rootPath: pin.rootPath },
+        );
       }
       noteDefaultMachineRoute("actions", "listRegistry", "actions.listRegistry");
       const binding = await getRemoteProjectBinding({ fresh: true });
@@ -8824,9 +8932,13 @@ const adeBridge = {
       }
       const localBinding = await getLocalProjectBinding({ fresh: true });
       if (localBinding) {
-        return ipcRenderer.invoke(IPC.localRuntimeListActionRegistry, {
-          rootPath: localBinding.rootPath,
-        });
+        return invokeLocalRuntime<AdeActionRegistryEntry[]>(
+          IPC.localRuntimeListActionRegistry,
+          localBinding.rootPath,
+          {
+            rootPath: localBinding.rootPath,
+          },
+        );
       }
       return ipcRenderer.invoke(IPC.adeActionsListRegistry);
     },

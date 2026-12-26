@@ -4067,7 +4067,12 @@ app.whenReady().then(async () => {
 
   const pendingProjectRootsForWindow = (windowId: number | null): string[] => {
     if (windowId == null) return [];
-    return Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const pending = Array.from(windowPendingProjectRoots.get(windowId)?.keys() ?? []);
+    const awaited = windowAwaitedProjectRoot.get(windowId);
+    if (awaited && !pending.some((root) => pathsEqual(root, awaited))) {
+      pending.push(awaited);
+    }
+    return pending;
   };
 
   const authorizePendingWindowProjectRoot = (
@@ -4517,6 +4522,7 @@ app.whenReady().then(async () => {
   ): void => {
     if (bindQuickPromptPopup(windowId, { remote: binding })) return;
     if (windowId != null) {
+      windowAwaitedProjectRoot.delete(windowId);
       windowProjectRoots.set(windowId, null);
       windowProjectBindings.set(windowId, binding);
     }
@@ -11057,11 +11063,17 @@ app.whenReady().then(async () => {
   ): Promise<ProjectInfo> => {
     const startedAt = Date.now();
     const windowId = currentIpcWindowId();
-    const renamedRoot = await followRenamedFolder(selectedPath);
-    if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) return await switchProjectFromDialog(renamedRoot, options);
-    let repoRoot: string | null = null;
+    // Authorize the requested root synchronously before any await (including
+    // `followRenamedFolder`) so local runtime calls triggered by the tab switch
+    // cannot race ahead of pending-root authorization and fail with a refusal.
     const pendingSelectedRootCleanup = authorizePendingWindowProjectRoot(windowId, selectedPath);
     let pendingRepoRootCleanup: (() => void) | null = null;
+    try {
+      const renamedRoot = await followRenamedFolder(selectedPath);
+      if (renamedRoot && !pathsEqual(renamedRoot, normalizeProjectRoot(selectedPath))) {
+        return await switchProjectFromDialog(renamedRoot, options);
+      }
+      let repoRoot: string | null = null;
     const logOpenStep = (
       step: string,
       stepStartedAt: number,
@@ -11334,6 +11346,7 @@ app.whenReady().then(async () => {
         errorText: error instanceof Error ? error.message : String(error),
       });
       throw error;
+      }
     } finally {
       pendingRepoRootCleanup?.();
       pendingSelectedRootCleanup();

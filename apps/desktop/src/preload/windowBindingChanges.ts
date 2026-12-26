@@ -37,6 +37,7 @@ export type FailedFront = { binding: OpenProjectBinding; message: string };
 export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
   let localTail: Promise<void> = Promise.resolve();
   let remoteTail: Promise<void> = Promise.resolve();
+  let localInFlight = 0;
   let inFlight = 0;
   let requestSeq = 0;
   let latestRequest: ((binding: OpenProjectBinding) => boolean) | null = null;
@@ -133,9 +134,32 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
       if (inFlight === 0) latestRequest = null;
     };
     if (kind === "remote") releasableRemoteChanges.add(release);
-    const previous = kind === "local" ? Promise.all([localTail, remoteTail]) : localTail;
-    const result = previous.then(() => run(isLatest));
-    const settled = result.then(() => undefined, () => undefined);
+    const waitForPrior = kind === "local"
+      ? localInFlight > 0 || releasableRemoteChanges.size > 0
+      : true;
+    if (kind === "local") localInFlight += 1;
+    let result: Promise<T>;
+    if (waitForPrior) {
+      const previous = kind === "local" ? Promise.all([localTail, remoteTail]) : localTail;
+      result = previous.then(() => run(isLatest));
+    } else {
+      // No prior folder switch or non-abandoned remote open is running: start
+      // synchronously so IPC.projectSwitchToPath is dispatched ahead of any
+      // local runtime calls triggered by optimistic binding listeners.
+      try {
+        result = Promise.resolve(run(isLatest));
+      } catch (error) {
+        result = Promise.reject(error);
+      }
+    }
+    const settled = result.then(
+      () => {
+        if (kind === "local") localInFlight = Math.max(0, localInFlight - 1);
+      },
+      () => {
+        if (kind === "local") localInFlight = Math.max(0, localInFlight - 1);
+      },
+    );
     // Folder switches run one after another, so the last one stands for all
     // of them; remote opens run side by side, so a folder switch waits for
     // each one it has not abandoned.

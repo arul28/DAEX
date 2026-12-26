@@ -37,6 +37,8 @@ import {
   type AndroidDevicePreferences,
 } from "../../shared/androidDevicePresentation";
 import { GIT_UNTRUSTED_FOLDER_CODE, parseCodedErrorMessage, PROJECT_FOLDER_TOO_SLOW_CODE } from "../lib/codedError";
+import { isLocalRuntimeRootRefusal } from "../../shared/localRuntimeRootRefusal";
+import { ipcErrorMessage } from "../lib/format";
 import { RECOVERY_COPY, toAdeRecoveryErrorCode, type AdeRecoveryErrorCode, type ProjectDataProblem } from "../../shared/types/recovery";
 import { defaultLaneId, pickRestoredLaneId } from "../lib/laneSelection";
 import { isWebClientMode } from "../lib/webClientMode";
@@ -2601,6 +2603,57 @@ function transitionFailureState(
  */
 const CROSS_MACHINE_SYNC_STAMP_PUBLISH_MS = 60_000;
 
+/**
+ * Local project switches currently in flight across the window (refcounted per
+ * normalized project key). Shared across the root store and per-project surface
+ * stores so a transient local-root refusal during a tab switch never sticks
+ * `lanesLoadError` on screen and retries cleanly once the switch settles.
+ */
+const inFlightLocalSwitches = new Map<string, number>();
+const deferredLaneRefreshAfterSwitch = new Map<string, Set<() => void>>();
+
+function beginInFlightLocalSwitch(rootPath: string): string {
+  const key = normalizeProjectKey(rootPath);
+  if (!key) return "";
+  inFlightLocalSwitches.set(key, (inFlightLocalSwitches.get(key) ?? 0) + 1);
+  return key;
+}
+
+function endInFlightLocalSwitch(key: string, clearDeferred: boolean): void {
+  if (!key) return;
+  const remaining = (inFlightLocalSwitches.get(key) ?? 0) - 1;
+  if (remaining > 0) {
+    inFlightLocalSwitches.set(key, remaining);
+  } else {
+    inFlightLocalSwitches.delete(key);
+    if (clearDeferred) deferredLaneRefreshAfterSwitch.delete(key);
+  }
+}
+
+function isLocalSwitchInFlight(projectKey: string): boolean {
+  return Boolean(projectKey && (inFlightLocalSwitches.get(projectKey) ?? 0) > 0);
+}
+
+function deferLaneRefreshAfterSwitch(projectKey: string, retry: () => void): void {
+  if (!projectKey) return;
+  const setForKey = deferredLaneRefreshAfterSwitch.get(projectKey) ?? new Set<() => void>();
+  setForKey.add(retry);
+  deferredLaneRefreshAfterSwitch.set(projectKey, setForKey);
+}
+
+function flushDeferredLaneRefreshesAfterSwitch(keys: readonly string[]): void {
+  const callbacks = new Set<() => void>();
+  for (const raw of keys) {
+    const key = normalizeProjectKey(raw);
+    if (!key) continue;
+    const queued = deferredLaneRefreshAfterSwitch.get(key);
+    if (!queued) continue;
+    deferredLaneRefreshAfterSwitch.delete(key);
+    for (const cb of queued) callbacks.add(cb);
+  }
+  for (const cb of callbacks) cb();
+}
+
 const createAppState: StateCreator<AppState> = (set, get) => {
   // The sync stamps of reads that published nothing (`CROSS_MACHINE_SYNC_STAMP_PUBLISH_MS`),
   // so the next publish of that machine's slice carries when it was really last read.
@@ -4107,10 +4160,30 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             }
           }
           if (newestForThisProject && get().lanes.length === 0) {
+            const rawMessage = error instanceof Error ? error.message : String(error);
+            const state = get();
+            const transientLocalSwitchRefusal =
+              Boolean(projectKey)
+              && isLocalRuntimeRootRefusal(rawMessage)
+              && (
+                isLocalSwitchInFlight(projectKey)
+                || normalizeProjectKey(state.cachedProjectViewRoot) === projectKey
+                || (state.projectTransition != null && normalizeProjectKey(state.projectTransition.rootPath) === projectKey)
+              );
+            if (transientLocalSwitchRefusal) {
+              deferLaneRefreshAfterSwitch(projectKey, () => {
+                if (normalizeProjectKey(selectActiveProjectStateKey(get())) === projectKey) {
+                  void get().refreshLanes({ includeStatus: false }).catch(() => {});
+                }
+              });
+              nextRequest = pendingLaneRefreshRequest;
+              continue;
+            }
+            const cleanMessage = ipcErrorMessage(error).trim();
             set({
               lanesLoadError: {
                 projectKey,
-                message: error instanceof Error && error.message.trim() ? error.message.trim() : "Couldn't read this project's lanes.",
+                message: cleanMessage || "Couldn't read this project's lanes.",
               },
             });
           }
@@ -4280,6 +4353,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     // responses from the previous project are discarded immediately.
     ++laneRefreshVersion;
     const frontSwitch = ++frontSwitchGeneration;
+    const inFlightSwitchKey = beginInFlightLocalSwitch(rootPath);
+    let switchSucceeded = false;
+    try {
     // A press here replaces a remote open still on its way (a warm remote tab
     // whose open runs behind its view): that open no longer owns the front.
     const supersededRemote = supersedeRemoteProjectSwitch(get(), "switch");
@@ -4333,6 +4409,7 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             startedAtMs: Date.now(),
           },
       projectTransitionError: null,
+      ...(get().lanesLoadError?.projectKey === inFlightSwitchKey ? { lanesLoadError: null } : {}),
       // `setProject` above already restored the lanes and their selection.
       ...(cachedViewProject
         ? {
@@ -4379,17 +4456,21 @@ const createAppState: StateCreator<AppState> = (set, get) => {
     });
     try {
       const project = await window.ade.project.switchToPath(rootPath);
+      switchSucceeded = true;
+      endInFlightLocalSwitch(inFlightSwitchKey, false);
       if (showsCachedView && get().project?.rootPath !== rootPath) {
         // The user moved to another project (or a remote copy) while the saved
         // view's open ran. That move owns the window now; the open only
         // refreshes what this computer knows about the folder.
         get().rememberProjectInfo(project);
+        flushDeferredLaneRefreshesAfterSwitch([rootPath, project.rootPath]);
         return;
       }
       if (frontSwitch !== frontSwitchGeneration) {
         // A later press owns the front (rapid presses across tabs): this
         // answer only refreshes what this computer knows about the folder.
         get().rememberProjectInfo(project);
+        flushDeferredLaneRefreshesAfterSwitch([rootPath, project.rootPath]);
         return;
       }
       get().setProject(project, { replaceBinding: true });
@@ -4446,8 +4527,10 @@ const createAppState: StateCreator<AppState> = (set, get) => {
         invalidateAiDiscoveryCache(rootPath, { force: false });
         invalidateProjectConfigCache(rootPath);
       }
-      // A switch back within seconds of the last one repeats no lane read.
-      if (!isWarmTabSwitch || takeWarmSwitchRead(normalizeProjectKey(project.rootPath))) {
+      // A switch back within seconds of the last one repeats no lane read,
+      // unless no lanes are currently shown (e.g. after a transient switch refusal).
+      flushDeferredLaneRefreshesAfterSwitch([rootPath, project.rootPath]);
+      if (!isWarmTabSwitch || get().lanes.length === 0 || takeWarmSwitchRead(normalizeProjectKey(project.rootPath))) {
         void Promise.allSettled([
           get().refreshLanes({ includeStatus: false }),
           get().refreshKeybindings()
@@ -4571,6 +4654,9 @@ const createAppState: StateCreator<AppState> = (set, get) => {
             : { ...projectTransitionError, retryRootPath: rootPath },
       });
       throw error;
+    }
+    } finally {
+      if (!switchSucceeded) endInFlightLocalSwitch(inFlightSwitchKey, true);
     }
   },
 

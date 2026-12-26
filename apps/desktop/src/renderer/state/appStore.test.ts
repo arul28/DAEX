@@ -57,7 +57,8 @@ const mockLocalStorage = {
 };
 
 // Import after window is set up
-import { createProjectAppStore, flushWorkViewStatePersistForTests, registerProjectSurfaceStore, releaseProjectAppStore, retainProjectAppStoreState, useAppStore, DEFAULT_TERMINAL_PREFERENCES, DEFAULT_CHAT_FONT_SIZE_PX } from "./appStore";
+import { createProjectAppStore, flushWorkViewStatePersistForTests, registerProjectSurfaceStore, releaseProjectAppStore, retainProjectAppStoreState, selectLanesLoadError, useAppStore, DEFAULT_TERMINAL_PREFERENCES, DEFAULT_CHAT_FONT_SIZE_PX } from "./appStore";
+import { LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE } from "../../shared/localRuntimeRootRefusal";
 import { DEFAULT_APPLE_DEVICE_PREFERENCES } from "../../shared/appleDeviceSettings";
 import { publishAccountStatus } from "../lib/account";
 import { accountScope } from "./accountScopedStorage";
@@ -381,6 +382,49 @@ describe("appStore", () => {
 
       expect(state.projectBinding?.rootPath).toBe(moved.rootPath);
       expect(state.project?.rootPath).toBe(moved.rootPath);
+    });
+
+    it("suppresses transient local-switch refusal in lanesLoadError, retries after switch settles, and strips Electron IPC wrapper on real errors", async () => {
+      const repoB = { rootPath: "/local/repo-b", displayName: "Repo B", baseRef: "main" };
+      useAppStore.setState({
+        openProjectTabRoots: [repoB.rootPath],
+        projectInfoByRoot: { [repoB.rootPath]: repoB as any },
+        lanes: [],
+        laneSnapshots: [],
+        lanesLoadError: null,
+      } as any);
+
+      let resolveSwitch!: (project: unknown) => void;
+      const switchDeferred = new Promise((resolve) => { resolveSwitch = resolve; });
+      (window.ade.project.switchToPath as any).mockReturnValueOnce(switchDeferred);
+
+      // 1) Start a warm local tab switch (sets project/binding synchronously while switchToPath is in flight).
+      const switching = useAppStore.getState().switchProjectToPath(repoB.rootPath, { skipWorktreeGate: true });
+
+      // 2) A lane read racing during the switch gets a transient Electron-wrapped refusal:
+      // must NOT stick lanesLoadError on screen.
+      (window.ade.lanes.list as any).mockRejectedValueOnce(
+        new Error(`Error invoking remote method 'ade.localRuntime.callAction': Error: ${LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE}`),
+      );
+      await useAppStore.getState().refreshLanes({ includeStatus: false });
+      expect(selectLanesLoadError(useAppStore.getState())).toBeNull();
+
+      // 3) Once switchToPath settles, the deferred refresh runs and populates lanes cleanly.
+      (window.ade.lanes.list as any).mockResolvedValueOnce([{ id: "lane-b1", name: "main" }]);
+      resolveSwitch(repoB);
+      await switching;
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().lanes.map((lane) => lane.id)).toEqual(["lane-b1"]);
+      });
+      expect(selectLanesLoadError(useAppStore.getState())).toBeNull();
+
+      // 4) A genuine error outside a local switch strips Electron's IPC wrapper in lanesLoadError.
+      useAppStore.setState({ lanes: [], laneSnapshots: [], lanesLoadError: null });
+      (window.ade.lanes.list as any).mockRejectedValueOnce(
+        new Error("Error invoking remote method 'ade.localRuntime.callAction': Error: Disk I/O failed."),
+      );
+      await expect(useAppStore.getState().refreshLanes({ includeStatus: false })).rejects.toThrow(/Disk I\/O failed/);
+      expect(selectLanesLoadError(useAppStore.getState())).toBe("Disk I/O failed.");
     });
 
     it("keeps the stale remote surface intact when a reconnect fails", async () => {
