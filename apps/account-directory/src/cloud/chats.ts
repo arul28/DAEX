@@ -86,7 +86,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const notFound = () => fail("not_found", "That saved chat doesn't exist.", 404);
-const unavailable = () => fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+export const unavailable = () => fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
 
 const partAad = (userId: string, machineKey: string, chatId: string, seq: number): string =>
   `ade.cloud.chat.part.v1\0${userId}\0${machineKey}\0${chatId}\0${seq}`;
@@ -685,11 +685,14 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
-/** The Leads among these chats, as the newest saved copy of each says. A chat in several copies moved between computers. */
-export async function savedLeadIds(env: CloudEnv, keys: UserKeys, userId: string, chatIds: readonly string[]): Promise<Set<string>> {
+/** The Leads among these chats, as the newest saved copy of each says (a chat that moved has several); null when that can't be read now. */
+export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], now: number): Promise<Set<string> | null> {
   const rows = (await env.DB.prepare("select * from cloud_chat_copies where user_id = ? and chat_id in (select value from json_each(?)) order by updated_at")
     .bind(userId, JSON.stringify(chatIds)).all<CopyRow>()).results ?? [];
   const newest = new Map(rows.map((row) => [row.chat_id, row] as const));
+  if (![...newest.values()].some((row) => row.summary_sealed)) return new Set();
+  const keys = await userKeys(env, userId, now);
+  if (!keys) return null;
   const leads = await Promise.all([...newest.values()].map(async (row) => (cloudSessionLeadOf((await openSummary(keys, row))?.lead) ? [row.chat_id] : [])));
   return new Set(leads.flat());
 }
@@ -1392,10 +1395,9 @@ async function handleSettleChats(
     return json({ ok: true, chatIds: [], settledAt: settled ? new Date(now).toISOString() : null } satisfies CloudChatSettleResponse);
   }
   if (settled) {
-    const keys = await userKeys(env, userId, now);
-    if (!keys) return unavailable();
     // The others of the request still settle; a Lead is left out of the answer.
-    const leads = await savedLeadIds(env, keys, userId, chatIds);
+    const leads = await savedLeadIds(env, userId, chatIds, now);
+    if (!leads) return unavailable();
     chatIds = chatIds.filter((id) => !leads.has(id));
     if (chatIds.length === 0) return leadStaysOpen();
   }

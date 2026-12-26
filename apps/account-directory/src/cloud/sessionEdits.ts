@@ -10,7 +10,7 @@ import {
   type CloudSessionEditResponse,
 } from "./contract";
 import type { CloudWaitUntil } from "./analytics";
-import { deleteSavedChat, isoTimeOf, leadStaysOpen, patchChatSummary, savedLeadIds, type CopyRow } from "./chats";
+import { deleteSavedChat, isoTimeOf, leadStaysOpen, patchChatSummary, savedLeadIds, unavailable, type CopyRow } from "./chats";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import { dropChatFromMentionSnapshots } from "./mentionSnapshots";
 import type { CloudProvider } from "./provider";
@@ -251,11 +251,12 @@ async function handleEdit(
   let sessionIds = [...new Set(named.filter((id): id is string => typeof id === "string" && ROW_ID.test(id)))];
   if (!edit || !sessionIds.length || sessionIds.length > CLOUD_SESSION_EDIT_MAX_IDS) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   const keys = edit.deleted === undefined ? await userKeys(env, userId, now) : null;
-  if (edit.deleted === undefined && !keys) return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+  if (edit.deleted === undefined && !keys) return unavailable();
 
-  if (keys && (edit.settled || edit.snoozedUntil)) {
+  if (edit.settled || edit.snoozedUntil) {
     // A Lead stays open: the edit is refused for it as a whole, and goes on for the others.
-    const leads = await savedLeadIds(env, keys, userId, sessionIds);
+    const leads = await savedLeadIds(env, userId, sessionIds, now);
+    if (!leads) return unavailable();
     sessionIds = sessionIds.filter((id) => !leads.has(id));
     if (!sessionIds.length) return leadStaysOpen();
   }

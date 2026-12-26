@@ -1590,20 +1590,11 @@ describe("storageMaintenanceJournal", () => {
     const worktreePath = path.join(projectRoot, ".ade", "worktrees", "lane-a");
     writeSized(path.join(worktreePath, "file.bin"), 16);
     seedLane(db, { id: "lane-a", name: "lane-a", worktreePath });
-    if (lead) {
-      db.run(
-        `insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, tool_type, lead_json, archived_at)
-         values ('lead', 'lane-a', 'Lead', '2026-07-01T00:00:00.000Z', '', 'completed', 'claude-chat', '{"version":1}', ?)`,
-        [lead === "archived" ? "2026-07-02T00:00:00.000Z" : null],
-      );
-    }
+    const values = `'lead', 'lane-a', 'Lead', '2026-07-01T00:00:00.000Z', '', 'completed', '{"version":1}', ${lead === "archived" ? "'2026-07-02T00:00:00.000Z'" : "null"}`;
+    if (lead) db.run(`insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, lead_json, archived_at) values (${values})`);
     const archive = vi.fn(async () => undefined);
     const service = createStorageInsightsService({
-      projectRoot,
-      adeHome,
-      db,
-      logger,
-      projectId: "project-1",
+      projectRoot, adeHome, db, logger, projectId: "project-1",
       laneService: {
         list: vi.fn(async () => [{
           id: "lane-a", name: "lane-a", laneType: "worktree" as const, worktreePath, isEditProtected: false, status: { dirty: false },
