@@ -19,7 +19,8 @@ model server, unless a line says otherwise.
   OpenCode finds the revoke only once the location of its own config folder has
   loaded, so a check must load that location first or it proves nothing.
 - **`opencode.session.create` and `opencode.session.prompt`** are always on for
-  local sessions and ask no permission (2.6.0). The lane guard denies them.
+  local sessions and ask no permission (2.6.0). DAEX denies them in every mode,
+  Full access too; see "Lane guard".
 - **Subagents nest two levels** by default, up from one (release notes).
 - **`provider.go-active`** is a new typed limit: a free model refused because
   OpenCode Go is active. DAEX shows OpenCode's sentence and does not try another
@@ -218,6 +219,11 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
   would end it on the other computers. Every other provider's login goes through
   OpenCode's own removal, which revokes it where the provider has a revoke
   (ChatGPT, xAI, Google and others, already in 2.5.1).
+- **"Sign out everywhere" is the one action that ends an opencode.ai login at the
+  server** (`endOpenCodeLogin`, called by the brain from the account's full copy).
+  It sends the request OpenCode sends itself, compared on the 2.6.7 binary, so a
+  failure is known: an unreachable or refusing server gives the same words as
+  Codex ("To end it at the provider too, use the provider's website").
 - **Cloud logins** are OpenCode `external` methods (`google-adc`,
   `aws-profile`, `azure-cli` when the Azure CLI is installed). Only these three
   method ids are offered as cloud logins (`openCodeAuthMethods.ts`); any other
@@ -229,14 +235,21 @@ Facts below marked "2.4.2" were checked on 2.4.2 and not re-measured.
 
 ## Lane guard
 
-DAEX owns worktrees, so `OPENCODE_LANE_GUARD_RULES` go last on every DAEX agent
-and every session (including `config-toml`) except Full access, which is
-`* allow` with no lane guard (the owner's no-limits rule): deny `opencode_worktree_create`,
-`opencode_worktree_list`, `opencode_session_move`, `opencode_session_create`,
-`opencode_session_prompt` and `opencode_session_interrupt` (removes them from the
-Code Mode catalog) and `edit` on `.` (stops `worktree_remove` removing the chat's
-own lane). The last three session tools reach any session on the shared server
-without asking, so a Plan or Edit chat could steer a Full access chat. 2.4 moved
+Agents make chats the DAEX way (owner's rule), so `OPENCODE_SESSION_TOOL_RULES`
+deny `opencode_session_create`, `opencode_session_prompt`,
+`opencode_session_interrupt` and `opencode_session_move` on every DAEX agent and
+session, **Full access and `config-toml` included**. They reach any session on
+the shared server without asking, and DAEX cannot show or stop a session they
+start. The `subagent` tool is not one of them. A denied tool leaves the Code Mode
+catalog, and a call answers OpenCode's own `Unknown tool 'opencode.session.create'`
+(no text of DAEX's fits there, 2.6.7), so the OpenCode prompt names
+`daex new chat`, `daex chat message` and `daex lanes create`
+(`systemPrompt.ts`). OpenCode's own prompt still recommends `opencode.session.move` for a new worktree.
+
+DAEX owns worktrees, so `OPENCODE_LANE_GUARD_RULES` go last in every mode except
+Full access, which is `* allow` plus the session tool rules: they add denies for
+`opencode_worktree_create`, `opencode_worktree_list` and `edit` on `.` (stops
+`worktree_remove` removing the chat's own lane). 2.4 moved
 the session tool to `tools.opencode.session.move` in Code Mode; its permission
 name is still `opencode_session_move` (a namespaced tool
 is named `<namespace>_<name>`, dots as underscores; 2.4.2 source). The `cd`
