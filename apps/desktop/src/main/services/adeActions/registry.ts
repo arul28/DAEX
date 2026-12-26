@@ -1,5 +1,5 @@
 import { isProfileProvider } from "../../../shared/providerCapabilities";
-import { parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
+import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
 import {
   askBeforeSettingChange,
@@ -3493,23 +3493,25 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         ...(record.acknowledgeActiveWork === true ? { acknowledgeActiveWork: true } : {}),
       });
     },
-    archive: async (args?: { laneId?: string }): Promise<void> => {
+    // `automatic` on these three: an automation's step (`scopeAutomationAdeActionArgs`). It only refuses more.
+    archive: async (args?: { laneId?: string; automatic?: boolean }): Promise<void> => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       // Docker teardown runs inside `laneService.archive` via the late-bound
       // env-teardown hook, so every archive path gets it, not just this one.
       // The lane.archived automation runs from the lane's lifecycle event.
-      await runtime.laneService.archive({ laneId });
+      await runtime.laneService.archive({ laneId }, args?.automatic === true ? { automatic: true } : {});
       releaseLaneRuntimeResources(runtime, laneId);
     },
-    delete: async (args?: DeleteLaneArgs): Promise<DeleteLaneResult> => {
+    delete: async (args?: DeleteLaneArgs & { automatic?: boolean }): Promise<DeleteLaneResult> => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const automatic = args?.automatic === true ? { automatic: true } : {};
       const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
       if (args?.background === true) {
-        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release });
+        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release, ...automatic });
       }
-      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv });
+      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv, ...automatic });
       release();
       return result;
     },
@@ -3521,7 +3523,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       return runtime.laneService.deleteLeftoverWorktree(laneId);
     },
-    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs) => {
+    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs & { automatic?: boolean }) => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       if (args?.confirmation !== "RECLAIM") {
         throw new Error('archiveAndReclaim requires confirmation: "RECLAIM".');
@@ -3537,6 +3539,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         {
           onArchived: () => releaseLaneRuntimeResources(runtime, laneId),
           teardownEnv,
+          ...(args.automatic === true ? { automatic: true } : {}),
         },
       );
       return result;
@@ -6305,6 +6308,24 @@ async function requireChatHolding(
   return holder;
 }
 
+/**
+ * Whether an automation runs this chat, whoever saved its rule: not a word on
+ * whether the run may spend (`isTrustedAutomationRun`). A chat that can't be
+ * read counts as one.
+ */
+export async function chatRunsInAutomation(
+  runtime: Parameters<typeof localChatHolding>[0] & Pick<AccountDomainRuntime, "logger">,
+  chatSessionId: string,
+): Promise<boolean> {
+  try {
+    const holder = await resolveChatHolding(chatSessionId, localChatHolding(runtime), runtime.logger);
+    return isAutomationChat(await holder?.chat.getSessionSummary(chatSessionId));
+  } catch (error) {
+    runtime.logger.warn("chat.automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+    return true;
+  }
+}
+
 export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudChatApprovals | null {
   const local = localChatHolding(runtime);
   const localHasCards = Boolean(local && typeof local.chat.requestChatInput === "function");
@@ -6360,6 +6381,7 @@ export function buildCloudChatApprovals(runtime: AccountDomainRuntime): CloudCha
       const automations = (runtime as Partial<AdeRuntime>).automationService;
       return automations ? automations.isTrustedAutomationRun(runId) : Boolean((process.env.DAEX_CLOUD_INSTANCE_ID || process.env.ADE_CLOUD_INSTANCE_ID)?.trim());
     },
+    runsInAutomation: (chatSessionId) => chatRunsInAutomation(runtime, chatSessionId),
     isSubagentChat: async (chatSessionId) => {
       const holder = await chatHolding(chatSessionId);
       if (!holder) return false;

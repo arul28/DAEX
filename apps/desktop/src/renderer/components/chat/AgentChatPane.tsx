@@ -26801,11 +26801,15 @@ function AgentChatPaneContent({
     waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
     onlyThreadNote: chatLeadOnlyThreadNote,
+    waitsFor: chatLeadWaitsFor,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
+  // At rest, with a crew or a watch: the line says what the Lead waits for.
+  const showsLeadWaiting = !chatComputerAway
+    && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
   const showsLeadWorking = chatLead != null
     && !selectedLeadNeedsInput
-    && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null);
+    && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
@@ -26830,8 +26834,10 @@ function AgentChatPaneContent({
           },
         }
       : null,
+    leadAtWork: showsWorkingTurn,
+    waitsFor: chatLeadWaitsFor,
     onOpenManaging: openChatActionsPane,
-  } : null), [activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   // The chat reads as a Lead before the backend answers; its promotion card stays until then.
   const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);

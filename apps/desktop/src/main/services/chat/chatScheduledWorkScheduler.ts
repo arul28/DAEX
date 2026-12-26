@@ -477,6 +477,8 @@ export type ChatScheduledWorkScheduler = {
     globallyPaused?: boolean,
     skip?: (schedule: ChatScheduledWorkRecord) => boolean,
   ): number | null;
+  /** `nextWakeAt` of every session that has one, in one pass over the schedules. */
+  nextWakeTimes(globallyPaused?: boolean, skip?: (schedule: ChatScheduledWorkRecord) => boolean): Map<string, number>;
   claimNativeFire(sessionId: string, turnId: string, scheduleId?: string): ChatScheduledWorkRecord | null;
   /**
    * A person wrote in this chat. Clears its unattended-run ledger (scheduled
@@ -900,6 +902,13 @@ export function createChatScheduledWorkScheduler(
 
   const isExpired = (schedule: ChatScheduledWorkRecord, at = now()): boolean =>
     schedule.expiresAt != null && schedule.expiresAt <= at;
+
+  /** When a pending row fires; null for one that waits for nothing. */
+  const wakeTimeOf = (schedule: ChatScheduledWorkRecord, skip?: (schedule: ChatScheduledWorkRecord) => boolean): number | null =>
+    schedule.status !== "scheduled" || schedule.pausedFlag || isExpired(schedule)
+      || schedule.fireAt == null || !Number.isFinite(schedule.fireAt) || skip?.(schedule)
+      ? null
+      : schedule.fireAt;
 
   const markTerminal = (
     schedule: ChatScheduledWorkRecord,
@@ -2020,18 +2029,20 @@ export function createChatScheduledWorkScheduler(
       if (globallyPaused || pausedSessionIds.has(sessionId)) return null;
       let next: number | null = null;
       for (const schedule of schedules.values()) {
-        if (
-          schedule.sessionId !== sessionId ||
-          schedule.status !== "scheduled" ||
-          schedule.pausedFlag ||
-          isExpired(schedule) ||
-          schedule.fireAt == null ||
-          !Number.isFinite(schedule.fireAt) ||
-          skip?.(schedule)
-        ) continue;
-        next = next == null ? schedule.fireAt : Math.min(next, schedule.fireAt);
+        const wakeAt = schedule.sessionId === sessionId ? wakeTimeOf(schedule, skip) : null;
+        if (wakeAt != null) next = next == null ? wakeAt : Math.min(next, wakeAt);
       }
       return next;
+    },
+
+    nextWakeTimes(globallyPaused = options.isGlobalPaused(), skip): Map<string, number> {
+      const times = new Map<string, number>();
+      if (globallyPaused) return times;
+      for (const schedule of schedules.values()) {
+        const wakeAt = pausedSessionIds.has(schedule.sessionId) ? null : wakeTimeOf(schedule, skip);
+        if (wakeAt != null) times.set(schedule.sessionId, Math.min(times.get(schedule.sessionId) ?? wakeAt, wakeAt));
+      }
+      return times;
     },
 
     claimNativeFire(sessionId, turnId, scheduleId): ChatScheduledWorkRecord | null {

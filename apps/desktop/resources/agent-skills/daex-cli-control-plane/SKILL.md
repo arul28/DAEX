@@ -166,6 +166,11 @@ Two launch options apply only when the user asks:
   to you when it finishes.
 - `--no-parent`: a separate top-level chat that does not report back.
 
+`--lead` starts the chat as a DAEX Lead, for a mission with its own crew; it
+keeps your access limits. `daex chat lead` makes your own chat one. Neither
+needs an approval. Only the user changes or ends a Lead, and a Lead can't be
+settled or snoozed.
+
 A DAEX Free Model (`opencode/ade-free/<alias>`) runs only in a chat of its own:
 a chat you start under yourself on one is refused at creation (with or
 without `--no-report`), and so is your message to such a chat linked to you.

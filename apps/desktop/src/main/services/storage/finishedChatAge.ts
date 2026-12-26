@@ -1,6 +1,7 @@
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import type { CompressionCandidate } from "./historyCompression";
+import { settledAtSql } from "../sessions/settleLifecycleWriter";
 import { chatSessionIdOfTranscript } from "./legacyChatTranscripts";
 
 /**
@@ -32,7 +33,7 @@ export function createFinishedChatAgePolicy(deps: {
     if (snapshot && now() - snapshot.takenAt < SESSION_STATE_TTL_MS) return snapshot.rows;
     const rows = new Map<string, ChatState>();
     for (const row of deps.db.all<{ id: string; archived_at: string | null; settled_at: string | null }>(
-      "select id, archived_at, settled_at from terminal_sessions",
+      `select s.id, s.archived_at, ${settledAtSql("s")} as settled_at from terminal_sessions s`,
     )) {
       rows.set(row.id, { archivedAt: row.archived_at, settledAt: row.settled_at });
     }
