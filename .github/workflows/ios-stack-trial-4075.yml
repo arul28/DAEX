@@ -1,0 +1,60 @@
+name: iOS stack comparison 4075
+on:
+  push:
+    branches: [daex/ci-beta-stack]
+    paths: [.github/workflows/ios-stack-trial-4075.yml]
+permissions:
+  contents: read
+
+jobs:
+  ios-stack:
+    # One attempt on this draft only, against the exact source of beta run 51997856753.
+    if: ${{ github.repository == 'arul28/DAEX' && github.event.before == '7b5af5864de161dd0a068acf1ee852b0e2f93f85' && github.run_attempt == 1 }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.stack.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 59deef44e29be5a8317cb2240bb67f6cf7107cb2
+          persist-credentials: false
+
+      - name: Select Xcode 27.1
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+
+      - name: Restore SwiftPM package cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/spm-packages
+          key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-v1-
+
+      - name: Check main-thread stack use before the TestFlight archive
+        id: stack
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          xcode="$(xcodebuild -version | paste -s -d ' ' -)"
+          export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
+          bash scripts/ci/ios-main-stack.sh
+          echo "verified=$GITHUB_RUN_ID $sha $xcode" >> "$GITHUB_OUTPUT"
+
+  check-result:
+    needs: ios-stack
+    if: ${{ always() && needs.ios-stack.result != 'skipped' }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require this run, the same source and the expected Xcode version
+        env:
+          VERIFIED: ${{ needs.ios-stack.outputs.verified }}
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED" == "$GITHUB_RUN_ID 59deef44e29be5a8317cb2240bb67f6cf7107cb2 Xcode 27.1 Build version "?* ]]
+          echo "Received $VERIFIED"
