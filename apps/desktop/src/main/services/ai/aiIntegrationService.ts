@@ -8,6 +8,8 @@ import type { createProjectConfigService } from "../config/projectConfigService"
 import type { AgentModelDescriptor, AgentProvider, ExecutorOpts } from "./agentExecutor";
 import type {
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiClaudeAvailability,
   AiFreeModelsStatus,
   AiHarnessPresetSummary,
@@ -68,6 +70,7 @@ import type { ProviderInstanceProvider } from "../../../shared/types/providerIns
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import { CURSOR_CLOUD_ARTIFACT_MAX_BYTES } from "../../../shared/cursorCloudArtifactLimits";
 import { providerLoginGeneration } from "./providerLoginChanged";
+import { loadProviderModelList } from "./providerModelList";
 import { createProviderSignInCheck } from "./providerSignInCheck";
 import { loadQwenUserSettings } from "./qwenUserSettings";
 import {
@@ -102,6 +105,7 @@ import { parseStructuredOutput } from "./utils";
 import {
   deleteApiKey as deleteStoredApiKey,
   getAllApiKeys,
+  getApiCredentialSummary,
   getApiKey as getStoredApiKey,
   getApiKeyStoreStatus,
   listStoredProviders,
@@ -1440,6 +1444,20 @@ export function createAiIntegrationService(args: {
 
     return available;
   };
+
+  const loadProviderModels = (args: AiProviderModelListArgs): Promise<AiProviderModelListResult> =>
+    loadProviderModelList(args, {
+      getSavedKey: getStoredApiKey,
+      // The address stored with the key decides. A key that came through the
+      // account has none here, so the project's own entry for it stands in.
+      savedEndpoints: (provider) => {
+        const stored = getApiCredentialSummary(provider)?.baseUrl;
+        if (stored) return [stored];
+        return (projectConfigService.get().effective.ai?.customProviders ?? [])
+          .filter((entry) => entry.id === provider)
+          .map((entry) => entry.baseURL);
+      },
+    });
 
   const verifyApiKeyConnection = async (provider: string): Promise<AiApiKeyVerificationResult> => {
     const normalizedProvider = String(provider ?? "").trim().toLowerCase();
@@ -2850,6 +2868,7 @@ export function createAiIntegrationService(args: {
 
     getAvailability: getAvailabilitySync,
     verifyApiKeyConnection,
+    loadProviderModels,
     storeApiKey(provider: string, key: string): void {
       storeStoredApiKey(provider, key);
       if (provider.trim().toLowerCase() === "cursor") {

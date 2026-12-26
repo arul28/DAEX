@@ -295,6 +295,7 @@ export function OpenCodeCustomProvidersPanel({ ctx }: { ctx: ProvidersViewContex
           providerLabel="OpenCode"
           existing={sheet.existing}
           keyOptionalOnReplace
+          modelListPin={pin}
           onSave={save}
           onClose={() => setSheet(null)}
         />

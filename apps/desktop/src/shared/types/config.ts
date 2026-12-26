@@ -1634,6 +1634,21 @@ export type AiApiKeyVerificationResult = {
   verifiedAt: string;
 };
 
+/** Settings › "Load models": the model list of a custom provider's server. */
+export type AiProviderModelListArgs = {
+  /** The endpoint as typed. The only address asked. */
+  baseUrl: string;
+  protocol?: "openai-compatible" | "openai-responses" | "anthropic" | null;
+  /** A key typed in the form. Named so that every IPC trace redacts it (`shouldRedactIpcKey`). */
+  apiKey?: string;
+  /** No typed key: use the key saved for this provider id, at its own address only. */
+  provider?: string;
+};
+/** Never carries a key. `message` is one plain sentence for the person. */
+export type AiProviderModelListResult =
+  | { ok: true; models: string[] }
+  | { ok: false; message: string };
+
 export type CursorCloudRepository = {
   url: string;
 };

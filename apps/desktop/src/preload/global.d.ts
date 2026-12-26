@@ -636,6 +636,8 @@ import type {
   AgentCliLoginStatus,
   AgentCliLoginSubmitCodeArgs,
   AiApiKeyVerificationResult,
+  AiProviderModelListArgs,
+  AiProviderModelListResult,
   AiProviderSignInCheck,
   AiVerifyProviderSignInArgs,
   AiConfig,
@@ -2196,6 +2198,8 @@ declare global {
         deleteApiKey: (provider: string, pin?: OpenProjectBinding | null) => Promise<void>;
         listApiKeys: (pin?: OpenProjectBinding | null) => Promise<string[]>;
         verifyApiKey: (provider: string, pin?: OpenProjectBinding | null) => Promise<AiApiKeyVerificationResult>;
+        /** The model list of a custom provider's server, asked by that machine. Never returns a key. */
+        loadProviderModels: (args: AiProviderModelListArgs, pin?: OpenProjectBinding | null) => Promise<AiProviderModelListResult>;
         /**
          * Runs one provider's own sign-in check (up to 20 s): right after a
          * sign-in and on Re-check only. A remote ADE older than this action
