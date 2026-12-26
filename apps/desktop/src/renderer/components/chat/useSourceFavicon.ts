@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, useSyncExternalStore, type RefObject } from "react";
+import { useChatRuntimeScope } from "./ChatRuntimeScope";
 
 /**
  * Favicons for Sources rows, from the brain's `chat.resolveSourceFavicons`
@@ -35,12 +36,19 @@ function remember(domain: string, icon: string | null): void {
 }
 
 async function fetchBatch(domains: string[]): Promise<void> {
-  let icons: Record<string, string | null> = {};
+  const resolve = typeof window !== "undefined" ? window.ade?.agentChat?.resolveSourceFavicons : undefined;
+  if (!resolve) {
+    for (const domain of domains) pending.delete(domain);
+    return;
+  }
+  let icons: Record<string, string | null>;
   try {
-    const resolve = typeof window !== "undefined" ? window.ade?.agentChat?.resolveSourceFavicons : undefined;
-    if (resolve) icons = (await resolve({ domains }))?.icons ?? {};
+    icons = (await resolve({ domains }))?.icons ?? {};
   } catch {
-    // No icon is the fallback; the initial stays.
+    // Do not permanently cache null on a transient or offline failure: once the
+    // computer wakes or reconnects, the visible rows can ask again cleanly.
+    for (const domain of domains) pending.delete(domain);
+    return;
   }
   for (const domain of domains) {
     pending.delete(domain);
@@ -94,6 +102,8 @@ export function useSeenOnScreen(ref: RefObject<Element | null>): boolean {
  * Nothing is requested until `visible` is true.
  */
 export function useSourceFavicon(domain: string | null | undefined, visible: boolean): string | null {
+  const scope = useChatRuntimeScope();
+  const canFetch = visible && !scope.computerGone && !scope.machineRests && scope.online;
   const key = domain?.trim().toLowerCase() || null;
   const subscribe = useCallback((listener: () => void) => {
     if (!key) return () => undefined;
@@ -111,8 +121,8 @@ export function useSourceFavicon(domain: string | null | undefined, visible: boo
   const getSnapshot = useCallback(() => (key ? resolved.get(key) ?? null : null), [key]);
   const icon = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
   useEffect(() => {
-    if (key && visible) request(key);
-  }, [key, visible]);
+    if (key && canFetch) request(key);
+  }, [canFetch, key]);
   return icon;
 }
 

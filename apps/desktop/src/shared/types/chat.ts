@@ -7791,9 +7791,14 @@ export type AgentChatArmUpdateResumeResult = {
   settled?: Array<{ sessionId: string; reason: AgentChatUpdateResumeSettledReason }>;
 };
 
+/** What tells one schedule from another that has the same id. */
+export type AgentChatScheduledWorkIdentity = Pick<AgentChatScheduledWorkItem, "kind" | "createdAt" | "cron" | "nextRunAt">;
+
 export type AgentChatCancelScheduledWorkArgs = {
   sessionId: string;
   scheduleId: string;
+  /** The schedule as the person saw it: the cancel is refused when the current one is another. Older hosts ignore it. */
+  ifUnchanged?: AgentChatScheduledWorkIdentity;
 };
 
 export type AgentChatResumeUsageLimitNowArgs = {

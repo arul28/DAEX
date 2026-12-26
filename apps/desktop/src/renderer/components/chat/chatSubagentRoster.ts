@@ -17,6 +17,9 @@ import { primarySessionLabel } from "../../lib/sessions";
 import { listSessionsCached } from "../../lib/sessionListCache";
 import { useStableIdentity } from "../../lib/stableIdentity";
 import { projectStateKeyForBinding, useAppStore, useRootAppStore } from "../../state/appStore";
+import { isSavedChatsMachineId, savedChatLocationForSession } from "../../state/cloudSavedChats";
+import { adeCloudLaneComputersNow, type AdeCloudLaneComputer } from "../../state/adeCloudLaneIndex";
+import { resolveMachineReachState } from "./chatActionsCloudState";
 import { savedTerminalAddress } from "../../state/cloudSavedTerminals";
 import { useSessionsForPin } from "../../state/crossMachineLanes";
 import type { ChatSubagentSnapshot } from "./chatExecutionSummary";
@@ -58,6 +61,14 @@ export type ChildChat = {
   binding?: OpenProjectBinding | null;
   machineId?: string | null;
   machineName?: string | null;
+  /** True ONLY when this child's own computer is confirmed asleep/stopped. */
+  machineRests?: boolean;
+  /** True when this child's own computer is disconnected (execution state unknown). */
+  machineDisconnected?: boolean;
+  /** True when this child's own computer was deleted. */
+  computerGone?: boolean;
+  /** True when the saved copy last saw this child at work before its computer slept or disconnected. */
+  pausedByComputerSleep?: boolean;
 };
 
 type ChatChildRoster = {
@@ -103,7 +114,11 @@ function sameChildChat(left: ChildChat | undefined, right: ChildChat): boolean {
     && (left.session.statusNote ?? null) === (right.session.statusNote ?? null)
     && (left.machineId ?? null) === (right.machineId ?? null)
     && (left.machineName ?? null) === (right.machineName ?? null)
-    && (left.binding?.key ?? null) === (right.binding?.key ?? null);
+    && (left.binding?.key ?? null) === (right.binding?.key ?? null)
+    && Boolean(left.machineRests) === Boolean(right.machineRests)
+    && Boolean(left.machineDisconnected) === Boolean(right.machineDisconnected)
+    && Boolean(left.computerGone) === Boolean(right.computerGone)
+    && Boolean(left.pausedByComputerSleep) === Boolean(right.pausedByComputerSleep);
 }
 
 function sameIds(left: readonly string[], right: readonly string[]): boolean {
@@ -142,6 +157,11 @@ export function buildChatChildRoster(
     isLead?: boolean;
     localLanes?: readonly LaneSummary[];
     localBinding?: OpenProjectBinding | null;
+    localMachineRests?: boolean;
+    localMachineDisconnected?: boolean;
+    localComputerGone?: boolean;
+    cloudComputers?: readonly AdeCloudLaneComputer[];
+    savedChatStatusById?: (sessionId: string) => string | null;
     crossMachineSlices?: Readonly<Record<string, LeadCrossMachineSlice>> | null;
   },
 ): ChatChildRoster {
@@ -163,25 +183,61 @@ export function buildChatChildRoster(
     const laneId = session.laneId?.trim();
     return Boolean(parentLaneId && laneId && laneId !== parentLaneId);
   };
+  const savedStatusOf = options?.savedChatStatusById ?? ((childId: string) => savedChatLocationForSession(childId)?.row.status ?? null);
+  const cloudComputers = options?.cloudComputers ?? adeCloudLaneComputersNow();
   /** `slice`: the other machine the child runs on; left out, the chat's own. */
   const toChild = (
     session: TerminalSessionSummary,
     slice?: LeadCrossMachineSlice,
     lanes: ReadonlyMap<string, LaneSummary> = localLaneById,
-  ): ChildChat => ({
-    session,
-    phase: spawnNestingPhase(session, nowMs),
-    lane: lanes.get(session.laneId) ?? null,
-    binding: (slice ? slice.binding : options?.localBinding) ?? null,
-    machineId: slice?.machineId ?? null,
-    machineName: slice?.machineName ?? null,
-  });
+  ): ChildChat => {
+    const phase = spawnNestingPhase(session, nowMs);
+    const computerGone = slice ? slice.computerGone === true : options?.localComputerGone === true;
+    const reachState = slice
+      ? resolveMachineReachState({
+          online: slice.online !== false && !isSavedChatsMachineId(slice.machineId),
+          computerGone,
+          binding: slice.binding,
+          machineId: slice.machineId,
+          cloudComputers,
+        })
+      : computerGone
+        ? "deleted"
+        : options?.localMachineRests === true
+          ? "asleep"
+          : options?.localMachineDisconnected === true
+            ? "disconnected"
+            : "awake";
+    const machineRests = reachState === "asleep";
+    const machineDisconnected = reachState === "disconnected";
+    const cannotVerify = machineRests || machineDisconnected;
+    const rawId = savedTerminalAddress(session.id)?.sessionId ?? session.id;
+    const savedRowStatus = cannotVerify ? savedStatusOf(rawId) : null;
+    const pausedByComputerSleep = cannotVerify
+      && (phase === "running"
+        || phase === "starting"
+        || phase === "stale"
+        || (session.cloudSavedCopy === true && savedRowStatus === "active"));
+    return {
+      session,
+      phase,
+      lane: lanes.get(session.laneId) ?? null,
+      binding: (slice ? slice.binding : options?.localBinding) ?? null,
+      machineId: slice?.machineId ?? null,
+      machineName: slice?.machineName ?? null,
+      machineRests,
+      machineDisconnected,
+      computerGone,
+      pausedByComputerSleep,
+    };
+  };
   const localBindingKey = options?.localBinding?.key ?? null;
   // Never the Lead's own machine again: a pulled-up same-lane child would be
   // misclassified as cross-machine.
-  const otherSlices = Object.values((options?.isLead && options.crossMachineSlices) || {}).filter((slice) =>
+  const allOtherSlices = Object.values(options?.crossMachineSlices || {}).filter((slice) =>
     !(localBindingKey && slice.binding?.key === localBindingKey)
     && !slice.sessions.some((session) => session.id === id || savedTerminalAddress(session.id)?.sessionId === id));
+  const otherSlices = options?.isLead ? allOtherSlices : [];
   // A Lead lists its whole crew, at any depth; any other chat what reports straight to it.
   const crewIds = options?.isLead
     ? new Set(crewOf(id, [
@@ -277,9 +333,9 @@ export function buildChatChildRoster(
       if (!byId.has(namedId)) byId.set(namedId, child);
       if (!byId.has(session.id)) byId.set(session.id, child);
     }
-    if (missingNamedIds.length > 0 && otherSlices.length > 0) {
+    if (missingNamedIds.length > 0 && allOtherSlices.length > 0) {
       const missingSet = new Set(missingNamedIds);
-      for (const slice of otherSlices) {
+      for (const slice of allOtherSlices) {
         let sliceLaneById: Map<string, LaneSummary> | null = null;
         for (const session of slice.sessions) {
           const rawId = savedTerminalAddress(session.id)?.sessionId;
@@ -340,7 +396,7 @@ function filedSubagentRow(child: ChildChat): ChatSubagentSnapshot {
     agentType: chatToolProvider(session.toolType) ?? session.toolType ?? undefined,
     parentToolUseId: null,
     description: primarySessionLabel(session),
-    status: childChatPaneStatus(phase),
+    status: child.pausedByComputerSleep ? "running" : childChatPaneStatus(phase),
     startedAt: session.startedAt,
     elapsedStartAt: null,
     updatedAt: session.lastActivityAt ?? session.endedAt ?? session.startedAt,
@@ -358,6 +414,17 @@ function filedSubagentRow(child: ChildChat): ChatSubagentSnapshot {
  * runtime's own (`runtimeChildStatuses`) where it has one, else the child's
  * state on its machine. Returns the inputs themselves when nothing is added.
  */
+function scopeReachState(scope: ReturnType<typeof useChatRuntimeScope>) {
+  return resolveMachineReachState({
+    online: scope.online,
+    computerGone: scope.computerGone,
+    binding: scope.pin ?? scope.binding,
+    laneId: scope.laneId,
+    cloudComputers: scope.online ? undefined : adeCloudLaneComputersNow(),
+    scoutRests: scope.scoutRests,
+  });
+}
+
 export function useChatChildRoster(
   parentId: string | null | undefined,
   snapshots: ChatSubagentSnapshot[],
@@ -380,14 +447,20 @@ export function useChatChildRoster(
       : null),
     [machineSessions, trimmedParentId],
   );
+  const parentReach = scopeReachState(scope);
+  const localComputerResting = parentReach === "asleep";
+  const localComputerDisconnected = parentReach === "disconnected";
+  const localComputerAway = parentReach !== "awake";
   const hostSettledSubagentCount = parentRow?.settledSubagentCount ?? 0;
   const resolvedLaneId = parentLaneId?.trim() || parentRow?.laneId?.trim() || null;
   const targetPin: OpenProjectBinding | null = scope.binding;
   // Hydrate the lane when the host reports omitted settled subagents OR when
   // the open chat itself is off-page in the compact Work roster (e.g. an
   // unpinned settled nested Lead whose settled children now stop at the Lead).
+  // Never fetch from a sleeping, offline, or deleted computer — reading the
+  // drawer must never wake it.
   const offPageInCompactList = Boolean(trimmedParentId && machineSessions?.length && !parentRow);
-  const laneFetchKey = (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
+  const laneFetchKey = !localComputerAway && (hostSettledSubagentCount > 0 || offPageInCompactList) && resolvedLaneId && targetPin
     ? `${targetPin.key}|${resolvedLaneId}|${parentRow ? hostSettledSubagentCount : "off-page"}`
     : null;
   const [laneSessionsState, setLaneSessionsState] = useState<{
@@ -401,7 +474,10 @@ export function useChatChildRoster(
         : null),
     [laneFetchKey, laneSessionsState, parentRow, trimmedParentId],
   );
-  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, effectiveParentRow?.lead));
+  const savedParentLead = localComputerAway && trimmedParentId && effectiveParentRow?.lead == null
+    ? savedChatLocationForSession(trimmedParentId)?.row.lead ?? null
+    : null;
+  const parentIsLead = Boolean(resolveEffectiveLead(trimmedParentId, effectiveParentRow?.lead ?? savedParentLead));
   // Subscribe to cross-machine slices ONLY when this chat is a Lead so ordinary
   // chats pay zero subscription cost.
   const crossMachineSlices = useRootAppStore((state) => (parentIsLead ? state.crossMachineLanesByMachineId : null));
@@ -497,9 +573,12 @@ export function useChatChildRoster(
         isLead: parentIsLead,
         localLanes,
         localBinding: targetPin,
+        localMachineRests: localComputerResting,
+        localMachineDisconnected: localComputerDisconnected,
+        localComputerGone: scope.computerGone,
         crossMachineSlices: effectiveCrossMachineSlices,
       }),
-      [effectiveCrossMachineSlices, localLanes, namedChildIds, parentId, parentIsLead, parentLaneId, sessions, targetPin],
+      [effectiveCrossMachineSlices, localComputerDisconnected, localComputerResting, localLanes, namedChildIds, parentId, parentIsLead, parentLaneId, scope.computerGone, sessions, targetPin],
     ),
     sameRoster,
   );
@@ -551,7 +630,10 @@ export function useChatChildRoster(
     for (const [id, child] of roster.byId) {
       if (runtimeChildStatuses?.has(id)) continue;
       merged ??= new Map(runtimeChildStatuses ?? []);
-      merged.set(id, phaseChatStatus(child.phase));
+      // A child last seen at work when its computer slept stays "active" here
+      // so self-heal never invents a terminal "stopped" / "done" status;
+      // display status renders it as paused with its computer.
+      merged.set(id, child.pausedByComputerSleep ? "active" : phaseChatStatus(child.phase));
     }
     return merged ?? runtimeChildStatuses;
   }, [roster, runtimeChildStatuses]);
@@ -583,17 +665,22 @@ export function useChatSubagentRows(
     parentLaneId,
   );
   const scope = useChatRuntimeScope();
+  const parentReach = scopeReachState(scope);
+  const machineRests = parentReach === "asleep";
+  const machineDisconnected = parentReach === "disconnected";
   const rows = useMemo(
     () => settleChildRowsLikeCards(
       selfHealSubagentSnapshots(withRoster, {
         runtimeAlive,
+        machineRests,
+        machineDisconnected,
         computerGone: scope.computerGone,
         childChatStatuses: childStatuses,
       }),
       childById,
       childStatuses,
     ),
-    [withRoster, runtimeAlive, scope.computerGone, childStatuses, childById],
+    [withRoster, runtimeAlive, machineRests, machineDisconnected, scope.computerGone, childStatuses, childById],
   );
   return { rows, childById, managedChildIds };
 }
@@ -601,17 +688,24 @@ export function useChatSubagentRows(
 /** How many of those rows are actively running now: the toolbar badge's number. */
 export function runningSubagentRowCount(
   rows: readonly ChatSubagentSnapshot[],
-  options?: { machineRests?: boolean },
+  options?: { machineRests?: boolean; machineDisconnected?: boolean; computerGone?: boolean; childById?: ReadonlyMap<string, ChildChat> },
 ): number {
   let count = 0;
   for (const row of rows) {
     if (isBackgroundShellCommand({ taskType: row.taskType, agentType: row.agentType, description: row.description })) continue;
+    const childId = paneRowChildSessionId(row);
+    const child = childId ? options?.childById?.get(childId) : undefined;
     const displayStatus = resolveSubagentDisplayStatus({
       status: row.status,
       standby: row.standby,
-      childSessionId: paneRowChildSessionId(row),
-      childMachineName: row.childMachineName,
+      childSessionId: childId,
+      childMachineName: child?.machineName ?? row.childMachineName,
+      childMachineRests: child?.machineRests,
+      childMachineDisconnected: child?.machineDisconnected,
+      childComputerGone: child?.computerGone,
       machineRests: options?.machineRests,
+      machineDisconnected: options?.machineDisconnected,
+      computerGone: options?.computerGone,
     });
     if (displayStatus === "running") count += 1;
   }
@@ -647,6 +741,11 @@ function settleChildRowsLikeCards(
     const id = paneRowChildSessionId(row);
     const child = id != null ? childById.get(id) : undefined;
     if (!child) return row;
+    if (child.pausedByComputerSleep) {
+      if (row.status === "running") return row;
+      changed = true;
+      return { ...row, status: "running" as const };
+    }
     if (row.status === "running" && childStatuses?.get(child.session.id) === "active") return row;
     const status = childChatPaneStatus(child.phase);
     if (status === "running" || status === row.status) return row;

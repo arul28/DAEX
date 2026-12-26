@@ -1038,7 +1038,7 @@ export async function refreshCloudSavedChats(context: SavedChatsContext): Promis
         || (told?.state === "deleted" && box == null)
         || (told?.state !== "exists" && (cloudBoxes != null ? !existsInCloud : !told && !connection && cloudLaneIndexFresh() && !existsInCloud));
       const knownState = box?.state ?? laneComputer?.state ?? cloudComputerState ?? null;
-      const resting = gone || (knownState != null && knownState !== "running");
+      const resting = gone || knownState === "asleep" || knownState === "stopped" || knownState === "stopping";
       // A lane's own computer reads as ADE Cloud, asleep or awake, as the live
       // list names it; its connection keeps the lane name it was made with.
       machineFacts.set(lowerKey, { connection, gone, resting, name: laneComputer ? ADE_CLOUD_NAME : box?.name ?? null, laneComputer: laneComputer != null });

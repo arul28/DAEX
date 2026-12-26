@@ -21,6 +21,7 @@ import type {
   ComputerUseArtifactDeleteResult,
   ComputerUseArtifactView,
   ComputerUseOwnerSnapshot,
+  OpenProjectBinding,
 } from "../../../shared/types";
 import {
   proofRecordedBeforeRequestLine,
@@ -43,8 +44,15 @@ import {
 } from "../../../shared/proofDrawerModel";
 import { Banner } from "../ui/notice/Banner";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
+import { CHANGED_WHILE_ASLEEP_MESSAGE } from "../../../shared/chatActionsGuard";
+import {
+  isCitationOnlyProofArtifact,
+  isShowOnlyProofArtifact,
+  useChatActionsAvailabilityContext,
+} from "./chatActionsCloudState";
 import { useChatLinkOpener } from "./useChatLinkOpener";
 import { ProofVideoPoster } from "./ProofVideoPoster";
+import { useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import {
   externalArtifactUrl,
   isBrokenArtifact,
@@ -76,7 +84,7 @@ function relativeTime(iso: string): string {
 function assertArtifactDeletionSucceeded(result: ComputerUseArtifactDeleteResult | null): void {
   if (!result) throw new Error("Deleting proof is not available here.");
   if (result.failed.length === 0) return;
-  throw new Error(result.failed.map((failure) => failure.reason).join("; "));
+  throw new Error([...new Set(result.failed.map((failure) => failure.reason))].join("; "));
 }
 
 /**
@@ -203,27 +211,61 @@ function DrawerProofTile({
   onDelete: (artifact: ComputerUseArtifactView) => void;
   onRecover: (artifact: ComputerUseArtifactView) => void;
 }) {
+  const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
+  const computerAway = availability.away;
+  const image = isImageArtifact(artifact);
+  const video = isVideoArtifact(artifact);
+  const storedFileMissing = isBrokenArtifact(artifact);
+  const showOnly = isShowOnlyProofArtifact(artifact);
+  // Awake chats load live previews immediately with zero saved/helper lookups.
+  // Saved copies are queried only when away, or after a live miss on cloud/helper-eligible proof.
+  const livePreviewEnabled = !computerAway && !storedFileMissing;
   const {
     containerRef,
-    preview,
-    fullPreview,
-    loading,
-    failed,
+    preview: livePreview,
+    fullPreview: liveFullPreview,
+    loading: liveLoading,
+    failed: liveFailed,
     explanation,
     onMediaError,
     retry,
-  } = useArtifactPreview(artifact, allowLocalArtifactProtocol);
+  } = useArtifactPreview(artifact, allowLocalArtifactProtocol, { enabled: livePreviewEnabled });
+  const eligibleForSavedFallback = computerAway
+    || scope.isRemote
+    || isCitationOnlyProofArtifact(artifact)
+    || artifact.uri.startsWith("ade-proof://");
+  const wantSaved = (image || video) && !storedFileMissing && eligibleForSavedFallback && (computerAway || liveFailed);
+  const savedProof = useSavedChatProof(artifact.id, wantSaved);
+  const helperProof = useHelperSavedProof(
+    artifact.id,
+    wantSaved && (savedProof.status === "off" || savedProof.status === "none"),
+  );
+  const readySaved = savedProof.status === "ready"
+    ? savedProof.proof
+    : helperProof.status === "ready"
+      ? helperProof.proof
+      : null;
+  const savedLoading = wantSaved && (savedProof.status === "loading" || helperProof.status === "loading");
+  const savedIsVideoStill = readySaved?.source === "video";
+  const useSavedForDisplay = readySaved != null && (computerAway || liveFailed);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const image = isImageArtifact(artifact);
-  const video = isVideoArtifact(artifact);
+  const [savedLightboxOpen, setSavedLightboxOpen] = useState(false);
   const externalUrl = externalArtifactUrl(artifact.uri);
-  const storedFileMissing = isBrokenArtifact(artifact);
+  const preview = useSavedForDisplay && readySaved ? readySaved.dataUrl : livePreview;
+  const fullPreview = useSavedForDisplay && readySaved ? readySaved.dataUrl : liveFullPreview;
+  const loading = !useSavedForDisplay && (computerAway ? savedLoading : (liveLoading || savedLoading));
+  const awayWithoutSaved = computerAway && !useSavedForDisplay && !savedLoading && !storedFileMissing && !externalUrl;
+  const failed = !useSavedForDisplay && !awayWithoutSaved && !savedLoading && liveFailed;
   const hasPreviewProblem = storedFileMissing || failed;
   const failureText = externalUrl ? "Stored at its source." : explanation;
-  const recoverable = recoverableArtifactSource(artifact) !== null;
+  const recoverable = !showOnly && recoverableArtifactSource(artifact) !== null;
   const copySource = useProofFileSource(artifact);
   const openChatLink = useChatLinkOpener();
   const pullRequest = proofArtifactPullRequest(artifact);
+  const mutateBlocked = Boolean(availability.blockedReason);
+  const itemWaking = availability.isItemWaking("proof", artifact.id);
+  const itemPending = availability.isItemPending("proof", artifact.id);
 
   return (
     <div
@@ -265,6 +307,48 @@ function DrawerProofTile({
           <div className="flex h-[50px] items-center justify-center text-muted-fg/30">
             <SpinnerGap size={15} className="animate-spin" aria-label="Loading proof preview" />
           </div>
+        ) : useSavedForDisplay && readySaved ? (
+          <button
+            type="button"
+            className="relative block w-full focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-violet-300/45"
+            aria-label={`Enlarge ${artifact.title}`}
+            onClick={() => setSavedLightboxOpen(true)}
+          >
+            <img
+              src={readySaved.dataUrl}
+              alt={artifact.title}
+              className="block h-[50px] w-full object-cover"
+            />
+            {savedIsVideoStill ? (
+              <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/75 px-1 py-px font-mono text-[8.5px] text-white/85">
+                still
+              </span>
+            ) : null}
+          </button>
+        ) : awayWithoutSaved ? (
+          availability.canWake ? (
+            <button
+              type="button"
+              disabled={itemWaking}
+              onClick={() => void availability.runOnAwakeComputer("proof", () => undefined, {
+                itemId: artifact.id,
+                errorTitle: availability.isMac ? "Couldn't start" : "Couldn't wake",
+              })}
+              title={availability.isMac ? "Start to load this preview" : "Wake to load this preview"}
+              className="flex h-[50px] w-full items-center justify-center gap-1.5 px-2 font-sans text-[10px] text-fg/55 transition-colors hover:bg-fg/[0.05] hover:text-fg/80 disabled:cursor-default disabled:opacity-50"
+            >
+              <ArtifactKindIcon artifact={artifact} size={14} />
+              <span>{itemWaking ? availability.wakingLabel : (availability.isMac ? "Start to view" : "Wake to view")}</span>
+            </button>
+          ) : (
+            <div
+              className="flex h-[50px] items-center justify-center gap-1.5 px-2 font-sans text-[10px] text-fg/40"
+              title={availability.blockedTitle ?? undefined}
+            >
+              <ArtifactKindIcon artifact={artifact} size={14} />
+              <span>{availability.blockedReason ?? "Unavailable"}</span>
+            </div>
+          )
         ) : preview && image ? (
           <button
             type="button"
@@ -305,7 +389,7 @@ function DrawerProofTile({
               <ArrowSquareOut size={10} weight="bold" />
             </button>
           ) : null}
-          {copySource && !hasPreviewProblem ? (
+          {copySource && !hasPreviewProblem && !computerAway ? (
             <button
               type="button"
               title="Copy file"
@@ -319,19 +403,23 @@ function DrawerProofTile({
           {storedFileMissing && recoverable && isAdeAvailable(window.ade.computerUse.recoverArtifact) ? (
             <button
               type="button"
+              disabled={mutateBlocked || itemPending}
+              title={mutateBlocked ? (availability.blockedTitle ?? availability.blockedReason ?? undefined) : `Locate ${artifact.title} in its lane`}
               aria-label={`Locate ${artifact.title} in its lane`}
               onClick={() => onRecover(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:text-fg/95 disabled:cursor-default disabled:opacity-40"
             >
               <MagnifyingGlass size={10} weight="bold" />
             </button>
           ) : null}
-          {isAdeAvailable(window.ade.computerUse.deleteArtifacts) ? (
+          {!showOnly && isAdeAvailable(window.ade.computerUse.deleteArtifacts) ? (
             <button
               type="button"
+              disabled={mutateBlocked || itemPending}
+              title={mutateBlocked ? (availability.blockedTitle ?? availability.blockedReason ?? undefined) : `Delete ${artifact.title}`}
               aria-label={`Delete ${artifact.title}`}
               onClick={() => onDelete(artifact)}
-              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:bg-red-500/70 hover:text-white"
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-black/78 text-fg/60 transition-colors hover:bg-red-500/70 hover:text-white disabled:cursor-default disabled:opacity-40 disabled:hover:bg-black/78 disabled:hover:text-fg/60"
             >
               <Trash size={10} weight="bold" />
             </button>
@@ -369,7 +457,16 @@ function DrawerProofTile({
         ) : null}
       </div>
 
-      {lightboxOpen && preview && (image || video) ? (
+      {savedLightboxOpen && useSavedForDisplay && readySaved ? (
+        <MediaLightbox
+          src={readySaved.dataUrl}
+          kind="image"
+          title={artifact.description?.trim() || artifact.title}
+          onClose={() => setSavedLightboxOpen(false)}
+        />
+      ) : null}
+
+      {lightboxOpen && preview && (image || video) && !useSavedForDisplay ? (
         <ArtifactLightbox
           artifact={artifact}
           preview={fullPreview ?? preview}
@@ -485,19 +582,27 @@ export function ChatComputerUsePanel({
   events = EMPTY_EVENTS,
   onRefresh,
   allowLocalArtifactProtocol = false,
+  listIsSaved = false,
   focus = null,
   onClearFocus,
 }: {
   snapshot: ComputerUseOwnerSnapshot | null;
   /** The chat's transcript, which says what each turn's answer showed. */
   events?: readonly AgentChatEventEnvelope[];
-  onRefresh: () => void | Promise<void>;
+  /**
+   * Reads the list again and replaces it. `livePin`: through the pin a click just
+   * woke, past every cache. "old": a read that started later answered first.
+   */
+  onRefresh: (livePin?: OpenProjectBinding) => Promise<ComputerUseOwnerSnapshot | "old" | null> | void;
   allowLocalArtifactProtocol?: boolean;
+  /** The shown list has no live read since the computer was last away: a change reads it again first. */
+  listIsSaved?: boolean;
   /** Narrowed to the records a thread link counted; its chip clears it. */
   focus?: ProofDrawerFocus | null;
   onClearFocus?: () => void;
 }) {
   const scope = useChatRuntimeScope();
+  const availability = useChatActionsAvailabilityContext();
   // Stable identity: `?? []` would hand every memo below a fresh array each
   // render and defeat them.
   const artifacts = useMemo(() => snapshot?.artifacts ?? [], [snapshot]);
@@ -523,58 +628,91 @@ export function ChatComputerUsePanel({
     [filtered, groups, showAllProof],
   );
 
-  const brokenCount = useMemo(
-    () => artifacts.filter((artifact) => isBrokenArtifact(artifact)).length,
+  const brokenArtifacts = useMemo(
+    () => artifacts.filter((artifact) => isBrokenArtifact(artifact) && !isShowOnlyProofArtifact(artifact)),
     [artifacts],
   );
+  const brokenCount = brokenArtifacts.length;
 
-  const withBusy = useCallback(
-    async (ids: string[], run: () => Promise<unknown>) => {
+  /**
+   * One change to `targets`, from a click. It wakes the computer first. When the
+   * shown list is a saved one, a complete live list replaces it, and the change
+   * goes on only if each target is still there in the same form.
+   */
+  const changeProof = useCallback(
+    async (itemId: string, targets: ComputerUseArtifactView[], change: (pin: OpenProjectBinding) => Promise<void>) => {
+      if (targets.length === 0 || targets.some(isShowOnlyProofArtifact) || availability.isItemPending("proof", itemId)) return;
       setError(null);
-      setBusyIds((current) => new Set([...current, ...ids]));
+      setBusyIds((current) => new Set([...current, ...targets.map((target) => target.id)]));
       try {
-        await run();
-        await onRefresh();
+        await availability.runOnAwakeComputer("proof", async ({ livePin, woke, isCurrent, assertCheckCurrent }) => {
+          const pin = requireChatPin(livePin ?? scope.pin);
+          // An old answer says nothing about the targets: read again (three
+          // reads at most).
+          let newest = !(woke || listIsSaved);
+          for (let reads = 0; !newest && reads < 3; reads += 1) {
+            // No new read after the computer went away.
+            assertCheckCurrent();
+            const live = await onRefresh(pin);
+            if (!isCurrent()) return;
+            if (live === "old") continue;
+            newest = true;
+            if (!live) throw new Error(`${BRAND.NAME} couldn't read this chat's proof from its computer. Try again.`);
+            const byId = new Map(live.artifacts.map((artifact) => [artifact.id, artifact]));
+            if (!targets.every((target) => {
+              const now = byId.get(target.id);
+              return now != null && isBrokenArtifact(now) === isBrokenArtifact(target) && now.uri === target.uri;
+            })) {
+              setError(CHANGED_WHILE_ASLEEP_MESSAGE);
+              return;
+            }
+          }
+          assertCheckCurrent(newest);
+          try {
+            await change(pin);
+          } finally {
+            // Also after a refusal: the computer has another list than this one.
+            if (isCurrent()) await onRefresh(pin);
+          }
+        }, { itemId, onError: setError });
       } catch (cause) {
         setError(plainErrorText(cause, `${BRAND.NAME} couldn't finish that action.`));
       } finally {
         setBusyIds((current) => {
           const next = new Set(current);
-          for (const id of ids) next.delete(id);
+          for (const target of targets) next.delete(target.id);
           return next;
         });
       }
     },
-    [onRefresh],
+    [availability, listIsSaved, onRefresh, scope.pin],
   );
 
-  const handleDelete = useCallback(
-    (artifact: ComputerUseArtifactView) => {
-      void withBusy([artifact.id], async () => {
-        const result = await window.ade.computerUse.deleteArtifacts({ artifactId: artifact.id }, requireChatPin(scope.pin));
-        assertArtifactDeletionSucceeded(result);
-      });
-    },
-    [scope.pin, withBusy],
-  );
+  const handleDelete = useCallback((artifact: ComputerUseArtifactView) => {
+    void changeProof(artifact.id, [artifact], async (pin) => {
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
+        artifactId: artifact.id,
+        expectedUris: { [artifact.id]: artifact.uri },
+        ...(isBrokenArtifact(artifact) ? { onlyIfBroken: true } : {}),
+      }, pin));
+    });
+  }, [changeProof]);
 
-  const handleRecover = useCallback(
-    (artifact: ComputerUseArtifactView) => {
-      void withBusy([artifact.id], async () =>
-        window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, requireChatPin(scope.pin)),
-      );
-    },
-    [scope.pin, withBusy],
-  );
+  const handleRecover = useCallback((artifact: ComputerUseArtifactView) => {
+    void changeProof(artifact.id, [artifact], async (pin) => {
+      await window.ade.computerUse.recoverArtifact({ artifactId: artifact.id }, pin);
+    });
+  }, [changeProof]);
 
   const handlePruneBroken = useCallback(() => {
-    const ids = artifacts.filter((artifact) => isBrokenArtifact(artifact)).map((artifact) => artifact.id);
-    if (!ids.length) return;
-    void withBusy(ids, async () => {
-      const result = await window.ade.computerUse.deleteArtifacts({ artifactIds: ids }, requireChatPin(scope.pin));
-      assertArtifactDeletionSucceeded(result);
+    void changeProof("prune-broken", brokenArtifacts, async (pin) => {
+      assertArtifactDeletionSucceeded(await window.ade.computerUse.deleteArtifacts({
+        artifactIds: brokenArtifacts.map((artifact) => artifact.id),
+        expectedUris: Object.fromEntries(brokenArtifacts.map((artifact) => [artifact.id, artifact.uri])),
+        onlyIfBroken: true,
+      }, pin));
     });
-  }, [artifacts, scope.pin, withBusy]);
+  }, [brokenArtifacts, changeProof]);
 
   if (!snapshot) return null;
 
@@ -582,14 +720,14 @@ export function ChatComputerUsePanel({
     <section data-testid="chat-proof-panel" className="flex min-w-0 flex-col pb-3">
       <SectionHeader
         label="Proof"
-        hint={String(artifacts.length)}
+        hint={availability.isRowWaking("proof") ? availability.wakingLabel : String(artifacts.length)}
         tone="proof"
         emphasized
         sticky
         collapsible
         collapsed={collapsed}
         onToggle={() => setCollapsed((current) => !current)}
-        action={(
+        action={availability.away ? undefined : (
           <button
             type="button"
             title="Refresh proof"
@@ -612,8 +750,15 @@ export function ChatComputerUsePanel({
             id: "proof-artifacts-missing-files",
             tone: "warning",
             title: `${brokenCount} item${brokenCount === 1 ? " has" : "s have"} no stored file.`,
-            actions: isAdeAvailable(window.ade.computerUse.deleteArtifacts)
-              ? [{ label: `Remove ${brokenCount === 1 ? "it" : "them"}`, onClick: handlePruneBroken }]
+            actions: isAdeAvailable(window.ade.computerUse.deleteArtifacts) && !availability.blockedReason
+              ? [{
+                  label: availability.isItemWaking("proof", "prune-broken")
+                    ? availability.wakingLabel
+                    : `Remove ${brokenCount === 1 ? "it" : "them"}`,
+                  disabled: availability.isItemPending("proof", "prune-broken"),
+                  busy: availability.isItemPending("proof", "prune-broken"),
+                  onClick: handlePruneBroken,
+                }]
               : [],
           }}
           layout="inline"
