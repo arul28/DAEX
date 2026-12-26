@@ -148,10 +148,15 @@ export type ModelDescriptor = {
   openCodeVariantKeys?: Record<string, string>;
   /**
    * The audio, video and PDF input this OpenCode model takes, from OpenCode's
-   * `capabilities.input`. Absent when OpenCode was never asked; then a file
+   * `capabilities.input`. Absent when OpenCode was never asked; then a PDF
    * goes as a file part and OpenCode decides.
    */
   openCodeMediaInput?: AttachmentMediaKind[];
+  /**
+   * The audio MIME types OpenCode sends this model as sound. Absent when it
+   * sends none, also for a model that lists audio (`openCodeAudioTypes`).
+   */
+  openCodeAudioTypes?: string[];
   /**
    * Non-image media input this Codex model takes natively (e.g. `["audio"]`
    * for GPT-6.3 Astra's `localAudio` input). Live `model/list` `inputModalities`
