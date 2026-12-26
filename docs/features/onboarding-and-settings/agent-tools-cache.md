@@ -502,8 +502,8 @@ A bump is a product change: run the new version in DAEX before it merges.
   `settings.json` names a mode (`withPiSettingsOverlay`); Pi 1.5.1 also
   waits for OAuth refreshes on exit, so the worker awaits
   `ModelRuntime.settleCredentialWrites()` before it exits; Pi 1.11 takes a
-  tool's path as written, so DAEX sends a mentioned `@path` without its `@`
-  (`piFileMentions.ts`).
+  tool's path as written, so a Pi chat gets a mentioned `@path` without its
+  `@` (`piFileMentions.ts`); a Pi terminal's first prompt keeps it.
 - **Daily workflow** `.github/workflows/agent-tool-pins.yml` (Bucket 1) opens
   one `pins/<item>` PR per pinned tool (`apps/ade-cli/scripts/pins/*.json`,
   including `ffmpeg` month-end builds), pinned skills repo (`expo-skills`,

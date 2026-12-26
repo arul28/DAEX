@@ -6,6 +6,8 @@ import { findConfirmedComposerTokens } from "../../../shared/composerTriggers";
 
 /** The token finder tries every longer run of words after an `@`, so a long line would mean thousands of lookups. */
 const MAX_PATH_WORDS = 16;
+/** Longer lines are pasted data: the finder's cost grows with the square of the line. */
+const MAX_FINDER_LINE = 4096;
 
 /**
  * Whether `body`, the text after an `@`, is a file in `cwd`, or a folder with
@@ -36,15 +38,21 @@ function isMentionedPath(body: string, cwd: string): boolean {
  */
 export function withoutPiFileMentionMarkers(text: string, cwd: string): string {
   if (!text.includes("@")) return text;
-  const isFile = (body: string) => isMentionedPath(body, cwd);
-  const markers = new Set([
-    // A path with spaces, or a root file with no extension.
-    ...findConfirmedComposerTokens(text, { isFile, isCommand: () => false, isMention: isChatMentionTokenBody })
-      .filter((token) => token.kind === "file")
-      .map((token) => token.start),
-    // A path in brackets or before punctuation.
-    ...parsePathMentions(text).filter((chip) => isFile(chip.token)).map((chip) => chip.start),
-  ]);
+  const isFile = (body: string) => {
+    // "See @docs/a b.md." ends the sentence, not the name.
+    const unpunctuated = body.replace(/[.,;:!?)\]}]+$/, "");
+    return isMentionedPath(body, cwd) || (unpunctuated !== body && isMentionedPath(unpunctuated, cwd));
+  };
+  // A path in brackets or before punctuation.
+  const markers = new Set(parsePathMentions(text).filter((chip) => isFile(chip.token)).map((chip) => chip.start));
+  // A path with spaces, or a root file with no extension. Line by line: the
+  // finder confirms a token before a space or at the end of its text only.
+  for (const { 0: line, index } of text.matchAll(/[^\r\n]+/g)) {
+    if (!line.includes("@") || line.length > MAX_FINDER_LINE) continue;
+    for (const token of findConfirmedComposerTokens(line, { isFile, isCommand: () => false, isMention: isChatMentionTokenBody })) {
+      if (token.kind === "file") markers.add(index + token.start);
+    }
+  }
   let out = "";
   let from = 0;
   for (const start of [...markers].sort((a, b) => a - b)) {

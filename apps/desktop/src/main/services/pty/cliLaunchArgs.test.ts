@@ -15,9 +15,13 @@ describe("who approves in a Codex terminal", () => {
   it.each([
     ["Default names the person", "default", "", ["approvals_reviewer=user"]],
     ["Edit names the person", "edit", "", ["approvals_reviewer=user"]],
+    ["Plan names the person", "plan", "", ["approvals_reviewer=user"]],
+    ["Config names the person", "config-toml", "", ["approvals_reviewer=user"]],
     ["the person's own config decides", "default", 'approvals_reviewer = "auto_review"\n', []],
+    ["a config that names the person changes nothing", "default", 'approvals_reviewer = "user"\n', ["approvals_reviewer=user"]],
+    ["a line inside a long text is not the setting", "default", 'developer_instructions = """\n[note]\napprovals_reviewer = "auto_review"\n"""\n', ["approvals_reviewer=user"]],
     ["Auto keeps Codex's reviewer", "auto", "", ["approvals_reviewer=auto_review"]],
-    ["Config mode passes nothing", "config-toml", "", []],
+    ["Full access asks nobody", "full-auto", "", []],
   ] as const)("%s", (_label, permissionMode, config, expected) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-codex-reviewer-"));
     homes.push(home);

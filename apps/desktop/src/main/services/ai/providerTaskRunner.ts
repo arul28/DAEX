@@ -89,7 +89,8 @@ function extractCodexExecFinalMessage(jsonl: string): string | null {
 /**
  * What failed a `codex exec --json` run: its last top-level `turn.failed` or
  * `error` event. stderr can hold only Codex's own warnings then. A warning in
- * the events is an `error` item, so it never counts.
+ * the events is an `error` item, so it never counts, and neither does the
+ * "Reconnecting..." Codex reports before each retry.
  */
 function extractCodexExecError(jsonl: string): string | null {
   let message: string | null = null;
@@ -98,7 +99,7 @@ function extractCodexExecError(jsonl: string): string | null {
     try {
       const event = JSON.parse(line) as { type?: unknown; message?: unknown; error?: { message?: unknown } | null };
       const text = event.type === "error" ? event.message : event.type === "turn.failed" ? event.error?.message : null;
-      if (typeof text === "string" && text.trim()) message = text.trim();
+      if (typeof text === "string" && text.trim() && !text.startsWith("Reconnecting...")) message = text.trim();
     } catch {
       continue;
     }

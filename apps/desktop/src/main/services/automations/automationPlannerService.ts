@@ -589,12 +589,13 @@ async function runCodexExec(args: {
       child.stdin?.end(args.prompt);
     });
 
-    const out = fs.readFileSync(outPath, "utf8");
-    const jsonText = extractFirstJsonObject(out) ?? out.trim();
-    if (!jsonText) throw new Error("Codex produced empty output");
+    // First: a run that failed may have written no file to read.
     if (exitCode !== 0) {
       throw new Error(`Codex exited with code ${exitCode}${stderr ? `\n\n${stderr}` : ""}`);
     }
+    const out = fs.readFileSync(outPath, "utf8");
+    const jsonText = extractFirstJsonObject(out) ?? out.trim();
+    if (!jsonText) throw new Error("Codex produced empty output");
     return { jsonText, commandPreview };
   } finally {
     try {

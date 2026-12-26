@@ -27,7 +27,7 @@ export function tomlBasicUnescape(value: string): string {
  * string never closes. Single-line strings stay: quoted keys are read from them.
  */
 export function maskTomlForLineScan(text: string): string | null {
-  const blank = (part: string) => part.replace(/[^\n]/gu, " ");
+  const blank = (part: string) => part.replace(/[^\n]/g, " ");
   let out = "";
   let index = 0;
   while (index < text.length) {
@@ -96,13 +96,16 @@ export function tomlBracketDepthChange(line: string): number {
 export function readTopLevelTomlString(file: string, key: string): string | null {
   let text: string;
   try {
-    text = fs.readFileSync(file, "utf8");
+    text = fs.readFileSync(file, "utf8").replace(/^\uFEFF/, "");
   } catch {
     return null;
   }
-  const firstTable = text.search(/^\s*\[/m);
-  const head = firstTable >= 0 ? text.slice(0, firstTable) : text;
-  const match = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*`, "m").exec(head);
+  // Found in the masked text, so a line inside a multi-line string is neither.
+  const masked = maskTomlForLineScan(text) ?? text;
+  const firstTable = masked.search(/^\s*\[/m);
+  const end = firstTable >= 0 ? firstTable : text.length;
+  const head = text.slice(0, end);
+  const match = new RegExp(`^[ \\t]*${key}[ \\t]*=[ \\t]*`, "m").exec(masked.slice(0, end));
   if (!match) return null;
   const rest = head.slice(match.index + match[0].length);
   const multi = /^("""|''')\r?\n?([\s\S]*?)\1/.exec(rest);

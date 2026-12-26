@@ -800,7 +800,7 @@ describe("Pi follows the chat's effort and names another provider's route", () =
   // Since 1.11 Pi writes `@src/x.ts` to a new `@src` folder, so a mentioned
   // file reaches it without the `@`, and a rewind still finds the message.
   it("names a mentioned file by its real path to Pi, in a turn, a steer and a rewind", async () => {
-    for (const file of ["src/x.ts", "@types/g.d.ts"]) {
+    for (const file of ["src/x.ts", "@types/g.d.ts", "types/g.d.ts"]) {
       fs.mkdirSync(path.dirname(path.join(tmpRoot, file)), { recursive: true });
       fs.writeFileSync(path.join(tmpRoot, file), "");
     }

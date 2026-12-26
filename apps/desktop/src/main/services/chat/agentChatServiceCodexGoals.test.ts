@@ -1133,12 +1133,12 @@ describe("createAgentChatService", () => {
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "turn/steer")).toBe(false);
     });
 
-    // Codex 0.180 makes its AI reviewer the default, and a `/goal` or `/review`
-    // can run before a turn names anyone else.
+    // Codex 0.180 makes its AI reviewer the default, and a `/goal` can run
+    // before a turn names anyone else.
     it.each([
       ["names the person", "default", {}, "user"],
       ["keeps the reviewer the person's own Codex config names", "default", { approvals_reviewer: "auto_review" }, undefined],
-      ["names nobody in Config mode", "config-toml", {}, undefined],
+      ["names the person in Config mode", "config-toml", {}, "user"],
     ] as const)("a new thread on Codex 0.180 %s", async (_label, permissionMode, config, expectedReviewer) => {
       vi.mocked(mapPermissionToCodex).mockImplementation((mode) => (
         mode === "config-toml" ? null : { approvalPolicy: "on-request", sandbox: "workspace-write" }
@@ -1153,6 +1153,34 @@ describe("createAgentChatService", () => {
       await vi.waitFor(() => expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(true));
       const start = mockState.codexRequestPayloads.find((payload) => payload.method === "thread/start");
       expect((start?.params as { approvalsReviewer?: unknown }).approvalsReviewer).toBe(expectedReviewer);
+    });
+
+    // Codex runs a goal's turns itself, on the thread's own settings.
+    it.each([
+      ["/goal resume", (service, sessionId) => service.sendMessage({ sessionId, text: "/goal resume" }, { awaitDispatch: true })],
+      ["the goal control", (service, sessionId) => service.setCodexGoal({ sessionId, objective: "Ship it" })],
+      ["a goal that keeps running", async () => undefined],
+    ] as Array<[string, (service: ReturnType<typeof createService>["service"], sessionId: string) => Promise<unknown>]>)("a chat that leaves Auto takes its goal along: %s", async (_label, act) => {
+      vi.mocked(mapPermissionToCodex).mockImplementation((mode) => ({
+        approvalPolicy: mode === "auto" ? "auto-review" : "on-request",
+        sandbox: "workspace-write",
+      }));
+      mockState.codexInitializeResult = { userAgent: "codex/0.180.0" };
+      mockState.codexResponseOverrides.set("config/read", () => ({ config: {} }));
+      mockState.codexResponseOverrides.set("thread/start", () => ({ thread: { id: "thread-1" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" }));
+      const { service } = createService();
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5", permissionMode: "auto" });
+      await service.setCodexGoal({ sessionId, objective: "Ship it" });
+      mockState.codexRequestPayloads = [];
+
+      await service.updateSession({ sessionId, permissionMode: "default" });
+      await act(service, sessionId);
+
+      const sent = mockState.codexRequestPayloads.filter((payload) => /^thread\/(settings\/update|goal\/set)$/.test(String(payload.method)));
+      expect(sent[0]).toMatchObject({
+        method: "thread/settings/update",
+        params: { threadId: "thread-1", approvalPolicy: "on-request", sandboxPolicy: { type: "workspaceWrite" }, approvalsReviewer: "user" },
+      });
     });
   });
 });
