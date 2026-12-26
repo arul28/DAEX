@@ -68,7 +68,11 @@ export type CloudUseRow = {
   name: string;
   /** What it is: "Lane in acme/web", "Mac, used by this chat". */
   what: string;
-  /** Its state of work: "PR #18 open", "work not on GitHub yet", "safe to delete". */
+  /** The project it works in, as a person knows it. */
+  project: string | null;
+  /** The pull request of its branch; a computer on an older DAEX says only the state. */
+  pr: { number: number | null; state: CloudLanePr["state"] } | null;
+  /** Its state of work, beside the pull request's icon: "#18 open", "not on GitHub yet", "#18 merged, safe to delete". */
   work: { text: string; tone: "ok" | "warn" | null } | null;
   /** A fresh check says a delete loses nothing, so its button is Delete. */
   safe: boolean;
@@ -166,15 +170,15 @@ function launchParentOf(launch: ChatLaunchSnapshot): string | null {
 /** Proven by its computer's own check (`DashLane.safe`), and no list here shows another pull request on the lane's branch. */
 const safeToDelete = (lane: DashLane, pr: CloudLanePr | null): boolean => lane.safe && (pr == null || pr.state === "merged");
 
-function workOf(lane: DashLane, pr: CloudLanePr | null): CloudUseRow["work"] {
-  const reported = pr ?? reportedPrOf(lane.work, lane.machine?.lane?.laneId);
+function workOf(lane: DashLane, fact: CloudLanePr | null): Pick<CloudUseRow, "pr" | "work"> {
+  const reported = fact ?? reportedPrOf(lane.work, lane.machine?.lane?.laneId);
   // A computer on an older DAEX says only the state.
   const state = reported === undefined ? lane.work?.prState ?? null : reported?.state ?? null;
-  const number = reported?.number ?? null;
-  const prText = state ? `PR ${number ? `#${number} ` : ""}${state}` : null;
-  if (safeToDelete(lane, pr)) return { text: `${prText ?? "PR merged"}, safe to delete`, tone: "ok" };
-  if (lane.work?.unpushed) return { text: `${prText ? `${prText}, ` : ""}work not on GitHub yet`, tone: null };
-  return prText ? { text: prText, tone: null } : null;
+  const pr = state ? { number: reported?.number ?? null, state } : null;
+  const prText = pr ? (pr.number ? `#${pr.number} ${pr.state}` : `Pull request ${pr.state}`) : null;
+  if (safeToDelete(lane, fact)) return { pr, work: { text: `${prText ?? "Pull request merged"}, safe to delete`, tone: "ok" } };
+  if (lane.work?.unpushed) return { pr, work: { text: prText ? `${prText}, newer work not on GitHub` : "Not on GitHub yet", tone: null } };
+  return { pr, work: prText ? { text: prText, tone: null } : null };
 }
 
 type Placed = { row: CloudUseRow; lead: CloudChatFact | null; group: Exclude<CloudUseGroup["kind"], "lead"> };
@@ -217,7 +221,9 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
         key: lane?.key ?? `launch:${launch.launchId}`,
         name: launch.laneName || launch.title,
         what: project ? `Lane in ${project}` : "Lane",
-        work: failed ? { text: "setup stopped", tone: "warn" } : { text: "being set up", tone: null },
+        project,
+        pr: null,
+        work: failed ? { text: "Setup stopped", tone: "warn" } : null,
         safe: false,
         target: setupTarget(launch),
         lane,
@@ -249,7 +255,8 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
           key: lane.key,
           name: laneDisplayName(lane),
           what: project ? `Lane in ${project}` : "Lane",
-          work: lane.without ? null : workOf(lane, pr),
+          project,
+          ...(lane.without ? { pr: null, work: null } : workOf(lane, pr)),
           safe: lane.instanceId != null && safeToDelete(lane, pr),
           target: newest
             ? { ...chatTarget(newest), projectOrigin: newest.projectOrigin ?? origin } as CloudUseTarget
@@ -274,6 +281,8 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
           key: lane.key,
           name: title ?? (project ? `A chat in ${project}` : "A chat"),
           what: `${kind}, used by this chat${title && project ? ` in ${project}` : ""}`,
+          project,
+          pr: null,
           work: null,
           safe: false,
           target: chat
@@ -302,6 +311,8 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
           key: lane.key,
           name: machine.name?.split(" · ")[0]?.trim() || "Scout",
           what: "Computer, used by this scout",
+          project: null,
+          pr: null,
           work: null,
           safe: false,
           target: { kind: "scout", botId: machine.botId },
@@ -313,7 +324,7 @@ export function cloudUseGroups(lanes: readonly DashLane[], users: CloudUsers): C
       };
     }
     return {
-      row: { key: lane.key, name: laneDisplayName(lane), what: "Made before each lane had its own computer", work: null, safe: false, target: null, lane, setup: null },
+      row: { key: lane.key, name: laneDisplayName(lane), what: "Made before each lane had its own computer", project: null, pr: null, work: null, safe: false, target: null, lane, setup: null },
       lead: null,
       group: "other",
     };
@@ -358,7 +369,7 @@ const rowRuns = (row: CloudUseRow): boolean => row.setup === "running" || (row.l
 /** Warnings first (they have a date), then what runs, then what sleeps. */
 const rank = (row: CloudUseRow): number => (row.lane?.idle ? 0 : rowRuns(row) ? 1 : 2);
 
-/** One place of the plan, as the strip draws it. */
+/** One place of the plan, as the shelf draws it. */
 export type CloudPlace = { key: string | null; state: "running" | "asleep" | "busy" | "failed" | "free"; warn: boolean };
 
 /** Whether its computer uses credits now, whatever else happens to it (a size change that waits, an update). */
@@ -386,4 +397,23 @@ export function cloudPlaces(groups: readonly CloudUseGroup[], total: number, lim
   while (taken.length < total) taken.push({ key: null, state: unnamedAwake-- > 0 ? "running" : "asleep", warn: false });
   while (taken.length < limit) taken.push({ key: null, state: "free", warn: false });
   return taken;
+}
+
+/** What stands together on the shelf: a Lead's computers, the other lanes', the borrowed ones. */
+export type CloudBay = { key: string; group: CloudUseGroup | null; computers: Array<{ key: string; row: CloudUseRow | null; place: CloudPlace }> };
+
+/** The plan's places as the shelf shows them: each group's computers together, the ones no list names after them, and how many places are free. */
+export function cloudShelf(groups: readonly CloudUseGroup[], places: readonly CloudPlace[]): { bays: CloudBay[]; free: number } {
+  const taken = new Map(places.flatMap((place) => (place.key ? [[place.key, place] as const] : [])));
+  const bays: CloudBay[] = groups.map((group) => ({
+    key: group.key,
+    group,
+    computers: group.rows.flatMap((row) => {
+      const place = taken.get(row.key);
+      return place ? [{ key: row.key, row, place }] : [];
+    }),
+  }));
+  const unnamed = places.filter((place) => place.key == null && place.state !== "free");
+  bays.push({ key: "unnamed", group: null, computers: unnamed.map((place, index) => ({ key: `unnamed-${index}`, row: null, place })) });
+  return { bays: bays.filter((bay) => bay.computers.length), free: places.filter((place) => place.state === "free").length };
 }

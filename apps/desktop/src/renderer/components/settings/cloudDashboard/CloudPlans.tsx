@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowSquareOut, Coins, CreditCard, Info, Infinity, Lightning, Megaphone, MoonStars, Robot, Sparkle } from "@phosphor-icons/react";
+import { ArrowSquareOut, Coins, CreditCard, Infinity, Lightning, Megaphone, Sparkle } from "@phosphor-icons/react";
 import { noteSponsoredNoticeShown, setCloudSponsoredConsent } from "../../../state/cloudAccountStore";
 import { useOnScreen } from "../../chat/sponsored/sponsoredOnScreen";
 import { turnOnSponsoredCards } from "../../chat/sponsored/SponsoredReplySlot";
@@ -18,7 +18,6 @@ import {
   cloudPlanIdOf,
   cloudPlanLabelOf,
   cloudPlanComputerLimitOf,
-  formatCloudCentsPerHour,
   formatCloudDate,
   type CloudAccountState,
   type CloudPaidPlanId,
@@ -39,6 +38,7 @@ import { CloudPhoneProviderPick } from "./CloudPhoneProviderPick";
 import { SettingsToggle } from "../primitives/SettingsControls";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
 import { CloudFreeGithubNotice } from "./CloudFreeGithubNotice";
+import { CardFold, useCardFold } from "./CardFold";
 import { useStillWhenHidden } from "./CloudSky";
 import { PlanCard, PlanCardGrid } from "../../../../shared/planCards/PlanCards";
 import { planCardModel } from "../../../../shared/planCards/planCardModel";
@@ -73,20 +73,10 @@ const SPONSORED_GPC_OFF =
 /** The extra credits switch on this card: the hero's "When credits run out" links here. */
 export const CLOUD_EXTRA_ANCHOR = "cloud-extra";
 
+const DETAILS_ID = "cloud-plan-details";
+
 type Column = { id: CloudPlanId; facts: CloudPlanFacts };
 
-
-/**
- * Plans side by side (what each includes, the current one marked) with one
- * action per plan, then the paid plan's extra credits, and the way to
- * Stripe's billing page. The cards are the website's own (`shared/planCards`):
- * a price, the month's credits, one example and what is always free. What else
- * the credits buy is the table under them, and how many computers a plan
- * allows is said once, in the fine print. Every number is the server catalog's.
- *
- * Reads nothing of its own: the account comes from the page's computer list.
- * Account level, so no pin.
- */
 /** A plan card's one tag: "Your plan", or "From Dec 1" for the plan that takes over at the period's end. Null when neither applies. */
 function planCardTag({ isCurrent, startsLater, until }: { isCurrent: boolean; startsLater: boolean; until: string }): ReactNode {
   if (isCurrent) return <span className="adecd-plancard-tag" data-tone="current">Your plan</span>;
@@ -94,6 +84,17 @@ function planCardTag({ isCurrent, startsLater, until }: { isCurrent: boolean; st
   return null;
 }
 
+/**
+ * Plans side by side (what each includes, the current one marked) with one
+ * action per plan, then the paid plan's extra credits, and the way to
+ * Stripe's billing page. The cards are the website's own (`shared/planCards`):
+ * a price, the month's credits and what is always free. How many computers a
+ * plan allows is the line under them; the rules that matter now and then are
+ * one click away ("Plan details"). Every number is the server catalog's.
+ *
+ * Reads nothing of its own: the account comes from the page's computer list.
+ * Account level, so no pin.
+ */
 export function CloudPlans({ account, onChanged, newPlanId = null }: {
   account: CloudAccountState;
   onChanged: () => void;
@@ -105,6 +106,7 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   useStillWhenHidden(sectionRef);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [detailsOpen, setDetailsOpen] = useCardFold("plans", false);
   // A downgrade past the cheaper plan's computers: the question first (CloudPlanLimitsDialog).
   const [asking, setAsking] = useState<CloudPaidPlanId | null>(null);
 
@@ -159,7 +161,8 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
   // The ADE Cloud iPhone shows only to an account that has it (`on`); everyone else sees nothing of it.
   // It draws from the credits, so no plan lists minutes of its own.
   const phoneOn = account.phone?.access === "on";
-  const currentExtraCents = cloudExtraHourCentsOf(current, catalog);
+  const extraPrice = words.extraPrice(cloudExtraHourCentsOf(current, catalog) ?? catalog.extraHourCents);
+  const paidUses = phoneOn ? "Bigger computers and the iPhone" : "Bigger computers";
   // An account from before the new plans keeps its old hours until its
   // period ends; the table lists the new ones, so the plan's column says so.
   const currentFacts = columns.find((column) => column.id === current)?.facts ?? null;
@@ -315,20 +318,31 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       : nextPlanId
         ? `You move to ${CLOUD_PLAN_LABELS[nextPlanId]} on ${until}.`
         : paid
-          ? `Renews ${until}.`
+          // The hero and the plan's card say when it renews.
+          ? null
           : "Upgrade any time; you pay the difference for the rest of the month.";
 
-  // The account's own notes (a cancel's what-if, old terms, the free plan's rule): said once, in the "how it works" panel.
-  const notes: string[] = [];
+  // "Plan details": what is true of every plan, then the account's own notes (a cancel's what-if, old terms, the free plan's rule).
+  const details: { term: string; text: string }[] = [
+    { term: "Credits", text: `Credits renew every month. Computers sleep on their own a few minutes after work stops, so your ${noun} only go to real work.` },
+    { term: "Computers", text: "Awake or asleep, each one counts. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats." },
+    {
+      term: "Small computers",
+      text: `${freeSmallNeedsCards ? `Unlimited Small Linux hours on paid plans, and on Free in the US with sponsored cards on and a ${BRAND.CLOUD_NAME} chat opened there each week. ` : ""}${CLOUD_SMALL_FAIR_USE_SENTENCE}`,
+    },
+  ];
+  if (outsideAgentPlans.length > 0 && outsideAgentPlans.length < columns.length) {
+    details.push({ term: "Outside agents", text: `Outside agents (through ${BRAND.NAME} MCP) can start ${BRAND.CLOUD_NAME} work on ${outsideAgentPlans.join(", ")}.` });
+  }
   if (hasStripeSubscription && !billing.cancelAtPeriodEnd && account.downgradePreviews?.free) {
-    notes.push(`If you cancel: ${account.downgradePreviews.free.sentence} ${BRAND.NAME} deletes nothing on its own; once Free starts, new computers wait until you clean up or pick what ${BRAND.NAME} frees here.`);
+    details.push({ term: "If you cancel", text: `${account.downgradePreviews.free.sentence} ${BRAND.NAME} deletes nothing on its own; once Free starts, new computers wait until you clean up or pick what ${BRAND.NAME} frees here.` });
   }
   if (keepsOldTerms && afterFacts && oldTerms?.hoursMilli != null) {
-    notes.push(`${CLOUD_PLAN_LABELS[current]} keeps your old ${words.num(oldTerms.hoursMilli)} ${noun} until ${until}. From then ${afterId === current ? "it has" : `you're on ${CLOUD_PLAN_LABELS[afterId]}, with`} ${words.num(afterFacts.includedMilli)} ${noun}, as on its card.`);
+    details.push({ term: "Your old credits", text: `${CLOUD_PLAN_LABELS[current]} keeps your old ${words.num(oldTerms.hoursMilli)} ${noun} until ${until}. From then ${afterId === current ? "it has" : `you're on ${CLOUD_PLAN_LABELS[afterId]}, with`} ${words.num(afterFacts.includedMilli)} ${noun}, as on its card.` });
   }
   // The rule, unless the GitHub notice above already says how it applies to you.
   if (!paid && !githubHeld) {
-    notes.push(`Free needs a GitHub account. If it is under ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old, add a card to start now (no charge). One free plan per GitHub account and per computer.`);
+    details.push({ term: "GitHub on Free", text: `Free needs a GitHub account. If it is under ${CLOUD_FREE_GITHUB_MIN_AGE_DAYS} days old, add a card to start now (no charge). One free plan per GitHub account and per computer.` });
   }
 
   return (
@@ -336,17 +350,15 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
       <header className="kit-card-head">
         <CreditCard size={14} />
         Plans
-        {/* "Renews Dec 13" is on the hero and the plan's card: the head says only what's different. */}
-        {statusLine && !(paid && !pastDue && !billing.cancelAtPeriodEnd && !nextPlanId) ? (
-          <span className="adecd-head-note" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>{statusLine}</span>
-        ) : null}
         {hasStripeSubscription ? (
           <button type="button" className="kit-card-head-action" disabled={busy} onClick={() => void run(bridge?.openBillingPortal)}>
             Manage billing <ArrowSquareOut size={11} />
           </button>
         ) : null}
+        <CardFold open={detailsOpen} onToggle={() => setDetailsOpen(!detailsOpen)} controls={DETAILS_ID} more="Plan details" less="Hide plan details" />
       </header>
-      <div className="kit-card-body">
+      <div className="kit-card-body adecd-plans-body">
+        {statusLine ? <p className="adecd-line" data-tone={pastDue ? "crit" : billing.cancelAtPeriodEnd ? "warn" : undefined}>{statusLine}</p> : null}
         <CloudFreeGithubNotice account={account} onChanged={onChanged} />
         <PlanCardGrid columns={columns.length}>
           {columns.map((column) => {
@@ -388,94 +400,68 @@ export function CloudPlans({ account, onChanged, newPlanId = null }: {
           })}
         </PlanCardGrid>
 
-        {/* Every rate lives in "Sizes and prices"; the plans keep what is true of every plan. */}
-        <div className="adecd-plans-fine" aria-label="What every plan includes">
-          <p>
-            <MoonStars size={12} aria-hidden />
-            <span>
-              {freeSmallNeedsCards ? `Unlimited Small Linux hours on paid plans, and on Free in the US with sponsored cards on and a ${BRAND.CLOUD_NAME} chat opened there each week. ` : ""}
-              Credits renew every month. Computers sleep on their own a few minutes after work stops, so your {noun} only go to real work.
-            </span>
-          </p>
-          <p>
-            <Info size={12} aria-hidden />
-            <span>Cloud computers at a time, awake or asleep: {columns.map((column) => `${CLOUD_PLAN_LABELS[column.id]} ${cloudPlanComputerLimitOf(column.facts)}`).join(", ")}. Lanes and chats are unlimited: free up a lane's computer and the lane keeps its chats.</span>
-          </p>
-          {outsideAgentPlans.length > 0 && outsideAgentPlans.length < columns.length ? (
-            <p><Robot size={12} aria-hidden /><span>Outside agents (through {BRAND.NAME} MCP) can start {BRAND.CLOUD_NAME} work on {outsideAgentPlans.join(", ")}.</span></p>
-          ) : null}
-          {notes.map((note) => <p key={note}><Info size={12} aria-hidden /><span>{note}</span></p>)}
-          <p data-quiet=""><span>{CLOUD_SMALL_FAIR_USE_SENTENCE}</span></p>
-        </div>
+        {/* Every rate lives in "Sizes and prices"; how many computers is the one number the cards don't have. */}
+        <p className="adecd-line">Cloud computers at a time: {columns.map((column) => `${CLOUD_PLAN_LABELS[column.id]} ${cloudPlanComputerLimitOf(column.facts)}`).join(", ")}.</p>
+        {detailsOpen ? (
+          <dl id={DETAILS_ID} className="adecd-plans-details">
+            {details.map(({ term, text }) => <div key={term}><dt>{term}</dt><dd>{text}</dd></div>)}
+          </dl>
+        ) : null}
 
         {extraHours.available || sponsoredToggle || providerPick ? (
           <div className="adecd-addons">
             {sponsoredToggle ? (
-              <div ref={sponsoredRowRef} className="kit-panel adecd-addon" data-on={sponsoredOn || undefined}>
-                <div className="adecd-addon-top">
-                  <span className="adecd-addon-icon"><Megaphone size={15} weight="duotone" /></span>
+              <div ref={sponsoredRowRef} className="adecd-addon">
+                <Megaphone size={14} aria-hidden />
+                <div className="adecd-addon-text">
                   <b>Sponsored cards</b>
-                  <SettingsToggle
-                    checked={sponsoredOn}
-                    disabled={busy}
-                    label="Sponsored cards"
-                    onChange={(enabled) => void run(() => (enabled ? turnOnSponsoredCards(sponsoredToggle.confirmYes === true) : setCloudSponsoredConsent("declined")))}
-                  />
-                </div>
-                <small className="adecd-addon-state">
-                  {!sponsoredOn
-                    ? `Off. When on, free ${SPONSORED_SETTINGS_DO}`
-                    : sponsoredToggle.ads
-                      ? `On.${sponsoredStartsOn || toldHere ? " They start on where you are; you can turn them off here." : ""} Free ${SPONSORED_SETTINGS_DO}`
-                      : `On, but none show for you now: sponsored cards run only in Free ${BRAND.CLOUD_NAME} chats, in the countries Gravity serves.`}
-                </small>
-                {!sponsoredOn && sponsoredToggle.gpcOff ? (
-                  <small className="adecd-addon-state">{SPONSORED_GPC_OFF}</small>
-                ) : null}
-                {sponsoredSmall ? (
-                  <p className="adecd-addon-note" data-free={sponsoredSmall.free || undefined}>
-                    {sponsoredSmall.free ? <Infinity size={13} weight="bold" aria-hidden /> : <Coins size={13} aria-hidden />}
-                    <span>{sponsoredSmall.text}</span>
-                  </p>
-                ) : null}
-                {sponsoredToggle.ads || !sponsoredOn ? (
-                  <small className="adecd-addon-fine">
-                    {SPONSORED_SETTINGS_SENDS}{" "}
-                    <button type="button" className="adecd-linkish" onClick={() => openExternalUrl("https://daex.dev/privacy#sponsored")}>How it works</button>
+                  <small>
+                    {!sponsoredOn
+                      ? `Off. When on, free ${SPONSORED_SETTINGS_DO}`
+                      : sponsoredToggle.ads
+                        ? `On.${sponsoredStartsOn || toldHere ? " They start on where you are; you can turn them off here." : ""} Free ${SPONSORED_SETTINGS_DO}`
+                        : `On, but none show for you now: sponsored cards run only in Free ${BRAND.CLOUD_NAME} chats, in the countries Gravity serves.`}
                   </small>
-                ) : null}
+                  {!sponsoredOn && sponsoredToggle.gpcOff ? <small>{SPONSORED_GPC_OFF}</small> : null}
+                  {sponsoredSmall ? (
+                    <p className="adecd-addon-note" data-free={sponsoredSmall.free || undefined}>
+                      {sponsoredSmall.free ? <Infinity size={13} weight="bold" aria-hidden /> : <Coins size={13} aria-hidden />}
+                      <span>{sponsoredSmall.text}</span>
+                    </p>
+                  ) : null}
+                  {sponsoredToggle.ads || !sponsoredOn ? (
+                    <small>
+                      {SPONSORED_SETTINGS_SENDS}{" "}
+                      <button type="button" className="adecd-linkish" onClick={() => openExternalUrl("https://daex.dev/privacy#sponsored")}>How it works</button>
+                    </small>
+                  ) : null}
+                </div>
+                <SettingsToggle
+                  checked={sponsoredOn}
+                  disabled={busy}
+                  label="Sponsored cards"
+                  onChange={(enabled) => void run(() => (enabled ? turnOnSponsoredCards(sponsoredToggle.confirmYes === true) : setCloudSponsoredConsent("declined")))}
+                />
               </div>
             ) : null}
             {extraHours.available ? (
-              <div id={CLOUD_EXTRA_ANCHOR} className="kit-panel adecd-addon" data-on={extraHours.enabled || undefined}>
-                <div className="adecd-addon-top">
-                  <span className="adecd-addon-icon"><Lightning size={15} weight="duotone" /></span>
+              <div id={CLOUD_EXTRA_ANCHOR} className="adecd-addon">
+                <Lightning size={14} aria-hidden />
+                <div className="adecd-addon-text">
                   <b>{words.extra}</b>
-                  <SettingsToggle
-                    checked={extraHours.enabled}
-                    disabled={busy}
-                    label={words.extra}
-                    onChange={(enabled) => void run(() => bridge?.setExtraHours?.(enabled) ?? Promise.resolve(null))}
-                  />
+                  <small>
+                    {extraHours.enabled
+                      ? `${paidUses} keep going when your ${noun} run out, at ${extraPrice}, billed after use.`
+                      : `${paidUses} stop when your ${noun} run out. Turn on to keep going at ${extraPrice}, billed after use.`}
+                    {extraHours.usedMilli > 0 ? ` ${words.num(extraHours.usedMilli)} extra credits used this month.` : ""}
+                  </small>
                 </div>
-                <div className="adecd-addon-price">
-                  {words.scale === 1 ? (
-                    <>
-                      <b className="kit-num" data-face="ui">{formatCloudCentsPerHour(currentExtraCents ?? catalog.extraHourCents)}</b>
-                      <span>{words.perUnit} once your plan's run out, billed after use</span>
-                    </>
-                  ) : (
-                    <>
-                      <b className="kit-num" data-face="ui">{words.extraPrice(currentExtraCents ?? catalog.extraHourCents)}</b>
-                      <span>once your plan's run out, billed after use</span>
-                    </>
-                  )}
-                </div>
-                <small className="adecd-addon-state">
-                  {extraHours.enabled
-                    ? `On.${extraHours.usedMilli > 0 ? ` ${words.num(extraHours.usedMilli)} extra credits used this month.` : " Bigger computers and the iPhone keep going when your credits run out."}`
-                    : "Off. Bigger computers and the iPhone stop when your credits run out; Small computers keep working."}
-                </small>
+                <SettingsToggle
+                  checked={extraHours.enabled}
+                  disabled={busy}
+                  label={words.extra}
+                  onChange={(enabled) => void run(() => bridge?.setExtraHours?.(enabled) ?? Promise.resolve(null))}
+                />
               </div>
             ) : null}
             {providerPick ? <CloudPhoneProviderPick choice={providerPick} onChanged={onChanged} /> : null}

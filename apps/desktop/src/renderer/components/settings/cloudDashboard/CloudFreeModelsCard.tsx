@@ -39,15 +39,10 @@ export function CloudFreeModelsCard({ account, onChanged }: { account: CloudAcco
         <SettingsToggle checked={on} disabled={busy} label={`${BRAND.NAME} Free Models`} onChange={flip} />
       </header>
       <div className="kit-card-body">
-        <p className="adecd-freemodels-line">
-          {on
-            ? "On. Free models show in the model picker, on any computer and any plan. Turning this off stops them on every device."
-            : "Off. When on, free models show in the model picker, on any computer and any plan."}
-        </p>
-        <p className="adecd-freemodels-line" data-quiet="">
-          {cloudPricingOf(account)
-            ? "They are free because each chat that uses one shows ads, also with ads off above. The Ads switch sets the price of cloud computers only."
-            : "They are free because each chat that uses one shows ads."}
+        <p className="adecd-line">
+          Free models in the model picker, on every device you use and on any plan. {cloudPricingOf(account)
+            ? "Each chat that uses one shows ads, even with the Ads switch off: that one only sets the price of cloud computers."
+            : "Each chat that uses one shows ads."}
         </p>
       </div>
     </section>

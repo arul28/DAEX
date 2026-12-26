@@ -1,0 +1,153 @@
+/*
+ * The shelf (Settings › DAEX Cloud, `CloudShelf`): the account's computers as
+ * small computers on one line, together with the others of their Lead. A lit
+ * screen shows the same sky as the chat's cards; a dark one sleeps. Nothing loops.
+ */
+.adecsh, .adecsh-card { --adecsh-case: #4b4a63; }
+[data-theme="light"] :is(.adecsh, .adecsh-card) { --adecsh-case: #c9c7da; }
+.adecsh {
+  --adecsh-line: color-mix(in srgb, var(--color-fg) 15%, transparent);
+  --adecsh-row: 62px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px 26px;
+  padding: 10px 14px 4px;
+}
+.adecsh-bay { display: flex; flex-direction: column; min-width: min(100%, 132px); max-width: 100%; }
+.adecsh-bay[data-free] { min-width: 0; }
+/* The line under each row of computers, however many rows a narrow page makes. */
+.adecsh-bay > ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: repeating-linear-gradient(to bottom, transparent 0 calc(var(--adecsh-row) - 1px), var(--adecsh-line) calc(var(--adecsh-row) - 1px) var(--adecsh-row));
+}
+.adecsh-bay > ul > li { display: flex; align-items: flex-end; height: var(--adecsh-row); padding-bottom: 1px; }
+.adecsh-slot { display: flex; }
+.adecsh-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  width: 0;
+  min-width: 100%;
+  margin: 0;
+  padding: 7px 0 0;
+  border: 0;
+  background: none;
+  color: var(--kit-text-3);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  text-align: left;
+}
+.adecsh-label > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.adecsh-label { color: var(--kit-text-2); cursor: pointer; }
+button.adecsh-label:hover { color: var(--color-fg); }
+button.adecsh-label:hover > span:last-child { text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--kit-text-3); }
+button.adecsh-label:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 2px; border-radius: 4px; }
+
+/* ── One computer ── */
+.adecsh-pc { position: relative; display: flex; flex-direction: column; align-items: center; flex: none; width: var(--w); padding: 0; border: 0; background: none; color: inherit; font: inherit; }
+button.adecsh-pc { cursor: pointer; }
+.adecsh-screen {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 1.52;
+  overflow: hidden;
+  border: 2px solid var(--adecsh-case);
+  border-radius: 6px;
+  background: #171438 var(--adecsh-sky) 40% 78% / 260% auto;
+  color: #fff;
+  font-size: clamp(14px, calc(var(--w, 56px) * 0.29), 21px);
+}
+.adecsh-screen::after { content: ""; position: absolute; inset: 0; background: transparent; }
+.adecsh-screen > svg { position: relative; z-index: 1; display: block; filter: drop-shadow(0 1px 2px rgba(12, 8, 50, 0.65)); }
+.adecsh-screen > [data-pr="open"] { color: #9ff0bd; }
+.adecsh-screen > [data-pr="merged"] { color: #d9c8ff; }
+.adecsh-screen > [data-pr="closed"] { color: #ffb3ab; }
+.adecsh-stand { position: relative; display: grid; place-items: center; width: 24%; height: 5px; background: var(--adecsh-case); }
+.adecsh-stand::after { content: ""; position: absolute; bottom: 0; left: -45%; right: -45%; height: 2px; border-radius: 2px 2px 0 0; background: var(--adecsh-case); }
+
+.adecsh-pc[data-state="running"] > .adecsh-screen { box-shadow: 0 0 14px -1px rgba(255, 196, 110, 0.5); }
+.adecsh-pc[data-state="running"] { --adecsh-case: #8d83c9; }
+.adecsh-pc[data-state="asleep"] > .adecsh-screen::after { background: rgba(15, 12, 38, 0.8); }
+.adecsh-pc[data-state="asleep"] > .adecsh-screen > svg { opacity: 0.6; }
+.adecsh-pc[data-state="busy"] > .adecsh-screen::after { background: rgba(15, 12, 38, 0.52); }
+.adecsh-pc[data-state="failed"] > .adecsh-screen { background: #3b1524; color: #ff9aa8; }
+.adecsh-pc[data-state="failed"] { --adecsh-case: color-mix(in srgb, var(--kit-crit) 62%, #4b4a63); }
+.adecsh-pc[data-state="free"] > .adecsh-screen { border: 1px dashed color-mix(in srgb, var(--color-fg) 24%, transparent); background: none; }
+.adecsh-pc[data-state="free"] { --adecsh-case: color-mix(in srgb, var(--color-fg) 11%, transparent); }
+/* An iMac's chin, with its mark. */
+.adecsh-pc[data-mac] > .adecsh-screen { border-bottom-width: 9px; }
+.adecsh-pc[data-mac] > .adecsh-stand > svg { position: absolute; top: -8.5px; color: rgba(255, 255, 255, 0.92); }
+[data-theme="light"] .adecsh-pc[data-mac]:not([data-state="running"]) > .adecsh-stand > svg { color: rgba(30, 26, 60, 0.7); }
+
+button.adecsh-pc > .adecsh-screen { transition: transform 130ms ease-out; }
+button.adecsh-pc:hover > .adecsh-screen { transform: translateY(-2px); }
+button.adecsh-pc:focus-visible { outline: none; }
+button.adecsh-pc:focus-visible > .adecsh-screen { outline: 2px solid var(--adec-400); outline-offset: 2px; }
+
+.adecsh-badge { position: absolute; top: -5px; right: -5px; display: grid; place-items: center; width: 15px; height: 15px; border-radius: 50%; box-shadow: 0 0 0 2px var(--kit-card-solid, var(--color-card)); color: #201502; background: #ffb545; }
+.adecsh-badge[data-tone="ok"] { background: #3ecf7c; color: #04240f; }
+
+.adecsh-sum { margin: 0; padding: 10px 14px 14px; font-size: 12.5px; color: var(--kit-text-2); font-variant-numeric: tabular-nums; }
+.adecsh-sum b { font-weight: 500; color: var(--color-fg); }
+
+/* ── One computer's card ── */
+.adecsh-card {
+  overflow: hidden;
+  border: 1px solid var(--color-border);
+  border-radius: 16px;
+  background: var(--color-card);
+  box-shadow: 0 16px 34px -14px rgba(0, 0, 0, 0.5);
+  color: var(--color-fg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.adecsh-card p { margin: 0; }
+.adecsh-card > header { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 14px; padding: 14px 14px 12px; }
+.adecsh-card > header b { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 14px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.adecsh-card-state { display: flex; align-items: baseline; gap: 6px; margin-top: 2px !important; color: var(--kit-text-2); }
+.adecsh-card-state > i { flex: none; align-self: center; width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, var(--adec-400) 58%, transparent); }
+.adecsh-card-state[data-state="running"] { color: var(--color-fg) !important; }
+.adecsh-card-state[data-state="running"] > i { background: #f2a93b; }
+.adecsh-card-state[data-state="busy"] > i { background: var(--adec-400); }
+.adecsh-card-state[data-state="failed"] > i { background: var(--kit-crit); }
+.adecsh-card-due { display: flex; align-items: center; gap: 6px; padding: 0 14px 10px; color: var(--kit-warn); }
+.adecsh-card > dl { display: grid; gap: 5px; margin: 0; padding: 11px 14px 12px; border-top: 1px solid var(--kit-rule); }
+.adecsh-card > dl > div { display: grid; grid-template-columns: 74px minmax(0, 1fr); gap: 10px; }
+.adecsh-card dt { color: var(--kit-text-3); }
+.adecsh-card dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.adecsh-card dd[data-tone="ok"] { color: var(--kit-ok); }
+.adecsh-card dd[data-tone="warn"] { color: var(--kit-warn); }
+.adecsh-card dd > .kit-meter { display: block; margin-top: 5px; }
+.adecsh-card-note { padding: 0 14px 12px; color: var(--kit-text-2); }
+.adecsh-card > footer { display: flex; gap: 8px; padding: 0 14px 14px; }
+
+/* ── What needs the person: plain lines, no boxes ── */
+.adecsh-attention { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--kit-rule); }
+.adecsh-line { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 0 8px; padding: 10px 14px; font-size: 12.5px; line-height: 1.45; }
+.adecsh-line + .adecsh-line { padding-top: 0; }
+.adecsh-line > svg { align-self: start; width: 14px; height: 14px; margin-top: 2px; color: var(--kit-warn); }
+.adecsh-line[data-tone="crit"] > svg { color: var(--kit-crit); }
+.adecsh-line b { font-weight: 500; }
+.adecsh-line p { margin: 0; max-width: 100ch; color: var(--kit-text-2); }
+.adecsh-line-acts { display: flex; gap: 8px; margin-left: 16px; }
+.adecsh-attention-more { padding: 0 14px 12px 36px; font-size: 12.5px; }
+
+@container adecd (max-width: 620px) {
+  .adecsh { gap: 14px 18px; }
+  .adecsh-line { grid-template-columns: 14px minmax(0, 1fr); }
+  .adecsh-line-acts { grid-column: 2; margin: 6px 0 0; }
+}
+@media (prefers-reduced-motion: reduce) { button.adecsh-pc > .adecsh-screen { transition: none; } }
+html[data-motion="reduced"] button.adecsh-pc > .adecsh-screen { transition: none; }
+/* The shelf says how many are free, so a phone-wide header leaves its count out. */
+@container adecd (max-width: 480px) { #cloud-lanes > .kit-card-head > .kit-card-head-count { display: none; } }

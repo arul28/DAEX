@@ -1,0 +1,6 @@
+/* CardFold: the caret turns when the fold is open. The button itself is the kit's header action. */
+.adecd-fold > svg { flex: none; transition: transform 140ms ease-out; }
+.adecd-fold[aria-expanded="true"] > svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) {
+  .adecd-fold > svg { transition: none; }
+}

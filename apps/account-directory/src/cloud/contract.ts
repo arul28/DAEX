@@ -2023,6 +2023,8 @@ export type CloudIdleHeldWords = {
   title: string;
   /** What the person can do, in one short sentence. */
   action: string;
+  /** Why the work isn't saved, in one sentence (also in `why`). */
+  reason: string;
   /** "Why?": the cleanup's rule, the reason, the files git ignores, when ADE checks again. */
   why: string[];
   /** The one confirm before "Delete anyway": what is lost, and what stays. */
@@ -2060,11 +2062,12 @@ export function idleHeldWords(
         ? `Files git ignores, such as .env, are never saved. ${BRAND.NAME} couldn't read every lane to list them.`
         : null;
   const retryAt = entry.held.retryAt ?? entry.deletesAt;
+  reason ||= CLOUD_BACKUP_NOT_SAVED_SENTENCE;
   const why = [
     entry.idleDays
       ? `${BRAND.CLOUD_NAME} deletes a computer${entry.usualDays != null ? " with a disk this size" : ""} after ${entry.idleDays} days without use, and saves its ${laneName ? "lane's " : ""}work first.`
       : `${BRAND.CLOUD_NAME} deletes a computer that isn't used, and saves its ${laneName ? "lane's " : ""}work first.`,
-    reason || CLOUD_BACKUP_NOT_SAVED_SENTENCE,
+    reason,
     ...(ignoredLine ? [ignoredLine] : []),
     kind === "none" ? `${BRAND.NAME} tries again by itself ${inHowLong(retryAt, now)}.` : `${BRAND.NAME} checks again ${inHowLong(retryAt, now)}.`,
   ];
@@ -2077,6 +2080,7 @@ export function idleHeldWords(
   return {
     title: `${BRAND.NAME} didn't delete ${subject} because it couldn't save its work.`,
     action: idleHeldAction(kind, laneName != null),
+    reason,
     why,
     confirm: { title: `Delete ${subject} without saving its work?`, body, confirmLabel: "Delete computer" },
   };

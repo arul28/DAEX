@@ -1,5 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
-import { Check, Question, X } from "@phosphor-icons/react";
+import { useMemo, useState } from "react";
 import { cloudAccountComputers, formatCloudGb, type CloudAccountState } from "../../../../shared/adeCloud";
 import { ipcErrorMessage } from "../../../lib/format";
 import { showToast } from "../../app/toast/toastStore";
@@ -23,9 +22,9 @@ function computersLine(account: CloudAccountState): string {
 }
 
 /**
- * "Free up space": the cloud lanes biggest first, then the longest unused,
- * each with what its computer last said about its work (Safe to delete:
- * pull request merged, nothing unpushed). The person picks per lane; ADE
+ * "Free up space": the cloud lanes biggest first, then the longest unused, one
+ * line each with what its computer last said about its work. What the two
+ * choices do is said once, above the list. The person picks per lane; DAEX
  * deletes nothing they did not pick, and asks again before a delete that
  * isn't marked safe. No plan limits disk: the sheet frees
  * computers (each counts toward the plan's computers) and the disk on them.
@@ -134,11 +133,11 @@ export function CloudFreeUpSpace({
     <Dialog
       open
       placement="right"
-      width={440}
+      width={560}
       onOpenChange={(open) => { if (!open && !busy) onClose(); }}
       dismissible={!busy}
       title="Free up space"
-      description={`${computersLine(account)}Biggest lanes first.`}
+      description={`${computersLine(account)}The biggest lanes come first.`}
       footerStart={<span className="adecd-sheet-total">{picked.length ? `Frees ${formatCloudGb(freedGb)}` : "Pick what to free"}</span>}
       actions={[
         { label: busy ? "Working…" : "Free up space", onClick: () => void apply(), disabled: busy || !picked.length || !canAct, variant: "solid" },
@@ -146,70 +145,55 @@ export function CloudFreeUpSpace({
       ]}
     >
       {!canAct ? <p className="adecd-error">{CLOUD_LANE_LIFE_UNAVAILABLE}</p> : null}
-      <div className="adecd-free">
+      <dl className="adecd-free-key">
+        <div><dt>Free</dt><dd>The lane and its chats stay. {BRAND.NAME} pushes its work, then removes the computer. Your next message makes a new one.</dd></div>
+        <div><dt>Delete</dt><dd>The lane, its computer and its chats go.</dd></div>
+      </dl>
+      <ul className="adecd-free">
         {ordered.map((lane) => {
           const choice = choices[lane.key] ?? "keep";
-          const reported = reportedPrOf(lane.work, lane.machine?.lane?.laneId);
-          const prState = reported === undefined ? lane.work?.prState ?? null : reported?.state ?? null;
-          const set = (next: Choice) => setChoices((current) => ({ ...current, [lane.key]: next }));
+          const name = laneDisplayName(lane);
+          const work = workWords(lane);
+          const options: ReadonlyArray<[Choice, string]> = lane.noLane ? [["keep", "Keep"], ["delete", "Delete"]] : [["keep", "Keep"], ["free", "Free"], ["delete", "Delete"]];
           return (
-            <div key={lane.key} className="kit-panel adecd-fl" data-safe={lane.safe ? "1" : "0"}>
-              <div className="adecd-fl-top">
-                {lane.tier ? <CloudSizeIcon tier={lane.tier.id} size={16} /> : <CloudMark size={16} brand />}
-                <b>{laneDisplayName(lane)}</b>
-                <span className="kit-num">{formatCloudGb(lane.diskGb)}</span>
-                <span className="adecd-grow" />
-                {lane.safe ? <span className="kit-tag" data-tone="ok">Safe to delete</span> : null}
-                {lane.old ? <span className="kit-tag" data-tone="warn">Not used for a long time</span> : null}
+            <li key={lane.key}>
+              {lane.tier ? <CloudSizeIcon tier={lane.tier.id} size={14} /> : <CloudMark size={14} />}
+              <div>
+                <b title={name}>{name}</b>
+                <small>{work ? <span data-tone={lane.safe ? "ok" : undefined}>{work}. </span> : null}{lastRunText(lane, now)}</small>
               </div>
-              <div className="adecd-fl-meta">{lastRunText(lane, now)}</div>
-              {/* One a chat borrowed holds no lane: there is no work to say anything about. */}
-              {lane.machine?.runnerChatId ? null : (
-                <div className="adecd-fl-safe">
-                  {lane.work ? (
-                    <>
-                      <Mark state={prState === "merged"} yes="Pull request merged" no={prState ? `Pull request ${prState}` : "No pull request"} />
-                      <Mark state={!lane.work.unpushed} yes="Nothing unpushed" no="Has unpushed work" />
-                    </>
-                  ) : (
-                    <Mark state={null} yes="" no="" />
-                  )}
-                </div>
-              )}
-              <div className="adecd-fl-choices" role="radiogroup" aria-label={`What to do with ${laneDisplayName(lane)}`}>
-                <ChoiceButton on={choice === "keep"} onPick={() => set("keep")} title="Keep it" hint="Nothing changes." />
-                {lane.noLane ? null : (
-                  <ChoiceButton on={choice === "free"} onPick={() => set("free")} title="Keep the lane, free its computer" hint={`${BRAND.NAME} pushes the work, then removes the computer. The next message makes a fresh one.`} />
-                )}
-                <ChoiceButton
-                  on={choice === "delete"}
-                  onPick={() => set("delete")}
-                  title={lane.noLane ? "Delete the computer" : "Delete the lane"}
-                  hint={lane.machine?.runnerChatId ? BORROWED_COMPUTER_GOES : lane.noLane ? "The computer and its chats go." : "The lane, its computer and its chats go."}
-                  tone="crit"
-                />
+              <span className="kit-num">{formatCloudGb(lane.diskGb)}</span>
+              <div className="kit-seg" data-case="sentence" role="radiogroup" aria-label={`What to do with ${name}`}>
+                {options.map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    role="radio"
+                    aria-checked={choice === value}
+                    data-tone={value === "delete" ? "crit" : undefined}
+                    disabled={busy}
+                    onClick={() => setChoices((current) => ({ ...current, [lane.key]: value }))}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
-            </div>
+            </li>
           );
         })}
-        {!ordered.length ? <p className="adecd-empty">No cloud lanes hold disk now.</p> : null}
-      </div>
+      </ul>
+      {!ordered.length ? <p className="adecd-empty">No cloud lanes hold disk now.</p> : null}
     </Dialog>
   );
 }
 
-function Mark({ state, yes, no }: { state: boolean | null; yes: string; no: string }) {
-  if (state == null) return <span className="adecd-mark" data-state="unknown"><Question size={11} />Work not checked yet: the computer reports it the next time it goes idle</span>;
-  return state
-    ? <span className="adecd-mark" data-state="yes"><Check size={11} weight="bold" />{yes}</span>
-    : <span className="adecd-mark" data-state="no"><X size={11} weight="bold" />{no}</span>;
-}
-
-function ChoiceButton({ on, onPick, title, hint, tone }: { on: boolean; onPick: () => void; title: string; hint: ReactNode; tone?: "crit" }) {
-  return (
-    <button type="button" role="radio" aria-checked={on} className="adecd-choice" data-tone={tone} onClick={onPick}>
-      <span className="adecd-radio" aria-hidden="true" />
-      <span><b>{title}</b><small>{hint}</small></span>
-    </button>
-  );
+/** What its computer last said about its work; nothing for one that holds no lane. */
+function workWords(lane: DashLane): string | null {
+  if (lane.noLane) return null;
+  if (lane.safe) return "Safe to delete";
+  if (!lane.work) return "Work not checked yet";
+  if (lane.work.unpushed) return "Has work that isn't on GitHub";
+  const reported = reportedPrOf(lane.work, lane.machine?.lane?.laneId);
+  const state = reported === undefined ? lane.work.prState ?? null : reported?.state ?? null;
+  return state ? `Pull request ${state}` : "No pull request";
 }

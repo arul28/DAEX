@@ -28,8 +28,6 @@ export type { CloudComputerAction, CloudComputerOs, CloudMacOffer, CloudMacState
 export const CLOUD_DEFAULT_OS_SETTING_KEY = "cloudDefaultOs";
 /** The synced account setting: the line that says what a Mac's stop keeps was shown beside its first stop. */
 export const CLOUD_MAC_STOP_SEEN_SETTING_KEY = "cloudMacStopSeen";
-/** The synced account setting: Settings' "How a DAEX Cloud Mac works" box was read. */
-export const CLOUD_MAC_EXPLAINER_READ_SETTING_KEY = "cloudMacExplainerRead";
 
 /** How long a Mac takes to start, in the server's words ("in a minute or two"); never the catalog's seconds. */
 export { CLOUD_MAC_START_WORDS } from "../../../account-directory/src/cloud/contract";

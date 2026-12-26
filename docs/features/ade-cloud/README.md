@@ -149,8 +149,10 @@ size model every surface reads), `cloudMentions.ts` (`@cloud:linux`,
 
 UI: `renderer/components/settings/cloudDashboard/*` (what uses each computer:
 `cloudUse.ts` groups the rows, `useCloudUsers.ts` gathers the chats and lanes,
-`CloudUseTable.tsx` draws them, `openCloudUse.ts` opens one, `cloudRowActions.tsx`
-is the ⋯ menu),
+`CloudShelf.tsx` draws the computers, one small screen each, with a card on hover;
+`CloudUseTable.tsx` is the list, mounted only while it is open (`CardFold.tsx`);
+`cloudUseWords.ts` has the words both use, `CloudAttention.tsx` the lines that
+need a decision, `openCloudUse.ts` opens one, `cloudRowActions.tsx` is the ⋯ menu),
 `renderer/components/cloudLane/*` (`CloudLaneHeaderButton.tsx`,
 `CloudLaneComputerPanel.tsx`, `cloudLaneStatus.ts`, `cloudSignInAgain.ts`,
 `CloudLaneSavedWork.tsx`),
@@ -414,9 +416,9 @@ NoMac, everything else to Agent 37. Contract shapes: `CloudMacOffer`,
   the saved `cloudDefaultOs` (synced account setting) applies only to a
   person's own picks on desktop and web. Agents, DAEX MCP, automations and
   `daex` without `--os mac` start Linux, and an agent's Mac start needs the
-  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac. Settings' Mac pieces are
-  their own components (`CloudMacRowNote`, `CloudMacExplainer`,
-  `CloudMacSizeCard`, `CloudMacRateRow`), each fact in one of them.
+  person's yes or a saved always-allow rule for Macs (below). A kept Mac lane continues on a Mac. In Settings, a Mac's
+  own facts are in its card on the shelf (`CloudShelf.tsx`) and its price is a
+  row of the price table (`CloudSizes.tsx`).
 - **Known limit.** The phone doesn't read the synced `cloudDefaultOs`: its
   pick starts on Linux each time, until that setting reaches iOS.
 

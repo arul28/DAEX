@@ -8,6 +8,7 @@ import {
   cloudSizeInKind,
   cloudSizeKinds,
   cloudSizeNoun,
+  cloudSizeShortLabel,
   cloudTierFacts,
   cloudTierHoursAt,
   cloudTierUsesHours,
@@ -56,6 +57,7 @@ export function CloudSizeStepper({
   extraKind = null,
   disabled = false,
   byKind,
+  named = false,
 }: {
   tiers: readonly CloudTier[];
   /** The size shown. Null (not known yet) shows the first one. */
@@ -78,6 +80,8 @@ export function CloudSizeStepper({
   disabled?: boolean;
   /** Kept by a caller that outlives the stepper (a popover's button): without it, a closed popover forgets the sizes. */
   byKind?: CloudSizesByKind;
+  /** The size leads with its name ("Medium"), then its shape, and says what it runs only where its kind doesn't: Settings, whose layout has the kind beside it. */
+  named?: boolean;
 }) {
   const factsId = useId();
   const kinds = cloudSizeKinds(tiers);
@@ -90,7 +94,8 @@ export function CloudSizeStepper({
   }, [last, picked]);
   if (!shown) return null;
   const extraOn = extraKind?.on === true;
-  const steps = kinds.find((kind) => kind.type === shown.type)!.sizes;
+  const shownKind = kinds.find((kind) => kind.type === shown.type)!;
+  const steps = shownKind.sizes;
   const at = steps.indexOf(shown);
 
   const pickStep = (index: number) => {
@@ -179,11 +184,13 @@ export function CloudSizeStepper({
             >
               <span className="adecs-face-title">
                 <CloudSizeIcon tier={shown.id} size={20} />
-                <b>{CLOUD_KIND_LABELS[shown.type]} · {shown.cpu} CPU · {shown.memoryGb} GB</b>
+                <b>{named ? cloudSizeShortLabel(shown) : `${CLOUD_KIND_LABELS[shown.type]} · ${shown.cpu} CPU · ${shown.memoryGb} GB`}</b>
                 {shown.id === markId ? <span className="kit-tag" data-tone="accent">{markLabel}</span> : null}
               </span>
               <span className="adecs-face-sub">
-                {[isCloudTierId(shown.id) ? shown.label : null, shown.diskMaxGb != null ? `Disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(" · ")}
+                {named
+                  ? [`${shown.cpu} CPU`, `${shown.memoryGb} GB memory`, shown.diskMaxGb != null ? `disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(", ")
+                  : [isCloudTierId(shown.id) ? shown.label : null, shown.diskMaxGb != null ? `Disk up to ${shown.diskMaxGb} GB` : null].filter(Boolean).join(" · ")}
               </span>
               {/* Its row stays with one step too, so the arrows keep their place from kind to kind. */}
               <span className="adecs-pips" aria-hidden>
@@ -200,6 +207,7 @@ export function CloudSizeStepper({
             v3={priced != null}
             view={view}
             refusal={refusalOf?.(shown) ?? null}
+            saidRuns={named ? cloudKindRuns(shownKind) : null}
           />
         </>
       )}
@@ -250,7 +258,7 @@ function StepArrow({ side, to, disabled, onStep }: { side: "smaller" | "bigger";
 }
 
 /** What the size shown costs, how long the hours left last on it, and what it runs. */
-function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
+function StepFacts({ id, tier, leftMilli, words, v3, view, refusal, saidRuns }: {
   id: string;
   tier: CloudTier;
   leftMilli: number | null;
@@ -260,6 +268,8 @@ function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
   /** Its ads, as they price this start: null where it pays the full price. */
   view: CloudAdsView | null;
   refusal: string | null;
+  /** What it runs, when its kind already says so beside it: not said twice. */
+  saidRuns: string | null;
 }) {
   const facts = cloudTierFacts(tier, words);
   // The price this start pays now: with ads while they are on, unless it pays the full one.
@@ -274,7 +284,7 @@ function StepFacts({ id, tier, leftMilli, words, v3, view, refusal }: {
     <div id={id} className="adecs-facts">
       {left ? <span className="adecs-left"><b className="kit-num" data-face="ui">{left.big}</b> {left.rest}</span> : null}
       <span className="adecs-price kit-num" data-face="ui">{capitalizeCloudPhrase(price)}</span>
-      <span className="adecs-runs">{facts.runs}</span>
+      {facts.runs !== saidRuns ? <span className="adecs-runs">{facts.runs}</span> : null}
       {refusal ? <span style={{ color: noticeTone("warning").text }}>{refusal}</span> : null}
     </div>
   );

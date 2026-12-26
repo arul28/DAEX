@@ -215,24 +215,26 @@
 .adecd-parts .kit-meter > span { background: var(--adec-400); }
 
 /* A tier change's steps, and a lane without a computer, take the panel's full width. */
-.adecd-jobs { display: flex; flex-direction: column; gap: 8px; }
+.adecd-jobs { display: flex; flex-direction: column; gap: 8px; padding: 0 14px 12px; }
 
 /* Every kit button on the dashboard (Clear caches, Look inside, the lane actions) takes the dashboard's ring. */
 .adecd .kit-btn:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
 
-/* Free up space */
-.adecd-free { display: flex; flex-direction: column; gap: 8px; }
-.adecd-fl { padding: 10px 12px 12px; }
-.adecd-fl-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.adecd-fl-top b { font-size: 12.5px; font-weight: 600; }
-.adecd-fl-top .kit-num { font-size: 11px; color: var(--kit-text-2); }
-.adecd-fl-meta { margin-top: 3px; font-size: 11px; color: var(--kit-text-3); }
-.adecd-fl-safe { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 6px; }
-.adecd-mark { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--kit-text-2); }
-.adecd-mark[data-state="yes"] svg { color: var(--kit-ok); }
-.adecd-mark[data-state="no"] svg { color: var(--kit-warn); }
-.adecd-mark[data-state="unknown"] { color: var(--kit-text-3); }
-.adecd-fl-choices { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+/* Free up space: one line for each computer, the choices in one column. */
+.adecd-free-key { display: grid; gap: 4px; margin: 0 0 10px; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+.adecd-free-key > div { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 8px; }
+.adecd-free-key dt { font-weight: 500; color: var(--color-fg); }
+.adecd-free-key dd { margin: 0; }
+.adecd-free { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.adecd-free > li { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto 168px; align-items: center; gap: 0 10px; min-height: 52px; padding: 6px 0; border-top: 1px solid var(--kit-rule); font-size: 12.5px; }
+.adecd-free > li > div:not(.kit-seg) { min-width: 0; }
+.adecd-free b { display: block; overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.adecd-free small { display: block; font-size: 11.5px; line-height: 1.4; color: var(--kit-text-3); }
+.adecd-free small [data-tone="ok"] { color: var(--kit-ok); }
+.adecd-free .kit-num { font-size: 11.5px; color: var(--kit-text-2); }
+.adecd-free .kit-seg { justify-self: end; }
+.adecd-free .kit-seg > button { height: 24px; }
+.adecd-free .kit-seg > button[data-tone="crit"][aria-checked="true"] { background: color-mix(in srgb, var(--kit-crit) 16%, transparent); color: var(--kit-crit); }
 .adecd-choice {
   display: flex;
   align-items: flex-start;
@@ -355,7 +357,13 @@ html[data-motion="reduced"] .adecd-puffs { display: none; }
   white-space: nowrap;
 }
 .adecd-card .kit-card-head-action { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+/* A second action (a card's own, then its fold) sits beside the first. */
+.adecd-card .kit-card-head-action + .kit-card-head-action { margin-left: 0; }
 .adecd-lead { margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+/* A card's one line of text: it starts where the header's title does, after the icon (14px) and its gap (8px). */
+.adecd-line { margin: 0; padding-left: 22px; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+.adecd-line[data-tone="crit"] { color: var(--kit-crit); }
+.adecd-line[data-tone="warn"] { color: var(--kit-warn); }
 
 /* Still while out of view, hidden, or under reduced motion. */
 [data-still="true"] .adecd-cta::before { animation-play-state: paused !important; }
@@ -574,27 +582,6 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
   cursor: pointer;
 }
 
-/* The plan's computers as lit windows: lamp-gold when awake, dim violet when asleep, dark when free. */
-.adecd-windows {
-  display: grid;
-  grid-template-columns: repeat(var(--adecd-window-cols, 5), 9px);
-  gap: 4px;
-  padding: 6px;
-  border-radius: 6px;
-  background: rgba(8, 6, 26, 0.7);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.05);
-}
-.adecd-windows[data-many] { grid-template-columns: repeat(var(--adecd-window-cols, 10), 7px); gap: 3px; }
-.adecd-windows i { height: 7px; border-radius: 2px; background: rgba(129, 115, 220, 0.18); }
-.adecd-windows[data-many] i { height: 6px; }
-.adecd-windows i[data-state="asleep"] { background: rgba(167, 139, 250, 0.55); }
-.adecd-windows i[data-state="awake"] { background: var(--adec-lamp); box-shadow: 0 0 6px rgba(255, 210, 122, 0.7); }
-
-/* The lit windows sit at the number row's right end, as art (aria-hidden). */
-.adecd-hours-num .adecd-windows { margin-left: auto; align-self: center; }
-@container adecdhero (max-width: 480px) {
-  .adecd-hours-num .adecd-windows { display: none; }
-}
 /* What happens at zero: a line among the notes, its label a touch brighter. */
 .adecd-hero-when .adecd-linkish { white-space: nowrap; }
 @container adecdhero (max-width: 460px) {
@@ -633,33 +620,32 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 @container adecd (max-width: 760px) { .adecd-pair { grid-template-columns: 1fr; } }
 .adecd-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
-/* Sign-ins. */
+/* Sign-ins: rows across the card, the logo under the header's icon and the name under its title. */
 .adecd-signins { display: flex; flex-direction: column; gap: 10px; }
-.adecd-signins .adecd-empty { padding: 4px 0; }
-.adecd-signin-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; overflow: hidden; }
-.adecd-signin-list li + li { border-top: 1px solid var(--kit-rule); }
+.adecd-signins .adecd-empty { padding: 0 0 0 22px; }
+.adecd-signin-list { display: flex; flex-direction: column; margin: 0 -8px; padding: 0; list-style: none; }
 .adecd-signin {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   width: 100%;
-  min-height: 46px;
-  padding: 6px 12px;
+  padding: 6px 8px;
   border: 0;
+  border-radius: var(--radius-md);
   background: transparent;
   color: inherit;
   text-align: left;
-  cursor: pointer;
 }
-.adecd-signin:hover { background: var(--kit-hover); }
+button.adecd-signin { cursor: pointer; }
+button.adecd-signin:hover { background: var(--kit-hover); }
 .adecd-signin:focus-visible { outline: 2px solid var(--adec-400); outline-offset: -2px; }
-.adecd-signin-logo { display: inline-flex; flex: none; }
+.adecd-signin-logo { display: inline-flex; flex: none; justify-content: center; width: 16px; }
 .adecd-signin-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
 .adecd-signin-text b { font-size: 12.5px; font-weight: 500; }
 .adecd-signin-text span { overflow: hidden; font-size: 11.5px; color: var(--kit-text-3); text-overflow: ellipsis; white-space: nowrap; }
 /* A line that says how to get a provider here wraps instead of hiding its second half. */
 .adecd-signin-text span.adecd-signin-wrap { white-space: normal; }
-.adecd-signin-rest { display: flex; flex-direction: column; gap: 6px; }
+.adecd-signin-rest { display: flex; flex-direction: column; gap: 6px; padding-left: 22px; }
 .adecd-signin-rest > span { font-size: 11.5px; color: var(--kit-text-3); }
 .adecd-signin-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .adecd-signin-chip {
@@ -677,7 +663,7 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 }
 .adecd-signin-chip:hover { background: var(--kit-hover); color: var(--color-fg); }
 .adecd-signin-chip:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
-.adecd-signin-switch { display: flex; align-items: center; gap: 14px; padding-top: 10px; border-top: 1px solid var(--kit-rule); }
+.adecd-signin-switch { display: flex; align-items: center; gap: 14px; padding: 10px 0 0 22px; border-top: 1px solid var(--kit-rule); }
 .adecd-signin-switch > div { flex: 1; min-width: 0; }
 .adecd-signin-switch b { display: block; font-size: 12.5px; font-weight: 500; }
 .adecd-signin-switch small { display: block; margin-top: 2px; font-size: 11.5px; color: var(--kit-text-3); }
@@ -758,6 +744,8 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 
 /* Invite friends. */
 .adecd-invite-body { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 14px 24px; align-items: start; }
+/* In a card, everything starts where the title does (`.adecd-line`). */
+.adecd-invite > .adecd-invite-body { padding-left: 36px; }
 .adecd-invite-main { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .adecd-invite-link {
   display: flex;
@@ -772,9 +760,8 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 .adecd-invite-link > span { flex: 1; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .adecd-invite-link .kit-btn { gap: 5px; flex: none; }
 .adecd-invite-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0; }
-.adecd-invite-stats > div { padding: 10px 12px; }
-.adecd-invite-stats dt { font-size: 11px; color: var(--kit-text-3); }
-.adecd-invite-stats dd { margin: 2px 0 0; font-size: 17px; font-weight: 500; }
+.adecd-invite-stats dt { font-size: 11.5px; color: var(--kit-text-3); }
+.adecd-invite-stats dd { margin: 1px 0 0; font-size: 15px; font-weight: 500; white-space: nowrap; }
 .adecd-invite-note { grid-column: 1 / -1; margin: 0; font-size: 12px; color: var(--kit-text-2); }
 .adecd-invite-promo { grid-column: 1 / -1; }
 .adecd-invite-promo:empty { display: none; }
@@ -782,7 +769,6 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
 
 /* In the right column (B14-2) the invite card is half width: text on top, the three numbers in one row under it. */
 .adecd-stack .adecd-invite-body { grid-template-columns: 1fr; }
-.adecd-stack .adecd-invite-stats dd { font-size: 15px; white-space: nowrap; }
 
 /* A filled button on the ADE Cloud page (Copy link): the brand's violet to rose, never the theme's cream ink. */
 .kit-btn.kit-btn-primary.adecd-brandbtn {
@@ -827,42 +813,10 @@ html[data-motion="reduced"] .adecd-hero-plan[data-celebrate] { animation: none !
   .adecd-ads { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* DAEX Free Models' card (last region). */
-.adecd-freemodels-line { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--kit-text-2); }
-.adecd-freemodels-line + .adecd-freemodels-line { margin-top: 6px; }
-.adecd-freemodels-line[data-quiet] { font-size: 11.5px; color: var(--kit-text-3); }
-
-/* The DAEX Cloud Mac: a row's line under it, and the explainer under the table. */
 .adecd-mac-mark { color: var(--color-fg); opacity: 0.82; flex: none; }
-.adecd-row-note {
-  padding: 0 16px 9px 42px;
-  margin-top: -4px;
-  font-size: 11.5px;
-  line-height: 1.45;
-  color: var(--kit-text-3);
-}
-.adecd-row-note[data-tone="warn"] { color: color-mix(in srgb, var(--kit-crit) 80%, var(--kit-text-2)); }
-.adecd-mac-explainer {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  margin: 6px 16px 14px;
-  padding: 10px 12px;
-  border: 1px solid var(--kit-rule);
-  border-radius: var(--radius-md, 8px);
-  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--kit-text-2);
-}
-.adecd-mac-explainer svg { flex: none; margin-top: 2px; color: var(--color-fg); opacity: 0.8; }
-.adecd-mac-explainer p { margin: 0; flex: 1; min-width: 0; }
-.adecd-mac-explainer .kit-btn { flex: none; align-self: center; }
-.adecd-mac-explainer b { color: var(--color-fg); font-weight: 600; }
 
 /* The invite window (InviteFriendsDialogHost): the card's body, one column, no card padding of its own. */
 .adecd-invite-dialog .adecd-invite-body { grid-template-columns: 1fr; padding: 0; }
-.adecd-invite-dialog .adecd-invite-stats dd { font-size: 15px; white-space: nowrap; }
 
 /* Today's DAEX Free Models, as a second bar under the credits (`FreeModelsDayBar`), in the hero's night colours. */
 .adecd-hero-balance .ade-fm-day {

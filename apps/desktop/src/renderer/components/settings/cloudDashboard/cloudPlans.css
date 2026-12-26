@@ -81,53 +81,38 @@
 .adecd-planbtn:disabled { cursor: default; opacity: 0.6; }
 .adecd-plancard[data-current] .adecd-planbtn { color: var(--adec-lamp); border-color: rgba(255, 210, 122, 0.45); background: rgba(255, 210, 122, 0.1); }
 
-/* Extra credits: tiles in the cards' language. */
-.adecd-addons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
-@container adecd (max-width: 700px) { .adecd-addons { grid-template-columns: 1fr; } }
+/* A line above or under the cards keeps its distance from them. */
+.adecd-plans-body > .adecd-line + .plan-card-box { margin-top: 10px; }
+.adecd-plans-body > .plan-card-box + .adecd-line { margin-top: 12px; }
+
+/* "Plan details": a rule a line, its subject in a column of its own. */
+.adecd-plans-details { display: grid; gap: 8px; margin: 12px 0 0; padding: 0 0 0 22px; font-size: 12px; line-height: 1.5; }
+.adecd-plans-details > div { display: grid; grid-template-columns: 124px minmax(0, 72ch); gap: 0 16px; }
+.adecd-plans-details dt { color: var(--color-fg); }
+.adecd-plans-details dd { margin: 0; color: var(--kit-text-2); }
+@container adecd (max-width: 640px) { .adecd-plans-details > div { grid-template-columns: minmax(0, 1fr); } }
+
+/* Under the plans, one row a setting (extra credits, sponsored cards): what it does, its switch on the right. */
+.adecd-addons { margin-top: 14px; }
 .adecd-addon {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-width: 0;
-  padding: 13px 14px 12px;
-  transition: border-color 160ms ease, background 160ms ease;
-}
-.adecd-addon[data-on] {
-  border-color: rgba(255, 210, 122, 0.4);
-  background:
-    radial-gradient(120% 80% at 0% 0%, rgba(255, 210, 122, 0.08), transparent 70%),
-    var(--kit-panel-bg);
-}
-.adecd-addon-top { display: flex; align-items: center; gap: 9px; }
-.adecd-addon-top b { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; }
-.adecd-addon-icon {
   display: grid;
-  place-items: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--adec-500) 14%, transparent);
-  color: var(--adec-mark);
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0 8px;
+  padding: 12px 0;
+  border-top: 1px solid var(--kit-rule);
 }
-.adecd-addon[data-on] .adecd-addon-icon { background: rgba(255, 210, 122, 0.14); color: var(--adec-lamp-text); }
-.adecd-addon-price { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 7px; }
-.adecd-addon-price b { font-size: 20px; line-height: 24px; font-weight: 600; letter-spacing: -0.02em; }
-.adecd-addon-price span { font-size: 11.5px; color: var(--kit-text-3); }
-.adecd-addon-state { font-size: 11.5px; color: var(--kit-text-3); }
-.adecd-addon[data-on] .adecd-addon-state { color: var(--kit-text-2); }
-/* What Small costs with this answer: one quiet line, the lamp's colour when it is free. */
-.adecd-addon-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--kit-text-2); }
+.adecd-addon:last-child { padding-bottom: 0; }
+/* The icon beside the title, as in the header. */
+.adecd-addon > svg { align-self: start; margin-top: 2px; color: var(--kit-text-3); }
+.adecd-addon-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-right: 16px; }
+.adecd-addon-text b { font-size: 12.5px; font-weight: 500; line-height: 18px; }
+.adecd-addon-text small { max-width: 92ch; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
+/* What Small costs with this answer: the lamp's colour when it is free. */
+.adecd-addon-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 12px; line-height: 1.5; color: var(--kit-text-2); }
 .adecd-addon-note svg { flex: none; margin-top: 2px; }
 .adecd-addon-note[data-free] { color: var(--adec-lamp-text); }
-/* What Gravity gets, last and smallest. */
-.adecd-addon-fine { font-size: 10.5px; line-height: 1.45; color: var(--kit-text-3); }
 @media (prefers-reduced-motion: reduce) {
   .adecd-plancard[data-new] { animation: none !important; }
 }
 html[data-motion="reduced"] .adecd-plancard[data-new] { animation: none !important; }
-/* The plans' fine print: what is true of every plan, the account's own notes, fair use. */
-.adecd-plans-fine { display: flex; flex-direction: column; gap: 5px; margin-top: 12px; padding: 0 2px; }
-.adecd-plans-fine p { display: flex; align-items: flex-start; gap: 7px; margin: 0; font-size: 11.5px; line-height: 1.5; color: var(--kit-text-3); }
-.adecd-plans-fine p svg { flex: none; margin-top: 3px; color: var(--adec-mark); }
-.adecd-plans-fine p[data-quiet] { font-size: 10.5px; padding-left: 19px; }

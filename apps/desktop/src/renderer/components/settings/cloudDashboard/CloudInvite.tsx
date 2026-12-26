@@ -262,7 +262,7 @@ export function CloudInviteBody({
       <div className="adecd-invite-main">
         <p className="adecd-lead">
           {referral.rewardsLeft > 0
-            ? `Send this link to a friend. When their first chat runs on ${BRAND.CLOUD_NAME}, you both get ${reward} free ${noun}. They never expire, and they're used after your plan's ${noun}.`
+            ? `You and a friend both get ${reward} free ${noun} when their first chat runs on ${BRAND.CLOUD_NAME}. They never expire.`
             : `You've used all ${referral.rewardLimit} invite rewards. Friends can still join with your link, but it won't add ${noun} any more.`}
         </p>
         <div className="adecd-invite-link">
@@ -273,9 +273,9 @@ export function CloudInviteBody({
         </div>
       </div>
       <dl className="adecd-invite-stats">
-        <div className="kit-panel"><dt>Friends joined</dt><dd className="kit-num" data-face="ui">{referral.friendsJoined}</dd></div>
-        <div className="kit-panel"><dt>{Noun} from invites</dt><dd className="kit-num" data-face="ui">{formatCloudHours(referral.hoursEarnedMilli, scale)}</dd></div>
-        <div className="kit-panel"><dt>Invites left</dt><dd className="kit-num" data-face="ui">{referral.rewardsLeft} of {referral.rewardLimit}</dd></div>
+        <div><dt>Friends joined</dt><dd className="kit-num" data-face="ui">{referral.friendsJoined}</dd></div>
+        <div><dt>{Noun} from invites</dt><dd className="kit-num" data-face="ui">{formatCloudHours(referral.hoursEarnedMilli, scale)}</dd></div>
+        <div><dt>Invites left</dt><dd className="kit-num" data-face="ui">{referral.rewardsLeft} of {referral.rewardLimit}</dd></div>
       </dl>
       {withCode ? <div className="adecd-invite-promo"><AccountCode referral={referral} onDone={onChanged} noun={noun} scale={scale} /></div> : null}
       {referral.promo?.state === "refused" ? (

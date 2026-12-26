@@ -12,6 +12,7 @@ import { showToast } from "../app/toast/toastStore";
 import { MachineActionsMenu } from "../remoteTargets/MachineActionsMenu";
 import { cn } from "../ui/cn";
 import { confirmDialog } from "../ui/dialog";
+import { CardFold, useCardFold } from "../settings/cloudDashboard/CardFold";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -227,31 +228,43 @@ function savedLaneName(backup: Pick<CloudLaneBackup, "laneName">): string | null
   return laneDisplayName({ name, laneType: name.toLowerCase() === "primary" ? "primary" : null });
 }
 
+const ABOUT_ID = "cloud-saved-work-about";
+
 /**
  * Settings › ADE Cloud: saved lane work that no lane row on the page shows
  * (`shownLaneIds`) and whose computer is gone (`liveMachineKeys`, null when
  * the computers weren't read), such as the lanes of a project whose computers
  * were deleted. A computer that still exists keeps its own work, so its save
  * at rest (a Mac's stop, a Linux computer's sleep) is not listed as lost.
- * The card itself always shows, with what lane backups are
- * (`CLOUD_BACKUP_ABOUT_SENTENCES`, the same words as the website's /security):
- * backups are always on, and this is where people learn of them.
+ * The card itself always shows, because backups are always on and this is
+ * where people learn of them: one line, and what lane backups are on request
+ * (`CLOUD_BACKUP_ABOUT_SENTENCES`, whole, the same words as the website's /security).
  */
 export function CloudSavedLaneWorkCard({ shownLaneIds, liveMachineKeys }: { shownLaneIds: ReadonlySet<string>; liveMachineKeys: ReadonlySet<string> | null }) {
   const rows = newestPerLane(useLaneBackups())
     .filter((backup) => !shownLaneIds.has(backup.laneId) && !liveMachineKeys?.has(backup.machineKey.toLowerCase()));
+  const [open, setOpen] = useCardFold("saved-work", false);
   return (
     <section className="kit-card adecd-card" aria-label="Saved lane work" data-cloud-saved-lane-work>
       <header className="kit-card-head">
         <ClockCounterClockwise size={14} />
         Saved lane work
         {rows.length ? <span className="kit-card-head-count">{rows.length}</span> : null}
+        <CardFold open={open} onToggle={() => setOpen(!open)} controls={ABOUT_ID} more="What is saved" less="Hide what is saved" />
       </header>
       <div className="kit-card-body">
-        <p className="adecd-lead">
-          {CLOUD_BACKUP_ABOUT_SENTENCES.join(" ")}
-          {rows.length ? " Work saved from computers that are now deleted is listed below; download it, or delete it from its ⋯ menu." : null}
-        </p>
+        {rows.length || !open ? (
+          <p className="adecd-line">
+            {rows.length
+              ? "From computers that are now deleted. Download it, or delete it from its ⋯ menu."
+              : `${BRAND.NAME} saves work that isn't on GitHub before a cloud computer rests.`}
+          </p>
+        ) : null}
+        {open ? (
+          <div id={ABOUT_ID} className="adecl-saved-about">
+            {CLOUD_BACKUP_ABOUT_SENTENCES.map((sentence) => <p key={sentence}>{sentence}</p>)}
+          </div>
+        ) : null}
       </div>
       {rows.length ? (
         <div className="kit-card-body" data-flush="true">

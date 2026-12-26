@@ -28,16 +28,22 @@ export function HoverCard({
   label,
   width,
   className,
+  openDelayMs = 0,
 }: {
   children: React.ReactNode;
   content: React.ReactNode;
   label: string;
   width: number;
   className?: string;
+  /** How long the pointer rests before it opens, for triggers that stand side by side. The keyboard never waits. */
+  openDelayMs?: number;
 }) {
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const openTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusPanelOnOpenRef = useRef(false);
+  /** Escape gives the focus back to the trigger; that focus must not open the card again. */
+  const restoringFocusRef = useRef(false);
   const [anchor, setAnchor] = useState<FixedAnchor | null>(null);
   const { ref: panelRef, position } = useClampedFixedPosition(anchor, label);
 
@@ -47,13 +53,21 @@ export function HoverCard({
     closeTimerRef.current = null;
   }, []);
 
+  const cancelOpen = useCallback(() => {
+    if (openTimerRef.current == null) return;
+    clearTimeout(openTimerRef.current);
+    openTimerRef.current = null;
+  }, []);
+
   const close = useCallback(() => {
     cancelClose();
+    cancelOpen();
     focusPanelOnOpenRef.current = false;
     setAnchor(null);
-  }, [cancelClose]);
+  }, [cancelClose, cancelOpen]);
 
   const scheduleClose = useCallback(() => {
+    cancelOpen();
     const activeElement = typeof document !== "undefined" ? document.activeElement : null;
     if (activeElement && (triggerRef.current?.contains(activeElement) || panelRef.current?.contains(activeElement))) {
       return;
@@ -63,15 +77,24 @@ export function HoverCard({
       closeTimerRef.current = null;
       setAnchor(null);
     }, CLOSE_DELAY_MS);
-  }, [cancelClose, panelRef]);
+  }, [cancelClose, cancelOpen, panelRef]);
 
   const open = useCallback(() => {
     const trigger = triggerRef.current;
     if (!trigger) return;
     cancelClose();
+    cancelOpen();
     const rect = trigger.getBoundingClientRect();
     setAnchor({ x: rect.left, y: rect.bottom + GAP });
-  }, [cancelClose]);
+  }, [cancelClose, cancelOpen]);
+
+  const openOnPointer = useCallback(() => {
+    if (openDelayMs <= 0 || closeTimerRef.current != null) {
+      open();
+      return;
+    }
+    openTimerRef.current ??= setTimeout(open, openDelayMs);
+  }, [open, openDelayMs]);
 
   const focusTrigger = useCallback(() => {
     const trigger = triggerRef.current;
@@ -89,7 +112,11 @@ export function HoverCard({
 
   const closeAndRestoreFocus = useCallback(() => {
     close();
-    requestAnimationFrame(focusTrigger);
+    requestAnimationFrame(() => {
+      restoringFocusRef.current = true;
+      focusTrigger();
+      restoringFocusRef.current = false;
+    });
   }, [close, focusTrigger]);
 
   const isWithinCard = useCallback((target: EventTarget | null): boolean => {
@@ -125,6 +152,7 @@ export function HoverCard({
 
   useEffect(() => () => {
     if (closeTimerRef.current != null) clearTimeout(closeTimerRef.current);
+    if (openTimerRef.current != null) clearTimeout(openTimerRef.current);
   }, []);
 
   const trigger = (
@@ -138,9 +166,11 @@ export function HoverCard({
       onMouseDown={(event) => {
         event.stopPropagation();
       }}
-      onMouseEnter={open}
+      onMouseEnter={openOnPointer}
       onMouseLeave={scheduleClose}
-      onFocus={open}
+      onFocus={() => {
+        if (!restoringFocusRef.current) open();
+      }}
       onKeyDown={(event) => {
         if (event.key === "ArrowDown") {
           event.preventDefault();

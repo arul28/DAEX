@@ -40,24 +40,24 @@ export function CloudPhoneProviderPick({ choice, onChanged }: { choice: CloudPho
     }
   };
   return (
-    <div className="kit-panel adecd-addon">
-      <div className="adecd-addon-top">
-        <span className="adecd-addon-icon"><DeviceMobile size={15} weight="duotone" /></span>
+    <div className="adecd-addon">
+      <DeviceMobile size={14} aria-hidden />
+      <div className="adecd-addon-text">
         <b>Cloud iPhone provider (testers)</b>
-        <SettingsSelect
-          value={choice}
-          disabled={busy || !available}
-          ariaLabel="Cloud iPhone provider (testers)"
-          style={{ minWidth: 0 }}
-          options={CHOICES}
-          onChange={(value) => void pick(value)}
-        />
+        <small>
+          {available
+            ? "Auto starts phones in the usual order. Only testers see this."
+            : `This version of ${BRAND.NAME} can't change it here. Use ade cloud phone-provider.`}
+        </small>
       </div>
-      <small className="adecd-addon-state">
-        {available
-          ? "Auto starts phones in the usual order. Only testers see this."
-          : `This version of ${BRAND.NAME} can't change it here. Use ade cloud phone-provider.`}
-      </small>
+      <SettingsSelect
+        value={choice}
+        disabled={busy || !available}
+        ariaLabel="Cloud iPhone provider (testers)"
+        style={{ minWidth: 0 }}
+        options={CHOICES}
+        onChange={(value) => void pick(value)}
+      />
     </div>
   );
 }

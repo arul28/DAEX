@@ -53,7 +53,7 @@ export function describeCloudGithubSignIn(args: {
     return {
       ready: true,
       tone: "ok",
-      detail: `Connected (${via}). Manage in Settings › Integrations › GitHub.`,
+      detail: `Connected (${via}).`,
       dotLabel: "Ready",
     };
   }
@@ -62,8 +62,8 @@ export function describeCloudGithubSignIn(args: {
       ready: Boolean(extrasText),
       tone: "warn",
       detail: extrasText
-        ? `GitHub App needs reconnect; using shared ${extrasText}. Manage in Settings › Integrations › GitHub.`
-        : "Your GitHub connection ended. Reconnect in Settings › Integrations › GitHub.",
+        ? `GitHub App needs reconnect; using shared ${extrasText}.`
+        : "Your GitHub connection ended. Reconnect it in GitHub settings.",
       dotLabel: "Reconnect needed",
     };
   }
@@ -71,7 +71,7 @@ export function describeCloudGithubSignIn(args: {
     return {
       ready: true,
       tone: "ok",
-      detail: `Using shared ${extrasText} from your account. Manage in Settings › Integrations › GitHub.`,
+      detail: `Using shared ${extrasText} from your account.`,
       dotLabel: "Ready",
     };
   }
@@ -87,7 +87,7 @@ export function describeCloudGithubSignIn(args: {
     return {
       ready: false,
       tone: "neutral",
-      detail: "Couldn't check GitHub right now. Open Settings › Integrations › GitHub.",
+      detail: "Couldn't check GitHub right now.",
       dotLabel: "Couldn't check GitHub",
     };
   }
@@ -95,14 +95,14 @@ export function describeCloudGithubSignIn(args: {
     return {
       ready: false,
       tone: "neutral",
-      detail: "GitHub App not connected. Connect in Settings › Integrations › GitHub.",
+      detail: "The GitHub App isn't connected. Connect it in GitHub settings.",
       dotLabel: "GitHub App not connected",
     };
   }
   return {
     ready: false,
     tone: "warn",
-    detail: "Not connected. Connect in Settings › Integrations › GitHub.",
+    detail: "Not connected. Connect it in GitHub settings.",
     dotLabel: "Not connected",
   };
 }
@@ -193,8 +193,8 @@ export function CloudSignIns() {
   const failed = account.state === "failed";
   const githubRow = (
     <li key="github">
-      <button type="button" className="adecd-signin" onClick={openGithub}>
-        <span className="adecd-signin-logo" aria-hidden="true"><GithubLogo size={20} weight="duotone" /></span>
+      <button type="button" className="adecd-signin" title="Open GitHub settings" onClick={openGithub}>
+        <span className="adecd-signin-logo" aria-hidden="true"><GithubLogo size={16} /></span>
         <span className="adecd-signin-text">
           <b>GitHub</b>
           <span className="adecd-signin-wrap">{githubSummary.detail}</span>
@@ -221,7 +221,7 @@ export function CloudSignIns() {
       <div className="kit-card-body adecd-signins">
         {failed ? (
           <>
-            <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
+            <ul className="adecd-signin-list">{githubRow}</ul>
             {/* A read of this computer's account status: Try again reads it again and wakes no cloud computer. */}
             <Banner
               layout="inline"
@@ -229,7 +229,7 @@ export function CloudSignIns() {
                 id: "cloud-sign-ins-read-failed",
                 tone: "error",
                 title: `${BRAND.NAME} couldn't read your sign-ins`,
-                detail: "Try again. Your cloud computers keep the sign-ins they have.",
+                detail: "Cloud computers keep the ones they have.",
                 actions: [{ label: "Try again", onClick: signIns.refreshAccount }],
                 report: { surface: "cloud_dashboard_sign_ins", code: "cloud_sign_ins_read_failed" },
               }}
@@ -237,27 +237,27 @@ export function CloudSignIns() {
           </>
         ) : loading ? (
           <>
-            <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
+            <ul className="adecd-signin-list">{githubRow}</ul>
             <p className="adecd-empty">Reading your sign-ins…</p>
           </>
         ) : !on ? (
           <>
-            <ul className="kit-panel adecd-signin-list">{githubRow}</ul>
+            <ul className="adecd-signin-list">{githubRow}</ul>
             <p className="adecd-empty">Your AI provider sign-ins aren't shared with {BRAND.CLOUD_NAME}. Each cloud computer asks you to sign in on it.</p>
           </>
         ) : (
           <>
-            <p className="adecd-lead">
+            <p className="adecd-line">
               {ready.length
-                ? "Your cloud computers sign in with these accounts. A sign-in on any of your computers reaches them in about a minute."
+                ? "A sign-in on any of your computers reaches your cloud computers in about a minute."
                 : `No AI provider sign-in reaches ${BRAND.CLOUD_NAME} yet. Sign in to a provider on any of your computers and it reaches your cloud computers.`}
             </p>
-            <ul className="kit-panel adecd-signin-list">
+            <ul className="adecd-signin-list">
               {githubRow}
               {ready.map(({ descriptor, tile }) => (
                 <li key={descriptor.id}>
                   <button type="button" className="adecd-signin" onClick={() => open(descriptor.id)}>
-                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 22)}</span>
+                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(descriptor, 16)}</span>
                     <span className="adecd-signin-text">
                       <b>{descriptor.label}</b>
                       <span>{tile.facts.map((fact) => fact.text).filter(Boolean).join(". ") || "Signed in"}</span>
@@ -269,7 +269,7 @@ export function CloudSignIns() {
               {pass ? (
                 <li key={pass.descriptor.id}>
                   <button type="button" className="adecd-signin" onClick={() => open(pass.descriptor.id)}>
-                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(pass.descriptor, 22)}</span>
+                    <span className="adecd-signin-logo" aria-hidden="true">{providerListMark(pass.descriptor, 16)}</span>
                     <span className="adecd-signin-text">
                       <b>{pass.descriptor.label}</b>
                       <span className="adecd-signin-wrap">{claudePassLine(pass.tile)}</span>
@@ -301,7 +301,7 @@ export function CloudSignIns() {
         <div className="adecd-signin-switch">
           <div>
             <b>Share my sign-ins with {BRAND.CLOUD_NAME}</b>
-            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is managed in Settings › Integrations › GitHub." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is managed in Settings › Integrations › GitHub."}</small>
+            <small>{on ? "Cloud computers use the AI provider accounts you're signed in to on your computers. GitHub is separate." : "Off: you sign in to AI providers on each cloud computer yourself. GitHub is separate."}</small>
           </div>
           <SettingsToggle
             checked={pending ?? on}

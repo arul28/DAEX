@@ -1,25 +1,18 @@
-import { useCallback, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
-import { AppleLogo, SignIn } from "@phosphor-icons/react";
-import { cloudAccountComputers, formatCloudGb, type CloudAccountState } from "../../../../shared/adeCloud";
-import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_COMPUTER_SIGNED_OUT_LABEL, CLOUD_COMPUTER_SIGNED_OUT_SENTENCE, CLOUD_COMPUTER_UNAVAILABLE_LABEL, cloudMacIdlePriceText } from "../../../../shared/cloudMac";
+import { useCallback, useRef, type KeyboardEvent, type ReactNode } from "react";
+import { AppleLogo, GitMerge, GitPullRequest } from "@phosphor-icons/react";
+import { formatCloudGb } from "../../../../shared/adeCloud";
 import { cloudSizeShortLabel } from "../../../../shared/cloudTiers";
-import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
-import { cloudLanePendingPower } from "../../cloudLane/cloudLanePendingPower";
+import type { CloudUnitWords } from "../../../../shared/cloudUnitWords";
+import { PR_STATE_COLOR } from "../../history/commitRowModel";
 import { LeadAvatar } from "../../leads/LeadAvatar";
 import { CloudMark, CloudSizeIcon } from "../../remoteTargets/cloudBrand";
 import { MachineActionsMenu, type MachineAction } from "../../remoteTargets/MachineActionsMenu";
-import { CloudMacRowNote } from "./CloudMacRowNote";
-import { STATE_LABEL, lastRunText, prefersReducedMotion, removedReasonText, type DashLane } from "./cloudDashboardModel";
-import { cloudPlaces, laneCharged, type CloudPlace, type CloudUseGroup, type CloudUseRow, type CloudUseTarget } from "./cloudUse";
+import { prefersReducedMotion, type DashLane } from "./cloudDashboardModel";
+import type { CloudUseGroup, CloudUseRow, CloudUseTarget } from "./cloudUse";
+import { idleWords, runStateOf, type RowStatus } from "./cloudUseWords";
 import "./cloudUse.css";
 
-/** What a row says while its lane changes size, stops, starts or is deleted. */
-export type RowStatus = { state: "starting" | "failed" | "awake"; label: string; title: string | null };
-
-const PLACE_WORD: Record<CloudPlace["state"], string> = { running: "running", asleep: "asleep", busy: "starting", failed: "needs a look", free: "free" };
-const PLACE_ORDER: readonly CloudPlace["state"][] = ["running", "busy", "failed", "asleep", "free"];
-
-export const rowElementId = (key: string): string => `adecu-row-${key.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+const rowElementId = (key: string): string => `adecu-row-${key.replace(/[^A-Za-z0-9_-]/g, "_")}`;
 
 /** Brings a row into view and puts the keyboard on it. */
 export function revealCloudRow(key: string): void {
@@ -29,57 +22,29 @@ export function revealCloudRow(key: string): void {
 }
 
 /**
- * The plan's places and what uses each one: the count and what runs now, a
- * strip with one block for each place, then every computer under its Lead,
- * lane or chat. A name opens what it names; the rest of what a computer can do
- * is in its ⋯ menu.
+ * Every computer and lane in one line each, under its Lead: what it is, its
+ * work, and what it does now. A name opens what it names; everything else is in
+ * the ⋯ menu. Mounted only while the list is open, and a hover renders nothing.
  */
-export function CloudUseTable({
-  account,
-  groups,
-  now,
-  computersUnread,
-  hidden,
-  rowStatus,
-  below,
-  menuActions,
-  onOpen,
-  onDelete,
-  onSignIn,
-  isBusy,
-}: {
-  account: CloudAccountState;
+export function CloudUseTable({ id, groups, now, words, rowStatus, below, menuActions, onOpen, onDelete, isBusy }: {
+  id: string;
   groups: readonly CloudUseGroup[];
   now: number;
-  /** The server's computer list failed (the web app): its notice says so, and no row is missing without a word. */
-  computersUnread: boolean;
-  /** Computers of the plan whose delete went through before the next read counts them out. */
-  hidden: number;
+  words: CloudUnitWords;
   rowStatus: (lane: DashLane) => RowStatus | null;
-  /** What shows under a row: its warning, its size change, its options. */
+  /** What shows under a row: the options of a lane without a computer. */
   below: (row: CloudUseRow) => ReactNode;
   menuActions: (row: CloudUseRow) => MachineAction[];
   onOpen: (target: CloudUseTarget) => void;
   onDelete: (lane: DashLane) => void;
-  onSignIn: (lane: DashLane) => void;
   isBusy: (key: string) => boolean;
 }) {
-  const [hotKey, setHotKey] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const words = cloudUnitWords(account);
-  const counted = cloudAccountComputers(account);
-  const total = Math.max(0, counted.total - hidden);
-  const places = useMemo(() => cloudPlaces(groups, total, counted.limit, account.computers.awake), [account.computers.awake, counted.limit, groups, total]);
-  const lanes = groups.flatMap((group) => group.rows).flatMap((row) => (row.lane ? [row.lane] : []));
-  const running = places.filter((place) => place.state === "running").length;
-  // What uses credits is the computer's own status, not what the row says of its size change, restart or update.
-  const charged = lanes.filter(laneCharged);
-  const costMilli = charged.reduce((sum, lane) => sum + (lane.rateMilli ?? 0), 0);
-  // A sum that misses a computer would read as the whole cost.
-  const costKnown = charged.length > 0 && charged.every((lane) => lane.rateMilli != null) && !places.some((place) => place.key == null && place.state === "running");
-  const due = lanes.filter((lane) => lane.idle);
+  const rows = groups.flatMap((group) => group.rows);
+  // One project is the page's, not each row's.
+  const manyProjects = new Set(rows.map((row) => row.project).filter(Boolean)).size > 1;
 
-  // Up and Down move along one column (names, buttons or menus); Tab goes through a row.
+  // Up and Down move along one column (names or menus); Tab goes through a row.
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Home" && event.key !== "End") return;
     const from = event.target instanceof HTMLElement ? event.target.closest<HTMLElement>("[data-cell]") : null;
@@ -94,113 +59,44 @@ export function CloudUseTable({
   }, []);
 
   return (
-    <div className="adecu">
-      <div className="adecu-sum">
-        <p className="adecu-count">
-          <b>{counted.limit > 0 ? `${total} of ${counted.limit}` : total}</b> computers in use
-        </p>
-        {due.length ? (
-          <button type="button" className="adecu-due" onClick={() => revealCloudRow(due[0]!.key)}>
-            {due.length === 1 ? "1 needs a decision" : `${due.length} need a decision`}
-          </button>
-        ) : null}
-        {total > 0 ? (
-          <p className="adecu-now">
-            {running ? `${running} running` : charged.length ? null : "None running"}
-            {costKnown ? <span>{costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used"}</span> : null}
-          </p>
-        ) : null}
-      </div>
-      {places.length ? <PlaceStrip places={places} hotKey={hotKey} onHot={setHotKey} /> : null}
-
-      {groups.length ? (
-        <div className="adecu-groups" ref={listRef} onKeyDown={onKeyDown}>
-          {groups.map((group) => (
-            <section key={group.key} className="adecu-group" data-kind={group.kind} aria-label={group.title}>
-              <h3 className="adecu-group-head">
-                {group.lead ? (
-                  <button type="button" className="adecu-link" data-cell="name" title={`Open ${group.title}`} onClick={() => onOpen(group.lead!.target)}>
-                    <LeadAvatar lead={group.lead.config} seed={group.title} size={20} />
-                    <span>{group.title}</span>
-                  </button>
-                ) : <span>{group.title}</span>}
-                {group.lead ? <span className="kit-tag">Lead</span> : null}
-              </h3>
-              <ul>
-                {group.rows.map((row) => (
-                  <UseRow
-                    key={row.key}
-                    row={row}
-                    hot={hotKey === row.key}
-                    onHot={setHotKey}
-                    now={now}
-                    words={words}
-                    status={row.lane ? rowStatus(row.lane) : null}
-                    actions={menuActions(row)}
-                    busy={isBusy(row.key)}
-                    onOpen={onOpen}
-                    onDelete={onDelete}
-                    onSignIn={onSignIn}
-                  >
-                    {below(row)}
-                  </UseRow>
-                ))}
-              </ul>
-            </section>
-          ))}
-        </div>
-      ) : computersUnread ? null : (
-        <p className="adecu-empty">Each cloud lane gets its own computer. Start one, and it shows here with a link to its work.</p>
-      )}
+    <div id={id} className="adecu" ref={listRef} onKeyDown={onKeyDown}>
+      {groups.map((group) => (
+        <section key={group.key} aria-label={group.title}>
+          <h3 className="adecu-head">
+            {group.lead ? (
+              <button type="button" className="adecu-link" data-cell="name" title={`Open ${group.title}`} onClick={() => onOpen(group.lead!.target)}>
+                <LeadAvatar lead={group.lead.config} seed={group.title} size={18} />
+                <span>{group.title}</span>
+              </button>
+            ) : <span>{group.title}</span>}
+          </h3>
+          <ul>
+            {group.rows.map((row) => (
+              <UseRow
+                key={row.key}
+                row={row}
+                project={manyProjects ? row.project : null}
+                now={now}
+                words={words}
+                status={row.lane ? rowStatus(row.lane) : null}
+                actions={menuActions(row)}
+                busy={isBusy(row.key)}
+                onOpen={onOpen}
+                onDelete={onDelete}
+              >
+                {below(row)}
+              </UseRow>
+            ))}
+          </ul>
+        </section>
+      ))}
     </div>
   );
 }
 
-/** One block for each place of the plan. A picture of the rows: the pointer lights the row, and the row its block. */
-function PlaceStrip({ places, hotKey, onHot }: { places: readonly CloudPlace[]; hotKey: string | null; onHot: (key: string | null) => void }) {
-  const counts = PLACE_ORDER.flatMap((state) => {
-    const count = places.filter((place) => place.state === state).length;
-    return count ? [{ state, count }] : [];
-  });
-  return (
-    <div className="adecu-strip" role="img" aria-label={counts.map(({ state, count }) => `${count} ${PLACE_WORD[state]}`).join(", ")}>
-      <div className="adecu-places" aria-hidden="true" style={{ "--adecu-n": places.length } as CSSProperties}>
-        {places.map((place, index) => (
-          <i
-            key={place.key ?? `place-${index}`}
-            data-state={place.state}
-            data-warn={place.warn || undefined}
-            data-hot={(place.key != null && place.key === hotKey) || undefined}
-            onMouseEnter={place.key ? () => onHot(place.key) : undefined}
-            onMouseLeave={place.key ? () => onHot(null) : undefined}
-            onClick={place.key ? () => revealCloudRow(place.key!) : undefined}
-          />
-        ))}
-      </div>
-      <div className="adecu-legend" aria-hidden="true">
-        {counts.map(({ state, count }) => <span key={state} className="kit-legend" data-state={state}><i />{count} {PLACE_WORD[state]}</span>)}
-      </div>
-    </div>
-  );
-}
-
-function UseRow({
-  row,
-  hot,
-  onHot,
-  now,
-  words,
-  status,
-  actions,
-  busy,
-  onOpen,
-  onDelete,
-  onSignIn,
-  children,
-}: {
+function UseRow({ row, project, now, words, status, actions, busy, onOpen, onDelete, children }: {
   row: CloudUseRow;
-  hot: boolean;
-  onHot: (key: string | null) => void;
+  project: string | null;
   now: number;
   words: CloudUnitWords;
   status: RowStatus | null;
@@ -208,98 +104,51 @@ function UseRow({
   busy: boolean;
   onOpen: (target: CloudUseTarget) => void;
   onDelete: (lane: DashLane) => void;
-  onSignIn: (lane: DashLane) => void;
   children: ReactNode;
 }) {
-  const { lane, target } = row;
-  const state = runStateOf(row, status, words, now);
-  const signedOut = lane?.instanceId != null && lane.machine?.signedOut === true && !lane.unavailable && !status;
+  const { lane, target, pr } = row;
+  const run = runStateOf(row, status, words, now);
+  const due = idleWords(lane, status, now);
+  // Asleep and when it was last used say one thing: "Used 5 h ago" beside the dark dot.
+  const said = due ?? ((run.dot === "asleep" || run.dot === "none") && run.detail ? run.detail : [run.label, run.detail].filter(Boolean).join(", "));
   return (
-    <li
-      id={rowElementId(row.key)}
-      className="adecu-row"
-      data-hot={hot || undefined}
-      data-quiet={lane?.state === "none" || undefined}
-      onMouseEnter={() => onHot(row.key)}
-      onMouseLeave={() => onHot(null)}
-      onFocus={() => onHot(row.key)}
-      onBlur={() => onHot(null)}
-    >
+    <li id={rowElementId(row.key)} className="adecu-row" data-quiet={lane?.state === "none" || undefined}>
       <div className="adecu-line">
         <span className="adecu-mark" title={lane ? sizeText(lane) ?? undefined : undefined}>
-          {lane?.isMac ? <AppleLogo size={16} weight="fill" className="adecd-mac-mark" />
-            : lane?.tier ? <CloudSizeIcon tier={lane.tier.id} size={17} /> : <CloudMark size={17} brand />}
+          {lane?.isMac ? <AppleLogo size={14} weight="fill" className="adecd-mac-mark" />
+            : lane?.tier ? <CloudSizeIcon tier={lane.tier.id} size={14} /> : <CloudMark size={14} />}
         </span>
         <span className="adecu-main">
           {target ? (
-            <button type="button" className="adecu-link adecu-name" data-cell="name" title={row.name} onClick={() => onOpen(target)}><span>{row.name}</span></button>
+            <button type="button" className="adecu-link adecu-name" data-cell="name" title={`Open ${row.name}`} onClick={() => onOpen(target)}><span>{row.name}</span></button>
           ) : <span className="adecu-name" title={row.name}>{row.name}</span>}
-          <span className="adecu-what">
-            {row.what}
-            {row.work ? <>{", "}<span data-tone={row.work.tone ?? undefined}>{row.work.text}</span></> : null}
-          </span>
+          {project ? <small title={project}>{project}</small> : null}
         </span>
-        <span className="adecu-state" data-state={state.dot}>
-          <span title={state.title ?? undefined}><i />{state.label}</span>
-          {state.detail ? <small title={state.detailTitle ?? undefined} data-tone={state.full ? "full" : undefined}>{state.detail}</small> : null}
+        <span className="adecu-work" data-tone={row.work?.tone ?? undefined} title={row.work?.text}>
+          {pr ? (pr.state === "merged" ? <GitMerge size={13} color={PR_STATE_COLOR.merged} aria-hidden /> : <GitPullRequest size={13} color={PR_STATE_COLOR[pr.state]} aria-hidden />) : null}
+          <span>{row.work?.text ?? ""}</span>
+          {row.safe && lane && !status ? <button type="button" className="adecd-linkish" disabled={busy} aria-label={`Delete ${row.name}`} onClick={() => onDelete(lane)}>Delete</button> : null}
         </span>
-        <span className="adecu-do">
-          {row.safe && lane && !status ? (
-            <button type="button" className="kit-btn" data-size="sm" data-tone="crit" data-cell="do" disabled={busy} aria-label={`Delete ${row.name}`} onClick={() => onDelete(lane)}>Delete</button>
-          ) : target ? (
-            <button type="button" className="kit-btn" data-size="sm" data-cell="do" aria-label={`Open ${row.name}`} onClick={() => onOpen(target)}>Open</button>
-          ) : null}
+        <span className="adecu-state" data-state={run.dot} data-due={due ? true : undefined} data-full={run.full || undefined} title={run.title ?? run.detailTitle ?? undefined}>
+          <i aria-hidden /><span>{said}</span>
         </span>
         <span className="adecu-more">
           <MachineActionsMenu cell="more" label={`More for ${row.name}`} actions={actions} facts={lane ? menuFacts(lane) : null} />
         </span>
       </div>
-      {lane?.unavailable && !status ? <p className="adecu-note" data-tone="warn">{lane.unavailable}</p> : null}
-      {signedOut ? (
-        <p className="adecu-note" data-tone="warn">
-          {CLOUD_COMPUTER_SIGNED_OUT_SENTENCE}
-          <button type="button" className="kit-btn" data-size="sm" onClick={() => onSignIn(lane!)}><SignIn size={12} />{CLOUD_COMPUTER_SIGN_IN_LABEL}</button>
-        </p>
-      ) : null}
-      {lane?.mac && !status ? <CloudMacRowNote mac={lane.mac} now={now} /> : null}
       {children ? <div className="adecu-below">{children}</div> : null}
     </li>
   );
 }
 
-type RunState = { dot: string; label: string; title: string | null; detail: string | null; detailTitle: string | null; full: boolean };
-
-/** The row's state, then what it costs an hour while it runs, or when it last ran. */
-function runStateOf(row: CloudUseRow, status: RowStatus | null, words: CloudUnitWords, now: number): RunState {
-  const { lane } = row;
-  const plain = (dot: string, label: string, title: string | null = null, detail: string | null = null, detailTitle: string | null = null): RunState => ({ dot, label, title, detail, detailTitle, full: false });
-  if (row.setup && (!lane || !status)) return row.setup === "failed" ? plain("failed", "Needs a look") : plain("starting", "Setting up");
-  if (!lane) return plain("starting", "Setting up");
-  if (status) return plain(status.state, status.label, status.title);
-  if (lane.unavailable) return plain("failed", CLOUD_COMPUTER_UNAVAILABLE_LABEL);
-  if (lane.machine?.signedOut) return plain("failed", CLOUD_COMPUTER_SIGNED_OUT_LABEL);
-  // The strip's two words, for a Mac too; its other phases ("Waiting for a Mac") have their own.
-  const label = !lane.mac || lane.mac.phase === "running" || lane.mac.phase === "stopped" ? STATE_LABEL[lane.state] : lane.mac.label;
-  const priceTitle = [lane.price?.text ?? lane.rateLabel, lane.price?.reason].filter(Boolean).join(". ") || null;
-  if (lane.state === "awake") {
-    const cost = lane.rateMilli == null ? null : lane.rateMilli > 0 ? `${words.count(lane.rateMilli / 1000)} an hour` : "Uses no credits";
-    const full = lane.price?.full === true && lane.price.reason != null;
-    return { ...plain("awake", label, null, cost && full ? `${cost}, full price` : cost, priceTitle), full };
-  }
-  const macIdle = lane.mac ? cloudMacIdlePriceText(cloudLanePendingPower(lane.instanceId ?? "") === "stopping" ? "stopping" : lane.mac.phase) : null;
-  const last = lastRunText(lane, now);
-  if (lane.state === "asleep" || lane.state === "none") return plain(lane.state, label, null, last, removedReasonText(lane) ?? macIdle);
-  return plain(lane.state, label, null, macIdle);
-}
-
-/** "Medium · 8 GB disk", for the size mark's title and the menu. */
+/** "Medium, 8 GB disk", for the size mark's title and the menu. */
 function sizeText(lane: DashLane): string | null {
   const size = lane.isMac ? "Mac" : lane.tier ? cloudSizeShortLabel(lane.tier) : null;
   const disk = lane.mac?.drive ? `drive ${lane.mac.drive}` : lane.diskGb > 0 ? `${formatCloudGb(lane.diskGb)} disk` : null;
-  return [size, disk].filter(Boolean).join(" · ") || null;
+  return [size, disk].filter(Boolean).join(", ") || null;
 }
 
-/** Above a row's actions: its size and disk, its two prices, and why it has the full one now. */
+/** Above a row's actions: its size and disk, its price, and why it has the full one now. */
 function menuFacts(lane: DashLane): ReactNode {
   const size = sizeText(lane);
   const price = lane.price?.text ?? lane.rateLabel;

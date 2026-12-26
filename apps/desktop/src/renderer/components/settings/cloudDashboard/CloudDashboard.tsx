@@ -1,7 +1,7 @@
 import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { githubConnectInProgress, subscribeGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
-import { Desktop } from "@phosphor-icons/react";
+import { Clock, Desktop } from "@phosphor-icons/react";
 import { laneDisplayName } from "../../../../shared/laneDisplayName";
 import {
   CLOUD_FREE_GITHUB_BANNER_ID,
@@ -30,7 +30,7 @@ import {
   type CloudPlanCleanupPick,
 } from "../../../../shared/adeCloud";
 import type { CloudLaneMachine } from "../../../../shared/cloudLaneLaunch";
-import { cloudUnitWords } from "../../../../shared/cloudUnitWords";
+import { cloudUnitWords, type CloudUnitWords } from "../../../../shared/cloudUnitWords";
 import { cloudAdsViewOf, cloudPricingOf } from "../../../../shared/cloudAdPriceWords";
 import { cloudTiers } from "../../../../shared/cloudTiers";
 import { resolveSettingsHash } from "../../../../shared/settingsManifest";
@@ -38,6 +38,7 @@ import { useLocation } from "react-router-dom";
 import { ipcErrorMessage } from "../../../lib/format";
 import { showToast } from "../../app/toast/toastStore";
 import { ADE_CLOUD_NAME, CloudLogo } from "../../remoteTargets/cloudBrand";
+import type { MachineAction } from "../../remoteTargets/MachineActionsMenu";
 import type { CloudMachinesState } from "../../remoteTargets/useCloudMachines";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner, type NoticeAction } from "../../ui/notice";
@@ -53,14 +54,17 @@ import { cloudPlanMomentWords, dismissCloudPlanMoment, useCloudPlanMomentState }
 import { CloudFreeUpSpace } from "./CloudFreeUpSpace";
 import { CLOUD_EXTRA_ANCHOR, CloudPlans } from "./CloudPlans";
 import { CloudPlanLimitsDialog, planCleanupPickSentence } from "./CloudPlanLimitsDialog";
-import { CloudIdleCleanupNotices } from "./CloudIdleCleanupNotice";
-import { CloudUseTable, revealCloudRow, type RowStatus } from "./CloudUseTable";
+import { CardFold, useCardFold } from "./CardFold";
+import { CloudAttention, useKeepIdleComputer } from "./CloudAttention";
+import { CloudShelf } from "./CloudShelf";
+import { CloudUseTable, revealCloudRow } from "./CloudUseTable";
+import { cloudPlaces, laneCharged, type CloudUseRow } from "./cloudUse";
+import type { RowStatus } from "./cloudUseWords";
 import { laneGrowsDisk, laneMenuActions } from "./cloudRowActions";
 import { openCloudUse } from "./openCloudUse";
 import { useCloudUseGroups } from "./useCloudUsers";
 import { CloudSizes } from "./CloudSizes";
 import { CloudAdsBand } from "./CloudAdsBand";
-import { CloudMacExplainer } from "./CloudMacExplainer";
 import { CloudSignIns } from "./CloudSignIns";
 import { AccountCode, CloudInviteCard } from "./CloudInvite";
 import { usePromoInView } from "../../../lib/promoInView";
@@ -98,6 +102,7 @@ import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../../lib/set
 export const CLOUD_DASHBOARD_ID = "ade-cloud-dashboard";
 
 const NO_MACHINES: CloudLaneMachine[] = [];
+const LANE_LIST_ID = "adecd-lane-list";
 
 /** The settings anchors on this page: a deep link to one scrolls to its card. */
 const CARD_ANCHORS = new Set(["cloud-invite", ADE_CLOUD_PLAN_ANCHOR, "cloud-plan", "cloud-ads", "cloud-sign-ins", "cloud-agent-limits", "cloud-sizes", "cloud-lanes", "cloud-machines", "cloud-ready", "cloud-connection"]);
@@ -121,11 +126,10 @@ const ANCHOR_CARD: Record<string, string> = {
 const errorText = (error: unknown) => ipcErrorMessage(error) || `${ADE_CLOUD_NAME} couldn't do that. Try again in a moment.`;
 
 /**
- * Settings › ADE Cloud: the one-stop page for the account's cloud. Everything
- * shows at once, nothing folds away: the credits and computers
- * against the plan, every computer the account pays for, the plans
- * side by side, the sizes, the sign-ins cloud computers use, and what agents
- * may do alone.
+ * Settings › DAEX Cloud: the one-stop page for the account's cloud. The credits,
+ * the computers and what needs a decision show at once; the list behind the
+ * computers and the reference parts (sizes, the plans' fine print) stay folded
+ * until a person opens them, and the page remembers it.
  *
  * Account level: everything goes through this app's main process with no pin,
  * except Clear caches, which runs on the lane's own computer through its
@@ -143,6 +147,7 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
   // A lane kept without a computer: its options (a new computer, forget it) open under its row.
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [insideKey, setInsideKey] = useState<string | null>(null);
+  const [listOpen, setListOpen] = useCardFold("lanes", false);
   const { hash, search, key: navigationKey } = useLocation();
   // A lane link to a lane kept without a computer (`?lane=<id>`): its row opens once it lists.
   const [freeing, setFreeing] = useState(() => anchorOfHash(hash) === ADE_CLOUD_FREE_SPACE_ANCHOR);
@@ -217,18 +222,24 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     () => (computersUnread ? null : new Set(list.flatMap((machine) => (machine.machineKey ? [machine.machineKey.toLowerCase()] : [])))),
     [computersUnread, list],
   );
-  const jobOf = (lane: DashLane) => {
-    const job = lane.instanceId ? cloudLaneJobFor(jobs, { instanceId: lane.instanceId, laneId: lane.machine?.lane?.laneId ?? null }) : null;
-    return job && cloudLaneJobVisible(job) && job.phase !== "online" ? job : null;
-  };
-  // A size change shows under its computer's row; one whose computer isn't listed (being moved), above the table.
-  const rowJobs = new Set(lanes.map((lane) => jobOf(lane)?.jobId));
-  const otherJobs = [...jobs.values()].filter((job) => cloudLaneJobVisible(job) && job.phase !== "online" && !rowJobs.has(job.jobId));
+  const shownJobs = [...jobs.values()].filter((job) => cloudLaneJobVisible(job) && job.phase !== "online");
+  const words = cloudUnitWords(account);
+  const counted = cloudAccountComputers(account);
+  // A delete that went through before the next read counts its computer out.
+  const total = Math.max(0, counted.total - (list.length - lanes.filter((lane) => lane.instanceId).length));
+  const places = useMemo(() => cloudPlaces(groups, total, counted.limit, account.computers.awake), [account.computers.awake, counted.limit, groups, total]);
+  const { keeping, keep } = useKeepIdleComputer(refresh);
   const inside = insideKey ? lanes.find((lane) => lane.key === insideKey) ?? null : null;
   useEffect(() => {
     if (insideKey && !inside) setInsideKey(null);
   }, [insideKey, inside]);
 
+  /** Opens the list at one row. The row is drawn once the list opens, or the look inside another one has closed. */
+  const revealRow = useCallback((key: string) => {
+    setInsideKey(null);
+    setListOpen(true);
+    requestAnimationFrame(() => revealCloudRow(key));
+  }, [setListOpen]);
   const linkedLaneKey = useMemo(() => {
     const laneId = new URLSearchParams(search).get("lane")?.trim();
     return laneId ? `none:${laneId}` : null;
@@ -251,11 +262,9 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       return;
     }
     linkedLaneOpened.current = visit;
-    setInsideKey(null);
     setOpenKey(linkedLaneKey);
-    // The row is drawn once the look inside another one has closed.
-    requestAnimationFrame(() => revealCloudRow(linkedLaneKey));
-  }, [linkedLaneKey, linkedLaneListed, navigationKey]);
+    revealRow(linkedLaneKey);
+  }, [linkedLaneKey, linkedLaneListed, navigationKey, revealRow]);
   const openInside = useCallback((key: string) => {
     const lane = lanes.find((entry) => entry.key === key);
     if (lane?.instanceId) setInsideKey(key);
@@ -322,6 +331,30 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
     else await sleepLaneComputer(instanceId, laneDisplayName(lane), running, "chats", true);
   };
 
+  const signIn = (lane: DashLane) => {
+    if (lane.instanceId) void signInCloudComputerAgain(lane.instanceId, `${laneDisplayName(lane)}'s ${lane.isMac ? "Mac" : "computer"}`);
+  };
+
+  const rowActions = ({ lane }: CloudUseRow): MachineAction[] => {
+    if (!lane) return [];
+    if (lane.without) {
+      const open = openKey === lane.key;
+      return [{ key: "options", label: open ? "Hide its options" : "New computer, or forget the lane", icon: <Desktop size={13} />, onSelect: () => setOpenKey(open ? null : lane.key) }];
+    }
+    const { idle } = lane;
+    const actions = laneMenuActions(lane, {
+      jobRunning: laneJobRunning(lane),
+      busy: busyKey === lane.key,
+      onLookInside: () => openInside(lane.key),
+      onSize: () => setSizing({ lane, mode: "size" }),
+      onGrowDisk: () => setSizing({ lane, mode: "disk" }),
+      onFree: () => void freeLane(lane),
+      onDelete: () => void deleteLane(lane),
+      onStop: () => void stopMac(lane),
+    });
+    return idle ? [{ key: "keep", label: "Keep it", icon: <Clock size={13} />, onSelect: () => keep(idle), disabled: keeping != null }, ...actions] : actions;
+  };
+
   // The free plan's GitHub hold: the hero's line and the plan card's notice say it, with what to do.
   const accountBanner = cloudAccountBanner(account);
   const banner = accountBanner?.id === CLOUD_FREE_GITHUB_BANNER_ID || accountBanner?.id === CLOUD_FREE_REFUSED_BANNER_ID ? null : accountBanner;
@@ -351,26 +384,54 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       {referral && referral.promo?.state !== "paid" ? <AccountCode referral={referral} onDone={refreshCloudAccount} noun={unitWords.noun} scale={unitWords.scale} /> : null}
 
       <PlanNotices account={account} onChanged={refresh} />
-      {/* A warning shows under its computer's row; one with no row here, or while another row's inside shows, stays on top. */}
-      <CloudIdleCleanupNotices account={account} now={now} onChanged={refresh} shows={(instanceId) => inside != null || !lanes.some((lane) => lane.instanceId === instanceId)} />
-
-      {otherJobs.length ? (
-        <div className="adecd-jobs" aria-label="Size changes">
-          {otherJobs.map((job) => <CloudLaneJobCard key={job.jobId} job={job} account={account} variant="panel" />)}
-        </div>
-      ) : null}
 
       <section id="cloud-lanes" className="kit-card adecd-card" aria-label="Lanes and computers">
         <header className="kit-card-head">
           <Desktop size={14} />
           Lanes and computers
-          {lanes.length > 0 ? (
-            <button type="button" className="ade-modern-btn" data-size="sm" style={{ marginLeft: "auto" }} onClick={() => setFreeing(true)}>Free up space</button>
+          {total > 0 ? <span className="kit-card-head-count">{counted.limit > 0 ? `${total} of ${counted.limit}` : total}</span> : null}
+          {lanes.length > 0 ? <button type="button" className="kit-card-head-action" onClick={() => setFreeing(true)}>Free up space</button> : null}
+          {groups.length ? (
+            <CardFold
+              open={listOpen || inside != null}
+              onToggle={() => {
+                setInsideKey(null);
+                setListOpen(!(listOpen || inside != null));
+              }}
+              controls={LANE_LIST_ID}
+              more="Show list"
+              less="Hide list"
+            />
           ) : null}
         </header>
-        <div className="kit-card-body" data-flush="true">
-          {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
-          {inside ? (
+        {computersUnread ? <ComputersUnreadNotice onRetry={refresh} /> : null}
+        {places.length ? (
+          <CloudShelf
+            account={account}
+            groups={groups}
+            places={places}
+            now={now}
+            rowStatus={rowStatus}
+            isBusy={(key) => busyKey === key}
+            keeping={keeping}
+            onReveal={revealRow}
+            onOpen={(target) => void openCloudUse(target)}
+            onKeep={keep}
+            onDelete={(lane) => void deleteLane(lane)}
+          />
+        ) : null}
+        <p className="adecsh-sum">
+          {total > 0 ? <ComputersNow lanes={lanes} running={places.filter((place) => place.state === "running").length} unnamedRunning={places.some((place) => place.key == null && place.state === "running")} words={words} />
+            : computersUnread ? null : "Each cloud lane gets its own computer. Start one, and it stands here."}
+        </p>
+        {shownJobs.length ? (
+          <div className="adecd-jobs" aria-label="Size changes">
+            {shownJobs.map((job) => <CloudLaneJobCard key={job.jobId} job={job} account={account} variant="panel" />)}
+          </div>
+        ) : null}
+        <CloudAttention account={account} lanes={lanes} now={now} keeping={keeping} onKeep={keep} onChanged={refresh} onSignIn={signIn} rowStatus={rowStatus} />
+        {inside ? (
+          <div id={LANE_LIST_ID} className="kit-card-body" data-flush="true">
             <CloudLookInside
               lane={inside}
               now={now}
@@ -379,52 +440,21 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
               onClear={() => void clearCaches(inside)}
               onGrowDisk={laneGrowsDisk(inside, laneJobRunning(inside)) ? () => setSizing({ lane: inside, mode: "disk" }) : null}
             />
-          ) : (
-            <CloudUseTable
-              account={account}
-              groups={groups}
-              now={now}
-              computersUnread={computersUnread}
-              hidden={list.length - lanes.filter((lane) => lane.instanceId).length}
-              rowStatus={rowStatus}
-              isBusy={(key) => busyKey === key}
-              onOpen={(target) => void openCloudUse(target)}
-              onDelete={(lane) => void deleteLane(lane)}
-              onSignIn={(lane) => {
-                if (lane.instanceId) void signInCloudComputerAgain(lane.instanceId, `${laneDisplayName(lane)}'s ${lane.isMac ? "Mac" : "computer"}`);
-              }}
-              below={({ lane }) => {
-                if (!lane) return null;
-                if (lane.without) return openKey === lane.key ? <CloudLaneWithoutComputerNotice lane={lane.without} account={account} /> : null;
-                const job = jobOf(lane);
-                if (job) return <CloudLaneJobCard job={job} account={account} variant="panel" />;
-                // A delete on its way answers the warning.
-                return lane.idle && !rowStatus(lane)
-                  ? <CloudIdleCleanupNotices account={account} now={now} onChanged={refresh} shows={(instanceId) => instanceId === lane.instanceId} />
-                  : null;
-              }}
-              menuActions={({ lane }) => {
-                if (!lane) return [];
-                if (lane.without) {
-                  const open = openKey === lane.key;
-                  return [{ key: "options", label: open ? "Hide its options" : "New computer, or forget the lane", icon: <Desktop size={13} />, onSelect: () => setOpenKey(open ? null : lane.key) }];
-                }
-                return laneMenuActions(lane, {
-                  jobRunning: laneJobRunning(lane),
-                  busy: busyKey === lane.key,
-                  onLookInside: () => openInside(lane.key),
-                  onSize: () => setSizing({ lane, mode: "size" }),
-                  onGrowDisk: () => setSizing({ lane, mode: "disk" }),
-                  onFree: () => void freeLane(lane),
-                  onDelete: () => void deleteLane(lane),
-                  onStop: () => void stopMac(lane),
-                });
-              }}
-            />
-          )}
-          {/* How a Mac works, once, under the table (until Got it). */}
-          {!inside ? <CloudMacExplainer account={account} hasMacLane={lanes.some((lane) => lane.isMac)} /> : null}
-        </div>
+          </div>
+        ) : listOpen && groups.length ? (
+          <CloudUseTable
+            id={LANE_LIST_ID}
+            groups={groups}
+            now={now}
+            words={words}
+            rowStatus={rowStatus}
+            isBusy={(key) => busyKey === key}
+            onOpen={(target) => void openCloudUse(target)}
+            onDelete={(lane) => void deleteLane(lane)}
+            below={({ lane }) => (lane?.without && openKey === lane.key ? <CloudLaneWithoutComputerNotice lane={lane.without} account={account} /> : null)}
+            menuActions={rowActions}
+          />
+        ) : null}
       </section>
 
       <CloudSizes account={account} />
@@ -469,6 +499,17 @@ export function CloudDashboard({ account, machines }: { account: CloudAccountSta
       ) : null}
     </div>
   );
+}
+
+/** "4 running now, 35 credits an hour": what uses credits is the computer's own status, not what its row says of a change. */
+function ComputersNow({ lanes, running, unnamedRunning, words }: { lanes: readonly DashLane[]; running: number; unnamedRunning: boolean; words: CloudUnitWords }) {
+  const charged = lanes.filter(laneCharged);
+  const costMilli = charged.reduce((sum, lane) => sum + (lane.rateMilli ?? 0), 0);
+  // A sum that misses a computer would read as the whole cost.
+  const costKnown = charged.length > 0 && charged.every((lane) => lane.rateMilli != null) && !unnamedRunning;
+  const cost = costKnown ? (costMilli > 0 ? `${words.count(costMilli / 1000)} an hour` : "no credits used") : null;
+  if (!running) return <>{charged.length && cost ? `Uses ${cost} now.` : "None running now."}</>;
+  return <><b>{running} running now</b>{cost ? `, ${cost}` : ""}</>;
 }
 
 /**
@@ -584,8 +625,6 @@ function CloudHero({
             <b className="kit-num" data-face="ui">{words.num(noGithub ? waitingForGithub.leftMilli : hours.leftMilli)}</b>
             {/* Free hours held (GitHub rules, or another account used them here): the plan's own number, on hold, never "of 0". */}
             <span>{noGithub ? `free ${words.noun} with GitHub` : held ? `of ${words.num(planTotal)}, on hold` : `of ${words.num(planTotal)}`}</span>
-            {/* The plan's lit windows, as art: the computers' count lives in the card under it. */}
-            <ComputerWindows total={computers.total} limit={computers.limit} awake={account.computers.awake} />
           </div>
           {/* No GitHub yet: the free credits aren't on, so no bar or legend under them; the number above is what connecting turns on. */}
           {noGithub ? null : (
@@ -653,23 +692,6 @@ function CloudHero({
         />
       ) : null}
     </section>
-  );
-}
-
-/**
- * The plan's lit windows: one per computer the plan allows (up to 20), lit for
- * each computer the account has, glowing for each awake one, like the
- * buildings on the pricing page.
- */
-function ComputerWindows({ total, limit, awake }: { total: number; limit: number; awake: number }) {
-  const slots = Math.min(20, Math.max(limit, total));
-  if (slots <= 0) return null;
-  return (
-    <span className="adecd-windows" aria-hidden="true" data-many={slots > 10 || undefined} style={{ "--adecd-window-cols": Math.min(slots, slots > 10 ? 10 : 5) } as CSSProperties}>
-      {Array.from({ length: slots }, (_, index) => (
-        <i key={index} data-state={index < awake ? "awake" : index < total ? "asleep" : undefined} />
-      ))}
-    </span>
   );
 }
 
