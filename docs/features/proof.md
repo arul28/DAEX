@@ -109,6 +109,7 @@ daex proof publish --pr <number|url> --in-body
 - Needs `gh` 2.99.0+ and a `gh` login (or a saved GitHub PAT), not the DAEX GitHub App token (GitHub's upload endpoint refuses App tokens). On a DAEX Cloud computer it asks DAEX's token endpoint (`use=upload`, which prefers the account's `gh` login copy and falls back to a saved PAT); the `gh` shell shim also requests `use=upload` for `--attach`. When only the DAEX GitHub App token is available (for example, a cloud-only account with no `gh` login or PAT), `daex proof publish` falls back to uploading the proof file to DAEX's hosted R2 store (`POST /cloud/pr-proof`, served at an unguessable `/pr-proof/<id>.<ext>` URL) and embeds the HTTPS URL directly in the PR comment or body without `--attach`.
 - Limits: 10 MB per picture; 10 MB per video on GitHub Free, 100 MB on paid plans. Skipped items are listed with the reason.
 - Posted items get a `github_pr` owner link, shown as a "PR #N" chip.
+- On a DAEX Cloud computer, posted pictures also go to the chat's saved copy, so a Lead can cite them. See [DAEX Cloud › Proof in a saved chat](./ade-cloud/README.md).
 
 ### Other commands
 

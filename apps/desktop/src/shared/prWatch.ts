@@ -144,6 +144,8 @@ export type PrWatchState = {
   inlineDigests?: Record<string, string>;
   /** Last seen bot summaries on this head. Missing on older watches. */
   botSummaryDigests?: Record<string, string>;
+  /** Includes timestamp-only edits already seen before a push. */
+  botSummaryUpdatedAt?: Record<string, string>;
   /**
    * A review bot has spoken since the current head was pushed. Kept apart from
    * `held`, because a finding resolved before its wake leaves `held`.
@@ -241,6 +243,13 @@ export function isAgentReviewer(remark: PrWatchRemark): boolean {
   return classifyPrAuthor(remark.author, remark.authorIsBot).role === "agent-reviewer";
 }
 
+// A quota notice means the review didn't happen. Only a standalone
+// progress message can safely wait for another update.
+function isReviewStatusOnly(remark: PrWatchRemark): boolean {
+  if (remark.kind !== "comment" || !isAgentReviewer(remark)) return false;
+  return /^(?:review in progress|(?:greptile|coderabbit|devin|bugbot) is reviewing(?: (?:this (?:pr|pull request)|your changes))?)[.!… ]*$/i.test(remark.body?.trim() ?? "");
+}
+
 /** The instant a remark last said something: a review bot's edit when it has one. */
 function remarkAt(remark: PrWatchRemark): string | null {
   if (!remark.editedAt || !isAgentReviewer(remark)) return remark.createdAt;
@@ -298,7 +307,7 @@ type PrWatchCurrent = {
 
 /** Whether a remark still asks for something, as far as this pass knows. */
 function isOpenRemark(remark: PrWatchRemark): boolean {
-  if (remark.isResolved) return false;
+  if (remark.isResolved || isReviewStatusOnly(remark)) return false;
   // A push also moves the code under a person's unanswered comment, and that
   // person still waits for an answer. A bot reviews the new code by itself.
   if (remark.kind !== "review_comment" || !isAgentReviewer(remark)) return true;
@@ -445,6 +454,9 @@ function readFreshRemarks(
   const fresh = remarks.filter((remark) => {
     if (ignored.has(remark.id)) return false;
     if (!isPrWatchRemarkAuthorRelevant(remark.author, remark.authorIsBot)) return false;
+    // A sticky notice may gain findings in the same GitHub second. Only
+    // delivered content can consume its id at the timestamp boundary.
+    if (isReviewStatusOnly(remark)) return false;
     const at = timeMs(remarkAt(remark));
     // GitHub times are per second; remarks on the boundary are told apart by id.
     return at > through || (at === through && !previous.remarkIds.includes(remark.id));

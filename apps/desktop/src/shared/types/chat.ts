@@ -2152,6 +2152,11 @@ export type AgentChatEvent =
       parentItemId?: string;
       turnId?: string;
       status?: "running" | "completed" | "failed" | "interrupted";
+      /**
+       * `result` says how far a tool that still runs is ("Exported 120 of
+       * 400"); it is not the tool's result. Sent live only, never stored.
+       */
+      progress?: true;
       structured?: unknown;
       toolResultMeta?: unknown;
       /** Web results/pages this tool returned (provider web tools). Bounded by the adapter. */

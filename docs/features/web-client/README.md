@@ -178,7 +178,7 @@ Under `apps/desktop/src/renderer/webclient/` unless noted.
 - `apps/desktop/src/shared/adeCloud/accountReader.ts`
   (`createAdeCloudAccountReader`): reads from the account and Git host.
 - `renderer/state/adeCloudTabs.ts`, `cloudSavedChats.ts`,
-  `cloudSavedChatsSync.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
+  `cloudSavedChatsSync.ts`, `savedChatHelpers.ts`, `cloudSavedTerminals.ts`, `adeCloudChatQueue.ts`,
   `adeCloudLaneWake.ts`, `ownComputers.ts`, `renderer/lib/cloudMachineWake.ts`,
   `renderer/components/app/useWebTabsFollowComputers.ts`.
 
