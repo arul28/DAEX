@@ -106,6 +106,11 @@ needs more than 640 KB, and a phone that needs more than 800 KB
 (`MainStackMonitor.nearLimitBytes`) reports `MainStackNearLimitError` to Sentry
 once per launch.
 
+When iOS source changes, the desktop beta workflow starts the simulator
+check in parallel. TestFlight reuses a pass only for the same workflow run,
+commit and Xcode build. Otherwise it runs the check before archiving.
+Look in the `ios-stack` job or the TestFlight build log for screen readings.
+
 ## Connect your phone
 
 The phone connects to a **machine**, named by its account custom name, else its

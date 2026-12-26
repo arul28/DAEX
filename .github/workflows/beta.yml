@@ -119,6 +119,7 @@ jobs:
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
       preview: ${{ steps.resolve.outputs.preview }}
+      ios_changed: ${{ steps.ios_hint.outputs.changed }}
       notes: ${{ steps.resolve.outputs.notes }}
       changelog_notes: ${{ steps.changelog.outputs.changelog_notes }}
     steps:
@@ -234,6 +235,23 @@ jobs:
           [ -n "$FORCE" ] && args+=(--force)
           [ -n "$PREVIEW_REF" ] && args+=(--preview-ref "$PREVIEW_REF")
           node scripts/beta/resolve.mjs "${args[@]}"
+
+      # A hint for the unsigned check only. The gate after publication still
+      # decides whether to build, including first builds and expiry refreshes.
+      - name: Look for iOS source changes since the last TestFlight beta
+        id: ios_hint
+        if: ${{ steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.preview == 'false' }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          base="$(git for-each-ref --count=1 --sort=-creatordate --format='%(refname)' 'refs/tags/ios-beta-v*-build*')"
+          [[ -n "$base" && "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          status=0
+          git diff --quiet --no-renames "$base" "$TARGET_SHA" -- apps/ios || status=$?
+          if [[ "$status" == 1 ]]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
 
       # Guardrail: MIN_SUPPORTED_MOBILE_APP_VERSION / MIN_SUPPORTED_MOBILE_APP_BUILD
       # must never exceed the newest valid unexpired normal App Store DAEX iOS build
@@ -466,6 +484,46 @@ jobs:
       tag: ${{ needs.resolve.outputs.tag }}
     secrets: inherit
 
+  # Measure the optimized simulator app while desktop builds. Keep this off
+  # the signing runner and outside the lock that serializes build numbers.
+  # Only a successful measurement produces evidence for the archive job.
+  ios-stack:
+    needs: resolve
+    if: ${{ needs.resolve.outputs.ios_changed == 'true' && needs.resolve.outputs.skip == 'false' && needs.resolve.outputs.preview == 'false' }}
+    runs-on: xcode-27
+    timeout-minutes: 60
+    continue-on-error: true
+    permissions:
+      contents: read
+    outputs:
+      verified: ${{ steps.stack.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Select Xcode 27.1
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+
+      - name: Restore SwiftPM package cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/spm-packages
+          key: spm-v1-${{ hashFiles('apps/ios/ADE.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: spm-v1-
+
+      - name: Check main-thread stack use before the TestFlight archive
+        id: stack
+        timeout-minutes: 50
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          xcode="$(xcodebuild -version | paste -s -d ' ' -)"
+          export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
+          bash scripts/ci/ios-main-stack.sh
+          echo "verified=$GITHUB_RUN_ID $sha $xcode" >> "$GITHUB_OUTPUT"
+
   # The ADE Beta iPhone app build for this beta (a separate TestFlight app; the
   # normal app gets stable builds only). It runs beside the feed, never before
   # it, and the report job does not wait for it: a TestFlight failure reports
@@ -477,15 +535,17 @@ jobs:
     needs:
       - resolve
       - publish
+      - ios-stack
     permissions:
       contents: write
       issues: write
-      # ios-testflight.yml's gate reads the newest ios-main.yml run.
+      # Preserve the existing permission ceiling for the called workflow.
       actions: read
     uses: ./.github/workflows/ios-testflight.yml
     with:
       label: ${{ needs.resolve.outputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
+      stack_verified: ${{ needs.ios-stack.outputs.verified }}
     secrets: inherit
 
   # Moves beta's `default` and `founder` rings to this beta, each only when the
