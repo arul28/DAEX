@@ -77,9 +77,8 @@ jobs:
         with:
           node-version: 24
 
-      # One cache per dependency group, so each job restores only the
-      # node_modules it uses, and a PR that changes one lockfile saves only
-      # that group instead of a fresh copy of everything. desktop and ade-cli
+      # Only pushes to main warm caches, even on the full scope plan. Each
+      # job restores only the node_modules it uses. desktop and ade-cli
       # import each other's source, so they share one group. lookup-only
       # checks for the entry without downloading it; a miss installs below
       # and the post steps save the other groups' entries.
@@ -189,6 +188,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # Keep the full ancestry, including stale bases and merge commits.
+          # Git fetches historical blobs on demand when computing PR patches.
+          # Leave main's three-day scan and manual reconciliation unchanged.
+          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
           fetch-depth: 0
       # On pull_request the action scans only the PR range. On workflow_dispatch
       # it scans the entire history instead, which re-reports every already
@@ -673,9 +676,11 @@ jobs:
       - name: "chat-ui: build"
         if: ${{ !cancelled() }}
         run: cd packages/chat-ui && npm run build
-      - name: "web: typecheck"
+      # The site build includes its own typecheck. Use this job's web
+      # dependencies and run alongside the independent desktop build.
+      - name: "web: typecheck, build and prerender"
         if: ${{ !cancelled() }}
-        run: cd apps/web && npm run typecheck
+        run: cd apps/web && npm run build
       - name: "web: analytics tests"
         if: ${{ !cancelled() }}
         run: cd apps/web && npm run test:analytics
@@ -696,18 +701,6 @@ jobs:
       - uses: ./.github/actions/restore-core-node-modules
         with:
           install-on-miss: "true"
-      # This job does not wait for the install job, so a miss installs the
-      # web group here. Only the install job saves the entry.
-      - name: Restore web node_modules cache
-        id: cache_web
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            apps/web/node_modules
-          key: nm-web-v1-${{ runner.os }}-${{ hashFiles('apps/web/package-lock.json') }}
-      - name: Install web node_modules (no cache entry)
-        if: steps.cache_web.outputs.cache-hit != 'true'
-        run: cd apps/web && npm ci --no-audit --no-fund --maxsockets=50
       # `apps/desktop` prebuild runs `npm run ade:build` (which builds and
       # verifies `apps/ade-cli/dist/cli.cjs`), so we don't rebuild ade-cli a
       # second time here.
@@ -716,16 +709,17 @@ jobs:
       # that build made. The release checks its packages again.
       - name: Check the build has no dev harness code
         run: cd apps/desktop && node scripts/validate-packaged-tree.mjs
-      # The desktop app ships the CLI help digest to agents. This job already
-      # has the built CLI, so the check costs one script run rather than a
-      # separate build.
-      - name: Check the ADE CLI help digest is current
-        run: cd apps/desktop && npm run regen-cli-help -- --check
-      # Also uses the built CLI. It is the one check here that lets the brain
-      # run for some seconds, where a stop of the whole process shows.
-      - name: Check the brain still answers after its start
-        run: node scripts/check-brain-start.mjs
-      - run: cd apps/web && npm run build
+      # Both read the built CLI. The smoke test has a private home and
+      # spends most of its time waiting for startup work to finish.
+      - name: Check the CLI help digest and brain startup in parallel
+        run: |
+          set -euo pipefail
+          node scripts/check-brain-start.mjs &
+          brain=$!
+          failed=0
+          npm --prefix apps/desktop run regen-cli-help -- --check || { echo "::error::CLI help check failed"; failed=1; }
+          wait "$brain" || { echo "::error::Brain startup check failed"; failed=1; }
+          exit "$failed"
 
   # The hosted web client's own build, with its startup size limit, run in
   # parallel with the desktop build instead of sequentially behind it.

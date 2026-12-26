@@ -481,6 +481,7 @@ describe("check-repo-invariants", () => {
       const webclient = ["apps/desktop/src/renderer/**", "apps/desktop/gate.config.cjs", "apps/shared/*.ts"];
       write("apps/web/src/main.tsx", "export {};\n");
       write("apps/web/src/entry-server.tsx", "export {};\n");
+      write("apps/web/vite.config.ts", "export {};\n");
       write("apps/relay/wrangler.jsonc", '{\n  "main": "src/index.ts"\n}\n');
       write("apps/relay/src/index.ts", 'import type { A } from "../../shared/types";\nimport { type B } from "../../shared/types";\nexport const text = `\nimport "../../gone";\n`;\n');
       write("apps/desktop/src/renderer/webclient/linkStatus/main.ts", "export {};\n");
@@ -491,6 +492,11 @@ describe("check-repo-invariants", () => {
       write("apps/shared/types.ts", "export type A = 1;\nexport type B = 2;\n");
       workflow(triggers, webclient);
       assert.deepEqual(checkDeployWebPaths(dir), []);
+
+      // A helper imported only by Vite can change the published site too.
+      write("apps/web/vite.config.ts", 'import "../shared/plans";\n');
+      assert.match(checkDeployWebPaths(dir).join("\n"), /website .*apps\/shared\/plans\.ts/);
+      write("apps/web/vite.config.ts", "export {};\n");
 
       for (const missing of ["apps/desktop/gate.config.cjs", "apps/shared/*.ts"]) {
         workflow(triggers, webclient.filter((glob) => glob !== missing));
@@ -515,7 +521,7 @@ describe("check-repo-invariants", () => {
     const dir = makeTempDir();
     try {
       const write = (rel, content) => {
-        const full = path.join(dir, "apps/desktop/src", rel);
+        const full = path.join(dir, "apps", "desktop", "src", rel);
         fs.mkdirSync(path.dirname(full), { recursive: true });
         fs.writeFileSync(full, content);
       };

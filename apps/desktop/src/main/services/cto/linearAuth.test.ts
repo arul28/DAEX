@@ -3,6 +3,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createTestDirectoryLink } from "../../../test/symlinks";
 import { openLocalProjectHome } from "../projects/projectHome";
 import { createLinearClient } from "./linearClient";
 import { createLinearCredentialService } from "./linearCredentialService";
@@ -1026,6 +1027,20 @@ describe("linearClient", () => {
 describe("linearCredentialService OAuth token refresh", () => {
   const ENV_KEYS = ["ADE_LINEAR_API", "LINEAR_API_KEY", "ADE_LINEAR_TOKEN", "LINEAR_TOKEN"] as const;
   let savedEnv: Record<string, string | undefined> = {};
+  const removableProjects: string[] = [];
+
+  function removableProject(prefix: string) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    removableProjects.push(scratch);
+    const drive = path.join(scratch, "drive");
+    fs.mkdirSync(drive);
+    if (process.platform !== "win32") return drive;
+    // Windows cannot move a directory with the renewal lock held open.
+    // Detach the path to the drive while the data and real lock stay put.
+    const root = path.join(scratch, "project");
+    createTestDirectoryLink(drive, root);
+    return root;
+  }
 
   beforeEach(() => {
     savedEnv = {};
@@ -1041,6 +1056,7 @@ describe("linearCredentialService OAuth token refresh", () => {
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
+    for (const scratch of removableProjects.splice(0)) fs.rmSync(scratch, { recursive: true, force: true });
   });
 
   function makeService(fetchImpl: unknown) {
@@ -1078,7 +1094,7 @@ describe("linearCredentialService OAuth token refresh", () => {
   });
 
   it.each(["the disk is full", "the drive goes away"])("keeps a renewed grant when %s during the exchange, and does not send the spent token again", async (fault) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-refused-"));
+    const root = removableProject("ade-linear-refused-");
     const adeDir = path.join(root, ".ade");
     const store = new EncryptedFileCredentialStore({ secretsDir: path.join(adeDir, "secrets"), projectRoot: root });
     let repair = () => {};
@@ -1108,12 +1124,11 @@ describe("linearCredentialService OAuth token refresh", () => {
     service.clearToken();
     await service.ensureFreshToken();
     expect(service.getToken()).toBeNull();
-    fs.rmSync(root, { recursive: true, force: true });
   });
 
   /** A project whose connection came from the account, with a refresh token that is due, over the Electron store of the desktop. */
   async function signedInFromAccount(fetchImpl: () => Promise<unknown>) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ade-linear-signed-out-"));
+    const root = removableProject("ade-linear-signed-out-");
     withGitRemote(root);
     const store = new ElectronSafeStorageCredentialStore({ secretsDir: path.join(root, ".ade", "secrets"), projectRoot: root, safeStorage: safeStorageMock });
     const connection = {
@@ -1180,7 +1195,6 @@ describe("linearCredentialService OAuth token refresh", () => {
     service.setToken("lin_new");
     expect([service.getToken(), start().getToken()]).toEqual(["lin_new", "lin_new"]);
     expect(linear).not.toHaveBeenCalled();
-    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it.each([
@@ -1231,7 +1245,6 @@ describe("linearCredentialService OAuth token refresh", () => {
     expect(linear).toHaveBeenCalledTimes(during.startsWith("the exchange") || during === "the publish" ? 1 : 0);
     // No second try after the sign-out, and nothing for the next account.
     expect(vault.set).toHaveBeenCalledTimes(during === "the publish" ? 1 : 0);
-    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it("a moment without an account or a drive loses no removal, no shared grant and no connection", async () => {
@@ -1273,7 +1286,6 @@ describe("linearCredentialService OAuth token refresh", () => {
     vault.list.mockResolvedValue({ ok: true, value: [linearVaultItem("other-device", "2026-12-26T00:00:00.000Z")] } as never);
     await service.hydrateFromVault();
     expect([service.getToken(), vault.remove.mock.calls.length]).toEqual(["at_1", 5]);
-    fs.rmSync(root, { recursive: true, force: true });
   });
 
   it("does not refresh a Linear grant owned by another machine, also after the DAEX session expired", async () => {
