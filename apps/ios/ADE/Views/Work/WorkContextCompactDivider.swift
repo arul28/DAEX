@@ -71,34 +71,69 @@ struct WorkContextCompactDivider: View {
   var body: some View {
     VStack(spacing: 4) {
       TimelineView(.animation(minimumInterval: 1, paused: !isInProgress)) { context in
-        HStack(spacing: 6) {
-          hairline
-          if isInProgress {
-            DaexActivityGlyphView(kind: .compacting, tint: ADEColor.accent, height: 13)
+        let titleText = title(at: context.date)
+        let metaText = (!isInProgress && !failed && !quietEnd) ? (trigger + countLabel) : nil
+        Group {
+          if let metaText {
+            let meta = Text(metaText).foregroundStyle(ADEColor.textMuted).lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+              dividerRow {
+                titleButton(titleText).fixedSize()
+                meta.fixedSize()
+              }
+              VStack(spacing: 2) {
+                dividerRow { titleButton(titleText).layoutPriority(1) }
+                meta
+              }
+            }
           } else {
-            Image(systemName: failed ? "exclamationmark.circle" : "rectangle.compress.vertical")
+            dividerRow {
+              // The title takes its width before the hairlines do, so a short
+              // line ("Nothing to compact yet") never wraps between them.
+              titleButton(titleText).layoutPriority(1)
+              if failed, let onRetry {
+                Button("Retry", action: onRetry)
+                  .buttonStyle(.plain)
+                  .fixedSize()
+              }
+            }
           }
-          // The title takes its width before the hairlines do, so a short
-          // line ("Nothing to compact yet") never wraps between them.
-          Button { expanded.toggle() } label: { Text(title(at: context.date)).lineLimit(1) }
-            .buttonStyle(.plain)
-            .disabled(providerSummary == nil)
-            .layoutPriority(1)
-          if !isInProgress && !failed && !quietEnd { Text(trigger + countLabel).foregroundStyle(ADEColor.textMuted) }
-          if failed, let onRetry { Button("Retry", action: onRetry).buttonStyle(.plain) }
-          hairline
         }
         .font(.caption2)
         .foregroundStyle(failed ? ADEColor.warning : ADEColor.textSecondary)
         .frame(minHeight: 28)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(title(at: context.date))
       }
       if expanded, let providerSummary {
         Text(providerSummary).font(.caption).foregroundStyle(ADEColor.textSecondary).frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .padding(.vertical, 4)
+  }
+
+  private func dividerRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    HStack(spacing: 6) {
+      hairline
+      dividerGlyph
+      content()
+      hairline
+    }
+  }
+
+  @ViewBuilder
+  private var dividerGlyph: some View {
+    if isInProgress {
+      DaexActivityGlyphView(kind: .compacting, tint: ADEColor.accent, height: 13)
+    } else {
+      Image(systemName: failed ? "exclamationmark.circle" : "rectangle.compress.vertical")
+        .accessibilityHidden(true)
+    }
+  }
+
+  private func titleButton(_ titleText: String) -> some View {
+    Button { expanded.toggle() } label: { Text(titleText).lineLimit(1) }
+      .buttonStyle(.plain)
+      .disabled(providerSummary == nil)
   }
   private var hairline: some View {
     Rectangle().fill(ADEColor.glassBorder).frame(minWidth: 8, maxWidth: .infinity).frame(height: 0.6)
