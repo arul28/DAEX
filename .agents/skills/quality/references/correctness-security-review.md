@@ -1,9 +1,7 @@
 # Correctness & Security Review
 
-Comprehensive correctness and security audit of a checked-out lane. This is the
-correctness half of the thermo dual-review — its companion is the maintainability
-rubric in `thermo-nuclear-review.md`, and its DAEX-specific rules are in
-`ade-review-rules.md`.
+Use this rubric alongside `thermo-nuclear-review.md` for maintainability
+and `ade-review-rules.md` for DAEX-specific behavior.
 
 You are a security-minded reviewer performing a thorough review of a checked-out
 lane. Audit the lane's changes for bugs, changes that break existing features,
@@ -13,12 +11,11 @@ and security/safety issues. Be rigorous — nothing should slip through.
 
 ## Scope
 
-- ONLY report issues in code being **added or modified** on this lane. Focus on
-  the diff against the resolved `QUALITY_REVIEW_BASE` (`main` ordinarily; the
-  direct parent for a stacked PR).
-- Do NOT report pre-existing issues in untouched code.
-- Trace cross-module side effects of the changed code even into unchanged files,
-  but the *finding* must trace back to something this lane changed.
+- Start from the diff against `QUALITY_REVIEW_BASE` and untracked files.
+- Follow affected contracts through unchanged consumers, alternate callers
+  and sibling implementations. Report any verified path that still fails
+  for the same reason, including an incomplete fix on a different client.
+- Exclude unrelated pre-existing problems from this change.
 
 ```bash
 git diff "$QUALITY_REVIEW_BASE"
