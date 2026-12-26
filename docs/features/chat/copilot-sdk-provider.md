@@ -284,6 +284,13 @@ renderer or iOS.
 | Auto-edit | Reads and writes inside the lane worktree approved; everything else asks. |
 | Full-auto | Approved once each; `managedApprovalRequired` still asks. |
 
+A long shell command can come with `commandSummary` (SDK 2.0.16), Copilot's own
+plain-language summary. The worker forwards it from the permission invocation,
+and the card shows it as "Copilot's summary" above the full command
+([agent cards](agent-cards.md)). Without it, the card shows the `intention` the
+agent wrote, as "Copilot's description". Copilot calls the summary incomplete
+and no safety verdict, so DAEX never decides on it.
+
 Shared ladder: Plan → `plan`, Ask → `default`, Auto-edit → `edit`, Assisted → `auto`,
 Full-auto → `full-auto`.
 

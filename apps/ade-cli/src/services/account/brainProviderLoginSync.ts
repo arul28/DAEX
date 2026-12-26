@@ -59,6 +59,7 @@ export async function installBrainProviderLoginSync(args: {
     { createCloudComputerCheck },
     { createHeadlessAccountVaultBridge },
     { OPENCODE_RENEW_AHEAD_MS, createOpenCodeCarryWriter, renewOpenCodeLogin },
+    { endOpenCodeLogin },
     { setOpenCodeCredentialWriter },
     { getMachineProviderInstanceStore: accountStore },
     { isBaseProviderInstance, isProviderInstanceProvider },
@@ -72,6 +73,7 @@ export async function installBrainProviderLoginSync(args: {
     import("../../../../desktop/src/main/services/providerLogins/providerLoginCloudComputers"),
     import("./accountRuntimeLifecycle"),
     import("../../../../desktop/src/main/services/opencode/openCodeCarryWriter"),
+    import("../../../../desktop/src/main/services/opencode/openCodeCredentials"),
     import("../../../../desktop/src/main/services/providerLogins/providerLoginApply"),
     import("../providerInstances/providerInstanceStore"),
     import("../../../../desktop/src/shared/types/providerInstances"),
@@ -203,6 +205,7 @@ export async function installBrainProviderLoginSync(args: {
     signOutOfOwnLogin: async (provider) =>
       await (await import("../../../../desktop/src/main/services/ai/providerOwnSignOut")).signOutOfOwnLogin(provider),
     endCodexLogin: (authJson) => endCodexLogin(authJson, args.logger),
+    endOpenCodeLogin,
     ...(cloudComputers ? { cloudComputerExists: () => cloudComputers.exists() } : {}),
   }));
   if (args.staticOff) return;

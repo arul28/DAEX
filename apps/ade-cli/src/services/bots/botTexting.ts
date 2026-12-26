@@ -33,7 +33,7 @@ import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shar
 import { parseCodexShellSlashCommand, parseCodexUserShellDraft } from "../../../../desktop/src/shared/codexComposerCommands";
 import { buildDeeplink } from "../../../../desktop/src/shared/deeplinks";
 import { isRedirectablePendingRequest, optionsForQuestion } from "../../../../desktop/src/shared/pendingInputAnswers";
-import { pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
+import { approvalPlainWords, pendingInputIsAnswerable, pendingInputItemId, resolvePendingInputResponse, type PendingInputResponseFlags } from "../../../../desktop/src/shared/pendingInputCommand";
 import { CTO_INTERIM_REPLY_ID_PREFIX, type AgentChatEventEnvelope, type AgentChatEventMetadata, type AgentChatFileRef, type AgentChatTextPhase, type PendingInputRequest } from "../../../../desktop/src/shared/types/chat";
 import type { BotId } from "../../../../desktop/src/shared/types/bots";
 import { isUserOnlyConsentCard } from "../../../../desktop/src/shared/types/macDesktop";
@@ -225,7 +225,7 @@ function stepOf(request: PendingInputRequest, index: number): { text: string; op
     clip([...new Set(parts.map((part) => part?.trim()).filter(Boolean))].join("\n\n"), QUESTION_CHARS);
   if (!pendingInputIsAnswerable(request)) {
     const card = question ? optionsForQuestion(request, question, 0).map((option) => option.label.trim()) : [];
-    return { text: words(request.title, request.description) || "Can I go ahead?", options: card.length >= 2 && fitsPoll(card) ? card : ["Approve", "No"] };
+    return { text: words(request.title, approvalPlainWords(request)) || "Can I go ahead?", options: card.length >= 2 && fitsPoll(card) ? card : ["Approve", "No"] };
   }
   const offered = question ? optionsForQuestion(request, question, index) : request.options ?? [];
   const labels = offered.map((option) => option.label.trim());

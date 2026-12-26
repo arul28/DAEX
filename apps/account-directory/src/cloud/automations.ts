@@ -31,7 +31,7 @@ import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesW
 import { claimComputerDelete, cleanupBusy } from "./jobs";
 import { deleteClaimedComputer, saveBeforeDelete, stillRestsWithBackups, unfreezeComputer } from "./planCleanup";
 import { askedSize, isLegacySize, launchSizeFields } from "./plans";
-import { CloudProviderError, type CloudProvider } from "./provider";
+import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
 import { logCloud, ownedComputer, reportCloudFailure } from "./store";
 
 /**
@@ -949,6 +949,8 @@ async function finishRun(env: RelayEnv, provider: CloudProvider, run: RunRow): P
     logCloud("cloud.automation_run_freed", { runId: run.run_id, instanceId: computer.instance_id, keptLane: laneKept });
     return end("freed", null);
   } catch (error) {
+    // Deleted already: there is no computer to keep, and the tick that finds it gone closes its row.
+    if (isGoneError(error)) return end(null, null);
     reportCloudFailure("cloud.automation_run_free_failed", { runId: run.run_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
     return end("kept", "Its computer stays: DAEX Cloud couldn't reach it to save its work.");
   }

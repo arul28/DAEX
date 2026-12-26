@@ -316,6 +316,19 @@ struct WorkAgentCardModel: Hashable {
   /// `false` when no provider option fits a plain Allow (Droid's spec
   /// choices): the strip draws only the choices and Deny.
   var allow: Bool = true
+  /// `approve`: what the command does, in the provider's own words.
+  var summary: WorkAgentCardCommandSummary? = nil
+}
+
+/// `AgentCardCommandSummary` in agentCard.ts. The strip draws it first, then
+/// always the full command, and leaves out the request's description, which
+/// repeats the command.
+struct WorkAgentCardCommandSummary: Hashable {
+  /// Whose words these are: "Copilot's summary", "Claude's description".
+  let label: String
+  let text: String
+  /// The request's other words, such as why it asks.
+  var note: String? = nil
 }
 
 /// One of an approval's own choices (`AgentCardApproveChoice` in agentCard.ts).

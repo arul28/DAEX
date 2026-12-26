@@ -3485,6 +3485,11 @@ button, [role="button"] {
   outline-offset: -2px;
 }
 
+/* The row scrolls sideways, which cuts off a ring drawn outside a button. */
+[data-status-strip] button:focus-visible {
+  outline-offset: -2px;
+}
+
 .ade-liquid-glass-menu {
   --menu-danger: color-mix(in srgb, var(--color-error) 74%, var(--color-fg));
   border-radius: var(--radius-xl);
