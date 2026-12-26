@@ -1639,9 +1639,9 @@ export function checkDaexSecretTokenRedaction(root = DEFAULT_ROOT) {
 }
 
 const DEPLOY_WEB_REL = ".github/workflows/deploy-web.yml";
-/** Where the bundles start, besides the `main` that a Worker's `wrangler.jsonc` names. */
+/** Build and page entry points, besides the `main` that a Worker's `wrangler.jsonc` names. */
 const DEPLOY_WEB_PAGES = {
-  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx"],
+  website: ["apps/web/src/main.tsx", "apps/web/src/entry-server.tsx", "apps/web/vite.config.ts"],
   webclient: ["apps/desktop/src/renderer/webclient/main.tsx", "apps/desktop/src/renderer/webclient/linkStatus/main.ts"],
 };
 

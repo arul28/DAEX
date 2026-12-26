@@ -125,8 +125,8 @@ jobs:
           ref: ${{ github.sha }}
           # A surface's filter lists every file it bundles, and `on.push.paths`
           # covers every filter. check-repo-invariants.mjs compares both with
-          # the real imports. It cannot see a lockfile, a build script or the
-          # config of a build tool: add those here by hand.
+          # imports of each entry point, including the website Vite config.
+          # Add lockfiles and build inputs outside those imports by hand.
           filters: |
             # The site and its worker share only a subset of the desktop and
             # directory sources. The repo gate follows transitive imports and
