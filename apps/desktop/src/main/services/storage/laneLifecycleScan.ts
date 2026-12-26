@@ -9,7 +9,7 @@ import { archivedForDays, laneCleanupChecksOn, laneFreeUpStatus } from "../../..
 import type { LaneAutoArchiveFacts } from "../lanes/laneService";
 import { isLaneFinishUndone } from "../lanes/laneFinishService";
 import { LaneUnsavedWorkError } from "../lanes/laneFolderRemoval";
-import { LaneHasOpenLeadError, laneHasOpenLead } from "../lanes/openLeadGuard";
+import { LANE_KEPT_FOR_LEAD, LaneKeptError, laneHasOpenLead } from "../lanes/openLeadGuard";
 import type { Logger } from "../logging/logger";
 import type { AdeDb } from "../state/kvDb";
 import { BRAND } from "../../../shared/brand";
@@ -32,7 +32,6 @@ const PENDING_REMOVAL_RETRY_MS = 10 * 60_000;
 const PENDING_REMOVAL_MAX_ATTEMPTS = 12;
 
 const STARTED_DURING_CHECK = "Kept: something started in it during the check.";
-const LEAD_IS_OPEN = new LaneHasOpenLeadError().message;
 const FOLDER_IN_USE = `Folder kept: files in it are still in use. ${BRAND.NAME} will try again.`;
 
 export type LaneLifecycleBackend = {
@@ -222,7 +221,7 @@ export function createLaneLifecycleScan(options: {
         outcomes.push(reclaimOutcome({ id: row.lane_id, name: row.name }, result, "Removed its folder, which was in use earlier."));
       } catch (error) {
         // A Lead was opened during the try: it goes on later, as above.
-        if (error instanceof LaneHasOpenLeadError) continue;
+        if (error instanceof LaneKeptError) continue;
         const message = errorMessage(error);
         if (error instanceof LaneUnsavedWorkError) {
           // The retry stops here and waits for the person, with the reason.
@@ -334,7 +333,7 @@ export function createLaneLifecycleScan(options: {
         if (live.activeChatCount + live.activePtyCount + live.activeWatcherCount > 0 || hasPersistedRunningSession(laneId)) {
           return "Kept: a chat or terminal is running in it.";
         }
-        if (hasOpenLead(laneId)) return LEAD_IS_OPEN;
+        if (hasOpenLead(laneId)) return LANE_KEPT_FOR_LEAD;
         return null;
       };
       /**
@@ -359,7 +358,7 @@ export function createLaneLifecycleScan(options: {
       /** Checked again right before acting: a chat may have started meanwhile. */
       const startedMeanwhile = (laneId: string): string | null => {
         const why = busyReason(laneId);
-        return why && why !== LEAD_IS_OPEN ? STARTED_DURING_CHECK : why;
+        return why && why !== LANE_KEPT_FOR_LEAD ? STARTED_DURING_CHECK : why;
       };
       try {
         const rows = options.listLanes();
@@ -420,7 +419,7 @@ export function createLaneLifecycleScan(options: {
           } catch (error) {
             // Deleted while the scan ran: nothing to report.
             if (!options.db.get("select 1 as found from lanes where id = ?", [lane.id])) continue;
-            if (error instanceof LaneHasOpenLeadError) {
+            if (error instanceof LaneKeptError) {
               keep(error.message);
               continue;
             }
@@ -520,7 +519,7 @@ export function createLaneLifecycleScan(options: {
               ));
             } catch (error) {
               if (!options.db.get("select 1 as found from lanes where id = ?", [row.id])) continue;
-              if (error instanceof LaneHasOpenLeadError || (!deleting && error instanceof LaneUnsavedWorkError)) {
+              if (error instanceof LaneKeptError || (!deleting && error instanceof LaneUnsavedWorkError)) {
                 keep(error.message);
                 continue;
               }

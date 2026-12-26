@@ -836,10 +836,21 @@ export function createSessionBoardMoveActions(deps: {
       if (from === to) {
         return { ok: true, sessionId, from, to, changed: false, moveId: null, undoExpiresAt: null };
       }
+      const refuseLead = () => new AdeExpectedError(LEAD_STAYS_OPEN_MESSAGE, "user");
+      // It can become a Lead while the reads above run.
+      if (to === "done" && rowAfterFlush.lead) throw refuseLead();
       const before = captureBoardMoveSnapshot(rowAfterFlush);
       const moveId = randomUUID();
       const at = new Date().toISOString();
       await applyBoardMoveStatusWrite(sessionService, sessionId, from, to);
+      const written = sessionService.get(sessionId);
+      if (to === "done" && written?.lead) {
+        // Or while the settle was checked: the settle was refused, so its open question comes back, unless it asked a newer one.
+        if (before.attentionRequestedAt && !written.attentionRequestedAt) {
+          sessionService.requestAttention(sessionId, before.attentionMessage, before.attentionSource ?? "agent_explicit");
+        }
+        throw refuseLead();
+      }
       // Re-read rather than predict: the write goes through four session-service
       // methods whose own rules (a settle clearing attention, an attention
       // request clearing a settle) decide what actually landed. A reversal

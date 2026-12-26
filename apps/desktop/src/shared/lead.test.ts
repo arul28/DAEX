@@ -20,7 +20,7 @@ import {
   validateLeadAvatarSpec,
   type LeadAvatarSpec,
 } from "./lead";
-import { leadNoteAtRest, leadRestLine } from "./leadRestLine";
+import { leadLineAtRest, leadRestLine } from "./leadRestLine";
 import { buildWorkNesting, indexNestedSubagents, type SpawnNestingSession } from "./sessionSpawnNesting";
 
 function makeSession(overrides: Partial<SpawnNestingSession> & { id: string; laneId: string }): SpawnNestingSession {
@@ -317,19 +317,18 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
   const nowMs = Date.parse("2026-12-24T10:00:00.000Z");
 
   it("tells a sleeping Lead's own note as the past, after who or what it waits for", () => {
-    const rest = (note: string | null, extra: Partial<Parameters<typeof leadRestLine>[0]> = {}) =>
-      leadRestLine({ note, needsPerson: false, crewAtWork: 0, waitsFor: null, stopped: false, ...extra });
-    const asleep = "Asleep. Last note: Tests in flight: 3 passed";
-    expect(rest("Tests in flight: 3 passed")).toBe(asleep);
-    expect(rest("Tests in flight: 3 passed", { stopped: true })).toBe(asleep);
+    const rest = (statusNote: string | null, extra: Partial<Parameters<typeof leadRestLine>[0]> = {}) => leadLineAtRest({
+      statusNote,
+      restLine: leadRestLine({ hasNote: Boolean(statusNote), needsPerson: false, crewAtWork: 0, waitsFor: null, stopped: false, ...extra }),
+    }, true);
+    // The question at the end of a note as long as one can be is still there.
+    const note = "All staging deployment and integration checks passed. Ship to prod?";
+    expect(rest(note)).toBe(`Asleep. Last note: ${note}`);
+    expect(rest(note, { stopped: true })).toBe(`Asleep. Last note: ${note}`);
     expect(rest("Login fix merged", { waitsFor: "Waiting for PR #12" })).toBe("Waiting for PR #12");
     expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 threads");
     expect([rest(null), rest(null, { stopped: true })]).toEqual(["Done", null]);
-    // A chat restored from its saved copy starts with the copy's line: it is not told twice, nor as the Lead's own words.
-    expect(rest(asleep)).toBe(asleep);
-    expect(rest("Waiting for 2 threads")).toBe("Done");
-    for (const line of [asleep, "Waiting for 2 threads", "Waiting for PR #12", "Needs you", "Done"]) expect(leadNoteAtRest(line)).toBe(line);
-    expect(leadNoteAtRest("Running tests")).toBe("Last note: Running tests");
+    expect(leadLineAtRest({ statusNote: "Running tests" })).toBe("Last note: Running tests");
   });
 
   it("nests cross-lane subagents under a Lead parent, but not under a regular chat", () => {

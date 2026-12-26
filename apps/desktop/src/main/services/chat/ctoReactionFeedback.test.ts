@@ -221,6 +221,22 @@ describe("a Lead's no-reply", () => {
     expect(step(wake, { type: "text", text: "The tests fail." }).metadata?.leadInternal).toBeUndefined();
     expect(endsQuiet()).toBe(false);
 
+    // The no-reply in one command with work: the end of that work is news. A lone "." stays hidden, one that opens a word does not get lost.
+    const mixed = newLeadWakeTurn();
+    step(mixed, command("running", "daex chat no-reply && npm test"));
+    mixed.silent = true;
+    step(mixed, command("completed", "daex chat no-reply && npm test"));
+    expect(step(mixed, { type: "text", text: ".", messageId: "a" }).metadata?.leadInternal).toBe(true);
+    expect(leadWakeEndsQuiet(mixed, () => true)).toBe(true);
+    step(mixed, { type: "text", text: ".", messageId: "b" });
+    expect(step(mixed, { type: "text", text: "env is missing", messageId: "b" })).toEqual({ type: "text", text: ".env is missing", messageId: "b" });
+    expect(step(mixed, { type: "text", text: "\n\n", messageId: "b" }).metadata?.leadInternal).toBeUndefined();
+    const plainQuiet = newLeadWakeTurn();
+    step(plainQuiet, command("running", "cd /x && daex chat no-reply 2>&1"));
+    plainQuiet.silent = true;
+    step(plainQuiet, command("completed", "cd /x && daex chat no-reply 2>&1"));
+    expect(plainQuiet.silent).toBe(true);
+
     // The same with no no-reply at all, unless the person asked to see every wake.
     for (const [text, quiet] of [["Noted.", true], ["got it!", true], ["OK?", false], ["❌", false], ["Noted. Got it", false], [`Noted.${" ".repeat(300)}The deploy broke.`, false], ["", false]] as const) {
       const plain = newLeadWakeTurn();

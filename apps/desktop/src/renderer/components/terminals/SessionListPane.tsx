@@ -2635,7 +2635,7 @@ export const SessionListPane = React.memo(function SessionListPane({
     const localIds = new Set(allSessions.map((session) => session.id));
     return selectedSessions.filter((session) =>
       (localIds.has(session.id) || foreignRowBySessionId.get(session.id)?.binding != null)
-      && !session.lead
+      && !isEffectiveLeadSession(session)
       && !session.settledAt
       && sessionStatusBucket(canonicalInputFromSummary(session)) !== "running"
       && !sessionNeedsYou(canonicalInputFromSummary(session)));
@@ -2666,7 +2666,7 @@ export const SessionListPane = React.memo(function SessionListPane({
   }, [foreignRowBySessionId]);
   const settleSessions = useCallback(async (asked: readonly TerminalSessionSummary[]) => {
     // A group or a selection can hold a Lead, which never settles.
-    const sessions = asked.filter((session) => !session.lead);
+    const sessions = asked.filter((session) => !isEffectiveLeadSession(session));
     const { groups: byMachine, unrouted } = groupByMachine(sessions, resolveSessionRuntimePin);
     if (unrouted.length > 0) {
       console.warn("[SessionListPane] bulk settle skipped rows with no machine", { count: unrouted.length });

@@ -1811,8 +1811,9 @@ export function createSessionService({
     return attachSettledSubagentCounts(rows.map(mapRow) as TerminalSessionSummary[]);
   };
 
-  /** Never a Lead: one can arrive by sync while a settle runs, which moves no lifecycle revision. */
-  const SETTLE_GUARD = `(settled_at is null or settle_override is not null) and not (${isLeadSql("terminal_sessions")})`;
+  /** In the write itself: another process or a sync can make the chat a Lead right after a check, which moves no lifecycle revision. */
+  const NOT_A_LEAD = `not (${isLeadSql("terminal_sessions")})`;
+  const SETTLE_GUARD = `(settled_at is null or settle_override is not null) and ${NOT_A_LEAD}`;
 
   const settleMany = (
     sessionIds: string[],
@@ -2026,6 +2027,11 @@ export function createSessionService({
           commitGuardResult,
           commitGuard ? revisionBefore : undefined,
         );
+        // Another process made it a Lead since the check: its mark is ignored, and this is no settle.
+        if (leadIdsAmong([id]).size > 0) {
+          outcome.aborted.push({ sessionId: id, reason: "lead" });
+          return outcome;
+        }
         outcome.settled.push(...changed);
         if (commitGuardResult.rejected) {
           outcome.aborted.push({ sessionId: id, reason: "lifecycle_changed" });
@@ -3311,6 +3317,7 @@ export function createSessionService({
       return mutateSessionMeta(sessionId, (id) => {
         writeSettleLifecycle({
           intent: { kind: "override", value: normalized, source: normalizedSource },
+          ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
           sessionIds: [id],
         });
       });
@@ -3329,6 +3336,7 @@ export function createSessionService({
       if (!present.length) return [];
       writeSettleLifecycle({
         intent: { kind: "override", value: normalized, source: "user" },
+        ...(normalized === "settled" ? { guard: NOT_A_LEAD } : {}),
         sessionIds: present,
       });
       for (const id of present) {
@@ -3649,7 +3657,7 @@ export function createSessionService({
                 snoozed_at = ?,
                 woke_at = null,
                 woke_reason = null
-            where id = ?
+            where id = ? and ${NOT_A_LEAD}
           `,
           [until, snoozedAt, id],
         );
@@ -3677,7 +3685,7 @@ export function createSessionService({
               snoozed_at = ?,
               woke_at = null,
               woke_reason = null
-          where id in (${present.map(() => "?").join(", ")})
+          where id in (${present.map(() => "?").join(", ")}) and ${NOT_A_LEAD}
         `,
         [until, snoozedAt, ...present],
       );

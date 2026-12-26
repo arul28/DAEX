@@ -576,7 +576,8 @@ export function summarizeLeadCrew(
     isDone: !atWork && !needsYou && !hasFailed && !isWaiting
       && (phase === "ready" || phase === "idle" || phase === "ended"),
     isWaiting,
-    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs),
+    waitsFor: (lead && leadWaitsForLine(lead, nowMs)) ?? crewWaitsForLine(restingThreads, nowMs)
+      ?? (leadState?.liveness === "monitoring" ? "Waiting for a background job" : null),
   };
 }
 

@@ -77,7 +77,7 @@ import {
   LaneUnsavedWorkError,
   worktreeRemovalRefusal,
 } from "./laneFolderRemoval";
-import { LaneHasOpenLeadError, openLeadGuard } from "./openLeadGuard";
+import { LaneKeptError, laneDeleteGuard, refuseLaneWithOpenLead } from "./openLeadGuard";
 import {
   HOT_SPARE_POOL_DIR_NAME,
   isPathInsideHotSparePool,
@@ -5932,9 +5932,16 @@ export function createLaneService({
   const archiveLaneCore = async (
     laneId: string,
     row: LaneRow,
-    options: { afterStopWork?: () => Promise<void>; autoArchive?: LaneLifecycleEvent["autoArchive"] } = {},
+    options: {
+      afterStopWork?: () => Promise<void>;
+      autoArchive?: LaneLifecycleEvent["autoArchive"];
+      /** As in `LaneDeleteRuntimeOptions`. */
+      automatic?: boolean;
+    } = {},
   ): Promise<void> => {
-    const refuseOpenLead = openLeadGuard(db, laneId, Boolean(options.autoArchive));
+    const refuseOpenLead = (): void => {
+      if (options.automatic) refuseLaneWithOpenLead(db, laneId);
+    };
     refuseOpenLead();
     // Before the status write, so a failure leaves the lane visible and still
     // owned rather than hidden with live processes behind it.
@@ -6187,13 +6194,13 @@ export function createLaneService({
       remoteName = "origin",
       force = false
     } = args;
-    const refuseOpenLead = openLeadGuard(db, laneId, runtimeOpts?.automatic);
     // The delete removes the branch this row names, so a rename that already runs lands first. No await before this:
     // `delete()` marks the lane as being deleted in the same step.
     const branchMove = branchMovesRunning.get(laneId)?.catch(() => undefined);
     if (branchMove) await Promise.race([branchMove, new Promise((resolve) => { setTimeout(resolve, 10_000).unref?.(); })]);
     const row = getLaneRow(laneId);
     if (!row) throw new Error(`Lane not found: ${laneId}`);
+    const refuseIfKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
     if (laneReclaimInFlight.has(laneId)) {
       throw new Error("Archive & Reclaim is already running for this lane.");
     }
@@ -6358,6 +6365,7 @@ export function createLaneService({
 
     let endCursorWorkspaceRetire: ((outcome: "deleted" | "kept") => void) | null = null;
     let laneDeleted = false;
+    let deletedBranch: { name: string; tip: string } | null = null as { name: string; tip: string } | null;
     try {
       if (deleteBranch && row.branch_ref) {
         branchesBeingDeleted.set(laneId, branchNameForDelete(row.branch_ref, remoteName.trim() || "origin"));
@@ -6386,7 +6394,7 @@ export function createLaneService({
         });
       }
 
-      refuseOpenLead();
+      refuseIfKept();
       // The checks passed: from here the delete stops and removes things, and
       // it finishes here even when the caller that started it is gone.
       onAccepted();
@@ -6394,7 +6402,7 @@ export function createLaneService({
       // removed, so it cannot recreate a remote branch this delete removes or
       // push from a folder being deleted.
       await settleUpstreamPush(laneId, { stop: true });
-      refuseOpenLead();
+      refuseIfKept();
 
       // Stopping a chat drops its agent's id from the chat's record, and
       // Recently deleted needs that id to bring the chat back with the lane.
@@ -6607,7 +6615,7 @@ export function createLaneService({
       // Without a folder the branch steps are the first to save, and their
       // failures are only warnings: a failed save must stop the delete.
       if (!hasWorktree) {
-        refuseOpenLead();
+        refuseIfKept();
         if (deleteBranch || deleteRemoteBranch) await ensureWorkSaved();
       }
 
@@ -6779,10 +6787,10 @@ export function createLaneService({
                     // waiting does not fix (permissions), so it is tried once.
                     return await moveLaneFolderAsideWhenReleased(folder, {
                       waitMs: isWindows ? LANE_DELETE_FOLDER_RELEASE_WAIT_MS : 0,
-                      beforeRename: async () => refuseOpenLead(),
+                      beforeRename: async () => refuseIfKept(),
                     });
                   } catch (error) {
-                    if (error instanceof LaneHasOpenLeadError) throw error;
+                    if (error instanceof LaneKeptError) throw error;
                     // A handle still open inside the tree blocks the rename.
                     folderHeld = error instanceof LaneFolderBusyError;
                     keptReason = error instanceof Error ? error.message : String(error);
@@ -6859,7 +6867,7 @@ export function createLaneService({
             };
             const renamedAside = await renameAsideWorktree();
             if (renamedAside) return renamedAside;
-            refuseOpenLead();
+            refuseIfKept();
             // On Windows `git worktree remove` never gets a folder that exists
             // (see `removeWorktreeCheckout`). DAEX deletes a folder of its own
             // in place; one of the user's stays whole, with the reason.
@@ -6964,6 +6972,7 @@ export function createLaneService({
       }
 
       if (deleteBranch && row.branch_ref) {
+        refuseIfKept();
         await runStep("git_branch_delete", async () => {
           await ensureWorkSaved();
           const branchName = branchNameForDelete(row.branch_ref, remoteName);
@@ -6972,7 +6981,9 @@ export function createLaneService({
             timeoutMs: 8_000,
           });
           if (refCheck.exitCode !== 0) return { detail: "ref not found" };
+          const tip = (await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd: projectRoot, timeoutMs: 8_000 })).stdout.trim();
           await runGitOrThrow(["branch", "-D", branchName], { cwd: projectRoot, timeoutMs: 30_000 });
+          if (tip) deletedBranch = { name: branchName, tip };
           return { detail: branchName };
         }, { fatal: requireRemoteBranchDelete });
       }
@@ -7033,7 +7044,9 @@ export function createLaneService({
         }
       }, { fatal: requireRemoteBranchDelete });
 
+      refuseIfKept();
       if (remoteBranchStep && !remoteBranchAfterLocal) await runRemoteBranchStep();
+      refuseIfKept();
 
       // The MCP files DAEX wrote into the lane folder went with it; their
       // ownership records and Git exclude rules live outside it, and so do
@@ -7077,6 +7090,8 @@ export function createLaneService({
         const releaseCloudRunners = prepareCloudRunnerRelease(laneId, "deleted");
         db.run("begin immediate");
         try {
+          // The last word: nothing can restore the lane or a Lead in it between this and the commit.
+          refuseIfKept();
           cleanupLaneDatabaseRows(laneId, { chatRecordsBeforeStop });
           db.run("commit");
         } catch (error) {
@@ -7158,6 +7173,11 @@ export function createLaneService({
       return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null };
     } catch (error) {
       progress.leftoverWorktree = null;
+      if (error instanceof LaneKeptError && deletedBranch) {
+        // The lane stays, so its branch comes back.
+        const back = await runGit(["branch", deletedBranch.name, deletedBranch.tip], { cwd: projectRoot, timeoutMs: 8_000 });
+        if (back.exitCode !== 0) logger.error("lane.delete.kept_lane_branch_restore_failed", { laneId, error: back.stderr.trim() });
+      }
       const stoppedByUser = error instanceof Error && error.message === LANE_DELETE_CANCEL_MESSAGE;
       // A caller that follows the progress, not the call, reads why here.
       progress.errorMessage = error instanceof Error ? error.message : String(error);
@@ -9370,7 +9390,9 @@ export function createLaneService({
         automatic?: boolean;
       },
     ): Promise<ArchiveAndReclaimLaneResult> {
-      const refuseOpenLead = openLeadGuard(db, args.laneId, runtimeOpts?.automatic);
+      const refuseOpenLead = (): void => {
+        if (runtimeOpts?.automatic) refuseLaneWithOpenLead(db, args.laneId);
+      };
       if (args.confirmation !== "RECLAIM") {
         throw new AdeExpectedError('Type "RECLAIM" to confirm removing this lane folder.', "user");
       }
@@ -9434,7 +9456,7 @@ export function createLaneService({
         // path, so this goes straight to the core and never fires the archive
         // hook — otherwise `compose down` would run twice.
         const archivableRow = readArchivableLaneRow(args.laneId);
-        if (archivableRow) await archiveLaneCore(args.laneId, archivableRow);
+        if (archivableRow) await archiveLaneCore(args.laneId, archivableRow, { automatic: runtimeOpts?.automatic });
         runtimeOpts?.onArchived?.();
         db.run(
           `insert into local_lane_storage_state(
@@ -9680,7 +9702,7 @@ export function createLaneService({
         };
       } catch (error) {
         // Kept, not failed: the next check frees it up once the Lead is gone.
-        if (error instanceof LaneHasOpenLeadError) throw error;
+        if (error instanceof LaneKeptError) throw error;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof LaneFolderBusyError) {
           // Nothing was removed, or what is left is a leftover reclaim can
@@ -9748,8 +9770,8 @@ export function createLaneService({
     async archive(
       { laneId }: { laneId: string },
       // Set by the storage doctor's archive rules only: the toast says why
-      // and offers Undo.
-      opts: { autoArchive?: LaneLifecycleEvent["autoArchive"] } = {},
+      // and offers Undo. `automatic`: as in `LaneDeleteRuntimeOptions`.
+      opts: { autoArchive?: LaneLifecycleEvent["autoArchive"]; automatic?: boolean } = {},
     ): Promise<void> {
       // Guards first: a lane that cannot be archived must not have its Docker
       // stack pulled out from under it on the way to the error.
@@ -9761,6 +9783,7 @@ export function createLaneService({
       const teardownEnv = onLaneArchivedEnvTeardown;
       await archiveLaneCore(laneId, row, {
         ...(opts.autoArchive ? { autoArchive: opts.autoArchive } : {}),
+        automatic: opts.automatic === true || Boolean(opts.autoArchive),
         // Docker services the lane's env init started come down with it,
         // keeping archive symmetric with the `compose up` unarchive re-runs.
         //

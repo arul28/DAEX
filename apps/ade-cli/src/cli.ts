@@ -10844,7 +10844,12 @@ function newLeadArgs(): { lead: SessionLeadConfig } {
 
 /** `--lead` on a new chat, to spread into its create args. */
 function readNewLeadFlag(args: string[]): { lead?: SessionLeadConfig } {
-  return readFlag(args, ["--lead"]) ? newLeadArgs() : {};
+  const end = firstTerminatorIndex(args);
+  // Not the words of a prompt: after `--`, or the value of another flag.
+  const index = args.findIndex((arg, at) => arg === "--lead" && (end < 0 || at < end) && !VALUE_CARRIER_FLAGS.has(args[at - 1] ?? ""));
+  if (index < 0) return {};
+  args.splice(index, 1);
+  return newLeadArgs();
 }
 
 /**

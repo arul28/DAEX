@@ -1303,9 +1303,16 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
       const approval = readApproval(args);
       const chatSessionId = approval.by === "agent" ? approval.chatSessionId : null;
       const callerLevel = chatSessionId ? (await deps.approvals?.permissionLevel(chatSessionId)) ?? null : null;
+      // A chat's own command does not say that an automation runs it. Unread, it gets no Lead.
+      const byAutomation = approval.by === "agent" && (approval.automation
+        || (chatSessionId != null && asked.chat?.create?.lead != null && deps.approvals != null
+          && await deps.approvals.isAutomationRun(chatSessionId).catch((error: unknown) => {
+            logger.warn?.("cloud.lane_launch_automation_check_failed", { chatSessionId, error: getErrorMessage(error) });
+            return true;
+          })));
       const createWorkGroup = asked.chat?.create
         ? readCloudLaunchCreateWorkGroup(asked.chat.create, {
-          leadBy: approval.by === "person" ? "person" : approval.automation ? "automation" : "agent",
+          leadBy: approval.by === "person" ? "person" : byAutomation ? "automation" : "agent",
         })
         : null;
       const launch: ChatLaunchArgs = {

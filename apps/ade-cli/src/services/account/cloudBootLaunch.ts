@@ -684,7 +684,7 @@ function launchPayloadOf(
   const allowLead = request.madeBy?.kind === "person" && createdByAllowed;
   const createdByKind = createdByAllowed ? null : (rawCreatedBy as { kind?: unknown }).kind;
   const agentLead = !allowLead
-    && (request.madeBy?.kind === "agent" || request.madeBy?.kind === "person")
+    && ((request.madeBy?.kind === "agent" && request.madeBy.agent !== "automation") || request.madeBy?.kind === "person")
     && (createdByAllowed || createdByKind === "agent" || createdByKind === "cli");
   const heldLead = (create: Record<string, unknown> & { lead?: unknown }): Record<string, unknown> =>
     allowLead ? create : agentLead ? withAgentMadeLead(create) : withoutLeadConfig(create);

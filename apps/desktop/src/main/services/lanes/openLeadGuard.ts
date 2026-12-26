@@ -4,41 +4,53 @@ import type { AdeDb } from "../state/kvDb";
 
 /**
  * A lane where a Lead is open stays, whatever a cleanup rule or an automation
- * says: a Lead rests for days and still leads its crew. Open is not archived
- * and not ended (`disposed`). Only a person's own archive, free-up or delete
- * takes such a lane.
+ * says: a Lead rests for days and still leads its crew. Open is not archived,
+ * also when it ended: a lane's own teardown ends its chats, so an ended Lead
+ * says nothing of what the person wants. Only a person's own archive, free-up
+ * or delete takes such a lane.
  */
-const leadsInLane = (db: Pick<AdeDb, "all">, laneId: string): Array<{ id: string; status: string }> =>
-  db.all(
-    `select id, status from terminal_sessions where lane_id = ? and archived_at is null and ${isLeadSql("terminal_sessions")}`,
+const openLeadsInLane = (db: Pick<AdeDb, "all">, laneId: string): string[] =>
+  db.all<{ id: string }>(
+    `select id from terminal_sessions where lane_id = ? and archived_at is null and ${isLeadSql("terminal_sessions")}`,
     [laneId],
-  );
+  ).map((row) => row.id);
 
-const isOpen = (lead: { status: string }): boolean => lead.status !== "disposed";
+export const LANE_KEPT_FOR_LEAD = "Kept: a Lead is open in it.";
 
-export const laneHasOpenLead = (db: Pick<AdeDb, "all">, laneId: string): boolean => leadsInLane(db, laneId).some(isOpen);
-
-/** An automatic archive, free-up or delete that kept its lane. An answer, not a failure. */
-export class LaneHasOpenLeadError extends AdeExpectedError {
+/** An archive, free-up or delete that kept its lane. An answer, not a failure. */
+export class LaneKeptError extends AdeExpectedError {
   // No `name` of its own, as `LaneUnsavedWorkError`.
-  constructor() {
-    super("Kept: a Lead is open in it.", "user");
+  constructor(reason: string = LANE_KEPT_FOR_LEAD) {
+    super(reason, "user");
   }
 }
 
+export const laneHasOpenLead = (db: Pick<AdeDb, "all">, laneId: string): boolean => openLeadsInLane(db, laneId).length > 0;
+
 /**
  * The check an automatic lane operation makes itself, with no await between it
- * and the step it protects: once where the teardown starts, and again right
- * before the folder goes, as the teardown takes seconds. The teardown ends the
- * lane's chats, so a Lead opened during it can read as ended by the second
- * call: only a Lead that was already ended at the first call counts as ended.
+ * and the step it protects: where the teardown starts, and again before each
+ * thing it removes, as the teardown takes seconds.
  */
-export function openLeadGuard(db: Pick<AdeDb, "all">, laneId: string, automatic: boolean | undefined): () => void {
-  let endedBefore: Set<string> | null = null;
+export function refuseLaneWithOpenLead(db: Pick<AdeDb, "all">, laneId: string): void {
+  if (laneHasOpenLead(db, laneId)) throw new LaneKeptError();
+}
+
+/**
+ * The same check for a delete, the last time inside the transaction that
+ * removes the rows. A restore is newer than any delete that already runs, so
+ * a delete of an archived lane, a person's own too, also stops when the lane
+ * or a Lead of it came back since it started.
+ */
+export function laneDeleteGuard(
+  db: Pick<AdeDb, "all" | "get">,
+  { laneId, wasArchived, automatic }: { laneId: string; wasArchived: boolean; automatic: boolean | undefined },
+): () => void {
+  const openBefore = new Set(automatic ? [] : openLeadsInLane(db, laneId));
   return () => {
-    if (!automatic) return;
-    const leads = leadsInLane(db, laneId);
-    endedBefore ??= new Set(leads.filter((lead) => !isOpen(lead)).map((lead) => lead.id));
-    if (leads.some((lead) => isOpen(lead) || !endedBefore?.has(lead.id))) throw new LaneHasOpenLeadError();
+    if ((automatic || wasArchived) && openLeadsInLane(db, laneId).some((id) => !openBefore.has(id))) throw new LaneKeptError();
+    if (!wasArchived) return;
+    const lane = db.get<{ status: string }>("select status from lanes where id = ?", [laneId]);
+    if (lane && lane.status !== "archived") throw new LaneKeptError("Kept: it was restored.");
   };
 }

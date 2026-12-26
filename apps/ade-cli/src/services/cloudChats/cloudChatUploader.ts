@@ -80,10 +80,10 @@ function leadKey(row: Pick<CloudSavedChatRowInput, "lead">): string {
   return row.lead ? JSON.stringify(row.lead) : "";
 }
 
-/** The start, the status note and a peer's takeover in a row as one comparable string; "" when it has none. */
-function shownKey(row: Pick<CloudSavedChatRowInput, "startedAt" | "statusNote" | "reportingTakenOver">): string {
-  return row.startedAt || row.statusNote || row.reportingTakenOver !== undefined
-    ? JSON.stringify([row.startedAt ?? null, row.statusNote ?? null, row.reportingTakenOver ?? null])
+/** The start, the status note, a Lead's rest line and a peer's takeover in a row as one comparable string; "" when it has none. */
+function shownKey(row: Pick<CloudSavedChatRowInput, "startedAt" | "statusNote" | "restLine" | "reportingTakenOver">): string {
+  return row.startedAt || row.statusNote || row.restLine || row.reportingTakenOver !== undefined
+    ? JSON.stringify([row.startedAt ?? null, row.statusNote ?? null, row.reportingTakenOver ?? null, ...(row.restLine ? [row.restLine] : [])])
     : "";
 }
 
@@ -1352,6 +1352,7 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
         // The parent's role and note, not the subagent's.
         lead: null,
         statusNote: null,
+        restLine: null,
       };
       try {
         const response = await fetcher(cloudSavedChatPartUrl(base, machineKey, copy.chatId, 1), {

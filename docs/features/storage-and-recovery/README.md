@@ -452,9 +452,14 @@ checks; an open PR keeps a lane; the primary lane is never touched. Each lane's
 last result shows as "Last run".
 
 The lane service itself makes the open-Lead check of every automatic archive,
-free-up and delete, also an automation's `delete-lane` (`automatic: true`,
-`lanes/openLeadGuard.ts`): with no await before the teardown starts, and again
-right before the folder goes. A person's own archive, free-up or delete skips it.
+free-up and delete, also an automation's `delete-lane` or `ade-action`
+(`automatic: true`, `lanes/openLeadGuard.ts`): with no await before the teardown
+starts, and again before each thing it removes. A Lead is open until it is
+archived, also when it ended. A person's own archive, free-up or delete skips it.
+A delete looks one last time inside the transaction that removes the rows. There,
+and before, a delete of an archived lane (a person's too) also stops when the lane
+or a Lead in it was restored since it started: the lane, its chats and its local
+branch stay.
 
 ### Archive & Reclaim removal
 

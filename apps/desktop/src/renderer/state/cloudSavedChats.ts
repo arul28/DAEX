@@ -18,6 +18,7 @@ import { sendCarriesFiles } from "../../shared/adeCloud/chatQueue";
 import { captureError } from "../../shared/sentry/capture";
 import { BRAND } from "../../shared/brand";
 import { normalizeSessionLeadConfig } from "../../shared/lead";
+import { leadLineAtRest } from "../../shared/leadRestLine";
 import { normalizeSessionWorkGroup } from "../../shared/workGroups";
 import { isParentVisibleTranscriptEnvelope, parseAgentChatTranscript } from "../../shared/chatTranscript";
 import { codedError, parseCodedErrorMessage } from "../../shared/codedError";
@@ -311,6 +312,11 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
   const stopped = row.status === SAVED_CHAT_STOPPED_STATUS
     || (row.status === "active" && computerResting)
     || (waiting && computerGone);
+  const lead = normalizeSessionLeadConfig(row.lead);
+  // To show only: the row keeps the Lead's own words for a restore.
+  const statusNote = lead && (row.status !== "active" || computerResting)
+    ? leadLineAtRest(row, computerResting && !computerGone)
+    : row.statusNote;
   return {
     id: row.chatId,
     laneId: row.laneId ?? "unknown",
@@ -327,7 +333,7 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     status: stopped ? "disposed" : "completed",
     // Its own start, so it keeps its place in the list; an older computer didn't save it.
     startedAt: row.startedAt ?? activity,
-    ...(row.statusNote ? { statusNote: row.statusNote } : {}),
+    ...(statusNote ? { statusNote } : {}),
     endedAt: activity,
     exitCode: null,
     transcriptPath: "",
@@ -344,7 +350,7 @@ export function savedChatSession(row: CloudSavedChatRow, computerGone = false, c
     // In its Workstream Group while its computer rests, beside the group's live chats.
     workGroup: normalizeSessionWorkGroup(row.workGroup),
     // Still a Lead at rest: it stays in Leads with its avatar, and its threads stay under it.
-    lead: normalizeSessionLeadConfig(row.lead),
+    lead,
     // It waits on the person's answer, which wakes its computer: Needs you, as live.
     ...(waiting && !computerGone ? { attentionSource: "provider_structured" as const } : {}),
     // Its computer saved it after a turn that died on an error: Failed, as live.

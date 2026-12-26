@@ -159,7 +159,7 @@ async function accountBytes(env: CloudEnv, userId: string): Promise<number> {
 }
 
 /** The row's text fields and their lengths; the others are checked on their own. */
-type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "startedAt" | "statusNote" | "reportingTakenOver" | "parentKnown">;
+type RowTextKey = Exclude<keyof CloudChatRowInput, "settings" | "laneColor" | "settledAt" | "pinned" | "snoozedUntil" | "workGroup" | "lead" | "startedAt" | "statusNote" | "restLine" | "reportingTakenOver" | "parentKnown">;
 const SUMMARY_LIMITS: Record<RowTextKey, number> = {
   title: 300,
   laneId: 160,
@@ -237,6 +237,7 @@ function readRowInput(value: unknown): CloudChatRowInput | null {
     lead: cloudSessionLeadOf(record.lead),
     startedAt: isoTimeOf(record.startedAt),
     statusNote: statusNoteOf(record.statusNote),
+    restLine: statusNoteOf(record.restLine),
     ...(typeof record.reportingTakenOver === "boolean" ? { reportingTakenOver: record.reportingTakenOver } : {}),
   };
 }
@@ -375,6 +376,8 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     model: row.model,
     projectId: row.projectId,
     projectRoot: row.projectRoot,
+    // When its computer saved it. Only here: a client's edit of the row (`patchChatSummary`, `settled_at`) keeps it.
+    savedAt: now,
     // Sealed with the rest: they say how the person works, like the title.
     ...(row.settings ? { settings: row.settings } : {}),
     ...(row.laneColor ? { laneColor: row.laneColor } : {}),
@@ -384,6 +387,7 @@ async function handlePutPart(request: Request, env: CloudEnv, userId: string, ma
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(statusNote ? { statusNote } : {}),
+    ...(rowInput.restLine ? { restLine: rowInput.restLine } : {}),
     ...(takenOver !== undefined ? { reportingTakenOver: takenOver } : {}),
     ...edited,
   })));
@@ -639,6 +643,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
   const lead = cloudSessionLeadOf(summary?.lead);
   const startedAt = isoTimeOf(summary?.startedAt);
   const statusNote = statusNoteOf(summary?.statusNote);
+  const restLine = statusNoteOf(summary?.restLine);
   const text = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   return {
     machineKey: row.machine_key,
@@ -665,6 +670,7 @@ export function rowToJson(row: CopyRow, summary: Record<string, unknown> | null)
     ...(lead !== undefined ? { lead } : {}),
     ...(startedAt ? { startedAt } : {}),
     ...(statusNote ? { statusNote } : {}),
+    ...(restLine ? { restLine } : {}),
     ...(typeof summary?.reportingTakenOver === "boolean" ? { reportingTakenOver: summary.reportingTakenOver } : {}),
     lastSeq: row.last_seq,
     updatedAt: row.updated_at,
@@ -686,11 +692,12 @@ export async function openSummary(keys: UserKeys, row: CopyRow): Promise<Record<
 }
 
 /**
- * The Leads among these chats, as the copy says that the computer `machineKey` saved. A chat that moved has several, and an
- * edit of an old one makes it the newest. So without a copy of that computer, the one speaks of the computer it took the place
- * of last (`cloud_computer_moves`), and only without any of those the one with the last work. One that the old computer
- * worked on or saved again after the move is left out: a chat can be made a Lead there with no work at all. A Lead missed
- * here loses nothing, as its own computer takes no settle for it.
+ * The Leads among these chats, as the copy says that the computer `machineKey` saved. A chat that moved has several copies.
+ * Without one of that computer, the one speaks of the computer it took the place of last (`cloud_computer_moves`), and only
+ * without any of those another one. Of two alike, the one whose computer saved it last (`savedAt`): `updated_at` moves with
+ * a client's edit too, and an edit decides nothing here. A chat that the old computer worked on after the move did not go
+ * along, and one made a Lead there after it (`promotedAt`) was none when it moved: neither says anything of the new one. A
+ * Lead missed here loses nothing, as its own computer takes no settle for it.
  * Null when that can't be read now.
  */
 export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: readonly string[], machineKey: string, now: number): Promise<Set<string> | null> {
@@ -702,18 +709,29 @@ export async function savedLeadIds(env: CloudEnv, userId: string, chatIds: reado
       join cloud_computer_moves m on m.target_instance_id = source.instance_id and m.user_id = ?1
       where source.moves < 100
     ), nearest(instance_id, moves, moved_at) as (select instance_id, min(moves), moved_at from source group by instance_id)
-    select k.* from cloud_chat_copies k left join nearest on nearest.instance_id = k.instance_id
+    select k.*, nearest.moved_at, case when lower(k.machine_key) = lower(?3) then -1 else nearest.moves end as moves_away
+    from cloud_chat_copies k left join nearest on nearest.instance_id = k.instance_id
     where k.user_id = ?1 and k.chat_id in (select value from json_each(?2))
-      and (nearest.moved_at is null or not (coalesce(${workedSinceMoveSql("nearest.moved_at")}, 0) or k.updated_at > nearest.moved_at))
-    order by lower(k.machine_key) = lower(?3), nearest.moves is not null, nearest.moves desc, coalesce(k.last_activity_at, 0), k.updated_at
-  `).bind(userId, JSON.stringify(chatIds), machineKey).all<CopyRow>()).results ?? [];
-  // The last row of a chat wins.
-  const copies = new Map(rows.map((row) => [row.chat_id, row] as const));
-  if (![...copies.values()].some((row) => row.summary_sealed)) return new Set();
+      and (nearest.moved_at is null or not coalesce(${workedSinceMoveSql("nearest.moved_at")}, 0))
+  `).bind(userId, JSON.stringify(chatIds), machineKey).all<CopyRow & { moved_at: number | null; moves_away: number | null }>()).results ?? [];
+  if (!rows.some((row) => row.summary_sealed)) return new Set();
   const keys = await userKeys(env, userId, now);
   if (!keys) return null;
-  const leads = await Promise.all([...copies.values()].map(async (row) => (cloudSessionLeadOf((await openSummary(keys, row))?.lead) ? [row.chat_id] : [])));
-  return new Set(leads.flat());
+  const copies = await Promise.all(rows.map(async (row) => {
+    const summary = await openSummary(keys, row);
+    const lead = cloudSessionLeadOf(summary?.lead);
+    return {
+      chatId: row.chat_id,
+      movesAway: row.moves_away ?? Infinity,
+      // One saved before this was kept has its last work, which only its computer writes too.
+      savedAt: typeof summary?.savedAt === "number" ? summary.savedAt : row.last_activity_at ?? 0,
+      isLead: Boolean(lead && (row.moved_at == null || Date.parse(lead.promotedAt) <= row.moved_at)),
+    };
+  }));
+  // The last copy of a chat wins.
+  copies.sort((a, b) => (a.movesAway === b.movesAway ? a.savedAt - b.savedAt : a.movesAway > b.movesAway ? -1 : 1));
+  const isLead = new Map(copies.map((copy) => [copy.chatId, copy.isLead] as const));
+  return new Set([...isLead].flatMap(([chatId, lead]) => (lead ? [chatId] : [])));
 }
 
 /** 403: every app version shows the sentence of one as it is. */

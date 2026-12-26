@@ -18,6 +18,8 @@ export type LeadWakeTurn = {
   replyChars: number;
   /** The text the person would see: this turn's, or since news reopened it. */
   reply: string;
+  /** The dots and spaces a message opens with after news: hidden until words follow in the same message (".env is missing"). */
+  held: { text: string; message: string } | null;
   /** Commands and helpers this turn started that still run: what comes of them can be news. */
   runningWork: Set<string>;
   /** The Lead's own words to DAEX that still run: later events of one may not repeat its command text. */
@@ -25,7 +27,7 @@ export type LeadWakeTurn = {
 };
 
 export function newLeadWakeTurn(): LeadWakeTurn {
-  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", runningWork: new Set(), housekeeping: new Set() };
+  return { silent: false, reopened: false, surfaced: false, replyChars: 0, reply: "", held: null, runningWork: new Set(), housekeeping: new Set() };
 }
 
 /**
@@ -33,6 +35,8 @@ export function newLeadWakeTurn(): LeadWakeTurn {
  * an exact match: any other reply shows, however short ("OK?", "Noted, the deploy broke").
  */
 const ACKNOWLEDGEMENT = /^(?:noted|got it|ok|understood|acknowledged|will do|thanks)[.!]?$/i;
+/** A reply longer than this is none, so no more of it is kept. */
+const ACKNOWLEDGEMENT_MAX_CHARS = 16;
 
 /** The events of a silent Lead turn that say what it did; status, errors, cards and `done` stay as they are. */
 const LEAD_INTERNAL_EVENT_TYPES: ReadonlySet<AgentChatEvent["type"]> = new Set<AgentChatEvent["type"]>([
@@ -46,8 +50,11 @@ function asLeadInternalEvent(event: AgentChatEvent): AgentChatEvent {
   return { ...event, metadata: { ...(metadata ?? {}), leadInternal: true } } as AgentChatEvent;
 }
 
-/** The Lead's own words to DAEX (the no-reply itself, its status line): their end is no news. */
-const LEAD_HOUSEKEEPING_COMMAND = /\bchat\s+no-reply\b|^[^;&|\n]*\bchat\s+note\b[^;&|\n]*$/i;
+/**
+ * The Lead's own words to DAEX (the no-reply itself, its status line): their end is no news. Alone in the command, save
+ * for a `cd` before and a redirect: what else runs with them ("… no-reply && npm test") is work.
+ */
+const LEAD_HOUSEKEEPING_COMMAND = /^(?:[^;&|\n]*\bcd\s[^;&|\n]*&&)?[^;&|\n]*\bchat\s+(?:no-reply|note)\b(?:[^;&|\n]|>&)*$/i;
 
 /** A command or a helper starts or ends. True when one ended that this turn waited for. */
 function leadWorkEnded(wake: LeadWakeTurn, event: AgentChatEvent): boolean {
@@ -84,6 +91,7 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
     wake.silent = false;
     wake.reopened = true;
     wake.reply = "";
+    wake.held = null;
     // The result itself belongs to the work that was hidden.
     return asLeadInternalEvent(event);
   }
@@ -93,8 +101,17 @@ export function stepLeadWakeTurn(wake: LeadWakeTurn, event: AgentChatEvent, prov
     wake.reopened = false;
   } else if (event.type === "text" && event.metadata?.leadUserUpdate !== true) {
     // A lone "." is what a harness that refuses an empty final message makes the Lead write.
-    if (wake.reopened && /^[\s.]*$/.test(event.text)) return asLeadInternalEvent(event);
-    if (!wake.silent) wake.reply += event.text;
+    const message = event.messageId ?? event.itemId ?? "";
+    const opening = wake.held?.message === message ? wake.held.text + event.text : event.text;
+    if (wake.reopened && !wake.reply.trim() && /^[\s.]*$/.test(opening)) {
+      wake.held = { text: opening, message };
+      return asLeadInternalEvent(event);
+    }
+    if (wake.held) {
+      wake.held = null;
+      event = { ...event, text: opening };
+    }
+    if (!wake.silent && wake.reply.trim().length <= ACKNOWLEDGEMENT_MAX_CHARS) wake.reply = (wake.reply + event.text).trimStart();
     wake.replyChars += event.text.trim().length;
   }
   return wake.silent ? asLeadInternalEvent(event) : event;

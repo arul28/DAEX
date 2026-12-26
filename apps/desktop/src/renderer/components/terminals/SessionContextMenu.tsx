@@ -541,6 +541,7 @@ function SessionContextMenuPanel({
   const statusModel = sessionStatusChangeModel({
     session,
     waitingReason: statusWaitingReason ?? null,
+    isLead: Boolean(effectiveLead),
   });
   /** Every status entry is the same write as a board drop. */
   const changeStatus = (target: WorkBoardMoveTarget): void => {

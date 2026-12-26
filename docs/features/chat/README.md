@@ -143,8 +143,10 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   ("Waiting for PR #12"). A child that only waits (a timer, a pull request, a monitor) is not at work
   and not in the count (`summarizeLeadCrew`). A Lead gets an automatic status line after its opening turn too.
 - **What it says at rest:** `leadRestLine` (`shared/leadRestLine.ts`) is read when the row is saved or uploaded, not when
-  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, else its own note told as
-  the past ("Asleep. Last note: Tests in flight: 3 passed"), or "Done" without one. DAEX never guesses what a note means.
+  the Lead last wrote: "Needs you", "Waiting for N threads", what it waits for, or "Done" without a note. It is saved in
+  its own field (`restLine`) beside the Lead's own words (`statusNote`), which a restore gives back unchanged. Only the
+  client joins them to show (`leadLineAtRest`): the rest line, else the whole note told as the past ("Asleep. Last note:
+  Tests in flight: 3 passed"). DAEX never guesses what a note means.
 - **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
   children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
   switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person

@@ -5,22 +5,16 @@ import { prWatchHint, type SessionActivePrWatch } from "./prWatch";
 /** What a session waits for on its own: a pull request it watches, its next scheduled check. */
 type SessionWaits = { activePrWatch?: SessionActivePrWatch | null; nextWakeAt?: string | null };
 
-/** The lines `leadRestLine` makes itself, as a saved copy carries them. */
-const REST_LINE = /^(?:Needs you|Done|Waiting for (?:\d+ threads?|PR #\d+|\d+ pull requests|a pull request|its next check|a thread's next check))$/;
-const ASLEEP_NOTE_PREFIX = "Asleep. Last note: ";
-
-/** The Lead's own last note in what a saved copy carries; null when that is a line of DAEX. */
-export function leadNoteOfRestLine(line: string | null | undefined): string | null {
-  const text = line?.trim();
-  if (!text || REST_LINE.test(text)) return null;
-  return text.startsWith(ASLEEP_NOTE_PREFIX) ? text.slice(ASLEEP_NOTE_PREFIX.length).trim() || null : text;
-}
-
-/** A Lead's status line while no turn of it runs. Its own note is told as the past: what it said can be over by now. */
-export function leadNoteAtRest(note: string | null | undefined): string | null {
-  const line = note?.trim();
-  if (!line) return null;
-  return REST_LINE.test(line) || line.startsWith(ASLEEP_NOTE_PREFIX) ? line : `Last note: ${line}`;
+/**
+ * A Lead's status line while no turn of it runs, to show and never to save: what it waits for (`leadRestLine`), else its
+ * own whole note, told as the past, as what it said can be over by now. `asleep`: its computer sleeps.
+ */
+export function leadLineAtRest(
+  lead: { restLine?: string | null; statusNote?: string | null },
+  asleep = false,
+): string | null {
+  const note = lead.statusNote?.trim();
+  return lead.restLine?.trim() || (note ? `${asleep ? "Asleep. " : ""}Last note: ${note}` : null);
 }
 
 /** What a Lead at rest waits for on its own: a pull request it watches or its next scheduled check. */
@@ -38,12 +32,11 @@ export function crewWaitsForLine(waiting: readonly SessionWaits[], nowMs: number
 }
 
 /**
- * What the saved copy of a Lead says while its computer sleeps: whom or what
- * it waits for, else its own last note, told as the past, else that it is
- * done. Null: its status alone says it (a turn that was stopped).
+ * What the saved copy of a Lead says beside its own note (`CloudChatRowInput.restLine`): whom or what it waits for, or,
+ * without a note, that it is done. Null: its note says it (`leadLineAtRest`), or its status alone (a turn that was stopped).
  */
 export function leadRestLine(args: {
-  note: string | null | undefined;
+  hasNote: boolean;
   needsPerson: boolean;
   crewAtWork: number;
   /** {@link leadWaitsForLine}, else {@link crewWaitsForLine} */
@@ -53,6 +46,5 @@ export function leadRestLine(args: {
   if (args.needsPerson) return "Needs you";
   if (args.crewAtWork > 0) return `Waiting for ${args.crewAtWork} ${args.crewAtWork === 1 ? "thread" : "threads"}`;
   if (args.waitsFor) return args.waitsFor;
-  const note = leadNoteOfRestLine(args.note);
-  return note ? `${ASLEEP_NOTE_PREFIX}${note}` : args.stopped ? null : "Done";
+  return args.hasNote || args.stopped ? null : "Done";
 }

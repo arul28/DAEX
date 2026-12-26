@@ -490,6 +490,7 @@ describe("runCloudBootLaunch: a chat started from the phone", () => {
       expect((await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" })).chat.create.lead).toMatchObject(plainLead);
       expect((await runWith({ kind: "person" }, { createdBy: { kind: "automation" } })).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "automation", ruleId: "rule-1" })).chat.create.lead).toBeUndefined();
+      expect((await runWith({ kind: "agent", agent: "automation", chatSessionId: "c1" })).chat.create.lead).toBeUndefined();
       expect((await runWith(undefined)).chat.create.lead).toBeUndefined();
       expect((await runWith({ kind: "person" }, { withGrant: true })).chat.create.lead).toMatchObject(plainLead);
       const laneOnlyNonPerson = await runWith({ kind: "agent", agent: "chat", chatSessionId: "scout-1" }, { omitRequestChat: true, topLevelLead: true });

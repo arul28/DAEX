@@ -3420,23 +3420,25 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         ...(record.acknowledgeActiveWork === true ? { acknowledgeActiveWork: true } : {}),
       });
     },
-    archive: async (args?: { laneId?: string }): Promise<void> => {
+    // `automatic` on these three: an automation's step (`scopeAutomationAdeActionArgs`). It only refuses more.
+    archive: async (args?: { laneId?: string; automatic?: boolean }): Promise<void> => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       // Docker teardown runs inside `laneService.archive` via the late-bound
       // env-teardown hook, so every archive path gets it, not just this one.
       // The lane.archived automation runs from the lane's lifecycle event.
-      await runtime.laneService.archive({ laneId });
+      await runtime.laneService.archive({ laneId }, args?.automatic === true ? { automatic: true } : {});
       releaseLaneRuntimeResources(runtime, laneId);
     },
-    delete: async (args?: DeleteLaneArgs): Promise<DeleteLaneResult> => {
+    delete: async (args?: DeleteLaneArgs & { automatic?: boolean }): Promise<DeleteLaneResult> => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
+      const automatic = args?.automatic === true ? { automatic: true } : {};
       const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
       if (args?.background === true) {
-        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release });
+        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release, ...automatic });
       }
-      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv });
+      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv, ...automatic });
       release();
       return result;
     },
@@ -3448,7 +3450,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       return runtime.laneService.deleteLeftoverWorktree(laneId);
     },
-    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs) => {
+    archiveAndReclaim: async (args?: ArchiveAndReclaimLaneArgs & { automatic?: boolean }) => {
       const laneId = requireNonEmptyString(args?.laneId, "laneId");
       if (args?.confirmation !== "RECLAIM") {
         throw new Error('archiveAndReclaim requires confirmation: "RECLAIM".');
@@ -3464,6 +3466,7 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
         {
           onArchived: () => releaseLaneRuntimeResources(runtime, laneId),
           teardownEnv,
+          ...(args.automatic === true ? { automatic: true } : {}),
         },
       );
       return result;

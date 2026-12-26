@@ -38,13 +38,13 @@ async function sleepingComputer() {
      values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     "inst1", "user-1", "mk-1", "lane-cloud", "fix login", "Box", "container", 2, 4, 20, 1000, "sleeping", NOW, NOW,
   );
-  const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1, key = "mk-1", instanceId = "inst1") => {
+  const save = async (chatId: string, row: Partial<CloudChatRow>, part = 1, key = "mk-1", instanceId = "inst1", now = NOW) => {
     const url = new URL(`https://dir.test/cloud/chats/${key}/${chatId}/parts/${part}`);
     const response = await routeSavedChats(new Request(url, {
       method: "PUT",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ instanceId, text: "{}\n", row: { title: chatId, laneId: "lane-cloud", laneName: "fix login", projectKey: "github.com/acme/repo", ...row } }),
-    }), url, url.pathname, env, "user-1", NOW);
+    }), url, url.pathname, env, "user-1", now);
     expect(response.status).toBe(200);
   };
   await save("main", {});
@@ -328,7 +328,7 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     expect(await peer()).toMatchObject({ workGroup: sleepy });
 
     // A DAEX Lead stays one at rest too, through an older version's save, until its computer says it is none. The words are sealed.
-    const lead = normalizeSessionLeadConfig({ promotedAt: "2026-12-25T17:00:00.000Z", avatar: { color: "#336699", prompt: "a private fox" } })!;
+    const lead = normalizeSessionLeadConfig({ promotedAt: "2023-11-14T17:00:00.000Z", avatar: { color: "#336699", prompt: "a private fox" } })!;
     expect(await peer()).not.toHaveProperty("lead");
     await box.save("peer", { workGroup: sleepy, lead }, 5);
     await box.save("peer", {}, 6);
@@ -373,10 +373,19 @@ describe("changes to a chat whose cloud computer is not awake", () => {
     for (const key of ["mk-2", "mk-3"]) {
       expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { settled: true } }, "user-1", NOW + 1000, key)).toMatchObject({ error: { code: "lead_stays_open" } });
     }
-    // The old computer stayed, and the chat was made a Lead on it after the move, with no new work: that says nothing of the new one's chat.
-    box.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'moved' and machine_key = 'mk-2'", NOW + 500);
-    box.exec("delete from cloud_chat_copies where chat_id = 'moved' and machine_key = 'mk-1'");
+    // An app's edit of the old copy decides nothing: the Lead that went along is still one before the new computer saves it.
+    const unsettle = new URL("https://dir.test/cloud/chats/mk-2/settle");
+    await routeSavedChats(new Request(unsettle, { method: "POST", body: JSON.stringify({ chatIds: ["moved"], settled: false }) }), unsettle, unsettle.pathname, box.env, "user-1", NOW + 500);
+    expect(await box.env.DB.prepare("select updated_at from cloud_chat_copies where chat_id = 'moved' and machine_key = 'mk-2'").first()).toEqual({ updated_at: NOW + 500 });
+    expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { snoozedUntil: until } }, "user-1", NOW + 1000, "mk-3")).toMatchObject({ error: { code: "lead_stays_open" } });
     box.exec("update cloud_computers set deleted_at = null where instance_id = 'inst2'");
+    // Nor between two copies that no move links: the one its computer saved last says it.
+    box.exec("update cloud_chat_copies set updated_at = ? where chat_id = 'moved' and machine_key = 'mk-1'", NOW + 9000);
+    await box.save("moved", { lead }, 1, "mk-2", "inst2", NOW + 10);
+    expect((await settle(["moved"], "mk-9")).body).toMatchObject({ error: { code: "lead_stays_open" } });
+    // The old computer stayed, and the chat was made a Lead on it after the move, with no new work: that says nothing of the new one's chat.
+    await box.save("moved", { lead: { ...lead, promotedAt: new Date(NOW + 500).toISOString() } }, 1, "mk-2", "inst2");
+    box.exec("delete from cloud_chat_copies where chat_id = 'moved' and machine_key = 'mk-1'");
     expect((await settle(["moved"], "mk-2")).body).toMatchObject({ error: { code: "lead_stays_open" } });
     expect(await box.call("POST", "", { sessionIds: ["moved"], edit: { settled: true } }, "user-1", NOW + 1000, "mk-3")).toMatchObject({ sessionIds: ["moved"] });
     box.exec("delete from cloud_computer_moves");

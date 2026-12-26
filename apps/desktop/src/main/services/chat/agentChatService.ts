@@ -624,7 +624,7 @@ import {
   type LeadChildReportMode,
   type SessionLeadConfig,
 } from "../../../shared/lead";
-import { crewWaitsForLine, leadNoteOfRestLine, leadWaitsForLine } from "../../../shared/leadRestLine";
+import { crewWaitsForLine, leadWaitsForLine } from "../../../shared/leadRestLine";
 import { checkAgentSpawn, createAgentSpawnBurstTracker, isLiveSpawnChild } from "./agentSpawnGuard";
 import { createPersistedRateWindow } from "../shared/persistedRateWindow";
 import { withDeadline } from "../shared/withTimeout";
@@ -33968,16 +33968,20 @@ export function createAgentChatService(args: {
     );
   };
 
-  /** Children of a Lead still at work, here or on other machines: the crew it may still hear from. */
-  const countRunningCrew = (leadSessionId: string): number => {
+  /**
+   * Children of a Lead still at work, here or on other machines: the crew it may still hear from. `watchers`: also one
+   * whose only work is a monitor, which wakes it.
+   */
+  const countRunningCrew = (leadSessionId: string, { watchers = true }: { watchers?: boolean } = {}): number => {
     let count = getExternalParentRouter()?.countActiveRemoteChildren?.(leadSessionId) ?? 0;
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
       if (child.session.orchestrationParentSessionId?.trim() !== leadSessionId) continue;
+      const background = runtimeBackgroundWork(child.runtime ?? null);
       if (
         child.session.status === "active"
         || runtimeMidTurn(child)
-        || totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0
+        || (watchers ? totalBackgroundWork(background) : background?.workingCount ?? 0) > 0
       ) count += 1;
     }
     return count;
@@ -75457,8 +75461,7 @@ export function createAgentChatService(args: {
       const lead = reused || restoreArgs.identity ? null : normalizeSessionLeadConfig(restoreArgs.lead);
       if (lead) sessionService.setLead(sessionId, lead);
       if (lead?.avatar.definition) leadAvatars.keepStarter(sessionId);
-      const statusNote = restoreArgs.lead ? leadNoteOfRestLine(restoreArgs.statusNote) : restoreArgs.statusNote;
-      if (!reused && statusNote) sessionService.setStatusNote(sessionId, statusNote);
+      if (!reused && restoreArgs.statusNote) sessionService.setStatusNote(sessionId, restoreArgs.statusNote);
       const parentId = reused || restoreArgs.identity ? "" : restoreArgs.parentChatId?.trim() ?? "";
       if (parentId && parentId !== sessionId) {
         // Still under the chat that started it. It reports there only when that chat is within reach: a
@@ -97920,7 +97923,7 @@ export function createAgentChatService(args: {
 
   /**
    * What a Lead waits for through children here that only wait themselves (a
-   * timer, a pull request), in words. Read at each save of a Lead at rest, so
+   * timer, a pull request, a monitor), in words. Read at each save of a Lead at rest, so
    * it costs one indexed query, and one read each of the watches, the moves and
    * the scheduled work, however large the crew is: no child is loaded.
    */
@@ -97939,7 +97942,8 @@ export function createAgentChatService(args: {
         activePrWatch: readCrossMachineMoveLock(moves.get(id)?.record) ? null : watches.get(id) ?? null,
         nextWakeAt: wakeAt == null ? null : new Date(wakeAt).toISOString(),
       };
-      return leadWaitsForLine(child) ? [child] : [];
+      const monitors = runtimeBackgroundWork(managedSessions.get(id)?.runtime ?? null)?.monitoringCount ?? 0;
+      return leadWaitsForLine(child) || monitors > 0 ? [child] : [];
     }));
   };
 
@@ -117125,8 +117129,8 @@ ${schedule.prompt}`
     generateLeadAvatar: leadAvatars.generate,
     postLeadUserUpdate,
     markLeadTurnSilent,
-    /** Children of a Lead still at work, here or on other machines. */
-    countLeadCrewAtWork: countRunningCrew,
+    /** Children of a Lead still at work, here or on other machines; one that only watches waits (`leadCrewWaitsFor`). */
+    countLeadCrewAtWork: (sessionId: string): number => countRunningCrew(sessionId, { watchers: false }),
     leadCrewWaitsFor,
     setParent,
     dismissSubagentTakeoverPrompt,

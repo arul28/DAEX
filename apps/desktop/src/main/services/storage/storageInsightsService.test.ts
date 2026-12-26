@@ -1583,10 +1583,10 @@ describe("storageMaintenanceJournal", () => {
     fixture.cleanup();
   });
 
-  type RestingLead = "open" | "ended" | "archived";
+  type RestingLead = "open" | "archived";
   const seedLead = (db: Awaited<ReturnType<typeof makeStorageFixture>>["db"], laneId: string, lead: RestingLead) => db.run(
-    "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, lead_json, archived_at) values ('lead', ?, 'Lead', '2026-07-01T00:00:00.000Z', '', ?, '{\"version\":1}', ?)",
-    [laneId, lead === "ended" ? "disposed" : "completed", lead === "archived" ? "2026-07-02T00:00:00.000Z" : null]);
+    "insert into terminal_sessions(id, lane_id, title, started_at, transcript_path, status, lead_json, archived_at) values ('lead', ?, 'Lead', '2026-07-01T00:00:00.000Z', '', 'disposed', '{\"version\":1}', ?)",
+    [laneId, lead === "archived" ? "2026-07-02T00:00:00.000Z" : null]);
 
   /** An idle lane and the archive rules, with the lane's facts as given; whether it was archived. */
   async function archiveScanWith(facts: ReturnType<typeof finishedLaneFacts>, lead?: RestingLead): Promise<boolean> {
@@ -1631,7 +1631,6 @@ describe("storageMaintenanceJournal", () => {
     ["a merged PR, then commits made after it", { prMerged: true, mergedIntoBase: false, unpushedCommitCount: 1 }, false],
     ["merged work, but a Lead rests in it", {}, false, "open" as const],
     ["merged work and an archived Lead", {}, true, "archived" as const],
-    ["merged work and a Lead a person ended", {}, true, "ended" as const],
   ])("auto-archive decides from the lane's facts: %s", async (_case, overrides, archived, lead?: RestingLead) => {
     expect(await archiveScanWith({ ...finishedLaneFacts(), ...overrides }, lead)).toBe(archived);
   });

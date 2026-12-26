@@ -1013,6 +1013,11 @@ export function scopeAutomationAdeActionArgs(
         delete candidate.callerChatSessionId;
       }
     }
+  } else if (domain === "lane" && (action === "archive" || action === "delete" || action === "archiveAndReclaim")) {
+    // Refused while a Lead is open in the lane, as the `delete-lane` step is.
+    for (const candidate of candidates) {
+      if (isRecord(candidate)) candidate.automatic = true;
+    }
   } else if (domain === "chat") {
     for (const candidate of candidates) {
       // An unattended rule is never the person and has no chat of its own: a

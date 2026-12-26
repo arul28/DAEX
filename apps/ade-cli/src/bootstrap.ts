@@ -3959,10 +3959,10 @@ export async function createAdeRuntime(args: {
             const stoppedForRest = liveStatus !== "active" && cloudChatStoppedForRest(sessionId);
             // An ask (`daex chat ask`) waits on the person as a question card does.
             const needsPerson = summary?.awaitingInput === true || Boolean(row.lead && row.attentionRequestedAt);
-            // A Lead's line is read while this computer sleeps: it says what is true then, not "Working on…".
-            const statusLine = row.lead && liveStatus !== "active"
+            // Read while this computer sleeps: it says what is true then. Beside the Lead's own note, never in its place.
+            const restLine = row.lead && liveStatus !== "active"
               ? leadRestLine({
-                note: row.statusNote,
+                hasNote: Boolean(row.statusNote),
                 needsPerson,
                 crewAtWork: agentChatService?.countLeadCrewAtWork?.(sessionId) ?? 0,
                 waitsFor: leadWaitsForLine(summary ?? {}) ?? await agentChatService?.leadCrewWaitsFor?.(sessionId).catch((error: unknown) => {
@@ -3971,7 +3971,7 @@ export async function createAdeRuntime(args: {
                 }) ?? null,
                 stopped: stoppedForRest || Boolean(row.lastTurnFailedAt),
               })
-              : row.statusNote;
+              : null;
             // The lane's color, so a client shows this lane in it while the computer rests (the list is cached).
             // Undefined when the list can't be read: unknown, so the uploader keeps the color the copy has.
             const shownLane = cloudLaneOfMainCheckout(laneService, row.laneId);
@@ -4023,7 +4023,8 @@ export async function createAdeRuntime(args: {
               workGroup: redactedWorkGroup(row.workGroup, redactSecrets),
               lead: redactedSessionLead(row.lead, redactSecrets),
               startedAt: row.startedAt || null,
-              statusNote: statusLine ? redactSecrets(statusLine) : null,
+              statusNote: row.statusNote ? redactSecrets(row.statusNote) : null,
+              ...(row.lead ? { restLine } : {}),
             };
           },
           // A settle a client made while this computer rested (ADE-325): the
