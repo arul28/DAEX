@@ -496,12 +496,14 @@ A bump is a product change: run the new version in DAEX before it merges.
   [the fall-forward](#devin-fall-forward-deleted-pin), which a Devin pin on
   `main` relies on once its build answers 403).
   A Pi bump also re-checks its CLI path and the SDK surface `piSdkWorker.ts`
-  uses. DAEX is built against Pi 1.10; two changes since 1.4 needed worker code:
+  uses. DAEX is built against Pi 1.12; three changes since 1.4 needed DAEX code:
   Pi 1.5.1 made `cacheWarming` default to `"idle"` (billed cache refreshes
   between turns), and DAEX keeps `"streaming"` unless the user's own
-  `settings.json` names a mode (`keepPiCacheWarmingDuringRuns`); Pi 1.5.1 also
+  `settings.json` names a mode (`withPiSettingsOverlay`); Pi 1.5.1 also
   waits for OAuth refreshes on exit, so the worker awaits
-  `ModelRuntime.settleCredentialWrites()` before it exits.
+  `ModelRuntime.settleCredentialWrites()` before it exits; Pi 1.11 takes a
+  tool's path as written, so a Pi chat gets a mentioned `@path` without its
+  `@` (`piFileMentions.ts`); a Pi terminal's first prompt keeps it.
 - **Daily workflow** `.github/workflows/agent-tool-pins.yml` (Bucket 1) opens
   one `pins/<item>` PR per pinned tool (`apps/ade-cli/scripts/pins/*.json`,
   including `ffmpeg` month-end builds), pinned skills repo (`expo-skills`,

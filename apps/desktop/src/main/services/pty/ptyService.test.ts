@@ -4245,7 +4245,7 @@ describe("ptyService", () => {
 
       expect(spawn).toHaveBeenCalledWith(
         "/ade-test/tools/codex/codex",
-        ["-c", "check_for_update_on_startup=false", "--no-alt-screen", "ADE session guidance"],
+        ["-c", "check_for_update_on_startup=false", "-c", "approvals_reviewer=user", "--no-alt-screen", "ADE session guidance"],
         expect.any(Object),
       );
       expect(spawn).toHaveBeenCalledWith(
@@ -4253,7 +4253,7 @@ describe("ptyService", () => {
         expect.any(Array),
         expect.any(Object),
       );
-      expect(mockPty.write).toHaveBeenCalledWith(`${PINNED_CODEX} --no-alt-screen \"ADE session guidance\"\r`);
+      expect(mockPty.write).toHaveBeenCalledWith(`${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen \"ADE session guidance\"\r`);
     });
 
     it("falls back to a shell exec command when direct command spawn fails before a terminal attaches", async () => {
@@ -5138,7 +5138,7 @@ describe("ptyService", () => {
           "session-codex-picker",
           "codex resume thread-resume",
         );
-        expect(mockPty.write).toHaveBeenCalledWith(`${PINNED_CODEX} resume thread-resume\r`);
+        expect(mockPty.write).toHaveBeenCalledWith(`${PINNED_CODEX} -c approvals_reviewer=user resume thread-resume\r`);
       } finally {
         vi.useRealTimers();
       }
@@ -5681,7 +5681,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen resume thread-storage continue`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen resume thread-storage continue`],
           expect.any(Object),
         );
       } finally {
@@ -5749,7 +5749,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --model gpt-5.4 -c \"model_reasoning_effort=\\\"high\\\"\" -c \"service_tier=\\\"fast\\\"\" -c features.fast_mode=true --sandbox danger-full-access --ask-for-approval on-request resume thread-ended \"fix failing tests\"`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --model gpt-5.4 -c \"model_reasoning_effort=\\\"high\\\"\" -c \"service_tier=\\\"fast\\\"\" -c features.fast_mode=true --sandbox danger-full-access --ask-for-approval on-request resume thread-ended \"fix failing tests\"`],
         expect.any(Object),
       );
       expect(sessionService.get("session-ended-send")?.resumeMetadata?.launch).toMatchObject({
@@ -5804,7 +5804,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --model gpt-5.4 -c \"model_reasoning_effort=\\\"medium\\\"\" --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-stored continue`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --model gpt-5.4 -c \"model_reasoning_effort=\\\"medium\\\"\" --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-stored continue`],
         expect.any(Object),
       );
     });
@@ -5855,7 +5855,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenLastCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-permission-override \"first continuation\"`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-permission-override \"first continuation\"`],
         expect.any(Object),
       );
 
@@ -5869,7 +5869,7 @@ describe("ptyService", () => {
       const laterSpawn = (loadPty.mock.results[1]?.value as any).spawn;
       expect(laterSpawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-permission-override \"later continuation\"`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-permission-override \"later continuation\"`],
         expect.any(Object),
       );
     });
@@ -5903,7 +5903,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-legacy \"continue legacy thread\"`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-legacy \"continue legacy thread\"`],
         expect.any(Object),
       );
       expect(mockPty.write).not.toHaveBeenCalled();
@@ -5949,7 +5949,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-resume-only`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-resume-only`],
         expect.any(Object),
       );
       expect(mockPty.write).not.toHaveBeenCalled();
@@ -6042,7 +6042,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-visible-composer \"continue from the visible prompt\"`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-visible-composer \"continue from the visible prompt\"`],
           expect.any(Object),
         );
         expect(mockPty.write).not.toHaveBeenCalled();
@@ -6148,7 +6148,7 @@ describe("ptyService", () => {
         const spawn = (loadPty.mock.results[0]?.value as any).spawn;
         expect(spawn).toHaveBeenCalledWith(
           "/bin/bash",
-          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-not-ready-preserve \"this should not kill the resumed terminal\"`],
+          ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox read-only --ask-for-approval on-request resume thread-not-ready-preserve \"this should not kill the resumed terminal\"`],
           expect.any(Object),
         );
         expect(mockPty.write).not.toHaveBeenCalled();
@@ -6534,7 +6534,7 @@ describe("ptyService", () => {
       const spawn = (loadPty.mock.results[0]?.value as any).spawn;
       expect(spawn).toHaveBeenCalledWith(
         "/bin/bash",
-        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} --no-alt-screen --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-concurrent first`],
+        ["--noprofile", "--norc", "-lc", `${PINNED_CODEX} -c approvals_reviewer=user --no-alt-screen --sandbox workspace-write -c sandbox_workspace_write.network_access=true --ask-for-approval on-request resume thread-concurrent first`],
         expect.any(Object),
       );
       const writes = (mockPty.write as any).mock.calls.map((call: string[]) => call[0]);
