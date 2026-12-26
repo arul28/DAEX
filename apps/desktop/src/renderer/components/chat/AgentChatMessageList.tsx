@@ -175,6 +175,7 @@ import { BrandMark } from "../terminals/workToolBrandMarks";
 import { ModelRowLogo, ProviderLogo } from "../shared/ProviderLogos";
 import { cardAskerFamily, pendingInputHeaderLabel, providerDisplayLabel, providerDisplayName } from "../../../shared/pendingInputLabels";
 import { AGENT_CARD_LABELS, agentCardForRequest, readAgentCard } from "../../../shared/agentCard";
+import { closedAsTimedOut } from "../../../shared/pendingInputTimeLimit";
 import { AgentCardReceipt } from "./CardAnswerReceipt";
 import {
   describeUserMessageStatus,
@@ -4934,6 +4935,7 @@ function renderEvent(
     }
     /* Generic approvals stay compact; ask-user requests render as inline chat controls. */
     const resolvedLabel = (() => {
+      if (closedAsTimedOut(options?.resolvedInputAnswers?.get(event.itemId))) return AGENT_CARD_LABELS.timedOut;
       if (resolvedState !== "accepted" && resolvedState !== "declined") return AGENT_CARD_LABELS.receiptCancelled;
       if (isPlanApproval) return resolvedState === "accepted" ? "Plan approved" : "Plan rejected";
       if (isAskUser) return resolvedState === "accepted" ? "Answered" : "Declined";

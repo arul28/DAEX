@@ -345,8 +345,9 @@ tools pane when the chat is on Work, otherwise in the system browser.
   unattended refusal). A Claude tool approval answered with `accept` plus a
   "Deny" chip is read through the entry's `decide`.
 - **Copilot has its own source**, `"copilot"`, on every card it raises.
-- **Cards wait for the person; there is no cutoff.** Claude's 5-minute MCP
-  cutoff is gone.
+- **Cards wait for the person; DAEX has no cutoff.** Claude's 5-minute MCP
+  cutoff is gone. One agent has its own: see
+  [A question its agent stops waiting on](#a-question-its-agent-stops-waiting-on).
 - **A turn quiet on an open card:** after the normal quiet threshold the
   quiet watch raises the chat's Needs-you attention once (cleared when the
   chat owes no answer). It posts no card: the open card already says it
@@ -374,6 +375,45 @@ tools pane when the chat is on Work, otherwise in the system browser.
   suggestion. The chat stays "Needs you" across any number of restarts:
   persists keep `awaitingInput` while `awaitingInputAtLoad` is set, and that
   clears when any card is resolved, the chat is settled, or a new turn starts.
+
+## A question its agent stops waiting on
+
+An Antigravity subagent waits 60 seconds for a permission answer, then goes on
+without it. Only such a card has a time limit; every other card looks as it
+always did.
+
+- **The limit is data:** `providerMetadata.timeLimit = { askedAtMs, waitsMs }`
+  (`shared/pendingInputTimeLimit.ts`), set from the dialect
+  (`AcpDialect.childQuestions`). `askedAtMs` is the host's clock. A client reads
+  it against the host's time, never its own: `hostClock.ts` (iPhone
+  `WorkHostClock`) learns it when a card comes live and from `capturedAt` on a
+  history read or a `chat_subscribe` snapshot. So a reload, a second device or
+  a computer with a wrong clock still shows the right rest.
+  Either clock can be set meanwhile, so an estimate that nothing confirmed for
+  5 minutes gives way to the next stamp.
+- **While it waits:** a 2 px line in the card's color along the top edge runs
+  out, with a clock and `timeWaits` at the end of the buttons. For the last 15
+  seconds both turn to the warning color, once, and the note says `timeEnding`.
+  Nothing ticks, pulses or moves. With reduced motion the line stands still.
+- **Only the agent's own word closes it,** never a timer in DAEX. The host
+  drops the waiter (`acpPermissionBridge.stoppedWaiting`) and answers the agent
+  nothing: a `cancelled` would stop the whole subagent. The receipt is
+  `pending_input_resolved` `cancelled` with `answers.__closed: "timed_out"`, and
+  reads `timedOut`. An older client reads "Cancelled". An answer that comes
+  later, from any device or `daex chat respond`, is refused: it sends nothing,
+  saves no "for this chat" grant, and adds no second receipt. A card whose
+  runtime was replaced cannot hear the agent, so an answer after the limit
+  closes it as timed out and is refused the same way.
+- **After that** the card softens in place, with the chip `timedOut`, the line
+  `stoppedWaiting`, and the buttons `askToRetry` and `dismiss`. Ask to retry
+  sends a short message as the person (`askToRetryMessage`), into the running
+  turn when the agent takes one. The composer is open again under the card, and
+  the chat no longer "Needs you". The card leaves with the person's next
+  message, the end of the turn, or the same subagent's next question. Dismiss
+  closes it on that device only. Then only the receipt stays.
+- Desktop and web: `CardTimeLimit.tsx`, `timedOutCard.ts`, and the `timedOut`
+  entries of `derivePendingInputRequests`, which `resolvePendingInputs` leaves
+  out. iPhone: `WorkAgentCardTimeLimit.swift`.
 
 ## Turn health
 
@@ -500,6 +540,14 @@ Rules:
 | `receiptDeclined` | Declined |
 | `receiptCancelled` | Cancelled |
 | `receiptFailed` | Failed |
+| `timeWaits` | Waits ~`<n>` min |
+| `timeEnding` | Expires in ~15 s |
+| `timedOut` | Timed out |
+| `stoppedWaiting` | `<subagent>` stopped waiting after `<n>` s and continued without `<what>`. |
+| `withoutCommand` | running this command |
+| `withoutAnswer` | this permission |
+| `askToRetry` | Ask to retry |
+| `dismiss` | Dismiss |
 | `answeredOn` | Answered on `<device>` |
 | `answeredElsewhere` | Answered elsewhere |
 | `waking` | Waking `<machine>`… |

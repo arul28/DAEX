@@ -95,6 +95,7 @@ struct ChatThreadTimelineFold {
     /// `deriveWorkPendingInputQueue`).
     var firstRequestOrder: [String] = []
     var firstRequestById: [String: RequestRecord] = [:]
+    var timedOutCards = WorkTimedOutCardFold()
 
     private mutating func sweep(_ itemId: String) {
       guard approvals.keys.contains(itemId) || questions.keys.contains(itemId) else { return }
@@ -102,6 +103,7 @@ struct ChatThreadTimelineFold {
     }
 
     mutating func consume(_ envelope: WorkChatEnvelope) {
+      timedOutCards.consume(envelope)
       switch envelope.event {
       case .approvalRequest(let description, let detail, let itemId, let turnId):
         let question = pendingWorkQuestionFromApproval(description: description, detail: detail, itemId: itemId)
@@ -231,11 +233,14 @@ struct ChatThreadTimelineFold {
     }
 
     func finish() -> WorkPendingInputQueue {
-      guard !approvals.isEmpty || !questions.isEmpty else { return .empty }
+      let timedOutIds = timedOutCards.itemIds
+      guard !approvals.isEmpty || !questions.isEmpty || !timedOutIds.isEmpty else { return .empty }
+      let timedOut = timedOutIds.compactMap { firstRequestById[$0]?.item }
       var results: [WorkPendingInputItem] = []
       var wrappedQuestionTexts = Set<String>()
       var rawToolCallQuestionTexts: [String: Set<String>] = [:]
       var subagentByItemId: [String: WorkPendingSubagent] = [:]
+      for itemId in timedOutIds { subagentByItemId[itemId] = firstRequestById[itemId]?.subagent }
 
       for itemId in firstRequestOrder {
         guard approvals.keys.contains(itemId) || questions.keys.contains(itemId),
@@ -265,12 +270,13 @@ struct ChatThreadTimelineFold {
         }
       }
       guard !swept.isEmpty else {
-        return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId)
+        return WorkPendingInputQueue(items: items, sweptItemIds: [], subagentByItemId: subagentByItemId, timedOut: timedOut)
       }
       return WorkPendingInputQueue(
         items: items,
         sweptItemIds: swept.intersection(items.map(\.itemId)),
-        subagentByItemId: subagentByItemId
+        subagentByItemId: subagentByItemId,
+        timedOut: timedOut
       )
     }
   }

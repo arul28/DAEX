@@ -1192,10 +1192,76 @@ extension WorkChatSessionView {
       if let primaryPendingInput {
         consolidatedPendingInputStrip(primaryPendingInput)
           .id("pending-strip-\(primaryPendingInput.id)")
+      } else if let timedOutPendingInput {
+        timedOutPendingInputStrip(timedOutPendingInput)
+          .id("timed-out-strip-\(timedOutPendingInput.itemId)")
       }
     }
     .onChange(of: canonicalPendingInputSignature) { _, _ in
       reconcileOptimisticallyAnsweredInputs()
+    }
+  }
+
+  private struct TimedOutPendingInput {
+    let itemId: String
+    let card: WorkAgentCardModel
+    let prose: String?
+  }
+
+  /// The newest card whose agent stopped waiting, until the person closes it
+  /// here or it leaves by itself (`WorkTimedOutCardFold`).
+  private var timedOutPendingInput: TimedOutPendingInput? {
+    for item in timelineSnapshot.pendingInputQueue.timedOut.reversed()
+    where !WorkTimedOutCards.shared.isClosed(sessionId: session.id, itemId: item.itemId) {
+      switch item {
+      case .approval(let model):
+        if let card = model.agentCard { return TimedOutPendingInput(itemId: model.id, card: card, prose: model.description) }
+      case .permission(let model):
+        if let card = model.agentCard {
+          return TimedOutPendingInput(itemId: model.id, card: card, prose: model.detail ?? model.description)
+        }
+      case .question, .planApproval, .modelSelection:
+        continue
+      }
+    }
+    return nil
+  }
+
+  private func timedOutPendingInputStrip(_ item: TimedOutPendingInput) -> some View {
+    let subagentName = timelineSnapshot.pendingInputQueue.subagentByItemId[item.itemId]?.name
+    return WorkPendingInputHeightBoundedCard(maxHeight: pendingInputMaxHeight) {
+      WorkAgentCardStrip(
+        itemId: item.itemId,
+        sessionId: session.id,
+        card: item.card,
+        prose: item.prose,
+        subagentName: subagentName,
+        busy: false,
+        fallbackProvider: chatSummaryContext.provider,
+        timedOut: WorkAgentCardStrip.TimedOutActions(
+          retry: { askToRetry(item, subagentName: subagentName) },
+          dismiss: { WorkTimedOutCards.shared.close(sessionId: session.id, itemId: item.itemId) }
+        )
+      ) { _ in }
+    }
+  }
+
+  /// "Ask to retry": the person's own short message, into the running turn when
+  /// the agent takes one. A message that did not go out brings the card back.
+  private func askToRetry(_ item: TimedOutPendingInput, subagentName: String?) {
+    let sessionId = session.id
+    let text = workAskToRetryMessage(card: item.card, subagentName: subagentName)
+    let mode: WorkActiveSendMode = stagedSteerCapability.modes.contains(.inline) ? .inline : .queue
+    let gate = crossMachineSendGate
+    WorkTimedOutCards.shared.close(sessionId: sessionId, itemId: item.itemId)
+    Task { @MainActor in
+      if let gate, !(await gate(text)) {
+        WorkTimedOutCards.shared.reopen(sessionId: sessionId, itemId: item.itemId)
+        return
+      }
+      if !(await onSend(text, [], mode)) {
+        WorkTimedOutCards.shared.reopen(sessionId: sessionId, itemId: item.itemId)
+      }
     }
   }
 
@@ -1433,6 +1499,7 @@ extension WorkChatSessionView {
       if let card = model.agentCard {
         WorkAgentCardStrip(
           itemId: model.id,
+          sessionId: session.id,
           card: card,
           prose: model.description,
           subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,
@@ -1464,6 +1531,7 @@ extension WorkChatSessionView {
         // the permission card below.
         WorkAgentCardStrip(
           itemId: model.id,
+          sessionId: session.id,
           card: card,
           prose: model.detail ?? model.description,
           subagentName: timelineSnapshot.pendingInputQueue.subagentByItemId[model.id]?.name,

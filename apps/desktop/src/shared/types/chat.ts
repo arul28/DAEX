@@ -3489,6 +3489,11 @@ export type AgentChatEventHistorySnapshot = {
    */
   unavailable?: boolean;
   /**
+   * The host's clock when it read this. A client whose clock differs counts a
+   * card's time limit against it (`hostClock.ts`). Older hosts omit it.
+   */
+  capturedAt?: string;
+  /**
    * Byte offset in the transcript file where the hydrated tail window began.
    * Pass it as `beforeOffset` to `getChatEventHistoryPage` to page older
    * history. Null/undefined when the session had no transcript file or the

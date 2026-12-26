@@ -154,6 +154,16 @@ export const AGENT_CARD_LABELS = {
   receiptDeclined: "Declined",
   receiptCancelled: "Cancelled",
   receiptFailed: "Failed",
+  // A question its agent stops waiting on (`providerMetadata.timeLimit`).
+  timeWaits: (waitsMs: number) => `Waits ~${Math.max(1, Math.round(waitsMs / 60_000))} min`,
+  timeEnding: "Expires in ~15 s",
+  timedOut: "Timed out",
+  stoppedWaiting: (asker: string, waitsMs: number, without: string) =>
+    `${asker} stopped waiting after ${Math.round(waitsMs / 1000)} s and continued without ${without}.`,
+  withoutCommand: "running this command",
+  withoutAnswer: "this permission",
+  askToRetry: "Ask to retry",
+  dismiss: "Dismiss",
   answeredOn: (device: string) => `Answered on ${device}`,
   answeredElsewhere: "Answered elsewhere",
   waking: (machine: string) => `Waking ${machine}…`,
@@ -773,4 +783,27 @@ export function agentCardForRequest(
     }
   }
   return { ...card, body, headline, detail, ...(asker ? { asker } : {}) };
+}
+
+/** Who asked on a timed-out card, short enough for a sentence. */
+function timedOutAsker(request: Pick<PendingInputRequest, "subagent">): string {
+  const name = request.subagent?.name.replace(/\s+/g, " ").trim();
+  if (!name || name === "Subagent") return "The subagent";
+  return name.length > 40 ? `${cutTextAtCodePoint(name, 39).trimEnd()}…` : name;
+}
+
+/** What happened while nobody answered: the line on a timed-out card. */
+export function stoppedWaitingText(request: PendingInputRequest, waitsMs: number): string {
+  return AGENT_CARD_LABELS.stoppedWaiting(
+    timedOutAsker(request),
+    waitsMs,
+    commandOf(request.providerMetadata) ? AGENT_CARD_LABELS.withoutCommand : AGENT_CARD_LABELS.withoutAnswer,
+  );
+}
+
+/** The message "Ask to retry" sends in the chat, as the person's own. The iPhone sends the same words. */
+export function askToRetryMessage(request: PendingInputRequest, card: AgentCardV1 | null): string {
+  const asker = timedOutAsker(request);
+  const subject = card?.body.kind === "approve" ? readText(card.body.subject?.label) : null;
+  return `${asker} asked for permission${subject ? ` (${redactCommandLine(shortCommand(subject))})` : ""}, but the question timed out before I answered. Please request that permission again.`;
 }
