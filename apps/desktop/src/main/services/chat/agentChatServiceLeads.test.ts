@@ -738,7 +738,7 @@ describe("DAEX Leads runtime contracts", () => {
     const asked = [{ title: "By the way?", providerMetadata: {} }, { title: where, providerMetadata: { [APPLE_PLAN_CARD_METADATA_KEY]: plan } }].map((ask) =>
       service.requestChatInput({ ...ask, chatSessionId: child, body: ask.title, blocking: false, allowsFreeform: false, questions: [{ id: "apple_plan_option", question: ask.title }] }));
     const onLead = () => service.listPendingInputs({ sessionId: leadA }).requests.map((request) => request.title);
-    expect(onLead()).toContain(where);
+    expect(service.listPendingInputs({ sessionId: leadA }).requests.find((request) => request.title === where)?.providerMetadata).toMatchObject({ [APPLE_PLAN_CARD_METADATA_KEY]: { where: { helper: true, askerName: "Worker" } } });
     expect(onLead()).not.toContain("By the way?");
     const open = service.listPendingInputs({ sessionId: child }).requests.filter((request) => request.blocking === false);
     await Promise.all(open.map(({ itemId }) => service.respondToInput({ sessionId: child, itemId: itemId!, decision: "cancel" })));
