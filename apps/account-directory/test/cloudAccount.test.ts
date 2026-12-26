@@ -9423,7 +9423,7 @@ describe("ADE Cloud iPhone", () => {
 
   it.each([
     { plan: "Free", limitSeconds: 10_000 },
-    { plan: "Plus", limitSeconds: 5_000 },
+    { plan: "Plus", limitSeconds: 10_000 },
   ])("a $plan release reserves only what install links left and both stop at the shared limit", async ({ plan, limitSeconds }) => {
     seedPhoneTester("auto", "on", { free: plan === "Free" });
     if (plan === "Plus") harness.exec("update cloud_accounts set paid_plan = 'plus' where user_id = ?", OWNER);

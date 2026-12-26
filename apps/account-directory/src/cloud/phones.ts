@@ -96,7 +96,7 @@ import { REVYL_BUILD_MAX_SECONDS, buildRunning, isRevylBuildAction, reconcileAct
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
-import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, encodeUnsureStart, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
+import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, deviceBuildLimitMicros, encodeUnsureStart, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -2585,7 +2585,7 @@ async function deviceBuildAllowance(
       return { refusal: fail("github_required", "Connect GitHub or add a card to start a cloud build.", 403) };
     }
   }
-  const limitMicros = revylLimitMicros(plan === "free" ? 10 : CLOUD_PLANS[plan].priceUsd);
+  const limitMicros = deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd);
   const computeBudget = async () => {
     const [spent, livePhonesRow, reservedBuildMins] = await Promise.all([
       revylSpentMicros(env, userId, account.period_start, now),

@@ -595,10 +595,10 @@ daex apple launch --machine cloud   # one command on the phone
     `freeSignedRelease: true` so clients don't offer Free cloud releases to
     older servers). No phone and no credits. Shares one monthly Revyl build
     allowance (`deviceBuildAllowance` in `phones.ts`) with no-Mac install links
-    (`build.unsigned_ipa`): `revylLimitMicros(plan === "free" ? 10 : CLOUD_PLANS[plan].priceUsd)`
-    — $10 of build time on Free, $5 on Plus, $20 on Pro, $50 on Max (internal
-    cost to DAEX, never shown to people; Plus is lower than Free, so never
-    say all paid plans have a higher limit). The account's one build at a time
+    (`build.unsigned_ipa`): `deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd)`, the plan's price and
+    never under $10 — $10 of build time on Free and Plus, $20 on Pro, $50 on
+    Max (internal cost to DAEX, never shown to people; Plus equals Free, so
+    never say all paid plans have a higher limit). The account's one build at a time
     (`cloud_phone_builds`), capped at `Math.min(REVYL_BUILD_MAX_SECONDS (1,800 s / 30 min), budget.perConsumerSeconds)`
     (user copy says "usually under 30 minutes", then about 5 to 30 minutes for
     Apple to process TestFlight uploads), counted in `revylSpentMicros`. On
