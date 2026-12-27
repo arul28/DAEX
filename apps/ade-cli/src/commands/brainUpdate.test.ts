@@ -198,6 +198,7 @@ describe("brain update command", () => {
         },
         runCommand: (command, args) => {
           if (isTarCommand(command)) {
+            expect(args[0]).toBe("-xozf");
             const targetDir = args[args.indexOf("-C") + 1];
             fs.mkdirSync(path.join(targetDir, "node_modules"), { recursive: true });
           }

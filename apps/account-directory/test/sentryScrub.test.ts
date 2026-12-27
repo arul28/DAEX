@@ -1,9 +1,11 @@
 import * as Sentry from "@sentry/cloudflare";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admitEvent } from "../../worker-common/src/sentryScrub";
+import { runJob } from "../src/cloud/jobs";
+import { createCloudProvider } from "../src/cloud/provider";
 import { logCloud, sendCloudFailure } from "../src/cloud/store";
 import { sentryOptions } from "../src/sentry";
-import { buildCloudHarness } from "./cloudAccountHarness";
+import { buildCloudHarness, HOUR, INSTANCE, OWNER, provide, seedComputer, type Harness } from "./cloudAccountHarness";
 
 /**
  * The Worker's hourly Sentry budget, and what it does with Cloudflare's own
@@ -78,7 +80,7 @@ afterEach(() => {
 });
 
 /** Runs `work` as one request and returns the envelope items Sentry got and the emails sent. */
-async function request(work: () => void, answer: () => Response) {
+async function request(work: (harness: Harness) => void | Promise<void>, answer: () => Response) {
   const harness = buildCloudHarness({ getToken: () => undefined, getClock: () => Date.now() });
   const items: Array<{ type: string; body: any }> = [];
   const emails: Array<{ subject: string; text: string }> = [];
@@ -104,7 +106,7 @@ async function request(work: () => void, answer: () => Response) {
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (promise: Promise<unknown>) => void pending.push(promise), passThroughOnException() {}, props: {} };
   // A client of its own: the SDK keeps one per isolate, with the first request's env and its rate limits.
-  const worker = Sentry.withSentry(((from: any) => ({ ...sentryOptions(from), cacheClient: false })) as never, { fetch: async () => { work(); return new Response("ok"); } } as never) as any;
+  const worker = Sentry.withSentry(((from: any) => ({ ...sentryOptions(from), cacheClient: false })) as never, { fetch: async () => { await work(harness); return new Response("ok"); } } as never) as any;
   // The SDK sends once the answer has been read.
   await (await worker.fetch(new Request("https://directory.test/cloud"), env, ctx)).text();
   await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
@@ -136,6 +138,50 @@ it("sends a log line as its event name, counts and codes, and nothing that names
     ["info", "cloud.owner_promo_changed", { worker: "ade-account-directory", enabled: true }],
   ]);
   expect(JSON.stringify(logs)).not.toMatch(/user_2abc|person|private|deadbeef|7922|secret/);
+});
+
+it("keeps free failures in one hourly warning with a closed reason and no job details", async () => {
+  const { items } = await request(async (harness) => {
+    seedComputer(harness);
+    const provider = createCloudProvider("test", harness.net.fetchStub);
+    const start = Date.now() - 3 * HOUR;
+    const time = vi.spyOn(Date, "now");
+    const check = async (hour: number, status: string, attempts = 0) => {
+      const now = start + hour * HOUR;
+      time.mockReturnValue(now);
+      provide(harness, INSTANCE, status);
+      const jobId = "private-job-" + crypto.randomUUID();
+      harness.insert("cloud_jobs", {
+        job_id: jobId, kind: "free", user_id: OWNER, source_instance_id: INSTANCE, state: "checking", step: "check", attempts,
+        facts_json: JSON.stringify({ wakeAskedAt: now - HOUR, freshWaitFrom: now - HOUR }),
+        next_at: now, created_at: now, updated_at: now, expires_at: now + 24 * HOUR,
+      });
+      await runJob(harness.env, jobId, { provider, createComputer: vi.fn() });
+      expect(harness.row("select state from cloud_jobs where job_id = ?", jobId).state).toBe("failed");
+    };
+    try {
+      harness.net.hooks.exec = () => ({ exit_code: 0, stdout: JSON.stringify({ busy: true, reasons: ["chat"] }) });
+      await check(0, "running"); // A refusal leaves the warning available.
+      await check(0, "failed");
+      await check(0, "sleeping"); // A new reason shares the same throttle.
+      await check(1, "sleeping");
+      harness.net.hooks.exec = null;
+      await check(2, "running");
+      vi.spyOn(provider, "getInstance").mockRejectedValueOnce(new Error("private provider details"));
+      await check(3, "running", 4); // The fifth throw exhausts the step retries.
+    } finally {
+      time.mockRestore();
+    }
+  }, () => Response.json({}));
+  const events = items.filter((item) => item.type === "event").map((item) => item.body);
+  expect(events.map((event) => event.tags.failure_code).sort()).toEqual(["step_exception", "wake_failed", "wake_timeout", "work_state_unknown"]);
+  for (const event of events) {
+    expect(event).toMatchObject({
+      level: "warning", fingerprint: ["cloud.job_failed"],
+      tags: { area: "cloud", failure_kind: "free", failure_step: "check" },
+    });
+  }
+  expect(JSON.stringify(events)).not.toMatch(/private-job-|private provider details|user_owner|abcde12345/);
 });
 
 it("titles a failure by its name, and emails the owner once when Sentry is full", async () => {

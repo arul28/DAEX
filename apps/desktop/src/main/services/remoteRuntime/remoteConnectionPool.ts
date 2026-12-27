@@ -1,4 +1,5 @@
 import { app } from "electron";
+import { EXPECTED_CHECKOUT_PARAM } from "../../../shared/runtimeClientNames";
 import { randomUUID } from "node:crypto";
 import net from "node:net";
 import { captureError } from "../../../shared/sentry/capture";
@@ -797,6 +798,10 @@ export class RemoteConnectionPool {
   private readonly uploadMeterByTargetId = new Map<string, LinkMeter>();
   /** The live connection's client per machine: the link summary log, its liveness, a ping on it (`pingOpenLink`). */
   private readonly clientByTargetId = new Map<string, RuntimeRpcClient>();
+  private readonly projectRefusals = new WeakMap<RuntimeRpcClient, {
+    target: RemoteRuntimeTarget;
+    ids: WeakMap<Error, string>;
+  }>();
   /** The link check out per machine: maintenance, a waiting call and a timed-out call share it. */
   private readonly linkChecks = new SharedLinkChecks();
   private readonly evictionListeners = new Set<
@@ -1171,6 +1176,26 @@ export class RemoteConnectionPool {
       ssh: ssh.ssh,
       result: ssh.result,
     };
+  }
+
+  /** Only the open link that refused this id can answer a follow-up list and read. */
+  projectRefusalLink(targetId: string, projectId: string, error: unknown): { target: RemoteRuntimeTarget } | null {
+    const client = this.openClient(targetId);
+    const link = client && this.projectRefusals.get(client);
+    return error instanceof Error && link?.ids.get(error) === projectId ? link : null;
+  }
+
+  /** A repaired read must reach the refusing host with its own repository check.
+   * Never join an ordinary in-flight read or reuse its conditional response. */
+  async retryProjectRead(
+    targetId: string, projectId: string, request: RemoteRuntimeActionRequest,
+    link: object, expectedCheckout: string, refusal: unknown,
+  ): Promise<RemoteRuntimeActionResult> {
+    const entry = await this.requireEntry(targetId);
+    if (!expectedCheckout || this.projectRefusals.get(entry.client) !== link || !entry.result.capabilities?.expectedCheckoutCheck
+      || adeActionAccess(request.domain, request.action) !== "read" || !isReplaySafeAdeAction(request.domain, request.action)) throw refusal;
+    assertRequiredActionRoute(entry, request.requiredRouteKind);
+    return this.callActionWithEntryUncoalesced(entry, projectId, request, undefined, expectedCheckout);
   }
 
   async projects(targetId: string): Promise<unknown> {
@@ -1787,6 +1812,7 @@ export class RemoteConnectionPool {
     projectId: string,
     request: RemoteRuntimeActionRequest,
     follow?: { jobId: string },
+    expectedCheckout?: string,
   ): Promise<RemoteRuntimeActionResult> {
     const optionalFallback = optionalRemoteActionFallbackResult(request);
     const optionalFallbackKey = optionalFallback
@@ -1804,7 +1830,7 @@ export class RemoteConnectionPool {
     // and one-shot bulk reads (`file.readFile`, `diff.*`, `chat.getHistory*`,
     // `search.query`) are skipped so they neither waste host SHA-1 hashing nor
     // evict hot list/status reads from the 96-entry cache.
-    const conditionalKey = !follow
+    const conditionalKey = !follow && !expectedCheckout
       && isReplaySafeAdeAction(request.domain, request.action)
       && isConditionalCacheableAction(request.domain, request.action)
       ? this.conditionalResults.key(entry.result.target.id, projectId, request, conditionalResultScope(entry.result.target))
@@ -1818,6 +1844,7 @@ export class RemoteConnectionPool {
       const params = {
         projectId,
         name: "run_ade_action",
+        ...(expectedCheckout ? { [EXPECTED_CHECKOUT_PARAM]: expectedCheckout } : {}),
         ...callerReportsFailureParam(),
         ...(conditionalKey ? { [CONDITIONAL_ACTION_PARAM]: true } : {}),
         ...(etag ? { [CONDITIONAL_ACTION_IF_NONE_MATCH_PARAM]: etag } : {}),
@@ -1838,6 +1865,17 @@ export class RemoteConnectionPool {
     try {
       value = await callWith(conditionalKey ? this.conditionalResults.etagFor(conditionalKey) : null);
     } catch (error) {
+      // ProjectScopeRegistry.get refuses before dispatch. An action's own
+      // { ok: false } reply below can contain the same text and must stand.
+      if (entry.result.capabilities?.expectedCheckoutCheck && error instanceof Error && !expectedErrorKind(error)
+        && error.message === `Remote ${BRAND.NAME} service method ade/actions/call failed (code -32603): Unknown projectId: ${projectId}`) {
+        let link = this.projectRefusals.get(entry.client);
+        if (!link) {
+          link = { target: entry.result.target, ids: new WeakMap() };
+          this.projectRefusals.set(entry.client, link);
+        }
+        link.ids.set(error, projectId);
+      }
       if (optionalFallback && optionalFallbackKey && isRemoteActionNotCallableError(error)) {
         this.unsupportedOptionalActionKeys.add(optionalFallbackKey);
         return optionalFallback;

@@ -551,19 +551,19 @@ describe("createAgentChatService", () => {
 
   describe("listSessions", () => {
 
-    it("returns created sessions", async () => {
+    it("returns created sessions and rejects an interrupted list during shutdown", async () => {
       const { service } = createService();
-
       await service.createSession({
-        laneId: "lane-1",
-        provider: "opencode",
-        model: "",
-        modelId: "opencode/anthropic/claude-sonnet-5",
+        laneId: "lane-1", provider: "opencode", model: "", modelId: "opencode/anthropic/claude-sonnet-5",
       });
-
       const sessions = await service.listSessions();
       expect(sessions.length).toBe(1);
       expect(sessions[0]!.provider).toBe("opencode");
+
+      const listing = service.listSessions();
+      await Promise.resolve();
+      service.forceDisposeAll();
+      await expect(listing).rejects.toThrow();
     });
 
     it("lists chat sessions even when newer shell sessions exceed the terminal list cap", async () => {

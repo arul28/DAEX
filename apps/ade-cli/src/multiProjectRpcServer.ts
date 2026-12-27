@@ -16,7 +16,8 @@ import { botsCallRefusal, botsScreenStopRefusal, type BotsCallCaller } from "../
 import { runBotsRemoteCommand, type BotsSyncHost } from "./services/sync/botRemoteCommands";
 import { BOT_ASK_MAX_TEXT_CHARS, isBotId, type BotAskArgs } from "../../desktop/src/shared/types/bots";
 import { recordMachinesForgotten } from "../../desktop/src/main/services/remoteRuntime/machinesForgottenMarker";
-import { readGitOriginUrl as readCheckoutOriginUrl } from "../../desktop/src/main/services/projects/recentProjectSummary";
+import { checkoutDigest, isCheckoutListRead } from "../../desktop/src/shared/expectedCheckout";
+import { readGitOriginUrl as readCheckoutOriginUrl, readGitOriginUrlAsync } from "../../desktop/src/main/services/projects/recentProjectSummary";
 import { repositoryKeysOnThisComputer, sameRepositoryOnThisComputer, withMainFolders } from "./services/projects/accountProjectAliases";
 import { cloudDeleteFreezeRefusal } from "./services/power/cloudDeleteFreeze";
 import type { BrainKeepAwakeService } from "./services/power/brainKeepAwakeService";
@@ -233,6 +234,7 @@ import { RUNTIME_COMPAT_LEVEL } from "../../desktop/src/shared/adeRuntimeProtoco
 import {
   REMOTE_CALLER_PARAM,
   EXPECTED_REPOSITORY_PARAM,
+  EXPECTED_CHECKOUT_PARAM,
   foreignCallerSessionId,
   isAgentRemoteClientName,
   isRemoteBrainCallerClientName,
@@ -274,7 +276,7 @@ import {
   readMachineCallScope,
   remoteActionResult,
 } from "./services/account/agentRemoteRpc";
-import { gitRemoteIdentity, peerGitRemoteIdentity } from "../../desktop/src/main/services/github/githubSshAlias";
+import { canonicalGitOriginUrl, gitRemoteIdentity, peerGitRemoteIdentity, resolveGithubSshAliasUrl } from "../../desktop/src/main/services/github/githubSshAlias";
 import { containmentPlatformOf, samePathOnPlatform } from "../../desktop/src/shared/pathContainment";
 import { readPermissionLevel } from "../../desktop/src/shared/permissionLadder";
 import { readInstalledDesktopAppVersion } from "../../desktop/src/main/services/native/nativeHelperPaths";
@@ -2917,6 +2919,20 @@ export function createMultiProjectRpcRequestHandler(
     );
   };
 
+  // The project id is path-derived. A different checkout can take that path
+  // during recovery, and a repository scope key loses ports and path case.
+  const assertExpectedCheckout = async (projectId: ProjectId, expected: unknown): Promise<void> => {
+    const mismatch = () => new JsonRpcError(JsonRpcErrorCode.invalidParams, "Could not confirm the pinned project checkout.");
+    if (typeof expected !== "string" || !/^[a-f0-9]{64}$/.test(expected)) throw mismatch();
+    const record = projectRegistry.list({ skipOrigins: true }).find((row) => row.projectId === projectId);
+    if (!record) throw mismatch();
+    // Neither projects.list nor the saved origin proves what is on disk now.
+    const raw = await readGitOriginUrlAsync(record.rootPath, { fresh: true });
+    if (!raw) throw mismatch();
+    const origin = await resolveGithubSshAliasUrl(raw) ?? canonicalGitOriginUrl(raw);
+    if (!origin || checkoutDigest(projectId, record.rootPath, origin) !== expected) throw mismatch();
+  };
+
   /** A field of this request's remote claim (calling chat, wake token, remote watch grant). */
   const claimField = (
     params: Record<string, unknown>,
@@ -4172,6 +4188,7 @@ export function createMultiProjectRpcRequestHandler(
           // A call naming `EXPECTED_REPOSITORY_PARAM` runs only in a checkout
           // this machine proves is that repository (a rename).
           expectedRepositoryCheck: true,
+          expectedCheckoutCheck: true,
           // `chat.sendMessage` drops a repeat of a `clientSendId` it has seen.
           // A client retries a send of unknown outcome only against this.
           clientSendDedupe: true,
@@ -7882,6 +7899,13 @@ export function createMultiProjectRpcRequestHandler(
       ? actionEnvelope.action
       : null;
     const actionArgs = actionEnvelope ? safeParams(actionEnvelope.args) : {};
+    const expectedCheckout = params[EXPECTED_CHECKOUT_PARAM];
+    if (expectedCheckout !== undefined) {
+      if (!isCheckoutListRead(actionDomain, actionName) || params[BACKGROUND_JOB_PARAM] != null) {
+        throw new JsonRpcError(JsonRpcErrorCode.invalidParams, "Checkout verification requires a project list read.");
+      }
+      await assertExpectedCheckout(projectId, expectedCheckout);
+    }
 
     if (foreignCaller && actionDomain === "chat" && actionName === "armWait" && actionArgs.callerSessionId != null) {
       if (actionArgs.callerSessionId !== claimField(params, "chatSessionId")) {
@@ -8025,10 +8049,13 @@ export function createMultiProjectRpcRequestHandler(
     }
 
     const entry = await handlerFor(projectId);
+    // Opening a cold project and reading its lists may each take seconds.
+    if (expectedCheckout !== undefined) await assertExpectedCheckout(projectId, expectedCheckout);
     let result = await entry.handler({
       ...request,
       params: forwardedParams,
     });
+    if (expectedCheckout !== undefined) await assertExpectedCheckout(projectId, expectedCheckout);
     // When a remote caller sends `terminal.unwatch` with `grantId`/`watchId` (and
     // the preferred project has no match) OR selector-less ("unwatch all"), sweep
     // already-booted project runtimes on this machine unless caller scoped `projectOnly`.

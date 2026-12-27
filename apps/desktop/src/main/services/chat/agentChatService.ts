@@ -2561,6 +2561,7 @@ import {
 } from "../../../shared/chatErrorPresentation";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
+import { captureProblem } from "../../../shared/sentry/capture";
 import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions";
 import type {
   DroidSdkAskUserRequest,
@@ -14937,6 +14938,11 @@ export type ChatAccountUsage = {
   /** Notes live turn activity so on-demand quota pollers (e.g. Antigravity) stay fresh while active. */
   noteProviderTurnActivity?: (provider: string) => void;
 };
+
+// The SDK's missing-conversation result is narrower than a turn's stale-session
+// signals. An ambiguous "invalid session" can still be a provider failure.
+const CLAUDE_MISSING_CONVERSATION = /^(?:Claude Code returned an error result:\s*)?No conversation found(?: with session ID\b|[.!]?$)/i;
+let reportedMissingClaudeWarmup = false;
 
 /** Claude could not resume the thread id it was given. */
 function isClaudeStaleSessionError(err: unknown): boolean {
@@ -66429,6 +66435,7 @@ export function createAgentChatService(args: {
 
     const warmupTask = (async () => {
       let assignedSessionId: string | null = null;
+      let startingResume = false;
       const clearAssignedSessionId = () => {
         if (assignedSessionId && runtime.sdkSessionId === assignedSessionId) {
           runtime.sdkSessionId = null;
@@ -66510,7 +66517,10 @@ export function createAgentChatService(args: {
           clearAssignedSessionId();
           return;
         }
-        const warm = await (claudeSdkIfLoaded() ?? await claudeSdkLoad).startup({ options });
+        const sdk = claudeSdkIfLoaded() ?? await claudeSdkLoad;
+        startingResume = Boolean(options.resume);
+        const warm = await sdk.startup({ options });
+        startingResume = false;
         if (warmupStopped()) {
           clearAssignedSessionId();
           try { warm.close(); } catch { /* ignore */ }
@@ -66538,7 +66548,14 @@ export function createAgentChatService(args: {
         if (warmupStopped()) return; // expected — teardown killed the warm query
         const errorMessage = error instanceof Error ? error.message : String(error);
         const isUsageLimit = isClaudeSessionQuotaText(errorMessage) || isClaudeBillingRefusalText(errorMessage);
-        if (!isUsageLimit && isClaudeRuntimeAuthError(error)) {
+        const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
+        const isAuthFailure = !isUsageLimit && isClaudeRuntimeAuthError(error);
+        // Only the SDK rejecting a resumed conversation (including a fork source).
+        // Keep the pointer for the next turn's existing continuity recovery.
+        const missingConversation = startingResume && !isAuthFailure && !isUsageLimit && !warmupVersionRejection
+          && CLAUDE_MISSING_CONVERSATION.test(errorMessage.trim())
+          && !classifyProviderAccountRefusal(errorMessage);
+        if (isAuthFailure) {
           // Never turn an unreadable/locked Keychain during prewarm into a confirmed sign-out.
           const keychainUnreadable = (
             await probeClaudeKeychainLogin(
@@ -66563,10 +66580,19 @@ export function createAgentChatService(args: {
               message: CLAUDE_RUNTIME_AUTH_ERROR,
             });
           }
+        } else if (missingConversation) {
+          // Keep the once-per-process warning budget separate from provider health.
+          if (!managed.closed && !managed.deleted && !reportedMissingClaudeWarmup) {
+            reportedMissingClaudeWarmup = true;
+            captureProblem("Claude warmup could not resume a missing conversation", {
+              level: "warning",
+              tags: { provider: "claude", scope: "session", phase: "prewarm", reason: "session-missing" },
+              fingerprint: ["chat", "claude", "prewarm", "session-missing"],
+            });
+          }
         } else {
           reportChatProviderFailure(managed, "claude", errorMessage);
         }
-        const warmupVersionRejection = detectClaudeVersionRejectionInError(error);
         if (warmupVersionRejection) {
           // A refused pre-warm ran nothing; warm the session once more on the new build.
           void handleClaudeChatVersionRejection(managed, runtime, warmupVersionRejection, {
@@ -66578,10 +66604,9 @@ export function createAgentChatService(args: {
               },
           });
         }
-        logger.warn("agent_chat.claude_prewarm_failed", {
-          sessionId: managed.session.id,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        logger.warn("agent_chat.claude_prewarm_failed", missingConversation
+          ? { scope: "session", reason: "session-missing" }
+          : { sessionId: managed.session.id, error: errorMessage });
         try { runtime.warmQuery?.close(); } catch { /* ignore */ }
         runtime.warmQuery = null;
         if (!runtime.query) runtime.appliedPermissionMode = null;
@@ -67946,6 +67971,8 @@ export function createAgentChatService(args: {
     managed: ManagedChatSession,
     options: { lastReportUndelivered?: boolean } = {},
   ): void => {
+    // A listing can resume while deleteSession is still draining the chat.
+    if (managed.deleted) return;
     const parentSessionId = managed.session.orchestrationParentSessionId?.trim() || "";
     if (!parentSessionId || parentSessionId === managed.session.id) return;
     if (managed.session.spawnKind !== "subagent") return;
@@ -98115,6 +98142,12 @@ export function createAgentChatService(args: {
     );
   };
 
+  const CHAT_LIST_SLICE_MS = 8;
+  const assertChatSummaryActive = (): void => {
+    // An empty result would tell identity and deletion callers that no chats exist.
+    if (serviceDisposed) throw new Error("Chat listing was interrupted by shutdown.");
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
@@ -98179,11 +98212,13 @@ export function createAgentChatService(args: {
     let verifiedNoTranscriptCard = false;
     if (liveHasPendingInput) {
       pendingInputItemId = await latestPendingInputItemIdForSession(row.id, liveManaged);
+      assertChatSummaryActive();
     } else if (loadedOrPersistedAwaiting) {
       const inspection = await inspectTranscriptPendingInputsReadOnly(row.id, {
         answeredItemIds: liveManaged?.answeredPlanApprovalItemIds
           ?? new Set<string>(persisted?.answeredPlanApprovalItemIds ?? []),
       });
+      assertChatSummaryActive();
       pendingInputItemId = inspection.blockingItemIds.length
         ? inspection.blockingItemIds[inspection.blockingItemIds.length - 1]!
         : null;
@@ -98668,17 +98703,25 @@ export function createAgentChatService(args: {
    * every list. Only a subagent whose parent chat is gone is handed to
    * `reconcileOrphanedSubagent`, which re-checks the parent itself.
    */
-  const repairOrphanedChildren = (
+  const repairOrphanedChildren = async (
     rows: readonly { id: string; settledAt?: string | null }[],
     skipIds?: ReadonlySet<string> | null,
-  ): void => {
+  ): Promise<void> => {
     // The memo only ever holds the window's rows: an id that left it is dropped.
     const windowIds = new Set(rows.map((row) => row.id));
     for (const id of persistedSpawnLineageMemo.keys()) {
       if (!windowIds.has(id)) persistedSpawnLineageMemo.delete(id);
     }
+    // Even a memo hit stats the metadata file. Yield before looking up the
+    // next live session since it can load or be deleted between slices.
+    let deadline = performance.now() + CHAT_LIST_SLICE_MS;
     for (const row of rows) {
       if (skipIds?.has(row.id)) continue;
+      if (performance.now() >= deadline) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assertChatSummaryActive();
+        deadline = performance.now() + CHAT_LIST_SLICE_MS;
+      }
       const live = managedSessions.get(row.id);
       if (live) {
         reconcileOrphanedSubagent(live);
@@ -98832,6 +98875,7 @@ export function createAgentChatService(args: {
     },
   ): Promise<AgentChatSessionSummary[]> => {
     await scheduledWorkReady;
+    assertChatSummaryActive();
     const rows = sessionService.list({
       ...(laneId ? { laneId } : {}),
       limit: options?.uncapped || options?.openOnly ? null : 500,
@@ -98845,7 +98889,10 @@ export function createAgentChatService(args: {
     const namedIds = options?.sessionIds ? new Set(options.sessionIds) : null;
     // Summarizing a row also repairs its orphan, so only the rows left
     // unsummarized are repaired here. An unnamed list summarizes every row.
-    if (namedIds) repairOrphanedChildren(chatRows, namedIds);
+    if (namedIds) {
+      await repairOrphanedChildren(chatRows, namedIds);
+      assertChatSummaryActive();
+    }
     let summarizedRows = namedIds ? chatRows.filter((row) => namedIds.has(row.id)) : chatRows;
     // If the caller explicitly named sessionIds outside the newest-500 window
     // (for example an older settled cursor page), fetch those rows directly by
@@ -98867,7 +98914,35 @@ export function createAgentChatService(args: {
 
     // One scope for the whole call: the config, the accounts and each owner are read once, not per row.
     const scope = createSummaryCallScope({ batchClaudePointers: summarizedRows.length > 1 });
-    return (await Promise.all(summarizedRows.map((row) => summarizeSessionRow(row, scope))))
+    // Each summary reads its metadata synchronously before its first await.
+    // Schedule the next slice alongside any pending transcript reads so one
+    // slow read doesn't hold up later rows. Observe all failures immediately.
+    const summaries: AgentChatSessionSummary[] = [];
+    let stopped = false;
+    const summarizeBatch = async (start: number): Promise<void> => {
+      if (stopped) return;
+      assertChatSummaryActive();
+      const deadline = performance.now() + CHAT_LIST_SLICE_MS;
+      const batch: Promise<void>[] = [];
+      let index = start;
+      do {
+        const slot = index++;
+        batch.push(summarizeSessionRow(summarizedRows[slot]!, scope).then((summary) => {
+          summaries[slot] = summary;
+        }));
+      } while (index < summarizedRows.length && performance.now() < deadline);
+      if (index < summarizedRows.length) {
+        batch.push(new Promise<void>((resolve) => setImmediate(resolve)).then(() => summarizeBatch(index)));
+      }
+      await Promise.all(batch);
+    };
+    try {
+      if (summarizedRows.length) await summarizeBatch(0);
+    } finally {
+      stopped = true;
+    }
+    assertChatSummaryActive();
+    return summaries
       .filter((summary) => includeIdentity || !summary.identityKey)
       .filter((summary) => includeSideChats || !summary.sideChatParentSessionId)
       .filter((summary) => includeAutomation || (summary.surface ?? "work") !== "automation")

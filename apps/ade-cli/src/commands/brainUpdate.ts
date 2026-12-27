@@ -1383,7 +1383,10 @@ async function extractArchiveToDirectory(
   // it to System32's bsdtar so the extraction path cannot be shimmed.
   const platform = deps.platform ?? process.platform;
   const tarCommand = platform === "win32" ? resolveTrustedWindowsTool("tar") : "tar";
-  const result = (deps.runCommand ?? runCommand)(tarCommand, ["-xzf", archivePath, "-C", targetDir]);
+  // On Linux, -o keeps the installer's ownership. Restoring the build machine's
+  // UID/GID fails when tar runs as root without permission to chown.
+  const flags = platform === "linux" ? "-xozf" : "-xzf";
+  const result = (deps.runCommand ?? runCommand)(tarCommand, [flags, archivePath, "-C", targetDir]);
   if (result.status !== 0) {
     throw new Error(result.stderr || result.stdout || `Failed to extract ${BRAND.NAME} native runtime dependencies.`);
   }

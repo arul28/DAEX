@@ -5,7 +5,7 @@
  * its scope. Pure functions over request JSON; the handler keeps the state.
  * See docs/features/sync-and-multi-device/cross-machine-agents.md.
  */
-import { EXPECTED_REPOSITORY_PARAM, REMOTE_CALLER_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
+import { EXPECTED_CHECKOUT_PARAM, EXPECTED_REPOSITORY_PARAM, REMOTE_CALLER_PARAM } from "../../../../desktop/src/shared/runtimeClientNames";
 import type { SessionWorkGroup } from "../../../../desktop/src/shared/workGroups";
 import type { MachineCallScope } from "./agentMachineBridge";
 import { isRecord } from "./machineBridge";
@@ -14,8 +14,8 @@ import { isRecord } from "./machineBridge";
 export function omitRemoteCaller(
   params: Record<string, unknown>,
 ): Record<string, unknown> {
-  if (!(REMOTE_CALLER_PARAM in params) && !(EXPECTED_REPOSITORY_PARAM in params)) return params;
-  const { [REMOTE_CALLER_PARAM]: _claim, [EXPECTED_REPOSITORY_PARAM]: _expected, ...rest } = params;
+  if (!(REMOTE_CALLER_PARAM in params) && !(EXPECTED_REPOSITORY_PARAM in params) && !(EXPECTED_CHECKOUT_PARAM in params)) return params;
+  const { [REMOTE_CALLER_PARAM]: _claim, [EXPECTED_REPOSITORY_PARAM]: _expected, [EXPECTED_CHECKOUT_PARAM]: _checkout, ...rest } = params;
   return rest;
 }
 

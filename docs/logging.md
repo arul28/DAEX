@@ -158,7 +158,10 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
 - Named warnings for conditions that need a person: a brain that keeps
   restarting (`brainRestartLoop.ts`), a brain freeze with a named cause
   (`brainStallProfiler.ts`), the first `runtime-failed` health transition per
-  provider and kind (`providerRuntimeHealth.ts`), DAEX Cloud server failures
+  provider and kind (`providerRuntimeHealth.ts`), a missing Claude conversation
+  during a resume warmup (one session warning per process, fingerprint
+  `["chat", "claude", "prewarm", "session-missing"]`, with no chat id or SDK
+  text in the warning or its repeated logs), DAEX Cloud server failures
   (`reportCloudFailure`, `apps/account-directory/src/cloud/store.ts`; an outage
   that ends by itself is only a log line until it lasts: three failed cron
   ticks in a row (`readForTick`), or five failures close together, then one
