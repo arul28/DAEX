@@ -326,7 +326,7 @@ describe("indexNestedSubagents — DAEX Lead nesting rules", () => {
     expect(rest(note)).toBe(`Asleep. Last note: ${note}`);
     expect(rest(note, { stopped: true })).toBe(`Asleep. Last note: ${note}`);
     expect(rest("Login fix merged", { waitsFor: "Waiting for PR #12" })).toBe("Waiting for PR #12");
-    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 threads");
+    expect(rest("Login fix merged", { crewAtWork: 2 })).toBe("Waiting for 2 chats");
     expect([rest(null), rest(null, { stopped: true })]).toEqual(["Done", null]);
     expect(leadLineAtRest({ statusNote: "Running tests" })).toBe("Last note: Running tests");
   });

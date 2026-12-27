@@ -323,7 +323,7 @@ describe("createAgentChatService", () => {
         .find((env: any) => env?.event?.type === "system_notice" && typeof env.event.message === "string" && env.event.message.startsWith("[injected]"));
       const completionNotice = onEvent.mock.calls
         .map((call) => call[0])
-        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex thread history.");
+        .find((env: any) => env?.event?.type === "system_notice" && env.event.message === "Context injected into Codex chat history.");
       expect(injectedNotice?.event.message).toContain("Remember this for the rest of the thread.");
       expect(injectedNotice?.event.turnId).toBe(completionNotice?.event.turnId);
     });

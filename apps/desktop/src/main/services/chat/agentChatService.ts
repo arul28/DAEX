@@ -5070,7 +5070,7 @@ function settleClaudeInitialInputDispatch(
 const CODEX_BUILT_IN_SLASH_COMMANDS: AgentChatSlashCommand[] = [
   { name: "/permissions", description: "Set what Codex can do without asking first.", source: "sdk" },
   { name: "/sandbox-add-read-dir", description: "Grant sandbox read access to an extra directory.", source: "sdk" },
-  { name: "/agent", description: "Switch the active agent thread.", source: "sdk" },
+  { name: "/agent", description: "Switch the active agent chat.", source: "sdk" },
   { name: "/clear", description: "Clear the terminal and start a fresh chat.", source: "sdk" },
   { name: "/compact", description: "Summarize the visible conversation to free tokens.", source: "local" },
   { name: "/copy", description: "Copy the latest completed Codex output.", source: "sdk" },
@@ -5079,9 +5079,9 @@ const CODEX_BUILT_IN_SLASH_COMMANDS: AgentChatSlashCommand[] = [
   { name: "/feedback", description: "Send logs to the Codex maintainers.", source: "sdk" },
   { name: "/init", description: "Generate an AGENTS.md scaffold in the current directory.", source: "sdk" },
   { name: "/goal", description: "Set, show, pause, resume, or clear the chat goal.", source: "local", argumentHint: "[pause|resume|clear|<objective>]" },
-  { name: "/inject", description: "Inject context text into Codex thread history.", source: "local", argumentHint: "<context text>" },
+  { name: "/inject", description: "Inject context text into Codex chat history.", source: "local", argumentHint: "<context text>" },
   { name: "/shell", description: "Run an unsandboxed user shell command.", source: "local", argumentHint: "<command>" },
-  { name: "/memory", description: "Show or change this thread's Codex memory eligibility.", source: "local", argumentHint: "[on|off|status]" },
+  { name: "/memory", description: "Show or change this chat's Codex memory eligibility.", source: "local", argumentHint: "[on|off|status]" },
   { name: "/memory-reset", description: "Clear every memory file under this Codex home.", source: "local" },
   { name: "/logout", description: "Sign out of Codex.", source: "sdk" },
   { name: "/model", description: "Choose the active model and reasoning effort.", source: "sdk" },
@@ -7042,7 +7042,7 @@ const CTO_REFRESH_REASONS: ReadonlySet<string> = new Set<CtoProviderThreadRefres
   "occupancy", "compaction", "overflow", "manual", "cold_cache",
 ]);
 const CTO_NO_HANDOFF_MESSAGE =
-  `The CTO keeps its one thread, so ${BRAND.NAME} does not start a new chat on the other account. With a fallback chain, it moves down that instead.`;
+  `The CTO keeps its one chat, so ${BRAND.NAME} does not start a new chat on the other account. With a fallback chain, it moves down that instead.`;
 /**
  * Providers whose model list is discovered rather than static: their runtime
  * must be woken before an empty list can be trusted (`readProviderModelsHere`).
@@ -32884,7 +32884,7 @@ export function createAgentChatService(args: {
     const provider = rawProvider === "claude" ? "claude" : rawProvider === "codex" ? "codex" : null;
     if (!provider) return { ok: false, message: "Only Claude and Codex chats can switch accounts." };
     const threadIds = providerThreadIdsForMove(managed);
-    if (!threadIds.length && options.requireThread) return { ok: false, message: "This chat has no provider thread to move yet." };
+    if (!threadIds.length && options.requireThread) return { ok: false, message: "This chat has no provider session to move yet." };
     const from = resolveSessionInstance(managed);
     let to: ProviderInstance | null = null;
     try {
@@ -33101,7 +33101,7 @@ export function createAgentChatService(args: {
       noticeKind: "rate_limit",
       severity: "info",
       message: `Continuing on ${alternate.label}.`,
-      detail: `The ${from.label || from.id} account hit its usage limit. ${BRAND.NAME} moved this chat to ${alternate.label} and resumes the same thread there.`,
+      detail: `The ${from.label || from.id} account hit its usage limit. ${BRAND.NAME} moved this chat to ${alternate.label} and resumes the same conversation there.`,
     });
     if (provider === "claude") dismissClaudeSessionQuota(managed);
     // A queue the limit held runs on the new account in place of the continue.
@@ -41090,7 +41090,7 @@ export function createAgentChatService(args: {
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "info",
-          message: `${BRAND.NAME} stopped this Codex turn while the app or project was closing. Send again to continue the saved thread.`,
+          message: `${BRAND.NAME} stopped this Codex turn while the app or project was closing. Send again to continue the saved chat.`,
           ...(interruptedTurnId ? { turnId: interruptedTurnId } : {}),
         });
         emitChatEvent(managed, {
@@ -42893,10 +42893,10 @@ export function createAgentChatService(args: {
         const mode = runtime.memoryMode ?? "unknown";
         finishMemory(
           mode === "enabled"
-            ? "Codex memory is on for this thread."
+            ? "Codex memory is on for this chat."
             : mode === "disabled"
-              ? "Codex memory is off for this thread."
-              : "Codex memory status is unknown for this thread.",
+              ? "Codex memory is off for this chat."
+              : "Codex memory status is unknown for this chat.",
         );
         return;
       }
@@ -42907,7 +42907,7 @@ export function createAgentChatService(args: {
         });
         runtime.memoryMode = memoryCommand.enabled ? "enabled" : "disabled";
         finishMemory(
-          memoryCommand.enabled ? "Codex memory is on for this thread." : "Codex memory is off for this thread.",
+          memoryCommand.enabled ? "Codex memory is on for this chat." : "Codex memory is off for this chat.",
         );
       } catch (error) {
         if (skipTurnStartForActiveComposerCommand) {
@@ -43030,7 +43030,7 @@ export function createAgentChatService(args: {
       if (!injectResult.ok) return;
       const firstLine = trimmed.split(/\r?\n/)[0] ?? trimmed;
       const preview = firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine;
-      completeInlineCodexSlash("Context injected into Codex thread history.", (turnId) => {
+      completeInlineCodexSlash("Context injected into Codex chat history.", (turnId) => {
         emitChatEvent(managed, {
           type: "system_notice",
           noticeKind: "info",
@@ -60387,7 +60387,7 @@ export function createAgentChatService(args: {
           type: "status",
           turnStatus: "failed",
           turnId: activeTurnId,
-          message: "Codex thread was deleted upstream.",
+          message: "Codex chat was deleted upstream.",
         });
         emitChatEvent(managed, {
           type: "done",
@@ -60419,7 +60419,7 @@ export function createAgentChatService(args: {
         type: "system_notice",
         noticeKind: "thread_error",
         severity: "warning",
-        message: "Codex thread was removed. The next message will start a fresh thread.",
+        message: "Codex chat was removed. The next message will start a fresh chat.",
         ...(activeTurnId ? { turnId: activeTurnId } : {}),
       });
       persistChatState(managed);
@@ -61521,7 +61521,7 @@ export function createAgentChatService(args: {
       emitChatEvent(managed, {
         type: "system_notice",
         noticeKind: "info",
-        message: `Another Codex process still had this chat's thread open, so ${BRAND.NAME} continued on a copy of it. The whole conversation carried over.`,
+        message: `Another Codex process still had this chat open, so ${BRAND.NAME} continued on a copy of it. The whole conversation carried over.`,
       });
       return { response, threadId: forkedThreadId };
     }
@@ -69414,7 +69414,7 @@ export function createAgentChatService(args: {
       throw new AdeExpectedError("Side chats cannot be DAEX Leads.", "user");
     }
     if (chatState?.identityKey || chatState?.botId?.trim() || row.identityKey) {
-      throw new AdeExpectedError("CTO and Scout threads cannot be changed to or from a DAEX Lead.", "user");
+      throw new AdeExpectedError("CTO and Scout chats cannot be changed to or from a DAEX Lead.", "user");
     }
     const previousLead = getSessionLead(sessionId);
     // The person can make it one while an agent's request is on its way: theirs stays.
@@ -72434,7 +72434,7 @@ export function createAgentChatService(args: {
   const handoffForkFailure = (failure: ChatProviderForkFailure): Error => {
     switch (failure.kind) {
       case "no_history":
-        return new Error("Full-history fork requires a Codex thread id. Send a Codex message first, then try Fork again.");
+        return new Error("Full-history fork requires a Codex session. Send a Codex message first, then try Fork again.");
       case "start_failed":
       case "not_started":
         return new Error(HANDOFF_FORK_START_FAILED[failure.provider]);
@@ -73844,7 +73844,7 @@ export function createAgentChatService(args: {
         || readPersistedState(managed.session.id)?.threadId?.trim()
         || "";
       if (!threadId) {
-        throw new Error("Full-history fork requires a Codex thread id. Send a Codex message first, then try again.");
+        throw new Error("Full-history fork requires a Codex session. Send a Codex message first, then try again.");
       }
       // NOT discoverCodexSessions: that is the external-import surface and
       // filters out ADE-originated rollouts, which are exactly the ones this
@@ -79151,7 +79151,7 @@ export function createAgentChatService(args: {
         // Say why and ask the person to retry once the CTO is idle. Some
         // background work finishes without a turn settling.
         if (!refresh.refreshed) {
-          throw markExpected(new Error(`${refresh.reason ?? "The CTO could not get a fresh thread yet."} Send your message again when the CTO is idle.`), "user");
+          throw markExpected(new Error(`${refresh.reason ?? "The CTO could not get fresh context yet."} Send your message again when the CTO is idle.`), "user");
         }
       }
       assertContinuityDispatchAllowed(managed);
@@ -79668,7 +79668,7 @@ export function createAgentChatService(args: {
       message: recovery.state === "required"
         ? autoRecovery === "pending"
           ? `Reconnecting this chat from ${BRAND.NAME}'s saved copy.`
-          : "This chat's original AI thread could not be resumed. Your chat history and project files are still here."
+          : "This chat's original AI session could not be resumed. Your chat history and project files are still here."
         : `Reconnected this chat from ${BRAND.NAME}'s saved copy.`,
       detail: {
         kind: "continuity_recovery",
@@ -79700,8 +79700,8 @@ export function createAgentChatService(args: {
       type: "system_notice",
       noticeKind: "info",
       message: copied
-        ? "Continued on a copy of the original thread, which another Codex process still has open."
-        : "Reconnected to the original thread.",
+        ? "Continued on a copy of the original chat, which another Codex process still has open."
+        : "Reconnected to the original chat.",
       detail: {
         kind: "continuity_recovery",
         state: "reconstructed",
@@ -79883,7 +79883,7 @@ export function createAgentChatService(args: {
         emitContinuityRecoveryNotice(managed, recovery);
       }
     }
-    const failure = new Error(`Could not resume the original Codex thread: ${classification.detail}`);
+    const failure = new Error(`Could not resume the original Codex chat: ${classification.detail}`);
     // A thread the user archived in Codex ("session … is archived. Run `codex
     // unarchive …`") is their choice; the message says how to undo it.
     if (isCodexThreadArchivedMessage(classification.detail)) markExpected(failure, "user");
@@ -79910,7 +79910,7 @@ export function createAgentChatService(args: {
   const recoverCtoInPlace = (managed: ManagedChatSession): CtoRefreshContextResult => {
     // The refresh forgets the saved provider pointers: never for a CTO another
     // live brain runs, whose own thread they are.
-    assertChatRuntimeOwnedHere(managed.session.id, "refresh the thread of");
+    assertChatRuntimeOwnedHere(managed.session.id, "refresh the context of");
     const recovery = managed.session.continuityRecovery;
     const refresh = refreshCtoProviderThread(managed, "manual");
     if (refresh.refreshed && recovery) emitContinuityRebuilt(managed, recovery);
@@ -82296,7 +82296,7 @@ export function createAgentChatService(args: {
     const carriedSteers = runtime.pendingSteers.splice(0);
     teardownRuntime(managed, "pool_compaction", {
       cursorPermissionWaiterReason:
-        "Cursor tool approval was cancelled because the Cursor thread was recycled.",
+        "Cursor tool approval was cancelled because the Cursor session was recycled.",
     });
     return carriedSteers;
   };
@@ -82921,7 +82921,7 @@ export function createAgentChatService(args: {
         type: "system_notice",
         noticeKind: "info",
         steerId: steer.steerId,
-        message: `Queued message cancelled because ${BRAND.NAME} recycled the Cursor thread — resend it if still needed.`,
+        message: `Queued message cancelled because ${BRAND.NAME} recycled the Cursor session — resend it if still needed.`,
         turnId,
       });
     }
@@ -91422,10 +91422,10 @@ export function createAgentChatService(args: {
           const mode = runtime.memoryMode ?? "unknown";
           return notice(
             mode === "enabled"
-              ? "Codex memory is on for this thread."
+              ? "Codex memory is on for this chat."
               : mode === "disabled"
-                ? "Codex memory is off for this thread."
-                : "Codex memory status is unknown for this thread.",
+                ? "Codex memory is off for this chat."
+                : "Codex memory status is unknown for this chat.",
           );
         }
         if (!codexServerSupportsMemoryRpc(runtime.serverVersion)) {
@@ -91437,7 +91437,7 @@ export function createAgentChatService(args: {
         });
         runtime.memoryMode = steeredMemory.enabled ? "enabled" : "disabled";
         return notice(
-          steeredMemory.enabled ? "Codex memory is on for this thread." : "Codex memory is off for this thread.",
+          steeredMemory.enabled ? "Codex memory is on for this chat." : "Codex memory is off for this chat.",
         );
       }
 
@@ -92949,7 +92949,7 @@ export function createAgentChatService(args: {
         ?? await recoverCodexQueueSubmissionId(managed, runtime, steerId);
       if (!submissionId) throw steerNoLongerQueued(managed, steerId);
       const threadId = managed.session.threadId;
-      if (!threadId) throw new Error("This message cannot be edited because Codex has no active thread.");
+      if (!threadId) throw new Error("This message cannot be edited because Codex has no active session.");
       if (!trimmed.length) {
         await cancelSteer({ sessionId, steerId, requireQueued: true });
         return;
@@ -95784,7 +95784,7 @@ export function createAgentChatService(args: {
         type: "system_notice",
         noticeKind: "info",
         status: "subagent_spawned",
-        message: "Started a new chat because this chat's original AI thread is still unavailable.",
+        message: "Started a new chat because this chat's original AI session is still unavailable.",
         detail: {
           kind: "continuity_recovery",
           state: "required",
@@ -95966,7 +95966,7 @@ export function createAgentChatService(args: {
       preparedCapsule = prepareSendMessage({
         sessionId,
         text: capsule,
-        displayText: `Rebuilt this chat's AI thread from ${BRAND.NAME} history.`,
+        displayText: `Rebuilt this chat from ${BRAND.NAME} history.`,
         metadata: {
           kind: "continuity_recovery",
           hostContinuation: { reason: "continuity_recovery" },
@@ -96006,7 +96006,7 @@ export function createAgentChatService(args: {
         await sendMessage({
           sessionId,
           text: capsule,
-          displayText: `Rebuilt this chat's AI thread from ${BRAND.NAME} history.`,
+          displayText: `Rebuilt this chat from ${BRAND.NAME} history.`,
           metadata: {
             kind: "continuity_recovery",
             hostContinuation: { reason: "continuity_recovery" },
@@ -96067,7 +96067,7 @@ export function createAgentChatService(args: {
         await sendMessage({
           sessionId,
           text: capsule,
-          displayText: `Rebuilt this chat's AI thread from ${BRAND.NAME} history.`,
+          displayText: `Rebuilt this chat from ${BRAND.NAME} history.`,
           metadata: {
             kind: "continuity_recovery",
             hostContinuation: { reason: "continuity_recovery" },
@@ -96176,7 +96176,7 @@ export function createAgentChatService(args: {
       }
 
       const restarting = action === "restart_resume_thread";
-      emitProgress("recovering", restarting ? "Restarting Codex." : "Retrying the turn in this thread.");
+      emitProgress("recovering", restarting ? "Restarting Codex." : "Retrying the turn in this chat.");
       try {
         codexQueueStartHolds.add(sessionId);
         await interrupt({ sessionId }, { keepProviderQueue: true });
@@ -96187,7 +96187,7 @@ export function createAgentChatService(args: {
             runtime,
             interruptedTurnId,
             restarting
-              ? "Interrupted so DAEX could restart and resume the Codex thread"
+              ? "Interrupted so DAEX could restart and resume the Codex chat"
               : "Interrupted so DAEX could retry the Codex turn",
           );
         }
@@ -96201,12 +96201,12 @@ export function createAgentChatService(args: {
           sessionId,
           text: restarting
             ? INTERRUPTED_TURN_REASK_TEXT
-            : "Retry the interrupted work from the user's last request in this thread. Re-check the current workspace state, continue safely, and report progress.",
+            : "Retry the interrupted work from the user's last request in this chat. Re-check the current workspace state, continue safely, and report progress.",
           // Resumes the user's own last request; it assigns no new work, so a
           // spawned child stays owned by whoever owned it before the interrupt.
           metadata: { hostContinuation: { reason: "interrupted_turn_recovery" } },
         }, { awaitDispatch: true });
-        emitProgress("recovered", restarting ? "Codex restarted and the thread resumed." : "Retry started in this thread.");
+        emitProgress("recovered", restarting ? "Codex restarted and the chat resumed." : "Retry started in this chat.");
         return {
           action,
           turnId: normalizedTurnId,
@@ -102954,9 +102954,9 @@ export function createAgentChatService(args: {
     options: { notice?: boolean } = {},
   ): CtoRefreshContextResult => {
     if (managed.session.identityKey !== "cto") {
-      return { refreshed: false, reason: "Only the CTO thread gets a fresh context." };
+      return { refreshed: false, reason: "Only the CTO chat gets a fresh context." };
     }
-    if (managed.closed || managed.deleted) return { refreshed: false, reason: "The CTO thread is closed." };
+    if (managed.closed || managed.deleted) return { refreshed: false, reason: "The CTO chat is closed." };
     if (managed.ctoRefreshInFlight) return { refreshed: false, reason: "A refresh is already running.", retryable: true };
     if (cursorSessionRunsInCloud(managed.session)) {
       return { refreshed: false, reason: "A CTO running on Cursor Cloud keeps its cloud agent." };
@@ -103174,7 +103174,7 @@ export function createAgentChatService(args: {
   /** The settings "Refresh context" button and `cto_state.refreshContext`; `botId` names the scout. */
   const refreshCtoContext = async (botId?: string | null): Promise<CtoRefreshContextResult> => {
     const cto = (await listBotSessions(botId)).find((entry) => entry.status !== "ended") ?? null;
-    if (!cto) return { refreshed: false, reason: "There is no CTO thread yet." };
+    if (!cto) return { refreshed: false, reason: "There is no CTO chat yet." };
     return refreshCtoProviderThread(ensureManagedSession(cto.sessionId), "manual");
   };
 
@@ -113021,7 +113021,7 @@ export function createAgentChatService(args: {
       || readPersistedState(managed.session.id)?.threadId?.trim()
       || "";
     if (!sourceThreadId) {
-      throw new Error("This Codex chat does not have a thread to rewind yet.");
+      throw new Error("This Codex chat does not have any history to rewind yet.");
     }
     const plan = buildGitFileRewindPlan(managed, messageId);
     if (!plan.targetFound) return rewindRefused("Could not find that user message in the Codex transcript.", dryRun);
@@ -114338,7 +114338,7 @@ export function createAgentChatService(args: {
         const classifiedError = codexResumeFailureError(managed, threadId, error);
         emitManagedSendFailure(managed, classifiedError);
         throw Object.assign(
-          new Error(`Could not resume this Codex thread for ${purpose}: ${classifiedError.message}`),
+          new Error(`Could not resume this Codex chat for ${purpose}: ${classifiedError.message}`),
           classifiedError,
         );
       }
@@ -114659,7 +114659,7 @@ export function createAgentChatService(args: {
       throw new Error("This Codex app-server cannot terminate background terminals.");
     }
     const threadId = managed.session.threadId;
-    if (!threadId) throw new Error("This Codex chat has no thread to stop a background terminal on.");
+    if (!threadId) throw new Error("This Codex chat has no active session to stop a background terminal on.");
     const normalizedProcessId = processId.trim();
     if (!normalizedProcessId) throw new Error("A processId is required to stop a Codex background terminal.");
     await runtime.request("thread/backgroundTerminals/terminate", {
@@ -115722,7 +115722,7 @@ ${schedule.prompt}`
           return {
             label: `${BRAND.NAME} developer instructions`,
             timing: "every-request",
-            detail: "Sent as the thread's developer instructions.",
+            detail: "Sent as the chat's developer instructions.",
             text: buildCodexDeveloperInstructions({
               laneWorktreePath: cwd,
               session,

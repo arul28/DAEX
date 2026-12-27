@@ -2383,15 +2383,15 @@ function getExecutionModeOptions(model: ModelDescriptor | null | undefined): Exe
       {
         value: "focused",
         label: "Focused",
-        summary: "Single thread",
-        helper: "Keep the turn in one thread unless the task clearly benefits from delegation.",
+        summary: "One agent",
+        helper: "Keep the turn with one agent unless the task clearly benefits from delegation.",
         accent: "#38BDF8",
       },
       {
         value: "parallel",
         label: "Parallel",
         summary: "Parallel delegates",
-        helper: "Tell Codex to split independent work into parallel delegates and reconcile the result in one thread.",
+        helper: "Tell Codex to split independent work into parallel delegates and reconcile the result in one chat.",
         accent: "#10B981",
       },
     ];
@@ -2401,7 +2401,7 @@ function getExecutionModeOptions(model: ModelDescriptor | null | undefined): Exe
       {
         value: "focused",
         label: "Focused",
-        summary: "Single thread",
+        summary: "One agent",
         helper: "Keep the turn in one Droid session unless the task clearly benefits from delegation.",
         accent: "#A1A1AA",
       },
@@ -16576,7 +16576,7 @@ function AgentChatPaneContent({
       } catch (sendError) {
         if (!isTurnAlreadyActiveError(sendError)) throw sendError;
         rejectAuthRetry(sessionId);
-        return "A turn is already active in this thread. Wait for it to finish before retrying.";
+        return "A turn is already active in this chat. Wait for it to finish before retrying.";
       }
       if (!options?.afterSignIn) void refreshAvailableModels({ force: true }).catch(() => {});
       void refreshSessions().catch(() => {});
@@ -24474,7 +24474,7 @@ function AgentChatPaneContent({
   const handleListRetryProviderFailure = useCallback(
     async (failedTurnId: string | null) => {
       if (!selectedSessionId) return "This chat is no longer selected.";
-      if (turnActive) return "A turn is already active in this thread. Wait for it to finish before retrying.";
+      if (turnActive) return "A turn is already active in this chat. Wait for it to finish before retrying.";
       // Retry runs on the model the composer shows now. A pick after the
       // failure (Gemini refused, Grok chosen) is still deferred to the next
       // send, so it is written first, as a send would; a limited chat's
@@ -27009,7 +27009,7 @@ function AgentChatPaneContent({
       return "Forking into another or new lane replays the kept transcript onto a fresh chat in that lane's worktree. Oldest turns drop only if it exceeds the model's context.";
     }
     if (handoffForkReplaysTranscript) {
-      return `${handoffSourceProviderLabel} threads can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`;
+      return `${handoffSourceProviderLabel} chats can't be resumed twice, so every model starts a new chat with the full transcript replayed. Oldest turns drop only if it exceeds the model's context.`;
     }
     return `Same-family models use ${handoffSourceProviderLabel}'s native fork; any other model replays the full transcript. Oldest turns drop only if it exceeds the model's context.`;
   }, [handoffForkReplaysTranscript, handoffSourceProviderLabel, handoffTargetsDifferentLane]);
@@ -28730,7 +28730,7 @@ function AgentChatPaneContent({
   // the team board it came from, a subagent's or the board itself to this
   // chat, and a spawned chat to the chat that started it.
   const headerBack = ((): { label: string; title: string; onBack: (() => void) | null; reporting?: boolean } | null => {
-    const toMainThread = { label: "Back to main thread", title: "Back to this chat's main thread" };
+    const toMainThread = { label: "Back to main chat", title: "Back to the main chat" };
     if (subagentView?.teamMember && teamBoard.open) {
       return { label: "Back to team board", title: "Back to this chat's team board", onBack: () => setSubagentView(null) };
     }
@@ -29017,7 +29017,7 @@ function AgentChatPaneContent({
     ? continuityRecovery.supersededBySessionId
       ? "This chat continues in a new chat. Send from there."
       : isScoutContinuity
-        ? `This ${BRAND.BOT_NOUN} couldn't reconnect. Choose Try again or Start fresh thread in the card above.`
+        ? `This ${BRAND.BOT_NOUN} couldn't reconnect. Choose Try again or Start fresh chat in the card above.`
         : "This chat couldn't reconnect. Choose Try again or Start a new chat in the card above."
     : null;
   const continuityRecoveryChip = ctoRecoversOnSend ? (

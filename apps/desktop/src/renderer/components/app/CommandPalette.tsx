@@ -3012,7 +3012,7 @@ function CommandPaletteBody({
                                       <div className="px-4 py-1.5 text-xs font-medium text-muted-fg">
                                         {trimmedQuery
                                           ? "Work results"
-                                          : "Recent threads"}
+                                          : "Recent chats"}
                                       </div>
                                       <ul>
                                         {visibleWorkResults.map((result, rowIndex) => {
