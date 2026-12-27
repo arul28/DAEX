@@ -23,6 +23,7 @@ import {
   windowsRuntimeRpcCommand,
   windowsSftpPath,
 } from "./remoteBootstrap";
+import { interruptPromotion, linuxRuntimeStub, renumberDevice } from "./remoteBootstrapLinux.testFixtures";
 import type * as RemoteSidecarCache from "./remoteSidecarCache";
 
 const connectSshWithRouteMock = vi.hoisted(() => vi.fn());
@@ -1026,12 +1027,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     fs.mkdirSync(path.dirname(binary), { recursive: true });
     fs.mkdirSync(runtime, { recursive: true });
     fs.writeFileSync(path.join(runtime, "previous"), "keep");
-    const script = `#!/bin/sh
-test "$1" = --version || exit 1
-if test -e /proc/$$/fd/9; then echo leaked > "$HOME/leaked"; fi
-if test "$ADE_VERIFY_RUNTIME_DEPS" = 1 && ! test -f "$ADE_RUNTIME_ROOT/node_modules/ready"; then exit 78; fi
-echo ade ${APP_VERSION}
-`;
+    const script = linuxRuntimeStub(APP_VERSION);
     fs.writeFileSync(binary, script, { mode: 0o755 });
     fs.writeFileSync(binary + ".sha256", "original");
     const pack = (dir: string) => {
@@ -1085,22 +1081,14 @@ echo ade ${APP_VERSION}
     fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
     pack(path.join(home, "runtime"));
     const fault = path.join(home, "mv");
-    fs.writeFileSync(fault, `#!/bin/sh
-/bin/mv "$@" || exit 1
-if test "$3" = bin/ade.sha256; then touch "$HOME/offline"; kill -9 "$PPID"; fi
-`, { mode: 0o755 });
+    fs.writeFileSync(fault, interruptPromotion, { mode: 0o755 });
     await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
     expect(fs.existsSync(path.join(runtime, "previous"))).toBe(false);
     expect(fs.readFileSync(binary + ".sha256", "utf8")).not.toBe("original");
     fs.unlinkSync(fault);
     fs.unlinkSync(path.join(home, "offline"));
     // Simulate the same filesystem getting a different device number on reboot.
-    fs.writeFileSync(path.join(home, "stat"), `#!/bin/sh
-case "$2" in
-  %d|%d:%i) /usr/bin/stat "$@" | sed 's/^[0-9]/99&/' ;;
-  *) exec /usr/bin/stat "$@" ;;
-esac
-`, { mode: 0o755 });
+    fs.writeFileSync(path.join(home, "stat"), renumberDevice, { mode: 0o755 });
     // The previous binary requests repair. Reject the next payload to expose
     // exactly which version, markers and dependencies the new probe observed.
     fs.unlinkSync(path.join(home, "node_modules/ready"));
