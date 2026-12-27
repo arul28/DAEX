@@ -112,7 +112,7 @@ adding `--phone` when the person only might want it on their phone.
 
 Run `"$DAEX_CLI_PATH" expo plan preview --ask --text` (alias for `daex apple
 plan preview --ask --text`) before choosing a peer Mac or the DAEX Cloud
-iPhone. It handles Mac ranking and spend consent.
+iPhone.
 
 - **DAEX Cloud iPhone:** `daex expo preview --machine cloud --text` runs Expo Go
   and Fast Refresh over a tunnel on both kinds of phone. Install dependencies
