@@ -18,6 +18,7 @@
  * - Deleting the account removes everything at once (`accountDeletion.ts`).
  */
 
+import { captureCloudWork } from "./analytics";
 import { CLOUD_DELETED_LANE_KEEP_MS, CLOUD_PATHS, type CloudDeletedLane } from "./contract";
 import { fail, json } from "./http";
 import { deleteBackupsOfDeletedLane, sharedMainCopiesForRestore, workOfDeletedLanes } from "./laneBackups";
@@ -161,7 +162,7 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
   const undoable = "select 1 from cloud_deleted_lanes u where u.user_id = ? and u.lane_id = ? and u.deleted_at > ? and u.removing_at is null";
   const its = [userId, laneId, now - CLOUD_DELETED_LANE_KEEP_MS];
   const sharedMain = await sharedMainCopiesForRestore(env, userId, laneId, now);
-  const results = await env.DB.batch([
+  const results = await env.DB.batch<{ type?: string }>([
     env.DB.prepare(`
       insert into cloud_lanes_without_computer
         (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at)
@@ -179,7 +180,7 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
         and deleted_lane_id is not null and exists (${undoable})
         and not exists (select 1 from cloud_deleted_lanes h where h.user_id = cloud_lane_backups.user_id and h.lane_id = cloud_lane_backups.deleted_lane_id and h.removing_at is not null)
     `).bind(userId, JSON.stringify(sharedMain), ...its)] : []),
-    env.DB.prepare(`delete from cloud_deleted_lanes where user_id = ? and lane_id = ? and exists (${undoable})`).bind(userId, laneId, ...its),
+    env.DB.prepare(`delete from cloud_deleted_lanes where user_id = ? and lane_id = ? and exists (${undoable}) returning type`).bind(userId, laneId, ...its),
   ]);
   const listed = results[0];
   const taken = results[results.length - 1];
@@ -188,8 +189,10 @@ async function restore(env: CloudEnv, userId: string, laneId: string, now: numbe
       select 1 from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2
       union select 1 from cloud_computers where user_id = ?1 and lane_id = ?2 and deleted_at is null and mac_delete_after_save_at is null
     `).bind(userId, laneId).first();
+    captureCloudWork(env, { user_id: userId }, "restore_listing", back ? "completed" : "held", back ? null : "not_found", now);
     return back ? json({ ok: true }) : notFound();
   }
+  captureCloudWork(env, { user_id: userId, type: taken?.results?.[0]?.type }, "restore_listing", "completed", null, now);
   logCloud("cloud.deleted_lane_restored", { userId, listed: (listed?.meta?.changes ?? 0) === 1 });
   return json({ ok: true });
 }
@@ -205,7 +208,10 @@ export async function routeDeletedLanes(request: Request, path: string, env: Clo
     // Not an id: refused below.
   }
   if (!LANE_ID.test(laneId) || more.length > 0) return notFound();
-  if (action === "restore" && request.method === "POST") return restore(env, userId, laneId, now);
+  if (action === "restore" && request.method === "POST") return restore(env, userId, laneId, now).catch((error: unknown) => {
+    captureCloudWork(env, { user_id: userId }, "restore_listing", "failed", "exception", now);
+    throw error;
+  });
   if (action || request.method !== "DELETE") return notFound();
   const row = await env.DB.prepare("select deleted_at from cloud_deleted_lanes where user_id = ? and lane_id = ?").bind(userId, laneId).first<DeletedRow>();
   if (!row || !await removeDeletedLane(env, userId, laneId, row.deleted_at, now)) return notFound();

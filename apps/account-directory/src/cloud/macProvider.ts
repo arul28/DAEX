@@ -692,6 +692,8 @@ export async function deleteMac(env: CloudEnv, row: ComputerRow, now: number): P
 export type MacDeleteAfterSave = {
   who: string | null;
   reason: string;
+  /** Reporting only. Deleting the lane can clear its keep mark before the computer closes. */
+  wasFree?: true;
   /** `laneId`, `machineKey`: the row's, as at the delete (its close clears the lane). */
   after?: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null; laneName?: string | null; laneOrigin?: string | null; laneBranch?: string | null } & AfterDeleteOptions;
 };
