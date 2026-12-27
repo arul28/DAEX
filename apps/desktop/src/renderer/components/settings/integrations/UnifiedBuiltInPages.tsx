@@ -16,6 +16,11 @@ import type { GitHubStatus } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 import { machineScopeUpdateMessage } from "../../../../shared/machineScope";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { connectGithubForCloud } from "../../../lib/githubConnect";
+import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
+import { useStreamerMode } from "../../../lib/streamerMode";
+import { useAppStore } from "../../../state/appStore";
+import { SettingsLead } from "../primitives/SettingsLead";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { withMachineTimeout } from "../../../state/projectMachines";
 import { accountReadStamp } from "../../../state/accountScopedStorage";
@@ -63,7 +68,37 @@ function describeComputerGitHub(read: ComputerGitHubRead): { tone: IntegrationTo
   return { tone: "neutral", text: "Not signed in" };
 }
 
+/**
+ * GitHub on the web with no project open. Only the account's own connection
+ * can answer; the rest of the page asks a computer, and there is none.
+ */
+function GitHubAccountPage() {
+  const github = useGithubAccountApp();
+  const login = useStreamerMode() ? null : github.status?.githubLogin?.trim() || null;
+  if (!github.loaded) return null;
+  return (
+    <SettingsLead
+      fact={github.connected ? <>GitHub is connected{login ? <span data-ph-mask="">{` as ${login}`}</span> : null}</> : github.needsReauth ? "Connect GitHub again" : "Connect GitHub to work on your own repositories"}
+      sub={github.connected
+        ? "Your agents can open your repositories and make pull requests."
+        : github.needsReauth
+          ? "GitHub ended the sign-in. Your projects are safe."
+          : "You can start without it. A new project doesn't need GitHub."}
+      action={github.connected ? null : (
+        <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => connectGithubForCloud("settings", { waitingToast: true })}>
+          {github.connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+        </button>
+      )}
+    />
+  );
+}
+
 export function UnifiedGitHubPage() {
+  const projectOpen = useAppStore((state) => state.projectBinding) != null;
+  return isWebClientMode() && !projectOpen ? <GitHubAccountPage /> : <GitHubComputersPage />;
+}
+
+function GitHubComputersPage() {
   const isWeb = isWebClientMode();
   const { machines, machineNames } = useSettingsMachines();
   const updateSnapshot = useAutoUpdateSnapshot();

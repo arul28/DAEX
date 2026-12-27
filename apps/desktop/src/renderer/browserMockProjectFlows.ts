@@ -261,7 +261,7 @@ export function applyBrowserMockProjectFlows(
     const readStats = ade.usage.getAdeStats;
     ade.usage.getAdeStats = async (args: any) => {
       const stats = await readStats(args);
-      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0 } };
+      return { ...stats, daily: [], summary: { ...stats.summary, chatSessions: 0, totalTokens: 0 } };
     };
   }
   if (params.get("mockAccountProjects") === "here") mockAccountProjectsHere(ade, deps.recents);

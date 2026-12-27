@@ -53,6 +53,9 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
     return entry.webOnly !== true;
   }
   if (entry.web === "hidden") return false;
+  // These choices save in the browser, but the page is about a computer's
+  // simulators: with no computer it could only show errors.
+  if (entry.tab === "simulators" && !hasWebMachineBinding()) return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.
@@ -210,7 +213,7 @@ export function settingUnavailableReason(entry: SettingEntry): string | null {
   return "Open a project to change this.";
 }
 
-/** The web app has no computer to write to. The page's own banner says it too. */
+/** The web app has no computer to write to. */
 export const CONNECT_A_PROJECT_REASON = "Connect to a project to change this.";
 
 /**

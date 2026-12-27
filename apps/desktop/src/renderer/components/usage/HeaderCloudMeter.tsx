@@ -54,7 +54,7 @@ const BRAND_FILL = "linear-gradient(90deg, var(--adec-500), var(--adec-rose))";
  * earned hours are used. No GitHub yet, the free plan's credits count in
  * (`cloudCreditsWaitingForGithub`): a full ring, never "0 of 0".
  */
-function hoursOf(state: CloudAccountState): { leftMilli: number; totalMilli: number; earnedMilli: number } {
+export function headerCloudCredits(state: CloudAccountState): { leftMilli: number; totalMilli: number; earnedMilli: number } {
   const earned = cloudEarnedHoursOf(state);
   const includedMilli = includedMilliOf(state);
   return {
@@ -84,13 +84,13 @@ function githubHoldOf(state: CloudAccountState): { hold: CloudFreeGithubHoldFact
   if (!hold) return null;
   if (hold.reason === "no_github" && cloudCreditsWaitingForGithub(state).totalMilli > 0) return { hold, placement: "under" };
   // Spent invite credits count as nothing left, the rule Settings and the phone use too.
-  if (includedMilliOf(state) <= 0 && hoursOf(state).leftMilli <= 0) return { hold, placement: "instead" };
+  if (includedMilliOf(state) <= 0 && headerCloudCredits(state).leftMilli <= 0) return { hold, placement: "instead" };
   // Credits still to show: connecting GitHub stays the note under them.
   return hold.reason === "no_github" ? { hold, placement: "under" } : null;
 }
 
 function hoursLeftPct(state: CloudAccountState): number {
-  const { leftMilli, totalMilli } = hoursOf(state);
+  const { leftMilli, totalMilli } = headerCloudCredits(state);
   return totalMilli > 0 ? (leftMilli / totalMilli) * 100 : 0;
 }
 
@@ -99,7 +99,7 @@ export function headerCloudTitle(state: CloudAccountState): string {
   const github = githubHoldOf(state);
   const title = github ? cloudFreeGithubHoldTitle(github.hold, "credits") : null;
   if (github?.placement === "instead") return `${BRAND.CLOUD_NAME}: ${title}`;
-  const { leftMilli, totalMilli } = hoursOf(state);
+  const { leftMilli, totalMilli } = headerCloudCredits(state);
   const words = cloudUnitWords(state);
   return `${BRAND.CLOUD_NAME} ${words.num(leftMilli)} of ${words.num(totalMilli)} credits left${title ? `. ${title}` : ""}`;
 }
@@ -151,7 +151,7 @@ export function HeaderCloudRing({ state }: { state: CloudAccountState }) {
 /** The popover's signature top strip: dusk-tinted credits headroom, reset date, computers, and quick actions. */
 export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountState; onNavigate: () => void }) {
   const pct = hoursLeftPct(state);
-  const hours = hoursOf(state);
+  const hours = headerCloudCredits(state);
   const words = cloudUnitWords(state);
   const computers = cloudAccountComputers(state);
   // Free with sponsored cards off (the server's rule on): Small uses credits too.

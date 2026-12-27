@@ -47,6 +47,7 @@ import { UsageLimitGauges } from "../usage/UsageLimitGauges";
 import { humanizeProvider } from "../usage/usageProviderNames";
 import { sumCostSplitsOrNull } from "../../../shared/usageCostSplit";
 import { UsageBreakdown } from "./UsageBreakdown";
+import { UsageFirstTime } from "./UsageFirstTime";
 import { UsageModelDetailDialog } from "./UsageModelDetailDialog";
 import { formatUpdatedAge } from "../usage/usageWindowFormat";
 import { useUsageMachineName } from "../usage/usageMachineNames";
@@ -64,6 +65,9 @@ import { sectionHasAvailableEntries, settingsRouteFor } from "./settingsManifest
 import "../usage/usageSurfaces.css";
 import { Banner } from "../ui/notice";
 import { isAdeAvailable } from "../../lib/adeAvailability";
+import { isWebClientMode } from "../../lib/webClientMode";
+import { cloudAccountComputers } from "../../../shared/adeCloud";
+import { useCloudAccount } from "../../state/cloudAccountStore";
 import { useProjectPageShown } from "../../lib/projectPageShown";
 import { usePageKeydown } from "../app/usePageKeydown";
 import { BRAND } from "../../../shared/brand";
@@ -1270,6 +1274,11 @@ export function AdeUsageSection() {
   const pending = !stats;
   const loadFailed = pending && !loading && error !== null;
   const isEmpty = !pending && (summary?.totalTokens ?? 0) === 0 && daily.length === 0;
+  // A new account: no project, and nothing used on any day. On the web with no
+  // computer at all the read has nobody to answer it, which is the same thing.
+  const account = useCloudAccount(!projectOpen);
+  const noComputers = isWebClientMode() && account != null && cloudAccountComputers(account).total === 0;
+  const firstTime = !projectOpen && scope === "account" && (noComputers ? !stats || isEmpty : isEmpty && preset === "all");
 
   // Both PR figures come from GitHub, so they are read from the labeled
   // `githubActivity` group when the host publishes it rather than from the
@@ -1359,15 +1368,17 @@ export function AdeUsageSection() {
     // `#ade-usage` is the anchor the manifest, ⌘K and the header usage control
     // all link to, so the page root carries it. The shell's wide column is
     // around it: the CSS here asks that column for its width.
-    <div id="ade-usage" data-settings-anchor="ade-usage" className="usage-page" aria-busy={pending && loading}>
-      <SettingsHeaderActions>
+    <div id="ade-usage" data-settings-anchor="ade-usage" data-settings-whole-page="" className="usage-page" aria-busy={pending && loading}>
+      {firstTime ? null : <SettingsHeaderActions>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <ScopeControl value={scope} projectOpen={projectOpen} onChange={changeScope} />
           <SettingsSegmented ariaLabel="Date range" options={RANGE_SEGMENTS} value={preset} onChange={changePreset} />
         </div>
-      </SettingsHeaderActions>
+      </SettingsHeaderActions>}
 
-      {loadFailed ? (
+      {firstTime ? (
+        <UsageFirstTime account={account} />
+      ) : loadFailed ? (
         <>
           <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />
           {scope !== "account" ? (
