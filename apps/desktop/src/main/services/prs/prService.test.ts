@@ -5948,7 +5948,7 @@ describe("PR Watch news that waited for a busy chat", () => {
       const before = store.activeBySession().get(watch.sessionId)!;
       let now = Date.parse(store.arm({ ...watch, mode }).startedAt);
       expect(store.activeBySession().get(watch.sessionId)).toMatchObject({
-        count: 1, shipCount: mode === "ship" ? 1 : 0, fingerprint: before.fingerprint,
+        count: 1, shipCount: mode === "ship" ? 1 : 0, fingerprint: before.fingerprint, watches: before.watches,
       });
 
       const pr: Record<string, unknown> = {

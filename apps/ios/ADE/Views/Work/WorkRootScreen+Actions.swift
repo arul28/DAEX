@@ -2300,7 +2300,10 @@ func workPrepareAndBuildRootSessionPresentation(
   )
   var rosterChatsById = openProjectChatsById
   for repo in input.remoteMachineRepos {
-    for chat in repo.chats where rosterChatsById[chat.id] == nil {
+    for chat in repo.chats {
+      // A moved chat may still be listed by its old machine.
+      guard let owner = remoteMerge.remoteChats[chat.id],
+            owner.machineKey == repo.machineKey, owner.projectId == repo.projectId else { continue }
       rosterChatsById[chat.id] = chat
     }
   }
@@ -2409,8 +2412,7 @@ func workPrepareAndBuildRootSessionPresentation(
       // consumers that read `summary?.X ?? session.X` (turn-stall, wake, Jev
       // coordinator, timers, row cards) never observe stale `listChatSessions`
       // values overriding live roster transitions.
-      if var reconciledSummary = liveSummary ?? (rosterChat.restingPrWatch != nil ? rosterChat.rosterChatSummary : nil) {
-        rosterChat.applyRestingWatch(to: &reconciledSummary)
+      if var reconciledSummary = rosterChat.reconcilingWatch(in: liveSummary) {
         if !session.startedAt.isEmpty, nonEmptyTrimmed(rosterChat.startedAt) != nil {
           reconciledSummary.startedAt = session.startedAt
         }

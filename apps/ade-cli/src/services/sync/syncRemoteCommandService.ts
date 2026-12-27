@@ -2857,14 +2857,13 @@ function projectChatLineage(
 ) {
   return {
     ...session,
-    // A watch survives a restart. Forward its competing statuses too, so
-    // list and detail agree with desktop without reviving a closed row.
-    ...(chat.activePrWatch && (session.status === "running" || session.status === "detached") ? {
-      activePrWatch: chat.activePrWatch,
-      activeBackgroundTaskCount: chat.activeBackgroundTaskCount,
-      backgroundWork: chat.backgroundWork,
-      backgroundWorkSince: chat.backgroundWorkSince,
-      usageLimitResume: chat.usageLimitResume,
+    // A watch survives a restart. A job or usage limit can outlast the watch.
+    ...(session.status === "running" || session.status === "detached" ? {
+      ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
+      ...(chat.activeBackgroundTaskCount ? { activeBackgroundTaskCount: chat.activeBackgroundTaskCount } : {}),
+      ...(chat.backgroundWork ? { backgroundWork: chat.backgroundWork } : {}),
+      ...(chat.backgroundWorkSince ? { backgroundWorkSince: chat.backgroundWorkSince } : {}),
+      ...(chat.usageLimitResume ? { usageLimitResume: chat.usageLimitResume } : {}),
     } : {}),
     ...(chat.orchestrationParentSessionId
       ? { orchestrationParentSessionId: chat.orchestrationParentSessionId }

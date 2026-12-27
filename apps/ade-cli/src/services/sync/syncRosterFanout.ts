@@ -347,9 +347,9 @@ function computeRosterProjectDigest(project: SyncRosterProject): RosterProjectDi
     // push immediately when silent-turn stall detection arms or clears (1→0 / 0→1)
     // without churning on every parallel tool start/finish.
     const openWorkBucket = chat.turnOpenWorkCount === 0 ? "0" : chat.turnOpenWorkCount != null ? "1" : "";
-    const watch = chat.restingPrWatch;
-    const watchActivity = watch
-      ? `:${watch.startedAt}:${watch.count}:${watch.shipCount ?? 0}:${chat.backgroundWork?.workingCount ?? 0}`
+    // A mode switch or a parked watch can leave the coarse running status unchanged.
+    const watchActivity = chat.restingPrWatch || chat.usageLimitResume
+      ? JSON.stringify([chat.restingPrWatch, chat.backgroundWork, chat.backgroundWorkSince, chat.usageLimitResume])
       : "";
     chatActivityParts.push(
       `${chat.id}:${chat.status}:${chat.awaitingInput ? 1 : 0}:${chat.archived ? 1 : 0}:${chat.awaitingOwnWorkAt ? 1 : 0}:${openWorkBucket}${watchActivity}`,

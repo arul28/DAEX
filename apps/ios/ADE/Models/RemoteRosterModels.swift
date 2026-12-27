@@ -181,6 +181,7 @@ struct RemoteRosterChat: Codable, Equatable, Identifiable {
   var turnOpenWorkCount: Int? = nil
   /// A running row whose foreground turn is over. Absent on older hosts.
   var restingPrWatch: SessionActivePrWatch? = nil
+  var usageLimitResume: AgentChatUsageLimitResume? = nil
   var backgroundWork: SessionBackgroundWork? = nil
   var backgroundWorkSince: String? = nil
 }
@@ -191,7 +192,28 @@ extension RemoteRosterChat {
     status == .running && restingPrWatch != nil ? .idle : status
   }
 
-  func applyRestingWatch(to summary: inout AgentChatSessionSummary) {
+  /// Work and Activity can receive this roster before the first full summary.
+  func reconcilingWatch(in cached: AgentChatSessionSummary?) -> AgentChatSessionSummary? {
+    guard var summary = cached else {
+      return restingPrWatch != nil || usageLimitResume != nil ? rosterChatSummary : nil
+    }
+    applyRestingWatch(to: &summary)
+    return summary
+  }
+
+  private func applyRestingWatch(to summary: inout AgentChatSessionSummary) {
+    if let usageLimitResume {
+      // Retain the full details when the cached summary already has this limit.
+      if summary.usageLimitResume?.updatedAt != usageLimitResume.updatedAt
+        || summary.usageLimitResume?.state != usageLimitResume.state
+        || summary.usageLimitResume?.fireAt != usageLimitResume.fireAt {
+        summary.usageLimitResume = usageLimitResume
+      }
+      summary.usageLimitResumeWasCleared = false
+    } else if restingPrWatch != nil, summary.usageLimitResume != nil {
+      summary.usageLimitResume = nil
+      summary.usageLimitResumeWasCleared = true
+    }
     if status == .running, let restingPrWatch {
       summary.activePrWatch = restingPrWatch
       summary.backgroundWork = backgroundWork

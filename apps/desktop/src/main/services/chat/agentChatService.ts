@@ -98045,6 +98045,76 @@ export function createAgentChatService(args: {
     return { model, hydratedModelId };
   };
 
+  // A resting watch in the lightweight roster needs the same countdown as a full Work row.
+  const projectUsageLimitResume = (
+    sessionId: string,
+    provider: AgentChatProvider,
+    hydratedModelId: AgentChatSessionSummary["modelId"],
+    storedUsageLimitResume: AgentChatUsageLimitResume | null,
+    pendingAutoResume: AgentChatScheduledWorkItem | undefined,
+  ): AgentChatUsageLimitResume | null => {
+    // Only a row that can still deliver speaks for the resume. A paused one is
+    // pending in the scheduler's sense but is not going to fire, so it must not
+    // set a fire time the clients count down to — see the `no_reset` projection
+    // the pause transition publishes.
+    const deliverableAutoResume = pendingAutoResume
+      && (pendingAutoResume.status === "scheduled" || pendingAutoResume.status === "fired")
+      ? pendingAutoResume
+      : null;
+    // The durable row is the authority on WHEN, because a user can reschedule
+    // or the scheduler can defer it; the stored state is the authority on
+    // everything else. `armed` flips to `resuming` here rather than on a state
+    // event, so a due row stops counting down in every client at once.
+    // A pending row with NO stored state is not "no limit": the row is the
+    // durable half and can outlive the state (an arm reported while the chat
+    // was not resident in memory, a persisted state lost to an older heal).
+    // The countdown a client renders comes from the row, so derive the minimum
+    // `armed` state from it rather than reporting nothing while a resume is
+    // still on disk waiting to fire. Not on a DAEX Free Model, where only an
+    // older build armed one and it never runs (`releaseFreeModelLimitHold`).
+    const rowOnlyUsageLimitResume: AgentChatUsageLimitResume | null =
+      !storedUsageLimitResume && deliverableAutoResume?.nextRunAt && !isAdeFreeModelId(hydratedModelId)
+        ? {
+            state: "armed",
+            provider,
+            fireAt: deliverableAutoResume.nextRunAt,
+            resetAt: null,
+            scheduleId: deliverableAutoResume.id,
+            attempts: autoResume.streakState(sessionId).attempts,
+            providerDetail: null,
+            turnId: null,
+            // Stamped from the row, not from now: this state is a reading of
+            // something that was decided when the row was written, and a fresh
+            // stamp on every summary read would make clients treat an unchanged
+            // resume as a change.
+            updatedAt: deliverableAutoResume.createdAt,
+          }
+        : null;
+    // A stored `armed` state sitting on a row that cannot deliver: the pause
+    // that parked the row was applied while this chat was not resident (a
+    // project-wide sweep, or a restart that loaded an already-paused row), so
+    // the transition-time projection never ran for it. Derived at read time for
+    // the same reason `armed` becomes `resuming` here — every client has to
+    // agree, and none of them should count down to a fire time that is parked.
+    const pausedRowUsageLimitResume: AgentChatUsageLimitResume | null =
+      storedUsageLimitResume
+        && pendingAutoResume
+        && !deliverableAutoResume
+        && (storedUsageLimitResume.state === "armed" || storedUsageLimitResume.state === "resuming")
+        ? { ...storedUsageLimitResume, state: "no_reset", fireAt: null, scheduleId: null }
+        : null;
+    return resolveUsageLimitResumeState(
+      pausedRowUsageLimitResume
+        ?? (storedUsageLimitResume && deliverableAutoResume?.nextRunAt
+          ? {
+              ...storedUsageLimitResume,
+              fireAt: deliverableAutoResume.nextRunAt,
+              scheduleId: deliverableAutoResume.id,
+            }
+          : storedUsageLimitResume ?? rowOnlyUsageLimitResume),
+    );
+  };
+
   const summarizeSessionRow = async (
     row: ReturnType<ReturnType<typeof createSessionService>["list"]>[number],
     scope: SummaryCallScope = createSummaryCallScope(),
@@ -98234,69 +98304,9 @@ export function createAgentChatService(args: {
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    const pendingAutoResume = scheduledWork.find((item) => isPendingAutoResumeScheduledWork(item));
-    // Only a row that can still deliver speaks for the resume. A paused one is
-    // pending in the scheduler's sense but is not going to fire, so it must not
-    // set a fire time the clients count down to — see the `no_reset` projection
-    // the pause transition publishes.
-    const deliverableAutoResume = pendingAutoResume
-      && (pendingAutoResume.status === "scheduled" || pendingAutoResume.status === "fired")
-      ? pendingAutoResume
-      : null;
-    const storedUsageLimitResume = liveManaged?.usageLimitResume
-      ?? persisted?.usageLimitResume
-      ?? null;
-    // The durable row is the authority on WHEN, because a user can reschedule
-    // or the scheduler can defer it; the stored state is the authority on
-    // everything else. `armed` flips to `resuming` here rather than on a state
-    // event, so a due row stops counting down in every client at once.
-    // A pending row with NO stored state is not "no limit": the row is the
-    // durable half and can outlive the state (an arm reported while the chat
-    // was not resident in memory, a persisted state lost to an older heal).
-    // The countdown a client renders comes from the row, so derive the minimum
-    // `armed` state from it rather than reporting nothing while a resume is
-    // still on disk waiting to fire. Not on a DAEX Free Model, where only an
-    // older build armed one and it never runs (`releaseFreeModelLimitHold`).
-    const rowOnlyUsageLimitResume: AgentChatUsageLimitResume | null =
-      !storedUsageLimitResume && deliverableAutoResume?.nextRunAt && !isAdeFreeModelId(hydratedModelId)
-        ? {
-            state: "armed",
-            provider,
-            fireAt: deliverableAutoResume.nextRunAt,
-            resetAt: null,
-            scheduleId: deliverableAutoResume.id,
-            attempts: autoResume.streakState(row.id).attempts,
-            providerDetail: null,
-            turnId: null,
-            // Stamped from the row, not from now: this state is a reading of
-            // something that was decided when the row was written, and a fresh
-            // stamp on every summary read would make clients treat an unchanged
-            // resume as a change.
-            updatedAt: deliverableAutoResume.createdAt,
-          }
-        : null;
-    // A stored `armed` state sitting on a row that cannot deliver: the pause
-    // that parked the row was applied while this chat was not resident (a
-    // project-wide sweep, or a restart that loaded an already-paused row), so
-    // the transition-time projection never ran for it. Derived at read time for
-    // the same reason `armed` becomes `resuming` here — every client has to
-    // agree, and none of them should count down to a fire time that is parked.
-    const pausedRowUsageLimitResume: AgentChatUsageLimitResume | null =
-      storedUsageLimitResume
-        && pendingAutoResume
-        && !deliverableAutoResume
-        && (storedUsageLimitResume.state === "armed" || storedUsageLimitResume.state === "resuming")
-        ? { ...storedUsageLimitResume, state: "no_reset", fireAt: null, scheduleId: null }
-        : null;
-    const usageLimitResume = resolveUsageLimitResumeState(
-      pausedRowUsageLimitResume
-        ?? (storedUsageLimitResume && deliverableAutoResume?.nextRunAt
-          ? {
-              ...storedUsageLimitResume,
-              fireAt: deliverableAutoResume.nextRunAt,
-              scheduleId: deliverableAutoResume.id,
-            }
-          : storedUsageLimitResume ?? rowOnlyUsageLimitResume),
+    const usageLimitResume = projectUsageLimitResume(
+      row.id, provider, hydratedModelId, liveManaged?.usageLimitResume ?? persisted?.usageLimitResume ?? null,
+      scheduledWork.find(isPendingAutoResumeScheduledWork),
     );
     const usageLimitParkedUntil = usageLimitParkedUntilMirror(usageLimitResume);
     // Preserve an explicit null from the live session instead of falling back
@@ -98902,6 +98912,7 @@ export function createAgentChatService(args: {
       activeBackgroundTaskCount?: number | null;
       backgroundWork?: SessionBackgroundWork;
       backgroundWorkSince?: string | null;
+      usageLimitResume?: AgentChatUsageLimitResume;
       nextWakeAt?: string | null;
       awaitingOwnWorkAt?: string | null;
       toolUse?: SessionToolUse[] | null;
@@ -98934,7 +98945,7 @@ export function createAgentChatService(args: {
       if (surface === "automation") continue;
       const lineage = collectSpawnLineageFields(liveSession, persisted);
       const provider = liveSession?.provider ?? persisted?.provider ?? providerFromToolType(row.toolType);
-      const { model } = resolveSummaryModel(provider, liveSession, persisted);
+      const { model, hydratedModelId } = resolveSummaryModel(provider, liveSession, persisted);
       const pending = liveManaged ? pendingCoalescedPersists.get(row.id) : undefined;
       const hasOpenDeviceCard = liveManaged
         ? liveManaged.openDeviceCards.size > 0
@@ -98964,7 +98975,15 @@ export function createAgentChatService(args: {
       const activeBackgroundTaskCount = totalBackgroundWork(backgroundWork);
       const activePrWatch = scope.activePrWatch(row.id);
       let nextWakeAt: string | null = null;
+      let usageLimitResume: AgentChatUsageLimitResume | null = null;
       try {
+        if (activePrWatch && status !== "active" && !awaitingInput) {
+          const pendingResume = scheduledWorkScheduler?.list(row.id).find(isPendingAutoResumeScheduledWork);
+          usageLimitResume = projectUsageLimitResume(
+            row.id, provider, hydratedModelId, liveManaged?.usageLimitResume ?? persisted?.usageLimitResume ?? null,
+            pendingResume ? toScheduledWorkItem(pendingResume) : undefined,
+          );
+        }
         const next = scheduledWorkScheduler?.nextWakeAt(row.id, globalScheduledWorkPaused, isUpdateResumeScheduledWork) ?? null;
         nextWakeAt = next == null ? null : new Date(next).toISOString();
       } catch (error) {
@@ -99007,6 +99026,7 @@ export function createAgentChatService(args: {
           ? { backgroundWork, backgroundWorkSince: runtimeBackgroundWorkSince(liveManaged?.runtime ?? null) }
           : {}),
         nextWakeAt,
+        ...(usageLimitResume ? { usageLimitResume } : {}),
         toolUse,
         ...projectLiveTurnSummaryFields(row.id, liveSession, liveManaged),
         ...(activePrWatch ? { activePrWatch } : {}),

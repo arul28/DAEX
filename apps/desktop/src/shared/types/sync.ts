@@ -15,6 +15,7 @@ import type {
   AgentChatMusePermissionMode,
   AgentChatPermissionMode,
   AgentChatSpawnKind,
+  AgentChatUsageLimitResume,
 } from "./chat";
 import type { FileTextDecoding, FilesReadFileArgs, FilesWriteTextArgs } from "./files";
 import type { MachineTailnetHttpsRoute } from "./account";
@@ -1561,6 +1562,8 @@ export type SyncRosterChat = {
   turnOpenWorkCount?: number | null;
   /** A chat kept running by a watch between turns. Never sent during a live turn. */
   restingPrWatch?: SessionActivePrWatch;
+  /** A parked watch cannot wake. Never include account details or provider text in the roster. */
+  usageLimitResume?: Pick<AgentChatUsageLimitResume, "state" | "provider" | "fireAt" | "resetAt" | "attempts" | "updatedAt">;
   /** Work beside that watch. Jobs take priority over the watch, passive monitors do not. */
   backgroundWork?: SessionBackgroundWork;
   backgroundWorkSince?: string;
