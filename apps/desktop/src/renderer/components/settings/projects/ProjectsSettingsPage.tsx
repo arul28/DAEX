@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { ArrowLeft, CaretRight, CircleNotch, Folder, MagnifyingGlass, X } from "@phosphor-icons/react";
+import { CaretRight, CircleNotch, Folder, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { sameRepository } from "../../../../shared/repositoryAliases";
@@ -15,7 +15,7 @@ import { originUrlForBinding } from "../../lanes/laneMachines";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { ImportAppsRow } from "../ImportAppsSection";
 import { isSettingAvailable, settingsEntryById } from "../settingsManifest";
-import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore } from "../primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsLead, SettingsMore, SettingsSubPageHeader } from "../primitives";
 import { readCopySize, requestRemoveCopy, retryProjectList, useProjectEntries, type ProjectEntry } from "./projectEntries";
 import { useProjectMcpSettings } from "../mcp/mcpProjectSettings";
 import { ProjectConnections, projectConnectionSummary } from "./ProjectConnections";
@@ -208,19 +208,19 @@ function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
   ].filter(Boolean).join(" · ");
   return (
     <div className="ade-settings-stack">
-      <div>
-        <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={onBack}>
-          <ArrowLeft size={13} aria-hidden /> Your projects
-        </button>
-      </div>
-      <div className="ade-projects-lead">
-        <SettingsLead fact={<span className="ade-projects-detail-heading"><ProjectIcon entry={entry} />{entry.name}</span>}
-          sub={overview} tone="blue" action={current ? (
-            <button type="button" className="ade-modern-btn" onClick={() => navigate("/settings?tab=location")}>
-              Project settings
-            </button>
-          ) : null} />
-      </div>
+      <SettingsSubPageHeader
+        icon={<ProjectIcon entry={entry} />}
+        iconKey={entry.project.iconDataUrl ?? entry.project.id}
+        title={entry.name}
+        subtitle={overview || null}
+        backLabel="Back to Your projects"
+        onBack={onBack}
+        actions={current ? (
+          <button type="button" className="ade-modern-btn" onClick={() => navigate("/settings?tab=location")}>
+            Project settings
+          </button>
+        ) : null}
+      />
       <ProjectConnections entry={entry} settings={settings} sources={sources} webMode={webMode} />
       <ModernSection group="Computers and storage" title="Computers and storage"
         hint="See folders, main copies and space used on connected computers.">
@@ -307,11 +307,7 @@ export function ProjectsSettingsPage() {
   if (selected && (listState === "reading" || listState === "ready")) {
     return (
       <div className="ade-settings-stack">
-        <div>
-          <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={() => selectProject(null)}>
-            <ArrowLeft size={13} aria-hidden /> Your projects
-          </button>
-        </div>
+        <SettingsSubPageHeader title="Project" backLabel="Back to Your projects" onBack={() => selectProject(null)} />
         <p role="status">{listState === "reading" ? "Loading project…" : "This project is no longer in your account."}</p>
       </div>
     );
@@ -371,14 +367,14 @@ export function ProjectsSettingsPage() {
       </div>
 
       {hasListSection ? (
-        <ModernSection
-          group="Projects"
-          anchor="projects-list"
-          title="On your account"
-          hint={entries && entries.length > 0 ? "Choose a project to manage connections, access and copies on each computer." : undefined}
+        <section
+          id="projects-list"
+          data-settings-anchor="projects-list"
+          data-settings-group="Projects"
+          className="ade-projects-page"
         >
           {entries && entries.length > 0 ? (
-            <div className="ade-projects-page">
+            <>
               <div className="ade-projects-search">
                 <MagnifyingGlass size={13} className="ade-projects-search-icon" aria-hidden />
                 <input
@@ -445,9 +441,9 @@ export function ProjectsSettingsPage() {
                   })}
                 </ModernRows>
               )}
-            </div>
+            </>
           ) : null}
-        </ModernSection>
+        </section>
       ) : null}
 
       {isSettingAvailable(settingsEntryById("advanced.import-apps")!) ? (

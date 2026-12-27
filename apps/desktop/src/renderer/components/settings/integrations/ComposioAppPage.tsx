@@ -6,7 +6,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowsClockwise, Plus } from "@phosphor-icons/react";
+import { Plus } from "@phosphor-icons/react";
 import {
   DEFAULT_COMPOSIO_TIER_POLICY,
   composioCuratedApp,
@@ -21,7 +21,7 @@ import { BRAND } from "../../../../shared/brand";
 import { Button } from "../../ui/Button";
 import { Dialog, confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { ModernRow, ModernRows, ModernSection } from "../primitives";
+import { ModernRow, ModernRows, ModernSection, SettingsSubPageHeader } from "../primitives";
 import { ComposioAppIcon } from "./appIcons";
 import { ActionTierControl, ReadTierControl } from "./TierControls";
 import type { IntegrationScopesState } from "./useIntegrationScopes";
@@ -309,26 +309,13 @@ export function ComposioAppPage({
 
   return (
     <div className="ade-ig-page ade-app-page">
-      <header className="ade-app-hero">
-        <ComposioAppIcon slug={slug} name={appName} size={56} />
-        <div className="ade-app-hero-text">
-          <h2>{appName}</h2>
-          <p>{description}</p>
-          {curated?.note ? <p>{curated.note}</p> : null}
-        </div>
-        <div className="ade-app-hero-actions">
-          {accounts.length > 0 ? (
-            <Button
-              size="md"
-              variant="ghost"
-              casing="sentence"
-              aria-label="Refresh"
-              title="Refresh"
-              onClick={() => void state.reload(true)}
-            >
-              <ArrowsClockwise size={14} />
-            </Button>
-          ) : null}
+      <SettingsSubPageHeader
+        icon={<ComposioAppIcon slug={slug} name={appName} size={28} />}
+        iconKey={slug}
+        title={appName}
+        subtitle={curated?.note ? `${description} ${curated.note}` : description}
+        backLabel="Back to Integrations"
+        actions={(
           <Button
             size="md"
             variant={accounts.length > 0 ? "outline" : "primary"}
@@ -339,8 +326,8 @@ export function ComposioAppPage({
             {accounts.length > 0 ? <Plus size={13} weight="bold" /> : null}
             {accounts.length > 0 ? "Add another account" : firstConnectLabel}
           </Button>
-        </div>
-      </header>
+        )}
+      />
 
       {!state.configured ? (
         <Banner
