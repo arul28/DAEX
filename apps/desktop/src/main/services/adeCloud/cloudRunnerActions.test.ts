@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import type { CloudTierId } from "../../../../../account-directory/src/cloud/contract";
 import { buildCloudRunnerActions, type CloudRunnerActionDeps } from "./cloudRunnerActions";
+import { createCloudMachines } from "./cloudMachines";
+import type { CloudProvider } from "./cloudProvider";
 
 const CHAT = "chat_1";
 const TIERS: CloudTierId[] = ["small", "medium", "large", "xlarge"];
@@ -153,7 +155,7 @@ describe("stopping a borrowed runner before it starts", () => {
     expect(env.ran).toEqual(["sleep:linux1", "wake:linux1"]);
   });
 
-  it("stops only the selected runner's pending wake while another OS is starting", async () => {
+  it.each(["runner stop", "computer sleep"])("%s cancels only the selected runner's pending wake while another OS starts", async (via) => {
     const asked = Promise.withResolvers<void>();
     const answer = Promise.withResolvers<void>();
     let count = 0;
@@ -164,14 +166,69 @@ describe("stopping a borrowed runner before it starts", () => {
     const wake = env.actions.runner_ensure({ os: "mac", approval: agent });
     const create = env.actions.runner_ensure({ os: "linux", approval: agent });
     await asked.promise;
-    await env.actions.runner_stop({ instanceId: "mac1", approval: agent });
+    // Declining a delete of the chat's computers must leave both starts pending.
+    vi.spyOn(env.runnerDeps, "approve").mockRejectedValueOnce(new Error("declined"));
+    await expect(env.actions.runner_stop({ delete: true, approval: agent })).rejects.toThrow("declined");
+    if (via === "runner stop") {
+      await env.actions.runner_stop({ instanceId: "mac1", approval: agent });
+    } else {
+      const machines = createCloudMachines({
+        accountId: () => "runner-test",
+        client: async () => ({
+          sleepInstance: async (id: string) => { env.ran.push(`sleep:${id}`); return "sleeping"; },
+        } as CloudProvider),
+        removeAccountMachine: async () => {},
+      });
+      expect((await machines.run({ action: "sleep", instanceId: "mac1" })).ok).toBe(true);
+    }
     answer.resolve();
     await expect(wake).rejects.toThrow(/stopp/i);
     await expect(create).resolves.toMatchObject({ os: "linux", created: true });
     expect(env.ran).toEqual(["sleep:mac1"]);
   });
 
-  it.each([true, false])("cancels a late unfinished runner only if this request made it (own: %s)", async (own) => {
+  it("finishes late cleanup before a fresh wake even if a plan-mode request intervenes", async () => {
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const late = { instanceId: "late1", machineKey: "key", state: "running", runnerChatId: CHAT };
+    const runners: typeof late[] = [];
+    const env = setupRunner({
+      runners,
+      apiOverrides: {
+        startLaunch: async ({ launchId }) => {
+          sent.resolve();
+          await reply.promise;
+          runners.push(late);
+          return { launchId, state: "done", instanceId: late.instanceId };
+        },
+      },
+    });
+    env.runnerDeps.machines = createCloudMachines({
+      accountId: () => "runner-test",
+      client: async () => ({
+        sleepInstance: async () => { env.ran.push("sleep"); late.state = "stopped"; return "sleeping"; },
+        startInstance: async () => { env.ran.push("wake"); late.state = "running"; return "running"; },
+      } as unknown as CloudProvider),
+      removeAccountMachine: async () => {},
+    });
+    const ensure = () => env.actions.runner_ensure({ os: "linux", approval: agent });
+    const first = ensure();
+    await sent.promise;
+    await env.actions.runner_stop({ approval: agent });
+    vi.spyOn(env.runnerDeps, "permissionLevel").mockResolvedValueOnce("plan");
+    await expect(ensure()).rejects.toThrow(/plan mode/i);
+    const fresh = ensure();
+    reply.resolve();
+    await expect(first).rejects.toMatchObject({ adeExpected: "user" });
+    await expect(fresh).resolves.toMatchObject({ woke: true });
+    expect(env.ran).toEqual(["sleep", "wake"]);
+    expect(env.launchPayloads).toHaveLength(1);
+  });
+
+  it.each([
+    { own: true, state: "making" }, { own: false, state: "making" },
+    { own: true, state: "done" }, { own: false, state: "done" },
+  ])("cleans up a late $state runner only if this request made it (own: $own)", async ({ own, state }) => {
     const sent = Promise.withResolvers<void>();
     const reply = Promise.withResolvers<void>();
     const env = setupRunner({
@@ -179,7 +236,7 @@ describe("stopping a borrowed runner before it starts", () => {
         startLaunch: async ({ launchId }) => {
           sent.resolve();
           await reply.promise;
-          return { launchId: own ? launchId : "another-launch", state: "making" };
+          return { launchId: own ? launchId : "another-launch", state, instanceId: "late", runner: { chatSessionId: CHAT, os: "linux" } };
         },
       },
     });
@@ -188,6 +245,7 @@ describe("stopping a borrowed runner before it starts", () => {
     await env.actions.runner_stop({ approval: agent });
     reply.resolve();
     await expect(start).rejects.toThrow(/stopp/i);
-    expect(env.cancelledLaunches).toEqual(own ? [env.launchPayloads[0]!.launchId] : []);
+    expect(env.cancelledLaunches).toEqual(own && state === "making" ? [env.launchPayloads[0]!.launchId] : []);
+    expect(env.ran).toEqual(own && state === "done" ? ["sleep:late"] : []);
   });
 });

@@ -838,8 +838,8 @@ describe("ADE Cloud agent actions: approvals", () => {
       expect(cards).toHaveLength(0);
     });
 
-    it("a Sleep from another action bundle cancels the earlier Wake approval for that computer only", async () => {
-      const env = setup({ level: "ask", answer: "yes", boxState: "asleep" });
+    it("Sleep cancels an earlier Wake from another bundle without saving a stale always-allow answer", async () => {
+      const env = setup({ level: "ask", answer: "always_all", boxState: "asleep" });
       const asked = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<void>();
       const approvals = env.deps.approvals!;

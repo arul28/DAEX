@@ -11,15 +11,21 @@ export function cancelPendingWakes(scope: Scope, instanceId: string): void {
   }
 }
 
-/** Sleep can arrive while the wake's name or machine key is still resolving. */
-export async function withPendingWake<T>(scope: Scope, run: (check: (instanceId: string) => void) => Promise<T>): Promise<T> {
-  const wake = { scope, stopped: new Set<string>() };
+/** Sleep can arrive while a wake's name, runner or machine key is still resolving. */
+export function trackPendingWake(scope: Scope, stopped: Set<string>): () => void {
+  const wake = { scope, stopped };
   pending.add(wake);
+  return () => pending.delete(wake);
+}
+
+export async function withPendingWake<T>(scope: Scope, run: (check: (instanceId: string) => void) => Promise<T>): Promise<T> {
+  const stopped = new Set<string>();
+  const finish = trackPendingWake(scope, stopped);
   try {
     return await run((instanceId) => {
-      if (wake.stopped.has(instanceId)) throw new AdeExpectedError("The pending wake was cancelled. Wake the computer again to use it.", "user");
+      if (stopped.has(instanceId)) throw new AdeExpectedError("The pending wake was cancelled. Wake the computer again to use it.", "user");
     });
   } finally {
-    pending.delete(wake);
+    finish();
   }
 }

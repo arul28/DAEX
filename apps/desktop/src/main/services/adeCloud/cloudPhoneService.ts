@@ -423,6 +423,7 @@ export type CloudPhoneStartApprovalSlot = {
 };
 
 export type CloudPhoneStartGate = ((args: {
+  generation: number;
   /** Check again before showing a card after waiting for another caller. */
   check: () => void;
   device?: CloudPhoneDevice | null;
@@ -1267,11 +1268,12 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
     return read;
   }
 
-  async function waitUntilReady(phone: Held): Promise<void> {
+  async function waitUntilReady(phone: Held, cancelled: () => boolean): Promise<void> {
     const slot = slotOf(phone);
     const by = Date.now() + READY_WAIT_MS;
-    for (;;) {
+    while (!cancelled()) {
       const read = await readPhone(phone);
+      if (cancelled()) return; // The caller cleans up this exact phone.
       // A phone that still starts can be too busy to say so: asked again until it says that it is ready.
       if (read.state === "ready" && !read.busy) return;
       if (read.state === "gone" || read.state === "unreadable") {
@@ -1424,7 +1426,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
       const gate = startApprovalContext.getStore() ?? null;
       let approvalSlot: CloudPhoneStartApprovalSlot | null = null;
       if (gate) {
-        approvalSlot = await gate({ device: device ?? null, slot, check: command.check, ...(onlyRunning ? { attach: true } : {}) }).catch((error: unknown) => {
+        approvalSlot = await gate({ device: device ?? null, slot, generation: command.generation, check: command.check, ...(onlyRunning ? { attach: true } : {}) }).catch((error: unknown) => {
           command.check();
           if (error instanceof Error) refusedByGate.add(error);
           throw error;
@@ -1503,7 +1505,7 @@ export function createCloudPhoneService(deps: CloudPhoneServiceDeps) {
               // A new phone replaced the one this brain took: that one ended.
               const currentRun = liveRunFor(slot);
               if (previous && previous !== currentRun && previous.account === phone.account) await settleEnd(previous, true);
-              await waitUntilReady(phone);
+              await waitUntilReady(phone, command.cancelled);
               if (command.cancelled()) {
                 clearHeldIfSame(phone);
                 if (!start.reused) {

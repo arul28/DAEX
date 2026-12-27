@@ -31,6 +31,7 @@ import { cloudMachineRefusal, runCloudMachineLifecycleAction } from "../../../sh
 import { CLOUD_ACCESS_REFUSED, CloudProviderError, type CloudProvider, type CloudInstance } from "./cloudProvider";
 import { deleteCloudInstanceConfirmed, lookUpCloudInstance } from "./cloudPendingCreates";
 import { cancelPendingWakes, withPendingWake } from "./cloudPendingWakes";
+import { AdeExpectedError } from "../../../shared/expectedError";
 import { wakeThroughTransition } from "./cloudInstanceOps";
 import { CLOUD_PUSH_WORK_COMMAND_MS, waitForStartedComputer } from "../../../shared/wokenMachine";
 import { getErrorMessage } from "../shared/utils";
@@ -481,16 +482,20 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     });
   }
 
-  async function run(args: CloudMachineActionArgs, beforeWake?: () => void): Promise<CloudMachineActionResult> {
-    const scope = deps.accountId?.() ?? deps;
+  async function run(args: CloudMachineActionArgs, options?: {
+    beforeWake?: () => void;
+    /** Completing a previous Stop must not cancel a later intentional wake. */
+    lateRunnerCleanup?: boolean;
+  }): Promise<CloudMachineActionResult> {
+    const scope = deps.accountId?.()?.trim() || run;
     const id = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
     if (args?.action === "wake" && id) {
       return withPendingWake(scope, (check) => runAction(args, () => {
+        options?.beforeWake?.();
         check(id);
-        beforeWake?.();
       }));
     }
-    if (id && (args.action === "sleep" || args.action === "delete")) cancelPendingWakes(scope, id);
+    if (id && ((args.action === "sleep" && !options?.lateRunnerCleanup) || args.action === "delete")) cancelPendingWakes(scope, id);
     return runAction(args);
   }
 
@@ -563,6 +568,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
           return { ok: false, blocker: null, message: `${BRAND.NAME} can't do that to a computer.` };
       }
     } catch (error) {
+      if (error instanceof AdeExpectedError) return { ok: false, blocker: null, message: error.message };
       logger.warn?.("cloud.machine_action_failed", { instanceId, action, error: getErrorMessage(error) });
       return cloudMachineRefusal(action, {
         message: getErrorMessage(error),
