@@ -7,6 +7,8 @@ import type {
 } from "../../../../../shared/accountCloudLaunches";
 import type { CloudMachine } from "../../../../../shared/adeCloud";
 import { useCloudModelCatalog } from "../../../../state/cloudModelCatalog";
+import { accountReadStamp, accountScope, isAccountReadCurrent, onAccountScopeChange } from "../../../../state/accountScopedStorage";
+import { useAppStore } from "../../../../state/appStore";
 import { openExternalUrl } from "../../../../lib/openExternal";
 import { extractError } from "../../../../lib/format";
 import { Banner } from "../../../ui/notice";
@@ -15,7 +17,7 @@ import { availableProviderDescriptors } from "../descriptors";
 import { providerBrand } from "../providerBrand";
 import { NOT_SIGNED_IN_LABEL, SIGNED_IN_LABEL, UNKNOWN_LABEL } from "../providerSignInView";
 import { ProviderTileView, type ProviderTileAction } from "../ProviderTileView";
-import { useCloudMachines } from "../../../remoteTargets/useCloudMachines";
+import { refreshCloudMachines, useCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { useHomeComposerDraftStore } from "../../../home/homeLayout";
 import { useLeaveSettingsForHome } from "../../useLeaveSettingsForHome";
 import { cloudComputerForSignIn, CloudProviderSignInSheet, SignInAtFirstChatDialog } from "./CloudProviderSignInSheet";
@@ -26,6 +28,7 @@ import "../../ProvidersSection.css";
 const STAYS_ON_ITS_COMPUTER: ReadonlySet<string> = new Set(["copilot", "muse"]);
 /** After a sign-in, when to read the account again: the computer saves the login there within a minute. */
 const SAVED_READS_MS = [3_000, 12_000, 30_000, 60_000];
+const SAVED_WINDOW_MS = SAVED_READS_MS[SAVED_READS_MS.length - 1]!;
 
 /** The list, plus which providers' own sign-ins the account carries to ADE Cloud. */
 type AccountSignIns = Awaited<ReturnType<AccountCloudLaunchesBridge["signIns"]>>;
@@ -44,19 +47,54 @@ export function AccountCloudProvidersPanel() {
   const { catalog, error: catalogError, loading, retry } = useCloudModelCatalog(true);
   const [signIns, setSignIns] = useState<AccountSignIns | null>(null);
   const [signInsError, setSignInsError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   // A change that settles makes reads still out stale: their list predates it.
   const readGeneration = useRef(0);
   const reload = useCallback(() => {
     const api = window.ade?.cloudLaunches;
     if (!api) return;
     const generation = readGeneration.current;
+    const stamp = accountReadStamp();
     setSignInsError(null);
     void api.signIns().then(
-      (list) => { if (generation === readGeneration.current) setSignIns(list); },
-      (error: unknown) => { if (generation === readGeneration.current) setSignInsError(extractError(error)); },
+      (list) => {
+        if (!mountedRef.current || generation !== readGeneration.current || !isAccountReadCurrent(stamp)) return;
+        setSignIns(list);
+        if (!list.unknown) {
+          const now = Date.now();
+          setSignedInOn((current) => {
+            let changed = false;
+            const next: Record<string, { machine: string; at: number }> = {};
+            for (const [provider, entry] of Object.entries(current)) {
+              const saved = list.signIns.some((item) => item.providers.includes(provider) && item.saved);
+              const carriedOn = list.carried?.[provider] === true
+                && (!list.carriedOn || (list.carriedOn.enabled && list.carriedOn.providers[provider] === true));
+              // Confirmed in the account, or still missing after the save window: let the account's own state show.
+              if (saved || carriedOn || now - entry.at >= SAVED_WINDOW_MS - 1_000) {
+                changed = true;
+              } else {
+                next[provider] = entry;
+              }
+            }
+            return changed ? next : current;
+          });
+        }
+      },
+      (error: unknown) => {
+        if (mountedRef.current && generation === readGeneration.current && isAccountReadCurrent(stamp)) {
+          setSignInsError(extractError(error));
+        }
+      },
     );
   }, []);
-  useEffect(() => reload(), [reload]);
+  useEffect(() => {
+    mountedRef.current = true;
+    reload();
+    return () => {
+      mountedRef.current = false;
+      readGeneration.current += 1;
+    };
+  }, [reload]);
   // Each answer is the whole list as the server had it then, and two rows can
   // save at once: answers can arrive out of order. One change alone applies its
   // answer; when changes overlapped, the list is read again after the last one.
@@ -65,13 +103,14 @@ export function AccountCloudProvidersPanel() {
   const beginChange = useCallback(() => {
     changesInFlight.current += 1;
     if (changesInFlight.current > 1) changesOverlapped.current = true;
+    const stamp = accountReadStamp();
     let settled = false;
     return (next: CloudAccountSignIns | null) => {
       if (settled) return;
       settled = true;
       readGeneration.current += 1;
       changesInFlight.current -= 1;
-      if (changesInFlight.current > 0) return;
+      if (!mountedRef.current || !isAccountReadCurrent(stamp) || changesInFlight.current > 0) return;
       // Overlapped, or this change failed (its list is unknown): read the list again.
       if (changesOverlapped.current || !next) {
         changesOverlapped.current = false;
@@ -85,25 +124,64 @@ export function AccountCloudProvidersPanel() {
 
   const [editing, setEditing] = useState<string | null>(null);
   const computers = useCloudMachines(true, { settle: false });
-  const [signingIn, setSigningIn] = useState<{ provider: string; machine: CloudMachine | null } | null>(null);
-  /** Signed in on this page, by provider: the computer it was done on. */
-  const [signedInOn, setSignedInOn] = useState<Record<string, string>>({});
+  const [openingProvider, setOpeningProvider] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState<{ provider: string; machine: CloudMachine | null; hasOtherComputers: boolean } | null>(null);
+  /** Signed in on this page, by provider: the computer it was done on and when. */
+  const [signedInOn, setSignedInOn] = useState<Record<string, { machine: string; at: number }>>({});
+  useEffect(() => onAccountScopeChange(() => {
+    readGeneration.current += 1;
+    changesOverlapped.current = false;
+    setSignIns(null);
+    setSignInsError(null);
+    setEditing(null);
+    setOpeningProvider(null);
+    setSigningIn(null);
+    setSignedInOn({});
+    if (accountScope()) reload();
+  }), [reload]);
   useEffect(() => {
-    if (Object.keys(signedInOn).length === 0) return undefined;
-    const timers = SAVED_READS_MS.map((delay) => window.setTimeout(reload, delay));
+    const entries = Object.values(signedInOn);
+    if (entries.length === 0) return undefined;
+    const now = Date.now();
+    const timers: number[] = [];
+    for (const entry of entries) {
+      for (const delay of SAVED_READS_MS) {
+        const wait = entry.at + delay - now;
+        timers.push(window.setTimeout(reload, Math.max(0, wait)));
+      }
+    }
     return () => timers.forEach((timer) => window.clearTimeout(timer));
   }, [reload, signedInOn]);
   const leaveForHome = useLeaveSettingsForHome();
   const startChatWith = (provider: CloudCatalogProvider) => {
     const listed = provider.models.some((model) => model.id === provider.defaultModelId);
     useHomeComposerDraftStore.getState().requestModel((listed ? provider.defaultModelId : provider.models[0]?.id) ?? null);
+    useAppStore.getState().setShowWelcome(true);
     leaveForHome();
   };
   // The list wasn't read (the account server didn't answer): unknown, not "no computers".
   const computersUnread = computers.loadError !== null || computers.result?.state === "unreachable" || computers.result?.computersUnread === true;
-  const signIn = (provider: string) => {
-    if (computersUnread) computers.refresh();
-    else setSigningIn({ provider, machine: cloudComputerForSignIn(computers.result?.machines ?? []) });
+  const signIn = async (provider: string) => {
+    if (openingProvider) return;
+    if (computersUnread) {
+      computers.refresh();
+      return;
+    }
+    const stamp = accountReadStamp();
+    setOpeningProvider(provider);
+    try {
+      await refreshCloudMachines();
+    } finally {
+      if (mountedRef.current) setOpeningProvider((current) => (current === provider ? null : current));
+    }
+    if (!mountedRef.current || !isAccountReadCurrent(stamp)) return;
+    const latest = watchedCloudMachinesError() === null ? watchedCloudMachines() : null;
+    if (!latest || latest.state !== "ok" || latest.computersUnread === true) return;
+    setSigningIn({
+      provider,
+      machine: cloudComputerForSignIn(latest.machines, latest.account),
+      hasOtherComputers: latest.machines.length > 0,
+    });
   };
   const signInFor = (provider: string): CloudAccountSignIn | null =>
     signIns?.signIns.find((entry) => entry.providers.includes(provider)) ?? null;
@@ -116,7 +194,7 @@ export function AccountCloudProvidersPanel() {
     const provider = catalog?.providers.find((entry) => entry.provider === descriptor.id);
     if (!provider) return [];
     const saved = signInFor(provider.provider);
-    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider] ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true }) }];
+    return [{ descriptor, provider, signIn: saved, tile: accountTile(provider, { signIn: saved, carried: carried(provider.provider), signedInOn: signedInOn[provider.provider]?.machine ?? null, read: signIns !== null, vaultUnknown: signIns?.unknown === true }) }];
   });
   const active = tiles.find(({ descriptor }) => descriptor.id === signingIn?.provider);
   const edited = tiles.find(({ descriptor }) => descriptor.id === editing);
@@ -173,7 +251,7 @@ export function AccountCloudProvidersPanel() {
             const action: ProviderTileAction | null = edit && !saved?.saved
               ? { kind: "button", label: "Add key", aria: `Add your ${descriptor.label} key`, run: edit }
               : tile.signsIn
-                ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => signIn(descriptor.id), busy: computers.loading && !computers.result }
+                ? { kind: "button", label: "Sign in", aria: `Sign in to ${descriptor.label}`, run: () => void signIn(descriptor.id), busy: (computers.loading && !computers.result) || openingProvider === descriptor.id }
                 : null;
             return (
               <ProviderTileView
@@ -194,15 +272,21 @@ export function AccountCloudProvidersPanel() {
       </section>
       {active && signingIn?.machine ? (
         <CloudProviderSignInSheet
+          key={`${active.descriptor.id}:${signingIn.machine.instanceId}`}
           providerId={active.descriptor.id}
           providerLabel={active.descriptor.label}
           machine={signingIn.machine}
+          account={computers.result?.account}
           onClose={() => setSigningIn(null)}
-          onSignedIn={(name) => setSignedInOn((last) => ({ ...last, [active.descriptor.id]: name }))}
+          onSignedIn={(name) => {
+            setSignedInOn((last) => ({ ...last, [active.descriptor.id]: { machine: name, at: Date.now() } }));
+            computers.refresh();
+          }}
         />
       ) : active ? (
         <SignInAtFirstChatDialog
           providerLabel={active.descriptor.label}
+          hasOtherComputers={signingIn?.hasOtherComputers === true}
           onStart={() => startChatWith(active.provider)}
           onClose={() => setSigningIn(null)}
         />

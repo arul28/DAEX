@@ -300,7 +300,15 @@ export function applyBrowserMockProjectFlows(
     emitChatEvent: (sessionId: string, event: Record<string, unknown>) => void;
   },
 ): void {
-  if (params.has("mockWeb") && params.has("mockNoProjects")) ade.cloudLaunches = mockCloudLaunches();
+  if (params.has("mockWeb") && params.has("mockNoProjects")) {
+    ade.cloudLaunches = mockCloudLaunches();
+    if (ade.cloud && !ade.cloud.sendLaunchSignInCode) {
+      ade.cloud.sendLaunchSignInCode = async ({ jobId }: { instanceId: string; jobId: string; code: string }) => {
+        const provider = jobId.replace("preview-", "");
+        return { jobId, url: `https://example.com/${provider}/device`, userCode: null, needsPastedCode: true, state: "pending" as const, reason: null, verdict: "accepted" as const };
+      };
+    }
+  }
   if (params.get("mockCloudSignIn") === "asleep" && ade.cloud?.listMachines) {
     const list = ade.cloud.listMachines;
     ade.cloud.listMachines = async () => {

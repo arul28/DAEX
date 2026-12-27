@@ -5,11 +5,14 @@
  * this browser, and that computer saves the login to the account.
  */
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CloudMachine } from "../../../../../shared/adeCloud";
+import { CLOUD_SIGN_IN_CODE_REFUSED } from "../../../../../../../account-directory/src/cloud/contract";
+import type { CloudMachine, CloudMachinesResult } from "../../../../../shared/adeCloud";
+import { cloudComputerPriceOf } from "../../../../../shared/cloudAdPriceWords";
 import type { CloudRemoteSignInStatus } from "../../../../../shared/accountCloudLaunches";
 import { CloudApiError } from "../../../../../shared/cloudApiClient";
 import { BRAND } from "../../../../../shared/brand";
 import { extractError } from "../../../../lib/format";
+import { refreshCloudMachines, watchedCloudMachines, watchedCloudMachinesError } from "../../../remoteTargets/useCloudMachines";
 import { Dialog } from "../../../ui/dialog";
 import { linkHost, type SignInStage } from "../signInSheetParts";
 import { SignInSheetFrame, useSuccessHold, type SignInSheetView } from "../signInSheetFrame";
@@ -19,38 +22,57 @@ import { useSignInPoll } from "../signInTransport";
 const CLOUD_STATUS_POLL_MS = 3_000;
 /** How long a sent code reads as being checked; after it the box comes back for another try. */
 const CODE_CHECK_MS = 20_000;
+/** Consecutive 5xx status reads (~30 s) before a dead/gone sign-in fails instead of polling forever. */
+const MAX_CONSECUTIVE_SERVER_POLL_ERRORS = 10;
 
-/** Whether waking this computer uses credits (a size this app doesn't know counts as one that does). */
-const wakeUsesCredits = (machine: CloudMachine): boolean => machine.state !== "running" && machine.hoursRate !== 0;
+type CloudAccountPricing = Pick<NonNullable<CloudMachinesResult["account"]>, "pricing"> | null | undefined;
+
+/** Whether running this computer awake can use credits (an unknown size or a priced Small counts as one that does). */
+function machineUsesCredits(machine: CloudMachine, account?: CloudAccountPricing): boolean {
+  const listed = cloudComputerPriceOf(account, machine.instanceId);
+  if (listed) return listed.rateMilli > 0 || listed.otherRateMilli > 0;
+  return machine.hoursRate !== 0;
+}
+
+/** Whether waking this computer uses credits (one already awake or starting is not woken here). */
+const wakeUsesCredits = (machine: CloudMachine, account?: CloudAccountPricing): boolean =>
+  machine.state !== "running" && machine.state !== "starting" && machineUsesCredits(machine, account);
 
 /**
- * The computer a sign-in runs on: one that is awake, else one that wakes
- * without credits, else the first that can wake. Never a Mac (it starts slowly
- * and costs far more) or a computer a chat borrowed.
+ * The computer a sign-in runs on: one that is awake, then one already waking,
+ * else one that wakes without credits, else the first that can wake. Never a
+ * Mac (it starts slowly and costs far more) or a computer a chat borrowed.
  */
-export function cloudComputerForSignIn(machines: readonly CloudMachine[]): CloudMachine | null {
-  const usable = machines.filter((machine) => (machine.state === "running" || machine.state === "asleep" || machine.state === "stopped")
+export function cloudComputerForSignIn(
+  machines: readonly CloudMachine[],
+  account?: CloudAccountPricing,
+): CloudMachine | null {
+  const usable = machines.filter((machine) =>
+    (machine.state === "running" || machine.state === "starting" || machine.state === "asleep" || machine.state === "stopped")
     && machine.os !== "mac" && !machine.runnerChatId && !machine.signedOut && !machine.pastDue && !machine.unavailable);
   return usable.find((machine) => machine.state === "running")
-    ?? usable.find((machine) => !wakeUsesCredits(machine))
+    ?? usable.find((machine) => machine.state === "starting")
+    ?? usable.find((machine) => !wakeUsesCredits(machine, account))
     ?? usable[0]
     ?? null;
 }
 
 type Job = Pick<CloudRemoteSignInStatus, "jobId" | "state" | "url" | "userCode" | "needsPastedCode" | "reason">;
 
-export function CloudProviderSignInSheet({ providerId, providerLabel, machine, onClose, onSignedIn }: {
+export function CloudProviderSignInSheet({ providerId, providerLabel, machine, account, onClose, onSignedIn }: {
   providerId: string;
   providerLabel: string;
   machine: CloudMachine;
+  account?: CloudAccountPricing;
   onClose: () => void;
   onSignedIn: (machineName: string) => void;
 }) {
   // The computer picked when the sheet opened: its state moves while it wakes, the sign-in stays on it.
-  const [{ instanceId, name, asksFirst }] = useState(() => ({
+  const [{ instanceId, name, asksFirst, usesCredits }] = useState(() => ({
     instanceId: machine.instanceId,
     name: machine.name ?? "your cloud computer",
-    asksFirst: wakeUsesCredits(machine),
+    asksFirst: wakeUsesCredits(machine, account),
+    usesCredits: machineUsesCredits(machine, account),
   }));
   const [confirmed, setConfirmed] = useState(!asksFirst);
   const [job, setJob] = useState<Job | null>(null);
@@ -60,15 +82,25 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
   const [sending, setSending] = useState(false);
   const [codeError, setCodeError] = useState<string | null>(null);
   const [codeSentAt, setCodeSentAt] = useState<number | null>(null);
+  const [checkingRetry, setCheckingRetry] = useState(false);
   /** The newest start: an answer to an older one, or one after the sheet closed, is dropped. */
   const attempt = useRef(0);
-  useEffect(() => () => { attempt.current += 1; }, []);
+  const mountedRef = useRef(true);
+  const serverPollErrors = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const start = useCallback(async () => {
     const mine = ++attempt.current;
+    serverPollErrors.current = 0;
     setJob(null);
     setFailure(null);
     setCode("");
+    setSending(false);
     setCodeError(null);
     setCodeSentAt(null);
     setReconnecting(false);
@@ -76,9 +108,9 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
       const api = window.ade?.cloudLaunches;
       if (!api) throw new Error(`Sign in to ${BRAND.NAME} to add an account.`);
       const started = await api.startSignIn(instanceId, providerId);
-      if (mine === attempt.current) setJob({ ...started, state: "pending", reason: null });
+      if (mountedRef.current && mine === attempt.current) setJob({ ...started, state: "pending", reason: null });
     } catch (error) {
-      if (mine === attempt.current) setFailure(extractError(error));
+      if (mountedRef.current && mine === attempt.current) setFailure(extractError(error));
     }
   }, [instanceId, providerId]);
 
@@ -90,11 +122,26 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
     void start();
   }, [confirmed, start]);
 
+  useEffect(() => {
+    if (codeSentAt === null) return undefined;
+    const left = CODE_CHECK_MS - (Date.now() - codeSentAt);
+    if (left <= 0) {
+      setCodeSentAt(null);
+      return undefined;
+    }
+    const timer = window.setTimeout(() => setCodeSentAt(null), left);
+    return () => window.clearTimeout(timer);
+  }, [codeSentAt]);
+
   const apply = useCallback((next: Job) => {
+    if (next.state !== "pending") {
+      setReconnecting(false);
+      setCodeSentAt(null);
+    }
     setJob((last) => {
       if (next.state !== "pending") return next;
       // A computer still waking answers with no link yet: keep the one on screen.
-      if (!next.url && !next.userCode && last) return { ...last };
+      if (!next.url && !next.userCode && last) return last;
       return next;
     });
   }, []);
@@ -105,18 +152,31 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
     intervalMs: CLOUD_STATUS_POLL_MS,
     reconnectIntervalMs: CLOUD_STATUS_POLL_MS,
     onReconnecting: setReconnecting,
-    onError: (error) => setFailure(extractError(error)),
+    onError: (error) => {
+      if (mountedRef.current) setFailure(extractError(error));
+    },
     poll: async () => {
       const read = window.ade?.cloudLaunches?.signInStatus;
       if (!jobId || !read) return "stop";
       const mine = attempt.current;
       try {
         const next = await read(instanceId, jobId);
-        if (mine === attempt.current) apply(next);
+        serverPollErrors.current = 0;
+        if (mountedRef.current && mine === attempt.current) apply(next);
         return true;
       } catch (error) {
-        // The computer didn't answer this once (0: no network). The sign-in still runs there.
-        if (error instanceof CloudApiError && (error.status === 0 || error.status >= 500)) return false;
+        if (!mountedRef.current || mine !== attempt.current) return "stop";
+        if (error instanceof CloudApiError) {
+          // 0: no network or timeout — keep reconnecting while the sign-in runs on the computer.
+          if (error.status === 0) return false;
+          // 5xx: retry brief hiccups, then fail if the job is gone or the brain stopped answering.
+          if (error.status >= 500) {
+            serverPollErrors.current += 1;
+            if (serverPollErrors.current <= MAX_CONSECUTIVE_SERVER_POLL_ERRORS) return false;
+            setFailure(extractError(error));
+            return "stop";
+          }
+        }
         throw error;
       }
     },
@@ -131,19 +191,59 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
     setCodeError(null);
     try {
       const answer = await send({ instanceId, jobId, code: value });
-      if (mine !== attempt.current) return;
-      setCode("");
-      setCodeSentAt(Date.now());
-      apply(answer);
+      if (!mountedRef.current || mine !== attempt.current) return;
+      if (answer.state === "failed" || answer.state === "done") {
+        setCode("");
+        apply(answer);
+      } else if (answer.verdict === "refused") {
+        setCodeError(answer.reason ?? CLOUD_SIGN_IN_CODE_REFUSED);
+      } else {
+        setCode("");
+        setCodeSentAt(Date.now());
+        apply(answer);
+      }
     } catch (error) {
-      if (mine === attempt.current) setCodeError(extractError(error));
+      if (mountedRef.current && mine === attempt.current) setCodeError(extractError(error));
     } finally {
-      setSending(false);
+      if (mountedRef.current && mine === attempt.current) setSending(false);
     }
   };
 
+  const tryAgain = useCallback(async () => {
+    if (checkingRetry) return;
+    // A computer that uses credits may have gone to sleep since this sheet opened:
+    // re-check its state before retrying so Try again never wakes it without a click.
+    if (usesCredits && (job !== null || !asksFirst)) {
+      setCheckingRetry(true);
+      const mine = attempt.current;
+      try {
+        await refreshCloudMachines();
+      } finally {
+        if (mountedRef.current) setCheckingRetry(false);
+      }
+      if (!mountedRef.current || mine !== attempt.current) return;
+      const latest = watchedCloudMachinesError() === null ? watchedCloudMachines() : null;
+      const fresh = latest?.state === "ok" && !latest.computersUnread
+        ? latest.machines.find((candidate) => candidate.instanceId === instanceId) ?? null
+        : null;
+      const freshAwake = fresh?.state === "running" || fresh?.state === "starting";
+      if (!freshAwake) {
+        startedRef.current = false;
+        setJob(null);
+        setFailure(null);
+        setCode("");
+        setCodeError(null);
+        setCodeSentAt(null);
+        setReconnecting(false);
+        setConfirmed(false);
+        return;
+      }
+    }
+    void start();
+  }, [asksFirst, checkingRetry, instanceId, job, start, usesCredits]);
+
   const failed = failure !== null || job?.state === "failed";
-  const checkingCode = codeSentAt !== null && Date.now() - codeSentAt < CODE_CHECK_MS;
+  const checkingCode = codeSentAt !== null;
   const stage: SignInStage = !confirmed ? "form"
     : failed ? "failed"
       : job?.state === "done" ? "done"
@@ -174,7 +274,13 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
         ? "The page shows a code once you approve. Paste it below."
         : "Sign in there, then approve.",
     paste: job?.needsPastedCode
-      ? { label: "Paste the code from the sign-in page", value: code, onChange: setCode, onSubmit: () => void sendCode(), submitting: sending }
+      ? {
+          label: "Paste the code from the sign-in page",
+          value: code,
+          onChange: (next) => { setCode(next); setCodeError(null); },
+          onSubmit: () => void sendCode(),
+          submitting: sending,
+        }
       : null,
     expectedAccount: null,
     account: null,
@@ -198,20 +304,27 @@ export function CloudProviderSignInSheet({ providerId, providerLabel, machine, o
       machine={{ pin: null, isThisMachine: false, machineName: name }}
       view={view}
       onClose={onClose}
-      onTryAgain={() => void start()}
+      onTryAgain={() => void tryAgain()}
       continueAction={{ label: "Wake it and sign in", onClick: () => setConfirmed(true) }}
     />
   );
 }
 
-/** Nothing to sign in on yet: the first chat makes the computer and asks there. */
-export function SignInAtFirstChatDialog({ providerLabel, onStart, onClose }: { providerLabel: string; onStart: () => void; onClose: () => void }) {
+/** Nothing usable to sign in on right now: the first chat makes the computer and asks there. */
+export function SignInAtFirstChatDialog({ providerLabel, hasOtherComputers = false, onStart, onClose }: {
+  providerLabel: string;
+  hasOtherComputers?: boolean;
+  onStart: () => void;
+  onClose: () => void;
+}) {
   return (
     <Dialog
       open
       onOpenChange={(open) => { if (!open) onClose(); }}
       title={`Sign in to ${providerLabel}`}
-      description={`You don't have a cloud computer to sign in on yet. ${BRAND.NAME} makes one when you start a chat, and asks you to sign in to ${providerLabel} there.`}
+      description={hasOtherComputers
+        ? `None of your cloud computers can run this sign-in right now. Start a chat to make one and sign in to ${providerLabel} there.`
+        : `You don't have a cloud computer to sign in on yet. ${BRAND.NAME} makes one when you start a chat, and asks you to sign in to ${providerLabel} there.`}
       size="sm"
       actions={[
         { label: `Start a chat with ${providerLabel}`, onClick: onStart },

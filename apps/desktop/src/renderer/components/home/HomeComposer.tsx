@@ -117,6 +117,8 @@ export type HomeComposerSubmitPayload = {
 };
 
 const NO_ATTACHMENTS: AgentChatFileRef[] = [];
+/** Deferred clear so leaving Home drops an unused Settings › Providers model ask without tripping StrictMode's dev remount. */
+let clearRequestedModelTimer: number | null = null;
 /** A failed model status read is tried this many times, this far apart (times the try). */
 const AI_STATUS_READ_ATTEMPTS = 3;
 const AI_STATUS_RETRY_MS = 1_500;
@@ -547,7 +549,23 @@ export default function HomeComposer({
   const requestedModelId = useHomeComposerDraftStore((state) => state.requestedModelId);
   const cloudAskedForRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!requestedModelId || !selected || personal || cloudAskedForRef.current === requestedModelId) return;
+    if (clearRequestedModelTimer != null) {
+      window.clearTimeout(clearRequestedModelTimer);
+      clearRequestedModelTimer = null;
+    }
+    return () => {
+      clearRequestedModelTimer = window.setTimeout(() => {
+        clearRequestedModelTimer = null;
+        useHomeComposerDraftStore.getState().requestModel(null);
+      }, 0);
+    };
+  }, []);
+  useEffect(() => {
+    if (!requestedModelId) {
+      cloudAskedForRef.current = null;
+      return;
+    }
+    if (!selected || personal || cloudAskedForRef.current === requestedModelId) return;
     cloudAskedForRef.current = requestedModelId;
     setMachine({ project: selected.id, key: cloudPickOfProject ? homePickKey(cloudPickOfProject) : HOME_CLOUD_OPTION_ID });
   }, [cloudPickOfProject, personal, requestedModelId, selected]);
@@ -901,8 +919,12 @@ export default function HomeComposer({
         onLaunchAccepted,
         onLaunchRejected,
       });
-      if (ok) useHomeComposerDraftStore.getState().requestModel(null);
-      else {
+      if (ok) {
+        if (useHomeComposerDraftStore.getState().requestedModelId) {
+          useHomeComposerDraftStore.getState().requestModel(null);
+          setMachine(null);
+        }
+      } else {
         captureHomePromptFunnel({
           stage: "blocked",
           ...about,
@@ -1211,6 +1233,7 @@ export default function HomeComposer({
             devinPermissionMode={controls.devinPermissionMode}
             messagePlaceholder={placeholder}
             onModelChange={(id, options) => {
+              useHomeComposerDraftStore.getState().requestModel(null);
               setModelChoice({ id, options: options ?? { fastMode: false }, fastTier: modelChoice?.fastTier ?? null });
               recordRecent(id);
               return true;
@@ -1225,6 +1248,7 @@ export default function HomeComposer({
             onClearDraft={() => {
               // Clearing the box gives up the send it was for.
               clearPendingHomeOperation(accountProjectListUserId());
+              useHomeComposerDraftStore.getState().requestModel(null);
               setDraft("");
             }}
             onSubmit={() => void triggerSend()}
@@ -1265,6 +1289,7 @@ export default function HomeComposer({
             selected={selected}
             disabled={locked}
             onSelect={(target) => {
+              if (target.kind === "personal") useHomeComposerDraftStore.getState().requestModel(null);
               if (target.kind !== "new" || selected?.kind !== "new") {
                 setMachine(null);
                 setLaneChoice(target.kind === "new" ? "primary" : "new-lane");
@@ -1300,6 +1325,7 @@ export default function HomeComposer({
               selectedMachineId={selectedMachineOptionId}
               onChange={(key) => {
                 if (personal || key === HOME_PERSONAL_OPTION_ID) return;
+                useHomeComposerDraftStore.getState().requestModel(null);
                 setMachine({ project: selected.id, key });
                 // Lanes belong to one computer's copy.
                 if (typeof laneChoice === "object") setLaneChoice(isNewProject ? "primary" : "new-lane");
