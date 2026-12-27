@@ -274,6 +274,16 @@ describe("a Lead's no-reply", () => {
     step(plainQuiet, command("completed", "cd /x && daex chat no-reply"));
     expect(plainQuiet.silent).toBe(true);
 
+    // The milestone itself stays visible. Its command finishing isn't new work.
+    const update = newLeadWakeTurn();
+    const post = 'daex chat lead-update --text "PR merged" && daex chat no-reply';
+    step(update, command("running", post));
+    update.silent = true;
+    const visible = step(update, { type: "text", text: "PR merged", metadata: { leadUserUpdate: true } });
+    expect(visible.metadata.leadInternal).toBeUndefined();
+    step(update, command("completed", post));
+    expect(step(update, { type: "text", text: "PR merged" }).metadata?.leadInternal).toBe(true);
+
     // A command that comes in parts under one id: its last text decides, also when only its end has it.
     for (const lastRunning of ["daex chat no-reply && npm test", "command"]) {
       const parts = newLeadWakeTurn();
