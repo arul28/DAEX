@@ -69,6 +69,10 @@ export type CloudLaneLaunchRecord = {
    * it, the brain's own queue shows the rest under its own ids.
    */
   pendingMessageIds: string[];
+  /** Those of them that went out with no answer: the computer may have them. Older records lack it. */
+  triedMessageIds?: string[];
+  /** The computer's brain keeps this launch no more (it expired there): what still waits goes to its chat. */
+  droppedByBrain?: boolean;
   /** A cancelled launch whose computer is deleted (or never existed). */
   cleanupDone: boolean;
   /** The agent's chat that started it, or null for a person's launch. Older records lack it. */
@@ -157,6 +161,8 @@ export function createCloudLaneLaunchRecordStore(args: {
           continue;
         }
         record.pendingMessageIds ??= [];
+        // An app that did not note it can have quit while the first one was out.
+        record.triedMessageIds ??= record.snapshot.cloud.handedOff ? record.pendingMessageIds.slice(0, 1) : [];
         loaded.push(record);
       } catch (error) {
         logger.warn("cloud_lane_launch.load_failed", { file, error: getErrorMessage(error) });

@@ -6,7 +6,7 @@ import { createCloudLaunchParents } from "./cloudLaunchParents";
 import { createCrossScopeChats } from "./crossScopeChats";
 
 /** What a parent hears of a cloud chat it started, once that chat's computer is gone. It never waits for good, and never hears it twice. */
-const harness = (working: boolean, launchStatus?: () => Promise<unknown>) => {
+const harness = (working: boolean, launchStatus?: () => Promise<unknown>, unsaved = 0) => {
   const child = { childSessionId: "launch-1", parentChatSessionId: "lead-1", machineName: "Fix it", cloud: true, working };
   const told: Array<{ status: unknown; says: unknown; quietly: boolean }> = [];
   const parents = createCloudLaunchParents({
@@ -14,6 +14,7 @@ const harness = (working: boolean, launchStatus?: () => Promise<unknown>) => {
       remoteChild: () => child,
       workingCloudChildren: () => (child.working ? [child] : []),
       reportForRemoteChild: (report: Record<string, unknown>) => {
+        if (unsaved-- > 0) return false;
         child.working = false;
         told.push({ status: report.resultStatus, says: report.wakeText, quietly: report.routeQuietly === true });
         return true;
@@ -47,6 +48,15 @@ it.each([
   parents.launchChanged(changed, false);
   parents.launchChanged(changed, false);
   expect(told).toEqual(heard);
+});
+
+it("a start that failed is told with the next check when its report could not be saved, and only once", async () => {
+  const { parents, told } = harness(true, undefined, 1);
+  parents.launchChanged({ launchId: "launch-1", title: "Fix it", laneName: "Fix it", startedAt: "2026-12-26T00:00:00.000Z", phase: "failed", agentStarted: false, error: "No room.", cloud: {} } as never, false);
+  expect(told).toEqual([]);
+  await parents.checkLostComputers();
+  await parents.checkLostComputers();
+  expect(told).toEqual([{ status: "failed", says: expect.stringContaining("did not start"), quietly: false }]);
 });
 
 it("a computer lost long after its launch ended wakes the parent once, and one that is there does not", async () => {
@@ -92,6 +102,12 @@ it("wakes the parent of a chat that said nothing for days, after a restart too, 
       machineKey: "key-cloud", machineName: "Fix it", cloud: true, wakeToken: "token",
     });
     at += 3 * 24 * 60 * 60_000;
+    // The report can't be saved: the child still owes it, also after a restart.
+    const outbox = path.join(stateDir, "external-parent-wakes.json");
+    fs.mkdirSync(outbox);
+    await start().parents.checkLostComputers();
+    expect(wakes).toEqual([]);
+    fs.rmdirSync(outbox);
     const { chats, parents } = start();
     // The parent no longer counts it as active, but still waits for it.
     expect(chats.countActiveRemoteChildren("lead-1")).toBe(0);

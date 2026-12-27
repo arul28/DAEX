@@ -14,6 +14,7 @@ import type {
   CloudLaunchParentLink,
   CloudLaunchParentOrphaned,
 } from "../../../../desktop/src/main/services/adeCloud/cloudLaunchParentGrant";
+import type { ChatLaunchSnapshot } from "../../../../desktop/src/shared/types";
 import type { CloudLaunchRecord } from "../../../../account-directory/src/cloud/contract";
 import { errorMessage } from "../account/machineBridge";
 import type { CrossScopeChats } from "./crossScopeChats";
@@ -54,6 +55,8 @@ export function createCloudLaunchParents(deps: {
   const { chats } = deps;
   /** Ends already reported, by launch and attempt: a finished launch is published more than once. */
   const reported = new Set<string>();
+  /** Ends whose report could not be saved, by child: told again with the next check, unless the launch changes first. */
+  const unsavedEnds = new Map<string, { launch: ChatLaunchSnapshot; stoppedByParent: boolean }>();
   /**
    * Pending links created before `service.start()` validates gitPreflight/model.
    * Committed to `remote-children.json` only once `launchChanged` (synchronous
@@ -191,6 +194,7 @@ export function createCloudLaunchParents(deps: {
   };
 
   const checkLostComputers = async (): Promise<void> => {
+    for (const { launch, stoppedByParent } of [...unsavedEnds.values()]) handle.launchChanged(launch, stoppedByParent);
     if (!deps.launchStatus) return;
     for (const { childSessionId, machineName } of chats.workingCloudChildren?.() ?? []) {
       try {
@@ -202,9 +206,9 @@ export function createCloudLaunchParents(deps: {
       }
     }
   };
-  if (deps.launchStatus) setInterval(() => void checkLostComputers(), LOST_COMPUTER_CHECK_MS).unref();
+  setInterval(() => void checkLostComputers(), LOST_COMPUTER_CHECK_MS).unref();
 
-  return {
+  const handle: CloudLaunchParentsHandle = {
     checkLostComputers,
 
     async link({ launchId, parentChatSessionId, permissionLevel, args, requestedAt: askedAt }) {
@@ -375,6 +379,8 @@ export function createCloudLaunchParents(deps: {
       const child = chats.remoteChild(key) ?? chats.remoteChild(launch.launchId);
       if (!child?.cloud) return;
       const childId = child.childSessionId;
+      // Only the launch as it is now is told.
+      unsavedEnds.delete(childId);
       const machineKey = launch.cloud?.machineKey;
       const started = launch.agentStarted || launch.phase === "completed" || launch.phase === "cancelled";
       if (machineKey) chats.bindRemoteChild(childId, { machineKey, machineName: launch.laneName, started });
@@ -389,13 +395,16 @@ export function createCloudLaunchParents(deps: {
       const childTurnId = `launch:${launch.startedAt}`;
       const reportKey = `${childId}\0${childTurnId}`;
       if (reported.has(reportKey)) return;
+      const noteTold = (saved: boolean): void => {
+        if (saved) reported.add(reportKey);
+        else if (chats.remoteChild(childId)?.working) unsavedEnds.set(childId, { launch, stoppedByParent });
+      };
       const title = launch.title || launch.laneName;
       const { computerGone, retryRefused, computerDeletedBy } = launch.cloud ?? {};
       // Its computer is gone and its agent may have worked, or a person deleted the lane: not a start that failed.
       // The same for a launch that the server no longer has.
       if (computerGone ? retryRefused || !failed : retryRefused && launch.error === CLOUD_LAUNCH_UNKNOWN_SENTENCE) {
-        const saved = reportGone(childId, title, childTurnId, computerDeletedBy ?? null, stoppedByParent);
-        if (saved) reported.add(reportKey);
+        noteTold(reportGone(childId, title, childTurnId, computerDeletedBy ?? null, stoppedByParent));
         return;
       }
       // Once its agent ran, the chat there reports for itself.
@@ -408,7 +417,7 @@ export function createCloudLaunchParents(deps: {
       // Its agent began on a computer that is still there: it may have the prompt, so the parent looks first.
       const began = failed && retryRefused === true;
       const summary = `It ${began ? "stopped" : "never started"} on ${BRAND.CLOUD_NAME}: ${why}`;
-      const saved = chats.reportForRemoteChild({
+      noteTold(chats.reportForRemoteChild({
         childSessionId: childId,
         childTitle: title,
         childProvider: "unknown",
@@ -419,8 +428,8 @@ export function createCloudLaunchParents(deps: {
         spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
         // The parent cancelled it itself: its card closes, and nothing wakes the parent.
         ...(stoppedByParent ? { routeQuietly: true } : {}),
-      });
-      if (saved) reported.add(reportKey);
+      }));
     },
   };
+  return handle;
 }

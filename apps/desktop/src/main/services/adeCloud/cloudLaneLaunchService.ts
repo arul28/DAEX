@@ -32,7 +32,7 @@ import {
   withKeptComputerSentence,
   setupSizePastCard,
 } from "../../../shared/cloudLaunchCard";
-import { LAUNCH_MESSAGE_LOST_SENTENCE } from "../../../shared/chatUserMessageStatus";
+import { LAUNCH_MESSAGE_LOST_SENTENCE, LAUNCH_MESSAGE_UNSURE_SENTENCE } from "../../../shared/chatUserMessageStatus";
 import { CLOUD_LANE_BRANCH_METADATA, cloudLaneLaunchStartRefusal, daexCloudClone } from "../../../shared/cloudLaneLaunch";
 import { normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
 import { deriveDeterministicLaneNameFromPrompt, deriveDeterministicLaneTitleFromPrompt } from "../../../shared/laneNameFallback";
@@ -51,6 +51,7 @@ import type {
   ChatLaunchStage,
   ChatLaunchStageId,
   ChatLaunchStageStatus,
+  AgentChatEventHistorySnapshot,
   AgentChatFileRef,
 } from "../../../shared/types";
 import { AdeExpectedError } from "../../../shared/expectedError";
@@ -71,6 +72,8 @@ import {
   LaunchCancelledOnServer,
   LaunchEndedOnServer,
   LaunchStepError,
+  isLaunchNotFound,
+  MessageNotTaken,
   RESUBSCRIBE_ATTEMPTS,
   RESUBSCRIBE_MS,
   clip,
@@ -383,7 +386,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const record = records.get(launchId);
     if (!record || !isHandedOff(record) || record.snapshot.cloud.computerGone) return;
     if (event.type === "launch-removed") {
-      if (event.launchId === launchId) markRemoved(launchId);
+      if (event.launchId === launchId) void brainDropped(record);
       return;
     }
     if (event.launch.launchId !== launchId) return;
@@ -521,7 +524,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     const { snapshot } = record;
     // Only its files are there: Retry starts it.
     if (server.state === "draft") return;
-    if (server.state === "done" && record.pendingMessageIds.length === 0) {
+    if (server.state === "done" && (record.pendingMessageIds.length === 0 || record.droppedByBrain)) {
       beginAttempt(record);
       delete snapshot.cloud.retryRefused;
       markCloudLaunchCompleted(snapshot, server, nowIso());
@@ -545,6 +548,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   /** The server has no launch any more, so nobody can say what its agent took: the card says so, and has no Retry. */
   const refuseUnknown = (record: CloudLaneLaunchRecord): void => {
     record.snapshot.cloud.retryRefused = true;
+    for (const message of record.snapshot.queuedMessages) {
+      if (record.pendingMessageIds.includes(message.id)) message.deliveryError = LAUNCH_MESSAGE_UNSURE_SENTENCE;
+    }
     fail(record, failingChatLaunchStage(record.snapshot) ?? "agent", new LaunchStepError(CLOUD_LAUNCH_UNKNOWN_SENTENCE));
   };
 
@@ -589,34 +595,80 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     publish(record, { persist: false });
   };
 
-  /** One read of the brain's snapshot. Null answers mean the brain dropped a finished launch. */
-  const refreshFromBrain = async (record: CloudLaneLaunchRecord): Promise<void> => {
+  /**
+   * The brain keeps this launch no more: it finished there a while ago. Nothing the person typed goes with it: the server
+   * says how the launch ended, and what still waits here goes to its chat. No answer keeps all of it, and asks again.
+   */
+  const brainDropped = async (record: CloudLaneLaunchRecord): Promise<void> => {
+    const { launchId } = record.snapshot;
+    if (record.pendingMessageIds.length === 0 && (isSettled(record) || record.via !== "server")) {
+      markRemoved(launchId);
+      return;
+    }
+    if (record.snapshot.phase === "failed") return;
+    if (!record.droppedByBrain) {
+      record.droppedByBrain = true;
+      store.persist(record);
+    }
+    if (!isSettled(record)) {
+      // An app before the server launcher made it: only the brain knew it.
+      if (record.via !== "server") {
+        beginAttempt(record);
+        markCloudLaunchCompleted(record.snapshot, null, nowIso());
+        publish(record);
+      } else await askServer(record);
+    }
+    if (records.get(launchId) !== record || !record.droppedByBrain || disposed) return;
+    const runtime = runtimeFor(launchId);
+    if (isChatLaunchTerminal(record.snapshot.phase)) {
+      // Its name comes with the brain's launch, so none comes any more.
+      record.snapshot.laneNaming = false;
+      stopFollowing(launchId);
+      if (record.pendingMessageIds.length > 0 && !runtime.delivering) void deliverQueued(record);
+    } else if (!isSettled(record) && !runtime.timer) {
+      // The server alone is asked: that wakes no computer.
+      runtime.timer = setTimeout(() => {
+        runtime.timer = null;
+        void brainDropped(record);
+      }, LAUNCH_ANSWER_CHECK_MS);
+      runtime.timer.unref?.();
+    }
+  };
+
+  /** One read of the brain's snapshot; false when it could not be read. Null answers mean the brain dropped a finished launch. */
+  const refreshFromBrain = async (record: CloudLaneLaunchRecord): Promise<boolean> => {
     const binding = record.snapshot.cloud.binding;
-    if (!binding || !isHandedOff(record)) return;
+    if (!binding || !isHandedOff(record)) return false;
     const launchId = record.snapshot.launchId;
     const attempt = attemptOf(record);
     try {
       const brain = await deps.callChatAction(binding, "getLaunch", { args: { launchId } }) as ChatLaunchSnapshot | null;
       // A read that was out when the launch ended or moved to another computer says nothing about it now, nor does "no launch".
-      if (!isCurrent(record, attempt) || record.snapshot.cloud.computerGone) return;
+      if (!isCurrent(record, attempt) || record.snapshot.cloud.computerGone) return false;
       const reading = runtimes.get(launchId);
+      const back = reading?.readFailing === true;
       if (reading) reading.readFailing = false;
       if (!brain) {
-        markRemoved(launchId);
-        return;
+        await brainDropped(record);
+        return true;
       }
-      if (isStaleRead(launchId, brain)) return;
-      adoptBrainSnapshot(record, brain);
-      recordBranch(record);
-      publish(record);
+      if (!isStaleRead(launchId, brain)) {
+        adoptBrainSnapshot(record, brain);
+        recordBranch(record);
+        publish(record);
+      }
+      // What could not go while the computer was silent goes now.
+      if (back && record.pendingMessageIds.length > 0 && !reading?.delivering) void deliverQueued(record);
+      return true;
     } catch (error) {
-      if (!isCurrent(record, attempt)) return;
+      if (!isCurrent(record, attempt)) return false;
       // The follow loop reads each few seconds: one warn for each outage.
       const reading = runtimes.get(launchId);
       const repeat = reading?.readFailing === true;
       if (reading) reading.readFailing = true;
       logger[repeat ? "info" : "warn"]("cloud_lane_launch.brain_read_failed", { launchId, error: getErrorMessage(error) });
       await askServer(record);
+      return false;
     }
   };
 
@@ -663,6 +715,49 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return out;
   };
 
+  /** One message to the computer: to the launch there, or to its chat once the brain keeps the launch no more. */
+  const sendToComputer = async (
+    record: CloudLaneLaunchRecord,
+    id: string,
+    message: Pick<ChatLaunchQueueMessageArgs, "text" | "displayText" | "contextAttachments">,
+    attachments: AgentChatFileRef[] | undefined,
+  ): Promise<ChatLaunchSnapshot | null> => {
+    const { launchId, sessionId, cloud } = record.snapshot;
+    const args = {
+      text: message.text,
+      ...(message.displayText ? { displayText: message.displayText } : {}),
+      ...(attachments?.length ? { attachments } : {}),
+      ...(message.contextAttachments?.length ? { contextAttachments: message.contextAttachments } : {}),
+      // A retried hand-off (the reply was lost) is queued and sent once.
+      clientSendId: id,
+    };
+    if (!record.droppedByBrain) return await deps.callChatAction(cloud.binding!, "queueLaunchMessage", { args: { launchId, ...args } }) as ChatLaunchSnapshot;
+    // `sentByUser`: it joins a turn that runs, as the launch there would send it.
+    const sent = await deps.callChatAction(cloud.binding!, "sendMessage", { args: { sessionId: sessionId ?? launchId, sentByUser: true, ...args } }) as { ok?: boolean; note?: string } | null;
+    if (sent?.ok === false) throw new MessageNotTaken(sent.note?.trim() || "Couldn't send.");
+    return null;
+  };
+
+  /** Whether the chat shows a message that went out with no answer. False proves nothing: only the newest rows are read. */
+  const chatHasMessage = async (record: CloudLaneLaunchRecord, id: string): Promise<boolean> => {
+    const { launchId, sessionId, cloud } = record.snapshot;
+    try {
+      const history = await deps.callChatAction(cloud.binding!, "getChatEventHistory", { args: { sessionId: sessionId ?? launchId } }) as AgentChatEventHistorySnapshot | null;
+      return (history?.events ?? []).some(({ event }) => event.type === "user_message" && event.clientSendId === id);
+    } catch (error) {
+      logger.info("cloud_lane_launch.chat_read_failed", { launchId, error: getErrorMessage(error) });
+      return false;
+    }
+  };
+
+  /** A message that waits here no more: the computer took it, or the person went past it. */
+  const forgetQueued = (record: CloudLaneLaunchRecord, id: string): void => {
+    record.pendingMessageIds = record.pendingMessageIds.filter((entry) => entry !== id);
+    record.triedMessageIds = record.triedMessageIds?.filter((entry) => entry !== id);
+    record.snapshot.queuedMessages = record.snapshot.queuedMessages.filter((message) => message.id !== id);
+    if (record.messageCopies) delete record.messageCopies[id];
+  };
+
   /** Messages typed before the brain had the launch, to the brain in order. Stops at the first that fails. */
   const deliverQueued = (record: CloudLaneLaunchRecord): Promise<void> => {
     const runtime = runtimeFor(record.snapshot.launchId);
@@ -672,6 +767,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       const binding = record.snapshot.cloud.binding;
       if (!binding) return;
       const launchId = record.snapshot.launchId;
+      // The launch as it is there decides where a message goes. A computer that is silent got nothing.
+      const read = record.pendingMessageIds.length === 0 || await refreshFromBrain(record);
+      if (!isCurrent(record, attempt)) return;
       for (;;) {
         // The brain's own queue holds what it got; only messages still here are sent.
         const nextId = record.pendingMessageIds[0];
@@ -681,34 +779,56 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
           continue;
         }
         if (!next || disposed || record.snapshot.phase === "cancelled") return;
+        // How it ended is not known yet: the server is asked again (`brainDropped`), and nothing goes out before.
+        if (record.droppedByBrain && !isChatLaunchTerminal(record.snapshot.phase)) return;
+        if (!read) {
+          next.deliveryError ??= `${BRAND.NAME} can't reach the computer.`;
+          publish(record);
+          return;
+        }
+        if (record.triedMessageIds?.includes(next.id)) {
+          const there = await chatHasMessage(record, next.id);
+          if (!isCurrent(record, attempt)) return;
+          if (there) {
+            forgetQueued(record, next.id);
+            publish(record);
+            continue;
+          }
+          // The launch there knows a repeat by its id. The chat alone does not, so nobody sends this one twice but the person.
+          if (record.droppedByBrain) {
+            next.deliveryError = LAUNCH_MESSAGE_UNSURE_SENTENCE;
+            publish(record);
+            return;
+          }
+        }
         try {
           const attachments = await carryAttachments(record, next.attachments, record.messageCopies?.[next.id] ?? record.localCopies);
           if (!isCurrent(record, attempt)) return;
-          const brain = await deps.callChatAction(binding, "queueLaunchMessage", {
-            args: {
-              launchId,
-              text: next.text,
-              ...(next.displayText ? { displayText: next.displayText } : {}),
-              ...(attachments?.length ? { attachments } : {}),
-              ...(next.contextAttachments?.length ? { contextAttachments: next.contextAttachments } : {}),
-              // A retried hand-off (the reply was lost) is queued and sent once.
-              clientSendId: next.id,
-            },
-          }) as ChatLaunchSnapshot;
+          // Written before it goes: a quit now leaves a message that the computer may have.
+          record.triedMessageIds = [...new Set([...(record.triedMessageIds ?? []), next.id])];
+          store.persist(record);
+          const brain = await sendToComputer(record, next.id, next, attachments);
           // The computer it went to is not the launch's any more: the message still waits for the one that is.
           if (!isCurrent(record, attempt)) return;
-          record.pendingMessageIds = record.pendingMessageIds.filter((id) => id !== next.id);
-          record.snapshot.queuedMessages = record.snapshot.queuedMessages.filter((message) => message.id !== next.id);
-          if (record.messageCopies) delete record.messageCopies[next.id];
+          forgetQueued(record, next.id);
           // Written before the next send, so a quit now never sends this one twice.
           store.persist(record);
           if (brain?.launchId === launchId) adoptBrainSnapshot(record, brain);
           publish(record);
         } catch (error) {
+          const dropped = !record.droppedByBrain && isLaunchNotFound(error);
+          // The computer said that it did not take it, so it can go again.
+          if (dropped || error instanceof MessageNotTaken) record.triedMessageIds = record.triedMessageIds?.filter((id) => id !== next.id);
           if (!isCurrent(record, attempt)) return;
+          if (dropped) {
+            await brainDropped(record);
+            if (!isCurrent(record, attempt)) return;
+            if (record.droppedByBrain) continue;
+          }
           const message = clip(getErrorMessage(error), 200);
           logger.warn("cloud_lane_launch.queued_delivery_failed", { launchId, error: getErrorMessage(error) });
-          next.deliveryError = message || "Couldn't send.";
+          // Nothing sends it again by itself once only the chat is left.
+          next.deliveryError = record.droppedByBrain && record.triedMessageIds?.includes(next.id) ? LAUNCH_MESSAGE_UNSURE_SENTENCE : message || "Couldn't send.";
           publish(record);
           return;
         }
@@ -1229,6 +1349,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     record.targetId = null;
     delete record.carriedFiles;
     delete record.branchRecorded;
+    // What went to the earlier computer went with it: all that waits is new to the next one.
+    record.triedMessageIds = [];
+    delete record.droppedByBrain;
     record.snapshot.laneCreated = record.snapshot.sessionCreated = record.snapshot.agentStarted = false;
     for (const id of [...CHAT_LAUNCH_CLOUD_STAGE_IDS, ...CLOUD_LAUNCH_BRAIN_STAGE_IDS]) setStage(record, id, "pending");
   };
@@ -1344,16 +1467,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       const attempt = attemptOf(record);
       try {
         const attachments = await carryAttachments(record, args.attachments, copies ?? record.localCopies);
-        const brain = isCurrent(record, attempt) ? await deps.callChatAction(record.snapshot.cloud.binding!, "queueLaunchMessage", {
-          args: {
-            launchId: record.snapshot.launchId,
-            text,
-            ...(args.displayText ? { displayText: args.displayText } : {}),
-            ...(attachments?.length ? { attachments } : {}),
-            ...(args.contextAttachments?.length ? { contextAttachments: args.contextAttachments } : {}),
-            clientSendId: messageId,
-          },
-        }) as ChatLaunchSnapshot : null;
+        const brain = isCurrent(record, attempt) ? await sendToComputer(record, messageId, { ...args, text }, attachments) : null;
         if (isCurrent(record, attempt)) {
           if (brain?.launchId === record.snapshot.launchId) {
             adoptBrainSnapshot(record, brain);
@@ -1370,6 +1484,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       }
     }
     if (record.pendingMessageIds.includes(messageId)) return served(record);
+    // The person read "Check the chat" and writes on: that one is theirs to send again, and holds nothing back.
+    if (record.droppedByBrain) {
+      for (const { id, deliveryError } of record.snapshot.queuedMessages) if (deliveryError === LAUNCH_MESSAGE_UNSURE_SENTENCE) forgetQueued(record, id);
+    }
     if (record.pendingMessageIds.length >= MAX_QUEUED_MESSAGES) {
       throw new Error(`At most ${MAX_QUEUED_MESSAGES} messages can wait for the lane.`);
     }
@@ -1454,8 +1572,9 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
               logger.warn("cloud_lane_launch.resume_connect_failed", { launchId, error: getErrorMessage(error) });
             });
           }
-          await refreshFromBrain(record);
-          await deliverQueued(record);
+          // A delivery reads the brain first.
+          if (record.pendingMessageIds.length > 0) await deliverQueued(record);
+          else await refreshFromBrain(record);
           void follow(record);
         })();
         continue;

@@ -1,3 +1,4 @@
+import { BRAND } from "./brand";
 import type { AgentChatEvent } from "./types/chat";
 
 export const LAUNCH_DELIVERY_ERROR_METADATA_KEY = "launchDeliveryError";
@@ -6,6 +7,8 @@ export const LAUNCH_DELIVERY_ERROR_METADATA_KEY = "launchDeliveryError";
 export const LAUNCH_CHECK_THE_CHAT = "Check the chat, and send it again if it isn't there.";
 /** The same as a queued message's `deliveryError`: nothing sends that message again. */
 export const LAUNCH_MESSAGE_LOST_SENTENCE = `The computer was deleted. ${LAUNCH_CHECK_THE_CHAT}`;
+/** A queued message that went out with no answer, when nothing on its computer can tell a repeat any more. */
+export const LAUNCH_MESSAGE_UNSURE_SENTENCE = `${BRAND.NAME} got no answer for this message. ${LAUNCH_CHECK_THE_CHAT}`;
 
 /**
  * The `user_message.metadata` key of a message that is still on its way to the
@@ -59,8 +62,8 @@ export function describeUserMessageStatus(event: UserMessageEvent): UserMessageS
   switch (event.deliveryState) {
     case "failed": {
       const launchDeliveryError = event.metadata?.[LAUNCH_DELIVERY_ERROR_METADATA_KEY];
-      if (launchDeliveryError === LAUNCH_MESSAGE_LOST_SENTENCE) {
-        return { kind: "send_failed", label: LAUNCH_CHECK_THE_CHAT, tone: "warning", icon: "warning", title: LAUNCH_MESSAGE_LOST_SENTENCE };
+      if (launchDeliveryError === LAUNCH_MESSAGE_LOST_SENTENCE || launchDeliveryError === LAUNCH_MESSAGE_UNSURE_SENTENCE) {
+        return { kind: "send_failed", label: LAUNCH_CHECK_THE_CHAT, tone: "warning", icon: "warning", title: launchDeliveryError };
       }
       if (typeof launchDeliveryError === "string" && launchDeliveryError.trim()) {
         return {

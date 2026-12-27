@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCloudLaneLaunchService, type CloudLaneLaunchDeps, type CloudLaneLaunchService } from "./cloudLaneLaunchService";
 import { CLOUD_LAUNCH_UNKNOWN_SENTENCE } from "../../../shared/cloudLaunchCard";
+import { LAUNCH_MESSAGE_UNSURE_SENTENCE } from "../../../shared/chatUserMessageStatus";
 import { CANCEL_PIPELINE_WAIT_MS } from "./cloudLaneLaunchSteps";
 import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { createFoundCloudLaunches } from "./foundCloudLaunches";
@@ -29,12 +30,19 @@ afterEach(() => {
  */
 function handedOffLaunch(
   getLaunch: () => Promise<unknown>,
-  options: { creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void; saved?: Partial<ChatLaunchSnapshot>; resumes?: boolean } = {},
+  options: {
+    creator?: Record<string, unknown>; emit?: (event: ChatLaunchEvent) => void; saved?: Partial<ChatLaunchSnapshot>; resumes?: boolean;
+    /** What else the record holds; `recordsDir`: the folder of an earlier start of the app, with what that one left. */
+    record?: Record<string, unknown>; recordsDir?: string; answers?: Record<string, () => Promise<unknown>>;
+  } = {},
 ) {
-  const recordsDir = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
-  fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify({ ...HANDED_OFF_RECORD, snapshot: { ...HANDED_OFF_RECORD.snapshot, ...options.saved } }));
-  const callChatAction = vi.fn(async (_binding: unknown, action: string) => {
+  const recordsDir = options.recordsDir ?? fs.mkdtempSync(path.join(os.tmpdir(), "cloud-lane-launch-"));
+  if (!options.recordsDir) {
+    fs.writeFileSync(path.join(recordsDir, `${LAUNCH_ID}.json`), JSON.stringify({ ...HANDED_OFF_RECORD, ...options.record, snapshot: { ...HANDED_OFF_RECORD.snapshot, ...options.saved } }));
+  }
+  const callChatAction = vi.fn(async (_binding: unknown, action: string, _args?: unknown) => {
     if (action === "getLaunch") return await getLaunch();
+    if (options.answers?.[action]) return await options.answers[action]();
     throw new Error(`the computer is gone (${action})`);
   });
   const service = createCloudLaneLaunchService({
@@ -54,7 +62,7 @@ function handedOffLaunch(
     resumeDelayMs: options.resumes ? 0 : 60 * 60_000,
   } as unknown as CloudLaneLaunchDeps);
   services.push(service);
-  return { service, callChatAction };
+  return { service, callChatAction, recordsDir };
 }
 
 const unreachable = async () => {
@@ -152,6 +160,65 @@ describe("a cloud lane launch whose computer does not answer", () => {
     const cancelled = await service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("cancelLaunch");
+  });
+});
+
+describe("a message that still waited when the app closed, on a computer that keeps the launch no more", () => {
+  const waiting = (id: string) => ({ id, text: `Then do ${id}`, createdAt: "2026-11-16T01:10:00.000Z" });
+  const withMessages = (...ids: string[]) => ({
+    saved: { queuedMessages: ids.map(waiting) } as Partial<ChatLaunchSnapshot>, record: { pendingMessageIds: ids, triedMessageIds: [] }, resumes: true,
+  });
+  const dropped = async () => null;
+  const never = () => new Promise<unknown>(() => undefined);
+  const sentTo = (calls: { mock: { calls: unknown[][] } }, action: string) => calls.mock.calls.filter((call) => call[1] === action).map((call) => (call[2] as { args: { clientSendId: string } }).args.clientSendId);
+  const done = () => serverSays({ state: "done" }, "done").creator;
+  const queued = async (service: CloudLaneLaunchService) => (await service.get({ launchId: LAUNCH_ID }))?.queuedMessages.map(({ id, deliveryError }) => [id, deliveryError ?? null]);
+
+  it("keeps it and its files while the server is silent, and sends it to the chat once, in order, when the server says done", async () => {
+    const first = handedOffLaunch(dropped, { ...withMessages("a", "b"), creator: serverSays(null).creator });
+    const copy = path.join(first.recordsDir, "files", LAUNCH_ID, "notes.txt");
+    fs.mkdirSync(path.dirname(copy), { recursive: true });
+    fs.writeFileSync(copy, "notes");
+    await vi.waitFor(async () => expect((await first.service.get({ launchId: LAUNCH_ID }))?.cloud?.checking).toBe(true));
+    expect(await queued(first.service)).toEqual([["a", null], ["b", null]]);
+    first.service.dispose();
+
+    const { recordsDir } = first;
+    const second = handedOffLaunch(dropped, { recordsDir, resumes: true, creator: done(), answers: { sendMessage: async () => ({ ok: true }) } });
+    expect(fs.existsSync(copy)).toBe(true);
+    await vi.waitFor(async () => expect(await queued(second.service)).toEqual([]));
+    expect(sentTo(second.callChatAction, "sendMessage")).toEqual(["a", "b"]);
+    expect([first, second].flatMap(({ callChatAction }) => sentTo(callChatAction, "queueLaunchMessage"))).toEqual([]);
+    second.service.dispose();
+    expect(handedOffLaunch(dropped, { recordsDir }).service.list()).toEqual([]);
+  });
+
+  it.each([
+    ["the chat has it: the next one goes", [{ event: { type: "user_message", text: "Then do a", clientSendId: "a" } }], [], ["b"]],
+    ["the chat does not show it: the person decides, and nothing goes twice", [], [["a", LAUNCH_MESSAGE_UNSURE_SENTENCE], ["b", null]], []],
+  ])("one that went out with no answer before the app closed: %s", async (_label, events, left, sent) => {
+    const running = async () => ({ ...HANDED_OFF_RECORD.snapshot, phase: "completed", agentStarted: true, sessionCreated: true });
+    const first = handedOffLaunch(running, { ...withMessages("a", "b"), creator: done(), answers: { queueLaunchMessage: never } });
+    await vi.waitFor(() => expect(sentTo(first.callChatAction, "queueLaunchMessage")).toEqual(["a"]));
+    first.service.dispose();
+    // Two more starts of the app: neither sends it again.
+    const starts = [0, 1].map(() => () => handedOffLaunch(dropped, {
+      recordsDir: first.recordsDir, resumes: true, creator: done(), answers: { sendMessage: async () => ({ ok: true }), getChatEventHistory: async () => ({ events }) },
+    }));
+    const seen: string[] = [];
+    for (const start of starts) {
+      const { service, callChatAction } = start();
+      await vi.waitFor(async () => expect(await queued(service) ?? []).toEqual(left));
+      if (left.length) await vi.waitFor(() => expect(callChatAction.mock.calls.map((call) => call[1])).toContain("getChatEventHistory"));
+      seen.push(...sentTo(callChatAction, "sendMessage"), ...sentTo(callChatAction, "queueLaunchMessage"));
+      if (left.length && start === starts[1]) {
+        // The person writes on: what waited behind it goes first.
+        await service.queueMessage({ launchId: LAUNCH_ID, text: "Go on", clientSendId: "c" });
+        await vi.waitFor(() => expect(sentTo(callChatAction, "sendMessage")).toEqual(["b", "c"]));
+      }
+      service.dispose();
+    }
+    expect(seen).toEqual(sent);
   });
 });
 

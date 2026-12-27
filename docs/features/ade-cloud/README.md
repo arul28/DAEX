@@ -3018,7 +3018,14 @@ and cloud automations send it with no computer. Routes:
   computer that nobody finds for ten minutes leaves it as it is, with the title
   "Checking the lane…"; the app goes on reading the server and wakes no computer.
   A computer that misses a read ends a launch only when the server says `done` and
-  no message waits in the app. An answer about another computer means that a
+  no message waits in the app. A computer keeps a finished launch for ten minutes.
+  When it answers that it has none, the app keeps the messages that wait and their
+  files, asks the server, and after `done` sends them to the chat
+  (`brainDropped` in `cloudLaneLaunchService.ts`). The app notes each message
+  before it goes out (`triedMessageIds`). One that got no answer is never sent
+  twice there: when the newest rows of the chat show it, it is done; if not, it
+  stays with "Check the chat, and send it again if it isn't there." until the
+  person writes on. An answer about another computer means that a
   Retry elsewhere moved it: the app follows that one, and an answer of the
   earlier computer that comes later changes nothing (each try has its own
   token). Each launch that an app saved as failed is read once at start; one that
@@ -3032,7 +3039,9 @@ and cloud automations send it with no computer. Routes:
   with its computer always says to check the chat, also when its agent had
   started; a plain cancel does not. A parent agent hears once about a child that
   had not reported (`cloudLaunchParents.ts`), however long ago its last word was:
-  its lane was deleted, or its computer is gone. A failed launch says "failed" in
+  its lane was deleted, or its computer is gone. The child owes that report until
+  it is saved: when the queue is full or the write fails, the check of each five
+  minutes tries again, also after a restart. A failed launch says "failed" in
   its row and never "needs you".
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies

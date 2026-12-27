@@ -126,6 +126,10 @@ export const CANT_CARRY_FILES = `Files from this computer can't go to a new ${BR
 /** A cancelled launch's computer that is still there, named so a person can find and delete it. */
 export const cantDeleteComputer = (name: string): string =>
   `${BRAND.NAME} couldn't delete the computer "${name}" it made. It tries again for a few minutes and when ${BRAND.NAME} next opens, or delete it in Settings › ${BRAND.CLOUD_NAME}.`;
+/** The computer said that it did not take the message. */
+export class MessageNotTaken extends Error {}
+/** The computer's brain answers so for a launch that it keeps no more (`chatLaunchService.ts`). */
+export const isLaunchNotFound = (error: unknown): boolean => /Launch not found/i.test(getErrorMessage(error));
 export class LaunchCancelled extends Error {
   constructor() { super("Launch cancelled."); }
 }
