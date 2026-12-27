@@ -3323,6 +3323,10 @@ export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number;
  * of the same work. `failed` and `too_large` keep the computer.
  */
 export type CloudBackupLaneState = "clean" | "saved" | "unchanged" | "failed" | "too_large";
+export const CLOUD_BACKUP_FAILURE_PHASES = [
+  "read", "pack", "upload", "cleanup", "ignored", "missing_folder", "branch_diverged", "unknown",
+] as const;
+export type CloudBackupFailurePhase = typeof CLOUD_BACKUP_FAILURE_PHASES[number];
 export type CloudBackupLaneReport = {
   laneId: string;
   laneName?: string | null;
@@ -3331,6 +3335,8 @@ export type CloudBackupLaneReport = {
   fingerprint?: string | null;
   /** One plain sentence for `failed` and `too_large`. */
   reason?: string | null;
+  /** Diagnostics for `failed` only. Older clients omit this. Never used to decide whether work is saved. */
+  failurePhase?: CloudBackupFailurePhase;
 };
 /**
  * `POST /cloud/backups/report`, at the end of each save: the state of every
