@@ -4,9 +4,12 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import type * as SQLite from "node:sqlite";
 import { describe, expect, it, vi } from "vitest";
+import { BrowserClient, defaultStackParser, Scope } from "@sentry/react";
+import { connectSentry, type SentryApi } from "../../../shared/sentry/capture";
+import { createSentryEventHooks } from "../../../shared/sentry/eventFilter";
 import { CRSQL_EXPORT_VERSION_GROUP_TOO_LARGE_CODE } from "../../../shared/types/sync";
 import { openKvDb } from "./kvDb";
-import { isCrsqliteAvailable } from "./crsqliteExtension";
+import * as extension from "./crsqliteExtension";
 
 const require = createRequire(import.meta.url);
 
@@ -44,7 +47,138 @@ function syncPrimaryKeyMatchesText(value: unknown, text: string): boolean {
   );
 }
 
-describe.skipIf(!isCrsqliteAvailable())("kvDb sync foundation", () => {
+function syncTransport() {
+  const sent: string[] = [];
+  const client = new BrowserClient({
+    dsn: "https://public@example.invalid/1", integrations: [], stackParser: defaultStackParser,
+    beforeSend: createSentryEventHooks().beforeSend,
+    transport: () => ({
+      send: async (envelope) => { sent.push(JSON.stringify(envelope)); return { statusCode: 200 }; },
+      flush: async () => true,
+    }),
+  });
+  let scope = new Scope();
+  const api: SentryApi = {
+    withScope: (fn) => {
+      scope = new Scope();
+      scope.setClient(client);
+      scope.setUser({ id: "private-user" });
+      scope.addBreadcrumb({ message: "private-crumb" });
+      scope.addAttachment({ filename: "private.txt", data: "private-data" });
+      fn(scope);
+    },
+    captureException: (error, hint) => scope.captureException(error, hint),
+    addBreadcrumb: () => {}, logger: { warn: () => {}, error: () => {} },
+  };
+  return {
+    api,
+    async tags() {
+      await client.flush();
+      expect(sent.join("")).not.toMatch(/private-|attachment|breadcrumbs|stacktrace|kv\.sqlite|model_picker|__crsql/);
+      return sent.map((raw) => JSON.parse(raw)[1][0][1].tags);
+    },
+    async close() {
+      connectSentry(null as unknown as SentryApi);
+      await client.close();
+    },
+  };
+}
+
+describe.skipIf(!extension.isCrsqliteAvailable())("kvDb sync foundation", () => {
+  it("reports only persistent sync loss on a packaged native host, once per failure kind", async () => {
+    const { DatabaseSync } = require("node:sqlite") as typeof SQLite;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "private-crsqlite-"));
+    const transport = syncTransport();
+    const open = async (isWarmup = false) => {
+      const db = await openKvDb(path.join(root, "kv.sqlite"), createLogger() as any, { isWarmup });
+      try {
+        expect(db.sync.isAvailable?.()).toBe(false);
+        expect(db.get("select 1 as present")).toEqual({ present: 1 });
+      } finally {
+        db.close();
+      }
+    };
+    try {
+      const missing = vi.spyOn(extension, "resolveCrsqliteExtensionPath").mockReturnValue(null);
+      connectSentry(transport.api);
+      await open();
+      connectSentry(transport.api, { packaged: true });
+      vi.stubEnv("ADE_RUNTIME_PROFILE", "embedded");
+      await open();
+      vi.stubEnv("ADE_RUNTIME_PROFILE", "full");
+      await open(true);
+      expect(await transport.tags()).toEqual([]);
+      await open();
+      await open();
+      missing.mockRestore();
+      let errcode = 5;
+      vi.spyOn(DatabaseSync.prototype, "loadExtension").mockImplementation(() => {
+        throw Object.assign(new Error("private-loader"), { errcode });
+      });
+      for (errcode of [5, 6, 8, 10]) await open();
+      expect(await transport.tags()).toEqual([
+        expect.objectContaining({ stage: "crsqlite", failure_kind: "extension_missing", outcome: "sync_disabled" }),
+      ]);
+      errcode = 1;
+      await open();
+      expect(await transport.tags()).toEqual([
+        expect.objectContaining({ failure_kind: "extension_missing" }),
+        expect.objectContaining({ stage: "crsqlite", failure_kind: "load_failed", outcome: "sync_disabled" }),
+      ]);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await transport.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps healed CRR mismatches quiet and isolates failed repair and surviving trigger reports", async () => {
+    const { DatabaseSync } = require("node:sqlite") as typeof SQLite;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "private-crr-"));
+    const transport = syncTransport();
+    const open = () => openKvDb(path.join(root, "kv.sqlite"), createLogger() as any);
+    let db: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      vi.stubEnv("ADE_RUNTIME_PROFILE", "full");
+      connectSentry(transport.api, { packaged: true });
+      db = await open();
+      db.run("insert into model_picker_favorites(model_id, created_at) values ('private-model', '2026-01-01')");
+      db.run("delete from model_picker_favorites__crsql_pks");
+      db.close();
+      db = await open();
+      expect(db.get("select count(*) as n from model_picker_favorites__crsql_pks")).toEqual({ n: 1 });
+      expect(await transport.tags()).toEqual([]);
+      db.run("delete from model_picker_favorites__crsql_pks");
+      db.close();
+      const prepare = DatabaseSync.prototype.prepare;
+      vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (this: SQLite.DatabaseSync, sql) {
+        if (sql.startsWith('create temp table "__ade_crr_stage_model_picker_favorites"')
+          || sql.startsWith('drop trigger if exists "model_picker_favorites__crsql_')) throw new Error("private-failure");
+        return prepare.call(this, sql);
+      });
+      db = await open();
+      expect(db.sync.isAvailable?.()).toBe(true);
+      expect(db.get("select count(*) as n from model_picker_favorites__crsql_pks")).toEqual({ n: 0 });
+      expect(db.get("select model_id from model_picker_favorites")).toEqual({ model_id: "private-model" });
+      db.close();
+      vi.spyOn(DatabaseSync.prototype, "loadExtension").mockImplementation(() => {});
+      db = await open();
+      expect(db.sync.isAvailable?.()).toBe(false);
+      expect(await transport.tags()).toEqual([
+        expect.objectContaining({ stage: "crr", failure_kind: "integrity_failed", outcome: "table_degraded" }),
+        expect.objectContaining({ stage: "crsqlite", failure_kind: "probe_failed", outcome: "sync_disabled" }),
+        expect.objectContaining({ stage: "crr", failure_kind: "trigger_disable_failed", outcome: "trigger_left" }),
+      ]);
+    } finally {
+      db?.close();
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await transport.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("persists a stable local site id and marks CRR tables", async () => {
     const dbPath = makeDbPath("ade-kvdb-sync-site-");
     const db = await openKvDb(dbPath, createLogger() as any);

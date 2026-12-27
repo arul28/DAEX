@@ -20,7 +20,7 @@ export function failureReason(error: unknown): string {
 
 type Details = {
   outcome?: "failed" | "saved_local" | "unavailable" | "not_filed" | "account_row_left" | "chats_left"
-    | "unknown" | "moved" | "interrupted" | "blocked";
+    | "unknown" | "moved" | "interrupted" | "blocked" | "sync_disabled" | "table_degraded" | "trigger_left";
   route?: "project" | "machine";
   reason?: "exit" | "invalid_tally";
   operation?: unknown;

@@ -52,6 +52,9 @@ export const ISOLATED_FAILURES = {
     ownership: ["fix_failed"],
   },
   desktop_failure: {
+    crsqlite: ["extension_missing", "load_failed", "probe_failed"],
+    crr: ["conversion_failed", "trigger_repair_failed", "trigger_drop_failed", "trigger_disable_failed",
+      "integrity_failed", "integrity_incomplete"],
     auto_save: ["checkout", "index", "status", "stage", "inspect", "write_tree", "commit", "local_ref", "snapshot"],
     auto_save_sync: ["list_remote", "invalid_ref", "fetch", "compare", "join", "record", "history", "push"],
     project_move: ["activity", "journal", "prepare", "copy", "git", "data", "verify", "switch", "unknown",
@@ -154,6 +157,9 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
   if (key === "desktop_failure" && stage === "service_install") {
     keep("install_step", ["predecessor_exit", "replacement_pid", "replacement_responsive", "launchd_register",
       "entrypoint_too_old", "timeout", "command_error", "command_failed"]);
+  }
+  if (key === "desktop_failure" && (stage === "crsqlite" || stage === "crr")) {
+    keep("outcome", ["sync_disabled", "table_degraded", "trigger_left"]);
   }
   if (key === "desktop_failure" && [
     "auto_save", "auto_save_sync", "project_move", "account_settings", "account_vault", "scene_save",
