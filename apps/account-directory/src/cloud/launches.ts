@@ -101,6 +101,7 @@ import {
   boughtPlanIdOf,
   linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
+  deletedByPerson,
   LAUNCH_ENDED_WITH_COMPUTER,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
@@ -816,6 +817,22 @@ function noteSignInStep(env: CloudEnv, deps: Pick<LaunchRouteDeps, "waitUntil">,
   }
 }
 
+/** `computerDeletedBy` of an ended launch. Its own computer can be gone while its lane goes on: a move gave it another one. */
+async function computerDeletedByOf(env: CloudEnv, row: LaunchRow): Promise<CloudLaunchRecord["computerDeletedBy"]> {
+  const last = await env.DB.prepare(`
+    with recursive lived (id, hop) as (
+      select ?1, 0
+      union all
+      select m.target_instance_id, lived.hop + 1 from lived join cloud_computer_moves m on m.source_instance_id = lived.id and m.user_id = ?2
+      where lived.hop < 50
+    )
+    select c.deleted_at, (select d.reason from cloud_delete_log d where d.instance_id = c.instance_id order by d.created_at limit 1) as reason
+    from lived join cloud_computers c on c.instance_id = lived.id and c.user_id = ?2 order by lived.hop desc limit 1
+  `).bind(row.instance_id, row.user_id).first<{ deleted_at: number | null; reason: string | null }>();
+  if (last?.deleted_at == null) return undefined;
+  return deletedByPerson({ reason: last.reason ?? "" }) ? "person" : "other";
+}
+
 /** One row of `GET /cloud/launches?active=1`. */
 function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
   const record = recordOf(row, now);
@@ -839,6 +856,7 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     // A cancel's warning reads these from the list too (`daex cloud jobs cancel`, the phone).
     computerInUse: record.computerInUse ?? false,
     keptComputerId: record.keptComputerId ?? null,
+    ...(record.computerDeleted ? { computerDeleted: true } : {}),
     ...(record.snapshot ? { snapshot: record.snapshot } : {}),
     ...(record.bot ? { bot: record.bot } : {}),
     provider: record.request?.chat?.provider ?? null,
@@ -3321,6 +3339,10 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
       if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;
       record.request = requestForReader(record.request, new URL(request.url).searchParams.get(CLOUD_KNOWN_FREE_MODELS_QUERY));
       await withSignInFacts(env, [{ row: current, answer: record }], deps);
+      if (current.instance_id && ["failed", "cancelled", "done"].includes(record.state)) {
+        const by = await computerDeletedByOf(env, current);
+        if (by) record.computerDeletedBy = by;
+      }
       return json(await withMacFacts(env, record, userId));
     }
     if (request.method === "DELETE") return await followedBy(await handleCancel(env, row, deps, request), env, launchId, deps);

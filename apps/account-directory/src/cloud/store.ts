@@ -1539,7 +1539,7 @@ export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer 
 export const LAUNCH_ENDED_WITH_COMPUTER = "This launch ended when its computer was deleted.";
 
 /** The person deleted the lane or its project. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
-const deletedByPerson = (by: DeleteArgs | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete";
+export const deletedByPerson = (by: Pick<DeleteArgs, "reason"> | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete";
 
 /**
  * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.

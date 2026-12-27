@@ -69,7 +69,7 @@ it.each([
 ])("a launch whose agent started never failed, with a setup step still running: %s", async (_label, goes) => {
   await reports("running", "done");
   await goes();
-  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true, computerInUse: false });
+  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true, computerInUse: false, computerDeletedBy: goes === personDeletes ? "person" : "other" });
   expect(await listed()).toEqual([]);
 });
 
@@ -162,3 +162,16 @@ it.each([["failed", "running"], ["cancelled", "done"]])(
     await expireChatMessages(harness.env, clock);
     expect(Object.fromEntries(harness.rows("select message_id, error from cloud_chat_messages").map((saved) => [saved.message_id, saved.error]))).toEqual(words);
   });
+
+it("a finished launch says who deleted its computer, and follows its lane to the computer of a move", async () => {
+  await reports("done", "done");
+  expect(await record()).toMatchObject({ state: "done" });
+  expect((await record()).computerDeletedBy).toBeUndefined();
+  // The move's new computer has the lane: nothing is lost.
+  harness.insert("cloud_computers", { ...harness.rows("select * from cloud_computers where instance_id = ?", MADE)[0]!, instance_id: "movednew1234", machine_key: "key-moved", request_id: null });
+  harness.insert("cloud_computer_moves", { source_instance_id: MADE, target_instance_id: "movednew1234", user_id: OWNER, created_at: clock });
+  await laneMoves();
+  expect((await record()).computerDeletedBy).toBeUndefined();
+  expect((await harness.send(OWNER, "DELETE", "/cloud/instances/movednew1234")).status).toBe(200);
+  expect(await record()).toMatchObject({ state: "done", computerDeletedBy: "person" });
+});

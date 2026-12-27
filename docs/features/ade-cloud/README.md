@@ -2916,7 +2916,7 @@ and cloud automations send it with no computer. Routes:
   other one is `failed`: a move, a cleanup or a lost computer is not a delete by
   the person. A Retry makes a new computer only while the agent stage has not
   begun, so no prompt runs twice. The record's `computerDeleted` marks all of
-  these. Rows saved as failed before this rule read by it too (`recordOf`).
+  these; `computerDeletedBy` says who deleted the lane's last computer. Rows saved as failed before this rule read by it too (`recordOf`).
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
   (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`
