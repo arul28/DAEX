@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import type { AdeDb, RemoteSettleTupleChange } from "../state/kvDb";
+import { laneAcceptsSessionsSql } from "../lanes/leadLaneSessions";
 import type { Logger } from "../logging/logger";
 import { deletePullRequestChatLinksForSessions } from "../prs/pullRequestRowCleanup";
 import { removeCursorMcpPlugin } from "../mcp/cursorMcpPluginDir";
@@ -2959,12 +2960,10 @@ export function createSessionService({
         params.push(args.manuallyNamed ? 1 : 0);
       }
 
-      if (typeof args.laneId === "string") {
-        const nextLaneId = args.laneId.trim();
-        if (nextLaneId.length) {
-          sets.push("lane_id = ?");
-          params.push(nextLaneId);
-        }
+      const nextLaneId = typeof args.laneId === "string" ? args.laneId.trim() : "";
+      if (nextLaneId) {
+        sets.push("lane_id = ?");
+        params.push(nextLaneId);
       }
 
       if (args.title !== undefined) {
@@ -3020,7 +3019,16 @@ export function createSessionService({
 
       if (sets.length) {
         params.push(sessionId);
-        db.run(`update terminal_sessions set ${sets.join(", ")} where id = ?`, params);
+        const update = `update terminal_sessions set ${sets.join(", ")} where id = ?`;
+        if (nextLaneId) {
+          const moved = db.runChanged(`${update} and (lane_id = ? or ${laneAcceptsSessionsSql})`, [...params, nextLaneId, nextLaneId]);
+          if (!moved) {
+            if (!currentSession) return null;
+            throw new AdeExpectedError("That lane is being deleted or is gone. Choose another lane.", "user");
+          }
+        } else {
+          db.run(update, params);
+        }
         emitChanged({ sessionId, reason: "meta-updated" });
         if (
           typeof args.pinned === "boolean"
@@ -3095,13 +3103,14 @@ export function createSessionService({
       const normalizedGoal = typeof goal === "string" && goal.trim().length
         ? goal.trim()
         : null;
-      db.run(
+      const inserted = db.runChanged(
         `
           insert into terminal_sessions(
             id, lane_id, pty_id, tracked, title, started_at, ended_at, exit_code, transcript_path,
             head_sha_start, head_sha_end, status, last_output_preview, last_output_at, summary, tool_type, resume_command, resume_metadata_json, chat_session_id, owner_pid, owner_process_started_at, goal,
             pinned, settled_at, settle_override, snoozed_until, snoozed_at
-          ) values (?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ) select ?, ?, ?, ?, ?, ?, ?, null, ?, null, null, ?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          where ${laneAcceptsSessionsSql}
         `,
         [
           sessionId,
@@ -3129,8 +3138,10 @@ export function createSessionService({
           importedHistory ? (importedHistory.settledAt ? "settled" : "active") : null,
           importedHistory?.snoozedUntil ?? null,
           importedHistory?.snoozedUntil ? lastActivityAt ?? startedAt : null,
+          laneId,
         ]
       );
+      if (!inserted) throw new AdeExpectedError("That lane is being deleted or is gone. Choose another lane.", "user");
       const createdLineage = normalizeSpawnLineage(resumeMetadata);
       const isChatCreated = normalizedToolType === "cursor" || Boolean(normalizedToolType?.endsWith("-chat"));
       if (!isChatCreated || createdLineage.orchestrationParentSessionId || createdLineage.spawnKind) {

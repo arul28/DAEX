@@ -2,8 +2,9 @@ import { captureError } from "../../../../shared/sentry/capture";
 import { stripElectronErrorWrapper } from "../../../../shared/codedError";
 import { BRAND } from "../../../../shared/brand";
 import { DELETED_LANE_KEEP_DAYS } from "../../../../shared/laneCleanup";
+import { readDeleteLaneTarget } from "../../../../shared/laneDeleteFollow";
 import { isRemoteOutcomeUnknownError } from "../../../../shared/runtimeErrors";
-import type { DeletedLaneSnapshot, DeleteLaneResult, LaneDeleteProgress, OpenProjectBinding } from "../../../../shared/types";
+import type { DeletedLaneSnapshot, DeleteLaneRequest, DeleteLaneResult, LaneDeleteProgress, OpenProjectBinding } from "../../../../shared/types";
 import { createPendingLaneDeleteProgress } from "../../../lib/laneDeleteProgress";
 import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
@@ -44,8 +45,11 @@ export type LaneDeleteOutcome = {
  */
 const FOREIGN_LANE_DELETE_SETTLE_MS = 15_000;
 
-function errorText(error: unknown): string {
+function errorText(error: unknown, options?: { leadProtected?: boolean }): string {
   const text = stripElectronErrorWrapper(error instanceof Error ? error.message : String(error));
+  if (options?.leadProtected && /lanes\.delete requires one laneId|laneId is required/i.test(text)) {
+    return `Update ${BRAND.NAME} on that computer to delete this lane from Delete Lead.`;
+  }
   // The check found nothing, and something changed since. A refusal that a second look can't change has no such advice.
   if (/enable force delete/i.test(text)) return "It has new changes since the check. Delete it again to see them.";
   return plainErrorText(error, `${BRAND.NAME} didn't get an answer. Try again in a moment.`);
@@ -103,21 +107,67 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   const { target, choices } = pick;
   if (!pin) return { pick, deleted: false, stays: ["Its computer isn't connected."] };
   const canBind = pick.work.canBindBranch === true;
+  const leadProtected = target.expectedSessionIds !== undefined;
+  if (leadProtected && (!canBind || pick.work.canBindSessions !== true)) {
+    return {
+      pick,
+      deleted: false,
+      stays: [
+        pick.work.unchecked
+          ? "Couldn't confirm that this computer can verify the lane's chats. Open Delete again."
+          : `Update ${BRAND.NAME} on that computer to delete this lane from Delete Lead.`,
+      ],
+    };
+  }
   if ((choices.keepChats && (!canBind || pick.work.canKeepChats !== true)) || (choices.githubBranch && (!canBind || !target.branchRef))) {
     return { pick, deleted: false, stays: ["This computer couldn't confirm those choices. Open Delete again."] };
   }
+  const common = {
+    expectedBranchRef: target.branchRef,
+    force: pick.takeWork,
+    deleteBranch: choices.localBranch,
+    ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
+    ...(choices.keepChats ? { keepChats: true } : {}),
+    ...(target.place.kind === "local" && target.place.archived ? { onlyIfArchived: true } : {}),
+  };
+  let request: DeleteLaneRequest;
+  try {
+    request = leadProtected
+      ? {
+        checkedLeadLaneId: target.laneId,
+        ...common,
+        expectedSessionIds: [...target.expectedSessionIds!],
+      }
+      : {
+        ...(canBind ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
+        ...common,
+      };
+    readDeleteLaneTarget(request);
+  } catch (error) {
+    return { pick, deleted: false, stays: [errorText(error)] };
+  }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
+  const { beforeDelete } = target;
+  // A failed membership read can itself be a lost reply. Only a delete's
+  // lost reply can be reconciled by looking for the lane on the other machine.
+  let refusal: string | null = null;
+  const check = beforeDelete && (async () => {
+    try {
+      await beforeDelete();
+      refusal = null;
+    } catch (error) {
+      refusal = errorText(error);
+      throw error;
+    }
+  });
   try {
-    const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete({
-      ...(canBind ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
-      expectedBranchRef: target.branchRef,
-      force: pick.takeWork,
-      deleteBranch: choices.localBranch,
-      ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
-      ...(choices.keepChats ? { keepChats: true } : {}),
-      ...(target.place.kind === "local" && target.place.archived ? { onlyIfArchived: true } : {}),
-    }, chatPin));
+    if (check) await check();
+    const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete(
+      request,
+      chatPin,
+      chatPin.kind === "remote" ? check : undefined,
+    ));
     row.leaveWhenGone();
     const stays = whatStayed(result, branchName(target.branchRef));
     const kept = result.keptChats?.reopened.length ?? 0;
@@ -135,7 +185,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
     };
   } catch (error) {
     // The answer was lost, not the delete: a lane that left the list was deleted after all.
-    const gone = row.machineId != null && isRemoteOutcomeUnknownError(error)
+    const gone = refusal == null && row.machineId != null && isRemoteOutcomeUnknownError(error)
       && await confirmForeignLaneDeleted(row.machineId, target.laneId).catch((confirmError) => {
         captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
         return false;
@@ -143,7 +193,9 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
     if (!gone) console.warn("[lanes] deleting a lane failed", error);
     row.leave();
     if (row.machineId) requestCrossMachineLanesForMachine(row.machineId);
-    return gone ? { pick, deleted: true, stays: [], copied: pick.takeWork } : { pick, deleted: false, stays: [errorText(error)] };
+    return gone
+      ? { pick, deleted: true, stays: [], copied: pick.takeWork }
+      : { pick, deleted: false, stays: [refusal ?? errorText(error, { leadProtected })] };
   } finally {
     ended();
   }
@@ -164,21 +216,29 @@ async function deleteGithubBranchOf({ target, repositoryPin }: LaneDeletePick): 
 
 async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep: (message: string) => void): Promise<LaneDeleteOutcome> {
   const { target, choices, work } = pick;
-  const { place } = target;
+  const { place, beforeDelete } = target;
   const stays: string[] = [];
   let copied = false;
   let keptChats: string | null = null;
   const row = place.kind === "cloud" && place.pin ? markRow(store, place.pin, target.laneId) : null;
   try {
-    // Best effort: a chat that still names the Lead shows as a normal one once the Lead is gone.
-    if (choices.keepChats) {
-      await target.releaseChats?.().catch((error) => console.warn("[lanes] releasing a Lead's kept chats failed", error));
+    if (choices.keepChats && target.releaseChats) {
+      if (beforeDelete) {
+        // Releasing changes the parent. Check before that write and again
+        // immediately before deleting, even if the release took a while.
+        await beforeDelete();
+        await target.releaseChats();
+      } else {
+        await target.releaseChats().catch((error) => console.warn("[lanes] releasing a Lead's kept chats failed", error));
+      }
     }
     if (place.kind === "chats") {
+      if (beforeDelete) await beforeDelete();
       await place.remove(choices.keepChats);
       return { pick, deleted: true, stays };
     }
     if (place.kind === "gone") {
+      if (beforeDelete) await beforeDelete();
       const left = await place.remove();
       if (left.stays) stays.push(left.stays);
       copied = work.copyKept && laneDeleteLoss(target, work, choices).length > 0;
@@ -189,6 +249,7 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
         keepChats: choices.keepChats && !place.onlyChats,
         ...(place.onlyChats ? { onlyChats: place.onlyChats } : {}),
         work,
+        beforeDelete,
         onStep,
       });
       if (!done.deleted) row?.leave();
@@ -293,14 +354,14 @@ export function laneDeleteStoreInFront(): AppStoreApi {
 /**
  * Deletes the lanes the person confirmed and says how it went: one toast that
  * follows it and turns into the result (what went, what stayed and why), and a
- * "deleting" mark on each lane's row. The dialog is closed by then. `subject`
+ * "deleting" mark on each lane's row. Delete Lead can stay open for a retry. `subject`
  * goes last, and only when every lane went. Resolves with what each lane did.
  */
 export async function runLaneDeletes(
   store: AppStoreApi,
   picks: readonly LaneDeletePick[],
   subject?: LaneDeleteSubject,
-): Promise<{ outcomes: LaneDeleteOutcome[]; done: boolean }> {
+): Promise<{ outcomes: LaneDeleteOutcome[]; done: boolean; subjectError?: string | null }> {
   const id = laneDeleteToastId(picks);
   const outcomes = new Map<LaneDeletePick, LaneDeleteOutcome>();
   const what = subject?.name ?? (picks.length === 1 ? picks[0]!.target.laneName : count(picks.length, "lane"));
@@ -331,17 +392,21 @@ export async function runLaneDeletes(
     })(),
   ]);
   const all = picks.map((pick) => outcomes.get(pick) ?? { pick, deleted: false, stays: [`${BRAND.NAME} didn't get to it.`] });
+  const rowsDone = all.every((outcome) => outcome.deleted);
   let subjectError: string | null = null;
-  if (subject) {
-    if (all.every((outcome) => outcome.deleted)) {
-      await subject.remove().catch((error: unknown) => { subjectError = errorText(error); });
-    } else {
-      subjectError = "Not all of its lanes went. Delete it again to finish.";
+  if (subject && rowsDone) {
+    try {
+      await subject.remove();
+    } catch (error) {
+      subjectError = errorText(error);
     }
   }
+  // A blocked Lead was never attempted. Its row errors belong to those
+  // rows, not to a second failure of the Lead chat itself.
+  const reason = rowsDone ? subjectError : "Not all of its lanes or chats were deleted. Try again to finish.";
   // With no lanes, the chat's own "Deleted" notice with its Undo says it.
-  const result = subject && !picks.length && !subjectError ? null : resultToast(all, subject ? { name: subject.name, error: subjectError } : null);
+  const result = subject && !picks.length && !subjectError ? null : resultToast(all, subject ? { name: subject.name, error: reason } : null);
   if (result) showToast({ id, ...result });
   else dismissToast(id);
-  return { outcomes: all, done: subjectError == null && all.every((outcome) => outcome.deleted) };
+  return { outcomes: all, done: rowsDone && subjectError == null, ...(subject ? { subjectError } : {}) };
 }

@@ -74,11 +74,13 @@ export async function removeCloudLane(input: {
   laneName: string;
   keepChats: boolean;
   onlyChats?: readonly string[];
+  /** Recheck the confirmed row after any work read or no-copy question. */
+  beforeDelete?: () => Promise<void>;
   /** The check that the person confirmed. */
   work: { lines: readonly CloudLaneWorkLane[]; unchecked: boolean; copyKept: boolean; restedAt?: number; readAt: number };
   onStep: (message: string) => void;
 }): Promise<CloudLaneRemoval> {
-  const { instanceId, laneName, keepChats, work, onStep } = input;
+  const { instanceId, laneName, keepChats, work, onStep, beforeDelete } = input;
   const onlyChats = input.onlyChats?.slice();
   if (cloudLaneDeleteUnderWay(instanceId)) return { deleted: false, message: "It is being deleted already." };
   let deleted = false;
@@ -93,8 +95,9 @@ export async function removeCloudLane(input: {
       restedAt = now.restedAt;
     }
     setCloudLaneDeletePhase(instanceId, "deleting");
-    const remove = (withoutCopy: boolean) => {
+    const remove = async (withoutCopy: boolean) => {
       onStep("This can take a few minutes.");
+      if (beforeDelete) await beforeDelete();
       return deleteCloudLane(instanceId, {
         skipCheck: true,
         keepChats,

@@ -77,6 +77,14 @@ import {
   LaneUnsavedWorkError,
   worktreeRemovalRefusal,
 } from "./laneFolderRemoval";
+import {
+  checkLaneMerge,
+  clearInterruptedLeadDelete,
+  guardLeadLaneSessions,
+  keepInterruptedLeadLane,
+  leadLaneMustStay,
+  LEAD_DELETE_PREFIX,
+} from "./leadLaneSessions";
 import { LaneKeptError, laneDeleteGuard, refuseLaneWithOpenLead } from "./openLeadGuard";
 import {
   HOT_SPARE_POOL_DIR_NAME,
@@ -3552,6 +3560,10 @@ export function createLaneService({
         const releaseCloudRunners = prepareCloudRunnerRelease(row.id, "deleted");
         db.run("begin immediate");
         try {
+          if (leadLaneMustStay(db, row.id)) {
+            db.run("commit");
+            continue;
+          }
           cleanupLaneDatabaseRows(row.id);
           db.run("commit");
         } catch (error) {
@@ -3601,6 +3613,7 @@ export function createLaneService({
        * repair and the create-path raced-adoption absorb.
    */
   const mergeDuplicateLaneInto = (keeperId: string, duplicateId: string): void => {
+    checkLaneMerge(db, keeperId, duplicateId);
     // Sessions and their session-scoped Linear links follow the lane.
     db.run("update claude_sessions set lane_id = ? where lane_id = ?", [keeperId, duplicateId]);
     db.run("update terminal_sessions set lane_id = ? where lane_id = ?", [keeperId, duplicateId]);
@@ -4943,8 +4956,9 @@ export function createLaneService({
     laneId: string;
     worktreePath: string;
     ownerLabel: string;
+    deletingLead?: boolean;
   }) => {
-    const operationToken = randomUUID();
+    const operationToken = (args.deletingLead ? LEAD_DELETE_PREFIX : "") + randomUUID();
     const acquired = laneStorageWorktreeLocks.acquire({
       ...args,
       worktreePath: canonicalPath(args.worktreePath),
@@ -6141,6 +6155,7 @@ export function createLaneService({
           untrack();
         }
         invalidateLanePathCaches();
+        clearInterruptedLeadDelete(db, laneId);
         logger.info("lane.worktree_recreated", { laneId, worktreePath: targetPath, branch: branchName });
         return { recreated: true, worktreePath: targetPath, branch: branchName };
       });
@@ -6252,7 +6267,9 @@ export function createLaneService({
     checkChoices(row);
     if (args.onlyIfArchived === true && row.status !== "archived") throw new LaneKeptError("Kept: it was restored.");
     const checkKept = laneDeleteGuard(db, { laneId, wasArchived: row.status === "archived", automatic: runtimeOpts?.automatic });
+    let checkSessions: (() => void) | undefined;
     const refuseIfKept = () => {
+      checkSessions?.();
       checkChoices(args.expectedBranchRef === undefined ? row : getLaneRow(laneId));
       checkKept();
     };
@@ -6367,20 +6384,23 @@ export function createLaneService({
       await new Promise<void>((resolve) => setImmediate(resolve));
       const t0 = Date.now();
       try {
+        // A progress notification yields to other writers before the stop.
+        if (name === "stop_chats" || name === "stop_ptys") checkSessions?.();
         const result = await work();
         step.detail = result?.detail;
         step.status = "completed";
       } catch (error) {
         const errorMessage = error instanceof Error ? error.message : String(error);
-        step.status = fatal ? "failed" : "warning";
+        const stop = fatal || (checkSessions != null && error instanceof LaneKeptError);
+        step.status = stop ? "failed" : "warning";
         step.errorMessage = errorMessage;
         step.completedAt = new Date().toISOString();
         step.durationMs = Date.now() - t0;
-        if (!fatal) {
+        if (!stop) {
           recordNonFatalFailure(name, errorMessage);
         }
         broadcastDeleteEvent(progress);
-        if (fatal) throw error;
+        if (stop) throw error;
         return;
       }
       step.completedAt = new Date().toISOString();
@@ -6409,6 +6429,7 @@ export function createLaneService({
         laneId,
         worktreePath: row.worktree_path,
         ownerLabel: `Delete: ${row.name}`,
+        deletingLead: args.expectedSessionIds !== undefined,
       });
     } catch (error) {
       finishDeleteOperation("failed", { error: error instanceof Error ? error.message : String(error) });
@@ -6434,6 +6455,10 @@ export function createLaneService({
     let laneDeleted = false;
     let deletedBranch: { name: string; tip: string } | null = null as { name: string; tip: string } | null;
     try {
+      if (args.expectedSessionIds !== undefined) {
+        if (!hasWorktree) keepInterruptedLeadLane(db, laneId);
+        checkSessions = guardLeadLaneSessions(db, laneId, storageLock.token, args.expectedSessionIds);
+      }
       if (deleteBranch && row.branch_ref) {
         branchesBeingDeleted.set(laneId, branchNameForDelete(row.branch_ref, remoteName.trim() || "origin"));
       }
@@ -6744,6 +6769,7 @@ export function createLaneService({
               }
             }
           }
+          if (checkSessions) keepInterruptedLeadLane(db, laneId);
           setDeleteStoppable(true);
           return runGitWorktreeMutation(async () => {
             setDeleteStoppable(false);
@@ -6762,6 +6788,7 @@ export function createLaneService({
             const removeResidualDirectory = async (detail: string, failurePrefix?: string) => {
               // Read first: the delete can take the folder's `.git` pointer and then stop.
               const ownRecord = findOwnWorktreeRecord(row.worktree_path, projectRoot);
+              checkSessions?.();
               try {
                 await removeWorktreeDirectoryWithRecovery(row.worktree_path);
               } catch (rmError) {
@@ -6957,6 +6984,7 @@ export function createLaneService({
             // future deletes.
             // English messages, so the submodule refusal below matches on any locale.
             setDeleteStoppable(true);
+            checkSessions?.();
             const removeRes = await runGit(removeArgs, {
               cwd: projectRoot,
               timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS,
@@ -6992,6 +7020,7 @@ export function createLaneService({
             if (!force && /containing submodules/i.test(original)) {
               await refuseWorkWrittenSince();
               setDeleteStoppable(true);
+              checkSessions?.();
               const forcedRes = await runGit(
                 ["worktree", "remove", "--force", row.worktree_path],
                 { cwd: projectRoot, timeoutMs: GIT_TREE_WRITE_TIMEOUT_MS, signal: deleteGitWrite.signal },
@@ -7052,6 +7081,7 @@ export function createLaneService({
           });
           if (refCheck.exitCode !== 0) return { detail: "ref not found" };
           const tip = (await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}`], { cwd: projectRoot, timeoutMs: 8_000 })).stdout.trim();
+          checkSessions?.();
           await runGitOrThrow(["branch", "-D", branchName], { cwd: projectRoot, timeoutMs: 30_000 });
           if (tip) deletedBranch = { name: branchName, tip };
           return { detail: branchName };
@@ -7120,6 +7150,7 @@ export function createLaneService({
         if (await hasSymlinkInManagedPath(packAdeDir, lanePackDir)) {
           throw new Error(`${BRAND.NAME} will not delete generated lane data through a symbolic link.`);
         }
+        checkSessions?.();
         try {
           await fs.promises.rm(lanePackDir, { recursive: true, force: true });
           return { detail: lanePackDir };
@@ -7230,6 +7261,13 @@ export function createLaneService({
       return { leftoverWorktree: progress.leftoverWorktree ?? null, savedWork: progress.savedWork ?? null, ...(nonFatalFailures.length ? { warnings: nonFatalFailures } : {}), ...(keptChats ? { keptChats } : {}) };
     } catch (error) {
       progress.leftoverWorktree = null;
+      if (args.expectedSessionIds !== undefined && fs.existsSync(row.worktree_path)) {
+        try {
+          clearInterruptedLeadDelete(db, laneId);
+        } catch (cause) {
+          logger.warn("lane.delete.clear_interrupted_failed", { laneId, error: String(cause) });
+        }
+      }
       if (error instanceof LaneKeptError && deletedBranch) {
         // The lane stays, so its branch comes back.
         const back = await runGit(["branch", deletedBranch.name, deletedBranch.tip], { cwd: projectRoot, timeoutMs: 8_000 });
@@ -10035,13 +10073,14 @@ export function createLaneService({
     ): Promise<DeleteLaneResult> {
       const laneId = args.laneId;
       const background = args.background === true;
+      const expectedSessionIds = args.expectedSessionIds === undefined ? undefined : [...new Set(args.expectedSessionIds)].sort();
       // Background changes only how the caller waits. Join only the same
       // confirmed operation, including the distinction between unbound and null.
       const choices = JSON.stringify([
         args.expectedBranchRef !== undefined, args.expectedBranchRef,
         args.deleteBranch ?? true, args.deleteRemoteBranch ?? false, args.requireRemoteBranchDelete ?? false,
         args.remoteName ?? "origin", args.force ?? false, args.keepChats ?? false,
-        args.onlyIfArchived ?? false, runtimeOpts?.automatic ?? false,
+        args.onlyIfArchived ?? false, runtimeOpts?.automatic ?? false, expectedSessionIds,
       ]);
       const running = deleteInFlightByLaneId.get(laneId);
       if (running) {
@@ -10057,7 +10096,7 @@ export function createLaneService({
       const accepted = new Promise<null>((resolve) => {
         markAccepted = () => resolve(null);
       });
-      const run = runLaneDelete({ ...args }, runtimeOpts, () => markAccepted());
+      const run = runLaneDelete({ ...args, expectedSessionIds }, runtimeOpts, () => markAccepted());
       // `accepted` resolves after the checks; `run` rejects when one of them
       // refuses. Racing them answers `accepted` early without hiding a refusal.
       const acceptedResult = Promise.race([accepted, run]).then(
@@ -10346,6 +10385,7 @@ export function createLaneService({
         envInitialized: false,
         canKeepChats: canKeepChats(),
         canBindBranch: true,
+        canBindSessions: true,
       };
     },
 

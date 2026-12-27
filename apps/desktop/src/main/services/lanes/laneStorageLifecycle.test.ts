@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type AdeDb } from "../state/kvDb";
 import { openFreshKvDb } from "../../../test/freshKvDb";
+import { createSessionService } from "../sessions/sessionService";
 import { createLaneService } from "./laneService";
 
 vi.mock("../git/git", async (importOriginal) => ({
@@ -688,6 +689,84 @@ describe("lane storage lifecycle", () => {
       vi.useRealTimers();
     }
   });
+
+  it("rejects a changed Lead roster before accepting or stopping anything, and releases the lane", async () => {
+    const { db, service } = await fixture();
+    const sessions = createSessionService({ db });
+    const laneId = "12345678-lane";
+    const chat = { laneId, tracked: true, title: "Chat", startedAt: new Date().toISOString(), ptyId: null, transcriptPath: "" };
+    sessions.create({ ...chat, sessionId: "other", toolType: "codex-chat" });
+    db.run("update terminal_sessions set archived_at = ?, settled_at = ? where id = 'other'", [chat.startedAt, chat.startedAt]);
+    const teardownEnv = vi.fn(async () => {});
+    const request = { laneId, background: true, deleteBranch: false, expectedSessionIds: [] };
+    await expect(service.delete(request, { teardownEnv })).rejects.toThrow(/joined this lane/);
+    expect(teardownEnv).not.toHaveBeenCalled();
+    expect(service.listDeleteProgress()[0]?.steps.some((step) => step.name === "stop_chats" && step.startedAt)).toBe(false);
+    expect(sessions.get("other")?.laneId).toBe(laneId);
+    sessions.create({ ...chat, sessionId: "after" });
+    expect(sessions.get("after")?.laneId).toBe(laneId);
+    db.close();
+  });
+
+  it("checks the destination on creation and moves, and only joins the same confirmed Lead roster", async () => {
+    const { db, service, root, projectId } = await fixture();
+    installGitStub();
+    const laneId = "12345678-lane";
+    const sessions = createSessionService({ db });
+    const chat = { laneId, tracked: true, title: "Chat", startedAt: new Date().toISOString(), ptyId: null, transcriptPath: "" };
+    db.run(`insert into lanes(id, project_id, name, lane_type, base_ref, branch_ref, worktree_path, status, created_at)
+      values ('main', ?, 'Main', 'primary', 'main', 'main', ?, 'active', ?)`, [projectId, root, chat.startedAt]);
+    sessions.create({ ...chat, sessionId: "outside", laneId: "main" });
+    sessions.create({ ...chat, sessionId: "terminal", toolType: "shell" });
+    sessions.create({ ...chat, sessionId: "attached", toolType: "shell", chatSessionId: "owner" });
+    sessions.create({ ...chat, sessionId: "side", toolType: "codex-chat" });
+    sessions.upsertSpawnLineage([{ sessionId: "side", isHidden: true }]);
+    const request = { laneId, deleteBranch: false, expectedSessionIds: ["terminal", "left"] };
+    await expect(service.delete({ ...request, background: true })).resolves.toMatchObject({ accepted: true });
+    const result = service.delete({ ...request, expectedSessionIds: ["left", "terminal"] });
+    await expect(service.delete({ ...request, expectedSessionIds: ["terminal"] })).rejects.toThrow(/different choices/);
+    await expect(service.delete({ laneId, deleteBranch: false })).rejects.toThrow(/different choices/);
+    expect(() => sessions.create({ ...chat, sessionId: "late" })).toThrow(/being deleted/);
+    expect(() => sessions.updateMeta({ sessionId: "outside", laneId })).toThrow(/being deleted/);
+    expect(sessions.get("outside")?.laneId).toBe("main");
+    await result;
+    expect(sessions.get("terminal")).toBeNull();
+    expect(sessions.get("outside")?.laneId).toBe("main");
+    expect(() => sessions.create({ ...chat, sessionId: "late" })).toThrow(/gone/);
+    db.close();
+  });
+
+  it.each(["stop_chats", "git_worktree_remove", "database_cleanup"] as const)(
+    "keeps a session synced at %s, even on the next worktree scan",
+    async (stepName) => {
+      const { root, db, projectId, worktreesDir, worktreePath } = await fixture();
+      const laneId = "12345678-lane";
+      if (stepName !== "database_cleanup") fs.mkdirSync(worktreePath, { recursive: true });
+      installGitStub();
+      const config = { db, projectRoot: root, projectId, defaultBaseRef: "main", worktreesDir };
+      let inserted = false;
+      const service = createLaneService({
+        ...config,
+        onDeleteEvent: ({ progress }) => {
+          if (inserted || !progress.steps.some((step) => step.name === stepName && step.status === "running")) return;
+          inserted = true;
+          // A replicated row bypasses the local session writers.
+          db.run(`insert into terminal_sessions(id, lane_id, tracked, title, started_at, transcript_path, status, tool_type)
+            values ('late', ?, 1, 'Late', ?, '', 'running', 'claude-chat')`, [laneId, new Date().toISOString()]);
+        },
+      });
+      await expect(service.delete({ laneId, deleteBranch: false, expectedSessionIds: [] })).rejects.toThrow(/joined this lane/);
+      expect(db.get("select 1 from lane_worktree_locks where lane_id = ?", [laneId])).toBeNull();
+      if (stepName === "database_cleanup") {
+        vi.mocked(runGitOrThrow).mockResolvedValue(`worktree ${root}\nbranch refs/heads/main\n\n` as never);
+        await createLaneService(config).list({ includeStatus: false });
+      } else {
+        expect(fs.existsSync(worktreePath)).toBe(true);
+      }
+      expect(createSessionService({ db }).get("late")?.laneId).toBe(laneId);
+      db.close();
+    },
+  );
 
   it("holds the persistent lifecycle lock while deleting a lane", async () => {
     const { root, db, service, projectId, worktreesDir, worktreePath } = await fixture();
