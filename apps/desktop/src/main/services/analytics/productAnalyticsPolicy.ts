@@ -55,6 +55,8 @@ import {
   GITHUB_WRITE_METHOD_VALUES,
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
+  HOME_SAMPLE_PROMPT_GROUPS,
+  HOME_SAMPLE_PROMPTS,
   HOME_PROMPT_DESTINATIONS,
   WEB_NO_MACHINE_HOME_CTAS,
   WEB_NO_MACHINE_HOME_SURFACES,
@@ -255,6 +257,7 @@ const STRING_PROPERTIES = new Set([
   "auth_method", "write_method", "gh_expiring", "connect_mode",
   "banner_id", "banner_action", "banner_tone",
   "project_count_bucket", "free_github_gate_mode", "destination", "checkout_mode",
+  "sample_prompt_group", "sample_prompt",
   "storage_kind", "credential_source",
 ]);
 const NUMBER_PROPERTIES = new Set([
@@ -834,6 +837,7 @@ const ANALYTICS_ONLY_ACTIONS = new Set([
   // landing seen, first prompt attempted/blocked/sent, instant hosted project
   // created, and cloud chat auto-opened. Closed enums and numeric ms only.
   "home_landing_seen",
+  "home_sample_prompt_used",
   "home_prompt_attempted",
   "home_prompt_blocked",
   "home_prompt_sent",
@@ -908,6 +912,7 @@ const EVENT_PROPERTY_KEYS: Record<ProductAnalyticsEventName, ReadonlySet<string>
     "banner_id", "banner_action", "banner_tone",
     // Focus Home funnel, Onboarding Tour trigger, Publish to GitHub, and Artifacts/Copy health.
     "has_projects", "project_count_bucket", "free_github_gate_mode",
+    "sample_prompt_group", "sample_prompt",
     "destination", "checkout_mode", "wait_ms", "trigger",
     "storage_kind", "credential_source",
   ]),
@@ -1460,6 +1465,8 @@ const SAFE_STRING_VALUES: Partial<Record<string, ReadonlySet<string>>> = {
   banner_tone: new Set<string>(APP_BANNER_ANALYTICS_TONES),
   project_count_bucket: new Set<string>(["0", "1", "2_5", "6_plus"]),
   free_github_gate_mode: new Set<string>(HOME_LANDING_GATE_MODES),
+  sample_prompt_group: new Set<string>(HOME_SAMPLE_PROMPT_GROUPS),
+  sample_prompt: new Set<string>(HOME_SAMPLE_PROMPTS),
   destination: new Set<string>(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set<string>(HOME_CHECKOUT_MODES),
   storage_kind: new Set<string>(PUBLISH_STORAGE_KINDS),

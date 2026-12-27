@@ -1064,7 +1064,7 @@ persisted in D1.
 
 **Zero-GitHub onboarding, Publish to GitHub, and project copy.** Desktop and
 hosted web emit closed `ade_feature_used` events under `home`
-(`home_landing_seen`, `home_prompt_attempted`, `home_prompt_blocked`,
+(`home_landing_seen`, `home_sample_prompt_used`, `home_prompt_attempted`, `home_prompt_blocked`,
 `home_prompt_sent`, `instant_project_created`, `cloud_chat_auto_opened`),
 `projects` (`publish_started`, `publish_completed`, `publish_failed`,
 `project_copy`), and `artifacts` (`auto_save_skipped_file`,
