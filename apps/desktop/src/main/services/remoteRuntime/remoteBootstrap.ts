@@ -1072,6 +1072,7 @@ async function readRemoteRuntimeIdentity(
   client: Client,
   layout: RemoteRuntimeLayout,
   linuxTarget?: string,
+  linux = Boolean(linuxTarget),
 ): Promise<{
   missingDependencies: boolean;
   markerVersion: string | null;
@@ -1093,11 +1094,17 @@ async function readRemoteRuntimeIdentity(
         "fi",
       ].join("\n")
     : version;
-  const result = await execSsh(client, [
+  const command = [
     remotePreflightSection("marker_version", `cat ${layout.versionExpr} 2>/dev/null || true`),
     remotePreflightSection("marker_sha256", `cat ${layout.sha256Expr} 2>/dev/null || true`),
     remotePreflightSection("executable_version", identity),
-  ].join("; "));
+  ].join("; ");
+  const result = await execSsh(client, linux ? linuxRuntimeTransaction(layout, command, true) : command);
+  if (linux && result.code !== 0) {
+    // An unusable alternate must not prevent a clean primary installation.
+    if (!linuxTarget) return { missingDependencies: false, markerVersion: null, executableVersion: null, remoteBinarySha256: null };
+    throw new Error(result.stderr.trim() || "Could not recover the Linux runtime.");
+  }
   const sections = parseRemotePreflightSections(result.stdout);
   return {
     missingDependencies: sections.missing_dependencies === "yes",
@@ -1742,6 +1749,7 @@ async function uploadRuntimeBinary(
   localPath: string,
   appVersion: string,
   localBinarySha256: string,
+  linuxLive = false,
 ): Promise<void> {
   const tempSuffix = remoteUploadTempSuffix();
   const tempExpr = `${layout.binaryExpr}.${tempSuffix}`;
@@ -1752,7 +1760,7 @@ async function uploadRuntimeBinary(
   );
   try {
     await uploadSshFile(client, target, route, connectedConfig, localPath, tempExpr);
-    await execSshOrThrow(client, [
+    const finalize = [
       remoteFileMatchesCommand(tempExpr, fileSizeBytes(localPath), localBinarySha256),
       `chmod +x ${tempExpr}`,
       `mv -f ${tempExpr} ${layout.binaryExpr}`,
@@ -1760,7 +1768,9 @@ async function uploadRuntimeBinary(
       `printf '%s\\n' ${shellQuote(localBinarySha256)} > ${layout.sha256Expr}`,
       `chmod 600 ${layout.versionExpr}`,
       `chmod 600 ${layout.sha256Expr}`,
-    ].join(" && "), `Uploaded ${BRAND.NAME} service did not pass size and checksum verification.`);
+    ].join(" && ");
+    await execSshOrThrow(client, linuxLive ? linuxRuntimeTransaction(layout, `sync -f . && ${finalize}`) : finalize,
+      `Uploaded ${BRAND.NAME} service did not pass size and checksum verification.`);
   } catch (error) {
     await execSsh(client, `rm -f ${tempExpr}`).catch(() => undefined);
     throw error;
@@ -1769,9 +1779,118 @@ async function uploadRuntimeBinary(
 
 class RejectedLinuxPayload extends Error {}
 
-// All uploads, checks and the no-service probe run in a private sibling tree.
-// Only the short rename sequence touches live paths. Keep backups outside the
-// staging directory so even a failed rollback cannot delete the previous copy.
+// The directory lock dies with the remote shell. A rename into the fixed
+// journal publishes the entire rollback record before any live rename. Both
+// commit and completed recovery retire it by renaming it back to the upload.
+function linuxRuntimeTransaction(layout: RemoteRuntimeLayout, command: string, readOnly = false): string {
+  // Keep the parent locked until the probe finishes, without passing the
+  // descriptor to the runtime or any descendants it might leave behind.
+  const action = readOnly ? `(
+${command}
+) 9<&-` : command;
+  return `sh -c ${shellQuote(`set -e
+prepare() {
+  cd "${layout.homeDirExpr}"
+  tx=.runtime-promote-v1
+  exists() { test -e "$1" || test -L "$1"; }
+  if ! command -v flock >/dev/null; then
+    if exists .runtime-promote || exists "$tx"; then exit 1; fi
+    ${readOnly ? "return 0" : "exit 1"}
+  fi
+  exec 9<.
+  flock -w 10 9
+  valid_name() {
+    case "$1" in *[!a-z0-9.-]*) return 1;; esac
+    echo "$1" | grep -Eq '^[.]runtime-upload-[0-9]+-[0-9]{13}-[0-9a-f]{8}[.]tmp$'
+  }
+  owned() {
+    test -d "$1" && ! test -L "$1" && test -f "$1/.daex-upload" &&
+      ! test -L "$1/.daex-upload" && test "$(cat "$1/.daex-upload")" = "$2"
+  }
+  select_files() {
+    case "$1" in
+      linux-x64|linux-arm64) files="runtime/$1";;
+      *) exit 1;;
+    esac
+    case "$2" in
+      pair) files="$files bin/ade.version bin/ade.sha256 bin/ade";;
+      deps) ;;
+      *) exit 1;;
+    esac
+    for dir in bin runtime; do
+      test ! -L "$dir"
+      test ! -L "$upload/$dir"
+      test ! -L "$tx/$dir"
+      test ! -L "$tx/old/$dir"
+    done
+  }
+  retire() {
+    sync -f .
+    mv -T "$tx" "$upload"
+    sync -f .
+  }
+  # An unrecognized older lock cannot safely identify its backups.
+  if exists .runtime-promote; then exit 1; fi
+  if exists "$tx"; then
+    test -d "$tx"
+    test ! -L "$tx"
+    test -f "$tx/.daex-upload"
+    test ! -L "$tx/.daex-upload"
+    upload=$(cat "$tx/.daex-upload")
+    valid_name "$upload"
+    if exists "$upload"; then exit 1; fi
+    test -d "$tx/old"
+    test ! -L "$tx/old"
+    select_files "$(cat "$tx/arch")" "$(cat "$tx/mode")"
+    sync -f .
+    for f in $files; do
+      if ! exists "$tx/$f"; then
+        test "$(stat -c %d:%i "$f")" = "$(cat "$tx/$f.inode")"
+        mv -T "$f" "$tx/$f"
+      fi
+      if exists "$tx/old/$f"; then
+        if exists "$f"; then exit 1; fi
+        mv -T "$tx/old/$f" "$f"
+      fi
+    done
+    retire
+  fi
+  # Only marked uploads qualify. Even a long, idle transfer holds its flock.
+  for d in .runtime-upload-*.tmp; do
+    owned "$d" "$d" && valid_name "$d" || continue
+    test -n "$(find "$d" -maxdepth 0 -mmin +10 -print)" || continue
+    (flock -n 8 && rm -rf -- "$d") 8<"$d" || true
+  done
+}
+${readOnly ? `if test -d "${layout.homeDirExpr}"; then prepare; fi` : "prepare"}
+${action}`)}`;
+}
+
+// Keep a lease across SFTP, streaming fallback and extraction. SSH EOF releases
+// it on disconnect. The home lock separately protects the journal during moves.
+function holdLinuxUpload(client: Client, stage: string): Promise<() => void> {
+  return new Promise((resolve, reject) => {
+    client.exec(`flock -n "${stage}" sh -c 'echo ready; cat >/dev/null'`, (error, stream) => {
+      if (error) return reject(error);
+      const fail = () => {
+        clearTimeout(timer);
+        reject(new Error("Could not lock the Linux runtime upload."));
+      };
+      const timer = setTimeout(() => { fail(); stream.close(); }, 10_000);
+      stream.once("error", fail);
+      stream.once("close", fail);
+      stream.stderr.resume();
+      let pending = "";
+      stream.on("data", (chunk: Buffer) => {
+        pending = (pending + chunk.toString()).slice(-128);
+        if (!pending.endsWith("ready\n")) return;
+        clearTimeout(timer);
+        resolve(() => stream.end());
+      });
+    });
+  });
+}
+
 async function installLinuxRuntime(
   client: Client,
   target: RemoteRuntimeTarget,
@@ -1783,8 +1902,8 @@ async function installLinuxRuntime(
   archive: string,
   binary: { path: string; sha256: string } | null,
 ): Promise<void> {
-  const suffix = remoteUploadTempSuffix();
-  const stage = `${layout.homeDirExpr}/.runtime-${suffix}`;
+  const name = `.runtime-${remoteUploadTempSuffix()}`;
+  const stage = `${layout.homeDirExpr}/${name}`;
   const staged = {
     ...layout,
     binDirExpr: `${stage}/bin`,
@@ -1794,44 +1913,46 @@ async function installLinuxRuntime(
     runtimeDirExpr: `${stage}/runtime`,
   };
   const failure = `Unable to install the Linux ${BRAND.NAME} runtime.`;
-  await execSshOrThrow(client, `mkdir -p ${layout.binDirExpr} ${layout.runtimeDirExpr} && mkdir -m 700 ${stage}`, failure);
+  await execSshOrThrow(client, [
+    `mkdir -p ${layout.binDirExpr} ${layout.runtimeDirExpr}`,
+    `mkdir -m 700 ${stage}`,
+    `echo ${name} > ${stage}/.daex-upload`,
+  ].join(" && "), failure);
+  let release: (() => void) | undefined;
   try {
+    release = await holdLinuxUpload(client, stage);
     if (binary) {
       await uploadRuntimeBinary(client, target, route, config, staged, binary.path, version, binary.sha256);
     }
     await uploadNativeDepsBundle(client, target, route, config, staged, arch, archive, version);
-    const paths = [`runtime/${arch}`, ...(binary ? ["bin/ade.version", "bin/ade.sha256", "bin/ade"] : [])];
-    // Serialize competing bootstraps. An absent staged path means its rename
-    // completed, even if the shell was interrupted before the next instruction.
-    const promote = [
-      "set -e",
-      `cd "${layout.homeDirExpr}"`,
-      `stage=".runtime-${suffix}"`,
-      `files="${paths.join(" ")}"`,
-      'for f in $files; do test -e "$stage/$f"; done',
-      "rollback() {",
-      "  trap '' HUP INT TERM",
-      "  set +e",
-      '  for f in $files; do',
-      '    if ! test -e "$stage/$f"; then mv -T "$f" "$stage/$f"; fi',
-      '    if test -e "$f.$stage" || test -L "$f.$stage"; then mv -T "$f.$stage" "$f"; fi',
-      "  done",
-      "  rmdir .runtime-promote",
-      "}",
-      "mkdir .runtime-promote",
-      "trap rollback EXIT",
-      "trap 'exit 1' HUP INT TERM",
-      'for f in $files; do',
-      '  if test -e "$f" || test -L "$f"; then mv -T "$f" "$f.$stage"; fi',
-      '  mv -T "$stage/$f" "$f"',
-      "done",
-      "trap - EXIT HUP INT TERM",
-      "rmdir .runtime-promote",
-      'for f in $files; do rm -rf "$f.$stage" || true; done',
-    ].join("\n");
-    await execSshOrThrow(client, `sh -c ${shellQuote(promote)}`, failure);
+    await execSshOrThrow(client, linuxRuntimeTransaction(layout, `
+upload=${name}
+owned "$upload" "$upload"
+select_files "${arch}" "${binary ? "pair" : "deps"}"
+mkdir "$upload/old" "$upload/old/bin" "$upload/old/runtime"
+echo ${arch} > "$upload/arch"
+echo ${binary ? "pair" : "deps"} > "$upload/mode"
+for f in $files; do
+  test -e "$upload/$f"
+  case "$f" in bin/*) test ! -d "$f";; esac
+  stat -c %d:%i "$upload/$f" > "$upload/$f.inode"
+done
+test "$(stat -c %d "$upload")" = "$(stat -c %d bin)"
+test "$(stat -c %d "$upload")" = "$(stat -c %d runtime)"
+sync -f .
+mv -T "$upload" "$tx"
+sync -f .
+for f in $files; do
+  if exists "$f"; then mv -T "$f" "$tx/old/$f"; fi
+  mv -T "$tx/$f" "$f"
+done
+retire`), failure);
   } finally {
-    await execSsh(client, `rm -rf ${stage}`, { timeoutMs: 30_000 }).catch(() => undefined);
+    release?.();
+    // Recover ordinary failures immediately. A lost connection leaves the
+    // journal intact for the next identity read. Never clean a live journal.
+    await execSsh(client, linuxRuntimeTransaction(layout,
+      `if owned ${name} ${name}; then rm -rf -- ${name}; fi`), { timeoutMs: 30_000 }).catch(() => undefined);
   }
 }
 
@@ -2949,7 +3070,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
 
     if (!bundledBinary && !executableRuntimeVersion) {
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
-        const candidateIdentity = await readRemoteRuntimeIdentity(ssh, candidateLayout);
+        const candidateIdentity = await readRemoteRuntimeIdentity(ssh, candidateLayout, undefined, arch.platform === "linux");
         const candidateExecutableVersion = candidateIdentity.executableVersion;
         if (!candidateExecutableVersion) continue;
         layout = candidateLayout;
@@ -3050,7 +3171,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
           arch.label, args.appVersion, nativeDepsBundle, binary);
       } else {
         if (binary) {
-          await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, binary.path, args.appVersion, binary.sha256);
+          await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, binary.path, args.appVersion, binary.sha256, arch.platform === "linux");
           await signUploadedRuntimeBinaryIfNeeded(ssh, layout, arch.platform);
         }
         if (shouldUploadNativeDeps && nativeDepsBundle) {
@@ -3270,10 +3391,10 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         error,
       }];
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
-        const candidateVersionCheck = await execSsh(
-          ssh,
-          `test -x ${candidateLayout.binaryExpr} && ${candidateLayout.binaryExpr} --version || true`,
-        );
+        const versionCommand = `test -x ${candidateLayout.binaryExpr} && ${candidateLayout.binaryExpr} --version || true`;
+        const candidateVersionCheck = await execSsh(ssh, arch.platform === "linux"
+          ? linuxRuntimeTransaction(candidateLayout, versionCommand, true) : versionCommand);
+        if (candidateVersionCheck.code !== 0) continue;
         const candidateRuntimeVersion = normalizeRuntimeVersion(candidateVersionCheck.stdout);
         if (!candidateRuntimeVersion) continue;
         const candidateNativeDepsCheck = await execSsh(

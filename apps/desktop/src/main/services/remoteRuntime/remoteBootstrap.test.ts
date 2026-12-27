@@ -597,6 +597,7 @@ function createFakeSsh(options: {
       });
     });
     callback(null, channel);
+    if (command.startsWith("flock -n ")) channel.write("ready\n");
   });
   const sftpWrapper = Object.assign(new EventEmitter(), {
     fastPut: vi.fn((localPath: string, _remotePath: string, transferOptions: { step?: (total: number, nb: number, fsize: number) => void }, callback: (error?: Error) => void) => {
@@ -621,6 +622,10 @@ function createFakeSsh(options: {
   return { ssh, exec, sftp, sftpWrapper, end };
 }
 
+function uploadOptions(resourcesPath: string, registry = createRegistry()) {
+  return { target: uploadTarget, registry, resourcesPath, appVersion: APP_VERSION, connect: USER_CONNECT };
+}
+
 function createRegistry() {
   return {
     update: vi.fn((_id: string, patch: Partial<RemoteRuntimeTarget>) => ({
@@ -633,6 +638,14 @@ function createRegistry() {
 describe("bootstrapRemoteRuntime upload flow", () => {
   let cleanupResources: (() => void) | null = null;
   const originalPackageChannel = process.env.ADE_PACKAGE_CHANNEL;
+
+  const capabilities = (extra = {}) => ({
+    projects: true,
+    machineProjects: {
+      browseDirectories: true, getDetail: true, getWorkSummary: true, getDefaultParentDir: true,
+      create: true, clone: true, listMyGitHubRepos: true, ...extra,
+    },
+  });
 
   beforeEach(() => {
     delete process.env.ADE_PACKAGE_CHANNEL;
@@ -660,19 +673,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     });
     spawnMock.mockImplementation(() => createFakeSpawnProcess());
     initializeMock.mockResolvedValue({
-      runtimeInfo: { version: APP_VERSION, multiProject: true },
-      capabilities: {
-        projects: true,
-        machineProjects: {
-          browseDirectories: true,
-          getDetail: true,
-          getWorkSummary: true,
-          getDefaultParentDir: true,
-          create: true,
-          clone: true,
-          listMyGitHubRepos: true,
-        },
-      },
+      runtimeInfo: { version: APP_VERSION, multiProject: true }, capabilities: capabilities(),
     });
     callMock.mockImplementation(async (method: string) => {
       if (method === "projects.list") {
@@ -756,13 +757,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return ok(JSON.stringify({ ok: true }));
     });
 
-    const connected = await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    const connected = await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry));
 
     expect(connected.result).toMatchObject({ arch: "win32-x64", version: APP_VERSION });
     expect(identityReads).toBe(2);
@@ -825,13 +820,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return ok(JSON.stringify({ ok: true }));
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry: createRegistry(),
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/checksum mismatch/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath))).rejects.toThrow(/checksum mismatch/i);
     expect(fakeSsh.end).toHaveBeenCalled();
   });
 
@@ -876,7 +865,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
         command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
         command.includes("shasum -a 256 $HOME/.ade/bin/ade.upload-") &&
         command.includes("mv -f $HOME/.ade/bin/ade.upload-") &&
-        command.includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
+        command.replaceAll("'\\''", "'").includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
       ) return ok("");
       if (command.includes("$HOME/.ade/bin/ade --version")) return ok("ade 2.0.0\n");
       return defaultRemoteBootstrapCommand(command);
@@ -907,7 +896,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     expect(commands).toContain("mkdir -p $HOME/.ade/bin && chmod 700 $HOME/.ade/bin");
     expect(commands.some((command) =>
       command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
-      command.includes(`printf '%s\\n' '${resources.binarySha256}' > $HOME/.ade/bin/ade.sha256`) &&
+      command.replaceAll("'\\''", "'").includes(`printf '%s\\n' '${resources.binarySha256}' > $HOME/.ade/bin/ade.sha256`) &&
       command.includes("mv -f $HOME/.ade/bin/ade.upload-"),
     )).toBe(true);
     expect(commands).toContain(
@@ -957,13 +946,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toMatchObject({
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toMatchObject({
       info: { kind: "disk_full", freeBytes: 1024, requiredBytes: expect.any(Number) },
     });
 
@@ -1006,13 +989,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).resolves.toMatchObject({ result: { version: APP_VERSION } });
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).resolves.toMatchObject({ result: { version: APP_VERSION } });
 
     expect(fakeSsh.sftpWrapper.fastPut).toHaveBeenCalledWith(
       resources.binaryPath,
@@ -1036,8 +1013,11 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     });
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       if (command === "uname -sm") return ok("Linux x86_64\n");
-      const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", command], {
-        cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8",
+      if (fs.existsSync(path.join(home, "offline"))) throw new Error("disconnected");
+      const lease = 'if test -d "$HOME/leased"; then exec 7<"$HOME/leased"; flock -n 7 || exit 1; fi; ';
+      const limit = 'if test -d "$HOME/limited"; then PATH="$HOME/limited"; fi; ';
+      const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", lease + limit + command], {
+        cwd: home, env: { HOME: home, PATH: home + ":/usr/bin:/bin" }, encoding: "utf8",
       });
       return { stdout, stderr, code: status };
     });
@@ -1048,6 +1028,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     fs.writeFileSync(path.join(runtime, "previous"), "keep");
     const script = `#!/bin/sh
 test "$1" = --version || exit 1
+if test -e /proc/$$/fd/9; then echo leaked > "$HOME/leaked"; fi
 if test "$ADE_VERIFY_RUNTIME_DEPS" = 1 && ! test -f "$ADE_RUNTIME_ROOT/node_modules/ready"; then exit 78; fi
 echo ade ${APP_VERSION}
 `;
@@ -1059,7 +1040,7 @@ echo ade ${APP_VERSION}
       fs.mkdirSync(path.join(home, "node_modules"), { recursive: true });
       execFileSync("tar", ["-czf", path.join(dir, "ade-linux-x64.native.tar.gz"), "-C", home, "node_modules"]);
     };
-    const options = { target: uploadTarget, registry: createRegistry(), resourcesPath: home, appVersion: APP_VERSION, connect: USER_CONNECT };
+    const options = uploadOptions(home);
     return { home, binary, runtime, script, pack, options };
   }
 
@@ -1098,6 +1079,77 @@ echo ade ${APP_VERSION}
     expect(fs.readFileSync(path.join(runtime, ".ade-version"), "utf8").trim()).toBe(APP_VERSION);
   });
 
+  it.runIf(process.platform === "linux")("recovers a SIGKILL during promotion before probing on reconnect", async () => {
+    const { home, binary, runtime, pack, options } = await linuxHome();
+    fs.mkdirSync(path.join(home, "node_modules"));
+    fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
+    pack(path.join(home, "runtime"));
+    const fault = path.join(home, "mv");
+    fs.writeFileSync(fault, `#!/bin/sh
+/bin/mv "$@" || exit 1
+if test "$3" = bin/ade.sha256; then touch "$HOME/offline"; kill -9 "$PPID"; fi
+`, { mode: 0o755 });
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(false);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).not.toBe("original");
+    fs.unlinkSync(fault);
+    fs.unlinkSync(path.join(home, "offline"));
+    // The previous binary requests repair. Reject the next payload to expose
+    // exactly which version, markers and dependencies the new probe observed.
+    fs.unlinkSync(path.join(home, "node_modules/ready"));
+    pack(path.join(home, "runtime"));
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).toBe("original");
+    expect(fs.existsSync(binary + ".version")).toBe(false);
+    expect(openSshRuntimeTransportMock).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.platform === "linux")("sweeps abandoned Linux uploads but leaves unrelated directories", async () => {
+    const { home, runtime, options } = await linuxHome();
+    const stage = path.join(home, ".ade/.runtime-upload-23-1700000000000-abcd1234.tmp");
+    const unknown = stage.replace("abcd1234", "abcd1235");
+    fs.mkdirSync(stage);
+    fs.mkdirSync(unknown);
+    fs.writeFileSync(path.join(stage, ".daex-upload"), path.basename(stage));
+    const active = stage.replace("abcd1234", "abcd1236");
+    fs.mkdirSync(active);
+    fs.writeFileSync(path.join(active, ".daex-upload"), path.basename(active));
+    fs.symlinkSync(active, path.join(home, "leased"));
+    for (const dir of [stage, unknown, active]) fs.utimesSync(dir, 1, 1);
+    fs.mkdirSync(path.join(runtime, "node_modules"));
+    fs.writeFileSync(path.join(runtime, "node_modules/ready"), "ok");
+    await bootstrapRemoteRuntime(options);
+    expect(fs.existsSync(stage)).toBe(false);
+    expect(fs.existsSync(unknown)).toBe(true);
+    expect(fs.existsSync(active)).toBe(true);
+    expect(fs.existsSync(path.join(home, "leaked"))).toBe(false);
+  });
+
+  it.runIf(process.platform === "linux")("reads a clean install without flock but refuses ambiguous state", async () => {
+    const { home, runtime, options } = await linuxHome();
+    fs.mkdirSync(path.join(runtime, "node_modules"));
+    fs.writeFileSync(path.join(runtime, "node_modules/ready"), "ok");
+    fs.mkdirSync(path.join(home, "limited"));
+    for (const tool of ["sh", "cat"]) fs.symlinkSync("/bin/" + tool, path.join(home, "limited", tool));
+    await bootstrapRemoteRuntime(options);
+    const legacy = path.join(home, ".ade/.runtime-promote");
+    fs.mkdirSync(legacy);
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(legacy)).toBe(true);
+  });
+
+  it.runIf(process.platform === "linux")("does not publish the journal or change live files without sync -f", async () => {
+    const { home, runtime, pack, options } = await linuxHome();
+    fs.writeFileSync(path.join(home, "sync"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    fs.mkdirSync(path.join(home, "node_modules"));
+    fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
+    pack(path.join(home, "runtime"));
+    await expect(bootstrapRemoteRuntime(options)).rejects.toThrow();
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.existsSync(path.join(home, ".ade/.runtime-promote-v1"))).toBe(false);
+  });
+
   it("maps extract ENOSPC to a bounded disk-full error and cleans only the staged native artifacts", async () => {
     const resources = createTempResources("linux-x64", { nativeDeps: true });
     cleanupResources = resources.cleanup;
@@ -1112,9 +1164,7 @@ echo ade ${APP_VERSION}
       if (command.includes(".runtime-upload-")) return resolvedRemotePath(command) ?? ok();
       return defaultRemoteBootstrapCommand(command);
     });
-    const caught = await bootstrapRemoteRuntime({
-      target: uploadTarget, registry: createRegistry(), resourcesPath: resources.resourcesPath, appVersion: APP_VERSION, connect: USER_CONNECT,
-    }).catch((error: unknown) => error);
+    const caught = await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath)).catch((error: unknown) => error);
     expect(caught).toMatchObject({
       info: { kind: "disk_full", freeBytes: expect.any(Number), requiredBytes: expect.any(Number) },
     });
@@ -1122,7 +1172,7 @@ echo ade ${APP_VERSION}
     expect(detail.length).toBeLessThanOrEqual(4_000);
     expect(detail).toContain("truncated");
     expect(detail).toContain("TAIL");
-    expect(commands.some((command) => command.startsWith("rm -rf $HOME/.ade/.runtime-upload-"))).toBe(true);
+    expect(commands.some((command) => command.includes("rm -rf -- .runtime-upload-"))).toBe(true);
     expect(commands.some((command) => command.includes("rm -rf $HOME/.ade/runtime/linux-x64"))).toBe(false);
   });
 
@@ -1150,19 +1200,13 @@ echo ade ${APP_VERSION}
       if (
         command.includes("wc -c < $HOME/.ade/bin/ade.upload-") &&
         command.includes("mv -f $HOME/.ade/bin/ade.upload-") &&
-        command.includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
+        command.replaceAll("'\\''", "'").includes("printf '%s\\n' '2.0.0' > $HOME/.ade/bin/ade.version")
       ) return ok("");
       if (command.includes("$HOME/.ade/bin/ade --version")) return ok("ade 1.9.0\n");
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/uploaded daex service version mismatch/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toThrow(/uploaded daex service version mismatch/i);
 
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(1);
     expect(fakeSsh.sftpWrapper.fastPut).toHaveBeenCalledWith(
@@ -1215,13 +1259,7 @@ echo ade ${APP_VERSION}
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await expect(bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    })).rejects.toThrow(/sftp denied.*SSH stream fallback failed.*channel denied.*OpenSSH fallback failed.*pipe broke/i);
+    await expect(bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry))).rejects.toThrow(/sftp denied.*SSH stream fallback failed.*channel denied.*OpenSSH fallback failed.*pipe broke/i);
 
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(1);
     expect(fakeSsh.exec).toHaveBeenCalledWith(
@@ -1299,13 +1337,7 @@ echo ade ${APP_VERSION}
       return defaultRemoteBootstrapCommand(command);
     });
 
-    await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath: resources.resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    await bootstrapRemoteRuntime(uploadOptions(resources.resourcesPath, registry));
 
     const nativeDepsPath = path.join(resources.resourcesPath, "runtime", "ade-darwin-arm64.native.tar.gz");
     expect(fakeSsh.sftp).toHaveBeenCalledTimes(2);
@@ -1354,7 +1386,7 @@ echo ade ${APP_VERSION}
           executableVersion: "ade 1.8.0-beta.2",
         });
       }
-      if (command === "test -x $HOME/.ade/bin/ade && $HOME/.ade/bin/ade --version || true") return ok("ade 1.9.0\n");
+      if (command.includes("test -x $HOME/.ade/bin/ade && $HOME/.ade/bin/ade --version || true")) return ok("ade 1.9.0\n");
       if (command === "test -d $HOME/.ade/runtime/linux-x64/node_modules && echo ok || true") return ok("ok\n");
       return defaultRemoteBootstrapCommand(command);
     });
@@ -1365,27 +1397,10 @@ echo ade ${APP_VERSION}
       })
       .mockResolvedValueOnce({
         runtimeInfo: { version: "1.9.0", packageChannel: null, multiProject: true },
-        capabilities: {
-          projects: true,
-          machineProjects: {
-            browseDirectories: true,
-            getDetail: true,
-            getWorkSummary: true,
-            getDefaultParentDir: true,
-            create: true,
-            clone: true,
-            listMyGitHubRepos: true,
-          },
-        },
+        capabilities: capabilities(),
       });
 
-    await bootstrapRemoteRuntime({
-      target: uploadTarget,
-      registry,
-      resourcesPath,
-      appVersion: APP_VERSION,
-      connect: USER_CONNECT,
-    });
+    await bootstrapRemoteRuntime(uploadOptions(resourcesPath, registry));
 
     expect(openSshRuntimeTransportMock).toHaveBeenNthCalledWith(
       2,
@@ -1422,19 +1437,7 @@ echo ade ${APP_VERSION}
       .mockRejectedValueOnce(new Error("Remote ADE service connection closed (exit code 1, stderr: beta socket missing)."))
       .mockResolvedValueOnce({
         runtimeInfo: { version: "1.2.27", packageChannel: null, multiProject: true },
-        capabilities: {
-          projects: true,
-          machineProjects: {
-            browseDirectories: true,
-            getDetail: true,
-            getWorkSummary: true,
-            getDefaultParentDir: true,
-            handoffStoragePreflight: true,
-            create: true,
-            clone: true,
-            listMyGitHubRepos: true,
-          },
-        },
+        capabilities: capabilities({ handoffStoragePreflight: true }),
       });
     execSshWithInputMock.mockImplementation(async (_client, command: string, input: string) => {
       const request = JSON.parse(input) as { device: { id: string; siteId: string } };
