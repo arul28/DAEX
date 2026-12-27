@@ -261,7 +261,7 @@ export function CustomProvidersSection({
       anchor="ai-harnesses"
       title="Custom providers"
       hint="Any harness on a model you already pay for — saved to your account, on every machine."
-      actions={toolbar}
+      actions={presets.length > 0 ? toolbar : <HelpHint label="About custom providers" text={CUSTOM_HELP} />}
     >
       {pin ? (
         // The rest of this page edits the selected machine; this list does

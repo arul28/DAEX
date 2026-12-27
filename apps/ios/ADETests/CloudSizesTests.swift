@@ -407,4 +407,63 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(grouped.workGroup?.name, "Sizes")
     XCTAssertNil(try session("").workGroup)
   }
+
+  /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that
+  /// nobody deleted stays there as one, with its Retry.
+  @MainActor
+  func testALaunchOfADeletedLaneLeavesTheLists() throws {
+    let store = AccountCloudLaunchStore()
+    let cases: [(state: String, gone: Bool, listed: Bool)] = [
+      ("cancelled", true, false), ("failed", true, true), ("running", false, true),
+    ]
+    for c in cases {
+      let json = #"{"launchId":"l1","state":"\#(c.state)","sessionId":"l1","projectOrigin":"github.com/acme/app","computerDeleted":\#(c.gone)}"#
+      let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+      for kind in ["chat", "lane"] {
+        store.seedPreview(catalog: nil, catalogError: nil, entries: [
+          AccountCloudLaunchStore.Entry(launchId: "l1", origin: "github.com/acme/app", prompt: "Fix it", record: record, kind: kind, laneId: "l1"),
+        ])
+        XCTAssertEqual(store.entries(forOrigin: "github.com/acme/app").count, c.listed ? 1 : 0, "\(kind) \(c.state)")
+        XCTAssertEqual(store.openLaneLaunches(origin: nil).count, c.listed && kind == "lane" ? 1 : 0, "\(kind) \(c.state)")
+      }
+      XCTAssertEqual(record.laneDeleted, !c.listed, c.state)
+    }
+  }
+
+  /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
+  @MainActor func testARetryAsksTheServerWhereItGoes() throws {
+    func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil, ended: Bool = true) throws -> CloudLaunchRecord {
+      var fields: [String: Any] = ["launchId": "l1", "state": state, "stages": [["id": "agent", "label": "Start", "status": agent]]]
+      fields["instanceId"] = instance
+      if let gone { fields["computerDeletedBy"] = gone; if ended { fields["computerDeleted"] = true } }
+      return try JSONDecoder().decode(CloudLaunchRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    let held = try record("failed")
+    let cases: [(CloudLaunchRecord?, CloudLaunchRetryRoute, String)] = [
+      (nil, .refused, "expired: a start would run the prompt again"),
+      (try record("failed", gone: "other"), .server, "lost before the agent"),
+      (try record("failed", agent: "running", gone: "other"), .refused, "lost while the agent started"),
+      (try record("cancelled", agent: "done", gone: "person"), .follow, "its lane was deleted"),
+      (try record("cancelled", gone: "person"), .follow, "its lane was deleted before the agent"),
+      (try record("running", instance: "box-2"), .follow, "retried on another device"),
+      (try record("failed", instance: "box-2"), .follow, "retried on another device, and failed there"),
+      (try record("failed", agent: "failed"), .refused, "its agent began, on a computer that is there"),
+      (try record("running", agent: "running"), .follow, "another device resumed it on the same computer"),
+      (try record("done", agent: "done"), .follow, "it is done there by now"),
+      (try record("failed"), .server, "failed before the agent"),
+    ]
+    for (server, route, why) in cases { XCTAssertEqual(cloudLaunchRetryRoute(held: held, server: server), route, why) }
+    XCTAssertEqual(cloudLaunchRetryRoute(held: try record("draft", instance: nil), server: nil), .server)
+    XCTAssertFalse(try record("cancelled", gone: "person", ended: false).laneDeleted, "a plain Cancel deletes its computer too")
+    XCTAssertTrue(try record("failed", agent: "failed").retryRefused, "no Retry on a computer that is there either")
+
+    // The Retry of another device failed the same way, on its own computer: nothing of the first failure stays.
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", record: try record("failed", gone: "other"))
+    entry.startError = "The first computer was lost."
+    entry.expired = true
+    AccountCloudLaunchStore.take(try record("failed", instance: "box-2"), into: &entry)
+    XCTAssertEqual(entry.record?.instanceId, "box-2")
+    XCTAssertNil(entry.startError)
+    XCTAssertFalse(entry.expired || entry.record?.computerGone == true)
+  }
 }

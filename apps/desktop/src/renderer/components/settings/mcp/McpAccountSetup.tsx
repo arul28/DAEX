@@ -10,7 +10,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { Button } from "../../ui/Button";
 import { Dialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { ModernRow, ModernRows, ModernSection } from "../primitives";
+import { ModernRow, ModernRows } from "../primitives";
 import { accountLabelHints, IntegrationScopeRows } from "../integrations/integrationAppShared";
 import type { IntegrationScopesState } from "../integrations/useIntegrationScopes";
 import { McpProjectExceptions, useMcpAccountChoice } from "./McpConnectionAccess";
@@ -185,10 +185,9 @@ export function McpAccountSetup({ entry, template, scopes, registry, onClose, on
     );
   }
   return (
-    <ModernSection group={`mcp-connect-${baseName}`} title={`Connect ${title}`}
-      hint={`Saved to your ${BRAND.NAME} account. Review access before connecting.`}>
+    <section data-settings-group={`mcp-connect-${baseName}`} className="ade-ap-section">
       {form}
       {!readOnly ? <div className="ade-mcp-access-actions">{buttons}</div> : null}
-    </ModernSection>
+    </section>
   );
 }

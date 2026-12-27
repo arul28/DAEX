@@ -73,18 +73,14 @@ function MachineDetail({ scope }: { scope: SettingsMachinePage }) {
         </SkyWindow>
       )}
       fact={(
-        <span className="ade-mx-hero-title" data-ph-mask="">
-          <span>{name}</span>
+        <span className="ade-mx-hero-title">
+          <span className="kit-dot" data-state={offline ? undefined : "ok"} aria-hidden />
+          <span>{offline ? "Offline" : "Online"}</span>
           {scope.isThisMachine ? <span className="kit-tag">{THIS_MACHINE_NAME}</span> : null}
           {fact ? <UpdateTrackChip track={fact.track} /> : null}
         </span>
       )}
-      sub={(
-        <span className="ade-mx-hero-sub">
-          <span className="kit-dot" data-state={offline ? undefined : "ok"} aria-hidden />
-          {[offline ? "Offline" : "Online", ...slowLink, fact?.versionLabel ? `${BRAND.NAME} ${fact.versionLabel}` : null].filter(Boolean).join(", ")}
-        </span>
-      )}
+      sub={[...slowLink, fact?.versionLabel ? `${BRAND.NAME} ${fact.versionLabel}` : null].filter(Boolean).join(", ") || undefined}
       action={update?.action}
     >
       {update?.words ? <div className="ade-mx-hero-why" data-bad={update.bad ? "true" : undefined} role="status">{update.words}</div> : null}

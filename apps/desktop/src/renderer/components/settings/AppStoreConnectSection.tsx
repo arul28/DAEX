@@ -204,6 +204,14 @@ export function AppStoreConnectSection() {
     onAccount
       ? { label: "Computers", value: formatWhereLabel(where, scopes.machines) }
       : { label: "Saved", value: "This computer only", tone: "warn", title: status.storageNote ?? undefined },
+    {
+      label: "Portal",
+      value: (
+        <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => openExternalUrl(ASC_HOME_URL)}>
+          Open App Store Connect <ArrowSquareOut size={12} />
+        </button>
+      ),
+    },
   ] : [];
   const computersPicker = (onAccount || offHere) && status?.canChooseComputers ? (
     <div className="ade-asc-computers">
@@ -346,9 +354,6 @@ export function AppStoreConnectSection() {
             >
               {busy === "verify" ? <CircleNotch size={13} className="motion-safe:animate-spin" /> : <ArrowsClockwise size={13} />}
               {busy === "verify" ? "Checking…" : "Check connection"}
-            </button>
-            <button type="button" className="ade-modern-btn" onClick={() => openExternalUrl(ASC_HOME_URL)}>
-              <ArrowSquareOut size={13} /> Open App Store Connect
             </button>
           </>
         ) : null}

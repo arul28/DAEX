@@ -260,7 +260,6 @@ export function ProviderHero({
       <div className="ade-pv-hero-row">
         <ProviderLogo3d descriptor={descriptor} />
         <div className="ade-pv-hero-id">
-          <div className="ade-pv-hero-name">{descriptor.label}</div>
           {tagline ? <div className="ade-pv-hero-tagline">{tagline}</div> : null}
           <div className="ade-pv-hero-chips">
             <span className="ade-pv-hero-chip">
