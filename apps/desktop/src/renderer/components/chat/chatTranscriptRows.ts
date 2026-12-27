@@ -1,4 +1,5 @@
 import { samePhasedTextItem } from "../../../shared/chatSnapshotBoundary";
+import { isQueuedSteer } from "../../../shared/chatUserMessageStatus";
 import { isRestartResumeScheduleId } from "../../../shared/chatAutoResume";
 import { isQuietAgentLedgerCommand, isQuietAgentLedgerToolCall } from "../../../shared/agentLedger";
 import {
@@ -1067,6 +1068,13 @@ type CollapseTranscriptContext = {
    */
   rowIndexesComplete: boolean;
   /**
+   * True when the passed events are a partial tail window (older pages exist
+   * before `events[0]`). Used to keep in-place steer lifecycle transitions
+   * (`processed` / `unprocessed`) whose original `accepted` row sits above the
+   * window from materializing as ghost bubbles at the bottom of the thread.
+   */
+  hasOlderHistory: boolean;
+  /**
    * The two most recent {@link CollapseCheckpoint}s, oldest first. See
    * {@link collapseChatTranscriptEventsIncrementalWithContext}.
    */
@@ -1151,7 +1159,7 @@ class RowKeyOrdinals {
 const COLLAPSE_CHECKPOINT_INTERVAL = 128;
 
 export function createCollapseTranscriptContext(
-  { rowIndexesComplete = false }: { rowIndexesComplete?: boolean } = {},
+  { rowIndexesComplete = false, hasOlderHistory = false }: { rowIndexesComplete?: boolean; hasOlderHistory?: boolean } = {},
 ): CollapseTranscriptContext {
   return {
     latestTodoItemsByTurn: new Map(),
@@ -1177,6 +1185,7 @@ export function createCollapseTranscriptContext(
     workLogRowIndexByCollapseKey: new Map(),
     continuedTextRowWatermarks: new Map(),
     rowIndexesComplete,
+    hasOlderHistory,
     checkpoints: [],
   };
 }
@@ -1223,6 +1232,7 @@ function cloneCollapseTranscriptContext(context: CollapseTranscriptContext): Col
     workLogRowIndexByCollapseKey: new Map(context.workLogRowIndexByCollapseKey),
     continuedTextRowWatermarks: new Map(context.continuedTextRowWatermarks),
     rowIndexesComplete: context.rowIndexesComplete,
+    hasOlderHistory: context.hasOlderHistory,
     checkpoints: [],
   };
 }
@@ -3874,6 +3884,21 @@ export function appendCollapsedChatTranscriptEvent(
       }
       return;
     }
+    // A Codex steer's `processed` / `unprocessed` event is an in-place status
+    // transition appended at turn end (or on restart) for an earlier `accepted`
+    // bubble. When viewing a partial tail window (`hasOlderHistory`), the
+    // original `accepted` row lives above the window: appending this transition
+    // here would materialize an earlier user message at the bottom of the
+    // thread and then vanish it when the user scrolls up to load older history.
+    if (
+      context?.hasOlderHistory
+      && steerId
+      && existingIndex == null
+      && isQueuedSteer(event)
+      && (event.deliveryState === "unprocessed" || event.deliveryState === "processed")
+    ) {
+      return;
+    }
     const wake = event.metadata?.scheduledWake;
     if (
       wake
@@ -4926,9 +4951,13 @@ function appendCollapsedEventWithStamp(
 
 export function collapseChatTranscriptEventsWithContext(
   events: AgentChatEventEnvelope[],
+  options?: { hasOlderHistory?: boolean },
 ): CollapseTranscriptResult {
   const rows: ChatTranscriptRenderEnvelope[] = [];
-  const context = createCollapseTranscriptContext({ rowIndexesComplete: true });
+  const context = createCollapseTranscriptContext({
+    rowIndexesComplete: true,
+    hasOlderHistory: options?.hasOlderHistory === true,
+  });
   // Leave the pass with checkpoints one and two intervals behind the end, so
   // the first resend after opening a long chat replays a tail, not the chat.
   const olderCheckpointAt = events.length - 2 * COLLAPSE_CHECKPOINT_INTERVAL;
@@ -4942,8 +4971,11 @@ export function collapseChatTranscriptEventsWithContext(
   return { rows, context };
 }
 
-export function collapseChatTranscriptEvents(events: AgentChatEventEnvelope[]): ChatTranscriptRenderEnvelope[] {
-  return collapseChatTranscriptEventsWithContext(events).rows;
+export function collapseChatTranscriptEvents(
+  events: AgentChatEventEnvelope[],
+  options?: { hasOlderHistory?: boolean },
+): ChatTranscriptRenderEnvelope[] {
+  return collapseChatTranscriptEventsWithContext(events, options).rows;
 }
 
 /**
@@ -4959,12 +4991,23 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
   previousEvents: AgentChatEventEnvelope[],
   previousRows: ChatTranscriptRenderEnvelope[],
   previousContext: CollapseTranscriptContext | null,
+  options?: { hasOlderHistory?: boolean },
 ): CollapseTranscriptResult {
-  if (events === previousEvents && previousContext) {
+  const hasOlderHistory = options?.hasOlderHistory === true;
+  if (
+    events === previousEvents
+    && previousContext
+    && previousContext.hasOlderHistory === hasOlderHistory
+  ) {
     return { rows: previousRows, context: previousContext };
   }
-  if (!previousEvents.length || events.length < previousEvents.length || !previousContext) {
-    return collapseChatTranscriptEventsWithContext(events);
+  if (
+    !previousEvents.length
+    || events.length < previousEvents.length
+    || !previousContext
+    || previousContext.hasOlderHistory !== hasOlderHistory
+  ) {
+    return collapseChatTranscriptEventsWithContext(events, { hasOlderHistory });
   }
 
   // History is not strictly append-only: a provider can resend a tool call
@@ -5004,7 +5047,7 @@ export function collapseChatTranscriptEventsIncrementalWithContext(
       }
       return { rows, context };
     }
-    return collapseChatTranscriptEventsWithContext(events);
+    return collapseChatTranscriptEventsWithContext(events, { hasOlderHistory });
   }
 
   const rows = previousRows.slice();
