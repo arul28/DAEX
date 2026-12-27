@@ -24,6 +24,13 @@ const PENDING_RETRY = "pending_retry";
  */
 const SEND_NO_FILL = "no_fill_send";
 /**
+ * A filled `phase: "send"` card saved before a brand-new DAEX Free Models chat
+ * had its first server-recorded inference (`verifiedChat === false`): target
+ * verification was intentionally deferred to reply end, distinct from a failed
+ * Send mark write.
+ */
+const SEND_DEFERRED_TARGETS = "send_deferred_targets";
+/**
  * A card saved by a quiet background pre-fetch (`phase: "prefetch"`): `ad_json`
  * is present and `shown_by = ''`, and ZERO ad-price proof or `ask:<turn>` mark
  * was written yet. Encodes the server-verified targets present when Gravity
@@ -48,7 +55,7 @@ const decodePrefetchReason = (reason: string | null): { prefetched: boolean; pre
   };
 };
 
-const IS_PREFETCHED_SQL = `(reason = '${PREFETCHED_AD}' or substr(reason, 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
+export const IS_PREFETCHED_SQL = `(coalesce(reason, '') = '${PREFETCHED_AD}' or substr(coalesce(reason, ''), 1, ${PREFETCHED_PREFIX.length}) = '${PREFETCHED_PREFIX}')`;
 
 /** Reserved turn id used when a client pre-warms a finished chat before opening its transcript (`phase: "prefetch", turnId: "latest"`). */
 export const PREFETCH_LATEST_TURN_ID = "prefetch:latest";
@@ -71,8 +78,12 @@ export type StoredTurn = {
   prefetchTargets?: PrefetchTargets;
   /** True when the row has not been claimed by any surface yet (`shown_by === ''`). */
   firstShow?: boolean;
+  /** Dismissed on any surface. The request still counts at reply end. */
+  hidden?: boolean;
   /** True when another surface already claimed this prefetched card (`shown_by` belongs to another placement). */
   shownElsewhere?: boolean;
+  /** True when a Free Models Send card intentionally deferred target verification before first inference. */
+  deferredSendTargets?: boolean;
 };
 
 /**
@@ -90,11 +101,23 @@ export type StoredTurn = {
  * surface never writes a proof or meter reset for it).
  */
 export async function readTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string, format: CloudSponsoredFormat, now: number): Promise<StoredTurn | null> {
-  const row = await env.DB.prepare("select ad_json, reason, created_at, placement_id, format, shown_by from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
-    .bind(userId, chatId, turnId).first<{ ad_json: string | null; reason: string | null; created_at: number; placement_id: string | null; format: string | null; shown_by: string | null }>();
+  const row = await env.DB.prepare("select ad_json, reason, created_at, placement_id, format, shown_by, hidden_at from cloud_sponsored_turns where user_id = ? and chat_id = ? and turn_id = ?")
+    .bind(userId, chatId, turnId).first<{ ad_json: string | null; reason: string | null; created_at: number; placement_id: string | null; format: string | null; shown_by: string | null; hidden_at: number | null }>();
   if (!row || now - row.created_at > TURN_TTL_MS) return null;
   const claimedAt = row.created_at;
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
+  const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
+  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
+  const isDeferredSend = row.reason === SEND_DEFERRED_TARGETS;
+  const deferredMeta = isDeferredSend ? { deferredSendTargets: true as const } : {};
+  if (row.hidden_at != null) {
+    // Hidden prefetched rows authorize proof only for the placement that actually claimed display ownership (`shown_by === placementId`),
+    // never for an unshown prefetch (`shown_by === ''`) or another placement. Deferred-target Free Models Send rows stay owner-scoped too.
+    const nonOwnerPrefetch = prefetched && row.shown_by !== placementId;
+    const nonOwnerDeferred = isDeferredSend && (row.shown_by ? row.shown_by !== placementId : row.placement_id !== placementId);
+    const shownElsewhere = nonOwnerPrefetch || nonOwnerDeferred;
+    return { answer: noFill, state: "answer", claimedAt, hidden: true, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
+  }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
   if (!row.ad_json && row.reason === SEND_NO_FILL) return { answer: noFill, state: "send_no_fill", claimedAt };
@@ -102,11 +125,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   if (!row.ad_json) {
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
   }
-  const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
-  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
-  // Shown on another surface: seen once already (preserve prefetch classification so non-owners skip proof/meter effects).
+  // Shown on another surface: seen once already (preserve prefetch & deferred-Send ownership so non-owners skip proof/meter effects).
   if (row.shown_by && row.shown_by !== placementId) {
-    return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...(prefetched ? { shownElsewhere: true as const } : {}) };
+    const shownElsewhere = prefetched || isDeferredSend;
+    return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
   const rowFormat = (row.format ?? "below_reply") as CloudSponsoredFormat;
   const sameFormat = rowFormat === format;
@@ -116,14 +138,15 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const elsewhere = !here;
   const unshown = row.shown_by === "";
   const claimedHere = row.shown_by === placementId;
-  if (elsewhere && row.shown_by == null) return { answer: noFill, state: "answer", claimedAt };
+  const nonOwnerDeferredElsewhere = isDeferredSend && elsewhere ? { ...deferredMeta, shownElsewhere: true as const } : {};
+  if (elsewhere && row.shown_by == null) return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
   if (!sameFormat) {
     if (cardCompatible || inlineToBelowReply) {
-      if (!unshown && !claimedHere && elsewhere) return { answer: noFill, state: "answer", claimedAt };
+      if (!unshown && !claimedHere && elsewhere) return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     } else if (prefetched && unshown) {
       return { answer: noFill, state: "replace_prefetch", claimedAt };
     } else if (elsewhere) {
-      return { answer: noFill, state: "answer", claimedAt };
+      return { answer: noFill, state: "answer", claimedAt, ...nonOwnerDeferredElsewhere };
     }
   }
   let ad: CloudSponsoredAd;
@@ -134,9 +157,9 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     return { answer: noFill, state: "answer", claimedAt };
   }
   const firstShow = unshown;
-  if (!elsewhere && sameFormat) return { answer: { ad }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
+  if (!elsewhere && sameFormat) return { answer: { ad }, state: "answer", claimedAt, firstShow, ...prefetchMeta, ...deferredMeta };
   const { gravity: _design, ...plain } = ad;
-  return { answer: { ad: plain }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
+  return { answer: { ad: plain }, state: "answer", claimedAt, firstShow, ...prefetchMeta, ...deferredMeta };
 }
 
 /**
@@ -152,7 +175,7 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
 export async function markTurnShown(env: GravityEnv, userId: string, chatId: string, turnId: string, placementId: string): Promise<boolean> {
   const marked = await env.DB.prepare(`
     update cloud_sponsored_turns set shown_by = ?
-    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null
+    where user_id = ? and chat_id = ? and turn_id = ? and ad_json is not null and hidden_at is null
       and (shown_by = '' or shown_by = ? or (shown_by is null and placement_id = ?))
   `).bind(placementId, userId, chatId, turnId, placementId, placementId).run();
   return (marked.meta?.changes ?? 0) === 1;
@@ -190,9 +213,9 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
  * `withIt`: writes in the answer's own transaction, each only while the guard
  * it is given holds (this claim saved the answer).
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
-    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : null)
+    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?
@@ -260,7 +283,7 @@ export async function restoreSendNoFill(env: GravityEnv, userId: string, chatId:
 export async function releaseIncompatiblePrefetch(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number): Promise<boolean> {
   const deleted = await env.DB.prepare(`
     delete from cloud_sponsored_turns
-    where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and shown_by = '' and ${IS_PREFETCHED_SQL}
+    where user_id = ? and chat_id = ? and turn_id = ? and created_at = ? and shown_by = '' and hidden_at is null and ${IS_PREFETCHED_SQL}
   `).bind(userId, chatId, turnId, claimedAt).run();
   return (deleted.meta?.changes ?? 0) === 1;
 }

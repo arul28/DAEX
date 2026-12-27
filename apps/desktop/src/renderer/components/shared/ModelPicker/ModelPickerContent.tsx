@@ -33,7 +33,15 @@ import { MenuSettingsFooter } from "../../ui/MenuSettingsFooter";
 import { POPOVER_SURFACE_CLASS } from "../../ui/paneMenuTokens";
 import { cursorProviderAvailable } from "../../../lib/platform";
 import { ModelListRow } from "./ModelListRow";
-import { isPiRoutedModel, providerLabel, subProviderKey, subProviderLabel } from "./modelFacts";
+import {
+  formatTokenCount,
+  isPiRoutedModel,
+  providerLabel,
+  subProviderKey,
+  subProviderLabel,
+} from "./modelFacts";
+import { FreeModelUsageGauge, PlusPlanBadge } from "./FreeModelBadge";
+import { openCloudPlanSettings } from "../../remoteTargets/openCloudPlanSettings";
 import { ModelRowLogo, ProviderLogo } from "../ProviderLogos";
 import {
   ModelPickerRail,
@@ -41,6 +49,7 @@ import {
   railSelectionFamily,
   railSelectionLabel,
   type AuthStatus,
+  type ModelPickerOpenTarget,
   type RailEntry,
   type RailSelection,
 } from "./ModelPickerRail";
@@ -63,7 +72,15 @@ import { FreeModelsEmptyState } from "./FreeModelsEmptyState";
 import { familyToolProvider, ProviderToolGate } from "./ProviderToolGate";
 import { useFreeModelsStatus } from "./useFreeModelsStatus";
 import { freeModelEntry, freeModelSourceLabel, isFreeModel } from "../../../../shared/freeModels";
-import { ADE_FREE_MODELS_SOURCE_ID, ADE_FREE_OPENCODE_PROVIDER_ID, isAdeFreeModelId } from "../../../../shared/adeFreeModels";
+import {
+  ADE_FREE_MODEL_MAKER_LABELS,
+  ADE_FREE_MODELS_SOURCE_ID,
+  ADE_FREE_OPENCODE_PROVIDER_ID,
+  adeFreeModelById,
+  adeFreeResetTime,
+  adeFreeUsageNow,
+  isAdeFreeModelId,
+} from "../../../../shared/adeFreeModels";
 import type { CloudFreeModelsUsage } from "../../../../shared/adeCloud";
 import { FreeModelsDayBar } from "../../usage/FreeModelsDayBar";
 import { useSmartBalanceProviders } from "../../settings/providers/accounts/useProviderInstances";
@@ -181,6 +198,8 @@ export type ModelPickerContentProps = {
    * moves the tab and the scroll only; it is never shown as selected.
    */
   openAtValue?: string;
+  /** Optional explicit rail target when opened programmatically (e.g. from a recovery card). */
+  openTarget?: ModelPickerOpenTarget | null;
   models: readonly ModelDescriptor[];
   isAvailable: (modelId: string) => boolean;
   providerAuthStatus?: Partial<Record<ProviderFamily, AuthStatus>>;
@@ -281,6 +300,10 @@ export type ModelPickerContentProps = {
    * every machine; every other ADE Free Models row is left out.
    */
   adeFreeModelIds?: readonly string[];
+  /** DAEX Free Models that do not draw from the daily bar under normal use. */
+  adeFreeNoBarModelIds?: readonly string[];
+  /** Paid-plan DAEX Free Models shown to Free accounts under "Included with Plus". */
+  adeFreeUpgradeModelIds?: readonly string[];
   /**
    * The ADE Free Models rows are held: they stay listed with a lock and this
    * short line in place of their details, and a pick goes to `ModelPicker`,
@@ -332,6 +355,7 @@ const NO_ADE_FREE_MODELS: readonly string[] = [];
 export const ModelPickerContent = memo(function ModelPickerContent({
   value,
   openAtValue,
+  openTarget = null,
   models,
   isAvailable,
   providerAuthStatus,
@@ -368,6 +392,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   onCopilotContextTierChange,
   runtimePin = null,
   adeFreeModelIds = NO_ADE_FREE_MODELS,
+  adeFreeNoBarModelIds = NO_ADE_FREE_MODELS,
+  adeFreeUpgradeModelIds = NO_ADE_FREE_MODELS,
   adeFreeLock = null,
   adeFreeUsage = null,
   modelsFromAccount = false,
@@ -538,23 +564,52 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     return out;
   }, [listsHarnessPresets, providersPresent, showsFreeEntry]);
 
+  const resolveOpenTargetRail = useCallback((target: ModelPickerOpenTarget): { rail: RailSelection; awaitingAuth: boolean } => {
+    if (target.kind === "provider") {
+      if (providersPresent.includes(target.rail)) {
+        return { rail: `provider:${target.rail}`, awaitingAuth: false };
+      }
+      return {
+        rail: showsFreeEntry ? "free" : providersPresent[0] ? `provider:${providersPresent[0]}` : "favorites",
+        awaitingAuth: false,
+      };
+    }
+    // Smart target: favorites -> recents -> first signed-in provider -> free / first provider.
+    if (favorites.length > 0) return { rail: "favorites", awaitingAuth: false };
+    if (recents.length > 0) return { rail: "recents", awaitingAuth: false };
+    const authKeys = Object.keys(effectiveAuth);
+    const firstAuthed = providersPresent.find((family) => providerIsReady(effectiveAuth[family]));
+    if (firstAuthed) return { rail: `provider:${firstAuthed}`, awaitingAuth: false };
+    return {
+      rail: showsFreeEntry ? "free" : providersPresent[0] ? `provider:${providersPresent[0]}` : "favorites",
+      awaitingAuth: authKeys.length === 0,
+    };
+  }, [effectiveAuth, favorites.length, providersPresent, recents.length, showsFreeEntry]);
+
   const initialSelectionRef = useRef<RailSelection | null>(null);
+  const smartTargetAwaitingAuthRef = useRef(false);
   if (initialSelectionRef.current == null) {
-    const activeModel = expandedModels.find((m) => m.id === (value || openAtValue));
-    // With nothing signed in, the free models are the ones that work, so
-    // the picker opens on them.
-    if (freeModels?.nothingSignedIn && showsFreeEntry) {
-      initialSelectionRef.current = "free";
-    } else if (recents.length > 0) {
-      initialSelectionRef.current = "recents";
-    } else if (activeModel && isFreeModel(activeModel)) {
-      initialSelectionRef.current = "free";
+    if (openTarget) {
+      const resolved = resolveOpenTargetRail(openTarget);
+      initialSelectionRef.current = resolved.rail;
+      smartTargetAwaitingAuthRef.current = resolved.awaitingAuth;
     } else {
-      initialSelectionRef.current = activeModel
-        ? `provider:${pickerFamilyForModel(activeModel)}`
-        : providersPresent[0]
-          ? `provider:${providersPresent[0]}`
-          : "favorites";
+      const activeModel = expandedModels.find((m) => m.id === (value || openAtValue));
+      // With nothing signed in, the free models are the ones that work, so
+      // the picker opens on them.
+      if (freeModels?.nothingSignedIn && showsFreeEntry) {
+        initialSelectionRef.current = "free";
+      } else if (recents.length > 0) {
+        initialSelectionRef.current = "recents";
+      } else if (activeModel && isFreeModel(activeModel)) {
+        initialSelectionRef.current = "free";
+      } else {
+        initialSelectionRef.current = activeModel
+          ? `provider:${pickerFamilyForModel(activeModel)}`
+          : providersPresent[0]
+            ? `provider:${providersPresent[0]}`
+            : "favorites";
+      }
     }
   }
   const [selection, setSelection] = useState<RailSelection>(initialSelectionRef.current);
@@ -569,8 +624,36 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   // With the AI status not read yet at open, the picker opens on another
   // page. When the first status says nothing is signed in, move to the Free
-  // page, unless the person already picked a page.
-  const railPickedRef = useRef(false);
+  // page, unless the person already picked a page (or opened to an explicit target).
+  const railPickedRef = useRef(openTarget != null);
+  const lastOpenTargetRef = useRef<ModelPickerOpenTarget | null>(openTarget);
+  useEffect(() => {
+    if (!openTarget || openTarget === lastOpenTargetRef.current) return;
+    lastOpenTargetRef.current = openTarget;
+    railPickedRef.current = true;
+    const resolved = resolveOpenTargetRail(openTarget);
+    smartTargetAwaitingAuthRef.current = resolved.awaitingAuth;
+    setSelection(resolved.rail);
+    const catalogFamily = railSelectionCatalogFamily(resolved.rail);
+    const railFamily = railSelectionFamily(resolved.rail);
+    if (catalogFamily && !(railFamily != null && unsupportedProviderReason?.(railFamily) != null)) {
+      onProviderRailSelect?.(catalogFamily);
+    }
+  }, [onProviderRailSelect, openTarget, resolveOpenTargetRail, unsupportedProviderReason]);
+
+  useEffect(() => {
+    if (!smartTargetAwaitingAuthRef.current) return;
+    if (Object.keys(effectiveAuth).length === 0) return;
+    smartTargetAwaitingAuthRef.current = false;
+    const firstAuthed = providersPresent.find((family) => providerIsReady(effectiveAuth[family]));
+    if (!firstAuthed) return;
+    const nextRail: RailSelection = `provider:${firstAuthed}`;
+    setSelection(nextRail);
+    if (unsupportedProviderReason?.(firstAuthed) == null) {
+      onProviderRailSelect?.(firstAuthed);
+    }
+  }, [effectiveAuth, onProviderRailSelect, providersPresent, unsupportedProviderReason]);
+
   const freeStatusSeenRef = useRef(freeModels != null);
   useEffect(() => {
     if (freeStatusSeenRef.current || freeModels == null) return;
@@ -582,6 +665,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
   const handleSelectRail = useCallback((next: RailSelection) => {
     railPickedRef.current = true;
+    smartTargetAwaitingAuthRef.current = false;
     // Free models come from OpenCode's catalog, so the Free page refreshes it.
     // Skip catalog refresh for provider rails that are unsupported on this picker.
     const family = railSelectionCatalogFamily(next);
@@ -818,6 +902,23 @@ export const ModelPickerContent = memo(function ModelPickerContent({
   const showAdeFreeBar = freeActive
     && (providerTabs.length > 1 ? activeProviderTabKey : providerTabs[0]?.key) === `free:${ADE_FREE_MODELS_SOURCE_ID}`;
 
+  const adeFreeNoBarSet = useMemo(() => new Set(adeFreeNoBarModelIds), [adeFreeNoBarModelIds]);
+  const adeFreeUsageNowState = adeFreeUsage ? adeFreeUsageNow(adeFreeUsage, Date.now()) : null;
+  const adeFreeDayAtZero = adeFreeUsageNowState?.leftPercent === 0;
+  const adeFreeResetLabel = adeFreeDayAtZero && adeFreeUsageNowState
+    ? `Resets ${adeFreeResetTime(adeFreeUsageNowState.resetsAt)}`
+    : null;
+  const adeFreeUpgradeModels = useMemo(
+    () => adeFreeUpgradeModelIds
+      .map((id) => getModelById(id))
+      .filter((descriptor): descriptor is ModelDescriptor => descriptor != null),
+    [adeFreeUpgradeModelIds],
+  );
+  const handleUpgradeForPlusModel = useCallback(() => {
+    onRequestClose();
+    openCloudPlanSettings();
+  }, [onRequestClose]);
+
   const [focusedIndex, setFocusedIndex] = useState(0);
   const focusRowOnNextRenderRef = useRef(false);
   useEffect(() => {
@@ -934,6 +1035,20 @@ export const ModelPickerContent = memo(function ModelPickerContent({
     [hideSignInFamilies, isAvailableForUse, modelNeedsSignIn, onOpenSignIn, visibleModels],
   );
 
+  // Only reserve the speed/mode column when at least one visible row renders
+  // a fast, service-tier, or long-context chip — tabs with no speed controls
+  // (such as Free) give that width back to long model names.
+  const listReservesSpeed = useMemo(() => {
+    const fastEnabled = !serviceTierMode && Boolean(onFastModeChange || onFastModeLocked);
+    const serviceEnabled = serviceTierMode && Boolean(onServiceTierChange);
+    const copilotContextEnabled = Boolean(onCopilotContextTierChange);
+    if (!fastEnabled && !serviceEnabled && !copilotContextEnabled) return false;
+    return visibleModels.some((m) =>
+      (fastEnabled && modelSupportsFastMode(m))
+      || (serviceEnabled && (modelSupportsServiceTier(m, "fast") || modelSupportsServiceTier(m, "standard")))
+      || (copilotContextEnabled && m.family === "github-copilot" && m.supportedContextTiers?.includes("long_context") === true));
+  }, [onCopilotContextTierChange, onFastModeChange, onFastModeLocked, onServiceTierChange, serviceTierMode, visibleModels]);
+
   const handleRowSelect = useCallback(
     (modelId: string) => {
       recordUsage(modelId);
@@ -1041,6 +1156,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
         event.preventDefault();
         const target = visibleModels[focusedIndex];
         if (!target) return;
+        if (isAdeFreeModelId(target.id) && adeFreeDayAtZero && !adeFreeNoBarSet.has(target.id) && !adeFreeLock) {
+          return;
+        }
         if (!isAvailableForUse(target)) {
           const family = pickerFamilyForModel(target);
           if (!hideSignInFamilies?.includes(family)) onOpenSignIn?.(family, target.authTypes);
@@ -1059,6 +1177,9 @@ export const ModelPickerContent = memo(function ModelPickerContent({
       hideSignInFamilies,
       onRequestClose,
       visibleModels,
+      adeFreeDayAtZero,
+      adeFreeNoBarSet,
+      adeFreeLock,
       harnessesActive,
       handleHarnessListKeyDown,
       accountModels?.loading,
@@ -1456,8 +1577,10 @@ export const ModelPickerContent = memo(function ModelPickerContent({
 
           {showAdeFreeBar && adeFreeUsage ? (
             <div className="flex shrink-0 flex-col gap-1 px-3.5 pb-1.5 pt-1">
-              <FreeModelsDayBar usage={adeFreeUsage} />
-              <span className="text-[10px] leading-tight text-muted-fg/60">Cheapest first</span>
+              <FreeModelsDayBar usage={adeFreeUsage} hasNoBarModels={adeFreeNoBarSet.size > 0} />
+              {!adeFreeDayAtZero ? (
+                <span className="text-[10px] leading-tight text-muted-fg/60">Lowest daily usage first</span>
+              ) : null}
             </div>
           ) : null}
 
@@ -1581,6 +1704,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                   if (!m) return null;
                   const isFocused = virtualRow.index === focusedIndex;
                   const isActive = m.id === value;
+                  const isNoBar = isAdeFreeModelId(m.id) && adeFreeNoBarSet.has(m.id);
+                  const isMeteredAtZero = isAdeFreeModelId(m.id) && adeFreeDayAtZero && !isNoBar && !adeFreeLock;
                   return (
                     <div
                       key={virtualRow.key}
@@ -1603,6 +1728,7 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         isAvailable={isAvailableForUse(m)}
                         needsSignIn={modelNeedsSignIn(m)}
                         reservesSignInSlot={listReservesSignIn}
+                        reservesSpeedSlot={listReservesSpeed}
                         onSelect={rowSelect}
                         onToggleFavorite={toggleFavorite}
                         index={virtualRow.index}
@@ -1625,6 +1751,8 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                         } : {})}
                         omitProviderInDetail={providerScopedList && m.family === activeProviderFamily}
                         freeBadge={freeModelEntry(m)?.badge ?? null}
+                        {...(isNoBar ? { adeFreeNoBar: true } : {})}
+                        {...(isMeteredAtZero && adeFreeResetLabel ? { adeFreeExhaustedLine: adeFreeResetLabel } : {})}
                         {...(adeFreeLock && isAdeFreeModelId(m.id) ? { lockedLine: adeFreeLock.line, lockedDimmed: adeFreeLock.dimmed } : {})}
                         {...(onOpenSignIn && !hideSignInFamilies?.includes(pickerFamilyForModel(m))
                           ? { onSignIn: rowSignIn }
@@ -1635,6 +1763,67 @@ export const ModelPickerContent = memo(function ModelPickerContent({
                 })}
               </div>
             )}
+            {showAdeFreeBar && !searchActive && !adeFreeLock && adeFreeUpgradeModels.length > 0 ? (
+              <div
+                data-model-picker-plus-section="true"
+                className="mt-1.5 border-t border-fg/[0.08] px-1 pt-2.5 pb-1"
+              >
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-1.5">
+                  <span className="text-[11px] font-semibold tracking-tight text-fg/85">
+                    Included with Plus
+                  </span>
+                  <span className="inline-flex shrink-0 items-center rounded-full bg-violet-500/[0.12] px-2 py-0.5 text-[9.5px] font-medium leading-none text-violet-300 [[data-theme=light]_&]:bg-violet-500/[0.10] [[data-theme=light]_&]:text-violet-700">
+                    2× daily allowance
+                  </span>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {adeFreeUpgradeModels.map((model) => {
+                    const adeFree = adeFreeModelById(model.id);
+                    const context = formatTokenCount(model.contextWindow);
+                    return (
+                      <button
+                        key={model.id}
+                        type="button"
+                        data-model-picker-plus-model={model.id}
+                        onClick={handleUpgradeForPlusModel}
+                        className="group flex h-11 w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-fg/85 transition-colors duration-150 hover:bg-fg/[0.04] hover:text-fg focus-visible:bg-fg/[0.05] focus-visible:outline-none"
+                      >
+                        <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+                          <ModelRowLogo
+                            modelFamily={model.family}
+                            cliCommand={model.cliCommand}
+                            modelId={model.id}
+                            providerModelId={model.providerModelId}
+                            {...(model.openCodeProviderId ? { openCodeProviderId: model.openCodeProviderId } : {})}
+                            size={15}
+                            className="shrink-0"
+                          />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[13px] font-medium leading-snug tracking-tight">
+                            {model.displayName}
+                          </span>
+                          {adeFree ? (
+                            <span className="flex min-w-0 items-center gap-1 text-[11px] font-normal leading-snug text-muted-fg/65">
+                              <span className="shrink-0">{ADE_FREE_MODEL_MAKER_LABELS[adeFree.maker]}</span>
+                              <span aria-hidden className="shrink-0">·</span>
+                              <FreeModelUsageGauge cost={adeFree.cost} className="shrink-0" />
+                              {context ? (
+                                <>
+                                  <span aria-hidden className="shrink-0">·</span>
+                                  <span className="truncate">{context} context</span>
+                                </>
+                              ) : null}
+                            </span>
+                          ) : null}
+                        </span>
+                        <PlusPlanBadge />
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
               </>
             )}
           </div>

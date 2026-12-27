@@ -226,7 +226,13 @@ export function HeaderCloudPanel({ state, onNavigate }: { state: CloudAccountSta
       {github ? <div className="mt-1"><HeldCloudCredits hold={github.hold} state={state} onNavigate={onNavigate} /></div> : null}
       </>
       )}
-      {freeModelsUsage ? <FreeModelsDayBar usage={freeModelsUsage} title={`${BRAND.NAME} Free Models`} /> : null}
+      {freeModelsUsage ? (
+        <FreeModelsDayBar
+          usage={freeModelsUsage}
+          title={`${BRAND.NAME} Free Models`}
+          hasNoBarModels={(state.freeModels?.noBarModelIds?.length ?? 0) > 0}
+        />
+      ) : null}
     </section>
   );
 }
