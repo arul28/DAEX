@@ -19514,7 +19514,10 @@ export function createAgentChatService(args: {
   });
   const quietTurns = quietTurnHandler.watchdog;
   const continuityRecoveryInFlight = new Set<string>();
-  const beginCodexReplay = new Map<string, () => PersistedUnprocessedMessageResolutionReceipt>();
+  const codexReplays = new Map<string, {
+    checkUnread?: () => void;
+    begin: () => PersistedUnprocessedMessageResolutionReceipt;
+  }>();
   const unprocessedMessageResolutionInFlight = new Map<
     string,
     Promise<AgentChatResolveUnprocessedMessageResult>
@@ -42675,6 +42678,31 @@ export function createAgentChatService(args: {
       return;
     }
 
+    const replacement = args.metadata?.replayedFromUnprocessedSteer;
+    const replay = replacement && codexReplays.get(replacement.replacementMessageId);
+    // Guard only the request that performs the command. Preparation can await
+    // other RPCs, and a late receipt may settle the original during that time.
+    const dispatchRequest = replay ? async <T = unknown>(
+      method: string, params: Record<string, unknown>, options?: CodexRequestOptions,
+    ): Promise<T> => {
+      const intent = replay.begin();
+      let writeAttempted = false;
+      try {
+        // Only turn/start echoes a replacement id. A special command with
+        // a lost answer stays uncertain even if the old turn was unread.
+        return await runtime.request<T>(method, method === "turn/start"
+          ? { ...params, clientUserMessageId: intent.replacementMessageId }
+          : params, { ...options, onWriteAttempt: () => { writeAttempted = true; } });
+      } catch (error) {
+        if ((!writeAttempted || codexRefusedRequest(error))
+          && managed.unprocessedMessageResolutionReceipts.get(intent.steerId) === intent) {
+          managed.unprocessedMessageResolutionReceipts.delete(intent.steerId);
+          persistChatState(managed, { fsync: true });
+        }
+        throw error;
+      }
+    } : runtime.request;
+
     const pendingUserShell = parseCodexUserShellDraft(slashText) ?? parseCodexShellSlashCommand(slashText);
     const pendingMemoryCommand = parseCodexMemorySlashCommand(slashText);
     if (
@@ -42703,7 +42731,7 @@ export function createAgentChatService(args: {
           metadata: args.metadata,
           ...(args.steerId ? { steerId: args.steerId } : {}),
           laneDirectiveKey: args.laneDirectiveKey,
-          onDispatched: markDispatched,
+          onDispatched: replay ? undefined : markDispatched,
         });
         emitChatEvent(managed, { type: "status", turnStatus: "started" });
         captureTurnBeforeSha(managed);
@@ -42753,11 +42781,12 @@ export function createAgentChatService(args: {
       try {
         return {
           ok: true,
-          result: await runtime.request<T>(method, params, {
+          result: await dispatchRequest<T>(method, params, {
             timeoutMs: CODEX_INLINE_COMMAND_TIMEOUT_MS,
           }),
         };
       } catch (error) {
+        if (replay) throw error;
         completeFailedInlineCodexSlash(failurePrefix, error);
         return { ok: false };
       }
@@ -42805,6 +42834,7 @@ export function createAgentChatService(args: {
       }
       if (usageError) {
         runtime.awaitingTurnStart = false;
+        if (replay) throw new Error(usageError);
         completeInlineCodexSlash(usageError);
         return;
       }
@@ -42812,7 +42842,7 @@ export function createAgentChatService(args: {
       runtime.awaitingTurnStart = true;
       let reviewResult: { turn?: { id?: string } };
       try {
-        reviewResult = await runtime.request<{ turn?: { id?: string } }>("review/start", {
+        reviewResult = await dispatchRequest<{ turn?: { id?: string } }>("review/start", {
           threadId: managed.session.threadId,
           target,
         });
@@ -43035,6 +43065,7 @@ export function createAgentChatService(args: {
         return;
       }
       if (!fastArgs || fastArgs === "toggle") {
+        replay?.begin();
         const enabled = !current;
         managed.session.fastMode = enabled;
         if (!enabled) delete managed.session.fastTier;
@@ -43050,6 +43081,7 @@ export function createAgentChatService(args: {
         return;
       }
       if (fastArgs === "on" || fastArgs === "off") {
+        replay?.begin();
         const enabled = fastArgs === "on";
         const changed = current !== enabled;
         managed.session.fastMode = enabled;
@@ -43067,6 +43099,9 @@ export function createAgentChatService(args: {
 
     if (planSlashCommand) {
       const planPrompt = slashText.replace(/^\/plan(?:\s+|$)/i, "").trim();
+      // A plan with a prompt still dispatches through turn/start below.
+      if (planPrompt) replay?.checkUnread?.();
+      else replay?.begin();
       managed.session.permissionMode = "plan";
       managed.session.interactionMode = "plan";
       managed.session.codexConfigSource = "flags";
@@ -43087,7 +43122,7 @@ export function createAgentChatService(args: {
         if (manualCompactInstructions(slashText)) {
           emitChatEvent(managed, { type: "system_notice", noticeKind: "info", message: "Codex compaction ignores custom instructions." });
         }
-        await runtime.request("thread/compact/start", {
+        await dispatchRequest("thread/compact/start", {
           threadId: managed.session.threadId,
         });
         // Only after Codex accepts it: a compaction item that arrives earlier
@@ -43096,6 +43131,7 @@ export function createAgentChatService(args: {
         completeInlineCodexSlash("Codex context compaction started.");
       } catch (error) {
         runtime.manualCompactionPending = false;
+        if (replay) throw error;
         completeInlineCodexSlash(
           `Codex context compaction failed: ${error instanceof Error ? error.message : String(error)}`,
         );
@@ -43107,6 +43143,7 @@ export function createAgentChatService(args: {
       const injectBody = slashText.replace(/^\/inject(?:\s+|$)/i, "");
       const trimmed = injectBody.trim();
       if (!trimmed) {
+        if (replay) throw new Error("Usage: /inject <context text>.");
         completeInlineCodexSlash("Usage: /inject <context text>.");
         return;
       }
@@ -43150,8 +43187,6 @@ export function createAgentChatService(args: {
     const planningApprovalGuarded = managed.session.permissionMode === "plan"
       || Boolean(managed.session.sideChatParentSessionId);
     let result: { turn?: { id?: string } };
-    let replayIntent: PersistedUnprocessedMessageResolutionReceipt | undefined;
-    let replayWriteAttempted = false;
     closeEventGate(managed);
     runtime.turnStartReserved = true;
     runtime.stopRequestedDuringTurnStart = false;
@@ -43221,9 +43256,6 @@ export function createAgentChatService(args: {
         runtime.planModeFallbackNotified = false;
       }
       assertCodexStartNotStopped(managed);
-      // A late item may have settled the original during async preparation.
-      const replay = args.metadata?.replayedFromUnprocessedSteer;
-      if (replay) replayIntent = beginCodexReplay.get(replay.replacementMessageId)?.();
       runtime.awaitingTurnStart = true;
       runtime.pendingTurnPlanningApprovalGuarded = planningApprovalGuarded;
       runtime.openingInput = { turnId: null, text: codexUserMessageItemText({ content: input }) };
@@ -43236,9 +43268,8 @@ export function createAgentChatService(args: {
         ...(args.metadata ? { metadata: args.metadata } : {}),
         ...(args.steerId ? { steerId: args.steerId } : {}),
       };
-      result = await runtime.request<{ turn?: { id?: string } }>("turn/start", {
+      result = await dispatchRequest<{ turn?: { id?: string } }>("turn/start", {
         threadId: managed.session.threadId,
-        ...(replayIntent ? { clientUserMessageId: replayIntent.replacementMessageId } : {}),
         input,
         model: turnModel,
         ...(turnEffort
@@ -43251,7 +43282,7 @@ export function createAgentChatService(args: {
         ...codexTurnPolicyArgs(codexPolicy),
         ...reviewerArgs,
         ...(collaborationMode ? { collaborationMode } : {}),
-      }, replayIntent ? { onWriteAttempt: () => { replayWriteAttempted = true; } } : undefined);
+      });
       if (reviewerArgs.approvalsReviewer) managed.codexThreadReviewer = reviewerArgs.approvalsReviewer;
       runtime.effectiveCollaborationMode = collaborationMode?.mode ?? null;
       // The thread has now run under ADE's mode, so it reports that mode itself.
@@ -43265,11 +43296,6 @@ export function createAgentChatService(args: {
         codexEffectiveCollaborationMode: runtime.effectiveCollaborationMode,
       });
     } catch (error) {
-      if (replayIntent && (!replayWriteAttempted || codexRefusedRequest(error))
-        && managed.unprocessedMessageResolutionReceipts.get(replayIntent.steerId) === replayIntent) {
-        managed.unprocessedMessageResolutionReceipts.delete(replayIntent.steerId);
-        persistChatState(managed, { fsync: true });
-      }
       const contextToRestore = runtime.turnStartContextConsumed ? consumedTurnContext : null;
       runtime.turnStartReserved = false;
       runtime.awaitingTurnStart = false;
@@ -96830,7 +96856,7 @@ export function createAgentChatService(args: {
       if (managed.session.provider === "codex") {
         // The optimistic row predates dispatch. Save this exact attempt at
         // the last synchronous boundary before Codex can take the request.
-        beginCodexReplay.set(dispatchedReplacementMessageId, () => {
+        const begin = () => {
           checkUnread?.();
           const intent = {
             steerId, action: "run_next", state: "dispatching",
@@ -96838,7 +96864,8 @@ export function createAgentChatService(args: {
           } as const;
           persistUnprocessedMessageResolutionReceipt(managed, intent);
           return intent;
-        });
+        };
+        codexReplays.set(dispatchedReplacementMessageId, { checkUnread, begin });
       }
       let dispatchReceiptWritten = false;
       await sendMessage({
@@ -96869,7 +96896,7 @@ export function createAgentChatService(args: {
           dispatchReceiptWritten = true;
         },
       }).finally(() => {
-        beginCodexReplay.delete(dispatchedReplacementMessageId);
+        codexReplays.delete(dispatchedReplacementMessageId);
         if (managed.unprocessedMessageResolutionReceipts.get(steerId)?.state === "dispatching") markUnknown();
       });
       if (!dispatchReceiptWritten) {

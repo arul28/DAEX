@@ -977,10 +977,10 @@ describe("createAgentChatService", () => {
       expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/steer")).toHaveLength(mode === "mismatch" ? 2 : 1);
     });
 
-    const interruptedFollowUp = async (text: string, attachments: Array<{ path: string; type: "image" }> = []) => {
+    const interruptedFollowUp = async (text: string, attachments: Array<{ path: string; type: "image" }> = [], overrides = {}) => {
       installRealTranscriptParser();
       const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({ onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
+      const { service } = createService({ ...overrides, onEvent: (event: AgentChatEventEnvelope) => events.push(event) });
       const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
       await service.sendMessage({ sessionId: session.id, text: "Start." }, { awaitDispatch: true });
       const followUp = await service.steer({ sessionId: session.id, text, attachments });
@@ -1021,6 +1021,21 @@ describe("createAgentChatService", () => {
       expect(events.some(({ event }) => event.type === "text" && event.turnId === turnId && !event.metadata?.leadInternal)).toBe(mode === "active");
     });
 
+    const replayCommands = [
+      { text: "/review", method: "review/start" },
+      { text: "/compact", method: "thread/compact/start" },
+      { text: "/inject synthetic", method: "thread/inject_items" },
+    ];
+
+    it.each(["/fast toggle", "/plan", "/plan synthetic"])("applies an interrupted %s only once", async (text) => {
+      const { service, session, followUp } = await interruptedFollowUp(text);
+      const args = { sessionId: session.id, steerId: followUp.steerId, action: "run_next" as const };
+      await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "completed" });
+      await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "already_completed" });
+      expect(await service.getSessionSummary(session.id)).toMatchObject(text.startsWith("/fast") ? { fastMode: true } : { interactionMode: "plan" });
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(text === "/plan synthetic" ? 2 : 1);
+    });
+
     it("runs an unprocessed Codex follow-up once and records an idempotent durable resolution", async () => {
       const { service, session, followUp, events } = await interruptedFollowUp("Run this exactly once.");
       const turnStartsBefore = mockState.codexRequestPayloads.filter((payload) => payload.method === "turn/start").length;
@@ -1047,14 +1062,17 @@ describe("createAgentChatService", () => {
       )).toHaveLength(1);
     });
 
-    it.each(["verified", "offline", "older", "timeout", "ambiguous", "missing", "raced"])("checks interrupted history before replay after restart (%s)", async (mode) => {
+    it.each([
+      ...["verified", "offline", "older", "timeout", "ambiguous", "missing", "raced"].map((mode) =>
+        ({ mode, text: "Run this after the current turn.", method: "turn/start" })),
+      ...replayCommands.map((command) => ({ ...command, mode: "raced" })),
+    ])("checks interrupted history before $method replay after restart ($mode)", async ({ mode, text, method }) => {
       installRealTranscriptParser();
       const first = createService();
       const { id: sessionId } = await first.service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.5" });
       await first.service.sendMessage({ sessionId, text: "Start." }, { awaitDispatch: true });
       first.service.forceDisposeAll();
       const steerId = "steer-restart-1";
-      const text = "Run this after the current turn.";
       const base = { sessionId, timestamp: "2026-07-25T05:20:00.000Z" };
       writeTestTranscriptEnvelopes(sessionId, [
         { ...base, sequence: 1, event: { type: "user_message", text, steerId, clientSendId: "retry", deliveryState: "unprocessed", turnId: mode === "missing" ? undefined : "turn-old" } },
@@ -1075,7 +1093,7 @@ describe("createAgentChatService", () => {
             item: { id: "late", type: "userMessage", clientId: steerId } } });
         }
       } });
-      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/start").length;
+      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/start" || p.method === method).length;
       const before = starts();
       if (mode !== "offline") await service.resumeSession({ sessionId });
       await service.sendMessage({ sessionId, text, clientSendId: "retry" }, { awaitDispatch: true });
@@ -1102,24 +1120,30 @@ describe("createAgentChatService", () => {
       expect(starts()).toBe(before + 1);
     });
 
-    it.each(["history", "late", "unknown"])("protects an in-flight replacement across restart (%s)", async (mode) => {
+    it.each([
+      ...["history", "late", "unknown"].map((mode) => ({ mode, text: "Run this once with the picture.", method: "turn/start" })),
+      ...replayCommands.map((command) => ({ ...command, mode: "unknown" })),
+    ])("protects an in-flight $method replacement across restart ($mode)", async ({ mode, text, method }) => {
       const image = { path: path.join(tmpRoot, "restart.png"), type: "image" as const };
       fs.writeFileSync(image.path, "synthetic image");
-      const text = "Run this once with the picture.";
       const { service, session: { id: sessionId }, followUp: { steerId }, events } = await interruptedFollowUp(text, [image]);
       const args = { sessionId, steerId, action: "run_next" as const };
       let snapshot!: ReturnType<typeof readPersistedChatState>;
       let transcript!: AgentChatEventEnvelope[];
-      let clientId!: string;
-      mockState.codexResponseOverrides.set("turn/start", ({ params }) => {
+      let sent: unknown;
+      mockState.codexResponseOverrides.set(method, ({ params }) => {
         snapshot = readPersistedChatState(sessionId);
         transcript = events.slice();
-        clientId = (params as { clientUserMessageId: string }).clientUserMessageId;
-        return { error: { code: -32000, message: "Codex request 'turn/start' timed out after 5000ms." } };
+        sent = params;
+        return { error: { code: -32000, message: `Codex request '${method}' timed out after 5000ms.` } };
       });
       await expect(service.resolveUnprocessedMessage(args)).rejects.toThrow(/timed out/);
-      expect(snapshot.unprocessedMessageResolutionReceipts).toMatchObject([{ steerId, state: "dispatching", replacementMessageId: clientId }]);
-      expect(clientId).toEqual(expect.any(String));
+      const [intent] = snapshot.unprocessedMessageResolutionReceipts;
+      expect(intent).toMatchObject({ steerId, state: "dispatching", replacementMessageId: expect.any(String) });
+      const clientId = intent.replacementMessageId;
+      if (method === "turn/start") expect(sent).toMatchObject({ clientUserMessageId: clientId });
+      else expect(sent).not.toHaveProperty("clientUserMessageId");
+      expect(events.some(({ event }) => event.type === "user_message_resolution")).toBe(false);
       await expect(service.resolveUnprocessedMessage(args)).rejects.toThrow(/verify/);
       service.forceDisposeAll();
       writePersistedChatState(sessionId, snapshot);
@@ -1142,7 +1166,7 @@ describe("createAgentChatService", () => {
         await vi.waitFor(() => expect(restored.some(({ event }) => event.type === "user_message_resolution" && event.replacementMessageId === clientId)).toBe(true));
         await expect(retry.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "already_completed", replacementMessageId: clientId });
       } else await expect(retry.resolveUnprocessedMessage({ ...args, action: "dismiss" })).resolves.toMatchObject({ status: "completed" });
-      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(2);
+      expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start" || p.method === method)).toHaveLength(2);
     });
 
     it("reconstructs a missing replay resolution from the durable backend dispatch receipt", async () => {
@@ -1228,70 +1252,44 @@ describe("createAgentChatService", () => {
       ]));
     });
 
-    it.each(["refused", "unwritable"])("allows Run next to retry a definitely unsent replacement (%s)", async (mode) => {
-      const { service, session, followUp, events } = await interruptedFollowUp("Retry me if the provider rejects the dispatch.");
+    const retryCases = [{ text: "Retry me.", method: "turn/start" }, ...replayCommands]
+      .flatMap((command) => ["refused", "unwritable"].map((mode) => ({ ...command, mode })));
+    it.each(retryCases)("allows Run next to retry a definitely unsent $method replacement ($mode)", async ({ mode, text, method }) => {
+      const { service, session, followUp, events } = await interruptedFollowUp(text);
       const args = { sessionId: session.id, steerId: followUp.steerId, action: "run_next" as const };
       const receipts = () => readPersistedChatState(session.id).unprocessedMessageResolutionReceipts ?? [];
-      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === "turn/start").length;
+      const starts = () => mockState.codexRequestPayloads.filter((p) => p.method === method).length;
       const before = starts();
       if (mode === "unwritable") {
         // Only the replacement loses stdin, after history and the runtime checks.
         Object.defineProperty(codexProcess().stdin!, "writable", { get: () => !receipts().length });
       } else {
-        mockState.codexResponseOverrides.set("turn/start", { error: { code: -32_000, message: "replay start exploded" } });
+        mockState.codexResponseOverrides.set(method, { error: { code: -32_000, message: "replay start exploded" } });
       }
       await expect(service.resolveUnprocessedMessage(args)).rejects.toThrow(mode === "unwritable" ? /stdin is not writable/ : /replay start exploded/i);
       await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done" && event.status === "failed")).toBe(true));
       expect(receipts()).toEqual([]);
       expect(starts()).toBe(before + (mode === "unwritable" ? 0 : 1));
-      mockState.codexResponseOverrides.delete("turn/start");
+      mockState.codexResponseOverrides.delete(method);
       if (mode === "unwritable") Object.defineProperty(codexProcess().stdin!, "writable", { value: true });
       const turnStartsBeforeRetry = starts();
       await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({
         steerId: args.steerId, action: args.action, status: "completed", replacementMessageId: expect.any(String),
       });
+      await expect(service.resolveUnprocessedMessage(args)).resolves.toMatchObject({ status: "already_completed" });
+      expect(receipts()).toMatchObject([{ steerId: args.steerId, state: "completed" }]);
       expect(starts()).toBe(turnStartsBeforeRetry + 1);
     });
 
     it("keeps Run next retryable when storage pressure prevents backend dispatch", async () => {
-      installRealTranscriptParser();
       let allowTurns = true;
-      const events: AgentChatEventEnvelope[] = [];
-      const { service } = createService({
+      const { service, session, followUp, events } = await interruptedFollowUp("Run this when storage is ready.", [], {
         diskPressureMonitor: {
           canPerform: vi.fn(() => allowTurns
             ? { allowed: true, state: "normal" }
-            : {
-                allowed: false,
-                state: "exhausted",
-                code: "disk_full",
-                message: "Your computer is almost out of storage.",
-              }),
+            : { allowed: false, state: "exhausted", code: "disk_full", message: "Your computer is almost out of storage." }),
         },
-        onEvent: (event: AgentChatEventEnvelope) => events.push(event),
       });
-      const session = await service.createSession({
-        laneId: "lane-1",
-        provider: "codex",
-        model: "gpt-5.5",
-      });
-      await service.sendMessage(
-        { sessionId: session.id, text: "Start." },
-        { awaitDispatch: true },
-      );
-      const followUp = await service.steer({
-        sessionId: session.id,
-        text: "Run this when storage is ready.",
-      });
-      interruptBeforeReceipt();
-      await vi.waitFor(() => {
-        expect(events.some((entry) =>
-          entry.event.type === "user_message"
-          && entry.event.steerId === followUp.steerId
-          && entry.event.deliveryState === "unprocessed"
-        )).toBe(true);
-      });
-
       allowTurns = false;
       await expect(service.resolveUnprocessedMessage({
         sessionId: session.id,
