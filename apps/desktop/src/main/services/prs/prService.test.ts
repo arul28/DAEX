@@ -5972,7 +5972,7 @@ describe("PR Watch news that waited for a busy chat", () => {
       let commentsDown = false;
       let busy = true;
       // Each wake's rows, as the chat's card shows them.
-      const told: string[][] = [], toldChecksPassed: Array<boolean | undefined> = [];
+      const told: string[][] = [], toldMeta: Array<{ checksPassed?: boolean; changeKinds?: string[]; repoOwner?: string; repoName?: string; stopReason?: string }> = [];
       const watcher = createPrWatchService({
         logger: makeLogger() as never,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
@@ -5997,8 +5997,8 @@ describe("PR Watch news that waited for a busy chat", () => {
           },
         },
         messageSession: async (args) => {
-          const wake = args.metadata!.prWatchWake as { checksPassed?: boolean; card: { rows: Array<{ text: string; detail?: string | null }> } };
-          told.push(wake.card.rows.map((row) => row.detail ?? row.text).sort()); toldChecksPassed.push(wake.checksPassed);
+          const wake = args.metadata!.prWatchWake as { checksPassed?: boolean; changeKinds?: string[]; repoOwner?: string; repoName?: string; stopReason?: string; card: { rows: Array<{ text: string; detail?: string | null }> } };
+          told.push(wake.card.rows.map((row) => row.detail ?? row.text).sort()); toldMeta.push({ checksPassed: wake.checksPassed, changeKinds: wake.changeKinds, repoOwner: wake.repoOwner, repoName: wake.repoName, stopReason: wake.stopReason });
         },
         emitPrEvent: () => {},
         now: () => now,
@@ -6061,7 +6061,7 @@ describe("PR Watch news that waited for a busy chat", () => {
         commentsDown = false;
         await pass();
         expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
-        expect(toldChecksPassed).toEqual(mode === "watch" ? [undefined, undefined, undefined, true, undefined] : [undefined, undefined, undefined, true]);
+        expect(toldMeta.map((m) => m.checksPassed)).toEqual(mode === "watch" ? [undefined, undefined, undefined, true, undefined] : [undefined, undefined, undefined, true]); expect(toldMeta.at(-1)).toMatchObject({ changeKinds: mode === "watch" ? ["remarks"] : ["checks_passed", "remarks"], repoOwner: "acme", repoName: "widgets" });
       } finally {
         watcher.dispose();
       }

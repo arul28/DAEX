@@ -28,7 +28,7 @@ import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
-import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
+import type { PrWatchArmedBy, PrWatchChange, PrWatchMode, PrWatchState, PrWatchStopReason, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
@@ -616,8 +616,10 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
-  /** A child explicitly left routine progress in a chat parent's transcript. */
+  /** A child left routine progress in a chat parent's transcript without waking it. */
   quietProgress?: true;
+  /** Set only when `quietProgress` was chosen automatically for an `on_milestone` Lead (never for explicit `--quiet-report`, Stop, or `peer`). Receivers re-evaluate against the parent's current Lead mode. */
+  milestoneQuiet?: true;
   /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
   alertParent?: boolean;
   childSessionId: string;
@@ -626,6 +628,8 @@ export type AgentChatSpawnCompletion = {
   /** Child turn whose completion produced this delivery. Enables durable dedupe. */
   childTurnId?: string;
   status: "completed" | "failed" | "stopped";
+  /** A restart cut the turn off. Such stops come in a wave, so a Lead gets them as one wake. */
+  restartCut?: true;
   summary?: string;
   /**
    * Closed failure kind when `status === "failed"` (e.g. `"usage_limit"`,
@@ -1867,9 +1871,15 @@ export type AgentChatPrWatchWakeMetadata = {
   watchId: string;
   prId: string;
   githubPrNumber: number;
+  repoOwner?: string;
+  repoName?: string;
   mode: "watch" | "ship";
   /** Set by PR Watch only when this wake delivers a `checks_passed` change. */
   checksPassed?: true;
+  /** Structured change kinds delivered in this wake (e.g. `["remarks"]`, `["checks_passed"]`). */
+  changeKinds?: PrWatchChange["kind"][];
+  /** Set by PR Watch when this wake stops the watch (e.g. `"exhausted"`, `"merged"`, `"closed"`, `"unreadable"`). */
+  stopReason?: PrWatchStopReason;
   card: AdeCardPayload;
 };
 
