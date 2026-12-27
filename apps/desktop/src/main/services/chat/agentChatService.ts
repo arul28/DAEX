@@ -7176,8 +7176,6 @@ type ManagedChatSession = {
   alertParent?: { turnId: string; parentId: string; reason?: string };
   /** A DAEX Lead's turn that background work opened (`markLeadTurnSilent`). Cleared by the turn's `done`. */
   leadWakeTurn?: LeadWakeTurn | null;
-  /** Turn id of the just-finished Lead turn that ended via explicit `no-reply` with no surfaced issue or `lead-update`. */
-  lastLeadNoReplyTurnId?: string | null;
   /** A person wrote in the running turn, so a wake that joins it is not a background turn. */
   leadTurnPersonWrote?: boolean;
   /**
@@ -34388,14 +34386,6 @@ export function createAgentChatService(args: {
         && !hasMirroredChildPendingInput(managed)
         && !sessionRowIfAnswering(managed.session.id)?.attentionRequestedAt,
       );
-      managed.lastLeadNoReplyTurnId = (
-        leadWake?.silent === true
-        && !leadWake.surfaced
-        && !leadWake.updated
-        && leadQuietDone
-      )
-        ? (decoratedEvent.turnId?.trim() || "__lead_no_reply__")
-        : null;
       managed.leadWakeTurn = null;
       managed.leadTurnPersonWrote = false;
       const quiet = (managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId))
@@ -35962,7 +35952,6 @@ export function createAgentChatService(args: {
             : !activeTurnId && !managed.turnStartContinuations)
         );
         if (isNewOpening) {
-          managed.lastLeadNoReplyTurnId = null;
           if (managed.quietReport && (!msgTurnId || managed.quietReport.turnId !== msgTurnId)) {
             delete managed.quietReport;
           }
@@ -36580,7 +36569,6 @@ export function createAgentChatService(args: {
       if (normalizedEvent.waitedOnPerson !== true) {
         reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId, { quietReport: options.quietReport });
       }
-      managed.lastLeadNoReplyTurnId = null;
       const doneTurnId = normalizedEvent.turnId?.trim();
       if (
         managed.turnStartContinuations
@@ -70922,15 +70910,15 @@ export function createAgentChatService(args: {
         continuationsAtStart: matchedTurnStartContinuations,
         continuationsAtEnd: endContinuations,
       });
-    const matchedNestedLeadNoReply = child.lastLeadNoReplyTurnId != null
-      && (child.lastLeadNoReplyTurnId === resolvedTurnId
-        || (child.lastLeadNoReplyTurnId === "__lead_no_reply__" && resolvedTurnId.startsWith("event-")));
+    const leadWake = child.leadWakeTurn;
     const nestedLeadNoReplyQuiet = parentReportMode === "on_milestone"
       && isCompletedUnblockedSubagentTurn
       && !hasMirroredChildPendingInput(child)
       && humanMessageCount === 0
       && Boolean(getSessionLead(childSessionId))
-      && matchedNestedLeadNoReply
+      && leadWake?.silent === true
+      && !leadWake.surfaced
+      && !leadWake.updated
       && isChildCompletionOnlyTurn(readChildHistory(), resolvedTurnId)
       && countRunningCrew(childSessionId) > 0;
     const autoMilestoneQuiet = !alertArmed && !explicitQuietProgress && (leadMilestoneQuiet || nestedLeadNoReplyQuiet);

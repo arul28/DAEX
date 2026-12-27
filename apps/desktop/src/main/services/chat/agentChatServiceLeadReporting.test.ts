@@ -850,7 +850,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
     await alertTurnStarted.promise;
     expect(service.requestAlertParent(cAlert.id, "Migration blocked")).toEqual({ armed: true });
     // Queue an unrelated message while the turn is running.
-    await service.sendMessage({ sessionId: cAlert.id, text: "Later queued note", queueIfBusy: true });
+    await service.messageSession({ sessionId: cAlert.id, kind: "queue", text: "Later queued note" });
     holdAlertTurn.resolve();
     await alertTurn;
     await vi.waitFor(() => expect(wakesAt(leadA.id, cAlert.id).some((e) => e.metadata.spawnCompletion.alertParent === true)).toBe(true), { timeout: 5_000 });
@@ -861,7 +861,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
     const quietTurn = service.messageSession({ sessionId: cQuiet.id, kind: "auto", text: "QUIET_QUEUED_TURN", metadata: dispatchMeta() });
     await quietTurnStarted.promise;
     expect(service.requestQuietReport(cQuiet.id, true)).toEqual({ armed: true });
-    await service.messageSession({ sessionId: cQuiet.id, kind: "auto", text: "Queued parent follow-up", metadata: dispatchMeta(), queueIfBusy: true });
+    await service.messageSession({ sessionId: cQuiet.id, kind: "queue", text: "Queued parent follow-up", metadata: dispatchMeta() });
     holdQuietTurn.resolve();
     await quietTurn;
     await vi.waitFor(() => expect(quietAt(leadA.id, cQuiet.id)).toHaveLength(1), { timeout: 5_000 });
@@ -897,18 +897,14 @@ describe("DAEX Lead milestone reporting provenance", () => {
     });
     await vi.waitFor(() => expect(wakesAt(leadA.id, cXRepo.id)).toHaveLength(1), { timeout: 5_000 });
 
-    // 4. Stale turnId:null after Codex abort does not make an existing PR watch look newly armed on the next turn.
+    // 4. Stale turnId:null after Codex failed/aborted start does not make an existing PR watch look newly armed on the next turn.
     const cAbort = await service.createSession({ laneId: "lane-2", provider: "codex", model: "gpt-5.4", title: "C-codex-abort", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
     try {
-      mockState.delayedCodexMethods.add("turn/start");
-      const abortedSend = service.messageSession({ sessionId: cAbort.id, kind: "auto", text: "Aborted opening", metadata: dispatchMeta() });
-      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
-      await service.interrupt({ sessionId: cAbort.id });
-      mockState.pendingCodexResponses.shift()!();
-      await abortedSend.catch(() => {});
-      await vi.waitFor(() => expect(eventsOf(events, cAbort.id, "done").length).toBeGreaterThanOrEqual(1));
-      mockState.delayedCodexMethods.clear();
-      // Now arm a pre-existing watch and run Turn 2 (direct parent follow-up) -> must wake Lead.
+      mockState.codexResponseOverrides.set("turn/start", () => ({ error: { code: -32000, message: "aborted before start" } }));
+      await service.messageSession({ sessionId: cAbort.id, kind: "auto", text: "Aborted opening", metadata: dispatchMeta() }).catch(() => {});
+      await vi.waitFor(() => expect(eventsOf(events, cAbort.id, "done").length).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
+      mockState.codexResponseOverrides.delete("turn/start");
+      // Now arm a pre-existing watch and run Turn 2 -> must wake Lead (stale turnId:null snapshot was cleared).
       activePrWatches.set(cAbort.id, { count: 1, githubPrNumber: 8009, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "pr-8009", watches: [{ watchId: "w-8009", prId: "pr-8009", githubPrNumber: 8009, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }] });
       await service.messageSession({ sessionId: cAbort.id, kind: "auto", text: "Second turn after abort", metadata: dispatchMeta() });
       const startedAfterAbort = await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === cAbort.id && e.event.type === "status" && e.event.turnStatus === "started" && Boolean(e.event.turnId));
@@ -917,6 +913,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
       mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: tAfter, status: "completed" } } });
       await vi.waitFor(() => expect(wakesAt(leadA.id, cAbort.id).some((e) => e.metadata.spawnCompletion.summary?.includes("Recovered answer."))).toBe(true), { timeout: 5_000 });
     } finally {
+      mockState.codexResponseOverrides.delete("turn/start");
       mockState.delayedCodexMethods.clear();
     }
 
