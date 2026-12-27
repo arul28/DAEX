@@ -1871,8 +1871,10 @@ struct WorkSessionActionsMenuContent: View {
         Section {
           if let leadLine { Text(leadLine) }
           if let machineName = row.machineName {
-            Label("On \(machineName)", systemImage: "desktopcomputer")
-              .accessibilityLabel("Runs on \(machineName)")
+            // Inside a sentence the stand-in name has no capital.
+            let place = machineName == SyncService.unnamedComputer ? "this computer" : machineName
+            Label("On \(place)", systemImage: "desktopcomputer")
+              .accessibilityLabel("Runs on \(place)")
           }
         }
       }
