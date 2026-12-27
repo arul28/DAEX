@@ -88,6 +88,8 @@ jobs:
     # Must never fail the run that called it.
     continue-on-error: true
     timeout-minutes: 40
+    outputs:
+      ready: ${{ steps.mac.outputs.ready }}
     concurrency:
       group: ade-cloud-mac-template
       cancel-in-progress: false
@@ -104,6 +106,7 @@ jobs:
           node-version: 24
 
       - name: Build the Mac template drive
+        id: mac
         env:
           NOMAC_API_KEY: ${{ secrets.NOMAC_API_KEY }}
         run: |
@@ -122,6 +125,7 @@ jobs:
             *) channel=stable ;;
           esac
           node infra/ade-cloud-mac/build-template.mjs --drive "adem:template:$channel" --version "$TAG"
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
           echo "DAEX Cloud Mac template: \`adem:template:$channel\` rebuilt from \`$TAG\`." >> "$GITHUB_STEP_SUMMARY"
 
   # Tests the new build the way a person uses it (a real repository opened as
@@ -134,6 +138,8 @@ jobs:
     continue-on-error: true
     # The test itself gives up after 20 minutes and deletes its computer.
     timeout-minutes: 30
+    outputs:
+      ready: ${{ steps.promote.outputs.ready }}
     concurrency:
       group: ade-cloud-template-promote
       cancel-in-progress: false
@@ -154,6 +160,7 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Test the build and move the channel
+        id: promote
         env:
           AGENT37_API_KEY: ${{ secrets.AGENT37_API_KEY }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -170,4 +177,26 @@ jobs:
             *) channel=stable ;;
           esac
           node infra/ade-cloud/promote-template.mjs "$BUILD" --move --channel "$channel" --expect-version "$TAG" --env production
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
           echo "ADE Cloud template: \`ade@$BUILD\` passed and is now the $channel image." >> "$GITHUB_STEP_SUMMARY"
+
+  # Jobs above tolerate failures, and missing credentials exit zero. Require positive proof of each update.
+  report-stable-images:
+    needs: [build-template, promote-template, build-mac-template]
+    if: >-
+      ${{ always() && github.event_name == 'release' && !github.event.release.prerelease &&
+          (needs.promote-template.outputs.ready != 'yes' || needs.build-mac-template.outputs.ready != 'yes') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Report missing Stable images to Sentry
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          LINUX_BUILD: ${{ needs.build-template.outputs.build }}
+          LINUX_READY: ${{ needs.promote-template.outputs.ready }}
+          MAC_READY: ${{ needs.build-mac-template.outputs.ready }}
+        run: node infra/ade-cloud/report-stable-images.mjs

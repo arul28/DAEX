@@ -8,6 +8,7 @@ import {
   CLOUD_BACKUP_TOO_LARGE_SENTENCE,
   CLOUD_DELETED_LANE_KEEP_MS,
   CLOUD_PATHS,
+  CLOUD_RESTORE_RESULTS,
   IGNORED_FILES_ID_PREFIX,
   type CloudBackupKind,
   type CloudBackupLaneReport,
@@ -18,6 +19,7 @@ import {
   type CloudLaneBackupFacts,
   type CloudLaneMovedRequest,
 } from "./contract";
+import { captureCloudWork } from "./analytics";
 import { runWithConcurrency } from "./concurrency";
 import { dropOldestDeletedLane, deleteLaneWithoutComputerStatements, keepDeletedLaneStatements, type DeletedLaneFrom } from "./deletedLanes";
 import { laneArchiveStatement } from "./lanesWithoutComputer";
@@ -720,6 +722,12 @@ async function handleReport(request: Request, env: CloudEnv, userId: string, now
     env.DB.prepare(`update cloud_computers set ignored_files_json = json_set(ignored_files_json, '$.copied', ${IGNORED_FILES_COPIED_SQL}) where instance_id = ? and ignored_files_json is not null`)
       .bind(computer.instance_id),
   ]);
+  // The first report checks the files. Only the follow-up confirms that chats were saved too.
+  const reason = !body.complete ? "read_failed" : lanes.some(lane => lane.state === "too_large") ? "too_large"
+    : state !== "current" ? "save_failed" : body.ignoredSaved === undefined ? "older_version"
+    : !body.ignoredSaved ? "ignored_not_saved" : null;
+  captureCloudWork(env, computer, "save", state !== "current" ? "failed" : reason ? "partial" : allSaved ? "completed" : "current",
+    reason, now, reportId);
   logCloud("cloud.backup_report", { userId, instanceId: computer.instance_id, state, lanes: lanes.length, problems: problems.length });
   return json({ state } satisfies CloudBackupReportAnswer);
 }
@@ -804,12 +812,27 @@ async function handleList(url: URL, env: CloudEnv, userId: string, now: number):
   return json({ backups, ...(next ? { next } : {}) });
 }
 
+/** Diagnostics only. Reporting a result cannot mark a backup restored or authorize cleanup. */
+async function restoreResult(request: Request, env: CloudEnv, userId: string, now: number): Promise<Response> {
+  const body = await readJson(request);
+  const result = CLOUD_RESTORE_RESULTS.find(value => value === body?.result);
+  if (!body || !result) return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
+  const computer = await callingComputer(env, request, userId, body.instanceId);
+  if (!computer?.machine_key || computer.deleted_at != null) return noComputer();
+  const extras = ["files_failed", "files_left", "extra_work_failed", "extras_applied"].includes(result);
+  const outcome = result.startsWith("kept_") ? "held" : result === "files_left" || result === "tree_mismatch" ? "partial"
+    : result.endsWith("_failed") ? "failed" : "completed";
+  captureCloudWork(env, computer, extras ? "restore_extras" : "restore_files", outcome, result, now);
+  return json({ ok: true });
+}
+
 /** `/cloud/backups[/...]`. The caller passed the access gate. */
 export async function routeLaneBackups(request: Request, url: URL, path: string, env: CloudEnv, userId: string, now: number): Promise<Response> {
   const segments = segmentsAfter(path, CLOUD_PATHS.backups);
   if (segments.length === 0) return request.method === "GET" ? handleList(url, env, userId, now) : notFound();
   // Every write comes from a computer, never from a browser page; the person's own delete (`forget`) may.
   if (request.method !== "GET" && fromBrowser(request) && !(segments.length === 3 && segments[2] === "forget")) return notFound();
+  if (segments.length === 1 && segments[0] === "restore-result" && request.method === "POST") return restoreResult(request, env, userId, now);
   if (segments.length === 1 && segments[0] === "report" && request.method === "POST") return handleReport(request, env, userId, now);
   const [machineKey, laneId, action, ...rest] = segments;
   if (!machineKey || !laneId || !ROW_ID.test(machineKey) || !ROW_ID.test(laneId)) return notFound();

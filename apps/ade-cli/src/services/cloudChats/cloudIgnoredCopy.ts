@@ -206,7 +206,13 @@ export async function restoreIgnoredFiles(cwd: string, bundle: Buffer): Promise<
     let failed = 0;
     const put = wanted.filter((file) => {
       try {
-        return putFile(cwd, file, false);
+        if (!putFile(cwd, file, false)) return false;
+        // Verify the actual contents before the caller can acknowledge the copy.
+        const target = placeOf(cwd, file.path);
+        const there = target ? fs.lstatSync(target, { throwIfNoEntry: false }) : undefined;
+        if (target && there && isSaved(target, there, file) && hasSavedMode(there, file)) return true;
+        failed += 1;
+        return false;
       } catch {
         failed += 1;
         return false;

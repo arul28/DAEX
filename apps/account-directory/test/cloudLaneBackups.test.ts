@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const sentry = vi.hoisted(() => vi.fn());
+vi.mock("@sentry/cloudflare", async (o) => ({ ...(await o<typeof import("@sentry/cloudflare")>()), captureMessage: sentry }));
 import { afterComputerDeleted } from "../src/cloud/computerDeleteAfter";
 import { keepForgottenLaneStatements, removeCopiesOfMovedLane, routeLaneBackups } from "../src/cloud/laneBackups";
 import { CLOUD_BACKUP_MAX_ACCOUNT_BYTES, CLOUD_DELETED_LANE_KEEP_MS, CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
@@ -69,6 +71,48 @@ beforeEach(() => {
 });
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+it("alerts once after five blocked frees in ten minutes and never removes the computer", async () => {
+  const token = await mintToken({ sub: OWNER });
+  const harness = buildCloudHarness({ getToken: () => token, getClock: () => HARNESS_NOW });
+  seedAccount(harness, OWNER);
+  const instancePath = "/cloud/instances/" + INSTANCE;
+  seedComputer(harness, { status: "sleeping", awake_since: null, machine_key: "key-a", lane_id: "lane_pricing", backup_report_id: null });
+  provide(harness, INSTANCE, "sleeping");
+  const alerts = () => sentry.mock.calls.filter(([name]) => name === "cloud.backup_refusals_spike");
+  for (let i = 0; i < 6; i++) {
+    const response = await harness.send(OWNER, "DELETE", instancePath, { reason: "freed", keepLane: { branchRef: "ade/pricing", onlyIfSaved: true } });
+    expect(response.status).toBe(409);
+    if (i < 4) expect(alerts()).toHaveLength(0);
+  }
+  await vi.waitFor(() => expect(alerts()).toHaveLength(1));
+  expect(providerCalls(harness, /DELETE .*\/instances\//)).toHaveLength(0);
+});
+
+it("reports partial restores without exposing paths, letting another account report, or marking the copy safe to remove", async () => {
+  seedBackup("key-old", null);
+  const events: string[] = [];
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    events.push(String(init.body));
+    return new Response(null, { status: 204 });
+  });
+  const url = new URL("https://directory.test/cloud/backups/restore-result");
+  const report = async (result: string, user = COMPUTER.user_id) => {
+    const body = JSON.stringify({ result, instanceId: COMPUTER.instance_id, path: "private.env" });
+    return routeLaneBackups(new Request(url, { method: "POST", body }), url, url.pathname,
+      { ...env, POSTHOG_PROJECT_TOKEN: "test" }, user, NOW);
+  };
+  expect((await report("private.env")).status).toBe(400);
+  expect((await report("files_left", "other-user")).status).toBe(404);
+  expect((await report("tree_mismatch")).status).toBe(200);
+  await vi.waitFor(() => expect(events).toHaveLength(1));
+  expect(JSON.parse(events[0]!)).toMatchObject({
+    event: "ade_cloud_work", properties: { platform: "linux", action: "restore_files", outcome: "partial", reason: "tree_mismatch" },
+  });
+  expect(sentry).toHaveBeenCalledWith("cloud.restore_incomplete", expect.objectContaining({ tags: expect.objectContaining({ failure_code: "tree_mismatch" }) }));
+  expect(JSON.stringify([events, sentry.mock.calls])).not.toMatch(/private\.env|abcde12345|key-old|user-1/);
+  expect(await env.DB.prepare("select restored_at from cloud_lane_backups").first()).toMatchObject({ restored_at: null });
+});
 
 describe("a backup delete that an upload overtakes", () => {
   it("fails for the computer's own backup, then finishes", async () => {

@@ -45,6 +45,7 @@
  * One the provider did before the request died is closed with what was asked
  * (`closedComputerStatements`), so its undo is there.
  */
+import { captureCloudWork, workRefusal } from "./analytics";
 import { ComputerCloseError, deleteComputer, logCloud, reportCloudFailure, type CloudEnv, type ComputerRow, type DeleteArgs } from "./store";
 import { CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, CLOUD_BACKUP_NOT_SAVED_SENTENCE, type CloudInstance, type CloudLaneWithoutComputer } from "./contract";
 import { CLOUD_MACHINE_KEY_METADATA, MOVE_STILL_HELD_COMMAND, moveStillHeld } from "./computerCommands";
@@ -217,7 +218,11 @@ async function findProof(env: CloudEnv, provider: CloudProvider, computer: Compu
   }
   if (ask.save === "rest") return { code: COMPUTER_AWAKE_CODE, reason: COMPUTER_AWAKE_MESSAGE };
   freeze();
-  const unsaved = await saveFrozen(env, provider, computer, reason, chats);
+  const unsaved = await saveFrozen(env, provider, computer, reason, chats).catch((error: unknown) => {
+    captureCloudWork(env, computer, "save_before_delete", "failed", "exception", Date.now());
+    throw error;
+  });
+  captureCloudWork(env, computer, "save_before_delete", unsaved ? "failed" : "completed", unsaved ? workRefusal(unsaved.code) : null, Date.now());
   // Deleted meanwhile: the save couldn't reach it, and nothing is left to keep.
   if (unsaved) return await readInstance(provider, computer.instance_id) == null ? { proof: "gone" } : notSaved(computer, instance, unsaved);
   return { proof: "fresh_save" };
@@ -315,7 +320,22 @@ export type KeepLane = { reason: CloudLaneWithoutComputer["reason"]; branch?: st
  *   is, its lane's mark too, and the next look at the provider closes it.
  * - `after`: what runs once it is gone, kept on the row from its close on.
  */
-export async function deleteThroughGate(
+export async function deleteThroughGate(...args: Parameters<typeof runDelete>) {
+  const [env, , computer, , options] = args;
+  const action = options.keepLane ? "free" : "delete";
+  const result = await runDelete(...args).catch((error: unknown) => {
+    captureCloudWork(env, computer, action, "failed", "exception", Date.now());
+    throw error;
+  });
+  if (!result.ok) captureCloudWork(env, computer, action, "held", workRefusal(result.code), Date.now());
+  else if (result.proof !== "account_deleted") {
+    captureCloudWork(env, computer, action, result.state === "owed" ? "pending" : "completed",
+      result.proof === "answered" ? "without_copy" : result.proof === "gone" ? "gone" : null, Date.now());
+  }
+  return result;
+}
+
+async function runDelete(
   env: CloudEnv,
   provider: CloudProvider,
   computer: ComputerRow,

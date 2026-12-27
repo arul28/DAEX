@@ -40596,7 +40596,10 @@ async function runServe(
         const api = await accountCloudApi();
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return { created: false };
-        return await laneBackup.prepareLaneBranchFromBackup({ api, machineKey, laneId, branchRef, projectRoot, logger: headlessProjectLogger });
+        return await laneBackup.prepareLaneBranchFromBackup({ api, machineKey, laneId, branchRef, projectRoot, logger: headlessProjectLogger }).catch((error: unknown) => {
+          laneBackup.reportCloudRestore(api, cloudInstanceId, "branch_prepare_failed");
+          throw error;
+        });
       },
       restore: async ({ laneId, worktreePath, projectRoot }) => {
         const api = await accountCloudApi();
@@ -40610,6 +40613,7 @@ async function runServe(
           });
         const note = outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
+          : outcome === "failed" ? `${BRAND.NAME} couldn't verify this lane's restored work. ${BRAND.CLOUD_NAME} keeps the saved copy.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;
         // A copy that is not back stays stored with the lane.
         return [note, left ? `${left} ${BRAND.CLOUD_NAME} keeps the saved copy.` : null].filter(Boolean).join(" ") || null;

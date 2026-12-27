@@ -624,6 +624,24 @@ in `compute_cost`. Its costs by kind (`compute_cost`, `disk_cost`, `snapshot_cos
 on `ade_cloud_idle_cleanup` (`warned`, `deleted`). The exact numbers stay in D1
 (`cloud_account_days`) and the owner's daily report.
 
+**Cloud saves and restores.** Filter `ade_cloud_work` by `action`, `outcome`,
+`platform` (Linux, Mac or unknown) and optional `reason`. Only closed values
+leave the server. A save reports `current` for files and `completed` after
+chats are confirmed. Count them separately. `save_before_delete` checks an
+awake computer. A `delete` or `free` can be held for safety or pending provider
+confirmation. Successful deferred cleanup reports `after_retry`.
+Five backup refusals on one platform in ten minutes trigger
+`cloud.backup_refusals_spike` in Sentry, at most once per platform per 30 minutes.
+
+`restore_listing` means a lane is listed again. At startup the updated Cloud
+computer reports `restore_files` for Git work and `restore_extras` for ignored
+files and extra branches when present. A conflict keeps the saved work.
+Sentry receives `cloud.restore_failed` or `cloud.restore_incomplete` for errors
+and partial restores. Missing reports are inconclusive when a computer
+never starts or cannot reach the server. The Stable publication workflow
+reports missing Linux promotion or Mac build confirmation to Sentry as
+`cloud.stable_image_update_failed`, with the release tag and run link.
+
 **Gifted plans and owner bonus credits.** Server-side plan-bearing PostHog
 events (`ade_cloud_action`, `ade_cloud_day`, `ade_cloud_phone`,
 `ade_cloud_idle_cleanup`, `ade_free_models_refused`, `ade_free_models_bar`,

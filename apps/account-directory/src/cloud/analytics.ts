@@ -1,9 +1,9 @@
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import type { CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
-import { logCloud, type CloudEnv } from "./store";
+import { logCloud, reportCloudFailure, reportOutage, type CloudDb, type CloudEnv } from "./store";
 
 /**
  * ADE Cloud's server-side product analytics (docs/logging.md, "ADE Cloud
@@ -145,6 +145,55 @@ function hold(waitUntil: CloudWaitUntil, work: Promise<void>): void {
     logCloud("cloud.analytics_capture_failed", { message: error instanceof Error ? error.name : "unknown" });
   });
   (waitUntil ?? runtimeWaitUntil)?.(quiet);
+}
+
+type WorkReason = CloudRestoreResult | "backup_not_current" | "backup_never_saved" | "backup_incomplete"
+  | "prepare_stop_failed" | "backup_unsupported" | "computer_awake" | "computer_deleting" | "work_changed"
+  | "other" | "too_large" | "read_failed" | "save_failed" | "older_version" | "ignored_not_saved"
+  | "not_found" | "exception" | "without_copy" | "gone" | "without_computer" | "after_retry";
+
+/** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
+export function captureCloudWork(
+  env: CloudDb & AnalyticsEnv, owner: { user_id: string; type?: string | null; provider?: string | null },
+  action: "save" | "save_before_delete" | "delete" | "free" | "restore_listing" | "restore_files" | "restore_extras",
+  outcome: "completed" | "failed" | "held" | "pending" | "partial" | "current",
+  reason: WorkReason | null, now: number, reportId?: string,
+): void {
+  // Even a synchronous SDK or waitUntil error must leave the original result intact.
+  try {
+    if (isDeletedAccountKey(owner.user_id)) return;
+    const platform = owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+    // A blocked deletion is normally the safety check doing its job. Count bursts even without PostHog.
+    if (outcome === "held" && (reason === "backup_never_saved" || reason === "backup_not_current" || reason === "backup_incomplete" || reason === "backup_unsupported")) {
+      hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform }, now,
+        { key: "cloud_backup_refusals_" + platform, windowMs: 10 * MINUTE_MS }));
+    }
+    if (action.startsWith("restore_") && (outcome === "failed" || outcome === "partial")) {
+      reportCloudFailure(outcome === "partial" ? "cloud.restore_incomplete" : "cloud.restore_failed",
+        { component: platform, step: action, code: reason });
+    }
+    if (!env.POSTHOG_PROJECT_TOKEN?.trim()) return;
+    hold(undefined, (async () => {
+      await sendAccountEvent(env, owner.user_id, {
+        event: "ade_cloud_work",
+        uuid: reportId ? await uuidFromSeed(["cloud-work", owner.user_id, action, outcome, reason, reportId].join(":")) : crypto.randomUUID(),
+        timestamp: new Date(now).toISOString(),
+        properties: { client: "account", action, outcome, platform, ...(reason ? { reason } : {}), $geoip_disable: true },
+      });
+    })());
+  } catch {
+    logCloud("cloud.work_capture_failed", { action, outcome });
+  }
+}
+
+/** Never forward an open-ended error code from the provider. */
+export function workRefusal(code: string): WorkReason {
+  switch (code) {
+    case "backup_not_current": case "backup_never_saved": case "backup_incomplete":
+    case "prepare_stop_failed": case "backup_unsupported": case "computer_awake":
+    case "computer_deleting": case "work_changed": return code;
+    default: return "other";
+  }
 }
 
 /**

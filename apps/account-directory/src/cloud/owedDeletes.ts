@@ -9,6 +9,7 @@
  * (`deleteOwedComputers`) tries every tick until the provider lets it go.
  */
 
+import { captureCloudWork } from "./analytics";
 import { forgetAskStatement } from "./deleteAskRows";
 import { passOwedDelete, type DeletePass } from "./deleteGate";
 import { isMacRow, macStoppedForDelete, type MacDeleteAfterSave } from "./macProvider";
@@ -103,6 +104,7 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
       await env.DB.batch(deleteOwedMeterStatements(env, computer, Math.max(computer.awake_since, computer.mac_delete_after_save_at ?? now)));
     }
     await deleteComputer(env, provider, pass, why, now);
+    captureCloudWork(env, computer, computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
     logCloud("cloud.delete_owed_done", facts);
     return true;
   } catch (error) {

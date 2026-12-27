@@ -10,7 +10,7 @@ import { isFreeModelId } from "../../../desktop/src/shared/freeModels";
 import { FREE_MODEL_FALLBACK_DEFAULT_ID, getModelById } from "../../../desktop/src/shared/modelRegistry";
 import { noteFreeModelLaunch } from "./freeModels";
 import { noteUsed } from "./timerIdle";
-import { captureCloudSignInStep, type CloudSignInStep, type CloudWaitUntil } from "./analytics";
+import { captureCloudWork, captureCloudSignInStep, type CloudSignInStep, type CloudWaitUntil } from "./analytics";
 import { chargeSignInWait, openSignInFreeWait, signInChargeOf, signInChargedEndNoteOf, signInClientOf, signInEndNoteOf } from "./signInWait";
 import { trustedHttpsOrigin } from "../trustedOrigin";
 import {
@@ -2947,6 +2947,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       const pass = await passOwedDelete(env, provider, computer);
       if (!pass) continue;
       await deleteComputer(env, provider, pass, args, now);
+      captureCloudWork(env, computer, computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
       if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
       if (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {

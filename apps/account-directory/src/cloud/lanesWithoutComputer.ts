@@ -13,6 +13,7 @@
  * person deleting the lane, which also deletes the lane's backups.
  */
 
+import { captureCloudWork } from "./analytics";
 import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer, type CloudLaneMovedRequest } from "./contract";
 import { cloudSizeFor } from "./plans";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
@@ -299,8 +300,9 @@ export const NO_COMPUTER_SQL = `(exists (select 1 from cloud_lanes_without_compu
   or exists (select 1 from cloud_computers c where c.user_id = ?1 and c.lane_id = ?2 and c.deleted_at is null and c.mac_delete_after_save_at is not null and c.lane_keep_reason is not null))`;
 
 /** Whether the person can still delete this lane without a computer. A second try of a delete that went through finds none, and changes nothing. */
-const isLaneWithoutComputer = async (env: CloudDb, userId: string, laneId: string): Promise<boolean> =>
-  await env.DB.prepare(`select 1 where ${NO_COMPUTER_SQL}`).bind(userId, laneId).first() != null;
+const laneWithoutComputer = async (env: CloudDb, userId: string, laneId: string) =>
+  env.DB.prepare(`select (select type from cloud_lanes_without_computer where user_id = ?1 and lane_id = ?2) as type
+    where ${NO_COMPUTER_SQL}`).bind(userId, laneId).first<{ type: string | null }>();
 
 /**
  * What a forget deletes with the record: everything, or (a lane moved to the person's machine) all but what moved there.
@@ -346,19 +348,30 @@ export async function routeLanesWithoutComputer(request: Request, path: string, 
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is null limit 1").bind(userId, laneId).first<{ n: number }>();
   if (live) return fail("lane_has_computer", "This lane has a computer on DAEX Cloud. Delete the lane instead.", 409);
   // A second try of a forget that went through (its answer got lost): there is nothing left to forget, and what it left for the undo stays as it is.
-  if (!await isLaneWithoutComputer(env, userId, laneId)) return json({ forgotten: false });
-  // The lane is gone from DAEX Cloud, so its chats on every computer go with it (all but what moved to the person's
-  // machine). First, and the record last: a delete that fails part way keeps the record, so the same forget again
-  // finishes it (each delete finds only what is left). Its saved work goes to the deleted lanes in the same write as
-  // the record: a restore finds the lane there, or finds nothing to restore yet.
-  const kept = await deleteLaneData?.(laneId, keep) ?? [];
-  const results = await env.DB.batch([
-    ...kept,
-    // With the record goes the keep mark of a computer whose delete is owed: the sweep that closes it later writes no new record.
-    env.DB.prepare("update cloud_computers set lane_keep_reason = null where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is not null").bind(userId, laneId),
-    env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, laneId),
-  ]);
-  return json({ forgotten: (results[results.length - 1]?.meta?.changes ?? 0) > 0 });
+  const lane = await laneWithoutComputer(env, userId, laneId);
+  if (!lane) return json({ forgotten: false });
+  const report = (outcome: "completed" | "failed") => {
+    if (!moved) captureCloudWork(env, { user_id: userId, type: lane.type }, "delete", outcome, "without_computer", Date.now());
+  };
+  try {
+    // The lane is gone from DAEX Cloud, so its chats on every computer go with it (all but what moved to the person's
+    // machine). First, and the record last: a delete that fails part way keeps the record, so the same forget again
+    // finishes it (each delete finds only what is left). Its saved work goes to the deleted lanes in the same write as
+    // the record: a restore finds the lane there, or finds nothing to restore yet.
+    const kept = await deleteLaneData?.(laneId, keep) ?? [];
+    const results = await env.DB.batch([
+      ...kept,
+      // With the record goes the keep mark of a computer whose delete is owed: the sweep that closes it later writes no new record.
+      env.DB.prepare("update cloud_computers set lane_keep_reason = null where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is not null").bind(userId, laneId),
+      env.DB.prepare("delete from cloud_lanes_without_computer where user_id = ? and lane_id = ?").bind(userId, laneId),
+    ]);
+    const forgotten = (results[results.length - 1]?.meta?.changes ?? 0) > 0;
+    if (forgotten) report("completed");
+    return json({ forgotten });
+  } catch (error) {
+    report("failed");
+    throw error;
+  }
 }
 
 function notFound(): Response {
