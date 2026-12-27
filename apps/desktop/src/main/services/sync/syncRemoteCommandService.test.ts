@@ -605,6 +605,33 @@ describe("createSyncRemoteCommandService", () => {
         expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", keepChats: true, deleteRemoteBranch: true }),
         { teardownEnv: expect.any(Function) },
       );
+
+      // Whole-lane Delete Lead requests bind expectedSessionIds strictly through checkedLeadLaneId.
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/checkedLeadLaneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1"],
+      }))).rejects.toThrow(/one laneId/);
+      await expect(withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: ["s-1", ""],
+      }))).rejects.toThrow(/valid session IDs/);
+      expect(laneService.delete).toHaveBeenCalledTimes(2);
+
+      // A list can remove vanished lanes before the host checks the confirmed roster.
+      laneService.list.mockClear();
+      laneService.getSummary.mockResolvedValue(lane);
+      await withRuntimeCleanup.execute(makePayload("lanes.delete", {
+        checkedLeadLaneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true,
+      }));
+      expect(laneService.list).not.toHaveBeenCalled();
+      expect(laneService.getSummary).toHaveBeenCalledWith("lane-1", { includeStatus: false });
+      expect(laneService.delete).toHaveBeenCalledTimes(3);
+      expect(laneService.delete).toHaveBeenLastCalledWith(
+        expect.objectContaining({ laneId: "lane-1", expectedBranchRef: "feature/a", expectedSessionIds: [], keepChats: true }),
+        { teardownEnv: expect.any(Function) },
+      );
+      expect(laneService.delete.mock.calls[2]![0]).not.toHaveProperty("checkedLeadLaneId");
     });
   });
 

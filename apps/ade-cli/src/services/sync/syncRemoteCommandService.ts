@@ -4299,7 +4299,7 @@ async function deleteLaneWithRuntimeCleanup(
       logger: args.logger,
     },
     deleteArgs.laneId,
-    { includeArchived: true },
+    { includeArchived: true, skipReconciliation: deleteArgs.expectedSessionIds !== undefined },
   );
 
   const result = await args.laneService.delete(deleteArgs, { teardownEnv });
