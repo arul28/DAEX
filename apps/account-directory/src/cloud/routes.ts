@@ -4105,7 +4105,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
     // Answers about cards have their own hour.
     const bucket = path === CLOUD_PATHS.sponsoredSent ? "sponsored_sent" : path === CLOUD_PATHS.sponsoredStarted ? "sponsored_started"
       : path === CLOUD_PATHS.sponsoredConsent ? "sponsored_consent" : "sponsored";
-    if (!await takeRequest(env, caller.userId, bucket, now)) {
+    // Ad POSTs take this same minute in handleAd, after recognizing the read-only blocker probe.
+    const adPost = path === CLOUD_PATHS.sponsoredAd && request.method === "POST";
+    if (!adPost && !await takeRequest(env, caller.userId, bucket, now)) {
       return tooManyRequests(bucket !== "sponsored_consent" ? undefined
         : knowsPricingV3(request) ? "Too many answers about ads from this account in the last hour. Try again later."
           : "Too many answers about sponsored cards from this account in the last hour. Try again later.");

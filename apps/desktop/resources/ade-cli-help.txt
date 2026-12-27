@@ -353,7 +353,7 @@ Lanes
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--keep-chats] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for 30 days

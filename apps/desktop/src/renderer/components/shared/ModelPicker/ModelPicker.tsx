@@ -18,7 +18,8 @@ import { usePortalContainer } from "../../ui/portalContainer";
 import { Z_LAYERS } from "../../ui/zLayers";
 import { ModelPickerContent, type ModelPickerSelection } from "./ModelPickerContent";
 import type { UnsupportedProviderNotice } from "./ModelPickerEmptyState";
-import type { AuthStatus } from "./ModelPickerRail";
+import type { AuthStatus, ModelPickerOpenTarget } from "./ModelPickerRail";
+export type { ModelPickerOpenTarget };
 import {
   createUnknownModelPlaceholder,
   descriptorsFromAgentChatModelCatalog,
@@ -48,10 +49,12 @@ import {
   ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE,
   ADE_FREE_MODELS_REPORTING_ROW_LINE,
   ADE_FREE_OPENCODE_PROVIDER_ID,
+  adeFreeUsageNow,
   computerRunsAdeFreeModel,
   isAdeFreeModelId,
   listedAdeFreeModelIds,
 } from "../../../../shared/adeFreeModels";
+import { daexFreeModelSkipsBar } from "../../../../shared/freeModels";
 import { showToast } from "../../app/toast/toastStore";
 import type { AccountModelsSource, AdeFreeRowLock } from "./ModelPickerContent";
 import { useCloudAccount } from "../../../state/cloudAccountStore";
@@ -249,6 +252,7 @@ export type ModelPickerProps = {
   /** Optional custom trigger element rendered inside Radix `Popover.Trigger asChild`. */
   trigger?: React.ReactElement;
   openRequestKey?: number;
+  openRequestTarget?: ModelPickerOpenTarget | null;
   onOpenRequestHandled?: () => void;
 };
 
@@ -319,6 +323,7 @@ export const ModelPicker = memo(function ModelPicker({
   triggerClassName,
   trigger,
   openRequestKey,
+  openRequestTarget = null,
   onOpenRequestHandled,
   catalogScopeKey: catalogScopeKeyOverride,
 }: ModelPickerProps) {
@@ -344,6 +349,7 @@ export const ModelPicker = memo(function ModelPicker({
   /** Goes up when the picker changes machine, or stops or starts to ask it: the answer to an earlier refresh is then old news. */
   const refreshSpanRef = useRef(0);
   const [open, setOpen] = useState(false);
+  const [pendingOpenTarget, setPendingOpenTarget] = useState<ModelPickerOpenTarget | null>(null);
   // ADE Free Models come from the account (account level, no pin), read only
   // while the list is open: the ids it lists as available here, chat only.
   const adeFreeOffered = offersAdeFreeModels && harnessLaunchMode === "chat" && !allowCliOnlyModels;
@@ -363,6 +369,18 @@ export const ModelPicker = memo(function ModelPicker({
     ? listedAdeFreeModelIds(adeFreeState.modelIds, pickComputerVersion, value).join("\n")
     : "";
   const adeFreeModelIds = useMemo(() => (adeFreeIdsKey ? adeFreeIdsKey.split("\n") : []), [adeFreeIdsKey]);
+  const adeFreeNoBarIdsKey = adeFreeIdsKey && adeFreeState?.noBarModelIds?.length
+    ? adeFreeState.noBarModelIds.filter((id) => computerRunsAdeFreeModel(id, pickComputerVersion)).join("\n")
+    : "";
+  const adeFreeNoBarModelIds = useMemo(() => (adeFreeNoBarIdsKey ? adeFreeNoBarIdsKey.split("\n") : []), [adeFreeNoBarIdsKey]);
+  const adeFreeUpgradeIdsKey = adeFreeIdsKey && adeFreeState?.upgradeModelIds?.length
+    ? listedAdeFreeModelIds(adeFreeState.upgradeModelIds, pickComputerVersion)
+        .filter((id) => !adeFreeModelIds.includes(id))
+        .join("\n")
+    : "";
+  const adeFreeUpgradeModelIds = useMemo(() => (adeFreeUpgradeIdsKey ? adeFreeUpgradeIdsKey.split("\n") : []), [adeFreeUpgradeIdsKey]);
+  const adeFreeStateRef = useRef(adeFreeState);
+  adeFreeStateRef.current = adeFreeState;
   const adeFreeConsentRef = useRef(adeFreeState?.consent ?? null);
   adeFreeConsentRef.current = adeFreeState?.consent ?? null;
   // Locked by the GitHub rule (`CloudFreeModelsState.locked`): the rows stay listed, shown locked, and a pick opens the unlock sheet.
@@ -428,10 +446,11 @@ export const ModelPicker = memo(function ModelPicker({
   useEffect(() => {
     if (openRequestKey == null) return;
     if (!disabled) {
+      setPendingOpenTarget(openRequestTarget ?? null);
       setOpen(true);
     }
     onOpenRequestHandled?.();
-  }, [disabled, onOpenRequestHandled, openRequestKey]);
+  }, [disabled, onOpenRequestHandled, openRequestKey, openRequestTarget]);
 
   // Which cursor discovery source this picker surface needs synchronously:
   // chat surfaces run models through the SDK, CLI lane drafts through the
@@ -663,7 +682,19 @@ export const ModelPicker = memo(function ModelPicker({
         }
         : options;
       // A chat that reports to its parent never runs one: say why, pick nothing.
-      const refusedInThisChat = (): boolean => {
+      const refusedInThisChat = (options?: { skipExhausted?: boolean }): boolean => {
+        // Metered DAEX Free Models pause at 0%; no-bar models stay freely clickable.
+        // Skip the exhaustion short-circuit before the unlock flow so locked accounts at 0% can still unlock.
+        const currentFree = adeFreeStateRef.current;
+        if (
+          !options?.skipExhausted
+          && isAdeFreeModelId(modelId)
+          && currentFree?.usage
+          && adeFreeUsageNow(currentFree.usage, Date.now()).leftPercent === 0
+          && !daexFreeModelSkipsBar(modelId, currentFree)
+        ) {
+          return true;
+        }
         // Its version may have arrived after the row was listed.
         if (!computerRunsAdeFreeModel(modelId, remoteTargetVersionNow(pickTargetIdRef.current))) {
           showToast({
@@ -689,7 +720,7 @@ export const ModelPicker = memo(function ModelPicker({
         if (selection) onChange(modelId, selection);
         else onChange(modelId);
       };
-      if (refusedInThisChat()) return;
+      if (refusedInThisChat({ skipExhausted: Boolean(adeFreeLockedRef.current) })) return;
       // A locked ADE Free Model is never picked: the unlock sheet first, then
       // the consent sheet if the account hasn't said yes, then the pick.
       if (isAdeFreeModelId(modelId) && adeFreeLockedRef.current) {
@@ -768,8 +799,10 @@ export const ModelPicker = memo(function ModelPicker({
         onOpenChange={(next) => {
           if (disabled) {
             setOpen(false);
+            setPendingOpenTarget(null);
             return;
           }
+          setPendingOpenTarget(null);
           const shared = getSharedRuntimeCatalog(catalogScopeKey);
           if (next && shared) {
             setRuntimeCatalog(shared);
@@ -819,6 +852,7 @@ export const ModelPicker = memo(function ModelPicker({
                 catalogScopeKey={catalogScopeKey}
                 value={value}
                 openAtValue={effectiveValue}
+                openTarget={pendingOpenTarget}
                 models={modelList}
                 isAvailable={isAvailable}
                 {...(providerAuthStatus ? { providerAuthStatus } : {})}
@@ -866,6 +900,8 @@ export const ModelPicker = memo(function ModelPicker({
                 {...(hideSignInFamilies ? { hideSignInFamilies } : {})}
                 {...(runtimePin ? { runtimePin } : {})}
                 {...(adeFreeModelIds.length > 0 ? { adeFreeModelIds } : {})}
+                {...(adeFreeNoBarModelIds.length > 0 ? { adeFreeNoBarModelIds } : {})}
+                {...(adeFreeUpgradeModelIds.length > 0 ? { adeFreeUpgradeModelIds } : {})}
                 {...(adeFreeLock ? { adeFreeLock } : {})}
                 {...(adeFreeIdsKey !== "" && !adeFreeLocked && !adeFreeBlocked && adeFreeState?.usage ? { adeFreeUsage: adeFreeState.usage } : {})}
                 {...(accountOnly ? { modelsFromAccount: true, accountModels } : {})}

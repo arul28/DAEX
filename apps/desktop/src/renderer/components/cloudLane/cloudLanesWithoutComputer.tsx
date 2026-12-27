@@ -9,7 +9,6 @@ import { sameRepository } from "../../../shared/repositoryAliases";
 import { useAccountProjectList } from "../../state/useRepositoryCopies";
 import { sameMachineKey } from "../../../shared/machineAddress";
 import type { LaneSummary, TerminalSessionSummary } from "../../../shared/types";
-import { ipcErrorMessage } from "../../lib/format";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { rootAppStoreApi, useAppStore, useRootAppStore, type CrossMachineMachineLanes } from "../../state/appStore";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
@@ -18,13 +17,11 @@ import { savedChatLocationForSession } from "../../state/cloudSavedChats";
 import { noteCloudSavedChatsDeleted } from "../../state/cloudSavedChatsSync";
 import { requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
 import { useRowsWithoutUpstream } from "../../state/upstreamLanes";
-import { showToast } from "../app/toast/toastStore";
 import { originUrlForBinding } from "../lanes/laneMachines";
-import { CloudMark } from "../remoteTargets/cloudBrand";
-import { confirmDialog } from "../ui/dialog";
 import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
-import { borrowedLead } from "./borrowedLead";
-import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneUndoKept, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
+import { openLaneDelete } from "../lanes/laneDelete/LaneDeleteDialog";
+import type { LaneDeleteTarget, LaneRemains } from "../lanes/laneDelete/laneDeletePlan";
+import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { dropCloudLaneWithoutComputer, refreshCloudLanesWithoutComputer, useCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { captureError } from "../../../shared/sentry/capture";
 import { BRAND } from "../../../shared/brand";
@@ -480,9 +477,6 @@ export function canDeleteCloudLaneWithoutComputer(row: Pick<CloudLaneWithoutComp
 /** The row's Delete, as its button and its confirm both say it: whatever is left of the lane goes. */
 export const CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL = "Delete lane";
 
-/** What becomes of a deleted lane's saved work, where the server keeps it (`cloudLaneUndoKept`). */
-export const KEPT_LANE_UNDO_SENTENCE = `If it has work that isn't on GitHub, ${BRAND.NAME} keeps a copy for 30 days in Settings, under Recently deleted.`;
-
 /** "Only its 2 saved chats are left.": a lane with no kept record is only its chats. */
 export function onlyChatsLeftSentence(count: number): string {
   return count === 1 ? "Only its saved chat is left." : `Only its ${count} saved chats are left.`;
@@ -492,29 +486,35 @@ export function onlyChatsLeftSentence(count: number): string {
 const askingAbout = new Set<string>();
 
 /**
- * Delete a lane whose computer is gone: the kept lane's record and every saved
- * chat, after one question. Account level (no pin). A failure shows a toast.
+ * Delete a lane whose computer is gone, in the one delete window: the kept
+ * lane's record and every saved chat. Account level (no pin).
  */
 export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<void> {
   if (askingAbout.has(row.laneId)) return;
   askingAbout.add(row.laneId);
-  const [runnerWarning, undo] = await Promise.all([readWarningForLaneWithoutComputer(row.laneId, row.sessions), cloudLaneUndoKept()])
+  const borrowedWarning = await readWarningForLaneWithoutComputer(row.laneId, row.sessions)
     .finally(() => askingAbout.delete(row.laneId));
-  const count = row.sessions.length;
-  const chats = count === 1 ? "its chat" : count > 1 ? `its ${count} chats` : null;
-  const ok = await confirmDialog({
-    title: `Delete ${row.laneName}?`,
-    message: borrowedLead(
-      runnerWarning,
-      row.kept
-        ? `Deletes ${chats ?? "any saved chats it has"}${undo ? `. ${KEPT_LANE_UNDO_SENTENCE}` : " and its saved work that isn't on GitHub. Download that work first if you need it."} Its branch stays.`
-        : `${count > 0 ? `${onlyChatsLeftSentence(count)} ` : ""}${BRAND.NAME} deletes ${count === 1 ? "it" : count > 1 ? "them" : "its saved chats"} from ${BRAND.CLOUD_NAME}, and the lane leaves your lists. Work it pushed stays on GitHub.`,
-    ),
-    icon: <CloudMark size={16} brand />,
-    confirmLabel: CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL,
-    destructive: true,
+  await openLaneDelete({
+    targets: [cloudLaneWithoutComputerTarget(row)],
+    borrowedWarning,
+    ...(row.kept || !row.sessions.length ? {} : { note: onlyChatsLeftSentence(row.sessions.length) }),
   });
-  if (!ok) return;
+}
+
+/** The lane, to delete in the shared window. */
+export function cloudLaneWithoutComputerTarget(row: CloudLaneWithoutComputerRow): LaneDeleteTarget {
+  return {
+    key: `gone:${row.laneId}`,
+    laneId: row.laneId,
+    laneName: row.laneName,
+    branchRef: row.kept?.branchRef ?? row.lane?.branchRef ?? null,
+    origin: row.kept?.projectOrigin ?? null,
+    place: { kind: "gone", kept: row.kept != null, remove: () => removeLaneWithoutComputer(row) },
+    usedBy: null,
+  };
+}
+
+async function removeLaneWithoutComputer(row: CloudLaneWithoutComputerRow): Promise<LaneRemains> {
   const removed = new Set<string>();
   try {
     // The lane first: the server refuses it while a computer holds the lane
@@ -527,26 +527,16 @@ export async function deleteCloudLaneWithoutComputer(row: CloudLaneWithoutComput
     const { cut } = await deleteRowChats(row, removed);
     // Only what is gone: a lane that still has chats stays listed.
     noteCloudSavedChatsDeleted({ chatIds: removed, laneIds: cut ? [] : [row.laneId] });
-    if (cut) {
-      console.warn("[cloud] a lane's delete left saved chats", { laneId: row.laneId });
-      dropFromStore(row, removed);
-      showToast({
-        tone: "error",
-        title: row.kept ? `Deleted ${row.laneName}, not all its chats` : `Kept ${row.laneName}`,
-        message: `${BRAND.CLOUD_NAME} has more chats than ${BRAND.NAME} could read at once. Delete again to remove the rest.`,
-        replayMask: { title: true },
-      });
-      return;
-    }
-    dropFromStore(row, null);
-    showToast({ tone: "success", title: `Deleted ${row.laneName}`, message: chats ? "The lane and its chats are gone." : "The lane is gone.", replayMask: { title: true } });
+    dropFromStore(row, cut ? removed : null);
+    if (!cut) return { stays: null };
+    console.warn("[cloud] a lane's delete left saved chats", { laneId: row.laneId });
+    return { stays: `It has more chats than ${BRAND.NAME} could read at once. Delete it again to remove the rest.` };
   } catch (error) {
-    console.warn("[cloud] deleting a lane without a computer failed", error);
     if (removed.size) {
       noteCloudSavedChatsDeleted({ chatIds: removed });
       dropFromStore(row, removed);
     }
-    showToast({ tone: "error", title: `Couldn't delete ${row.laneName}`, message: ipcErrorMessage(error) || "Try again in a moment.", replayMask: { title: true } });
+    throw error;
   } finally {
     // The list says what is left now, not after its 30 s wait.
     requestCloudSavedChatsRead();

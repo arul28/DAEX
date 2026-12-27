@@ -7,8 +7,8 @@ import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "
 import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
-import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -571,7 +571,7 @@ import {
   useOnAccountOwnedDrop,
 } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
-import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
+import { ModelPicker, type ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPicker";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
 import { ModelUpgradeStrip } from "./ModelUpgradeStrip";
@@ -6135,12 +6135,15 @@ function AgentChatPaneContent({
     key: number;
     sessionId: string | null;
     laneId: string | null;
+    target?: ModelPickerOpenTarget;
   } | undefined>();
   const modelPickerOpenRequestSessionId = lockSessionId ?? selectedSessionId;
-  const modelPickerOpenRequestKey = modelPickerOpenRequest?.sessionId === modelPickerOpenRequestSessionId
+  const activeModelPickerOpenRequest = modelPickerOpenRequest?.sessionId === modelPickerOpenRequestSessionId
     && modelPickerOpenRequest.laneId === laneId
-    ? modelPickerOpenRequest.key
+    ? modelPickerOpenRequest
     : undefined;
+  const modelPickerOpenRequestKey = activeModelPickerOpenRequest?.key;
+  const modelPickerOpenRequestTarget = activeModelPickerOpenRequest?.target ?? null;
   const handleModelPickerOpenRequestHandled = useCallback(() => {
     setModelPickerOpenRequest(undefined);
   }, []);
@@ -24523,6 +24526,19 @@ function AgentChatPaneContent({
       laneId,
     }));
   }, [chooseScopeModel, laneId, modelPickerOpenRequestSessionId, turnActive]);
+  const handleListOpenModelPicker = useCallback((target: ModelPickerOpenTarget) => {
+    if (turnActive) return;
+    if (chooseScopeModel) {
+      chooseScopeModel();
+      return;
+    }
+    setModelPickerOpenRequest((request) => ({
+      key: (request?.key ?? 0) + 1,
+      sessionId: modelPickerOpenRequestSessionId,
+      laneId,
+      target,
+    }));
+  }, [chooseScopeModel, laneId, modelPickerOpenRequestSessionId, turnActive]);
 
   const interrupt = useCallback(async (mode: AgentChatStopMode = "stop_and_clear") => {
     if (!selectedSessionId) return;
@@ -26901,7 +26917,9 @@ function AgentChatPaneContent({
       ? <CloudTierRequestsAboveComposer cards={cloudTierRequestCards} sessionId={selectedSessionId} />
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
-    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
+    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId)
+      ? <AdeFreeModelsComposerNote active={isTileVisible} hasSession={Boolean(selectedSessionId)} />
+      : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
       && (!chatLeadStatus.lead || promotingLeadId === selectedSessionId) && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
@@ -27111,8 +27129,24 @@ function AgentChatPaneContent({
   // switch made them new one render after the switch mounted the rows, and
   // every row rendered a second time in the same task.
   const listRetryProviderFailure = useLatestCallback(handleListRetryProviderFailure);
-  const listSwitchFreeModel = useLatestCallback((options?: { withoutDaex?: boolean }) => {
+  const listSwitchFreeModel = useLatestCallback((options?: { withoutDaex?: boolean; modelId?: string }) => {
     if (turnActive) return;
+    const requestedId = options?.modelId?.trim();
+    if (requestedId) {
+      const outcome = latestPickHandlersRef.current.picker?.(requestedId)
+        ?? personModelChangeRef.current?.(requestedId)
+        ?? false;
+      if (outcome === "pending") return;
+      if (outcome) {
+        const nextDesc = resolveScopedModelDescriptor(requestedId, composerModelCatalogScopeKey);
+        showToast({
+          tone: "info",
+          title: `Switched to ${nextDesc?.displayName ?? requestedId}`,
+          message: "Click Retry or send a message to continue on the new free model.",
+        });
+        return;
+      }
+    }
     const currentId = composerModelIdRef.current || selectedSessionModelRef.current.modelId || "";
     const free = cloudAccountNow()?.freeModels;
     const canUseDaexFree = Boolean(
@@ -27122,12 +27156,19 @@ function AgentChatPaneContent({
       && free.consent === "granted"
       && freeModelSendSeenRef.current,
     );
+    const barZero = Boolean(free?.usage && adeFreeUsageNow(free.usage, Date.now()).leftPercent === 0);
+    const offeredDaex = free?.modelIds?.length ? new Set(free.modelIds) : null;
     const pool = adeCloudFreeDraft && adeCloudModelIds ? adeCloudModelIds : effectiveAvailableModelIds;
     const alternatives = pool.filter((id) => {
       if (id === currentId) return false;
       const entry = freeModelEntry({ id });
       if (!entry) return false;
-      if (entry.badge === "ad-supported") return canUseDaexFree;
+      if (entry.badge === "ad-supported") {
+        if (!canUseDaexFree) return false;
+        if (offeredDaex && !offeredDaex.has(id)) return false;
+        if (barZero && !daexFreeModelSkipsBar(id, free)) return false;
+        return true;
+      }
       return true;
     });
     const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
@@ -29470,6 +29511,7 @@ function AgentChatPaneContent({
             // no endpoint (`shared/harnessPresetCliGate.ts`) as unavailable.
             onOpenHarnessSettings={openHarnessSettings}
             modelPickerOpenRequestKey={modelPickerOpenRequestKey}
+            modelPickerOpenRequestTarget={modelPickerOpenRequestTarget}
             onModelPickerOpenRequestHandled={handleModelPickerOpenRequestHandled}
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
@@ -30753,6 +30795,7 @@ function AgentChatPaneContent({
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
                         onChooseProviderFailureModel={handleListChooseProviderFailureModel}
+                        onOpenModelPicker={handleListOpenModelPicker}
                         onSwitchFreeModel={listSwitchFreeModel}
                         onStopSubagent={listStopSubagent}
                         unreadSince={subagentView ? null : unreadSince}

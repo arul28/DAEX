@@ -226,6 +226,7 @@ const LONG_RUNNING_COMMAND_TIMEOUT_MS: ReadonlyMap<string, number> = new Map([
     "lanes.create",
     "lanes.importBranch",
     "lanes.restoreDeleted",
+    "lanes.deleteGithubBranch",
     "lanes.unarchive",
     "lanes.archiveAndReclaim",
     "lanes.delete",

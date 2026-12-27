@@ -92,6 +92,7 @@ const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
     create: IPC.lanesCreate,
     importBranch: IPC.lanesImportBranch,
     restoreDeletedLane: IPC.lanesRestoreDeleted,
+    deleteGithubBranch: IPC.lanesDeleteGithubBranch,
     switchBranch: IPC.lanesSwitchBranch,
     unarchive: IPC.lanesUnarchive,
     archiveAndReclaim: IPC.lanesArchiveAndReclaim,
@@ -458,6 +459,8 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return localRuntimeActionIpcTimeoutMs("lane", "importBranch");
     case IPC.lanesRestoreDeleted:
       return localRuntimeActionIpcTimeoutMs("lane", "restoreDeletedLane");
+    case IPC.lanesDeleteGithubBranch:
+      return localRuntimeActionIpcTimeoutMs("lane", "deleteGithubBranch");
     case IPC.lanesSwitchBranch:
       return localRuntimeActionIpcTimeoutMs("lane", "switchBranch");
     // The lane branch picker's switch: the same checkout as lane.switchBranch.

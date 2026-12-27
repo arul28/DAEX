@@ -11469,6 +11469,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           { id: "1794000000000-lane-docs", laneId: "lane-docs", laneName: "docs refresh", branchName: "ade/docs-refresh-91aa", commit: "c0ffee2", baseCommit: "decade2", uncommitted: true, kind: "freed" as const, deletedAt: iso(9), expiresAt: iso(-21) },
         ];
       },
+      deleteGithubBranch: resolvedArg({ deleted: true }),
       // A restore brings the lane back with the chats that went with it.
       restoreDeleted: async (args: { id?: string } = {}) => {
         const laneId = String(args?.id ?? "").replace(/^\d+-/, "");
@@ -11537,19 +11538,22 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           generatedDataRemoved: true,
           warnings: [],
         },
-        unarchive: { lane: MOCK_LANES[0], worktreeRecreated: false }, delete: undefined, listDeleteProgress: [],
+        unarchive: { lane: MOCK_LANES[0], worktreeRecreated: false }, delete: { leftoverWorktree: null }, listDeleteProgress: [],
         cancelDelete: { cancelled: false, reason: "no active delete" }, cancelGitWrite: { cancelled: false },
         getDeleteRisk: {
           laneId: "mock",
           branchRef: null,
-          dirty: false,
+          dirty: true,
+          changedFileCount: 2,
           hasUnpushedCommits: false,
           unpushedCommitCount: 0,
-          remoteBranchExists: false,
-          activeChatCount: 0,
+          remoteBranchExists: true,
+          activeChatCount: 1,
           activePtyCount: 0,
           activeWatcherCount: 0,
           envInitialized: false,
+          canKeepChats: true,
+          canBindBranch: true,
         },
         openFolder: undefined, revealWorktree: undefined, revealLeftoverWorktree: undefined,
         deleteLeftoverWorktree: { removed: false },

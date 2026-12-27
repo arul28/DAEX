@@ -407,6 +407,7 @@ const EXPECTED_OUTCOME_CODES: ReadonlySet<string> = new Set([
   "free_models_not_watched",
   "free_models_no_cards",
   "free_models_no_ads",
+  "free_models_plan_required",
   "free_models_connect_github",
   "free_models_limit",
   "free_models_off",

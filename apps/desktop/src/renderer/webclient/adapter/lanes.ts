@@ -1,6 +1,8 @@
 import {
   LANES_INVALIDATED_LANE_ID,
   type ArchiveAndReclaimLaneResult,
+  type DeleteGithubBranchResult,
+  type DeleteLaneResult,
   type LaneBranchNameCheck,
   type LaneLifecycleEvent,
   type LaneListSnapshot,
@@ -160,13 +162,14 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
     },
     delete: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("delete", pin);
-      await call("lanes.delete", args, undefined, false);
+      const result = await call<Partial<DeleteLaneResult> | null>("lanes.delete", args, null, false);
       const record = asRecord(args);
       emitLifecycle({
         type: "lane-deleted",
-        laneId: stringField(record, "laneId"),
+        laneId: stringField(record, "checkedLaneId") || stringField(record, "laneId"),
         laneName: stringField(record, "laneName") || stringField(record, "name") || "Lane",
       });
+      return { leftoverWorktree: null, ...result };
     },
     listDeleteProgress: () => call("lanes.listDeleteProgress", {}, []),
     // An older host has no saved lanes to list.
@@ -177,6 +180,10 @@ export function createLanesNamespace(infra: AdapterInfra): AdeNamespace<"lanes">
     restoreDeleted: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("restoreDeleted", pin);
       return await call("lanes.restoreDeleted", args, null as never, false);
+    },
+    deleteGithubBranch: async (args: unknown, pin?: RuntimePinArg) => {
+      guardPin("deleteGithubBranch", pin);
+      return await commands.call<DeleteGithubBranchResult>("lanes.deleteGithubBranch", asRecord(args), mutation);
     },
     removeDeleted: async (args: unknown, pin?: RuntimePinArg) => {
       guardPin("removeDeleted", pin);

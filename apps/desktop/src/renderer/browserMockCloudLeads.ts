@@ -37,7 +37,7 @@ export function mockLeadChats<Row>(chat: (spec: ChatSpec) => Row): Row[] {
   const row = (id: string, laneName: string, title: string, agoMs: number, more: { lead?: SessionLeadConfig; parentChatId?: string } = {}) => {
     const spec = MOCK_LEAD_LANES.find((entry) => entry.lane === laneName);
     const machineKey = spec ? `mock-${spec.id}` : "mock-other-computer";
-    return { ...chat({ chatId: id, machineKey, laneId: spec ? `lane-${spec.id}` : `lane-${id}`, laneName, title, agoMs }), parentKnown: true, ...more };
+    return { ...chat({ chatId: id, machineKey, laneId: spec ? `lane-${spec.id}` : `lane-${id}`, laneName, title, agoMs }), parentKnown: true, ...(more.parentChatId ? { spawnKind: "subagent" as const } : {}), ...more };
   };
   return [
     row("lead-chat-checkout", "checkout-relaunch", "Relaunch the checkout", 60_000, { lead: lead("#8b5cf6") }),
