@@ -35,8 +35,8 @@ export function createLocalStore<T>({
   event: string;
   parse: (stored: unknown) => T;
 }): LocalStore<T> {
-  let snapshot: { value: T } | null = null;
-  let sessionOnly = false;
+  /** `sessionOnly`: this value could not be stored. */
+  let snapshot: { value: T; sessionOnly: boolean } | null = null;
   let watchingOtherWindows = false;
 
   const read = (): T => {
@@ -62,21 +62,21 @@ export function createLocalStore<T>({
         watchingOtherWindows = true;
         window.addEventListener("storage", onStorage);
       }
-      snapshot ??= { value: read() };
+      snapshot ??= { value: read(), sessionOnly: false };
       return snapshot.value;
     },
     reread() {
-      if (!sessionOnly) snapshot = null;
+      if (!snapshot?.sessionOnly) snapshot = null;
     },
     set(next) {
+      let sessionOnly = false;
       try {
         window.localStorage.setItem(key, JSON.stringify(next));
-        sessionOnly = false;
       } catch {
         // Storage unavailable: the value holds for this session only.
         sessionOnly = true;
       }
-      snapshot = { value: next };
+      snapshot = { value: next, sessionOnly };
       window.dispatchEvent(new Event(event));
     },
     notify() {
