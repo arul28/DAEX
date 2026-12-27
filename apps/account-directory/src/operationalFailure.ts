@@ -21,13 +21,18 @@ type OperationalFailure =
   | "music.sign_failed"
   | "model_registry.refresh_stalled";
 
+let lastSdkMessage = "";
+
 /** Once per category per isolate per hour. The SDK can add a request path,
  * breadcrumbs and scope data even to a static message. Keep only deployment
  * metadata and the fixed category on this event, leaving other captures alone. */
 export function reportOperationalFailure(category: OperationalFailure): void {
   try {
     if (!admitThrottledReport(category)) return;
-    Sentry.captureMessage(category, (scope) => scope.addEventProcessor((event, hint) => {
+    // SDK Dedupe compares consecutive messages before scope processors and
+    // ignores elapsed time. Alternate only the input, keeping the title below fixed.
+    lastSdkMessage = lastSdkMessage === category ? `${category}:repeat` : category;
+    Sentry.captureMessage(lastSdkMessage, (scope) => scope.addEventProcessor((event, hint) => {
       hint.attachments = [];
       return {
         event_id: event.event_id,
