@@ -1531,40 +1531,33 @@ export function deleteLogStatement(
   `).bind(computer.instance_id, computer.user_id, args.who, args.reason, events, now, computer.instance_id);
 }
 
-/** A launch whose computer went away before its agent started, and nobody deleted it: it ends with this error, and Retry makes a new computer. */
+/** A launch whose computer was deleted before it finished: it ends with this error, and Retry makes a new computer. */
 export const LAUNCH_COMPUTER_DELETED = "This launch's DAEX Cloud computer was deleted before it finished. Retry makes a new one.";
 /** The same ending as rows saved before the rename hold it; compare stored errors with both. */
 export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer was deleted before it finished. Retry makes a new one.";
-/** The note of a launch that ended quietly with its computer: its agent had started (`done`), or somebody deleted the lane (`cancelled`). */
-export const LAUNCH_LANE_DELETED = "This lane was deleted.";
+/** The note of a `cancelled` launch that ended with its computer, with nothing for a person to do: its agent had started, or the person deleted the lane. */
+export const LAUNCH_ENDED_WITH_COMPUTER = "This launch ended when its computer was deleted.";
 
-/** Whether a stored launch error says that its computer is gone. */
-export const launchComputerDeleted = (error: string | null): boolean =>
-  error === LAUNCH_COMPUTER_DELETED || error === LEGACY_LAUNCH_COMPUTER_DELETED || error === LAUNCH_LANE_DELETED;
-
-/** Somebody asked for the delete: the provider did not lose the computer, and no cleanup of the server or of the launch took it. */
-const deletedOnPurpose = ({ who, reason }: DeleteArgs): boolean =>
-  who !== "system" && !who?.startsWith("launch_") && reason !== "gone_from_provider";
+/** The person deleted the lane or its project. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
+const deletedByPerson = (by: DeleteArgs | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete";
 
 /**
  * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
- * A chat or lane launch whose agent started is `done`: a setup step still in the background takes nothing back.
- * One that somebody deleted before that is `cancelled`, also when it had failed: nobody waits for that lane any more.
- * Any other one failed, and Retry makes a new computer.
+ * A chat or lane launch is `cancelled`, which every app takes quietly, when its agent had started (a setup step still
+ * in the background fails nothing) or when the person deleted the lane, also one that had failed. Any other one failed.
+ * "Started" is the agent stage's own end: a stored session id comes before the first message goes out.
  * Not a Retry in flight ('retrying'): that launch is getting a new computer.
  */
 export function endLaunchOfComputerStatement(env: CloudDb, instanceId: string, now: number, by?: DeleteArgs): D1PreparedStatement {
-  const quiet = `coalesce(kind, '') not in ('machine', 'bot', 'runner')`;
-  const agentStarted = `(session_id is not null or exists (
+  const quiet = `(coalesce(kind, '') not in ('machine', 'bot', 'runner') and (?1 = 1 or exists (
     select 1 from json_each(case when json_valid(stages_json) then stages_json else '[]' end)
-    where json_extract(value, '$.id') = '${LAUNCH_AGENT_STAGE}' and json_extract(value, '$.status') in ('done', 'warning')))`;
-  const ending = `case when ${quiet} and ${agentStarted} then 'done' when ${quiet} and ?1 = 1 then 'cancelled' else 'failed' end`;
+    where json_extract(value, '$.id') = '${LAUNCH_AGENT_STAGE}' and json_extract(value, '$.status') in ('done', 'warning'))))`;
   return env.DB.prepare(`
-    update cloud_launches set state = ${ending}, error = case ${ending} when 'failed' then ?2 else ?3 end,
-      approval_url = null, sign_in_json = null, updated_at = ?4
+    update cloud_launches set state = iif(${quiet}, 'cancelled', 'failed'), error = iif(${quiet}, ?2, ?3),
+      approval_url = iif(${quiet}, null, approval_url), sign_in_json = iif(${quiet}, null, sign_in_json), updated_at = ?4
     where instance_id = ?5 and (state in ('making', 'joining', 'needs_approval', 'joined', 'waiting_for_sign_in', 'running')
       or (state = 'failed' and ?1 = 1 and ${quiet}))
-  `).bind(by && deletedOnPurpose(by) ? 1 : 0, LAUNCH_COMPUTER_DELETED, LAUNCH_LANE_DELETED, now, instanceId);
+  `).bind(deletedByPerson(by) ? 1 : 0, LAUNCH_ENDED_WITH_COMPUTER, LAUNCH_COMPUTER_DELETED, now, instanceId);
 }
 
 /** Settles an open stretch and marks the computer deleted, for after the provider's delete. */

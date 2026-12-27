@@ -101,6 +101,7 @@ import {
   boughtPlanIdOf,
   linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
+  LAUNCH_ENDED_WITH_COMPUTER,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
   ComputerCloseError,
@@ -109,7 +110,6 @@ import {
   endFreeWindow,
   hasNoFreePlan,
   isOutOfHoursFor,
-  launchComputerDeleted,
   listComputers,
   liveUsedMilli,
   loadAccount,
@@ -341,6 +341,8 @@ const BOT_LAUNCH_MADE_NOTHING = `DAEX Cloud couldn't make this ${BRAND.BOT_NOUN}
 const joinNotReady = () => fail("join_not_ready", "The computer is still being set up.", 409);
 /** The stages before which a cancel still deletes the computer: nothing of the agent ran yet. */
 const AGENT_STAGE = LAUNCH_AGENT_STAGE;
+/** The error of a launch whose computer went away while its agent started: the first message may have reached it. */
+const COMPUTER_DELETED_AT_AGENT_START = `This launch's ${BRAND.CLOUD_NAME} computer was deleted while its agent started. Send the prompt again in a new chat.`;
 
 /** `/cloud/launches/<id>/<action>/<rest...>`, or null for any other path. */
 export function launchRouteOf(path: string): { launchId: string; action: string | undefined; rest: string[] } | null {
@@ -580,14 +582,22 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const retryStopped = retrying && retryHoldStopped(row, now);
   const ended = neverJoined || retryStopped || row.state === "failed" || row.state === "cancelled";
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  // A launch whose computer was deleted (`endLaunchOfComputerStatement`) has none in use, whoever used it before.
-  const computerDeleted = launchComputerDeleted(row.error);
-  const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
-  const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
+  // A launch whose computer was deleted (`LAUNCH_COMPUTER_DELETED`) has none in use, whoever used it before.
+  const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED || row.error === LAUNCH_ENDED_WITH_COMPUTER;
+  // A row that failed with its computer although its agent had started (saved before `endLaunchOfComputerStatement`
+  // told the two apart) reads as that statement ends one now.
+  const agent = computerDeleted && row.state === "failed" && row.kind !== "machine" && row.kind !== "bot" && row.kind !== "runner"
+    ? stages.find((stage) => stage.id === AGENT_STAGE)?.status : undefined;
+  const endedQuietly = agent === "done" || agent === "warning";
+  const cancelled = row.state === "cancelled" || endedQuietly;
+  const computerInUse = !retrying && !cancelled && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
+  const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : endedQuietly ? LAUNCH_ENDED_WITH_COMPUTER
+    // No Retry runs a prompt that its agent may have taken (`restartFailedLaunch`), so the error promises none.
+    : agent && agent !== "pending" && agent !== "skipped" ? COMPUTER_DELETED_AT_AGENT_START : row.error;
   const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
-    state: neverJoined || retryStopped ? "failed" : retrying ? "making" : row.state as CloudLaunchState,
+    state: neverJoined || retryStopped ? "failed" : retrying ? "making" : cancelled ? "cancelled" : row.state as CloudLaunchState,
     kind: row.kind === "chat" || row.kind === "lane" || row.kind === "machine" || row.kind === "bot" || row.kind === "runner" ? row.kind : null,
     ...recordSizeOf(sizeOfKey(row.size_id)),
     ...autoSizeOf(row),
@@ -602,10 +612,9 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
       : null,
     // An ended launch runs nothing: a stage it left running reads failed on a failed launch, and not started
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
-    stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: row.state === "cancelled" ? "pending" as const : "failed" as const } : stage)) : stages,
+    stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    // A launch whose agent started did not fail: its deleted lane is a fact (`computerDeleted`), not an error.
-    error: computerDeleted && row.state === "done" ? null : ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    error: ended && computerInUse ? keptComputerError(error, row.kind) : error,
     ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
     endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
@@ -1212,8 +1221,7 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   if (!row) return null;
   const failed = row.state === "failed" || joinNeverFinished(row, deps.now)
     || (row.state === "retrying" && retryHoldStopped(row, deps.now));
-  // With its computer gone, no agent is left to protect, however far it came.
-  if (!failed || (agentStartedIn(row) && row.instance_id != null && await ownedComputer(env, userId, row.instance_id) != null)) return null;
+  if (!failed || agentStartedIn(row)) return null;
   // A Retry makes a new computer: refused before the failed one is deleted.
   const refusal = await deps.refuseNewLaunch?.();
   if (refusal) return refusal;
@@ -3048,6 +3056,12 @@ async function handleCancel(env: CloudEnv, row: LaunchRow, deps: LaunchRouteDeps
     }
     return json(recordOf(row, deps.now));
   }
+  // Its computer is gone, so no lane is left to delete in its place: this cancel is the only way to clear the launch.
+  if (row.state === "failed" && row.instance_id && agentStartedIn(row) && !await ownedComputer(env, row.user_id, row.instance_id)) {
+    await env.DB.prepare("update cloud_launches set state = 'cancelled', error = ?, updated_at = ? where launch_id = ? and state = 'failed' and instance_id = ?")
+      .bind(LAUNCH_ENDED_WITH_COMPUTER, deps.now, row.launch_id, row.instance_id).run();
+    return json(recordOf((await readLaunch(env, row.launch_id))!, deps.now));
+  }
   const alreadyStarted = () => fail("launch_started", row.kind === "bot"
     ? `This ${BRAND.BOT_NOUN}'s computer already started. Delete it to stop it.`
     : "The lane already started. Delete its computer to stop it.", 409);
@@ -3372,7 +3386,8 @@ async function handleActiveList(
           and later.created_at > cloud_launches.created_at and later.state not in ('draft', 'cancelled')))
     order by created_at desc limit ?
   `).bind(userId, now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
-  const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) }));
+  // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
+  const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
   await withSignInFacts(env, entries, deps);
   const answer: CloudLaunchList = { launches: entries.map((entry) => entry.answer) };
   return json(answer);
@@ -3616,7 +3631,7 @@ const isSignInNeverFinished = (error: string | null | undefined): boolean =>
 const signInEndedSql = "(updated_at <= ? or coalesce(json_extract(sign_in_json, '$.expiresAt'), 9007199254740991) <= ?)";
 /** The server's own endings: the computer is deleted with or after them, so no report brings the launch back. */
 const serverEnded = (error: string | null): boolean => error === JOIN_NEVER_FINISHED || isSignInNeverFinished(error)
-  || launchComputerDeleted(error) || stoppedEnded(error);
+  || error === LAUNCH_COMPUTER_DELETED || error === LEGACY_LAUNCH_COMPUTER_DELETED || stoppedEnded(error);
 /** The endings `failStoppedLaunches` writes: its computer stays stopped, so no late report brings the launch back. */
 const STOPPED_ENDINGS: readonly string[] = [CLOUD_LAUNCH_COMPUTER_STOPPED, ACCOUNT_BLOCKED_MESSAGE, ...Object.values(CLOUD_MAC_START_FAILED_SENTENCES)];
 const stoppedEnded = (error: string | null): boolean =>

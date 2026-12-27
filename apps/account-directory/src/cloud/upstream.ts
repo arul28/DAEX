@@ -34,7 +34,7 @@ import {
 import { badRequest, fail, json, jsonWithEtag, readJson, tooManyRequests, UUID_PATTERN } from "./http";
 import { handleOwnerTesterList } from "./phoneBeta";
 import { ownerLogStatement, readCloudSettings, type CloudSettings } from "./settings";
-import { LAUNCH_LANE_DELETED, UPSTREAM_TESTERS, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
+import { UPSTREAM_TESTERS, logCloud, reportCloudFailure, takeRequest, type CloudEnv } from "./store";
 import {
   commentsRead, issueRead, issuesRead, latestPullsRead, openPullsRead, pullRead, readAllPages, readGithub, readGithubFresh, readsInTurn, repoRead, rulesRead,
   type UpstreamAnswer, type UpstreamIssueFacts, type UpstreamPage, type UpstreamPullFacts, type UpstreamRepoFacts,
@@ -141,7 +141,7 @@ const goingSql = (now: number) => ({
   sql: `(exists (select 1 from cloud_launches l where l.launch_id = t.launch_id and l.user_id = t.user_id and l.expires_at > ? and (
       l.state in ('making', 'joined', 'waiting_for_sign_in', 'retrying')
       or (l.state in ('joining', 'needs_approval') and (l.join_expires_at is null or l.join_expires_at > ?))
-      or (l.state in ('running', 'done') and l.updated_at > ? and l.error is not '${LAUNCH_LANE_DELETED}')))
+      or (l.state in ('running', 'done') and l.updated_at > ?)))
     or exists (select 1 from cloud_lanes_without_computer r where r.user_id = t.user_id and r.lane_id = t.launch_id)
     or exists (select 1 from account_lane_index i where i.user_id = t.user_id and i.lane_id = t.launch_id))`,
   binds: [now, now, now - LANE_GRACE_MS],

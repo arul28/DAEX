@@ -1,8 +1,6 @@
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { CloudLaunchList, CloudLaunchRecord } from "../src/cloud/contract";
-import { goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
+import { closedComputerStatements, goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
 import { buildCloudHarness, computer, NOW, OWNER, providerCalls, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
@@ -22,8 +20,8 @@ const start = {
   lane: { id: "5d1e8a3c-2b4f-4e6a-9c7d-1f0b3a5e8c21", name: "Fix the login page" },
   chat: { provider: "codex", modelId: "gpt-5", permissions: "full-auto", prompt: "Fix the login page." },
 };
-/** What the computer reports while its agent works and npm install still runs. */
-const working = [{ id: "agent", label: "Start the agent", status: "done" }, { id: "environment", label: "Set up", status: "running" }];
+/** An npm install that still runs in the background. */
+const SETUP = [{ id: "environment", label: "Set up", status: "running" }];
 
 let clock = NOW;
 let harness: Harness;
@@ -45,22 +43,32 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
 });
 
-const agentRuns = async () => expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "running", sessionId: LAUNCH, stages: working })).status).toBe(200);
+const reports = async (state: string, agent: string, error?: string) => expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, {
+  state, sessionId: LAUNCH, ...(error ? { error } : {}), stages: [{ id: "agent", label: "Start the agent", status: agent }, ...SETUP],
+})).status).toBe(200);
 const personDeletes = async () => expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MADE}`)).status).toBe(200);
+const row = () => computer(harness, MADE) as unknown as ComputerRow;
 const providerLoses = async () => {
   harness.net.instances.delete(MADE);
-  await harness.env.DB.batch(goneFromProviderStatements(harness.env, computer(harness, MADE) as unknown as ComputerRow, clock));
+  await harness.env.DB.batch(goneFromProviderStatements(harness.env, row(), clock));
+};
+/** The move's own delete of the computer that its lane left. */
+const laneMoves = async () => {
+  await harness.env.DB.batch(closedComputerStatements(harness.env, row(), { who: "move", reason: "moved", events: null }, clock));
 };
 const record = async () => await (await harness.send(OWNER, "GET", `/cloud/launches/${LAUNCH}`)).json() as CloudLaunchRecord;
 const listed = async () => (await (await harness.send(OWNER, "GET", "/cloud/launches?active=1")).json() as CloudLaunchList).launches.map((launch) => launch.launchId);
+const retry = async () => (await harness.send(OWNER, "POST", "/cloud/launches", { ...start, retry: true })).status;
+const computersMade = () => providerCalls(harness, /POST .*\/instances$/).length;
 
 it.each([
   ["the person deletes the lane", personDeletes],
   ["the provider loses the computer", providerLoses],
+  ["the lane moves", laneMoves],
 ])("a launch whose agent started never failed, with a setup step still running: %s", async (_label, goes) => {
-  await agentRuns();
+  await reports("running", "done");
   await goes();
-  expect(await record()).toMatchObject({ state: "done", error: null, computerDeleted: true, sessionId: LAUNCH });
+  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true, computerInUse: false });
   expect(await listed()).toEqual([]);
 });
 
@@ -78,30 +86,42 @@ it("a computer that nobody deleted, gone before the agent started, failed, and i
   await providerLoses();
   expect(await record()).toMatchObject({ state: "failed", error: LAUNCH_COMPUTER_DELETED, computerDeleted: true });
   expect(await listed()).toEqual([LAUNCH]);
-
-  expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...start, retry: true })).status).toBe(201);
-  expect(providerCalls(harness, /POST .*\/instances$/)).toHaveLength(2);
+  expect(await retry()).toBe(201);
+  expect(computersMade()).toBe(2);
   expect((await record()).computerDeleted).toBeUndefined();
 });
 
-it("a launch whose agent could not start is retried on a new computer once its own is gone, and never before", async () => {
-  expect((await harness.send(OWNER, "PUT", `/cloud/launches/${LAUNCH}/stages`, { state: "failed", error: "The agent didn't start.", stages: [{ id: "agent", label: "Start the agent", status: "failed" }] })).status).toBe(200);
-  const retry = () => harness.send(OWNER, "POST", "/cloud/launches", { ...start, retry: true });
-  expect(((await (await retry()).json()) as CloudLaunchRecord).state).toBe("failed");
-  await providerLoses();
-  expect((await retry()).status).toBe(201);
+it("a failed launch whose lane moved keeps its own failure", async () => {
+  harness.exec("update cloud_launches set state = 'failed', error = 'The clone failed.' where launch_id = ?", LAUNCH);
+  await laneMoves();
+  expect(await record()).toMatchObject({ state: "failed", error: "The clone failed." });
 });
 
-it("migration 0164 takes away the failure of a launch whose agent had started, and leaves the others", async () => {
-  const migration = readFileSync(join(__dirname, "../migrations/0164_launches_of_deleted_lanes.sql"), "utf8");
-  await agentRuns();
-  harness.exec("update cloud_launches set state = 'failed', error = ? where launch_id = ?", LAUNCH_COMPUTER_DELETED, LAUNCH);
+it("a computer lost while its agent started says so, runs no prompt twice, and its cancel clears it", async () => {
+  // The session id is stored before the first message goes out: it proves no start.
+  await reports("running", "running");
+  await providerLoses();
+  const lost = await record();
+  expect(lost).toMatchObject({ state: "failed", computerDeleted: true });
+  expect(lost.error).not.toMatch(/Retry/);
+  await retry();
+  expect(computersMade()).toBe(1);
   expect(await listed()).toEqual([LAUNCH]);
-  harness.exec(migration);
-  expect(await record()).toMatchObject({ state: "done", error: null, computerDeleted: true });
-  expect(await listed()).toEqual([]);
 
-  harness.exec("update cloud_launches set state = 'failed', error = ?, session_id = null, stages_json = null where launch_id = ?", LAUNCH_COMPUTER_DELETED, LAUNCH);
-  harness.exec(migration);
-  expect((await record()).state).toBe("failed");
+  expect((await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`)).status).toBe(200);
+  expect((await record()).state).toBe("cancelled");
+  expect(await listed()).toEqual([]);
+});
+
+it("a row saved as failed after its agent started reads cancelled, leaves the list, and takes a cancel", async () => {
+  await reports("running", "done");
+  await providerLoses();
+  harness.exec("update cloud_launches set state = 'failed', error = ? where launch_id = ?", LAUNCH_COMPUTER_DELETED, LAUNCH);
+  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true });
+  expect(await listed()).toEqual([]);
+  const cancel = await harness.send(OWNER, "DELETE", `/cloud/launches/${LAUNCH}`);
+  expect(cancel.status).toBe(200);
+  expect(await cancel.json()).toMatchObject({ state: "cancelled" });
+  await retry();
+  expect(computersMade()).toBe(1);
 });
