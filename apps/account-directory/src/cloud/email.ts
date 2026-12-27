@@ -296,7 +296,15 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       return "skipped";
     }
     const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
-    // 409 under a key: an earlier try reached Resend; that email is the one that went.
+    // A pending request or changed payload cannot satisfy the warning required before deletion.
+    // Keep the same key and let the existing cleanup claim back off. Other notices keep their 409 handling.
+    if (!answer.ok && answer.status === 409 && email.idempotencyKey && target === "account"
+      && (email.kind === "idle_warning" || email.kind === "idle_follow_up")) {
+      const reason = answer.refusal.resendError === "concurrent_idempotent_requests" ? "pending"
+        : answer.refusal.resendError === "invalid_idempotent_request" ? "payload_changed" : "unknown";
+      logEmail("cloud.email_refused", { ...meta, status: answer.status, outcome: "keyed_conflict", reason });
+      return "failed";
+    }
     if (!answer.ok && !(email.idempotencyKey && answer.status === 409)) {
       if (cleanup) Object.assign(meta, { outcome: answer.quotaSpent ? "quota" : "refused" });
       logEmail("cloud.email_refused", { ...meta, status: answer.status, ...answer.refusal });

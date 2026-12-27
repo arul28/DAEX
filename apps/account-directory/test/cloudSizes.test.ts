@@ -232,11 +232,13 @@ describe("DAEX Cloud big disks, asleep", () => {
   });
 
   // A delete never follows a warning that didn't arrive, however long the outage.
-  it.each<[string, string, number, number, number]>([
+  it.each<[string, string, number, number, number, string?]>([
     ["Resend refuses the first warning for 30 hours", RESEND, 429, 0, 30],
     ["Clerk can't say the address for 30 hours", CLERK_USERS, 503, 0, 30],
     ["Resend refuses the last warning until past the announced time", RESEND, 500, 12, 40],
-  ])("a delete waits until its warnings went out: %s", async (_label, broken, status, fromHour, toHour) => {
+    ["the first warning is still pending", RESEND, 409, 0, 30, "concurrent_idempotent_requests"],
+    ["the follow-up conflicts after its date changes", RESEND, 409, 12, 40, "invalid_idempotent_request"],
+  ])("a delete waits until its warnings went out: %s", async (_label, broken, status, fromHour, toHour, name) => {
     seedAccount(harness, OWNER, PRO);
     seedIdle(9 * DAY, { disk_gb: 48 });
     const network = harness.net.fetchStub;
@@ -246,11 +248,14 @@ describe("DAEX Cloud big disks, asleep", () => {
       const url = String(input instanceof Request ? input.url : input);
       const refused = isDown() && url.startsWith(broken);
       if (url.startsWith(RESEND) && String(init?.body).includes("will be deleted")) warnings.push({ at: clock, key: new Headers(init?.headers).get("idempotency-key"), arrived: !refused });
-      if (refused) return new Response("{}", { status });
+      if (refused) return Response.json({ name }, { status });
       return url.startsWith(CLERK_USERS) ? address() : network(input, init);
     });
 
-    for (; deletes() === 0 && clock < NOW + 10 * DAY; clock += HOUR) await run();
+    for (; deletes() === 0 && clock < NOW + 10 * DAY; clock += HOUR) {
+      await run();
+      if (isDown()) expect([deletes(), computer(harness).idle_emailed_at]).toEqual([0, fromHour === 0 ? null : NOW]);
+    }
 
     const deletedAt = Number(computer(harness).deleted_at);
     const arrived = warnings.filter((entry) => entry.arrived);
