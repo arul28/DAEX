@@ -908,22 +908,28 @@ final class ADEHangContext {
   private static let reported = 10
 
   private let lock = NSLock()
-  /// Matched pair captured together at init so `hangUptime` stays aligned with
-  /// `ProcessInfo.processInfo.systemUptime` even across device sleep or iOS
-  /// prewarming (never breaking publish-bucket mapping).
-  private let startedAt: TimeInterval
   private let startedDate: Date
   /// Launch-age anchor: prefers kernel `p_starttime` only on a non-prewarmed
   /// cold launch when the gap to `startedDate` is within the launch window.
   private let launchStartDate: Date
-  private var counts: [String: [Int]] = [:]
-  private var newestSecond: [String: Int] = [:]
+  // Sentry timestamps advance during device sleep, but systemUptime pauses.
+  // Stamp each slot in the event's clock so a resume cannot shift the window.
+  private struct Bucket {
+    var second = 0
+    var count = 0
+
+    mutating func record(at second: Int) {
+      count = self.second == second ? count + 1 : 1
+      self.second = second
+    }
+  }
+  private var counts: [String: [Bucket]] = [:]
+  private var latestPublishSecond: Int?
 
   init() {
     let nowUptime = ProcessInfo.processInfo.systemUptime
     let nowDate = Date()
     self.startedDate = nowDate
-    self.startedAt = nowUptime
     let isPrewarmed = ProcessInfo.processInfo.environment["ActivePrewarm"] == "1"
     if !isPrewarmed,
        let procStart = Self.processStartDate(),
@@ -954,34 +960,48 @@ final class ADEHangContext {
     return Date(timeIntervalSince1970: seconds)
   }
 
-  func notePublish(_ source: String, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
-    let second = Int(uptime)
+  private static func slot(for second: Int) -> Int {
+    (second % kept + kept) % kept
+  }
+
+  func notePublish(_ source: String, at date: Date? = nil) {
     lock.lock()
     defer { lock.unlock() }
-    var buckets = advanced(source, to: second)
-    buckets[second % Self.kept] += 1
-    counts[source] = buckets
-    newestSecond[source] = second
+    let second = Int((date ?? Date()).timeIntervalSince1970)
+    let slot = Self.slot(for: second)
+    // A clock correction can repeat a whole window of seconds. Do not
+    // combine publishes from the two passes through those timestamps.
+    if let latestPublishSecond, second < latestPublishSecond {
+      counts.removeAll(keepingCapacity: true)
+    }
+    latestPublishSecond = second
+    counts[source, default: Array(repeating: Bucket(), count: Self.kept)][slot].record(at: second)
   }
 
   /// The context for a hang detected at `date`. Nil when that is before this
   /// process started (a fatal hang, reported by the launch after it).
-  func snapshot(at date: Date?, uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) -> [String: Any]? {
-    let hangUptime = date.map { startedAt + $0.timeIntervalSince(startedDate) } ?? uptime
-    guard hangUptime >= startedAt else { return nil }
-    let hangSecond = Int(hangUptime)
-    let nowSecond = max(Int(uptime), hangSecond)
-    let eventDate = date ?? Date()
-    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
+  func snapshot(at date: Date?, now suppliedNow: Date? = nil) -> [String: Any]? {
+    // Sample the clock under the lock so a concurrent publish crossing a
+    // second boundary cannot look like a clock correction.
     lock.lock()
     defer { lock.unlock() }
+    let now = suppliedNow ?? Date()
+    let eventDate = date ?? now
+    guard eventDate >= startedDate else { return nil }
+    let hangSecond = Int(eventDate.timeIntervalSince1970)
+    let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
-    // A hang so long that its start has left the ring: the counts are gone.
-    guard nowSecond - hangSecond <= Self.kept - Self.reported else { return result }
+    // Keep the age alone when the window has expired or the clock moved back.
+    let nowSecond = Int(now.timeIntervalSince1970)
+    guard (0...Self.kept - Self.reported).contains(nowSecond - hangSecond) else { return result }
+    if let latestPublishSecond, latestPublishSecond > nowSecond { return result }
     var publishes: [String: Any] = [:]
-    for source in counts.keys.sorted() {
-      let buckets = advanced(source, to: nowSecond)
-      let before = (0..<Self.reported).map { buckets[((hangSecond - $0) % Self.kept + Self.kept) % Self.kept] }
+    for (source, buckets) in counts {
+      let before = (0..<Self.reported).map { offset in
+        let second = hangSecond - offset
+        let bucket = buckets[Self.slot(for: second)]
+        return bucket.second == second ? bucket.count : 0
+      }
       publishes[source] = [
         "last_\(Self.reported)s": before.reduce(0, +),
         "peak_per_second": before.max() ?? 0,
@@ -989,18 +1009,5 @@ final class ADEHangContext {
     }
     result["publishes"] = publishes
     return result
-  }
-
-  /// The source's buckets with every second between its newest publish and
-  /// `second` emptied, so an old burst does not count as a recent one.
-  private func advanced(_ source: String, to second: Int) -> [Int] {
-    var buckets = counts[source] ?? Array(repeating: 0, count: Self.kept)
-    guard let newest = newestSecond[source] else { return buckets }
-    let elapsed = second - newest
-    if elapsed >= Self.kept { return Array(repeating: 0, count: Self.kept) }
-    if elapsed > 0 {
-      for step in 1...elapsed { buckets[(newest + step) % Self.kept] = 0 }
-    }
-    return buckets
   }
 }

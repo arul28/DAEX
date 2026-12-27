@@ -75,6 +75,10 @@ struct ADEApp: App {
     ProductAnalytics.shared.configure()
     // Then crash reporting, so a crash later in launch is still captured.
     CrashReporting.start()
+    // The first SwiftUI render can stall before the sync bootstrap task runs.
+    CrashReporting.watchPublishes(of: AppServices.sync.objectWillChange, source: "sync")
+    CrashReporting.watchPublishes(of: AppServices.fleet.objectWillChange, source: "fleet")
+    CrashReporting.watchPublishes(of: AccountService.shared.objectWillChange, source: "account")
     #if DEBUG
     MainStackMonitor.printPeakIfAsked()
     #endif
@@ -172,10 +176,6 @@ struct ADEApp: App {
           .task {
             guard !didBootstrapSync else { return }
             didBootstrapSync = true
-            // A hang report names what kept publishing (`ADEHangContext`).
-            CrashReporting.watchPublishes(of: syncService.objectWillChange, source: "sync")
-            CrashReporting.watchPublishes(of: machineFleet.objectWillChange, source: "fleet")
-            CrashReporting.watchPublishes(of: accountService.objectWillChange, source: "account")
             CrashReporting.breadcrumb("launch", message: "sync bootstrap started")
             // The first keychain read can take seconds; start it now, off the
             // main thread, so the first connection finds the key ready.
