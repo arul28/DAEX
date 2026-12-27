@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { CaretLeft, UsersThree } from "@phosphor-icons/react";
+import { UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
@@ -261,15 +261,10 @@ function isCustomMcpPageId(value: string | null | undefined): value is `custom-$
   return Boolean(value && value.startsWith(CUSTOM_PAGE_PREFIX) && value.length > CUSTOM_PAGE_PREFIX.length);
 }
 
-function IntegrationRoute({ onBack, children }: { onBack: () => void; children: React.ReactNode }) {
+function IntegrationRoute({ children }: { children: React.ReactNode }) {
   return (
     <SettingsColumn wide>
-      <div className="ade-ig-route">
-        <button type="button" className="ade-ig-back" onClick={onBack}>
-          <CaretLeft size={12} weight="bold" /> Connect apps
-        </button>
-        {children}
-      </div>
+      <div className="ade-ig-route">{children}</div>
     </SettingsColumn>
   );
 }
@@ -375,7 +370,7 @@ function IntegrationsTabContent({
 
   if (requested && isComposioAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <ComposioAppPage slug={requested.slice(COMPOSIO_PAGE_PREFIX.length)} state={composio} scopes={scopes} />
       </IntegrationRoute>
     );
@@ -384,7 +379,7 @@ function IntegrationsTabContent({
   if (requested && isVendorMcpPageId(requested)) {
     const entryId = requested.slice(VENDOR_PAGE_PREFIX.length);
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <VendorMcpAppPageById
           key={entryId}
           entryId={entryId}
@@ -398,7 +393,7 @@ function IntegrationsTabContent({
 
   if (requested && isCustomMcpPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <CustomMcpAppPage
           key={requested}
           serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
@@ -414,7 +409,7 @@ function IntegrationsTabContent({
 
   if (requested && isMacAppPageId(requested)) {
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <MacAppDetailPage id={requested.slice(MAC_PAGE_PREFIX.length) as MacAppId} state={macApps} />
       </IntegrationRoute>
     );
@@ -428,7 +423,7 @@ function IntegrationsTabContent({
       ? settingsEntryIdsForTab("integrations")
       : builtInSection.entryIds;
     return (
-      <IntegrationRoute onBack={onBack}>
+      <IntegrationRoute>
         <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
           {builtInSection.render({
             standalone,
