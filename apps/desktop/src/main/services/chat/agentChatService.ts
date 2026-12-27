@@ -2562,6 +2562,7 @@ import {
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { classifyProviderAccountRefusal } from "../../../shared/providerAccountRefusal";
 import { captureProblem } from "../../../shared/sentry/capture";
+import { reportChatPersistenceFailure, reportDetachedDispatch } from "./chatServiceProblem";
 import { resolveCursorCloudCreateCloudExtras } from "./cursorCloudCreateOptions";
 import type {
   DroidSdkAskUserRequest,
@@ -28835,7 +28836,7 @@ export function createAgentChatService(args: {
 
   const persistChatState = (
     managed: ManagedChatSession,
-    options: { fsync?: boolean; sync?: boolean } = {},
+    options: { fsync?: boolean; sync?: boolean; callerHandlesFailure?: boolean } = {},
   ): boolean => {
     // Tombstoned sessions (deleted while async work was in flight) must not be
     // re-persisted — otherwise the file recreates after deleteSession removed it.
@@ -29429,6 +29430,7 @@ export function createAgentChatService(args: {
           prevPointer: previousPointerState.pointer,
         }
         : undefined,
+      options.callerHandlesFailure,
     );
     if (pointerChanged) {
       flushQueuedTranscriptWrite(path.join(chatTranscriptsDir, `${managed.session.id}.jsonl`));
@@ -29449,6 +29451,7 @@ export function createAgentChatService(args: {
       pointer: string | null;
       prevPointer: string | null;
     },
+    callerHandlesFailure = false,
   ): boolean => {
     const previousFingerprint = lastPersistedContentByPath.get(targetManaged.metadataPath)?.fingerprint ?? "";
     let lkgUpdated = false;
@@ -29498,6 +29501,10 @@ export function createAgentChatService(args: {
       } catch {
         // Leave the last known copy outcome unchanged when either file is unavailable.
       }
+      // Some synchronous callers already turn a false result into a new RPC error.
+      if (!callerHandlesFailure && !persisted && !serviceDisposed && !targetManaged.deleted) {
+        reportChatPersistenceFailure(error, lkgUpdated);
+      }
       logger.warn("agent_chat.persist_failed", {
         sessionId: targetManaged.session.id,
         lkgUpdated,
@@ -29528,7 +29535,7 @@ export function createAgentChatService(args: {
     managed.unprocessedMessageResolutionReceipts.delete(receipt.steerId);
     managed.unprocessedMessageResolutionReceipts.set(receipt.steerId, receipt);
     trimResolutionReceipts(managed.unprocessedMessageResolutionReceipts);
-    if (!persistChatState(managed, { fsync: true })) {
+    if (!persistChatState(managed, { fsync: true, callerHandlesFailure: true })) {
       if (receipt.state === "dispatching") {
         managed.unprocessedMessageResolutionReceipts.delete(receipt.steerId);
         throw new Error("Could not save the replay before dispatch. The message was not sent.");
@@ -65572,6 +65579,7 @@ export function createAgentChatService(args: {
       const generation = normalizeHistoryGeneration(previous) + 1;
       live.historyGeneration = generation;
       try {
+        // Repair returns an expected refusal and compaction only warns. Neither reports the write defect.
         if (!persistChatState(live, { fsync: true })) {
           throw new AdeExpectedError("Could not save the new history generation. Repair stopped.", "user");
         }
@@ -73634,7 +73642,7 @@ export function createAgentChatService(args: {
     async seed(id, rows, replay) {
       const managed = ensureManagedSession(id);
       managed.pendingTranscriptReplay = replay;
-      if (!persistChatState(managed, { sync: true })) throw new Error("Couldn't save the chat's context.");
+      if (!persistChatState(managed, { sync: true, callerHandlesFailure: true })) throw new Error("Couldn't save the chat's context.");
       await appendImportedChatEvents(managed, rows);
       persistChatState(managed);
     },
@@ -90731,6 +90739,13 @@ export function createAgentChatService(args: {
     holdLeadReports(prepared.managed, prepared, leadReports);
     const stopsBeforeStart = prepared.managed.requestedStops;
     void executePreparedSendMessage(prepared).catch((error) => {
+      const { managed } = prepared;
+      if (!dispatchPromise && !serviceDisposed && !managed.closed && !managed.deleted
+        && managed.requestedStops === stopsBeforeStart && !turnsShownBeforeRuntime.get(prepared.sessionId)?.stopped
+        && !(error instanceof ChildNoteDeferred) && !(error instanceof CodexResumeStoppedError)
+        && !isCursorTurnAlreadyReported(error) && !turnEnds.turnOfFailure(error, prepared.sessionId)?.done) {
+        reportDetachedDispatch(error, managed.session.provider);
+      }
       logger.warn("agent_chat.turn_dispatch_failed", {
         sessionId: prepared.sessionId,
         provider: prepared.managed.session.provider,
@@ -93505,7 +93520,7 @@ export function createAgentChatService(args: {
       if (!queue.some((note) => note.id === id)) {
         if (queue.length >= MAX_PENDING_STEERS) throw new Error("The child note queue is full.");
         queue.push({ id, text, fromSessionId: noteSender });
-        if (!persistChatState(managed, { fsync: true })) {
+        if (!persistChatState(managed, { fsync: true, callerHandlesFailure: true })) {
           queue.pop();
           throw new Error("Could not save the child note.");
         }
@@ -94643,7 +94658,7 @@ export function createAgentChatService(args: {
       const nextIds = moveSteerId(ids, steerId, indexIn(ids));
       if (!nextIds) throw steerNoLongerQueued(managed, steerId);
       persistedSteerOrder.set(managed, nextIds);
-      const saved = persistChatState(managed, { sync: true });
+      const saved = persistChatState(managed, { sync: true, callerHandlesFailure: true });
       // Either way the override goes: on success the file now holds this
       // order (keeping it would re-sort a later live reorder back to it), and
       // on failure the file still holds the old one, which is the truth.
@@ -105551,7 +105566,7 @@ export function createAgentChatService(args: {
     }
     const records = managed.codexPlanHandoffs ??= [];
     const save = () => {
-      if (managed.deleted || !persistChatState(managed, { fsync: true })) {
+      if (managed.deleted || !persistChatState(managed, { fsync: true, callerHandlesFailure: true })) {
         throw new Error("Couldn't save the plan handoff. The planning chat is unchanged; retry when storage is available.");
       }
     };
@@ -105924,7 +105939,7 @@ export function createAgentChatService(args: {
         }
         if (sessionService.get(reserved.implementationSessionId)) await deleteSession({ sessionId: reserved.implementationSessionId });
         managed.codexPlanHandoffs = managed.codexPlanHandoffs?.filter((record) => record !== reserved);
-        if (!persistChatState(managed, { fsync: true })) throw new Error("Couldn't save the plan decision. Retry when storage is available.");
+        if (!persistChatState(managed, { fsync: true, callerHandlesFailure: true })) throw new Error("Couldn't save the plan decision. Retry when storage is available.");
       }
       await deliverInputResponse(args, delivery);
       const answeredSession = managedSessions.get(args.sessionId);

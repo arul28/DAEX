@@ -1,3 +1,6 @@
+import * as antigravityLog from "./acpHost/acpDialects/antigravitySessionLog";
+import { withBrainIssueRecorder } from "../../../../../ade-cli/src/test/brainIssueRecorder";
+import { installProviderLoginGate } from "../providerLogins/providerLoginHooks";
 import type { AgentChatEventEnvelope } from "./agentChatService.testHarness";
 import {
   claudeSdkCreateSessionCompat,
@@ -59,6 +62,74 @@ describe("durable chat metadata and transcript continuity", () => {
     });
     await turnPromise;
   }
+
+  it("reports only a detached dispatch defect and leaves awaited errors to their caller", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const prepare = async () => {
+        const session = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+        return { sessionId: session.id, text: "private fixture" };
+      };
+      const awaited = await prepare();
+      const offline = await prepare();
+      const detached = await prepare();
+      const failed = vi.fn();
+      try {
+        // A synchronous throw before dispatch, outside the provider's asynchronous error handling.
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await expect(service.sendMessage(awaited, { awaitBackendDispatch: true })).rejects.toThrow("private fixture");
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("fetch failed"); });
+        await service.sendMessage(offline, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1));
+        expect(issues).toEqual([]);
+        installProviderLoginGate(() => { throw new TypeError("private fixture"); });
+        await service.sendMessage(detached, { onDispatchFailed: failed });
+        await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(2));
+        expect(issues).toEqual([["brain", "chat_dispatch", "codex_defect"]]);
+      } finally {
+        installProviderLoginGate(null);
+      }
+    });
+  });
+
+  it.each(["ENOSPC", "ENOTDIR"])("keeps live repair atomic on %s and reports only the underlying defect", async (code) => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { service } = createService();
+      const { id } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      await flushAllQueuedTranscriptWrites();
+      const file = path.join(tmpRoot, ".ade", "transcripts", "chat", `${id}.jsonl`);
+      const request = { chatSessionId: id, laneId: "lane-1", sourceSessionId: "source", sourcePath: "fixture" };
+      const row = (sequence: number, messageId: string, event: object) => JSON.stringify({
+        sessionId: id, sequence, event,
+        provenance: { targetKind: "external_import", sourceSessionId: "source", laneId: "lane-1", messageId },
+      });
+      const before = [
+        row(1, "agy:1:text", { type: "text", text: "short" }),
+        row(2, "agy:1:clipped", { type: "system_notice", message: "the copy shows its start." }),
+      ].join("\n") + "\n";
+      fs.writeFileSync(file, before);
+      const generation = service.getChatLogState(id)?.historyGeneration;
+      const source = vi.spyOn(antigravityLog, "readOriginalAntigravityMessage").mockReturnValue({ imported: "short", full: "short reply" });
+      const fault = injectFsFault({
+        op: "renameSync",
+        ...(code === "ENOTDIR" ? { error: () => Object.assign(new Error(code), { code }) } : {}),
+        matchPath: (candidate) => path.resolve(candidate) === path.resolve(metadataPath(id)),
+      });
+      try {
+        const { digest } = await service.repairRecoveredMessages(request);
+        await expect(service.repairRecoveredMessages({ ...request, digest })).rejects.toMatchObject({
+          adeExpected: "user", message: "Could not save the new history generation. Repair stopped.",
+        });
+        expect(service.getChatLogState(id)?.historyGeneration).toBe(generation);
+        expect(fs.readFileSync(file, "utf8")).toBe(before);
+        expect(issues).toEqual(code === "ENOTDIR" ? [["brain", "chat_persist", "invalid_target_backup_matches"]] : []);
+      } finally {
+        fault.restore();
+        source.mockRestore();
+      }
+    });
+  });
 
   it("preserves prior metadata on ENOSPC and succeeds on the next persist", async () => {
     const first = createService();

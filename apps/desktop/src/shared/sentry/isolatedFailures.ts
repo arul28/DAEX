@@ -15,6 +15,17 @@ const hostFailures = [
 /** Each stage lists the only reasons a fixed-category capture may send. */
 export const ISOLATED_FAILURES = {
   brain_failure: {
+    chat_persist: [
+      "invalid_state_backup_matches", "invalid_state_backup_unconfirmed",
+      "invalid_target_backup_matches", "invalid_target_backup_unconfirmed",
+      "write_defect_backup_matches", "write_defect_backup_unconfirmed",
+    ],
+    chat_dispatch: ["codex_defect", "claude_defect", "opencode_defect", "copilot_defect", "other_defect"],
+    chat_launch: [
+      "chat_fetch_defect", "chat_checkout_defect", "chat_agent_defect",
+      "cli_fetch_defect", "cli_checkout_defect", "cli_agent_defect",
+      "lane_fetch_defect", "lane_checkout_defect", "lane_agent_defect",
+    ],
     settings_sync: syncFailures,
     vault_sync: syncFailures,
     passwords_sync: [
