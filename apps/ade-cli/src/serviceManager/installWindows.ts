@@ -1947,6 +1947,11 @@ async function installWindowsServiceImpl(
         message: `${BRAND.NAME} per-user startup entry is installed; the channel brain is still starting on ${runningSocketPath}: ${youngReadiness.diagnostic}`,
       });
     }
+    // Losing the record during the wait cannot authorize replacing a new
+    // owner or a young brain whose supervisor is rewriting the record.
+    if (youngReadiness.supervisionLost) {
+      return { ...failure(youngReadiness.diagnostic), failureStep: "replacement_responsive" };
+    }
     // The young brain died while we waited: fall through and replace it.
   }
   // The scheduled task is read now and removed only after the startup entry has been
@@ -2163,6 +2168,13 @@ async function installWindowsServiceImpl(
     };
   }
   if (!readiness.ready) {
+    // An older brain can still own the pipe. Report what the scan actually
+    // established, without its raw command output, paths or process list.
+    const scanDetail = !staleScan.ok ? "The previous brain scan failed."
+      : staleScan.pids.length === 0 ? "The scan found no matching brain."
+      : unverifiedStalePids.length > 0 ? "A possible brain could not be verified or stopped."
+      : reapable.length < staleScan.pids.length ? "The ancestry check excluded a possible brain."
+      : "The stop check passed for all matches.";
     return {
       ok: false,
       serviceName,
@@ -2171,7 +2183,7 @@ async function installWindowsServiceImpl(
       failureStep: "replacement_responsive",
       message:
         `${BRAND.NAME} per-user startup entry was installed, but the channel brain did not become ready on ${socketPath}: `
-        + readiness.diagnostic,
+        + `${scanDetail} ${readiness.diagnostic}`,
     };
   }
   // Ask the supervisor what it actually is, rather than trusting which launch
