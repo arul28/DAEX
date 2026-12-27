@@ -21,6 +21,9 @@ const EVENT_NAME = /^[a-z][A-Za-z0-9_.:-]{0,79}$/;
 /** `console.warn("updates.x_failed", …)`: the dotted name in front of anything else. */
 const LEADING_EVENT = /^([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)(?:\s+([\s\S]*))?$/;
 
+/** Lines about promo codes, where `code` is the promo code itself: it is worth credits. */
+const PROMO_LINE = /(?:^|[._])promo(?:[._]|$)/;
+
 /** One line per request: PostHog Logs has those (`posthogLogs.ts`), and they are 15 times the rest. */
 const REQUEST_LINE = "request_completed";
 
@@ -72,6 +75,7 @@ export function safeWorkerLog<T extends SentryLog>(log: T, worker: string, nowMs
     if (log.attributes?.[key] != null) attributes[key] = log.attributes[key];
   }
   for (const [key, value] of Object.entries(line.fields)) {
+    if (key === "code" && PROMO_LINE.test(line.event)) continue;
     if (typeof value === "boolean") attributes[key] = value;
     else if (typeof value === "number" && Number.isFinite(value) && !NAMING_NUMBER.test(key)) attributes[key] = value;
     else if (typeof value === "string" && CODE_FIELDS.has(key) && CODE_VALUE.test(value)) attributes[key] = value;

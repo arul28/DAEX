@@ -120,6 +120,8 @@ it("sends a log line as its event name, counts and codes, and nothing that names
       reason: "timeout", plan: "a@person.test", attempts: 3, rollback: true,
     });
     console.warn("updates.feed_failed", JSON.stringify({ code: "TimeoutError", path: "/Users/person" }));
+    logCloud("cloud.promo.paid", { userId: "user_2abc", code: "FREEBIE", milli: 500 });
+    logCloud("cloud.owner_promo_changed", { code: "FREEBIE", enabled: true });
     console.log("free text about user_2abc");
     logCloud("request_completed", { status: 200 });
   }, () => new Response("{}"));
@@ -130,6 +132,8 @@ it("sends a log line as its event name, counts and codes, and nothing that names
   expect(fields).toEqual([
     ["warn", "cloud.launch_failed", { worker: "ade-account-directory", reason: "timeout", attempts: 3, rollback: true }],
     ["warn", "updates.feed_failed", { worker: "ade-account-directory", code: "TimeoutError" }],
+    ["info", "cloud.promo.paid", { worker: "ade-account-directory", milli: 500 }],
+    ["info", "cloud.owner_promo_changed", { worker: "ade-account-directory", enabled: true }],
   ]);
   expect(JSON.stringify(logs)).not.toMatch(/user_2abc|person|private|deadbeef|7922|secret/);
 });
