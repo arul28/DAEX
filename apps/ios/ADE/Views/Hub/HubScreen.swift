@@ -196,7 +196,7 @@ struct HubRootView: View, Equatable {
     guard !Task.isCancelled, whatsNewCanOpen else { return }
     let due = WhatsNewSeen.due()
     guard !due.isEmpty else { return }
-    whatsNew = WhatsNewShowing(pages: due)
+    whatsNew = WhatsNewShowing(pages: due, undecided: WhatsNewSeen.undecided())
   }
 
   // MARK: - Body

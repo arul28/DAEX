@@ -295,11 +295,16 @@ export function AnnouncementsHost() {
       const cancelSplash = afterBootSplash(() => {
         void accountRead.then(async () => {
           if (cancelled) return;
-          const pages = pick();
           // Only a page that will show is waited for; it usually loaded while the splash played.
-          // The quiet moment is judged after the wait, so a wait never opens over new typing.
-          await loader.prepare(pages);
-          if (cancelled) return;
+          // The quiet moment is judged after the wait, so a wait never opens over new typing. The pages are
+          // picked again after it too: an account answer that came meanwhile must be in the pick and in what
+          // `markShowing` records, or its page would be neither shown nor held.
+          let pages = pick();
+          while (!loader.ready(pages)) {
+            await loader.prepare(pages);
+            if (cancelled) return;
+            pages = pick();
+          }
           // Straight from the splash only when nobody has touched ADE yet.
           if (detail.silent) {
             const isColdLaunchQuiet =

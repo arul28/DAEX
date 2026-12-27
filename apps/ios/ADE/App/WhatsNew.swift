@@ -274,6 +274,9 @@ final class WhatsNewOffers: ObservableObject {
   static let shared = WhatsNewOffers()
 
   @Published private var scoutTextsAnswer: (userId: String, offered: Bool)?
+  private var readsStarted = 0
+  /// The read `scoutTextsAnswer` came from.
+  private var answeredRead = 0
 
   /// This account may text a scout. The server hides it while it is off or no
   /// spot is left, and the page must not promise it then. Nil while the
@@ -283,8 +286,11 @@ final class WhatsNewOffers: ObservableObject {
     return answer.offered
   }
 
-  /// A read that fails keeps this account's last answer.
+  /// A read that fails keeps this account's last answer. Reads can overlap (the
+  /// Settings page and the window): an older one never replaces a newer answer.
   func read() async {
+    readsStarted += 1
+    let read = readsStarted
     guard let userId = AccountService.shared.identity?.userId,
           let client = await SyncService.shared?.cloudServerClient() else { return }
     let offered: Bool
@@ -295,7 +301,8 @@ final class WhatsNewOffers: ObservableObject {
       default: offered = true
       }
     } catch { return }
-    guard AccountService.shared.identity?.userId == userId else { return }
+    guard AccountService.shared.identity?.userId == userId, read > answeredRead else { return }
+    answeredRead = read
     scoutTextsAnswer = (userId, offered)
   }
 }
@@ -329,6 +336,11 @@ enum WhatsNewSeen {
     Array(WhatsNewPage.all.filter { hasChance($0.id, defaults) && $0.isOffered == true }.prefix(pagesAtOnce))
   }
 
+  /// The pages `due` leaves out only because the account has not answered yet.
+  @MainActor static func undecided(_ defaults: UserDefaults = .standard) -> [String] {
+    WhatsNewPage.all.filter { hasChance($0.id, defaults) && $0.isOffered == nil }.map(\.id)
+  }
+
   /// This page was not shown here, and may still open by itself in this version.
   static func hasChance(_ id: String, _ defaults: UserDefaults = .standard) -> Bool {
     guard let seen = defaults.stringArray(forKey: seenKey), !seen.contains(id) else { return false }
@@ -349,11 +361,12 @@ enum WhatsNewSeen {
   }
 
   /// A window opened: every page this version has got its chance, but for one
-  /// not known yet to be there for this account.
-  @MainActor static func markOpened(_ defaults: UserDefaults = .standard) {
+  /// not known yet to be there for this account, now or when the window's pages
+  /// were picked (`undecidedAtPick`): an answer between the two is in neither.
+  @MainActor static func markOpened(undecidedAtPick: [String] = [], _ defaults: UserDefaults = .standard) {
     let heldBefore = held(defaults), seen = defaults.stringArray(forKey: seenKey) ?? []
     let undecided = WhatsNewPage.all.filter { page in
-      page.isOffered == nil && !seen.contains(page.id) && (hasChance(page.id, defaults) || heldBefore.contains(page.id))
+      (page.isOffered == nil || undecidedAtPick.contains(page.id)) && !seen.contains(page.id) && (hasChance(page.id, defaults) || heldBefore.contains(page.id))
     }
     defaults.set(undecided.map(\.id), forKey: heldKey)
     defaults.set(runningVersion, forKey: heldVersionKey)
@@ -371,4 +384,6 @@ enum WhatsNewSeen {
 struct WhatsNewShowing: Identifiable {
   let id = UUID()
   let pages: [WhatsNewPage]
+  /// Left out of `pages` because the account had not answered.
+  let undecided: [String]
 }

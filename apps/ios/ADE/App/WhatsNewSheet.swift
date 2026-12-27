@@ -65,7 +65,7 @@ struct WhatsNewLiveSheet: View {
 
   var body: some View {
     let ids = pages.map(\.id)
-    WhatsNewSheet(pages: pages, automatic: showing != nil)
+    WhatsNewSheet(pages: pages, automatic: showing != nil, undecidedAtPick: showing?.undecided ?? [])
       .onChange(of: ids, initial: true) {
         if ids.isEmpty { dismiss() } else if showing == nil { WhatsNewSeen.markListed(ids) }
       }
@@ -86,6 +86,8 @@ struct WhatsNewSheet: View {
   let pages: [WhatsNewPage]
   /// It opened by itself (the Hub), or the person asked for it (Settings).
   var automatic = false
+  /// Pages it was opened without because the account had not answered.
+  var undecidedAtPick: [String] = []
   /// The page to open on.
   var startPage: String? = nil
 
@@ -143,7 +145,7 @@ struct WhatsNewSheet: View {
     .onAppear {
       guard current == nil else { return }
       current = pages.first { $0.id == startPage }?.id ?? pages.first?.id
-      WhatsNewSeen.markOpened()
+      WhatsNewSeen.markOpened(undecidedAtPick: undecidedAtPick)
       readSince = Date()
       if let page = pages.first(where: { $0.id == current }) { WhatsNewSeen.markSeen(page) }
       if !automatic { ProductAnalytics.shared.captureWhatsNewOpened() }
