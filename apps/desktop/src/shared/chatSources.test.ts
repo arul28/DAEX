@@ -583,3 +583,90 @@ describe("deriveChatSources", () => {
       .toEqual(["Use `obj.method()` next."]);
   });
 });
+
+describe("collapseChatTranscriptEvents partial-window steers", () => {
+  it("hides orphan Codex unprocessed steer transitions in partial tail windows until their original accepted message loads", () => {
+    const earlierAccepted = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-early",
+      deliveryState: "accepted",
+      text: "whoops forgot to attach the ad, here it is",
+    }, 10);
+    const tailReply = envelope({
+      type: "text",
+      turnId: "turn-long",
+      messageId: "reply-tail",
+      text: "Finished analyzing all 24 cases.",
+    }, 500);
+    const tailUnprocessed = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-early",
+      deliveryState: "unprocessed",
+      text: "whoops forgot to attach the ad, here it is",
+    }, 501);
+    const tailDone = envelope({
+      type: "done",
+      turnId: "turn-long",
+      status: "completed",
+    }, 502);
+
+    // Partial tail window (`hasOlderHistory: true`): the earlier `accepted`
+    // bubble sits above the window, so the late `unprocessed` transition must
+    // not materialize a ghost bubble at the bottom of the thread.
+    const partialEvents = [tailReply, tailUnprocessed, tailDone];
+    const partialIncremental = collapseChatTranscriptEventsIncrementalWithContext(
+      partialEvents,
+      [],
+      [],
+      null,
+      { hasOlderHistory: true },
+    );
+    expect(partialIncremental.rows.some((row) => row.event.type === "user_message")).toBe(false);
+
+    // Flipping `hasOlderHistory` to false on the same events invalidates the
+    // incremental cache and restores the row.
+    const flippedIncremental = collapseChatTranscriptEventsIncrementalWithContext(
+      partialEvents,
+      partialEvents,
+      partialIncremental.rows,
+      partialIncremental.context,
+      { hasOlderHistory: false },
+    );
+    expect(flippedIncremental.rows.filter((row) => row.event.type === "user_message")).toHaveLength(1);
+
+    // A steer accepted INSIDE the current partial window still updates in place.
+    const inWindowAccepted = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-here",
+      deliveryState: "accepted",
+      text: "check this too",
+    }, 503);
+    const inWindowUnprocessed = envelope({
+      type: "user_message",
+      turnId: "turn-long",
+      steerId: "steer-here",
+      deliveryState: "unprocessed",
+      text: "check this too",
+    }, 504);
+    const inWindowRows = collapseChatTranscriptEvents(
+      [tailReply, inWindowAccepted, inWindowUnprocessed, tailDone],
+      { hasOlderHistory: true },
+    );
+    const inWindowUserRows = inWindowRows.filter((row) => row.event.type === "user_message");
+    expect(inWindowUserRows).toHaveLength(1);
+    expect((inWindowUserRows[0]!.event as Extract<AgentChatEvent, { type: "user_message" }>).deliveryState).toBe("unprocessed");
+
+    // Once older history loads (both `accepted` and `unprocessed` present), the
+    // bubble renders once at its true earlier position with `unprocessed` merged.
+    const fullRows = collapseChatTranscriptEvents([earlierAccepted, tailReply, tailUnprocessed, tailDone], { hasOlderHistory: false });
+    const fullUserIndex = fullRows.findIndex((row) => row.event.type === "user_message");
+    const fullReplyIndex = fullRows.findIndex((row) => row.event.type === "text");
+    expect(fullUserIndex).toBe(0);
+    expect(fullReplyIndex).toBeGreaterThan(fullUserIndex);
+    expect(fullRows.filter((row) => row.event.type === "user_message")).toHaveLength(1);
+    expect((fullRows[fullUserIndex]!.event as Extract<AgentChatEvent, { type: "user_message" }>).deliveryState).toBe("unprocessed");
+  });
+});

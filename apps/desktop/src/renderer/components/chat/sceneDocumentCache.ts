@@ -60,7 +60,7 @@ registerAccountOwnedCache("sceneDocumentCache", () => {
  * first matched to the frame element's own `contentWindow`, and a remount is a
  * new element.
  */
-const CACHE_LIMIT = 24;
+const CACHE_LIMIT = 64;
 const documents = new Map<string, { html: string; nonce: string }>();
 const preparedUrls = new Map<string, string>();
 

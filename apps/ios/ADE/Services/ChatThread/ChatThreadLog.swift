@@ -376,6 +376,7 @@ extension ChatThreadEngine {
       omittedRowNotices.append(LogEntry(envelope: envelope, raw: event.raw, sequence: nil))
       outcomes.append(.rewritten)
     }
+    let previousHasOlderHistory = hasOlderHistory
     hasOlderHistory = page.hasMore
     if !hostSupportsChatLogV2 {
       olderByteCursor = page.hasMore ? page.startOffset : 0
@@ -394,7 +395,10 @@ extension ChatThreadEngine {
     prunePinnedCoveredBySequenced()
     if !outcomes.isEmpty { outcomes.append(.rewritten) }
     noteLogChange(outcomes: outcomes, appended: appended)
-    pendingTimeline = max(pendingTimeline, .presentationOnly)
+    pendingTimeline = max(
+      pendingTimeline,
+      previousHasOlderHistory != hasOlderHistory ? .rebuild : .presentationOnly
+    )
     if wasAwaitingBoundary { pendingUrgent = true }
   }
 

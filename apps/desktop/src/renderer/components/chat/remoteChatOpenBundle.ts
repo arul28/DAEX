@@ -44,6 +44,27 @@ const MAX_SHARED_HISTORY_ENTRIES = 16;
 const MAX_SHARED_HISTORY_EVENTS = 200;
 const RECENT_HISTORY_TTL_MS = 2_000;
 const OPEN_HISTORY_FRESH_MS = 5_000;
+const SAVED_HISTORY_MARK_PREFIX = "saved:";
+/**
+ * A sleeping DAEX Cloud chat's saved copy encodes `(lastSeq, updatedAt)` into
+ * its `saved:...` connection mark. While that mark is unchanged, the saved
+ * copy is immutable, so rapid and medium-interval switches can stay fresh
+ * without re-fetching over HTTPS every time.
+ */
+const SAVED_COPY_HISTORY_FRESH_MS = 60_000;
+
+export function savedChatHistoryConnectionMark(
+  readMachineKey: string,
+  lastSeq: number,
+  updatedAt: number,
+): string {
+  if (lastSeq <= 0 && updatedAt <= 0) return "";
+  return `${SAVED_HISTORY_MARK_PREFIX}${readMachineKey}:${lastSeq}:${updatedAt}`;
+}
+
+export function isSavedChatHistoryConnectionMark(mark: string | undefined): boolean {
+  return Boolean(mark && mark.startsWith(SAVED_HISTORY_MARK_PREFIX));
+}
 type RecentChatHistoryEntry = {
   connectionMark?: string;
   freshUntil: number;
@@ -74,11 +95,14 @@ export function publishRecentChatHistoryEvents(
   const tail = sliceSharedChatHistoryEvents(events);
   if (!sessionId) return tail;
   const key = bundledKey(pinKey, sessionId);
+  const freshWindowMs = isSavedChatHistoryConnectionMark(connectionMark)
+    ? SAVED_COPY_HISTORY_FRESH_MS
+    : OPEN_HISTORY_FRESH_MS;
   recentChatHistoryByKey.delete(key);
   recentChatHistoryByKey.set(key, {
     events: tail,
     connectionMark,
-    freshUntil: Date.now() + OPEN_HISTORY_FRESH_MS,
+    freshUntil: Date.now() + freshWindowMs,
     expiresAt: Date.now() + RECENT_HISTORY_TTL_MS,
   });
   while (recentChatHistoryByKey.size > MAX_SHARED_HISTORY_ENTRIES) {

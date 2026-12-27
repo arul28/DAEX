@@ -3,7 +3,7 @@ import { ArrowClockwise, Check, CircleNotch, Clipboard, Copy, DownloadSimple, Gi
 import type { AgentChatContextAttachment, AgentChatFileRef, ChatSurfaceMode } from "../../../shared/types";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { chatContextAttachmentKey } from "../../../shared/chatContextAttachments";
-import { readAttachmentImageDataUrl } from "../../lib/attachmentImage";
+import { peekAttachmentImageDataUrl, readAttachmentImageDataUrl } from "../../lib/attachmentImage";
 import { attachmentMachine } from "./draftAttachmentSources";
 import { useChatImageReader } from "./agentChatApi";
 import { attachmentMedia } from "../../../shared/attachmentMedia";
@@ -335,7 +335,15 @@ function ImageAttachmentPreview({
   onRemove?: (path: string) => void;
   onFocusPrompt?: () => void;
 } & LinkedHoverProps) {
-  const [dataUrl, setDataUrl] = useState<string | null>(initialPreviewUrl ?? null);
+  // A personal chat's attachments live in its own store, which only its own
+  // API can read; a project runtime would refuse the path.
+  const personalReader = useChatImageReader();
+  const personalReaderRef = useRef(personalReader);
+  personalReaderRef.current = personalReader;
+  const [dataUrl, setDataUrl] = useState<string | null>(() => (
+    initialPreviewUrl
+    ?? peekAttachmentImageDataUrl(attachment.path, machinePin, { reader: personalReader })
+  ));
   const [previewFailed, setPreviewFailed] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const name = attachmentName(attachment.path);
@@ -351,21 +359,18 @@ function ImageAttachmentPreview({
   // pin for the same machine does not read the image again.
   const machinePinRef = useRef(machinePin);
   machinePinRef.current = machinePin;
-  // A personal chat's attachments live in its own store, which only its own
-  // API can read; a project runtime would refuse the path.
-  const personalReader = useChatImageReader();
-  const personalReaderRef = useRef(personalReader);
-  personalReaderRef.current = personalReader;
   useEffect(() => {
     let cancelled = false;
-    setDataUrl(initialPreviewUrl ?? null);
+    const reader = personalReaderRef.current;
+    const cached = initialPreviewUrl
+      ?? peekAttachmentImageDataUrl(attachment.path, machinePinRef.current, { reader });
+    setDataUrl(cached);
     setPreviewFailed(false);
-    if (initialPreviewUrl) {
+    if (cached) {
       return () => {
         cancelled = true;
       };
     }
-    const reader = personalReaderRef.current;
     readAttachmentImageDataUrl(attachment.path, machinePinRef.current, { reader })
       .then((result) => {
         if (!cancelled) setDataUrl(result.dataUrl);

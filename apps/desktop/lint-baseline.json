@@ -747,9 +747,6 @@
     "apps/desktop/src/renderer/components/chat/RewindFilesConfirmDialog.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },
-    "apps/desktop/src/renderer/components/chat/SceneFrame.tsx": {
-      "ade-ui/no-pin-object-effect-dep": 1
-    },
     "apps/desktop/src/renderer/components/chat/cto/CtoSpawnRows.tsx": {
       "ade-ui/no-pin-object-effect-dep": 1
     },

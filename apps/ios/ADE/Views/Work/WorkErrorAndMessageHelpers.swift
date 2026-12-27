@@ -266,8 +266,14 @@ func workTurnErrorAuthAction(
   return nil
 }
 
-func buildWorkChatMessages(from transcript: [WorkChatEnvelope]) -> [WorkChatMessage] {
-  var fold = WorkChatMessageFold(hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript))
+func buildWorkChatMessages(
+  from transcript: [WorkChatEnvelope],
+  hasOlderHistory: Bool = false
+) -> [WorkChatMessage] {
+  var fold = WorkChatMessageFold(
+    hiddenSteerIds: workSteerIdsWithLatestQueuedRow(from: transcript),
+    hasOlderHistory: hasOlderHistory
+  )
   for envelope in transcript {
     fold.consume(envelope)
   }
@@ -441,6 +447,7 @@ func workUserMessageResolutionsBySteerId(
 /// otherwise the caller refolds the messages from index 0.
 struct WorkChatMessageFold {
   private(set) var hiddenSteerIds: Set<String>
+  let hasOlderHistory: Bool
   /// Steer ids of every non-queued user row consumed so far (hidden or not).
   private var consumedSettledSteerIds: Set<String> = []
   private(set) var messages: [WorkChatMessage] = []
@@ -523,8 +530,9 @@ struct WorkChatMessageFold {
     return false
   }
 
-  init(hiddenSteerIds: Set<String> = []) {
+  init(hiddenSteerIds: Set<String> = [], hasOlderHistory: Bool = false) {
     self.hiddenSteerIds = hiddenSteerIds
+    self.hasOlderHistory = hasOlderHistory
   }
 
   /// Whether the prefix folded so far is exactly what a fold started with
@@ -645,6 +653,20 @@ struct WorkChatMessageFold {
         addReactionKey(envelope.userMessageReactionKey, to: duplicateIndex)
         targetMessageId = messages[duplicateIndex].id
       } else {
+        // Partial tail window: a Codex turn-end or resume can append a late
+        // `processed`/`unprocessed` steer status row whose original `accepted`
+        // bubble sits above the loaded tail window. Suppress that orphan status
+        // transition until its original row loads so it does not materialize as
+        // a ghost bubble at the bottom of the thread (matches desktop
+        // `chatTranscriptRows.ts`). Unread opening prompts use `steerId == turnId`
+        // and stay visible.
+        if hasOlderHistory,
+           let trimmedSteerId = steerId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmedSteerId.isEmpty,
+           trimmedSteerId != turnId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           (deliveryState == "processed" || deliveryState == "unprocessed") {
+          return
+        }
         metadataTurnKeys.append([])
         reactionKeys.append(envelope.userMessageReactionKey.map { [$0] } ?? [])
         messages.append(WorkChatMessage(
