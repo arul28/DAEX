@@ -1063,7 +1063,7 @@ import { registerCloudPhoneViewIpc } from "../adeCloud/registerCloudPhoneViewIpc
 import { getMachineMainLogger } from "../logging/machineLogger";
 import { startStartupLoopStallWatch, takeStartupLoopStalls } from "../logging/startupLoopStalls";
 import { registerCloudSavedChatsIpc } from "../cloudChats/registerCloudSavedChatsIpc";
-import { createMcpRegistryService } from "../mcp/mcpRegistryService";
+import { createMcpRegistryService, mcpSettingsDecision } from "../mcp/mcpRegistryService";
 import { createComposioAccountClient } from "../../../shared/composioAccountClient";
 import { clearComposioActiveCache, writeComposioActiveCache } from "../composio/composioAppsCache";
 import { createMacAppsService } from "../macApps/macAppsService";
@@ -1114,7 +1114,7 @@ import { liveAccountProjectsOnThisComputer, repositoryKeysOnThisComputer, withMa
 import type { ProjectDisplayNames, ProjectDisplayNameSetArgs, ProjectDisplayNameSetResult } from "../../../shared/types/projectDisplayName";
 import { pruneOrphanedPresetConfigHomesFromMachine } from "../chat/harnessPresetConfigHomes";
 import { readHarnessPresetsFromMachine } from "../chat/harnessPresetSettings";
-import { captureAutomationTestAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
+import { captureAutomationTestAnalytics, captureFeatureUsedAnalytics, captureGhAccountSharingAnalytics, captureMcpServerSignInAnalytics, capturePresetAnalytics, captureProviderAccountSettingsChange, captureT3ImportAnalytics, captureWebhookUrlCreatedAnalytics, providerAccountAnalyticsCapture } from "../analytics/featureProductAnalytics";
 import type {
   AccountSettingRow,
   AccountSettingsPullState,
@@ -13870,8 +13870,14 @@ export function registerIpc({
         args.scope,
         args.key,
         args.value,
-        { expectedAccountUserId: args.expectedAccountUserId },
+        { expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue },
       );
+      if (result.ok && args.key.startsWith("mcp.")) {
+        const action = mcpSettingsDecision(args.key, args.expectedValue, args.value);
+        if (action) captureFeatureUsedAnalytics({
+          analytics: productAnalyticsService, surface: "desktop", feature: "mcp_servers", action, outcome: "completed",
+        });
+      }
       // The chat service reads the same cache file on its next action; this is
       // the immediate pass so a live chat does not send one more Fast turn.
       if (result.ok && args.scope === FAST_MODE_SETTING_SCOPE && args.key === FAST_MODE_SETTING_KEY) {
@@ -13889,7 +13895,9 @@ export function registerIpc({
       _event,
       args: { scope: string; key: string } & AccountSettingsWriteOptions,
     ): Promise<AccountSettingsResult<null>> =>
-      await accountSettingsSyncService.remove(args.scope, args.key, { expectedAccountUserId: args.expectedAccountUserId }),
+      await accountSettingsSyncService.remove(args.scope, args.key, {
+        expectedAccountUserId: args.expectedAccountUserId, expectedValue: args.expectedValue,
+      }),
   );
 
   handle(
@@ -14402,13 +14410,13 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySyncWhere,
-    async (_event, args: { server: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null),
+    async (_event, args: { server: string; connectionId?: string; where?: WhereScope | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.syncWhere(String(args?.server ?? ""), args?.where ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryPruneSecrets,
-    async (_event, args: { server: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null),
+    async (_event, args: { server: string; connectionId?: string; keep?: McpRegistryServer | null }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.pruneSecrets(String(args?.server ?? ""), args?.keep ?? null, args?.connectionId),
   );
   handle(
     IPC.mcpRegistryScan,
@@ -14419,12 +14427,12 @@ export function registerIpc({
     IPC.mcpRegistryImport,
     async (
       _event,
-      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null },
+      args: { name: string; projectRoot?: string | null; where?: WhereScope | null; projects?: ProjectsScope | null; expected?: McpRegistryServer; provider?: string },
     ): Promise<McpRegistryImportResult> =>
       await mcpRegistryService.importServer(
         String(args?.name ?? ""),
         args?.projectRoot ?? null,
-        { where: args?.where, projects: args?.projects },
+        { where: args?.where, projects: args?.projects, expected: args?.expected, provider: args?.provider },
       ),
   );
   // The sign-in opens a browser and listens for its redirect on this
@@ -14448,8 +14456,8 @@ export function registerIpc({
   );
   handle(
     IPC.mcpRegistrySignOut,
-    async (_event, args: { server?: string }): Promise<McpRegistryResult<null>> =>
-      await mcpRegistryService.signOut(String(args?.server ?? "")),
+    async (_event, args: { server?: string; connectionId?: string }): Promise<McpRegistryResult<null>> =>
+      await mcpRegistryService.signOut(String(args?.server ?? ""), args?.connectionId),
   );
 
   // All 7 "This Mac" native apps (Messages delegated to MessagesIntegrationService + Contacts, Notes, Reminders, Calendar, Mail, Location).

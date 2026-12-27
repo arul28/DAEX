@@ -18,7 +18,7 @@ struct SettingsIntegrationsPage: View {
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @ObservedObject private var cloudStore = AccountCloudStore.shared
   @StateObject private var composioStore: ComposioAppsStore
-  @StateObject private var mcpStore: McpRegistryStore
+  private let providedMcpStore: McpRegistryStore?
   @State private var localRequestedAnchor: String?
   /// Fixture answers for `-adePreviewScreen settings-integrations-offline`
   /// (DEBUG): the account server's Linear and Jira, with no computer.
@@ -34,7 +34,7 @@ struct SettingsIntegrationsPage: View {
     self.syncService = syncService
     self.previewConnections = previewConnections
     _composioStore = StateObject(wrappedValue: composioStore ?? Self.accountStore("settings-connected-apps") { ComposioAppsStore() })
-    _mcpStore = StateObject(wrappedValue: mcpStore ?? Self.accountStore("settings-mcp-servers") { McpRegistryStore() })
+    providedMcpStore = mcpStore
     _localRequestedAnchor = State(initialValue: initialAnchor)
     let scope = syncService.settingsScope
     let known = Self.known(scope)
@@ -186,7 +186,7 @@ struct SettingsIntegrationsPage: View {
       }
     ) {
       githubSection.id("github")
-      SettingsMcpServersSection(syncService: syncService, store: mcpStore).id("mcp")
+      AccountMcpServersSection(syncService: syncService, store: providedMcpStore).id("mcp")
       composioAppsSection
       SettingsAppStoreConnectCard(syncService: syncService)
         // Tear down team status, pending confirmations and key material together.
@@ -255,7 +255,6 @@ struct SettingsIntegrationsPage: View {
     }
     // One read per card, side by side: a slow GitHub check never holds up Jira.
     .task { await composioStore.load(sync: false) }
-    .task { await mcpStore.load() }
     .onChange(of: syncService.settingsScope) { _, scope in showKnown(scope) }
     .task(id: readKey) { if readKey != nil { await loadGitHub() } }
     .task { await accountGitHub.refreshStatus() }

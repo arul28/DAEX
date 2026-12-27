@@ -24,7 +24,7 @@ import { WebSettingsSection } from "./WebScopePill";
 import type { IntegrationsPageId } from "./integrations/IntegrationsHome";
 import { useComposioConnections } from "./integrations/useComposioConnections";
 import { useAllMacApps } from "./integrations/useAllMacApps";
-import { useIntegrationScopes } from "./integrations/useIntegrationScopes";
+import { mcpIntegrationScopes, useIntegrationScopes } from "./integrations/useIntegrationScopes";
 import { MAC_APP_IDS, type MacAppId } from "../../../shared/types/macAppsIntegration";
 import { isIntegrationId } from "./integrations/integrationBrand";
 
@@ -86,7 +86,6 @@ import {
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
-import { BRAND } from "../../../shared/brand";
 import "./integrations/integrationStyles";
 
 /**
@@ -293,8 +292,12 @@ function isIntegrationsPageId(value: string | null | undefined): value is Integr
  */
 export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(anchorOrHash);
-  if (isIntegrationsPageId(decoded)) return decoded;
-  const head = decoded.split("-")[0] ?? "";
+  if (/^custom-.+/i.test(decoded)) {
+    return `${CUSTOM_PAGE_PREFIX}${decoded.slice(CUSTOM_PAGE_PREFIX.length)}`;
+  }
+  const lower = decoded.toLowerCase();
+  if (isIntegrationsPageId(lower)) return lower;
+  const head = lower.split("-")[0] ?? "";
   return isIntegrationsPageId(head) ? head : null;
 }
 
@@ -305,11 +308,10 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
-  const catalogueId = mcpCatalogueIdFromAnchor(decoded);
+  if (decoded.toLowerCase() === "connect-apps") return null;
+  const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
   if (catalogueId) {
-    const entry = MCP_CATALOGUE_SETTINGS_INDEX.find(([id]) => id === catalogueId);
-    if (entry) return `vendor-${entry[0]}`;
-    return null;
+    return VENDOR_MCP_IDS.has(catalogueId) ? `${VENDOR_PAGE_PREFIX}${catalogueId}` : null;
   }
   const fromHash = integrationPageForAnchor(hash);
   if (fromHash) return fromHash;
@@ -319,6 +321,16 @@ export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: stri
   }
   const param = rawParam.toLowerCase();
   return isIntegrationsPageId(param) ? param : null;
+}
+
+/** Load each set of connections on the first page that uses it. Keeping the
+ * state while navigating back avoids restarting catalog sync and Mac probes. */
+function useVisitedIntegrationPage(active: boolean) {
+  const [visited, setVisited] = React.useState(active);
+  useEffect(() => {
+    if (active) setVisited(true);
+  }, [active]);
+  return active || visited;
 }
 
 /**
@@ -334,14 +346,21 @@ function IntegrationsTabContent({
   const location = useLocation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const copy = useProjectCopyPage(settingsCopyScope("integrations"), !standalone);
-  const accountPage = useAccountProjectPage(!standalone);
-  const connectionsPage = copy.page ?? accountPage;
-  const composio = useComposioConnections();
-  const scopes = useIntegrationScopes();
-  const macApps = useAllMacApps(scopes.machines);
-  const registry = useMcpRegistry();
   const requested = openIntegrationFromUrl(searchParams, location.hash);
+  const home = requested == null;
+  const mcpPage = home || requested === "mcp" || isVendorMcpPageId(requested) || isCustomMcpPageId(requested);
+  const needsApps = useVisitedIntegrationPage(home || isComposioAppPageId(requested));
+  const needsMacs = useVisitedIntegrationPage(home || isMacAppPageId(requested));
+  const copy = useProjectCopyPage(settingsCopyScope("integrations"), home && !standalone);
+  const accountPage = useAccountProjectPage(home && !standalone && !copy.page);
+  const connectionsPage = copy.page ?? accountPage;
+  const composio = useComposioConnections(needsApps);
+  const directory = useIntegrationScopes({ enabled: mcpPage || needsApps || needsMacs });
+  const macApps = useAllMacApps(directory.machines, needsMacs);
+  const registry = useMcpRegistry(requested, directory.currentProjectKeys, mcpPage);
+  const scopes = React.useMemo(() => mcpPage
+    ? mcpIntegrationScopes(directory, registry.context.projectKeys ?? [])
+    : directory, [directory, mcpPage, registry.context.projectKeys]);
 
   const open = useCallback((next: IntegrationsPageId | null, server?: string) => {
     const nextParams = new URLSearchParams(searchParams);
@@ -364,29 +383,30 @@ function IntegrationsTabContent({
 
   if (requested && isVendorMcpPageId(requested)) {
     const entryId = requested.slice(VENDOR_PAGE_PREFIX.length);
-    if (MCP_CATALOGUE_SETTINGS_INDEX.some(([id]) => id === entryId)) {
-      return (
-        <IntegrationRoute onBack={onBack}>
-          <VendorMcpAppPageById
-            entryId={entryId}
-            registry={registry}
-            scopes={scopes}
-            onOpenAdvanced={() => open("mcp")}
-          />
-        </IntegrationRoute>
-      );
-    }
+    return (
+      <IntegrationRoute onBack={onBack}>
+        <VendorMcpAppPageById
+          key={entryId}
+          entryId={entryId}
+          registry={registry}
+          scopes={scopes}
+          onOpenAdvanced={() => open("mcp")}
+        />
+      </IntegrationRoute>
+    );
   }
 
   if (requested && isCustomMcpPageId(requested)) {
     return (
       <IntegrationRoute onBack={onBack}>
         <CustomMcpAppPage
+          key={requested}
           serverName={requested.slice(CUSTOM_PAGE_PREFIX.length)}
           registry={registry}
           scopes={scopes}
           onRemoved={onBack}
           onOpenAllMcp={() => open("mcp")}
+          onOpenAccount={(name) => open(`custom-${name}`)}
         />
       </IntegrationRoute>
     );
@@ -412,7 +432,7 @@ function IntegrationsTabContent({
         <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
           {builtInSection.render({
             standalone,
-            mcp: { registry, scopes, onOpenServer: open },
+            mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,
           })}
         </WebSettingsSection>
       </IntegrationRoute>
@@ -471,7 +491,7 @@ type TabSection = {
     mcp?: {
       registry: ReturnType<typeof useMcpRegistry>;
       scopes: ReturnType<typeof useIntegrationScopes>;
-      onOpenServer: (page: IntegrationsPageId) => void;
+      onOpenServer: (page: IntegrationsPageId, server?: string) => void;
     };
   }) => React.ReactNode;
   /** For pages under Machines: how the section reaches its machine. */

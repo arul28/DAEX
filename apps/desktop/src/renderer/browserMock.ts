@@ -9367,8 +9367,12 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
       const signedIn = new Map<string, string>(
         showcase ? [["HIGGSFIELD", new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString()]] : [],
       );
-      const secretKey = (ref: { server: string; field: string; name: string }) =>
-        mcpSecretVaultKey(ref.server, ref.field === "header" ? "header" : "env", ref.name);
+      const owners = new Map<string, { name: string; connectionId?: string }>();
+      const secretKey = (ref: { server: string; connectionId?: string; field: string; name: string }) => {
+        const owner = { name: ref.server, connectionId: ref.connectionId };
+        owners.set(ref.server, owner);
+        return mcpSecretVaultKey(owner, ref.field === "header" ? "header" : "env", ref.name);
+      };
       const found = showcase
         ? [
             { name: "context7", transport: "stdio" as const, command: "npx", args: ["-y", "@upstash/context7-mcp@latest"], envNames: [], headerNames: [], providers: ["claude" as const, "antigravity" as const] },
@@ -9440,8 +9444,9 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
               if (showcase && name === "ProductHunt" && !signedIn.has(name)) {
                 return { server: name, state: "connected" as const, transport: "http" as const, toolCount: 34, signInOffered: true, toolsNeedingSignIn: 25, turnedAway: false, checkedAt: new Date().toISOString() };
               }
+              const headerPrefix = `${mcpSecretVaultKeyPrefix(owners.get(name) ?? name)}header/`;
               return signedIn.has(name) || [...held].some((key) =>
-                key.startsWith(`${mcpSecretVaultKeyPrefix(name)}header/`) && isMcpAuthHeaderName(key.slice(`${mcpSecretVaultKeyPrefix(name)}header/`.length)))
+                key.startsWith(headerPrefix) && isMcpAuthHeaderName(key.slice(headerPrefix.length)))
                 ? { server: name, state: "connected" as const, transport: "http" as const, toolCount: name === "InternalDocs" ? 18 : 12, signInOffered: false, toolsNeedingSignIn: null, turnedAway: false, checkedAt: new Date().toISOString() }
                 : { server: name, state: "needs-sign-in" as const, transport: "http" as const, checkedAt: new Date().toISOString() };
             }),
@@ -9466,13 +9471,13 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           return { ok: true as const, value: null };
         },
         syncWhere: async () => ({ ok: true as const, value: null }),
-        pruneSecrets: async (args: { server: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
+        pruneSecrets: async (args: { server: string; connectionId?: string; keep: { envNames: string[]; headerNames: string[] } | null }) => {
           const keep = new Set([
-            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, field: "env", name })),
-            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, field: "header", name })),
+            ...(args.keep?.envNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "env", name })),
+            ...(args.keep?.headerNames ?? []).map((name) => secretKey({ server: args.server, connectionId: args.connectionId, field: "header", name })),
           ]);
           for (const key of [...held]) {
-            if (key.startsWith(mcpSecretVaultKeyPrefix(args.server)) && !keep.has(key)) held.delete(key);
+            if (key.startsWith(mcpSecretVaultKeyPrefix({ name: args.server, connectionId: args.connectionId })) && !keep.has(key)) held.delete(key);
           }
           return { ok: true as const, value: null };
         },

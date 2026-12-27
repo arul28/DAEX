@@ -2392,6 +2392,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case settingsJiraBroken = "settings-jira-broken"
   case settingsLinearUnchecked = "settings-linear-unchecked"
   case settingsMcpDetail = "settings-mcp-detail"
+  case settingsMcpProject = "settings-mcp-project"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
   case settingsAppStore = "settings-appstore"
@@ -3096,6 +3097,8 @@ struct ADEPreviewScreenHost: View {
       )))
     case .settingsLinearUnchecked:
       SettingsMcpPreviewHost(kind: .linear(LinearConnectionStatus(connected: false, checkFailed: true)))
+    case .settingsMcpProject:
+      SettingsMcpPreviewHost(kind: .projectDetail)
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:

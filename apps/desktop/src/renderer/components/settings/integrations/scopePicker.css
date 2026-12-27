@@ -1,0 +1,300 @@
+/*
+ * Scoped styles for the shared Computers (`WhereScopePicker`) and Projects
+ * (`ProjectScopePicker`) popover pickers.
+ *
+ * Scoped under `.ade-scope-*` so `WhereButton` (`.ade-where-menu` in
+ * `where/where.css`) stays completely isolated and callers that do not import
+ * `connectApps.css` (such as App Store Connect) still render identically.
+ */
+
+.ade-scope-wrap {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ade-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background: color-mix(in srgb, var(--color-fg) 4%, transparent);
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 520;
+  cursor: pointer;
+}
+
+.ade-scope-chip:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--color-fg) 8%, transparent);
+}
+
+.ade-scope-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ade-scope-chip:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.ade-scope-chip > svg {
+  flex: none;
+}
+
+.ade-scope-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-scope-menu {
+  width: min(304px, calc((100vw - 16px) / var(--ade-web-zoom-factor, 1)));
+  max-width: calc((100vw - 16px) / var(--ade-web-zoom-factor, 1));
+  max-height: min(400px, calc((100vh - 24px) / var(--ade-web-zoom-factor, 1)));
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid var(--kit-card-edge, var(--color-border));
+  background: var(--color-card, var(--color-bg));
+  color: var(--color-fg);
+  box-shadow: 0 14px 36px -12px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+}
+
+.ade-scope-menu-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-height: 0;
+  outline: none;
+}
+
+.ade-scope-menu-inner[data-busy="true"] {
+  opacity: 0.72;
+}
+
+.ade-scope-menu .ade-scope-seg {
+  flex: none;
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.ade-scope-menu .ade-scope-seg > button {
+  justify-content: center;
+}
+
+.ade-scope-meta {
+  flex: none;
+  padding: 0 4px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.ade-scope-search-icon {
+  position: absolute;
+  left: 8px;
+  color: var(--kit-text-3, var(--color-muted-fg));
+  pointer-events: none;
+}
+
+.ade-scope-menu .kit-input.ade-scope-search-input[data-size="sm"] {
+  width: 100%;
+  padding: 0 24px 0 26px;
+}
+
+.ade-scope-search-clear {
+  position: absolute;
+  right: 4px;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--kit-text-3, var(--color-muted-fg));
+  cursor: pointer;
+}
+
+.ade-scope-search-clear:hover {
+  background: var(--kit-hover);
+  color: var(--color-fg);
+}
+
+.ade-scope-search-clear:focus-visible {
+  outline: 1.5px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.ade-scope-menu .ade-scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: min(240px, calc(45vh / var(--ade-web-zoom-factor, 1)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ade-scope-menu .ade-where-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ade-scope-menu .ade-where-item:hover:not(:disabled):not([aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+
+.ade-scope-menu .ade-where-item:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+  background: color-mix(in srgb, var(--color-fg) 6%, transparent);
+}
+
+.ade-scope-menu .ade-where-item:disabled,
+.ade-scope-menu .ade-where-item[aria-disabled="true"] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ade-scope-item-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ade-scope-menu .ade-where-item-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ade-scope-item-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.25;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-where-check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 26%, transparent);
+  display: inline-grid;
+  place-items: center;
+  color: var(--color-accent-fg, var(--color-on-accent, #fff));
+}
+
+.ade-scope-menu .ade-where-check[data-checked="true"] {
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+}
+
+.ade-scope-menu .ade-scope-face {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.ade-scope-menu .ade-scope-proj-icon {
+  flex: none;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-scope-sub {
+  flex: none;
+  font-size: 11px;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-scope-badge {
+  flex: none;
+  font-size: 10.5px;
+}
+
+.ade-scope-menu .ade-where-removed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 30px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-scope-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 8px;
+  font-size: 12px;
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-scope-rule {
+  flex: none;
+  margin: 2px 0;
+}
+
+.ade-scope-menu .ade-scope-footer-hint,
+.ade-scope-menu .ade-scope-footer-warn {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--kit-rule, color-mix(in srgb, var(--color-fg) 8%, transparent));
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.ade-scope-menu .ade-scope-footer-hint {
+  color: var(--kit-text-3, var(--color-muted-fg));
+}
+
+.ade-scope-menu .ade-scope-footer-warn {
+  color: var(--color-warning, #f59e0b);
+}

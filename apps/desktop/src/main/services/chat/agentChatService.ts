@@ -817,6 +817,7 @@ import {
   resolveDaexCliCommand,
   resolveMcpRegistryForLaunch,
   resolveNativeMcpBlock,
+  type McpRegistryLaunch,
   type NativeMcpBlock,
 } from "./mcpRegistryLaunch";
 import { leaseAppsBridge, leaseMcpBridge, type BridgeLease } from "./sharedMcpBridge";
@@ -827,8 +828,10 @@ import { assembleAdeChatContextParts, type AdeChatContextPart, type AdeChatConte
 import { codexConfiguredMcpServers, codexHomeDir } from "../mcp/codexMcpOff";
 import { providerOwnMcpServerNames } from "../mcp/mcpProviderConfigScan";
 import {
+  mcpOAuthTokenState,
   mcpOAuthVaultKey,
   mcpRegistrySignInGap,
+  mcpRegistrationSlot,
   mcpRegistryState,
   parseMcpOAuthToken,
   sameMcpServerUrl,
@@ -839,7 +842,7 @@ import { noteMcpTurnedAway } from "../mcp/mcpTurnedAway";
 import { mcpLaunchRecord, mcpLaunchTarget, registryServerOfTool, withStandIns, type McpLaunchRecord } from "../mcp/mcpLaunchRecord";
 import { isMcpSignInFailure } from "../mcp/mcpSignInFailure";
 import { readCachedMcpRegistry } from "../mcp/mcpRegistryCache";
-import type { McpRegistryAuthLookup } from "../mcp/mcpRegistryService";
+import type { McpRegistryAuthLookup, McpRegistryAuthLookupContext } from "../mcp/mcpRegistryService";
 import { createChatUserMcp, type ClaudeMcpOptions } from "../mcp/chatUserMcp";
 import { resolveMachineAdeDir } from "../../../../../ade-cli/src/services/projects/machineLayout";
 import {
@@ -15096,7 +15099,7 @@ export function createAgentChatService(args: {
   getVoiceActionServices?: () => VoiceActionServicesMap | null;
   pipeMcp?: (stream: import("node:stream").Duplex, target:
     | { url: string; headers?: Record<string, string> }
-    | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean }
+    | { serverName: string; projectRoot: string; cwd: string; isPersonalChat: boolean; scoutBotId?: string | null }
   ) => Promise<void>;
   /**
    * One account-vault secret by key, or null when this machine does not hold
@@ -15114,7 +15117,7 @@ export function createAgentChatService(args: {
   /** Resolve an ADE registry MCP sign-in from the owning brain's account vault. */
   resolveMcpAuthToken?: ((
     serverUrl: string,
-    lookupContext?: { serverName?: string | null; projectRoot?: string | null; isPersonalChat?: boolean },
+    lookupContext?: McpRegistryAuthLookupContext,
   ) => Promise<McpRegistryAuthLookup>) | null;
   /** Optional main-process analytics sink for successful desktop voice starts. */
   analytics?: FeatureAnalytics | null;
@@ -15800,6 +15803,7 @@ export function createAgentChatService(args: {
       isPersonalChat,
       scoutBotId: isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(session),
       callerServers: session.mcpServers ?? null,
+      readSecret: (key) => args.readAccountSecret?.(key) ?? null,
     });
   };
   const chatMcpTarget = (managed: ManagedChatSession) => ({
@@ -15860,7 +15864,9 @@ export function createAgentChatService(args: {
     // Passed with no credential and turned away: Settings shows "Needs
     // sign-in" for it on this computer until someone signs in.
     const adeHome = args.machineAdeHome?.trim();
-    if (adeHome && target.url && target.credential == null) noteMcpTurnedAway(adeHome, server, target.url, logger);
+    if (adeHome && target.url && target.credential == null) {
+      noteMcpTurnedAway(adeHome, mcpRegistrationSlot({ name: server, connectionId: target.binding?.connectionId }), target.url, logger);
+    }
   };
 
   /**
@@ -15896,7 +15902,10 @@ export function createAgentChatService(args: {
    * profile (side jobs, embedders, personal chats), get none: those callers
    * decide their own servers.
    */
-  const registryMcpServersForChat = (managed: ManagedChatSession): { servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[] } | null => {
+  const registryMcpServersForChat = (managed: ManagedChatSession): {
+    servers: CallerMcpServers; gaps: string[]; withheld: string[]; ownKeyed: string[];
+    bindings?: McpRegistryLaunch["bindings"];
+  } | null => {
     const adeHome = args.machineAdeHome?.trim();
     if (!adeHome) return null;
     if (managed.session.strictMcpConfig === true || managed.session.sessionProfile === "light") return null;
@@ -15928,6 +15937,7 @@ export function createAgentChatService(args: {
     });
     return {
       servers: registry.servers ?? {},
+      bindings: registry.bindings,
       gaps: mcpRegistryLaunchNotices(registry),
       withheld: registry.withheld.map((entry) => entry.server),
       ownKeyed: registry.ownKeyed,
@@ -15957,6 +15967,7 @@ export function createAgentChatService(args: {
     if (mcpRegistryLaunchedBySession.get(managed)?.epoch !== epoch) {
       const native = target.blocked ? chatUserMcp.nativeServers(target) : [];
       mcpRegistryLaunchedBySession.set(managed, mcpLaunchRecord(epoch, registry.servers, Object.keys(passed ?? {}), {
+        bindings: registry.bindings,
         blocked: native.filter((server) => server.blocked).map((server) => server.name),
         disabled: native.filter((server) => server.disabled).map((server) => server.name),
       }));
@@ -15978,9 +15989,11 @@ export function createAgentChatService(args: {
     const servers = readCachedMcpRegistry(adeHome, args.projectRoot).cached?.servers ?? [];
     return Object.fromEntries(names.map((name) => {
       const server = servers.find((entry) => entry.name === name);
-      const token = parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(name)));
-      const signIn = token && token.url === server?.url ? token.signedInAt ?? token.clientId : null;
-      return [name, createHash("sha256").update(JSON.stringify([server?.url ?? null, signIn])).digest("hex").slice(0, 16)];
+      const token = server ? parseMcpOAuthToken(args.readAccountSecret?.(mcpOAuthVaultKey(server))) : null;
+      const signIn = server && token && mcpOAuthTokenState(token, server) !== "none"
+        ? token.signedInAt ?? token.clientId : null;
+      const identity = [server?.connectionId ?? null, server?.url ?? null, signIn];
+      return [name, createHash("sha256").update(JSON.stringify(identity)).digest("hex").slice(0, 16)];
     }));
   };
 
@@ -16015,7 +16028,7 @@ export function createAgentChatService(args: {
       ...(registry?.withheld ?? []),
       ...[...(hits ?? [])].filter(([name, refusedUnder]) => {
         const server = current[name];
-        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server).key === refusedUnder;
+        return server && server.type !== "stdio" && !ownKeyed.has(name) && mcpLaunchTarget(server, registry?.bindings?.get(name)).key === refusedUnder;
       }).map(([name]) => name),
     ])].filter((name) => !callerOwns(name)).sort();
     const target = chatMcpTarget(managed);
@@ -16029,7 +16042,7 @@ export function createAgentChatService(args: {
       .filter((name) => !callerOwns(name)).sort();
     const added: CallerMcpServers = {};
     for (const [name, server] of Object.entries(current)) {
-      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server).key && !callerOwns(name)) added[name] = server;
+      if (launched.targets.get(name)?.key !== mcpLaunchTarget(server, registry?.bindings?.get(name)).key && !callerOwns(name)) added[name] = server;
     }
     const leftOut = chatUserMcp.registryServersLeftToProvider(target, added);
     const missing = [...new Set([...Object.keys(added).filter((name) => !leftOut.has(name)), ...switchedOn])]
@@ -16168,12 +16181,14 @@ export function createAgentChatService(args: {
   const registryShim = async (managed: ManagedChatSession, name: string) => {
     const pipe = args.pipeMcp;
     const isPersonalChat = isPersonalSession(managed.session);
+    const scoutBotId = isPersonalChat || projectCtoBotSet() ? null : scoutIdOfSession(managed.session);
     if (!pipe) return registryBridgeLaunch(name, {
+      scoutBotId,
       adeHome: args.machineAdeHome, projectRoot: isPersonalChat ? null : args.projectRoot, isPersonalChat,
     });
     const config = await chatBridge(managed, "registry/" + name, () => leaseMcpBridge({
       pipe: stream => pipe(stream, {
-        serverName: name, projectRoot: args.projectRoot, cwd: managed.laneWorktreePath, isPersonalChat,
+        serverName: name, projectRoot: args.projectRoot, cwd: managed.laneWorktreePath, isPersonalChat, scoutBotId,
       }),
     }));
     return mcpShimLaunch(config);
@@ -16214,7 +16229,7 @@ export function createAgentChatService(args: {
     if (!renewable.length && !appsWarm) return attachApps();
     const renewAll = renewable.length ? renewMcpSignInsForLaunch(renewable, (entry) => args.resolveMcpAuthToken!(entry.url, {
       serverName: entry.name,
-      ...(scoutBotId ? {} : { projectRoot: args.projectRoot }),
+      ...(scoutBotId ? { scoutBotId } : { projectRoot: args.projectRoot }),
     })) : null;
     const epoch = runtimeTeardownEpoch(managed);
     return Promise.all([renewAll, appsWarm]).then(() => {
@@ -49348,6 +49363,7 @@ export function createAgentChatService(args: {
     }));
     const personal = isPersonalSession(managed.session);
     const bridgeEnv = buildRegistryBridgeContextEnv({
+      scoutBotId: personal || projectCtoBotSet() ? null : scoutIdOfSession(managed.session),
       adeHome: args.machineAdeHome,
       projectRoot: personal ? null : args.projectRoot,
       isPersonalChat: personal,
@@ -86522,20 +86538,19 @@ export function createAgentChatService(args: {
         const row = request && typeof request === "object" ? request as Record<string, unknown> : {};
         const serverUrl = typeof row.serverUrl === "string" ? row.serverUrl : typeof row.url === "string" ? row.url : "";
         const serverName = typeof row.serverName === "string" ? row.serverName : "This MCP server";
-        // ADE already hands authenticated registry servers to Copilot through
-        // mcpServers.Authorization. They need no OAuth handoff or sign-in card.
-        const configuredServers = callerMcpServersForLaunch(target) ?? {};
-        const alreadyAuthorized = serverUrl && Object.values(configuredServers).some((server) =>
-          server.type !== "stdio" && sameMcpServerUrl(server.url, serverUrl)
-          && Object.entries(server.headers ?? {}).some(([name, value]) =>
-            name.toLowerCase() === "authorization" && Boolean(value.trim()),
-          ),
-        );
-        if (alreadyAuthorized) return { kind: "cancelled" };
-        if (serverUrl && args.resolveMcpAuthToken) {
+        // Only a server DAEX actually handed to this runtime may request its
+        // sign-in. An independent provider config can have the same name or URL.
+        const launch = mcpRegistryLaunchedBySession.get(target);
+        const launched = launch?.targets.get(serverName);
+        if (isPersonalSession(target.session) || target.session.strictMcpConfig === true || target.session.sessionProfile === "light"
+          || target.session.mcpServers?.[serverName]) return { kind: "cancelled" };
+        if (serverUrl && args.resolveMcpAuthToken && launch?.epoch === runtimeTeardownEpoch(target)
+          && launch.passed.has(serverName) && launched?.binding && launched.url && sameMcpServerUrl(launched.url, serverUrl)) {
           const token: McpRegistryAuthLookup = await args.resolveMcpAuthToken(serverUrl, {
             serverName,
+            expected: launched.binding,
             projectRoot: args.projectRoot,
+            scoutBotId: !projectCtoBotSet() ? scoutIdOfSession(target.session) : null,
             isPersonalChat: isPersonalSession(target.session),
           }).catch((error: unknown): McpRegistryAuthLookup => {
             logger.warn("agent_chat.copilot_mcp_auth_lookup_failed", {
@@ -86545,6 +86560,7 @@ export function createAgentChatService(args: {
             });
             return { registryConfigured: false };
           });
+          if (target.deleted || launch.epoch !== runtimeTeardownEpoch(target)) return { kind: "cancelled" };
           if (token.accessToken) return { kind: "token", accessToken: token.accessToken, expiresIn: token.expiresIn ?? 3600 };
           const registryName = token.serverName ?? serverName;
           // Origin and path only: a query string can carry a token.
@@ -86556,12 +86572,14 @@ export function createAgentChatService(args: {
               return "its URL";
             }
           })();
-          const signInMessage = token.off
+          const signInMessage = token.unmatched
+            ? `${serverName} no longer matches a saved account. Review its connection in Settings → Integrations and refresh this chat.`
+            : token.off
             ? `${serverName} needs a sign-in, but ${registryName} is off here in ${BRAND.NAME}'s MCP servers. Turn it on in Settings → Integrations → MCP servers, then start a new chat.`
             : token.registryConfigured
               ? `${serverName} needs a sign-in. Sign in to ${registryName} from Settings → Integrations → MCP servers, then start a new chat.`
-              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and sign in once — every agent will use it.`;
-          const key = `${chatId}:${serverUrl || serverName}`;
+              : `${serverName} needs a sign-in. Add it to ${BRAND.NAME}'s MCP servers (Settings → Integrations → MCP servers: Import, or Add with ${shownUrl}) and choose which projects can use it.`;
+          const key = JSON.stringify([chatId, serverName, serverUrl]);
           if (!copilotMcpAuthNotices.has(key)) {
             copilotMcpAuthNotices.add(key);
             emitChatEvent(target, { type: "system_notice", noticeKind: "warning", severity: "warning", message: signInMessage });
@@ -115537,6 +115555,7 @@ ${schedule.prompt}`
         machineKey: context.machineKey ?? null,
         isCloud: context.isCloud === true,
         projectKeys: context.projectKeys ?? [],
+        projectAccess: context.projectAccess,
       };
       const rows = registry.servers.map((server) => {
         const readSecret = args.readAccountSecret;
