@@ -2909,6 +2909,12 @@ and cloud automations send it with no computer. Routes:
   The first message waits (3 seconds at most) for the server's answer to the
   report that the agent starts. The server takes that report or a cancel, never
   both, so a cancel in the middle of a long stage stops the agent too.
+- **A launch whose computer goes away** (`endLaunchOfComputerStatement`): a chat
+  or lane launch whose agent had started is `done`; a setup step that still ran
+  in the background takes nothing back. If somebody deleted the lane before the
+  agent started, the launch is `cancelled`, also when it had failed. If nobody
+  deleted it, it is `failed`, and a Retry makes a new computer. The record's
+  `computerDeleted` says so in all three cases, and only `failed` is an error.
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
   (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`

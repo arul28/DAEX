@@ -4344,6 +4344,13 @@ export type CloudLaunchRecord = {
    */
   computerInUse?: boolean;
   /**
+   * The launch ended because its computer went away. `done`: its agent had
+   * started. `cancelled`: somebody deleted the lane before that. `failed`:
+   * nobody deleted it, and a Retry makes a new one. Absent otherwise, and
+   * from an older server (it said `failed` for all three).
+   */
+  computerDeleted?: boolean;
+  /**
    * A cancelled launch whose computer someone had used, cancelled without the
    * person's confirm to delete that work (`CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER`):
    * the launch ended and its computer stays on the account, a plain computer,

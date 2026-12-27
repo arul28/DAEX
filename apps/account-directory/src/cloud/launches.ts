@@ -109,6 +109,7 @@ import {
   endFreeWindow,
   hasNoFreePlan,
   isOutOfHoursFor,
+  launchComputerDeleted,
   listComputers,
   liveUsedMilli,
   loadAccount,
@@ -579,8 +580,8 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const retryStopped = retrying && retryHoldStopped(row, now);
   const ended = neverJoined || retryStopped || row.state === "failed" || row.state === "cancelled";
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
-  // A launch whose computer was deleted (`LAUNCH_COMPUTER_DELETED`) has none in use, whoever used it before.
-  const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED;
+  // A launch whose computer was deleted (`endLaunchOfComputerStatement`) has none in use, whoever used it before.
+  const computerDeleted = launchComputerDeleted(row.error);
   const computerInUse = !retrying && row.state !== "cancelled" && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
   const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : row.error;
   const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
@@ -603,7 +604,9 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     // (`pending`, drawn as a step not done) on one the person cancelled, which failed nowhere.
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: row.state === "cancelled" ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
-    error: ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    // A launch whose agent started did not fail: its deleted lane is a fact (`computerDeleted`), not an error.
+    error: computerDeleted && row.state === "done" ? null : ended && computerInUse ? keptComputerError(error, row.kind) : error,
+    ...(computerDeleted ? { computerDeleted } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
     endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
@@ -1209,7 +1212,8 @@ async function restartFailedLaunch(env: CloudEnv, userId: string, launchId: stri
   if (!row) return null;
   const failed = row.state === "failed" || joinNeverFinished(row, deps.now)
     || (row.state === "retrying" && retryHoldStopped(row, deps.now));
-  if (!failed || agentStartedIn(row)) return null;
+  // With its computer gone, no agent is left to protect, however far it came.
+  if (!failed || (agentStartedIn(row) && row.instance_id != null && await ownedComputer(env, userId, row.instance_id) != null)) return null;
   // A Retry makes a new computer: refused before the failed one is deleted.
   const refusal = await deps.refuseNewLaunch?.();
   if (refusal) return refusal;
@@ -3612,7 +3616,7 @@ const isSignInNeverFinished = (error: string | null | undefined): boolean =>
 const signInEndedSql = "(updated_at <= ? or coalesce(json_extract(sign_in_json, '$.expiresAt'), 9007199254740991) <= ?)";
 /** The server's own endings: the computer is deleted with or after them, so no report brings the launch back. */
 const serverEnded = (error: string | null): boolean => error === JOIN_NEVER_FINISHED || isSignInNeverFinished(error)
-  || error === LAUNCH_COMPUTER_DELETED || error === LEGACY_LAUNCH_COMPUTER_DELETED || stoppedEnded(error);
+  || launchComputerDeleted(error) || stoppedEnded(error);
 /** The endings `failStoppedLaunches` writes: its computer stays stopped, so no late report brings the launch back. */
 const STOPPED_ENDINGS: readonly string[] = [CLOUD_LAUNCH_COMPUTER_STOPPED, ACCOUNT_BLOCKED_MESSAGE, ...Object.values(CLOUD_MAC_START_FAILED_SENTENCES)];
 const stoppedEnded = (error: string | null): boolean =>

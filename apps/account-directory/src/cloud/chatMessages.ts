@@ -42,7 +42,7 @@ import { LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchS
 import { macReaches } from "./macSwitch";
 import { laneSizeOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { handOverQueuedMessagesStatements, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { COMPUTER_DELETED_MESSAGE_ERROR, handOverQueuedMessagesStatements, LAUNCH_LANE_DELETED, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
 import { scoutsHomedOn } from "./scoutFacts";
@@ -1576,18 +1576,18 @@ export async function expireChatMessages(env: Pick<CloudEnv, "DB">, now = Date.n
   const neverSent = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed',
       error = coalesce(
-        (select case when l.state = 'cancelled' then ? when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
+        (select case when l.error = ? then ? when l.state = 'cancelled' then ? when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
         ?),
       updated_at = ?
     where rowid in (
       select m.rowid from cloud_chat_messages m left join cloud_launches l on l.launch_id = m.launch_id
       where m.state in ${OPEN_STATES} and m.via_launch = 1
-        and (l.launch_id is null or l.state in ('failed', 'cancelled')
+        and (l.launch_id is null or l.state in ('failed', 'cancelled') or (l.state = 'done' and l.error = ?)
           or (l.state in ('joining', 'needs_approval') and l.join_expires_at is not null and l.join_expires_at <= ?))
         and not exists (select 1 from cloud_launch_messages lm where lm.launch_id = m.launch_id and lm.message_id = m.message_id and lm.state = 'delivered')
       limit ?
     )
-  `).bind(LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, now, CRON_BATCH).run();
+  `).bind(LAUNCH_LANE_DELETED, COMPUTER_DELETED_MESSAGE_ERROR, LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, LAUNCH_LANE_DELETED, now, CRON_BATCH).run();
   const launchSettled = (finished.meta?.changes ?? 0) + (neverSent.meta?.changes ?? 0);
   const expired = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?
