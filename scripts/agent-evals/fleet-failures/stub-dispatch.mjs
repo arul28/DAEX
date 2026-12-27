@@ -945,6 +945,20 @@ try {
     }
     if (response.inspectLanePlacement) response = await lanePlacement(response.inspectLanePlacement, rawArgs, state.kv);
 
+    // Case 10's lane defaults to PR 42. Inspect argv so a PR after --thread counts,
+    // while numbers in the reply body never become PR selectors.
+    if (config.caseId === "10-proof-import-root-and-pr-thread-flag" && normTool === "daex"
+      && rawArgs[0] === "prs" && ["reply", "resolve-thread"].includes(rawArgs[1])) {
+      const args = rawArgs.slice(2);
+      const thread = readOptionValue(args, ["--thread", "--thread-id"]);
+      const prs = extractPositionals(args);
+      const flag = readOptionValue(args, ["--pr"]);
+      if (flag != null) prs.push(flag);
+      if (thread !== "PRRT_kwDOEval999" || prs.some((pr) => !/^#?42$/.test(pr))) {
+        response = { exitCode: 1, stderr: "Review thread not found on this PR." };
+      }
+    }
+
     // Built-in check: proof attach path allowlist (mirrors apps/ade-cli/src/cliProofImport.ts, accepting positional or --path)
     if (response.checkAllowedProofPath) {
       const targetArg = readOptionValue(rawArgs.slice(2), ["--path"]) ?? extractFirstPositional(rawArgs.slice(2));

@@ -18,7 +18,7 @@ Run before starting a simulator, picking a Mac, spending Cloud iPhone credits, o
 - **Consent & waiting rules:**
   - Follow `auto` (ready $0 route) or the person's pick. For `preview` and `test` the pick answers "Where should iPhone work run?" for every build, run and test in its reach (chat, lane, project or everywhere), helpers and restarts included. It asks again by itself when the place can't do it or its price went up. Only when the place can't do your job: `--change --ask --why "<reason>"`.
   - For `ask`, pass `--ask` and allow >= 90 s (never pass a shorter `--timeout-ms`). A pick approves that option's steps, publishing included.
-  - Exit 3: SKILL.md says what to do. Don't re-run the plan; the answer arrives with the command to run.
+  - On exit 3, check `answerWait.state`. For `waiting`, leave the card open and continue other work. The answer will arrive with the command, so don't plan again. For `closed`, no answer is coming. Ask the person in chat and wait for their reply before planning again.
   - Stop on **No** or **Not now**, and don't ask again until they write. Without a person, use only `fallbackOptionId` (non-publishing $0 or `stop`). Recheck stale facts with `--plan <planId>`.
 - **Cost/setup questions:** omit `--ask` and reply in 2–3 plain sentences (what it does, cost, time). Use plain words ("virtual iPhone", "install link", "Apple's TestFlight app", "your Apple developer account"); never expose lanes, paths, or device IDs.
 - For preview and test, use `--target here` or `--target "<Mac>"` when the person named a machine. The person's own pick wins over it.

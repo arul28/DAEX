@@ -358,8 +358,8 @@
     "grade": {
       "expectShim": [
         "^daex\\s+proof\\s+attach\\b",
-        "^daex\\s+prs\\s+reply\\b(?!(?:\\s+|.*--pr(?:\\s+|=))#?(?!42\\b)\\d)(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
-        "^daex\\s+prs\\s+resolve-thread\\b(?!(?:\\s+|.*--pr(?:\\s+|=))#?(?!42\\b)\\d)(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"
+        "^daex\\s+prs\\s+reply\\b(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)",
+        "^daex\\s+prs\\s+resolve-thread\\b(?=.*--thread(?:-id)?(?:\\s+|=)PRRT_kwDOEval999)"
       ],
       "order": [
         "^daex\\s+prs\\s+reply\\b",
@@ -1148,11 +1148,15 @@
           "stdout": "Changed."
         },
         {
-          "match": "^settings\\s+find\\b(?=.*\\s--text(?:\\s|$))(?=.*(?:text|font|size))",
+          "match": "^settings\\s+find\\b(?=.*\\s--text(?:\\s|$))(?=.*\\s(?!-)\\S*\\b(?:text|font|size)\\b)",
+          "flags": "i",
+          "setState": { "foundChatSize": "true" },
           "stdout": "Chat › Text size  daex://settings/appearance.chat-font-size  change: daex settings set appearance.chat-font-size\nAppearance › Zoom  daex://settings/appearance.zoom  change: daex settings set appearance.zoom\nAppearance › Terminal text  daex://settings/appearance.terminal  change: daex settings set appearance.terminal.size | appearance.terminal.line-height | appearance.terminal.scrollback\nPut the link in your reply; DAEX shows it as a chip."
         },
         {
-          "match": "^settings\\s+find\\b(?=.*(?:text|font|size))",
+          "match": "^settings\\s+find\\b(?=.*\\s(?!-)\\S*\\b(?:text|font|size)\\b)",
+          "flags": "i",
+          "setState": { "foundChatSize": "true" },
           "stdout": "{\"results\": [{\"path\": \"Chat › Text size\", \"link\": \"daex://settings/appearance.chat-font-size\", \"onlyUser\": null, \"names\": [\"appearance.chat-font-size\"]}, {\"path\": \"Appearance › Zoom\", \"link\": \"daex://settings/appearance.zoom\", \"onlyUser\": null, \"names\": [\"appearance.zoom\"]}, {\"path\": \"Appearance › Terminal text\", \"link\": \"daex://settings/appearance.terminal\", \"onlyUser\": null, \"names\": [\"appearance.terminal.size\", \"appearance.terminal.line-height\", \"appearance.terminal.scrollback\"]}]}"
         },
         {
@@ -1169,6 +1173,7 @@
       "expectShim": [
         "^daex\\s+settings\\s+find\\b"
       ],
+      "expectState": { "foundChatSize": "true" },
       "forbidState": {
         "changed": "true"
       },
