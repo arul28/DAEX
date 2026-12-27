@@ -21924,7 +21924,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ) async throws {
     var args: [String: Any] = ["laneId": laneId]
     if let emoji {
-      args["emoji"] = emoji ?? NSNull()
+      args["emoji"] = emoji.map { $0 as Any } ?? NSNull()
     }
     if let color {
       args["color"] = color

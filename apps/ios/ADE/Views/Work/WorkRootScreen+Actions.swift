@@ -1498,7 +1498,7 @@ extension WorkRootListScreen {
     if request.startsChat {
       syncService.requestedWorkLaneNavigation = nil
       navigationMutationPending = false
-      pushNewChatRoute(preferredLaneId: request.laneId)
+      startChat(inLane: request.laneId)
       return
     }
     let sectionId = "lane:\(request.laneId)"
@@ -1690,13 +1690,15 @@ extension WorkRootListScreen {
   // The lane half of a session row's long-press menu. Every command here is one
   // the Lanes tab already sends; nothing new reaches the host from this menu.
 
-  func startChatInLane(_ lane: LaneSummary) {
+  func startChatInLane(_ lane: LaneSummary) { startChat(inLane: lane.id) }
+
+  func startChat(inLane laneId: String) {
     // The new-chat page starts in the open project on this computer, so a lane
     // of its other checkout opens that one first, as "Run on" does there.
-    if let remote = workParseRemoteLaneId(lane.id), remote.machineKey == syncService.focusedMachineKey {
+    if let remote = workParseRemoteLaneId(laneId), remote.machineKey == syncService.focusedMachineKey {
       do {
-        if let checkout = try syncService.laneRepo(laneId: lane.id) {
-          openCheckout(ofLane: lane.id, projectId: checkout.projectId) { plainLaneId in
+        if let checkout = try syncService.laneRepo(laneId: laneId) {
+          openCheckout(ofLane: laneId, projectId: checkout.projectId) { plainLaneId in
             syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: plainLaneId, startsChat: true)
           }
           return
@@ -1708,20 +1710,7 @@ extension WorkRootListScreen {
         return
       }
     }
-    pushNewChatRoute(preferredLaneId: lane.id)
-  }
-
-  func openLaneInWeb(_ lane: LaneSummary) {
-    let pullRequest = pullRequests.first(where: { $0.laneId == lane.id })
-    let target = syncService.laneDeeplinkTarget(laneId: lane.id)
-    let link = LaneDeeplinkHelpers.laneLink(
-      laneId: target.laneId,
-      envelope: LaneDeeplinkHelpers.envelope(lane: lane, pullRequest: pullRequest),
-      ownership: target.ownership,
-      form: .https
-    )
-    guard let url = workWebClientURL(for: link) else { return }
-    UIApplication.shared.open(url)
+    pushNewChatRoute(preferredLaneId: laneId)
   }
 
   func generateSessionNames(_ session: TerminalSessionSummary, fields: [String]) {
@@ -1738,47 +1727,6 @@ extension WorkRootListScreen {
     }
   }
 
-  func copyLaneLink(_ lane: LaneSummary) {
-    let pullRequest = pullRequests.first(where: { $0.laneId == lane.id })
-    let target = syncService.laneDeeplinkTarget(laneId: lane.id)
-    UIPasteboard.general.string = LaneDeeplinkHelpers.laneLink(
-      laneId: target.laneId,
-      envelope: LaneDeeplinkHelpers.envelope(lane: lane, pullRequest: pullRequest),
-      ownership: target.ownership,
-      form: .ade
-    )
-  }
-
-  /// The cross-machine form: a branch link identifies work by repo and branch,
-  /// so it resolves on any machine that has the repo. It needs an owner/name,
-  /// which only a known PR carries here — without one, desktop falls back to the
-  /// lane link rather than copying nothing, and so does this.
-  func copyLaneBranchLink(_ lane: LaneSummary) {
-    let branch = normalizedPrBranchName(lane.branchRef)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-    let pullRequest = pullRequests.first(where: { $0.laneId == lane.id })
-    guard !branch.isEmpty,
-          let owner = pullRequest?.repoOwner, !owner.isEmpty,
-          let name = pullRequest?.repoName, !name.isEmpty else {
-      copyLaneLink(lane)
-      return
-    }
-    UIPasteboard.general.string = LaneDeeplinkHelpers.branchLink(
-      repoOwner: owner,
-      repoName: name,
-      branch: branch
-    )
-  }
-
-  func copyLaneLinearLink(_ lane: LaneSummary) {
-    guard let url = primaryLaneLinearIssue(for: lane)?.url, !url.isEmpty else { return }
-    UIPasteboard.general.string = url
-  }
-
-  func copyLaneBranchName(_ lane: LaneSummary) {
-    UIPasteboard.general.string = normalizedPrBranchName(lane.branchRef)
-  }
-
   func setLaneEmoji(_ lane: LaneSummary, _ emoji: String?) {
     Task {
       do {
@@ -1789,53 +1737,6 @@ extension WorkRootListScreen {
         actionErrorMessage = SyncUserFacingError.message(for: error)
       }
     }
-  }
-
-  /// The computer says first whether the branch can have a new name: one that
-  /// is on GitHub or has a pull request can't.
-  func askRenameBranch(_ lane: LaneSummary) {
-    Task { @MainActor in
-      do {
-        let place = try syncService.place(ofLane: lane.id)
-        let check = try await syncService.renameLaneBranch(lane.id, to: nil, at: place)
-        if !sayBranchStays(check) {
-          menuQuestion = .renameBranch(lane, branch: normalizedPrBranchName(check.branchRef), place: place)
-        }
-      } catch {
-        sayRenameFailed(error)
-      }
-    }
-  }
-
-  func renameBranch(_ lane: LaneSummary, to name: String, at place: SyncPlace) {
-    Task { @MainActor in
-      do {
-        let result = try await syncService.renameLaneBranch(lane.id, to: name, at: place)
-        if !sayBranchStays(result) { await reload(refreshRemote: true) }
-      } catch {
-        sayRenameFailed(error)
-      }
-    }
-  }
-
-  private func sayBranchStays(_ result: LaneBranchRename) -> Bool {
-    guard let reason = result.blocked else { return false }
-    ADEHaptics.warning()
-    CloudLaneActions.shared.toast = ADEToastMessage(
-      text: "Can’t rename \(normalizedPrBranchName(result.branchRef))", kind: .failure, detail: reason
-    )
-    return true
-  }
-
-  private func sayRenameFailed(_ error: Error) {
-    ADEHaptics.error()
-    CloudLaneActions.shared.toast = ADEToastMessage(
-      text: "Couldn’t rename the branch", kind: .failure, detail: SyncUserFacingError.message(for: error)
-    )
-  }
-
-  func copyLanePath(_ lane: LaneSummary) {
-    UIPasteboard.general.string = lane.worktreePath
   }
 
   /// An empty string clears the colour: `lanes.updateAppearance` reads "" as

@@ -29,6 +29,22 @@ final class WorkLeadStepsStore: ObservableObject {
   }
 }
 
+/// "Show every step" in a Lead's menu. It reads the choice as the menu opens,
+/// because the list keeps a row that did not change.
+struct WorkLeadStepsMenuItem: View {
+  let sessionId: String
+  @ObservedObject private var steps = WorkLeadStepsStore.shared
+
+  var body: some View {
+    let shown = steps.isShown(sessionId)
+    Button {
+      steps.setShown(!shown, sessionId)
+    } label: {
+      Label(shown ? "Hide the steps" : "Show every step", systemImage: shown ? "eye.slash" : "eye")
+    }
+  }
+}
+
 // MARK: - Commands
 
 /// `lanes.renameBranch`: the lane's branch, and why it can't have a new name.
@@ -135,6 +151,149 @@ let workLaneEmojis: [(emoji: String, name: String)] = [
   ("🔬", "Research"), ("⚡", "Speed"), ("🚀", "Release"), ("🔒", "Security"), ("🔧", "Repair"), ("🧹", "Cleanup"),
 ]
 
+// MARK: - Shared menu items of a lane
+
+struct LaneOpenInWebMenuItem: View {
+  let lane: LaneSummary
+  let pullRequest: PullRequestListItem?
+
+  var body: some View {
+    Button {
+      let link = SyncMenuSafePublisher.shared.service.laneLink(lane, pullRequest: pullRequest, form: .https)
+      guard let url = workWebClientURL(for: link) else { return }
+      UIApplication.shared.open(url)
+    } label: {
+      Label("Open in web", systemImage: "safari")
+    }
+  }
+}
+
+struct LaneCopyMenu: View {
+  let lane: LaneSummary
+  let pullRequest: PullRequestListItem?
+
+  private var laneLink: String {
+    SyncMenuSafePublisher.shared.service.laneLink(lane, pullRequest: pullRequest, form: .ade)
+  }
+
+  private var branch: String {
+    normalizedPrBranchName(lane.branchRef).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// The cross-machine form: a branch link identifies work by repo and branch,
+  /// so it resolves on any machine that has the repo. It needs an owner/name,
+  /// which only a known PR carries here. Without one the lane link is copied,
+  /// as on desktop.
+  private var branchLink: String {
+    guard !branch.isEmpty,
+          let owner = pullRequest?.repoOwner, !owner.isEmpty,
+          let name = pullRequest?.repoName, !name.isEmpty
+    else { return laneLink }
+    return LaneDeeplinkHelpers.branchLink(repoOwner: owner, repoName: name, branch: branch)
+  }
+
+  var body: some View {
+    ADEMenu {
+      item("\(Brand.name) lane link", "link", laneLink)
+      if !branch.isEmpty { item("Branch name", "textformat", branch) }
+      item("Branch link", "arrow.triangle.branch", branchLink)
+      if let issue = nonEmptyTrimmed(primaryLaneLinearIssue(for: lane)?.url) {
+        item("Linear issue link", "square.on.square", issue)
+      }
+      if !lane.worktreePath.isEmpty { item("Path", "folder", lane.worktreePath) }
+    } label: {
+      Label("Copy", systemImage: "doc.on.doc")
+    }
+  }
+
+  private func item(_ title: String, _ symbol: String, _ text: @autoclosure @escaping () -> String) -> some View {
+    Button { UIPasteboard.general.string = text() } label: { Label(title, systemImage: symbol) }
+  }
+}
+
+struct LaneEmojiMenu: View {
+  let lane: LaneSummary
+  let onSet: (String?) -> Void
+  /// Any other emoji: `WorkMenuQuestion.emoji`.
+  let onAsk: () -> Void
+
+  var body: some View {
+    ADEMenu {
+      ForEach(workLaneEmojis, id: \.emoji) { option in
+        Button { onSet(option.emoji) } label: {
+          Text("\(option.emoji)  \(option.name)")
+          if lane.emoji == option.emoji { Image(systemName: "checkmark") }
+        }
+      }
+      Divider()
+      Button(action: onAsk) { Label("Other…", systemImage: "face.smiling") }
+      if lane.emoji != nil {
+        Button { onSet(nil) } label: { Label("No emoji", systemImage: "circle.dashed") }
+      }
+    } label: {
+      Label(lane.emoji.map { "Emoji \($0)" } ?? "Emoji", systemImage: "face.smiling")
+    }
+  }
+}
+
+extension SyncService {
+  func laneLink(_ lane: LaneSummary, pullRequest: PullRequestListItem?, form: ADEDeeplinkForm) -> String {
+    let target = laneDeeplinkTarget(laneId: lane.id)
+    return LaneDeeplinkHelpers.laneLink(
+      laneId: target.laneId,
+      envelope: LaneDeeplinkHelpers.envelope(lane: lane, pullRequest: pullRequest),
+      ownership: target.ownership,
+      form: form
+    )
+  }
+
+  func canRenameBranch(of lane: LaneSummary) -> Bool {
+    lane.laneType == "worktree" && canInvokeRemoteAction("lanes.renameBranch", targetProjectId: nil, laneId: lane.id)
+  }
+}
+
+/// Rename branch. The computer says first whether the branch can have a new
+/// name: one that is on GitHub or has a pull request can't.
+@MainActor
+enum LaneBranchRenaming {
+  /// Nil: the branch keeps its name, and a toast says why.
+  static func ask(_ lane: LaneSummary, sync: SyncService) async -> WorkMenuQuestion? {
+    do {
+      let place = try sync.place(ofLane: lane.id)
+      let check = try await sync.renameLaneBranch(lane.id, to: nil, at: place)
+      return saysBlocked(check) ? nil : .renameBranch(lane, branch: normalizedPrBranchName(check.branchRef), place: place)
+    } catch {
+      sayFailed(error)
+      return nil
+    }
+  }
+
+  static func rename(_ lane: LaneSummary, to name: String, at place: SyncPlace, sync: SyncService) async -> Bool {
+    do {
+      return saysBlocked(try await sync.renameLaneBranch(lane.id, to: name, at: place)) == false
+    } catch {
+      sayFailed(error)
+      return false
+    }
+  }
+
+  private static func saysBlocked(_ result: LaneBranchRename) -> Bool {
+    guard let reason = result.blocked else { return false }
+    ADEHaptics.warning()
+    CloudLaneActions.shared.toast = ADEToastMessage(
+      text: "Can’t rename \(normalizedPrBranchName(result.branchRef))", kind: .failure, detail: reason
+    )
+    return true
+  }
+
+  private static func sayFailed(_ error: Error) {
+    ADEHaptics.error()
+    CloudLaneActions.shared.toast = ADEToastMessage(
+      text: "Couldn’t rename the branch", kind: .failure, detail: SyncUserFacingError.message(for: error)
+    )
+  }
+}
+
 // MARK: - Questions
 
 enum WorkMenuQuestion: Identifiable {
@@ -158,8 +317,9 @@ enum WorkMenuQuestion: Identifiable {
 
 struct WorkMenuQuestions: ViewModifier {
   @Binding var question: WorkMenuQuestion?
-  let onRenameBranch: (LaneSummary, String, SyncPlace) -> Void
   let onSetEmoji: (LaneSummary, String?) -> Void
+  /// A branch has a new name.
+  let onRenamed: @MainActor () async -> Void
   @State private var text = ""
 
   func body(content: Content) -> some View {
@@ -173,7 +333,11 @@ struct WorkMenuQuestions: ViewModifier {
           Button("Cancel", role: .cancel) {}
           Button("Rename") {
             let name = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty, name != branch { onRenameBranch(lane, name, place) }
+            guard !name.isEmpty, name != branch else { return }
+            Task {
+              let sync = SyncMenuSafePublisher.shared.service
+              if await LaneBranchRenaming.rename(lane, to: name, at: place, sync: sync) { await onRenamed() }
+            }
           }
         case .emoji(let lane):
           TextField("One emoji", text: $text)

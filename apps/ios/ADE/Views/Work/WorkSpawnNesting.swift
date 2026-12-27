@@ -769,36 +769,48 @@ func workNestedSubagentMarks(
   return marks
 }
 
-/// The threads a Lead manages: every row that reports straight to it, on any
-/// machine. Its delete is about these; a thread's own subagents follow the thread.
+/// The chats a Lead manages, at each depth: every subagent of the Lead, and
+/// every subagent of one of those, on any machine. A chat that the person took
+/// over or let go is a peer, so it is not one, and neither is what it started.
 ///
-/// A plain parent id is a chat of the thread's own copy of the project, so it
-/// names this Lead only from the Lead's copy: another copy can have a Lead with
-/// the same id. From another machine the parent id names the Lead's machine
-/// (`remote:<device>:<chat>`), and `remoteParentIsLead` says whether that is
-/// this Lead.
+/// A plain parent id is a chat of the child's own copy of the project, so it
+/// names a parent only in that copy: another copy can have a chat with the same
+/// id. From another machine the parent id names the parent's machine
+/// (`remote:<device>:<chat>`), and `remoteParentIs` says whether that is this one.
 func workLeadThreads(
   leadId: String,
   leadCopy: WorkSessionCopy,
   sessions: [TerminalSessionSummary],
   chatSummaries: [String: AgentChatSessionSummary],
   copyOf: (TerminalSessionSummary) -> WorkSessionCopy,
-  remoteParentIsLead: (_ deviceId: String) -> Bool
+  remoteParentIs: (_ deviceId: String, _ parentId: String, _ parentCopy: WorkSessionCopy) -> Bool
 ) -> [TerminalSessionSummary] {
-  var seen: Set<String> = [leadId]
-  return sessions.filter { session in
+  var children: [String: [(index: Int, device: String?)]] = [:]
+  for (index, session) in sessions.enumerated() {
     let summary = chatSummaries[session.id]
     let rawParentId = workOrchestrationParentId(session, summary: summary)
-    guard workSpawnKind(session, summary: summary) == .subagent,
-          workParentChatRowId(rawParentId) == leadId
-    else { return false }
-    if let foreign = workParseForeignCallerSessionId(rawParentId) {
-      guard copyOf(session).machineKey != leadCopy.machineKey, remoteParentIsLead(foreign.peerDeviceId) else { return false }
-    } else {
-      guard copyOf(session) == leadCopy else { return false }
-    }
-    return seen.insert(session.id).inserted
+    guard workSpawnKind(session, summary: summary) == .subagent, let parentId = workParentChatRowId(rawParentId) else { continue }
+    children[parentId, default: []].append((index, workParseForeignCallerSessionId(rawParentId)?.peerDeviceId))
   }
+  var seen: Set<String> = [leadId]
+  var found = Set<Int>()
+  var parents = [(id: leadId, copy: leadCopy)]
+  while let parent = parents.popLast() {
+    for child in children[parent.id] ?? [] {
+      let session = sessions[child.index]
+      let copy = copyOf(session)
+      if let device = child.device {
+        guard copy.machineKey != parent.copy.machineKey, remoteParentIs(device, parent.id, parent.copy) else { continue }
+      } else {
+        guard copy == parent.copy else { continue }
+      }
+      guard seen.insert(session.id).inserted else { continue }
+      found.insert(child.index)
+      // A saved copy's row id is not the id that its own subagents name.
+      parents.append((cloudSessionCopyRef(rowId: session.id)?.sessionId ?? session.id, copy))
+    }
+  }
+  return found.sorted().map { sessions[$0] }
 }
 
 private func workNestedChildSort(_ lhs: TerminalSessionSummary, _ rhs: TerminalSessionSummary) -> Bool {

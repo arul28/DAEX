@@ -2451,6 +2451,7 @@ enum ADEPreviewScreen: String, CaseIterable {
   case leadDeleteFailed = "lead-delete-failed"
   case leadDeleteMain = "lead-delete-main"
   case leadDeleteStrangers = "lead-delete-strangers"
+  case leadDeleteNew = "lead-delete-new"
   case leadDeleteMany = "lead-delete-many"
   /// The fallback chain of an ordinary chat.
   case chatFallbackChain = "chat-fallback-chain"
@@ -3157,7 +3158,7 @@ struct ADEPreviewScreenHost: View {
     case .turnErrorReconnecting: WorkChatErrorAndReconnectingPreviewHarness()
     case .leadPromotion: WorkLeadPromotionPreview()
     case .leadAtRest: NavigationStack { workLeadAtRestPreview() }
-    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteMany:
+    case .leadDelete, .leadDeleteOpen, .leadDeleteChecking, .leadDeleteFailed, .leadDeleteMain, .leadDeleteStrangers, .leadDeleteNew, .leadDeleteMany:
       ADEColor.pageBackground.ignoresSafeArea()
         .sheet(isPresented: .constant(true)) { WorkLeadDeleteSheet(model: WorkListPreviewData.leadDeleteModel(screen)) }
     case .chatFallbackChain:
@@ -4310,7 +4311,7 @@ enum WorkListPreviewData {
         id: name, kind: kind, own: own, name: name, branch: branch ?? name, machineName: nil, computer: "this computer",
         place: place, laneId: lane.id, listedLaneId: lane.id, target: nil,
         cloud: kind == .cloud
-          ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", laneId: lane.id, laneName: name)
+          ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
           : nil,
         crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
       ))
@@ -4355,12 +4356,17 @@ enum WorkListPreviewData {
     case .leadDeleteChecking:
       work["ios-receipt"] = .checking
       work["tax-rules"] = .checking
-      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, reads: 1)
+      return WorkLeadDeleteModel(previewPlan: plan, rows: rows, work: work, listed: listed, reads: true)
     case .leadDeleteFailed:
       return WorkLeadDeleteModel(
         previewPlan: plan, rows: rows, work: work, listed: listed,
         states: ["ios-receipt": .done, "checkout-fix": .done, "tax-rules": .failed],
         failures: [WorkLeadDeleteFailure(id: "tax-rules", name: "tax-rules", reason: "A terminal in this lane did not stop.")]
+      )
+    case .leadDeleteNew:
+      return WorkLeadDeleteModel(
+        previewPlan: plan, rows: rows, work: work, listed: listed, newChats: ["wl-del-tax-rules-0"],
+        stopped: "1 new chat. Check it, then delete again."
       )
     case .leadDeleteMain:
       return WorkLeadDeleteModel(

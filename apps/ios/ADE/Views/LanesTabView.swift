@@ -195,6 +195,7 @@ struct LanesTabView: View, Equatable {
   @State var moveAfterWakeLaneId: String?
   @State var batchManageLaneIds: [String] = []
   @State var batchManagePresented = false
+  @State var menuQuestion: WorkMenuQuestion?
   @State var refreshFeedbackToken = 0
   @State private var lastLanesLocalProjectionReload = Date.distantPast
   @State private var lastHandledLanesProjectionKey: String?
@@ -523,6 +524,9 @@ struct LanesTabView: View, Equatable {
       // Inset sheets always present as a sheet rather than applying root-window fold math.
       .laneShareSheetHost(allowsColumn: false)
     }
+    .modifier(WorkMenuQuestions(question: $menuQuestion, onSetEmoji: { applyLaneEmoji($1, to: $0.id) }) {
+      await reload(refreshRemote: true)
+    })
     .sheet(isPresented: $batchManagePresented) {
       LaneBatchManageSheet(
         snapshots: laneSnapshots.filter { batchManageLaneIds.contains($0.lane.id) }

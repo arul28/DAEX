@@ -686,12 +686,8 @@ struct WorkSessionLaneMenuActions {
   var onStartChat: (LaneSummary) -> Void = { _ in }
   var onToggleWorkPin: (LaneSummary) -> Void = { _ in }
   var isWorkPinned: (LaneSummary) -> Bool = { _ in false }
-  var onOpenInWeb: (LaneSummary) -> Void = { _ in }
-  var onCopyLaneLink: (LaneSummary) -> Void = { _ in }
-  var onCopyBranchLink: (LaneSummary) -> Void = { _ in }
-  var onCopyLinearLink: (LaneSummary) -> Void = { _ in }
-  var onCopyBranchName: (LaneSummary) -> Void = { _ in }
-  var onCopyPath: (LaneSummary) -> Void = { _ in }
+  /// The lane's pull request, for its links.
+  var pullRequest: (LaneSummary) -> PullRequestListItem? = { _ in nil }
   var onSetColor: (LaneSummary, String?) -> Void = { _, _ in }
   var onSetEmoji: (LaneSummary, String?) -> Void = { _, _ in }
   var onAskEmoji: (LaneSummary) -> Void = { _ in }
@@ -754,47 +750,11 @@ struct WorkLaneContextMenuContent: View {
         systemImage: isPinned ? "pin.slash" : "pin"
       )
     }
-    Button {
-      actions.onOpenInWeb(lane)
-    } label: {
-      Label("Open in web", systemImage: "safari")
-    }
+    LaneOpenInWebMenuItem(lane: lane, pullRequest: actions.pullRequest(lane))
     if !isInChatMenu, !isBlocked, let shareTarget = actions.shareTarget(lane) {
       LaneShareMenuButton(target: shareTarget)
     }
-    ADEMenu {
-      Button {
-        actions.onCopyLaneLink(lane)
-      } label: {
-        Label("\(Brand.name) lane link", systemImage: "link")
-      }
-      Button {
-        actions.onCopyBranchLink(lane)
-      } label: {
-        Label("Branch link", systemImage: "arrow.triangle.branch")
-      }
-      if primaryLaneLinearIssue(for: lane)?.url != nil {
-        Button {
-          actions.onCopyLinearLink(lane)
-        } label: {
-          Label("Linear issue link", systemImage: "square.on.square")
-        }
-      }
-      if !lane.branchRef.isEmpty {
-        Button {
-          actions.onCopyBranchName(lane)
-        } label: {
-          Label("Branch name", systemImage: "textformat")
-        }
-      }
-      Button {
-        actions.onCopyPath(lane)
-      } label: {
-        Label("Path", systemImage: "folder")
-      }
-    } label: {
-      Label("Copy", systemImage: "doc.on.doc")
-    }
+    LaneCopyMenu(lane: lane, pullRequest: actions.pullRequest(lane))
     if !isBlocked { computerItems }
   }
 
@@ -822,33 +782,9 @@ struct WorkLaneContextMenuContent: View {
       } label: {
         Label("Color", systemImage: "paintpalette")
       }
-      ADEMenu {
-        ForEach(workLaneEmojis, id: \.emoji) { option in
-          Button {
-            actions.onSetEmoji(lane, option.emoji)
-          } label: {
-            Text("\(option.emoji)  \(option.name)")
-            if lane.emoji == option.emoji { Image(systemName: "checkmark") }
-          }
-        }
-        Divider()
-        Button {
-          actions.onAskEmoji(lane)
-        } label: {
-          Label("Other…", systemImage: "face.smiling")
-        }
-        if lane.emoji != nil {
-          Button {
-            actions.onSetEmoji(lane, nil)
-          } label: {
-            Label("No emoji", systemImage: "circle.dashed")
-          }
-        }
-      } label: {
-        Label(lane.emoji.map { "Emoji \($0)" } ?? "Emoji", systemImage: "face.smiling")
-      }
+      LaneEmojiMenu(lane: lane, onSet: { actions.onSetEmoji(lane, $0) }, onAsk: { actions.onAskEmoji(lane) })
     }
-    if !resting, lane.laneType == "worktree", actions.canRenameBranch(lane) {
+    if !resting, actions.canRenameBranch(lane) {
       Button {
         actions.onRenameBranch(lane)
       } label: {
@@ -1288,6 +1224,9 @@ struct WorkSessionListRow: View {
       && autoHandoffAvailable == other.autoHandoffAvailable
       && autoHandoffRuleCount == other.autoHandoffRuleCount
       && (laneMenu == nil) == (other.laneMenu == nil)
+      && (leadMenu == nil) == (other.leadMenu == nil)
+      && (moreMenu.onFallbackChain == nil) == (other.moreMenu.onFallbackChain == nil)
+      && (moreMenu.onOpenParent == nil) == (other.moreMenu.onOpenParent == nil)
       && (onAssignWorkGroup == nil) == (other.onAssignWorkGroup == nil)
       && (onCreateWorkGroup == nil) == (other.onCreateWorkGroup == nil)
   }
@@ -1732,12 +1671,7 @@ struct WorkSessionListRow: View {
             } label: {
               Label("Customize Lead…", systemImage: "sparkles")
             }
-            let showsSteps = WorkLeadStepsStore.shared.isShown(session.id)
-            Button {
-              WorkLeadStepsStore.shared.setShown(!showsSteps, session.id)
-            } label: {
-              Label(showsSteps ? "Hide the steps" : "Show every step", systemImage: showsSteps ? "eye.slash" : "eye")
-            }
+            WorkLeadStepsMenuItem(sessionId: session.id)
             if let saveAsScout = leadMenu.onSaveAsScout {
               Button {
                 saveAsScout(session)

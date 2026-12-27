@@ -19,6 +19,7 @@ struct WorkLeadDeleteSheet: View {
   }
 
   private static let failureAnchor = "failure"
+  private static let stopAnchor = "stop"
 
   init(plan: WorkLeadDeletePlan, onDeleted: @escaping @MainActor (WorkLeadDeletePlan) async -> Void) {
     let sync = SyncMenuSafePublisher.shared.service
@@ -36,6 +37,9 @@ struct WorkLeadDeleteSheet: View {
           VStack(alignment: .leading, spacing: 14) {
             header
             notices
+            if let stopped = model.stopped {
+              ADESettingsNotice(message: stopped, tone: .warn).id(Self.stopAnchor)
+            }
             if !model.failures.isEmpty { failureNotice.id(Self.failureAnchor) }
             lanes
             footnotes
@@ -43,6 +47,9 @@ struct WorkLeadDeleteSheet: View {
           .padding(16)
           .frame(maxWidth: 640)
           .frame(maxWidth: .infinity)
+        }
+        .onChange(of: model.stopped) { _, stopped in
+          if stopped != nil { withAnimation(.smooth) { proxy.scrollTo(Self.stopAnchor, anchor: .top) } }
         }
         .onChange(of: model.failures.isEmpty) { _, isEmpty in
           if !isEmpty { withAnimation(.smooth) { proxy.scrollTo(Self.failureAnchor, anchor: .top) } }
@@ -500,6 +507,11 @@ struct WorkLeadDeleteSheet: View {
   @ViewBuilder
   private var footnotes: some View {
     VStack(alignment: .leading, spacing: 8) {
+      ForEach(model.unreadComputers, id: \.self) { computer in
+        Text("There can be more chats on \(computer).")
+          .font(.footnote)
+          .foregroundStyle(ADEColor.warningText)
+      }
       if let ignored = model.ignoredFilesLine {
         Text(ignored)
           .font(.footnote)
@@ -536,7 +548,7 @@ struct WorkLeadDeleteSheet: View {
     Button(action: confirm) {
       HStack(spacing: 8) {
         if model.isRunning || model.isChecking { ProgressView().controlSize(.small) }
-        Text(model.isRunning ? "Deleting…" : model.isChecking ? "Checking…" : model.confirmLabel)
+        Text(!model.reading.isEmpty ? "Checking…" : model.isRunning ? "Deleting…" : model.isChecking ? "Checking…" : model.confirmLabel)
       }
     }
     .buttonStyle(ADEKitButtonStyle(tone: .crit, wide: true, adaptive: true))

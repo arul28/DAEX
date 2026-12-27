@@ -6852,6 +6852,7 @@ func workTurnId(for event: WorkChatEvent) -> String? {
 private let workLostProviderThreadErrorFragments = [
   "no conversation found with session id",
   "could not resume the original codex thread",
+  "could not resume the original codex chat",
 ]
 
 /// How long "Reconnecting…" may show before an attempt that never reported back

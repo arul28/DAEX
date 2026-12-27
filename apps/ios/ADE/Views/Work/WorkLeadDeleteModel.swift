@@ -45,7 +45,7 @@ struct WorkLeadDeleteRow: Identifiable {
   /// The last saved copies on the Lead's own deleted computer can't outlive it.
   var mustGo = false
   var isMerged = false
-  /// The chats that the Lead itself started here. One that stays is let go from the Lead.
+  /// The Lead's subagents here, at each depth. One that stays is let go.
   var crew: [TerminalSessionSummary]
 
   struct Target: Equatable {
@@ -53,6 +53,13 @@ struct WorkLeadDeleteRow: Identifiable {
     let projectId: String
     let rootPath: String?
   }
+}
+
+/// One project on one computer, and how to ask it.
+struct WorkLeadCopy {
+  let place: SyncPlace
+  let target: WorkLeadDeleteRow.Target
+  let computer: String
 }
 
 /// What a check says of the work that is only in a lane.
@@ -119,8 +126,11 @@ final class WorkLeadDeleteModel: ObservableObject {
   @Published private(set) var states: [String: RowState] = [:]
   @Published private(set) var deletedChats: Set<String> = []
   @Published private(set) var failures: [WorkLeadDeleteFailure] = []
-  /// A computer still says which chats it has.
-  @Published private(set) var reads = 0
+  /// The projects whose computer still says which chats it has.
+  @Published private(set) var reading: Set<String> = []
+  /// Why the last press deleted nothing: a chat came that was not on screen.
+  @Published private(set) var stopped: String?
+  @Published private(set) var newChats: Set<String> = []
   @Published private(set) var isRunning = false
   /// The Lead is gone.
   @Published private(set) var isDone = false
@@ -142,6 +152,12 @@ final class WorkLeadDeleteModel: ObservableObject {
   private var released = Set<String>()
   /// The chats of a row as its computer listed them, or as this phone knows them.
   private var listed: [String: [TerminalSessionSummary]] = [:]
+  /// What was asked, the Lead's own project first, and each answer, by project.
+  private var asked: [WorkLeadCopy] = []
+  private var answers: [String: [TerminalSessionSummary]] = [:]
+  private var unread: Set<String> = []
+  /// The chats that the lists here had before any computer was asked.
+  private let live: Set<String>
 
   static func model(
     for plan: WorkLeadDeletePlan,
@@ -160,7 +176,8 @@ final class WorkLeadDeleteModel: ObservableObject {
     self.plan = plan
     self.sync = sync
     self.onDeleted = onDeleted
-    rows = sync.leadDeleteRows(for: plan)
+    live = Set(plan.threads.map(\.id))
+    rows = sync.leadDeleteRows(for: plan, live: live)
     for row in rows { listed[row.id] = sync.leadKnownSessions(of: row) }
     rebuildChats()
   }
@@ -184,8 +201,9 @@ final class WorkLeadDeleteModel: ObservableObject {
   /// Whether all of it goes. Nil: only a part.
   func tick(_ row: WorkLeadDeleteRow) -> Bool? {
     guard row.kind == .chats else { return goes(row) }
-    let list = chats[row.id] ?? []
-    if list.allSatisfy({ goes($0, in: row) }) { return !list.isEmpty }
+    // The Lead always goes, so its own chat says nothing about the others.
+    let list = crewChats(row)
+    if list.allSatisfy({ goes($0, in: row) }) { return true }
     return list.contains { goes($0, in: row) } ? nil : false
   }
 
@@ -287,18 +305,32 @@ final class WorkLeadDeleteModel: ObservableObject {
   /// The quiet word at the right of a chat, when its state matters.
   func word(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Fact? {
     if isDeleted(chat, in: row) { return Fact(text: "Deleted") }
-    if !goes(chat, in: row) { return Fact(text: "Stays") }
-    if chat.role == .outsider {
-      return Fact(text: ["Not from this Lead", chat.word?.lowercased()].compactMap { $0 }.joined(separator: ", "), warns: true)
-    }
-    return chat.role == .lead ? nil : chat.word.map { Fact(text: $0) }
+    let new = newChats.contains(chat.id) ? "New" : nil
+    let stranger = chat.role == .outsider ? "Not from this Lead" : nil
+    let going = goes(chat, in: row)
+    let words = (going ? [new, stranger, chat.role == .lead ? nil : chat.word] : [new, "Stays"]).compactMap { $0 }
+    guard let first = words.first else { return nil }
+    return Fact(
+      text: ([first] + words.dropFirst().map { $0 == stranger ? "not from this Lead" : $0.lowercased() }).joined(separator: ", "),
+      warns: going && (stranger != nil || new != nil)
+    )
   }
 
   /// What this phone can't say about a lane's chats.
   func chatsNote(_ row: WorkLeadDeleteRow) -> Fact? {
     guard states[row.id] != .done, !row.gone else { return nil }
     if partial.contains(row.id) { return Fact(text: "There can be more chats on \(row.computer).", warns: true) }
-    return reads > 0 && !answered.contains(row.id) ? Fact(text: "Checking for more chats…") : nil
+    return !reading.isEmpty && !answered.contains(row.id) ? Fact(text: "Checking for more chats…") : nil
+  }
+
+  /// The computers that did not say which chats they have, and that no row names.
+  var unreadComputers: [String] {
+    let named = Set(rows.compactMap { $0.target?.projectId })
+    var names: [String] = []
+    for copy in asked where unread.contains(copy.target.projectId) && !named.contains(copy.target.projectId) {
+      if !names.contains(copy.computer) { names.append(copy.computer) }
+    }
+    return names
   }
 
   /// Another try of these can only be refused again.
@@ -329,7 +361,7 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   /// Nothing goes before the sheet showed every chat and what is only in a lane.
   var isChecking: Bool {
-    reads > 0 || lanesGoing.contains { work[$0.id] == nil || work[$0.id] == .checking }
+    !reading.isEmpty || lanesGoing.contains { work[$0.id] == nil || work[$0.id] == .checking }
   }
 
   var line: String {
@@ -456,73 +488,74 @@ final class WorkLeadDeleteModel: ObservableObject {
     hidden = false
     guard !started else { return }
     started = true
-    let rests = plan.leadComputerGone || plan.leadComputerAsleep || rows.first(where: \.own)?.off == true
-    let home = rests ? nil : sync.leadTarget(for: plan)
-    if let home { readHome(home) }
-    readOthers(rows, home: home)
+    readNew()
+    markPartial()
     for row in rows { checkWork(row) }
   }
 
-  /// One read of the Lead's own project gives the chats of all its lanes there,
-  /// also the settled and archived ones that the lists here leave out.
-  private func readHome(_ home: WorkLeadDeleteRow.Target) {
-    reads += 1
-    Task {
-      let sessions = await within { [sync] in try await sync.leadSessionList(in: home, laneId: nil) }
-      reads -= 1
-      if let sessions, let fuller = sync.leadDeletePlan(plan, adding: sessions) {
-        let known = Set(rows.map(\.id))
-        plan = fuller
-        rows = sync.leadDeleteRows(for: fuller)
-        let new = rows.filter { !known.contains($0.id) }
-        for row in new { listed[row.id] = sync.leadKnownSessions(of: row) }
-        for row in rows where row.target?.projectId == home.projectId {
-          answered.insert(row.id)
-          listed[row.id] = row.cloud == nil ? sessions.filter { $0.laneId == row.laneId } : sessions
-        }
-        for row in new { checkWork(row) }
-        readOthers(new, home: home)
-      } else {
-        partial.formUnion(rows.filter { $0.target?.projectId == home.projectId }.map(\.id))
-      }
-      rebuildChats()
-    }
+  /// Asks each project that can have a chat of this Lead, once: the ones of the
+  /// rows, and the other copies of the Lead's repository. One list has all chats
+  /// there, also the settled and archived ones that the lists here leave out.
+  private func readNew() {
+    guard !isRunning else { return }
+    let known = Set(asked.map(\.target.projectId))
+    let new = sync.leadCopies(for: plan, rows: rows).filter { !known.contains($0.target.projectId) }
+    guard !new.isEmpty else { return }
+    asked += new
+    reading.formUnion(new.map(\.target.projectId))
+    for copy in new { Task { await read(copy) } }
   }
 
-  /// The lanes in other projects and on other computers, one read each. A
-  /// computer that sleeps is not asked: that would wake it.
-  private func readOthers(_ targets: [WorkLeadDeleteRow], home: WorkLeadDeleteRow.Target?) {
-    for row in targets where !row.gone && (home == nil || row.target?.projectId != home?.projectId) {
-      if row.resting || row.off || row.target == nil { partial.insert(row.id) } else { readChats(row) }
-    }
-  }
-
-  private func readChats(_ row: WorkLeadDeleteRow) {
-    reads += 1
-    Task {
-      await readChatsNow(row)
-      reads -= 1
-    }
-  }
-
-  private func readChatsNow(_ row: WorkLeadDeleteRow) async {
-    guard let target = row.target else { return }
-    let sessions = await within { [sync] in try await sync.leadSessionList(in: target, laneId: row.cloud == nil ? row.laneId : nil) }
-    if let sessions {
-      listed[row.id] = sessions
-      answered.insert(row.id)
-      partial.remove(row.id)
+  private func read(_ copy: WorkLeadCopy) async {
+    let id = copy.target.projectId
+    if let sessions = await within({ [sync] in try await sync.leadSessionList(in: copy.target) }) {
+      answers[id] = sessions
+      unread.remove(id)
     } else {
-      partial.insert(row.id)
+      unread.insert(id)
     }
+    reading.remove(id)
+    refresh()
+  }
+
+  /// The rows and chats again, with what the computers said until now.
+  private func refresh() {
+    plan = sync.leadDeletePlan(plan, adding: asked.compactMap { copy in answers[copy.target.projectId].map { (copy, $0) } })
+    let before = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    // What went stays on screen as it was.
+    let done = rows.filter { states[$0.id] == .done }
+    var fresh = sync.leadDeleteRows(for: plan, live: live, without: Set(done.flatMap { $0.crew.map(\.id) }))
+    fresh.removeAll { states[$0.id] == .done }
+    if confirmed {
+      let byId = Dictionary(fresh.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+      rows = rows.map { byId[$0.id] ?? $0 } + fresh.filter { before[$0.id] == nil }
+    } else {
+      rows = fresh
+    }
+    for row in rows where states[row.id] != .done {
+      if let sessions = row.target.flatMap({ answers[$0.projectId] }) {
+        answered.insert(row.id)
+        listed[row.id] = row.cloud == nil ? sessions.filter { $0.laneId == row.laneId } : sessions
+      } else {
+        listed[row.id] = sync.leadKnownSessions(of: row)
+      }
+      // A new row, or one whose computer is on again.
+      if before[row.id].map({ $0.off && !row.off }) ?? true { checkWork(row) }
+    }
+    markPartial()
     rebuildChats()
+    readNew()
+  }
+
+  private func markPartial() {
+    partial = Set(rows.filter { row in
+      !row.gone && (row.resting || row.off || row.target.map { unread.contains($0.projectId) } ?? true)
+    }.map(\.id))
   }
 
   private func rebuildChats() {
-    let everything = rows.flatMap { ($0.crew + (listed[$0.id] ?? [])) }
-    let family = workLeadFamily(of: Set(rows.flatMap { $0.crew.map(\.id) }).union([plan.lead.id]), in: everything)
     for row in rows where states[row.id] != .done {
-      chats[row.id] = workLeadDeleteChats(of: row, listed: listed[row.id] ?? [], lead: plan.lead, family: family)
+      chats[row.id] = workLeadDeleteChats(of: row, listed: listed[row.id] ?? [], lead: plan.lead)
     }
   }
 
@@ -556,6 +589,11 @@ final class WorkLeadDeleteModel: ObservableObject {
   /// An answer after the limit still replaces "couldn't check".
   private func checkWork(_ row: WorkLeadDeleteRow) {
     guard row.kind == .lane || row.kind == .cloud else { return }
+    // Nobody asks a computer that is off, and nothing waits for it.
+    guard !row.off || row.kind == .cloud else {
+      work[row.id] = .failed
+      return
+    }
     work[row.id] = .checking
     let limit = Task { [weak self] in
       try await Task.sleep(for: Self.checkLimit)
@@ -575,22 +613,61 @@ final class WorkLeadDeleteModel: ObservableObject {
     guard !isRunning, !isChecking, !isDone else { return }
     guard stuck.isEmpty else { return }
     isRunning = true
-    failures = []
-    // Another try takes only what is on the screen now.
-    ticks = Dictionary(rows.map { ($0.id, goes($0)) }, uniquingKeysWith: { first, _ in first })
-    for row in rows where row.kind == .chats {
-      for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
-    }
-    confirmed = true
-    opened = []
+    stopped = nil
+    newChats = []
     Self.running[plan.id] = self
-    UIAccessibility.post(notification: .announcement, argument: "Deleting Lead")
-    Task { await run() }
+    Task {
+      if await showsNewChats() {
+        isRunning = false
+        Self.running[plan.id] = nil
+        readNew()
+        ADEHaptics.warning()
+        if let stopped { UIAccessibility.post(notification: .announcement, argument: stopped) }
+        if hidden { tellFailures() }
+        return
+      }
+      failures = []
+      // Another try takes only what is on the screen now.
+      ticks = Dictionary(rows.map { ($0.id, goes($0)) }, uniquingKeysWith: { first, _ in first })
+      for row in rows where row.kind == .chats {
+        for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
+      }
+      confirmed = true
+      opened = []
+      UIAccessibility.post(notification: .announcement, argument: "Deleting Lead")
+      await run()
+    }
+  }
+
+  /// A lane takes every chat in it, so its computer says once more which ones
+  /// it has. What was not on screen is there now, and nothing goes.
+  private func showsNewChats() async -> Bool {
+    let shown = Set(chats.values.flatMap { $0.map(\.id) })
+    let known = partial
+    let projects = Set(lanesGoing.filter { !$0.off && !$0.resting }.compactMap { $0.target?.projectId })
+    let again = asked.filter { projects.contains($0.target.projectId) }
+    reading.formUnion(again.map(\.target.projectId))
+    await withTaskGroup(of: Void.self) { group in
+      for copy in again { group.addTask { await self.read(copy) } }
+    }
+    newChats = Set(chats.values.flatMap { $0.map(\.id) }).subtracting(shown)
+    for row in rows where chats[row.id]?.contains(where: { newChats.contains($0.id) }) == true { unfolded.insert(row.id) }
+    if !newChats.isEmpty {
+      stopped = newChats.count == 1
+        ? "1 new chat. Check it, then delete again."
+        : "\(newChats.count) new chats. Check them, then delete again."
+    } else if lanesGoing.contains(where: { partial.contains($0.id) && !known.contains($0.id) }) {
+      stopped = "\(Brand.name) couldn’t check for new chats. Look at the lanes, then delete again."
+    }
+    return stopped != nil
   }
 
   private func run() async {
     let own = rows.first(where: \.own)
-    let crew = rows.filter { !$0.own || $0.kind == .chats }
+    // Without its computer the Lead can't go, so nothing else goes before it.
+    let isOff = !plan.leadComputerGone && !plan.leadComputerAsleep && sync.leadComputerIsOff(plan.place)
+    let crew = isOff ? [] : rows.filter { !$0.own || $0.kind == .chats }
+    if isOff { fail(Self.leadItself, title, leadComputerOffError(sync.machineName(of: plan.place))) }
     // Each cloud lane has its own computer, so they go together. Lanes of one
     // project share its Git and go in turn.
     async let clouds: Void = runTogether(crew.filter { $0.kind == .cloud })
@@ -636,8 +713,19 @@ final class WorkLeadDeleteModel: ObservableObject {
   private func run(_ row: WorkLeadDeleteRow) async {
     guard states[row.id] != .done else { return }
     do {
+      // A computer that is off keeps its chats as they are: without their Lead
+      // they are normal chats.
+      if sync.leadComputerIsOff(row.place), !row.resting, !row.gone {
+        guard goes(row) else { return }
+        // A cloud lane's delete goes to the account, not to its computer.
+        if row.kind != .cloud { throw leadComputerOffError(row.computer) }
+      }
       for chat in row.crew where !released.contains(chat.id) && !deletedChats.contains(chat.id) && stays(chat, in: row) {
-        try await sync.releaseLeadThread(chat, of: plan, at: row.place)
+        if let target = row.target, !row.resting, !row.gone {
+          if isChatSession(chat) { try await sync.releaseLeadThread(id: chat.id, in: target) }
+        } else {
+          try await sync.releaseLeadThread(chat, of: plan, at: row.place)
+        }
         released.insert(chat.id)
       }
       guard goes(row) else { return }
@@ -689,8 +777,6 @@ final class WorkLeadDeleteModel: ObservableObject {
       let now = await sync.leadWorkCheck(of: row, goneIsNil: true)
       guard let now else { return }
       work[row.id] = now
-      // Another try takes what the lane has now, so its row shows that first.
-      await readChatsNow(row)
       throw error
     }
   }
@@ -704,12 +790,15 @@ final class WorkLeadDeleteModel: ObservableObject {
     throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: why])
   }
 
-  /// An archived chat of the Lead whose lane is on no list has no row. It stays.
+  /// A chat that reports to the Lead and whose lane is on no list has no row. It stays.
   private func releaseUnlisted() async throws {
     guard let target = sync.leadTarget(for: plan) else { return }
     let shown = Set(rows.flatMap { $0.crew.map(\.id) })
-    for chat in plan.threads where chat.archivedAt != nil && !shown.contains(chat.id) && !released.contains(chat.id) {
-      guard isChatSession(chat), sync.cloudSessionRest(for: chat) == nil else { continue }
+    for chat in plan.threads where !shown.contains(chat.id) && !released.contains(chat.id) {
+      guard isChatSession(chat), sync.cloudSessionRest(for: chat) == nil,
+            workParentChatRowId(chat.orchestrationParentSessionId) == plan.lead.id,
+            plan.threadPlaces[chat.id]?.isSame(as: plan.place) == true
+      else { continue }
       try await sync.releaseLeadThread(id: chat.id, in: target)
       released.insert(chat.id)
     }
@@ -751,9 +840,9 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   private func tellFailures() {
     CloudLaneActions.shared.toast = ADEToastMessage(
-      text: failureTitle,
+      text: failures.isEmpty ? "Lead not deleted" : failureTitle,
       kind: .failure,
-      detail: failures.map(text(of:)).joined(separator: "\n")
+      detail: ([stopped].compactMap { $0 } + failures.map(text(of:))).joined(separator: "\n")
     )
   }
 
@@ -767,7 +856,9 @@ final class WorkLeadDeleteModel: ObservableObject {
     partial: Set<String> = [],
     chatTicks: [String: Bool] = [:],
     ticks: [String: Bool] = [:],
-    reads: Int = 0,
+    reads: Bool = false,
+    newChats: Set<String> = [],
+    stopped: String? = nil,
     states: [String: RowState] = [:],
     failures: [WorkLeadDeleteFailure] = [],
     opened: Set<String> = []
@@ -782,7 +873,10 @@ final class WorkLeadDeleteModel: ObservableObject {
     self.partial = partial
     self.chatTicks = chatTicks
     self.ticks = ticks
-    self.reads = reads
+    if reads { reading = ["preview"] }
+    self.newChats = newChats
+    self.stopped = stopped
+    live = []
     self.states = states
     self.failures = failures
     self.opened = opened
@@ -791,19 +885,8 @@ final class WorkLeadDeleteModel: ObservableObject {
   #endif
 }
 
-/// `start` and every chat that one of them started, at any depth.
-func workLeadFamily(of start: Set<String>, in sessions: [TerminalSessionSummary], subagentsOnly: Bool = false) -> Set<String> {
-  var family = start
-  var grew = true
-  while grew {
-    grew = false
-    for session in sessions where !family.contains(session.id) && (!subagentsOnly || session.spawnKind == .subagent) {
-      guard let parent = workParentChatRowId(session.orchestrationParentSessionId), family.contains(parent) else { continue }
-      family.insert(session.id)
-      grew = true
-    }
-  }
-  return family
+private func leadComputerOffError(_ computer: String) -> NSError {
+  NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: "\(computer) is off. Turn it on, then try again."])
 }
 
 /// The chats of a row by name: the Lead, what runs, the rest of its crew, then
@@ -814,7 +897,6 @@ func workLeadDeleteChats(
   of row: WorkLeadDeleteRow,
   listed: [TerminalSessionSummary],
   lead: TerminalSessionSummary,
-  family: Set<String>,
   now: Date = Date()
 ) -> [WorkLeadDeleteChat] {
   let sideChats = Set(listed.compactMap { nonEmptyTrimmed($0.sideChatSessionId) })
@@ -826,15 +908,14 @@ func workLeadDeleteChats(
   }
   if row.kind == .chats || row.kind == .unknown {
     // No lane goes here, so only the Lead's own chats are a choice.
-    let own = workLeadFamily(of: crew, in: sessions, subagentsOnly: true)
-    sessions.removeAll { !own.contains($0.id) }
+    sessions.removeAll { !crew.contains($0.id) }
   }
   let ranked = sessions.map { session -> (rank: Int, chat: WorkLeadDeleteChat) in
     let phase = workSessionRowPresentation(session: session, summary: nil, now: now).phase
     let isTerminal = ["", "shell"].contains(session.toolType?.trimmingCharacters(in: .whitespaces).lowercased() ?? "")
       && !crew.contains(session.id)
     let isRunning = !row.resting && !row.off && (phase == .running || phase == .starting)
-    let isCrew = family.contains(session.id)
+    let isCrew = crew.contains(session.id)
     let word = session.archivedAt != nil ? "Archived"
       : phase == .settled ? "Settled"
       : isRunning ? "Running" : isTerminal ? "Terminal" : nil
@@ -859,8 +940,10 @@ func workLeadDeleteChats(
 // MARK: - Rows and calls
 
 extension SyncService {
-  /// One row per lane, or per cloud computer. The Lead's own lane is the first one.
-  func leadDeleteRows(for plan: WorkLeadDeletePlan) -> [WorkLeadDeleteRow] {
+  /// One row per lane, or per cloud computer. The Lead's own lane is the first
+  /// one. `live`: the chats of the lists here. An older chat whose lane is
+  /// archived or gone has nothing to delete, so it makes no row.
+  func leadDeleteRows(for plan: WorkLeadDeletePlan, live: Set<String>, without done: Set<String> = []) -> [WorkLeadDeleteRow] {
     let openLanes = Dictionary(localLanes().map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     let pullRequests = Dictionary(grouping: localPullRequests(), by: \.laneId)
     var rows: [WorkLeadDeleteRow] = []
@@ -884,11 +967,7 @@ extension SyncService {
       let isPrimary = (openLane?.laneType ?? rosterLane?.laneType).map { $0 == "primary" }
         ?? (laneShareDisplayLaneName(session.laneName) == "Main checkout")
       let resting = cloudSessionRest(for: session) != nil
-      let off = !resting && !gone && place.machineKey.map { machineKey in
-        machineKey == focusedMachineKey
-          ? presentedConnectionState.isHostUnreachable
-          : machineFleet?.isLive(machineKey) != true && machineFleet?.accountShowsAwake(machineKey) != true
-      } == true
+      let off = !resting && !gone && leadComputerIsOff(place)
       let kind: WorkLeadDeleteRow.Kind
       if isPrimary || gone {
         kind = .chats
@@ -899,8 +978,7 @@ extension SyncService {
       } else {
         kind = .unknown
       }
-      // An archived chat of a lane that is on no list: nothing to choose, so it stays.
-      if kind == .unknown, !own, session.archivedAt != nil { return }
+      if kind == .unknown, !own, session.archivedAt != nil || !(off || resting || live.contains(session.id)) { return }
       let states = isOpen ? (pullRequests[laneId] ?? []).map { $0.state.lowercased() } : []
       rows.append(WorkLeadDeleteRow(
         id: id,
@@ -925,7 +1003,7 @@ extension SyncService {
     }
 
     add(plan.lead, at: plan.place, gone: plan.leadComputerGone, own: true)
-    for thread in plan.threads {
+    for thread in plan.threads where !done.contains(thread.id) {
       guard let place = plan.threadPlaces[thread.id] else { continue }
       add(thread, at: place, gone: plan.deletedThreadIds.contains(thread.id), own: false)
     }
@@ -972,7 +1050,8 @@ extension SyncService {
     }
     // A DAEX Cloud computer has one copy, so its place names no project.
     let location = place.projectId == nil ? leadThreadLocation(session) : nil
-    guard let projectId = place.projectId ?? (location?.machineKey == machineKey ? location?.projectId : nil) else { return nil }
+    guard let projectId = place.projectId ?? (location?.machineKey == machineKey ? location?.projectId : nil)
+      ?? session.checkoutProjectId else { return nil }
     let project = projects.first { $0.projectId == projectId }
     return LeadProject(
       id: projectId,
@@ -988,12 +1067,75 @@ extension SyncService {
     leadProject(of: plan.lead, at: plan.place)?.target
   }
 
-  /// The chats of a lane, or of the whole project, as their computer lists them.
-  func leadSessionList(in target: WorkLeadDeleteRow.Target, laneId: String?) async throws -> [TerminalSessionSummary] {
-    var args: [String: Any] = [
+  /// Whether nothing can be asked of a computer now, because it is off.
+  func leadComputerIsOff(_ place: SyncPlace) -> Bool {
+    guard let machineKey = place.machineKey else { return false }
+    return machineKey == focusedMachineKey
+      ? presentedConnectionState.isHostUnreachable
+      : machineFleet?.isLive(machineKey) != true && machineFleet?.accountShowsAwake(machineKey) != true
+  }
+
+  /// Each project to ask for its chats, the Lead's own first: the ones of the
+  /// rows, and every copy of the Lead's repository. Never one on a computer that
+  /// sleeps or is off: that would wake it.
+  func leadCopies(for plan: WorkLeadDeletePlan, rows: [WorkLeadDeleteRow]) -> [WorkLeadCopy] {
+    var copies: [WorkLeadCopy] = []
+    func add(_ place: SyncPlace, _ target: WorkLeadDeleteRow.Target?) {
+      guard let target, !copies.contains(where: { $0.target.projectId == target.projectId }) else { return }
+      copies.append(WorkLeadCopy(place: place, target: target, computer: machineName(of: place)))
+    }
+    if !plan.leadComputerGone, !plan.leadComputerAsleep, !leadComputerIsOff(plan.place) {
+      add(plan.place, leadTarget(for: plan))
+    }
+    for row in rows where !row.resting && !row.gone && !row.off { add(row.place, row.target) }
+    for copy in leadRepositoryCopies(plan) {
+      // The account can still show a cloud computer awake that went to sleep.
+      let isOn = copy.machineKey == focusedMachineKey
+        ? !presentedConnectionState.isHostUnreachable : machineFleet?.isLive(copy.machineKey) == true
+      guard isOn else { continue }
+      let place = place(machineKey: copy.machineKey, projectId: copy.projectId, rootPath: copy.rootPath)
+      add(place, place.isSame(as: openProjectPlace) ? openLeadTarget : WorkLeadDeleteRow.Target(
+        projectId: syncFleetMarkedProjectId(machineKey: copy.machineKey, projectId: copy.projectId),
+        rootPath: copy.rootPath
+      ))
+    }
+    return copies
+  }
+
+  private var openLeadTarget: WorkLeadDeleteRow.Target? {
+    guard let machineKey = focusedMachineKey, let activeProjectId else { return nil }
+    return WorkLeadDeleteRow.Target(
+      projectId: syncFleetMarkedProjectId(machineKey: machineKey, projectId: activeProjectId),
+      rootPath: activeProjectRootPath
+    )
+  }
+
+  /// Every known copy of the repository that the Lead works in.
+  private func leadRepositoryCopies(_ plan: WorkLeadDeletePlan) -> [(machineKey: String, projectId: String, rootPath: String?)] {
+    let open = openProjectPlace
+    let others = focusedMachineOtherCheckouts() + remoteReposForActiveProject()
+    let isOpenRepository = plan.place.isSame(as: open) || others.contains {
+      plan.place.isSame(as: place(machineKey: $0.machineKey, projectId: $0.projectId, rootPath: $0.rootPath))
+    }
+    if isOpenRepository {
+      let here = open.machineKey.flatMap { key in (open.projectId ?? activeProjectId).map { (key, $0, open.rootPath) } }
+      return [here].compactMap { $0 } + others.map { ($0.machineKey, $0.projectId, $0.rootPath) }
+    }
+    let machines = (machineFleet?.machines ?? []).filter { $0.machineKey != focusedMachineKey }.map { ($0.machineKey, $0.projects) }
+      + (focusedMachineKey.map { [($0, rosterProjectsIncludingOlderChats)] } ?? [])
+    let homeId = leadTarget(for: plan).flatMap { syncFleetParseMarkedProjectId($0.projectId)?.projectId }
+    let home = machines.first { $0.0 == plan.place.machineKey }?.1.first { $0.projectId == homeId }
+    guard let identity = workRepoIdentity(originUrl: home?.repoOriginUrl) else { return [] }
+    return machines.flatMap { machineKey, projects in
+      projects.filter { workRepoIdentity(originUrl: $0.repoOriginUrl) == identity }.map { (machineKey, $0.projectId, $0.rootPath) }
+    }
+  }
+
+  /// All chats of a project, as its computer lists them.
+  func leadSessionList(in target: WorkLeadDeleteRow.Target) async throws -> [TerminalSessionSummary] {
+    let args: [String: Any] = [
       "limit": NSNull(), "includeArchived": true, "conditional": true, "omitNullFields": true,
     ]
-    if let laneId { args["laneId"] = laneId }
     let raw = try await sendCommand(
       action: "work.listSessions",
       args: args,
@@ -1010,29 +1152,40 @@ extension SyncService {
     )
   }
 
-  /// `plan` with the threads that `listed`, a list of the Lead's own project, has more.
-  func leadDeletePlan(_ plan: WorkLeadDeletePlan, adding listed: [TerminalSessionSummary]) -> WorkLeadDeletePlan? {
-    let project = leadProject(of: plan.lead, at: plan.place)
-    let isOpen = plan.place.isSame(as: openProjectPlace)
-    let more = listed.map { session -> TerminalSessionSummary in
-      guard !isOpen, let machineKey = plan.place.machineKey, let project else { return session }
-      var session = session
-      session.laneId = workRemoteLaneId(machineKey: machineKey, laneId: session.laneId, checkoutProjectId: project.id)
-      session.checkoutProjectId = project.id
-      return session
+  /// `plan` with the chats that the computers' own lists have more, at each depth.
+  func leadDeletePlan(
+    _ plan: WorkLeadDeletePlan,
+    adding lists: [(copy: WorkLeadCopy, sessions: [TerminalSessionSummary])]
+  ) -> WorkLeadDeletePlan {
+    let more = lists.flatMap { copy, sessions -> [TerminalSessionSummary] in
+      guard !copy.place.isSame(as: openProjectPlace), let machineKey = copy.place.machineKey,
+            let projectId = syncFleetParseMarkedProjectId(copy.target.projectId)?.projectId
+      else { return sessions }
+      return sessions.map { session in
+        var session = session
+        session.laneId = workRemoteLaneId(machineKey: machineKey, laneId: session.laneId, checkoutProjectId: projectId)
+        session.checkoutProjectId = projectId
+        return session
+      }
     }
-    let known = plan.threads
-    guard let found = leadDeletePlan(for: plan.lead, at: plan.place, sessions: more, chatSummaries: [:], listedCount: 0) else { return nil }
-    let new = found.threads.filter { thread in !known.contains { $0.id == thread.id } }
+    guard let found = leadDeletePlan(
+      for: plan.lead,
+      at: plan.place,
+      sessions: leadDeleteCandidateSessions(of: plan.lead, additional: plan.threads + more),
+      chatSummaries: chatSummaryCache,
+      listedCount: 0
+    ) else { return plan }
+    let known = Set(plan.threads.map(\.id))
+    let new = found.threads.filter { !known.contains($0.id) }
     return WorkLeadDeletePlan(
       lead: plan.lead,
       place: plan.place,
-      threads: known + new,
+      threads: plan.threads + new,
       threadPlaces: plan.threadPlaces.merging(found.threadPlaces) { old, _ in old },
-      threadCount: max(plan.threadCount, known.count + new.count),
+      threadCount: max(plan.threadCount, plan.threads.count + new.count),
       leadComputerGone: plan.leadComputerGone,
       leadComputerAsleep: plan.leadComputerAsleep,
-      deletedThreadIds: plan.deletedThreadIds
+      deletedThreadIds: plan.deletedThreadIds.union(found.deletedThreadIds.subtracting(known))
     )
   }
 
@@ -1044,6 +1197,8 @@ extension SyncService {
       : ((machineFleet?.machines ?? []) + (machineFleet?.restingCloudMachines ?? []))
         .first { $0.machineKey == machineKey }?.projects ?? []
     return projects
+      // A copied folder has lanes with the same ids.
+      .filter { row.place.projectId == nil || $0.projectId == row.place.projectId }
       .flatMap(\.chats)
       .filter { row.cloud != nil || $0.laneId == row.laneId }
       .map { $0.asTerminalSessionSummary(laneName: row.name) }

@@ -152,16 +152,16 @@ extension SyncService {
     )
   }
 
-  /// Whether `remote:<deviceId>:<lead id>` is this Lead, by the rule of the Work
-  /// list (`WorkSessionParents.chat`): the computer it names is the Lead's, and
-  /// no other project there has a chat with its id. A computer that this phone
-  /// does not know is never the Lead's.
-  private func remoteParentIsLead(_ deviceId: String, leadId: String, copy: WorkSessionCopy) -> Bool {
+  /// Whether `remote:<deviceId>:<chat id>` is the chat of `copy`, by the rule of
+  /// the Work list (`WorkSessionParents.chat`): the computer it names is that
+  /// copy's, and no other project there has a chat with its id. A computer that
+  /// this phone does not know is never the one.
+  private func remoteParentIs(_ deviceId: String, chatId: String, copy: WorkSessionCopy) -> Bool {
     guard copy.machineKey == HiddenMachineStore.fleetKey(deviceId: deviceId) else { return false }
     let projects = copy.machineKey == focusedMachineKey
       ? rosterProjectsIncludingOlderChats
       : copy.machineKey.flatMap { machineFleet?.machine(for: $0) }?.projects ?? []
-    return projects.filter { project in project.chats.contains { $0.id == leadId } }.count < 2
+    return projects.filter { project in project.chats.contains { $0.id == chatId } }.count < 2
   }
 
   func leadThreadLocation(_ thread: TerminalSessionSummary) -> SyncFleetChatLocation? {
@@ -191,7 +191,7 @@ extension SyncService {
       sessions: sessions,
       chatSummaries: chatSummaries,
       copyOf: sessionCopy(of:),
-      remoteParentIsLead: { remoteParentIsLead($0, leadId: lead.id, copy: copy) }
+      remoteParentIs: { remoteParentIs($0, chatId: $1, copy: $2) }
     )
     let count = max(threads.count, listedCount)
     let deletedThreadIds = Set(threads.compactMap { cloudSessionRest(for: $0) == .deleted ? $0.id : nil })

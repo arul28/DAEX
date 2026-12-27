@@ -786,7 +786,7 @@ tabs or a tab gets new content.
   `.ade`), also when one has it archived (`workKnownLaneIds`), is refused,
   unless the caller names the project or the id names it. A named copy is never
   changed for another one. Chat ids repeat in such a folder too: a Lead's
-  delete takes only the threads of its own copy (`workLeadThreads`), and a chat
+  delete takes only the chats of its own copy (`workLeadThreads`), and a chat
   asked for in one copy is there or nowhere (`fleetChatLocation`). Each menu,
   sheet and question for a delete, an archive or a Lead change takes a
   `SyncPlace` (computer and project) when it opens. `commandTarget(…, at:)`
@@ -971,8 +971,19 @@ drift).
   parent is one chat of one project on one computer. When the listed chat with
   that id is another copy's, or two projects on the named computer have the id,
   the child keeps a row of its own. A Lead's delete plan follows the same rule
-  (`remoteParentIsLead`): a thread whose parent names a computer that the phone
+  (`workLeadThreads`, `remoteParentIs`): a chat whose parent names a computer that the phone
   does not know is never in it.
+- **Delete Lead is a sheet** (`WorkLeadDeleteSheet.swift`, state and commands in
+  `WorkLeadDeleteModel.swift`), the phone's `DeleteLeadDialog`: one row for each
+  lane with every chat that goes under it by name, and the lane choices of Manage
+  lane (`LaneDeleteChecklist`). The crew is every subagent at each depth; a
+  chat that the person took over, and what it started, is "Not from this Lead".
+  When the sheet opens it reads each copy of the repository on a computer that is
+  on, once, so settled and archived chats show too. The red button reads the
+  lanes that go once more: when a chat came that was not on screen, nothing goes
+  and the sheet shows it. Force goes only to a lane whose check
+  showed work that would be lost. A computer that is asleep or off is not woken
+  for the list: the sheet shows the known chats and says that there can be more.
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows
@@ -1141,7 +1152,8 @@ Collapse markers persist per phone (`ade.lanes.collapsedStateGroups`).
 List rows have render signatures. Detail is full-screen with collapsible
 sections and a full Git pane (`LaneDetailGitActionsPane`: commit, pull, push,
 stash, history, rebase/merge continue and abort). `LaneManageSheet` mirrors the
-desktop dialog. Archived also lists each live machine's recently deleted lanes
+desktop dialog. The lane menus of Lanes and Work share their questions and
+commands (`Views/Work/WorkMenuQuestions.swift`: emoji, branch name, copy, web). Archived also lists each live machine's recently deleted lanes
 (`LaneRecentlyDeleted.swift`). The lane snapshot must keep sending
 `adoptableAttached` (shipped builds decode it as a required `Bool`; see
 [Lanes › Gotchas](../lanes/README.md#gotchas-and-fragile-areas)). Lane detail

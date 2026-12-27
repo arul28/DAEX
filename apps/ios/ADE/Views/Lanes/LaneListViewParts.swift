@@ -934,6 +934,13 @@ extension LanesTabView {
         Label("Open lane", systemImage: "square.stack.3d.up")
       }
     }
+    if canRunLiveActions(for: snapshot.lane.id), !laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
+      Button {
+        syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: snapshot.lane.id, startsChat: true)
+      } label: {
+        Label("Start chat in lane", systemImage: "plus.bubble")
+      }
+    }
     if let chip = laneMachineChips.chip(forLaneId: snapshot.lane.id) {
       Button {
         showOnlyMachine(ofLaneId: snapshot.lane.id)
@@ -1004,6 +1011,20 @@ extension LanesTabView {
       } label: {
         Label("Color", systemImage: "paintpalette")
       }
+      if laneLive {
+        LaneEmojiMenu(
+          lane: snapshot.lane,
+          onSet: { applyLaneEmoji($0, to: snapshot.lane.id) },
+          onAsk: { menuQuestion = .emoji(snapshot.lane) }
+        )
+        if syncService.canRenameBranch(of: snapshot.lane) {
+          Button {
+            Task { menuQuestion = await LaneBranchRenaming.ask(snapshot.lane, sync: syncService) }
+          } label: {
+            Label("Rename branch…", systemImage: "arrow.triangle.branch")
+          }
+        }
+      }
     }
     Button {
       openLaneIds = [snapshot.lane.id]
@@ -1032,11 +1053,18 @@ extension LanesTabView {
       archiveOrRestoreButton(snapshot, archiveRole: .destructive)
     }
     cloudLaneDeleteButton(snapshot)
-    Button {
-      UIPasteboard.general.string = snapshot.lane.worktreePath
-    } label: {
-      Label("Copy path", systemImage: "doc.on.doc")
-    }
+    let pullRequest = model.pullRequests.first { $0.laneId == snapshot.lane.id }
+    LaneOpenInWebMenuItem(lane: snapshot.lane, pullRequest: pullRequest)
+    LaneCopyMenu(lane: snapshot.lane, pullRequest: pullRequest)
+  }
+
+  func applyLaneEmoji(_ emoji: String?, to laneId: String) {
+    changeLane(LaneChange(
+      laneId: laneId,
+      failure: "Couldn’t change the emoji",
+      draw: { $0.emoji = emoji },
+      send: { try await syncService.updateLaneAppearance(laneId, emoji: .some(emoji)) }
+    ))
   }
 
   func applyLaneColor(_ hex: String, to laneId: String) {

@@ -330,7 +330,7 @@ let syncPlaceChangedError = NSError(domain: "ADE", code: 51, userInfo: [
 ])
 
 extension SyncService {
-  private func place(machineKey: String?, projectId: String?, rootPath: String?) -> SyncPlace {
+  func place(machineKey: String?, projectId: String?, rootPath: String?) -> SyncPlace {
     if isCloudFleetKey(machineKey) { return SyncPlace(machineKey: machineKey, projectId: nil, rootPath: nil) }
     return SyncPlace(
       machineKey: machineKey,

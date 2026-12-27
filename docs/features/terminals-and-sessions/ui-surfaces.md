@@ -75,6 +75,7 @@ services are in [pty-and-sessions.md](./pty-and-sessions.md).
 |---|---|
 | `apps/ios/ADE/Views/Work/WorkRootScreen.swift` (+ extensions, `WorkRootComponents.swift`) | The phone's Work list; same visibility rule as desktop. |
 | `WorkSessionRowCard.swift`, `WorkSessionGrouping.swift`, `WorkStreamGroupBuckets.swift`, `WorkSpawnNesting.swift`, `WorkLaneFocus.swift` | Rows, grouping, four-shelf Workstream Groups, quiet zone, nesting, Focus rule. |
+| `WorkLeadDeleteSheet.swift`, `WorkLeadDeleteModel.swift`, `WorkMenuQuestions.swift` | Delete Lead with its lanes and chats; the questions and shared entries of the chat and lane menus. |
 | `TerminalSessionScreen.swift`, `SwiftTermSessionView.swift` | SwiftTerm terminal: `sinceOffset` subscribe, gap recovery, ordered input. |
 | `WorkChatSessionView.swift`, `WorkNewChatScreen.swift` and composer/card views | Chat and new-chat (DAEX chat or CLI session via `work.startCliSession`). |
 | `WorkImportSessionScreen.swift`, `WorkExternalSessionAffordances.swift` | Import flow and the Swift port of the import policy. |
