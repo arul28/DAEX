@@ -300,8 +300,16 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  * The Integrations page the URL has open, or null for the home grid. A hash
  * wins: a settings search result keeps the query string, so a stale
  * `integration=` from the page open before it must not override its target.
+ *
+ * The MCP servers page is empty on the web, so its old links open the home
+ * there, and `useSettingsLinkNotice` says where to change the servers.
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
+  const page = namedIntegration(searchParams, hash);
+  return page === "mcp" && !sectionHasAvailableEntries(["mcp.servers"]) ? null : page;
+}
+
+function namedIntegration(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
   if (decoded.toLowerCase() === "connect-apps") return null;
   const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
