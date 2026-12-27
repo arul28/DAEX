@@ -9,6 +9,7 @@ export type SettingsPageHeaderOverride = {
   title: string;
   badge?: string | null;
   subtitle?: string | null;
+  subtitleNode?: ReactNode;
   backLabel?: string;
   onBack?: () => void;
 };
@@ -28,6 +29,7 @@ export function SettingsSubPageHeader({
   title,
   badge,
   subtitle,
+  subtitleNode,
   backLabel,
   onBack,
   actions,
@@ -35,9 +37,12 @@ export function SettingsSubPageHeader({
   const setHeader = useContext(SettingsPageHeaderContext);
   const iconRef = useRef(icon);
   iconRef.current = icon;
+  const subtitleNodeRef = useRef(subtitleNode);
+  subtitleNodeRef.current = subtitleNode;
   const onBackRef = useRef(onBack);
   onBackRef.current = onBack;
   const hasIcon = Boolean(icon);
+  const hasSubtitleNode = Boolean(subtitleNode);
   const hasBack = Boolean(onBack);
 
   useLayoutEffect(() => {
@@ -47,11 +52,12 @@ export function SettingsSubPageHeader({
       title,
       badge: badge ?? null,
       subtitle: subtitle ?? null,
+      subtitleNode: hasSubtitleNode ? subtitleNodeRef.current : undefined,
       backLabel,
       onBack: hasBack ? () => onBackRef.current?.() : undefined,
     });
     return () => setHeader(null);
-  }, [setHeader, title, badge, subtitle, backLabel, iconKey, hasIcon, hasBack]);
+  }, [setHeader, title, badge, subtitle, hasSubtitleNode, backLabel, iconKey, hasIcon, hasBack]);
 
   return actions ? <SettingsHeaderActions>{actions}</SettingsHeaderActions> : null;
 }

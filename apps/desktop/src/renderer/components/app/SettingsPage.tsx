@@ -616,6 +616,7 @@ export function SettingsPage({
   );
   const pageTitle = activeTab.label;
   const dynamicSubtitle = headerOverride?.subtitle || null;
+  const dynamicSubtitleNode = headerOverride?.subtitleNode ?? null;
   const pageSubtitle = dynamicSubtitle
     ?? (!subViewOpen && TABS_WITH_CAPTION.has(section) ? activeTab.description : null);
 
@@ -736,7 +737,15 @@ export function SettingsPage({
             {/* A page's own controls (a scope switch, a check button) sit here. */}
             <div ref={setHeaderSlot} className="ade-settings-page-actions" />
           </div>
-          {pageSubtitle ? (
+          {dynamicSubtitleNode ? (
+            <div
+              className="ade-settings-page-subtitle"
+              title={dynamicSubtitle ?? undefined}
+              data-ph-mask=""
+            >
+              {dynamicSubtitleNode}
+            </div>
+          ) : pageSubtitle ? (
             <p
               className="ade-settings-page-subtitle"
               title={pageSubtitle}

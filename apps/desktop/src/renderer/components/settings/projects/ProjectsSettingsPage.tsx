@@ -1,15 +1,18 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type CSSProperties } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { CaretRight, CircleNotch, Folder, MagnifyingGlass, X } from "@phosphor-icons/react";
+import { CaretRight, CircleNotch, Cloud, Folder, GitBranch, GithubLogo, LockSimple, MagnifyingGlass, X } from "@phosphor-icons/react";
 import { BRAND } from "../../../../shared/brand";
 import { accountRepoScopeKey } from "../../../../shared/accountSettingsScope";
 import { sameRepository } from "../../../../shared/repositoryAliases";
 import type { RepositoryCopy } from "../../../../shared/repositoryTab";
+import { cachedAccountMachinesNow, onAccountMachinesRead } from "../../../lib/account";
 import { isWebClientMode } from "../../../lib/webClientMode";
 import { ipcErrorMessage } from "../../../lib/format";
+import { rendererHostPlatform } from "../../../lib/platform";
 import { matchesAllWords, searchWords } from "../../../lib/searchWords";
 import type { RepositoryCopySources } from "../../../state/useRepositoryCopies";
 import { MiddleTruncatedPath, welcomeDisplayPath, welcomeRelativeTime } from "../../projects/projectPathText";
+import { MachineAvatar, PresenceDot, machineFormFactor, machinePlatform } from "../../remoteTargets/MachineIdentity";
 import { formatMeasuredBytes } from "../storage/storageView";
 import { originUrlForBinding } from "../../lanes/laneMachines";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
@@ -126,66 +129,155 @@ function CopySize({ copy }: { copy: RepositoryCopy }) {
   return <span className="ade-projects-size" title={state.title}>{state.text}</span>;
 }
 
+/** Calibrated project emblem hues that read crisply in both dark and light themes. */
+const PROJECT_ACCENT_PALETTE = [
+  "#5e81f4",
+  "#2bc4b4",
+  "#8b7cf6",
+  "#e08a49",
+  "#3aa8e8",
+  "#47c288",
+] as const;
+
+function projectAccentColor(key: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i += 1) {
+    hash ^= key.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return PROJECT_ACCENT_PALETTE[(hash >>> 0) % PROJECT_ACCENT_PALETTE.length]!;
+}
+
+function projectMonogram(name: string): string {
+  const parts = name.trim().split(/[-_.\s/]+/).filter(Boolean);
+  if (parts.length >= 2) return `${parts[0]![0]}${parts[1]![0]}`.toUpperCase();
+  return (parts[0]?.slice(0, 1) || "?").toUpperCase();
+}
+
+function copyPlatformHint(
+  copy: RepositoryCopy,
+  sources: RepositoryCopySources,
+  directory: ReturnType<typeof cachedAccountMachinesNow>,
+) {
+  const connection = sources.connections.find((c) => c.target.id === copy.machineId);
+  const directoryEntry = copy.machineKey ? directory?.find((m) => m.machineKey === copy.machineKey) : undefined;
+  return machinePlatform(
+    copy.isThisMachine ? rendererHostPlatform() : null,
+    directoryEntry?.platform,
+    connection?.arch,
+    copy.machineName,
+  );
+}
+
 function CopyRow({
   entry,
   copy,
   sources,
+  directory,
   webMode,
 }: {
   entry: ProjectEntry;
   copy: RepositoryCopy;
   sources: RepositoryCopySources;
+  directory: ReturnType<typeof cachedAccountMachinesNow>;
   webMode: boolean;
 }) {
+  const [measureSize, setMeasureSize] = useState(false);
   const lastUsed = relative(lastUsedAt(copy, sources));
   const seen = relative(copy.lastSeenAt);
   // Only a copy this client can reach is read or removed; DAEX Cloud lane computers are listed, never called.
   const reachable = copy.online && copy.address != null && !copy.isAdeCloud;
-  let status: string;
-  if (copy.isAdeCloud) status = seen ? `${BRAND.CLOUD_NAME} lane computer, last seen ${seen}` : `${BRAND.CLOUD_NAME} lane computer`;
-  else if (!copy.online) status = seen ? `Offline, last seen ${seen}` : "Offline";
-  else if (!copy.address) status = "The folder is missing on this computer";
-  else status = lastUsed ? `Last used ${lastUsed}` : "Online";
+  let statusText: string;
+  let presence: "online" | "offline" | "error";
+  if (copy.isAdeCloud) {
+    presence = "offline";
+    statusText = seen ? `${BRAND.CLOUD_NAME} · ${seen}` : BRAND.CLOUD_NAME;
+  } else if (!copy.online) {
+    presence = "offline";
+    statusText = seen ? `Offline · ${seen}` : "Offline";
+  } else if (!copy.address) {
+    presence = "error";
+    statusText = "Folder missing";
+  } else {
+    presence = "online";
+    statusText = lastUsed ? `Online · ${lastUsed}` : "Online";
+  }
   const removable = reachable && !webMode;
+  const platform = copyPlatformHint(copy, sources, directory);
+  const formFactor = machineFormFactor({ name: copy.machineName });
   return (
-    <ModernRow
-      leading={<span className="kit-dot" data-state={reachable ? "ok" : undefined} aria-hidden style={{ flexShrink: 0 }} />}
-      title={(
-        <span className="ade-projects-copy-title">
+    <div className="ade-projects-copy-row">
+      {copy.isAdeCloud ? (
+        <span className="ade-projects-cloud-glyph" aria-hidden>
+          <Cloud size={17} weight="duotone" />
+        </span>
+      ) : (
+        <MachineAvatar
+          colorKey={copy.machineKey ?? copy.machineId}
+          name={copy.machineName}
+          platform={platform}
+          formFactor={formFactor}
+          size={34}
+        />
+      )}
+      <div className="ade-projects-copy-main" data-ph-mask="">
+        <div className="ade-projects-copy-title">
           <span className="ade-projects-ellipsis" title={copy.machineName}>{machineLabel(copy, sources.machineNames)}</span>
           {copy.isMain ? <span className="kit-tag" data-tone="accent">Main</span> : null}
-        </span>
-      )}
-      hint={(
-        <span className="ade-projects-copy-hint">
+        </div>
+        <div className="ade-projects-copy-sub">
           <code className="ade-projects-path">
             <MiddleTruncatedPath path={welcomeDisplayPath(copy.rootPath)} title={copy.rootPath} />
           </code>
-          <span className="ade-projects-copy-meta">
-            <span>{status}</span>
-            {reachable && !webMode ? <CopySize copy={copy} /> : null}
-          </span>
+          {reachable && !webMode && measureSize ? <CopySize copy={copy} /> : null}
+        </div>
+      </div>
+      <div className="ade-projects-copy-end">
+        <span className="ade-projects-copy-status" data-state={presence}>
+          <PresenceDot state={presence} />
+          <span>{statusText}</span>
         </span>
-      )}
-      control={removable ? (
-        <button
-          type="button"
-          className="ade-modern-btn"
-          data-size="sm"
-          onClick={() => requestRemoveCopy(entry, copy)}
-        >
-          Remove…
-        </button>
-      ) : undefined}
-    />
+        {removable ? (
+          <div className="ade-projects-copy-actions">
+            {!measureSize ? (
+              <button
+                type="button"
+                className="ade-modern-btn"
+                data-variant="ghost"
+                data-size="sm"
+                onClick={() => setMeasureSize(true)}
+              >
+                Check size
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="ade-modern-btn"
+              data-size="sm"
+              onClick={() => requestRemoveCopy(entry, copy)}
+            >
+              Remove…
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
   );
 }
 
-function ProjectIcon({ entry }: { entry: ProjectEntry }) {
+function ProjectIcon({ entry, size = "md" }: { entry: ProjectEntry; size?: "md" | "lg" }) {
+  const accent = projectAccentColor(entry.project.repoKey || entry.project.id);
+  const style = { "--project-accent": accent } as CSSProperties;
+  if (entry.project.iconDataUrl) {
+    return (
+      <span className="ade-project-emblem" data-size={size} data-kind="image" style={style} aria-hidden>
+        <img src={entry.project.iconDataUrl} width={size === "lg" ? 26 : 22} height={size === "lg" ? 26 : 22} alt="" loading="lazy" />
+      </span>
+    );
+  }
   return (
-    <span className="ade-project-mcp-icon" aria-hidden>
-      {entry.project.iconDataUrl ? <img src={entry.project.iconDataUrl} width={22} height={22} alt="" loading="lazy" />
-        : <Folder size={17} weight="duotone" />}
+    <span className="ade-project-emblem" data-size={size} data-kind="monogram" style={style} aria-hidden>
+      <span className="ade-project-emblem-letter" data-ph-mask="">{projectMonogram(entry.name)}</span>
     </span>
   );
 }
@@ -199,20 +291,49 @@ function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
   current: boolean;
 }) {
   const navigate = useNavigate();
-  const [showCopies, setShowCopies] = useState(false);
+  const directory = useSyncExternalStore(onAccountMachinesRead, cachedAccountMachinesNow);
   const latest = relative(Math.max(0, ...entry.copies.map((copy) => lastUsedAt(copy, sources) ?? 0)));
   const { project } = entry;
   const overview = [
     project.storageKind === "github" ? `GitHub · ${entry.repository}` : entry.repository,
-    project.defaultBranch, latest ? `Last active ${latest}` : null,
+    project.defaultBranch, latest ? `Active ${latest}` : null,
   ].filter(Boolean).join(" · ");
+  const subtitleNode = (
+    <span className="ade-project-meta-strip">
+      <span className="ade-project-meta-repo">
+        {project.storageKind === "github" ? (
+          <GithubLogo size={13} weight="fill" className="ade-project-meta-icon" aria-hidden />
+        ) : project.storageKind === "daex" ? (
+          <LockSimple size={12} weight="fill" className="ade-project-meta-icon" aria-hidden />
+        ) : (
+          <Folder size={12} weight="duotone" className="ade-project-meta-icon" aria-hidden />
+        )}
+        {project.storageKind === "github" && project.owner ? (
+          <span className="ade-project-meta-name">
+            <span className="ade-project-meta-owner">{project.owner}/</span>
+            <span className="ade-project-meta-slug">{project.name}</span>
+          </span>
+        ) : (
+          <span className="ade-project-meta-slug">{entry.repository}</span>
+        )}
+      </span>
+      {project.defaultBranch ? (
+        <span className="ade-project-meta-branch">
+          <GitBranch size={11} weight="bold" aria-hidden />
+          <span>{project.defaultBranch}</span>
+        </span>
+      ) : null}
+      {latest ? <span className="ade-project-meta-active">Active {latest}</span> : null}
+    </span>
+  );
   return (
-    <div className="ade-settings-stack">
+    <div className="ade-settings-stack ade-projects-detail-page">
       <SettingsSubPageHeader
-        icon={<ProjectIcon entry={entry} />}
+        icon={<ProjectIcon entry={entry} size="lg" />}
         iconKey={entry.project.iconDataUrl ?? entry.project.id}
         title={entry.name}
         subtitle={overview || null}
+        subtitleNode={subtitleNode}
         backLabel="Back to Your projects"
         onBack={onBack}
         actions={current ? (
@@ -222,24 +343,30 @@ function ProjectDetail({ entry, sources, webMode, settings, onBack, current }: {
         ) : null}
       />
       <ProjectConnections entry={entry} settings={settings} sources={sources} webMode={webMode} />
-      <ModernSection group="Computers and storage" title="Computers and storage"
-        hint="See folders, main copies and space used on connected computers.">
+      <ModernSection
+        group="Computers and storage"
+        anchor="projects-copies"
+        title="Computers and storage"
+        hint="Folders, main copy, and disk space across your computers."
+        actions={entry.copies.length > 0 ? (
+          <span className="ade-project-section-count">
+            {entry.copies.length} {entry.copies.length === 1 ? "copy" : "copies"}
+          </span>
+        ) : undefined}
+      >
         <ModernRows>
-          <button type="button" className="ade-projects-row-head" aria-expanded={showCopies}
-            onClick={() => setShowCopies((shown) => !shown)}>
-            <span className="ade-projects-row-text">
-              <span className="ade-projects-row-name">{entry.copies.length} {entry.copies.length === 1 ? "copy" : "copies"}</span>
-              <span className="ade-projects-row-repo">{[...new Set(entry.copies.map((copy) => copy.isAdeCloud ? BRAND.CLOUD_NAME : copy.machineName))].join(", ")}</span>
-            </span>
-            <CaretRight size={12} weight="bold" className="ade-projects-caret" aria-hidden />
-          </button>
-          {showCopies ? (
-            <div className="ade-projects-copies">
-              {entry.copies.length ? entry.copies.map((copy) => (
-                <CopyRow key={`${copy.machineId}\n${copy.rootPath}`} entry={entry} copy={copy} sources={sources} webMode={webMode} />
-              )) : <p className="ade-projects-copies-empty">Open the project from Home to add a folder.</p>}
-            </div>
-          ) : null}
+          {entry.copies.length ? entry.copies.map((copy) => (
+            <CopyRow
+              key={`${copy.machineId}\n${copy.rootPath}`}
+              entry={entry}
+              copy={copy}
+              sources={sources}
+              directory={directory}
+              webMode={webMode}
+            />
+          )) : (
+            <p className="ade-projects-copies-empty">No folders on your computers yet. Open the project from Home to add one.</p>
+          )}
         </ModernRows>
       </ModernSection>
     </div>
