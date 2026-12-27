@@ -57,6 +57,8 @@ struct WhatsNewSheet: View {
 
   @State private var current: String?
   @State private var readSince = Date()
+  /// Pages this window has counted: each once, however often the person comes back.
+  @State private var counted: Set<String> = []
   @ScaledMetric(relativeTo: .body) private var typeScale: CGFloat = 1
   @Environment(\.dismiss) private var dismiss
   @Environment(\.scenePhase) private var scenePhase
@@ -128,7 +130,7 @@ struct WhatsNewSheet: View {
   /// would use up the phone's events for the day.
   private func left(_ id: String, end: ADEAnalyticsWhatsNewEnd) {
     defer { readSince = Date() }
-    guard automatic, Date().timeIntervalSince(readSince) >= 1 else { return }
+    guard automatic, Date().timeIntervalSince(readSince) >= 1, counted.insert(id).inserted else { return }
     ProductAnalytics.shared.captureWhatsNewPage(id, end: end)
   }
 
@@ -287,6 +289,8 @@ private struct WhatsNewPageView: View {
         }
       }
     }
+    // Stills every entrance under it, the pictures' own springs too.
+    .transaction { if reduceMotion { $0.disablesAnimations = true } }
     .task(id: isCurrent) { arrive() }
   }
 

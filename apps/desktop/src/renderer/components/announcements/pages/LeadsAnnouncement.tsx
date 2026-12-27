@@ -24,7 +24,7 @@ export default function LeadsAnnouncement({ close }: AnnouncementPageProps) {
       close={close}
       place={{ icon: <UsersThree weight="fill" />, name: "Leads" }}
       headline="One chat that *runs the rest*."
-      sentence="Give a Lead the whole job. It splits the work into chats, on any model, keeps track of them all, and tells you when it's done or needs you."
+      sentence="Give a Lead the whole job. It splits the work into chats, keeps track of them all, and tells you when it's done or needs you."
       character={<LeadAvatar avatar={ROCKET} size={152} state="working" />}
       callouts={[
         { spot: "left", icon: <Stack weight="fill" />, title: "A tidy list", detail: "Its chats stay inside the Lead" },

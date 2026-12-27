@@ -195,11 +195,12 @@ export function dueAnnouncements(
 ): AnnouncementPageDef[] {
   return newestFirst(ANNOUNCEMENT_PAGES)
     .filter((page) => {
-      if (seen[page.id] !== undefined || !availableHere(page)) return false;
+      if (seen[page.id] !== undefined) return false;
       const added = announcementAddedAt(page);
       if (createdAt != null && added < createdAt) return false;
       const anchor = firstAvailable[page.id] ?? added;
-      return anchor > lastShownAt && now - anchor <= FRESH_MS;
+      // Asked last: it can start a server read, which a page past its time never needs.
+      return anchor > lastShownAt && now - anchor <= FRESH_MS && availableHere(page);
     })
     .slice(0, PAGES_PER_SHOWING);
 }

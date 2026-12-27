@@ -1336,6 +1336,7 @@ export function checkCiScopeGates(root = DEFAULT_ROOT) {
     .map((job) => `.github/workflows/ci.yml: job \`${job}\` must wait for scope and skip by its own name, and be listed in scripts/ci/ci-scope.mjs.`);
 }
 
+const WHATS_NEW_CATALOGUE_REL = "apps/desktop/src/renderer/components/announcements/announcementPages.ts";
 const WHATS_NEW_IDS_REL = "apps/desktop/src/shared/types/productAnalytics.ts";
 const WHATS_NEW_IOS_REL = "apps/ios/ADE/App/WhatsNew.swift";
 const IOS_ASSETS_REL = "apps/ios/ADE/Assets.xcassets";
@@ -1348,13 +1349,19 @@ export function checkWhatsNewPagesMatch(root = DEFAULT_ROOT) {
   if (desktop === null || phone === null) return [];
   const list = /WHATS_NEW_CATALOGUE_PAGE_IDS = \[([^\]]*)\]/.exec(desktop)?.[1] ?? "";
   const desktopIds = [...list.matchAll(/"([\w-]+)"/g)].map(([, id]) => id);
-  const phoneIds = [...phone.matchAll(/\bid: "([\w-]+)", title:/g)].map(([, id]) => id);
+  const phoneIds = [...phone.matchAll(/^\s*id: "([\w-]+)", title:/gm)].map(([, id]) => id);
   const errors = [];
   if (desktopIds.length === 0 || desktopIds.join() !== phoneIds.join()) {
     errors.push(`${WHATS_NEW_IOS_REL}: its pages must be WHATS_NEW_CATALOGUE_PAGE_IDS (${WHATS_NEW_IDS_REL}), in that order.`);
   }
+  // The window itself reads the catalogue, not the id list.
+  const catalogue = read(WHATS_NEW_CATALOGUE_REL);
+  const shownIds = catalogue === null ? desktopIds : [...catalogue.matchAll(/^ {4}id: "([\w-]+)",/gm)].map(([, id]) => id);
+  if (desktopIds.join() !== shownIds.join()) {
+    errors.push(`${WHATS_NEW_CATALOGUE_REL}: its pages must be WHATS_NEW_CATALOGUE_PAGE_IDS (${WHATS_NEW_IDS_REL}), in that order.`);
+  }
   for (const [, picture] of phone.matchAll(/\.(?:phone|window)\("(\w+)"/g)) {
-    if (!fs.existsSync(path.join(root, IOS_ASSETS_REL, `${picture}.imageset`))) {
+    if (!fs.existsSync(path.join(root, IOS_ASSETS_REL, `${picture}.imageset`, `${picture}.jpg`))) {
       errors.push(`${WHATS_NEW_IOS_REL}: picture ${picture} is not in ${IOS_ASSETS_REL}.`);
     }
   }

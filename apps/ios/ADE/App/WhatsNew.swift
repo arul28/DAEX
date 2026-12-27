@@ -52,7 +52,7 @@ struct WhatsNewPage: Identifiable, Equatable {
     WhatsNewPage(
       id: "leads", title: "Leads", symbol: "person.3.fill", place: "Leads",
       headline: "One chat that *runs the rest*.",
-      sentence: "Give a Lead the whole job. It splits the work into chats, on any model, and tells you when it's done or needs you.",
+      sentence: "Give a Lead the whole job. It splits the work into chats, keeps track of them, and tells you when it's done or needs you.",
       art: .phone("WhatsNewLeads", label: "The Work list with two Leads at the top, one of them running three chats"),
       callouts: [
         Callout(symbol: "square.stack.3d.up.fill", tint: WhatsNewTint.violet, title: "A tidy list", detail: "Its chats stay inside the Lead"),

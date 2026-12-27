@@ -160,14 +160,14 @@ private struct WhatsNewEveryday: View {
   let room: CGFloat
 
   private static let items: [(symbol: String, tint: Color, title: String, detail: String)] = [
-    ("magnifyingglass", WhatsNewTint.violet, "Search", "Any chat, PR or file, in any project."),
+    ("magnifyingglass", WhatsNewTint.violet, "Search", "On your computer: any chat, PR or file."),
     ("eye.slash.fill", WhatsNewTint.sky, "Streamer mode", "Covers your email while you share your screen."),
     ("arrow.triangle.2.circlepath", WhatsNewTint.amber, "Wait for a merge", "A chat waits for a PR, then wakes up."),
-    ("arrow.uturn.backward", WhatsNewTint.green, "Rewind", "Undo edits back to any message."),
+    ("arrow.uturn.backward", WhatsNewTint.green, "Rewind", "On your computer: undo edits to any message."),
     ("text.bubble.fill", WhatsNewTint.sky, "Comments", "On a reply, an image or a video."),
     ("bubble.left.and.bubble.right.fill", WhatsNewTint.green, "Side chats", "Ask aside. The chat stays on track."),
     ("music.note", Color(red: 0x1D / 255, green: 0xB9 / 255, blue: 0x54 / 255), "Spotify", "Control it from \(Brand.name) on your computer."),
-    ("square.and.arrow.down.fill", WhatsNewTint.violet, "From T3 Code?", "Bring your projects and chats."),
+    ("square.and.arrow.down.fill", WhatsNewTint.violet, "From T3 Code?", "Bring your chats in on your computer."),
   ]
 
   var body: some View {
