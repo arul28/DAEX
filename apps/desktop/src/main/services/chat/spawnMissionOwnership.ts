@@ -1,6 +1,5 @@
 import { HOST_ONLY_CHAT_METADATA_KEYS } from "../../../shared/chatAutoResume";
 import { steerReachedModel } from "../../../shared/chatTranscript";
-import type { PrWatchChange } from "../../../shared/prWatch";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatEventMetadata } from "../../../shared/types/chat";
 
 /**
@@ -185,32 +184,65 @@ export const turnHasChecksPassedPrWatchWake = (
   );
 
 /**
+ * Identity of one active PR watch row on a child chat, used to distinguish
+ * genuinely newly armed watches from incidental metadata changes (such as a
+ * synthetic `gh:` watch being carried over onto a local PR row with the same
+ * `startedAt` and `githubPrNumber`, or a mode switch) and to verify that the
+ * specific watch behind a routine `remarks`-only wake is still armed.
+ */
+export type ActivePrWatchIdentity = {
+  watchId?: string;
+  prId?: string;
+  githubPrNumber?: number | null;
+  startedAt: string;
+};
+
+/**
  * Snapshot of DAEX-guaranteed continuations armed on a child chat (PR watches
  * and scheduled future one-shot wakeups). In-memory background shells and
  * passive monitors are deliberately excluded because they do not guarantee a
  * follow-up turn.
  */
 export type ReportContinuationSnapshot = {
-  prWatch: { count: number; token: string } | null;
+  prWatchToken: string | null;
+  prWatches: readonly ActivePrWatchIdentity[];
   wakeups: ReadonlySet<string>;
 };
 
+const isSameActivePrWatchInstance = (
+  startWatch: ActivePrWatchIdentity,
+  endWatch: ActivePrWatchIdentity,
+): boolean => {
+  if (startWatch.startedAt !== endWatch.startedAt) return false;
+  if (startWatch.watchId && endWatch.watchId && startWatch.watchId === endWatch.watchId) return true;
+  if (startWatch.prId && endWatch.prId && startWatch.prId === endWatch.prId) return true;
+  if (
+    startWatch.githubPrNumber != null
+    && endWatch.githubPrNumber != null
+    && startWatch.githubPrNumber === endWatch.githubPrNumber
+  ) {
+    return true;
+  }
+  return false;
+};
+
 /**
- * True when a turn newly armed a PR watch (or replaced one without reducing the
- * watch count) or newly scheduled a future one-shot wakeup that did not exist
- * when the turn opened. Fails closed (returns false) when `atStart` is unknown.
+ * True when a turn newly armed a PR watch (brand-new or restarted with a new
+ * `startedAt`) or newly scheduled a future one-shot wakeup that did not exist
+ * when the turn opened. Incidental metadata changes (e.g. `gh:` -> local PR
+ * row `carry` preserving `startedAt` + `githubPrNumber`, or mode switches) do
+ * not count as newly armed. Fails closed (returns false) when `atStart` is unknown.
  */
 export const didTurnArmNewContinuation = (
   atStart: ReportContinuationSnapshot | null | undefined,
   atEnd: ReportContinuationSnapshot,
 ): boolean => {
   if (!atStart) return false;
-  const armedNewPrWatch = atEnd.prWatch !== null && (
-    atStart.prWatch === null
-    || atEnd.prWatch.count > atStart.prWatch.count
-    || (atEnd.prWatch.count === atStart.prWatch.count && atEnd.prWatch.token !== atStart.prWatch.token)
-  );
-  if (armedNewPrWatch) return true;
+  for (const endWatch of atEnd.prWatches) {
+    if (!atStart.prWatches.some((startWatch) => isSameActivePrWatchInstance(startWatch, endWatch))) {
+      return true;
+    }
+  }
   for (const token of atEnd.wakeups) {
     if (!atStart.wakeups.has(token)) return true;
   }
@@ -218,36 +250,42 @@ export const didTurnArmNewContinuation = (
 };
 
 /**
- * PR Watch change kinds treated as routine in-flight PR maintenance while the
- * watch remains armed. Milestones (`checks_passed`), terminal outcomes
- * (`merged`, `closed`, `unreadable`), and stalled/evicted states (`no_checks`,
- * `merge_queue_removed`) always wake an `on_milestone` Lead.
+ * Only strictly `remarks`-only PR watch wakes count as routine progress under
+ * `on_milestone`. `checks_passed`, `checks_failed`, `conflicting`, mixed
+ * changes, terminal/stalled outcomes (`merged`, `closed`, `unreadable`,
+ * `no_checks`, `merge_queue_removed`), and unknown/absent `changeKinds` all
+ * wake the Lead by default because PR Watch only emits transitions and may
+ * never fire again if the child finishes without pushing a fix.
  */
-const ROUTINE_PR_WATCH_CHANGE_KINDS: ReadonlySet<PrWatchChange["kind"]> = new Set([
-  "remarks",
-  "checks_failed",
-  "conflicting",
-]);
-
 const isRoutinePrWatchWake = (
   wake: NonNullable<AgentChatEventMetadata["prWatchWake"]>,
-): boolean => {
-  if (wake.checksPassed === true) return false;
-  if (!Array.isArray(wake.changeKinds)) return true;
-  return wake.changeKinds.length > 0 && wake.changeKinds.every((kind) => ROUTINE_PR_WATCH_CHANGE_KINDS.has(kind));
-};
+): boolean =>
+  wake.checksPassed !== true
+  && Array.isArray(wake.changeKinds)
+  && wake.changeKinds.length > 0
+  && wake.changeKinds.every((kind) => kind === "remarks");
+
+const isSpecificPrWatchActive = (
+  wake: NonNullable<AgentChatEventMetadata["prWatchWake"]>,
+  endWatches: readonly ActivePrWatchIdentity[],
+): boolean =>
+  endWatches.some((watch) =>
+    (Boolean(watch.watchId) && watch.watchId === wake.watchId)
+    || (Boolean(watch.prId) && watch.prId === wake.prId)
+    || (watch.githubPrNumber != null && watch.githubPrNumber === wake.githubPrNumber),
+  );
 
 /**
  * Decides whether a completed subagent turn qualifies as routine intermediate
  * progress for an `on_milestone` Lead, using only structured host provenance:
+ * - Unknown/missing `continuationsAtStart` (e.g. lost snapshot across restart)
+ *   never silences a completed report (fails open -> wakes Lead).
  * - Never auto-quiets turns containing a human message.
- * - Never auto-quiets milestone/terminal/stalled PR watch wakes.
+ * - Never auto-quiets non-`remarks` PR watch wakes (including `checks_failed`,
+ *   `conflicting`, `checks_passed`, mixed changes, or unknown `changeKinds`).
  * - Auto-quiets a turn that newly armed a PR watch or future wakeup timer.
- * - Auto-quiets a turn driven solely by routine PR watch progress while that
- *   watch remains armed without dropping a watch.
- * - Fails open (wakes the Lead) for unrelated parent follow-ups, fired
- *   one-shot wakeups that did not re-arm, terminal watch wakes, and unknown
- *   restart baselines.
+ * - Auto-quiets a turn driven solely by `remarks`-only PR watch wake(s) only
+ *   while THAT specific watch remains active (never inferred from another watch).
  */
 export const isRoutineLeadMilestoneTurn = (args: {
   history: readonly AgentChatEventEnvelope[];
@@ -255,6 +293,7 @@ export const isRoutineLeadMilestoneTurn = (args: {
   continuationsAtStart: ReportContinuationSnapshot | null | undefined;
   continuationsAtEnd: ReportContinuationSnapshot;
 }): boolean => {
+  if (!args.continuationsAtStart) return false;
   const turnMessages = collectTurnUserMessages(args.history, args.turnId);
   if (turnMessages.some((event) => isHumanChildMessage(event))) return false;
   if (turnMessages.some((event) => event.metadata?.prWatchWake && !isRoutinePrWatchWake(event.metadata.prWatchWake))) {
@@ -266,10 +305,9 @@ export const isRoutineLeadMilestoneTurn = (args: {
   const onlyRoutinePrWatch = turnMessages.length > 0
     && turnMessages.every((event) => Boolean(event.metadata?.prWatchWake && isRoutinePrWatchWake(event.metadata.prWatchWake)));
   if (!onlyRoutinePrWatch) return false;
-  const endPr = args.continuationsAtEnd.prWatch;
-  if (!endPr) return false;
-  const startPr = args.continuationsAtStart?.prWatch;
-  return !startPr || endPr.count >= startPr.count;
+  return turnMessages.every(
+    (event) => Boolean(event.metadata?.prWatchWake && isSpecificPrWatchActive(event.metadata.prWatchWake, args.continuationsAtEnd.prWatches)),
+  );
 };
 
 export const formatHumanChildMessageAnnotation = (count: number): string | null => {

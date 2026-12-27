@@ -165,15 +165,17 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   run?" mirrors too: it lets the child go on, but only the person can answer it. It
   stays open when the child's turn ends (`pendingInputRequestOutlivesItsTurn`).
 - **Reporting, anti-splice queuing & silent wakes:** With `childReportMode: "on_milestone"`
-  (default), a completed subagent turn stays quiet only when structured host provenance
-  shows genuine routine progress — a turn that newly armed a PR watch or scheduled
-  one-shot wakeup, or a routine PR watch turn whose watch remains armed — and no human
-  message landed in the turn. The mere presence of an existing PR watch, future timer,
-  passive monitor, or background shell does not suppress unrelated parent or human
-  follow-ups, fired one-shot wakeups or terminal watches, or PR watch milestones/terminal
-  outcomes (`checks_passed`, `merged`, `closed`, `unreadable`, `no_checks`,
-  `merge_queue_removed`); explicit `--quiet-report` and `--alert-parent` keep their
-  existing overrides. A child in another
+  (default), a completed subagent turn stays quiet only when its turn-start continuation
+  snapshot is known, no human message landed in the turn, and either (a) the turn newly
+  armed a PR watch or scheduled one-shot wakeup (ignoring incidental watch metadata
+  handoffs such as `gh:` to local PR row adoption), or (b) the turn answered a strictly
+  `remarks`-only PR watch wake while that same watch remains active. The mere presence of
+  an existing PR watch, another watch, a future timer, a passive monitor, or a background
+  shell does not suppress unrelated parent or human follow-ups, fired one-shot wakeups or
+  terminal watches, unknown turn-start snapshots, or PR watch transitions/milestones
+  (`checks_passed`, `checks_failed`, `conflicting`, mixed changes, unknown `changeKinds`,
+  `merged`, `closed`, `unreadable`, `no_checks`, `merge_queue_removed`); explicit
+  `--quiet-report` and `--alert-parent` keep their existing overrides. A child in another
   project or on another computer gets the mode from its Lead's calls there
   (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
   coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).

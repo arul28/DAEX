@@ -186,7 +186,7 @@ describe("DAEX Leads runtime contracts", () => {
     };
     const wakePr = (sessionId: string, num: number, mode: "watch" | "ship", checksPassed?: true) => service.messageSession({
       sessionId, kind: "wake", text: `Update on PR #${num}: ${checksPassed ? "All required checks passed." : "1 new comment."}`,
-      metadata: { prWatchWake: { watchId: `w-${num}`, prId: `pr-${num}`, githubPrNumber: num, mode, ...(checksPassed ? { checksPassed: true as const } : {}), card: { cardId: `card-${num}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${num}`, fallbackText: `PR #${num}` } } },
+      metadata: { prWatchWake: { watchId: `w-${num}`, prId: `pr-${num}`, githubPrNumber: num, mode, ...(checksPassed ? { checksPassed: true as const } : {}), changeKinds: [checksPassed ? "checks_passed" as const : "remarks" as const], card: { cardId: `card-${num}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${num}`, fallbackText: `PR #${num}` } } },
     });
     const waitDone = (id: string, n: number) => vi.waitFor(() => expect(eventsOf(events, id, "done")).toHaveLength(n), { timeout: 5_000 });
     const waitQuiet = (n: number) => vi.waitFor(() => expect(events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.quietProgress === true)).toHaveLength(n));

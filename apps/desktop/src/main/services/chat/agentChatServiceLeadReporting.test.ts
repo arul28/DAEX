@@ -7,6 +7,7 @@ import {
   waitForEvent,
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
+import { ACTIVE_PR_WATCHES_READ_FAILED } from "../prs/prChatWatchStore";
 import { rememberExternalChat, setExternalParentRouter } from "./externalChats";
 import { describe, expect, it, vi } from "vitest";
 
@@ -444,5 +445,304 @@ describe("DAEX Lead milestone reporting provenance", () => {
     });
     await vi.waitFor(() => expect(eventsOf(events, normalParent.id, "done")).toHaveLength(1), { timeout: 5_000 });
     expect(wakesFor(normalParent.id, normalChild.id)).toHaveLength(1);
+  });
+
+  it("wakes once on checks_failed, conflicting, mixed/unknown PR watch kinds, lost turn-start snapshots, other-watch swaps, and incidental gh: watch handoffs while keeping remarks-only quiet", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const activePrWatches = new Map<string, {
+      count: number;
+      githubPrNumber: number;
+      startedAt: string;
+      fingerprint: string;
+      watches?: Array<{ watchId: string; prId: string; githubPrNumber: number; startedAt: string }>;
+    }>();
+    const holdLost = deferred(), lostStarted = deferred();
+    const holdCarry = deferred(), carryStarted = deferred();
+    const holdOtherWatch = deferred(), otherWatchStarted = deferred();
+    const holdQuietFail = deferred(), quietFailStarted = deferred();
+    let lostChildId = "";
+    let carryChildId = "";
+    let otherWatchChildId = "";
+
+    const { service } = createService({
+      onEvent: (env: AgentChatEventEnvelope) => events.push(env),
+      listActivePrWatches: () => activePrWatches as any,
+    });
+    mockClaudeStream((idx) => {
+      if (idx === 9) {
+        return textTurn("Staying quiet explicitly after pushing CI fix.", [], async () => {
+          quietFailStarted.resolve();
+          await holdQuietFail.promise;
+        });
+      }
+      if (idx === 10) {
+        return textTurn("Unwatched PR #7001 while PR #7002 stays active.", [], async () => {
+          otherWatchStarted.resolve();
+          await holdOtherWatch.promise;
+          activePrWatches.set(otherWatchChildId, {
+            count: 1,
+            githubPrNumber: 7002,
+            startedAt: "2026-12-27T03:05:00.000Z",
+            fingerprint: "pr-7002",
+            watches: [{ watchId: "w-7002", prId: "pr-7002", githubPrNumber: 7002, startedAt: "2026-12-27T03:05:00.000Z" }],
+          });
+        });
+      }
+      if (idx === 12) {
+        return textTurn("Answered Lead while gh: watch was adopted onto local PR row.", [], async () => {
+          carryStarted.resolve();
+          await holdCarry.promise;
+          activePrWatches.set(carryChildId, {
+            count: 1,
+            githubPrNumber: 7003,
+            startedAt: "2026-12-27T03:00:00.000Z",
+            fingerprint: "local-pr-7003",
+            watches: [{ watchId: "w-local-7003", prId: "local-pr-7003", githubPrNumber: 7003, startedAt: "2026-12-27T03:00:00.000Z" }],
+          });
+        });
+      }
+      if (idx === 14) {
+        return textTurn("Replied to comment after turn-start snapshot was absent.", [], async () => {
+          lostStarted.resolve();
+          await holdLost.promise;
+          service.setSpawnKind({ sessionId: lostChildId, spawnKind: "subagent" });
+        });
+      }
+      return "Done.";
+    });
+
+    const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Lead" });
+    await service.setSessionLead({ sessionId: lead.id, lead: createDefaultLeadConfig({ seed: lead.id, childReportMode: "on_milestone" }) });
+    const spawnChild = (title: string, spawnKind: "subagent" | "peer" = "subagent") => service.createSession({
+      laneId: "lane-2", provider: "claude", model: "sonnet", title, orchestrationParentSessionId: lead.id, spawnKind,
+    });
+    const card = { cardId: "c-7001", variant: "pr_watch_wake" as const, state: "terminal" as const, title: "PR", fallbackText: "PR" };
+    const quietFor = (childId: string) =>
+      events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.childSessionId === childId && (e.event as any).detail?.spawnCompletion?.quietProgress === true);
+    const wakesFor = (childId: string) =>
+      eventsOf(events, lead.id, "user_message").filter((e) => e.metadata?.spawnCompletion?.childSessionId === childId);
+
+    const c = await spawnChild("C-pr-transitions");
+    activePrWatches.set(c.id, {
+      count: 1,
+      githubPrNumber: 7001,
+      startedAt: "2026-12-27T03:00:00.000Z",
+      fingerprint: "pr-7001",
+      watches: [{ watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, startedAt: "2026-12-27T03:00:00.000Z" }],
+    });
+
+    // 1. remarks-only with known continuing watch stays quiet.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "1 new comment",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["remarks"], card } },
+    });
+    await vi.waitFor(() => expect(quietFor(c.id)).toHaveLength(1));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(0);
+
+    // 2. checks_failed wakes Lead once.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "CI failed",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["checks_failed"], card } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(1), { timeout: 5_000 });
+    expect(wakesFor(c.id)).toHaveLength(1);
+
+    // 3. conflicting wakes Lead once.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "Merge conflicts",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["conflicting"], card } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(2), { timeout: 5_000 });
+    expect(wakesFor(c.id)).toHaveLength(2);
+
+    // 4. Mixed changes (remarks + checks_failed) wake Lead once.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "Comment + failure",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["remarks", "checks_failed"], card } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(3), { timeout: 5_000 });
+    expect(wakesFor(c.id)).toHaveLength(3);
+
+    // 5. Unknown/missing changeKinds wakes Lead once.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "Legacy PR wake without changeKinds",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", card } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(4), { timeout: 5_000 });
+    expect(wakesFor(c.id)).toHaveLength(4);
+
+    // 6. Explicit --quiet-report on checks_failed stays quiet.
+    await service.messageSession({
+      sessionId: c.id, kind: "wake", text: "CI failed, fixing quietly",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["checks_failed"], card } },
+    });
+    await quietFailStarted.promise;
+    expect(service.requestQuietReport(c.id, true)).toEqual({ armed: true });
+    holdQuietFail.resolve();
+    await vi.waitFor(() => expect(quietFor(c.id)).toHaveLength(2));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(4);
+
+    // 7. remarks-only wake when THAT watch stops mid-turn while ANOTHER watch remains active wakes Lead.
+    const cOther = await spawnChild("C-other-watch");
+    otherWatchChildId = cOther.id;
+    activePrWatches.set(cOther.id, {
+      count: 2,
+      githubPrNumber: 7001,
+      startedAt: "2026-12-27T03:00:00.000Z",
+      fingerprint: "pr-7001+7002",
+      watches: [
+        { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, startedAt: "2026-12-27T03:00:00.000Z" },
+        { watchId: "w-7002", prId: "pr-7002", githubPrNumber: 7002, startedAt: "2026-12-27T03:05:00.000Z" },
+      ],
+    });
+    const otherWake = service.messageSession({
+      sessionId: cOther.id, kind: "wake", text: "Comment on PR #7001",
+      metadata: { prWatchWake: { watchId: "w-7001", prId: "pr-7001", githubPrNumber: 7001, mode: "watch", changeKinds: ["remarks"], card } },
+    });
+    await otherWatchStarted.promise;
+    holdOtherWatch.resolve();
+    await otherWake;
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(5), { timeout: 5_000 });
+    expect(wakesFor(cOther.id)).toHaveLength(1);
+
+    // 8. Incidental gh: -> local PR row handoff (same githubPrNumber + startedAt) mid-turn does not suppress a parent dispatch.
+    const cCarry = await spawnChild("C-carry-watch");
+    carryChildId = cCarry.id;
+    activePrWatches.set(cCarry.id, {
+      count: 1,
+      githubPrNumber: 7003,
+      startedAt: "2026-12-27T03:00:00.000Z",
+      fingerprint: "gh:acme/widgets#7003",
+      watches: [{ watchId: "w-gh-7003", prId: "gh:acme/widgets#7003", githubPrNumber: 7003, startedAt: "2026-12-27T03:00:00.000Z" }],
+    });
+    const carrySend = service.messageSession({
+      sessionId: cCarry.id, kind: "auto", text: "Answer Lead question.",
+      metadata: { spawnDispatch: { parentSessionId: lead.id, dispatchedAt: "2026-12-27T04:00:00.000Z" } },
+    });
+    await carryStarted.promise;
+    holdCarry.resolve();
+    await carrySend;
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(6), { timeout: 5_000 });
+    expect(wakesFor(cCarry.id)).toHaveLength(1);
+
+    // 9. Lost/missing turn-start snapshot (peer promoted to subagent mid-turn) fails open and wakes Lead even on remarks-only.
+    const cLost = await spawnChild("C-lost-snapshot", "peer");
+    lostChildId = cLost.id;
+    activePrWatches.set(cLost.id, {
+      count: 1,
+      githubPrNumber: 7004,
+      startedAt: "2026-12-27T03:00:00.000Z",
+      fingerprint: "pr-7004",
+      watches: [{ watchId: "w-7004", prId: "pr-7004", githubPrNumber: 7004, startedAt: "2026-12-27T03:00:00.000Z" }],
+    });
+    const lostWake = service.messageSession({
+      sessionId: cLost.id, kind: "wake", text: "1 new comment",
+      metadata: { prWatchWake: { watchId: "w-7004", prId: "pr-7004", githubPrNumber: 7004, mode: "watch", changeKinds: ["remarks"], card } },
+    });
+    await lostStarted.promise;
+    holdLost.resolve();
+    await lostWake;
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(7), { timeout: 5_000 });
+    expect(wakesFor(cLost.id)).toHaveLength(1);
+  });
+
+  it("fails open when a turn-start continuation read fails and verifies quiet vs every-wake Lead prompts and lead-update surviving no-reply", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const activePrWatches = new Map<string, {
+      count: number;
+      githubPrNumber: number;
+      startedAt: string;
+      fingerprint: string;
+      watches: Array<{ watchId: string; prId: string; githubPrNumber: number; startedAt: string }>;
+    }>();
+    let failNextPrWatchRead = false;
+    const sentPrompts: string[] = [];
+    let quietLeadId = "";
+    const makeTrackedHandle = (needsWarmup: boolean) => {
+      let streamCall = 0;
+      return {
+        send: vi.fn(async (msg: unknown) => { sentPrompts.push(JSON.stringify(msg)); }),
+        stream: vi.fn(() => (async function* () {
+          streamCall += 1;
+          if (needsWarmup && streamCall === 1) {
+            yield { type: "system", subtype: "init", session_id: `sdk-read-${Math.random()}`, slash_commands: [] };
+            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+            return;
+          }
+          yield { type: "stream_event", event: { type: "message_start", message: { id: `m-${Math.random()}` } } };
+          yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } };
+          yield { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Checked and updated." } } };
+          if (quietLeadId && sentPrompts.at(-1)?.includes("Finished check.")) {
+            service.postLeadUserUpdate({ sessionId: quietLeadId, text: "#7005 verified." });
+            service.markLeadTurnSilent({ sessionId: quietLeadId });
+          }
+          yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-read",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any;
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(() => makeTrackedHandle(true));
+    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(() => makeTrackedHandle(false));
+
+    const { service } = createService({
+      onEvent: (env: AgentChatEventEnvelope) => events.push(env),
+      listActivePrWatches: () => {
+        if (failNextPrWatchRead) {
+          failNextPrWatchRead = false;
+          const empty = new Map();
+          Object.defineProperty(empty, ACTIVE_PR_WATCHES_READ_FAILED, { value: true });
+          return empty as any;
+        }
+        return activePrWatches as any;
+      },
+    });
+
+    // 1. Failed turn-start PR watch read (ACTIVE_PR_WATCHES_READ_FAILED) must NOT make an already-armed watch look newly armed.
+    const quietLead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Quiet Lead" });
+    quietLeadId = quietLead.id;
+    await service.setSessionLead({ sessionId: quietLead.id, lead: createDefaultLeadConfig({ seed: quietLead.id, childReportMode: "on_milestone", quietBackgroundWakes: true }) });
+    const child = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-read-fail", orchestrationParentSessionId: quietLead.id, spawnKind: "subagent" });
+    activePrWatches.set(child.id, {
+      count: 1,
+      githubPrNumber: 7005,
+      startedAt: "2026-12-27T03:00:00.000Z",
+      fingerprint: "pr-7005",
+      watches: [{ watchId: "w-7005", prId: "pr-7005", githubPrNumber: 7005, startedAt: "2026-12-27T03:00:00.000Z" }],
+    });
+    failNextPrWatchRead = true;
+    await service.messageSession({
+      sessionId: child.id, kind: "auto", text: "Finished check.",
+      metadata: { spawnDispatch: { parentSessionId: quietLead.id, dispatchedAt: "2026-12-27T04:00:00.000Z" } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, quietLead.id, "done")).toHaveLength(1), { timeout: 5_000 });
+    // Quiet Lead path: receives Skip routine noise + lead-update guidance, and lead-update survives no-reply!
+    const quietDone = eventsOf(events, quietLead.id, "done")[0];
+    expect(quietDone).toMatchObject({ quiet: true, leadUpdated: true });
+    const updateBubble = eventsOf(events, quietLead.id, "text").find((e) => e.metadata?.leadUserUpdate === true);
+    expect(updateBubble?.text).toBe("#7005 verified.");
+    expect(updateBubble?.metadata?.leadInternal).not.toBe(true);
+    const quietPrompt = sentPrompts.find((p) => p.includes("Keep the user in the loop"));
+    expect(quietPrompt).toContain("Skip routine noise.");
+    expect(quietPrompt).toContain("daex chat lead-update");
+
+    // 2. Every-wake Lead path (quietBackgroundWakes: false): keeps routine wakes short, never suggests no-reply on wake.
+    const everyWakeLead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Every-wake Lead" });
+    await service.setSessionLead({ sessionId: everyWakeLead.id, lead: createDefaultLeadConfig({ seed: everyWakeLead.id, childReportMode: "on_milestone", quietBackgroundWakes: false }) });
+    const child2 = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-every", orchestrationParentSessionId: everyWakeLead.id, spawnKind: "subagent" });
+    const promptsBefore = sentPrompts.length;
+    await service.messageSession({
+      sessionId: child2.id, kind: "auto", text: "Report status.",
+      metadata: { spawnDispatch: { parentSessionId: everyWakeLead.id, dispatchedAt: "2026-12-27T04:00:00.000Z" } },
+    });
+    await vi.waitFor(() => expect(eventsOf(events, everyWakeLead.id, "done")).toHaveLength(1), { timeout: 5_000 });
+    const everyWakeDone = eventsOf(events, everyWakeLead.id, "done")[0];
+    expect(everyWakeDone.quiet).not.toBe(true);
+    const everyWakePrompts = sentPrompts.slice(promptsBefore).filter((p) => p.includes("Keep the user in the loop"));
+    expect(everyWakePrompts).toHaveLength(1);
+    expect(everyWakePrompts[0]).toContain("Keep routine wakes short.");
+    expect(everyWakePrompts[0]).not.toContain("Skip routine noise.");
+    expect(everyWakePrompts[0]).not.toContain("DAEX Lead wake:");
   });
 });

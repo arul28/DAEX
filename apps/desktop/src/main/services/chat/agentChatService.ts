@@ -2126,7 +2126,7 @@ import { findWindowsGitBash } from "../ai/windowsGitBash";
 import { checkGrokPermissionNeutralization } from "../ai/grokPermissionPreflight";
 import { isAcpAuthError, recordAcpAuthProbeResult } from "../ai/acpAuthProbe";
 import { AcpConnectionClosedError } from "./acpHost/acpConnection";
-import type { ActiveChatWatch } from "../prs/prChatWatchStore";
+import { ACTIVE_PR_WATCHES_READ_FAILED, type ActiveChatWatch } from "../prs/prChatWatchStore";
 import { envRequiresPrivateAcpProcess } from "./acpHost/acpSessionPool";
 import {
   acpAgentErrorText,
@@ -7418,8 +7418,11 @@ type ManagedChatSession = {
    * Snapshot of PR watches and scheduled wakeups already armed when this
    * subagent's current turn opened, so `on_milestone` reporting distinguishes
    * a turn that armed a new continuation from one finishing beside an old one.
+   * `snapshot: null` records a failed turn-start read so a later `status: started`
+   * event cannot overwrite it with a fresh snapshot and treat pre-existing
+   * watches/timers as newly armed.
    */
-  turnStartContinuations?: { turnId: string | null; snapshot: ReportContinuationSnapshot };
+  turnStartContinuations?: { turnId: string | null; snapshot: ReportContinuationSnapshot | null };
   /**
    * When its parent's "+ child chats" Stop stopped this chat. Its stopped
    * report then lands as a quiet notice instead of waking the parent the user
@@ -67635,20 +67638,36 @@ export function createAgentChatService(args: {
   // Only use existing, independently armed DAEX-guaranteed continuations (PR
   // watches and future one-shot wakeups). Never create a timer to save a wake,
   // and never rely on background shells or passive monitors that do not
-  // guarantee a next turn. A failed lookup costs a normal report.
-  const readContinuationSnapshot = (sessionId: string): ReportContinuationSnapshot => {
-    let prWatch: ReportContinuationSnapshot["prWatch"] = null;
+  // guarantee a next turn. Returns null when either lookup fails so callers
+  // fail open (never storing an empty baseline that makes existing watches or
+  // timers look newly armed once reads recover).
+  const readContinuationSnapshot = (sessionId: string): ReportContinuationSnapshot | null => {
+    let prWatchToken: string | null = null;
+    let prWatches: ReportContinuationSnapshot["prWatches"] = [];
     const wakeups = new Set<string>();
     try {
-      const watch = args.listActivePrWatches?.().get(sessionId);
+      const activeWatches = args.listActivePrWatches?.();
+      if (activeWatches && (activeWatches as unknown as Record<symbol, unknown>)[ACTIVE_PR_WATCHES_READ_FAILED] === true) {
+        return null;
+      }
+      const watch = activeWatches?.get(sessionId);
       if (watch && watch.count >= 1) {
-        prWatch = {
-          count: watch.count,
-          token: `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`,
-        };
+        prWatchToken = `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`;
+        prWatches = watch.watches?.length
+          ? watch.watches.map((entry) => ({
+              watchId: entry.watchId,
+              prId: entry.prId,
+              githubPrNumber: entry.githubPrNumber,
+              startedAt: entry.startedAt,
+            }))
+          : [{
+              ...(watch.fingerprint ? { prId: watch.fingerprint } : {}),
+              githubPrNumber: watch.githubPrNumber,
+              startedAt: watch.startedAt,
+            }];
       }
     } catch {
-      // Failed lookup fails open.
+      return null;
     }
     try {
       if (scheduledWorkScheduler && !scheduledWorkScheduler.isSessionPaused(sessionId)
@@ -67662,14 +67681,15 @@ export function createAgentChatService(args: {
         }
       }
     } catch {
-      // Failed lookup fails open.
+      return null;
     }
-    return { prWatch, wakeups };
+    return { prWatchToken, prWatches, wakeups };
   };
 
   const reportContinuation = (sessionId: string): string | null => {
     const snapshot = readContinuationSnapshot(sessionId);
-    if (snapshot.prWatch) return snapshot.prWatch.token;
+    if (!snapshot) return null;
+    if (snapshot.prWatchToken) return snapshot.prWatchToken;
     for (const token of snapshot.wakeups) return token;
     return null;
   };
@@ -70518,7 +70538,7 @@ export function createAgentChatService(args: {
     const alertArmed = Boolean(alert?.turnId === resolvedTurnId && alert.parentId === parentSessionId);
     if (alert?.turnId === resolvedTurnId) delete child.alertParent;
     const endContinuations = readContinuationSnapshot(childSessionId);
-    const activeContinuation = endContinuations.prWatch?.token ?? endContinuations.wakeups.values().next().value ?? null;
+    const activeContinuation = endContinuations?.prWatchToken ?? endContinuations?.wakeups.values().next().value ?? null;
     const turnStart = child.turnStartContinuations;
     const matchedTurnStartContinuations = turnStart
       && (turnStart.turnId === resolvedTurnId || (turnStart.turnId === null && resolvedTurnId.startsWith("event-")))
@@ -70547,6 +70567,7 @@ export function createAgentChatService(args: {
     const leadMilestoneQuiet = parentReportMode === "on_milestone"
       && isIntermediateTurn
       && humanMessageCount === 0
+      && endContinuations !== null
       && isRoutineLeadMilestoneTurn({
         history: readChildHistory(),
         turnId: resolvedTurnId,
