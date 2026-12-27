@@ -299,7 +299,7 @@ export function CommandPalette({
   // The palette lists settings, so it has to agree with the settings page about
   // which ones exist. On web that depends on the open project — the manifest
   // reads it back through this resolver even while closed.
-  const { resolver } = useWebProject();
+  const { githubRepo, resolver } = useWebProject();
   setWebProjectResolver(resolver);
   useEffect(() => () => clearWebProjectResolver(resolver), [resolver]);
 
@@ -319,6 +319,7 @@ export function CommandPalette({
       onOpenChange={onOpenChange}
       intent={intent}
       repoUrl={repoUrl}
+      githubRepo={githubRepo}
       onExitComplete={handleExitComplete}
     />
   );
@@ -329,12 +330,14 @@ function CommandPaletteBody({
   onOpenChange,
   intent = "default",
   repoUrl,
+  githubRepo,
   onExitComplete,
 }: {
   open: boolean;
   onOpenChange: (v: boolean) => void;
   intent?: CommandPaletteIntent;
   repoUrl?: string;
+  githubRepo: boolean;
   onExitComplete: () => void;
 }) {
   const location = useLocation();
@@ -1208,8 +1211,12 @@ function CommandPaletteBody({
     }
 
     return next;
+    // `githubRepo` is read by the settings manifest's resolver, not here: a late answer
+    // about the repository has to list its settings again while the palette stays open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     cloudEnabled,
+    githubRepo,
     open,
     activeSessionTarget,
     hasActiveProject,
