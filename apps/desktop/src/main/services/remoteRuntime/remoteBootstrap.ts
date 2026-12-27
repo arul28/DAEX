@@ -684,7 +684,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
   remoteRuntimeVersion: string | null;
   bundledBinary: string | null;
   sidecarDeps?: RemoteSidecarDeps;
-}): Promise<{ binaryPath: string | null; nativeDepsPath: string | null }> {
+}): Promise<{ binaryPath: string | null; nativeDepsPath: string | null; fromCache?: boolean }> {
   const bundledNativeDeps = bundledNativeDepsPath(args.resourcesPath, args.archLabel);
   if (args.bundledBinary) {
     return { binaryPath: args.bundledBinary, nativeDepsPath: bundledNativeDeps };
@@ -701,7 +701,7 @@ export async function resolveBootstrapRuntimeSidecars(args: {
       bundledBinaryPath: null,
       bundledNativeDepsPath: bundledNativeDeps,
     }, args.sidecarDeps);
-    return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath };
+    return { binaryPath: resolved.binaryPath, nativeDepsPath: resolved.nativeDepsPath, ...(resolved.source === "cache" && { fromCache: true }) };
   } catch (error) {
     const fetchError = error instanceof RemoteSidecarFetchError ? error : null;
     if (!fetchError) {
@@ -1043,7 +1043,8 @@ function remoteSha256Expr(fileExpr: string): string {
 function remoteFileMatchesCommand(fileExpr: string, expectedSize: number, expectedSha256: string): string {
   return [
     `test "$(wc -c < ${fileExpr} | tr -d '[:space:]')" = ${shellQuote(String(expectedSize))}`,
-    `test "$(${remoteSha256Expr(fileExpr)})" = ${shellQuote(expectedSha256)}`,
+    // Separate command substitution from the subshell so dash does not parse arithmetic.
+    `test "$( ${remoteSha256Expr(fileExpr)})" = ${shellQuote(expectedSha256)}`,
   ].join(" && ");
 }
 
@@ -1766,6 +1767,74 @@ async function uploadRuntimeBinary(
   }
 }
 
+class RejectedLinuxPayload extends Error {}
+
+// All uploads, checks and the no-service probe run in a private sibling tree.
+// Only the short rename sequence touches live paths. Keep backups outside the
+// staging directory so even a failed rollback cannot delete the previous copy.
+async function installLinuxRuntime(
+  client: Client,
+  target: RemoteRuntimeTarget,
+  route: ConnectedSshRoute,
+  config: OpenSshUploadConfig | null | undefined,
+  layout: RemoteRuntimeLayout,
+  arch: string,
+  version: string,
+  archive: string,
+  binary: { path: string; sha256: string } | null,
+): Promise<void> {
+  const suffix = remoteUploadTempSuffix();
+  const stage = `${layout.homeDirExpr}/.runtime-${suffix}`;
+  const staged = {
+    ...layout,
+    binDirExpr: `${stage}/bin`,
+    binaryExpr: binary ? `${stage}/bin/ade` : layout.binaryExpr,
+    sha256Expr: `${stage}/bin/ade.sha256`,
+    versionExpr: `${stage}/bin/ade.version`,
+    runtimeDirExpr: `${stage}/runtime`,
+  };
+  const failure = `Unable to install the Linux ${BRAND.NAME} runtime.`;
+  await execSshOrThrow(client, `mkdir -p ${layout.binDirExpr} ${layout.runtimeDirExpr} && mkdir -m 700 ${stage}`, failure);
+  try {
+    if (binary) {
+      await uploadRuntimeBinary(client, target, route, config, staged, binary.path, version, binary.sha256);
+    }
+    await uploadNativeDepsBundle(client, target, route, config, staged, arch, archive, version);
+    const paths = [`runtime/${arch}`, ...(binary ? ["bin/ade.version", "bin/ade.sha256", "bin/ade"] : [])];
+    // Serialize competing bootstraps. An absent staged path means its rename
+    // completed, even if the shell was interrupted before the next instruction.
+    const promote = [
+      "set -e",
+      `cd "${layout.homeDirExpr}"`,
+      `stage=".runtime-${suffix}"`,
+      `files="${paths.join(" ")}"`,
+      'for f in $files; do test -e "$stage/$f"; done',
+      "rollback() {",
+      "  trap '' HUP INT TERM",
+      "  set +e",
+      '  for f in $files; do',
+      '    if ! test -e "$stage/$f"; then mv -T "$f" "$stage/$f"; fi',
+      '    if test -e "$f.$stage" || test -L "$f.$stage"; then mv -T "$f.$stage" "$f"; fi',
+      "  done",
+      "  rmdir .runtime-promote",
+      "}",
+      "mkdir .runtime-promote",
+      "trap rollback EXIT",
+      "trap 'exit 1' HUP INT TERM",
+      'for f in $files; do',
+      '  if test -e "$f" || test -L "$f"; then mv -T "$f" "$f.$stage"; fi',
+      '  mv -T "$stage/$f" "$f"',
+      "done",
+      "trap - EXIT HUP INT TERM",
+      "rmdir .runtime-promote",
+      'for f in $files; do rm -rf "$f.$stage" || true; done',
+    ].join("\n");
+    await execSshOrThrow(client, `sh -c ${shellQuote(promote)}`, failure);
+  } finally {
+    await execSsh(client, `rm -rf ${stage}`, { timeoutMs: 30_000 }).catch(() => undefined);
+  }
+}
+
 async function uploadNativeDepsBundle(
   client: Client,
   target: RemoteRuntimeTarget,
@@ -1802,11 +1871,14 @@ async function uploadNativeDepsBundle(
         `rm -rf ${layout.runtimeDirExpr}/${archLabel}`,
         `mkdir -p ${layout.runtimeDirExpr}/${archLabel}`,
         `tar ${tarFlags} ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
-        ...(archLabel.startsWith("linux-") ? [`${linuxRuntimeProbe(layout, archLabel)} >/dev/null`] : []),
+        ...(archLabel.startsWith("linux-") ? [linuxRuntimeProbe(layout, archLabel)] : []),
         `printf '%s\\n' ${shellQuote(appVersion)} > ${layout.runtimeDirExpr}/${archLabel}/.ade-version`,
       ].join(" && "),
       { timeoutMs: REMOTE_ARTIFACT_UPLOAD_TIMEOUT_MS },
     );
+    if (archLabel.startsWith("linux-") && (extract.code !== 0 || normalizeRuntimeVersion(extract.stdout) !== appVersion)) {
+      throw new RejectedLinuxPayload(extract.stderr.trim() || `The staged Linux ${BRAND.NAME} runtime failed dependency or version validation.`);
+    }
     if (extract.code !== 0) {
       throw new Error(extract.stderr.trim() || `Unable to unpack ${BRAND.NAME} service native dependencies on the remote machine.`);
     }
@@ -2874,7 +2946,6 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       : null;
     const localSimHelperSha256 = localSimHelper ? hashLocalFile(localSimHelper) : null;
     const localAgentSkillsRoot = bundledAgentSkillsPath(args.resourcesPath, bundledBinary);
-    let remoteBinaryMatchesLocal: boolean | null = null;
 
     if (!bundledBinary && !executableRuntimeVersion) {
       for (const candidateLayout of resolveRemoteRuntimeLayoutCandidates().filter((candidate) => candidate.homeDirName !== layout.homeDirName)) {
@@ -2896,7 +2967,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
 
     const repairDependencies = identity.missingDependencies && !runtimeLayoutFallbackReason
       && executableRuntimeVersion === args.appVersion;
-    const sidecars = await resolveBootstrapRuntimeSidecars({
+    const resolveSidecars = () => resolveBootstrapRuntimeSidecars({
       resourcesPath: args.resourcesPath,
       archLabel: arch.label,
       appVersion: args.appVersion,
@@ -2904,103 +2975,121 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       bundledBinary,
       sidecarDeps: args.sidecarDeps,
     });
-    if (repairDependencies && !sidecars.nativeDepsPath) {
-      throw new Error(`Could not obtain the missing ${BRAND.NAME} runtime dependencies for ${arch.label}.`);
-    }
-    const localBinary = sidecars.binaryPath;
-    const localBinarySha256 = localBinary ? hashRuntimeBinary(localBinary) : null;
-    const nativeDepsBundle = sidecars.nativeDepsPath;
-
-    let runtimeUploaded = false;
-    if (localBinary && localBinarySha256 && runtimeVersion === args.appVersion) {
-      if (arch.platform === "darwin") {
-        if (remoteBinarySha256 === localBinarySha256) {
-          const binarySignatureCheck = await execSsh(
-            ssh,
-            `codesign --verify ${layout.binaryExpr} >/dev/null 2>&1 && echo ok || true`,
-          );
-          remoteBinaryMatchesLocal = binarySignatureCheck.stdout.trim() === "ok";
-        } else {
-          remoteBinaryMatchesLocal = false;
-        }
-      } else {
-        const binaryContentCheck = await execSsh(
-          ssh,
-          `${remoteFileMatchesCommand(layout.binaryExpr, fileSizeBytes(localBinary), localBinarySha256)} && echo ok || true`,
-        );
-        remoteBinaryMatchesLocal = binaryContentCheck.stdout.trim() === "ok";
+    const provision = async (sidecars: Awaited<ReturnType<typeof resolveSidecars>>) => {
+      const localBinary = sidecars.binaryPath;
+      const localBinarySha256 = localBinary ? hashRuntimeBinary(localBinary) : null;
+      const nativeDepsBundle = sidecars.nativeDepsPath;
+      if (repairDependencies && !nativeDepsBundle) {
+        throw new Error(`Could not obtain the missing ${BRAND.NAME} runtime dependencies for ${arch.label}.`);
       }
-    }
+      let remoteBinaryMatchesLocal: boolean | null = null;
+      if (localBinary && localBinarySha256 && runtimeVersion === args.appVersion) {
+        if (arch.platform === "darwin") {
+          if (remoteBinarySha256 === localBinarySha256) {
+            const binarySignatureCheck = await execSsh(
+              ssh,
+              `codesign --verify ${layout.binaryExpr} >/dev/null 2>&1 && echo ok || true`,
+            );
+            remoteBinaryMatchesLocal = binarySignatureCheck.stdout.trim() === "ok";
+          } else {
+            remoteBinaryMatchesLocal = false;
+          }
+        } else {
+          const binaryContentCheck = await execSsh(
+            ssh,
+            `${remoteFileMatchesCommand(layout.binaryExpr, fileSizeBytes(localBinary), localBinarySha256)} && echo ok || true`,
+          );
+          remoteBinaryMatchesLocal = binaryContentCheck.stdout.trim() === "ok";
+        }
+      }
 
-    const shouldUploadRuntime = Boolean(localBinary && localBinarySha256 && shouldUploadBundledRuntime({
-      localBinaryAvailable: true,
-      executableVersion: executableRuntimeVersion,
-      markerVersion: markedRuntimeVersion,
-      appVersion: args.appVersion,
-      localBinarySha256,
-      remoteBinarySha256,
-      remoteBinaryMatchesLocal,
-    }));
+      const shouldUploadRuntime = Boolean(localBinary && localBinarySha256 && shouldUploadBundledRuntime({
+        localBinaryAvailable: true,
+        executableVersion: executableRuntimeVersion,
+        markerVersion: markedRuntimeVersion,
+        appVersion: args.appVersion,
+        localBinarySha256,
+        remoteBinarySha256,
+        remoteBinaryMatchesLocal,
+      }));
 
-    const supportStatus = await readRemoteRuntimeSupportStatus({
-      client: ssh,
-      layout,
-      archLabel: arch.label,
-      appVersion: args.appVersion,
-      checkNativeDeps: Boolean(nativeDepsBundle),
-      checkPtyHostWorker: Boolean(localPtyHostWorkerSha256),
-      localPtyHostWorkerSha256,
-      localMacDesktopDriverSha256,
-      localAdeMediaSha256,
-      localSimHelperSha256,
-    });
-    const shouldUploadNativeDeps = Boolean(
-      nativeDepsBundle &&
-      (shouldUploadRuntime || repairDependencies || !supportStatus.nativeDepsReady),
-    );
-    if (shouldUploadRuntime || shouldUploadNativeDeps) {
-      await cleanupStaleRemoteUploadArtifacts(ssh, layout);
-    }
-    if (shouldUploadRuntime || shouldUploadNativeDeps) {
-      installDiskSpace = await preflightRemoteInstallDiskSpace({
+      const supportStatus = await readRemoteRuntimeSupportStatus({
         client: ssh,
         layout,
-        binaryBytes:
-          shouldUploadRuntime && localBinary ? fileSizeBytes(localBinary) : 0,
-        nativeArchiveBytes:
-          shouldUploadNativeDeps && nativeDepsBundle
-            ? fileSizeBytes(nativeDepsBundle)
-            : 0,
+        archLabel: arch.label,
+        appVersion: args.appVersion,
+        checkNativeDeps: Boolean(nativeDepsBundle),
+        checkPtyHostWorker: Boolean(localPtyHostWorkerSha256),
+        localPtyHostWorkerSha256,
+        localMacDesktopDriverSha256,
+        localAdeMediaSha256,
+        localSimHelperSha256,
       });
-    }
-
-    const uploadBundledRuntime = async (): Promise<void> => {
-      if (!localBinary || !localBinarySha256) return;
-      await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, localBinary, args.appVersion, localBinarySha256);
-      await signUploadedRuntimeBinaryIfNeeded(ssh, layout, arch.platform);
-      runtimeUploaded = true;
-      runtimeVersion = args.appVersion;
-    };
-
-    step = `installing ${BRAND.NAME} (copying its files)`;
-    if (shouldUploadRuntime) {
-      await uploadBundledRuntime();
-    }
-
-    const ensureNativeDepsReady = async (forceUpload: boolean): Promise<boolean> => {
-      if (!nativeDepsBundle) return false;
-      const shouldUploadNativeDeps = forceUpload || repairDependencies || !supportStatus.nativeDepsReady;
-      if (shouldUploadNativeDeps) {
-        await uploadNativeDepsBundle(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, arch.label, nativeDepsBundle, args.appVersion);
+      const shouldUploadNativeDeps = Boolean(
+        nativeDepsBundle &&
+        (shouldUploadRuntime || repairDependencies || !supportStatus.nativeDepsReady),
+      );
+      if (shouldUploadRuntime || shouldUploadNativeDeps) {
+        await cleanupStaleRemoteUploadArtifacts(ssh, layout);
+        installDiskSpace = await preflightRemoteInstallDiskSpace({
+          client: ssh,
+          layout,
+          binaryBytes:
+            shouldUploadRuntime && localBinary ? fileSizeBytes(localBinary) : 0,
+          nativeArchiveBytes:
+            shouldUploadNativeDeps && nativeDepsBundle
+              ? fileSizeBytes(nativeDepsBundle)
+              : 0,
+        });
       }
-      return true;
+      step = `installing ${BRAND.NAME} (copying its files)`;
+      const binary = shouldUploadRuntime && localBinary && localBinarySha256
+        ? { path: localBinary, sha256: localBinarySha256 } : null;
+      if (arch.platform === "linux" && shouldUploadNativeDeps && nativeDepsBundle) {
+        await installLinuxRuntime(ssh, args.target, connectedRoute, uploadConnectionConfig, layout,
+          arch.label, args.appVersion, nativeDepsBundle, binary);
+      } else {
+        if (binary) {
+          await uploadRuntimeBinary(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, binary.path, args.appVersion, binary.sha256);
+          await signUploadedRuntimeBinaryIfNeeded(ssh, layout, arch.platform);
+        }
+        if (shouldUploadNativeDeps && nativeDepsBundle) {
+          await uploadNativeDepsBundle(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, arch.label, nativeDepsBundle, args.appVersion);
+        }
+      }
+      if (binary) runtimeVersion = args.appVersion;
+      return { localBinary, runtimeUploaded: Boolean(binary), nativeDepsReady: Boolean(nativeDepsBundle), supportStatus };
     };
 
-    let nativeDepsReady = await ensureNativeDepsReady(runtimeUploaded);
+    const install = async () => {
+      const sidecars = await resolveSidecars();
+      try {
+        return await provision(sidecars);
+      } catch (error) {
+        if (!(error instanceof RejectedLinuxPayload) || !sidecars.fromCache || !sidecars.nativeDepsPath || isDiskFullError(error)) {
+          throw error;
+        }
+        // Break just this cached pair. A miss downloads both exact-version
+        // assets and verifies SHA256SUMS again. Retry at most once.
+        await fs.promises.rm(sidecars.nativeDepsPath, { force: true });
+        return provision(await resolveSidecars());
+      }
+    };
+    let repairFailure: unknown;
+    const { localBinary, runtimeUploaded, nativeDepsReady, supportStatus } = await install().catch((error) => {
+      if (!repairDependencies || isDiskFullError(error) || isSshCommandRefusedError(error)
+        || error instanceof RemoteRuntimeConnectError
+        || (error instanceof RemoteSidecarFetchError && error.kind === "checksum")) throw error;
+      // Skip the broken preferred install entirely. Only the existing validated,
+      // service-disabled alternate RPC is eligible to rescue the connection.
+      repairFailure = error;
+      return { localBinary: null, runtimeUploaded: false, nativeDepsReady: false, supportStatus: null };
+    });
 
     let ptyHostWorkerNodePath: string | null = null;
     let ptyHostWorkerCommandExpr: string | null = null;
     const ensurePtyHostWorkerReady = async (forceUpload: boolean): Promise<boolean> => {
+      if (!supportStatus) return false;
       ptyHostWorkerNodePath = supportStatus.nodePath;
       if (!ptyHostWorkerNodePath) {
         ptyHostWorkerCommandExpr = layout.binaryExpr;
@@ -3027,7 +3116,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // A missing driver costs this machine Mac Desktop, not the connection: say
     // so as a warning and carry on.
     let macDesktopDriverWarning: string | null = null;
-    if (localMacDesktopDriver && localMacDesktopDriverSha256 && !supportStatus.macDesktopDriverReady) {
+    if (localMacDesktopDriver && localMacDesktopDriverSha256 && supportStatus && !supportStatus.macDesktopDriverReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "Mac Desktop driver",
@@ -3044,7 +3133,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // Likewise the demo engine: without it this machine's recordings are
     // filed as their raw files, so it is a warning, not a failed connection.
     let adeMediaWarning: string | null = null;
-    if (localAdeMedia && localAdeMediaSha256 && !supportStatus.adeMediaReady) {
+    if (localAdeMedia && localAdeMediaSha256 && supportStatus && !supportStatus.adeMediaReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "demo engine",
@@ -3061,7 +3150,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     // And the simulator helper: without it this Mac cannot drive or stream
     // its iOS simulators, which costs those features, not the connection.
     let simHelperWarning: string | null = null;
-    if (localSimHelper && localSimHelperSha256 && !supportStatus.simHelperReady) {
+    if (localSimHelper && localSimHelperSha256 && supportStatus && !supportStatus.simHelperReady) {
       try {
         await uploadNativeHelper(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, {
           label: "simulator helper",
@@ -3132,7 +3221,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     }
 
     step = `installing ${BRAND.NAME} (copying agent skills)`;
-    await ensureAgentSkillsReady(layout);
+    if (!repairFailure) await ensureAgentSkillsReady(layout);
 
     step = `starting ${BRAND.NAME}`;
     const command = localBinary || runtimeUploaded
@@ -3160,6 +3249,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       && !serviceInstallDisabled;
     let brainStart: RemoteBrainStartOutcome | null = null;
     try {
+      if (repairFailure) throw repairFailure;
       openedRuntime = await openRuntimeStartingBrain({
         openRuntime,
         startBrain: mayStartBrain
@@ -3220,6 +3310,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
         }
       }
       if (!openedRuntime) {
+        if (repairFailure) throw repairFailure;
         // The first attempt is the install this app targets; the rest are other
         // channels' installs tried as a fallback. Say which is which, so the
         // reader does not mistake a missing beta install for the real failure.

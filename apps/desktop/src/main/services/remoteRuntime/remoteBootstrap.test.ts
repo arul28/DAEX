@@ -66,7 +66,8 @@ vi.mock("./remoteSidecarCache", async (importOriginal) => {
   const actual = await importOriginal<typeof RemoteSidecarCache>();
   return {
     ...actual,
-    resolveRemoteRuntimeSidecars: vi.fn(async (args: { archLabel: string }) => {
+    resolveRemoteRuntimeSidecars: vi.fn(async (...[args, deps]: Parameters<typeof actual.resolveRemoteRuntimeSidecars>) => {
+      if (deps?.downloadFile) return actual.resolveRemoteRuntimeSidecars(args, deps);
       throw new actual.RemoteSidecarFetchError(
         `No published ${args.archLabel} runtime in this test.`,
         { kind: "unavailable" },
@@ -945,20 +946,13 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     cleanupResources = resources.cleanup;
     const fakeSsh = createFakeSsh();
     const registry = createRegistry();
-    connectSshWithRouteMock.mockResolvedValue({
-      client: fakeSsh.ssh,
-      route: uploadRoute,
-    });
+    connectSshWithRouteMock.mockResolvedValue({ client: fakeSsh.ssh, route: uploadRoute });
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       if (command === "uname -sm") return ok("Linux x86_64\n");
       if (isRemoteRuntimeIdentityCommand(command)) return remoteRuntimeIdentityOk({});
       if (isRemoteRuntimeSupportCommand(command)) return remoteRuntimeSupportOk();
       if (command === "mkdir -p $HOME/.ade && df -kP $HOME/.ade") {
-        return ok([
-          "Filesystem 1024-blocks Used Available Capacity Mounted on",
-          "/dev/test 1000 999 1 100% /home/ade",
-          "",
-        ].join("\n"));
+        return ok("/dev/test 1000 999 1 100% /home/ade\n");
       }
       return defaultRemoteBootstrapCommand(command);
     });
@@ -970,11 +964,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       appVersion: APP_VERSION,
       connect: USER_CONNECT,
     })).rejects.toMatchObject({
-      info: {
-        kind: "disk_full",
-        freeBytes: 1024,
-        requiredBytes: expect.any(Number),
-      },
+      info: { kind: "disk_full", freeBytes: 1024, requiredBytes: expect.any(Number) },
     });
 
     expect(fakeSsh.sftp).not.toHaveBeenCalled();
@@ -1032,88 +1022,108 @@ describe("bootstrapRemoteRuntime upload flow", () => {
     );
   });
 
-  it("maps extract ENOSPC to a bounded disk-full error and removes committed native artifacts", async () => {
+  // Run the generated commands in a throwaway Linux home, including real tar,
+  // checksum checks and renames. Only the transport and RPC peer are simulated.
+  async function linuxHome() {
+    const { execFileSync, spawnSync } = await vi.importActual<typeof ChildProcess>("node:child_process");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "ade-ssh-"));
+    cleanupResources = () => fs.rmSync(home, { recursive: true, force: true });
+    const fake = createFakeSsh();
+    connectSshWithRouteMock.mockResolvedValue({ client: fake.ssh, route: uploadRoute });
+    fake.sftpWrapper.fastPut.mockImplementation((local, remote, _options, done) => {
+      fs.copyFileSync(local, remote);
+      done();
+    });
+    execSshMock.mockImplementation(async (_client: Client, command: string) => {
+      if (command === "uname -sm") return ok("Linux x86_64\n");
+      const { stdout, stderr, status } = spawnSync("/bin/sh", ["-c", command], {
+        cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8",
+      });
+      return { stdout, stderr, code: status };
+    });
+    const binary = path.join(home, ".ade/bin/ade");
+    const runtime = path.join(home, ".ade/runtime/linux-x64");
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.mkdirSync(runtime, { recursive: true });
+    fs.writeFileSync(path.join(runtime, "previous"), "keep");
+    const script = `#!/bin/sh
+test "$1" = --version || exit 1
+if test "$ADE_VERIFY_RUNTIME_DEPS" = 1 && ! test -f "$ADE_RUNTIME_ROOT/node_modules/ready"; then exit 78; fi
+echo ade ${APP_VERSION}
+`;
+    fs.writeFileSync(binary, script, { mode: 0o755 });
+    fs.writeFileSync(binary + ".sha256", "original");
+    const pack = (dir: string) => {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "ade-linux-x64"), script + "# replacement\n");
+      fs.mkdirSync(path.join(home, "node_modules"), { recursive: true });
+      execFileSync("tar", ["-czf", path.join(dir, "ade-linux-x64.native.tar.gz"), "-C", home, "node_modules"]);
+    };
+    const options = { target: uploadTarget, registry: createRegistry(), resourcesPath: home, appVersion: APP_VERSION, connect: USER_CONNECT };
+    return { home, binary, runtime, script, pack, options };
+  }
+
+  it.runIf(process.platform === "linux")("keeps the previous install when the staged Linux probe rejects an upload and connects only to the alternate RPC", async () => {
+    const { home, binary, runtime, script, pack, options } = await linuxHome();
+    pack(path.join(home, "runtime"));
+    fs.mkdirSync(path.join(home, ".ade-alpha/bin"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".ade-alpha/bin/ade"), script, { mode: 0o755 });
+    const result = await bootstrapRemoteRuntime(options).catch((error: unknown) => error);
+    expect(fs.existsSync(path.join(runtime, "previous"))).toBe(true);
+    expect(fs.readFileSync(binary, "utf8")).toBe(script);
+    expect(fs.readFileSync(binary + ".sha256", "utf8")).toBe("original");
+    expect(result).toHaveProperty("client");
+    expect(openSshRuntimeTransportMock).toHaveBeenCalledTimes(1);
+    expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain('ADE_HOME="$HOME/.ade-alpha"');
+    expect(openSshRuntimeTransportMock.mock.calls[0]?.[1]).toContain("ADE_DISABLE_RUNTIME_SERVICE_INSTALL=1");
+  });
+
+  it.runIf(process.platform === "linux")("recovers a rejected cached Linux archive from the checksummed release in the same connection", async () => {
+    const { home, runtime, pack, options } = await linuxHome();
+    const cacheRoot = path.join(home, "cache");
+    pack(path.join(cacheRoot, "v" + APP_VERSION, "linux-x64"));
+    fs.writeFileSync(path.join(home, "node_modules/ready"), "ok");
+    const release = path.join(home, "release");
+    pack(release);
+    const sums = fs.readdirSync(release).map((name) =>
+      crypto.createHash("sha256").update(fs.readFileSync(path.join(release, name))).digest("hex") + "  " + name,
+    ).join("\n");
+    const downloadFile = vi.fn(async (url: string, dest: string) => {
+      if (url.endsWith("/SHA256SUMS")) fs.writeFileSync(dest, sums);
+      else fs.copyFileSync(path.join(release, path.basename(url)), dest);
+    });
+    await bootstrapRemoteRuntime({ ...options, sidecarDeps: { cacheRoot, downloadFile, log: () => {} } });
+    expect(downloadFile).toHaveBeenCalledTimes(3);
+    expect(fs.readFileSync(path.join(runtime, "node_modules/ready"), "utf8")).toBe("ok");
+    expect(fs.readFileSync(path.join(runtime, ".ade-version"), "utf8").trim()).toBe(APP_VERSION);
+  });
+
+  it("maps extract ENOSPC to a bounded disk-full error and cleans only the staged native artifacts", async () => {
     const resources = createTempResources("linux-x64", { nativeDeps: true });
     cleanupResources = resources.cleanup;
-    const fakeSsh = createFakeSsh();
-    const registry = createRegistry();
-    const nativePath = path.join(
-      resources.resourcesPath,
-      "runtime",
-      "ade-linux-x64.native.tar.gz",
-    );
-    const extractDetail = `tar: No space left on device\n${"x".repeat(6_000)}TAIL`;
-    connectSshWithRouteMock.mockResolvedValue({
-      client: fakeSsh.ssh,
-      route: uploadRoute,
-    });
+    connectSshWithRouteMock.mockResolvedValue({ client: createFakeSsh().ssh, route: uploadRoute });
     const commands: string[] = [];
     execSshMock.mockImplementation(async (_client: Client, command: string) => {
       commands.push(command);
-      const remotePath = resolvedRemotePath(command);
-      if (remotePath) return remotePath;
       if (command === "uname -sm") return ok("Linux x86_64\n");
-      if (isRemoteRuntimeIdentityCommand(command)) {
-        return remoteRuntimeIdentityOk({
-          markerVersion: APP_VERSION,
-          sha256: resources.binarySha256,
-          executableVersion: `ade ${APP_VERSION}`,
-        });
-      }
-      if (
-        command.includes("wc -c < $HOME/.ade/bin/ade") &&
-        command.includes("shasum -a 256 $HOME/.ade/bin/ade") &&
-        command.includes("echo ok")
-      ) return ok("ok\n");
-      if (isRemoteRuntimeSupportCommand(command)) {
-        return remoteRuntimeSupportOk({ nativeDepsReady: false });
-      }
-      if (command === "mkdir -p $HOME/.ade/runtime") return ok("");
-      if (command.match(/^rm -f \$HOME\/\.ade\/runtime\/ade-linux-x64\.native\.tar\.gz\.upload-.* && umask 077/)) return ok("");
-      if (
-        command.includes("wc -c < $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        !command.includes("shasum") &&
-        !command.includes("mv -f")
-      ) return ok(`${fs.statSync(nativePath).size}\n`);
-      if (
-        command.includes("mv -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        command.includes("tar -xozf $HOME/.ade/runtime/ade-linux-x64.native.tar.gz")
-      ) return { stdout: "", stderr: extractDetail, code: 1 };
-      if (
-        command.startsWith("rm -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        command.includes("$HOME/.ade/runtime/ade-linux-x64.native.tar.gz; rm -rf $HOME/.ade/runtime/linux-x64")
-      ) return ok("");
+      if (isRemoteRuntimeIdentityCommand(command)) return remoteRuntimeIdentityOk({ executableVersion: APP_VERSION });
+      if (command.includes("wc -c < $HOME/.ade/bin/ade")) return ok("ok\n");
+      if (command.includes("tar -xozf")) return { stdout: "", stderr: `tar: No space left on device\n${"x".repeat(6_000)}TAIL`, code: 1 };
+      if (command.includes(".runtime-upload-")) return resolvedRemotePath(command) ?? ok();
       return defaultRemoteBootstrapCommand(command);
     });
-
-    let caught: unknown;
-    try {
-      await bootstrapRemoteRuntime({
-        target: uploadTarget,
-        registry,
-        resourcesPath: resources.resourcesPath,
-        appVersion: APP_VERSION,
-        connect: USER_CONNECT,
-      });
-    } catch (error) {
-      caught = error;
-    }
-
+    const caught = await bootstrapRemoteRuntime({
+      target: uploadTarget, registry: createRegistry(), resourcesPath: resources.resourcesPath, appVersion: APP_VERSION, connect: USER_CONNECT,
+    }).catch((error: unknown) => error);
     expect(caught).toMatchObject({
-      info: {
-        kind: "disk_full",
-        freeBytes: expect.any(Number),
-        requiredBytes: expect.any(Number),
-      },
+      info: { kind: "disk_full", freeBytes: expect.any(Number), requiredBytes: expect.any(Number) },
     });
     const detail = (caught as { info: { detail: string } }).info.detail;
     expect(detail.length).toBeLessThanOrEqual(4_000);
     expect(detail).toContain("truncated");
     expect(detail).toContain("TAIL");
-    expect(commands.some((command) =>
-      command.startsWith("rm -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-      command.includes("$HOME/.ade/runtime/ade-linux-x64.native.tar.gz; rm -rf $HOME/.ade/runtime/linux-x64")
-    )).toBe(true);
+    expect(commands.some((command) => command.startsWith("rm -rf $HOME/.ade/.runtime-upload-"))).toBe(true);
+    expect(commands.some((command) => command.includes("rm -rf $HOME/.ade/runtime/linux-x64"))).toBe(false);
   });
 
   it("fails closed when an uploaded runtime reports the wrong version", async () => {
