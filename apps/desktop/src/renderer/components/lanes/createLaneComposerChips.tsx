@@ -397,6 +397,7 @@ export function LaneCloudSizeChip({
   onChoose,
   words,
   priced,
+  fullPrice,
   hoursLeftMilli,
   macOffer = null,
   os = "linux",
@@ -409,6 +410,8 @@ export function LaneCloudSizeChip({
   /** The account's words for each size's rate. */
   words: CloudUnitWords;
   priced: { view: CloudAdsView | null } | null;
+  /** A lane started without a chat has no ad proof. */
+  fullPrice: boolean;
   hoursLeftMilli: number | null;
   /** The DAEX Cloud Mac offer: the picker's third kind, and the chip says Linux or Mac. */
   macOffer?: CloudMacOffer | null;
@@ -424,7 +427,7 @@ export function LaneCloudSizeChip({
   }, { tiers, mac: macShown }, popover.open);
   const current = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
   const mac = preview.shown.mac ? macOffer : null;
-  const view = priced?.view ?? null;
+  const view = fullPrice ? null : priced?.view ?? null;
   const macDetail = macOffer ? `${cloudMacShapeText(macOffer)} · ${cloudMacRateText(macOffer, words, view)}` : "";
   const shownLabel = current ? cloudSizeShortLabel(current) : "Small";
   const kept = tiers.find((tier) => tier.id === tierId) ?? null;
@@ -441,7 +444,7 @@ export function LaneCloudSizeChip({
         <button type="button" className="cl-field" data-mac={onMac ? "" : undefined} aria-label={onMac ? "Computer, Mac" : `Computer, ${linuxLabel}`}>
           <span className="cl-tile" data-tone="cloud">{onMac ? <AppleLogo size={15} weight="fill" /> : <CloudSizeIcon tier={kept?.id ?? "small"} size={16} />}</span>
           <span className="cl-field-text">{onMac ? "Mac" : linuxLabel}</span>
-          {onMac ? <span className="cl-field-meta">{macDetail}</span> : kept ? <span className="cl-field-meta">{cloudTierDetail(kept, words, priced)}</span> : null}
+          {onMac ? <span className="cl-field-meta">{macDetail}</span> : kept ? <span className="cl-field-meta">{cloudTierDetail(kept, words, priced ? { view } : null)}</span> : null}
           <CaretUpDown size={12} className="cl-field-caret" />
         </button>
       )}
@@ -466,6 +469,7 @@ export function LaneCloudSizeChip({
           onPick={(id) => preview.show({ sizeId: id, mac: false })}
           leftMilli={hoursLeftMilli}
           priced={priced}
+          fullPrice={fullPrice}
           words={words}
           extraKind={macShown && macOffer ? cloudMacKind({
             offer: macOffer,
@@ -474,6 +478,7 @@ export function LaneCloudSizeChip({
             leftMilli: hoursLeftMilli,
             words,
             view,
+            fullPrice,
           }) : null}
         />
         {preview.changed ? (

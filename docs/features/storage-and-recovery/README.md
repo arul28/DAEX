@@ -77,7 +77,11 @@ Brain resilience (`apps/ade-cli/src/services/runtime/`):
 
 Storage (`apps/desktop/src/main/services/storage/`):
 
-- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads.
+- `diskPressure.ts`, `volume.ts` — pressure monitor and volume reads. The
+  monitor grades each drive separately. The most severe reading supplies
+  the folder, free bytes and percentage, with the fewest bytes free breaking
+  ties. With multiple drives, Disk space identifies the affected folder and
+  separates its warning from computer-wide cleanup options.
 - `storageErrnoClassifier.ts`, `cloudPlaceholder.ts` — "this computer cannot
   read its own bytes".
 - `storageInsightsService.ts` — snapshots, cleanup plans, the storage doctor.

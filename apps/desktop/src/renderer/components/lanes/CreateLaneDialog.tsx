@@ -787,6 +787,7 @@ export function CreateLaneDialog({
                   onChoose={adeCloud.onChooseTier}
                   words={adeCloud.words}
                   priced={adeCloud.priced}
+                  fullPrice={!adeCloud.fixed}
                   hoursLeftMilli={adeCloud.hoursLeftMilli}
                   macOffer={adeCloud.macOffer}
                   os={adeCloud.os}

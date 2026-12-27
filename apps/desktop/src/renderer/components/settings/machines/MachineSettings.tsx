@@ -149,7 +149,7 @@ export function MachineSettings({
             <MachineMemoryPanel pin={machineRowScope.pin} machineName={name} />
           </SettingsMoreRow>
         ) : null}
-        <SettingsMoreRow title="About this computer" value={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}>
+        <SettingsMoreRow title="About this computer" entryIds={["machines.disk"]} value={[os, arch].filter(Boolean).join(", ") || (isThis && local.error.info ? "Couldn't read" : "Unknown")}>
           <ModernRows>
             <ModernRow
               title="System"
@@ -158,6 +158,7 @@ export function MachineSettings({
             />
             {isThis ? (
               <ModernRow
+                anchor="machine-disk"
                 title="Disk"
                 hint={local.pressure && local.pressure.totalBytes > 0
                   ? `${formatStorageBytes(local.pressure.freeBytes, local.info?.platform)} free of ${formatStorageBytes(local.pressure.totalBytes, local.info?.platform)}`

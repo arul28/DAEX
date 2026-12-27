@@ -78,6 +78,8 @@ type SpaceView = {
   sub: React.ReactNode;
   action?: React.ReactNode;
   rows: SpaceRow[];
+  /** Keep the affected drive visible even when a computer-wide row is expanded. */
+  warningRoot?: string;
   /** The card a link to these lines scrolls to. */
   anchor?: string;
   /** Lines drawn before "Show N more". */
@@ -253,6 +255,7 @@ function LocalDiskSummary({ onReading }: { onReading: (free: string) => void }) 
           fact: free ? `${free} free` : error.pressure || pressure ? "Couldn't measure the disk" : "Checking disk space…",
           sub: measured ? `of ${formatStorageBytes(measured.totalBytes, platform)} on this computer` : null,
           action: <CheckAgain busy={!pressure && !error.pressure} onClick={() => { retry(); space.refresh(); }} />,
+          warningRoot: measured && measured.state !== "normal" && measured.perRoot.length > 1 ? measured.limitingRoot : undefined,
           rows: (space.projects ?? []).map(({ key, entry, state }, index) => {
             const ready = state.kind === "ready" ? state.size : null;
             const bytes = ready ? ready.repoBytes + ready.adeBytes : null;
@@ -427,6 +430,12 @@ function SpaceTop({ view, waiting, open, onOpen, gauge }: {
       >
         {gauge && !selected ? <DiskGauge {...gauge} /> : null}
       </SettingsLead>
+      {view?.warningRoot ? (
+        <p className="ade-modern-muted" style={{ overflowWrap: "anywhere" }}>
+          The drive containing <strong data-ph-mask="">{view.warningRoot}</strong> is low on space.
+          {rows.length > 0 ? " The sizes below cover all drives. Only clearing files on this drive will help." : null}
+        </p>
+      ) : null}
       {rows.length > 0 ? (
         <div className="ade-modern-rows" id={view?.anchor} data-settings-anchor={view?.anchor}>
           {shown.map((row) => (
@@ -753,7 +762,10 @@ function useComputerView(
   const settled = known.every((row) => row.bytes != null) && space.waiting === 0 && !projectsPartial;
   const used = volume.totalBytes - volume.freeBytes;
   const rest = used - known.reduce((sum, row) => sum + (row.bytes ?? 0), 0);
-  const oneDrive = volumes.length <= 1 && volume.totalBytes === snapshot.volume.totalBytes;
+  const affected = warning?.limitingRoot;
+  const affectedVolume = affected ? volumes.find((entry) => entry.roots.some((root) => root.path === affected)) : undefined;
+  const oneDrive = volumes.length <= 1 && volume.totalBytes === snapshot.volume.totalBytes
+    && (!affected || affectedVolume != null);
   const rows = settled && oneDrive && volume.totalBytes > 0 && rest > 0 ? [...known, {
     key: "rest",
     label: "Everything else",
@@ -763,7 +775,10 @@ function useComputerView(
     about: `Apps, files and the system. ${BRAND.NAME} does not look inside.`,
   }] : known;
   const purgeable = snapshot.volume.purgeableBytes ?? 0;
-  const drive = oneDrive ? where : warning ? "the monitored drive" : "the project's drive";
+  const affectedKind = affectedVolume?.roots.find((root) => root.path === affected)?.kind;
+  const drive = oneDrive ? where : !warning ? "the project's drive"
+    : affectedKind === "project" ? "the project's drive"
+    : affectedKind === "ade_home" ? `the drive holding ${BRAND.NAME} data` : "the monitored drive";
   const measuring = known.some((row) => row.size === "Measuring…");
   return {
     fact: `${bytes(volume.freeBytes)} free`,
@@ -784,6 +799,7 @@ function useComputerView(
       />
     ),
     rows,
+    warningRoot: oneDrive ? undefined : affected,
     anchor: "storage-dev-tools",
     after: volumes.length > 1 ? (
       <section className="ade-ap-section" aria-label="Drives">
@@ -792,7 +808,7 @@ function useComputerView(
           {volumes.map((entry) => (
             <ItemRow
               key={entry.roots.map((root) => root.path).join("|")}
-              label={entry.roots.map((root) => VOLUME_ROOT_LABEL[root.kind]).join(", ")}
+              label={(entry === affectedVolume ? "Low space · " : "") + entry.roots.map((root) => VOLUME_ROOT_LABEL[root.kind]).join(", ")}
               size={entry.totalBytes > 0 ? `${bytes(entry.freeBytes)} free of ${bytes(entry.totalBytes)}` : `${bytes(entry.freeBytes)} free`}
               path={entry.roots.map((root) => root.path).join(" · ")}
             />

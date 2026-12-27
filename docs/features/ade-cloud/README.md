@@ -754,7 +754,7 @@ Medium-hour; the person sees credits.
     and the website's `pricingView.test.ts` test all eight.
 - **Disk is per computer** up to its size's `diskMaxGb` (`disk_limit`,
   `tier_limit`); no extra disk is sold. **On Free**, all of the account's
-  computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
+  Linux computers together hold up to 60 GB, asleep or not (`FREE_PLAN_DISK_GB`): a
   create, a copy or a disk grow past it is refused (`disk_limit`, `plan_disk`),
   inside the same write that takes the disk. A launch's head start (the
   repository's setup disk, a snapshot) shrinks to the room left instead.
