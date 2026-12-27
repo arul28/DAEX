@@ -131,13 +131,13 @@ daex lanes link-linear-issue <lane> --linear-issue-json '{...}'
 
 ## Starting chats
 
-Do the user's work in this chat and this lane. Start another chat or lane only
-when the user asks, or when they ask another model to do part of the work
-(below). `daex new chat` is the launch command:
+Do the user's work in this chat and this lane. Start another chat only when the
+user asks, when they ask another model to do part of the work (below), or when
+you are a Lead. `daex new chat` is the launch command:
 
 ```
 daex new chat --mode chat --provider codex --model openai/gpt-5.6-sol --reasoning-effort xhigh --prompt "Fix the issue"
-daex new chat --mode chat --lane auto --lane-name fix-issue --provider codex --model <m> --prompt "Fix the issue"   # only when the user asks for a new lane
+daex new chat --mode chat --lane auto --lane-name fix-issue --provider codex --model <m> --prompt "Fix the issue"   # a new lane: see Which lane a child goes in
 daex lanes create --name ENG-431 --issue-id ENG-431 --start-chat --provider codex --model <m>   # a lane for an issue, when asked
 ```
 
@@ -297,13 +297,34 @@ What differs for a CLI session:
   other CLIs start fresh there with a brief. The other machine must run a DAEX
   that accepts CLI moves.
 
-**Which lane a child goes in.** A DAEX child chat is a subagent that can run
-another provider, so it works where a native subagent would: in your lane,
-under your chat. Leaving `--lane` out picks your lane when `DAEX_LANE_ID` is
-set (it is in a DAEX chat or lane shell); elsewhere pass `--lane <your lane>`.
-Create a new lane for it (`--auto-create-lane`, `daex lanes create`) only when the user
-asks. Agents in one lane share its Apple device: let one agent drive it and
-hand that agent the device work (see daex-apple).
+**Which lane a child goes in.** Yours: a child works where a native subagent
+would. Leaving `--lane` out picks your lane when `DAEX_LANE_ID` is set (it is
+in a DAEX chat or lane shell); elsewhere pass `--lane <your lane>`. Give a part
+its own lane only when the user asks or it needs separate code: its own branch
+or PR, or edits that collide. Put small parts together before you add lanes.
+Agents in one lane share its Apple device: let one agent drive it and hand that
+agent the device work (see daex-apple).
+
+**Where a new lane goes.** To the cheapest place that fits, also when you run
+on DAEX Cloud. What the user says about where wins. Before you make one, run
+`daex machines list --projects --text`: each computer's system, load and projects.
+
+1. **The user's own computers**, this one included: they cost nothing, and one
+   can hold several lanes. One fits when it is online, has the project (or `--clone` can copy
+   it there), has the right system, is not busy or low on memory, and will stay
+   on for the work (not a laptop on a low battery). `checks` says
+   `ask (setting off)`: ask the user first. No load shown: that computer has an older DAEX,
+   so read it with `daex shell start --machine "<name>" --no-code --wait -c "<its load command>"`.
+2. **DAEX Cloud**, when none of them fits, at the smallest size that does
+   (**daex-cloud**). DAEX asks the user on a card, so don't ask in chat first.
+   A cloud computer holds one lane: a second never goes on the one you run on.
+
+```bash
+daex new chat --machine "Mac mini" --lane auto --lane-name fix-login --provider <p> --model <id> --prompt "<task>"   # no --machine: this computer
+```
+
+It starts from pushed code (push what the part needs) and returns after the
+lane's setup there, often minutes: run it in the background.
 
 When the new work must carry the current lane's unmerged commits, use
 `daex lanes create --name <n> --from <your branch> --on local` to continue unmerged work. Use `--on uncommitted` to copy uncommitted changes too.
@@ -656,10 +677,8 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
 
 - A command refused because it needs another OS (macOS, Windows) names your
   online machines that can run it, with the `--machine "<name>"` to add, or the
-  DAEX Cloud option when none fits. Check `daex machines list --projects --text`:
-  run normal checks directly on a `healthy` own local computer without nagging,
-  or ask once (quoting the live load/cost) when busy, invasive, `checks: ask`,
-  or needing DAEX Cloud; never call the check unverifiable.
+  DAEX Cloud option when none fits. When to run there directly and when to ask
+  first: **Wrong operating system or missing hardware?** above.
 
 - Put all the steps of a task in one `--machine` call (`-- sh -c "npm ci && npm test"`,
   or a script you run once). Each call opens a new shell there and syncs
@@ -676,15 +695,9 @@ daex files push --machine "Windows PC" ./fixture.bin test/   # one file into you
   with "· on <machine>" and the `daex chat read … --machine` command.
 - `--machine "a,b"` on `chat create` starts one child per machine.
 - An offline machine fails at once and nothing is queued; retry later.
-- Do not spread unrelated work across machines on your own. For normal
-  verification on a `healthy` own local computer that already has this project
-  (wrong OS/hardware here, tests, or `checks: auto` simulators/emulators), run
-  it directly without nagging and state briefly what ran where. Ask first
-  (quoting live load or trade-offs; let DAEX's picker card handle device asks
-  instead of double-asking) if the target is `busy` / low-memory / low-battery,
-  `checks: ask`, missing this project checkout (needs `--clone`), heavy or
-  invasive (App Control desktop windows), or paid DAEX Cloud. Asking is not a
-  reason to stop: once they say yes, do the work there.
+- Don't move work to another machine without a reason: a check that needs that
+  machine, or a part with its own lane (**Where a new lane goes** above). When
+  you asked first and they say yes, do the work there.
 - Running a command there (tests on Windows) and moving this chat to another
   machine ("continue this on the Mac mini"): `references/machines.md`.
 

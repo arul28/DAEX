@@ -123,7 +123,8 @@ A chat id finds its own project and machine. `chat_status`, `chat_read`,
   branch locally). It waits up to 45 s; `phase: "setting_up"` means the lane
   is still being made: `chat_wait` next.
 - `chat_update` changes model, effort or permissions in place; the id stays.
-- A lane on its own cloud computer: pass `machine: "cloud"` (and optional
+- Prefer one of the person's own computers that is online and not busy. When
+  none fits, a lane on its own cloud computer: pass `machine: "cloud"` (and optional
   `size`, `os: "mac"`, `launch_id`) to `chat_start` or `lanes_create`, or run
   `daex cloud …` / `chat create --machine cloud` through the `daex` tool. When
   the `daex-cloud` prompt is listed, follow its steps and limits; actions that

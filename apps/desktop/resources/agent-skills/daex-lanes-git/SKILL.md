@@ -10,7 +10,8 @@ DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (olde
 ## Lanes
 
 Lanes are DAEX-managed git worktrees and branches. Work in your current lane.
-Create a lane only when the user asks for one. When they do:
+Create one when the user asks, or for a helper that needs separate code. Which
+computer it goes on: daex-cli-control-plane, **Where a new lane goes**.
 
 | Situation | Command |
 |---|---|
