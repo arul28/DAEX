@@ -7021,7 +7021,7 @@ type TranscriptCollapseCache = {
 // The event array is the immutable revision. Cap retained source bytes too:
 // one backfilled transcript alone can exceed the ordinary view-cache budget.
 const MAX_TRANSCRIPT_COLLAPSE_CACHE_ENTRIES = 16;
-const MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_COLLAPSE_SOURCE_BYTES = 32 * 1024 * 1024;
 const transcriptCollapseCacheBySessionId = new Map<string, TranscriptCollapseCache>();
 
 export function resetTranscriptCollapseCacheForTests(): void {
@@ -7029,7 +7029,7 @@ export function resetTranscriptCollapseCacheForTests(): void {
 }
 
 registerAccountOwnedCache("chat: collapsed transcripts", () => transcriptCollapseCacheBySessionId.clear());
-registerChatCacheCompactor(() => trimTranscriptCache(2 * 1024 * 1024));
+registerChatCacheCompactor(() => trimTranscriptCache(16 * 1024 * 1024));
 
 function trimTranscriptCache(limit: number): void {
   let bytes = 0;
@@ -8007,6 +8007,7 @@ function AgentChatMessageListMain({
       cached.events,
       cached.rows,
       cached.context,
+      { hasOlderHistory },
     );
     const nextCache: TranscriptCollapseCache = {
       events: transcript, rows: nextRows, context,
@@ -8015,7 +8016,7 @@ function AgentChatMessageListMain({
     collapseCacheState.cache = nextCache;
     writeTranscriptCollapseCache(resolvedTranscriptCollapseCacheKey, nextCache);
     return bubbles.length ? [...nextRows, ...collapseChatTranscriptEvents(bubbles)] : nextRows;
-  }, [collapseCacheState, events, resolvedTranscriptCollapseCacheKey]);
+  }, [collapseCacheState, events, hasOlderHistory, resolvedTranscriptCollapseCacheKey]);
   // Until the layout changes, the live heights are safe to share. After
   // a resize the reader still needs them for anchoring, but a reopened pane
   // must only receive rows actually measured under the new layout.
