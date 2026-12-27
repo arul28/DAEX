@@ -1146,7 +1146,7 @@ export function shellInvocationIsReadOnly(
 
 /**
  * Whether a command, as a provider reports it, is nothing but a Lead's own
- * `chat no-reply` or `chat note`: an optional `cd <path>` first, then one or
+ * `chat no-reply`, `chat note` or `chat lead-update`: an optional `cd <path>` first, then one or
  * more of them, all joined by `&&`. A shell wrapper (`/bin/zsh -lc '…'`, which
  * Codex puts around every command) is opened. Any other operator, a
  * redirection, a substitution, another program or a line that can't be read is
@@ -1175,6 +1175,6 @@ function scriptIsOnlyLeadStatus(script: string, dialect: ReadOnlyShellDialect): 
     const [cli, group, verb] = words;
     if (programName(cli) !== "ade") return false;
     if (cli!.text.startsWith("$") && (dialect === "bash" ? !posixShellRunsCli(cli!) : powerShellMayRunOther(words))) return false;
-    return group?.text === "chat" && (verb?.text === "no-reply" || verb?.text === "note");
+    return group?.text === "chat" && (verb?.text === "no-reply" || verb?.text === "note" || verb?.text === "lead-update");
   });
 }

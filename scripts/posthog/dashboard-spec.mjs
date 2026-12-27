@@ -57,6 +57,7 @@ export const EVENTS = Object.freeze({
   CLOUD_SIGN_IN_STEP: "ade_cloud_sign_in_step",
   // The account's GitHub App connect (`githubApp/routes.ts`, captured in `cloud/analytics.ts`).
   GITHUB_APP_CONNECT: "ade_github_app_connect",
+  CLOUD_WORK: "ade_cloud_work",
   CLOUD_IDLE_CLEANUP: "ade_cloud_idle_cleanup",
   CLOUD_SAFETY: "ade_cloud_safety",
   CLOUD_PHONE: "ade_cloud_phone",

@@ -30,6 +30,7 @@ function fakeRuntime(ids: string[], deliver: (w: { parentSessionId: string }) =>
     deliverExternalChildCompletion: vi.fn(deliver),
     noteExternalParentUnreachable: vi.fn(),
     noteForwardUndelivered: vi.fn(),
+    startupReportStands: vi.fn((_child: { childSessionId: string }) => true),
     receiveExternalChildPendingInput: vi.fn(),
     respondToInput: vi.fn(async () => undefined),
   };
@@ -623,5 +624,53 @@ describe("a card passed on by a chat whose project closed since", () => {
       card: expect.objectContaining({ kind: "resolved", childSessionId: "middle", childItemId: passedId, resolution: "accepted" }),
     })));
     service.stop();
+  });
+
+  it("keeps a startup stop for a parent elsewhere until it lands, and wakes for it only while the child's stop stands", async () => {
+    const stop = (childSessionId: string): ExternalParentWake => {
+      const base = localWake("lead", "turn-1");
+      return {
+        ...base, childSessionId, resultStatus: "stopped", routeQuietly: true, startupReport: true,
+        spawnCompletion: { ...base.spawnCompletion, childSessionId, status: "stopped", restartCut: true },
+      };
+    };
+    let answer = "pending";
+    const sent: ExternalParentWake[] = [];
+    const lead = fakeRuntime(["lead"], async (got) => { sent.push(got as ExternalParentWake); return answer; });
+    const project = fakeRuntime(["cut", "at-work"]);
+    const boot = vi.fn(async () => ({ runtime: project.runtime }));
+    const brain = (projectOpen: boolean, stateDir?: string) => createBrain({
+      stateDir,
+      projects: [{ projectId: "project-b", rootPath: "/projects/b" }],
+      personalChatScope: { runtimeForDelivery: async () => lead.runtime, peekRuntime: () => Promise.resolve(lead.runtime) } as never,
+      scopeGet: boot,
+      scopeGetIfBooted: () => (projectOpen ? Promise.resolve({ runtime: project.runtime }) : null),
+    });
+    const first = brain(true);
+    rememberExternalChat("lead", { scope: { kind: "personal" }, machineKey: null, machineName: null, permissionLevel: null });
+    for (const child of ["cut", "at-work", "deleted"]) first.service.router.route(stop(child));
+    await first.service.pump();
+    expect(sent.length).toBeGreaterThan(0);
+
+    // The brain restarts and the child's project is not open: nobody can say, so nothing is sent.
+    sent.length = 0;
+    const closed = brain(false, first.stateDir);
+    closed.advance(31_000);
+    await closed.service.pump();
+    expect(sent).toEqual([]);
+    expect(boot).not.toHaveBeenCalled();
+
+    // Open again: one child worked meanwhile, and one is deleted. Only their cards close.
+    answer = "delivered";
+    project.chats.startupReportStands.mockImplementation(({ childSessionId }) => childSessionId === "cut");
+    const open = brain(true, first.stateDir);
+    open.advance(10 * 60_000);
+    await open.service.pump();
+    expect(Object.fromEntries(sent.map((got) => [got.childSessionId, [got.startupReport, got.routeQuietly, got.spawnCompletion.restartCut]]))).toEqual({
+      cut: [true, true, true], "at-work": [undefined, true, true], deleted: [undefined, true, true],
+    });
+    open.advance(60 * 60_000);
+    await open.service.pump();
+    expect(sent).toHaveLength(3);
   });
 });

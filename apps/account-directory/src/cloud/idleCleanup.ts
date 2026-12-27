@@ -1,5 +1,5 @@
 import { BRAND } from "../../../desktop/src/shared/brand";
-import { captureCloudAction, captureCloudIdleCleanup, cloudDiskBucket, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
+import { captureCloudWork, workRefusal, captureCloudAction, captureCloudIdleCleanup, cloudDiskBucket, type CloudIdleCleanupEvent, type CloudWaitUntil } from "./analytics";
 import {
   CLOUD_IDLE_BIG_DISK_OVER_GB,
   CLOUD_IDLE_CLEANUP_DAYS,
@@ -1031,6 +1031,7 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
     // Only for the words to the person, and the gate reads it again: it rests (`stateOf`), and never wakes for a save.
     const work = await lastSave(env, computer.instance_id, { chats: true, restingOnly: true });
     if (!work.ok) {
+      captureCloudWork(env, computer, "free", "held", workRefusal(work.code), now);
       await hold(env, waitUntil, fresh, work.reason, work.code, now);
       return;
     }
