@@ -1011,6 +1011,13 @@ export async function waitForWindowsRuntimeReadiness(args: {
   const deadline = Date.now() + Math.max(0, args.timeoutMs);
   const readPidRecord = args.readPidRecord ?? readWindowsServicePidRecord;
   const readinessProbe = args.readinessProbe ?? defaultWindowsRuntimeReadiness;
+  const probe = (pidRecord: WindowsServicePidRecord) => readinessProbe({
+    command: args.command,
+    launcherPath: args.launcherPath,
+    pidRecord,
+    socketPath: args.socketPath,
+    spawnSync: args.spawnSync,
+  });
   const sleep = args.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   let diagnostic = "The Windows brain supervisor did not publish a PID record.";
   let supervisedPid: number | null = null;
@@ -1019,13 +1026,7 @@ export async function waitForWindowsRuntimeReadiness(args: {
     const pidRecord = readPidRecord(args.pidPath);
     recordMissing = !pidRecord;
     if (pidRecord) {
-      const result = readinessProbe({
-        command: args.command,
-        launcherPath: args.launcherPath,
-        pidRecord,
-        socketPath: args.socketPath,
-        spawnSync: args.spawnSync,
-      });
+      const result = probe(pidRecord);
       if (result.ready) return result;
       // A record alone is not a supervisor. `supervised` is whatever the
       // probe's identity check concluded about the recorded pid, so a stale
@@ -1039,13 +1040,25 @@ export async function waitForWindowsRuntimeReadiness(args: {
   } while (Date.now() <= deadline);
   // A supervisor whose child lost the pipe exits and clears its record. That
   // can happen during the final blocking probe, even with no poll left.
-  if (supervisedPid != null && (recordMissing || readPidRecord(args.pidPath)?.supervisorPid !== supervisedPid)) {
-    return {
-      ready: false,
-      supervised: false,
-      supervisionLost: true,
-      diagnostic: `The supervisor PID record disappeared or changed during startup. ${diagnostic}`,
-    };
+  if (supervisedPid == null) return { ready: false, diagnostic, supervised: false };
+  const lost = (): WindowsRuntimeReadiness => ({
+    ready: false,
+    supervised: false,
+    supervisionLost: true,
+    diagnostic: `The supervisor PID record disappeared or changed during startup. ${diagnostic}`,
+  });
+  const finalRecord = recordMissing ? null : readPidRecord(args.pidPath);
+  if (finalRecord) {
+    return finalRecord.supervisorPid === supervisedPid ? { ready: false, diagnostic, supervised: true } : lost();
   }
-  return { ready: false, diagnostic, supervised: supervisedPid != null };
+
+  // Write-PidRecord rewrites in place. Allow one short retry for a torn read,
+  // then verify identity again and check ownership after the blocking probe.
+  await sleep(10);
+  const recovered = readPidRecord(args.pidPath);
+  if (recovered?.supervisorPid !== supervisedPid) return lost();
+  const result = probe(recovered);
+  if (readPidRecord(args.pidPath)?.supervisorPid !== supervisedPid) return lost();
+  if (!result.ready && result.supervised !== true) return { ...result, supervised: false, supervisionLost: true };
+  return result;
 }
