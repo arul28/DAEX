@@ -2723,9 +2723,13 @@ child's current `spawnKind`.
 - **A Lead's turn that never reached its provider:** the outbox already counts
   that report as delivered. `missedLeadReports.ts` keeps it with the chat and
   puts it in the prompt of the next turn. It starts no turn and adds no row.
-  Only a refusal before the provider, or a Claude or Codex start that failed
-  before the prompt went out, counts. A Stop, a takeover or an edit of the
-  message ends the report.
+  Only a refusal before the provider, or a Claude, Codex or Antigravity start
+  that failed before the prompt went out, counts. A Stop, a takeover or an edit
+  of the message ends the report. A queued message that starts its own turn
+  carries saved reports too; a command or a message into a running turn does
+  not. Antigravity drops text past its byte limit, so `runAcpTurn` adds only
+  whole reports that fit in the bytes the message, its files and the earlier
+  conversation leave free. The others wait.
 - **`peer`:** nothing is posted; the child's card in the parent closes.
 - `spawn_completed` notices fold per child (`foldSpawnCompletionLines`); a
   render-only `repeatCount` counts turns.

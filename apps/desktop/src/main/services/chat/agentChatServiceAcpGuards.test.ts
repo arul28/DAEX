@@ -17,6 +17,7 @@ import {
 } from "./agentChatService.testHarness";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDynamicAcpModelDescriptor, getDefaultModelDescriptor, replaceDynamicAcpModelDescriptors } from "../../../shared/modelRegistry";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { encodeRoutePresetId } from "../../../shared/harnessRoutes";
 import { acpCallNamesMcpTool, acpOwnToolReads, acpSessionGrantFor, acpToolCallOnlyReads } from "./acpHost/acpToolApproval";
 import * as acpModelDiscovery from "./acpHost/acpModelDiscovery";
@@ -568,6 +569,68 @@ describe("Antigravity chats", () => {
     await turn(session.id, "and now?");
     expect(prompts().at(-1)).toContain("OLD-START");
     expect(readPersistedChatState(session.id).pendingTranscriptReplay ?? null).toBeNull();
+  });
+
+  it("gives an Antigravity Lead its missed reports only in bytes that the message leaves free, once", async () => {
+    let started = false;
+    let hold: Promise<void> | null = null;
+    const { agent, service, ofType, prompts, turn } = open(async () => { await hold; });
+    agent.on("session/new", () => started
+      ? { result: { sessionId: "agy-1", configOptions: [modelOption] } }
+      : { error: { code: -32603, message: "The agent did not start." } });
+    const lead = await service.createSession({
+      laneId: "lane-1", provider: "antigravity", model: "gemini-4-neon", modelId: "antigravity/gemini-4-neon",
+      lead: createDefaultLeadConfig({ seed: "missed" }),
+    });
+    const report = async (child: string, summary: string) => {
+      const before = ofType("done").length;
+      await service.deliverExternalChildCompletion({
+        parentSessionId: lead.id, childSessionId: child, childTitle: child, childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "completed", summary, wakeText: summary,
+        spawnCompletion: { childSessionId: child, childTitle: child, childTurnId: `turn-${child}`, spawnKind: "subagent", status: "completed", summary },
+      });
+      await vi.waitFor(() => expect(ofType("done")).toHaveLength(before + 1), { timeout: 10_000 });
+      expect(ofType("done").at(-1)!.status).toBe("failed");
+    };
+    // More bytes than characters: a room counted in characters would take this one.
+    const large = `RESULT large ${"é".repeat(1_400)}`;
+    await report("large", large);
+    await report("small", "RESULT small");
+    expect(prompts()).toEqual([]);
+    started = true;
+
+    // A command stays first in its prompt. A message queued behind it starts the next turn.
+    let release = () => {};
+    hold = new Promise<void>((resolve) => { release = resolve; });
+    await service.sendMessage({ sessionId: lead.id, text: "/status" });
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1), { timeout: 10_000 });
+    const notes = path.join(tmpRoot, "notes.txt");
+    const file = `FILE ${"ñ".repeat(500)} END`;
+    fs.writeFileSync(notes, file);
+    // Leaves about 2,000 bytes: room for the small report only.
+    const message = `START ${"ü".repeat(94_250)} END`;
+    expect(await service.steer({ sessionId: lead.id, text: message, attachments: [{ path: notes, type: "file" }] }))
+      .toMatchObject({ queued: true });
+    release();
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2), { timeout: 10_000 });
+    await vi.waitFor(() => expect(ofType("done").at(-1)!.status).toBe("completed"));
+    await turn(lead.id, "short");
+    await turn(lead.id, "again");
+
+    const [command, queued, short, again] = prompts();
+    expect(command).toContain("/status");
+    expect(command).not.toContain("RESULT");
+    expect(queued!.match(/RESULT \w+/g)).toEqual(["RESULT small"]);
+    expect(queued).toContain(message);
+    expect(queued).toContain(file);
+    expect(Buffer.byteLength(queued!, "utf8")).toBeLessThanOrEqual(ANTIGRAVITY_PROMPT_MAX_BYTES);
+    expect(short!.match(/RESULT \w+/g)).toEqual(["RESULT large"]);
+    expect(short).toContain(large);
+    expect(again).not.toContain("RESULT");
+    // The reports added no rows: each has its own, and the message reads as sent.
+    const rows = ofType("user_message").map((event) => event.text);
+    for (const text of [large, "RESULT small"]) expect(rows.filter((row) => row.includes(text))).toHaveLength(1);
+    expect(rows).toContain(message);
   });
 
   it("refuses a model the account does not have, at creation and before a turn, and runs the default and listed ones", async () => {

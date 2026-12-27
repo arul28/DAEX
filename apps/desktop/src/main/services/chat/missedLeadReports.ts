@@ -27,7 +27,7 @@ export type LeadReportHold = {
 };
 
 const MAX_MISSED_LEAD_REPORTS = 20;
-const MAX_CARRIED_CHARS = 100_000;
+const MAX_CARRIED_SIZE = 100_000;
 const HEADER = "Reports from your crew. DAEX could not deliver them in an earlier turn. They are not from the user:";
 const DIVIDER = "New message:";
 
@@ -59,20 +59,23 @@ export function parseMissedLeadReports(value: unknown): MissedLeadReport[] {
 /**
  * Puts the missed reports ahead of a turn's prompt, oldest first. A report the
  * prompt already has (a Retry of the failed message) is held but not repeated.
- * One with no room waits for the next turn.
+ * One with no room waits for a later turn, and does not hold back the others.
+ * `sizeOf` counts as the provider's own limit does.
  */
 export function carryMissedLeadReports(
   staged: readonly MissedLeadReport[],
   promptText: string,
-  promptMaxChars = Infinity,
+  promptMax = Infinity,
+  sizeOf: (text: string) => number = (text) => text.length,
 ): { promptText: string; carried: MissedLeadReport[] } {
   const carried: MissedLeadReport[] = [];
   const texts: string[] = [];
-  let room = Math.min(MAX_CARRIED_CHARS, promptMaxChars - promptText.length - HEADER.length - DIVIDER.length - 8);
+  let room = Math.min(MAX_CARRIED_SIZE, promptMax - sizeOf(promptText) - HEADER.length - DIVIDER.length - 8);
   for (const report of staged) {
     if (!promptText.includes(report.text)) {
-      if (report.text.length + 2 > room) break;
-      room -= report.text.length + 2;
+      const size = sizeOf(report.text) + 2;
+      if (size > room) continue;
+      room -= size;
       texts.push(report.text);
     }
     carried.push(report);

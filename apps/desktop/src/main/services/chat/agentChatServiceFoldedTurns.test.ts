@@ -24,6 +24,8 @@ describe("createAgentChatService", () => {
   it("carries a report its Lead's provider never got into the next turn, once", async () => {
     let provider: "missing" | "works" | "dies after the prompt" = "works";
     const prompts: string[] = [];
+    let finish = () => {};
+    const busy = new Promise<void>((resolve) => { finish = resolve; });
     const session = () => {
       if (provider === "missing") throw new Error("spawn claude ENOENT");
       return {
@@ -31,6 +33,7 @@ describe("createAgentChatService", () => {
         stream: vi.fn(() => (async function* () {
           yield { type: "system", subtype: "init", session_id: "sdk-missed", slash_commands: [] };
           if (provider === "dies after the prompt") throw new Error("Claude stopped");
+          if (prompts.at(-1)?.includes("/recap")) await busy;
           yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
         })()),
         close: vi.fn(),
@@ -92,7 +95,21 @@ describe("createAgentChatService", () => {
     await untilTurnEnds("failed", () => report("sent"));
     provider = "works";
     await untilTurnEnds("completed", () => send("And now?"));
-    for (const child of ["no-start", "no-disk", "sent"]) {
+
+    // A message queued behind a command starts its own turn, which carries the report. The command does not.
+    diskFull = true;
+    await untilTurnEnds("failed", () => report("queued"));
+    diskFull = false;
+    await send("/recap");
+    await vi.waitFor(() => expect(prompts.at(-1)).toContain("/recap"));
+    expect(await service.steer({ sessionId: lead.id, text: "Sent while busy" })).toMatchObject({ queued: true });
+    const ended = turnEnds("completed");
+    finish();
+    await vi.waitFor(() => expect(turnEnds("completed")).toBe(ended + 2), { timeout: 5_000 });
+    expect(prompts.at(-1)!.match(/RESULT [a-z-]+|Sent while busy/g)).toEqual(["RESULT queued", "Sent while busy"]);
+    expect(events.filter((e) => e.event.type === "user_message" && e.event.text === "Sent while busy").length).toBeGreaterThan(0);
+    await untilTurnEnds("completed", () => send("Anything more?"));
+    for (const child of ["no-start", "no-disk", "sent", "queued"]) {
       expect(prompts.filter((prompt) => prompt.includes(`RESULT ${child}`))).toHaveLength(1);
       expect(events.filter((e) => e.event.type === "user_message" && e.event.text.includes(`RESULT ${child}`))).toHaveLength(1);
     }

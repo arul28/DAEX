@@ -50783,6 +50783,7 @@ export function createAgentChatService(args: {
       providerSlashCommand?: boolean;
       /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
+      leadReports?: LeadReportHold;
       onDispatched?: () => void;
       onBackendDispatched?: () => void;
     },
@@ -50905,6 +50906,8 @@ export function createAgentChatService(args: {
     // dropped it (with its notice): the send fails as busy, which leaves the
     // running turn alone.
     if (behindActiveTurn === "queued") {
+      // The queue has this message's own report now. No saved one is in it yet.
+      markLeadReportsHandedOver(managed, args.leadReports);
       logger.info("agent_chat.acp_send_queued_behind_active_turn", { sessionId: managed.session.id });
       args.onDispatched?.();
       args.onBackendDispatched?.();
@@ -50963,8 +50966,8 @@ export function createAgentChatService(args: {
       // on a CLI's first message (`workTabCliPrompt`): an agent names its
       // session from the start of the first prompt, and Devin's sessions
       // were all titled with DAEX's guidance. ACP has no title to set.
-      const promptWith = (earlierContext: string | null | undefined): string => {
-        const message = [devinCloudPin, earlierContext, slashRoute.body].filter(Boolean).join("\n\n");
+      const promptWith = (earlierContext: string | null | undefined, body = slashRoute.body): string => {
+        const message = [devinCloudPin, earlierContext, body].filter(Boolean).join("\n\n");
         return acpLaneGuidance ? `${message}\n\n---\n\n${acpLaneGuidance}` : message;
       };
 
@@ -50996,7 +50999,22 @@ export function createAgentChatService(args: {
         slashRoute.agentCommand,
         maxTextBytes === undefined ? undefined : { maxUtf8Bytes: maxTextBytes - own.textBytes - 2 },
       );
-      const promptBlockArgs = { ...own.args, promptText: promptWith(consumedTurnContext?.composed) };
+      let promptText = promptWith(consumedTurnContext?.composed);
+      if (args.leadReports && maxTextBytes !== undefined) {
+        // Only the bytes that the message, its files and the conversation leave
+        // free. A saved report with no room waits for a later turn.
+        const bytes = (text: string): number => Buffer.byteLength(text, "utf8");
+        const free = maxTextBytes - own.textBytes - (bytes(promptText) - bytes(promptWith(null)));
+        const next = carryMissedLeadReports(
+          slashRoute.agentCommand ? [] : missedLeadReportsFor(managed, userText),
+          slashRoute.body,
+          bytes(slashRoute.body) + free,
+          bytes,
+        );
+        args.leadReports.carried = next.carried;
+        promptText = promptWith(consumedTurnContext?.composed, next.promptText);
+      }
+      const promptBlockArgs = { ...own.args, promptText };
       const blocks = [textPromptBlock(promptBlockArgs.promptText), ...own.blocks.slice(1)];
       runtime.backgroundTurnId = turnId;
       runtime.backgroundWork?.turnStarting();
@@ -51026,6 +51044,7 @@ export function createAgentChatService(args: {
       const outcome = await runtime.session.prompt({
         turnId,
         blocks,
+        onSending: () => markLeadReportsHandedOver(managed, args.leadReports),
         onTaken: backendDispatched,
         // Read once, synchronously, when the agent answers `session/prompt`.
         // That is the turn's verdict, as it was before the usage waits that
@@ -54727,6 +54746,7 @@ export function createAgentChatService(args: {
        * the session started (`showTurnBeforeRuntime`); the turn keeps that id.
        */
       shownTurnId?: string;
+      leadReports?: LeadReportHold;
       onDispatched?: () => void;
       onBackendDispatched?: () => void;
     },
@@ -66102,7 +66122,7 @@ export function createAgentChatService(args: {
     const expandedSlashCommand = personalSession ? null : expandAdeSlashCommand(managed, trimmed);
     const shouldInjectLaneDirective = expandedSlashCommand == null
       && laneDirectiveKey != null && managed.lastLaneDirectiveKey !== laneDirectiveKey;
-    const promptText = expandedSlashCommand != null
+    const composedPrompt = expandedSlashCommand != null
       ? carryChatMentionBlocks(trimmed, expandedSlashCommand)
       : composeLaunchDirectives(trimmed, [
           shouldInjectLaneDirective
@@ -66118,6 +66138,9 @@ export function createAgentChatService(args: {
           personalSession ? null : leadWakeNoteFor(managed, nextSteer.metadata),
           buildChatContextAttachmentPrompt(nextSteer.contextAttachments) || null,
         ]);
+    const turn: Parameters<typeof holdLeadReports>[1] = { submittedText: trimmed, promptText: composedPrompt };
+    holdLeadReports(managed, turn);
+    const { promptText, leadReports } = turn;
 
     // Every turn below writes the message on the steer's id as `delivered`, so
     // the steer's `queued` row settles and its bubble reads "Sent after turn"
@@ -66132,11 +66155,13 @@ export function createAgentChatService(args: {
         resolvedAttachments: nextSteer.resolvedAttachments,
         metadata: nextSteer.metadata,
         steerId: nextSteer.steerId,
+        leadReports,
         onDispatched: options?.onDispatched,
         laneDirectiveKey: shouldInjectLaneDirective ? laneDirectiveKey : null,
       });
     } else if (runtime.kind === "claude") {
       await runClaudeTurn(managed, {
+        leadReports,
         promptText,
         userText: trimmed,
         displayText,
@@ -66207,6 +66232,7 @@ export function createAgentChatService(args: {
         // reads the raw user text and, when the agent advertised the command,
         // sends it bare instead of the composed prompt.
         providerSlashCommand: runtime.kind === "acp" && isProviderSlashCommandInput(trimmed),
+        leadReports,
         steerId: nextSteer.steerId,
         onDispatched: options?.onDispatched,
         attachments: nextSteer.attachments,
@@ -83614,6 +83640,7 @@ export function createAgentChatService(args: {
         onAcceptedDispatch?.();
         resolve();
       };
+      holdLeadReports(prepared.managed, prepared);
       executePreparedSendMessage(prepared).then(resolve, (error: unknown) => {
         if (!accepted) {
           reject(error);
@@ -89035,6 +89062,7 @@ export function createAgentChatService(args: {
       // agent advertises the list, ADE offers it, and the chosen text is sent
       // unchanged. There is no dispatch verb to translate it into.
       const outcome = await runAcpTurn(managed, {
+        leadReports: prepared.leadReports,
         promptText,
         userText: submittedText,
         displayText: visibleText,
@@ -90067,27 +90095,37 @@ export function createAgentChatService(args: {
     return sessionService.get(childSessionId)?.resumeMetadata?.spawnKind === "peer";
   }
 
+  /** The saved reports that the prompt of a turn with this message may carry. */
+  function missedLeadReportsFor(managed: ManagedChatSession, submittedText: string): MissedLeadReport[] {
+    if (!managed.missedLeadReports?.length) return [];
+    const sessionId = managed.session.id;
+    const staysLead = Boolean(getSessionLead(sessionId));
+    managed.missedLeadReports = managed.missedLeadReports.filter((report) =>
+      staysLead && !childReportsToNobody(sessionId, report.childSessionId));
+    // A command must stay first in its prompt, so the reports wait for another turn.
+    const command = submittedText.trimStart().startsWith("/")
+      || (managed.session.provider === "muse" && parseMuseControlCommand(submittedText) != null);
+    return command ? [] : managed.missedLeadReports;
+  }
+
   /** Puts the reports this Lead's provider never got into the prompt of the turn that starts now. */
-  function holdLeadReports(prepared: PreparedSendMessage, hold: LeadReportHold): void {
-    const { managed, sessionId } = prepared;
-    prepared.leadReports = hold;
+  function holdLeadReports(
+    managed: ManagedChatSession,
+    turn: Pick<PreparedSendMessage, "submittedText" | "promptText" | "leadReports">,
+    hold: LeadReportHold = { own: [], carried: [], accepted: true, handedOver: false },
+  ): void {
+    turn.leadReports = hold;
     const provider = managed.session.provider;
-    if (managed.missedLeadReports?.length) {
-      const staysLead = Boolean(getSessionLead(sessionId));
-      managed.missedLeadReports = managed.missedLeadReports.filter((report) =>
-        staysLead && !childReportsToNobody(sessionId, report.childSessionId));
-      // A command must stay first in its prompt, and a provider with a byte
-      // limit drops text with no error: the reports wait for another turn.
-      if (!prepared.submittedText.trimStart().startsWith("/") && typeof replayMaxCharsForProvider(provider) !== "object") {
-        const next = carryMissedLeadReports(
-          managed.missedLeadReports,
-          prepared.promptText,
-          provider === "codex" ? CODEX_APP_SERVER_INPUT_MAX_CHARS : undefined,
-        );
-        prepared.promptText = next.promptText;
-        hold.carried = next.carried;
-      }
-    }
+    // A provider with a byte limit drops text with no error. `runAcpTurn`
+    // knows the bytes of the whole prompt, so it adds the reports itself.
+    if (typeof replayMaxCharsForProvider(provider) === "object") return;
+    const next = carryMissedLeadReports(
+      missedLeadReportsFor(managed, turn.submittedText),
+      turn.promptText,
+      provider === "codex" ? CODEX_APP_SERVER_INPUT_MAX_CHARS : undefined,
+    );
+    turn.promptText = next.promptText;
+    hold.carried = next.carried;
     // Only Claude and Codex say when they take the prompt. For the others, a
     // turn that starts may have reached the model.
     if (provider !== "claude" && provider !== "codex") markLeadReportsHandedOver(managed, hold);
@@ -90540,7 +90578,7 @@ export function createAgentChatService(args: {
       }
       activeTurnStart.handedOff = true;
     }
-    holdLeadReports(prepared, leadReports);
+    holdLeadReports(prepared.managed, prepared, leadReports);
     const stopsBeforeStart = prepared.managed.requestedStops;
     void executePreparedSendMessage(prepared).catch((error) => {
       logger.warn("agent_chat.turn_dispatch_failed", {
@@ -92203,6 +92241,7 @@ export function createAgentChatService(args: {
       };
       const sendAsNewTurn = async (prepared: PreparedSendMessage): Promise<void> => {
         try {
+          holdLeadReports(managed, prepared);
           await executePreparedSendMessage(prepared);
         } catch (error) {
           settleAfterDeadDrop();
@@ -95124,6 +95163,7 @@ export function createAgentChatService(args: {
       });
       persistChatState(managed);
       try {
+        holdLeadReports(managed, prepared);
         await executePreparedSendMessage(prepared);
       } catch (error) {
         if (!queue.some((entry) => entry.steerId === steerId)) {
