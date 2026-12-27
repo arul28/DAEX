@@ -3324,7 +3324,7 @@ export type CloudBackupUploadCommit = { instanceId: string; bundleParts: number;
  */
 export type CloudBackupLaneState = "clean" | "saved" | "unchanged" | "failed" | "too_large";
 export const CLOUD_BACKUP_FAILURE_PHASES = [
-  "read", "pack", "upload", "cleanup", "ignored", "missing_folder", "branch_diverged", "unknown",
+  "read", "pack", "upload", "cleanup", "ignored", "missing_folder", "branch_diverged", "interrupted", "unknown",
 ] as const;
 export type CloudBackupFailurePhase = typeof CLOUD_BACKUP_FAILURE_PHASES[number];
 export type CloudBackupLaneReport = {
@@ -3349,6 +3349,8 @@ export type CloudBackupReport = {
   instanceId: string;
   reportId: string;
   complete: boolean;
+  /** Diagnostics only. An explicit stop interrupted the round, with no read failure or report overflow. */
+  interrupted?: boolean;
   lanes: CloudBackupLaneReport[];
   /** Every lane on this computer is archived, since then (ms); null: one is in use. Left out when it is not known, and by an older DAEX. */
   archivedAt?: number | null;
