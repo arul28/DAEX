@@ -88,7 +88,7 @@ it("wakes the parent of a chat that said nothing for days, after a restart too, 
   };
   try {
     start().chats.recordRemoteChild({
-      parentChatSessionId: "lead-1", parentScope: { kind: "project", projectRoot: "/projects/here" }, childSessionId: "launch-1",
+      parentChatSessionId: "lead-1", parentScope: { kind: "project", projectId: "here" }, childSessionId: "launch-1",
       machineKey: "key-cloud", machineName: "Fix it", cloud: true, wakeToken: "token",
     });
     at += 3 * 24 * 60 * 60_000;
