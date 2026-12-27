@@ -126,7 +126,12 @@ export function providerIdFromHash(hash: string): string | null {
  */
 function AdeCloudSettingsPage() {
   const ownOnline = useOwnComputerOnline();
-  const accountProviders = useAccountProvidersInSettings() && !ownOnline;
+  const computed = useAccountProvidersInSettings() && !ownOnline;
+  const hasActiveSignIn = useHasActiveSignIn();
+  const lockedRef = useRef(computed);
+  // Hold the account providers panel while a sign-in sheet is actively running so a brief own-computer reconnect cannot unmount it.
+  if (!hasActiveSignIn) lockedRef.current = computed;
+  const accountProviders = hasActiveSignIn ? lockedRef.current : computed;
   return (
     <SettingsColumn wide>
       <CloudSection />
