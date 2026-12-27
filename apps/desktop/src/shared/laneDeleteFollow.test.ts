@@ -20,8 +20,9 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
   let clock = 0;
   return {
     sent,
-    run: () => deleteLaneAndFollow({
+    run: (beforeRetry?: () => Promise<void>) => deleteLaneAndFollow({
       laneId: "lane-1",
+      beforeRetry,
       start: () => next(starts, sent.starts++),
       readProgress: () => next(reads, sent.reads++),
       wait: async (ms) => {
@@ -35,6 +36,16 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
 const accepted: DeleteLaneResult = { leftoverWorktree: null, savedWork: null, accepted: true };
 
 describe("deleteLaneAndFollow", () => {
+  it.each([
+    { name: "a lost reply", first: new Error(LOST) },
+    { name: "missing progress", first: accepted },
+  ])("stops before resending after $name when membership cannot be verified", async ({ first }) => {
+    const machine = scriptedMachine([first, { leftoverWorktree: null, savedWork: null }], [[]]);
+    const refusal = new Error("Lane not found: moved");
+    await expect(machine.run(async () => { throw refusal; })).rejects.toBe(refusal);
+    expect(machine.sent.starts).toBe(1);
+  });
+
   it.each([
     {
       name: "a start whose answer was lost is sent again, then followed to the end",

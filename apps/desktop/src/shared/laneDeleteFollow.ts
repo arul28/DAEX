@@ -56,6 +56,8 @@ const OUTCOME_UNKNOWN_MESSAGE =
 
 export type LaneDeleteFollowDeps = {
   laneId: string;
+  /** The renderer checked the first attempt. A resend needs a fresh check. */
+  beforeRetry?: () => Promise<void>;
   /** Sends `lane.delete` with `background: true` to the lane's machine. */
   start: () => Promise<DeleteLaneResult | null | undefined | void>;
   /** Reads `lane.listDeleteProgress` on the same machine. */
@@ -93,10 +95,15 @@ export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<D
     ...(result?.keptChats ? { keptChats: result.keptChats } : {}),
   });
 
+  let sent = false;
   /** "follow" when the delete runs there; a result when it is over. */
   const sendStart = async (): Promise<DeleteLaneResult | "follow"> => {
     const startedAt = now();
     for (;;) {
+      // Keep a refusal outside the transport catch. Even "Lane not found"
+      // from the membership read is not a successful delete.
+      if (sent && deps.beforeRetry) await deps.beforeRetry();
+      sent = true;
       try {
         const answer = await deps.start();
         if (answer && typeof answer === "object" && answer.accepted === true) return "follow";

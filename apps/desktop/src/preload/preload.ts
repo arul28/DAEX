@@ -9367,7 +9367,7 @@ const adeBridge = {
       clearGitReadCaches();
       return result;
     },
-    delete: async (args: DeleteLaneRequest, pin?: OpenProjectBinding | null): Promise<DeleteLaneResult> => {
+    delete: async (args: DeleteLaneRequest, pin?: OpenProjectBinding | null, beforeRetry?: () => Promise<void>): Promise<DeleteLaneResult> => {
       clearGitReadCaches();
       const laneId = "checkedLaneId" in args ? args.checkedLaneId : args.laneId;
       rememberLaneDeleteOrigin(laneId, pin ?? currentProjectBinding);
@@ -9381,6 +9381,7 @@ const adeBridge = {
       if (remotePin) {
         result = await deleteLaneAndFollow({
           laneId,
+          beforeRetry,
           start: () => callPinnedRuntimeAction<DeleteLaneResult>(remotePin, "lane", "delete", { args: { ...args, background: true } }),
           readProgress: () => callPinnedRuntimeAction<LaneDeleteProgress[]>(remotePin, "lane", "listDeleteProgress", {}),
           wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
