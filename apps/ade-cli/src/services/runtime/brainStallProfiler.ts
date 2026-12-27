@@ -581,6 +581,12 @@ export function createBrainStallProfiler(deps: {
         stall_cause: summary.cause,
         stall_leaf: summary.leafName,
         stall_anchor: summary.anchor,
+        // A wrapped fs read can sit above Node's loader and group with
+        // ordinary file I/O. Record loader presence without changing the
+        // cause, fingerprint or capture budget, or sending module paths.
+        stall_loader_on_stack: summary.cause === "file-system"
+          ? summary.frames.slice(0, TRACE_FRAMES_KEPT).some((frame) => MODULE_LOADER_NODE_MODULES.has(nodeModuleOf(frame.url) ?? ""))
+          : undefined,
         stall_single_gap: summary.singleGap ? "true" : "false",
       },
       extra: {
