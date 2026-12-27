@@ -394,7 +394,9 @@ final class AccountCloudLaunchStore: ObservableObject {
     let listedIds = Set(list.map(\.launchId))
     for entry in entries where !hiddenIds.contains(entry.launchId) && entry.startError == nil {
       let failed = entry.record?.state == "failed"
-      let leftList = (failed || entry.record?.state == "running") && !listedIds.contains(entry.launchId)
+      // A finished lane launch is never on the list, and stays in the lane list: only its own record says that its lane was deleted.
+      let finishedLane = entry.isLane && entry.record?.state == "done" && !entry.laneDeleted
+      let leftList = (failed || finishedLane || entry.record?.state == "running") && !listedIds.contains(entry.launchId)
       // Also with this phone's own start: a summary doesn't say how far the agent was, and so if a Retry can work.
       guard leftList || (failed && entry.record?.request == nil) else { continue }
       do {

@@ -178,12 +178,16 @@ describe("cloud launches in a browser tab", () => {
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     expect(card()).toMatchObject({ phase: "running", error: null, cloud: { handedOff: false, checking: true } });
 
+    // Its project answers, and has no launch: the chat that the server names opens, and the setup is still followed.
+    server = serverRecord({ sessionId: LAUNCH_ID, updatedAt: 2, stages: [{ id: "environment", status: "running" }, { id: "agent", status: "done" }] as never });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(card()).toMatchObject({ phase: "running", sessionCreated: true, agentStarted: true });
+
     // It answers: it is followed. Then it is silent, with its agent started and its setup still at work.
     brain = { ...started, cloud: undefined, sequence: 7, phase: "running", laneCreated: true, sessionCreated: true } as unknown as ChatLaunchSnapshot;
     await vi.advanceTimersByTimeAsync(20_000);
     expect(card()).toMatchObject({ phase: "running", cloud: { handedOff: true, checking: false } });
     brain = null;
-    server = serverRecord({ sessionId: LAUNCH_ID, updatedAt: 2, stages: [{ id: "environment", status: "running" }, { id: "agent", status: "done" }] as never });
     await vi.advanceTimersByTimeAsync(90_000);
     expect(card()).toMatchObject({ phase: "running", cloud: { checking: true } });
 

@@ -26,6 +26,7 @@ import {
   adoptBrainLaunchSnapshot,
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
   cloudLaunchAgentBegan,
+  cloudLaunchAgentStarted,
   cloudLaunchComputerGone,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
@@ -415,6 +416,20 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     deps.onComputersChanged?.();
   };
 
+  /**
+   * The server names the chat and this app reached its computer, but the launch there can't be read: the chat opens, and
+   * the launch goes on. Its setup can still fail, and its lane can still be deleted.
+   */
+  const showChat = (record: HeldLaunch): void => {
+    const { snapshot, server } = record;
+    if (snapshot.kind !== "chat" || !server?.sessionId || !snapshot.cloud.binding || snapshot.sessionCreated) return;
+    snapshot.sessionId = server.sessionId;
+    snapshot.laneCreated = snapshot.sessionCreated = true;
+    snapshot.agentStarted ||= cloudLaunchAgentStarted(server);
+    noteChatOpened(record, "opened");
+    publish(record);
+  };
+
   /** Drops this app's saved connection to a launch's computer once the account doesn't have it: a cancel or a Retry can keep one. */
   const dropConnection = async ({ instanceId, machineKey }: CloudChatLaunchSnapshot["cloud"]): Promise<void> => {
     if (!instanceId || !deps.onComputerDeleted) return;
@@ -635,6 +650,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     delete snapshot.cloud.retryRefused;
     delete snapshot.cloud.checking;
     snapshot.cloud.binding = null;
+    snapshot.laneCreated = snapshot.sessionCreated = snapshot.agentStarted = false;
     record.targetId = null;
     record.clonedAt = null;
     for (const id of ["join", "clone", ...CLOUD_LAUNCH_BRAIN_STAGE_IDS] as const) setChatLaunchStage(snapshot, id, "pending", nowIso());
@@ -717,10 +733,11 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
         noteChatOpened(record, "timed_out");
       }
       // A message that waits here needs that computer, so the launch stays open for it.
-      if ((server.sessionId || server.state === "done") && !record.waiting.length) {
+      if (server.state === "done" && !record.waiting.length) {
         complete(record);
         return true;
       }
+      showChat(record);
       // A computer that doesn't answer is no failed launch: the usual poll goes on, and only the server's answer ends it.
       // One this app only found can be on a computer it isn't connected to: the server's record goes on being the card.
       if (record.launch && !state.checking) {
@@ -799,30 +816,27 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     } catch (error) {
       if (!isCurrent(record, attempt)) return;
       record.brainGetFailures += 1;
-      // When the server already confirmed the target is live (`server.sessionId`
-      // for chats, or `state === "done"` for lanes) and we have a live project
-      // binding with no local queued messages awaiting hand-off, tolerate brief
-      // transient `brain.get` blips before opening directly instead of stalling
-      // until the 10-minute bind timeout.
-      const readyToCompleteDirect = record.snapshot.kind === "chat"
-        ? Boolean(record.server.sessionId)
-        : record.snapshot.kind === "lane" && record.server.state === "done";
-      if (
-        readyToCompleteDirect
-        && record.waiting.length === 0
-        && record.brainGetFailures >= DIRECT_COMPLETE_AFTER_BRAIN_GET_FAILURES
-      ) {
-        noteFailure("brain.get", error);
-        record.lastBindBlocker = null;
-        complete(record);
-        return;
+      // The computer's project answers, but its launch does not: after a few
+      // brief blips the server's word counts, instead of a stall until the
+      // 10-minute bind timeout. Done with no message left here: the launch is
+      // complete. Before that a chat that is there opens, and the launch goes on.
+      if (record.brainGetFailures >= DIRECT_COMPLETE_AFTER_BRAIN_GET_FAILURES) {
+        if (record.server.state === "done" && record.waiting.length === 0) {
+          noteFailure("brain.get", error);
+          record.lastBindBlocker = null;
+          complete(record);
+          return;
+        }
+        showChat(record);
       }
       throw error;
     }
     if (!isCurrent(record, attempt)) return;
     record.lastBindBlocker = null;
     if (brain?.launchId === launchId) handOff(record, brain);
-    else if (record.server.state === "done" || record.server.sessionId) complete(record);
+    // It keeps no launch any more, so it takes no message that waits here either: the card says that those were not sent.
+    else if (record.server.state === "done") complete(record);
+    else showChat(record);
   };
 
   const bind = (record: HeldLaunch): Promise<void> => {

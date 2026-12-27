@@ -431,7 +431,7 @@ final class CloudSizesTests: XCTestCase {
   }
 
   /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
-  func testARetryAsksTheServerWhereItGoes() throws {
+  @MainActor func testARetryAsksTheServerWhereItGoes() throws {
     func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil, ended: Bool = true) throws -> CloudLaunchRecord {
       var fields: [String: Any] = ["launchId": "l1", "state": state, "stages": [["id": "agent", "label": "Start", "status": agent]]]
       fields["instanceId"] = instance
@@ -458,10 +458,10 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertTrue(try record("failed", agent: "failed").retryRefused, "no Retry on a computer that is there either")
 
     // The Retry of another device failed the same way, on its own computer: nothing of the first failure stays.
-    var entry = AccountCloudLaunches.Entry(launchId: "l1", origin: nil, prompt: "", provider: nil, modelId: nil, record: try record("failed", gone: "other"), kind: "chat", laneId: nil, laneName: nil)
+    var entry = AccountCloudLaunchStore.Entry(launchId: "l1", prompt: "", record: try record("failed", gone: "other"))
     entry.startError = "The first computer was lost."
     entry.expired = true
-    AccountCloudLaunches.take(try record("failed", instance: "box-2"), into: &entry)
+    AccountCloudLaunchStore.take(try record("failed", instance: "box-2"), into: &entry)
     XCTAssertEqual(entry.record?.instanceId, "box-2")
     XCTAssertNil(entry.startError)
     XCTAssertFalse(entry.expired || entry.record?.computerGone == true)
