@@ -514,6 +514,17 @@ describe("deriveChatSources", () => {
     expect(buildRows.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
       .toEqual(["**TypeScript** passed.\n\nPlease approve", "All done."]);
 
+    // A provider flush between the name and its closing Markdown must
+    // produce the same reply as a single delta.
+    const splitBold = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 2),
+      envelope({ ...reply, text: "Script" }, 3),
+      envelope({ ...reply, text: "** passed." }, 4),
+    ]);
+    expect(splitBold.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed."]);
+
     const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
     const swarmRows = collapseChatTranscriptEvents([
       envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),

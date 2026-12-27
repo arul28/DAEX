@@ -2203,11 +2203,13 @@ function isNonBlockingInterveningRow(row: ChatTranscriptRenderEnvelope): boolean
   return isLeakedChildWorkLogRow(row);
 }
 
+const BOLD_IDENTIFIER_END = /^[\p{L}\p{N}_]*\*\*/u;
+
 /** A capital after a visible card may start a new sentence. Only join it
  * when the two fragments complete a bold identifier, e.g. **Type + Script**. */
 function isMidSentenceContinuation(previousText: string, nextText: string): boolean {
   return (/[\p{L}\p{N},] ?$/u.test(previousText) && /^ ?\p{Ll}/u.test(nextText))
-    || (/\*\*[\p{L}\p{N}_]+$/u.test(previousText) && /^[\p{L}\p{N}_]*\*\*/u.test(nextText));
+    || (/(?:^|[^\p{L}\p{N}_*])\*\*[\p{L}\p{N}_]+$/u.test(previousText) && BOLD_IDENTIFIER_END.test(nextText));
 }
 
 function stitchContinuedText(
@@ -2276,54 +2278,51 @@ function endedTurnTextRowIndex(
 }
 
 /**
- * The text row a fragment continues across the non-text rows after it (a
- * tool row that opened mid-reply, a reasoning row): the nearest earlier text
- * row of the same turn, when it continues the same phased provider item,
- * or the same message stopped inside an
- * open code span or fence, or a fragment continued it and no row was added
- * since. Splitting there leaves `` `0 `` in one bubble and `` 640` `` in the
- * next, and every code span after it inverted. A reply that ended cleanly
- * before the tool, or that goes on after a later tool row, starts a new row
- * after it. -1 otherwise.
+ * Try to join a fragment to the nearest earlier text row of the same turn.
+ * When retrying a split identifier, exclude the partial text row at the end.
+ * Keep the earlier row in place so indexes for intervening cards stay valid.
  */
-function continuedTextRowIndex(
-  rows: readonly ChatTranscriptRenderEnvelope[],
+function appendContinuedText(
+  rows: ChatTranscriptRenderEnvelope[],
   event: Extract<AgentChatEvent, { type: "text" }>,
   context: CollapseTranscriptContext | undefined,
-): number {
-  if (!getTextIdentity(event)) return -1;
+  end = rows.length,
+): boolean {
+  if (!getTextIdentity(event)) return false;
   let allInterveningNonBlocking = true;
   let hasLeakedChildIntervening = false;
   let interveningCount = 0;
+  let lastVisibleKey: string | undefined;
   let blockingRowsScanned = 0;
   let totalScanned = 0;
-  for (let index = rows.length - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
+  for (let index = end - 1; index >= 0 && totalScanned < CONTINUED_TEXT_MAX_SCAN_ROWS; index -= 1) {
     totalScanned += 1;
     const row = rows[index]!;
     const candidate = row.event;
-    if (candidate.type === "user_message" || candidate.type === "done") return -1;
+    if (candidate.type === "user_message" || candidate.type === "done") return false;
     if (candidate.type !== "text") {
       // Automatic usage samples draw nothing. Preserve the same message
       // across them even when the next delta begins a new paragraph.
-      if (candidate.type === "context_usage" && !rowDrawsVisibleItem(row)) continue;
+      const visible = rowDrawsVisibleItem(row);
+      if (candidate.type === "context_usage" && !visible) continue;
       interveningCount += 1;
+      if (visible) lastVisibleKey ??= row.key;
       if (isLeakedChildWorkLogRow(row)) {
         hasLeakedChildIntervening = true;
       }
       if (!isNonBlockingInterveningRow(row)) {
         allInterveningNonBlocking = false;
         blockingRowsScanned += 1;
-        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return -1;
+        if (blockingRowsScanned > ENDED_TURN_REPLY_SCAN_ROWS) return false;
       }
       continue;
     }
-    if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return -1;
+    if ((candidate.turnId ?? null) !== (event.turnId ?? null) || !shouldMergeTextRows(candidate, event)) return false;
     // OpenCode multi-part messages share a `messageId` with distinct `itemId`s
     // (`msg:0`, `msg:2`) across real parent tool calls; keep those distinct.
     if (candidate.itemId && event.itemId && candidate.itemId !== event.itemId && !samePhasedTextItem(candidate, event)) {
-      return -1;
+      return false;
     }
-    if (interveningCount === 0) return index;
     // Never cross a real parent tool row except for phased items, open code
     // spans, or an already-watermarked continuation. Across non-blocking rows:
     // - Leaked Antigravity `<uuid>:<callId>` child rows always stitch their
@@ -2331,20 +2330,25 @@ function continuedTextRowIndex(
     // - Other async rows (e.g. `subagent_spawn_anchor`, `approval_request`)
     //   only stitch a word or a sentence they cut, without a leading `\n\n`,
     //   so post-anchor/post-approval paragraphs stay below those rows.
-    const stitchedAcrossLeakedChild = allInterveningNonBlocking && hasLeakedChildIntervening;
-    const cutAcrossAsync = allInterveningNonBlocking && isMidSentenceContinuation(candidate.text, event.text);
-    if (
-      samePhasedTextItem(candidate, event)
+    const continues = interveningCount === 0
+      || (allInterveningNonBlocking && (hasLeakedChildIntervening || isMidSentenceContinuation(candidate.text, event.text)))
+      || samePhasedTextItem(candidate, event)
       || markdownEndsInsideCode(candidate.text)
-      || stitchedAcrossLeakedChild
-      || cutAcrossAsync
-    ) {
-      return index;
-    }
-    const watermark = context?.continuedTextRowWatermarks.get(row.key);
-    return watermark && watermark === rows.findLast(rowDrawsVisibleItem)?.key ? index : -1;
+      || (lastVisibleKey !== undefined && context?.continuedTextRowWatermarks.get(row.key) === lastVisibleKey);
+    if (!continues) return false;
+    if (lastVisibleKey !== undefined) context?.continuedTextRowWatermarks.set(row.key, lastVisibleKey);
+    rows[index] = {
+      ...row,
+      event: {
+        ...candidate,
+        text: stitchContinuedText(candidate.text, event.text, rows.slice(index + 1, end)),
+        ...(event.phase && !candidate.phase ? { phase: event.phase } : {}),
+        ...(event.replyTo && !candidate.replyTo ? { replyTo: event.replyTo } : {}),
+      },
+    };
+    return true;
   }
-  return -1;
+  return false;
 }
 
 function buildCollapseKey(
@@ -4278,7 +4282,7 @@ export function appendCollapsedChatTranscriptEvent(
     if (previous?.event.type === "text" && shouldMergeTextRows(previous.event, event)) {
       const nextTurn = event.turnId ?? null;
       const nextItem = event.itemId ?? null;
-      rows[rows.length - 1] = {
+      const merged = {
         ...previous,
         timestamp: envelope.timestamp,
         // The merged row now carries this envelope's time, so its synthetic
@@ -4300,29 +4304,18 @@ export function appendCollapsedChatTranscriptEvent(
           ...(event.replyTo && !previous.event.replyTo ? { replyTo: event.replyTo } : {}),
         },
       };
+      // A flush may split "Script" from "**". Retry the interrupted word
+      // only when its closing delimiter arrives, using the same card rules.
+      const closing = event.text.includes("*") && BOLD_IDENTIFIER_END.exec(merged.event.text);
+      if (closing && closing[0].length > previous.event.text.length
+        && appendContinuedText(rows, merged.event, context, rows.length - 1)) {
+        rows.pop();
+      } else {
+        rows[rows.length - 1] = merged;
+      }
       return;
     }
-    // A provider item or open code span interrupted by a tool row
-    // joins its row in place, so no index moves.
-    const continuedIndex = previous ? continuedTextRowIndex(rows, event, context) : -1;
-    if (continuedIndex >= 0) {
-      const target = rows[continuedIndex]!;
-      if (target.event.type === "text") {
-        const interveningRows = rows.slice(continuedIndex + 1);
-        const lastVisible = interveningRows.findLast(rowDrawsVisibleItem);
-        if (lastVisible) context?.continuedTextRowWatermarks.set(target.key, lastVisible.key);
-        rows[continuedIndex] = {
-          ...target,
-          event: {
-            ...target.event,
-            text: stitchContinuedText(target.event.text, event.text, interveningRows),
-            ...(event.phase && !target.event.phase ? { phase: event.phase } : {}),
-            ...(event.replyTo && !target.event.replyTo ? { replyTo: event.replyTo } : {}),
-          },
-        };
-        return;
-      }
-    }
+    if (previous && appendContinuedText(rows, event, context)) return;
     // The last words of a reply that a Stop cut: the turn's `done` went out
     // at once, and the provider flushed the rest of its stream after it
     // (live pass 15: Claude's "ander in l" showed as a turn of its own). They
