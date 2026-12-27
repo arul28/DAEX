@@ -72,7 +72,7 @@ export async function reconcileDays(
     for (const entry of usage.instances) {
       const row = known.get(entry.id);
       if (!row || row.reconciled_at != null) continue;
-      // A computer whose delete waits (a cancel's owed delete, `markDeleteOwed`) is free from that delete on, and that
+      // A computer whose delete waits (a cancel's owed delete, `oweDelete`) is free from that delete on, and that
       // free time reaches `free_ms` only when its stretch closes (the server's stop, a stop the tick sees, the delete).
       // While that window is still open the day is passed over, and the daily pass never comes back to it: in the
       // person's favour. Once stopped, it reconciles on its day, which only ever gives back (`deleteOwed` below).

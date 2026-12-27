@@ -116,11 +116,12 @@ export function createCloudComputerReports(deps: {
     /**
      * "Work not on GitHub yet": an uncommitted file, one Archive & Reclaim set aside, or a commit no remote has
      * (`readUnsavedWork`), not commits past the lane's base. A pushed branch
-     * is saved, a squash-merged one whose PR head is the branch is saved, and
+     * is saved, so is what a pull request on GitHub holds, and
      * the main checkout's own commits count, as do those on a branch no lane
      * names (`readUnownedBranches`). A lane git can't read counts as
-     * unsaved, so a broken read never reads "all on GitHub". Local refs only,
-     * no fetch (only a branch no lane names asks GitHub for its pull requests): a branch deleted on GitHub unmerged reads as saved until the
+     * unsaved, so a broken read never reads "all on GitHub". Local refs first,
+     * no fetch (commits they lack are looked for in GitHub's own list of
+     * branches and pull requests): a branch deleted on GitHub unmerged reads as saved until the
      * next fetch prunes it. A delete fetches with prune before it reads
      * (`cloudPushWork.ts`), so no work is lost.
      */
@@ -137,9 +138,8 @@ export function createCloudComputerReports(deps: {
           if (pr && branchNameFromLaneRef(pr.headBranch) === branchNameFromLaneRef(lane.branchRef)) prs.push({ laneId: lane.id, state: pr.state, number: pr.githubPrNumber });
           if (unpushed) continue;
           try {
-            const work = await runtime.laneService.readUnsavedWork(lane.id);
-            if (work.dirty || work.setAside) unpushed = true;
-            else if (work.unpushedCommits > 0) unpushed = !(await runtime.laneService.getAutoArchiveFacts(lane.id)).mergedPrHasHead;
+            const work = await runtime.laneService.readUnsavedWork(lane.id, { forDisplay: true });
+            unpushed = work.dirty || work.setAside || work.unpushedCommits > 0;
           } catch (error) {
             unpushed = true;
             deps.logger?.warn("cloud.lane_work_unreadable", { laneId: lane.id, error: error instanceof Error ? error.message : String(error) });
@@ -172,7 +172,7 @@ export function createCloudComputerReports(deps: {
       const { runtimes, unread } = await openRuntimes();
       for (const runtime of runtimes) {
         for (const lane of await runtime.laneService.list({ includeArchived: true, includeStatus: false })) {
-          if (lane.worktreePath) lanes.push({ laneName: lane.name, worktreePath: lane.worktreePath });
+          if (lane.worktreePath) lanes.push({ worktreePath: lane.worktreePath });
         }
       }
       return lanes.length ? await readCloudIgnoredFiles(lanes, { logger: deps.logger, incomplete: unread > 0 }) : null;

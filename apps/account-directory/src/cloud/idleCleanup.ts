@@ -7,11 +7,12 @@ import {
   CLOUD_IDLE_OUTSIDE_LANE_SENTENCE,
   CLOUD_IGNORED_FILES_MAX_PATHS,
   CLOUD_PR_WAKE_MAX_AGE_MS,
-  CLOUD_SAVE_UNREACHABLE_SENTENCE,
   cloudIdleCleanupDays,
   idleCleanupSaveSentence,
   idleCleanupWhen,
   idleHeldKindOf,
+  CLOUD_SAVE_CHATS_LEFT_SENTENCE,
+  CLOUD_SAVE_FILES_LEFT_SENTENCE,
   idleHeldReasonNow,
   idleHeldWords,
   idleSoonerSentence,
@@ -22,11 +23,12 @@ import {
 import { sendCloudEmail } from "./email";
 import { computerJobBusy, computersInJobs, deleteClaimCutoff, isDeleting, notDeletingSql, notInJobSql, notUpdatingSql, unclaimComputerDelete } from "./jobs";
 import { isCloudBlocked, notBlockedSql } from "./blocks";
-import { laneFactsOf, laneFactsOfRow, mergeLaneFacts, namesLane } from "./lanesWithoutComputer";
 import { borrowerPhrase, borrowingChatTitle } from "./runnerComputers";
 import { cloudSizeFor, isRestingStatus, tierOf } from "./plans";
-import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, deleteClaimedComputer, saveBeforeDelete } from "./planCleanup";
-import { CloudProviderError, isGoneError, type CloudProvider } from "./provider";
+import { deleteThroughGate } from "./deleteGate";
+import { BACKUP_NEVER_SAVED_CODE, BACKUP_STATE_CODES, lastSave } from "./deleteSave";
+import { IGNORED_FILES_COPIED_SQL } from "./laneBackups";
+import { CloudProviderError, type CloudProvider } from "./provider";
 import {
   groupByUser,
   hydrateUpstreamCredits,
@@ -36,9 +38,11 @@ import {
   liveUsedMilli,
   logCloud,
   planIdOf,
+  readSetting,
   reportCloudFailure,
   withBotLink,
   withBotLinks,
+  writeSetting,
   type AccountRow,
   type CloudEnv,
   type ComputerRow,
@@ -84,7 +88,7 @@ import { isUpdateOrRollbackInFlight } from "./updates";
  * shipped, a downgrade) is warned first and deleted a full lead later.
  *
  * The computer is deleted without a wake, and only when it rested with every
- * lane's work saved (`saveBeforeDelete`, `laneBackups.ts`): before each rest
+ * lane's work saved (`deleteSave.ts`, `laneBackups.ts`): before each rest
  * its own ADE saves a backup of each lane's unpushed work
  * (commits and uncommitted files; ignored files stay out). Nothing is
  * committed to a branch or pushed. A computer whose lanes are not all saved
@@ -301,7 +305,8 @@ export function idleStateOf(computer: IdleColumns, account: AccountRow, liveUsed
   const emailedForDelete = announced && emailed != null
     && emailed >= lastEmailDue - EMAIL_SLACK_MS && now - emailed >= rule.afterLastEmailMs;
   // A held computer whose lanes aren't saved cannot be deleted yet: never send false delete warnings while unsaved.
-  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current");
+  const unsaved = held != null && (computer.backup_rest_at == null || computer.backup_report_state !== "current"
+    || held.reason === CLOUD_SAVE_FILES_LEFT_SENTENCE || held.reason === CLOUD_SAVE_CHATS_LEFT_SENTENCE);
   const needsWarning = !unsaved && !announced && now >= targetDeletesAt - rule.leadMs;
   const needsEmail = !unsaved && announced && now >= emailRetryAt && (!held || now >= held.retryAt - rule.leadMs)
     && (emailed == null || (emailed < lastEmailDue - EMAIL_SLACK_MS && now >= nextEmailAt(lastEmailDue, emailed, rule.daily)));
@@ -381,7 +386,7 @@ export function parseIgnoredFiles(raw: unknown, now: number): CloudIgnoredFiles 
     .filter(Boolean);
   if (paths.length !== record.paths.length) return null;
   const kept = paths.slice(0, CLOUD_IGNORED_FILES_MAX_PATHS);
-  return { checkedAt, paths: kept, more: more + (paths.length - kept.length), rebuildable, ...(record.incomplete === true ? { incomplete: true } : {}) };
+  return { checkedAt, paths: kept, more: more + (paths.length - kept.length), rebuildable, ...(record.incomplete === true ? { incomplete: true } : {}), ...(record.copied === true ? { copied: true } : {}) };
 }
 
 /** The saved report, or null before the first one (or a row the code can't read). */
@@ -394,12 +399,45 @@ export function ignoredFilesOf(computer: Pick<ComputerRow, "ignored_files_json">
   }
 }
 
-/** Saves a report; an older one (a report retried late) never replaces a newer one. */
+/**
+ * Saves a report; an older one (a report retried late) never replaces a newer one. A file's name can say a secret, so only
+ * the count of them is stored, also from a computer that still sends names, and the server's own record says `copied`.
+ */
 export function ignoredFilesStatement(env: CloudEnv, instanceId: string, ignored: CloudIgnoredFiles): D1PreparedStatement {
   return env.DB.prepare(`
-    update cloud_computers set ignored_files_json = ?
+    update cloud_computers set ignored_files_json = json_set(?, '$.copied', ${IGNORED_FILES_COPIED_SQL})
     where instance_id = ? and (ignored_files_json is null or coalesce(json_extract(ignored_files_json, '$.checkedAt'), 0) <= ?)
-  `).bind(JSON.stringify(ignored), instanceId, ignored.checkedAt);
+  `).bind(JSON.stringify({ ...ignored, paths: [], more: ignored.more + ignored.paths.length }), instanceId, ignored.checkedAt);
+}
+
+/** The Worker before migration 0163 can write names until the last of its requests ends, some minutes after a deploy. */
+const SCRUB_AFTER_MS = 30 * MINUTE;
+const SCRUB_KEY = "ignored_names_scrub";
+
+/**
+ * From the minute cron: the file names that the Worker before migration 0163 wrote after it ran go too, once, as that
+ * migration did it. One keyed read a tick from then on. A row with no name in it keeps what it says.
+ */
+export async function scrubIgnoredNames(env: CloudEnv, now: number): Promise<number> {
+  const seen = await readSetting(env, SCRUB_KEY);
+  if (seen === "done") return 0;
+  if (seen == null) {
+    await writeSetting(env, SCRUB_KEY, String(now), now);
+    return 0;
+  }
+  if (now - Number(seen) < SCRUB_AFTER_MS) return 0;
+  const scrubbed = await env.DB.prepare(`
+    update cloud_computers set ignored_files_json = json_remove(
+      json_set(ignored_files_json,
+        '$.more', coalesce(json_extract(ignored_files_json, '$.more'), 0) + json_array_length(ignored_files_json, '$.paths'),
+        '$.paths', json('[]')),
+      '$.copied')
+    where ignored_files_json is not null and case when json_valid(ignored_files_json) then json_array_length(ignored_files_json, '$.paths') > 0 else 0 end
+  `).run();
+  await writeSetting(env, SCRUB_KEY, "done", now);
+  const count = scrubbed.meta?.changes ?? 0;
+  logCloud("cloud.ignored_names_scrubbed", { count });
+  return count;
 }
 
 /* ---- Steps ---- */
@@ -990,17 +1028,8 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
   try {
     const comp = isCompAccount(account);
     const plan = planIdOf(account);
-    let work: Awaited<ReturnType<typeof saveBeforeDelete>>;
-    try {
-      work = await saveBeforeDelete(env, provider, computer, "idle_cleanup");
-    } catch (error) {
-      if (isGoneError(error)) {
-        // Deleted already: nothing was kept, and the tick that finds it gone closes its row.
-        logCloud("cloud.idle_cleanup_already_gone", { instanceId: computer.instance_id });
-        return;
-      }
-      work = { ok: false, reason: CLOUD_SAVE_UNREACHABLE_SENTENCE, code: error instanceof CloudProviderError ? error.code : "unknown" };
-    }
+    // Only for the words to the person, and the gate reads it again: it rests (`stateOf`), and never wakes for a save.
+    const work = await lastSave(env, computer.instance_id, { chats: true, restingOnly: true });
     if (!work.ok) {
       await hold(env, waitUntil, fresh, work.reason, work.code, now);
       return;
@@ -1018,11 +1047,14 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
       logCloud("cloud.idle_cleanup_came_back", { instanceId: computer.instance_id, how: "at_delete" });
       return;
     }
-    const lane = mergeLaneFacts(laneFactsOfRow(computer), laneFactsOf(work.metadata));
-    const laneKept = namesLane(lane);
+    let gone: Awaited<ReturnType<typeof deleteThroughGate>>;
     try {
-      await deleteClaimedComputer(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
-        { claimedAt: now, keepLane: laneKept ? { lane, reason: "idle_cleanup" } : null });
+      gone = await deleteThroughGate(env, provider, computer, { who: "system", reason: "idle_cleanup", powerReason: `idle_cleanup_day_${fresh.state.rule.days}` },
+        { ask: { at: now, heldByCaller: true, save: "rest", restedAt: work.restedAt }, keepLane: { reason: "idle_cleanup" } });
+      if (!gone.ok) {
+        logCloud("cloud.idle_cleanup_came_back", { instanceId: computer.instance_id, how: gone.code });
+        return;
+      }
     } catch (error) {
       // Its work is saved; the delete is tried again after a wait, never every minute.
       reportCloudFailure("cloud.idle_cleanup_delete_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
@@ -1030,7 +1062,13 @@ async function saveAndDelete(env: CloudEnv, provider: CloudProvider, waitUntil: 
       return;
     }
     deleted = true;
-    logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept, resting: work.resting });
+    if (gone.proof === "gone") {
+      // Deleted before: nobody hears that this cleanup did it.
+      logCloud("cloud.idle_cleanup_already_gone", { instanceId: computer.instance_id });
+      return;
+    }
+    const { lane, laneKept } = gone;
+    logCloud("cloud.idle_cleanup_deleted", { instanceId: computer.instance_id, keptLane: laneKept });
     await logStep(env, computer, "deleted", laneKept ? "lane_kept" : null, now);
     captureCloudIdleCleanup(env, waitUntil, account.user_id, { step: "deleted", plan, ...(comp ? { comp: true } : {}), disk: cloudDiskBucket(computer.disk_gb) }, computer.instance_id, now);
     const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);
@@ -1068,7 +1106,8 @@ async function hold(env: CloudEnv, waitUntil: CloudWaitUntil, fresh: Fresh, reas
   // its next rest without an email. A borrowed one has no lane whose next message
   // wakes it, and a sleep the server made (no check-in, no sign-in) leaves no
   // report either: its person is told once, or it holds a place for good.
-  const untold = code === BACKUP_NEVER_SAVED_CODE && !computer.runner_chat_id;
+  // Nor did it when an older DAEX saved it, which never says that it has the files git ignores.
+  const untold = (code === BACKUP_NEVER_SAVED_CODE || reason === CLOUD_SAVE_FILES_LEFT_SENTENCE) && !computer.runner_chat_id;
   if (BACKUP_STATE_CODES.has(code)) {
     // Expected backup-state hold (`backup_not_current` / `backup_never_saved`): the guard
     // held deletion safely; keep the structured log and drop the noisy Sentry alert.

@@ -11,6 +11,7 @@ import type {
   ChatLaunchSnapshot,
   OpenProjectBinding,
 } from "../../../shared/types";
+import { REMOTE_TARGET_NOT_FOUND_MESSAGE } from "../../../shared/types/remoteRuntime";
 import { createBackoffPoller } from "../../../renderer/lib/backoffPoller";
 import type { MachineConnector } from "../machines/machineConnector";
 import { getErrorMessage } from "../shared/utils";
@@ -67,33 +68,42 @@ export function createFoundCloudLaunches(deps: FoundCloudLaunchDeps) {
     let attempts = 0;
     let unsubscribe: (() => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    const close = (): void => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      unsubscribe?.();
+      unsubscribe = null;
+    };
     const again = (): void => {
       unsubscribe = null;
       if (stopped || timer || attempts >= RESUBSCRIBE_ATTEMPTS) return;
       attempts += 1;
       timer = setTimeout(() => {
         timer = null;
-        open();
+        void open();
       }, RESUBSCRIBE_MS);
+      timer.unref?.();
     };
-    const open = (): void => {
-      void deps.subscribeChatLaunchEvents(binding, listener, again).then((stop) => {
+    const open = async (): Promise<void> => {
+      try {
+        // The bridge resolves the target synchronously, before it returns a promise.
+        const stop = await deps.subscribeChatLaunchEvents(binding, listener, again);
         if (stopped) return stop();
         unsubscribe = stop;
         attempts = 0;
         // A change between the last read and this stream never comes as an event.
         onResync?.();
-      }).catch((error: unknown) => {
-        logger.info("cloud_found_launch.follow_failed", { error: getErrorMessage(error) });
-        again();
-      });
+      } catch (error) {
+        if (stopped) return;
+        const message = getErrorMessage(error);
+        logger.info("cloud_found_launch.follow_failed", { error: message });
+        // Only retire this stream. The host still checks the launch and can follow a replacement.
+        if (message === REMOTE_TARGET_NOT_FOUND_MESSAGE) close();
+        else again();
+      }
     };
-    open();
-    return () => {
-      stopped = true;
-      if (timer) clearTimeout(timer);
-      unsubscribe?.();
-    };
+    void open();
+    return close;
   };
 
   const brain: CloudChatLaunchBridge = {

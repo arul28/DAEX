@@ -10,7 +10,7 @@ import {
   buildCloudLaneActionCard,
   CLOUD_KEPT_LANE_FATE,
   cloudComputerFateSentence,
-  cloudWorkLaneName,
+  cloudWorkLine,
   type CloudLaneEntry,
   type CloudLaneEntryState,
   type CloudLanesAnswer,
@@ -334,6 +334,7 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         state: "computer_deleted",
         computer: null,
         deleted: { at: iso(lane.since), fate, sentence: cloudComputerFateSentence(fate, dayOf(lane.since)) },
+        ...(lane.archivedAt != null ? { archivedAt: iso(lane.archivedAt)! } : {}),
         chats: chatCount(lane.laneId),
         backup: backupOf(lane.laneId),
         machineKeys: keysOf(lane.laneId, [lane.formerMachineKey]),
@@ -395,19 +396,23 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
 
   /** On the delete answer itself: what goes with the lane. No chats counted can also mean they couldn't be read. */
   const goesLine = (lane: CloudLaneEntry, chatCount: number): string =>
-    [`Its computer, ${chatCount > 0 ? `files and ${plural(chatCount, "saved chat")}` : "files and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
+    [`Its computer${chatCount > 0 ? ` and ${plural(chatCount, "saved chat")}` : " and any saved chats"} go for good.`, branchLine(lane.branch)].filter(Boolean).join(" ");
 
-  /** What a delete would lose, from the work check (no wake for an asleep computer saved at rest). */
-  const workBody = (work: CloudLaneWorkState): string => {
+  /** Whether the server keeps a deleted lane's work for the 30-day undo. An older one doesn't, and one that can't be asked promises none. */
+  const keepsDeletedWork = async (): Promise<boolean> => await deps.account().deletedLanes().then((lanes) => lanes != null, () => false);
+
+  /** What a delete would lose, from the work check (no wake for an asleep computer saved at rest). `copy`: DAEX keeps a copy of it. */
+  const workBody = (work: CloudLaneWorkState, copy: boolean): string => {
+    const lost = copy ? `Not on GitHub. ${BRAND.NAME} keeps a copy for 30 days:` : "Not on GitHub, lost if you delete:";
     if (work.unpushed === null) {
-      const known = work.unpushedLanes.map((lane) => `• ${cloudWorkLaneName(lane) || lane.branchRef}: ${workLine(lane)}`);
+      const known = work.unpushedLanes.map((lane) => `• ${cloudWorkLine(lane)}`);
       return [
-        `${BRAND.NAME} couldn't check all its work (${(work.message ?? "no answer").replace(/\.$/, "")}). Anything not on GitHub is lost if you delete it.`,
-        ...(known.length ? ["Not on GitHub, lost if you delete:", ...known] : []),
+        `${BRAND.NAME} couldn't check all its work (${(work.message ?? "no answer").replace(/\.$/, "")}). ${copy ? `${BRAND.NAME} saves a copy of its work first and keeps it for 30 days.` : "Anything not on GitHub is lost if you delete it."}`,
+        ...(known.length ? [lost, ...known] : []),
       ].join("\n");
     }
     if (!work.unpushed) return "All its work is on GitHub.";
-    return `Not on GitHub, lost if you delete:\n${work.unpushedLanes.map((lane) => `• ${cloudWorkLaneName(lane) || lane.branchRef}: ${workLine(lane)}`).join("\n")}`;
+    return `${lost}\n${work.unpushedLanes.map((lane) => `• ${cloudWorkLine(lane)}`).join("\n")}`;
   };
 
   /** A chat by id; its machine key is found from the account's saved chats when not given. */
@@ -658,20 +663,22 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       const account = deps.account();
       if (!lane.computer) {
         // The lane's chats are all that is left of it: deleting the lane deletes them (the server does it with its record).
-        const saved = lane.backup ? ` and the work ${BRAND.NAME} saved for it (${workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files })})` : "";
+        const kept = keptIds.has(lane.laneId);
+        const work = lane.backup ? workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files }) : null;
+        const undo = kept && work != null && await keepsDeletedWork();
+        const saved = work && !undo ? ` and the work ${BRAND.NAME} saved for it (${work})` : "";
         await deps.approve(approval, {
           action: "delete",
           title: `Delete lane "${lane.name}"`,
           question: `Delete ${lane.name}?`,
           body: async () => withBorrowedLead(
             await borrowedLeadOfComputer("lane", { machineKey: null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete })),
-            `The lane's ${chatCount > 0 ? plural(chatCount, "saved chat") : "saved chats"}${saved} ${chatCount === 1 && !saved ? "goes" : "go"} for good. Its computer is already gone.`,
+            `The lane's ${chatCount > 0 ? plural(chatCount, "saved chat") : "saved chats"}${saved} ${chatCount === 1 && !saved ? "goes" : "go"} for good.${undo ? ` ${BRAND.NAME} keeps a copy of its work (${work}) for 30 days.` : ""} Its computer is already gone.`,
           ),
           confirm: "Delete lane",
           confirmDetail: branchLine(lane.branch),
           personPlace: PERSON_PLACE,
         });
-        const kept = keptIds.has(lane.laneId);
         return await shownInChat(approval, { running: `Deleting ${lane.name}…`, done: `Deleted ${lane.name}`, failed: `Couldn't delete ${lane.name}` }, async () => {
           const result = await countFailure("cloud_lane_deleted", account.deleteLaneOfDeletedComputer({ laneId: lane.laneId, machineKeys: lane.machineKeys, kept }));
           // A kept record takes its backups with it on the server; with no record, ADE deletes them here.
@@ -711,6 +718,8 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
       // The work check runs only for the card a person sees: it may wake an
       // asleep computer that saved nothing, which uses hours.
       let work: CloudLaneWorkState | null = null;
+      const withoutCopy = args.withoutCopy === true;
+      const undo = await keepsDeletedWork();
       const answer = await deps.approve(approval, {
         action: "delete",
         title: `Delete lane "${lane.name}"`,
@@ -720,12 +729,12 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
           const lead = borrowedLeadOfComputer("lane", { instanceId, machineKey: lane.computer?.machineKey ?? null, laneId: lane.laneId }, async () => ({ chats: chatRows, complete: chatsComplete }));
           work = await account.workState({ instanceId, instance });
           // Work not checked (a stopped Mac, a check that failed): what the account saved of the lane, which goes with it.
-          const saved = work.unpushed === null && lane.backup
+          const saved = work.unpushed === null && lane.backup && (withoutCopy || !undo)
             ? `${BRAND.CLOUD_NAME} saved its work on ${lane.backup.savedAt.slice(0, 10)} (${lane.backup.commits > 0 || lane.backup.files > 0
               ? workLine({ ahead: lane.backup.commits, dirty: lane.backup.files > 0, files: lane.backup.files })
               : "no unpushed commits or changed files"}); that saved copy goes with the lane.`
             : null;
-          return [await lead, workBody(work), saved].filter(Boolean).join("\n");
+          return [await lead, workBody(work, undo && !withoutCopy), saved].filter(Boolean).join("\n");
         },
         confirm: "Delete lane",
         confirmDetail: goesLine(lane, chatCount),
@@ -757,12 +766,19 @@ export function buildCloudLaneVerbs(deps: CloudLaneVerbDeps) {
         const checked = work as CloudLaneWorkState | null;
         // The card's check read the saved copy: the delete goes only while the computer still rests from that rest
         // (the server refuses in the same write that would let it go; the read above only says so sooner).
-        const deleted = await countFailure("cloud_lane_deleted", account.deleteLane({ instanceId, skipCheck: true, ...(checked?.restedAt != null ? { onlyIfRestedAt: checked.restedAt } : {}) }));
+        const deleted = await countFailure("cloud_lane_deleted", account.deleteLane({
+          instanceId,
+          skipCheck: true,
+          ...(checked?.restedAt != null ? { onlyIfRestedAt: checked.restedAt } : {}),
+          ...(withoutCopy ? { withoutCopy: true } : {}),
+        }));
         logger.info?.("cloud.lane_delete_verb", { ok: deleted.ok, by: approval.by, checked: checked != null });
         captureCloudLaneAnalytics(deps.analytics, "api", "cloud_lane_deleted", !deleted.ok ? "failed" : deleted.chatsKept ? "partial" : "completed");
         return {
           outcome: deleted.ok ? "deleted" : "failed",
-          message: deleted.ok && deleted.chatsKept ? `${deleted.message} Some of its saved chats are left; ade cloud lanes shows them.` : deleted.message,
+          message: deleted.notSaved
+            ? `${BRAND.NAME} couldn't save a copy of its work, so ${lane.name} stays. ${deleted.message} To delete it without a copy: daex cloud lanes delete ${lane.laneId} --without-copy`
+            : deleted.ok && deleted.chatsKept ? `${deleted.message} Some of its saved chats are left; ade cloud lanes shows them.` : deleted.message,
           unpushedLanes: checked?.unpushedLanes ?? [],
           chatsKept: deleted.chatsKept,
         };

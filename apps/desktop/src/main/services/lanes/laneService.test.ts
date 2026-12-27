@@ -3481,11 +3481,11 @@ describe("laneService delete teardown + cancellation + streaming", () => {
     const fake = makeFakeServices();
     fake.agentChatService.countActiveForLane.mockReturnValue(1);
     const { service } = await setupWithLane({ teardown: fake, events });
-    // 3 unpushed commits + remote branch exists.
     vi.mocked(runGit).mockImplementation(async (args: string[]) => {
+      if (args[0] === "for-each-ref" && args.at(-1) === "refs/heads/feature/child") return { exitCode: 0, stdout: "refs/heads/feature/child\n", stderr: "" } as any;
+      if (args[0] === "rev-parse" && args.at(-1) === "refs/heads/feature/child^{commit}") return { exitCode: 0, stdout: "a".repeat(40), stderr: "" } as any;
       const laneBranchGitStub = defaultLaneBranchGitStub(args);
       if (laneBranchGitStub) return laneBranchGitStub;
-      if (args[0] === "status") return { exitCode: 0, stdout: "", stderr: "" } as any;
       if (args[0] === "rev-list") return { exitCode: 0, stdout: "3", stderr: "" } as any;
       if (args[0] === "ls-remote") return { exitCode: 0, stdout: "abc123\trefs/heads/feature/child", stderr: "" } as any;
       return { exitCode: 0, stdout: "", stderr: "" } as any;

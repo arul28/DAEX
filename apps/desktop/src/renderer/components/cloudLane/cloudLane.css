@@ -190,7 +190,7 @@
 
 /* The computer limit card (CloudComputerLimitCard): three ways out side by side, the chosen one's step below. */
 .adecl-limit-ways { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-.adecl-limit-ways[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.adecl-limit-ways[data-count="2"], .adecl-limit-ways[data-count="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .adecl-limit-way {
   display: flex; flex-direction: column; gap: 4px; min-width: 0;
   padding: 10px 12px; text-align: left; cursor: pointer;

@@ -316,6 +316,7 @@ async function deleteComputer(id: string): Promise<void> {
     // the work check would only find what already arrived, so it is skipped.
     // Only the saved copies of the chats that arrived go; a chat the move
     // left (Done, archived, another surface) stays readable from ADE Cloud.
+    // The server still saves what the computer holds first: the files git ignores don't move.
     const movedChatIds = run.kind === "live" ? run.movedChatIds ?? null : null;
     const done = await deleteCloudLane(
       run.cloudInstanceId,
