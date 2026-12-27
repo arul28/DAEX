@@ -420,12 +420,15 @@ export type ChatScheduledWorkSchedulerOptions = {
   onPersistError?(context: string, error: unknown, sessionId?: string): void;
 };
 
+export type ChatScheduledWorkCheck = (current: Readonly<ChatScheduledWorkRecord>) => void;
+
 export type ChatScheduledWorkScheduler = {
   start(): Promise<void>;
   dispose(): void;
   /** `fromSnapshot`: the provider only lists the row again, so one that waits for Resume goes on waiting. */
   upsert(schedule: ChatScheduledWorkUpsert, options?: { fromSnapshot?: boolean }): Promise<ChatScheduledWorkRecord>;
-  cancel(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
+  /** `check` throws to refuse; it sees the row in the same step as the cancel. */
+  cancel(scheduleId: string, check?: ChatScheduledWorkCheck): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Settles a one-shot the provider already delivered on its own (it left the
    * provider's inventory after its fire time) as `done`, not `cancelled`.
@@ -438,7 +441,7 @@ export type ChatScheduledWorkScheduler = {
    */
   markNativeProviderStopped(scheduleId: string): Promise<ChatScheduledWorkRecord | null>;
   /** `resumeHere`: someone resumed this very row, so it also runs when it was made on another computer. */
-  setSchedulePaused(scheduleId: string, paused: boolean, options?: { resumeHere?: boolean }): Promise<ChatScheduledWorkRecord | null>;
+  setSchedulePaused(scheduleId: string, paused: boolean, options?: { resumeHere?: boolean; check?: ChatScheduledWorkCheck }): Promise<ChatScheduledWorkRecord | null>;
   /**
    * Deliver one row now, out of turn, through `fire`. A cron keeps its next
    * occurrence; a one-shot is spent the way a timer fire spends it. Refused
@@ -1776,10 +1779,11 @@ export function createChatScheduledWorkScheduler(
       return cloneSchedule(schedule);
     },
 
-    async cancel(scheduleId): Promise<ChatScheduledWorkRecord | null> {
+    async cancel(scheduleId, check): Promise<ChatScheduledWorkRecord | null> {
       await start();
       const schedule = schedules.get(scheduleId);
       if (!schedule) return null;
+      check?.(schedule);
       clearTimer(scheduleId);
       if (schedule.status !== "cancelled") {
         markTerminal(schedule, "cancelled");
@@ -1818,6 +1822,7 @@ export function createChatScheduledWorkScheduler(
       await start();
       const schedule = schedules.get(scheduleId);
       if (!schedule || isTerminal(schedule)) return schedule ? cloneSchedule(schedule) : null;
+      pauseOptions?.check?.(schedule);
       const previousStatus = schedule.status;
       schedule.pausedFlag = paused;
       // A person decided: their pause is not one a reply lifts, and their

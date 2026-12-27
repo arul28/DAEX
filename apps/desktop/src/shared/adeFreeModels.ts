@@ -341,9 +341,9 @@ export const ADE_FREE_MODELS_CONNECT_GITHUB_CODE = "free_models_connect_github";
 /** `free_models_no_ads`: ten ad requests in a row found none to serve, and only ads pay for this model. */
 export const ADE_FREE_MODELS_NO_ADS_REFUSAL =
   "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have.";
-/** `free_models_connect_github`: an account with neither GitHub nor a card used its smaller day of the models on DAEX's own key. */
+/** `free_models_connect_github`: an unverified account used its smaller daily limit of the models on DAEX's own key. */
 export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
-  "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider.";
+  "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider.";
 
 /**
  * The card the host sends for a refusal of one model, for the clients that
@@ -352,7 +352,7 @@ export const ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL =
  */
 export function adeFreeModelsHeldPresentation(refusal: AdeFreeModelsServerRefusal): ChatErrorPresentation | null {
   if (refusal.code === ADE_FREE_MODELS_NO_ADS_CODE) return { title: "This model needs ads", body: refusal.message };
-  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Connect GitHub to keep going", body: refusal.message };
+  if (refusal.code === ADE_FREE_MODELS_CONNECT_GITHUB_CODE) return { title: "Free model limit reached", body: refusal.message };
   return null;
 }
 

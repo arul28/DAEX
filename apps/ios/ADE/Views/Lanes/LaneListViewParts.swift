@@ -771,6 +771,7 @@ extension LanesTabView {
             }
           },
           manageableCount: laneStateGroupLocalIds(bucket).count,
+          machineName: focusedMachineName,
           onManage: { manageLaneStateGroup(bucket) }
         )
         .textCase(nil)

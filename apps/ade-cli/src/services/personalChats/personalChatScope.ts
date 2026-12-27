@@ -18,6 +18,7 @@ import type { CloudBusyFacts } from "../power/cloudKeepAwake";
 import { USER_ONLY_CONSENT_CARD_REFUSAL } from "../../../../desktop/src/shared/types/macDesktop";
 import { resolveAdeLayout } from "../../../../desktop/src/shared/adeLayout";
 import { resolveReadableHistoryPath } from "../../../../desktop/src/main/services/storage/historyCompression";
+import { readScheduledWorkIdentity } from "../../../../desktop/src/shared/chatActionsGuard";
 import { stripHostOnlyChatMetadata } from "../../../../desktop/src/shared/chatAutoResume";
 import { stripHostAuthoredMessageProvenance } from "../../../../desktop/src/main/services/chat/spawnMissionOwnership";
 import { isPersonalLaneOnlySkillCommand } from "../../../../desktop/src/main/services/chat/personalSession";
@@ -670,6 +671,7 @@ export class PersonalChatScope {
         result = await service.cancelScheduledWork({
           sessionId,
           scheduleId: requiredString(args.scheduleId, "scheduleId"),
+          ifUnchanged: readScheduledWorkIdentity(args.ifUnchanged),
         });
         break;
       }

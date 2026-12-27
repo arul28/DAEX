@@ -2386,6 +2386,11 @@ enum ADEPreviewScreen: String, CaseIterable {
   case cardAnswerErrorOpen = "card-answer-error-open"
   case cardAnswerErrorClosed = "card-answer-error-closed"
   case settingsIntegrationsMcp = "settings-integrations-mcp"
+  case settingsIntegrationsOffline = "settings-integrations-offline"
+  case settingsJiraConnect = "settings-jira-connect"
+  case settingsJiraConnected = "settings-jira-connected"
+  case settingsJiraBroken = "settings-jira-broken"
+  case settingsLinearUnchecked = "settings-linear-unchecked"
   case settingsMcpDetail = "settings-mcp-detail"
   case settingsMcpAdd = "settings-mcp-add"
   /// Settings › Integrations › App Store Connect: a connected key, and no key.
@@ -3075,6 +3080,22 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.dictationController)
     case .settingsIntegrationsMcp:
       SettingsMcpPreviewHost(kind: .integrations)
+    case .settingsIntegrationsOffline:
+      SettingsMcpPreviewHost(kind: .integrationsOffline)
+    case .settingsJiraConnect:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(connected: false)))
+    case .settingsJiraConnected:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: true, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        account: .init(displayName: "Sam Rivera"), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsJiraBroken:
+      SettingsMcpPreviewHost(kind: .jira(SettingsJiraStatus(
+        connected: false, siteUrl: "https://acme.atlassian.net", email: "sam@example.com",
+        error: .init(message: "Jira rejected the saved email or API token."), credentialStorage: .init(storage: "account")
+      )))
+    case .settingsLinearUnchecked:
+      SettingsMcpPreviewHost(kind: .linear(LinearConnectionStatus(connected: false, checkFailed: true)))
     case .settingsMcpDetail:
       SettingsMcpPreviewHost(kind: .detail)
     case .settingsMcpAdd:
@@ -6345,7 +6366,7 @@ struct WorkFreeModelErrorPreviewHarness: View {
   private var cards: [WorkEventCardModel] {
     [
       card(WorkAdeFreeHeldRefusal.noAds.rawValue, "We're unable to serve ads on this connection right now, so this model isn't available here. Switch to an OpenCode Zen free model or sign in with a provider you already have."),
-      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used today's free limit on this model. Connect GitHub in Settings to unlock the full daily allowance, or switch to DeepSeek/GLM or your own provider."),
+      card(WorkAdeFreeHeldRefusal.connectGitHub.rawValue, "You've used the smaller daily limit for this model. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to DeepSeek/GLM or your own provider."),
       card(WorkAdeFreeHeldRefusal.modelDayOver.rawValue, "\(Brand.name) has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider."),
       card("free_models_limit", "You've used today's \(Brand.name) Free Models."),
     ].compactMap { $0 }

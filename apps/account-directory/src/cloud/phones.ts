@@ -1,4 +1,4 @@
-import { isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
+import { freePlanGithubOf, isUnverifiedFreeAccount, settleFreePlanGithub } from "./freePlanGithub";
 import { readCloudSettings } from "./settings";
 import { spendStatements, evaluateUnverifiedSpendBackstop, unverifiedLimit } from "./unverifiedBackstop";
 /**
@@ -52,6 +52,8 @@ import { freeCapRefuses } from "./costReport";
 import { readComputerSignal, settleFreePlanComputer } from "./freePlan";
 import { payPromoQuietly } from "./promoCodes";
 import {
+  formatCloudFreeGithubDay,
+  CLOUD_NO_FREE_PLAN_WAY_OUT,
   CLOUD_PATHS,
   CLOUD_PHONE_BUILD_NEEDS,
   CLOUD_PHONE_DEFAULT_SLOT,
@@ -91,11 +93,12 @@ import { CLOUD_PLANS } from "./plans";
 import { forgetNomacLabelDetailed, isHashedPhoneLabel, nomac, nomacSignatureValid, nomacTunnel, parsePhoneLabel, phoneLabelFor, resolvedPhoneLabelFor, sessionOf, webhookEndReason, webhookQueueExpiresAt } from "./phoneNomac";
 import { LIVE_STATES, isoMs, sentryCode, type PhoneRead, type PhoneSession, type PhoneWhere } from "./phoneProvider";
 import { findUntrackedRevylSession, forgetRevylAccount, readRevylPhoneDetailed, revylCreateRelay, revylHeartbeatRelay, revylRevokeRelay } from "./phoneRevyl";
-import { isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { REVYL_BUILD_MAX_SECONDS, buildRunning, dropEndedReleaseSecrets, isRevylBuildAction, reconcileActiveRevylBuild, routeRevylBuild, type RevylBuildEnd } from "./phoneRevylBuild";
+import { knownWorkspace } from "./phoneRevylWorkspace";
 import { routeRevylRelease } from "./phoneRevylRelease";
 import { routeRevylBuildDownloadUrl, routeRevylUnsignedIpa } from "./phoneRevylUnsignedIpa";
 import type { RelayEnv } from "./accountVault";
-import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, encodeUnsureStart, heldToUnsureStart, nextAbilities, phoneBusy, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
+import { PHONE_PROVIDERS, UNSURE_START_MS, abilitiesByRequest, abilityWords, buildGaps, clientDrives, definitelyRefused, deviceBuildLimitMicros, encodeUnsureStart, heldToUnsureStart, nextAbilities, pickedProviderOf, recordBuildGap, revylLimitEndsAt, revylLimitMicros, revylMinutesLeft, revylSpentMicros, routeForBuilds, routeForNeeds, routeOf, startOnRoute, unsureStartOf, type PhoneRoute, type StartReservationRow } from "./phoneRoute";
 import { phoneViewerPage } from "./phoneViewerPage";
 import { CLOUD_PHONE_EXTENDED_MAX_MINUTES, CLOUD_PHONE_EXTEND_INCREMENT_MAX_MINUTES, CLOUD_PHONE_MAX_MINUTES, CLOUD_PHONE_PROVIDER_IDLE_SECONDS } from "../../../desktop/src/shared/cloudPhone";
 import { warnHours } from "./hoursWarnings";
@@ -1306,6 +1309,19 @@ function startRefusal(context: PhoneContext): { code: string; message: string } 
   return { code: "phone_credits_out", message: `Your DAEX Cloud credits are used up, so the iPhone can't start. ${next}, or wait until ${formatDay(account.period_end)}.` };
 }
 
+/** A phone or device build start settles both claims before checking the account's limits. */
+async function settleStartAccount(env: CloudEnv, account: AccountRow, request: Request, now: number, waitUntil?: CloudWaitUntil): Promise<AccountRow> {
+  const [computerChanged, githubChanged] = await Promise.all([
+    settleFreePlanComputer(env, account, readComputerSignal(request), "use", { now, waitUntil }),
+    settleFreePlanGithub(env, account, { now, waitUntil }),
+  ]);
+  return computerChanged || githubChanged ? loadAccount(env, account.user_id, now) : account;
+}
+
+async function freeGateClosed(env: CloudEnv, account: AccountRow): Promise<boolean> {
+  return await isUnverifiedFreeAccount(env, account) && (await readCloudSettings(env)).free_github_gate !== "open";
+}
+
 /**
  * Why the account may not start a new phone now (or a build that spends like
  * one), or null: the pause, the owner's free-use cap (`freeCap`: a new free
@@ -1314,7 +1330,7 @@ function startRefusal(context: PhoneContext): { code: string; message: string } 
  */
 async function newPhoneRefusal(env: CloudEnv, context: PhoneContext, now: number, { freeCap, waitUntil }: { freeCap: boolean; waitUntil?: CloudWaitUntil }): Promise<{ reason: string; answer: Response } | null> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return { reason: "paused", answer: fail("phone_paused", "New DAEX Cloud iPhones are paused for a moment. Try again soon.", 503) };
-  if (await isUnverifiedFreeAccount(env, context.account) && (await readCloudSettings(env)).free_github_gate !== "open") {
+  if (await freeGateClosed(env, context.account)) {
     return { reason: "github_required", answer: fail("github_required", "Connect GitHub or add a card to start a cloud iPhone.", 403) };
   }
   if (freeCap && await freeCapRefuses(env, context.account, now, waitUntil)) {
@@ -1366,6 +1382,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
       ...(context.live ? {} : abilitiesByRequest(env, picked, routesAsFree(context.account))),
       toolchains: await toolchainsOf(env, context, picked, now),
       usageTodayUtc: context.usageTodayUtc,
+      ...(PHONE_PROVIDERS.revyl.canStart(env) ? { freeSignedRelease: true as const } : {}),
       ...(chat && CLOUD_PHONE_CHAT_ID_PATTERN.test(chat) ? { chatUse: await chatUseOf(env, userId, chat, context.rows, now) } : {}),
     } satisfies CloudPhoneState);
   }
@@ -1452,11 +1469,7 @@ export async function routePhone(request: Request, path: string, env: RelayEnv, 
   let preloadedAccount: AccountRow | undefined;
   if (starting) {
     const account = await loadAccount(env, userId, now);
-    const [computerChanged, githubChanged] = await Promise.all([
-      settleFreePlanComputer(env, account, readComputerSignal(request), "use", { now, waitUntil }),
-      settleFreePlanGithub(env, account, { now, waitUntil }),
-    ]);
-    if (!computerChanged && !githubChanged) preloadedAccount = account;
+    preloadedAccount = await settleStartAccount(env, account, request, now, waitUntil);
   }
   const context = await phoneContext(env, userId, now, { account: preloadedAccount, slot });
   if (context instanceof Response) return context;
@@ -1854,13 +1867,6 @@ async function extendPhone(request: Request, env: CloudEnv, userId: string, now:
 const refusalCode = async (answer: Response): Promise<string> =>
   (await answer.clone().json().catch(() => null) as { error?: { code?: string } } | null)?.error?.code ?? "refused";
 
-/**
- * The route a new phone of the account's would take now, and the minutes a
- * paid plan's Revyl use has left this period (`revylLimitMicros`, never told
- * to the person; null when that limit doesn't hold: Free, a tester's pick).
- */
-const REVYL_BUILD_MAX_SECONDS = 1800;
-
 /** Remaining runner minutes reserved by active Revyl builds (honoring each build's granted deadline). */
 async function reservedRevylBuildMinutes(env: CloudEnv, userId: string, now: number): Promise<number> {
   const rows = await env.DB.prepare(
@@ -1877,6 +1883,11 @@ async function reservedRevylBuildMinutes(env: CloudEnv, userId: string, now: num
   return Math.ceil(totalReservedSeconds / 60);
 }
 
+/**
+ * The route a new phone of the account's would take now, and the minutes a
+ * paid plan's Revyl use has left this period (`revylLimitMicros`, never told
+ * to the person; null when that limit doesn't hold: Free, a tester's pick).
+ */
 async function routeOfStart(
   env: CloudEnv, userId: string, context: PhoneContext, plan: ReturnType<typeof planIdOf>, picked: CloudPhoneProvider | null, free: boolean,
   drives: (provider: CloudPhoneProvider) => boolean, now: number,
@@ -2423,16 +2434,14 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
     : await env.DB.prepare("select phone_id, provider, provider_ref, device, ready_at, slot, stop_at from cloud_phones where user_id = ? and slot = ? and state = 'live' order by created_at desc limit 1")
         .bind(userId, slot).first<Pick<PhoneRow, "phone_id" | "provider" | "provider_ref" | "device" | "ready_at" | "slot" | "stop_at">>();
   const onEnded = (end: RevylBuildEnd, job: string) => captureBuildEnd(env, userId, end, job, now, waitUntil);
-  // A signed release runs on Revyl's runners alone, with or without a phone up, held to a release's checks.
-  if (body.action === "build.release") {
-    return routeRevylRelease(env, userId, body, now, { refusal: () => releaseRefusal(env, userId, now), authorization: request.headers.get("authorization"), onEnded });
-  }
-  // An unsigned ARM64 .ipa build runs on Revyl's runners with zero Apple Developer account and zero Cloud iPhone minutes.
-  if (body.action === "build.unsigned_ipa") {
-    return routeRevylUnsignedIpa(env, userId, body, now, {
-      allowance: () => unsignedIpaAllowance(env, userId, now, waitUntil, onEnded),
-      onEnded,
-    });
+  // Install links and signed releases run without a phone or credits. Only a start counts on the network.
+  if (body.action === "build.release" || body.action === "build.unsigned_ipa") {
+    const allowance = await deviceBuildAllowance(env, userId, now, onEnded, waitUntil, request);
+    if (allowance.refusal) return allowance.refusal;
+    const options = { timeoutSeconds: allowance.maxSeconds, onEnded };
+    return body.action === "build.release"
+      ? routeRevylRelease(env, userId, body, now, { ...options, authorization: request.headers.get("authorization") })
+      : routeRevylUnsignedIpa(env, userId, body, now, options);
   }
   if (body.action === "build.download_url") {
     return routeRevylBuildDownloadUrl(env, userId, body, now);
@@ -2452,8 +2461,7 @@ async function routePhoneCall(request: Request, env: RelayEnv, userId: string, p
     return routeRevylBuild(env, userId, body, now, {
       phoneId: revylPhone,
       mayBuild: revylPhone ? async () => null : () => buildRefusal(env, userId, body, picked, now, slot, waitUntil),
-      mayRelease: () => releaseRefusal(env, userId, now),
-      mayUnsignedIpa: () => unsignedIpaRefusal(env, userId, now, waitUntil, onEnded),
+      mayUploadDeviceBuild: async () => (await deviceBuildAllowance(env, userId, now, onEnded, waitUntil)).refusal,
       onEnded,
     });
   }
@@ -2543,63 +2551,43 @@ async function buildRefusal(env: CloudEnv, userId: string, body: Record<string, 
   return null;
 }
 
-/** Said to a Free account that asks for a signed release. */
-const RELEASE_NEEDS_PAID = "Signed App Store builds in DAEX Cloud come with the paid plans. Pick a plan in Settings › DAEX Cloud, or release from a Mac on the account (daex machines list --projects --text lists them).";
-
-/**
- * Why a signed release (`build.release`, and its upload) may not run now, or
- * null when it may. A release runs on Revyl's runners alone and starts no
- * phone, so it spends no credits: it is held to the pause, a paid plan (Free
- * is told so, 402 `phone_needs_paid`), and the paid plan's Revyl limit, which
- * its runner time counts in like any build's (`revylSpentMicros`; never named
- * to the person). One account read and one spend read.
- */
-async function releaseRefusal(env: CloudEnv, userId: string, now: number): Promise<Response | null> {
-  if (env.CLOUD_PHONES_PAUSED?.trim() === "1") return fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503);
-  if (!PHONE_PROVIDERS.revyl.canStart(env)) return fail("phone_unavailable", "Signed App Store builds aren't available in DAEX Cloud right now. Release from a Mac on the account, or try again later.", 503);
-  const account = await loadAccount(env, userId, now);
-  if (routesAsFree(account)) return fail("phone_needs_paid", RELEASE_NEEDS_PAID, 402);
-  const plan = planIdOf(account);
-  if (revylMinutesLeft(revylLimitMicros(CLOUD_PLANS[plan].priceUsd), await revylSpentMicros(env, userId, account.period_start, now)) === 0) {
-    logCloud("cloud.phone_revyl_limit", { userId, plan, release: true });
-    return phoneBusy("paid");
-  }
-  return null;
-}
-
-/**
- * Why an unsigned ARM64 `.ipa` build (`build.unsigned_ipa`, and its upload)
- * may not run now, or null when it may. Spends zero Cloud iPhone minutes and
- * requires no Apple Developer account; still held to the pause, Revyl runner
- * availability, and the account's runner spend limit.
- */
-async function unsignedIpaAllowance(
+/** Install links and TestFlight share one monthly runner allowance, including any outstanding reservation. */
+async function deviceBuildAllowance(
   env: CloudEnv,
   userId: string,
   now: number,
+  onEnded: (end: RevylBuildEnd, job: string) => Promise<void>,
   waitUntil?: CloudWaitUntil,
-  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
+  startRequest?: Request,
 ): Promise<{ refusal: Response; maxSeconds?: undefined } | { refusal: null; maxSeconds: number }> {
   if (env.CLOUD_PHONES_PAUSED?.trim() === "1") {
     return { refusal: fail("phone_paused", "New DAEX Cloud builds are paused for a moment. Try again soon.", 503) };
   }
-  if (!PHONE_PROVIDERS.revyl.canStart(env)) {
-    return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
-  }
+  const unavailable = () => fail("phone_unavailable", "DAEX Cloud can't build this app right now. Build on a Mac or try again later.", 503);
+  if (!PHONE_PROVIDERS.revyl.canStart(env)) return { refusal: unavailable() };
   let account = await loadAccount(env, userId, now);
-  if (await freeCapRefuses(env, account, now, waitUntil)) {
-    return { refusal: fail("phone_unavailable", "Cloud unsigned .ipa builds aren't available right now. Build on a Mac or try again later.", 503) };
+  if (startRequest) {
+    account = await settleStartAccount(env, account, startRequest, now, waitUntil);
+    const network = await unverifiedLimit(env, startRequest, account, "cloud_create", now, waitUntil);
+    if (network.refusal) return { refusal: network.refusal };
+  } else if (await settleFreePlanGithub(env, account, { now, waitUntil })) {
+    account = await loadAccount(env, userId, now);
   }
-  if (routesAsFree(account)) {
-    if (await settleFreePlanGithub(env, account, { now, waitUntil })) account = await loadAccount(env, userId, now);
-    if (account.free_refused_at != null || account.free_github_hold != null || await isUnverifiedFreeAccount(env, account)) {
-      return { refusal: fail("phone_needs_verification", "Cloud iOS builds need a GitHub account at least 30 days old, a payment card, or a paid plan. Connect GitHub or add a card in Settings.", 403) };
+  if (await freeCapRefuses(env, account, now, waitUntil)) return { refusal: unavailable() };
+  const plan = routesAsFree(account) ? "free" : planIdOf(account);
+  if (plan === "free") {
+    if (account.free_refused_at != null) {
+      return { refusal: fail("free_plan_refused", CLOUD_NO_FREE_PLAN_WAY_OUT.trim(), 403) };
+    }
+    if (account.free_github_hold != null) {
+      const hold = await freePlanGithubOf(env, account);
+      return { refusal: fail("free_github_hold", hold.sentence ?? "This account's free plan is on hold.", 403) };
+    }
+    if (await freeGateClosed(env, account)) {
+      return { refusal: fail("github_required", "Connect GitHub or add a card to start a cloud build.", 403) };
     }
   }
-  const plan = planIdOf(account);
-  const limitMicros = routesAsFree(account)
-    ? revylLimitMicros(10)
-    : revylLimitMicros(CLOUD_PLANS[plan].priceUsd);
+  const limitMicros = deviceBuildLimitMicros(CLOUD_PLANS[plan].priceUsd);
   const computeBudget = async () => {
     const [spent, livePhonesRow, reservedBuildMins] = await Promise.all([
       revylSpentMicros(env, userId, account.period_start, now),
@@ -2613,28 +2601,19 @@ async function unsignedIpaAllowance(
     const perConsumerSeconds = Math.floor((minutesLeft * 60) / concurrentConsumers);
     return { concurrentConsumers, reservedBuildMins, perConsumerSeconds };
   };
-  let budget = await computeBudget();
-  // Only on the refusal path when an active build row is reserving budget: reconcile the
-  // held job once with Revyl so a finished build whose final poll was lost frees its budget.
-  if (budget.perConsumerSeconds < 60 && budget.reservedBuildMins > 0 && onEnded) {
-    const freed = await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
-    if (freed) budget = await computeBudget();
-  }
+  // A build that ended with nobody following it still holds all it was granted: settled first, so the next one gets
+  // its full time. One database read when no build is open.
+  await reconcileActiveRevylBuild(env, userId, now, onEnded).catch(() => false);
+  const budget = await computeBudget();
   if (budget.perConsumerSeconds < 60) {
-    logCloud("cloud.phone_revyl_limit", { userId, plan: routesAsFree(account) ? "free" : plan, unsignedIpa: true, concurrentConsumers: budget.concurrentConsumers });
-    return { refusal: phoneBusy(routesAsFree(account) ? "free" : "paid") };
+    if (budget.reservedBuildMins > 0) return { refusal: buildRunning() };
+    logCloud("cloud.phone_revyl_limit", { userId, plan, deviceBuild: true, concurrentConsumers: budget.concurrentConsumers });
+    const limit = plan === "free" ? "free" : CLOUD_PLANS[plan].label;
+    // The iOS app removes purchase suggestions one sentence at a time.
+    const upgrade = plan === "free" || plan === "plus" ? " You can also switch to Pro or Max." : "";
+    return { refusal: fail("phone_busy", `You've reached this month's ${limit} build limit. It resets on ${formatCloudFreeGithubDay(account.period_end)}. You can build on a Mac until then.${upgrade}`, 503) };
   }
   return { refusal: null, maxSeconds: Math.min(REVYL_BUILD_MAX_SECONDS, budget.perConsumerSeconds) };
-}
-
-async function unsignedIpaRefusal(
-  env: CloudEnv,
-  userId: string,
-  now: number,
-  waitUntil?: CloudWaitUntil,
-  onEnded?: (end: RevylBuildEnd, job: string) => Promise<void>,
-): Promise<Response | null> {
-  return (await unsignedIpaAllowance(env, userId, now, waitUntil, onEnded)).refusal;
 }
 
 /**
@@ -3090,6 +3069,28 @@ async function reconcileStartReservations(env: CloudEnv, now: number): Promise<v
   }
 }
 
+/**
+ * TestFlight builds whose App Store Connect key is still at Revyl: normally
+ * the app that follows a build sees it end and the key goes then, but an app
+ * that closed asks nothing. Here Revyl is asked, so the key leaves (and the
+ * end is reported) within a check of the build's end, and a delete that
+ * failed is tried again. A few accounts a run, picked at random so one that
+ * keeps failing never holds up the rest.
+ */
+async function endUnfollowedReleases(env: CloudEnv, now: number): Promise<void> {
+  const rows = await env.DB.prepare("select user_id from cloud_phone_builds where secret_ref is not null group by user_id order by random() limit 20").all<{ user_id: string }>();
+  for (const { user_id: userId } of rows.results ?? []) {
+    if (isDeletedAccountKey(userId)) continue;
+    try {
+      await reconcileActiveRevylBuild(env, userId, now, (end, job) => captureBuildEnd(env, userId, end, job, now));
+      const workspace = await knownWorkspace(env, userId);
+      if (workspace) await dropEndedReleaseSecrets(env, workspace);
+    } catch (error) {
+      reportCloudFailure("cloud.phone_release_check_failed", { userId, message: error instanceof Error ? error.message : "unknown" });
+    }
+  }
+}
+
 export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> {
   if (!anyProviderKey(env)) return;
   await reconcileStartReservations(env, now);
@@ -3147,6 +3148,7 @@ export async function runPhoneChecks(env: CloudEnv, now: number): Promise<void> 
     }
   }
 
+  await endUnfollowedReleases(env, now);
   await drainPendingLabelDeletes(env, now);
   await env.DB.prepare("delete from cloud_nomac_deliveries where received_at < ?").bind(now - DELIVERY_KEEP_MS).run();
 }

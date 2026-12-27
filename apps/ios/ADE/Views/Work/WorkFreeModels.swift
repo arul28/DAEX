@@ -223,7 +223,7 @@ enum WorkAdeFreeHeldRefusal: String {
   var title: String {
     switch self {
     case .noAds: return "This model needs ads"
-    case .connectGitHub: return "Connect GitHub to keep going"
+    case .connectGitHub: return "Free model limit reached"
     case .modelDayOver: return "Today's free use is over"
     }
   }

@@ -287,6 +287,13 @@ func workMatchedCheckouts(
     }
     let otherIdentity = workRepoIdentity(originUrl: project.repoOriginUrl)
     if let account, let otherIdentity {
+      // A project DAEX hosts, or hosted before it went to GitHub: its address
+      // names that one project on any host.
+      if let hosted = hostedRepoIdentity(originUrl: project.repoOriginUrl), !account.identities.isEmpty {
+        guard account.identities.contains(hosted) else { return false }
+        known.insert(project.projectId)
+        return true
+      }
       if workRepoHost(originUrl: project.repoOriginUrl) != account.host { return false }
       if account.identities.contains(otherIdentity) {
         known.insert(project.projectId)
@@ -359,9 +366,11 @@ func resetWorkRemoteRepoMemoForTesting() {
 
 /// The account project of the focused folder, for `workRemoteMachineRepos`.
 struct WorkAccountCopies {
-  /// The project's GitHub host (`github.com`, or a GitHub Enterprise host).
+  /// The host of the project's Git address (`github.com`, a GitHub Enterprise
+  /// host, or `git.ade-app.dev` for a project DAEX hosts).
   let host: String
-  /// Every `owner/name` (lowercased) this repository answers to across renames.
+  /// Every address this repository answers to across renames
+  /// (`accountProjectIdentities`).
   let identities: Set<String>
   /// Fleet key -> the registry ids of the account's copies on that computer,
   /// and the main one.
@@ -375,6 +384,14 @@ struct WorkAccountCopies {
     self.host = host
     self.identities = identities
     self.onMachine = onMachine
+  }
+
+  init(project: AccountProject, onMachine: @escaping (String) -> (ids: Set<String>, main: String?)) {
+    self.init(
+      host: workRepoHost(originUrl: project.canonicalCloudOrigin) ?? project.host,
+      identities: Set(accountProjectIdentities(project)),
+      onMachine: onMachine
+    )
   }
 }
 

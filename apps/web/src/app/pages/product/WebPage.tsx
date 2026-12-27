@@ -47,7 +47,7 @@ function BrowserTabBanner() {
       </div>
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-[12.5px] font-medium text-white/65">
         <Lock className="h-3.5 w-3.5 text-[#7ee2a0]" />
-        <span>End-to-end relay · Zero install</span>
+        <span>Direct or relayed · Zero install</span>
       </div>
     </div>
   );

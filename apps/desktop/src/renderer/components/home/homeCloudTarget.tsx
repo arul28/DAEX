@@ -226,11 +226,11 @@ export function homeCloudGate(input: {
       kind: "notice",
       notice: trayNotice(
         "blocked",
-        `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
-        "Publish to GitHub to use Cloud.",
+        `Sync this project with ${BRAND.NAME} or GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+        "Sync this project to use Cloud.",
         ["publish"],
       ),
-      blocked: `Publish this local project to GitHub to run it on ${BRAND.CLOUD_NAME}.`,
+      blocked: `Sync this project with ${BRAND.NAME} or GitHub to run it on ${BRAND.CLOUD_NAME}.`,
     };
   }
   if (input.githubHold || (input.githubNeedsConnect && !input.projectOnDaex)) {
@@ -274,7 +274,7 @@ export function HomeCloudSlot({
         compact
         state="not_connected"
         entry="home_composer"
-        title={CLOUD_CONNECT_GITHUB_TITLE}
+        title={gate.blocked ?? "Connect GitHub to access this repository"}
         description=""
         className="adec-tray px-3 py-2"
         testId="home-cloud-github"

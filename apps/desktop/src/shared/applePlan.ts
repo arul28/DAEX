@@ -300,6 +300,7 @@ export type MobilePlanFacts = {
     multiTeamUnbound: boolean;
     teams?: Array<{ id: string; name: string | null }>;
     storage?: "device" | "account" | null;
+    cloudAllowed?: boolean;
     /**
      * Ship plans only: is there an app record for this bundle ID in App Store
      * Connect (asked of Apple, read-only)? Absent when it wasn't asked.

@@ -26,7 +26,7 @@ import {
 import type { CloudPhoneStatusView } from "../../../shared/cloudPhone";
 import { resolveProjectKeysForRoot } from "./appleLocalRelease";
 import { discoverPhysicalDevices } from "./applePhysicalDevice";
-import { normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
+import { appStoreConnectAllowsCloud, normalizeAppStoreConnectProjectKey, type AppStoreConnectStatus } from "../../../shared/appStoreConnect";
 import { borrowedMacFact } from "../devicePicks/devicePlaces";
 import { adeCloudComputerOs } from "../adeCloud/cloudComputerRules";
 import type { AppleDeviceListResult } from "../../../shared/types/iosSimulator";
@@ -342,7 +342,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       }
     }
 
-    // Fail closed when subscription status is unknown (`planRulesId === null`) instead of assuming paid (H7).
+    // Kind B tracks native Expo previews. Releases use eligibility.capabilities.signedRelease.
     let kindB: RawCloudIphoneFact["kindB"] = "unavailable";
     if (eligibility.available) {
       if (eligibility.planRulesId === "free") {
@@ -469,6 +469,7 @@ export function buildApplePlanRuntime(host: ApplePlanRuntimeHost) {
       defaultTeamId: defaultTeam?.id ?? null,
       defaultTeamName: defaultTeam?.name ?? status.teamName ?? null,
       storage: status.storage,
+      cloudAllowed: appStoreConnectAllowsCloud(status),
       allowLocalAscLogin: status.allowLocalAscLogin === true,
       teams,
     };

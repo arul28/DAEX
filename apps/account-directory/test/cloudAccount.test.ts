@@ -2944,6 +2944,50 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
   const included = (user = OWNER) => harness.row("select included_milli from cloud_accounts where user_id = ?", user).included_milli;
   const githubClaims = () => harness.rows("select github_user_id, user_id from cloud_free_github_claims order by github_user_id");
 
+  it.each(["App", "Clerk"])("open gate admits a young %s GitHub and claims it only at 30 days", async (source) => {
+    withGithub();
+    seedAccount(harness, OWNER);
+    const oldEnough = clock + HOUR;
+    if (source === "App") {
+      await connectGithub(OWNER, 77, 30 - 1 / 24);
+    } else {
+      harness.env.CLERK_SECRET_KEY = "sk_test_clerk";
+      const inner = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).startsWith(`${CLERK}/users/`) ? Response.json({
+          id: OWNER, external_accounts: [{ provider: "oauth_github", provider_user_id: "77", verification: { status: "verified" } }],
+        }) : inner(input, init));
+      githubUser.push(() => Response.json({ id: 77, login: "young", created_at: new Date(oldEnough - 30 * DAY).toISOString() }));
+    }
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["too_new", 0]);
+    openFreeGate();
+    expect([(await stateOf()).freePlan?.github?.state, included(), githubClaims()]).toEqual(["ok", 50_000, []]);
+    expect(harness.row("select unverified_admitted_at from cloud_accounts where user_id = ?", OWNER).unverified_admitted_at).toBe(clock);
+    clock = oldEnough;
+    expect((await stateOf()).freePlan?.github).toMatchObject({ state: "ok", canUnlockWithCard: false });
+    expect(githubClaims()).toEqual([{ github_user_id: 77, user_id: OWNER }]);
+    expect((await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).status).toBe(409);
+  });
+
+  it.each(["open", "closed"])("connecting a young GitHub keeps admitted credits with the gate %s; a used GitHub loses them until an unused one replaces it", async (gate) => {
+    withGithub();
+    seedAccount(harness, OWNER);
+    openFreeGate();
+    await stateOf();
+    if (gate === "closed") harness.exec("update cloud_settings set value = 'on' where key = 'free_github_gate'");
+    await connectGithub(OWNER, 77, null);
+    githubUser.push(() => new Response("", { status: 503 }));
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["ok", 100_000]);
+    harness.exec("update github_account_ages set github_created_at = ?, next_check_at = null where github_user_id = 77", clock - 10 * DAY);
+    expect([(await stateOf()).freePlan?.github?.state, included(), githubClaims()]).toEqual(["ok", 100_000, []]);
+    harness.insert("cloud_free_github_claims", { github_user_id: 77, user_id: OTHER, claimed_at: clock });
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["used", 0]);
+    harness.exec("delete from github_app_grants where user_id = ?", OWNER);
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(["used", 0]);
+    await connectGithub(OWNER, 88, 10);
+    expect([(await stateOf()).freePlan?.github?.state, included()]).toEqual(gate === "open" ? ["ok", 50_000] : ["too_new", 0]);
+  });
+
   // `lock`: ADE Free Models follow the same rule (`freeModelsLockOf`): its reason, or null when unlocked.
   it.each<[string, () => Promise<void>, { state: string; included: number; claims: Row[]; create: number; lock: string | null }]>([
     ["no GitHub connected: no free hours, and a create is refused",
@@ -2960,7 +3004,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
       { state: "no_github", included: 0, claims: [], create: 402, lock: "no_github" }],
     ["a former paid customer's card counts for a new GitHub account",
       async () => { await connectGithub(OWNER, 77, 10); harness.exec("update cloud_accounts set stripe_subscription_id = 'sub_old' where user_id = ?", OWNER); },
-      { state: "ok", included: 100_000, claims: [{ github_user_id: 77, user_id: OWNER }], create: 201, lock: null }],
+      { state: "ok", included: 100_000, claims: [], create: 201, lock: null }],
     ["an account that used ADE Cloud before the rules keeps its hours with no GitHub",
       async () => { harness.exec("update cloud_accounts set free_github_exempt = 1 where user_id = ?", OWNER); },
       { state: "ok", included: 100_000, claims: [], create: 201, lock: null }],
@@ -3206,6 +3250,11 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     clock += 5_000;
     expect((await stateOf(NEWCOMER)).freePlan?.github?.state).toBe("no_github");
     expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
+    openFreeGate();
+    for (let visit = 0; visit < 2; visit++) {
+      expect([(await stateOf(NEWCOMER)).freePlan?.github?.state, included(NEWCOMER)]).toEqual(["ok", 50_000]);
+    }
+    expect(publicGithubCalls.length).toBe(callsBefore404 + 1);
 
     // 7. Blocked GitHub id via Clerk is refused as used and alerts owner once.
     clock += 31_000;
@@ -3220,6 +3269,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     // 8. Grandfathered exempt account with only Clerk oauth_github still claims its GitHub id so another account can't reuse it.
     clock += 31_000;
     harness.exec("update cloud_accounts set free_github_exempt = 1 where user_id = ?", OTHER);
+    githubUser.push(() => Response.json({ id: 506, login: "exempt-gh", created_at: new Date(clock - 45 * DAY).toISOString() }));
     clerkUsers.set(OTHER, () => new Response(JSON.stringify({
       id: OTHER,
       external_accounts: [{ provider: "oauth_github", provider_user_id: "506", username: "exempt-gh", verification: { status: "verified" } }],
@@ -3288,6 +3338,41 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     }), harness.env);
   }
 
+  it.each(["webhook", "backstop", "verified meanwhile"])("no-hold card setup on admitted Free: %s", async (path) => {
+    withGithub();
+    openFreeGate();
+    seedAccount(harness, OWNER, { stripe_customer_id: "cus_1", unverified_admitted_at: clock - HOUR });
+    if (path === "webhook") {
+      harness.net.once.push(
+        { match: /GET .*\/customers\/cus_1\/payment_methods/, reply: harness.net.reply({ data: [] }) },
+        { match: /POST .*\/checkout\/sessions$/, reply: harness.net.reply({ id: "cs_1", url: "https://checkout.stripe.test/setup" }) },
+      );
+      expect(await (await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).json())
+        .toEqual({ url: "https://checkout.stripe.test/setup", unlocked: false });
+    } else {
+      harness.insert("cloud_stripe_backstop", { user_id: OWNER, card_checkout_at: clock - HOUR });
+    }
+    const session = { id: "cs_1", mode: "setup", status: "complete", setup_intent: "seti_1", client_reference_id: OWNER, metadata: { ade_user_id: OWNER, ade_purpose: "free_unlock" } };
+    if (path === "verified meanwhile") {
+      await connectGithub(OWNER, 77, 40);
+      await stateOf();
+      expect(githubClaims()).toEqual([{ github_user_id: 77, user_id: OWNER }]);
+    }
+    harness.net.once.push(
+      { match: /GET .*\/checkout\/sessions\?customer=cus_1/, reply: harness.net.reply({ data: [session] }) },
+      { match: /GET .*\/setup_intents\/seti_1\?expand/, reply: harness.net.reply({ status: "succeeded", payment_method: { id: "pm_1", card: { fingerprint: "fp_1" } } }) },
+    );
+    if (path !== "backstop") {
+      expect((await stripeWebhook({ id: "evt_unlock", type: "checkout.session.completed", data: { object: session } })).status).toBe(200);
+    }
+    if (path !== "webhook") await runStripeBackstop(harness.env, clock, () => undefined);
+    expect(harness.row("select free_card_unlocked_at from cloud_accounts where user_id = ?", OWNER).free_card_unlocked_at)
+      .toBe(path === "verified meanwhile" ? null : clock);
+    expect(harness.rows("select user_id from cloud_free_card_claims")).toEqual(path === "verified meanwhile" ? [] : [{ user_id: OWNER }]);
+    expect(providerCalls(harness, /GET .*\/checkout\/sessions\?customer=/)).toHaveLength(path === "backstop" ? 1 : 0);
+    expect((await stateOf()).freePlan?.github).toMatchObject({ state: "ok", canUnlockWithCard: false });
+  });
+
   it("a card saved with no charge unlocks a new GitHub account's free hours, once per card; a card that didn't save unlocks nothing", async () => {
     Object.assign(harness.env, { RESEND_API_KEY: "resend-key", CLOUD_ALERT_EMAIL: "owner@example.test" });
     withGithub();
@@ -3302,7 +3387,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     const opened = await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {});
     expect(await opened.json()).toEqual({ url: "https://checkout.stripe.test/setup", unlocked: false });
     const unlockCheckoutBody = providerCalls(harness, /POST .*\/checkout\/sessions$/).at(-1)?.body as Record<string, unknown> | undefined;
-    expect(unlockCheckoutBody).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock", "allowed_payment_method_types[0]": "card", "payment_method_options[card][request_three_d_secure]": "any", "custom_text[submit][message]": "$0.00 — you won't be charged. This is a one-time check to unlock free DAEX Cloud hours." });
+    expect(unlockCheckoutBody).toMatchObject({ mode: "setup", "metadata[ade_purpose]": "free_unlock", "allowed_payment_method_types[0]": "card", "payment_method_options[card][request_three_d_secure]": "any" });
     expect(unlockCheckoutBody).not.toHaveProperty("payment_method_types[0]");
     expect(included()).toBe(0);
 
@@ -3317,7 +3402,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect((await stripeWebhook({ id: "evt_unlock", type: "checkout.session.completed", data: { object: session } })).status).toBe(200);
 
     expect(harness.row("select free_card_unlocked_at, free_github_hold from cloud_accounts where user_id = ?", OWNER)).toEqual({ free_card_unlocked_at: clock, free_github_hold: null });
-    expect([included(), githubClaims()]).toEqual([50_000, [{ github_user_id: 77, user_id: OWNER }]]);
+    expect([included(), githubClaims()]).toEqual([50_000, []]);
     // A card already unlocked: the route says so and opens nothing.
     expect(await (await harness.send(OWNER, "POST", "/cloud/billing/free-unlock", {})).json()).toEqual({ url: null, unlocked: true });
 
@@ -3336,7 +3421,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect(providerCalls(harness, /POST .*\/payment_methods\/pm_2\/detach$/).length).toBeGreaterThan(0);
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_card_1", user_id: OWNER }]);
     expect(providerCalls(harness, /POST https:\/\/api\.resend\.com\/emails$/).map((call) => String(call.body?.subject)).filter((subject) => /used again/.test(subject)))
-      .toEqual(["DAEX Cloud: a card was used again for free credits"]);
+      .toEqual(["DAEX Cloud: a card was used again to verify a free account"]);
   });
 
   it("a card page whose completion never came: the backstop unlocks it once, refuses a card another account used once, and the late webhook changes nothing", async () => {
@@ -3386,7 +3471,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     clock += HOUR;
     await runStripeBackstop(harness.env, clock, () => undefined);
     const first = clock;
-    expect([unlockedAt(OWNER), included(), githubClaims(), intents]).toEqual([first, 50_000, [{ github_user_id: 77, user_id: OWNER }], [`seti_${OWNER}`]]);
+    expect([unlockedAt(OWNER), included(), githubClaims(), intents]).toEqual([first, 50_000, [], [`seti_${OWNER}`]]);
     clock += MINUTE;
     expect((await stripeWebhook({ id: "evt_late", type: "checkout.session.completed", data: { object: mine } })).status).toBe(200);
     expect(unlockedAt(OWNER)).toBe(first);
@@ -3397,7 +3482,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     let lostEmails = 0;
     const refusalKeys = new Set<string | null>();
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
-      const refusal = String(init?.body).includes("didn't unlock");
+      const refusal = String(init?.body).includes("didn't verify");
       if (refusal) refusalKeys.add(new Headers(init?.headers).get("idempotency-key"));
       if (refusal && lostEmails === 0) {
         lostEmails += 1;
@@ -3412,7 +3497,7 @@ describe("ADE Cloud earned hours, referrals and the free plan per computer", () 
     expect((await stripeWebhook({ id: "evt_late_reuse", type: "checkout.session.completed", data: { object: reused } })).status).toBe(200);
     expect([unlockedAt(OTHER), included(OTHER)]).toEqual([null, 0]);
     expect(harness.rows("select card_fingerprint, user_id from cloud_free_card_claims")).toEqual([{ card_fingerprint: "fp_shared", user_id: OWNER }]);
-    expect([lostEmails, emailsTo(/didn't unlock/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
+    expect([lostEmails, emailsTo(/didn't verify/), emailsTo(/used again/)]).toEqual([1, 1, 1]);
     // Both tries under one key, so Resend delivers one even when only its answer was lost.
     expect([...refusalKeys]).toEqual([expect.stringMatching(/^free_unlock_refused:/)]);
   });
@@ -8814,7 +8899,8 @@ describe("ADE Cloud iPhone", () => {
 
     const stateRes = await harness.send(OWNER, "GET", "/cloud/phone");
     expect(stateRes.status).toBe(200);
-    const stateBody = await stateRes.json() as { recent?: unknown[]; usageTodayUtc?: { seconds: number; minutes: number; committedSeconds?: number; slotRemainingSeconds?: number } };
+    const stateBody = await stateRes.json() as CloudPhoneState;
+    expect(stateBody.freeSignedRelease).toBe(true);
     expect(stateBody.recent?.length).toBe(10);
     expect(stateBody.usageTodayUtc).toEqual({ seconds: 720, minutes: 12, committedSeconds: 720, slotRemainingSeconds: 0 });
 
@@ -9080,7 +9166,7 @@ describe("ADE Cloud iPhone", () => {
    * Revyl's build calls for a build with no phone: the workspace, its app, the upload link, the start (`start`:
    * Revyl's status for it), and the job's status (`job`). Answers the calls made, as `METHOD path`.
    */
-  function revylBuildNetwork(state: { start: number; job: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }> }): string[] {
+  function revylBuildNetwork(state: { start: number; job: string; error?: string; refusal?: string; durationMs?: number; recipe?: unknown; statusCode?: number; requests?: Array<{ method: string; path: string; query: string; body: unknown }>; secrets?: Map<string, { key: string; value: string }>; secretDelete?: number }): string[] {
     const calls: string[] = [];
     const network = harness.net.fetchStub;
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -9094,6 +9180,11 @@ describe("ADE Cloud iPhone", () => {
       const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : null;
       state.requests?.push({ method, path, query: new URL(url).search, body });
       if (path === "/partner/connections") return reply(201, {});
+      if (path === "/partner/usage") return reply(200, { meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }] });
+      if (path === `/partner/connections/ade-${OWNER}/usage`) {
+        const seconds = url.includes("from=2026-11-09") ? (state.durationMs ?? 0) / 1000 : 0;
+        return reply(200, { usage: [{ feature: "ios_build_seconds", seconds }] });
+      }
       // Build secrets (`/variables/org_launch_env`): made, listed and deleted as Revyl's API does.
       if (state.secrets && path === "/variables/org_launch_env" && method === "POST") {
         const id = crypto.randomUUID();
@@ -9102,6 +9193,7 @@ describe("ADE Cloud iPhone", () => {
       }
       if (state.secrets && path === "/variables/org_launch_env" && method === "GET") return reply(200, { message: "ok", result: [...state.secrets].map(([id, { key }]) => ({ id, key, is_secret: true })) });
       if (state.secrets && path.startsWith("/variables/org_launch_env/") && method === "DELETE") {
+        if (state.secretDelete) return reply(state.secretDelete, { message: "try again" });
         return reply(state.secrets.delete(path.slice("/variables/org_launch_env/".length)) ? 200 : 404, { message: "ok" });
       }
       if (path === `/apps/${BUILD_APP}/builds/multipart-upload/start`) {
@@ -9113,9 +9205,9 @@ describe("ADE Cloud iPhone", () => {
         state.recipe = (JSON.parse(String(init?.body ?? "{}")) as { recipe?: unknown }).recipe;
         // Revyl refuses a build that names no artifact (seen 2026-12-26).
         if (!(state.recipe as { artifacts?: unknown[] } | undefined)?.artifacts?.length) return reply(400, { detail: "Sandbox builds require at least one artifact in the request or configuration" });
-        return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: "no" });
+        return reply(state.start, state.start < 300 ? { build_job_id: BUILD_JOB } : { detail: state.refusal ?? "no" });
       }
-      if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null });
+      if (path === `/apps/remote/${BUILD_JOB}/status`) return reply(state.statusCode ?? 200, { status: state.job, duration_ms: state.durationMs ?? null, error: state.error ?? null });
       if (path === `/apps/${BUILD_APP}/builds/upload-session`) return reply(200, { upload_id: BUILD_JOB, upload_url: "https://uploads.example/put", content_type: "application/gzip" });
       if (path === `/apps/${BUILD_APP}/builds` && method === "GET") return reply(200, { items: [] });
       if (path === `/apps/${BUILD_APP}/builds` && method === "POST") return reply(201, { id: BUILD_JOB, version: "v", package_name: "com.example.app" });
@@ -9226,7 +9318,7 @@ describe("ADE Cloud iPhone", () => {
   const errorCode = async (answer: Response) => ((await answer.json()) as { error: { code: string } }).error.code;
 
   it.each([
-    { name: "Free is told it needs a paid plan", free: true, key: ASC_KEY, status: 402, code: "phone_needs_paid" },
+    { name: "Free needs an App Store Connect key too", free: true, key: null, status: 409, code: "appstore_not_connected" },
     { name: "an account with no App Store Connect key is told to connect one", free: false, key: null, status: 409, code: "appstore_not_connected" },
     { name: "a key that is off for DAEX Cloud says so", free: false, key: ASC_KEY, where: "one_mac" as const, status: 409, code: "appstore_off_in_cloud" },
     { name: "another app's source is refused", free: false, key: ASC_KEY, status: 400, code: "bad_request", source: "org/x/build-sources/us-east-1/00000000-0000-4000-8000-000000000000/a.tar.gz" },
@@ -9312,29 +9404,216 @@ describe("ADE Cloud iPhone", () => {
     expect(harness.rows("select secret_ref from cloud_phone_builds where user_id = ? and ended_at is not null and secret_ref is not null", OWNER)).toEqual([]);
   });
 
-  it("build.unsigned_ipa honors the owner's monthly free-use cap for free accounts but never blocks paid accounts", async () => {
+  it.each([
+    { job: "failed", code: 81, reason: "no_device" },
+    { job: "failed", code: 82, reason: "signing" },
+    { job: "failed", code: 83, reason: "key_rights" },
+    { job: "failed", code: 85, reason: "upload" },
+    { job: "failed", code: null, reason: "runner" },
+    { job: "timeout", code: null, reason: "timeout" },
+    { job: "failed", code: 65, reason: null },
+    { job: "failed", code: 84, reason: null },
+    { job: "cancelled", code: null, reason: null },
+  ])("a cloud release that ends $job with exit code $code tells Sentry: $reason, and never the project's words", async ({ job, code, reason }) => {
+    seedPhoneTester("auto", "on");
+    appStoreVault(ASC_KEY);
+    const state: Parameters<typeof revylBuildNetwork>[0] = { start: 200, job: "running", secrets: new Map() };
+    revylBuildNetwork(state);
+    expect((await release()).status).toBe(200);
+    // The step's own exit codes are the ones the server reads.
+    const { command } = (state.recipe as { build_steps: Array<{ command: string }> }).build_steps[0]!;
+    if (code != null && code > 80) expect(command).toContain(`exit ${code}`);
+    clock += MINUTE;
+    Object.assign(state, { job, durationMs: MINUTE, error: code == null ? "SecretApp stopped" : `Step 'SecretApp' failed with exit code ${code}` });
+    sentryCaptureMessageMock.mockClear();
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(sentryCaptureMessageMock.mock.calls.map(([event]) => event)).toEqual(reason ? [`cloud.phone_release_failed.${reason}`] : []);
+    expect(JSON.stringify(sentryCaptureMessageMock.mock.calls)).not.toContain("SecretApp");
+  });
+
+  it("a release whose start was lost gives up its key and counts only its grant, even when the next build is refused", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    appStoreVault(ASC_KEY);
+    // 180 s of the month's 10,000 are left.
+    for (const seconds of [1800, 1800, 1800, 1800, 1800, 820]) {
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+    }
+    const secrets = new Map<string, { key: string; value: string }>();
+    revylBuildNetwork({ start: 502, job: "running", secrets });
+    expect((await release()).status).toBe(502);
+    expect(secrets.size).toBe(1);
+    clock += 46 * MINUTE;
+    expect(await errorCode(await release())).toBe("phone_busy");
+    expect(secrets.size).toBe(0);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(10_000 * 1_000);
+  });
+
+  it("a release that ends with the app closed gives up its key at the next check, and a failed delete is tried again", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    appStoreVault(ASC_KEY);
+    const secrets = new Map<string, { key: string; value: string }>();
+    revylBuildNetwork({ start: 200, job: "running", secrets });
+    expect((await release()).status).toBe(200);
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    // It still runs, so it still needs the key.
+    expect(secrets.size).toBe(1);
+    revylBuildNetwork({ start: 200, job: "success", durationMs: 2 * MINUTE, secrets, secretDelete: 500 });
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    expect(secrets.size).toBe(1);
+    revylBuildNetwork({ start: 200, job: "success", durationMs: 2 * MINUTE, secrets });
+    clock += 10 * MINUTE;
+    await runPhoneChecks(harness.env, clock);
+    expect(secrets.size).toBe(0);
+    expect(harness.rows("select id from cloud_phone_builds where user_id = ? and secret_ref is not null", OWNER)).toEqual([]);
+  });
+
+  it("a finished build nobody followed doesn't shorten the next one", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    // 31 minutes left; the first build was granted 30 and ran one.
+    for (const seconds of [1800, 1800, 1800, 1800, 940]) {
+      harness.insert("cloud_phone_builds", { id: crypto.randomUUID(), user_id: OWNER, provider: "revyl", started_at: clock - HOUR, ended_at: clock - MINUTE, seconds });
+    }
+    const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
+    revylBuildNetwork({ start: 200, job: "success", durationMs: MINUTE, requests });
+    expect((await installLink()).status).toBe(200);
+    clock += MINUTE;
+    expect((await installLink()).status).toBe(200);
+    expect(requests.filter((r) => r.path === "/apps/remote").map((r) => (r.body as Row).timeout_seconds)).toEqual([1800, 1800]);
+  });
+
+  it("a build Revyl refuses to start reaches Sentry with Revyl's sentence, and nothing it repeats of the project", async () => {
+    seedPhoneTester("auto", "on");
+    revylBuildNetwork({ start: 400, job: "running", refusal: "Builds require one artifact in 'Secret App' for me@x.dev at apps/secret" });
+    // Past the hour in which an earlier test's refusal already told Sentry.
+    clock += 3 * HOUR;
+    sentryCaptureMessageMock.mockClear();
+    expect((await installLink()).status).toBe(400);
+    expect(sentryCaptureMessageMock.mock.calls).toEqual([["cloud.phone_build_start_failed", expect.objectContaining({
+      tags: expect.objectContaining({ area: "cloud-builds", failure_code: "http_400" }), extra: { status: 400, detail: "Builds require one artifact in … for … at …" },
+    })]]);
+  });
+
+  const installLink = () => buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
+
+  it("an unverified Free install link counts one start and its runner time reaches the daily safety totals once", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    revylBuildNetwork({ start: 200, job: "success", durationMs: MINUTE });
+    expect((await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true })).status).toBe(200);
+    expect((await installLink()).status).toBe(200);
+    clock += MINUTE;
+    await buildCall("build.logs", { job: BUILD_JOB });
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual([{ count: 1 }]);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(60_000);
+    // The daily import reads yesterday and retries the two previous days.
+    harness.insert("cloud_settings", { key: "last_daily_day", value: "2026-11-09", updated_at: clock });
+    clock = Date.UTC(2026, 10, 10, 1, 59);
+    await harness.tick();
+    expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(0);
+    for (const day of [10, 11]) {
+      clock = Date.UTC(2026, 10, day, 2);
+      await harness.tick();
+      expect((await unverifiedSummary(harness.env, clock)).breakdown.revyl).toBe(60_000);
+      expect(harness.row("select sum(micros) as total from cloud_unverified_account_spend where user_id = ?", OWNER)).toEqual({ total: 60_000 });
+    }
+  });
+
+  it.each([
+    { plan: "Free", limitSeconds: 10_000 },
+    { plan: "Plus", limitSeconds: 10_000 },
+  ])("a $plan release reserves only what install links left and both stop at the shared limit", async ({ plan, limitSeconds }) => {
+    seedPhoneTester("auto", "on", { free: plan === "Free" });
+    if (plan === "Plus") harness.exec("update cloud_accounts set paid_plan = 'plus' where user_id = ?", OWNER);
+    harness.exec("update cloud_accounts set used_milli = included_milli where user_id = ?", OWNER);
+    appStoreVault(ASC_KEY);
+    const requests: Array<{ method: string; path: string; query: string; body: unknown }> = [];
+    const state = { start: 200, job: "success", durationMs: MINUTE, secrets: new Map(), requests };
+    revylBuildNetwork(state);
+    for (let left = limitSeconds - 180; left > 0; left -= 1800) {
+      const seconds = Math.min(left, 1800);
+      harness.insert("cloud_phone_builds", { id: String(left), user_id: OWNER, provider: "revyl", started_at: clock - (left + 60) * 1000, ended_at: clock - (left + 60 - seconds) * 1000, seconds });
+    }
+    expect((await installLink()).status).toBe(200);
+    // The final poll was lost. The upload must recover the two unused minutes even after the reservation elapsed.
+    clock += 3 * MINUTE;
+    expect((await buildCall("build.upload_url", { file_size: 1000, release: true })).status).toBe(200);
+    expect((await release()).status).toBe(200);
+    const timeouts = requests.filter((r) => r.path === "/apps/remote").map((r) => (r.body as Row).timeout_seconds);
+    expect(timeouts).toEqual([180, 120]);
+    expect(harness.row("select seconds from cloud_phone_builds where ended_at is null")).toEqual({ seconds: 120 });
+    state.durationMs = 2 * MINUTE;
+    clock += state.durationMs;
+    expect((await buildCall("build.status", { job: BUILD_JOB })).status).toBe(200);
+    expect(state.secrets.size).toBe(0);
+    expect(await revylSpentMicros(harness.env, OWNER, PERIOD, clock)).toBe(limitSeconds * 1000);
+    expect(harness.rows("select count from cloud_unverified_ip_windows where kind = 'cloud_create'")).toEqual(plan === "Free" ? [{ count: 2 }] : []);
+    for (const attempt of [
+      () => buildCall("build.upload_url", { file_size: 1000, release: true }),
+      () => buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true }),
+      installLink, release,
+    ]) {
+      const refused = await attempt();
+      expect([refused.status, await errorCode(refused)]).toEqual([503, "phone_busy"]);
+    }
+    expect(harness.rows("select phone_id from cloud_phones")).toEqual([]);
+  });
+
+  it.each([
+    { reason: "computer", code: "free_plan_refused" },
+    { reason: "GitHub", code: "free_github_hold" },
+    { reason: "closed gate after admission", code: "github_required" },
+  ])("both device builds still refuse Free for $reason", async ({ reason, code }) => {
+    seedPhoneTester("auto", "on", { free: true });
+    if (reason === "computer") harness.exec("update cloud_accounts set free_refused_at = ? where user_id = ?", clock, OWNER);
+    else if (reason === "GitHub") harness.exec("update cloud_accounts set free_github_hold = 'github_used' where user_id = ?", OWNER);
+    else {
+      harness.exec("update cloud_accounts set unverified_admitted_at = ? where user_id = ?", clock, OWNER);
+      harness.exec("update cloud_settings set value = 'on' where key = 'free_github_gate'");
+    }
+    const calls = revylBuildNetwork({ start: 200, job: "running" });
+    for (const start of [installLink, release]) {
+      const refused = await start();
+      expect([refused.status, await errorCode(refused)]).toEqual([403, code]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("device builds share the cloud iPhone network limit and refuse starts before contacting the runner", async () => {
+    seedPhoneTester("auto", "on", { free: true });
+    // Start a phone on the same network and fill its hourly window.
+    phoneStartNetwork("ok");
+    const headers = { "cf-connecting-ip": "192.0.2.7" };
+    expect((await harness.send(OWNER, "POST", "/cloud/phone", {}, headers)).status).toBe(200);
+    harness.exec("update cloud_unverified_ip_windows set count = 10 where kind = 'cloud_create'");
+    const calls = revylBuildNetwork({ start: 200, job: "running" });
+    for (const action of ["build.unsigned_ipa", "build.release"]) {
+      const refused = await harness.send(OWNER, "POST", "/cloud/phone/call", { action, body: { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz` } }, headers);
+      expect([refused.status, await errorCode(refused)]).toEqual([429, "unverified_ip_rate_limited"]);
+    }
+    expect(calls).toEqual([]);
+  });
+
+  it("device builds honor the owner's monthly free-use cap for free accounts but never block paid accounts", async () => {
     seedPhoneTester("auto", "on", { free: true });
     harness.insert("cloud_settings", { key: "owner_cost_limit_usd", value: "10", updated_at: clock });
     harness.insert("cloud_settings", { key: "free_cost_mtd_micros", value: "10000000", updated_at: clock });
     const calls = revylBuildNetwork({ start: 200, job: "running" });
 
-    harness.exec("update cloud_settings set value = '0' where key = 'free_cost_mtd_micros'");
-    const unverified = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
-    expect([unverified.status, await errorCode(unverified)]).toEqual([403, "phone_needs_verification"]);
-    harness.exec("update cloud_settings set value = '10000000' where key = 'free_cost_mtd_micros'");
+    const blockedRelease = await release();
+    expect([blockedRelease.status, await errorCode(blockedRelease)]).toEqual([503, "phone_unavailable"]);
     const uploadBlocked = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
     expect([uploadBlocked.status, await errorCode(uploadBlocked)]).toEqual([503, "phone_unavailable"]);
 
-    const buildBlocked = await buildCall("build.unsigned_ipa", {
-      source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`,
-      cache_key: "proj-1",
-    });
+    const buildBlocked = await installLink();
     expect([buildBlocked.status, await errorCode(buildBlocked), calls.length]).toEqual([503, "phone_unavailable", 0]);
 
     // Paid accounts bypass the monthly free-use cap.
     harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER);
     const paidUpload = await buildCall("build.upload_url", { file_size: 1000, unsigned_ipa: true });
-    const paidBuild = await buildCall("build.unsigned_ipa", { source_key: `org/x/build-sources/${BUILD_APP}/a.tar.gz`, cache_key: "proj-1" });
+    const paidBuild = await installLink();
     expect([paidUpload.status, paidBuild.status]).toEqual([200, 200]);
   });
 
@@ -11831,6 +12110,14 @@ describe("ADE Free Models", () => {
     expect(inference[0]!.body.user_ip).toBe(PERSON_IP);
     expect(((await (await chat({}, { "x-ade-chat-id": "chat-other" })).json()) as { error: Row }).error.code).toBe("free_models_not_watched");
     expect(inference).toHaveLength(1);
+  });
+
+  it("a model call releases an old github_too_new hold when admission opens", async () => {
+    openFreeGate();
+    harness.exec("update cloud_accounts set plan = 'free', free_github_hold = 'github_too_new', included_milli = 0 where user_id = ?", OWNER);
+    expect((await chat()).status).toBe(200);
+    expect(harness.row("select free_github_hold, included_milli from cloud_accounts where user_id = ?", OWNER))
+      .toEqual({ free_github_hold: null, included_milli: 50_000 });
   });
 
   it("the GitHub rule locks a held Free account: listed but locked, a card saved with no charge unlocks it at once, and a paid plan never is", async () => {

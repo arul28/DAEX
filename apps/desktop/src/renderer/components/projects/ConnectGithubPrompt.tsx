@@ -110,7 +110,7 @@ export function ConnectGithubPrompt({
           <GitHubAccessCard
             state="not_connected"
             entry="repo_picker"
-            description="See your repositories here and get your free cloud computers."
+            description="See your GitHub repositories here."
             onUseCli={() => setShowToken(true)}
             onConnected={onConnected}
           />

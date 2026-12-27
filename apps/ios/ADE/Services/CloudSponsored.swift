@@ -292,7 +292,7 @@ struct CloudFreeModelsLock: Decodable, Equatable {
   var reasonLine: String {
     switch reason {
     case Self.noGithub:
-      return "\(Brand.name) Free Models need a GitHub account at least 30 days old. Connect GitHub to unlock them."
+      return "To unlock these models, connect a GitHub account at least 30 days old."
     case Self.tooNew:
       if let oldEnoughAt {
         return "Your GitHub account is new, so \(Brand.name) Free Models unlock on \(cloudFreeGithubDay(oldEnoughAt))."
