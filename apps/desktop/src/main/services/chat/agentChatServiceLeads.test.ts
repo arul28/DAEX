@@ -8,6 +8,7 @@ import {
   createService,
   detectAllAuth,
   installRealTranscriptParser,
+  mockState,
   waitForEvent,
   writeTestTranscriptEnvelopes,
 } from "./agentChatService.testHarness";
@@ -159,7 +160,7 @@ describe("DAEX Leads runtime contracts", () => {
     expect(service.planWorkGroupForRemoteChild(parent.id)).toMatchObject({ createdForParent: false });
   });
 
-  it("auto-quiets intermediate child turns for on_milestone Leads, wakes on --alert-parent and PR checks_passed, and preserves quiet-report, takeover, and external outbox", async () => {
+  it("auto-quiets intermediate child turns for on_milestone Leads, wakes on --alert-parent and PR checks_passed (Claude + Codex), and preserves quiet-report, takeover, and external outbox", async () => {
     const events: AgentChatEventEnvelope[] = [];
     const activePrWatches = new Map<string, { count: number; githubPrNumber: number; startedAt: string; fingerprint: string }>();
     const holdAlert = deferred(), alertStarted = deferred(), holdQuiet = deferred(), quietStarted = deferred();
@@ -174,90 +175,102 @@ describe("DAEX Leads runtime contracts", () => {
       async function* () { quietStarted.resolve(); await holdQuiet.promise; yield "Still waiting on human sign-off."; },
       "Taken-over peer PR #3750 checks passed.",
       "External lane PR #4102 checks passed.",
-      "External lane saw follow-up comment.",
+      "External lane saw follow-up comment.", "Lead received Codex ready-to-merge report.",
     ]);
     const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env), listActivePrWatches: () => activePrWatches as any });
     const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Release lead" });
     await service.setSessionLead({ sessionId: lead.id, lead: createDefaultLeadConfig({ seed: lead.id, childReportMode: "on_milestone" }) });
-    const child = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Watch PR #3750", orchestrationParentSessionId: lead.id, spawnKind: "subagent" });
-    activePrWatches.set(child.id, { count: 1, githubPrNumber: 3750, startedAt: "2026-12-24T00:00:00.000Z", fingerprint: "pr-3750-v1" });
-    const prWake = (prId: string, githubPrNumber: number, mode: "watch" | "ship", checksPassed?: true) => ({
-      prWatchWake: {
-        watchId: `w-${githubPrNumber}`, prId, githubPrNumber, mode, ...(checksPassed ? { checksPassed: true as const } : {}),
-        card: { cardId: `card-${githubPrNumber}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${githubPrNumber}`, fallbackText: `PR #${githubPrNumber}` },
-      },
+    const spawnWatched = async (provider: "claude" | "codex", parentId: string, num: number) => {
+      const s = await service.createSession({ laneId: "lane-2", provider, model: provider === "codex" ? "gpt-5.4" : "sonnet", title: `PR #${num}`, orchestrationParentSessionId: parentId, spawnKind: "subagent" });
+      activePrWatches.set(s.id, { count: 1, githubPrNumber: num, startedAt: "2026-12-27T02:00:00.000Z", fingerprint: `pr-${num}-v1` }); return s;
+    };
+    const wakePr = (sessionId: string, num: number, mode: "watch" | "ship", checksPassed?: true) => service.messageSession({
+      sessionId, kind: "wake", text: `Update on PR #${num}: ${checksPassed ? "All required checks passed." : "1 new comment."}`,
+      metadata: { prWatchWake: { watchId: `w-${num}`, prId: `pr-${num}`, githubPrNumber: num, mode, ...(checksPassed ? { checksPassed: true as const } : {}), card: { cardId: `card-${num}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${num}`, fallbackText: `PR #${num}` } } },
     });
-    const quietNotices = () => events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.quietProgress === true);
+    const waitDone = (id: string, n: number) => vi.waitFor(() => expect(eventsOf(events, id, "done")).toHaveLength(n), { timeout: 5_000 });
+    const waitQuiet = (n: number) => vi.waitFor(() => expect(events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.quietProgress === true)).toHaveLength(n));
+    const wakesFrom = (id: string) => eventsOf(events, lead.id, "user_message").filter((e) => e.metadata?.spawnCompletion?.childSessionId === id);
 
     // 1. Ordinary comment-only PR watch wake stays quiet under on_milestone.
-    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: 1 new comment.", metadata: prWake("pr-3750", 3750, "watch") });
-    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(1));
-    await vi.waitFor(() => expect(quietNotices()).toHaveLength(1));
-    expect(eventsOf(events, lead.id, "done")).toHaveLength(0);
+    const child = await spawnWatched("claude", lead.id, 3750);
+    await wakePr(child.id, 3750, "watch");
+    await waitDone(child.id, 1); await waitQuiet(1); expect(eventsOf(events, lead.id, "done")).toHaveLength(0);
 
     // 2. --alert-parent overrides milestone quiet mode and wakes Lead immediately.
-    const child2 = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Auth lane", orchestrationParentSessionId: lead.id, spawnKind: "subagent" });
-    activePrWatches.set(child2.id, { count: 1, githubPrNumber: 3751, startedAt: "2026-12-24T00:00:00.000Z", fingerprint: "pr-3751-v1" });
+    const child2 = await spawnWatched("claude", lead.id, 3751);
     await service.sendMessage({ sessionId: child2.id, text: "Run CI" });
-    await alertStarted.promise;
-    expect(service.requestAlertParent(child2.id, "Shared auth broken")).toEqual({ armed: true });
-    holdAlert.resolve();
-    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(1));
-    expect(eventsOf(events, lead.id, "user_message").find((e) => e.metadata?.spawnCompletion?.childSessionId === child2.id)?.metadata?.spawnCompletion?.summary).toContain("Shared auth broken");
+    await alertStarted.promise; expect(service.requestAlertParent(child2.id, "Shared auth broken")).toEqual({ armed: true }); holdAlert.resolve();
+    await waitDone(lead.id, 1);
+    expect(wakesFrom(child2.id)[0]?.metadata?.spawnCompletion?.summary).toContain("Shared auth broken");
 
-    // 3. checks_passed PR watch wake wakes Lead ONCE even though PR watch remains armed.
-    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "watch", true) });
-    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(2));
-    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(2), { timeout: 5_000 });
-    const childWakes = () => eventsOf(events, lead.id, "user_message").filter((e) => e.metadata?.spawnCompletion?.childSessionId === child.id);
-    expect(childWakes()).toHaveLength(1);
-    expect(childWakes()[0].metadata.spawnCompletion.summary).toContain("ready to merge");
-    expect(childWakes()[0].metadata.spawnCompletion.quietProgress).toBeUndefined();
+    // 3-4. checks_passed wakes Lead ONCE while watch stays armed; follow-up comment stays quiet.
+    await wakePr(child.id, 3750, "watch", true);
+    await waitDone(child.id, 2); await waitDone(lead.id, 2);
+    expect(wakesFrom(child.id)).toHaveLength(1);
+    expect(wakesFrom(child.id)[0].metadata.spawnCompletion.summary).toContain("ready to merge"); expect(wakesFrom(child.id)[0].metadata.spawnCompletion.quietProgress).toBeUndefined();
+    await wakePr(child.id, 3750, "watch");
+    await waitDone(child.id, 3); await waitQuiet(2); expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
 
-    // 4. Later comment-only turn stays quiet again (no bleed from checks_passed).
-    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: 1 new comment.", metadata: prWake("pr-3750", 3750, "watch") });
-    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(3));
-    await vi.waitFor(() => expect(quietNotices()).toHaveLength(2));
-    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
-
-    // 5. Explicit --quiet-report on a checks_passed turn still suppresses the wake.
-    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "ship", true) });
-    await quietStarted.promise;
-    expect(service.requestQuietReport(child.id, true)).toEqual({ armed: true });
-    holdQuiet.resolve();
-    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(4));
-    await vi.waitFor(() => expect(quietNotices()).toHaveLength(3));
-    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
-
-    // 6. Takeover (demoted to peer) never wakes the Lead even on checks_passed.
+    // 5-6. Explicit --quiet-report suppresses checks_passed; takeover (peer) never wakes Lead.
+    await wakePr(child.id, 3750, "ship", true);
+    await quietStarted.promise; expect(service.requestQuietReport(child.id, true)).toEqual({ armed: true }); holdQuiet.resolve();
+    await waitDone(child.id, 4); await waitQuiet(3); expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
     service.setSpawnKind({ sessionId: child.id, spawnKind: "peer" });
-    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "watch", true) });
-    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(5));
-    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
-    expect(childWakes()).toHaveLength(1);
+    await wakePr(child.id, 3750, "watch", true);
+    await waitDone(child.id, 5); expect(eventsOf(events, lead.id, "done")).toHaveLength(2); expect(wakesFrom(child.id)).toHaveLength(1);
 
     // 7. Cross-machine / external on_milestone Lead via outbox router wakes on checks_passed and stays quiet on comment-only.
     const externalLeadId = "remote-lead-4102";
     rememberExternalChat(externalLeadId, { machineKey: "remote-mac", machineName: "Studio Mac", permissionLevel: "auto", childReportMode: "on_milestone" });
     setExternalParentRouter({ route: (wake) => { routedExternal.push({ parentSessionId: wake.parentSessionId, routeQuietly: wake.routeQuietly, quietProgress: wake.spawnCompletion.quietProgress }); return true; } });
     try {
-      const extChild = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Remote #4102", orchestrationParentSessionId: externalLeadId, spawnKind: "subagent" });
-      activePrWatches.set(extChild.id, { count: 1, githubPrNumber: 4102, startedAt: "2026-12-27T02:00:00.000Z", fingerprint: "pr-4102-v1" });
-      await service.messageSession({ sessionId: extChild.id, kind: "wake", text: "Update on PR #4102: All required checks passed.", metadata: prWake("pr-4102", 4102, "watch", true) });
+      const extChild = await spawnWatched("claude", externalLeadId, 4102);
+      await wakePr(extChild.id, 4102, "watch", true);
       await vi.waitFor(() => expect(routedExternal).toHaveLength(1));
       expect(routedExternal[0]).toEqual({ parentSessionId: externalLeadId, routeQuietly: undefined, quietProgress: undefined });
-      await service.messageSession({ sessionId: extChild.id, kind: "wake", text: "Update on PR #4102: 1 new comment.", metadata: prWake("pr-4102", 4102, "watch") });
+      await wakePr(extChild.id, 4102, "watch");
       await vi.waitFor(() => expect(routedExternal).toHaveLength(2));
       expect(routedExternal[1]).toEqual({ parentSessionId: externalLeadId, routeQuietly: true, quietProgress: true });
-    } finally {
-      setExternalParentRouter(null);
-    }
+    } finally { setExternalParentRouter(null); }
+
+    // 8. Real in-process Codex child (optimistic start + late turn-1 receipt during turn-2 optimistic start) wakes once on checks_passed, not on follow-up comment.
+    const codexChild = await spawnWatched("codex", lead.id, 4103);
+    const waitCodexStart = (turnId: string) => waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === codexChild.id && e.event.type === "status" && e.event.turnStatus === "started" && e.event.turnId === turnId);
+    const finishCodex = (turnId: string, text: string) => {
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { turnId, delta: text } });
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+    };
+    try {
+      await wakePr(codexChild.id, 4103, "watch"); await waitCodexStart("turn-1");
+      mockState.delayedCodexMethods.add("turn/steer");
+      const lateSteer = service.steer({ sessionId: codexChild.id, text: "Late note on turn-1" });
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      finishCodex("turn-1", "Reviewed Codex comment."); await waitDone(codexChild.id, 1); await waitQuiet(4);
+      mockState.delayedCodexMethods.add("turn/start");
+      const turn2Wake = wakePr(codexChild.id, 4103, "watch", true);
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(2));
+      mockState.pendingCodexResponses.shift()!(); await lateSteer;
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/completed", params: { turnId: "turn-1", item: { id: "u-late-1", type: "userMessage", content: [{ type: "text", text: "Late note on turn-1" }] } } });
+      await vi.waitFor(() => expect(eventsOf(events, codexChild.id, "user_message").some((e) => e.turnId === "turn-1" && e.deliveryState === "processed")).toBe(true));
+      mockState.pendingCodexResponses.shift()!(); await turn2Wake; await waitCodexStart("turn-2");
+      const codexEvs = events.filter((e) => e.sessionId === codexChild.id).map((e) => e.event);
+      const optIdx = codexEvs.findIndex((e) => e.type === "user_message" && e.metadata?.prWatchWake?.checksPassed === true && !e.turnId);
+      const lateIdx = codexEvs.findIndex((e) => e.type === "user_message" && e.turnId === "turn-1" && e.deliveryState === "processed");
+      const start2Idx = codexEvs.findIndex((e) => e.type === "status" && e.turnStatus === "started" && e.turnId === "turn-2");
+      expect(optIdx).toBeGreaterThan(-1); expect(lateIdx).toBeGreaterThan(optIdx); expect(start2Idx).toBeGreaterThan(lateIdx);
+      finishCodex("turn-2", "Codex PR #4103 checks passed; ready to merge.");
+      await waitDone(codexChild.id, 2); await waitDone(lead.id, 3);
+      expect(wakesFrom(codexChild.id)).toHaveLength(1);
+      expect(wakesFrom(codexChild.id)[0].metadata.spawnCompletion.summary).toContain("ready to merge"); expect(wakesFrom(codexChild.id)[0].metadata.spawnCompletion.quietProgress).toBeUndefined();
+      mockState.delayedCodexMethods.clear();
+      await wakePr(codexChild.id, 4103, "watch"); await waitCodexStart("turn-3");
+      finishCodex("turn-3", "Follow-up bot comment ignored.");
+      await waitDone(codexChild.id, 3); await waitQuiet(5); expect(eventsOf(events, lead.id, "done")).toHaveLength(3); expect(wakesFrom(codexChild.id)).toHaveLength(1);
+    } finally { mockState.delayedCodexMethods.clear(); }
   });
 
-  function deferred(): { promise: Promise<void>; resolve: () => void } {
-    let resolve!: () => void;
-    return { promise: new Promise<void>((done) => { resolve = done; }), resolve };
-  }
+  function deferred() { let resolve!: () => void; return { promise: new Promise<void>((done) => { resolve = done; }), resolve }; }
 
   async function createLead(service: ReturnType<typeof createService>["service"]): Promise<string> {
     const lead = createDefaultLeadConfig({ seed: "cloud-lead" });

@@ -433,13 +433,42 @@ describe("turnHasChecksPassedPrWatchWake", () => {
 
     const ignoredStates = [
       prWake({ turnId: "t-queued", checksPassed: true, deliveryState: "queued" }),
+      prWake({ turnId: "t-submitted", checksPassed: true, deliveryState: "submitted" }),
+      prWake({ turnId: "t-unconfirmed", checksPassed: true, deliveryState: "unconfirmed" }),
       prWake({ turnId: "t-failed", checksPassed: true, deliveryState: "failed" }),
       prWake({ turnId: "t-steer-accepted", checksPassed: true, steerId: "s1", deliveryState: "accepted" }),
       prWake({ turnId: "t-steer-reached", checksPassed: true, steerId: "s2", deliveryState: "inline" }),
     ];
     expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-queued")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-submitted")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-unconfirmed")).toBe(false);
     expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-failed")).toBe(false);
     expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-steer-accepted")).toBe(false);
     expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-steer-reached")).toBe(true);
+  });
+
+  it("ignores late events and steer receipts from an earlier turn arriving during Codex optimistic start, and handles queued openings", () => {
+    const history = [
+      prWake({}),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-1" }),
+      envelopeOf({ type: "done", status: "completed", turnId: "codex-1" }),
+      prWake({ checksPassed: true }),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+      userMessage({ turnId: "codex-1", steerId: "s-late", deliveryState: "unconfirmed" }),
+      envelopeOf({ type: "text", text: "late output", turnId: "codex-1" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-2" }),
+      envelopeOf({ type: "done", status: "completed", turnId: "codex-2" }),
+      prWake({ steerId: "q-open", deliveryState: "delivered" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-3" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(history, "codex-1")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(history, "codex-2")).toBe(true);
+    expect(turnHasChecksPassedPrWatchWake(history, "codex-3")).toBe(false);
+
+    const queuedChecksPassed = [
+      prWake({ checksPassed: true, steerId: "q-green", deliveryState: "delivered" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-4" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(queuedChecksPassed, "codex-4")).toBe(true);
   });
 });
