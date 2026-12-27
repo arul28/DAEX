@@ -615,7 +615,8 @@ export function SettingsPage({
     />
   );
   const pageTitle = activeTab.label;
-  const pageSubtitle = headerOverride?.subtitle
+  const dynamicSubtitle = headerOverride?.subtitle || null;
+  const pageSubtitle = dynamicSubtitle
     ?? (!subViewOpen && TABS_WITH_CAPTION.has(section) ? activeTab.description : null);
 
   return (
@@ -701,7 +702,7 @@ export function SettingsPage({
               {headerOverride?.icon ? <span className="ade-settings-page-title-icon">{headerOverride.icon}</span> : null}
               <h1 className={section === "general" ? "sr-only" : "ade-settings-page-title"}>
                 {headerOverride?.title ? (
-                  <span data-ph-mask={openProjectDetail ? "" : undefined}>{headerOverride.title}</span>
+                  <span data-ph-mask="">{headerOverride.title}</span>
                 ) : machineDetailOpen && pageMachine
                   ? <span data-ph-mask="">{machinesValue.machineNames.get(pageMachine.machineId) ?? pageMachine.machineName}</span>
                   : providersPlace === "computer" && pageMachine
@@ -735,7 +736,15 @@ export function SettingsPage({
             {/* A page's own controls (a scope switch, a check button) sit here. */}
             <div ref={setHeaderSlot} className="ade-settings-page-actions" />
           </div>
-          {pageSubtitle ? <p className="ade-settings-page-subtitle" title={pageSubtitle}>{pageSubtitle}</p> : null}
+          {pageSubtitle ? (
+            <p
+              className="ade-settings-page-subtitle"
+              title={pageSubtitle}
+              data-ph-mask={dynamicSubtitle ? "" : undefined}
+            >
+              {pageSubtitle}
+            </p>
+          ) : null}
         </header>
 
         <SettingsPageHeaderContext.Provider value={setHeaderOverride}>

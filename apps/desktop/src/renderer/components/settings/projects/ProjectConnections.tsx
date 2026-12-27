@@ -161,6 +161,10 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   const writable = Boolean(mcpAccessRow(entry.project.repoKey)) && !webMode;
   const locked = !writable || saving || Boolean(settings.error);
   const count = index.servers.filter(allowed).length;
+  const total = index.servers.length;
+  const previewCount = total === 1 && count === 1
+    ? "1 connection"
+    : `${count} of ${total} ${total === 1 ? "connection" : "connections"}`;
   const integrationsLink = (
     <button type="button" className="ade-modern-btn" data-variant="link" onClick={() => navigate("/settings?tab=integrations")}>
       Integrations
@@ -168,7 +172,9 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
   );
   return (
     <ModernSection group="Connections" anchor="projects-connections" title="Connections"
-      hint={<>Choose which MCP accounts agents can use in {entry.name}. Manage accounts in {integrationsLink}.</>}>
+      hint={groups.length > 0
+        ? <>Choose which MCP accounts agents can use in {entry.name}. Manage accounts in {integrationsLink}.</>
+        : `Choose which MCP accounts agents can use in ${entry.name}.`}>
       <ModernRows>
         <div className="ade-project-mcp-control">
           <div>
@@ -186,7 +192,7 @@ export function ProjectConnections({ entry, sources, settings, webMode }: {
         <div className="ade-project-mcp-control">
           <div>
             <strong>Preview on</strong>
-            <p role="status">{count} of {index.servers.length} connections allowed by these settings. Sign-ins and installed commands aren’t checked.</p>
+            <p role="status">{previewCount} allowed by these settings. Sign-ins and installed commands aren’t checked.</p>
           </div>
           <select className="kit-input" aria-label="Preview on" value={machine.key} onChange={(e) => setPreview(e.target.value)}>
             {machines.map((m) => <option key={m.key} value={m.key}>{m.name}{m.isThisMachine && m.name !== "This computer" ? " (this computer)" : ""}</option>)}
