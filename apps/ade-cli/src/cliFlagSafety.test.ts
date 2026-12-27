@@ -298,6 +298,10 @@ it("terminal watch keeps the filter and lifetime out of the terminal id when sta
   const timed = firstCall("terminal", "watch", "--chat", "chat-2", "-c", "echo test", "--lifetime", "30m", "--grep", "ready");
   expect(timed).toMatchObject({ chatSessionId: "chat-2", command: "echo test", lifetime: "30m", match: "ready" });
   expect(timed).not.toHaveProperty("terminalId");
+
+  expect(firstCall("term", "watch", "--match", "-c", "--command", "npm run dev")).toMatchObject({
+    command: "npm run dev", match: "-c",
+  });
 });
 
 describe("a terminal watch on another machine", () => {
@@ -305,7 +309,14 @@ describe("a terminal watch on another machine", () => {
 
   it("requires a real target on another machine even when watch options come first", () => {
     vi.stubEnv("ADE_CHAT_SESSION_ID", "chat-1");
+    expect(parseCliArgs(["terminal", "--machine", "Studio", "watch", "--text", "term-1"])).toMatchObject({
+      options: { text: true }, command: ["terminal", "--machine", "Studio", "watch", "term-1"],
+    });
     expect(() => there("watch", "--match", "ready", "--lifetime", "30m")).toThrow(/requires an explicit/);
+    expect(() => there("watch", "--match", "error", "--grep", "warn")).toThrow(CliUsageError);
+    expect(() => there("watch", "--for", "10m", "--lifetime", "30m")).toThrow(CliUsageError);
+    expect(() => there("watch", "--match", "--lifetime", "30m")).toThrow(CliUsageError);
+    expect(() => there("watch", "--filter", "ready")).toThrow(CliUsageError);
     expect(there("watch", "--grep", "ready", "--for", "30m", "term-1")).toMatchObject({
       steps: [{ params: { arguments: { action: "watch", args: { terminalId: "term-1", match: "ready", lifetime: "30m" } } } }],
     });
