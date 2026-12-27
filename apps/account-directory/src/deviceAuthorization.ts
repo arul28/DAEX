@@ -1,4 +1,5 @@
 import { decodeJwt } from "jose";
+import { reportOperationalFailure } from "./operationalFailure";
 import { BRAND_IMG_SRC, LEGAL_AGREEMENT_HTML, brandDocument, escapeHtml } from "./brandPage";
 import { isLoopbackHostname, trustedHttpsOrigin } from "./trustedOrigin";
 import { boundedDisplayText } from "../../worker-common/src/displayText";
@@ -596,7 +597,10 @@ async function handleDeviceApproval(
   }
 
   const oauth = clerkOAuthConfig(env);
-  if (!oauth) return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
+  if (!oauth) {
+    reportOperationalFailure("device.oauth_unconfigured");
+    return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
+  }
   const authorizeUrl = await claimForClerkSignIn(env, oauth, row.device_code, url.origin, options, switchAccount);
   if (!authorizeUrl) return approvalMessage("Code unavailable", "Return to DAEX and start sign-in again.", 409);
   return continueToSignIn(authorizeUrl);
@@ -747,6 +751,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("DAEX account login is not configured.", row.device_code)
       .run();
+    reportOperationalFailure("device.oauth_unconfigured");
     return approvalMessage("Sign-in unavailable", "DAEX account login is not configured.", 503);
   }
   const { issuer, clientId } = oauth;
@@ -768,6 +773,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("OAuth token exchange failed.", row.device_code)
       .run();
+    reportOperationalFailure("device.exchange_failed");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
   const rawTokenBody: unknown = await tokenResponse.json().catch(() => ({}));
@@ -777,6 +783,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind(message, row.device_code)
       .run();
+    if (tokenResponse.status >= 500) reportOperationalFailure("device.exchange_failed");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
   const accessToken = nonEmptyString(tokenBody.access_token);
@@ -785,6 +792,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set status = 'error', error_message = ? where device_code = ? and status = 'pending'")
       .bind("OAuth token response was missing required fields.", row.device_code)
       .run();
+    if (!tokenBody.error) reportOperationalFailure("device.exchange_invalid");
     return approvalMessage("Sign-in failed", "Return to DAEX and try again.", 502);
   }
 
@@ -840,6 +848,7 @@ async function handleDeviceCallback(
     await env.DB.prepare("update device_authorizations set code_verifier = null, oauth_state_hash = null where device_code = ? and status = 'pending'")
       .bind(row.device_code)
       .run();
+    if (approval === "unknown") reportOperationalFailure("device.approval_check_failed");
     return approval === "other_account"
       ? otherAccountPage(row.user_code)
       : approvalMessage("Try again shortly", "DAEX couldn't check this computer's account right now.", 503);
@@ -962,11 +971,15 @@ async function handleDeviceToken(
     return json({ error: "authorization_pending", interval: row.poll_interval_seconds }, { status: 400 });
   }
   if (!row.access_token || !row.expires_in) {
+    reportOperationalFailure("device.approved_grant_incomplete");
     return json({ error: "server_error" }, { status: 500 });
   }
 
   const oauth = clerkOAuthConfig(env);
-  if (!oauth) return json({ error: "server_error" }, { status: 500 });
+  if (!oauth) {
+    reportOperationalFailure("device.oauth_unconfigured");
+    return json({ error: "server_error" }, { status: 500 });
+  }
 
   // Asked again here: a join can name its code after the code was approved.
   const approval = await approvalOf(env, row.user_code, row.access_token);

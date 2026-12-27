@@ -2,6 +2,7 @@ import { importPKCS8, SignJWT } from "jose";
 
 import { authenticate, type CallerTokenEnv } from "./callerToken";
 import { logMusicDeveloperTokenRequest } from "./logging";
+import { reportOperationalFailure } from "./operationalFailure";
 import { refuseSignedOutMachine } from "./machineGrants";
 import { sha256Hex } from "../../worker-common/src/crypto";
 
@@ -115,6 +116,7 @@ export async function handleMusicDeveloperTokenRequest(
     return finish(json({ token: minted.token, expiresAt: minted.exp * 1000 }, 200));
   } catch {
     // A malformed key. Never echo JOSE's message: it can quote key material.
+    reportOperationalFailure("music.sign_failed");
     return finish(json({ error: MUSIC_DEVELOPER_TOKEN_ERRORS.unavailable }, 503), "sign_failed");
   }
 }

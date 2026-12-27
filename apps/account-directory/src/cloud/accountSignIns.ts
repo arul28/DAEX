@@ -19,6 +19,7 @@ import {
 import { CLAUDE_PASS_KEY_PREFIX, isProviderLoginProvider } from "../../../desktop/src/shared/types/providerLogins";
 import { PROVIDER_LOGINS_CLOUD_SETTING, readCloudSetting, type ProviderLoginsCloudSetting } from "../../../desktop/src/shared/providerLoginsCloudSetting";
 import { randomHex } from "../githubApp/seal";
+import { reportOperationalFailure } from "../operationalFailure";
 import type { CloudAccountSignIn, CloudAccountSignInId, CloudAccountSignInsWithCarried, CloudCarriedSignIns, CloudCarriedSignInsOn } from "./contract";
 import { callerRelayFetch, readVaultItem, readVaultKeyList, type RelayEnv, type VaultKeyRecord } from "./accountVault";
 import { UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
@@ -228,9 +229,11 @@ async function writeItem(env: RelayEnv, authorization: string, item: { kind: str
     });
     if (response.ok) await response.body?.cancel().catch(() => {});
     else logCloud("cloud.sign_ins_write_refused", { status: response.status });
+    if (item.kind === CLOUD_KEY_API_STORE_KIND && response.status >= 500) reportOperationalFailure("cloud.sign_in_mirror_write_failed");
     return response.ok;
   } catch (error) {
     logCloud("cloud.sign_ins_write_failed", { error: error instanceof Error ? error.name : "unknown" });
+    if (item.kind === CLOUD_KEY_API_STORE_KIND) reportOperationalFailure("cloud.sign_in_mirror_write_failed");
     return false;
   }
 }
@@ -241,9 +244,11 @@ async function deleteItem(env: RelayEnv, authorization: string, kind: string, ke
   try {
     const response = await relay(`/attention/account/vault/${SCOPE}/${encodeURIComponent(kind)}/${encodeURIComponent(key)}?deviceId=${WRITER}`, { method: "DELETE" });
     await response.body?.cancel().catch(() => {});
+    if (kind === CLOUD_KEY_API_STORE_KIND && response.status >= 500) reportOperationalFailure("cloud.sign_in_mirror_delete_failed");
     return response.ok;
   } catch (error) {
     logCloud("cloud.sign_ins_delete_failed", { error: error instanceof Error ? error.name : "unknown" });
+    if (kind === CLOUD_KEY_API_STORE_KIND) reportOperationalFailure("cloud.sign_in_mirror_delete_failed");
     return false;
   }
 }
