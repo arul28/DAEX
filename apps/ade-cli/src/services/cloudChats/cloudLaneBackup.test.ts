@@ -16,6 +16,7 @@ import { ignoredCopyId, mainFolderIgnoredCopyId } from "./cloudIgnoredCopy";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { createBackupLaneLister, prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, runLaneBackups } from "./cloudLaneBackup";
+import { restoreKeptLaneBranch } from "./keptLaneRestore";
 import { symlinksSupported } from "../../test/symlinks";
 import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
 
@@ -195,6 +196,19 @@ const projectKeyOf = (folder: string) => normalizeGitRemoteIdentity(readGitOrigi
 const backupLanes = (worktreePath: string, projectKey = projectKeyOf(worktreePath)) => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey }] });
 const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old", projectKey?: string) =>
   runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath, projectKey), mayGoOn: () => true, retryPauseMs: 0 });
+
+/** A local move, also on retry when the lane is already here. */
+const moveHere = (server: ReturnType<typeof fakeServer>, target: string) => restoreKeptLaneBranch({
+  api: server.api, machineKey: "local", projectRoot: target, branchRef: BRANCH, logger,
+  kept: {
+    laneId: LANE, laneName: "pricing", branchRef: BRANCH, projectOrigin: projectKeyOf(target),
+    formerMachineKey: "key-old", formerInstanceId: "box", reason: "freed", type: "default", cpu: 2, memoryGb: 4, since: 1,
+  },
+  lanes: {
+    list: async () => [{ id: LANE, branchRef: BRANCH, worktreePath: target, primary: false, archived: false }],
+    importBranch: async () => { throw new Error("The lane is already here."); },
+  },
+});
 
 beforeAll(() => {
   templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-backup-template-"));
@@ -379,6 +393,52 @@ describe("lane backups", () => {
     backup.projectKey = projectKeyOf(source);
     expect(await restore(target)).toBe("applied");
     expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8")).toBe("only in the backup");
+  }, TEST_TIMEOUT_MS);
+
+  it("a local move keeps unmatched retired work on apply and on retry, even with a tag named after the branch", async () => {
+    const { origin, source } = seedOrigin();
+    const server = fakeServer();
+    git(source, "tag", BRANCH);
+    write(source, "edit.txt", "on pricing");
+    await save(server, source);
+    const other = copyBranchClone(origin, "other");
+    git(other, "switch", "-q", "-c", "other");
+    write(other, "edit.txt", "on the other branch");
+    await save(server, other, "key-other");
+    const newer = server.rows.get(`key-other/${LANE}`)!;
+    expect(newer.branchRef).toBe("other");
+    const target = copyBranchClone(origin);
+    git(target, "tag", BRANCH);
+    const check = async (dir: string, keepBackups: boolean) => {
+      expect(await moveHere(server, dir)).toEqual({ localLaneId: LANE, keepBackups, notBack: null });
+      expect(fs.readFileSync(path.join(dir, "edit.txt"), "utf8")).toBe("on pricing");
+    };
+    await check(target, true);
+    await check(target, true);
+    // Each mismatch alone keeps the whole set. The same row on a live fork is outside this move.
+    newer.branchRef = BRANCH;
+    newer.projectKey = "github.com/acme/other";
+    await check(target, true);
+    newer.projectKey = null;
+    await check(target, true);
+    server.api.listComputers = async () => [{ id: "fork", metadata: { ade_machine_key: "key-other" } }] as never;
+    await check(target, false);
+    server.api.listComputers = async () => [];
+    server.rows.delete(`key-other/${LANE}`);
+    const normal = copyBranchClone(origin, "normal");
+    await check(normal, false);
+    await check(normal, false);
+  }, TEST_TIMEOUT_MS);
+
+  it("a move keeps a snapshot when Git normalizes the restored file to a different tree", async () => {
+    const { origin, source } = seedOrigin();
+    const server = fakeServer();
+    write(source, "edit.txt", "changed\r\n");
+    await save(server, source);
+    const target = copyBranchClone(origin);
+    fs.writeFileSync(path.join(target, ".git/info/attributes"), "edit.txt text eol=lf\n");
+    expect(await moveHere(server, target)).toMatchObject({ keepBackups: true, notBack: null });
+    expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8").trim()).toBe("changed");
   }, TEST_TIMEOUT_MS);
 
   it("a lane branch on neither GitHub nor a backup starts again at the default branch, without a push, and says so", async () => {

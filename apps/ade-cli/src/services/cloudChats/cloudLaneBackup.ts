@@ -1091,13 +1091,13 @@ async function newestRetiredLaneCopy(
     api: CloudApiClient; machineKey: string; laneId: string; projectRoot: string; worktreePath?: string;
   },
   branch: string,
-): Promise<{ backup?: CloudLaneBackup; hasRetired: boolean }> {
+): Promise<{ backup?: CloudLaneBackup; hasUnmatched: boolean }> {
   const candidates = (await api.laneBackups(laneId)).filter((entry) => entry.laneId === laneId && entry.machineKey !== machineKey);
-  if (!candidates.length) return { hasRetired: false };
+  if (!candidates.length) return { hasUnmatched: false };
   // An unreadable computer list fails the restore just like an unreadable backup list.
   const { retiredCopy } = retiredSources(await api.listComputers(), machineKey);
   const retired = candidates.filter(retiredCopy);
-  if (!retired.length) return { hasRetired: false };
+  if (!retired.length) return { hasUnmatched: false };
   const own = accountRepoScopeKey(readGitOriginUrl(projectRoot));
   const keys = new Set(own ? provedRepositoryKeysHere(own) : []);
   const matches = (origin: string | null) => {
@@ -1105,11 +1105,23 @@ async function newestRetiredLaneCopy(
     return key !== null && keys.has(key);
   };
   // A local move must retain unmatched work. Missing identities never prove a match, even two missing ones.
-  if (!branch || !own || (worktreePath && !matches(readGitOriginUrl(worktreePath)))) return { hasRetired: true };
-  const backup = retired.filter((entry) => entry.branchRef === branch && matches(entry.projectKey))
-    .sort((a, b) => b.savedAt - a.savedAt)[0];
-  return { backup, hasRetired: true };
+  if (!branch || !own || (worktreePath && !matches(readGitOriginUrl(worktreePath)))) return { hasUnmatched: true };
+  const matching = retired.filter((entry) => entry.branchRef === branch && matches(entry.projectKey));
+  const backup = matching.sort((a, b) => b.savedAt - a.savedAt)[0];
+  // /moved clears the whole lane. Applying the selected copy says nothing about the ones we rejected.
+  return { backup, hasUnmatched: matching.length !== retired.length };
 }
+
+type LaneRestoreArgs = {
+  api: CloudApiClient;
+  /** The cloud computer that restores; null on the person's own machine, which marks nothing (the move's forget clears the backup). */
+  instanceId: string | null;
+  machineKey: string;
+  laneId: string;
+  worktreePath: string;
+  projectRoot: string;
+  logger: Logger;
+};
 
 /**
  * When a lane starts on this computer: the newest backup of the same lane
@@ -1119,24 +1131,20 @@ async function newestRetiredLaneCopy(
  * backup stays). A backup the lane holds now is marked restored, so it goes
  * once the lane's work is on GitHub or a newer backup replaces it.
  */
-export async function restoreLaneBackupIfNeeded(args: {
-  api: CloudApiClient;
-  /** The cloud computer that restores; null on the person's own machine, which marks nothing (the move's forget clears the backup). */
-  instanceId: string | null;
-  machineKey: string;
-  laneId: string;
-  worktreePath: string;
-  projectRoot: string;
-  logger: Logger;
-}): Promise<LaneRestoreOutcome> {
+export async function restoreLaneBackupIfNeeded(args: LaneRestoreArgs): Promise<LaneRestoreOutcome> {
+  return (await restoreLaneBackupWithRetention(args)).outcome;
+}
+
+/** Local moves also need to know whether cleanup may remove every retired Git copy. */
+export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Promise<{ outcome: LaneRestoreOutcome; keepBackups: boolean }> {
   const { api, laneId, logger } = args;
   const cwd = args.worktreePath;
   const branch = await checkedOutBranch(cwd) ?? "";
-  const { backup, hasRetired } = await newestRetiredLaneCopy(args, branch);
+  const { backup, hasUnmatched } = await newestRetiredLaneCopy(args, branch);
   if (!backup) {
-    if (!hasRetired) return "none";
+    if (!hasUnmatched) return { outcome: "none", keepBackups: false };
     logger.info("cloud.lane_restore_skipped", { laneId, why: "project_or_branch" });
-    return "kept_branch_differs";
+    return { outcome: "kept_branch_differs", keepBackups: true };
   }
   const tip = backup.headSha;
   const snapshot = backup.snapshotSha;
@@ -1152,7 +1160,7 @@ export async function restoreLaneBackupIfNeeded(args: {
   if (content.byteLength !== backup.bundleBytes) throw new Error("This lane's saved work arrived damaged.");
   // Saved from a project that started with no commit, for a copy that has none yet.
   const current = (await resolveCommit(cwd, "HEAD")) ?? (await hasNoCommitYet(cwd) ? await startBranchAtFirstCommit(cwd, branch) : null);
-  if (!current) return "failed";
+  if (!current) return { outcome: "failed", keepBackups: true };
   const dirty = Boolean(await git(cwd, ["status", "--porcelain=v1"]));
   // The objects first, so the checks below can read them (`applyHandoffGitBundle` fetches again from the same file).
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ade-restore-"));
@@ -1170,24 +1178,24 @@ export async function restoreLaneBackupIfNeeded(args: {
     if (tipInLane) {
       if (snapshot === null) {
         await markRestored();
-        return "already_here";
+        return { outcome: "already_here", keepBackups: hasUnmatched };
       }
       if (current === tip) {
         const worktreeTree = await readHandoffWorkingTreeSha({ worktreePath: cwd });
         if (worktreeTree === await git(cwd, ["rev-parse", `${snapshot}^{tree}`])) {
           await markRestored();
-          return "already_here";
+          return { outcome: "already_here", keepBackups: hasUnmatched };
         }
-        if (dirty) return "kept_newer_local_work";
+        if (dirty) return { outcome: "kept_newer_local_work", keepBackups: true };
       } else {
         // The lane went on past the backup's commits: its own work is newer.
-        return "kept_newer_local_work";
+        return { outcome: "kept_newer_local_work", keepBackups: true };
       }
     } else if ((await isAncestor(cwd, current, tip)) !== true) {
       logger.info("cloud.lane_restore_skipped", { laneId, why: "diverged" });
-      return "kept_branch_differs";
+      return { outcome: "kept_branch_differs", keepBackups: true };
     } else if (dirty) {
-      return "kept_newer_local_work";
+      return { outcome: "kept_newer_local_work", keepBackups: true };
     }
     await applyHandoffGitBundle({
       projectRoot: args.projectRoot,
@@ -1208,7 +1216,7 @@ export async function restoreLaneBackupIfNeeded(args: {
     if (arrived) await markRestored();
     else logger.warn("cloud.lane_restore_incomplete", { laneId });
     logger.info("cloud.lane_restored", { laneId, commits: backup.commits, files: backup.files, arrived });
-    return "applied";
+    return { outcome: "applied", keepBackups: hasUnmatched || !arrived };
   } finally {
     await runGit(["update-ref", "-d", tempRef], { cwd, timeoutMs: 15_000 });
     fs.rmSync(tempDir, { recursive: true, force: true });

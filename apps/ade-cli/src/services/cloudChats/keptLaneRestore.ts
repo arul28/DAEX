@@ -10,7 +10,7 @@
  *    id when it is free here, and its saved work (the newest lane backup from
  *    another machine key) is applied when the lane lacks it. Nothing is
  *    pushed, and newer local work is never overwritten
- *    (`restoreLaneBackupIfNeeded`): a lane with other work keeps it, and the
+ *    (`restoreLaneBackupWithRetention`): a lane with other work keeps it, and the
  *    backup then stays on the server for the person.
  * 2. **Chats.** Each saved chat and CLI of the lane whose copy is on a
  *    deleted computer comes back with its own id (`restoreCloudChat`): a
@@ -72,7 +72,7 @@ import { AdeExpectedError } from "../../../../desktop/src/shared/expectedError";
 import { runWithConcurrency } from "../../../../desktop/src/shared/concurrency";
 import { runGitWithGithubAuthFallback } from "../../../../desktop/src/main/services/git/gitTransportAuth";
 import { firstWithParents, parentsFirst, restoreCloudChat, type CloudChatRestoreDeps, type CloudChatRestoreResult } from "./cloudChatRestore";
-import { prepareLaneBranchFromBackup, restoreLaneBackupIfNeeded, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
+import { prepareLaneBranchFromBackup, restoreLaneBackupWithRetention, restoreUnownedBranches, savedWorkLeftSentence } from "./cloudLaneBackup";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 
 type Logger = {
@@ -118,7 +118,7 @@ export type KeptLaneRestoreProject = {
   /** Step 1: the lane's branch and saved work here (`restoreKeptLaneBranch`). */
   restoreLane: (args: { api: CloudApiClient; machineKey: string; kept: CloudLaneWithoutComputer; branchRef: string }) => Promise<{
     localLaneId: string;
-    /** The lane here has other work than its backup, so the backup stays on the server. */
+    /** At least one saved copy could not be matched or verified here. */
     keepBackups: boolean;
     /** Saved work that didn't come back, as a sentence: the kept lane stays, with its copies. */
     notBack?: string | null;
@@ -740,7 +740,7 @@ export async function restoreKeptLaneBranch(args: {
   }
   // The backups are filed under the kept lane's id, whatever this lane's id is.
   let notBack: string | null = null;
-  const outcome = await restoreLaneBackupIfNeeded({
+  const { outcome, keepBackups } = await restoreLaneBackupWithRetention({
     api,
     instanceId: null,
     machineKey: args.machineKey,
@@ -756,7 +756,7 @@ export async function restoreKeptLaneBranch(args: {
     }));
   });
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
-  return { localLaneId: lane.id, keepBackups: outcome === "kept_newer_local_work" || outcome === "kept_branch_differs", notBack };
+  return { localLaneId: lane.id, keepBackups, notBack };
 }
 
 let installed: KeptLaneRestores | null = null;
