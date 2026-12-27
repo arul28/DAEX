@@ -256,6 +256,10 @@ credits when that switch is on. Out of credits with extra off, a start answers
   argument checks, packing, proof filing and chat notices, and retries once on
   a fresh phone after `CloudPhoneGoneError`. A driver owns only how one provider
   is driven.
+- **Stop during preparation.** Stop cancels earlier commands for the same phone
+  slot on this brain, even when there is no running phone to stop. Finishing a
+  pack, build, approval or sign-in cannot start that phone or retry on a new
+  one. Other slots and commands started after Stop keep working.
 - **NoMac.** The brain holds a per-phone token (`nmp_…`, 2 hours, cannot start,
   list or stop phones, never logged) and calls NoMac's tools directly.
   One build (`app_run`/`tests_run`) runs per phone at a time (`buildSlots` in

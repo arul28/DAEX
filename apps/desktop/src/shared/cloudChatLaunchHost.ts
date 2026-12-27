@@ -583,8 +583,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       let failingSince: number | null = null;
       while (isCurrent(record, attempt)) {
         try {
-          sent = true;
-          const server = await cloud().startLaunch(request);
+          const server = await cloud().startLaunch(request, () => {
+            if (!isCurrent(record, attempt)) throw new LaunchFailure("This launch was cancelled.");
+            sent = true;
+          });
           if (!isCurrent(record, attempt)) break;
           record.starting = false;
           deps.onStarted?.();
@@ -594,6 +596,7 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
           void giveToServer(record);
           return;
         } catch (error) {
+          if (!isCurrent(record, attempt)) break;
           failingSince ??= Date.now();
           const wait = error instanceof CloudApiError && error.status >= 500 && error.code !== "create_in_progress" ? SERVER_ERROR_WAIT_MS : CREATE_IN_PROGRESS_WAIT_MS;
           if (isCloudLaunchStartRetryable(error) && Date.now() - failingSince < wait) {

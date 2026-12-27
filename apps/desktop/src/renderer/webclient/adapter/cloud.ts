@@ -233,7 +233,7 @@ async function webMachineAction(api: CloudApiClient, args: CloudMachineActionArg
   try {
     const result = await runCloudMachineLifecycleAction({
       computer: (id) => api.computer(id),
-      sleep: (id) => api.sleep(id),
+      sleep: async (id) => (await api.sleep(id)).status,
       wake: async (id, origin) => (await api.wake(id, origin)).status,
       resize: async (id, resources, computerIdle, origin) => (await api.resize(id, { ...resources, ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) })).status,
       backup: (id) => api.backup(id),
