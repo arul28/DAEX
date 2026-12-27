@@ -75,7 +75,13 @@ export function keepDeletedLaneStatements(env: Pick<CloudEnv, "DB">, lane: Delet
  * A lane without a computer goes to the deleted lanes, with the copies that `where` names: the statements for the one
  * write that also takes its row out of the list. In between, a restore would find the lane in both places, or in none.
  */
-export async function deleteLaneWithoutComputerStatements(env: Pick<CloudEnv, "DB">, userId: string, laneId: string, where: (machineKey: string | null) => Promise<{ sql: string; binds: unknown[] }>, now: number): Promise<D1PreparedStatement[]> {
+export async function deleteLaneWithoutComputerStatements(
+  env: Pick<CloudEnv, "DB">,
+  userId: string,
+  laneId: string,
+  where: (machineKey: string | null, projectOrigin: string | null) => Promise<{ sql: string; binds: unknown[] }>,
+  now: number,
+): Promise<D1PreparedStatement[]> {
   // Its old machine key only while no computer has it.
   const row = await env.DB.prepare(`
     select l.*, exists (select 1 from cloud_computers c where c.user_id = l.user_id and c.machine_key = l.former_machine_key and c.deleted_at is null and c.mac_delete_after_save_at is null) as key_lives
@@ -91,7 +97,7 @@ export async function deleteLaneWithoutComputerStatements(env: Pick<CloudEnv, "D
   return keepDeletedLaneStatements(env, {
     userId, laneId, laneName: row.lane_name, projectOrigin: row.project_origin, branch: row.branch_ref,
     type: row.type, cpu: row.cpu, memoryGb: row.memory_gb, instanceId: row.former_instance_id, machineKey,
-  }, await where(machineKey), now, `(not ${NO_COMPUTER_SQL})`);
+  }, await where(machineKey, row.project_origin), now, `(not ${NO_COMPUTER_SQL})`);
 }
 
 /**
