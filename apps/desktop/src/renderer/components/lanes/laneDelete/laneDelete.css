@@ -1,6 +1,7 @@
 /* The one form for deleting lanes (LaneDeleteForm). Surface kit tokens; no motion. */
 .lane-del { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; color: var(--color-fg); }
 .lane-del input[type="checkbox"] { flex: none; margin: 2px 0 0; accent-color: var(--kit-crit); }
+.lane-del[data-delete-lead] input[type="checkbox"]:enabled { accent-color: var(--kit-text-2); }
 .lane-del input[type="checkbox"]:disabled { accent-color: var(--kit-text-3); }
 
 .lane-del-choices { padding: 4px; }

@@ -339,7 +339,7 @@ function LaneRow({ row, plan, disabled }: { row: LaneDeleteRow; plan: LaneDelete
   const details = target.leadDetails;
   const rowDone = Boolean(details?.done);
   const tag = rowTag(row);
-  const why = target.fixed?.why ?? target.usedBy;
+  const why = rowDone ? null : target.fixed?.why ?? target.usedBy;
   const unseenChats = !rowDone && row.ticked && isLane(row) && !row.choices.keepChats.on ? target.unseenChats : null;
   const unseenId = useId();
   // Fixed chats-only rows (e.g. Lead's own lane, main checkout with per-chat ticks) never show a lane checkbox.
@@ -577,14 +577,19 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
   const warning = borrowedWarning === undefined ? own : borrowedWarning;
   const running = picked.reduce((sum, row) => sum + (row.work?.running ?? 0), 0);
   // A lane with choices of its own is frozen in its row; the shared ones apply only to the rest.
-  const together = picked.filter((row) => !row.own);
-  const sharedScope = sharedChoicesLabel(together, picked.length);
+  // The Lead always goes. A chats-only row with no remaining helpers has
+  // nothing for Keep to act on, including after a partial retry.
+  const choiceRows = picked.filter(({ target }) =>
+    target.place.kind !== "chats" || !target.leadDetails ||
+    target.leadDetails.chats.some((chat) => chat.role !== "lead" && !chat.done));
+  const together = choiceRows.filter((row) => !row.own);
+  const sharedScope = sharedChoicesLabel(together, choiceRows.length);
   const hasLeadDetails = rows.some((row) => row.target.leadDetails != null);
   const ownLeadRows = hasLeadDetails ? rows.filter((row) => row.target.leadDetails?.own) : [];
   const agentLeadRows = hasLeadDetails ? rows.filter((row) => !row.target.leadDetails?.own) : [];
   const list = hasLeadDetails || (alwaysList && rows.length > 0) || rows.length > 1 || rows.some((row) => row.target.usedBy || row.target.fixed);
   return (
-    <div className="lane-del" data-lane-delete-form="">
+    <div className="lane-del" data-lane-delete-form="" data-delete-lead={hasLeadDetails || undefined}>
       {warning ? (
         <Banner model={{ id: "lane-delete-borrowed-runners", tone: "warning", title: warning, report: false }} layout="inline" />
       ) : null}
