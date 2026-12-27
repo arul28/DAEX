@@ -53,6 +53,9 @@
  *      that is not packaged can turn it on.
  *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
  *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
+ *  19. A cloud computer is deleted at its provider only through the delete gate
+ *      (`deleteGate.ts` gives `deleteComputer` its pass). Any other call can
+ *      delete the only copy of someone's work.
  */
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -1946,6 +1949,32 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   return findUncalledUnderscoreFunctions(declared, mentionLines);
 }
 
+/**
+ * Everything that deletes a cloud computer or a Mac's drive for good, and the files that may do it, with how many times.
+ * `deleteComputer` (store.ts) needs a `DeletePass`, which only `deleteGate.ts` can make: the type sees to
+ * that, so a cast to it is refused as well. The rest:
+ * a snapshot's own fork, and the Macs of an account that is deleted (`forgetAccountMacs`).
+ */
+const CLOUD_DELETE_ENTRIES = [
+  [/\.deleteInstance\(/g, { "store.ts": 1, "repoSnapshotJob.ts": 1, "computerProvider.ts": 1 }],
+  [/"DELETE", instancePath\(/g, { "provider.ts": 1 }],
+  [/(?<!function )\bdeleteMac\(/g, { "computerProvider.ts": 1, "macProvider.ts": 1 }],
+  [/"DELETE", `\/labels\//g, { "macProvider.ts": 2 }],
+  [/\bas DeletePass\b/g, {}],
+];
+
+export function checkCloudDeletesPassTheGate(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const dir = path.join(root, "apps/account-directory/src");
+  if (!fs.existsSync(dir)) return [];
+  return readSources(dir, cache).flatMap(({ file, text }) => CLOUD_DELETE_ENTRIES.flatMap(([entry, allowed]) => {
+    const calls = text.match(entry)?.length ?? 0;
+    return calls <= (allowed[path.basename(file)] ?? 0) ? [] : [
+      `${path.relative(root, file).split(path.sep).join("/")}: a cloud computer is deleted outside the delete gate (${entry.source}). ` +
+        "Use `deleteThroughGate` (`cloud/deleteGate.ts`), which checks that the computer's work is saved.",
+    ];
+  }));
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   const prefetched = options.prefetched ?? null;
   const cache = prefetched?.cache ?? createRunCache();
@@ -1979,6 +2008,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAppVersionReads(root, { cache }),
     ...checkAccountAddressSource(root, { cache }),
     ...checkCopilotMcpSignInsInMemory(root, { cache }),
+    ...checkCloudDeletesPassTheGate(root, { cache }),
     ...checkBrainServicesWithoutElectron(root, { cache }),
     ...checkDevHarnessGuards(root, { cache }),
     ...checkProjectFlowNoRawHex(root),

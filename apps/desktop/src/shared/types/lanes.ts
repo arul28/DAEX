@@ -935,8 +935,16 @@ export type LaneDeleteRisk = {
   laneId: string;
   branchRef: string | null;
   dirty: boolean;
+  /** How many files `dirty` means. Absent from an older DAEX, and when the work is inside a submodule. */
+  changedFileCount?: number;
   hasUnpushedCommits: boolean;
   unpushedCommitCount: number;
+  /**
+   * GitHub couldn't be read: say "could not check", never that the commits are
+   * lost and never that they are saved. `hasUnpushedCommits` is true then too,
+   * for a reader that doesn't know this field; the count can be 0.
+   */
+  unpushedUnchecked?: boolean;
   remoteBranchExists: boolean;
   activeChatCount: number;
   activePtyCount: number;

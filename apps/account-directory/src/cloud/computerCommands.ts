@@ -719,6 +719,27 @@ export function moveCopyStateOf(stdout: string): MoveCopyState {
 
 /** On the old computer: what the serve sent, once it sent all of it. */
 export const MOVE_SERVED_COMMAND = `cat ${MOVE_SERVED_FILE} 2>/dev/null`;
+/**
+ * On the old computer, before its delete: what it sent (`MOVE_SERVED_FILE`),
+ * but only while its DAEX is still held from before the copy and has not run
+ * since, so nothing it did is missing on the new one. Else nothing. A second
+ * copy that is still being sent has removed the file, and a restart of the
+ * computer has emptied /tmp.
+ */
+export const MOVE_STILL_HELD_COMMAND = [
+  'held="$ADE_HOME/brain.paused"',
+  `if [ -f "$held" ] && [ -f ${MOVE_SERVED_FILE} ] && [ ! ${MOVE_SERVED_FILE} -ot "$held" ] && ! pgrep -f "[s]erve --socket $ADE_HOME/sock/ade.sock" >/dev/null 2>&1; then cat ${MOVE_SERVED_FILE}; fi`,
+].join("\n");
+/** Whether `MOVE_STILL_HELD_COMMAND` says that the old computer is still held, and that it could send every file. */
+export function moveStillHeld(stdout: string): boolean {
+  try {
+    const served = JSON.parse(stdout) as { entries?: unknown; code?: unknown } | null;
+    // tar's 1 is "a file changed while it was read"; 2 and more left files out (`moveCopyProblem`).
+    return typeof served?.entries === "number" && typeof served.code === "number" && served.code <= 1;
+  } catch {
+    return false;
+  }
+}
 /** On the new computer: how many entries it unpacked. */
 export const MOVE_RECEIVED_COMMAND = `cat ${MOVE_RECEIVED_FILE} 2>/dev/null`;
 
@@ -986,6 +1007,10 @@ export function pushWorkCommand(check: boolean, options: { afterPush?: boolean }
 
 /** One lane as `ade cloud push-work` left it (`CloudPushWorkLane` in the CLI). */
 export type PushWorkLane = {
+  /** What the line is, the project of several it is in, and its count of changed files. An older DAEX leaves them out. */
+  kind?: string;
+  projectName?: string;
+  files?: number;
   laneId: string;
   laneName: string;
   branchRef: string;
@@ -1014,6 +1039,9 @@ export function readPushWorkTally(stdout: string): { pushed: number; failed: num
         const lane = entry as Record<string, unknown>;
         if (typeof lane.laneId !== "string") return [];
         return [{
+          ...(typeof lane.kind === "string" ? { kind: lane.kind } : {}),
+          ...(typeof lane.projectName === "string" ? { projectName: lane.projectName } : {}),
+          ...(typeof lane.files === "number" ? { files: lane.files } : {}),
           laneId: lane.laneId,
           laneName: typeof lane.laneName === "string" ? lane.laneName : "",
           branchRef: typeof lane.branchRef === "string" ? lane.branchRef : "",
@@ -1133,4 +1161,23 @@ export function handCopyJoinCommand(launchId: string, joinCode: string, signInOf
     'find "$ADE_HOME/secrets" -maxdepth 1 -name credentials.json.enc.lock -mmin +1 -delete 2>/dev/null || true',
     "echo handed",
   ].join("\n");
+}
+
+/** `$ADE_HOME/bin` holds the newer ADE; ADE on the computer answers a few seconds after a start. Shared by every server-run command on a computer. */
+export const commandWith = (...lines: string[]) => [
+  'export PATH="$ADE_HOME/bin:$PATH"',
+  'i=0; until ade projects list --json >/dev/null 2>&1 || [ "$i" -ge 25 ]; do sleep 1; i=$((i+1)); done',
+  ...lines,
+].join("\n");
+
+/** The JSON a `--json` command printed: its `result`, or the object itself. Null when unreadable. */
+export function readResult(stdout: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(stdout.trim()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    return (record.result && typeof record.result === "object" && !Array.isArray(record.result) ? record.result : record) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }

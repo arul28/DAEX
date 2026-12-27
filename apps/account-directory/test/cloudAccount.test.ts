@@ -32,6 +32,7 @@ import { startCloudUpdate } from "../src/cloud/updates";
 import { failUnjoinedLaunches, MACHINE_LAUNCH_MIN_VERSION_SETTING } from "../src/cloud/launches";
 import { CLOUD_CHAT_NOT_RESTORED_ERROR, CLOUD_BOT_LAUNCH_MIN_VERSION_SETTING, CLOUD_BOT_QUEUE_ASKS_PER_ACCOUNT_DAY, CLOUD_EVENT_WAKE_FILTER_CHECKS_PER_ACCOUNT_DAY } from "../src/cloud/contract";
 import { createComputerProvider } from "../src/cloud/computerProvider";
+import { passOwedDelete } from "../src/cloud/deleteGate";
 import { bootMac, markMacDeleteAfterSave } from "../src/cloud/macProvider";
 import { chargeSignInWait } from "../src/cloud/signInWait";
 import { blockAccount, enforceBlockOnComputer } from "../src/cloud/safety";
@@ -81,9 +82,7 @@ import {
   landBeforeIn, providerCalls,
   RESEND,
   SANDBOX,
-  SECOND,
-  seedAccount,
-  seedComputer,
+  savedAll, SECOND, seedAccount, seedComputer, seedWebLaneBackup,
   STRIPE,
   WEBHOOK_SECRET,
   type Harness,
@@ -1897,7 +1896,7 @@ describe("ADE Cloud account", () => {
     // The row names no lane and the provider's metadata names none either: nothing to keep.
     ["the provider's metadata names no lane", null, 409, "no_lane"],
     // The provider couldn't be read and the row names no lane: the delete is refused, not guessed.
-    ["the provider can't be read", new Error("upstream down"), 502, "lane_read_failed"],
+    ["the provider can't be read", new Error("upstream down"), 502, "network"],
   ])("a keep-the-lane delete with no lane facts deletes nothing (%s)", async (_label, readFailure, status, code) => {
     seedComputer(harness);
     provide(harness);
@@ -1921,7 +1920,7 @@ describe("ADE Cloud account", () => {
     ["its last save failed", "sleeping", { backup_rest_at: null, backup_report_id: SAVED_REPORT, backup_report_state: "failed" }, 409, "backup_not_current"],
     ["it never saved", "sleeping", { backup_rest_at: null, backup_report_id: null }, 409, "backup_never_saved"],
   ])("a keep-the-lane delete only if saved: %s", async (_label, status, backup, expected, code) => {
-    seedComputer(harness, { status, awake_since: status === "running" ? NOW : null, lane_id: "lane_pricing", lane_name: "pricing", ...backup });
+    seedComputer(harness, { status, awake_since: status === "running" ? NOW : null, machine_key: "key-a", lane_id: "lane_pricing", lane_name: "pricing", ...backup });
     provide(harness, INSTANCE, status);
 
     const response = await harness.send(OWNER, "DELETE", instancePath, { reason: "moved", keepLane: { branchRef: "ade/pricing", onlyIfSaved: true } });
@@ -1943,7 +1942,7 @@ describe("ADE Cloud account", () => {
     ["it is awake now", "running", null, 409, "computer_awake"],
   ])("a lane delete after a check of its saved copy: %s", async (_label, status, restedAgainAt, expected, code) => {
     seedAccount(harness, OWNER);
-    seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current" });
+    seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current", ignored_files_json: '{"checkedAt":1,"paths":[],"more":0}' });
     provide(harness, INSTANCE, "sleeping");
     // The work check's read: the rest its backups are from.
     const checked = ((await (await harness.send(OWNER, "GET", instancePath)).json()) as { backups?: { restedAt?: number | null } }).backups?.restedAt;
@@ -1972,10 +1971,8 @@ describe("ADE Cloud account", () => {
     seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current" });
     provide(harness, INSTANCE, "sleeping");
     const refusals: Array<[number, string | undefined]> = [];
-    // The first live read comes before the claim: a wake lands there. The next read comes after the claim.
-    harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => {
-      if (!during) harness.net.instances.get(INSTANCE)!.status = "running";
-    } });
+    // Every live read comes after the claim: a wake lands before it.
+    if (!during) landBefore(/set idle_deleting_at = \?/, async () => { harness.net.instances.get(INSTANCE)!.status = "running"; });
     harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: async () => {
       if (!during) return;
       const response = await during();
@@ -1995,20 +1992,19 @@ describe("ADE Cloud account", () => {
     }
   });
 
-  it("a delete only if saved whose close fails after the provider's delete keeps the lane, and a retry closes it with no live computer", async () => {
+  it("a delete only if saved whose close fails after the provider's delete keeps the lane, and the sweep closes it with no live computer", async () => {
     seedAccount(harness, OWNER);
     seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: NOW - HOUR, backup_report_id: SAVED_REPORT, backup_report_state: "current" });
     provide(harness, INSTANCE, "sleeping");
     const del = () => harness.send(OWNER, "DELETE", instancePath, { reason: "moved", keepLane: { branchRef: "ade/pricing", onlyIfSaved: true } });
     harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
 
-    await expect(del()).rejects.toThrow("D1_ERROR");
+    expect((await del()).status).toBe(200);
     harness.injectFault(null);
 
     expect(harness.net.instances.has(INSTANCE)).toBe(false);
     expect(computer(harness)).toEqual(expect.objectContaining({ deleted_at: null, lane_keep_reason: "freed" }));
-    const retried = await del();
-    expect(retried.status).toBe(200);
+    await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: NOW });
     expect(computer(harness).deleted_at).toBe(NOW);
     expect(harness.rows("select lane_id from cloud_lanes_without_computer")).toEqual([{ lane_id: "lane_pricing" }]);
   });
@@ -3612,7 +3608,7 @@ describe("ADE Cloud plan cleanup", () => {
    * Its save posts its backup report (`lanes`) as the real computer does,
    * before the exec answers; `lanes` null is an ADE older than lane backups.
    */
-  function answerExecs(prepare: string, lanes: Row[] | null): void {
+  function answerExecs(prepare: string, lanes: Row[] | null, told: Row = { allSaved: true, ignoredSaved: true }): void {
     harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply({ exit_code: 0, stdout: prepare, stderr: "" }) });
     if (!lanes) {
       harness.net.once.push({ match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`), reply: harness.net.reply(OLD_ADE_EXEC) });
@@ -3627,7 +3623,7 @@ describe("ADE Cloud plan cleanup", () => {
         harness.net.after.push({
           match: new RegExp(`POST .*/instances/${INSTANCE}/exec$`),
           run: async () => {
-            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete: true, lanes });
+            const sent = await harness.send(OWNER, "POST", "/cloud/backups/report", { instanceId: INSTANCE, reportId: REPORT, complete: true, lanes, ...told });
             expect(sent.status).toBe(200);
           },
         });
@@ -3636,6 +3632,8 @@ describe("ADE Cloud plan cleanup", () => {
   }
 
   const run = async () => runPlanCleanupPicks(harness.env, createCloudProvider("provider-key"), clock);
+  /** The read of what the save said, once it is over. */
+  const SAVE_READ = /s\.all_saved, s\.ignored_saved/;
   const cleanLane = { laneId: "lane_main", state: "clean" };
 
   // `arrange` may return the reason a kept computer shows. `unfreezes`: an
@@ -3644,22 +3642,24 @@ describe("ADE Cloud plan cleanup", () => {
     ["awake, every lane saved in place: freed", () => answerExecs(quiet, [cleanLane, { laneId: "lane_x", state: "clean" }]), true, false],
     ["awake, a lane too large to save: kept with the sentence", () => answerExecs(quiet, [{ laneId: "lane_x", laneName: "big", state: "too_large" }]), false, true],
     ["awake, an ADE older than lane backups: kept", () => answerExecs(quiet, null), false, true],
-    // Not confirmed: the computer ends its own freeze.
-    ["agents still running after prepare-stop: kept", () => answerExecs(JSON.stringify({ result: { stillRunning: 1, chatsNotUploaded: 0, timedOut: true } }), [cleanLane]), false, false],
+    ["awake, an older DAEX whose save says nothing of the files git ignores: kept", () => answerExecs(quiet, [cleanLane], {}), false, true],
+    ["awake, a save without all its chats: kept", () => answerExecs(quiet, [cleanLane], { ignoredSaved: true }), false, true],
+    // Not confirmed: told again to end the freeze it ends itself.
+    ["agents still running after prepare-stop: kept", () => answerExecs(JSON.stringify({ result: { stillRunning: 1, chatsNotUploaded: 0, timedOut: true } }), [cleanLane]), false, true],
     ["the person bought Plus while it saved, so the pick no longer applies: not freed", () => {
       answerExecs(quiet, [cleanLane]);
-      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER); } });
+      landBefore(SAVE_READ, async () => { harness.exec("update cloud_accounts set plan = 'paid', paid_plan = 'plus', stripe_status = 'active' where user_id = ?", OWNER); });
     }, false, true],
-    ["a move of it that began while it saved: not freed, so the move keeps its files", () => {
+    ["a move of it that began just before the claim: never frozen, so the move keeps its files", () => {
       answerExecs(quiet, [cleanLane]);
-      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { seedComputer(harness, { instance_id: "pending_move_target", moving_from: INSTANCE, status: "provisioning", created_at: NOW }); } });
-    }, false, true],
+      landBefore(/set idle_deleting_at = \?/, async () => { seedComputer(harness, { instance_id: "pending_move_target", moving_from: INSTANCE, status: "provisioning", created_at: NOW }); });
+    }, false, false],
     ["another delete of it that began while it saved: that one's freeze stays", () => {
       answerExecs(quiet, [cleanLane]);
-      harness.net.after.push({ match: new RegExp(`GET .*/instances/${INSTANCE}$`), run: () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW, INSTANCE); } });
+      landBefore(SAVE_READ, async () => { harness.exec("update cloud_computers set idle_deleting_at = ? where instance_id = ?", NOW + 1, INSTANCE); });
     }, false, false],
     ["asleep, rested with every lane saved: freed with no start and no command", () => {
-      harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ? where instance_id = ?", NOW - HOUR, INSTANCE);
+      harness.exec("update cloud_computers set status = 'sleeping', awake_since = null, backup_rest_at = ?, backup_report_id = ?, backup_report_state = 'current' where instance_id = ?", NOW - HOUR, REPORT, INSTANCE); savedAll(harness);
       harness.net.instances.get(INSTANCE)!.status = "sleeping";
     }, true, false],
     ["asleep, its last save failed: kept, never woken", () => {
@@ -3687,7 +3687,7 @@ describe("ADE Cloud plan cleanup", () => {
     const commands = providerCalls(harness, /POST .*\/exec$/).map((call) => String(call.body?.command));
     expect(commands).not.toContainEqual(expect.stringContaining("push-work"));
     // An awake computer freezes new work from its prepare until the delete, so nothing written after the save is lost.
-    if (startedAs !== "sleeping") expect(commands[0]).toContain("ade cloud prepare-stop --timeout 40 --for-delete --json");
+    if (startedAs !== "sleeping" && commands.length) expect(commands[0]).toContain("ade cloud prepare-stop --timeout 40 --for-delete --json");
     expect(commands.filter((command) => command.includes("ade cloud unfreeze"))).toHaveLength(unfreezes ? 1 : 0);
     if (!freed) expect([harness.net.instances.get(INSTANCE)?.status, computer(harness).status]).toEqual([startedAs, startedAs]);
     expect(providerCalls(harness, new RegExp(`DELETE .*/instances/${INSTANCE}$`))).toHaveLength(freed ? 1 : 0);
@@ -3882,7 +3882,7 @@ describe("ADE Cloud idle cleanup", () => {
       expect([deletes(), wakes(), execs()]).toEqual([[], [], []]);
       expect(emails()).toHaveLength(1);
       // Once it rests with its lanes saved (its next real use), the next read deletes it, still with no wake.
-      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_problems_json = null where instance_id = ?", clock, INSTANCE);
+      harness.exec("update cloud_computers set backup_rest_at = ?, backup_report_state = 'current', backup_problems_json = null where instance_id = ?", clock, INSTANCE); savedAll(harness);
       clock = NOW + 3 * DAY + HOUR;
       await run();
       expect(wakes()).toEqual([]);
@@ -3934,11 +3934,8 @@ describe("ADE Cloud idle cleanup", () => {
   it("a person who starts the computer while the cleanup reads it keeps it, awake", async () => {
     seedIdle(3 * DAY + HOUR, dueRow);
     // Lands as the run reads the computer, before the delete claim.
-    harness.net.after.push({
-      match: new RegExp(`GET .*/instances/${INSTANCE}$`),
-      run: async () => {
-        expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {})).status).toBe(200);
-      },
+    landBefore(/set idle_deleting_at = \?/, async () => {
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/start`, {})).status).toBe(200);
     });
 
     await run();
@@ -3955,7 +3952,7 @@ describe("ADE Cloud idle cleanup", () => {
     let keep: Response | null = null;
     // Lands as the delete reads the computer's last events, just before the provider delete.
     harness.net.after.push({
-      match: new RegExp(`GET .*/instances/${INSTANCE}/events$`),
+      match: new RegExp(`GET .*/instances/${INSTANCE}/events(\\?|$)`),
       run: async () => { keep = await harness.send(OWNER, "POST", `/cloud/instances/${INSTANCE}/keep`); },
     });
 
@@ -3967,7 +3964,7 @@ describe("ADE Cloud idle cleanup", () => {
 
   it("a delete the provider refuses waits before it runs again, never every minute", async () => {
     seedIdle(3 * DAY + HOUR, dueRow);
-    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "server_error" } }, 500) });
+    harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused" } }, 400) });
     await run();
     expect(computer(harness).deleted_at).toBeNull();
     expect(deletes()).toHaveLength(1);
@@ -4404,9 +4401,9 @@ describe("ADE Cloud server launcher", () => {
   it("a Retry whose delete the provider refuses keeps the launch failed with its computer, so the next Retry deletes it", async () => {
     await harness.send(OWNER, "POST", "/cloud/launches", launchBody);
     harness.exec("update cloud_launches set state = 'failed', error = 'The clone failed.' where launch_id = ?", LAUNCH);
-    harness.net.once.push({ match: /DELETE .*\/instances\/madenew12345$/, reply: harness.net.reply({ error: { code: "upstream" } }, 500) });
+    harness.net.once.push({ match: /DELETE .*\/instances\/madenew12345$/, reply: harness.net.reply({ error: { code: "refused" } }, 400) });
 
-    expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, retry: true })).status).toBe(503);
+    expect((await harness.send(OWNER, "POST", "/cloud/launches", { ...launchBody, retry: true })).ok).toBe(false);
     expect(harness.row("select state, instance_id from cloud_launches where launch_id = ?", LAUNCH)).toEqual({ state: "failed", instance_id: "madenew12345" });
     expect(madeCalls()).toHaveLength(1);
     // A later Retry whose Worker stopped mid-delete leaves its hold: after 5 minutes a read says failed, so the client retries.
@@ -5298,7 +5295,7 @@ describe("ADE Cloud server launcher", () => {
       at(15);
       await sweep();
       expect(computer(harness, MADE).deleted_at).toBeNull();
-      expect(JSON.parse(computer(harness, MADE).mac_delete_after_save_json as string)).toMatchObject({ owed: true, launchId: LAUNCH, tries: 3 });
+      expect(JSON.parse(computer(harness, MADE).mac_delete_after_save_json as string)).toMatchObject({ owed: true, passed: true, tries: 3 });
       expect(usedMilli(harness)).toBe(charged);
       at(16);
       await sweep();
@@ -5367,8 +5364,8 @@ describe("ADE Cloud server launcher", () => {
       expect(usedMilli(harness)).toBe(0);
     });
 
-    // The sweep deletes only a computer still the cancelled launch's: never one a keep took (a cancel's or a Retry's,
-    // which clears `request_id`), nor one whose launch says it was kept. It is the person's again, metered from then.
+    // Marked by the server before the gate, whose marks name the launch, the sweep deletes only a computer still the launch's:
+    // never one a keep took (it clears `request_id`), nor one whose launch says it was kept. It is the person's again, metered from then.
     it.each<[string, () => void]>([
       ["its launch says the cancel kept it", () => harness.exec("update cloud_launches set error = ? where launch_id = ?", CLOUD_LAUNCH_CANCELLED_COMPUTER_KEPT, LAUNCH)],
       ["a keep took it (a Retry, the same lane: request_id cleared)", () => harness.exec("update cloud_computers set request_id = null where instance_id = ?", MADE)],
@@ -5376,7 +5373,7 @@ describe("ADE Cloud server launcher", () => {
       await startWaiting();
       failDeletes(1);
       await cancelOwed(false);
-      take();
+      take(); harness.exec("update cloud_computers set mac_delete_after_save_json = json_set(json_remove(mac_delete_after_save_json, '$.passed'), '$.launchId', ?) where instance_id = ?", LAUNCH, MADE);
       at(15);
       await sweep();
       expect(deletes()).toBe(1);
@@ -6999,7 +6996,8 @@ describe("ADE Cloud without a computer", () => {
 
   it.each([
     { name: "that never joined cancels the launch and deletes its computer", used: false, agent: false, status: 200, launch: "cancelled", alive: 0 },
-    { name: "on a computer the person used cancels the launch and keeps the computer", used: true, agent: false, status: 200, launch: "cancelled", alive: 1 },
+    { name: "on a computer the person used cancels the launch and keeps the computer", used: "use", agent: false, status: 200, launch: "cancelled", alive: 1 },
+    { name: "after a command there, before DAEX joined, keeps the computer", used: "exec", agent: false, status: 200, launch: "cancelled", alive: 1 },
     { name: "whose agent started is refused: the message is on its way", used: false, agent: true, status: 409, launch: "running", alive: 1 },
   ])("a cancel of the message that started a continue launch $name", async ({ used, agent, status, launch, alive }) => {
     harness.env.CLERK_SECRET_KEY = "sk_test";
@@ -7013,8 +7011,8 @@ describe("ADE Cloud without a computer", () => {
     const { wake } = (await sent.json()) as { wake: { launchId: string } };
     const { instance_id: instanceId } = harness.row("select instance_id from cloud_launches where launch_id = ?", wake.launchId) as { instance_id: string };
     if (used) {
-      harness.exec("update cloud_launches set state = 'running' where launch_id = ?", wake.launchId);
-      expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/use`, {})).status).toBe(200);
+      if (used === "use") harness.exec("update cloud_launches set state = 'running' where launch_id = ?", wake.launchId);
+      expect((await harness.send(OWNER, "POST", `/cloud/instances/${instanceId}/${used}`, { command: "touch notes" })).status).toBe(200);
     }
     if (agent) {
       harness.exec("update cloud_launches set state = 'running', stages_json = ? where launch_id = ?", JSON.stringify([{ id: "agent", status: "running", detail: null, error: null }]), wake.launchId);
@@ -7419,7 +7417,7 @@ describe("ADE Cloud without a computer", () => {
     expect(listed.messages.map((message) => [message.messageId, message.machineKey, message.chatId, message.laneId]).sort()).toEqual([["m1", "key-gone", "c1", LANE], ["m2", "key-gone", "c1", LANE]]);
     expect((await harness.send(OWNER, "POST", `/cloud/instances/${SECOND}/messages/m1/claim`, { claimId: "claim-aaaaaaaaaaaaaaaa" })).status).toBe(200);
     // Deleted, its chats kept, before it brought this one back: both messages say so, and can be sent again.
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true })).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${SECOND}`, { keepChats: true, withoutCopy: true })).status).toBe(200);
     expect(harness.rows("select message_id, state, error from cloud_chat_messages order by message_id")).toEqual([
       { message_id: "m1", state: "failed", error: "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there." },
       { message_id: "m2", state: "failed", error: "This computer was deleted before the message was sent. Send it again." },
@@ -7817,7 +7815,7 @@ describe("ADE Cloud lane backups", () => {
     expect([prepareStopBackupReportId(stdout), prepareStopBackupReportId(stdout.replace('"current"', '"failed"'))]).toEqual([expected, null]);
   });
 
-  it("the lane's delete and the account's delete remove its backups; a delete that keeps the lane keeps them", async () => {
+  it("the lane's delete and the account's delete take its backups off the lane, for the 30-day undo or for good; a delete that keeps the lane keeps them", async () => {
     harness.exec("update cloud_computers set lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
     seedComputer(harness, { instance_id: SECOND, machine_key: "key-b", lane_id: LANE, lane_name: "pricing" });
@@ -7847,14 +7845,11 @@ describe("ADE Cloud lane backups", () => {
     expect(harness.rows("select lane_id from cloud_lane_backups")).toEqual([{ lane_id: LANE }]);
     harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
     // The lane also has a backup from its earlier computer (another machine key).
-    harness.exec("create temp table earlier as select * from cloud_lane_backups");
-    harness.exec("update earlier set machine_key = 'key-b'");
-    harness.exec("insert into cloud_lane_backups select * from earlier");
-    harness.exec("drop table earlier");
-    // The person deletes the lane (its computer, no lane kept): every backup of it goes.
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, {})).status).toBe(200);
-    expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
-
+    await seedWebLaneBackup(harness, clock, "key-b", LANE, facts.branchRef);
+    // The person deletes the lane (its computer, no lane kept): every backup of it stays for the undo only, until "remove now".
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
+    expect([harness.rows("select machine_key || ':' || deleted_lane_id as kept from cloud_lane_backups order by machine_key"), await listedFor("key-a"), await listedFor("key-b")]).toEqual([[{ kept: `key-a:${LANE}` }, { kept: `key-b:${LANE}` }], [], []]);
+    expect([(await harness.send(OWNER, "DELETE", `/cloud/lanes/deleted/${LANE}`)).status, harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([200, [], []]);
     // The account's delete: every object under backups/<user>/ and every row.
     // A computer of the account saves again, then the account goes.
     harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
@@ -7867,9 +7862,10 @@ describe("ADE Cloud lane backups", () => {
     expect((await forget({ origin: "https://app.ade.test" })).status).toBe(200);
     delete harness.env.WEB_CLIENT_ORIGIN;
     expect([harness.rows("select lane_id from cloud_lane_backups"), await objects()]).toEqual([[], []]);
-    harness.exec("update cloud_computers set deleted_at = null where instance_id = ?", INSTANCE);
+    harness.exec("update cloud_computers set deleted_at = null, idle_deleting_at = null, lane_id = ? where instance_id = ?", LANE, INSTANCE);
     await saveBackup();
-    expect((await objects()).length).toBeGreaterThan(0);
+    // A deleted lane's copies, kept for its undo, go too.
+    expect([(await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status, (await objects()).length > 0]).toEqual([200, true]);
     await deleteAllAccountChats(harness.env, OWNER);
     expect([harness.rows("select lane_id from cloud_lane_backups where user_id = ?", OWNER), await objects()]).toEqual([[], []]);
   });
@@ -9864,7 +9860,7 @@ describe("ADE Cloud server moves", () => {
     await signIn();
     shell.copy = "0";
     for (let i = 0; i < 3; i += 1) {
-      harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "server_error", message: "boom" } }, 500) });
+      harness.net.once.push({ match: new RegExp(`DELETE .*/instances/${INSTANCE}$`), reply: harness.net.reply({ error: { code: "refused", message: "boom" } }, 400) });
     }
     await drive("end");
 
@@ -10769,7 +10765,7 @@ describe("ADE Cloud server frees (the computer deleted, its lane kept)", () => {
     ]);
     // The person's delete of the resting computer: no wake, no command on it.
     const commands = ran.length;
-    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`)).status).toBe(200);
+    expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${INSTANCE}`, { withoutCopy: true })).status).toBe(200);
     expect([ran.length, providerCalls(harness, new RegExp(`POST .*/instances/${INSTANCE}/start$`))]).toEqual([commands, [expect.anything()]]);
     expect(computer(harness).deleted_at).not.toBeNull();
   });
@@ -15522,12 +15518,12 @@ describe("Pricing v3's ad price", () => {
       let label: { status: number; code?: string };
       let labelDeletes = 0;
       const sweep = async () => { await failUnjoinedLaunches(harness.env, { provider: createComputerProvider(harness.env), now: clock }); };
-      /** The lane's saved work on the account (two backups) and the Mac's saved @ menu. */
+      /** The lane's saved work on the account (two backups, but not a deleted lane's, kept for the undo) and the Mac's saved @ menu. */
       const saved = () => ({
-        backups: harness.rows("select machine_key from cloud_lane_backups where user_id = ? order by machine_key", OWNER),
+        backups: harness.rows("select machine_key from cloud_lane_backups where user_id = ? and deleted_lane_id is null order by machine_key", OWNER),
         menus: harness.rows("select machine_key from cloud_mention_snapshots where user_id = ?", OWNER),
       });
-      beforeEach(() => {
+      beforeEach(async () => {
         label = { status: 204 };
         labelDeletes = 0;
         const nomac = globalThis.fetch;
@@ -15540,9 +15536,8 @@ describe("Pricing v3's ad price", () => {
           return nomac(input, init);
         });
         seedMac({ status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_booted_session: null, lane_id: "lane-mac" });
-        for (const machineKey of ["mk-mac", "mk-old"]) {
-          harness.exec("insert into cloud_lane_backups (user_id, machine_key, lane_id, upload_id, bundle_bytes, saved_at, updated_at) values (?, ?, 'lane-mac', 'u', 1, ?, ?)", OWNER, machineKey, clock, clock);
-        }
+        harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
+        for (const machineKey of ["mk-mac", "mk-old"]) await seedWebLaneBackup(harness, clock, machineKey, "lane-mac", "ade/mac");
         harness.exec("insert into cloud_mention_snapshots (user_id, machine_key, project_key, instance_id, sealed, saved_at, updated_at) values (?, 'mk-mac', 'github.com/acme/web', null, 'sealed', ?, ?)", OWNER, clock, clock);
       });
 
@@ -15562,7 +15557,7 @@ describe("Pricing v3's ad price", () => {
       ])("NoMac answers the label's delete: %s", async (_label, answer, expected, waits) => {
         label = answer;
         if (waits && answer.status === 204) harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
-        const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
+        const response = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true });
         expect(response.status).toBe(expected.status);
         if (expected.code) expect(await response.json()).toMatchObject({ error: { code: expected.code, message: expected.message } });
         const row = computer(harness, MAC);
@@ -15575,7 +15570,6 @@ describe("Pricing v3's ad price", () => {
       // One press: the Mac is gone for the person at once, with no start and no second try; the sweep deletes it once
       // NoMac lets it go, and only then the lane's backups and @ menu, once.
       it("a delete NoMac makes wait is gone for the person at once, and the sweep deletes it and its saved work once", async () => {
-        harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 9).toString("base64");
         harness.env.CLOUD_CHATS = memoryBucket();
         expect((await harness.send(OWNER, "PUT", "/cloud/chats/mk-mac/chat-mac-del/parts/1", {
           instanceId: MAC,
@@ -15586,7 +15580,7 @@ describe("Pricing v3's ad price", () => {
         const summary = { branch: "ade/mac", headSha: "abc1234", dirty: false, ahead: 0, behind: 0, changed: [], checkedAt: clock };
         expect((await harness.send(OWNER, "PUT", "/cloud/git/mk-mac/lane-mac", { instanceId: MAC, projectKey: "github.com/acme/web", summary })).status).toBe(200);
         label = { status: 409, code: "label_in_use" };
-        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
+        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
         expect(session.state).toBe("ready");
         expect(provider.bootKeys).toEqual([]);
         expect((await fromHome("GET", `/cloud/instances/${MAC}`)).status).toBe(404);
@@ -15638,7 +15632,7 @@ describe("Pricing v3's ad price", () => {
           if ((init?.method ?? "GET") === "DELETE" && url === "https://nomac.app/api/v1/mac/sessions/ses_mac?confirm=true") return new Response(null, { status: 503 });
           return nomac(input, init);
         });
-        const answer = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {});
+        const answer = await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true });
         expect(answer.status).toBe(503);
         expect(await answer.json()).toMatchObject({ error: { code: "try_again", message: "DAEX Cloud couldn't stop the Mac, so it wasn't deleted. Try again in a minute." } });
         expect(computer(harness, MAC)).toMatchObject({ status: "running", mac_delete_after_save_at: null, deleted_at: null });
@@ -15649,7 +15643,7 @@ describe("Pricing v3's ad price", () => {
       // NoMac refusing a marked Mac's delete outright (no wait) is tried again an hour later, not every minute.
       it("a marked Mac whose delete NoMac then refuses outright is tried again hourly, and deleted once it goes", async () => {
         label = { status: 409, code: "drive_saving" };
-        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, {})).status).toBe(200);
+        expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${MAC}`, { withoutCopy: true })).status).toBe(200);
         label = { status: 403, code: "forbidden" };
         await tickAt(clock + MINUTE);
         await sweep();
@@ -15675,8 +15669,8 @@ describe("Pricing v3's ad price", () => {
       // what the person's delete runs after, so the lane's saved work still goes with the Mac.
       it("a person's delete marked after a launch's keeps the first mark's time and still takes the lane's saved work", async () => {
         const first = clock;
-        await markMacDeleteAfterSave(harness.env, { instance_id: MAC, user_id: OWNER }, { who: null, reason: "launch_cancel" }, first);
-        await markMacDeleteAfterSave(harness.env, { instance_id: MAC, user_id: OWNER }, { who: null, reason: "user", after: { personDeletedLane: true, laneId: "lane-mac", machineKey: "mk-mac" } }, first + MINUTE);
+        harness.exec(`update cloud_computers set mac_delete_after_save_at = ${first}, mac_delete_after_save_json = '{"who":null,"reason":"launch_cancel"}' where instance_id = '${MAC}'`);
+        await markMacDeleteAfterSave(harness.env, (await passOwedDelete(harness.env, { instanceEvents: async () => [] }, computer(harness, MAC) as never))!, { who: null, reason: "user", after: { personDeletedLane: true, laneId: "lane-mac", machineKey: "mk-mac" } }, first + MINUTE);
         expect(computer(harness, MAC).mac_delete_after_save_at).toBe(first);
         await tickAt(clock + 2 * MINUTE);
         await sweep();
@@ -17179,7 +17173,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     expect(harness.rows("select lane_id from cloud_lane_backups where machine_key = 'mk-bot-defer'")).toHaveLength(1);
     expect(harness.rows("select machine_key from cloud_mention_snapshots where machine_key = 'mk-bot-defer'")).toEqual([]);
 
-    // Deleting with reason: "bot_deleted" still removes saved chats and lane backups.
+    // Deleting with reason: "bot_deleted" still removes saved chats; its lane backups are for the 30-day undo only.
     const BOT_DELETED_BOX = "botdelet0123456789abcdef0123456789";
     const BOT_DELETED_LANE = "9a5b4c3d-2e1f-4321-8765-4321fedcba95";
     seedComputer(harness, { instance_id: BOT_DELETED_BOX, machine_key: "mk-bot-del", lane_id: BOT_DELETED_LANE, lane_name: "Scout Deleted Lane", lane_project_origin: ORIGIN, lane_branch: "ade/bot-del" });
@@ -17193,7 +17187,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     );
     expect((await harness.send(OWNER, "DELETE", `/cloud/instances/${BOT_DELETED_BOX}`, { reason: "bot_deleted" })).status).toBe(200);
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-bot-del'")).toEqual([]);
-    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key = 'mk-bot-del'")).toEqual([]);
+    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key = 'mk-bot-del' and deleted_lane_id is null")).toEqual([]);
 
     // Non-Mac delete whose R2 cleanup fails schedules retry via scheduleAfterDeleteRetry and finishes remaining copies on sweep.
     const RETRY_BOX = "retrybox0123456789abcdef0123456789";
@@ -17326,7 +17320,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     seedComputer(harness, {
       instance_id: MAC_BOX, machine_key: "mk-mac-move", lane_id: MAC_LANE, lane_name: "Mac Scout", lane_project_origin: ORIGIN, bot_id: BOT_LOCAL,
       type: "mac", os: "mac", provider: "nomac", status: "stopped", awake_since: null, mac_state: "stopped", mac_session_id: null, mac_label: `adem:${MAC_BOX}`,
-    });
+      backup_rest_at: NOW, backup_report_id: "saved", backup_report_state: "current" });
     harness.exec("update cloud_bot_computers set launched = 1 where instance_id = ?", MAC_BOX);
     await seedSavedChat(MAC_BOX, "mk-mac-move", "chat-mac-move", MAC_LANE, "Mac scout chat");
     await seedBackup(MAC_BOX, "mk-mac-move", MAC_LANE, "macmove");
@@ -17400,7 +17394,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
 
     // Current and earlier launched computers of BOT_A are purged; legacy CTO home and live shared key are untouched.
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key in ('mk-scout-new', 'mk-scout-old')")).toEqual([]);
-    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key in ('mk-scout-new', 'mk-scout-old')")).toEqual([]);
+    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key in ('mk-scout-new', 'mk-scout-old') and deleted_lane_id is null")).toEqual([]);
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-cto-legacy'")).toHaveLength(1);
     expect(harness.rows("select lane_id from cloud_lane_backups where machine_key = 'mk-cto-legacy'")).toHaveLength(1);
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-shared'")).toHaveLength(1);
@@ -17440,7 +17434,7 @@ describe("deleted DAEX Cloud computer saved data cleanup and overview filtering"
     deletedBots = [BOT_LOCAL, BOT_A];
     await runBotComputerReleases(harness.env as never, createCloudProvider("provider-key"), NOW + 20 * MINUTE);
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key in ('mk-local-scout', 'mk-mac-move')")).toEqual([]);
-    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key in ('mk-local-scout', 'mk-mac-move')")).toEqual([]);
+    expect(harness.rows("select lane_id from cloud_lane_backups where machine_key in ('mk-local-scout', 'mk-mac-move') and deleted_lane_id is null")).toEqual([]);
     expect(harness.rows("select chat_id from cloud_chat_copies where machine_key = 'mk-cto-legacy'")).toHaveLength(1);
 
     // Subsequent tick finds no remaining kept rows and makes zero relay calls.
