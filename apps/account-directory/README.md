@@ -1362,7 +1362,7 @@ online.
 | `GET /cloud/account-secrets?kind=&origin=` (`accountSecrets.ts`) | Saved secret names and times, never a value. Only the kinds `secret`, `provider_api_key`, `provider_key`, `integration` and `project_secret`. | |
 | `GET /cloud/cto?origin=` (`ctoCopy.ts`) | The CTO account copy (at most 1 MB decoded, notes 20,000 characters, 50 routines). | `cloud.cto_copy_unreadable` in the log |
 | `POST /cloud/integrations/linear/query` (`integrations.ts`) | Fixed Linear documents only, with the account's Linear sign-in. The server renews a sign-in made with ADE's own Linear app (`linearRenewal.ts`, migration `0041`, off with `CLOUD_LINEAR_RENEWAL=0`). | 409 `linear_renewing`, `linear_needs_renewal`, `linear_not_connected` |
-| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_site_unsupported`, `integration_failed` |
+| `POST /cloud/integrations/jira/search`, `.../jira/issue` | Jira through the account's Jira sign-in. Only `https://<label>.atlassian.net`, no redirects, answers capped at 4 MB. | `jira_not_connected`, `jira_refused`, `jira_site_unsupported`, `integration_failed` |
 
 The three integration routes share 30 requests a minute per account
 (`cloud_request_windows`, 429 `rate_limited`). Tokens stay in memory, and the

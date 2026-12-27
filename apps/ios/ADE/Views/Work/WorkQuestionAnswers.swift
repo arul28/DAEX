@@ -73,8 +73,9 @@ struct WorkQuestionBanner<Tabs: View>: View {
 /// and one about GitHub wears its logo (desktop `QuestionImpact`).
 struct WorkQuestionFact: View {
   let text: String
+  var isProblem = false
 
-  private var isLoss: Bool { text.contains("Not on GitHub") }
+  private var isLoss: Bool { isProblem || text.contains("Not on GitHub") }
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 6) {

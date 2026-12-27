@@ -204,7 +204,9 @@ logged or returned):
 | `POST /cloud/integrations/jira/search` | `{ origin, jql, fields?, maxResults?, nextPageToken? }` | `{ siteUrl, issues, nextPageToken }` |
 | `POST /cloud/integrations/jira/issue` | `{ origin, key }` | `{ siteUrl, issue }` with comments |
 
-- Only `https://<site>.atlassian.net` (`jira_site_unsupported`, 409). Reads only;
+- Only `https://<site>.atlassian.net` (`jira_site_unsupported`, 409). A saved API
+  token that Jira does not accept is `jira_refused` (409), and the status then says
+  so; `jira_not_connected` means that nothing is saved. Reads only;
   Linear and Jira together allow 30 requests a minute per account. An older
   server's 404 keeps the computer path.
 - `integrationReads.ts` answers status, lists, one issue and comments; writes
