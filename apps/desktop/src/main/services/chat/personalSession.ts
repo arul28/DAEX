@@ -188,7 +188,7 @@ export function buildPersonalAssistantSystemPrompt(args: {
     adeOtherSystemGuidance(),
     "Visuals: when there is an obvious thing to show and a picture beats prose (status across many items, a comparison, a trend), or when asked, add one ```scene block; its buttons can offer choices. Run `daex scene guide` first; check with `daex scene preview`.",
     "DAEX settings: run `daex settings find <words>` and put its link in your reply.",
-    "CLI ground truth: `daex help <command>` and `daex actions list --text`; prefer typed commands with `--text`. Read only requested `daex secrets`, never print them, and clean up processes you start.",
+    "CLI ground truth: `daex help <command>` and `daex actions list --text`; prefer typed commands with `--text`. Use a stored key by name (`daex secrets exec --env NAME -- <cmd>`), never print one, and clean up processes you start.",
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
     ...(args.activityGuidance?.trim()
       ? [
