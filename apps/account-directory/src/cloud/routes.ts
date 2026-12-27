@@ -140,7 +140,7 @@ import { BACKUP_INCOMPLETE_CODE, BACKUP_NOT_CURRENT_CODE, unfreezeComputer, type
 import { keepForgottenLaneStatements, markRestedWithBackups, removeCopiesOfMovedLane, routeLaneBackups } from "./laneBackups";
 import { routeDeletedLanes } from "./deletedLanes";
 import { routeLaneArchive, routeLaneArchiveAsks, routeRunnerChatsArchived } from "./laneArchive";
-import { afterComputerDeleted, afterDeleteOptionsFor, dropAfterDeleteRetry, deleteSavedDataWithComputer, scheduleAfterDeleteRetry } from "./computerDeleteAfter";
+import { afterComputerDeleted, afterDeleteOptionsFor, deleteSavedDataWithComputer, dropAfterSteps } from "./computerDeleteAfter";
 import { prepareStopBackupReportId } from "./cron";
 import { freeCapRefuses } from "./costReport";
 import { ACCOUNT_BLOCKED_MESSAGE, accountBlocked, isCloudBlocked, isCloudBlockedForRequest, newWorkRefusal } from "./blocks";
@@ -2701,7 +2701,7 @@ async function handleDelete(request: Request, env: CloudEnv, computer: ComputerR
   const body = await readJson(request);
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   // Goes on when the caller goes away, but Cloudflare ends it 30 seconds later, and a save can take minutes. What was
-  // asked is written down with the claim, so the minute tick does the rest (`deleteAsks.ts`).
+  // asked is written down with the claim, so the minute tick finishes it, or says that it didn't happen (`deleteAsks.ts`).
   const finish = deleteComputerAsAsked(env, computer, provider, body, context);
   context.waitUntil?.(finish.then(() => undefined, (error: unknown) => {
     logCloud("cloud.delete_finish_failed", { instanceId: computer.instance_id, error: error instanceof Error ? error.message : String(error) });
@@ -2873,12 +2873,8 @@ export async function deleteComputerAsAsked(
   }
   if (!keepLane) {
     if (gone.state === "owed") await dropSavedData();
-    else {
-      // Written down first: this request can be cut off here, and the sweep does what is left then.
-      await scheduleAfterDeleteRetry(env, computer, after, now, reason).catch((error: unknown) =>
-        reportCloudFailure("cloud.after_delete_retry_schedule_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" }));
-      if (await afterComputerDeleted(env, { ...computer, deleted_at: now }, reason === "user", afterOptions, { provider, now, waitUntil })) await dropAfterDeleteRetry(env, computer, now);
-    }
+    // The close wrote these steps down: this request can be cut off here, and the sweep does what is left then.
+    else if (await afterComputerDeleted(env, { ...computer, deleted_at: now }, reason === "user", afterOptions, { provider, now, waitUntil })) await dropAfterSteps(env, computer);
   }
   if (reason === "moved") await tellNewComputerOfEdits(env, provider, computer, waitUntil);
   const size = cloudSizeFor(computer.type, computer.cpu, computer.memory_gb);

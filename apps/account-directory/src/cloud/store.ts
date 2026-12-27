@@ -1697,7 +1697,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
 export function closedComputerStatements(
   env: CloudDb,
   computer: ComputerRow,
-  args: DeleteArgs & { events: unknown[] | null },
+  args: DeleteArgs & { events: unknown[] | null; after?: object },
   now: number,
 ): D1PreparedStatement[] {
   return [
@@ -1719,6 +1719,11 @@ export function closedComputerStatements(
     `).bind(now, computer.user_id, computer.instance_id),
     ...handOverEditsStatements(env, computer)]),
     ...markDeletedStatements(env, computer, now),
+    // What is left to do once it is gone (`computerDeleteAfter.ts`), in the write that makes it gone: a request cut off
+    // right after it leaves the rest to the sweep. One whose delete was owed has it on its mark already.
+    ...(args.after ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = ?2 where instance_id = ?3 and deleted_at = ?1 and mac_delete_after_save_at is null
+    `).bind(now, JSON.stringify({ reason: args.reason, after: args.after }), computer.instance_id)] : []),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
     // or not: it can be sent again now.
@@ -1827,7 +1832,7 @@ export async function deleteComputer(
   env: CloudDb,
   provider: Pick<CloudProvider, "deleteInstance">,
   pass: DeletePass,
-  args: DeleteArgs,
+  args: DeleteArgs & { after?: object },
   now: number,
 ): Promise<void> {
   const computer = pass.computer;

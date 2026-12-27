@@ -912,13 +912,23 @@ describe("borrowed DAEX Cloud runners (kind: runner)", () => {
       sizeId: "small",
     })).json()) as { instanceId: string }).instanceId;
 
+    const deleteChats = () => send("POST", "/cloud/chats/mk-sleep/edits", { sessionIds: ["sleep-chat", "pure-local-chat"], edit: { deleted: true } });
+    // Undone before the ask is written, or with an ask that is there all the same: the chat keeps what it borrowed.
+    const DB = env.DB;
+    env.DB = Object.assign(Object.create(DB) as D1Database, { prepare: (sql: string) => {
+      if (sql.includes("insert into cloud_delete_asks")) db.exec("delete from cloud_session_edits");
+      return DB.prepare(sql);
+    } });
+    expect((await deleteChats()).status).toBe(200);
+    env.DB = DB;
+    expect(await DB.prepare("select 1 from cloud_delete_asks").first()).toBeNull();
+    db.exec("insert into cloud_delete_asks (instance_id, user_id, chat_id, next_at) values (?, ?, 'sleep-chat', 0)", sleepMacId, OWNER);
+    await saveReleased(env);
+    expect(await DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(sleepMacId).first()).toEqual({ deleted_at: null });
+
     // Deleting `sleep-chat` (and a bogus local chat id) while `mk-sleep` sleeps deletes `sleepMacId`
     // without touching `pure-local-chat`'s runner.
-    const editRes = await send("POST", "/cloud/chats/mk-sleep/edits", {
-      sessionIds: ["sleep-chat", "pure-local-chat"],
-      edit: { deleted: true },
-    });
-    expect(editRes.status).toBe(200);
+    expect((await deleteChats()).status).toBe(200);
     await saveReleased(env);
 
     const sleepMacRow = await db.DB.prepare("select deleted_at from cloud_computers where instance_id = ?").bind(sleepMacId).first<{ deleted_at: number | null }>();

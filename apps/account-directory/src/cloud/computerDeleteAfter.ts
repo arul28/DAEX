@@ -218,31 +218,9 @@ const AFTER_STEPS_REPORT_EVERY = 60;
 /** A delete's after-steps, as its mark keeps them (`MacDeleteAfterSave.after`), read loosely. */
 export type AfterSteps = { personDeletedLane?: unknown; laneId?: unknown; machineKey?: unknown; keepChats?: unknown; keepBackups?: unknown; botDeleted?: unknown; laneName?: unknown; laneOrigin?: unknown; laneBranch?: unknown };
 
-/**
- * Records a retry mark on an already-closed computer row (`deleted_at is not null`)
- * before `afterComputerDeleted` runs. When that doesn't finish (its request is
- * cut off, or a transient D1 or R2 error deleting saved chats or `@` menus),
- * `finishAfterSteps` retries it on later cron ticks without re-invoking the
- * provider's delete. When it does, `dropAfterDeleteRetry` takes the mark off.
- */
-export async function scheduleAfterDeleteRetry(
-  env: CloudEnv,
-  computer: Pick<ComputerRow, "instance_id" | "user_id">,
-  after: { personDeletedLane: boolean; laneId: string | null; machineKey: string | null } & AfterDeleteOptions,
-  now: number,
-  reason?: string,
-): Promise<void> {
-  await env.DB.prepare(`
-    update cloud_computers
-    set mac_delete_after_save_at = coalesce(mac_delete_after_save_at, ?),
-        mac_delete_after_save_json = ?
-    where instance_id = ? and user_id = ? and deleted_at is not null
-  `).bind(now, JSON.stringify({ ...(reason ? { reason } : {}), after }), computer.instance_id, computer.user_id).run();
-}
-
-export async function dropAfterDeleteRetry(env: CloudEnv, computer: Pick<ComputerRow, "instance_id">, now: number): Promise<void> {
-  await env.DB.prepare("update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and deleted_at is not null and mac_delete_after_save_at = ?")
-    .bind(computer.instance_id, now).run()
+/** Every after-step ran in the delete's own request: the mark that its close wrote for the sweep (`closedComputerStatements`) goes. */
+export async function dropAfterSteps(env: CloudEnv, computer: Pick<ComputerRow, "instance_id">): Promise<void> {
+  await env.DB.prepare("update cloud_computers set mac_delete_after_save_at = null, mac_delete_after_save_json = null where instance_id = ? and deleted_at is not null").bind(computer.instance_id).run()
     .catch((error: unknown) => reportCloudFailure("cloud.after_delete_retry_drop_failed", { instanceId: computer.instance_id, message: error instanceof Error ? error.name : "unknown" }));
 }
 
@@ -263,7 +241,7 @@ export async function runAfterSteps(env: CloudEnv, provider: CloudProvider, comp
   try {
     // The lane and key as at the delete: the close clears the row's lane.
     const text = (value: unknown, fallback: string | null | undefined) => (typeof value === "string" ? value : fallback ?? null);
-    // Legacy non-Mac retry marks (`scheduleAfterDeleteRetry`) stored `{ after }` without `reason`;
+    // Legacy non-Mac retry marks stored `{ after }` without `reason`;
     // fall back to the computer's earliest delete-log reason so pre-deploy `bot_moved`/`moved` retries keep their data.
     let effectiveReason = typeof reason === "string" ? reason : null;
     if (effectiveReason == null && (after.keepChats !== true || after.keepBackups !== true)) {

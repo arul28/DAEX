@@ -133,7 +133,7 @@ before scouts, which is a person's general computer); the push relay holds
 the scout's `bots.deleted.<id>` tombstone and no live scout's `bots.home.<id>`
 names that computer (`POST /directory/scouts/release-facts`, read-only,
 directory secret); and it rests with every lane's work saved, or it never
-joined the account, and it is not in a move, an update or a server job. One that
+joined the account and its own ended launch says that nobody used it, and it is not in a move, an update or a server job. One that
 joined and has no current save is kept. The delete is the person's own
 (`DELETE /cloud/instances/:id` logic, `deleteComputerAsAsked`), reason
 `bot_deleted`, with `onlyIfRestedAt` from that rest, or under a claim

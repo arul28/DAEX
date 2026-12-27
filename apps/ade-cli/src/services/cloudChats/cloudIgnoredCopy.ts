@@ -76,8 +76,8 @@ async function listTheirs(cwd: string): Promise<string[]> {
   return files.sort();
 }
 
-/** The lane's ignored files as one entry, or null with none. Throws when they don't fit or can't be read. */
-export async function packIgnoredFiles(cwd: string): Promise<{ fingerprint: string; bundle: Buffer; files: number } | null> {
+/** The lane's ignored files as one entry, or null with none. `of`: whose they are; the same files of another lane, project or branch are another entry. Throws when they don't fit or can't be read. */
+export async function packIgnoredFiles(cwd: string, of: unknown): Promise<{ fingerprint: string; bundle: Buffer; files: number } | null> {
   try {
     const files: IgnoredFile[] = [];
     let total = 0;
@@ -97,7 +97,7 @@ export async function packIgnoredFiles(cwd: string): Promise<{ fingerprint: stri
     }
     if (files.length === 0) return null;
     const list = JSON.stringify({ v: 1, files });
-    return { fingerprint: createHash("sha256").update(list).digest("hex"), bundle: gzipSync(list), files: files.length };
+    return { fingerprint: createHash("sha256").update(JSON.stringify(of)).update(list).digest("hex"), bundle: gzipSync(list), files: files.length };
   } catch (error) {
     if (error instanceof IgnoredFilesDontFit) throw error;
     throw new Error(`${BRAND.NAME} couldn't read the files that Git ignores (${codeOf(error)}).`);

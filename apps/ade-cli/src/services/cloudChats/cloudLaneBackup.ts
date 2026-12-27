@@ -932,18 +932,17 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         complete = false;
         throw new Error(CLOUD_BACKUP_SAVE_STOPPED_SENTENCE);
       }
-      const pack = await packIgnoredFiles(lane.isProjectFolder ? await git(lane.worktreePath, ["rev-parse", "--show-toplevel"]) : lane.worktreePath);
+      // Which lane it is, for a delete that finds nothing else saved of it. The project's main folder is none.
+      const branch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
+      const ignoredOf = lane.isProjectFolder ? undefined : { laneId: lane.laneId, laneName: lane.laneName, branchRef: branch.stdout.trim() || (localBranchNamesOfLaneRef(lane.branch)[0] ?? null) };
+      const pack = await packIgnoredFiles(lane.isProjectFolder ? await git(lane.worktreePath, ["rev-parse", "--show-toplevel"]) : lane.worktreePath, [lane.projectKey, ignoredOf]);
       const stored = await ownOf(laneId);
       if (!pack) {
         if (stored || restoredHere.has(laneId)) await drop(laneId);
         return;
       }
       report.fingerprint = pack.fingerprint;
-      // Which lane it is, for a delete that finds nothing else saved of it. The project's main folder is none.
-      const branch = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
-      const ignoredOf = lane.isProjectFolder ? undefined : { laneId: lane.laneId, laneName: lane.laneName, branchRef: branch.stdout.trim() || (localBranchNamesOfLaneRef(lane.branch)[0] ?? null) };
-      const onOtherBranch = stored?.ignoredOf != null && stored.ignoredOf.branchRef !== ignoredOf?.branchRef;
-      if (stored?.fingerprint === pack.fingerprint && !onOtherBranch) {
+      if (stored?.fingerprint === pack.fingerprint) {
         report.state = "unchanged";
       } else {
         const work = own.get(lane.laneId);

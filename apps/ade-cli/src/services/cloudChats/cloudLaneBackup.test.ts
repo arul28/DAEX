@@ -187,9 +187,9 @@ function treeOf(dir: string): Record<string, string> {
   return out;
 }
 
-const backupLanes = (worktreePath: string) => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey: "github.com/acme/web" }] });
-const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old") =>
-  runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath), mayGoOn: () => true, retryPauseMs: 0 });
+const backupLanes = (worktreePath: string, projectKey = "github.com/acme/web") => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey }] });
+const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old", projectKey?: string) =>
+  runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath, projectKey), mayGoOn: () => true, retryPauseMs: 0 });
 
 beforeAll(() => {
   templateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ade-lane-backup-template-"));
@@ -706,6 +706,15 @@ describe("lane backups", () => {
     expect(await save(server, source)).toMatchObject({ state: "current", ignoredFilesLeft: false });
     // The lane itself is all on GitHub: only the ignored files are stored, and an app that asks for work sees none.
     expect([...server.rows.values()].map(({ laneId, commits, files }) => [laneId.split(":")[0], commits, files])).toEqual([["ignored", 0, 0]]);
+    // The same files under another branch or repository address are saved again: the copy says where they belong.
+    const again = async (projectKey?: string) => {
+      await save(server, source, "key-old", projectKey);
+      return server.reports.at(-1)!.lanes.find(({ laneId }) => laneId === ignoredCopyId(LANE))?.state;
+    };
+    expect([await again(), await again("github.com/acme/renamed"), await again("github.com/acme/renamed")]).toEqual(["unchanged", "saved", "unchanged"]);
+    git(source, "branch", "-m", "other-name");
+    expect(await again("github.com/acme/renamed")).toBe("saved");
+    git(source, "branch", "-m", BRANCH);
     expect(JSON.stringify([...server.rows.values()].map(({ bundle, ...row }) => [row, bundle.includes("TOKEN")]))).not.toMatch(/\.env|local\.json|true/);
 
     const target = copyBranchClone(origin);

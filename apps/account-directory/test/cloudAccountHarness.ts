@@ -106,7 +106,7 @@ export function fakeNetwork() {
       instances.set(made.id, made);
       return reply(instanceJson(made), 201);
     }
-    if (method === "GET" && action === "events") return reply({ events: [] });
+    if (method === "GET" && action === "events") return reply({ events: [{ type: "instance.slept", at: Math.ceil(Date.now() / 60_000) * 60 }] });
     if (!instance) return missing();
     if (method === "GET" && !action) return reply(instanceJson(instance));
     if (method === "DELETE") {

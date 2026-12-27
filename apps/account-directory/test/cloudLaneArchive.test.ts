@@ -1,4 +1,4 @@
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { MOVE_STILL_HELD_COMMAND } from "../src/cloud/computerCommands";
 import { CLOUD_INSTANCE_HEADER } from "../src/cloud/contract";
 import { runDeleteAsks } from "../src/cloud/deleteAsks";
@@ -54,7 +54,7 @@ beforeEach(() => {
   env = { DB: d1.DB } as unknown as CloudEnv;
   deleted = [];
   providerStatus = "running";
-  events = async () => [];
+  events = async () => [{ type: "instance.slept", at: Math.ceil(NOW / 60_000) * 60 }];
   exec(
     `insert into cloud_computers (instance_id, user_id, machine_key, lane_id, lane_name, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at)
      values ('abcde12345', 'user-1', 'key-a', 'lane-1', 'Fix login', 'Box', 'default', 2, 4, 20, 1000, 'running', ?, ?)`,
@@ -247,8 +247,8 @@ it("deletes a sleeping lane only from the very rest its save was found with", as
   beforeClaim(() => exec("update cloud_computers set backup_rest_at = null"));
   expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
   await rest(REPORT);
-  // Its own save is good, but the provider started it since, or can't say.
-  for (const read of [async () => [{ type: "instance.woke", at: NOW / 1000 + 60 }, { type: "instance.slept", at: NOW / 1000 + 120 }], GONE]) {
+  // Its own save is good, but the provider started it since, can't say, or its history doesn't reach back to that rest.
+  for (const read of [async () => [], async () => [{ type: "instance.woke", at: NOW / 1000 + 60 }, { type: "instance.slept", at: NOW / 1000 + 120 }], GONE]) {
     events = read;
     expect((await deleteLane({ status: "sleeping" })).code).toBe("work_not_saved");
   }
@@ -268,22 +268,28 @@ it("deletes an awake lane only with its own save and claim, and ends no other de
   expect([code, commands.includes("unfreeze")]).toEqual(["work_changed", false]);
 });
 
-it("deletes a computer that never joined, and takes a missing launch record for no proof of it", async () => {
-  const run = async (box = provider) => {
-    const computer = (await env.DB.prepare("select * from cloud_computers").first<ComputerRow>())!;
-    return (await deleteThroughGate(env, box, computer, { who: null, reason: "create_failed" }, { ask: { at: NOW, save: "none" } })).ok;
-  };
-  exec("update cloud_computers set request_id = 'launch-1'");
-  expect(await run(), "it joined").toBe(false);
+it("deletes a computer that never joined only on the person's word, and one it can't find it never asks the provider to delete", async () => {
   exec("update cloud_computers set machine_key = null");
-  exec("insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, state, seq, body_sealed, created_at, updated_at) values ('user-1', 'key-a', 'chat-1', 'm1', 'abcde12345', 'sent', 1, '', 1, 1)");
-  expect(await run(), "it got a message").toBe(false);
-  exec("delete from cloud_chat_messages");
-  let reads = 0;
-  expect(await run({ ...provider, getInstance: async () => ({ status: "running", metadata: (reads += 1) > 1 ? { ade_machine_key: "key-a" } : {} }) } as unknown as CloudProvider), "it joined under the claim").toBe(false);
-  expect(deleted).toEqual([]);
-  expect(await run()).toBe(true);
-  expect(deleted).toEqual(["abcde12345"]);
+  const exec404 = { exec: GONE } as Partial<CloudProvider>;
+  expect((await deleteLane({ box: exec404 }, { reason: "create_failed" })).code).toBe("work_not_saved");
+  // The provider says that it has none, and the row can't be closed: no sweep may send a delete for it later.
+  const batch = env.DB.batch.bind(env.DB);
+  env.DB.batch = (async (statements: D1PreparedStatement[]) => {
+    if (statements.length > 10) throw new Error("D1 is down");
+    return await batch(statements);
+  }) as typeof env.DB.batch;
+  await expect(deleteLane({ box: { getInstance: GONE } })).rejects.toThrow("D1 is down");
+  // The write that closes the row also says what is left to do after it, for a request that dies right then.
+  let left: string | undefined;
+  env.DB.batch = (async (statements: D1PreparedStatement[]) => {
+    const done = await batch(statements);
+    if (statements.length > 10) left = (await env.DB.prepare("select mac_delete_after_save_json as json from cloud_computers where deleted_at is not null").first<{ json: string }>())?.json;
+    return done;
+  }) as typeof env.DB.batch;
+  expect(await env.DB.prepare("select mac_delete_after_save_at as owed, idle_deleting_at as claim, deleted_at as gone from cloud_computers").first()).toEqual({ owed: null, claim: null, gone: null });
+  expect((await deleteLane({ box: exec404 }, { withoutCopy: true })).code).toBe("deleted");
+  expect(JSON.parse(left!)).toMatchObject({ reason: "user", after: { personDeletedLane: true, laneId: "lane-1" } });
+  expect(await env.DB.prepare("select mac_delete_after_save_at as at from cloud_computers").first(), "all of it ran").toEqual({ at: null });
 });
 
 it("finishes a delete whose request was cut off in its save, once and with the same rules", async () => {
@@ -309,6 +315,25 @@ it("finishes a delete whose request was cut off in its save, once and with the s
   expect(await runDeleteAsks(env, provider, Date.now()), "its request may still work").toBe(0);
   expect(await later(false), "its work can't be saved").toBe(0);
   expect([deleted, await left()]).toEqual([[], { asks: 0, claims: 0 }]);
+
+  // "Without a copy" was for that request only: cut off, it never deletes later. A claim too old to go on from ends the same way.
+  const emails: string[] = [];
+  vi.stubGlobal("fetch", async (url: string | URL, init?: RequestInit) => {
+    if (String(url).includes("resend")) emails.push((JSON.parse(String(init?.body)) as { subject: string }).subject);
+    return Response.json({ id: "user-1", email_addresses: [{ id: "e", email_address: "person@daex.dev" }], primary_email_address_id: "e" });
+  });
+  Object.assign(env, { RESEND_API_KEY: "key", CLERK_SECRET_KEY: "key" });
+  await new Promise<void>((deleting) => void deleteLane({ box: { deleteInstance: () => {
+    deleting();
+    return new Promise(() => undefined);
+  } } }, { withoutCopy: true }));
+  expect(await later(true)).toBe(0);
+  await cutOff();
+  exec("update cloud_computers set idle_deleting_at = 1");
+  exec("update cloud_delete_asks set asked_at = 1");
+  expect(await later(true)).toBe(0);
+  vi.unstubAllGlobals();
+  expect([deleted, emails, await left()]).toEqual([[], ["Fix login was not deleted", "Fix login was not deleted"], { asks: 0, claims: 0 }]);
 
   await cutOff();
   expect(await later(true)).toBe(1);
