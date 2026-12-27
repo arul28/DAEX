@@ -59,13 +59,20 @@ const MAC_READY_TIMEOUT_MS = 12 * 60_000;
 const POLL_MS = 2_000;
 
 type InFlightRunnerPromise = Promise<CloudRunnerSummary & { created: boolean; woke: boolean }>;
+type RunnerAttempt = {
+  instanceId?: string | null; // undefined until the list resolves, null for a new runner
+  stoppedInstances?: Set<string>;
+  stopped?: boolean;
+  sent?: boolean;
+};
+type RunnerFlights = Map<string, { attempt: RunnerAttempt; run: InFlightRunnerPromise }>;
 
 // Shared across `buildCloudRunnerActions` calls (the RPC server rebuilds cloud action
 // bundles per call), keyed by account scope + chat + OS so parallel tool commands never
 // race to open duplicate approval cards. Callers without `accountScope` fall back to a
 // WeakMap scoped to their `machines` handle so isolated unit tests don't collide.
-const sharedInFlightByAccount = new Map<string, InFlightRunnerPromise>();
-const fallbackInFlightByMachines = new WeakMap<object, Map<string, InFlightRunnerPromise>>();
+const sharedInFlightByAccount: RunnerFlights = new Map();
+const fallbackInFlightByMachines = new WeakMap<object, RunnerFlights>();
 
 export type CloudRunnerApproveFn = (approval: CloudApproval, card: CloudRunnerCard) => Promise<{
   maker: CloudAgentMaker | null;
@@ -233,7 +240,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
   );
   const decline = deps.declineError ?? ((message: string) => new AdeExpectedError(message, "user"));
 
-  const inFlightMap = (): { map: Map<string, InFlightRunnerPromise>; prefix: string } => {
+  const inFlightMap = (): { map: RunnerFlights; prefix: string } => {
     const scope = deps.accountScope?.()?.trim();
     if (scope) return { map: sharedInFlightByAccount, prefix: `${scope}\u0000` };
     let local = fallbackInFlightByMachines.get(deps.machines);
@@ -255,11 +262,12 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
   const waitForMachineKey = async (
     instanceId: string,
     deadlineMs: number,
-    chatSessionId: string,
+    checkStart: () => void,
   ): Promise<{ box: CloudMachine; all: CloudMachinesResult }> => {
     while (true) {
+      checkStart();
       const all = await deps.readMachines();
-      if (isChatEnded(chatSessionId)) throw chatEndedError();
+      checkStart();
       const box = all.machines.find((candidate) => candidate.instanceId === instanceId) ?? null;
       if (box && box.state === "running" && box.machineKey) return { box, all };
       if (box && (box.state === "error" || box.state === "deleting" || box.status === "deleted" || box.status === "failed")) {
@@ -278,7 +286,19 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     chatSessionId: string,
     os: CloudComputerOs,
     requestedSize: CloudTierId | null,
+    attempt: RunnerAttempt,
   ): Promise<CloudRunnerSummary & { created: boolean; woke: boolean }> => {
+    const checkStart = () => {
+      if (attempt.stopped || (attempt.instanceId && attempt.stoppedInstances?.has(attempt.instanceId))) {
+        throw new AdeExpectedError(`Stopped waiting for this chat's ${BRAND.CLOUD_NAME} runner.`, "user");
+      }
+      if (isChatEnded(chatSessionId)) throw chatEndedError();
+    };
+    const beforeSend = () => {
+      checkStart();
+      attempt.sent = true;
+    };
+    checkStart();
     const onCloud = adeCloudComputerOs() !== null;
     // 1. Check if this chat already owns a live runner computer for this OS (preferring running).
     const before = await deps.readMachines();
@@ -288,6 +308,8 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       .filter(({ summary }) => summary.os === os)
       .sort((a, b) => runnerStatePriority(a.box.state) - runnerStatePriority(b.box.state));
     const existing = candidates[0] ?? null;
+    attempt.instanceId = existing?.box.instanceId ?? null;
+    checkStart();
     const catalogBefore = cloudCatalogOf(before.account);
 
     if (existing) {
@@ -298,6 +320,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (existing.box.state === "running" && existing.box.machineKey) {
         const own = `this chat's ${borrowedComputerNoun(os)}`;
         await assertNotPlanMode(approval, `Use ${own}`);
+        checkStart();
         const deviceWork = deviceWorkOf(args, os, existing.summary.shape ?? null, catalogBefore);
         if (deviceWork) {
           // Started for something else: where this kind of work runs is still the person's pick.
@@ -316,11 +339,13 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             },
           });
         }
+        checkStart();
         return { ...existing.summary, created: false, woke: false };
       }
 
       // Waking an asleep/stopped runner spends credits: gate through `approve` like `cloud.wake`.
       await deps.outsideAgentCheck(approval, before.account);
+      checkStart();
       const box = existing.box;
       const isMac = isCloudMacMachine(box) || os === "mac";
       const card = wakeRunnerCard(box, os, {
@@ -332,15 +357,15 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         throw new AdeExpectedError(CLOUD_OUT_OF_HOURS_MESSAGE, "user");
       }
       await deps.approve(approval, { ...card, deviceWork: deviceWorkOf(args, os, existing.summary.shape ?? null, cloudCatalogOf(before.account)) });
-      if (isChatEnded(chatSessionId)) throw chatEndedError();
+      checkStart();
       const viaAdeMcp = approval.by === "agent" && approval.viaAdeMcp === true;
       const wakeResult = await deps.machines.run({
         action: "wake",
         instanceId: box.instanceId,
         ...(viaAdeMcp ? { origin: "mcp" as const } : {}),
-      });
+      }, beforeSend);
       if (!wakeResult.ok) throw new Error(wakeResult.message);
-      const ready = await waitForMachineKey(box.instanceId, now() + wokenMachineConnectWaitMs(isMac), chatSessionId);
+      const ready = await waitForMachineKey(box.instanceId, now() + wokenMachineConnectWaitMs(isMac), checkStart);
       return { ...summarizeRunner(ready.box, ready.all), created: false, woke: true };
     }
 
@@ -358,10 +383,12 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
 
     // Precheck hours, plan computer limit, and outside-agent rules before any card.
     const account = await deps.newComputerCheck(effectiveSize ?? null, os === "mac" ? "mac" : null);
+    checkStart();
     await deps.outsideAgentCheck(approval, account);
     const cardContext = { account, onCloud, projectOrigin };
     let card: CloudRunnerCard;
     let shape: CloudComputerShape | null = null;
+    checkStart();
     if (os === "mac") {
       const offer = cloudMacOfferOf(account);
       if (!offer) {
@@ -400,11 +427,13 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         ? { kind: "agent", agent: yes.maker, chatSessionId: approval.by === "agent" ? approval.chatSessionId : null }
         : { kind: "person" },
     };
+    checkStart();
     logger.info?.("cloud.runner_launch_start", { launchId, chatSessionId, os, sizeId: effectiveSize ?? null, hasOrigin: Boolean(projectOrigin) });
-    let recordNow: CloudLaunchRecord = await api.startLaunch(payload);
+    let recordNow: CloudLaunchRecord = await api.startLaunch(payload, beforeSend);
     const deadline = now() + (os === "mac" ? MAC_READY_TIMEOUT_MS : LINUX_READY_TIMEOUT_MS);
 
     while (recordNow.state !== "done") {
+      attempt.instanceId = recordNow.instanceId ?? null;
       if (isChatEnded(chatSessionId)) {
         // Cancelled so it makes nothing more. What it already made goes with the chat's other runners (`cloudRunnerRelease.ts`).
         const { launchId: endedLaunchId } = recordNow;
@@ -420,14 +449,18 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (recordNow.state === "failed" || recordNow.state === "cancelled") {
         throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
       }
-      if (recordNow.state === "needs_approval" && recordNow.approval?.url) {
+      if (!attempt.stopped && recordNow.state === "needs_approval" && recordNow.approval?.url) {
         throw new AdeExpectedError(
           `${BRAND.CLOUD_NAME} needs approval to finish starting this runner: open ${recordNow.approval.url} (code ${recordNow.approval.userCode}).`,
           "user",
         );
       }
-      if (now() >= deadline) {
-        if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function") {
+      if (attempt.stopped || now() >= deadline) {
+        // The server may reuse a launch for the same chat and OS. Only cancel
+        // our own unfinished create, never another launch or a reused computer.
+        if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function"
+          && (!recordNow.instanceId || !existedBefore.has(recordNow.instanceId))
+          && (!recordNow.runner || recordNow.runner.chatSessionId === chatSessionId)) {
           let cancelled = false;
           let keptComputerId: string | null = null;
           try {
@@ -435,7 +468,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             cancelled = true;
             keptComputerId = cancelResult?.keptComputerId ?? null;
           } catch (error: unknown) {
-            logger.warn?.("cloud.runner_launch_timeout_cancel_failed", {
+            logger.warn?.(attempt.stopped ? "cloud.runner_launch_stop_failed" : "cloud.runner_launch_timeout_cancel_failed", {
               launchId: recordNow.launchId,
               error: error instanceof Error ? error.message : String(error),
             });
@@ -443,8 +476,9 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
           const note = keptComputerId
             ? `cancelled the launch, but kept computer ${keptComputerId} because it was already in use — stop or delete it in Settings › ${BRAND.CLOUD_NAME}`
             : cancelled
-              ? "cancelled the unfinished launch so it won't bill"
+              ? "cancelled the unfinished launch"
               : `couldn't cancel it automatically — check Settings › ${BRAND.CLOUD_NAME}`;
+          if (attempt.stopped) throw new AdeExpectedError(`Stopped waiting for the runner (${note}).`, "user");
           throw new AdeExpectedError(
             os === "mac"
               ? `Timed out waiting for a free ${CLOUD_MAC_NAME} runner (${note}). Try again in a moment.`
@@ -452,6 +486,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
             "user",
           );
         }
+        checkStart();
         throw new Error(`Timed out waiting for the ${BRAND.CLOUD_NAME} runner to finish starting. ${WOKEN_MACHINE_STILL_STARTING}`);
       }
       await sleep(POLL_MS);
@@ -461,10 +496,11 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       throw new Error(`${BRAND.CLOUD_NAME} runner finished without an instance id.`);
     }
     const created = !existedBefore.has(recordNow.instanceId) && recordNow.launchId === launchId;
+    attempt.instanceId = recordNow.instanceId;
     const ready = await waitForMachineKey(
       recordNow.instanceId,
       Math.max(deadline, now() + wokenMachineConnectWaitMs(os === "mac")),
-      chatSessionId,
+      checkStart,
     );
     const summary = summarizeRunner(ready.box, ready.all);
     const tooSmall = runnerTooSmall(summary, requestedSize);
@@ -522,22 +558,33 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         requestedSize = rawSize;
       }
 
-      await assertNotPlanMode(approval, `Borrow a ${BRAND.CLOUD_NAME} computer for this chat`);
+      // Register before the first wait so Stop also reaches a pending permission check.
+      const allowed = assertNotPlanMode(approval, `Borrow a ${BRAND.CLOUD_NAME} computer for this chat`);
       const { map: inFlightEnsure, prefix } = inFlightMap();
       const key = `${prefix}${chatSessionId}\u0000${os}`;
       const existingFlight = inFlightEnsure.get(key);
-      if (existingFlight) {
-        const result = await existingFlight;
+      if (existingFlight && !existingFlight.attempt.stopped) {
+        await allowed;
+        const result = await existingFlight.run;
         // The start in flight may have been for a smaller size.
         const tooSmall = runnerTooSmall(result, requestedSize);
         if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
         return result;
       }
-      const run = ensureOnce(args, approval, chatSessionId, os, requestedSize)
+      const attempt: RunnerAttempt = { sent: existingFlight?.attempt.sent };
+      const run = allowed.then(async () => {
+        // An already sent launch can be reused by the server. Let its cancellation
+        // finish before the next launch, without inheriting the old result.
+        if (existingFlight) {
+          await existingFlight.run.catch(() => undefined);
+          attempt.sent = false;
+        }
+        return ensureOnce(args, approval, chatSessionId, os, requestedSize, attempt);
+      })
         .finally(() => {
-          if (inFlightEnsure.get(key) === run) inFlightEnsure.delete(key);
+          if (inFlightEnsure.get(key)?.run === run) inFlightEnsure.delete(key);
         });
-      inFlightEnsure.set(key, run);
+      inFlightEnsure.set(key, { attempt, run });
       return await run;
     },
 
@@ -548,18 +595,56 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       const chatSessionId = resolveChatSessionId(args);
       const wantDelete = args.delete === true;
       const onlyInstanceId = text(args, "instanceId");
+      const { map, prefix } = inFlightMap();
+      const pending = ["linux", "mac"].map((os) => {
+        const key = `${prefix}${chatSessionId}\u0000${os}`;
+        return { key, os, attempt: map.get(key)?.attempt };
+      });
       await assertNotPlanMode(approval, `${wantDelete ? "Delete" : "Stop"} this chat's borrowed computer`);
+      // A runner waiting for approval has no machine yet. Detach its promise so
+      // a later intentional start doesn't inherit the old approval or its result.
+      let cancelled = false;
+      let sent = false;
+      for (const { key, attempt } of pending) {
+        if (!attempt || map.get(key)?.attempt !== attempt) continue;
+        if (onlyInstanceId && attempt.instanceId !== onlyInstanceId) {
+          if (attempt.instanceId === undefined) (attempt.stoppedInstances ??= new Set()).add(onlyInstanceId);
+          continue;
+        }
+        attempt.stopped = true;
+        if (attempt.sent) sent = true;
+        else {
+          map.delete(key);
+          cancelled = true;
+        }
+      }
       const all = await deps.readMachines();
       const targets = all.machines.filter((box) =>
         box.runnerChatId === chatSessionId && (!onlyInstanceId || box.instanceId === onlyInstanceId),
       );
+      // A targeted stop can finish its list before the start's first list.
+      // Disconnect that attempt as soon as we know which OS the target owns.
+      if (onlyInstanceId && targets.length) {
+        const targetOs = targets[0]!.os === "mac" ? "mac" : "linux";
+        const entry = pending.find(({ os }) => os === targetOs);
+        const another = all.machines.some((box) => box.runnerChatId === chatSessionId && box.instanceId !== onlyInstanceId
+          && (box.os === "mac" ? "mac" : "linux") === targetOs && isLiveRunnerBox(box));
+        if (!another && entry?.attempt && entry.attempt.instanceId === undefined && map.get(entry.key)?.attempt === entry.attempt) {
+          entry.attempt.stopped = true;
+          map.delete(entry.key);
+          cancelled = true;
+        }
+      }
+      const pendingMessage = sent
+        ? "A runner start request already went out. Check runner status and stop it if needed."
+        : cancelled ? "Cancelled a pending runner start." : "";
       if (!targets.length) {
         return {
           chatSessionId,
           stopped: [] as string[],
           results: [] as CloudRunnerStopItem[],
           deleted: false,
-          message: `This chat has no active ${BRAND.CLOUD_NAME} runner.`,
+          message: pendingMessage || `This chat has no active ${BRAND.CLOUD_NAME} runner.`,
         };
       }
       if (wantDelete) {
@@ -607,6 +692,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       }
       const verb = wantDelete ? "Deleted" : "Stopped";
       const summary = `${verb} ${stopped.length} ${BRAND.CLOUD_NAME} runner${stopped.length === 1 ? "" : "s"}.`
+        + (pendingMessage ? ` ${pendingMessage}` : "")
         + (failed.length ? ` Failed for ${failed.length}: ${failed.map((entry) => `${entry.instanceId} (${entry.error})`).join(", ")}.` : "");
       return {
         chatSessionId,

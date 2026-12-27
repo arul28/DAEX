@@ -480,7 +480,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
     });
   }
 
-  async function run(args: CloudMachineActionArgs): Promise<CloudMachineActionResult> {
+  async function run(args: CloudMachineActionArgs, beforeWake?: () => void): Promise<CloudMachineActionResult> {
     inFlightList = null;
     inFlightInstances = null;
     const client = await deps.client();
@@ -493,7 +493,7 @@ export function createCloudMachines(deps: CloudMachinesDeps) {
       const lifecycle = await runCloudMachineLifecycleAction({
         computer: (id) => client.getInstance(id),
         sleep: (id) => client.sleepInstance(id),
-        wake: (id, origin) => client.startInstance(id, origin ? { origin } : undefined),
+        wake: (id, origin) => client.startInstance(id, origin || beforeWake ? { origin, beforeSend: beforeWake } : undefined),
         resize: (id, resources, computerIdle, origin) => client.resizeInstance(id, resources, computerIdle || origin ? { ...(computerIdle ? { computerIdle: true } : {}), ...(origin ? { origin } : {}) } : undefined),
         backup: (id) => client.createBackup(id),
         update: (id) => client.updateInstance(id),

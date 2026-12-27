@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { cloudCatalog } from "../../../../../account-directory/src/cloud/plans";
 import type { CloudTierId } from "../../../../../account-directory/src/cloud/contract";
 import { buildCloudRunnerActions, type CloudRunnerActionDeps } from "./cloudRunnerActions";
@@ -71,5 +71,123 @@ describe("a chat's runner standing in for the size a command names", () => {
     const { ensure, cards } = runnerAt(sizeId);
     await ensure({ deviceKind: "android" });
     expect(cards.map((card) => card.deviceWork?.asksItself)).toEqual([asksItself]);
+  });
+});
+
+describe("stopping a borrowed runner before it starts", () => {
+  const agent = { by: "agent", chatSessionId: CHAT };
+  function setupRunner(options: {
+    runners?: Array<{ instanceId: string; machineKey: string | null; os?: string; state: string; runnerChatId: string }>;
+    waitForApproval?: () => Promise<void>;
+    apiOverrides?: { startLaunch: (input: { launchId: string }) => Promise<unknown> };
+  }) {
+    const account = { hours: { state: "none" }, catalog };
+    const boxes = options.runners ?? [];
+    const ran: string[] = [];
+    const launchPayloads: Array<{ launchId: string }> = [];
+    const cancelledLaunches: string[] = [];
+    const runnerDeps = {
+      accountScope: () => "runner-test",
+      machines: {
+        run: async ({ action, instanceId }: { action: string; instanceId: string }) => {
+          ran.push(`${action}:${instanceId}`);
+          const box = boxes.find((candidate) => candidate.instanceId === instanceId);
+          if (box && action === "wake") Object.assign(box, { machineKey: "key", state: "running" });
+          return { ok: true };
+        },
+      },
+      readMachines: async () => ({ state: "ok", machines: boxes, account }),
+      permissionLevel: async () => "ask",
+      approve: async () => {
+        await options.waitForApproval?.();
+        return { maker: null, choice: "confirm" };
+      },
+      newComputerCheck: async () => account,
+      outsideAgentCheck: async () => {},
+      readDefaultTier: () => null,
+      api: () => ({
+        startLaunch: async (payload: { launchId: string }, beforeSend?: () => void) => {
+          beforeSend?.();
+          launchPayloads.push(payload);
+          if (options.apiOverrides) return options.apiOverrides.startLaunch(payload);
+          boxes.push({ instanceId: "new", machineKey: "key", os: "linux", state: "running", runnerChatId: CHAT });
+          return { launchId: payload.launchId, state: "done", instanceId: "new" };
+        },
+        cancelLaunch: async (id: string) => { cancelledLaunches.push(id); },
+      }),
+    } as unknown as CloudRunnerActionDeps;
+    return { runnerDeps, actions: buildCloudRunnerActions(runnerDeps).actions, ran, launchPayloads, cancelledLaunches };
+  }
+
+  it("stops a pending runner across RPC bundles and lets a fresh start proceed before the old approval returns", async () => {
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    const env = setupRunner({
+      waitForApproval: vi.fn().mockImplementationOnce(() => { asked.resolve(); return answer.promise; }),
+    });
+    const ensure = () => env.actions.runner_ensure({ os: "linux", approval: agent });
+    const first = ensure();
+    await asked.promise;
+    const next = buildCloudRunnerActions(env.runnerDeps);
+    await next.actions.runner_stop({ approval: agent });
+    const retry = ensure();
+    answer.resolve();
+    await expect(first).rejects.toThrow(/stopp/i);
+    await expect(retry).resolves.toMatchObject({ created: true });
+    expect(env.launchPayloads).toHaveLength(1);
+  });
+
+  it("lets a targeted stop and fresh wake finish while the original permission check is pending", async () => {
+    const permission = Promise.withResolvers<"ask">();
+    const env = setupRunner({
+      runners: [{ instanceId: "linux1", machineKey: null, state: "stopped", runnerChatId: "chat_1" }],
+    });
+    vi.spyOn(env.runnerDeps, "permissionLevel").mockReturnValueOnce(permission.promise);
+    const start = () => env.actions.runner_ensure({ os: "linux", approval: agent });
+    const pending = start();
+    await env.actions.runner_stop({ instanceId: "linux1", approval: agent });
+    const fresh = start();
+    permission.resolve("ask");
+    await expect(pending).rejects.toThrow(/stopp/i);
+    await expect(fresh).resolves.toMatchObject({ woke: true });
+    expect(env.ran).toEqual(["sleep:linux1", "wake:linux1"]);
+  });
+
+  it("stops only the selected runner's pending wake while another OS is starting", async () => {
+    const asked = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<void>();
+    let count = 0;
+    const env = setupRunner({
+      runners: [{ instanceId: "mac1", machineKey: null, os: "mac", state: "stopped", runnerChatId: "chat_1" }],
+      waitForApproval: () => { if (++count === 2) asked.resolve(); return answer.promise; },
+    });
+    const wake = env.actions.runner_ensure({ os: "mac", approval: agent });
+    const create = env.actions.runner_ensure({ os: "linux", approval: agent });
+    await asked.promise;
+    await env.actions.runner_stop({ instanceId: "mac1", approval: agent });
+    answer.resolve();
+    await expect(wake).rejects.toThrow(/stopp/i);
+    await expect(create).resolves.toMatchObject({ os: "linux", created: true });
+    expect(env.ran).toEqual(["sleep:mac1"]);
+  });
+
+  it.each([true, false])("cancels a late unfinished runner only if this request made it (own: %s)", async (own) => {
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const env = setupRunner({
+      apiOverrides: {
+        startLaunch: async ({ launchId }) => {
+          sent.resolve();
+          await reply.promise;
+          return { launchId: own ? launchId : "another-launch", state: "making" };
+        },
+      },
+    });
+    const start = env.actions.runner_ensure({ os: "linux", approval: agent });
+    await sent.promise;
+    await env.actions.runner_stop({ approval: agent });
+    reply.resolve();
+    await expect(start).rejects.toThrow(/stopp/i);
+    expect(env.cancelledLaunches).toEqual(own ? [env.launchPayloads[0]!.launchId] : []);
   });
 });

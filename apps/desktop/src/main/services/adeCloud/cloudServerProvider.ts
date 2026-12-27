@@ -569,7 +569,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         ...(options?.origin === "mcp" ? { origin: "mcp" } : options?.adProof ? { adProof: options.adProof } : {}),
         ...(options?.cause ? { cause: options.cause } : {}),
       };
-      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
+      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend: options?.beforeSend }), "running");
     },
 
     async signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer> {
