@@ -924,7 +924,7 @@ final class ADEHangContext {
     }
   }
   private var counts: [String: [Bucket]] = [:]
-  private var latestPublishSecond: Int?
+  private var clockAnchor: (wall: Date, instant: ContinuousClock.Instant)?
 
   init() {
     let nowUptime = ProcessInfo.processInfo.systemUptime
@@ -964,23 +964,35 @@ final class ADEHangContext {
     (second % kept + kept) % kept
   }
 
-  func notePublish(_ source: String, at date: Date? = nil) {
+  // ContinuousClock includes sleep. A wall-clock correction can repeat a
+  // window even when the new wall time is later than the last publish.
+  // Check on reads too, since there may be no intervening publishes.
+  private func clockChanged(at wall: Date, instant: ContinuousClock.Instant) -> Bool {
+    defer { clockAnchor = (wall, instant) }
+    guard let anchor = clockAnchor else { return false }
+    let elapsed = wall.timeIntervalSince(anchor.wall)
+    let drift = (instant - anchor.instant) - .seconds(elapsed)
+    // Allow sub-bucket jitter between sampling the two clocks.
+    guard elapsed < 0 || drift > .milliseconds(500) || drift < .milliseconds(-500) else { return false }
+    counts.removeAll(keepingCapacity: true)
+    return true
+  }
+
+  func notePublish(_ source: String, at date: Date? = nil, continuousNow: ContinuousClock.Instant? = nil) {
     lock.lock()
     defer { lock.unlock() }
-    let second = Int((date ?? Date()).timeIntervalSince1970)
+    let now = date ?? Date()
+    _ = clockChanged(at: now, instant: continuousNow ?? .now)
+    let second = Int(now.timeIntervalSince1970)
     let slot = Self.slot(for: second)
-    // A clock correction can repeat a whole window of seconds. Do not
-    // combine publishes from the two passes through those timestamps.
-    if let latestPublishSecond, second < latestPublishSecond {
-      counts.removeAll(keepingCapacity: true)
-    }
-    latestPublishSecond = second
     counts[source, default: Array(repeating: Bucket(), count: Self.kept)][slot].record(at: second)
   }
 
   /// The context for a hang detected at `date`. Nil when that is before this
   /// process started (a fatal hang, reported by the launch after it).
-  func snapshot(at date: Date?, now suppliedNow: Date? = nil) -> [String: Any]? {
+  func snapshot(
+    at date: Date?, now suppliedNow: Date? = nil, continuousNow: ContinuousClock.Instant? = nil
+  ) -> [String: Any]? {
     // Sample the clock under the lock so a concurrent publish crossing a
     // second boundary cannot look like a clock correction.
     lock.lock()
@@ -993,8 +1005,8 @@ final class ADEHangContext {
     var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
     // Keep the age alone when the window has expired or the clock moved back.
     let nowSecond = Int(now.timeIntervalSince1970)
-    guard (0...Self.kept - Self.reported).contains(nowSecond - hangSecond) else { return result }
-    if let latestPublishSecond, latestPublishSecond > nowSecond { return result }
+    guard !clockChanged(at: now, instant: continuousNow ?? .now),
+          (0...Self.kept - Self.reported).contains(nowSecond - hangSecond) else { return result }
     var publishes: [String: Any] = [:]
     for (source, buckets) in counts {
       let before = (0..<Self.reported).map { offset in

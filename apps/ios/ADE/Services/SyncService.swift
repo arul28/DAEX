@@ -7068,6 +7068,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   @Published private(set) var ctoAttention: CtoAttention = .idle
 
   private var ctoAttentionTask: Task<Void, Never>?
+  private var ctoAttentionForcePending = false
   private var ctoAttentionGeneration: UInt64 = 0
   private var lastCtoAttentionFetchAt: Date?
 
@@ -9687,7 +9688,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       ?? syncNormalizedCommandScopeValue(activeHostProfile?.lastHostDeviceId)
     let nextComputer = nextProjectId == nil ? nil : syncStableHostIdentity(activeHostProfile)
     if scopeChanged {
-      resetCtoAttentionForProjectScopeChange()
+      resetCtoAttention()
       resetPendingSessionSettleStates()
       resetPendingAttentionClearStates()
       cancelAllTerminalSnapshotRecovery()
@@ -9833,12 +9834,13 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
   }
 
-  private func resetCtoAttentionForProjectScopeChange() {
+  private func resetCtoAttention() {
     ctoAttentionGeneration &+= 1
     ctoAttentionTask?.cancel()
     ctoAttentionTask = nil
+    ctoAttentionForcePending = false
     lastCtoAttentionFetchAt = nil
-    ctoAttention = .idle
+    if ctoAttention != .idle { ctoAttention = .idle }
   }
 
   private func normalizedProjectRoot(_ rootPath: String?) -> String? {
@@ -36064,24 +36066,40 @@ extension SyncService {
     guard supportsRemoteAction("cto.getAttention") else {
       // Older brain: never light the dot, and clear a value left over from a
       // newer host we were previously paired with.
-      if ctoAttention.isAwaitingInput { ctoAttention = .idle }
+      if ctoAttentionTask != nil || lastCtoAttentionFetchAt != nil || ctoAttention != .idle {
+        resetCtoAttention()
+      }
       return
     }
     guard canSendLiveRequests() else { return }
-    guard ctoAttentionTask == nil else { return }
+    guard ctoAttentionTask == nil else {
+      // Coalesce reconnects into one fresh probe, even if this read fails.
+      if force { ctoAttentionForcePending = true }
+      return
+    }
     if !force, let last = lastCtoAttentionFetchAt, Date().timeIntervalSince(last) < 5 { return }
     lastCtoAttentionFetchAt = Date()
     let generation = ctoAttentionGeneration
+    let connection = connectionGeneration
     ctoAttentionTask = Task { [weak self] in
-      guard let self else { return }
+      guard let self, self.ctoAttentionGeneration == generation else { return }
       defer {
         if self.ctoAttentionGeneration == generation {
           self.ctoAttentionTask = nil
+          if self.ctoAttentionForcePending {
+            self.ctoAttentionForcePending = false
+            self.refreshCtoAttentionIfNeeded(force: true)
+          }
         }
       }
+      guard self.isCurrentConnectionGeneration(connection) else { return }
+      let handoffs = self.projectHostHandoffs
       do {
         let next = try await self.fetchCtoAttention()
-        guard self.ctoAttentionGeneration == generation else { return }
+        guard self.ctoAttentionGeneration == generation,
+              self.isCurrentConnectionGeneration(connection),
+              self.projectHostHandoffs == handoffs,
+              self.supportsRemoteAction("cto.getAttention") else { return }
         // Polled every few seconds; an unchanged answer must not publish (every
         // `@EnvironmentObject` reader app-wide re-renders on a publish).
         let updated = self.ctoAttention.updating(with: next)
