@@ -53,16 +53,23 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
     return entry.webOnly !== true;
   }
   if (entry.web === "hidden") return false;
-  // These choices save in the browser, but the page is about a computer's
-  // simulators: with no computer it could only show errors.
-  if (entry.tab === "simulators" && !hasWebMachineBinding()) return false;
-  // The spend cap is one repository's: with no project open there is none to cap.
-  if (entry.id === "agents.budget" && !hasWebMachineBinding()) return false;
+  if (webCardNeedsProject(entry) && !hasWebMachineBinding()) return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.
   if (entry.webNeedsGithubRepo && !webProjectResolver?.().githubRepo) return false;
   return entry.web !== "machine" || hasWebMachineBinding();
+}
+
+/**
+ * Cards that save to the account or the browser, but only show on the web with
+ * a project open: the spend cap is one repository's, the simulators are a
+ * computer's, and GitHub with no project is one card about the account.
+ */
+const WEB_PROJECT_CARDS: ReadonlySet<string> = new Set(["agents.budget", "integrations.github-mode", "integrations.github-issues-top-bar"]);
+
+function webCardNeedsProject(entry: SettingEntry): boolean {
+  return entry.tab === "simulators" || WEB_PROJECT_CARDS.has(entry.id);
 }
 
 /**
