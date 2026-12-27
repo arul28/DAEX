@@ -381,7 +381,7 @@ async function runDelete(
       throw error;
     }
     const closeLeft = error instanceof ComputerCloseError;
-    const why: MacDeleteAfterSave = { who: by.who, reason: by.reason, ...(after && !laneKept ? { after } : {}) };
+    const why: MacDeleteAfterSave = { who: by.who, reason: by.reason, ...(laneKept ? { wasFree: true } : after ? { after } : {}) };
     if (closeLeft) reportCloudFailure("cloud.delete_close_failed", { instanceId: computer.instance_id, reason: by.reason, message: error.message });
     if (!closeLeft && isMacRow(computer) && error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {
       // Its session still shuts down, or its drive still saves. Stopped for sure, it waits for that; else it may still run.

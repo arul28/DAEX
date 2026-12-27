@@ -92,7 +92,7 @@ async function rewriteMark(env: CloudEnv, computer: ComputerRow, mark: MacDelete
  * after `DELETE_OWED_REPORT_AFTER`.
  */
 export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, computer: ComputerRow, owed: DeleteOwed, now: number): Promise<boolean> {
-  const why: MacDeleteAfterSave = { who: owed.who, reason: owed.reason, ...(owed.after ? { after: owed.after } : {}) };
+  const why: MacDeleteAfterSave = { who: owed.who, reason: owed.reason, wasFree: owed.wasFree, ...(owed.after ? { after: owed.after } : {}) };
   const tries = owed.tries + 1;
   const facts = { launchId: owed.launchId ?? null, instanceId: computer.instance_id, tries };
   try {
@@ -104,7 +104,7 @@ export async function tryOwedDelete(env: CloudEnv, provider: CloudProvider, comp
       await env.DB.batch(deleteOwedMeterStatements(env, computer, Math.max(computer.awake_since, computer.mac_delete_after_save_at ?? now)));
     }
     await deleteComputer(env, provider, pass, why, now);
-    captureCloudWork(env, computer, computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
+    captureCloudWork(env, computer, owed.wasFree || computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
     logCloud("cloud.delete_owed_done", facts);
     return true;
   } catch (error) {

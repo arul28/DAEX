@@ -18,7 +18,8 @@ import type { CloudEnv } from "../src/cloud/store";
 import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { ignoredCopyId, mainFolderIgnoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
-import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer } from "./cloudAccountHarness";
+import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer, seedWebLaneBackup } from "./cloudAccountHarness";
+import { failUnjoinedLaunches } from "../src/cloud/launches";
 import { handleCloudRequest } from "../src/cloud/routes";
 import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
@@ -87,6 +88,42 @@ it("alerts once after five blocked frees in ten minutes and never removes the co
   }
   await vi.waitFor(() => expect(alerts()).toHaveLength(1));
   expect(providerCalls(harness, /DELETE .*\/instances\//)).toHaveLength(0);
+});
+
+it("deleting a lane during a pending free preserves undo and counts each completion once", async () => {
+  const token = await mintToken({ sub: OWNER });
+  vi.spyOn(Date, "now").mockReturnValue(HARNESS_NOW);
+  const harness = buildCloudHarness({ getToken: () => token, getClock: () => HARNESS_NOW });
+  const instancePath = "/cloud/instances/" + INSTANCE;
+  seedAccount(harness, OWNER);
+  Object.assign(harness.env, { CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") });
+  await seedWebLaneBackup(harness, HARNESS_NOW, "key-a", "lane_pricing", "ade/pricing");
+  seedComputer(harness, { status: "sleeping", awake_since: null, lane_id: "lane_pricing", lane_name: "pricing", backup_rest_at: HARNESS_NOW - 3_600_000, machine_key: "key-a", lane_project_origin: "github.com/acme/web", backup_report_id: "d".repeat(32), backup_report_state: "current" });
+  provide(harness, INSTANCE, "sleeping");
+  const events: unknown[] = [];
+  const inner = globalThis.fetch;
+  Object.assign(harness.env, { POSTHOG_PROJECT_TOKEN: "phc_test_token" });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (!String(input instanceof Request ? input.url : input).includes("/i/v0/e/")) return inner(input, init);
+    const body = JSON.parse(String(init?.body));
+    if (body.event === "ade_cloud_work" && body.properties.outcome === "completed") events.push(body.properties);
+    return new Response("{}");
+  });
+  harness.injectFault((sql) => /insert into cloud_delete_log/.test(sql));
+  const freed = await harness.send(OWNER, "DELETE", instancePath, { reason: "moved", keepLane: { branchRef: "ade/pricing", onlyIfSaved: true } });
+  harness.injectFault(null);
+  expect(freed.status).toBe(200);
+  const forget = () => harness.send(OWNER, "DELETE", "/cloud/lanes/without-computer/lane_pricing");
+  expect(await (await forget()).json()).toEqual({ forgotten: true });
+  expect(await (await forget()).json()).toEqual({ forgotten: false });
+  await failUnjoinedLaunches(harness.env, { provider: createCloudProvider("provider-key"), now: HARNESS_NOW });
+  expect(harness.rows("select lane_id from cloud_lanes_without_computer")).toEqual([]);
+  expect(harness.rows("select lane_id from cloud_deleted_lanes")).toEqual([{ lane_id: "lane_pricing" }]);
+  await vi.waitFor(() => expect(events).toHaveLength(2));
+  expect(events).toEqual(expect.arrayContaining([
+    expect.objectContaining({ platform: "linux", action: "delete", reason: "without_computer" }),
+    expect.objectContaining({ platform: "linux", action: "free", reason: "after_retry" }),
+  ]));
 });
 
 it("reports partial restores without exposing paths, letting another account report, or marking the copy safe to remove", async () => {

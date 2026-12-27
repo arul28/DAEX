@@ -2912,7 +2912,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
     `).bind(UNJOINED_PER_TICK).all<ComputerRow>(),
   ]);
   for (const computer of [...(macs.results ?? []), ...(owedRows.results ?? [])]) {
-    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; owed?: unknown; passed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
+    const why = parseJsonColumn<{ who?: unknown; reason?: unknown; wasFree?: unknown; owed?: unknown; passed?: unknown; launchId?: unknown; runnerChatId?: unknown; asked?: unknown; tries?: unknown; after?: unknown; refusedTries?: unknown; stuckReported?: unknown } | null>(computer.mac_delete_after_save_json ?? null, null, { launchId: computer.request_id ?? computer.instance_id, column: "mac_delete_after_save_json" });
     // What the delete that marked it runs once the computer is gone (a Mac's or a borrowed computer's) runs here, once.
     const after = why?.after && typeof why.after === "object" ? why.after as AfterSteps : null;
     const args = {
@@ -2924,6 +2924,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
           ...args,
           ...(after ? { after: after as DeleteOwed["after"] } : {}),
           owed: true,
+          ...(why.wasFree === true ? { wasFree: true as const } : {}),
           ...(why.passed === true ? { passed: true as const } : {}),
           launchId: typeof why.launchId === "string" ? why.launchId : null,
           ...(typeof why.runnerChatId === "string" ? { runnerChatId: why.runnerChatId } : {}),
@@ -2947,7 +2948,7 @@ async function deleteOwedComputers(env: CloudEnv, provider: CloudProvider, now: 
       const pass = await passOwedDelete(env, provider, computer);
       if (!pass) continue;
       await deleteComputer(env, provider, pass, args, now);
-      captureCloudWork(env, computer, computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
+      captureCloudWork(env, computer, why?.wasFree === true || computer.lane_keep_reason ? "free" : "delete", "completed", "after_retry", now);
       if (after) await runAfterSteps(env, provider, computer, after, now, why?.reason);
     } catch (error) {
       if (error instanceof CloudProviderError && error.code === TRY_AGAIN_CODE) {
