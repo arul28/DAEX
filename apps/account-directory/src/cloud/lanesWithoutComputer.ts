@@ -13,7 +13,7 @@
  * person deleting the lane, which also deletes the lane's backups.
  */
 
-import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer } from "./contract";
+import { CLOUD_LANE_METADATA, CLOUD_PATHS, type CloudLaneWithoutComputer, type CloudLaneMovedRequest } from "./contract";
 import { cloudSizeFor } from "./plans";
 import { ROW_ID, UNREADABLE_REQUEST_MESSAGE, fail, json, readJson } from "./http";
 import type { CloudDb, ComputerRow } from "./store";
@@ -306,7 +306,7 @@ const isLaneWithoutComputer = async (env: CloudDb, userId: string, laneId: strin
  * What a forget deletes with the record: everything, or (a lane moved to the person's machine) all but what moved there.
  * It answers with what keeps the lane's saved work for the undo, to run in one write with the record's delete.
  */
-export type KeptLaneDataDelete = (laneId: string, keep?: { machineKey: string; backups: boolean }) => Promise<D1PreparedStatement[]>;
+export type KeptLaneDataDelete = (laneId: string, keep?: CloudLaneMovedRequest) => Promise<D1PreparedStatement[]>;
 
 /**
  * `GET /cloud/lanes/without-computer`, `DELETE /cloud/lanes/without-computer/:lane`
@@ -314,10 +314,9 @@ export type KeptLaneDataDelete = (laneId: string, keep?: { machineKey: string; b
  * Needs no provider.
  *
  * `moved` is the forget of a lane that came back on the person's own machine:
- * the chats and CLI copies that moved to its machine key stay, and with
- * `keepBackups` (the lane there has other work than its backup) so do the
- * backups. A new route rather than a flag on the delete, so an older server
- * answers 404 and deletes nothing.
+ * the chats and CLI copies that moved to its machine key stay, and a Git copy
+ * stays unless the app verified that version and allowed cleanup. Servers
+ * without this route answer 404 and delete nothing.
  */
 export async function routeLanesWithoutComputer(request: Request, path: string, env: CloudDb, userId: string, deleteLaneData?: KeptLaneDataDelete, macShown?: () => Promise<boolean>): Promise<Response> {
   const rest = path.slice(CLOUD_PATHS.lanesWithoutComputer.length).split("/").filter(Boolean);
@@ -332,12 +331,16 @@ export async function routeLanesWithoutComputer(request: Request, path: string, 
   }
   const moved = rest.length === 2 && rest[1] === "moved" && request.method === "POST";
   if (!LANE_ID.test(laneId) || !(moved || (rest.length === 1 && request.method === "DELETE"))) return notFound();
-  let keep: { machineKey: string; backups: boolean } | undefined;
+  let keep: CloudLaneMovedRequest | undefined;
   if (moved) {
     const body = await readJson(request);
     const machineKey = typeof body?.toMachineKey === "string" ? body.toMachineKey.trim() : "";
     if (!ROW_ID.test(machineKey) || typeof body?.keepBackups !== "boolean") return fail("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
-    keep = { machineKey, backups: body.keepBackups };
+    const receipt = body.verifiedGit as Record<string, unknown> | undefined;
+    const verifiedGit = !body.keepBackups && typeof receipt?.machineKey === "string" && ROW_ID.test(receipt.machineKey)
+      && typeof receipt.fingerprint === "string" && /^[0-9a-f]{64}$/.test(receipt.fingerprint)
+      ? { machineKey: receipt.machineKey, fingerprint: receipt.fingerprint } : undefined;
+    keep = { toMachineKey: machineKey, keepBackups: body.keepBackups, verifiedGit };
   }
   // A lane a computer still holds is not a lane without one: its saved work stays with it.
   const live = await env.DB.prepare("select 1 as n from cloud_computers where user_id = ? and lane_id = ? and deleted_at is null and mac_delete_after_save_at is null limit 1").bind(userId, laneId).first<{ n: number }>();

@@ -527,15 +527,16 @@ export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
  * computer on the same branch, and that computer's create ends this record.
  */
 /**
- * `POST /cloud/lanes/without-computer/:lane/moved`: the kept lane came back on
- * the person's own machine (`toMachineKey`). The record goes, and so does the
- * lane's data under every other machine key; what moved to `toMachineKey`
- * stays. `keepBackups`: the lane there has other work than its backup, so the
- * backup stays for the person. Without it only the git copy goes: this never
- * removes the copy of the files git ignores, which the client forgets by its
- * own id once they are back.
+ * `POST /cloud/lanes/without-computer/:lane/moved` keeps the chats moved to
+ * `toMachineKey`. Only the exact Git copy verified on that machine may go.
+ * Without a receipt (older apps), or with keepBackups, Git copies stay.
+ * Staged versions and the undo of ignored files have independent ownership.
  */
-export type CloudLaneMovedRequest = { toMachineKey: string; keepBackups: boolean };
+export type CloudLaneMovedRequest = {
+  toMachineKey: string;
+  keepBackups: boolean;
+  verifiedGit?: Pick<CloudLaneBackup, "machineKey" | "fingerprint">;
+};
 
 /** A lane's last size: one of the four sizes, or a DAEX Cloud Mac (`CloudLaneWithoutComputer.sizeId`). */
 export type CloudLaneSizeId = CloudTierId | "mac";

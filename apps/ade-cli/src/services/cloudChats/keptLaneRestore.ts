@@ -19,7 +19,8 @@
  *    transcripts of a chat's subagents move with it and never become chats.
  * 3. **Cleanup.** Only when 1 and 2 worked for every chat, the kept-lane
  *    record is forgotten (`POST …/without-computer/:lane/moved`), which keeps
- *    everything that moved to this machine's key.
+ *    everything that moved to this machine's key. Only the Git version
+ *    verified in step 1 may be removed.
  *
  * A lane whose computer is asleep (`fromComputer`) first goes through step 0:
  *
@@ -50,6 +51,7 @@ import type {
   CloudIgnoredFiles,
   CloudInstance,
   CloudLaneWithoutComputer,
+  CloudLaneMovedRequest,
   CloudSessionRow,
 } from "../../../../account-directory/src/cloud/contract";
 import { CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_NOT_SAVED_SENTENCE } from "../../../../account-directory/src/cloud/contract";
@@ -120,6 +122,7 @@ export type KeptLaneRestoreProject = {
     localLaneId: string;
     /** At least one saved copy could not be matched or verified here. */
     keepBackups: boolean;
+    verifiedGit?: CloudLaneMovedRequest["verifiedGit"];
     /** Saved work that didn't come back, as a sentence: the kept lane stays, with its copies. */
     notBack?: string | null;
   }>;
@@ -554,7 +557,7 @@ export function createKeptLaneRestores(deps: KeptLaneRestoresDeps): KeptLaneRest
       record.step = "cleanup";
       touch();
       try {
-        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups });
+        await api.forgetMovedLaneWithoutComputer(kept.laneId, { toMachineKey: machineKey, keepBackups: lane.keepBackups, verifiedGit: lane.verifiedGit });
       } catch (error) {
         if (error instanceof CloudApiError && error.status === 404) {
           throw new Error(`${BRAND.CLOUD_NAME} can't finish this move yet: the lane came back here, and it still shows on ${BRAND.CLOUD_NAME}. Try again later.`);
@@ -713,7 +716,7 @@ export async function restoreKeptLaneBranch(args: {
   projectRoot: string;
   lanes: KeptLaneLanes;
   logger: Logger;
-}): Promise<{ localLaneId: string; keepBackups: boolean; notBack: string | null }> {
+}): Promise<{ localLaneId: string; notBack: string | null } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
   const { api, kept, projectRoot, logger } = args;
   const branch = branchNameOf(args.branchRef);
   if (!BRANCH.test(branch)) throw new AdeExpectedError(`${BRAND.CLOUD_NAME} doesn't know this lane's branch, so ${BRAND.NAME} can't bring it here.`, "user");
@@ -740,7 +743,7 @@ export async function restoreKeptLaneBranch(args: {
   }
   // The backups are filed under the kept lane's id, whatever this lane's id is.
   let notBack: string | null = null;
-  const { outcome, keepBackups } = await restoreLaneBackupWithRetention({
+  const { outcome, ...copies } = await restoreLaneBackupWithRetention({
     api,
     instanceId: null,
     machineKey: args.machineKey,
@@ -756,7 +759,7 @@ export async function restoreKeptLaneBranch(args: {
     }));
   });
   if (outcome === "failed") throw new Error(`${BRAND.NAME} couldn't read the lane's branch on this computer.`);
-  return { localLaneId: lane.id, keepBackups, notBack };
+  return { localLaneId: lane.id, ...copies, notBack };
 }
 
 let installed: KeptLaneRestores | null = null;

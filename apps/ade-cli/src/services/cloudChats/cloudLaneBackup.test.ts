@@ -410,7 +410,11 @@ describe("lane backups", () => {
     const target = copyBranchClone(origin);
     git(target, "tag", BRANCH);
     const check = async (dir: string, keepBackups: boolean) => {
-      expect(await moveHere(server, dir)).toEqual({ localLaneId: LANE, keepBackups, notBack: null });
+      const result = await moveHere(server, dir);
+      expect(result).toMatchObject({ localLaneId: LANE, keepBackups, notBack: null });
+      expect(result.verifiedGit).toEqual(keepBackups ? undefined : {
+        machineKey: "key-old", fingerprint: server.rows.get(`key-old/${LANE}`)!.fingerprint,
+      });
       expect(fs.readFileSync(path.join(dir, "edit.txt"), "utf8")).toBe("on pricing");
     };
     await check(target, true);
@@ -437,7 +441,9 @@ describe("lane backups", () => {
     await save(server, source);
     const target = copyBranchClone(origin);
     fs.writeFileSync(path.join(target, ".git/info/attributes"), "edit.txt text eol=lf\n");
-    expect(await moveHere(server, target)).toMatchObject({ keepBackups: true, notBack: null });
+    const restored = await moveHere(server, target);
+    expect(restored).toMatchObject({ keepBackups: true, notBack: null });
+    expect(restored.verifiedGit).toBeUndefined();
     expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8").trim()).toBe("changed");
   }, TEST_TIMEOUT_MS);
 

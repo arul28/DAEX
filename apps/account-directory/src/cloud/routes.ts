@@ -4179,9 +4179,9 @@ async function routeAccountRequest(request: Request, env: CloudEnv, url: URL, pa
       if (!keep && !await releaseBorrowedComputersForLane(env, caller.userId, laneId, { provider, now, waitUntil })) {
         throw new Error("The computers this lane's chats borrowed could not be released.");
       }
-      await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.machineKey ?? null);
+      await deleteSavedChatsForLaneEverywhere(env, caller.userId, laneId, keep?.toMachineKey ?? null);
       if (!keep) return keepForgottenLaneStatements(env, caller.userId, laneId, now);
-      return keep.backups ? [] : removeCopiesOfMovedLane(env, caller.userId, laneId, now);
+      return keep.keepBackups ? [] : removeCopiesOfMovedLane(env, caller.userId, laneId, now, keep.verifiedGit);
     }, () => macReaches(env, caller.userId));
   }
   if (path === CLOUD_PATHS.deletedLanes || path.startsWith(`${CLOUD_PATHS.deletedLanes}/`)) return routeDeletedLanes(request, path, env, caller.userId, now);

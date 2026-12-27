@@ -785,8 +785,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     restoreDeletedLane: (laneId: string) => request<{ ok?: boolean }>("POST", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}/restore`, { body: {} }),
     removeDeletedLane: (laneId: string) => request<{ ok?: boolean }>("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`),
     /**
-     * The kept lane came back on this machine (`toMachineKey`): its record goes, and its
-     * data under every other key; what moved here stays. An older server answers 404 and deletes nothing.
+     * Finish a local move. Keep the destination's chats and any Git work the app
+     * couldn't verify. Only an exact receipt permits removal of a Git copy.
      */
     forgetMovedLaneWithoutComputer: (laneId: string, moved: CloudLaneMovedRequest) =>
       request<{ forgotten?: boolean }>("POST", `${CLOUD_PATHS.lanesWithoutComputer}/${encodeURIComponent(laneId)}/moved`, { body: moved }),

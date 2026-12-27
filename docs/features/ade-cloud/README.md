@@ -976,10 +976,15 @@ for the current branch tips.
     copy", "Delete anyway"). No cleanup has this reason: it keeps the computer
     and says why;
   - another computer took its place, with its files.
-- **A stored copy goes by one function** (`removeCopies`, `laneBackups.ts`): when
-  the person deletes it, when its computer went and nobody can want it back, or
-  when the client says that it has it. A client names the git copy and the
-  `ignored:` copy apart, so one that doesn't know the second leaves it stored.
+- **Moving a lane to this computer.** The app sends `verifiedGit` to
+  `POST /cloud/lanes/without-computer/:lane/moved` only after checking the Git
+  work arrived or was already there. It names the source machine key and the
+  saved fingerprint. Only that retired copy can go, while it still matches
+  the lane, repository and branch and has no pending replacement. Other Git
+  versions stay. With `keepBackups` or no receipt (older apps), the move still
+  finishes and all Git copies stay. Staged versions are handled separately.
+  Eligible ignored files go to the 30-day undo when cleanup runs. Shared
+  main-folder files stay while a sibling needs them.
 - **One gate decides every delete of a computer** (`deleteThroughGate`,
   `cloud/deleteGate.ts`, whose header lists every proof it takes). First the
   claim, then the proof, read by the gate itself, then the delete. A computer
@@ -1011,13 +1016,13 @@ for the current branch tips.
   delete's request died right after the provider did it. The same table and
   tick delete the computer a deleted chat had borrowed, while that chat is still
   deleted; that one is tried again every 15 minutes while it can't be saved.
-- **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
+- **Restore**: a lane launch applies the newest retired backup of its project and branch (`applyHandoffGitBundle`)
   unless the lane has its own diverging work. After that,
   `restoreUnownedBranches` makes the old computer's other branches again from
   its backups of the same project. A branch that exists is never touched, a
   failure never stops the lane, and such a backup goes as a lane's does: marked
   restored, then deleted once the new computer's own copy is stored. A lane
-  moved to the person's own computer deletes it as soon as the branch is there.
+  moved to the person's own computer releases these separate branches by id.
   When something of it isn't back, that move stops before its cleanup, so the
   lane stays on DAEX Cloud with its copies and a new try goes on.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on

@@ -83,6 +83,7 @@ import {
   type CloudInstance,
   type CloudLaneBackup,
   type CloudLaneBackupFacts,
+  type CloudLaneMovedRequest,
 } from "../../../../account-directory/src/cloud/contract";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { FIRST_COMMIT } from "../../../../account-directory/src/artifacts/contract";
@@ -1108,13 +1109,13 @@ async function newestRetiredLaneCopy(
   if (!branch || !own || (worktreePath && !matches(readGitOriginUrl(worktreePath)))) return { hasUnmatched: true };
   const matching = retired.filter((entry) => entry.branchRef === branch && matches(entry.projectKey));
   const backup = matching.sort((a, b) => b.savedAt - a.savedAt)[0];
-  // /moved clears the whole lane. Applying the selected copy says nothing about the ones we rejected.
+  // Keep all backups on a partial match, including when talking to an older Worker.
   return { backup, hasUnmatched: matching.length !== retired.length };
 }
 
 type LaneRestoreArgs = {
   api: CloudApiClient;
-  /** The cloud computer that restores; null on the person's own machine, which marks nothing (the move's forget clears the backup). */
+  /** The cloud computer that restores; null for a local move, which sends its receipt only after the chats arrive. */
   instanceId: string | null;
   machineKey: string;
   laneId: string;
@@ -1135,8 +1136,8 @@ export async function restoreLaneBackupIfNeeded(args: LaneRestoreArgs): Promise<
   return (await restoreLaneBackupWithRetention(args)).outcome;
 }
 
-/** Local moves also need to know whether cleanup may remove every retired Git copy. */
-export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Promise<{ outcome: LaneRestoreOutcome; keepBackups: boolean }> {
+/** A local move may acknowledge only the version verified in the destination checkout. */
+export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Promise<{ outcome: LaneRestoreOutcome } & Omit<CloudLaneMovedRequest, "toMachineKey">> {
   const { api, laneId, logger } = args;
   const cwd = args.worktreePath;
   const branch = await checkedOutBranch(cwd) ?? "";
@@ -1146,6 +1147,8 @@ export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Pro
     logger.info("cloud.lane_restore_skipped", { laneId, why: "project_or_branch" });
     return { outcome: "kept_branch_differs", keepBackups: true };
   }
+  const verified = !args.instanceId && !hasUnmatched
+    ? { verifiedGit: { machineKey: backup.machineKey, fingerprint: backup.fingerprint } } : {};
   const tip = backup.headSha;
   const snapshot = backup.snapshotSha;
   const head = snapshot ?? tip;
@@ -1178,13 +1181,13 @@ export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Pro
     if (tipInLane) {
       if (snapshot === null) {
         await markRestored();
-        return { outcome: "already_here", keepBackups: hasUnmatched };
+        return { outcome: "already_here", keepBackups: hasUnmatched, ...verified };
       }
       if (current === tip) {
         const worktreeTree = await readHandoffWorkingTreeSha({ worktreePath: cwd });
         if (worktreeTree === await git(cwd, ["rev-parse", `${snapshot}^{tree}`])) {
           await markRestored();
-          return { outcome: "already_here", keepBackups: hasUnmatched };
+          return { outcome: "already_here", keepBackups: hasUnmatched, ...verified };
         }
         if (dirty) return { outcome: "kept_newer_local_work", keepBackups: true };
       } else {
@@ -1216,7 +1219,7 @@ export async function restoreLaneBackupWithRetention(args: LaneRestoreArgs): Pro
     if (arrived) await markRestored();
     else logger.warn("cloud.lane_restore_incomplete", { laneId });
     logger.info("cloud.lane_restored", { laneId, commits: backup.commits, files: backup.files, arrived });
-    return { outcome: "applied", keepBackups: hasUnmatched || !arrived };
+    return { outcome: "applied", keepBackups: hasUnmatched || !arrived, ...(arrived && verified) };
   } finally {
     await runGit(["update-ref", "-d", tempRef], { cwd, timeoutMs: 15_000 });
     fs.rmSync(tempDir, { recursive: true, force: true });

@@ -79,7 +79,7 @@ export async function deleteLaneWithoutComputerStatements(
   env: Pick<CloudEnv, "DB">,
   userId: string,
   laneId: string,
-  where: (machineKey: string | null, projectOrigin: string | null) => Promise<{ sql: string; binds: unknown[] }>,
+  where: (machineKey: string | null, projectOrigin: string | null, lane: Pick<DeletedRow, "branch_ref"> & { former_instance_id: string; former_machine_key: string | null }) => Promise<{ sql: string; binds: unknown[] }>,
   now: number,
 ): Promise<D1PreparedStatement[]> {
   // Its old machine key only while no computer has it.
@@ -97,7 +97,7 @@ export async function deleteLaneWithoutComputerStatements(
   return keepDeletedLaneStatements(env, {
     userId, laneId, laneName: row.lane_name, projectOrigin: row.project_origin, branch: row.branch_ref,
     type: row.type, cpu: row.cpu, memoryGb: row.memory_gb, instanceId: row.former_instance_id, machineKey,
-  }, await where(machineKey, row.project_origin), now, `(not ${NO_COMPUTER_SQL})`);
+  }, await where(machineKey, row.project_origin, row), now, `(not ${NO_COMPUTER_SQL})`);
 }
 
 /**

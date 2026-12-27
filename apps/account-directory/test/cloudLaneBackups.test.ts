@@ -17,6 +17,8 @@ import { createCloudApiClient } from "../../desktop/src/shared/cloudApiClient";
 import { stagedVersionId, unownedBranchId } from "../../desktop/src/main/services/git/unownedBranches";
 import { ignoredCopyId, mainFolderIgnoredCopyId } from "../../ade-cli/src/services/cloudChats/cloudIgnoredCopy";
 import { buildCloudHarness, INSTANCE, NOW as HARNESS_NOW, OWNER, provide, providerCalls, seedAccount, seedComputer } from "./cloudAccountHarness";
+import { handleCloudRequest } from "../src/cloud/routes";
+import { mintToken } from "./jwks";
 import { memoryBucket } from "./memoryBucket";
 import { sqliteD1 } from "./sqliteD1";
 
@@ -27,6 +29,7 @@ import { sqliteD1 } from "./sqliteD1";
  */
 
 const NOW = Date.UTC(2026, 11, 24);
+const receipt = (machineKey: string) => ({ machineKey, fingerprint: "c".repeat(64) });
 const COMPUTER = { user_id: "user-1", instance_id: "abcde12345", machine_key: "key-a", lane_id: "lane-1" };
 
 let exec: ReturnType<typeof sqliteD1>["exec"];
@@ -65,7 +68,7 @@ beforeEach(() => {
   );
 });
 
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("a backup delete that an upload overtakes", () => {
   it("fails for the computer's own backup, then finishes", async () => {
@@ -257,9 +260,9 @@ describe("a backup delete that an upload overtakes", () => {
       const moveApi = createCloudApiClient({ baseUrl: "https://directory.test", accessToken: async () => "token", fetch: async (input, init) => {
         const request = new Request(input as string, init as RequestInit);
         const url = new URL(request.url);
-        return await routeLanesWithoutComputer(request, url.pathname, env, "user-1", (id, keep) => keep?.backups ? Promise.resolve([]) : removeCopiesOfMovedLane(env, "user-1", id, NOW));
+        return await routeLanesWithoutComputer(request, url.pathname, env, "user-1", (id, keep) => keep?.keepBackups ? Promise.resolve([]) : removeCopiesOfMovedLane(env, "user-1", id, NOW, keep?.verifiedGit));
       } });
-      expect(await moveApi.forgetMovedLaneWithoutComputer("lane-9", { toMachineKey: "key-mac", keepBackups: back.keepBackups })).toEqual({ forgotten: true });
+      expect(await moveApi.forgetMovedLaneWithoutComputer("lane-9", { toMachineKey: "key-mac", keepBackups: back.keepBackups, verifiedGit: back.verifiedGit })).toEqual({ forgotten: true });
       const liveMain = await env.DB.prepare("select lane_id, deleted_lane_id from cloud_lane_backups where user_id = 'user-1' and machine_key = 'key-a' and lane_id = ?").bind(webMain).first<{ lane_id: string; deleted_lane_id: string | null }>();
       expect(liveMain).toEqual({ lane_id: webMain, deleted_lane_id: null });
       expect((await listLanesWithoutComputer(env, "user-1")).map((lane) => lane.laneId)).toEqual(["lane-sibling"]);
@@ -340,11 +343,96 @@ describe("a backup delete that an upload overtakes", () => {
     // Loading that code takes seconds of it.
   }, 60_000);
 
-  it("a lane that moved to the person's own machine leaves the copies that machine couldn't take, and every other lane's", async () => {
-    uploading = false;
-    for (const laneId of ["lane-1", stagedVersionId("lane-1"), stagedVersionId("lane-2"), unownedBranchId("/w/web", "old")]) seedCopy("key-b", laneId);
-    await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW);
-    expect(await lanes()).toEqual([stagedVersionId("lane-1"), unownedBranchId("/w/web", "old"), stagedVersionId("lane-2")].sort());
+  it("lets older apps finish moves but only forgets the exact Git version verified here", async () => {
+    const token = await mintToken({ sub: OWNER });
+    const h = buildCloudHarness({ getToken: () => token, getClock: () => HARNESS_NOW });
+    seedAccount(h, OWNER);
+    const worker = { ...h.env, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64"), CLOUD_CHATS: memoryBucket() };
+    const api = createCloudApiClient({
+      baseUrl: "https://directory.test", accessToken: async () => token,
+      fetch: async (input, init) => handleCloudRequest(new Request(input as string, init as RequestInit), worker),
+    });
+    const keys = (await userKeys(worker, OWNER, NOW))!;
+    const web = "github.com/acme/web", docs = "github.com/acme/docs", lane = "lane-1";
+    const seed = async (machineKey: string, laneId: string, projectKey: string | null, branchRef = "fix") => {
+      const facts = await sealJson(keys, `ade.cloud.backup.facts.v1\0${OWNER}\0${machineKey}\0${laneId}`, {
+        headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 1, projectKey, branchRef,
+        ...(laneId === ignoredCopyId(lane) && { ignoredOf: { laneId: lane, laneName: "Fix", branchRef } }),
+      });
+      h.insert("cloud_lane_backups", { user_id: OWNER, machine_key: machineKey, lane_id: laneId, upload_id: "old",
+        fingerprint: receipt(machineKey).fingerprint, facts_sealed: facts, saved_at: NOW, updated_at: NOW });
+    };
+    const reset = (project: string | null = web, branch: string | null = "refs/heads/fix") => {
+      h.injectFault(null);
+      for (const table of ["cloud_lane_backups", "cloud_lanes_without_computer", "cloud_deleted_lanes"]) h.exec("delete from " + table);
+      h.insert("cloud_lanes_without_computer", { user_id: OWNER, lane_id: lane, lane_name: "Fix", project_origin: project,
+        branch_ref: branch, reason: "freed", type: "default", cpu: 2, memory_gb: 4, former_instance_id: "gone", former_machine_key: "web", created_at: NOW });
+    };
+    const move = (verifiedGit?: ReturnType<typeof receipt>, keepBackups = false) =>
+      api.forgetMovedLaneWithoutComputer(lane, { toMachineKey: "local", keepBackups, verifiedGit });
+    const remaining = () => h.rows("select machine_key from cloud_lane_backups where deleted_lane_id is null order by machine_key").map((r) => r.machine_key);
+    for (const which of ["legacy", "unknown", "wrong project", "wrong version", "keep", "pending", "changed", "verified"]) {
+      reset();
+      await seed("web", lane, web);
+      await seed("earlier", lane, web);
+      await seed("docs", lane, docs);
+      await seed("web", stagedVersionId(lane), web);
+      if (which === "pending") h.exec("update cloud_lane_backups set pending_upload_id = 'next' where lane_id = ?", lane);
+      let raced = false;
+      if (which === "changed") h.injectFault((sql) => {
+        if (!raced && sql.includes("insert into cloud_storage_sweeps")) {
+          raced = true;
+          h.exec("update cloud_lane_backups set upload_id = 'new', fingerprint = ? where lane_id = ?", "d".repeat(64), lane);
+        }
+        return false;
+      });
+      const proof = which === "legacy" ? undefined : which === "wrong version" ? { machineKey: "web", fingerprint: "d".repeat(64) }
+        : receipt(which === "unknown" ? "missing" : which === "wrong project" ? "docs" : "web");
+      expect(await move(proof, which === "keep")).toEqual({ forgotten: true });
+      expect(raced).toBe(which === "changed");
+      expect(await move(receipt("web"))).toEqual({ forgotten: false });
+      expect(remaining(), which).toEqual(which === "verified" ? ["docs", "earlier", "web"] : ["docs", "earlier", "web", "web"]);
+      expect(h.rows("select lane_id from cloud_lane_backups where machine_key = 'web' and lane_id = ?", stagedVersionId(lane))).toHaveLength(1);
+    }
+
+    // A single other key cannot supply a missing target project or branch, even for its project extras.
+    for (const action of ["move", "delete"]) {
+      reset(action === "move" ? docs : null, null);
+      await seed("docs", lane, docs, "other");
+      await seed("docs", ignoredCopyId(lane), docs, "other");
+      await seed("docs", mainFolderIgnoredCopyId(docs, "/docs"), docs);
+      await seed("docs", unownedBranchId("/docs", "extra"), docs);
+      if (action === "move") expect(await move(receipt("docs"))).toEqual({ forgotten: true });
+      else expect(await api.forgetLaneWithoutComputer(lane)).toEqual({ forgotten: true });
+      expect(remaining()).toEqual(["docs", "docs", "docs", "docs"]);
+    }
+
+    // The slash is part of this local branch name, including in ignoredOf.
+    reset(web, "refs/heads/origin/fix");
+    await seed("web", lane, web, "origin/fix");
+    await seed("web", ignoredCopyId(lane), web, "origin/fix");
+    expect(await move(receipt("web"))).toEqual({ forgotten: true });
+    expect(h.rows("select lane_id, deleted_lane_id from cloud_lane_backups")).toEqual([{ lane_id: ignoredCopyId(lane), deleted_lane_id: lane }]);
+
+    const ignored = ignoredCopyId(lane);
+    for (const which of ["other", "unreadable", "replaced", "projectless", "matching"]) {
+      reset();
+      await seed("web", lane, null);
+      await seed("web", ignored, which === "other" ? docs : which === "projectless" ? null : web);
+      await seed("web", mainFolderIgnoredCopyId(docs, "/docs"), docs);
+      await seed("web", mainFolderIgnoredCopyId(web, "/web"), web);
+      if (which === "unreadable") h.exec("update cloud_lane_backups set facts_sealed = 'bad' where lane_id = ?", ignored);
+      let sweeps = 0;
+      if (which === "replaced") h.injectFault((sql) => {
+        if (sql.includes("insert into cloud_storage_sweeps") && ++sweeps === 2) h.exec("update cloud_lane_backups set upload_id = 'new' where lane_id = ?", ignored);
+        return false;
+      });
+      await api.forgetLaneBackup("web", lane);
+      const left = [mainFolderIgnoredCopyId(docs, "/docs")];
+      if (which !== "matching" && which !== "projectless") left.push(ignored);
+      if (which === "unreadable" || which === "replaced") left.push(mainFolderIgnoredCopyId(web, "/web"));
+      expect(h.rows("select lane_id from cloud_lane_backups order by lane_id").map((r) => r.lane_id), which).toEqual(left.sort());
+    }
   });
 
   it("keeps the files git ignored until no sibling needs them, and an older app's move leaves them to the 30-day undo", async () => {
@@ -358,7 +446,7 @@ describe("a backup delete that an upload overtakes", () => {
     const ignored = ignoredCopyId("lane-1");
     const webMain = mainFolderIgnoredCopyId("github.com/acme/web", "/w/web");
     for (const laneId of ["lane-1", ignored, webMain, unownedBranchId("/w/web", "old")]) seedCopy("key-b", laneId);
-    await seal("lane-1", { projectKey: "github.com/acme/web", commits: 1, files: 1 });
+    await seal("lane-1", { projectKey: "github.com/acme/web", branchRef: "fix-login", commits: 1, files: 1 });
     await seal(ignored, { projectKey: "github.com/acme/web", ignoredOf: { laneId: "lane-1", laneName: "Fix login", branchRef: "fix-login" } });
     await seal(webMain, { projectKey: "github.com/acme/web" });
     // The branch is back on the person's machine: nothing else is said.
@@ -367,7 +455,7 @@ describe("a backup delete that an upload overtakes", () => {
     // Direct forget on a shared main-folder copy while lane-1 is still live on key-b refuses to drop it (deleted: 0).
     const directRes = await routeLaneBackups(new Request(`https://directory.test/cloud/backups/key-b/${webMain}/forget`, { method: "POST" }), new URL(`https://directory.test/cloud/backups/key-b/${webMain}/forget`), `/cloud/backups/key-b/${webMain}/forget`, env, "user-1", NOW);
     expect([directRes.status, await directRes.json(), await lanes()]).toEqual([200, { deleted: 0 }, [ignored, webMain, "lane-1"].sort()]);
-    // An older app says the lane's Git work is there, and doesn't know of ignored files: both go to the 30-day undo.
+    // An older app has no Git receipt. The Git copy stays and the ignored files go to undo.
     exec("delete from cloud_computers");
     exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', 'lane-1', 'Fix login', 'github.com/acme/web', 'freed', 'default', 2, 4, 'gone', 'key-b', 1)");
     const forget = async (at: number) => {
@@ -378,7 +466,8 @@ describe("a backup delete that an upload overtakes", () => {
     expect(await forget(NOW)).toEqual({ forgotten: true });
     // The answer got lost, and the app asks again: there is no such lane any more, and its undo stays as it was.
     expect(await forget(NOW + 5)).toEqual({ forgotten: false });
-    expect(await lanes()).toEqual([ignored, webMain].sort());
+    expect(await lanes()).toEqual([ignored, webMain, "lane-1"].sort());
+    expect((await env.DB.prepare("select lane_id from cloud_lane_backups where deleted_lane_id is null").all()).results).toEqual([{ lane_id: "lane-1" }]);
     expect((await env.DB.prepare("select lane_id, lane_name, deleted_at from cloud_deleted_lanes").all()).results).toEqual([{ lane_id: "lane-1", lane_name: "Fix login", deleted_at: NOW }]);
   });
 
@@ -699,12 +788,12 @@ describe("a backup delete that an upload overtakes", () => {
     exec("delete from cloud_deleted_lanes");
     exec("insert into cloud_computers (instance_id, user_id, machine_key, lane_id, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('livefork12', 'user-1', 'key-live', 'lane-primary', 'Fork', 'container', 2, 4, 20, 1000, 'running', ?, ?)", NOW, NOW);
     exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', 'lane-1', 'L1', 'github.com/acme/web', 'freed', 'default', 2, 4, 'gone', 'key-r', 1)");
-    await seal("key-live", "lane-1", { projectKey: "github.com/acme/web" });
-    await seal("key-r", "lane-1", { projectKey: "github.com/acme/web" });
+    await seal("key-live", "lane-1", { projectKey: "github.com/acme/web", branchRef: "fix" });
+    await seal("key-r", "lane-1", { projectKey: "github.com/acme/web", branchRef: "fix" });
     await seal("key-r", webMain, { projectKey: "github.com/acme/web" });
     // Pre-verified unrelated docs sibling stays allowed, while a concurrent URL/case-variant web sibling arriving right before the batch blocks claiming webMain.
     exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', 'lane-docs', 'Docs', 'github.com/acme/docs', 'freed', 'default', 2, 4, 'gone', 'key-r', 1)");
-    const statements = await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW);
+    const statements = await removeCopiesOfMovedLane(env, "user-1", "lane-1", NOW, receipt("key-r"));
     // Simulate a concurrent same-project sibling arriving with mixed-case HTTPS origin before the write executes.
     exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', 'lane-race', 'Race', 'https://GitHub.com/Acme/Web.git', 'freed', 'default', 2, 4, 'gone', 'key-r', 2)");
     await env.DB.batch(statements);
@@ -743,10 +832,10 @@ describe("a backup delete that an upload overtakes", () => {
       exec("delete from cloud_deleted_lanes");
       exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', ?, 'Web Shared', 'github.com/acme/web', 'shared', 'freed', 'default', 2, 4, 'gone-web', 'key-web', 1)", sharedLane);
       // Coinciding headSha/baseSha across Web, Web rename alias, and Docs.
-      await seal("key-web", sharedLane, { projectKey: "github.com/acme/web" });
+      await seal("key-web", sharedLane, { projectKey: "github.com/acme/web", branchRef: "shared" });
       await seal("key-web", sharedStaged, { projectKey: "github.com/acme/web", branchRef: "shared" });
       await seal("key-web", sharedIgnored, { projectKey: "github.com/acme/web", ignoredOf: { laneId: sharedLane, laneName: "Web Shared", branchRef: "shared" } });
-      await seal("key-web-old", sharedLane, { projectKey: "github.com/acme/web-old" });
+      await seal("key-web-old", sharedLane, { projectKey: "github.com/acme/web-old", branchRef: "shared" });
       await seal("key-web-old", sharedIgnored, { projectKey: "github.com/acme/web-old", ignoredOf: { laneId: sharedLane, laneName: "Web Shared", branchRef: "shared" } });
       await seal("key-docs", sharedLane, { projectKey: "github.com/acme/docs" });
       // Even a staged copy on key-docs lacking its own projectKey stays protected via key-docs's conflicting project.
@@ -759,18 +848,19 @@ describe("a backup delete that an upload overtakes", () => {
       { machine_key: "key-docs", lane_id: sharedStaged, deleted_lane_id: null },
     ].sort((a, b) => a.lane_id.localeCompare(b.lane_id));
 
-    // 4a. Web local move with keepBackups: false -> purge: Web + rename-alias Git & ignored copies are handled; Docs is untouched.
+    // 4a. Web local move with keepBackups: false -> purge: only verified Web Git and both Web ignored copies go. Docs stays.
     await seedCrossKey();
     const moveRes = await routeLanesWithoutComputer(
-      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false }) }),
+      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false, verifiedGit: receipt("key-web") }) }),
       `/cloud/lanes/without-computer/${sharedLane}/moved`, env, "user-1",
-      (id) => removeCopiesOfMovedLane(env, "user-1", id, NOW),
+      (id, keep) => removeCopiesOfMovedLane(env, "user-1", id, NOW, keep?.verifiedGit),
     );
     expect([moveRes.status, await moveRes.json()]).toEqual([200, { forgotten: true }]);
     expect((await routeDeletedLanes(new Request(`https://directory.test/cloud/lanes/deleted/${sharedLane}`, { method: "DELETE" }), `/cloud/lanes/deleted/${sharedLane}`, env, "user-1", NOW)).status).toBe(200);
     expect((await env.DB.prepare("select machine_key, lane_id, deleted_lane_id from cloud_lane_backups order by machine_key, lane_id").all()).results).toEqual([
       ...docsIntact,
       { machine_key: "key-web", lane_id: sharedStaged, deleted_lane_id: null },
+      { machine_key: "key-web-old", lane_id: sharedLane, deleted_lane_id: null },
     ].sort((a, b) => a.machine_key.localeCompare(b.machine_key) || a.lane_id.localeCompare(b.lane_id)));
 
     // 4b. Web DELETE /without-computer -> purge: Web + rename-alias Git, staged, and lane-ignored are purged; Docs is untouched.
@@ -795,9 +885,7 @@ describe("a backup delete that an upload overtakes", () => {
     expect((await env.DB.prepare("select machine_key, lane_id, deleted_lane_id from cloud_lane_backups where machine_key = 'key-docs' order by lane_id").all()).results).toEqual(docsIntact);
     expect((await env.DB.prepare("select lane_id from cloud_lane_backups where machine_key = 'key-web' order by lane_id").all()).results).toEqual([{ lane_id: sharedStaged }]);
 
-    // 5. Same lane ID and same project across retired keys with different branches on /moved (keepBackups: false):
-    // nonmatching branch (`other`, both Git and named ignored) stays protected; normalized matching branch (`refs/heads/fix` vs `refs/remotes/origin/fix`)
-    // is handled; ambiguous branch sources and stale /moved requests after the kept row disappears fail safe; intentional DELETE semantics stay unchanged.
+    // 5. Moves require the exact local branch. Intentional deletion includes every branch of this lane.
     const seedBranches = async (keptBranch: string | null) => {
       exec("delete from cloud_computers");
       exec("delete from cloud_lane_backups");
@@ -812,26 +900,28 @@ describe("a backup delete that an upload overtakes", () => {
       await seal("key-other", sharedIgnored, { projectKey: "github.com/acme/web", ignoredOf: { laneId: sharedLane, laneName: "Other", branchRef: "other" } });
     };
 
-    // 5a. /moved with keepBackups: false protects branch `other` (Git + named ignored) while cleaning normalized `fix` copies.
+    // 5a. Only the kept ref is normalized. Literal backup branches origin/fix and refs/remotes/origin/fix survive.
     await seedBranches("refs/heads/fix");
     const moveBranchRes = await routeLanesWithoutComputer(
-      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false }) }),
+      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false, verifiedGit: receipt("key-fix") }) }),
       `/cloud/lanes/without-computer/${sharedLane}/moved`, env, "user-1",
-      (id) => removeCopiesOfMovedLane(env, "user-1", id, NOW),
+      (id, keep) => removeCopiesOfMovedLane(env, "user-1", id, NOW, keep?.verifiedGit),
     );
     expect([moveBranchRes.status, await moveBranchRes.json()]).toEqual([200, { forgotten: true }]);
     expect((await routeDeletedLanes(new Request(`https://directory.test/cloud/lanes/deleted/${sharedLane}`, { method: "DELETE" }), `/cloud/lanes/deleted/${sharedLane}`, env, "user-1", NOW)).status).toBe(200);
     expect((await env.DB.prepare("select machine_key, lane_id, deleted_lane_id from cloud_lane_backups order by machine_key, lane_id").all()).results).toEqual([
+      { machine_key: "key-fix-old", lane_id: sharedIgnored, deleted_lane_id: null },
+      { machine_key: "key-fix-old", lane_id: sharedLane, deleted_lane_id: null },
       { machine_key: "key-other", lane_id: sharedIgnored, deleted_lane_id: null },
       { machine_key: "key-other", lane_id: sharedLane, deleted_lane_id: null },
-    ].sort((a, b) => a.lane_id.localeCompare(b.lane_id)));
+    ].sort((a, b) => a.machine_key.localeCompare(b.machine_key) || a.lane_id.localeCompare(b.lane_id)));
 
-    // 5b. Ambiguous branch sources (no kept branch_ref and no branch on former_machine_key while two retired keys carry `fix` and `other`) fail safe on /moved.
+    // 5b. Without a kept branch or a branch on the former key, other computers cannot supply the missing branch.
     await seedBranches(null);
     const ambigRes = await routeLanesWithoutComputer(
-      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false }) }),
+      new Request(`https://directory.test/cloud/lanes/without-computer/${sharedLane}/moved`, { method: "POST", body: JSON.stringify({ toMachineKey: "key-own", keepBackups: false, verifiedGit: receipt("key-other") }) }),
       `/cloud/lanes/without-computer/${sharedLane}/moved`, env, "user-1",
-      (id) => removeCopiesOfMovedLane(env, "user-1", id, NOW),
+      (id, keep) => removeCopiesOfMovedLane(env, "user-1", id, NOW, keep?.verifiedGit),
     );
     expect([ambigRes.status, await ambigRes.json()]).toEqual([200, { forgotten: true }]);
     expect((await env.DB.prepare("select machine_key, lane_id, deleted_lane_id from cloud_lane_backups order by machine_key, lane_id").all()).results).toHaveLength(6);
@@ -840,7 +930,7 @@ describe("a backup delete that an upload overtakes", () => {
     // 5c. Stale /moved after the kept row disappears preserves all sealed backups.
     await seedBranches("fix");
     exec("delete from cloud_lanes_without_computer where lane_id = ?", sharedLane);
-    expect(await removeCopiesOfMovedLane(env, "user-1", sharedLane, NOW)).toEqual([]);
+    expect(await removeCopiesOfMovedLane(env, "user-1", sharedLane, NOW, receipt("key-fix"))).toEqual([]);
     expect((await env.DB.prepare("select count(*) as n from cloud_lane_backups where deleted_lane_id is null").first<{ n: number }>())?.n).toBe(6);
 
     // 5d. Intentional user DELETE semantics remain unchanged (same-project copies across branches move to undo together).
@@ -873,8 +963,8 @@ describe("a backup delete that an upload overtakes", () => {
       for (const [id, name] of [["lane-a", "A"], ["lane-b", "B"]] as const) {
         exec("insert into cloud_lanes_without_computer (user_id, lane_id, lane_name, project_origin, branch_ref, reason, type, cpu, memory_gb, former_instance_id, former_machine_key, created_at) values ('user-1', ?, ?, 'github.com/acme/web', ?, 'freed', 'default', 2, 4, 'gone', 'key-b', 1)", id, name, id);
       }
-      await seal("lane-a", { projectKey: "github.com/acme/web" });
-      await seal("lane-b", { projectKey: "github.com/acme/web" });
+      await seal("lane-a", { projectKey: "github.com/acme/web", branchRef: "lane-a" });
+      await seal("lane-b", { projectKey: "github.com/acme/web", branchRef: "lane-b" });
       await seal(igA, { projectKey: "github.com/acme/web", ignoredOf: { laneId: "lane-a", laneName: "A", branchRef: "lane-a" } });
       await seal(igB, { projectKey: "github.com/acme/web", ignoredOf: { laneId: "lane-b", laneName: "B", branchRef: "lane-b" } });
       await seal(webMain, { projectKey: "github.com/acme/web" });
@@ -908,8 +998,8 @@ describe("a backup delete that an upload overtakes", () => {
     // 2. Forced interleaving on POST /without-computer/:id/moved: both remove Git copies and prepare batches before either commits.
     await seedPair();
     const [movedA, movedB] = await Promise.all([
-      removeCopiesOfMovedLane(env, "user-1", "lane-a", NOW),
-      removeCopiesOfMovedLane(env, "user-1", "lane-b", NOW + 1),
+      removeCopiesOfMovedLane(env, "user-1", "lane-a", NOW, receipt("key-b")),
+      removeCopiesOfMovedLane(env, "user-1", "lane-b", NOW + 1, receipt("key-b")),
     ]);
     await commitForgetBatch("lane-a", movedA);
     expect(await mainOwner()).toBeNull();
@@ -958,6 +1048,16 @@ describe("a deleted lane's 30-day undo", () => {
     uploading = false;
     const ignored = ignoredCopyId("lane-1");
     for (const [key, laneId] of [["key-a", "lane-1"], ["key-b", "lane-1"], ["key-a", unownedBranchId("/w/web", "old")], ["key-a", ignored], ["key-b", ignored], ["key-b", "lane-2"]]) seedCopy(key!, laneId!);
+    // A second retired computer needs its own positive project evidence.
+    env = { ...env, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") };
+    const keys = (await userKeys(env, "user-1", NOW))!;
+    for (const id of ["lane-1", ignored]) {
+      const sealed = await sealJson(keys, `ade.cloud.backup.facts.v1\0user-1\0key-b\0${id}`, {
+        headSha: "a".repeat(40), baseSha: "b".repeat(40), commits: 1, files: 1, projectKey: "github.com/acme/web",
+        ...(id === ignored && { ignoredOf: { laneId: "lane-1", laneName: "Fix login", branchRef: "fix-login" } }),
+      });
+      exec("update cloud_lane_backups set fingerprint = ?, facts_sealed = ? where machine_key = 'key-b' and lane_id = ?", "c".repeat(64), sealed, id);
+    }
     expect(await deleteLane()).toBe(true);
     const all = ["lane-1", "lane-1", "lane-2", ignored, ignored, unownedBranchId("/w/web", "old")].sort();
     expect(await lanes()).toEqual(all);
