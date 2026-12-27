@@ -68599,6 +68599,22 @@ export function createAgentChatService(args: {
     },
   });
 
+  /** A child's report as the outbox and a forward to a moved parent carry it. */
+  const parentWakeOf = (delivery: ChildCompletionDelivery): ExternalParentWake => ({
+    parentSessionId: delivery.parentSessionId,
+    childSessionId: delivery.childSessionId,
+    childTitle: delivery.childTitle,
+    childProvider: delivery.childProvider,
+    spawnKind: delivery.spawnKind,
+    resultStatus: delivery.resultStatus,
+    summary: delivery.summary,
+    spawnCompletion: delivery.spawnCompletion,
+    wakeText: delivery.wakeText,
+    childProjectRoot: projectRoot,
+    ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
+    ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
+  });
+
   /**
    * Route one child completion into its parent: the `subagent_result` that
    * closes the parent's card, then a wake (subagent), nothing more for a chat
@@ -68631,21 +68647,7 @@ export function createAgentChatService(args: {
     // Deliver its progress normally there. Other quiet routes stay quiet.
     const progressToCli = spawnCompletion.quietProgress && isTrackedAgentCliSession(parentSessionId);
     const parentShouldWake = spawnKind === "subagent" && (delivery.routeQuietly !== true || progressToCli === true);
-    // This turn's report as the outbox and a forward to a moved parent carry it.
-    const parentWake: ExternalParentWake = {
-      parentSessionId,
-      childSessionId,
-      childTitle,
-      childProvider: delivery.childProvider,
-      spawnKind,
-      resultStatus,
-      summary,
-      spawnCompletion,
-      wakeText: delivery.wakeText,
-      childProjectRoot: projectRoot,
-      ...(delivery.routeQuietly ? { routeQuietly: true } : {}),
-      ...(delivery.ctoPrNumber != null ? { ctoPrNumber: delivery.ctoPrNumber } : {}),
-    };
+    const parentWake = parentWakeOf(delivery);
     // Shutting down, or the database closed under the delivery: a session read
     // from here would throw outside it, and says nothing about the parent.
     // Failed, not gone: the outbox keeps the report for the next start.
@@ -68674,7 +68676,7 @@ export function createAgentChatService(args: {
     };
     // The parent's move is being sent, so nothing is written into this copy.
     // A caller with its own retry (`onHeldForMove`: the outbox) is told so.
-    // Any other (a tracked CLI child's report keeps no retry) is handed to
+    // Any other (a report the outbox did not take before) is handed to
     // the outbox, which holds it while the move runs, passes it on once the
     // chat moved, and delivers it here if the move failed. False: no outbox,
     // and the caller's own failure path runs.
@@ -71110,7 +71112,23 @@ export function createAgentChatService(args: {
     readTerminalTail: readCliTerminalTail,
     childLabel: cliChildLabel,
     notifyParentOfSpawn: (sessionId, options) => notifyParentOfCliChildSpawn(sessionId, options),
-    deliverChildCompletionToParent: (delivery) => deliverChildCompletionToParent(delivery),
+    deliverChildCompletionToParent: (delivery) => {
+      const { parentSessionId, childSessionId, spawnKind } = delivery;
+      // To a chat here, a CLI's report is saved in the brain's outbox first, as
+      // a chat child's is: one held for a busy Lead must outlive a restart,
+      // because its card is already closed and no sweep would find it again. A
+      // CLI parent, or no outbox: delivered directly.
+      if (parentChatStillExists(parentSessionId) && getExternalParentRouter()?.queueLocal?.(parentWakeOf(delivery))) {
+        logger.info("agent_chat.spawn_completion_queued", {
+          childSessionId,
+          parentSessionId,
+          childTurnId: delivery.spawnCompletion.childTurnId,
+          spawnKind,
+        });
+        return;
+      }
+      deliverChildCompletionToParent(delivery);
+    },
   });
 
   // Native scheduled work from a tracked Claude Code CLI (`claudeCliScheduledWork.ts`).

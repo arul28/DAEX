@@ -2692,8 +2692,9 @@ child's current `spawnKind`.
   keeping the **end** of a long reply behind a "start was cut" line.
 - **Durable delivery:** with the brain's router, reports go through the brain's
   outbox (`router.queueLocal`, `crossScopeChats.ts`) under
-  `~/.ade/cross-machine/`, retried 30 s to 5 min for up to 24 h. One outbox
-  file per brain endpoint. Restart recovery does not report a turn it is about
+  `~/.ade/cross-machine/`, retried 30 s to 5 min for up to 24 h. A tracked CLI
+  child's reports to a chat go the same way; those to a CLI parent are held in
+  memory only. One outbox file per brain endpoint. Restart recovery does not report a turn it is about
   to continue.
 - **Batching:** for an idle parent, `createParentWakeBatcher` holds a result up
   to 15 s (`PARENT_WAKE_BATCH_HOLD_MS`) while siblings run, then wakes once.

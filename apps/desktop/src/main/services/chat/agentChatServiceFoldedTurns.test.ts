@@ -1,10 +1,16 @@
+import { createCrossScopeChats } from "../../../../../ade-cli/src/services/chat/crossScopeChats";
+import { createDefaultLeadConfig } from "../../../shared/lead";
 import { createCliChildReports } from "./cliChildReports";
+import { configureExternalChatStore, setExternalParentRouter } from "./externalChats";
 import {
   AgentChatEventEnvelope,
   claudeSdkCreateSessionCompat,
+  claudeSdkResumeSessionCompat,
   createClaudeStreamFixture,
   createService,
+  flushAllQueuedTranscriptWrites,
   fs,
+  installRealTranscriptParser,
   mockState,
   parseAgentChatTranscript,
   path,
@@ -38,6 +44,7 @@ describe("createAgentChatService", () => {
     } = {}) {
       const events: AgentChatEventEnvelope[] = [];
       let exitListener: ((event: any) => void) | null = null;
+      let turnEndedListener: ((event: any) => void) | null = null;
       const ptyService = {
         create: vi.fn(),
         sendToSession: vi.fn(),
@@ -65,6 +72,10 @@ describe("createAgentChatService", () => {
           exitListener = listener;
           return () => { exitListener = null; };
         }),
+        onTrackedCliTurnEnded: vi.fn((listener: (event: any) => void) => {
+          turnEndedListener = listener;
+          return () => { turnEndedListener = null; };
+        }),
       };
       const created = createService({
         onEvent: (event: AgentChatEventEnvelope) => events.push(event),
@@ -77,6 +88,8 @@ describe("createAgentChatService", () => {
         hasExitListener: () => exitListener != null,
         fireExit: (sessionId: string, exitCode: number | null) =>
           exitListener?.({ sessionId, exitCode, ptyId: "pty-cli", laneId: "lane-1", projectRoot: tmpRoot }),
+        fireTurnEnded: (sessionId: string, at: string) =>
+          turnEndedListener?.({ sessionId, laneId: "lane-1", turnStartedAt: at, endedAt: at, outcome: "done", source: "codex-osc" }),
       };
     }
 
@@ -403,6 +416,105 @@ describe("createAgentChatService", () => {
         await Promise.resolve();
 
         expect(events.filter((e) => e.event.type === "subagent_result")).toEqual([]);
+      });
+
+      it("delivers the reports held for a busy Lead, once each", async () => {
+        installRealTranscriptParser();
+        let finishReply!: () => void;
+        const replyFinished = new Promise<void>((resolve) => { finishReply = resolve; });
+        let markReplying!: () => void;
+        const replying = new Promise<void>((resolve) => { markReplying = resolve; });
+        let streams = 0;
+        const session = () => ({
+          send: vi.fn().mockResolvedValue(undefined),
+          stream: vi.fn(() => (async function* () {
+            streams += 1;
+            yield { type: "system", subtype: "init", session_id: "sdk-cli-lead", slash_commands: [] };
+            // The first is the session's warm-up, the second the Lead's reply.
+            if (streams === 2) {
+              markReplying();
+              await replyFinished;
+            }
+            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+          })()),
+          close: vi.fn(),
+          sessionId: "sdk-cli-lead",
+          setPermissionMode: vi.fn().mockResolvedValue(undefined),
+        } as any);
+        vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(session);
+        vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(session);
+
+        const stateDir = path.join(tmpHomeRoot, "outbox");
+        configureExternalChatStore(path.join(stateDir, "external-chats.json"));
+        let clock = Date.now();
+        /** A brain: the chat service with its terminals, and the real outbox on `stateDir`. */
+        const startBrain = () => {
+          const harness = createCliHarness();
+          const scope = { runtime: { agentChatService: harness.service, sessionService: harness.sessionService } as never };
+          const outbox = createCrossScopeChats({
+            projectRegistry: { list: () => [{ projectId: "project", rootPath: tmpRoot }] },
+            scopeRegistry: { get: async () => scope, getIfBooted: () => Promise.resolve(scope), isOpenBlocked: () => false },
+            personalChatScope: null,
+            deliverRemote: null,
+            stateDir,
+            now: () => clock,
+          });
+          const clearRouter = setExternalParentRouter(outbox.router);
+          const stop = async () => {
+            outbox.stop();
+            await harness.service.disposeAll();
+            clearRouter();
+            await flushAllQueuedTranscriptWrites();
+          };
+          return { ...harness, outbox, stop };
+        };
+
+        let brain = startBrain();
+        /** The runs the Lead heard of from this brain: a wake, or a row under one. */
+        const heard = (leadId: string) => brain.events
+          .filter((e) => e.sessionId === leadId)
+          .map((e) => ((e.event as any).metadata ?? (e.event as any).detail)?.spawnCompletion?.childTurnId)
+          .filter(Boolean)
+          .sort();
+        try {
+          const lead = await brain.service.createSession({
+            laneId: "lane-1", provider: "claude", model: "opus", lead: createDefaultLeadConfig({ seed: "cli-lead" }),
+          });
+          seedCliChild(brain.sessionService, { id: "cli-turn", parentId: lead.id });
+          const exited = seedCliChild(brain.sessionService, { id: "cli-exit", parentId: lead.id });
+          await brain.service.sendMessage({ sessionId: lead.id, text: "Start both." });
+          await replying;
+          brain.fireTurnEnded("cli-turn", CLI_ENDED_AT);
+          endCliChild(exited, "completed", 0);
+          brain.fireExit("cli-exit", 0);
+          // Both cards close now, so no sweep looks for these reports again.
+          await vi.waitFor(() => {
+            expect(brain.events.filter((e) => e.sessionId === lead.id && e.event.type === "subagent_result")).toHaveLength(2);
+          }, { timeout: 5_000 });
+          expect(heard(lead.id)).toEqual([]);
+          await brain.stop();
+          finishReply();
+
+          brain = startBrain();
+          brain.service.reconcileStaleRuns();
+          clock += 31_000;
+          await brain.outbox.pump();
+          await vi.waitFor(() => {
+            expect(heard(lead.id)).toEqual([`cli-exit:${CLI_ENDED_AT}`, `cli-turn:${CLI_ENDED_AT}`]);
+          }, { timeout: 5_000 });
+          expect(brain.events.some((e) => e.event.type === "user_message" && e.event.metadata?.spawnCompletion)).toBe(true);
+          // The outbox asks again, finds both in the Lead's history, and is done.
+          clock += 10 * 60_000;
+          await brain.outbox.pump();
+          expect(heard(lead.id)).toHaveLength(2);
+          clock += 10 * 60_000;
+          await brain.outbox.pump();
+          expect(brain.outbox.hasActiveDeliveries()).toBe(false);
+        } finally {
+          finishReply();
+          await brain.stop();
+          configureExternalChatStore(null);
+        }
       });
     });
 
