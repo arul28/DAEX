@@ -142,7 +142,7 @@ export function AgentStepEditor({
         value={step.sessionTitle ?? ""}
         onChange={(v) => onChange({ ...step, sessionTitle: v })}
         triggerType={triggerType}
-        placeholder="Thread title (optional)"
+        placeholder="Chat title (optional)"
         showVariables={false}
       />
       <VariableTextarea

@@ -195,7 +195,7 @@ function Screens() {
           </Phone>
           <p className="mt-3 flex items-center gap-1.5 text-[13.5px] font-semibold text-white">
             <Smartphone className="h-4 w-4 text-[#c9b8ff]" />
-            Same thread on iPhone
+            Same chat on iPhone
           </p>
         </div>
       </div>

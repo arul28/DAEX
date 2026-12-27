@@ -864,7 +864,7 @@ export const HOST_CONTINUATION_REASON_LABEL: Readonly<Record<AgentChatHostContin
   cto_follow: "News from chats it follows",
   cto_reaction_action: "Acted on your reaction",
   cto_reaction_wake: "Noted your reaction",
-  continuity_recovery: `Rebuilt this chat's thread from ${BRAND.NAME} history`,
+  continuity_recovery: `Rebuilt this chat from ${BRAND.NAME} history`,
   plan_followup: "Sent your plan decision",
   background_work_ended: "A background job it was waiting on finished",
   background_work_lost: "Background work it was waiting on was lost",

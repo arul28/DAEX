@@ -90,7 +90,7 @@ export function createFollowChatTool(args: {
               error: elsewhere ? `Chat '${sessionId}' runs on ${elsewhere}. ${NOT_HERE}` : `Chat '${sessionId}' is not on this machine. ${NOT_HERE}`,
             };
           }
-          if (chat.isCto) return { success: false, error: "That is your own thread." };
+          if (chat.isCto) return { success: false, error: "That is your own chat." };
           label = chat.title;
         } else if (laneId) {
           const lane = (await args.listLanes()).find((row) => row.id === laneId);

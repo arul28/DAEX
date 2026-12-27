@@ -301,7 +301,7 @@ export const TEMPLATES: AutomationTemplate[] = [
   {
     id: "pr-comment-responder",
     name: "PR comment responder",
-    description: "When someone comments on a PR, spin up a reply thread scoped to the comment.",
+    description: "When someone comments on a PR, spin up a reply chat scoped to the comment.",
     group: "Agent workflows",
     triggerType: "github.pr_commented",
     whatYouConfigure: ["Repository", "Reply prompt"],

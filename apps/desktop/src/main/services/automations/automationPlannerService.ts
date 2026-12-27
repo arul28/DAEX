@@ -1712,7 +1712,7 @@ export function createAutomationPlannerService({
         actions.unshift({
           index: -1,
           type: "agent-session",
-          summary: "Send the prompt to an automation-only agent thread",
+          summary: "Send the prompt to an automation-only agent chat",
           warnings: [],
         });
       }
@@ -1731,7 +1731,7 @@ export function createAutomationPlannerService({
         notes.push("Run output stays in Automations history and does not appear in Work chat.");
       }
       if (execution.kind === "built-in") {
-        notes.push("Built-in tasks run directly without launching a chat thread.");
+        notes.push("Built-in tasks run directly without launching a chat.");
       }
       if (execution.laneMode === "require-on-trigger") {
         notes.push("Lane resolution: trigger caller must supply a lane.");

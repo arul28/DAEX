@@ -119,18 +119,18 @@ function failureCopy(reason: RecoveryFailureReason, isScout: boolean, switchedTo
       return isScout ? `This ${BRAND.BOT_NOUN} is already reconnected.` : "This chat is already reconnected.";
     case "unsupported_provider":
       return isScout
-        ? "This AI provider can't be reconnected automatically. Start a fresh thread to continue."
+        ? "This AI provider can't be reconnected automatically. Start a fresh chat to continue."
         : "This AI provider can't be reconnected automatically. Start a new chat to continue.";
     case "transient":
       return "That didn't work either. Wait a moment and try again.";
     default:
       if (switchedToHistory) {
         return isScout
-          ? "Couldn't reach the original thread. Reconnect from history or start a fresh thread."
-          : "Couldn't reach the original thread. Reconnect from history or start a new chat.";
+          ? "Couldn't reach the original chat. Reconnect from history or start a fresh chat."
+          : "Couldn't reach the original chat. Reconnect from history or start a new chat.";
       }
       return isScout
-        ? "That didn't work either. Start a fresh thread to keep going."
+        ? "That didn't work either. Start a fresh chat to keep going."
         : "That didn't work either. Start a new chat to keep going.";
   }
 }
@@ -273,7 +273,7 @@ export function ChatContinuityRecoveryCard({
             },
           },
           {
-            label: isScout ? "Start fresh thread" : "Start a new chat",
+            label: isScout ? "Start fresh chat" : "Start a new chat",
             variant: "secondary",
             busy: pendingMode === "start_new_chat",
             disabled: blocked,

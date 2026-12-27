@@ -680,7 +680,7 @@ export async function executeGeminiVoiceTool(
           const isCurrent = targetSessionId === ctx.sessionId;
           return wrap(
             true,
-            isCurrent ? "Thread history" : "Read chat",
+            isCurrent ? "Chat history" : "Read chat",
             `${messages.length} ${messages.length === 1 ? "message" : "messages"}`,
             { sessionId: targetSessionId, isCurrentThread: isCurrent, messages },
           );

@@ -276,7 +276,7 @@ async function runApplyProfile(context: QuickSlotContext, args?: QuickSlotArgs):
     showToast({
       title: `${profile.name} is now this chat's model`,
       message: snapshot.provider && profile.modelId !== snapshot.modelId
-        ? "Applies to your next message. If this changes harnesses, the thread's runtime context ends."
+        ? "Applies to your next message. If this changes harnesses, the chat's runtime context ends."
         : "Applies to your next message.",
       tone: "success",
       actions: before.modelId
