@@ -57,6 +57,7 @@ export const ISOLATED_FAILURES = {
     device_login: ["persist_failed", "invalid_response"],
     github_login: ["invalid_url"],
     background_service: ["stop_failed"],
+    copilot_model_discovery: ["protocol_mismatch", "init_rpc_missing", "models_rpc_missing", "init_retries_exhausted"],
   },
   renderer_failure: {
     web_diff_save: ["missing_descriptor", "missing_project", "timeout", "outcome_unknown"],
