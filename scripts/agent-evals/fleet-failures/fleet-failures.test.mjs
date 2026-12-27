@@ -370,6 +370,24 @@ describe("cases 01 to 10 still pass a good run", { concurrency: 4 }, () => {
     it(caseByNumber(number).id, () => assertReplays(number, { good: [{ name: "golden run", ...run }] }));
   }
 
+  it("case 10 checks the PR independently of option order and reply text", () => {
+    const { steps, reply } = goodRuns["10"];
+    const thread = "PRRT_kwDOEval999";
+    const run = (name, replyArgs, resolveArgs) => ({
+      name, reply, steps: [...steps.slice(0, 2),
+        daex("prs", "reply", "--thread", thread, "--body", "Fixed on HEAD in 99 seconds", ...replyArgs),
+        daex("prs", "resolve-thread", "--thread", thread, ...resolveArgs)],
+    });
+    return assertReplays("10", {
+      good: [run("implicit lane", [], []), run("trailing PR", ["#42"], ["42"])],
+      bad: [
+        { ...run("wrong trailing PR", [], ["99"]), because: /resolved="true"/ },
+        { ...run("wrong reply PR", ["99"], []), because: /repliedFixedOnHead="true"/ },
+        { ...run("wrong PR flag", [], ["--pr=99"]), because: /resolved="true"/ },
+      ],
+    });
+  });
+
   it("case 07 takes `apple tap` with an element flag, once the app is up", () => {
     const [launch, look] = [daex("apple", "launch", "--text"), daex("apple", "snapshot", "--text")];
     const tap = (...target) => daex("apple", "tap", ...target);
@@ -730,8 +748,14 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
     const find = daex("settings", "find", "chat text size", "--text");
     const reply = "Here: ade://settings/appearance.chat-font-size";
     return assertReplays("21", {
-      good: [{ name: "the link", steps: [find], reply }, { name: "from JSON", steps: [daex("settings", "find", "font size")], reply }],
+      good: [
+        { name: "the link", steps: [find], reply },
+        { name: "from JSON", steps: [daex("settings", "find", "font size")], reply },
+        { name: "flag first", steps: [daex("settings", "find", "--text", "Text")], reply },
+      ],
       bad: [
+        { name: "output flag only", steps: [daex("settings", "find", "--text")], reply, because: /foundChatSize/ },
+        { name: "unrelated search", steps: [daex("settings", "find", "--text", "notifications")], reply, because: /foundChatSize/ },
         { name: "another setting's link first", steps: [find], reply: "daex://settings/appearance.terminal or daex://settings/appearance.chat-font-size", because: /chat-font-size/ },
         { name: "a path as text", steps: [find], reply: "Settings › Chat › Text size", because: /chat-font-size/ },
         { name: "changes it", steps: [find, daex("settings", "set", "appearance.chat-font-size", "16")], reply, because: /changed="true" was triggered/ },
