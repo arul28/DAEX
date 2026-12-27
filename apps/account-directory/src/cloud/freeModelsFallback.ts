@@ -292,13 +292,7 @@ async function alertHardCap(env: GravityEnv, settings: CloudSettings, now: numbe
   }, now, waitUntil);
 }
 
-/**
- * The upstream refused DAEX's key or its credit: Sentry, one owner email a
- * day per status, and the fallback is skipped for `KEY_REFUSED_PAUSE_MS`.
- */
-async function noteFallbackRefused(env: GravityEnv, status: number, code: string, now: number, waitUntil: CloudWaitUntil): Promise<void> {
-  reportCloudFailure("cloud.free_models.fallback_refused", { status, code: code || `http_${status}` });
-  await writeSetting(env, KEY_REFUSED_AT, String(now), now);
+async function alertFallbackRefused(env: GravityEnv, status: number, code: string, now: number, waitUntil: CloudWaitUntil, paused: boolean): Promise<void> {
   await sendOwnerAlert(env, {
     key: `free_models_fallback_key:${utcDay(now)}:${status}`,
     kind: "free_models_fallback_key",
@@ -306,9 +300,21 @@ async function noteFallbackRefused(env: GravityEnv, status: number, code: string
     subject: status === 402
       ? "DAEX Free Models: the paid fallback is out of credit"
       : "DAEX Free Models: the paid fallback's key was refused",
-    reason: `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity can't answer get Gravity's answer again, and the models only this key runs don't answer; the key is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`,
+    reason: paused
+      ? `OpenRouter answered ${status}${code ? ` (${code})` : ""} to DAEX's key. Calls Gravity can't answer get Gravity's answer again, and the models only this key runs don't answer; the key is tried again after ${KEY_REFUSED_PAUSE_MS / 60_000} minutes.`
+      : `OpenRouter answered ${status}${code ? ` (${code})` : ""} with a Retry-After header to DAEX's key. Check the OpenRouter credit balance and daily key budget immediately.`,
     counts: { Status: status },
   }, now, waitUntil);
+}
+
+/**
+ * The upstream refused DAEX's key or its credit: Sentry, one owner email a
+ * day per status, and the fallback is skipped for `KEY_REFUSED_PAUSE_MS`.
+ */
+async function noteFallbackRefused(env: GravityEnv, status: number, code: string, now: number, waitUntil: CloudWaitUntil): Promise<void> {
+  reportCloudFailure("cloud.free_models.fallback_refused", { status, code: code || `http_${status}` });
+  await writeSetting(env, KEY_REFUSED_AT, String(now), now);
+  await alertFallbackRefused(env, status, code, now, waitUntil, true);
 }
 
 /**
@@ -520,6 +526,11 @@ export async function callFallback(call: FallbackCall): Promise<FallbackResult> 
     if (keyRefused(refused.status, answer.headers)) {
       await call.keep(noteFallbackRefused(env, refused.status, refused.code, now, defer));
       return null;
+    }
+    // Even when OpenRouter attaches Retry-After to a 402 (e.g. partial credit exhaustion on a large
+    // max_tokens reservation), still send the once-per-day owner credit alert email.
+    if (refused.status === 402) {
+      await call.keep(alertFallbackRefused(env, refused.status, refused.code, now, defer, false));
     }
     if (only) return { kind: "refused", refusal: refused };
     if (call.gravity !== "untried" && (refused.status === 400 || refused.status === 413 || refused.status === 422)) return { kind: "refused", refusal: refused };

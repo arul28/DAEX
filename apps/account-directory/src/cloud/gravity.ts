@@ -1087,12 +1087,37 @@ async function noteFreeModelsOwnNetwork(env: GravityEnv, userId: string, asn: nu
  *   this server's clock (`claimCardSlot`). Docked above the prompt box.
  * - `phase: "routed"` (`handleRoutedAd`): a card for a lane the chat made.
  */
+const ADBLOCK_PROBE_WINDOW_MS = 60_000;
+const ADBLOCK_PROBE_PER_MINUTE = 30;
+const ADBLOCK_PROBE_CACHE_LIMIT = 2_000;
+const adBlockProbeWindows = new Map<string, { window: number; count: number }>();
+
+/** In-memory per-isolate rate check for `probe:adblock` so diagnostic probes stay bounded with zero D1 writes. */
+function takeAdBlockProbe(userId: string, now: number): boolean {
+  const window = Math.floor(now / ADBLOCK_PROBE_WINDOW_MS);
+  const current = adBlockProbeWindows.get(userId);
+  if (current && current.window === window) {
+    if (current.count >= ADBLOCK_PROBE_PER_MINUTE) return false;
+    current.count += 1;
+    return true;
+  }
+  if (adBlockProbeWindows.size >= ADBLOCK_PROBE_CACHE_LIMIT) {
+    const oldest = adBlockProbeWindows.keys().next().value;
+    if (oldest !== undefined) adBlockProbeWindows.delete(oldest);
+  }
+  adBlockProbeWindows.set(userId, { window, count: 1 });
+  return true;
+}
+
 async function handleAd(request: Request, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response> {
   const body = await readJson(request);
   const chatId = shortString(body?.chatId, 160);
   const turnId = shortString(body?.turnId, 160);
   const device = readDevice(body?.device);
-  if (turnId === "probe:adblock") return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
+  if (turnId === "probe:adblock") {
+    if (!takeAdBlockProbe(userId, now)) return tooManyRequests();
+    return json({ ad: null, reason: "no_fill" } satisfies CloudSponsoredAdAnswer);
+  }
   if (!await takeRequest(env, userId, "sponsored", now)) return tooManyRequests();
   if (!body) return badRequest(UNREADABLE_REQUEST_MESSAGE);
   if (!chatId || !ROW_ID.test(chatId) || !turnId || !ROW_ID.test(turnId) || !device) return badRequest("Name the chat, its reply and the device.");
@@ -1297,16 +1322,19 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // plus a live Cloud iPhone linked to this chat mid-turn (`cloud_phone_chats`).
     const turn = await timedTurnOf(env, userId, chatId, turnId, now);
     if (!turn) return none("no_turn");
-    // With Pricing v3 off, verify the Free Models chat is actually still active (had recent
-    // inference or a fresh Send row within the 45-minute card cover window) so a completed
-    // turn whose reply-end call was dropped cannot claim timed cards for 12 hours.
+    // With Pricing v3 off, verify the Free Models chat is actually still active (recent
+    // inference start/finish or Send row within the 45-minute card cover window, or a live
+    // in-flight own-key hold within 3 hours) so a completed turn whose reply-end call dropped
+    // cannot claim timed cards for 12 hours while long-running streams stay eligible.
     if (free && !v3) {
       const freshCutoff = now - 45 * 60_000;
+      const liveHoldCutoff = now - 3 * 60 * 60_000;
       const activeChat = await env.DB.prepare(`
         select
           exists (select 1 from cloud_free_model_chats where user_id = ?1 and chat_id = ?2 and last_at >= ?3)
-          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3) as active
-      `).bind(userId, chatId, freshCutoff, turnId).first<{ active: number }>();
+          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3)
+          or exists (select 1 from cloud_free_model_holds where user_id = ?1 and stopped_at is null and created_at >= ?5) as active
+      `).bind(userId, chatId, freshCutoff, turnId, liveHoldCutoff).first<{ active: number }>();
       if (!activeChat?.active) return none("no_turn");
     }
     const baseNamed = namedByTurn(targets, turn.named);
@@ -1379,7 +1407,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
    * (`turnRequestTargets`), its window from now. A free-model chat on the person's own machine counts only
    * for the owner's report.
    */
-  const backCard = async (kept: { at: number; prefetched?: boolean; prefetchTargets?: PrefetchTargets } | null): Promise<void> => {
+  const backCard = async (kept: { at: number; prefetched?: boolean; prefetchTargets?: PrefetchTargets; deferredSendTargets?: boolean } | null): Promise<void> => {
     // Background prefetch NEVER writes a proof or send mark: billing proofs stay strictly gated on on-screen display.
     if (backed || isPrefetch) return;
     backed = true;
@@ -1394,10 +1422,11 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
       }
       let named: ProofTargets;
       if (kept && !kept.prefetched) {
-        // Send can beat the first inference. Only an absent mark and proof allow
-        // the verified reply to supply targets. A mismatched mark stays binding.
+        // Send can beat the first inference. Only when Send explicitly marked deferred
+        // target verification (`deferredSendTargets`) and no Send mark/proof exists may
+        // the verified reply supply targets; a failed Send mark write stays empty.
         const fromSend = await turnRequestTargets(env, userId, chatId, turnId, targets)
-          ?? (free?.verifiedChat ? targets : { instanceId: null, phoneId: null });
+          ?? (kept.deferredSendTargets && free?.verifiedChat ? targets : { instanceId: null, phoneId: null });
         const linkedPhone = targets.phoneId && !fromSend.phoneId && (eligiblePhone?.linked || await phoneLinkedToChat(env, userId, targets.phoneId, chatId))
           ? targets.phoneId
           : null;
@@ -1439,8 +1468,8 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     }
   };
   /** This ask read the answer of the turn's request made at `at`: its card request, and at the reply's end the meter's. */
-  const keptCard = async (at: number, prefetched?: boolean, prefetchTargets?: PrefetchTargets): Promise<void> => {
-    await backCard({ at, prefetched, prefetchTargets });
+  const keptCard = async (at: number, prefetched?: boolean, prefetchTargets?: PrefetchTargets, deferredSendTargets?: boolean): Promise<void> => {
+    await backCard({ at, prefetched, prefetchTargets, deferredSendTargets });
     if (!atSend) await meterStartsOver();
   };
   let stored = await readTurn(env, userId, chatId, storedTurnId, placementId, format, now);
@@ -1556,12 +1585,12 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
         reportCloudFailure("cloud.sponsored.shown_failed", { message: error instanceof Error ? error.message : "unknown" });
         return none("unavailable");
       }
-      await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets);
+      await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets);
       if (found.firstShow && !free && lookUnder) await noteCardRequest(env, account, request, who, { chatId, turnId, instanceId: cloudInstanceId }, lookUnder, now, waitUntil);
       return json(found.answer);
     }
     // A request went for this turn at its claim: its answer, read here, makes this ask a card request then.
-    await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets);
+    await keptCard(found.claimedAt, found.prefetched, found.prefetchTargets, found.deferredSendTargets);
     if (found.hidden || found.state === "retrying") return none("no_fill");
     return found.state === "answer" ? kept(found) : none("no_fill");
   };
@@ -1713,7 +1742,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
   // real ad a later request of it got, which sets the streak back (`askGravity`). A second request adds none.
   const withIt = cardRequest ? noFillOf(answer) : undefined;
   // Its claim was taken over meanwhile (`claimRetry`, a stale claim): the turn's kept answer, never a second card.
-  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
+  if (!(await saveTurn(env, userId, chatId, storedTurnId, claimedAt, answer, { fromSend: atSend, fromPrefetch: isPrefetch, deferredSendTargets: atSend && free != null && !free.verifiedChat, prefetchTargets, withIt }))) return keptOf(await readTurn(env, userId, chatId, storedTurnId, placementId, format, now));
   return drawn(answer);
 }
 

@@ -24,6 +24,13 @@ const PENDING_RETRY = "pending_retry";
  */
 const SEND_NO_FILL = "no_fill_send";
 /**
+ * A filled `phase: "send"` card saved before a brand-new DAEX Free Models chat
+ * had its first server-recorded inference (`verifiedChat === false`): target
+ * verification was intentionally deferred to reply end, distinct from a failed
+ * Send mark write.
+ */
+const SEND_DEFERRED_TARGETS = "send_deferred_targets";
+/**
  * A card saved by a quiet background pre-fetch (`phase: "prefetch"`): `ad_json`
  * is present and `shown_by = ''`, and ZERO ad-price proof or `ask:<turn>` mark
  * was written yet. Encodes the server-verified targets present when Gravity
@@ -75,6 +82,8 @@ export type StoredTurn = {
   hidden?: boolean;
   /** True when another surface already claimed this prefetched card (`shown_by` belongs to another placement). */
   shownElsewhere?: boolean;
+  /** True when a Free Models Send card intentionally deferred target verification before first inference. */
+  deferredSendTargets?: boolean;
 };
 
 /**
@@ -99,9 +108,10 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
   const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
   const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
+  const deferredMeta = row.reason === SEND_DEFERRED_TARGETS ? { deferredSendTargets: true as const } : {};
   if (row.hidden_at != null) {
     const shownElsewhere = Boolean(prefetched && row.shown_by && row.shown_by !== placementId);
-    return { answer: noFill, state: "answer", claimedAt, hidden: true, ...prefetchMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
+    return { answer: noFill, state: "answer", claimedAt, hidden: true, ...prefetchMeta, ...deferredMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
   }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
@@ -140,9 +150,9 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
     return { answer: noFill, state: "answer", claimedAt };
   }
   const firstShow = unshown;
-  if (!elsewhere && sameFormat) return { answer: { ad }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
+  if (!elsewhere && sameFormat) return { answer: { ad }, state: "answer", claimedAt, firstShow, ...prefetchMeta, ...deferredMeta };
   const { gravity: _design, ...plain } = ad;
-  return { answer: { ad: plain }, state: "answer", claimedAt, firstShow, ...prefetchMeta };
+  return { answer: { ad: plain }, state: "answer", claimedAt, firstShow, ...prefetchMeta, ...deferredMeta };
 }
 
 /**
@@ -196,9 +206,9 @@ export async function cardRequestOut(env: GravityEnv, userId: string, chatId: st
  * `withIt`: writes in the answer's own transaction, each only while the guard
  * it is given holds (this claim saved the answer).
  */
-export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
+export async function saveTurn(env: GravityEnv, userId: string, chatId: string, turnId: string, claimedAt: number, answer: CloudSponsoredAdAnswer, { fromSend = false, fromPrefetch = false, deferredSendTargets = false, prefetchTargets, sessionChatId, withIt }: { fromSend?: boolean; fromPrefetch?: boolean; deferredSendTargets?: boolean; prefetchTargets?: PrefetchTargets; sessionChatId?: string; withIt?: (saved: { sql: string; binds: unknown[] }) => D1PreparedStatement[] } = {}): Promise<boolean> {
   const reason = answer.ad
-    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : null)
+    ? (fromPrefetch ? encodePrefetchReason(prefetchTargets) : fromSend && deferredSendTargets ? SEND_DEFERRED_TARGETS : null)
     : fromSend && (answer.reason ?? "no_fill") === "no_fill" ? SEND_NO_FILL : answer.reason ?? "no_fill";
   const save = env.DB.prepare(`
     update cloud_sponsored_turns set ad_json = ?, reason = ?, session_chat_id = ?

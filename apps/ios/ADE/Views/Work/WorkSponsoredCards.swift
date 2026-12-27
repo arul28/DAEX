@@ -320,6 +320,13 @@ struct WorkSponsoredReplySlot: View {
     let delivers = deliversNotice
     guard cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt || delivers, !store.hasConfirmedTurn(turnKey),
           store.noticeTurns[turnKey] == nil else { return }
+    if !delivers {
+      // Wait for an in-flight Send request before recording `.belowReply` so a fast turn cannot
+      // steal a docked Send placement before its `.abovePrompt` format is recorded.
+      await store.waitForSend(turnKey: turnKey)
+      guard !Task.isCancelled, cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt,
+            !store.hasConfirmedTurn(turnKey), store.noticeTurns[turnKey] == nil else { return }
+    }
     if delivers { store.noteAdsNoticeTurn(turnKey) }
     await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: delivers ? .belowReply : shownFormat, freeModels: freeModels, store: store)
     // The notice went out with this request (or it failed): read the account so the

@@ -950,10 +950,10 @@ async function recordUsage(env: GravityEnv, userId: string, chatId: string, mode
   const lastUsage = model == null ? null : JSON.stringify({ model, inputTokens, cachedInputTokens, outputTokens });
   await env.DB.batch([
     env.DB.prepare(`
-      update cloud_free_model_chats set input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?, output_tokens = output_tokens + ?,
+      update cloud_free_model_chats set last_at = max(last_at, ?), input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?, output_tokens = output_tokens + ?,
         last_usage_json = coalesce(?, last_usage_json), last_usage_at = case when ? is null then last_usage_at else ? end
       where user_id = ? and chat_id = ?
-    `).bind(inputTokens, cachedInputTokens, outputTokens, lastUsage, lastUsage, now, userId, chatId),
+    `).bind(now, inputTokens, cachedInputTokens, outputTokens, lastUsage, lastUsage, now, userId, chatId),
     meterTokensStatement(env, userId, Math.max(0, inputTokens - cachedInputTokens), now),
     add("fm_input_tokens", inputTokens),
     add("fm_cached_input_tokens", cachedInputTokens),

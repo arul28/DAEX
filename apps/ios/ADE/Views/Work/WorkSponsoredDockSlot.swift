@@ -372,8 +372,8 @@ struct WorkSponsoredDockSlot: View {
         if noTurnCount >= 3 { return }
         waitSec = 60
       } else if let reason = answer.reason, workSponsoredCardStops.contains(reason) {
-        // `unverified` is network-scoped and recoverable when the user changes networks or reopens the chat.
-        if reason != "unverified" {
+        // `unverified` and `country` are network/location-scoped and recoverable when eligibility changes or the chat reopens.
+        if reason != "unverified" && reason != "country" {
           store.stoppedTimedTurnByChat[sessionId] = turn.turnId
         }
         timedCard = nil
