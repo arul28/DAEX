@@ -310,6 +310,11 @@ function invalidateSavedChatPageCacheForChat(bridge: SavedChatsBridge, chatId: s
   }
 }
 
+function isIndexedSavedChatLocation(location: SavedChatLocation): boolean {
+  const indexed = savedChatLocationForSession(location.chatId);
+  return indexed != null && indexed.readMachineKey === location.readMachineKey;
+}
+
 function readCachedSavedChatPage(
   bridge: SavedChatsBridge,
   location: SavedChatLocation,
@@ -317,9 +322,13 @@ function readCachedSavedChatPage(
 ): Promise<CloudSavedChatPage | null> {
   const lastSeq = typeof location.row.lastSeq === "number" ? location.row.lastSeq : 0;
   const updatedAt = typeof location.row.updatedAt === "number" ? location.row.updatedAt : 0;
-  // Synthetic fallback locations (0/0) have unknown freshness; skip the cache so
-  // we never pin an unversioned read.
-  const cacheable = lastSeq > 0 || updatedAt > 0 || before != null;
+  // Older parts (`before != null`) are immutable by sequence number. The latest
+  // page (`before == null`) is only cacheable when the live sidebar index still
+  // tracks this chat's `(lastSeq, updatedAt)` so newer uploads advance the key;
+  // unindexed `answeredSavedCopies` fallbacks and `0/0` synthetic rows always
+  // revalidate against `bridge.read`.
+  const cacheable = before != null
+    || ((lastSeq > 0 || updatedAt > 0) && isIndexedSavedChatLocation(location));
   if (!cacheable) {
     return bridge.read({
       machineKey: location.readMachineKey,

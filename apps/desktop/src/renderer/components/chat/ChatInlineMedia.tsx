@@ -69,9 +69,16 @@ type CachedInlineImageBlob = {
   pinKey: string | null;
   refCount: number;
   evicted: boolean;
+  revoked: boolean;
+};
+type InFlightInlineImage = {
+  pinKey: string | null;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<CachedInlineImageBlob | null>;
 };
 const inlineImageBlobCache = new Map<string, CachedInlineImageBlob>();
-const inlineImageInFlight = new Map<string, { pinKey: string | null; promise: Promise<CachedInlineImageBlob | null> }>();
+const inlineImageInFlight = new Map<string, InFlightInlineImage>();
 let inlineImageBlobCacheBytes = 0;
 
 function mediaTargetCacheKey(pinKey: string | null | undefined, laneId: string | null, src: string): string {
@@ -107,10 +114,16 @@ function retainInlineImageEntry(entry: CachedInlineImageBlob): void {
   entry.refCount += 1;
 }
 
+function revokeInlineImageEntry(entry: CachedInlineImageBlob): void {
+  if (entry.revoked) return;
+  entry.revoked = true;
+  URL.revokeObjectURL(entry.url);
+}
+
 function releaseInlineImageEntry(entry: CachedInlineImageBlob): void {
   entry.refCount = Math.max(0, entry.refCount - 1);
   if (entry.evicted && entry.refCount === 0) {
-    URL.revokeObjectURL(entry.url);
+    revokeInlineImageEntry(entry);
   }
 }
 
@@ -119,7 +132,7 @@ function evictInlineImageEntry(key: string, entry: CachedInlineImageBlob): void 
   inlineImageBlobCacheBytes = Math.max(0, inlineImageBlobCacheBytes - entry.bytes);
   entry.evicted = true;
   if (entry.refCount === 0) {
-    URL.revokeObjectURL(entry.url);
+    revokeInlineImageEntry(entry);
   }
 }
 
@@ -136,12 +149,20 @@ function storeCachedInlineImageBlob(
   url: string,
   bytes: number,
   pinKey: string | null,
+  initialRefCount = 0,
 ): CachedInlineImageBlob {
   const existing = inlineImageBlobCache.get(key);
   if (existing) {
     evictInlineImageEntry(key, existing);
   }
-  const entry: CachedInlineImageBlob = { url, bytes, pinKey, refCount: 0, evicted: false };
+  const entry: CachedInlineImageBlob = {
+    url,
+    bytes,
+    pinKey,
+    refCount: initialRefCount,
+    evicted: false,
+    revoked: false,
+  };
   inlineImageBlobCache.set(key, entry);
   inlineImageBlobCacheBytes += bytes;
   trimInlineImageBlobCache(INLINE_IMAGE_BLOB_CACHE_MAX_BYTES, key);
@@ -458,6 +479,7 @@ function InlineImage({
 }) {
   const pinKey = pin?.key ?? null;
   const accountEpoch = useAccountOwnedReadEpoch(pinKey);
+  const usePersistentCache = Boolean(cacheVersion);
   const cacheKey = inlineImageCacheKey(pinKey, target, cacheVersion);
   const [imageState, setImageState] = useState<{
     key: string;
@@ -465,7 +487,7 @@ function InlineImage({
     failed: boolean;
   }>(() => ({
     key: cacheKey,
-    entry: peekCachedInlineImageEntry(cacheKey),
+    entry: usePersistentCache ? peekCachedInlineImageEntry(cacheKey) : null,
     failed: false,
   }));
 
@@ -481,8 +503,16 @@ function InlineImage({
       retainInlineImageEntry(entry);
       retained = entry;
     };
-    const cached = peekCachedInlineImageEntry(cacheKey);
-    if (cached) {
+    const adoptRetained = (entry: CachedInlineImageBlob) => {
+      if (retained === entry) {
+        releaseInlineImageEntry(entry);
+        return;
+      }
+      if (retained) releaseInlineImageEntry(retained);
+      retained = entry;
+    };
+    const cached = usePersistentCache ? peekCachedInlineImageEntry(cacheKey) : null;
+    if (cached && !cached.revoked) {
       hold(cached);
       setImageState({ key: cacheKey, entry: cached, failed: false });
       return () => {
@@ -492,8 +522,51 @@ function InlineImage({
     let cancelled = false;
     const stamp = accountReadStamp();
     setImageState({ key: cacheKey, entry: null, failed: false });
+    if (!usePersistentCache) {
+      // Unversioned callers (no per-message scope key) bypass persistent blob
+      // reuse so rewritten workspace files never bleed stale images across
+      // separate messages.
+      void Promise.resolve()
+        .then(() => streamFileBytes(
+          createPinnedFilesApi(requireChatPin(pin)),
+          target.workspaceId,
+          target.relativePath,
+          { maxBytes: INLINE_IMAGE_MAX_BYTES },
+        ))
+        .then((bytes) => {
+          if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
+          const objectUrl = URL.createObjectURL(new Blob([bytes], { type: inlineMediaMime(name) }));
+          const localEntry: CachedInlineImageBlob = {
+            url: objectUrl,
+            bytes: bytes.byteLength,
+            pinKey,
+            refCount: 1,
+            evicted: true,
+            revoked: false,
+          };
+          adoptRetained(localEntry);
+          setImageState({ key: cacheKey, entry: localEntry, failed: false });
+        })
+        .catch((error: unknown) => {
+          if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
+          resolvedMediaTargetCache.delete(targetCacheKey);
+          console.warn(`[chat-media] couldn't load image ${target.relativePath}`, error);
+          setImageState({ key: cacheKey, entry: null, failed: true });
+        });
+      return () => {
+        cancelled = true;
+        if (retained) releaseInlineImageEntry(retained);
+      };
+    }
+
     let pending = inlineImageInFlight.get(cacheKey);
     if (!pending) {
+      const record: InFlightInlineImage = {
+        pinKey,
+        waiters: 0,
+        settled: false,
+        promise: Promise.resolve(null),
+      };
       // Deferred so a chat with no known computer fails like a failed read.
       const promise = Promise.resolve()
         .then(() => streamFileBytes(
@@ -503,21 +576,45 @@ function InlineImage({
           { maxBytes: INLINE_IMAGE_MAX_BYTES },
         ))
         .then((bytes) => {
+          record.settled = true;
           if (!isReadStillOwned(pinKey, stamp)) return null;
           const objectUrl = URL.createObjectURL(new Blob([bytes], { type: inlineMediaMime(name) }));
-          return storeCachedInlineImageBlob(cacheKey, objectUrl, bytes.byteLength, pinKey);
+          return storeCachedInlineImageBlob(cacheKey, objectUrl, bytes.byteLength, pinKey, record.waiters);
         })
         .finally(() => {
+          record.settled = true;
           if (inlineImageInFlight.get(cacheKey)?.promise === promise) inlineImageInFlight.delete(cacheKey);
         });
-      pending = { pinKey, promise };
+      record.promise = promise;
+      pending = record;
       inlineImageInFlight.set(cacheKey, pending);
     }
-    void pending.promise.then((entry) => {
-      if (cancelled || !isReadStillOwned(pinKey, stamp) || !entry) return;
-      hold(entry);
+    const activePending = pending;
+    const joinedWhileUnsettled = !activePending.settled;
+    if (joinedWhileUnsettled) activePending.waiters += 1;
+    let waiterReleased = false;
+    void activePending.promise.then((entry) => {
+      if (!entry) {
+        waiterReleased = true;
+        return;
+      }
+      if (cancelled || !isReadStillOwned(pinKey, stamp)) {
+        if (joinedWhileUnsettled && !waiterReleased) {
+          waiterReleased = true;
+          releaseInlineImageEntry(entry);
+        }
+        return;
+      }
+      if (joinedWhileUnsettled && !waiterReleased) {
+        waiterReleased = true;
+        adoptRetained(entry);
+      } else {
+        if (entry.revoked) return;
+        hold(entry);
+      }
       setImageState({ key: cacheKey, entry, failed: false });
     }).catch((error: unknown) => {
+      waiterReleased = true;
       if (cancelled || !isReadStillOwned(pinKey, stamp)) return;
       resolvedMediaTargetCache.delete(targetCacheKey);
       console.warn(`[chat-media] couldn't load image ${target.relativePath}`, error);
@@ -525,16 +622,27 @@ function InlineImage({
     });
     return () => {
       cancelled = true;
-      if (retained) releaseInlineImageEntry(retained);
+      if (joinedWhileUnsettled && !activePending.settled && !waiterReleased) {
+        waiterReleased = true;
+        activePending.waiters = Math.max(0, activePending.waiters - 1);
+      }
+      if (retained) {
+        releaseInlineImageEntry(retained);
+        retained = null;
+      }
     };
     // PinnedFilesApi is cached by pin.key, so object identity is not a dependency.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cacheKey, targetCacheKey, name, accountEpoch]);
+  }, [cacheKey, targetCacheKey, name, accountEpoch, usePersistentCache]);
 
   const stateMatches = imageState.key === cacheKey;
-  const activeEntry = stateMatches ? imageState.entry : peekCachedInlineImageEntry(cacheKey);
+  const activeEntry = stateMatches
+    ? imageState.entry
+    : usePersistentCache
+      ? peekCachedInlineImageEntry(cacheKey)
+      : null;
   const failed = stateMatches ? imageState.failed : false;
-  const url = activeEntry?.url ?? null;
+  const url = activeEntry && !activeEntry.revoked ? activeEntry.url : null;
   const rememberedStyle = reservedChatImageStyle(peekChatImageDimensions(dimsKey), { maxHeightPx: 360 });
   if (failed) return <MediaFileChip name={name} kind="image" onOpen={onOpen} />;
   if (!url) {
@@ -553,9 +661,16 @@ function InlineImage({
         className="max-h-[360px] max-w-full rounded-xl object-contain"
         style={rememberedStyle}
         onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
-        // A corrupt file reaches here with an image extension; show the chip
-        // rather than a broken picture.
-        onError={() => setImageState({ key: cacheKey, entry: null, failed: true })}
+        // A corrupt file reaches here with an image extension; evict the broken
+        // blob so a later repair retries cleanly, while ignoring transient
+        // errors on entries evicted between render and effect retain.
+        onError={() => {
+          if (activeEntry?.revoked || (usePersistentCache && activeEntry?.evicted)) return;
+          if (usePersistentCache && activeEntry && inlineImageBlobCache.get(cacheKey) === activeEntry) {
+            evictInlineImageEntry(cacheKey, activeEntry);
+          }
+          setImageState({ key: cacheKey, entry: null, failed: true });
+        }}
       />
     </button>
   );

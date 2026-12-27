@@ -800,5 +800,12 @@ describe("sleeping saved-chat page caching", () => {
     await inFlightRead;
     await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
     expect(read).toHaveBeenCalledTimes(5);
+
+    // If the chat drops out of the live sidebar location index and falls back
+    // to `answeredSavedCopies`, latest-page reads must revalidate instead of
+    // serving a frozen cached page indefinitely.
+    replaceSavedChatLocations([]);
+    await api.getEventHistory({ sessionId: "chat-cache" }, PIN);
+    expect(read).toHaveBeenCalledTimes(6);
   });
 });

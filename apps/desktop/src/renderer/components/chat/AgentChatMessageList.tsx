@@ -3696,7 +3696,12 @@ function renderEvent(
                 return body.text ? <UserTypedText text={body.text} onOpenWorkspacePath={options?.onOpenWorkspacePath} /> : null;
               case "text":
                 return body.markdown ? (
-                  <MarkdownBlock markdown={body.text} tone="bubble" onOpenWorkspacePath={options?.onOpenWorkspacePath} />
+                  <MarkdownBlock
+                    markdown={body.text}
+                    tone="bubble"
+                    sceneScopeKey={envelope.sceneScopeKey ?? `user:${options?.sessionId ?? ""}:${envelope.key}`}
+                    onOpenWorkspacePath={options?.onOpenWorkspacePath}
+                  />
                 ) : (
                   <ChipText className="whitespace-pre-wrap break-words text-[length:var(--chat-font-size)] leading-[1.7] text-white" text={body.text} attachments={event.attachments} />
                 );
@@ -5108,7 +5113,7 @@ function renderEvent(
       >
         {isPlanApproval && bodyText.trim().length > 0 ? (
           <div className="mb-1 ml-6 mt-1 max-h-[320px] overflow-auto rounded-lg border border-fg/[0.06] bg-black/15 px-3 py-2 ade-chat-well">
-            <MarkdownBlock markdown={bodyText} onOpenWorkspacePath={options?.onOpenWorkspacePath} />
+            <MarkdownBlock markdown={bodyText} sceneScopeKey={`plan:${options?.sessionId ?? ""}:${event.itemId}`} onOpenWorkspacePath={options?.onOpenWorkspacePath} />
           </div>
         ) : null}
       </AgentCardReceipt>
