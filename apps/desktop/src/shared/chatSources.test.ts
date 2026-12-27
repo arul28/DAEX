@@ -492,7 +492,39 @@ describe("deriveChatSources", () => {
     expect(deriveSettledQueueRecoveryIdsIncremental(events, emptySet).has("rec-1")).toBe(true);
   });
 
-  it("stitches same-messageId fragments across leaked Antigravity child rows without merging across completed parent tool splits", () => {
+  it("stitches same-messageId fragments across async updates and leaked child rows but respects parent tools", () => {
+    // A usage sample must not split an answer or make a later approval transparent.
+    const reply = { type: "text", turnId: "build", messageId: "answer" } as const;
+    const sample: AgentChatEvent = { type: "context_usage", turnId: "build", origin: "live", usage: {
+      categories: [], totalTokens: 100, maxTokens: 1000, percentage: 10,
+    } };
+    const buildRows = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope(sample, 2),
+      envelope({ ...reply, text: "Script** passed." }, 3),
+      envelope(sample, 4),
+      envelope({ ...reply, text: "\n\nPlease ap" }, 5),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 6),
+      envelope({ ...reply, text: "prove" }, 7),
+      envelope(sample, 8),
+      envelope({ type: "approval_request", turnId: "build", itemId: "apr", kind: "command", description: "Run deploy" }, 9),
+      envelope({ ...reply, text: "All done." }, 10),
+      envelope({ type: "done", turnId: "build", status: "completed" }, 11),
+    ]);
+    expect(buildRows.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed.\n\nPlease approve", "All done."]);
+
+    // A provider flush between the name and its closing Markdown must
+    // produce the same reply as a single delta.
+    const splitBold = collapseChatTranscriptEvents([
+      envelope({ ...reply, text: "**Type" }, 1),
+      envelope({ type: "system_notice", turnId: "build", noticeKind: "info", message: "Background work complete" }, 2),
+      envelope({ ...reply, text: "Script" }, 3),
+      envelope({ ...reply, text: "** passed." }, 4),
+    ]);
+    expect(splitBold.flatMap(({ event }) => event.type === "text" ? [event.text] : []))
+      .toEqual(["**TypeScript** passed."]);
+
     const childToolId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb:call_42";
     const swarmRows = collapseChatTranscriptEvents([
       envelope({ type: "user_message", turnId: "t-swarm", text: "/swarm audit" }, 1),
