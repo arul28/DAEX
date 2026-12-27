@@ -1241,7 +1241,7 @@ const FREE_GITHUB_STATES = new Set<string>(["ok", "no_github", "too_new", "used"
 export function cloudFreePlanGithubOf(value: unknown): CloudFreePlanGithub {
   const raw = value && typeof value === "object" ? value as Record<string, unknown> : null;
   const state = typeof raw?.state === "string" && FREE_GITHUB_STATES.has(raw.state) ? raw.state as CloudFreePlanGithubState : "ok";
-  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null };
+  if (state === "ok") return { state, oldEnoughAt: null, canUnlockWithCard: raw?.canUnlockWithCard === true, githubLogin: null, sentence: null };
   return {
     state,
     oldEnoughAt: typeof raw?.oldEnoughAt === "number" && Number.isFinite(raw.oldEnoughAt) ? raw.oldEnoughAt : null,

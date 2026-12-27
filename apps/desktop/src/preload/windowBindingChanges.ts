@@ -1,5 +1,7 @@
 import { IPC } from "../shared/ipc";
 import { isAdeCloudTargetId } from "../shared/adeCloud/binding";
+import { isLocalRuntimeRootRefusal } from "../shared/localRuntimeRootRefusal";
+import { normalizePathForComparison } from "../shared/pathNormalize";
 import type { FailedFrontSummary, OpenProjectBinding, ProjectInfo } from "../shared/types";
 
 /**
@@ -34,12 +36,33 @@ export type WindowBindingChangesDeps = {
 /** The tab in front whose own open failed, and why (for its "Can't reach" banner). */
 export type FailedFront = { binding: OpenProjectBinding; message: string };
 
+type PendingLocalSwitch = {
+  dispatched: boolean;
+  whenDispatched: Promise<void>;
+  settled: Promise<"succeeded" | "failed">;
+};
+
+function localSwitchKey(rootPath: string | null | undefined): string {
+  const trimmed = typeof rootPath === "string" ? rootPath.trim() : "";
+  if (!trimmed) return "";
+  // On POSIX, backslashes are literal filename characters (not path separators),
+  // so avoid normalizeSeparators rewriting `\` -> `/` when a POSIX path contains `\`.
+  if (process.platform !== "win32" && trimmed.includes("\\")) {
+    const collapsed = trimmed.replace(/\/+/g, "/");
+    const withoutTrailing = collapsed.length > 1 ? collapsed.replace(/\/+$/g, "") : collapsed;
+    return process.platform === "darwin" ? withoutTrailing.toLowerCase() : withoutTrailing;
+  }
+  return normalizePathForComparison(trimmed, process.platform);
+}
+
 export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
   let localTail: Promise<void> = Promise.resolve();
   let remoteTail: Promise<void> = Promise.resolve();
+  let localInFlight = 0;
   let inFlight = 0;
   let requestSeq = 0;
   let latestRequest: ((binding: OpenProjectBinding) => boolean) | null = null;
+  const pendingLocalSwitches = new Map<string, PendingLocalSwitch>();
 
   /**
    * The failed front: the window shows that tab, from its cached view with
@@ -133,9 +156,28 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
       if (inFlight === 0) latestRequest = null;
     };
     if (kind === "remote") releasableRemoteChanges.add(release);
-    const previous = kind === "local" ? Promise.all([localTail, remoteTail]) : localTail;
-    const result = previous.then(() => run(isLatest));
-    const settled = result.then(() => undefined, () => undefined);
+    const waitForPrior = kind === "local"
+      ? localInFlight > 0 || releasableRemoteChanges.size > 0
+      : true;
+    if (kind === "local") localInFlight += 1;
+    let result: Promise<T>;
+    if (waitForPrior) {
+      const previous = kind === "local" ? Promise.all([localTail, remoteTail]) : localTail;
+      result = previous.then(() => run(isLatest));
+    } else {
+      // No prior folder switch or non-abandoned remote open is running: start
+      // synchronously so IPC.projectSwitchToPath is dispatched ahead of any
+      // local runtime calls triggered by optimistic binding listeners.
+      try {
+        result = Promise.resolve(run(isLatest));
+      } catch (error) {
+        result = Promise.reject(error);
+      }
+    }
+    const onSettled = () => {
+      if (kind === "local") localInFlight = Math.max(0, localInFlight - 1);
+    };
+    const settled = result.then(onSettled, onSettled);
     // Folder switches run one after another, so the last one stands for all
     // of them; remote opens run side by side, so a folder switch waits for
     // each one it has not abandoned.
@@ -340,9 +382,110 @@ export function createWindowBindingChanges(deps: WindowBindingChangesDeps) {
     for (const key of keys) takeWindowBackFrom(key, true);
   }
 
+  /**
+   * Registers an in-flight local tab switch for `rootPath` so local-runtime
+   * calls that race ahead of `IPC.projectSwitchToPath` can wait for dispatch
+   * or settlement instead of surfacing a transient root refusal.
+   */
+  function trackLocalSwitch(rootPath: string): {
+    markDispatched: () => void;
+    finish: (outcome: "succeeded" | "failed") => void;
+  } {
+    const key = localSwitchKey(rootPath);
+    let resolveDispatched = () => {};
+    const whenDispatched = new Promise<void>((resolve) => {
+      resolveDispatched = resolve;
+    });
+    let resolveSettled: (outcome: "succeeded" | "failed") => void = () => {};
+    const settled = new Promise<"succeeded" | "failed">((resolve) => {
+      resolveSettled = resolve;
+    });
+    const entry: PendingLocalSwitch = { dispatched: false, whenDispatched, settled };
+    if (key) pendingLocalSwitches.set(key, entry);
+    let finished = false;
+    const markDispatched = () => {
+      if (entry.dispatched) return;
+      entry.dispatched = true;
+      resolveDispatched();
+    };
+    const finish = (outcome: "succeeded" | "failed") => {
+      if (finished) return;
+      finished = true;
+      markDispatched();
+      if (key && pendingLocalSwitches.get(key) === entry) {
+        pendingLocalSwitches.delete(key);
+      }
+      resolveSettled(outcome);
+    };
+    return { markDispatched, finish };
+  }
+
+  function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | "aborted"> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.resolve("aborted");
+    return new Promise<T | "aborted">((resolve, reject) => {
+      const onAbort = () => resolve("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  /**
+   * Invokes a local-runtime IPC channel for `rootPath`. If main refuses with
+   * `LOCAL_RUNTIME_ROOT_REFUSED_MESSAGE` while a local tab switch to that exact
+   * root is in flight, waits for dispatch / settlement and retries once instead
+   * of surfacing a transient refusal. Refusals for any other root propagate
+   * immediately without retry.
+   */
+  async function invokeLocalRuntime<T>(
+    channel: string,
+    rootPath: string | null | undefined,
+    payload: unknown,
+    options?: { isCancelled?: () => boolean; signal?: AbortSignal },
+  ): Promise<T> {
+    const isCancelled = () => options?.signal?.aborted === true || options?.isCancelled?.() === true;
+    const key = localSwitchKey(rootPath);
+    const switchBefore = key ? pendingLocalSwitches.get(key) ?? null : null;
+    const wasDispatchedBefore = switchBefore?.dispatched === true;
+    try {
+      return (await deps.invoke(channel, payload)) as T;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!key || !isLocalRuntimeRootRefusal(message) || isCancelled()) throw error;
+      const switchEntry = pendingLocalSwitches.get(key) ?? switchBefore;
+      if (!switchEntry) throw error;
+      const alreadyDispatchedBeforeCall =
+        switchBefore != null && switchEntry === switchBefore && wasDispatchedBefore;
+      if (!alreadyDispatchedBeforeCall) {
+        const dispatchWait = await raceWithAbort(switchEntry.whenDispatched, options?.signal);
+        if (dispatchWait === "aborted" || isCancelled()) throw error;
+        try {
+          return (await deps.invoke(channel, payload)) as T;
+        } catch (retryError) {
+          const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+          if (!isLocalRuntimeRootRefusal(retryMessage) || isCancelled()) throw retryError;
+        }
+      }
+      const outcome = await raceWithAbort(switchEntry.settled, options?.signal);
+      if (outcome !== "succeeded" || isCancelled()) throw error;
+      return (await deps.invoke(channel, payload)) as T;
+    }
+  }
+
   return {
     queue,
     adoptMainBinding,
+    trackLocalSwitch,
+    invokeLocalRuntime,
 
     /** Changes still counted as on their way, and a stamp that moves with every request. */
     changesInFlight: (): number => inFlight,

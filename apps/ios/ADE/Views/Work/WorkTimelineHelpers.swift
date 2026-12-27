@@ -6186,7 +6186,7 @@ func eventCard(
           icon: "hourglass",
           tint: .warning,
           timestamp: envelope.timestamp,
-          body: workAdeFreeLocalReset(message, at: workParsedDate(envelope.timestamp) ?? Date()),
+          body: workAdeFreeLocalReset(cloudPhoneWords(message) ?? held.title, at: workParsedDate(envelope.timestamp) ?? Date()),
           bullets: [],
           metadata: [],
           technicalDetail: detail,

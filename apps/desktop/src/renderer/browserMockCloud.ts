@@ -33,7 +33,7 @@
  * Every account answers in credits (one balance the iPhone draws from too);
  * `&mockPhone=on` gives a Free account the ADE Cloud iPhone; and
  * `&mockPhoneProvider=auto|nomac|revyl` makes the account a tester with that pick.
- * `&mockFreeGithubGate=open` starts free computers without GitHub.
+ * `&mockFreeGithubGate=on` simulates the older GitHub requirement.
  * `&mockMac=1` offers the DAEX Cloud Mac (`catalog.mac`) and adds a Mac lane in
  * each state (waiting, starting, on, stopping, stopped, a failed start, a lost
  * drive); `&mockMac=offer` offers it with no Mac lane yet; `&mockMac=broke` offers it at zero credits.
@@ -643,7 +643,7 @@ function mockFreeModelsLock(kind: string | null, now: number): CloudFreeModelsLo
     return { reason: "too_new", oldEnoughAt: at, githubLogin: "octo-new", canUnlockWithCard: true, sentence: `Your GitHub account is new, so ${BRAND.NAME} Free Models unlock on ${formatCloudFreeGithubDay(at)}. Add a card (no charge) to unlock them now.` };
   }
   if (kind === "locked-no-github") {
-    return { reason: "no_github", oldEnoughAt: null, githubLogin: null, canUnlockWithCard: true, sentence: `${BRAND.NAME} Free Models need a GitHub account at least 30 days old, or a payment card. Connect GitHub, or add a card (no charge) to unlock them.` };
+    return { reason: "no_github", oldEnoughAt: null, githubLogin: null, canUnlockWithCard: true, sentence: "To unlock these models, connect a GitHub account at least 30 days old or add a card (no charge)." };
   }
   if (kind === "locked-used") {
     return { reason: "used", oldEnoughAt: null, githubLogin: "octo-shared", canUnlockWithCard: true, sentence: `This GitHub account already unlocked ${BRAND.NAME} Free Models on another ${BRAND.NAME} account. Add a card (no charge) to unlock them here.` };
@@ -674,9 +674,12 @@ export function markBrowserMockGithubConnected(): void {
 
 function account(fix: Fixture, machines: CloudLaneMachine[], now: number): CloudAccountState {
   const plan = CATALOG.plans[fix.planId]!;
-  // `?cloudGithub=none|new|used|checking`: the free plan's GitHub rules holding its hours.
-  const github = fix.planId === "free" && !fix.blocked && !mockGithubConnected ? mockGithub(param("cloudGithub"), now) : null;
-  const includedMilli = fix.blocked || github ? 0 : plan.includedMilli;
+  // `?cloudGithub=none|new|used|checking`: only a real hold removes the included credits.
+  const free = fix.planId === "free" && !fix.blocked && !mockGithubConnected;
+  const gate = param("mockFreeGithubGate") === "on" ? "on" : "open";
+  const github = free ? mockGithub(param("cloudGithub"), now) : null;
+  const held = github && !(gate === "open" && (github.state === "no_github" || github.state === "too_new"));
+  const includedMilli = fix.blocked || held ? 0 : plan.includedMilli;
   const used = Math.min(fix.usedMilli, includedMilli);
   const left = Math.max(0, includedMilli - used);
   const percent = includedMilli > 0 ? Math.round((used / includedMilli) * 100) : 100;
@@ -687,7 +690,9 @@ function account(fix: Fixture, machines: CloudLaneMachine[], now: number): Cloud
   extra.freePlan = fix.blocked
     ? { state: "refused", sentence: cloudFreePlanRefusedSentence(CATALOG.plans.plus!.includedMilli) }
     : { state: fix.planId === "free" ? "claimed" : "unclaimed", sentence: null };
-  if (github) (extra.freePlan as Record<string, unknown>).github = github;
+  extra.freeGithubGate = gate;
+  if (free) (extra.freePlan as Record<string, unknown>).github = held ? github
+    : { state: "ok", oldEnoughAt: null, canUnlockWithCard: true, githubLogin: github?.githubLogin ?? null, sentence: null };
   const friends = fix.earnedMilli ? Math.round(fix.earnedMilli / 20_000) : 0;
   extra.referral = {
     code: "K7Q2-M9",
@@ -1142,8 +1147,6 @@ export function applyBrowserMockCloud(ade: any): void {
       // Storage off: the preview shows Plus without the confirmation.
     }
   }
-  const freeGithubGate = param("mockFreeGithubGate");
-  if (freeGithubGate === "on" || freeGithubGate === "open") state = { ...state, freeGithubGate };
   const without: CloudLaneWithoutComputer[] = fix.without.map((lane, index) => ({
     laneId: `lane-without-${index}`,
     laneName: lane.name,
@@ -1480,11 +1483,11 @@ export function applyBrowserMockCloud(ade: any): void {
           state = { ...state, freeModels };
         }
         const freePlan = state.freePlan;
-        if (freePlan?.github && freePlan.github.state !== "ok" && freePlan.github.canUnlockWithCard) {
+        if (freePlan?.github?.canUnlockWithCard) {
           state = {
             ...state,
             freePlan: { ...freePlan, github: { state: "ok", oldEnoughAt: null, canUnlockWithCard: false, githubLogin: null, sentence: null } },
-            hours: { ...state.hours, includedMilli: CATALOG.plans.free!.includedMilli, leftMilli: CATALOG.plans.free!.includedMilli, percentUsed: 0, state: "none" },
+            hours: freePlan.github.state === "ok" ? state.hours : { ...state.hours, includedMilli: CATALOG.plans.free!.includedMilli, leftMilli: CATALOG.plans.free!.includedMilli, percentUsed: 0, state: "none" },
           };
         }
         for (const listener of statusListeners) listener();

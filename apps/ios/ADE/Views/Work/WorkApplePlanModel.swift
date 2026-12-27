@@ -559,7 +559,8 @@ enum WorkApplePlanCardFixtures {
     "requiresSpendConsent": true,
   ])
 
-  private static let testflightNeeds = ["Needs a paid Apple Developer account.", "Apple checks each build: 15–30 min."]
+  private static let cloudReleaseNeeds = ["Uses your default App Store Connect team.", "Shares the monthly build limit with install links.", "Then Apple checks it."]
+  private static let testflightNeeds = ["Needs a paid Apple Developer account.", "Apple checks each build in about 5–30 min."]
 
   static func card(_ variant: String) -> [String: Any] {
     let base: [String: Any] = ["v": 1, "canRemember": true, "rememberScopeLabel": "Remember for this project", "defaultSpendCapMinutes": 60]
@@ -624,28 +625,32 @@ enum WorkApplePlanCardFixtures {
       ]]
     case "ship":
       card = ["planId": "ap_mock_ship", "intent": "ship", "question": "Send your app to TestFlight",
-              "explainer": "Apple’s app for testing before the App Store.",
+              "explainer": "TestFlight is Apple’s app for test builds.",
               "checklist": [
                 ["label": "Apple Developer account connected", "ok": true],
                 ["label": "Needs its own app ID", "ok": false, "fixOptionId": "fix-bundle-id", "fixLabel": "Fix it for me"],
                 ["label": "Not on App Store Connect", "ok": false, "fixOptionId": "fix-asc-app", "fixLabel": "Set it up"],
               ],
               "options": [
-                opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.",
-                     "needs": ["Keep your Mac on until it’s done.", "Then Apple checks it, about 15–30 min."], "eta": "15–30 min", "recommended": true]),
-                opt(["id": "release-cloud", "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "needs": ["Included in your plan."], "eta": "20–40 min", "costBadge": "Included"]),
+                opt(["id": "release-cloud", "label": "\(Brand.name) builds it for you",
+                     "subtitle": "No Mac needed.", "needs": cloudReleaseNeeds, "eta": "Under 30 min", "costBadge": "No credits", "recommended": true]),
+                opt(["id": "release-peer-mac:\(studio)", "machineKey": studio, "label": "On your Mac Studio", "subtitle": "Builds and uploads. Keep it on.",
+                     "needs": ["About 15–30 minutes.", "Then Apple checks it."], "eta": "15–30 min"]),
               ]]
     case "ship-teams":
       // Several Apple teams: each build place once per team, one team on show.
       let acme = ["id": "TEAM1ACME", "label": "Acme Studio"], arul = ["id": "TEAM2SELF", "label": "Personal"]
       card = ["planId": "ap_mock_ship_teams", "intent": "ship", "question": "Send your app to TestFlight",
-              "explainer": "Apple’s app for testing before the App Store.",
+              "explainer": "TestFlight is Apple’s app for test builds.",
               "checklist": [["label": "Apple Developer account connected", "ok": true]],
               "options": [
-                opt(["id": "release-peer-mac:\(studio):team:TEAM1ACME", "machineKey": studio, "team": acme, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.", "eta": "15–30 min", "recommended": true]),
-                opt(["id": "release-cloud:team:TEAM1ACME", "team": acme, "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "eta": "20–40 min", "costBadge": "Included"]),
-                opt(["id": "release-peer-mac:\(studio):team:TEAM2SELF", "machineKey": studio, "team": arul, "label": "On your Mac Studio", "subtitle": "Builds it and sends it to Apple.", "eta": "15–30 min"]),
-                opt(["id": "release-cloud:team:TEAM2SELF", "team": arul, "label": "In \(Brand.cloudName)", "subtitle": "Builds in the cloud.", "eta": "20–40 min", "costBadge": "Included"]),
+                opt(["id": "release-cloud:team:TEAM1ACME", "team": acme, "label": "\(Brand.name) builds it for you",
+                     "subtitle": "No Mac needed.", "needs": cloudReleaseNeeds, "eta": "Under 30 min", "costBadge": "No credits"]),
+                opt(["id": "release-peer-mac:\(studio):team:TEAM1ACME", "machineKey": studio, "team": acme, "label": "On your Mac Studio", "subtitle": "Builds and uploads. Keep it on.", "eta": "15–30 min"]),
+                opt(["id": "release-cloud:team:TEAM2SELF", "team": arul, "label": "\(Brand.name) builds it for you",
+                     "subtitle": "No Mac needed.", "needs": cloudReleaseNeeds, "eta": "Under 30 min", "costBadge": "No credits",
+                     "unavailable": "Default team only", "setup": ["Open Settings › Integrations.", "Make Personal the default."]]),
+                opt(["id": "release-peer-mac:\(studio):team:TEAM2SELF", "machineKey": studio, "team": arul, "label": "On your Mac Studio", "subtitle": "Builds and uploads. Keep it on.", "eta": "15–30 min"]),
               ]]
     case "setup":
       // Nothing can run yet: every row is set up first, then Check again.

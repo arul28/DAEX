@@ -104,7 +104,7 @@ function Faq({ pricing }: { pricing: LivePricing }) {
     },
     {
       q: "Who gets the Free plan?",
-      a: `Anyone. You can start ${BRAND.CLOUD_NAME} Free without GitHub or a card, and it comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month. Connect GitHub for the full daily amount of Free Models. If you use a GitHub account under ${FREE_RULES.githubMinAgeDays} days old, add a card to start now (it is not charged). Free is limited to one account per computer and per GitHub account.`,
+      a: `Anyone. You can start ${BRAND.CLOUD_NAME} Free with just a ${BRAND.NAME} account, no GitHub or card needed, and it comes with ${formatCount(full.credits(FREE_PLAN.hours))} credits a month. Connecting a GitHub account at least ${FREE_RULES.githubMinAgeDays} days old, or adding a card (no charge), unlocks the full daily limit on Free Models. Free is limited to one account per computer and per GitHub account.`,
     },
     {
       q: "Where are ads and Free Models?",

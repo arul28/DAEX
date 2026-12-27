@@ -119,8 +119,7 @@ Over DAEX MCP: `chat_start` and `lanes_create` accept `machine: "cloud"` with `s
 | out of DAEX Cloud credits | Tell the person. Credits come back on `hours.resetsAt`. A Small computer keeps working: a lane at `--size small` still starts. |
 | DAEX Cloud can't be started by outside agents on the Free plan | Pass the sentence on to the person as it is, and stop. Only a paid plan lets outside agents use DAEX Cloud. |
 | too many of your computers are awake at once | Put a computer you aren't using to sleep (`daex cloud sleep`), then try again. |
-| Connect GitHub to get your free cloud computers | The person presses Connect GitHub where it shows (the cloud meter, the prompt box, Settings › DAEX Cloud): GitHub's one screen picks repositories and authorizes, then the free credits turn on. |
-| Your GitHub account is new, so free credits start on | Tell the person the day. They can add a card (no charge) in Settings › DAEX Cloud to start now. Never add one yourself. |
+| Connect GitHub / GitHub account is new / add a card | Free needs only a DAEX account (a new GitHub counts like none; never tell them to connect GitHub, add a card or buy a plan for install links or TestFlight). Only if the server returns this refusal, pass it on: connect an older GitHub or add a card (no charge) in Settings › DAEX Cloud. |
 | This GitHub account already has a free plan | Tell the person. Only a paid plan gives credits here; never make another account. |
 | DAEX couldn't check your GitHub account | Try again in a few minutes. |
 | the computer's disk is full | Grow it (`daex cloud resize --free`, What you manage), or clear caches. |
@@ -192,8 +191,9 @@ restarts of the same phone; DAEX asks again only when the price goes up.
   (`pricing.iphone` for the phone and `pricing.computers` or `mac` for a Mac).
   Waking a sleeping computer bills for time awake. Check abilities and idle
   stop timers with `daex apple status --machine cloud --text`. Free includes
-  ordinary SwiftUI builds, XCTest and Expo Go tunnels within the account’s
-  credit limits. A signed cloud release uses the default ASC team on paid plans.
+  SwiftUI builds, XCTest, Expo Go tunnels (within credits), plus no-Mac
+  install links and TestFlight releases (default ASC team enabled for DAEX
+  Cloud; shared monthly build limit, no credits).
 - For Cloud iPhone abilities, tunnels, and spend discipline, see **daex-apple**
   (`references/cloud-iphone.md`). Stop the phone you started with
   `daex apple stop --machine cloud`. Repeat its `--slot` if used.

@@ -130,7 +130,7 @@ function ShipSection() {
       </div>
       <Container className="relative py-[clamp(56px,7vw,96px)]">
         <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between lg:gap-10">
-          <Title lines={["Building an iPhone app?", "Ship it without a Mac."]} line={<span>No Mac, no Xcode, no Expo fees. DAEX builds, signs and ships to TestFlight for free.</span>} dark />
+          <Title lines={["Building an iPhone app?", "Ship it without a Mac."]} line={<span>No Mac, no Xcode, no Expo fees. DAEX builds, signs and ships to TestFlight for free. You only pay Apple's $99 a year.</span>} dark />
           <Link to="/ios-apps" className="dx-btn dx-btn-glass shrink-0 self-start lg:self-end">
             <AppleMark className="h-4 w-4 -translate-y-px" /> iOS apps without a Mac <ArrowRight className="h-4 w-4" />
           </Link>

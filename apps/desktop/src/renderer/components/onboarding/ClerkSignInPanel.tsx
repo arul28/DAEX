@@ -12,11 +12,6 @@ import { useClerkSignIn, type ClerkSignInSetup } from "../../webclient/account/u
 import { noteWebClientHumanInteraction, webBrowserHandoffHref } from "../../webclient/preConnectAnalytics";
 import { BRAND } from "../../../shared/brand";
 
-/**
- * GitHub first: signing in with GitHub turns on the free plan's credits with
- * no second step (the account server reads the GitHub account from Clerk),
- * where Google or email still have to connect GitHub later.
- */
 const PROVIDER_ORDER = ["oauth_github", "oauth_apple", "oauth_google"] as const;
 const PRIMARY_PROVIDER = "oauth_github";
 const PROVIDER_LABEL: Record<string, string> = {

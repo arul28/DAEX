@@ -1747,24 +1747,31 @@ the only caller of `inference.trygravity.ai`.
   machine's) and `stream_options.include_usage`. The stream passes through;
   its usage chunk is added to `cloud_free_model_chats`.
 - **Verification holds**. See [Free access without GitHub](#free-access-without-github)
-  and `freeModelsHoldOf` in `freePlanGithub.ts`. A Free account (a `past_due` paid one
-  too) with no card on file (`free_card_unlocked_at`, or a subscription
-  before) is locked while its `free_github_hold` is set: `no_github`,
-  `too_new`, `used` (the GitHub account gave its free plan to another DAEX
-  account) or `checking` (GitHub's age read pending; it clears on its own,
-  with the settle's backoff). A paid plan is never locked. A card saved with
-  no charge (`POST /cloud/billing/free-unlock`, now also for `no_github` and
-  `used`; never for `checking`) unlocks them at once; for `no_github` and
-  `used` it leaves the free credits held (a card unlocks those only for a
-  too-new GitHub account), and the card's fingerprint still unlocks one
-  account. The proxy reads the stored hold (no GitHub call per model call)
-  and refuses `free_models_locked` (403); the hold is settled at the account
-  read, at each `/cloud/free-models/seen` and at the consent, so an account
-  that never reads its state is held before its first call. The account
-  state's `freeModels.locked` (`CloudFreeModelsLock`: `reason`,
-  `oldEnoughAt`, `githubLogin`, `canUnlockWithCard`, `sentence`) says so;
-  `modelIds` stay listed and clients show them locked. The yes can be given
-  while locked: the order is the client's (card first, then the sheet).
+  and `freeModelsHoldOf` in `freePlanGithub.ts`. While `free_github_gate` is
+  `open`, Free accounts with no GitHub or a GitHub account younger than 30 days
+  are admitted with no hold (Free Models run with the unverified limits below).
+  A Free account (a `past_due` paid one too) with no card on file
+  (`free_card_unlocked_at`, or a subscription before) is locked only while a
+  real `free_github_hold` is set: `used` (the GitHub account gave its free plan
+  to another DAEX account or is blocked), `checking` (GitHub's age read pending;
+  clears on its own with the settle's backoff), or `no_github` / `too_new` for
+  an unadmitted account when `free_github_gate` is closed (`on`). A paid plan is
+  never locked. `POST /cloud/billing/free-unlock` saves a card with no charge
+  for any unverified Free account (`canUnlockFreeWithCard`), whether held or
+  already admitted with no hold (never for `checking` or blocked accounts): it
+  lifts the smaller limits (raising DAEX's own-key allowance to the full daily
+  bar) and unlocks held Free Models; when `free_github_gate` is closed, a card
+  leaves `no_github` and `used` free credits held (unlocking held credits only
+  for `too_new`), and the card's fingerprint still unlocks one account. The
+  proxy reads the stored hold (no GitHub call per model call) and refuses
+  `free_models_locked` (403); the hold is settled at the account read, at each
+  `/cloud/free-models/seen` and at the consent, so an account that never reads
+  its state is settled before its first call (including releasing an older
+  `no_github` or `github_too_new` hold once the gate is open). The account
+  state's `freeModels.locked` (`CloudFreeModelsLock`: `reason`, `oldEnoughAt`,
+  `githubLogin`, `canUnlockWithCard`, `sentence`) says so; `modelIds` stay
+  listed and clients show them locked. The yes can be given while locked: the
+  order is the client's (card first, then the sheet).
 - **No ads, no free tokens** (`freeModelsMeter.ts`, migration `0072`
   `cloud_free_model_meters`, one row per account, never per chat): model
   calls and input tokens since the account's last card request in a chat
@@ -2223,7 +2230,7 @@ What the server bounds, and what only the app bounds:
 | The Free Models meter: reset only on a card request really made, once per turn and once per timed slot | |
 | A kept answer backs only from its turn's own request, and only the targets that request named | |
 | Proofs from the account's own cloud computers' networks never count; a DAEX Free Models card request from there never goes and starts no meter over, with Pricing v3 on or off | |
-| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), $0.50 of it on DAEX's own key with neither GitHub nor a card, and every account's day there together (`free_models_fallback_hard_daily_usd`, default $40), the call's estimate held against all three in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
+| DAEX Free Models' money: each account's daily bar (`free_models_fallback_account_daily_usd`, default $3), $0.50 of it on DAEX's own key for an unverified Free account (neither a GitHub account at least 30 days old nor a card), and every account's day there together (`free_models_fallback_hard_daily_usd`, default $40), the call's estimate held against all three in one statement before it goes; the percentage apps show | Which chat a model call is for (`X-ADE-Chat-Id`), which decides how long a chat stays on the fallback |
 | Rate buckets on every sponsored path | |
 | Timed cards: only in a turn with a send request on record (12 hours, before its reply's end; one send ask, or one the limit refused, opens it for up to one card per spacing), only for the targets it named; one per chat and one per computer or phone every `gravity_timed_minutes` (setting, default 15), the first counted from the turn's send; the account's gap; `gravity_card_daily` a UTC day (setting, default 60) | That the person used the window lately (`gravity_active_minutes`, a presence report) |
 | Routed cards: only for a lane in the server's launch record, never the parent's computer, the lane's computer still the account's, not deleted and awake at the proof's write, which comes before the partner is asked; one window, no backing, no cleared opening; the gap (`gravity_card_gap_minutes`, setting, default 5; 1 minute after no card); `gravity_routed_daily` a UTC day (setting, default 96) | Which chat made the lane (`madeBy.chatSessionId`), that the lane's own chat was saved by the lane's own computer, and that the parent chat sent is the one on screen |
@@ -2275,36 +2282,70 @@ behind each new proof or meter reset.
 
 ## Free access without GitHub
 
-`free_github_gate` defaults to `on` (normal verification). With `open`,
-eligible Free accounts can start without GitHub. Clients suppress the
-`no_github` prompt. Blocks, computer claims and used GitHub accounts still
-apply. Closing the gate stops new unverified hosted projects and cloud
-computers without taking hours from already admitted accounts.
+`free_github_gate` is the safety switch (`on` or `open`; default in code is
+`on`, production runs `open`). With `open`, a Free account needs only a DAEX
+account — no GitHub and no card — for cloud computers of every size, Cloud
+Macs, cloud iPhones, DAEX-hosted projects, automations, DAEX Free Models,
+no-Mac install links (cloud unsigned `.ipa` builds) and cloud TestFlight
+releases. Clients suppress the `no_github` prompt.
 
-`cloud/unverifiedBackstop.ts` covers Free accounts without a GitHub claim,
-card or exemption. Defaults are a $25 warning and a $50/day backstop across
-all such accounts, measured in hourly buckets over a rolling 24 hours.
-Costs include compute, Free Models, Artifacts and Revyl, and a Free Models call
-that ends after its account was deleted. Hitting the cap
-alerts the owner and switches `open` to `on`. Reopening is manual.
+- **Too-new GitHub = no GitHub.** While `free_github_gate` is `open`, a GitHub
+  account younger than 30 days (App-grant or Clerk sign-in) and a Clerk GitHub
+  whose public profile returns `not_found` follow the same `withoutGithub` path
+  as no GitHub: admitted (`unverified_admitted_at`), any prior `no_github` or
+  `github_too_new` hold cleared, free credits and Free Models keep working with
+  the unverified limits below. Connecting a young GitHub never takes access
+  away and never writes a `cloud_free_github_claims` row; once it turns 30 days
+  old it claims and counts as verified on its own.
+- **Still refused:** a GitHub account that already gave its free plan to
+  another DAEX account or is blocked (`github_used`), owner blocks, and one
+  free plan per physical computer (`free_refused_at`).
+- **Optional verification raises limits.** Connecting a GitHub account at least
+  30 days old, or adding a card with no charge (`POST /cloud/billing/free-unlock`,
+  offered even with no hold via `freePlan.github.canUnlockWithCard: true` while
+  `state` is `"ok"`), verifies the account (`isUnverifiedFreeAccount` becomes
+  false). That raises DAEX Free Models on DAEX's own key from $0.50/day to the
+  full daily bar (default $3/day) and lifts the unverified-only network limits.
+- **Safety switch.** `cloud/unverifiedBackstop.ts` tracks Free accounts without
+  a GitHub claim, card or exemption. Defaults are a $25 warning
+  (`unverified_daily_warn_usd`) and a $50/day cap (`unverified_daily_cap_usd`)
+  across all such accounts, measured in hourly buckets over a rolling 24 hours.
+  Costs include compute, Free Models, Artifacts, Revyl cloud iPhones and cloud
+  device builds ($0.06/min), and late-settling Free Models calls for deleted
+  accounts. Hitting the cap alerts the owner and flips `free_github_gate` from
+  `open` to `on`. Closing the gate (manually or by backstop) stops new
+  unverified hosted projects, cloud computers, cloud iPhones, cloud automations
+  and cloud device builds without taking hours from already admitted accounts
+  (unadmitted accounts hit `no_github` / `github_too_new` holds). Reopening is
+  manual:
+
+  ```bash
+  daex secrets exec --env CLOUD_OWNER_TOKEN -- node apps/account-directory/scripts/cloud-owner.mjs settings free_github_gate open
+  ```
+
+  (`node scripts/cloud-owner.mjs set free_github_gate open` writes the same
+  switch.)
 
 The limiter groups requests by keyed hash of IPv4 address or IPv6 /64.
 If more than three unverified accounts use a network in seven days, each
 can create only one Small computer, and each has the $0.50 daily bar below. A
-backstop trip does both to every such account for 24 hours. At 20 accounts in 24 hours, the server
-refuses new hosted projects, new computers and calls on DAEX's own model key.
-A network also
-gets at most 10 computer creation requests, 15 hosted project creation
-requests and 1,500 model calls per hour, all its unverified accounts together.
+backstop trip does both to every such account for 24 hours. At 20 accounts in
+24 hours, the server refuses new hosted projects, new computers, cloud iPhones,
+automations, cloud device builds and calls on DAEX's own model key. A network
+also gets at most 10 cloud creation requests (computers, iPhones, automations
+and cloud device build starts), 15 hosted project creation requests and 1,500
+model calls per hour, all its unverified accounts together.
 
-On DAEX Free Models such an account may use $0.50 a UTC day of DAEX's own key
-(Terra, Sol, and every model for a UK or Australian viewer), ads or not: a
-call goes while what it usually costs still fits (the most it can, beside another
-running call). One long answer can so end past it: held at the most each could
-cost, the day would be a single Sol call. Past it, or on a network past its limit, a call answers 403
-`free_models_connect_github`; DeepSeek and GLM at Gravity go on, and the
-refusal's row in the chat has **Connect GitHub** and **Switch model**.
-Connecting GitHub, a card or a paid plan gives the full daily bar.
+On DAEX Free Models an unverified Free account may use $0.50 a UTC day of
+DAEX's own key (Terra, Sol, and every model for a UK or Australian viewer), ads
+or not: a call goes while what it usually costs still fits (the most it can,
+beside another running call). One long answer can so end past it: held at the
+most each could cost, the day would be a single Sol call. Past it, or on a
+network past its limit, a call answers 403 `free_models_connect_github`;
+DeepSeek and GLM at Gravity go on, and the refusal's row in the chat offers
+**Connect GitHub** and **Switch model** (connecting a ≥30-day GitHub account,
+adding a card with no charge in Settings › DAEX Cloud, or a paid plan gives the
+full daily bar).
 
 **Crowded networks hold every Free account** (`freeNetworks.ts`,
 `cloud_free_ip_accounts`, a keyed hash of the same prefix, kept seven days).
@@ -2332,13 +2373,20 @@ All server-enforced (`referrals.ts`, `freePlan.ts`, `freePlanGithub.ts`).
   hash of the OS machine id; the server keeps only an HMAC). A create, move,
   copy or wake on free rules claims it; an account seen on another account's
   claimed computer gets 0 free credits (`free_refused_at`).
-- **One free plan per GitHub account**: under normal verification, free
-  credits need a connected GitHub account at least 30 days old (`free_github_hold` otherwise); a too-new account
-  can unlock with a saved card (`POST /cloud/billing/free-unlock`). A held
-  account's `out_of_hours` refusal carries the hold (`freeGithub`,
-  `CloudOutOfHoursDetail`), so clients show it, not "out of credits". The same
-  rule locks DAEX Free Models; for them a saved card also unlocks `no_github`
-  and `used` (`freeModelsLockOf`).
+- **One free plan per GitHub account**: while `free_github_gate` is `open`,
+  Free accounts with no GitHub or a GitHub account younger than 30 days are
+  admitted with no hold (a young GitHub is not claimed until it turns 30 days
+  old), and `POST /cloud/billing/free-unlock` also lets an unverified Free
+  account with no hold add a card (no charge) to raise limits
+  (`freePlan.github.canUnlockWithCard: true` with `state: "ok"`). When
+  `free_github_gate` is closed (`on`), unadmitted free credits need a connected
+  GitHub account at least 30 days old (`free_github_hold` otherwise; a card
+  unlocks `too_new` credits). A held account's `out_of_hours` refusal carries
+  the hold (`freeGithub`, `CloudOutOfHoursDetail`), so clients show it, not
+  "out of credits". `github_used` (a GitHub account already claimed by another
+  DAEX account or blocked) is always refused. DAEX Free Models lock only on a
+  real hold (`freeModelsLockOf`); a saved card unlocks them for any hold except
+  `checking`.
 - **When the account reports a GitHub hold**, show the reason and the
   available action. For a missing connection with the gate on, offer
   **Connect GitHub**. `connectGithubForCloud(entry)` opens Install &

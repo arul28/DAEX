@@ -282,10 +282,10 @@ export async function withChatDeviceChoice(parsed: ParsedCli): Promise<{ parsed:
   // A hand-off is the chat's, on the brain that runs it, whichever device the chat uses.
   if (sub === "handoff" || sub === "hand-off") return asTyped;
   // Signed App Store release targets this Mac unless `--machine <Mac|cloud>` is passed explicitly,
-  // so a chat's simulator choice (`ios@cloud` or a peer Mac) never hijacks a local release.
+  // so a chat's simulator choice (`ios@cloud` or a peer Mac) never hijacks a local release. `build-log` reads cloud builds only.
   if (kind === "ios") {
     const expoAlias = parsed.command[0]?.toLowerCase() === "expo";
-    if (["release", "share", "scaffold", "starter", "expo-skills", "expo-compat", "expo-tunnel-start", "expo-tunnel-stop"].includes(sub)
+    if (["release", "build-log", "share", "scaffold", "starter", "expo-skills", "expo-compat", "expo-tunnel-start", "expo-tunnel-stop"].includes(sub)
       || (sub === "run" && !expoAlias)
       || (expoAlias && ["init", "create", "new", "skills"].includes(sub))
       || ["--physical", "--iphone", "--attached", "--phone", "--on-phone"].some((flag) => flags.has(flag))) return asTyped;

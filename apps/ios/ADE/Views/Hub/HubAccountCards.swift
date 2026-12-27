@@ -102,8 +102,8 @@ func hubAccountJoinCards(
   var cards = focused.map { entry in
     HubAccountJoinCard(
       cardId: entry.project.id,
-      gitHubIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
-        ?? hubGitHubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
+      repoIdentity: workRepoIdentity(owner: entry.project.repoOwner, name: entry.project.repoName)
+        ?? hubRepoIdentity(originUrl: entry.roster?.repoOriginUrl),
       copies: (focusedAccountKey.map { [HubAccountCopyRef(accountMachineKey: $0, checkoutId: entry.project.id)] } ?? [])
         + locationRefs(entry.project.id),
       accountProjectId: merge.accountIdByCardId[entry.project.id]
@@ -112,7 +112,7 @@ func hubAccountJoinCards(
   cards += merge.extraProjects.map { extra in
     HubAccountJoinCard(
       cardId: extra.summary.id,
-      gitHubIdentity: hubGitHubRepoIdentity(originUrl: extra.roster.repoOriginUrl),
+      repoIdentity: hubRepoIdentity(originUrl: extra.roster.repoOriginUrl),
       copies: locationRefs(extra.summary.id),
       accountProjectId: merge.accountIdByCardId[extra.summary.id]
     )
@@ -543,9 +543,12 @@ struct HubCardBuild {
       accountMachineKey: { computers[$0]?.accountKey }
     )
     // Each card's GitHub `owner/name`: the folder's own, else its roster's
-    // origin (a card from another computer's roster has only that).
+    // origin (a card from another computer's roster has only that). The page
+    // shows it, so never the address of a project we host.
     var identities: [String: String] = [:]
-    for card in cards { if let identity = card.gitHubIdentity { identities[card.cardId] = identity } }
+    for card in cards {
+      if let identity = card.repoIdentity, hostedRepoIdentity(originUrl: identity) == nil { identities[card.cardId] = identity }
+    }
     for presentation in nextPresentations {
       if let slug = presentation.project.hubRepositorySlug { identities[presentation.project.id] = slug }
     }
