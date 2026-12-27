@@ -1,5 +1,6 @@
+import * as Sentry from "@sentry/cloudflare";
 import { accountDistinctId, uuidFromSeed } from "../sinkUtils";
-import type { CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
+import type { CloudBackupFailurePhase, CloudRestoreResult, CloudFreeModelsErrorCode, CloudPlanId, CloudTierId } from "./contract";
 import { isDeletedAccountKey } from "./deletedAccount";
 import type { GithubAppClientKind, GithubAppClientReturnStatus, GithubAppConnectMode, GithubAppSetupAction } from "../githubApp/contract";
 import { readClerkUser } from "./email";
@@ -153,17 +154,42 @@ type WorkReason = CloudRestoreResult | "backup_not_current" | "backup_never_save
   | "free_check" | "free_push" | "free_recheck"
   | "not_found" | "exception" | "without_copy" | "gone" | "without_computer" | "after_retry";
 
+export type BackupSaveFailure =
+  | { code: "lane_failed"; step: Exclude<CloudBackupFailurePhase, "interrupted"> }
+  | { code: "report_incomplete"; step: "report" }
+  | { code: "fingerprint_missing" | "backup_missing" | "fingerprint_mismatch"; step: "verify" };
+
+// The cached SDK compares consecutive messages without tags or a time limit. A later hourly report
+// can be identical, so alternate between two fixed forms when the same failure recurs.
+let lastBackupTitle = "";
+
 /** Closed values only. A report id deduplicates upload retries. No paths, instance ids or exception text in properties. */
 export function captureCloudWork(
   env: CloudDb & AnalyticsEnv, owner: { user_id: string; type?: string | null; provider?: string | null },
   action: "save" | "save_before_delete" | "delete" | "free" | "restore_listing" | "restore_files" | "restore_extras",
   outcome: "completed" | "failed" | "held" | "pending" | "partial" | "current",
-  reason: WorkReason | null, now: number, reportId?: string,
+  reason: WorkReason | null, now: number, reportId?: string, saveFailures?: readonly BackupSaveFailure[],
 ): void {
   // Even a synchronous SDK or waitUntil error must leave the original result intact.
   try {
     if (isDeletedAccountKey(owner.user_id)) return;
     const platform = owner.provider === "nomac" || owner.type === "mac" ? "mac" : owner.type ? "linux" : "unknown";
+    if (action === "save" && outcome === "failed" && saveFailures) {
+      const event = "cloud.backup_save_failed";
+      for (const { code, step } of saveFailures) {
+        if (!admitThrottledReport([event, platform, code, step].join(":"), now)) continue;
+        try {
+          const title = `${event}: ${platform} ${code} (${step})`;
+          lastBackupTitle = lastBackupTitle === title ? `${title} (repeat)` : title;
+          Sentry.captureMessage(lastBackupTitle, {
+            level: "warning", fingerprint: [event],
+            tags: { area: "cloud", component: platform, failure_code: code, failure_step: step },
+          });
+        } catch {
+          // A broken SDK must not prevent the existing PostHog report or the other phases.
+        }
+      }
+    }
     // A blocked deletion is normally the safety check doing its job. Count bursts even without PostHog.
     if (outcome === "held" && (reason === "backup_never_saved" || reason === "backup_not_current" || reason === "backup_incomplete" || reason === "backup_unsupported")) {
       hold(undefined, reportOutage(env, "cloud.backup_refusals_spike", { component: platform }, now,
