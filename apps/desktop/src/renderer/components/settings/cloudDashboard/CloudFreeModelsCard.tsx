@@ -21,7 +21,8 @@ import { DaexRoundMark } from "../../shared/ProviderLogos";
 export function CloudFreeModelsCard({ account, onChanged }: { account: CloudAccountState; onChanged: () => void }) {
   const [busy, setBusy] = useState(false);
   const freeModels = account.freeModels;
-  if (!freeModels) return null;
+  // Where the models can't be had there is nothing to turn on, so no switch and no sheet.
+  if (!freeModels || (!freeModels.available && freeModels.reason === "country")) return null;
   const on = freeModels.consent === "granted";
   const flip = (enabled: boolean) => {
     setBusy(true);
