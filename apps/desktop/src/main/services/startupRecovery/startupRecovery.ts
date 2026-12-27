@@ -1,3 +1,4 @@
+import { reportDesktopFailure } from "../../../shared/desktopOperationFailure";
 import { LEGACY_DB_COMPAT_LEVEL } from "../../../shared/releaseCompat";
 import {
   toAdeRecoveryErrorCode,
@@ -251,6 +252,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
         failedDbPath: failed?.dbPath ?? null,
       });
     } catch (error) {
+      reportDesktopFailure(["recovery", "plan_failed"]);
       logger.warn("startupRecovery.plan_failed", { error: errorMessage(error) });
       return null;
     }
@@ -421,6 +423,7 @@ export function createStartupRecovery(deps: StartupRecoveryDeps) {
     } else {
       const manifest = parseReleaseManifest(raw);
       if (!manifest || manifest.version !== target.targetVersion || manifest.dbCompat == null) {
+        reportDesktopFailure(["recovery", "invalid_manifest"]);
         return { ok: false, message: `${BRAND.NAME} couldn't read the details of ${target.targetVersion}, so it didn't go back.`, next: SUPPORT };
       }
       targetLevel = manifest.dbCompat;
