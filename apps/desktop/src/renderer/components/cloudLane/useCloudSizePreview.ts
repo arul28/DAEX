@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { CloudSizeId } from "../../../shared/cloudTiers";
+import { onAccountScopeChange } from "../../state/accountScopedStorage";
+import type { CloudSizeId, CloudTier } from "../../../shared/cloudTiers";
 
 /** What a size picker shows: a Linux size, or the Mac (which keeps the Linux size beside it, for the way back). */
 export type CloudSizePick = { sizeId: CloudSizeId | null; mac: boolean };
@@ -15,8 +16,20 @@ export type CloudSizePick = { sizeId: CloudSizeId | null; mac: boolean };
  * causes: the popover closes only after the click, when the Send under it has
  * started, so the button must already show the size that Send makes.
  */
-export function useCloudSizePreview(current: CloudSizePick, apply: (pick: CloudSizePick) => void, open = true) {
-  const [preview, setPreview] = useState<CloudSizePick | null>(null);
+export function useCloudSizePreview(
+  current: CloudSizePick,
+  apply: (pick: CloudSizePick) => void,
+  offers: { tiers: readonly CloudTier[]; mac: boolean },
+  open = true,
+) {
+  const [pending, setPreview] = useState<CloudSizePick | null>(null);
+  // An offer can disappear mid-preview. Both the label and commit must
+  // stop using it on this render, before the effect clears the pending pick.
+  const unavailable = pending != null && (pending.mac
+    ? !offers.mac
+    : !offers.tiers.some((tier) => tier.id === pending.sizeId));
+  const preview = unavailable ? null : pending;
+  useEffect(() => onAccountScopeChange(() => setPreview(null)), []);
   const changed = preview != null && (preview.mac !== current.mac || (!preview.mac && preview.sizeId !== current.sizeId));
   const discard = () => setPreview(null);
   const commit = () => {
@@ -24,8 +37,8 @@ export function useCloudSizePreview(current: CloudSizePick, apply: (pick: CloudS
     if (preview && changed) apply(preview);
   };
   useEffect(() => {
-    if (!open) setPreview(null);
-  }, [open]);
+    if (!open || unavailable) setPreview(null);
+  }, [open, unavailable]);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const stepped = preview != null;
   useEffect(() => {

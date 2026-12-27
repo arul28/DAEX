@@ -3674,7 +3674,7 @@ export function TopBar({
             focusFallback={trailingControlsRef}
           />
         ) : null}
-        <StoragePressureIndicator enabled={workspaceProjectOpen} />
+        <StoragePressureIndicator enabled={!webMode && projectTabOpen} onNavigate={openSettings} />
         <MachineStressHeaderButton
           enabled={projectHydrated === true && showWelcome !== true}
           webMode={webMode}

@@ -149,6 +149,7 @@ enum WorkSettingsCatalog {
     "general.reset": Setting(id: "general.reset", path: "Repair & reset › Reset or uninstall DAEX", page: "advanced", locked: true),
     "machines.list": Setting(id: "machines.list", path: "Your computers", page: "machines", locked: true),
     "machines.checks-allowed": Setting(id: "machines.checks-allowed", path: "Your computers › Let agents run checks here without asking", page: "machines", locked: true),
+    "machines.disk": Setting(id: "machines.disk", path: "Your computers › Free disk space on this computer", page: "machines", locked: false),
     "machines.memory": Setting(id: "machines.memory", path: "Repair & reset › Memory", page: "advanced", locked: false),
     "general.keep-awake": Setting(id: "general.keep-awake", path: "Your computers › Keep awake while agents work", page: "machines", locked: true),
     "behaviour.terminal-shell": Setting(id: "behaviour.terminal-shell", path: "Your computers › Terminal shell", page: "machines", locked: false),
