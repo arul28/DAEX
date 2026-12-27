@@ -2,6 +2,8 @@ import type {
   HomeCheckoutMode,
   HomeLandingGateMode,
   HomePromptDestination,
+  HomeSamplePrompt,
+  HomeSamplePromptGroup,
   ProductAnalyticsPropertyValue,
   WebNoMachineHomeCta,
   WebNoMachineHomeSurface,
@@ -91,6 +93,8 @@ export function captureHomeLandingSeen(args: {
   hasProjects: boolean;
   projectCount: number;
   freeGithubGateMode: HomeLandingGateMode;
+  /** Which half of the sample prompts test this Home is in; null when it has projects. */
+  samplePromptGroup: HomeSamplePromptGroup | null;
 }): void {
   const bucket = homeProjectCountBucket(args.projectCount);
   capture(
@@ -100,10 +104,16 @@ export function captureHomeLandingSeen(args: {
       has_projects: args.hasProjects,
       project_count_bucket: bucket,
       free_github_gate_mode: args.freeGithubGateMode,
+      ...(args.samplePromptGroup ? { sample_prompt_group: args.samplePromptGroup } : {}),
     },
-    `home_landing_seen:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}`,
+    `home_landing_seen:${args.hasProjects ? "1" : "0"}:${bucket}:${args.freeGithubGateMode}:${args.samplePromptGroup ?? ""}`,
     DAY_MS,
   );
+}
+
+/** A sample prompt was put in the Home prompt box (which one, never its text). */
+export function captureHomeSamplePrompt(sample: HomeSamplePrompt): void {
+  capture("home_sample_prompt_used", { outcome: "started", sample_prompt: sample }, `home_sample_prompt_used:${sample}`, MINUTE_MS);
 }
 
 /** Focus Home prompt funnel: attempted, blocked, or sent. */

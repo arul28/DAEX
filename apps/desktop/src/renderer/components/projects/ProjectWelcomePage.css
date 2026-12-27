@@ -427,6 +427,11 @@ html[data-scene="image"] .ade-home-line { font-weight: 500; }
   color: var(--kit-text-3);
   text-align: center;
 }
+/* What a card is for, before it has anything to show. */
+.ade-home-empty-start { gap: 4px; padding: 0 20px 14px; line-height: 1.45; text-wrap: balance; }
+.ade-home-empty-start > svg { margin-bottom: 4px; }
+.ade-home-empty-start > strong { font-size: 13px; font-weight: 550; color: var(--color-fg); }
+.ade-home-empty-start > .kit-btn { margin-top: 8px; }
 
 /* Activity & usage: stats on the left, 14 bars filling the rest */
 .ade-home-metric { margin-left: auto; }
@@ -1164,10 +1169,9 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
 [data-theme="light"] .ade-home-twilight-picture[data-ready="true"] { opacity: .22; }
 .ade-home-backdrop .ade-scene-image[src$="/twilight-sky.webp"] { object-position: 50% 100% !important; }
 
-/* An extra 12% below the column brings its centre to 44% of Home's height.
-   Safe centring lets short views scroll from the beginning of the prompt. */
+/* Safe centring lets short views scroll from the greeting down. */
 .ade-home-chat-stage[data-first-prompt] {
-  padding: 40px 0 calc(40px + 12cqh);
+  padding: 24px 0 20px;
   --home-glass: 78%;
   --home-glint: color-mix(in srgb, var(--color-fg) 22%, transparent);
   --home-shadow: oklch(from var(--color-bg) 0 0 0 / .55);
@@ -1177,19 +1181,10 @@ html[data-scene="image"][data-theme="light"] .ade-home-chat-greeting {
   --home-glint: oklch(from var(--color-bg) 1 0 0);
   --home-shadow: color-mix(in srgb, var(--color-fg) 24%, transparent);
 }
-[data-first-prompt] .ade-home-chat-column { gap: 22px; }
+[data-first-prompt] .ade-home-chat-column { gap: clamp(14px, 2.2cqh, 22px); }
 [data-first-prompt] .ade-home-composer { max-width: 680px; }
 /* As wide as the prompt box itself, inside the composer's 12px gutters. */
-[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; }
-.ade-home-question {
-  margin: 0;
-  color: var(--color-fg);
-  font: 600 clamp(26px, 5cqw, 34px)/1.18 var(--font-sans);
-  text-align: center;
-  text-wrap: balance;
-  letter-spacing: -.035em;
-  text-shadow: 0 2px 16px var(--color-bg);
-}
+[data-first-prompt] .ade-home-chat-widgets { width: 100%; max-width: 656px; height: 200px; }
 html:not([data-motion="reduced"]) [data-first-prompt] .ade-home-composer { animation: none; }
 [data-first-prompt] .ade-home-first-draft,
 [data-first-prompt] .ade-home-composer [data-chat-composer-mode].ade-liquid-glass-strong {

@@ -181,6 +181,8 @@
         "has_projects",
         "project_count_bucket",
         "free_github_gate_mode",
+        "sample_prompt_group",
+        "sample_prompt",
         "destination",
         "checkout_mode",
         "trigger",

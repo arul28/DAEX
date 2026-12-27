@@ -52,6 +52,8 @@ import { resolveReleaseChannel } from "../../shared/packageChannel";
 import {
   HOME_CHECKOUT_MODES,
   HOME_LANDING_GATE_MODES,
+  HOME_SAMPLE_PROMPT_GROUPS,
+  HOME_SAMPLE_PROMPTS,
   HOME_PROMPT_DESTINATIONS,
   WEB_NO_MACHINE_HOME_CTAS,
   WEB_NO_MACHINE_HOME_SURFACES,
@@ -805,6 +807,7 @@ function webGithubConnectProps(extra: Record<string, string> | undefined): Recor
 const WEB_DIRECT_FEATURES = new Set(["home", "onboarding", "projects", "artifacts"]);
 const WEB_DIRECT_ACTIONS = new Set([
   "home_landing_seen",
+  "home_sample_prompt_used",
   "home_prompt_attempted",
   "home_prompt_blocked",
   "home_prompt_sent",
@@ -833,6 +836,8 @@ const WEB_DIRECT_STRING_ALLOWLIST: Record<string, ReadonlySet<string>> = {
   project_count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
   count_bucket: new Set(["0", "1", "2_5", "6_plus"]),
   free_github_gate_mode: new Set(HOME_LANDING_GATE_MODES),
+  sample_prompt_group: new Set(HOME_SAMPLE_PROMPT_GROUPS),
+  sample_prompt: new Set(HOME_SAMPLE_PROMPTS),
   destination: new Set(HOME_PROMPT_DESTINATIONS),
   checkout_mode: new Set(HOME_CHECKOUT_MODES),
   model_family: new Set([
