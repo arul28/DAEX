@@ -95,7 +95,7 @@ export function CloudSizeButton({
     if (pick.mac !== onMac) onChooseOs?.(pick.mac ? "mac" : "linux");
     // From the Mac, also the size that was picked before it: the pick is that size, not only Linux.
     if (!pick.mac && pick.sizeId) onChoose(pick.sizeId);
-  });
+  }, { tiers, mac: macShown }, open);
   // Keep the trigger anchored on the saved size while the person browses.
   const mac = onMac ? macOffer : null;
   const previewMac = preview.shown.mac && macShown;

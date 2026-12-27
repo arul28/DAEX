@@ -70,15 +70,9 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
   const preview = useCloudSizePreview({ sizeId: current?.id ?? null, mac: onMac }, (pick) => {
     if (pick.mac !== onMac) rootAppStoreApi.getState().setCloudDefaultOs(pick.mac ? "mac" : "linux");
     if (!pick.mac && pick.sizeId) pickCloudDefaultTier(pick.sizeId);
-  });
+  }, { tiers, mac: macOffer != null });
   const macShown = macOffer != null && preview.shown.mac;
   const shownTier = tiers.find((tier) => tier.id === preview.shown.sizeId) ?? null;
-  // The account can lose an offer while its preview is open.
-  const unavailable = preview.shown.mac ? !macOffer : !shownTier;
-  const { discard } = preview;
-  useEffect(() => {
-    if (unavailable && preview.changed) discard();
-  }, [unavailable, preview.changed, discard]);
   const nameOf = (mac: boolean, tier: CloudTier | null) => (mac ? "Mac" : tier ? sizeName(tier) : null);
   // No GitHub yet: the time the free credits give once it's connected, never "0 h".
   const leftMilli = cloudHoursShownMilli(account);
@@ -143,11 +137,12 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
   /** "From 25 credits/h", or "Free, then from 10 credits/h" where the smallest size is free. */
   const startingRate = (sizes: readonly CloudTier[]) => {
     const pairs = sizes.map(cloudTierRatePair);
-    const paid = pairs.map(rateNow).filter((rate) => rate > 0);
-    const ads = pairs.some(withAds) ? " with ads" : "";
-    if (!paid.length) return `Free${ads}`;
-    const from = `${paid.length < pairs.length ? "Free, then from" : "From"} ${cloudRateCompactCounted({ fullMilli: Math.min(...paid), adMilli: null }, null, words)}${ads}`;
-    return from;
+    const free = pairs.find((pair) => rateNow(pair) === 0);
+    const paid = pairs.filter((pair) => rateNow(pair) > 0).sort((a, b) => rateNow(a) - rateNow(b))[0];
+    const first = free && withAds(free) && (!paid || !withAds(paid)) ? "Free with ads" : "Free";
+    if (!paid) return first;
+    const rate = cloudRateCompactCounted({ fullMilli: rateNow(paid), adMilli: null }, null, words);
+    return `${free ? first + ", then from" : "From"} ${rate}${withAds(paid) ? " with ads" : ""}`;
   };
   const macRow = others.find((row) => row.key === "mac") ?? null;
   const families: Family[] = kinds.map((kind) => ({
@@ -256,7 +251,7 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
               </button>
             ))}
           </div>
-          <div className="adecd-configs" role="group" aria-label={macShown ? "Mac configuration" : `Linux ${activeKind?.label} configurations`}>
+          <div className="adecd-configs" role="group" aria-label={macShown ? "Mac configuration" : activeKind ? `Linux ${activeKind.label} configurations` : "Linux configurations"}>
             <div className="adecd-config-grid adecd-config-labels" aria-hidden>
               <span>Size</span>
               <span><Cpu />CPU</span>
@@ -299,7 +294,7 @@ export function CloudSizes({ account }: { account: CloudAccountState }) {
           </div>
           <div className="adecd-sizepick-save">
             {defaultName ? <span role="status">New cloud lanes start on <b>{defaultName}</b>.</span> : null}
-            {preview.changed && !unavailable ? (
+            {preview.changed ? (
               <span className="adecd-sizepick-actions">
                 <button type="button" className="kit-btn kit-btn-ghost" data-size="sm" onClick={() => settle(preview.discard)}>Cancel</button>
                 <button type="button" className="kit-btn kit-btn-primary" data-size="sm" onClick={() => settle(preview.commit)}>

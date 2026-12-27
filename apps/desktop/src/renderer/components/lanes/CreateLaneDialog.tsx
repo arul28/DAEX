@@ -42,6 +42,7 @@ import type { LaneMachineOption } from "./laneMachines";
 import { ComposerPopover, LaneCloudSizeChip, LaneMachineChip, LaneTemplateChip } from "./createLaneComposerChips";
 import type { AdeCloudLaneChoice } from "./useAdeCloudLaneTarget";
 import type { CloudSizeId, CloudTier } from "../../../shared/cloudTiers";
+import type { CloudAdsView } from "../../../shared/cloudAdPriceWords";
 import type { CloudUnitWords } from "../../../shared/cloudUnitWords";
 import type { CloudComputerOs, CloudMacOffer } from "../../../shared/cloudMac";
 import { LaneStartBranchField, LaneStartOnSwitch } from "./LaneStartPicker";
@@ -96,6 +97,8 @@ export type CreateLaneAdeCloud = {
   onChooseTier: (tier: CloudSizeId) => void;
   /** The account's words. */
   words: CloudUnitWords;
+  priced: { view: CloudAdsView | null } | null;
+  hoursLeftMilli: number | null;
   /** The DAEX Cloud Mac offer, or null: nothing about a Mac shows. */
   macOffer: CloudMacOffer | null;
   os: CloudComputerOs;
@@ -783,6 +786,8 @@ export function CreateLaneDialog({
                   tierId={adeCloud.tierId}
                   onChoose={adeCloud.onChooseTier}
                   words={adeCloud.words}
+                  priced={adeCloud.priced}
+                  hoursLeftMilli={adeCloud.hoursLeftMilli}
                   macOffer={adeCloud.macOffer}
                   os={adeCloud.os}
                   onChooseOs={adeCloud.onChooseOs}

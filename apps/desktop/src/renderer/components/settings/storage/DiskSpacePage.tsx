@@ -9,7 +9,10 @@ import { isUrgentDiskPressure, type StorageCategoryId, type StorageItem, type St
 import { relativeWhen } from "../../../lib/format";
 import { isMacRuntimeTarget, rendererRuntimeTarget } from "../../../lib/platform";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
-import { copyMachineName, useTabCopyPin } from "../../../state/repositoryScope";
+import { projectRouteKey, settingsReturnRoute } from "../../app/projectSidebar/settingsReturnRoute";
+import { useAppStore } from "../../../state/appStore";
+import { isAdeCloudComputer, useAdeCloudLaneComputers } from "../../../state/adeCloudLaneIndex";
+import { copyMachineName, useActiveRepositoryCopies, useTabCopyPin } from "../../../state/repositoryScope";
 import { MachineAvatar, machineFormFactor } from "../../remoteTargets/MachineIdentity";
 import { useMachineFacts } from "../machines/machineFacts";
 import { settingsCopyScope, useProjectCopyPage } from "../ProjectCopyScope";
@@ -135,7 +138,10 @@ export function DesktopDiskSpacePage() {
 function DiskComputerPicker({ local }: { local: boolean }) {
   const navigate = useNavigate();
   const tab = useTabCopyPin();
-  const { machines, machineNames, thisMachineName, openTab } = useSettingsMachines();
+  const routeKey = useAppStore((s) => projectRouteKey(s.projectBinding?.key, s.project?.rootPath));
+  const { machines, machineNames, thisMachineName, openMachine } = useSettingsMachines();
+  const copies = useActiveRepositoryCopies();
+  const cloud = useAdeCloudLaneComputers();
   const facts = useMachineFacts(machines, null);
   const avatar = (id: string, name: string, online: boolean) => {
     const fact = facts.get(id);
@@ -147,7 +153,18 @@ function DiskComputerPicker({ local }: { local: boolean }) {
   const { pick, page } = useProjectCopyPage(settingsCopyScope("storage"));
   const localPin = page?.pin?.kind === "local" ? page.pin : pick.pins.find((pin) => pin.kind === "local");
   const [choice, setChoice] = React.useState<string | null>(null);
-  const current = choice ?? (local || !page || page.isThisMachine ? THIS_MACHINE_ID : page.pin?.key);
+  // Offer one copy per personal computer, preferring the saved copy. Cloud
+  // drives and their management actions live in DAEX Cloud.
+  const remotes = pick.pins.filter((pin) => pin.kind === "remote").flatMap((pin) => {
+    const copy = copies.find((item) => item.address?.key === pin.key);
+    const machine = machines.find((m) => m.pin?.key === pin.key || m.binding?.key === pin.key)
+      ?? machines.find((m) => m.machineId === (copy?.machineId ?? pin.targetId));
+    const id = machine?.machineId ?? copy?.machineId ?? pin.targetId;
+    if (machine?.isAdeCloud || isAdeCloudComputer({ machineKey: id, targetId: pin.targetId, hostname: pin.hostname }, cloud)) return [];
+    return [{ key: pin.key, pin, id, online: machine?.online ?? copy?.online ?? true, name: machineNames.get(id) ?? copyMachineName(pin, copy?.machineName) }];
+  });
+  const saved = remotes.find((option) => option.key === page?.pin?.key);
+  const current = choice ?? (local ? THIS_MACHINE_ID : saved?.key ?? THIS_MACHINE_ID);
   // Only readings the person has already opened, never poll inactive computers.
   const [readings, setReadings] = React.useState<Record<string, string>>({});
   const remember = React.useCallback((free: string) => {
@@ -155,11 +172,7 @@ function DiskComputerPicker({ local }: { local: boolean }) {
   }, [current]);
   const options = [
     { key: THIS_MACHINE_ID, pin: localPin, id: THIS_MACHINE_ID, online: true, name: machineNames.get(THIS_MACHINE_ID) ?? thisMachineName ?? THIS_MACHINE_NAME },
-    ...pick.pins.filter((pin) => pin.kind === "remote").map((pin) => {
-      const machine = machines.find((m) => m.pin?.key === pin.key || m.binding?.key === pin.key);
-      const id = machine?.machineId ?? pin.targetId;
-      return { key: pin.key, pin, id, online: machine?.online ?? true, name: machineNames.get(id) ?? copyMachineName(pin) };
-    }),
+    ...remotes.filter((option) => option === (saved?.id === option.id ? saved : remotes.find((r) => r.id === option.id))),
   ];
   const selected = options.find((item) => item.key === current);
   const isLocal = current === THIS_MACHINE_ID;
@@ -177,10 +190,10 @@ function DiskComputerPicker({ local }: { local: boolean }) {
     <div className="ade-sp">
       <div className="ade-sp-nav">
         <button type="button" className="ade-modern-btn" data-variant="ghost"
-          onClick={() => window.history.state?.idx > 0 ? navigate(-1) : openTab("general")}>
+          onClick={() => navigate(settingsReturnRoute(routeKey))}>
           <ArrowLeft size={14} /> Back
         </button>
-        <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={() => openTab("machines")}>Your computers</button>
+        <button type="button" className="ade-modern-btn" data-variant="ghost" onClick={() => openMachine(null, "machines")}>Your computers</button>
       </div>
       <div className="ade-sp-computers" role="group" aria-label="Show disk space on">
         {options.map((option) => (
@@ -209,7 +222,7 @@ function DiskComputerPicker({ local }: { local: boolean }) {
       </div>
       {scope?.online ? (
         <SettingsMachineScopeProvider key={pin?.key ?? current} scope={scope}>
-          {pin ? <DiskSpacePage wholeComputer={local || choice !== null} onReading={remember} /> : <LocalDiskSummary onReading={remember} />}
+          {pin ? <DiskSpacePage wholeComputer={local} onReading={remember} /> : <LocalDiskSummary onReading={remember} />}
         </SettingsMachineScopeProvider>
       ) : <p className="ade-modern-muted">This computer is unavailable. Choose another computer above.</p>}
     </div>

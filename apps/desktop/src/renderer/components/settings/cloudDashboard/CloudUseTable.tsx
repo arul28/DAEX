@@ -162,7 +162,7 @@ export function DiskAllocation({ account }: { account: CloudAccountState }) {
     <div className="adecu-disk">
       <span className="adecd-label">Linux disk allocation</span>
       <p className="adecu-count">
-        <b>{free ? `${allocated} of ${formatCloudGb(FREE_PLAN_DISK_GB)}` : formatCloudGb(allocated)}</b>
+        <b>{free ? `${formatCloudGb(allocated)} of ${formatCloudGb(FREE_PLAN_DISK_GB)}` : formatCloudGb(allocated)}</b>
       </p>
       {free ? (
         <span className="kit-meter" data-level={full ? "warn" : undefined} aria-hidden="true">

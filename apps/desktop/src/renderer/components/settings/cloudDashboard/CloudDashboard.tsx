@@ -639,7 +639,7 @@ function CloudHero({
             <span className="adecd-label">Cloud computers in use</span>
             <div className="adecu-count">
               <b>{computers.limit > 0 ? `${count} of ${computers.limit}` : count}</b>
-              <ComputerWindows total={count} limit={computers.limit} awake={account.computers.awake} />
+              <ComputerWindows total={count} limit={computers.limit} awake={Math.min(count, account.computers.awake)} />
             </div>
           </div>
           <DiskAllocation account={account} />

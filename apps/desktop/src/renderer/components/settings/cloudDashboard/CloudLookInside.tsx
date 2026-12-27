@@ -55,6 +55,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
   })), [usage, lane.state]);
   const clearableGb = (usage?.items ?? []).filter((part) => part.clearable).reduce((total, part) => total + part.gb, 0);
   const total = usage?.totalGb ?? 0;
+  const capacity = lane.isMac ? lane.machine?.mac?.drive.sizeGb ?? 0 : lane.diskGb;
   const canClear = clearableGb > 0 && isAdeAvailable(window.ade.cloud?.clearCaches) && lane.state !== "failed";
   const backRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
@@ -116,7 +117,7 @@ export function CloudLookInside({ lane, now, busy, onBack, onClear, onGrowDisk }
               </li>
             ))}
             <li className="adecd-parts-total">
-              {formatCloudGb(total)} of {formatCloudGb(lane.diskGb)} used when measured {formatAgo(usage.measuredAt, now)}
+              {formatCloudGb(total)}{capacity > 0 ? ` of ${formatCloudGb(capacity)}` : ""} used when measured {formatAgo(usage.measuredAt, now)}
             </li>
           </ul>
         </div>

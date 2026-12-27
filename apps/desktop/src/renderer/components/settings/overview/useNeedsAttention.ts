@@ -392,7 +392,7 @@ function pressureItems(pressure: DiskPressureSnapshot | null, name: string | nul
     title: urgent ? "The disk is almost full" : "The disk is getting full",
     detail: `${free} free.${urgent ? ` ${BRAND.NAME} is pausing heavy work here.` : ""}`,
     where: name ?? THIS_MACHINE_NAME,
-    route: hasProject ? localDiskRoute() : settingsRouteFor("machines.list", THIS_MACHINE_ID),
+    route: localDiskRoute(hasProject),
     // Hidden while the disk stays in this state, however the free space moves.
     hideFingerprint: `disk-pressure:${pressure.state}`,
   }];
