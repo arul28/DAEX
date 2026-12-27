@@ -1094,6 +1094,13 @@ if test "$3" = bin/ade.sha256; then touch "$HOME/offline"; kill -9 "$PPID"; fi
     expect(fs.readFileSync(binary + ".sha256", "utf8")).not.toBe("original");
     fs.unlinkSync(fault);
     fs.unlinkSync(path.join(home, "offline"));
+    // Simulate the same filesystem getting a different device number on reboot.
+    fs.writeFileSync(path.join(home, "stat"), `#!/bin/sh
+case "$2" in
+  %d|%d:%i) /usr/bin/stat "$@" | sed 's/^[0-9]/99&/' ;;
+  *) exec /usr/bin/stat "$@" ;;
+esac
+`, { mode: 0o755 });
     // The previous binary requests repair. Reject the next payload to expose
     // exactly which version, markers and dependencies the new probe observed.
     fs.unlinkSync(path.join(home, "node_modules/ready"));

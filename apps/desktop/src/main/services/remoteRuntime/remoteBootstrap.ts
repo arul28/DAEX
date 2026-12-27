@@ -1845,7 +1845,10 @@ prepare() {
     sync -f .
     for f in $files; do
       if ! exists "$tx/$f"; then
-        test "$(stat -c %d:%i "$f")" = "$(cat "$tx/$f.inode")"
+        # A reboot can renumber devices. Compare both paths on this boot.
+        journal_dev=$(stat -c %d "$tx")
+        staged_inode=$(cat "$tx/$f.inode")
+        test "$(stat -c %d:%i "$f")" = "$journal_dev:$staged_inode"
         mv -T "$f" "$tx/$f"
       fi
       if exists "$tx/old/$f"; then
@@ -1935,7 +1938,7 @@ echo ${binary ? "pair" : "deps"} > "$upload/mode"
 for f in $files; do
   test -e "$upload/$f"
   case "$f" in bin/*) test ! -d "$f";; esac
-  stat -c %d:%i "$upload/$f" > "$upload/$f.inode"
+  stat -c %i "$upload/$f" > "$upload/$f.inode"
 done
 test "$(stat -c %d "$upload")" = "$(stat -c %d bin)"
 test "$(stat -c %d "$upload")" = "$(stat -c %d runtime)"
