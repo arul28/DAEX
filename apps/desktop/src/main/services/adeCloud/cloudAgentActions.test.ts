@@ -161,6 +161,7 @@ describe("ADE Cloud agent actions: approvals", () => {
             return { ok: true, message: "Kept for later.", lane: null };
           },
           lanesWithoutComputer: async () => [],
+          deletedLanes: async () => [],
         }),
         client: async () => ({ listSavedChats: async () => ({ chats: [], nextCursor: null }) }),
         api: () => null,

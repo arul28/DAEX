@@ -327,6 +327,8 @@ export function buildChatProofTasks(input: {
   logger: { warn: (event: string, meta?: Record<string, unknown>) => void };
   /** Only these chats (a save right after an answer cited proof); every saved chat when left out. */
   onlyChats?: ReadonlySet<string>;
+  /** A project's sessions to save; the ones in use when left out. */
+  sessions?: (runtime: AdeRuntime, limit: number) => TerminalSessionSummary[];
 }): ChatProofTasks {
   const { runtimes, savedChats, state, api, machineKey, instanceId, deadline, idle, logger, onlyChats } = input;
   const result: ChatProofTasks = { tasks: [], counts: { sent: 0 } };
@@ -411,7 +413,7 @@ export function buildChatProofTasks(input: {
     if (!broker) continue;
     let rows: TerminalSessionSummary[] = [];
     try {
-      rows = runtime.sessionService.list({ limit: 200, includeArchived: false });
+      rows = input.sessions?.(runtime, 200) ?? runtime.sessionService.list({ limit: 200, includeArchived: false });
     } catch (error) {
       logger.warn("cloud.rest_save_sessions_read_failed", { error: getErrorMessage(error) });
     }

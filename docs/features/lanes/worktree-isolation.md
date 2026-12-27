@@ -75,7 +75,9 @@ holds when that is deleted too (fetched first). It writes one commit (HEAD as
 first parent, the working tree as tree) under
 `refs/ade/deleted-lanes/<epochMs>-<laneId>` (ref name kept for compatibility)
 with name, branch and time in trailers. A clean lane with its commits elsewhere
-saves nothing. A failed save stops the delete. Archive-and-reclaim with
+saves nothing. A commit that GitHub holds on any branch or as the head of any pull
+request (`git/savedOnGithub.ts`) is elsewhere, merged or not; when GitHub can't
+be asked, the check says so. A failed save stops the delete. Archive-and-reclaim with
 `forceDirty` saves as kind `freed`, and `unarchive` puts the newest freed save
 back.
 
@@ -85,7 +87,8 @@ deleted list`. Restore (`daex lanes deleted restore <id>`) makes a new lane on
 the old branch name (or `<name>-restored`) at the saved HEAD, never pushed,
 applies the uncommitted files back, and reopens the chats the delete moved to
 Recently deleted (`reopenedChats`). Commits the branch does not hold go on
-sibling branches such as `<name>-remote`. Saves older than 30 days are pruned.
+sibling branches such as `<name>-remote`. Saves older than 30 days are pruned. Deleted DAEX Cloud lanes are in the same
+list, read from the account ([Lane backups at rest](../ade-cloud/README.md#lane-backups-at-rest)).
 A save covers the parent repository only, so a delete stops when a checked-out
 submodule or nested untracked repository has unsaved work.
 

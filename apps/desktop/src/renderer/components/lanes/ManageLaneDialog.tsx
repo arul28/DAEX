@@ -520,7 +520,7 @@ export function ManageLaneDialog({
   cloudLaneIds?: ReadonlySet<string> | null;
   /**
    * The lane's ADE Cloud computer sleeps: only what the account does without a
-   * wake shows (Computer, Delete). Appearance and Archive need the computer.
+   * wake shows (Computer, Archive, Delete). Appearance needs the computer.
    */
   resting?: boolean;
 }) {
@@ -595,7 +595,7 @@ export function ManageLaneDialog({
       { id: "computer" as const, label: "Computer", icon: Cloud, show: singleCloud },
       { id: "delete" as const, label: "Delete", icon: Trash, show: true },
       { id: "appearance" as const, label: "Appearance", icon: Palette, show: !!singleLaneType && !resting },
-      { id: "archive" as const, label: "Archive", icon: Archive, show: !resting },
+      { id: "archive" as const, label: "Archive", icon: Archive, show: !resting || singleCloud },
     ]
       .filter((t) => t.show)
       .map(({ show: _, ...tab }) => tab);
@@ -855,7 +855,9 @@ export function ManageLaneDialog({
           {activeTab === "archive" ? (
             <ManageLaneTabPanel tone="neutral">
               <p className="text-xs leading-relaxed text-muted-fg/75">
-                Choose whether to keep the local files or reclaim their disk space. Both choices keep the lane, branch, chats, and metadata.
+                {onlyCloud
+                  ? `Hides ${isBatch ? "the lanes" : "the lane"} from active work. ${isBatch ? "Their" : "Its"} work and chats stay, and you can bring ${isBatch ? "them" : "it"} back from Settings › Deleted & Archived.`
+                  : "Choose whether to keep the local files or reclaim their disk space. Both choices keep the lane, branch, chats, and metadata."}
               </p>
               {openLinearIssue ? (
                 <label className="mt-3 flex items-center gap-2 rounded-lg border border-fg/[0.08] bg-fg/[0.02] px-3 py-2 text-xs text-muted-fg/80">
@@ -879,7 +881,7 @@ export function ManageLaneDialog({
                     Archive
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed text-muted-fg/70">
-                    Hides the lane from active work. Its worktree and generated files stay on disk.
+                    {onlyCloud ? "Its next message picks up where it left off." : "Hides the lane from active work. Its worktree and generated files stay on disk."}
                   </p>
                   <div className="mt-3">
                     <Button
@@ -895,11 +897,11 @@ export function ManageLaneDialog({
                           });
                       }}
                     >
-                      {isBatch ? `Archive ${lanes.length} lanes` : "Archive and keep files"}
+                      {isBatch ? `Archive ${lanes.length} lanes` : onlyCloud ? "Archive lane" : "Archive and keep files"}
                     </Button>
                   </div>
                 </div>
-                {!isBatch && singleLane?.laneType === "worktree" ? (
+                {!isBatch && !singleCloud && singleLane?.laneType === "worktree" ? (
                   <div className="rounded-xl border border-fg/[0.08] bg-fg/[0.025] p-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 text-sm font-semibold text-fg">

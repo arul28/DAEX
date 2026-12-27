@@ -71,6 +71,7 @@ async function setup(mac = false) {
       return Response.json({ status: "running" });
     }
     if (provider.deletes && init?.method === "DELETE") return Response.json({});
+    if (provider.deletes && /^\/v1\/instances\/[^/]+$/.test(url.pathname)) return Response.json({ id: url.pathname.split("/").pop(), status: "running" });
     throw new Error("Unexpected provider request " + url.pathname);
   });
   const send = (method: string, path: string, body?: unknown, extra?: Record<string, string>) =>

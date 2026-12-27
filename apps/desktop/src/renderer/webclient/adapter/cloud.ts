@@ -554,7 +554,7 @@ export function createWebCloudNamespace(
       const instanceId = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
       if (!api) return { ok: false, blocker: null, message: `Sign in to your ${BRAND.NAME} account here to change this computer.` };
       if (!isCloudInstanceId(instanceId)) return { ok: false, blocker: null, message: `${BRAND.NAME} doesn't know that computer.` };
-      return await life.deleteComputer(instanceId);
+      return await life.deleteComputer(instanceId, args.withoutCopy === true);
     }
     if (!api) {
       if (args.action !== "sleep" && args.action !== "wake") {
@@ -658,6 +658,7 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            withoutCopy: record.withoutCopy === true,
             ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
             ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
@@ -670,6 +671,17 @@ export function createWebCloudNamespace(
           const laneId = args && typeof args === "object" ? (args as { laneId?: unknown }).laneId : null;
           if (typeof laneId !== "string" || !laneId.trim()) throw new Error(`${BRAND.NAME} doesn't know that lane.`);
           return { forgotten: (await api.forgetLaneWithoutComputer(laneId.trim())).forgotten === true };
+        }
+        case "deletedLanes":
+          return await api.deletedLanes();
+        case "archiveLane":
+        case "restoreDeletedLane":
+        case "removeDeletedLane": {
+          const { laneId, archived } = (args ?? {}) as { laneId?: unknown; archived?: unknown };
+          if (typeof laneId !== "string" || !laneId.trim()) throw new Error("laneId is required.");
+          if (method === "archiveLane") return { answer: await api.archiveLane(laneId.trim(), archived !== false) };
+          await (method === "restoreDeletedLane" ? api.restoreDeletedLane(laneId.trim()) : api.removeDeletedLane(laneId.trim()));
+          return { ok: true };
         }
         // A move to the other kind runs on ADE's server (`cloudMoves.ts`); one of the same kind runs here.
         case "changeTier":

@@ -258,9 +258,15 @@ export function useCloudLaneJobBar(jobId: string): CloudLaneJobBarState {
 
 const WITHOUT_STORAGE_KEY = "ade.cloudLanesWithoutComputer.v1";
 
-type WithoutState = { lanes: readonly CloudLaneWithoutComputer[]; known: boolean; loading: boolean };
+/** `lanes`: the ones the lists show. `archived`: the ones the person archived, which only Settings › Deleted & Archived lists. */
+type WithoutState = { lanes: readonly CloudLaneWithoutComputer[]; archived: readonly CloudLaneWithoutComputer[]; known: boolean; loading: boolean };
 
-const EMPTY_WITHOUT: WithoutState = { lanes: [], known: false, loading: false };
+const EMPTY_WITHOUT: WithoutState = { lanes: [], archived: [], known: false, loading: false };
+
+const byArchived = (all: readonly CloudLaneWithoutComputer[]): Pick<WithoutState, "lanes" | "archived"> => ({
+  lanes: all.filter((lane) => lane.archivedAt == null),
+  archived: all.filter((lane) => lane.archivedAt != null),
+});
 let without: WithoutState = EMPTY_WITHOUT;
 const withoutListeners = new Set<() => void>();
 let stopWithout: (() => void) | null = null;
@@ -282,7 +288,7 @@ const savedWithout = accountScopedCopy({
     const lanes = parseSavedWithout(value);
     // A read in this window already answered: that list is newer.
     if (!lanes || without.known) return;
-    publishWithout({ lanes, known: true });
+    publishWithout({ ...byArchived(lanes), known: true });
   },
   forget: () => {
     // A read the last account started lands nowhere.
@@ -311,7 +317,7 @@ export function refreshCloudLanesWithoutComputer(): void {
         refreshCloudLanesWithoutComputer();
         return;
       }
-      publishWithout({ lanes, known: true, loading: false });
+      publishWithout({ ...byArchived(lanes), known: true, loading: false });
       saveWithout(lanes);
     },
     () => {
@@ -332,8 +338,8 @@ function saveWithout(lanes: readonly CloudLaneWithoutComputer[]): void {
  */
 export function dropCloudLaneWithoutComputer(laneId: string): void {
   withoutGeneration += 1;
-  const lanes = without.lanes.filter((lane) => lane.laneId !== laneId);
-  publishWithout({ lanes, loading: false });
+  const lanes = [...without.lanes, ...without.archived].filter((lane) => lane.laneId !== laneId);
+  publishWithout({ ...byArchived(lanes), loading: false });
   saveWithout(lanes);
   refreshCloudLanesWithoutComputer();
 }

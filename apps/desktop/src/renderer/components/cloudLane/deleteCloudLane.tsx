@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { CloudArrowUp } from "@phosphor-icons/react";
-import { cloudWorkLaneName, type CloudLaneDeleteOptions, type CloudLaneWorkLane, type CloudLaneWorkState } from "../../../shared/cloudLaneLife";
+import { cloudWorkLine, type CloudLaneDeleteOptions, type CloudLaneWorkLane, type CloudLaneWorkState } from "../../../shared/cloudLaneLife";
 import type { OpenProjectBinding } from "../../../shared/types/core";
 import { adeCloudCloudComputersNow, adeCloudLaneComputersNow, adeCloudRunnersNow, useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { requestCloudSavedChatsRead, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
@@ -9,7 +9,7 @@ import { dismissToast, getToasts, showToast } from "../app/toast/toastStore";
 import { CloudMark, ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import { checkboxConfirmDialog, confirmDialog } from "../ui/dialog";
 import { noteCloudPersonStart } from "../../state/cloudAdsSent";
-import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
+import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneComputerOfLane, cloudLaneLifeAvailable, cloudLaneUndoKept, cloudLaneWorkState, deleteCloudLane, freeCloudLane, pushCloudLaneWork } from "./cloudLaneActions";
 import { refreshCloudLanesWithoutComputer } from "./cloudLaneStores";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
 import { borrowedComputerName, borrowedComputerNoun } from "../../../shared/cloudRunnerDeleteWords";
@@ -76,7 +76,10 @@ export const CLOUD_LANE_JOB_RESULT_MS = 0;
  * Delete a cloud lane: the lane, its computer and its saved chats go
  * together. It is direct, with one exception: when the computer holds work
  * that isn't on GitHub (or ADE couldn't check), it warns first, with "Push all
- * work to GitHub" and "Delete anyway". `keepChats` keeps the saved chats on
+ * work to GitHub" and "Delete anyway". DAEX Cloud itself saves a copy of the
+ * lane's work before every delete (Settings › Recently deleted, 30 days), also
+ * after a check that found nothing: work can come in between. When it can't,
+ * nothing goes until the person says "Delete without a copy". `keepChats` keeps the saved chats on
  * ADE Cloud to read later; the confirm that `askFirst` shows offers it too.
  * A computer a chat borrowed holds no lane and no chats: its one question says
  * what goes, and nothing is checked.
@@ -183,6 +186,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
       const work = await checking;
       restedAt = work.restedAt;
       if (work.unpushed === false) break;
+      // Only a lane has the undo: a computer with none keeps no copy.
+      const undo = !noLane && await cloudLaneUndoKept();
       dismissToast(toastId);
       let pushFirst = false;
       let wakeToCheck = false;
@@ -191,8 +196,8 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
         message: borrowedLead(
           keepChats ? null : runnerWarning,
           work.unpushed
-            ? `${noLane ? "Deleting the computer deletes this work too." : "Deleting the lane deletes its computer, and this work goes with it."}${work.macAtRest ? "" : " Push it first, or delete anyway."}`
-            : `${work.message ? `${work.message} ` : ""}${noLane ? "Work on the computer that isn't pushed goes with it." : "Deleting the lane deletes its computer. Work that isn't pushed goes with it."}`,
+            ? `${undo ? `If you delete it, ${BRAND.NAME} keeps a copy of this work for 30 days in Settings, under Recently deleted.` : "Deleting it deletes this work too."}${work.macAtRest ? "" : " Or push it to GitHub first."}`
+            : `${work.message ? `${work.message} ` : ""}${undo ? `If you delete it, ${BRAND.NAME} saves a copy of its work first and keeps it for 30 days.` : "Work that isn't on GitHub goes with it."}`,
         ),
         icon: <CloudMark size={16} brand />,
         tone: "warning",
@@ -269,13 +274,29 @@ export async function deleteCloudLaneWithCheck(input: CloudLaneDeleteOptions & {
     }
 
     setDeletePhase(instanceId, "deleting");
-    progress("Deleting its computer…");
-    const done = await deleteCloudLane(instanceId, {
+    progress("Deleting it. This can take a few minutes.");
+    const remove = (withoutCopy: boolean) => deleteCloudLane(instanceId, {
       skipCheck: true,
       keepChats,
       ...(input.onlyChats ? { onlyChats: input.onlyChats } : {}),
       ...(restedAt != null ? { onlyIfRestedAt: restedAt } : {}),
+      ...(withoutCopy ? { withoutCopy: true } : {}),
     });
+    let done = await remove(false);
+    if (!done.ok && done.notSaved) {
+      dismissToast(toastId);
+      const anyway = await confirmDialog({
+        title: `${BRAND.NAME} couldn't save a copy of ${laneName}`,
+        message: `${done.message} If you delete it now, work that isn't on GitHub is gone.`,
+        icon: <CloudMark size={16} brand />,
+        tone: "warning",
+        confirmLabel: "Delete without a copy",
+        destructive: true,
+      });
+      if (!anyway) return false;
+      progress("Deleting its computer…");
+      done = await remove(true);
+    }
     if (!done.ok && done.retryLater) {
       // Nothing broke (a Mac still saving its drive): a plain notice to try again, no report.
       showToast({ id: toastId, tone: "info", title: `${laneName} isn't deleted yet`, message: done.message, durationMs: CLOUD_LANE_JOB_RESULT_MS, replayMask: { title: true } });
@@ -455,20 +476,10 @@ function UnpushedList({ lanes }: { lanes: readonly CloudLaneWorkLane[] }) {
     <ul className="adecl-unpushed">
       {lanes.slice(0, UNPUSHED_SHOWN).map((lane) => (
         <li key={lane.laneId}>
-          <b>{cloudWorkLaneName(lane)}</b>
-          <span>{unpushedText(lane)}</span>
+          <span>{cloudWorkLine(lane)}{lane.state === "failed" && (lane.dirty || (lane.ahead > 0 && lane.reason !== "github_unreachable")) ? ", the last push failed" : ""}</span>
         </li>
       ))}
       {more > 0 ? <li><span>and {more} more ({lanes.length} in all)</span></li> : null}
     </ul>
   );
-}
-
-function unpushedText(lane: CloudLaneWorkLane): string {
-  const parts: string[] = [];
-  if (lane.dirty) parts.push("changes not committed");
-  if (lane.ahead > 0) parts.push(`${lane.ahead} commit${lane.ahead === 1 ? "" : "s"} not pushed`);
-  // `failed` with nothing counted is a lane push-work couldn't read (or fetch for), not a push.
-  if (lane.state === "failed") parts.push(lane.dirty || lane.ahead > 0 ? "the last push failed" : `${BRAND.NAME} couldn't read this lane's work`);
-  return parts.length ? parts.join(", ") : "work not pushed";
 }

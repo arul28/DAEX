@@ -416,7 +416,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     now,
     sleep,
   });
-  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer } = account;
+  const { readInstance, workState, agentWork, forgetConnections, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane } = account;
 
   // ---------------------------------------------------------------------------
   // Tier change
@@ -686,13 +686,14 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
         ? { ok: true }
         : record.serverMove
           ? { ok: false }
-          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null });
+          // The new computer has the lane's work: the copy is done.
+          : await deps.machines.run({ action: "delete", instanceId: job.fromInstanceId, machineKey: record.fromMachineKey ?? null, moved: true });
       if (result.ok) {
         sourceGone(record);
         tellMoved(record);
       }
       setStage(record, "remove", result.ok ? "done" : "warning", {
-        detail: result.ok ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+        detail: result.ok ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
       });
     }
     await nameMovedComputer(record, null);
@@ -835,7 +836,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     tellMoved(record);
     if (stageOf(record, "start")?.status !== "done") setStage(record, "start", "done");
     setStage(record, "remove", result.sourceDeleted ? "done" : "warning", {
-      detail: result.sourceDeleted ? null : `The old computer is still there, asleep. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
+      detail: result.sourceDeleted ? null : `The old computer is still there. Delete it from Settings › ${BRAND.CLOUD_NAME}`,
     });
     await nameMovedComputer(record, result.name);
     deps.changed();
@@ -1233,7 +1234,7 @@ export function createCloudLaneLife(deps: CloudLaneLifeDeps) {
     running.clear();
   };
 
-  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
+  return { workState, deleteLane, freeLane, lanesWithoutComputer, forgetLaneWithoutComputer, archiveLane, deletedLanes, restoreDeletedLane, removeDeletedLane, changeTier, retryJob, promoteJobNow, cancelJob, dismissJob, listJobs, load, dispose };
 }
 
 export type CloudLaneLife = ReturnType<typeof createCloudLaneLife>;

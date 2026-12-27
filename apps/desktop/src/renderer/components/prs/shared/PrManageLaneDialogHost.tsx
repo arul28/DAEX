@@ -12,6 +12,7 @@ import {
 import { extractError } from "../../../lib/format";
 import { useAppStore } from "../../../state/appStore";
 import { requestCrossMachineLanesForMachine, unionSlotIdForBinding, useLanesForPin } from "../../../state/crossMachineLanes";
+import { archiveLane } from "../../cloudLane/archiveLane";
 import { useCloudLaneDelete } from "../../cloudLane/deleteCloudLane";
 import { requirePin } from "../../../state/repositoryScope";
 import type { CloudLaneDeleteOptions } from "../../../../shared/cloudLaneLife";
@@ -80,7 +81,7 @@ export const PrManageLaneDialogHost = memo(function PrManageLaneDialogHost({
   const handleArchive = useCallback(async () => {
     if (!lane || lane.laneType === "primary") return false;
     return await runLaneAction(async () => {
-      await window.ade.lanes.archive({ laneId: lane.id }, requirePin(runtimePin));
+      await archiveLane(lane.id, requirePin(runtimePin));
     }, "Archiving lane…", "archive");
   }, [lane, runLaneAction, runtimePin]);
 

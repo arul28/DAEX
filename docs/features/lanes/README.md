@@ -319,7 +319,7 @@ The renderer re-reads status older than 30 s.
 ## Lane lifecycle
 
 1. **Create** / **Existing branch** (`create`, `importBranch`).
-2. **Archive**: `stopLaneRuntimeWork` stops chats, PTYs and watchers *before* the status write, because callers release ports and proxy routes as soon as archive resolves. The lane's sessions are archived with the lane's stamp; unarchive clears only that stamp.
+2. **Archive**: `stopLaneRuntimeWork` stops chats, PTYs and watchers *before* the status write, because callers release ports and proxy routes as soon as archive resolves. The lane's sessions are archived with the lane's stamp; unarchive clears only that stamp. A DAEX Cloud lane's computer then goes once its work is saved ([Lane backups at rest](../ade-cloud/README.md#lane-backups-at-rest)).
 3. **Archive and free up space** (`archiveAndReclaim`): removes only the managed worktree and pack data after verifying git's registry; refuses the main checkout, paths outside `.ade/worktrees`, symlinks, and dirty work without override. See [Storage and recovery](../storage-and-recovery/README.md).
 4. **Unarchive**: restores in place, or recreates the worktree from the kept branch.
 5. **Folder vanished on an active lane**: `recreateMissingWorktree` before the next chat turn, from the local branch only, with a path-scoped `git worktree remove --force`, never a repo-wide prune.
