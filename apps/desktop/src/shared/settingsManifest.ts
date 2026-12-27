@@ -269,6 +269,8 @@ export type SettingEntry = {
   webOnly?: true;
   /** Read and saved through an open project, so it has no card in Settings with none open. */
   needsProject?: true;
+  /** On the web, the card shows only for an open project with a GitHub repository. */
+  webNeedsGithubRepo?: true;
   /** Only macOS has this capability; elsewhere nav, search and the palette never offer it. */
   macOnly?: true;
   /** On a computer's own page (Your computers › one computer), so a link needs a computer: this one unless it names another. */
@@ -477,7 +479,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "general",
     anchor: "at-a-glance",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "Overview",
   },
 
@@ -1964,8 +1966,9 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-reminders",
     scope: "machine-repo",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
+    webNeedsGithubRepo: true,
   },
   {
     id: "integrations.github",
@@ -1984,7 +1987,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-connect-mode",
     scope: "machine",
-    web: "hidden",
+    web: "account",
     group: "GitHub",
   },
   {
@@ -2138,7 +2141,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "integrations",
     anchor: "github-issues-top-bar",
     scope: "machine",
-    web: "hidden",
+    web: "browser",
     group: "GitHub",
   },
   // ── Notifications ───────────────────────────────────────────────────────
@@ -2347,7 +2350,8 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     tab: "stats",
     anchor: "ade-usage",
     scope: "account",
-    web: "machine",
+    // The web reads every computer's usage through the account.
+    web: "account",
     group: "Usage",
   },
   // ── ADE MCP: the account's one MCP server ────────────────────────────

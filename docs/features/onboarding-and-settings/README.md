@@ -795,6 +795,11 @@ their own value on their own line. A project's value beats a computer's, and
   credentials, dictation, the CLI installer, auto-updates, storage, session
   lifecycle and lane templates are `hidden` there. `webOnly` entries (the
   **AI accounts** card, the Passwords notice) show only on the web.
+  `hidden` means the save has nowhere to go, not that no card is drawn: check
+  the web adapter before you change it. A `webNeedsGithubRepo` card is
+  offered only for an open project with a GitHub repository (`useWebProject`).
+  MCP server links open the Connect apps home, because the
+  MCP servers page is empty on the web (`openIntegrationFromUrl`).
 - **One value per computer**: theme and its schedule, background, fonts, zoom,
   terminal text, reduce motion, Focus grid size, top-bar buttons and the
   capture-gesture switch. Each is kept on the

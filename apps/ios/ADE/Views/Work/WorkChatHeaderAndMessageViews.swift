@@ -3674,6 +3674,8 @@ struct WorkLeadWorkingFooter: View {
   let status: String
   /// How many threads need the person; `status` names the first.
   let waitingCount: Int
+  /// What that first thread asks, in its agent's words.
+  var asks: String? = nil
   /// Neither the Lead nor its crew works: `status` says what it waits for.
   var atRest = false
   let hint: String
@@ -3689,8 +3691,8 @@ struct WorkLeadWorkingFooter: View {
 
   private var line: String { needsYou ? status : held?.line ?? status }
   private var needsYou: Bool { waitingCount > 0 }
-  private var ask: String { waitingCount > 1 ? "and \(waitingCount - 1) more need you" : "needs you" }
-  private var spoken: String { needsYou ? "\(status) \(ask)" : line }
+  private var ask: String { waitingCount > 1 ? "needs you, and \(waitingCount - 1) more" : "needs you" }
+  private var spoken: String { needsYou ? "\(status) \(ask)\(asks.map { ": \($0)" } ?? "")" : line }
   /// Large text puts what asks the person on its own line, so it always fits.
   private var textLayout: AnyLayout {
     dynamicTypeSize.isAccessibilitySize
@@ -3709,18 +3711,26 @@ struct WorkLeadWorkingFooter: View {
           appearance: needsYou ? LeadAvatarAppearance(state: .blocked) : atRest ? LeadAvatarAppearance(state: .waiting) : .working,
           size: 30
         )
-        textLayout {
-          Text(line)
-            .truncationMode(.tail)
-            .contentTransition(.opacity)
-            // The phone has no tooltip, so large text gets a second line.
-            .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
-            .multilineTextAlignment(.leading)
-          if needsYou {
-            // Never clipped: it is what asks the person to act.
-            Text(ask)
-              .foregroundStyle(ADEColor.activityText(for: .amber))
-              .fixedSize()
+        VStack(alignment: .leading, spacing: 1) {
+          textLayout {
+            Text(line)
+              .truncationMode(.tail)
+              .contentTransition(.opacity)
+              // The phone has no tooltip, so large text gets a second line.
+              .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+              .multilineTextAlignment(.leading)
+            if needsYou {
+              // Never clipped: it is what asks the person to act.
+              Text(ask)
+                .foregroundStyle(ADEColor.activityText(for: .amber))
+                .fixedSize()
+            }
+          }
+          if needsYou, let asks {
+            Text(asks)
+              .foregroundStyle(ADEColor.textPrimary)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
           }
         }
         .font(.footnote.weight(.medium))
@@ -3729,7 +3739,7 @@ struct WorkLeadWorkingFooter: View {
       .padding(.leading, 4)
       .padding(.trailing, 14)
       .padding(.vertical, 3)
-      .workChatGlass(in: Capsule(style: .continuous))
+      .workChatGlass(in: RoundedRectangle(cornerRadius: 18, style: .continuous))
       .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: line)
       .frame(minHeight: 44)
       .contentShape(Rectangle())

@@ -11,6 +11,7 @@ import type { AdeAccountMachine } from "../../../shared/types/account";
 import type { CloudProvider } from "./cloudProvider";
 import { cloudServerFor, getCloudProvider, readCloudAccess, watchCloudAccessForSkills, type CloudAccessDeps } from "./cloudAccess";
 import { cloudInstanceForMachine, wakeCloudMachineForUse } from "./cloudSleep";
+import { withPendingWake } from "./cloudPendingWakes";
 
 /** How long a call waits on the account's computers to tell "asleep" from "offline". */
 const ASLEEP_READ_TIMEOUT_MS = 5_000;
@@ -100,10 +101,14 @@ export function createCloudBrainAccess(credentials: CloudAccessDeps) {
      * any other machine, or with no access to ADE Cloud; throws when out of hours.
      */
     async wakeForUse(machine: Pick<AdeAccountMachine, "machineKey" | "name">): Promise<boolean> {
-      const cloud = await client().catch(() => null);
-      if (!cloud) return false;
-      // A `--machine` call's start: the server logs it as the call's, not as the person's own Start.
-      const result = await wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, { logger: credentials.logger, cause: "machine_call", reason: "agent_work" });
+      const result = await withPendingWake(credentials.accountId()?.trim() || credentials, async (beforeWake) => {
+        const cloud = await client().catch(() => null);
+        if (!cloud) return null;
+        return wakeCloudMachineForUse(cloud, { machineKey: machine.machineKey, hostname: machine.name }, {
+          logger: credentials.logger, cause: "machine_call", reason: "agent_work", beforeWake,
+        });
+      });
+      if (!result) return false;
       // The server's sentence for any refusal (hours, a block, too many awake): an answer, not a failure.
       if (result.state === "refused") throw Object.assign(new AdeExpectedError(result.message, "user"), { code: result.code ?? null });
       return result.state === "woken";

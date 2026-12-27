@@ -1,6 +1,7 @@
 /* The one form for deleting lanes (LaneDeleteForm). Surface kit tokens; no motion. */
 .lane-del { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; color: var(--color-fg); }
 .lane-del input[type="checkbox"] { flex: none; margin: 2px 0 0; accent-color: var(--kit-crit); }
+.lane-del[data-delete-lead] input[type="checkbox"]:enabled { accent-color: var(--kit-text-2); }
 .lane-del input[type="checkbox"]:disabled { accent-color: var(--kit-text-3); }
 
 .lane-del-choices { padding: 4px; }
@@ -24,9 +25,53 @@
 .lane-del-lane + .lane-del-lane { border-top: 1px solid var(--kit-rule); }
 .lane-del-lane-head { display: flex; align-items: center; gap: 8px; padding: 6px 8px; }
 .lane-del-lane-main { display: flex; align-items: flex-start; gap: 9px; flex: 1; min-width: 0; cursor: pointer; }
+.lane-del-lane-main[data-static] { cursor: default; }
 .lane-del-lane:not([data-ticked]) .lane-del-title { color: var(--kit-text-2); }
+.lane-del-lane[data-quiet] .lane-del-title { color: var(--kit-text-3); }
+.lane-del-lane[data-quiet] .lane-del-icon { opacity: 0.45; }
+.lane-del-tick-spacer { flex: none; width: 13px; height: 13px; }
+.lane-del-place { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--kit-text-3); white-space: nowrap; }
+.lane-del-error { color: var(--kit-crit); }
 .lane-del-own { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 0 8px 8px 33px; }
 .lane-del-own .lane-del-choices { align-self: stretch; }
+
+/* Lead-only grouped list and named chats inside the shared form. */
+.lane-del-groups { display: flex; flex-direction: column; gap: 12px; max-height: min(46vh, 380px); overflow-y: auto; }
+.lane-del-groups .lane-del-lanes { max-height: none; overflow-y: visible; }
+.lane-del-group { display: flex; flex-direction: column; gap: 5px; }
+.lane-del-group-heading { display: flex; align-items: center; gap: 9px; margin: 0; padding-left: 12px; font-size: 12px; font-weight: 600; line-height: 16px; color: var(--kit-text-2); }
+
+.lane-del-chats { margin: 0; padding: 0 8px 6px; list-style: none; display: flex; flex-direction: column; gap: 1px; font-size: 12px; line-height: 18px; color: var(--kit-text-2); }
+.lane-del-chat { display: flex; align-items: center; gap: 9px; min-height: 24px; padding: 2px 0; border-radius: var(--radius-sm); }
+.lane-del-chat[data-interactive] { cursor: pointer; }
+.lane-del-chat[data-interactive]:hover:not([data-disabled]) { background: var(--kit-hover); }
+.lane-del-chat[data-disabled] { cursor: default; }
+.lane-del-chat input[type="checkbox"] { margin: 0; }
+.lane-del-chat-logo { flex: none; display: inline-flex; width: 16px; justify-content: center; color: var(--kit-text-3); }
+.lane-del-chat-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-del-chat-word { flex: none; padding-left: 8px; font-size: 11.5px; color: var(--kit-text-3); white-space: nowrap; }
+.lane-del-chat-word[data-tone="warn"],
+.lane-del-chats-more [data-tone="warn"] { color: var(--kit-warn); }
+.lane-del-chats [data-quiet] .lane-del-chat-name { color: var(--kit-text-3); }
+.lane-del-chats [data-quiet] .lane-del-chat-logo { opacity: 0.45; }
+.lane-del-chats-more { margin-left: 47px; padding: 2px 0; border: 0; background: none; font: inherit; font-size: 11.5px; color: var(--kit-text-3); cursor: pointer; text-align: left; }
+.lane-del-chats-more:hover { color: var(--color-fg); }
+.lane-del-chats-more:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+
+@media (max-width: 480px) {
+  .lane-del-lane-head { flex-wrap: wrap; row-gap: 4px; }
+  .lane-del-groups .lane-del-lane-main { flex: 1 1 100%; }
+  .lane-del-groups .lane-del-place { margin-left: 22px; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+  .lane-del-groups .lane-del-chat-word { max-width: 48%; }
+  .lane-del-title,
+  .lane-del-chat-name { white-space: normal; overflow-wrap: anywhere; }
+  .lane-del-chat { align-items: flex-start; padding-block: 3px; }
+  .lane-del-chat input[type="checkbox"] { margin-top: 2px; }
+  .lane-del-chat-logo { margin-top: 2px; }
+  .lane-del-chat-word { white-space: normal; text-align: right; }
+  .lane-del-chats-more { margin-left: 22px; }
+  .lane-del-own { padding-left: 12px; }
+}
 
 .lane-del-work {
   padding: 10px 12px;

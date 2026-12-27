@@ -13,6 +13,7 @@ const createProvider = ({ fetch, accessToken = async () => "account-token" }: {
   createCloudServerProvider({ accessToken, baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
 import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { wakeThroughTransition } from "./cloudInstanceOps";
+import { wakeCloudMachineForUse } from "./cloudSleep";
 import { createCloudMachines } from "./cloudMachines";
 import {
   createCloudPendingCreateStore,
@@ -483,6 +484,85 @@ describe("a push on a Mac it just started", () => {
       if (reads.length === 0) expect(reading).toBe(0);
     }
   });
+
+  it("stops a machine command from retrying its wake after Sleep", async () => {
+    vi.useFakeTimers();
+    const start = vi.fn().mockRejectedValueOnce(new CloudProviderError("busy", "try_again", 503)).mockResolvedValue("running");
+    const client = {
+      account: "account",
+      listInstances: async () => [{ id: "box123", metadata: {}, status: "sleeping" }],
+      startInstance: start,
+      sleepInstance: async () => "sleeping",
+      getInstance: async () => ({ status: "running" }),
+    } as never;
+    const machines = createCloudMachines({ accountId: () => "account", client: async () => client, removeAccountMachine: async () => {} });
+    const wake = () => wakeCloudMachineForUse(client, { machineKey: "key", hostname: "box123" }, { cause: "machine_call" });
+    const pending = wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect((await machines.run({ action: "sleep", instanceId: "box123" })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pending).resolves.toMatchObject({ state: "refused" });
+    expect(start).toHaveBeenCalledTimes(1);
+    await expect(wake()).resolves.toMatchObject({ state: "woken" });
+    expect(start).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["sleep again", "refused wake", "refused delete", "wake during cleanup", "updating"])(
+    "orders late wake cleanup against the next action: %s", async (next) => {
+      const sent = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<void>();
+      const cleaning = Promise.withResolvers<void>();
+      const cleaned = Promise.withResolvers<void>();
+      let awake = false;
+      let wakes = 0;
+      let sleeps = 0;
+      const client = createProvider({ fetch: async (url, init) => {
+        if (url.endsWith("/box456/sleep")) return Response.json({ status: "sleeping" });
+        if (init?.method === "DELETE") return Response.json({ error: { code: "work_not_saved" } }, { status: 409 });
+        if (url.endsWith("/start")) {
+          if (++wakes === 1) { sent.resolve(); await reply.promise; }
+          else if (next === "refused wake") return Response.json({ error: { code: "limit" } }, { status: 409 });
+          awake = true;
+          return Response.json({ status: "running" });
+        }
+        if (url.endsWith("/sleep")) {
+          if (++sleeps > 1) {
+            if (next === "updating") return Response.json({ status: "updating" });
+            if (next === "wake during cleanup") { cleaning.resolve(); await cleaned.promise; }
+          }
+          awake = false;
+          return Response.json({ status: "sleeping" });
+        }
+        throw new Error(url);
+      } });
+      const machines = createCloudMachines({ client: async () => client, removeAccountMachine: async () => {} });
+      const run = (action: "wake" | "sleep" | "delete") => machines.run({ action, instanceId: "box123" });
+      const first = run("wake");
+      await sent.promise;
+      expect((await run("sleep")).ok).toBe(true);
+      if (next === "sleep again") {
+        expect((await run("wake")).ok).toBe(true);
+        expect((await run("sleep")).ok).toBe(true);
+      }
+      if (next === "refused wake") expect((await run("wake")).ok).toBe(false);
+      if (next === "refused delete") expect((await run("delete")).ok).toBe(false);
+      reply.resolve();
+      if (next === "wake during cleanup") {
+        await cleaning.promise;
+        const fresh = run("wake");
+        // Another computer can make progress while this one's Sleep is outstanding.
+        expect((await machines.run({ action: "sleep", instanceId: "box456" })).ok).toBe(true);
+        expect(wakes).toBe(1);
+        cleaned.resolve();
+        expect((await fresh).ok).toBe(true);
+      }
+      const result = await first;
+      expect(result.ok).toBe(false);
+      if (next === "updating") expect(result.message).toMatch(/may have woken/);
+      expect(awake).toBe(next === "wake during cleanup" || next === "updating");
+    },
+  );
 
   it("recovers slow wakes past the 15 s window via getInstance or one bounded follow-up retry", async () => {
     let clock = 1_000_000;

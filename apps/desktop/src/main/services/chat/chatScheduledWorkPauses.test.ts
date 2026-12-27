@@ -168,6 +168,102 @@ describe("unattended scheduled-work runaway cap", () => {
     scheduler.dispose();
   });
 
+  it.each([
+    { cron: "*/5 9 * * *", expiresAt: undefined, resetAt: null, last: 55 },
+    { cron: "*/5 * * * *", expiresAt: START + 50 * 60_000, resetAt: START + 120 * 60_000, last: 45 },
+  ])("keeps only the last eligible Zen retry before a gap or expiry ($cron)", async ({ cron, expiresAt, resetAt, last }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START + 29 * 60_000);
+    let state = storedState([wakeup({
+      kind: "cron", cron, timeZone: "UTC", fireAt: START + 30 * 60_000, durable: true, expiresAt, zenLimitedRuns: 2,
+    })]);
+    const fire = createFireMock();
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => structuredClone(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await scheduler.recordTurnStarted("wake-1", "third");
+    await scheduler.recordTurnFinished("third", undefined, { completed: false, zenLimit: { resetAt } });
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + last * 60_000);
+    await vi.advanceTimersByTimeAsync((last - 30) * 60_000);
+    expect(fire).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
+
+  it("keeps the Zen limit streak across restart, honors a reset, and lets Run now recover early", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START);
+    const minutes = (n: number) => n * 60_000;
+    let state = storedState([wakeup({
+      kind: "cron", cron: "*/5 * * * *", fireAt: START + minutes(5), durable: true,
+    })]);
+    let refuse = false;
+    const options = {
+      loadState: () => structuredClone(state),
+      saveState: (next: ChatScheduledWorkState) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active" as const,
+      fire: vi.fn(async () => refuse ? { complete: true as const, refused: true as const } : undefined),
+      onRoutineDelayed: vi.fn(),
+    };
+    let scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    const settle = async (turnId: string, limited: boolean) => {
+      await scheduler.recordTurnStarted("wake-1", turnId);
+      await scheduler.recordTurnFinished(turnId, undefined, {
+        completed: !limited,
+        zenLimit: limited ? { resetAt: START + minutes(52) } : undefined,
+      });
+    };
+    for (const turn of ["first", "second"]) {
+      await vi.advanceTimersByTimeAsync(minutes(5));
+      await settle(turn, true);
+    }
+    scheduler.dispose();
+    scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    // A refusal before a turn says nothing about whether Zen recovered.
+    refuse = true;
+    await vi.advanceTimersByTimeAsync(minutes(5));
+    refuse = false;
+    await vi.advanceTimersByTimeAsync(minutes(5));
+    // A second brain already armed minute 25 before the turn settled.
+    const released: Array<number | undefined> = [];
+    const other = createChatScheduledWorkScheduler({
+      ...options,
+      claimFire: () => true,
+      releaseFire: (row) => { released.push(row.fireAt); },
+    });
+    await other.start();
+    expect(other.nextWakeAt("session-1")).toBe(START + minutes(25));
+    await settle("third", true);
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(55));
+    expect(options.onRoutineDelayed).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(minutes(6));
+    expect(options.fire).toHaveBeenCalledTimes(4);
+    expect(released).toEqual([START + minutes(25)]);
+    expect(other.nextWakeAt("session-1")).toBe(START + minutes(55));
+    other.dispose();
+    await scheduler.runNow("wake-1", { byPerson: true });
+    await scheduler.recordTurnStarted("wake-1", "interrupted");
+    scheduler.dispose();
+    scheduler = createChatScheduledWorkScheduler(options);
+    await scheduler.start();
+    await scheduler.recordTurnFinished("interrupted", undefined, { completed: false });
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(55));
+    await scheduler.runNow("wake-1", { byPerson: true });
+    await settle("manual", false);
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + minutes(30));
+    await vi.advanceTimersByTimeAsync(minutes(4));
+    expect(options.fire).toHaveBeenCalledTimes(7);
+    scheduler.dispose();
+  });
+
   // On a cloud computer such a cron ran for 61 hours: the model of its chat took no scheduled runs.
   it("pauses a cron whose chat refuses every run, counts across a restart, and a reply starts it again", async () => {
     vi.useFakeTimers();

@@ -1,4 +1,4 @@
-import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
+import { decodeDeleteLaneRequest } from "../../../shared/laneDeleteFollow";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
 import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
@@ -3504,15 +3504,19 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       releaseLaneRuntimeResources(runtime, laneId);
     },
     delete: async (args?: DeleteLaneRequest & { automatic?: boolean }): Promise<DeleteLaneResult> => {
-      const { laneId } = readDeleteLaneTarget(args ?? {});
-      const automatic = args?.automatic === true ? { automatic: true } : {};
-      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
+      const { automatic: automaticFlag, ...decoded } = decodeDeleteLaneRequest(args);
+      const { laneId } = decoded;
+      const automatic = automaticFlag === true ? { automatic: true } : {};
+      const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, {
+        includeArchived: true,
+        skipReconciliation: decoded.expectedSessionIds !== undefined,
+      });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
-      if (args?.background === true) {
-        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release, ...automatic });
+      if (decoded.background === true) {
+        return runtime.laneService.delete(decoded, { teardownEnv, onDeleted: release, ...automatic });
       }
-      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv, ...automatic });
+      const result = await runtime.laneService.delete(decoded, { teardownEnv, ...automatic });
       release();
       return result;
     },
@@ -5758,6 +5762,7 @@ function reportCloudPhoneFailure(action: string, error: unknown): void {
  * reported (`reportCloudPhoneFailure`) and then thrown on unchanged.
  */
 type CloudPhoneStartApprover = (args: {
+  check?: () => void;
   approval: CloudApproval;
   device?: CloudPhoneDevice | null;
   projectOrigin?: string | null;
@@ -5790,10 +5795,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     planGuard(args);
     const gate = cloudPhoneStartGateFor(runtime, service, approvePhoneStart, args);
     rememberCloudPhoneChat(args, runtime);
-    await refuseMovedOffCloudIphone(runtime, args);
-    return gate
-      ? await service.withStartApproval(gate, () => run(args))
-      : await run(args);
+    return service.withStartApproval(gate, () => run(args), { args, prepare: () => refuseMovedOffCloudIphone(runtime, args) });
   };
   return {
     ...service,
@@ -6063,11 +6065,12 @@ function cloudPhoneStartGateFor(
   // approval cards, but still enforce any active daily spend cap.
   if (!stamp) {
     if (!runtime.db || !hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger)) return null;
-    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach }) => {
+    const gate: CloudPhoneStartGate = async ({ device: startDevice, slot: startSlot, attach, check }) => {
       const device = startDevice ?? requestedDevice;
       const phoneSlot = startSlot ?? requestedSlot;
       const releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
       try {
+        check();
         const active = attach || await service.isSessionActive(device, phoneSlot ?? undefined);
         const cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
           slot: phoneSlot,
@@ -6098,7 +6101,7 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot, attach }) => {
+  return async ({ device: startDevice, slot: startSlot, attach, check, generation }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -6113,12 +6116,15 @@ function cloudPhoneStartGateFor(
     // Already running with no spend cap: never ask on taps, screenshots, launches, or follow-up calls. Nor for a
     // command that only uses a running phone: with none, the server refuses it and starts nothing.
     if (!hasSpendCap && (attach || await service.isSessionActive(device, phoneSlot ?? undefined))) return null;
-    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}`;
+    check();
+    // A card left open before Stop must not hold up the next intentional start.
+    const lockKey = `${chatSessionId ?? "unbound"}:${device ?? "any"}:${phoneSlot ?? "default"}:${generation}`;
     // Serialize concurrent calls across all RPC invocations on this brain from
     // check through approval AND phone start, with no `await` between exiting
     // the wait loop and claiming `cloudPhoneApprovalLocks`.
     while (cloudPhoneApprovalLocks.has(lockKey)) {
       await cloudPhoneApprovalLocks.get(lockKey)!.catch(() => undefined);
+      check();
     }
     let releaseLock!: () => void;
     const lockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
@@ -6148,7 +6154,9 @@ function cloudPhoneStartGateFor(
       if (!active && hasSpendCap) {
         await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
       }
-      if (!active) await approvePhoneStart({ approval, device });
+      check();
+      if (!active) await approvePhoneStart({ approval, device, check });
+      check();
       // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
       const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
       let cap: { enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null } = {
@@ -6160,6 +6168,7 @@ function cloudPhoneStartGateFor(
         // Canonical lock order: approvalLock -> spendCapLock (never inverted).
         // Released as soon as `phoneStart` commits on the server (`started()`).
         releaseCapLock = await acquireCloudPhoneSpendCapLock(projectId);
+        check();
         cap = await enforceCloudPhoneDailySpendCap(runtime, service, args, {
           slot: phoneSlot,
           reusingLiveSlot: active,

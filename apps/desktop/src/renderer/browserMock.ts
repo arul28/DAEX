@@ -11554,6 +11554,7 @@ if (typeof window !== "undefined" && shouldInstallBrowserMock(window)) {
           envInitialized: false,
           canKeepChats: true,
           canBindBranch: true,
+          canBindSessions: true,
         },
         openFolder: undefined, revealWorktree: undefined, revealLeftoverWorktree: undefined,
         deleteLeftoverWorktree: { removed: false },

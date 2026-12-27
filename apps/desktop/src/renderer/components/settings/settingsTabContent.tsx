@@ -4,8 +4,6 @@ import { UsersThree } from "@phosphor-icons/react";
 import { ModernPage, SettingsColumn } from "./primitives";
 import { useMcpRegistry } from "./mcp/useMcpRegistry";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../../shared/mcpCatalogueIndex";
-import { accountCloudLaunchesAvailable } from "../../state/accountCloudLaunches";
-import { useOwnWebComputers } from "../../state/ownComputers";
 import { SettingsManagerPage } from "./primitives/SettingsManagerPage";
 import { SettingsSection } from "./primitives/SettingsRows";
 import { isSettingsProviderId } from "./providers/providerLabels";
@@ -85,6 +83,7 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
+import { useAccountProvidersInSettings, useOwnComputerOnline } from "./useAccountProviders";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import "./integrations/integrationStyles";
 
@@ -120,35 +119,22 @@ export function providerIdFromHash(hash: string): string | null {
 }
 
 /**
- * ADE Web with no computer of the person's own connected (none, or all
- * offline): the providers' ADE Cloud sign-ins live in Settings, read from the
- * account. An offline computer can't answer for them.
- */
-function useAccountProvidersInSettings(): boolean {
-  const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
-  const hasActiveSignIn = useHasActiveSignIn();
-  const lockedValueRef = useRef(computed);
-  // While a sign-in sheet is actively running in Hosted Web, hold the current
-  // panel branch so a brief `machine.status` reconnect flicker does not swap
-  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
-  if (!hasActiveSignIn) {
-    lockedValueRef.current = computed;
-  }
-  return hasActiveSignIn ? lockedValueRef.current : computed;
-}
-
-/**
  * Settings › ADE Cloud. In ADE Web with no computer of the person's own, the
  * providers' ADE Cloud sign-ins and saved keys show here too: that person has
  * no machine whose Providers page could hold them.
  */
 function AdeCloudSettingsPage() {
-  const accountProviders = useAccountProvidersInSettings();
+  const ownOnline = useOwnComputerOnline();
+  const accountProviders = useAccountProvidersInSettings() && !ownOnline;
   return (
     <SettingsColumn wide>
       <CloudSection />
-      {accountProviders ? <div className="mt-8"><AccountCloudProvidersPanel /></div> : null}
+      {accountProviders ? (
+        <div className="mt-8">
+          <h2 className="m-0 mb-1 text-[15px] font-semibold">Providers on {ADE_CLOUD_NAME}</h2>
+          <AccountCloudProvidersPanel />
+        </div>
+      ) : null}
       {accountProviders ? (
         <div className="mt-8 adecd-pair">
           <WebSignInSharingCard />
@@ -300,8 +286,16 @@ export function integrationPageForAnchor(anchorOrHash: string): IntegrationsPage
  * The Integrations page the URL has open, or null for the home grid. A hash
  * wins: a settings search result keeps the query string, so a stale
  * `integration=` from the page open before it must not override its target.
+ *
+ * The MCP servers page is empty on the web, so its old links open the home
+ * there, and `useSettingsLinkNotice` says where to change the servers.
  */
 export function openIntegrationFromUrl(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
+  const page = namedIntegration(searchParams, hash);
+  return page === "mcp" && !sectionHasAvailableEntries(["mcp.servers"]) ? null : page;
+}
+
+function namedIntegration(searchParams: URLSearchParams, hash: string): IntegrationsPageId | null {
   const decoded = decodeSettingsHash(hash);
   if (decoded.toLowerCase() === "connect-apps") return null;
   const catalogueId = mcpCatalogueIdFromAnchor(decoded)?.toLowerCase() ?? null;
@@ -424,7 +418,7 @@ function IntegrationsTabContent({
       : builtInSection.entryIds;
     return (
       <IntegrationRoute>
-        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
+        <WebSettingsSection entryIds={builtInSection.noWebScope || standalone ? [] : entryIds}>
           {builtInSection.render({
             standalone,
             mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,
@@ -603,7 +597,7 @@ const TAB_SECTIONS: Partial<Record<SettingsTabId, readonly TabSection[]>> = {
   // whichever machine the project tab is bound to.
   passwords: [{ entryIds: "tab", render: () => <SettingsColumn wide><PasswordsSection /></SettingsColumn>, machine: "local", title: "Passwords & Secrets" }],
   stats: [
-    { entryIds: ["stats.usage"], render: () => <AdeUsageSection />, title: "Usage" },
+    { entryIds: ["stats.usage"], noWebScope: true, render: () => <AdeUsageSection />, title: "Usage" },
     // The spend cap follows the account per repository (every computer, the
     // web and the phone); a folder with no GitHub repository keeps its
     // computer's cap.

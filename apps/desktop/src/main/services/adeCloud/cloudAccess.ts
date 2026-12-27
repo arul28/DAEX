@@ -514,6 +514,7 @@ function serverProviderFor(deps: CloudAccessDeps): CloudProvider {
       warn: (event, meta) => entry.deps.logger?.warn(event, meta),
     },
     account: key,
+    wakeScope: deps.accountId()?.trim() || undefined,
     signedInAccount: () => accessKey(entry.deps),
   });
   cache.set(key, entry);

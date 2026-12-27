@@ -70,7 +70,7 @@ One setting has one home. Another page may link to it with
 3. **More** (`SettingsMore`, `SettingsMoreRow`): all other settings, closed.
    Each line shows its value. Give the line the `entryIds` of the settings
    inside it. A search result or a link then opens the line and scrolls to the
-   exact row, and marks it for 3 seconds (`.ade-settings-flash`).
+   exact row, and marks it for a moment (`.ade-settings-flash`).
 
 `SettingsSky` puts the person's background, or the colors of the theme, behind
 the top of every page. A page does not add its own background.

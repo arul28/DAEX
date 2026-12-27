@@ -306,7 +306,7 @@ export function createCloudLaneComputerStages(
       try {
         // The same id starts a launch that the server no longer has from the beginning, and its prompt may have run.
         if ((record.onServer || record.snapshot.cloud.instanceId) && await readOnServer(record) === null) throw new LaunchEndedOnServer(null);
-        const answer = await api.startLaunch(body);
+        const answer = await api.startLaunch(body, () => assertActive(record, signal));
         record.onServer = true;
         record.retryOnServer = false;
         persist(record);
@@ -317,6 +317,7 @@ export function createCloudLaneComputerStages(
         if (isCloudLaunchStartRetryable(error) && Date.now() < waitUntil) {
           logger.info("cloud_lane_launch.server_start_again", { launchId: record.snapshot.launchId, error: getErrorMessage(error) });
           await sleep(CREATE_IN_PROGRESS_POLL_MS);
+          assertActive(record, signal);
           continue;
         }
         // The server's own sentence (hours, computers, disk, a private repository) is the one to show.
