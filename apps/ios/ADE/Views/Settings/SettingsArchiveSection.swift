@@ -178,16 +178,21 @@ final class ArchiveEverywhereStore {
     guard running == nil else { return }
     running = entry.id
     defer { running = nil }
+    let place = sync.place(of: entry.machine)
     do {
       let result = try await sync.restoreArchived(
         [entry.item.ref],
         targetProjectId: entry.machine.projectId,
         targetProjectRootPath: entry.machine.rootPath
       )
+      // A restored lane has none to clear: a chat that a person archived stays archived in it.
+      WorkArchiveMark.remove(result.done.filter { $0.kind != "lane" }.map(\.id), at: place)
       forget(result.done, on: entry.machine.id)
       report("Restored", result)
       if !result.done.isEmpty { onChanged?() }
     } catch {
+      // The computer still restores it. If it does not, its own list keeps the chat archived.
+      if entry.item.kind != "lane", isSyncRequestTimeoutError(error) { WorkArchiveMark.remove([entry.item.id], at: place) }
       ADEHaptics.error()
       toast = ADEToastMessage(text: "Couldn’t restore \(entry.item.title)", kind: .failure, detail: SyncUserFacingError.message(for: error))
     }

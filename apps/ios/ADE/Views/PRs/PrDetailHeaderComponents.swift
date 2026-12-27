@@ -570,7 +570,7 @@ struct PrDuoMergeCard: View {
               .foregroundStyle(ADEColor.textSecondary)
               .fixedSize(horizontal: false, vertical: true)
           } else if mergeStatus == .unavailable {
-            Text("Pull down on the thread to check again.")
+            Text("Pull down to check again.")
               .font(.footnote)
               .foregroundStyle(ADEColor.textSecondary)
           }
