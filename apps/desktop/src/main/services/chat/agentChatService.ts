@@ -4528,6 +4528,7 @@ type AcceptedCodexSteer = {
   turnId: string;
   acceptedAt: string;
   queuedOpening?: boolean;
+  possibleLegacyPlanOpening?: boolean;
   unanswered?: boolean;
   ended?: "unprocessed" | "unconfirmed";
 };
@@ -9772,6 +9773,13 @@ function parseCodexGoalObjectiveArg(rawObjective: string, explicitSet: boolean):
     return { kind: "invalid", message: CODEX_GOAL_OBJECTIVE_TOO_LONG_MESSAGE };
   }
   return { kind: "objective", objective, explicitSet };
+}
+
+// A bare /plan has an empty prompt. Input outside this command returns null.
+function parseCodexPlanPrompt(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  return /^\/plan(?:\s|$)/i.test(text) ? text.slice("/plan".length).trim() : null;
 }
 
 function parseCodexGoalSlashCommand(value: string): ParsedCodexGoalSlashCommand {
@@ -43048,7 +43056,7 @@ export function createAgentChatService(args: {
     }
 
     let effectivePromptText = args.promptText;
-    const planSlashCommand = /^\/plan(?:\s|$)/i.test(slashText);
+    const planPrompt = parseCodexPlanPrompt(slashText);
 
     if (/^\/fast(?:\s|$)/i.test(slashText)) {
       const fastArgs = slashText.replace(/^\/fast(?:\s+|$)/i, "").trim().toLowerCase();
@@ -43098,8 +43106,7 @@ export function createAgentChatService(args: {
       return;
     }
 
-    if (planSlashCommand) {
-      const planPrompt = slashText.replace(/^\/plan(?:\s+|$)/i, "").trim();
+    if (planPrompt !== null) {
       // A plan with a prompt still dispatches through turn/start below.
       if (planPrompt) replay?.checkUnread?.();
       else replay?.begin();
@@ -43176,7 +43183,7 @@ export function createAgentChatService(args: {
       return;
     }
 
-    const suppressTurnContext = providerSlashCommand && !planSlashCommand;
+    const suppressTurnContext = providerSlashCommand && planPrompt === null;
     const input: Array<Record<string, unknown>> = [];
 
     if (effectivePromptText.length > CODEX_APP_SERVER_INPUT_MAX_CHARS) {
@@ -58143,7 +58150,7 @@ export function createAgentChatService(args: {
       if (replay && turn.id === replay.turnId && turn.status === "interrupted" && Array.isArray(turn.items)) {
         // For the opening itself, any item is evidence the turn got under
         // way. Its first user item cannot be dismissed as a different prompt.
-        if (replay.queuedOpening) {
+        if (replay.queuedOpening || replay.possibleLegacyPlanOpening) {
           unread = turn.items.length === 0;
           continue;
         }
@@ -58193,6 +58200,7 @@ export function createAgentChatService(args: {
     const latestBySteerId = new Map<string, {
       steer: AcceptedCodexSteer;
       state: string;
+      accepted: boolean;
     }>();
     const terminalTurnIds = new Map<string, boolean>();
     const queuedOpenings = new Set<string>();
@@ -58221,7 +58229,11 @@ export function createAgentChatService(args: {
         queuedOpenings.add(event.steerId);
       }
       if (!event.turnId && event.deliveryState !== "queued") continue;
+      // Only turn/steer wrote an accepted row for this id on the same turn.
+      const previous = latestBySteerId.get(event.steerId);
       latestBySteerId.set(event.steerId, {
+        accepted: event.deliveryState === "accepted"
+          || (previous?.accepted === true && previous.steer.turnId === event.turnId),
         steer: {
           steerId: event.steerId,
           turnId: event.turnId ?? "",
@@ -58244,7 +58256,7 @@ export function createAgentChatService(args: {
     ) {
       return;
     }
-    for (const { steer, state } of latestBySteerId.values()) {
+    for (const { steer, state, accepted } of latestBySteerId.values()) {
       if (state === "queued") {
         // Still on Codex's own queue when DAEX last saw it: the turn Codex
         // starts for it is DAEX's (see `queuedSteerRowsBySteerId`).
@@ -58269,6 +58281,11 @@ export function createAgentChatService(args: {
         steer.ended = "unconfirmed";
       } else if (state === "unconfirmed" || state === "unprocessed") {
         steer.ended = state;
+        // Older hosts sent only the /plan body on turn/start. A truncated
+        // transcript can retain the command but lose its earlier queue row.
+        if (state === "unprocessed" && !accepted && !steer.queuedOpening && parseCodexPlanPrompt(steer.text)) {
+          steer.possibleLegacyPlanOpening = true;
+        }
         // Earlier versions wrote "unprocessed" even on a normal end with
         // no receipt. Do not offer one-click replay of such a saved message.
         if (state === "unprocessed" && terminalTurnIds.get(steer.turnId) === false) {
