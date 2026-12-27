@@ -256,8 +256,8 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
-import { searchSettings } from "../../desktop/src/shared/settingsSearch";
+import { isAdeCloudSettingEntry, settingsEntryLabel, settingsLinkLabelPath, settingsTabLabel, type SettingEntry } from "../../desktop/src/shared/settingsManifest";
+import { findSettingsLinks, searchSettings } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
@@ -25586,20 +25586,28 @@ type SettingsFindRow = {
 };
 
 /**
- * `ade settings find <words>`: where a setting (or an ADE page) is, as a link
- * the chat draws as a chip. Read from the manifest this binary ships with, so
+ * `ade settings find <words>`: where a setting, a whole settings page or an
+ * ADE page is, as a link the chat draws as a chip. Read from the manifest this binary ships with, so
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
+  const cardRow = (entry: SettingEntry): SettingsFindRow => {
     const access = settingAgentAccess(entry.id);
     return {
-      path: settingsEntryLabel(entry),
+      path: `${settingsEntryLabel(entry)}${entry.webOnly ? ` (only in ${BRAND.NAME} Web)` : ""}`,
       link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.id}`,
       onlyUser: access.agent === "owner-only" ? access.explanation : null,
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
-  });
+  };
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
+  const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
+    ? cardRow(link.entry)
+    : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
+  // Last, so DAEX Web's own cards never take a place from a setting every app has.
+  // One named like its page is that page.
+  const [webCard] = searchSettings(query, { limit: 1, everyWord: true, excluded: (entry) => entry.webOnly !== true });
+  if (webCard && webCard.label !== settingsTabLabel(webCard.tab)) rows.push(cardRow(webCard));
   const words = new Set(query.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean));
   for (const place of OPEN_PLACES) {
     if (rows.length >= 4) break;

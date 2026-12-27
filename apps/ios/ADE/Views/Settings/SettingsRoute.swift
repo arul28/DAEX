@@ -18,8 +18,8 @@ import SwiftUI
 ///   with no project open and does not take a line of the list.
 ///
 /// A desktop page the phone cannot reach (Keyboard, the desktop's own
-/// Browser, ADE MCP, Projects, Location, Storage) is left out rather than
-/// shown empty: the machine has no command a phone may call for it.
+/// Browser, ADE MCP, This project, Disk space, Simulators) is left out rather
+/// than shown empty: the machine has no command a phone may call for it.
 ///
 /// The cases are in the order the list draws them, group by group, so adding
 /// one puts it where it reads rather than where the enum happened to end.
@@ -69,6 +69,39 @@ enum SettingsRoute: String, CaseIterable, Identifiable, Hashable {
   case advanced
 
   var id: String { rawValue }
+
+  /// The desktop page this one is (`SETTINGS_TAB_IDS`), the id a settings link
+  /// names. Nil for a page that is one card on the desktop.
+  var desktopPage: String? {
+    switch self {
+    case .general: return "general"
+    case .account, .agents: return nil
+    case .usage: return "stats"
+    case .chat: return "chat"
+    case .voice: return "voice"
+    case .providers: return "agents"
+    case .integrations: return "integrations"
+    case .passwords: return "passwords"
+    case .adeCloud: return "ade-cloud"
+    case .projects: return "projects"
+    case .notifications: return "notifications"
+    case .appearance: return "appearance"
+    case .lanes: return "lanes-git"
+    case .sharing: return "sharing"
+    case .deletedArchived: return "deleted"
+    case .machines: return "machines"
+    case .advanced: return "advanced"
+    }
+  }
+
+  /// What a link to this page names.
+  var linkId: String {
+    switch self {
+    case .account: return "account.profile"
+    case .agents: return "agents.budget"
+    default: return desktopPage ?? rawValue
+    }
+  }
 
   var title: String {
     switch self {
@@ -165,6 +198,20 @@ enum SettingsRouteGroup: CaseIterable {
     case .agents: return "Agents"
     case .projects: return "Projects"
     case .diagnostics: return "Diagnostics"
+    }
+  }
+}
+
+extension View {
+  /// A long press on a Settings row: Copy link, for the whole page.
+  func settingsCopyLinkMenu(_ route: SettingsRoute, onCopied: @escaping (ADEToastMessage) -> Void) -> some View {
+    contextMenu {
+      Button {
+        UIPasteboard.general.string = LaneDeeplinkHelpers.settingsLink(route.linkId)
+        onCopied(ADEToastMessage(text: "Link copied"))
+      } label: {
+        Label("Copy link", systemImage: "link")
+      }
     }
   }
 }

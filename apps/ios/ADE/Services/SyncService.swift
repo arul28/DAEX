@@ -5879,6 +5879,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       if !settingsPresented {
         deletedArchivedRequest = nil
         settingsRequestedAnchor = nil
+        SettingsLinkFocus.shared.request([])
       }
     }
   }
@@ -5887,6 +5888,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   @Published var settingsRequestedPage: String?
   /// Optional card id to scroll to once the target Settings page opens (for `ade://settings/<id>`).
   @Published var settingsRequestedAnchor: String?
+  /// Why a settings link opened no page of its own. Settings shows it once.
+  @Published var settingsLinkNotice: ADEToastMessage?
   /// What happened to the invite held at sign-in, once entered. The app root
   /// shows it as a toast, and so does Settings, a sheet that covers the root
   /// (`ADEToastMessage.inviteAtSignIn`).
@@ -5912,8 +5915,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   /// Opens Settings on one page, such as Machines from "Connect a computer"
   /// or Integrations scrolled to GitHub from `ade://settings/integrations.github`.
-  func presentSettings(_ route: SettingsRoute, anchor: String? = nil) {
+  /// `cards`: titles on the page, for a card with no anchor of its own.
+  func presentSettings(_ route: SettingsRoute, anchor: String? = nil, cards: Set<String> = []) {
     settingsRequestedAnchor = anchor
+    SettingsLinkFocus.shared.request(cards)
     settingsRequestedPage = route.title
     settingsPresented = true
   }
