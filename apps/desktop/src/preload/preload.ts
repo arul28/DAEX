@@ -9376,7 +9376,7 @@ const adeBridge = {
       // is fixed here, for the start and every read.
       const remotePin = pin ? (pin.kind === "remote" ? pin : null)
         : currentProjectBinding?.kind === "remote" ? currentProjectBinding : null;
-      let result: DeleteLaneResult;
+      let result: DeleteLaneResult | null | undefined;
       if (remotePin) {
         result = await deleteLaneAndFollow({
           laneId: args.laneId,
@@ -9392,7 +9392,8 @@ const adeBridge = {
         );
       }
       clearGitReadCaches();
-      return result;
+      // An old DAEX deletes the lane and answers with nothing.
+      return result ?? { leftoverWorktree: null };
     },
     cancelDelete: async (
       args: { laneId: string },

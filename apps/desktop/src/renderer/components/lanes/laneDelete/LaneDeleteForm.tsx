@@ -208,7 +208,9 @@ function WorkBlock({ plan, disabled, onLeave }: { plan: LaneDeletePlan; disabled
     }))
     : [{
       key: row.target.key,
-      text: `${BRAND.NAME} couldn't check ${row.target.laneName}.${row.work?.message ? ` ${row.work.message}` : ""}`,
+      text: row.work?.asleep
+        ? `${row.target.laneName} is asleep, so ${BRAND.NAME} can't check it for work that isn't on GitHub.`
+        : `${BRAND.NAME} couldn't check ${row.target.laneName}.${row.work?.message ? ` ${row.work.message}` : ""}`,
     }]));
   const uncopied = rows.filter((row) => !row.work?.copyKept);
   const only = plan.picked.length === 1 ? rows[0]! : null;

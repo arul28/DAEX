@@ -8572,11 +8572,12 @@ export function registerIpc({
     }
   });
 
-  handle(IPC.lanesDelete, async (_event, arg: DeleteLaneArgs): Promise<void> => {
+  handle(IPC.lanesDelete, async (_event, arg: DeleteLaneArgs) => {
     const ctx = ensureLaneContext();
     const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, { includeArchived: true });
-    await ctx.laneService.delete(arg, { teardownEnv });
+    const result = await ctx.laneService.delete(arg, { teardownEnv });
     releaseLaneRuntimeResources(ctx, arg.laneId);
+    return result;
   });
 
   handle(IPC.lanesDeleteCancel, async (_event, arg: { laneId: string }) => {
