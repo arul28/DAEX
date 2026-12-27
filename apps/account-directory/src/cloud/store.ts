@@ -1102,7 +1102,7 @@ export function moveQueuedMessagesStatement(
 }
 
 /** A message still waiting on a computer that was deleted before it brought the chat back. */
-export const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
+const COMPUTER_DELETED_MESSAGE_ERROR = "This computer was deleted before the message was sent. Send it again.";
 /** The same for one the computer had claimed: it may have reached the chat there (a chat a move brought, filed under its old address). */
 export const COMPUTER_DELETED_CLAIMED_ERROR = "This computer was deleted while the message was being sent. Check the chat, and send it again if it isn't there.";
 
