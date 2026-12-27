@@ -177,7 +177,8 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
     const chats = row.chats.map((chat) => {
       const { session: item, role } = chat;
       const key = chatKey(row, item.id);
-      const finished = done || progress.chats.has(key);
+      const chatDeleted = progress.chats.has(key);
+      const finished = done || chatDeleted;
       const individual = row.kind === "chats";
       const released = progress.released.has(key);
       if (released && !individual && state.ticked && !state.choices.keepChats.on) {
@@ -192,7 +193,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         if (isTerminal(chat)) terminals++;
       }
       return {
-        ...chat, checked, done: finished, isNew: arrivals.has(key),
+        ...chat, checked, done: chatDeleted, isNew: arrivals.has(key),
         onChange: individual && role !== "lead" && !finished && !released && !fixed && state.ticked && !state.choices.keepChats.on
           ? (on: boolean) => setTicks((prev) => ({ ...prev, [key]: on })) : undefined,
       };
@@ -269,7 +270,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         }
         setSources(next);
         setArrivals((before) => new Set([...before, ...fresh]));
-        failure.lead = `${count(added, "new chat")}. Check them, then try again.`;
+        failure.lead = `${count(added, "new chat")}. Check ${added === 1 ? "it" : "them"}, then try again.`;
       } else if (!Object.keys(failure).length) {
         failure.lead = result.subjectError || "The Lead couldn't be deleted.";
       }

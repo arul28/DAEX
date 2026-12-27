@@ -38,7 +38,7 @@
 .lane-del-groups { display: flex; flex-direction: column; gap: 12px; max-height: min(46vh, 380px); overflow-y: auto; }
 .lane-del-groups .lane-del-lanes { max-height: none; overflow-y: visible; }
 .lane-del-group { display: flex; flex-direction: column; gap: 5px; }
-.lane-del-group-heading { margin: 0; padding-left: 8px; font-size: 12px; font-weight: 600; line-height: 16px; color: var(--kit-text-2); }
+.lane-del-group-heading { display: flex; align-items: center; gap: 9px; margin: 0; padding-left: 12px; font-size: 12px; font-weight: 600; line-height: 16px; color: var(--kit-text-2); }
 
 .lane-del-chats { margin: 0; padding: 0 8px 6px; list-style: none; display: flex; flex-direction: column; gap: 1px; font-size: 12px; line-height: 18px; color: var(--kit-text-2); }
 .lane-del-chat { display: flex; align-items: center; gap: 9px; min-height: 24px; padding: 2px 0; border-radius: var(--radius-sm); }
@@ -59,6 +59,9 @@
 
 @media (max-width: 480px) {
   .lane-del-lane-head { flex-wrap: wrap; row-gap: 4px; }
+  .lane-del-groups .lane-del-lane-main { flex: 1 1 100%; }
+  .lane-del-groups .lane-del-place { margin-left: 22px; flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+  .lane-del-groups .lane-del-chat-word { max-width: 48%; }
   .lane-del-title,
   .lane-del-chat-name { white-space: normal; overflow-wrap: anywhere; }
   .lane-del-chat { align-items: flex-start; padding-block: 3px; }

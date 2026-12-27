@@ -217,7 +217,7 @@ function LeadLaneChats({ row, details, disabled }: { row: LaneDeleteRow; details
   return (
     <ul
       className="lane-del-chats"
-      aria-label={`Chats in ${row.target.laneName}${anyGoing ? "" : ", they stay"}`}
+      aria-label={`Chats in ${row.target.laneName}${anyGoing || rowDone || chats.some((chat) => chat.done) ? "" : ", they stay"}`}
     >
       {visible.map((chat) => {
         const { name, word, warn, quiet } = leadChatPresentation(row, details, chat, nowMs);
@@ -297,6 +297,39 @@ function LaneMark({ row, details }: { row: LaneDeleteRow; details?: LeadLaneDeta
     >
       {emoji ?? fallback}
     </span>
+  );
+}
+
+function AgentLanesHeading({ rows, plan, disabled }: { rows: LaneDeleteRow[]; plan: LaneDeletePlan; disabled: boolean }) {
+  // Mirror only the enabled ticks. A saved cascade, completed row or offline
+  // computer cannot acquire a new selection from the group control.
+  const options = rows.flatMap((row): { checked: boolean; change: (on: boolean) => void }[] => {
+    if (row.target.leadDetails?.done) return [];
+    if (isLane(row)) return row.target.fixed ? [] : [{
+      checked: row.ticked, change: (on) => plan.setTicked(row.target.key, on),
+    }];
+    return row.target.leadDetails?.chats.flatMap((chat) =>
+      chat.onChange && !chat.done ? [{ checked: chat.checked, change: chat.onChange }] : []) ?? [];
+  });
+  const all = options.every((option) => option.checked);
+  const mixed = !all && options.some((option) => option.checked);
+  return (
+    <h3 className="lane-del-group-heading">
+      {rows.length > 1 && options.length > 1 ? (
+        <input
+          type="checkbox"
+          aria-label="All selectable agent lanes and chats"
+          checked={all}
+          ref={(node) => { if (node) node.indeterminate = mixed; }}
+          disabled={disabled}
+          onChange={(event) => {
+            const on = event.currentTarget.checked;
+            for (const option of options) if (option.checked !== on) option.change(on);
+          }}
+        />
+      ) : null}
+      Its agents&apos; lanes
+    </h3>
   );
 }
 
@@ -568,7 +601,7 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
             ) : null}
             {agentLeadRows.length ? (
               <section className="lane-del-group" aria-label="Its agents' lanes">
-                <h3 className="lane-del-group-heading">Its agents&apos; lanes</h3>
+                <AgentLanesHeading rows={agentLeadRows} plan={plan} disabled={disabled} />
                 <ul className="lane-del-lanes kit-panel" aria-label="Its agents' lanes">
                   {agentLeadRows.map((row) => <LaneRow key={row.target.key} row={row} plan={plan} disabled={disabled} />)}
                 </ul>
