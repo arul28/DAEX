@@ -370,6 +370,42 @@ func syncPullRequestRefreshBatches(_ ids: [String], size: Int = syncPullRequestR
   return stride(from: 0, to: ids.count, by: size).map { Array(ids[$0..<min($0 + size, ids.count)]) }
 }
 
+// Only broken contracts. An ordinary refusal, including an expired approval,
+// can arrive as a generic command_failed or an ack with no code.
+private func syncCommandContractFailure(_ error: Error) -> StaticString? {
+  let nsError = error as NSError
+  guard nsError.domain == "ADE" else { return nil }
+  if nsError.code == 11 { return "invalid_local_payload" }
+  guard nsError.code == 6 || nsError.code == 17 else { return nil }
+  switch nsError.userInfo["ADEErrorCode"] as? String {
+  case "duplicate_command_mismatch": return "duplicate_command_mismatch"
+  case "invalid_command": return "invalid_command"
+  case "result_too_large": return "result_too_large"
+  default: return nil
+  }
+}
+
+func syncFrameDecodeFailure(_ error: Error) -> StaticString? {
+  // A protocol version mismatch has its own update flow.
+  switch error {
+  case DecodingError.keyNotFound: return "missing_key"
+  case DecodingError.typeMismatch: return "type_mismatch"
+  case DecodingError.valueNotFound: return "missing_value"
+  case DecodingError.dataCorrupted: return "corrupt_data"
+  default: break
+  }
+  let nsError = error as NSError
+  if nsError.domain == NSCocoaErrorDomain, nsError.code == CocoaError.propertyListReadCorrupt.rawValue {
+    return "invalid_json"
+  }
+  guard nsError.domain == "ADE" else { return nil }
+  switch nsError.code {
+  case 4: return "invalid_version"
+  case 10: return "invalid_envelope"
+  default: return nil
+  }
+}
+
 func isRemoteCommandApplicationError(_ error: Error) -> Bool {
   let nsError = error as NSError
   return nsError.domain == "ADE"
@@ -10175,6 +10211,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     remoteCommandDescriptors = loadRemoteCommandDescriptors()
     refreshReducedSyncLoad()
     if let initializationError = database.initializationError {
+      if UIApplication.shared.isProtectedDataAvailable {
+        CrashReporting.reportSyncFailure(.replicaOpen, reason: DatabaseService.failureReason(initializationError))
+      }
       lastError = initializationError.localizedDescription
       connectionState = .error
     } else if !autoReconnectPausedByUser,
@@ -13928,6 +13967,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     // A resting cloud computer is not dialed because the app opened. The
     // account's list, read now, brings the link back when it is awake.
     if connectionState != .connected, isFocusedCloudComputerResting {
+      ADEHangContext.shared.noteStage(.resting)
       endResumingLink()
       refreshOpenSavedCloudChatTranscripts()
       return
@@ -13935,6 +13975,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     warmRelayCredentialIfDialImminent()
 
     if resumeAction == .replaceSession {
+      ADEHangContext.shared.noteStage(.replace)
       // Mobile operating systems commonly suspend a socket without delivering
       // a close event, so after a long background `canSendLiveRequests()` only
       // proves the socket object still exists. Trusting it meant firing five
@@ -13962,15 +14003,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // budget is a zombie (it awaits something the suspension killed), and
       // honoring it is what left the app stuck until Settings was opened.
       guard reconnectConnectInFlightLooksStale else {
+        ADEHangContext.shared.noteStage(.connecting)
         refreshOpenSavedCloudChatTranscripts()
         return
       }
+      ADEHangContext.shared.noteStage(.replace)
       syncConnectLog.notice("ADE_SYNC_TRACE foreground replaces stale in-flight reconnect")
       refreshOpenSavedCloudChatTranscripts()
       await reconnectIfPossible(replaceSuspendedSession: true)
       return
     }
     if canSendLiveRequests() {
+      ADEHangContext.shared.noteStage(resumeAction == .probeSession ? .probe : .refresh)
       // Short background: the socket is probably real, so take the fast path
       // but stop treating it as proven. The probe runs alongside the refreshes
       // and tears the session down if nothing answers.
@@ -14017,6 +14061,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return
     }
 
+    ADEHangContext.shared.noteStage(.reconnect)
     if let profile = loadProfile() {
       let shouldPublishReconnectStart = syncShouldPublishForegroundReconnectStarted(
         allowAutoReconnect: allowAutoReconnect,
@@ -14798,6 +14843,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     do {
       try database.resetReplica()
     } catch {
+      if UIApplication.shared.isProtectedDataAvailable {
+        CrashReporting.reportSyncFailure(.replicaReset, reason: DatabaseService.failureReason(error))
+      }
       syncConnectLog.error("Replica reset after an account left failed: \(error.localizedDescription, privacy: .public)")
     }
     outboundLocalDbVersion = 0
@@ -27011,6 +27059,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         // to this host's real numbering again, so a failed reset is not
         // retried on every hello.
         if self.hostHistoryResetGeneration == generation { self.hostHistoryResetGeneration = nil }
+        CrashReporting.reportSyncFailure(.historyReset)
         syncConnectLog.error("host history reset failed to clear the change log")
         CrashReporting.breadcrumb("sync.changeset", message: "host history reset failed to clear the change log")
         return
@@ -27283,6 +27332,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return [:]
     }
     guard let decoded = try? decoder.decode([String: OutboundSyncCursor].self, from: data) else {
+      CrashReporting.reportSyncFailure(.cursorStorage, operation: "decode")
       UserDefaults.standard.removeObject(forKey: outboundSyncCursorsKey)
       return [:]
     }
@@ -27300,6 +27350,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       UserDefaults.standard.removeObject(forKey: outboundSyncCursorsKey)
     } else if let data = try? encoder.encode(capped) {
       UserDefaults.standard.set(data, forKey: outboundSyncCursorsKey)
+    } else {
+      CrashReporting.reportSyncFailure(.cursorStorage, operation: "encode")
     }
   }
 
@@ -27308,6 +27360,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return [:]
     }
     guard let decoded = try? decoder.decode([String: PersistedOutboundChangeset].self, from: data) else {
+      CrashReporting.reportSyncFailure(.batchStorage, operation: "decode")
       UserDefaults.standard.removeObject(forKey: pendingOutboundChangesetsKey)
       return [:]
     }
@@ -27330,6 +27383,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       UserDefaults.standard.removeObject(forKey: pendingOutboundChangesetsKey)
     } else if let data = try? encoder.encode(capped) {
       UserDefaults.standard.set(data, forKey: pendingOutboundChangesetsKey)
+    } else {
+      CrashReporting.reportSyncFailure(.batchStorage, operation: "encode")
     }
   }
 
@@ -31668,6 +31723,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     text: String,
     task: URLSessionWebSocketTask
   ) {
+    if let reason = syncFrameDecodeFailure(error) {
+      CrashReporting.reportSyncFailure(.incomingFrame, reason: reason, outcome: "socket_failed")
+    }
     let type: String = {
       guard let data = text.data(using: .utf8),
             let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -31926,6 +31984,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       } catch {
         guard isCurrentConnectionGeneration(generation), activeRemoteDbSiteId == boundSite else { return }
         changesetApplyBlockedAfterFailure = (connectionGeneration, latestRemoteDbVersion)
+        if !(error is CancellationError) {
+          CrashReporting.reportSyncFailure(.changesetApply, reason: DatabaseService.failureReason(error), outcome: "apply_blocked")
+        }
         sendChangesetAck(
           batch: batch,
           ok: false,
@@ -32432,6 +32493,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       return
     }
     guard pending.retryCount < maxChangesetAckRetries else {
+      // Even the smallest retry window was explicitly rejected. A missing
+      // ack or a project switch alone does not establish a stuck batch.
+      if outboundChangesetRecoveryLevel == 6,
+         ack.error?.code == "changeset_too_large" || ack.error?.code == "changeset_apply_failed" {
+        CrashReporting.reportSyncFailure(
+          .changesetStalled,
+          reason: ack.error?.code == "changeset_too_large" ? "batch_too_large" : "apply_failed",
+          retry: "minimum_window"
+        )
+      }
       scheduleOutboundChangesetRecovery(
         "The machine is still catching up with phone changes. Retrying a smaller batch."
       )
@@ -32521,6 +32592,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     UserDefaults.standard.set(Int(nextRowId), forKey: syncChangeLogPruneNextRowIdKey)
     if failed {
       syncChangeLogPruneTask = nil
+      CrashReporting.reportSyncFailure(.changeLogPrune, retry: "next_hourly_run")
       syncConnectLog.error("sync change log prune failed rows=\(deletedCount, privacy: .public) floor=\(floor, privacy: .public) nextRowId=\(nextRowId, privacy: .public)")
       return
     }
@@ -32537,7 +32609,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   }
 
   private func sendOutboundChangeset(_ pending: PendingOutboundChangeset) {
-    guard let payloadObject = try? jsonObject(from: pending.payload) else { return }
+    guard let payloadObject = try? jsonObject(from: pending.payload) else {
+      CrashReporting.reportSyncFailure(.changesetEncode)
+      return
+    }
     sendEnvelope(type: "changeset_batch", requestId: pending.payload.batchId, payload: payloadObject)
   }
 
@@ -33673,7 +33748,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func loadPendingOperations() -> [PendingOperation] {
     guard let data = UserDefaults.standard.data(forKey: pendingOperationsKey) else { return [] }
-    return (try? decoder.decode([PendingOperation].self, from: data)) ?? []
+    guard let decoded = try? decoder.decode([PendingOperation].self, from: data) else {
+      CrashReporting.reportSyncFailure(.outboxDecode)
+      return []
+    }
+    return decoded
   }
 
   private func savePendingOperations(_ operations: [PendingOperation]) {
@@ -33681,6 +33760,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       UserDefaults.standard.removeObject(forKey: pendingOperationsKey)
     } else if let data = try? encoder.encode(operations) {
       UserDefaults.standard.set(data, forKey: pendingOperationsKey)
+    } else {
+      CrashReporting.reportSyncFailure(.outboxEncode)
     }
     if pendingOperationCount != operations.count {
       setPendingOperationCount(operations.count)
@@ -33691,7 +33772,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
 
   private func loadPendingChatCreations() -> [PendingChatCreation] {
     guard let data = ADESharedContainer.defaults.data(forKey: pendingChatCreationsKey) else { return [] }
-    return (try? decoder.decode([PendingChatCreation].self, from: data)) ?? []
+    guard let decoded = try? decoder.decode([PendingChatCreation].self, from: data) else {
+      CrashReporting.reportSyncFailure(.chatSnapshot, operation: "decode")
+      return []
+    }
+    return decoded
   }
 
   private func savePendingChatCreations(_ creations: [PendingChatCreation]) {
@@ -33699,6 +33784,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       ADESharedContainer.defaults.removeObject(forKey: pendingChatCreationsKey)
     } else if let data = try? encoder.encode(creations) {
       ADESharedContainer.defaults.set(data, forKey: pendingChatCreationsKey)
+    } else {
+      CrashReporting.reportSyncFailure(.chatSnapshot, operation: "encode")
     }
     if pendingChatCreations != creations {
       pendingChatCreations = creations
@@ -33905,11 +33992,17 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     try? database.updateSessionSnoozeOverlay(sessionId: sessionId, snoozedUntil: .some(nil))
   }
 
-  private func removePendingOperation(_ operation: PendingOperation) {
+  private func removePendingOperation(_ operation: PendingOperation, diagnostic: (CrashReporting.SyncFailure, StaticString)? = nil) {
     var queued = loadPendingOperations()
     if let index = queued.firstIndex(where: { pendingOperationMatches($0, operation) }) {
       queued.remove(at: index)
       savePendingOperations(queued)
+      // A cancellation or replacement while awaiting the host can remove this
+      // entry first. Only diagnose a terminal discard of the matching entry.
+      if let (failure, reason) = diagnostic {
+        let kind: StaticString = operation.kind == "command" ? "command" : operation.kind == "file" ? "file" : "unknown"
+        CrashReporting.reportSyncFailure(failure, operation: kind, reason: reason, outcome: "discarded")
+      }
     } else {
       setPendingOperationCount(queued.count)
     }
@@ -33934,8 +34027,10 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     }
 
     while let operation = queued.first(where: { pendingOperationIsDrainable($0) && !pendingOperationWaitsForList($0) }) {
+      var discardReason: (CrashReporting.SyncFailure, StaticString)? = (.outboxInvalid, "decode_args")
       do {
         let args = try decodeQueuedArgs(operation)
+        discardReason = nil
         if pendingOperationRestsLead(operation, args: args) {
           dropPendingRest(operation, args: args)
           queued = loadPendingOperations()
@@ -33944,6 +34039,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
         switch operation.kind {
         case "command":
           guard supportsRemoteAction(operation.action) else {
+            discardReason = (.outboxUnsupported, "unsupported_action")
             throw NSError(domain: "ADE", code: 16, userInfo: [NSLocalizedDescriptionKey: "Queued action \(operation.action) is no longer available on this machine."])
           }
           guard supportsViewerRemoteAction(operation.action) else {
@@ -33972,10 +34068,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           )
         case "file":
           guard queueableFileActions.contains(operation.action) else {
+            discardReason = (.outboxUnsupported, "unsupported_action")
             throw NSError(domain: "ADE", code: 17, userInfo: [NSLocalizedDescriptionKey: "Queued file action \(operation.action) is no longer supported."])
           }
           _ = try await performFileRequest(action: operation.action, args: args)
         default:
+          discardReason = (.outboxInvalid, "unknown_kind")
           throw NSError(domain: "ADE", code: 13, userInfo: [NSLocalizedDescriptionKey: "Unknown queued operation type."])
         }
         removePendingOperation(operation)
@@ -34009,7 +34107,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
           return stillLive
         }
         if isRemoteCommandApplicationError(error) || (stillLive && !isSyncRequestTimeoutError(error)) {
-          removePendingOperation(operation)
+          if let reason = syncCommandContractFailure(error) { discardReason = (.outboxProtocol, reason) }
+          removePendingOperation(operation, diagnostic: discardReason)
           // Terminal: the host rejected the replay (a dismiss-and-settle whose
           // prompt has since changed, say). Retire the intent — leaving it
           // outstanding would paint a state the host refused, indefinitely,
@@ -35049,6 +35148,17 @@ enum RemoteCommandKind: String, Sendable {
   /// Used when iOS encounters a link it can't render itself (lane, repo
   /// branch, owner/repo PR) and the user wants to bounce it to their Mac.
   case openDeeplink
+
+  var diagnosticOperation: StaticString {
+    switch self {
+    case .approveSession, .denySession: return "session_approval"
+    case .restartSession: return "restart_session"
+    case .retryPrChecks: return "retry_checks"
+    case .approveLaneShareRequest, .denyLaneShareRequest: return "share_request"
+    case .approveCloudApproval, .declineCloudApproval: return "cloud_approval"
+    case .openDeeplink: return "deeplink"
+    }
+  }
 }
 
 extension SyncService {
@@ -35129,11 +35239,13 @@ extension SyncService {
     case .approveLaneShareRequest, .denyLaneShareRequest:
       // The push's `itemId` is the request id. Approving without a role uses the one they asked for.
       guard let requestId = (payload["itemId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !requestId.isEmpty else {
+        CrashReporting.reportSyncFailure(.intentPayload, operation: kind.diagnosticOperation, outcome: "dropped")
         return .dropped("This request is no longer open.")
       }
       args["requestId"] = requestId
     case .approveCloudApproval, .declineCloudApproval:
       guard let approvalId = (payload["itemId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !approvalId.isEmpty else {
+        CrashReporting.reportSyncFailure(.intentPayload, operation: kind.diagnosticOperation, outcome: "dropped")
         return .dropped("This approval request is no longer open.")
       }
       args["id"] = approvalId
@@ -35172,6 +35284,25 @@ extension SyncService {
       }
       return .dispatched
     } catch {
+      // The notification / Live Activity bridge has no screen awaiting this
+      // result. Inspect the typed failure here, never the display message.
+      if kind != .openDeeplink, let reason = syncCommandContractFailure(error) {
+        CrashReporting.reportSyncFailure(.intentProtocol, operation: kind.diagnosticOperation, reason: reason, outcome: "dropped")
+      } else if isRemoteCommandApplicationError(error),
+                (error as NSError).userInfo["ADEErrorCode"] as? String == "command_failed" {
+        // The host's argument validators also use the generic rejection code.
+        // Only diagnose a demonstrably missing required field.
+        let required: [String]
+        switch kind {
+        case .approveSession, .denySession: required = ["sessionId", "itemId"]
+        case .restartSession: required = ["sessionId"]
+        case .retryPrChecks: required = ["prId"]
+        default: required = []
+        }
+        if required.contains(where: { syncNonEmpty(args[$0] as? String) == nil }) {
+          CrashReporting.reportSyncFailure(.intentPayload, operation: kind.diagnosticOperation, outcome: "dropped")
+        }
+      }
       return .dropped(remoteCommandDroppedMessage(for: kind, error: error))
     }
   }

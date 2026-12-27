@@ -2,6 +2,7 @@ import Combine
 import Darwin
 import Foundation
 import Sentry
+import os
 
 /// Crash and error reporting through Sentry (sentry-cocoa). App target only:
 /// keep Sentry out of `ADE/Shared`, `ADEWidgets` and `ADEClip`, which compile
@@ -122,6 +123,72 @@ enum CrashReporting {
     }
     setReviewTags()
     setUser(accountId: nil)
+    // SyncService loads the replica and outbox before ADEApp.init calls start().
+    // Drain only after the SDK and its privacy hooks are fully installed.
+    let pending = syncDiagnostics.withLock { state in
+      state.ready = true
+      return state.seen
+    }
+    for (failure, context) in pending { sendSyncFailure(failure, context: context) }
+  }
+
+  /// No payloads, host codes, paths or underlying errors cross this boundary.
+  enum SyncFailure: String, Error {
+    case replicaOpen = "database.replica_open"
+    case replicaReset = "database.replica_reset"
+    case outboxDecode = "sync.outbox_decode"
+    case outboxEncode = "sync.outbox_encode"
+    case outboxInvalid = "sync.outbox_drop_invalid"
+    case outboxUnsupported = "sync.outbox_drop_unsupported"
+    case outboxProtocol = "sync.outbox_drop_protocol"
+    case chatSnapshot = "sync.pending_chat_storage"
+    case cursorStorage = "sync.cursor_storage"
+    case batchStorage = "sync.batch_storage"
+    case intentPayload = "intent.missing_target"
+    case intentProtocol = "intent.command_protocol"
+    case incomingFrame = "sync.incoming_frame"
+    case fleetFrame = "sync.fleet_frame"
+    case changesetApply = "sync.changeset_apply"
+    case changesetExport = "sync.changeset_export"
+    case changesetEncode = "sync.changeset_encode"
+    case changesetStalled = "sync.changeset_stalled"
+    case historyReset = "sync.host_history_reset"
+    case changeLogPrune = "sync.changelog_prune"
+    case chatLogReset = "chat_log.corruption_reset"
+    case chatLogOpen = "chat_log.unavailable"
+    case chatLogFlush = "chat_log.flush_failed"
+  }
+
+  // At most once per category per process, even across reconnects. Keep the
+  // SDK off the database queue and main actor, including on a startup failure.
+  private static let syncDiagnostics = OSAllocatedUnfairLock(
+    initialState: (ready: false, seen: [SyncFailure: [String: String]]())
+  )
+
+  static func reportSyncFailure(
+    _ failure: SyncFailure,
+    operation: StaticString? = nil,
+    reason: StaticString? = nil,
+    outcome: StaticString? = nil,
+    retry: StaticString? = nil
+  ) {
+    let context = syncDiagnostics.withLock { state -> [String: String]? in
+      guard state.seen[failure] == nil else { return nil }
+      var fields = ["area": failure.rawValue]
+      fields["operation"] = operation?.description
+      fields["reason"] = reason?.description
+      fields["outcome"] = outcome?.description
+      fields["retry"] = retry?.description
+      state.seen[failure] = fields
+      return state.ready ? fields : nil
+    }
+    if let context { sendSyncFailure(failure, context: context) }
+  }
+
+  private static func sendSyncFailure(_ failure: SyncFailure, context: [String: String]) {
+    DispatchQueue.global(qos: .utility).async {
+      capture(failure, context: context, withText: false)
+    }
   }
 
   /// Marks, or stops marking, every later event as one from Apple's review farm.
@@ -926,6 +993,23 @@ final class ADEHangContext {
   private var counts: [String: [Bucket]] = [:]
   private var latestPublishSecond: Int?
 
+  // Keep only recent transitions. A hang can be delivered after a later
+  // foreground, so never attach the current scene or socket to an older event.
+  enum Stage: String {
+    case firstRender = "first_render"
+    case bootstrap, background, foreground, refresh, probe, replace, reconnect, connecting, resting
+  }
+  private var stages: [(date: Date, stage: Stage)] = []
+
+  func noteStage(_ stage: Stage, at date: Date? = nil) {
+    lock.lock()
+    defer { lock.unlock() }
+    let now = date ?? Date()
+    if let last = stages.last, now < last.date { stages.removeAll(keepingCapacity: true) }
+    if stages.count == 16 { stages.removeFirst() }
+    stages.append((now, stage))
+  }
+
   init() {
     let nowUptime = ProcessInfo.processInfo.systemUptime
     let nowDate = Date()
@@ -973,6 +1057,7 @@ final class ADEHangContext {
     // combine publishes from the two passes through those timestamps.
     if let latestPublishSecond, second < latestPublishSecond {
       counts.removeAll(keepingCapacity: true)
+      stages.removeAll(keepingCapacity: true)
     }
     latestPublishSecond = second
     counts[source, default: Array(repeating: Bucket(), count: Self.kept)][slot].record(at: second)
@@ -991,10 +1076,35 @@ final class ADEHangContext {
     let hangSecond = Int(eventDate.timeIntervalSince1970)
     let launchAgeSeconds = max(0, Int(eventDate.timeIntervalSince(launchStartDate)))
     var result: [String: Any] = ["seconds_since_launch": launchAgeSeconds]
-    // Keep the age alone when the window has expired or the clock moved back.
     let nowSecond = Int(now.timeIntervalSince1970)
-    guard (0...Self.kept - Self.reported).contains(nowSecond - hangSecond) else { return result }
-    if let latestPublishSecond, latestPublishSecond > nowSecond { return result }
+    guard hangSecond <= nowSecond else {
+      result["publishes_status"] = "future_timestamp"
+      return result
+    }
+    if let latestPublishSecond, latestPublishSecond > nowSecond {
+      result["publishes_status"] = "clock_stepped_back"
+      return result
+    }
+    let delay = nowSecond - hangSecond
+    result["report_delay_seconds"] = min(delay, Self.kept)
+    let history = stages.prefix { $0.date <= eventDate }
+    if let recent = history.last, eventDate.timeIntervalSince(recent.date) <= Double(Self.kept) {
+      result["last_stage"] = recent.stage.rawValue
+      result["stage_age_seconds"] = Int(eventDate.timeIntervalSince(recent.date))
+    }
+    if let scene = history.last(where: { $0.stage == .background || $0.stage == .foreground }),
+       scene.stage == .foreground, eventDate.timeIntervalSince(scene.date) <= Double(Self.kept) {
+      result["seconds_since_foreground"] = Int(eventDate.timeIntervalSince(scene.date))
+      if let background = history.last(where: { $0.stage == .background }) {
+        let gap = scene.date.timeIntervalSince(background.date)
+        result["background_gap"] = gap < 10 ? "under_10s" : gap < 60 ? "under_1m" : "at_least_1m"
+      }
+    }
+    guard delay <= Self.kept - Self.reported else {
+      result["publishes_status"] = "window_expired"
+      return result
+    }
+    result["publishes_status"] = "ok"
     var publishes: [String: Any] = [:]
     for (source, buckets) in counts {
       let before = (0..<Self.reported).map { offset in
