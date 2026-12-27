@@ -4331,13 +4331,13 @@ struct WorkChatInfoDetailsSheet: View {
                     Text("\(Brand.name) Lead")
                       .font(.subheadline.weight(.semibold))
                       .foregroundStyle(ADEColor.textPrimary)
-                    Text("Runs other threads for you")
+                    Text("Runs other chats for you")
                       .font(.caption2)
                       .foregroundStyle(ADEColor.textMuted)
                   }
                   Spacer(minLength: 0)
                   if !managed.isEmpty {
-                    Text("\(managed.count) thread\(managed.count == 1 ? "" : "s")")
+                    Text("\(managed.count) chat\(managed.count == 1 ? "" : "s")")
                       .font(.caption2.monospacedDigit().weight(.semibold))
                       .foregroundStyle(ADEColor.accent)
                       .padding(.horizontal, 8)

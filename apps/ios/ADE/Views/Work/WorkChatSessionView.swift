@@ -3836,9 +3836,9 @@ struct WorkChatSessionView: View, Equatable {
     if let leadWaitsLine { return leadWaitsLine }
     let threads = subagentSnapshots.filter { workChatInfoChildSessionId($0) != nil }
     let waits = threads.compactMap(\.childWaitsLine)
-    if waits.count > 1 { return "Waiting for \(waits.count) threads" }
+    if waits.count > 1 { return "Waiting for \(waits.count) chats" }
     if let only = waits.first {
-      return only == workNextCheckWaitsLine ? "Waiting for a thread's next check" : only
+      return only == workNextCheckWaitsLine ? "Waiting for a chat's next check" : only
     }
     guard !threads.isEmpty, !threads.contains(where: { $0.status == .failed }) else { return nil }
     return "Waiting for your next message"
@@ -3874,7 +3874,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   private func leadFooterTap(waiting: [WorkSubagentSnapshot]) -> (hint: String, action: (() -> Void)?) {
-    if waiting.count == 1 { return ("Opens the thread", { actions.onOpenLeadThread?(waiting[0]) }) }
+    if waiting.count == 1 { return ("Opens the chat", { actions.onOpenLeadThread?(waiting[0]) }) }
     if waiting.isEmpty, isStreamingTurn, turnToolActivity.active != nil {
       return ("Shows the steps", { toolActivitySheet = .active })
     }

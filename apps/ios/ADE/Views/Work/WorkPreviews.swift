@@ -4222,7 +4222,7 @@ enum WorkListPreviewData {
   static func leadsFixture() -> WorkRootPreviewFixture {
     let rows: [Row] = [
       Row(id: "wl-lead-release", lane: primary, title: "Ship the 2.0 release", state: "running", minutesAgo: 1,
-          preview: "Two threads are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
+          preview: "Two chats are running; one waits for you.", lead: createDefaultLeadConfig(seed: "rocket release", color: "#4C8DFF")),
       Row(id: "wl-lead-1", lane: hub, title: "Retry failed payments", state: "running", minutesAgo: 1,
           preview: "Writing the retry queue.", parentId: "wl-lead-release"),
       Row(id: "wl-lead-2", lane: sim, title: "Receipt screen on iPhone", state: "needs-you", minutesAgo: 3,

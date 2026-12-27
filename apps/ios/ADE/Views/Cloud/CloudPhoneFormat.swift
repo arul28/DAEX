@@ -843,7 +843,7 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
 func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
   let sentences = [
     cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its threads also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
+    threads.isEmpty ? nil : "Deleting its chats also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
   ].compactMap { $0 }
   return sentences.isEmpty ? nil : sentences.joined(separator: " ")
 }

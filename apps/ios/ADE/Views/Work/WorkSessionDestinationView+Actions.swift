@@ -2984,8 +2984,8 @@ func workTurnRecoveryFeedback(status: String) -> String {
   switch status {
   case "waiting": return "Waiting for runtime output…"
   case "nudged": return "Status nudge sent."
-  case "retrying": return "Retry started in this thread."
-  case "resumed": return "Runtime restarted and the thread resumed."
+  case "retrying": return "Retry started in this chat."
+  case "resumed": return "Runtime restarted and the chat resumed."
   default: return "Recovery action sent."
   }
 }

@@ -23,7 +23,7 @@ extension WorkRootListScreen {
     let base = "This permanently removes the saved chat history from \(Brand.name)."
     let threads = bulkDeleteTargets.compactMap { leadDeletePlan(for: $0.session, at: $0.place)?.threadCount }.reduce(0, +)
     guard threads > 0 else { return base }
-    return "\(base) The \(threads) thread\(threads == 1 ? "" : "s") your selected Leads manage go too."
+    return "\(base) The \(threads) chat\(threads == 1 ? "" : "s") your selected Leads manage go too."
   }
 
   var bulkSelectedDeletableCount: Int {

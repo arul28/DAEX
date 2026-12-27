@@ -226,7 +226,7 @@ extension SyncService {
   func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async throws {
     if keepsThreads && plan.leadComputerGone {
       throw NSError(domain: "ADE", code: 50, userInfo: [
-        NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
+        NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its chats can’t be kept separately.",
       ])
     }
     let addedTemporaryLeadRoute = registerTemporaryLeadThreadRouteIfNeeded(plan.lead)
@@ -326,10 +326,10 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
   /// server deletion cascades to all saved threads and cannot be undone.
   var leadComputerGone: Bool = false
   /// True when the Lead's own DAEX Cloud computer is asleep: choosing "Delete
-  /// Lead, keep threads" wakes that computer so its threads can be preserved.
+  /// Lead, keep chats" wakes that computer so its threads can be preserved.
   var leadComputerAsleep: Bool = false
   /// Managed threads whose own DAEX Cloud computer is already deleted (saved
-  /// copies only): deleting threads permanently destroys these copies.
+  /// copies only): deleting chats permanently destroys these copies.
   var deletedThreadIds: Set<String> = []
   /// The DAEX Cloud computers it borrowed itself: they go either way.
   var borrowedByLead: [CloudServerInstance] = []
@@ -349,18 +349,18 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
 
   var message: String {
     if leadComputerGone {
-      let base = "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) thread\(threadCount == 1 ? "" : "s"). This can’t be undone."
+      let base = "Its \(Brand.cloudName) computer is gone, so deleting this Lead permanently deletes its saved copies and \(threadCount) chat\(threadCount == 1 ? "" : "s"). This can’t be undone."
       return cloudPrependingBorrowedDelete(borrowedByLead + borrowedByThreads, subject: .chats, to: base)
     }
-    var line = "This Lead manages \(threadCount) thread\(threadCount == 1 ? "" : "s")"
+    var line = "This Lead manages \(threadCount) chat\(threadCount == 1 ? "" : "s")"
     if cloudCount > 0 {
       line += " (including \(cloudCount) Cloud computer\(cloudCount == 1 ? "" : "s"))"
     }
     let borrowed = cloudBorrowedLeadDeleteSentence(lead: borrowedByLead, threads: borrowedByThreads)
     let savedNote: String? = deletedThreadCount > 0
       ? (deletedThreadCount == 1
-        ? "1 thread is a saved copy from a deleted \(Brand.cloudName) computer — deleting threads permanently deletes that saved copy and can’t be undone."
-        : "\(deletedThreadCount) threads are saved copies from deleted \(Brand.cloudName) computers — deleting threads permanently deletes those saved copies and can’t be undone.")
+        ? "1 chat is a saved copy from a deleted \(Brand.cloudName) computer — deleting chats permanently deletes that saved copy and can’t be undone."
+        : "\(deletedThreadCount) chats are saved copies from deleted \(Brand.cloudName) computers — deleting chats permanently deletes those saved copies and can’t be undone.")
       : nil
     let stayComputers: String
     switch (borrowed != nil, savedNote != nil) {
@@ -370,7 +370,7 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
     case (true, true): stayComputers = "their own live computers"
     }
     let asleepNote: String? = leadComputerAsleep
-      ? "Keeping threads will wake this Lead’s sleeping \(Brand.cloudName) computer."
+      ? "Keeping chats will wake this Lead’s sleeping \(Brand.cloudName) computer."
       : nil
     let parts = [borrowed, "\(line).", savedNote, "Lanes and \(stayComputers) stay either way.", asleepNote].compactMap { $0 }
     return parts.joined(separator: " ")
@@ -448,9 +448,9 @@ struct WorkLeadPresentations: ViewModifier {
         presenting: deleting
       ) { plan in
         if !plan.leadComputerGone {
-          Button("Delete Lead, keep threads", role: .destructive) { runDelete(plan, keepsThreads: true) }
+          Button("Delete Lead, keep chats", role: .destructive) { runDelete(plan, keepsThreads: true) }
         }
-        Button("Delete Lead & threads", role: .destructive) { runDelete(plan, keepsThreads: false) }
+        Button("Delete Lead & chats", role: .destructive) { runDelete(plan, keepsThreads: false) }
         Button("Cancel", role: .cancel) {}
       } message: { plan in
         Text(plan.message)
@@ -511,7 +511,7 @@ struct WorkLeadPromotionCard: View {
   }
 
   private var threads: String {
-    "\(offer.threadCount) \(offer.threadCount == 1 ? "thread" : "threads")"
+    "\(offer.threadCount) \(offer.threadCount == 1 ? "chat" : "chats")"
   }
 
   var body: some View {
@@ -527,7 +527,7 @@ struct WorkLeadPromotionCard: View {
             Text("Manage these \(threads) as a Lead")
               .font(.subheadline.weight(.semibold))
               .foregroundStyle(.white)
-            Text("Built for longer tasks spanning multiple agents and threads.")
+            Text("Built for longer tasks spanning multiple agents and chats.")
               .font(.caption)
               .foregroundStyle(.white.opacity(0.84))
           }

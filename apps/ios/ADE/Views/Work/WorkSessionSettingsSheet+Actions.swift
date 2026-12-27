@@ -218,7 +218,7 @@ extension WorkSessionSettingsSheet {
         if let lead = knownLead {
           HStack(spacing: 12) {
             LeadAvatarView(lead: lead, seed: seed, size: 44, animated: false)
-            Text("Runs other threads for you.")
+            Text("Runs other chats for you.")
               .font(.caption)
               .foregroundStyle(ADEColor.textSecondary)
             Spacer(minLength: 0)
@@ -241,7 +241,7 @@ extension WorkSessionSettingsSheet {
           }
           .buttonStyle(.bordered)
         } else {
-          Text("A Lead runs other threads for you, keeps them together under one avatar, and tells you what matters.")
+          Text("A Lead runs other chats for you, keeps them together under one avatar, and tells you what matters.")
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
           Button {

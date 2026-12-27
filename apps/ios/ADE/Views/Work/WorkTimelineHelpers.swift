@@ -6738,7 +6738,7 @@ func workTurnRecoveryReceiptTitle(action: String, state: String, providerName: S
   case "resume_turn": return "Resumed"
   case "wait": return "Kept waiting"
   case "nudge", "steer": return "Nudge sent"
-  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this thread"
+  case "retry_same_runtime", "interrupt_retry_same_thread": return "Retried in this chat"
   default: return "Restarted \(providerName)"
   }
 }

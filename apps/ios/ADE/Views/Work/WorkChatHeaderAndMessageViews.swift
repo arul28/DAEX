@@ -3415,7 +3415,7 @@ func workAdeMessageReasonLabel(_ reason: String) -> String {
   switch reason {
   case "interrupted_turn_recovery": return "Resuming your last request after a restart"
   case "stall_nudge": return "Asked for a status check"
-  case "continuity_recovery": return "Rebuilt this chat's thread from \(Brand.name) history"
+  case "continuity_recovery": return "Rebuilt this chat from \(Brand.name) history"
   case "plan_followup": return "Sent your plan decision"
   case "background_work_ended": return "A background job it was waiting on finished"
   case "background_work_lost": return "Background work it was waiting on was lost"
@@ -3651,13 +3651,13 @@ func workLeadStatusLine(
   if let step, !workLeadVagueSteps.contains(step) { return step }
   // The Lead's note tells of its own turn: while only the crew works, it is from before.
   if isLeadRunning, let note = workLeadUsableNote(statusNote) { return note }
-  if crew.count > 1 { return "Working on \(crew.count) threads" }
+  if crew.count > 1 { return "Working on \(crew.count) chats" }
   if let only = crew.first {
     if let note = workLeadUsableNote(only.childStatusNote) { return note }
     let title = workSubagentMeaningfulName(only)
       .replacingOccurrences(of: #"^\s*running\s+"#, with: "", options: [.regularExpression, .caseInsensitive])
     let name = ctoClipWords(title.prefix(1).uppercased() + title.dropFirst(), max: 42)
-    if name.isEmpty { return "Working on 1 thread" }
+    if name.isEmpty { return "Working on 1 chat" }
     // A subagent's name says what it does; a thread's title only names it.
     return workChatInfoChildSessionId(only) != nil && name.count <= 30 ? "Working on \(name)" : name
   }

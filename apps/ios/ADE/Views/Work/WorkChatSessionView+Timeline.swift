@@ -448,7 +448,7 @@ extension WorkChatSessionView {
       ContentUnavailableView(
         "Message not found",
         systemImage: "text.badge.xmark",
-        description: Text("This message is no longer in the thread.")
+        description: Text("This message is no longer in the chat.")
       )
       .presentationDetents([.medium])
     }

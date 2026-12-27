@@ -25206,7 +25206,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       // so keeping threads requires the live host (`chat.delete` with `keepSubagents`).
       if cloudSessionRest(sessionId) == .deleted {
         throw NSError(domain: "ADE", code: 50, userInfo: [
-          NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its threads can’t be kept separately.",
+          NSLocalizedDescriptionKey: "Its \(Brand.cloudName) computer is gone, so its chats can’t be kept separately.",
         ])
       }
       if cloudSessionRest(sessionId) == .asleep {
