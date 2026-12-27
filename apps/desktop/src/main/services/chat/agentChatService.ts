@@ -34165,11 +34165,8 @@ export function createAgentChatService(args: {
     );
   };
 
-  /**
-   * Children of a Lead still at work, here or on other machines: the crew it may still hear from. `watchers`: also one
-   * whose only work is a monitor, which wakes it.
-   */
-  const countRunningCrew = (leadSessionId: string, { watchers = true }: { watchers?: boolean } = {}): number => {
+  /** A passive monitor may never send another report. It cannot hold back the Lead's final reply. */
+  const countRunningCrew = (leadSessionId: string): number => {
     let count = getExternalParentRouter()?.countActiveRemoteChildren?.(leadSessionId) ?? 0;
     for (const child of managedSessions.values()) {
       if (child.deleted || child.session.spawnKind !== "subagent") continue;
@@ -34178,7 +34175,7 @@ export function createAgentChatService(args: {
       if (
         child.session.status === "active"
         || runtimeMidTurn(child)
-        || (watchers ? totalBackgroundWork(background) : background?.workingCount ?? 0) > 0
+        || background.workingCount > 0
       ) count += 1;
     }
     return count;
@@ -117881,7 +117878,7 @@ ${schedule.prompt}`
     postLeadUserUpdate,
     markLeadTurnSilent,
     /** Children of a Lead still at work, here or on other machines; one that only watches waits (`leadCrewWaitsFor`). */
-    countLeadCrewAtWork: (sessionId: string): number => countRunningCrew(sessionId, { watchers: false }),
+    countLeadCrewAtWork: countRunningCrew,
     leadCrewWaitsFor,
     setParent,
     dismissSubagentTakeoverPrompt,
