@@ -1394,31 +1394,39 @@ every rule: `docs/features/ade-cloud/README.md` (DAEX Free Models).
 | `GET /cloud/free-models/v1/models` | The aliases, in OpenAI's list shape. |
 | `POST /cloud/free-models/v1/chat/completions` | One model call, chat in `X-ADE-Chat-Id`; refusals are OpenAI errors with a `CloudFreeModelsErrorCode`. |
 
-Minute budgets (`takeRequest`): `free_models` 50 per account,
-`free_models_all` 550 for every account together, `free_models_seen` 60 for
-`consent` and `seen`. A UTC day: one bar per account in dollars of model cost
-(`src/cloud/freeModelsBar.ts`, migration `0123`), the same on every plan and
-for every model. 100% is `free_models_fallback_account_daily_usd` (default
-$3); a call on DAEX's own key takes its real cost, a call on Gravity
-`free_models_gravity_weight_pct` (default 10) percent of what its tokens would
-have cost. Clients get `usage` (`leftPercent`, `resetsAt`), never money.
-Past 2,900 calls at Gravity (`fm_gravity` in `cloud_sponsored_days`, under
-Gravity's own 3,000) the account's calls go to DAEX's key.
+The server allows 100 model calls per account per minute, 550 hosted calls
+across all accounts and 60 requests for consent and viewer updates per account.
+After 15 minutes away, a running turn can continue at two calls per minute for
+up to three hours since the last look. A gap over ten minutes ends that grace
+period. The card meter counts uncached input. Before the first card request it
+slows at 15 calls or $0.10 and pauses at 40 calls or $0.20. A card request
+covers 45 minutes of spend. Active Free Models turns can request timed cards
+even when the general timed rollout is off.
+
+Each UTC day the bar starts at $3 on Free (`free_models_fallback_account_daily_usd`)
+or $6 on Plus, Pro and Max (`free_models_paid_account_daily_usd`). Restricted
+Free accounts get $0.50. Calls on DAEX's key use their actual cost. Gravity
+calls use `free_models_gravity_weight_pct` of their estimated cost, initially
+0%. At zero weight they can continue on Gravity with an empty bar, up to
+2,900 calls per account per day. Clients receive `usage` as a percentage and
+reset time, `noBarModelIds` for these models and `upgradeModelIds` for models
+that require a paid plan. The OpenAI model list includes only eligible models.
 
 Configuration: the secret `GRAVITY_INFERENCE_KEY` (Gravity's `gr_inf_` key,
 `wrangler secret put GRAVITY_INFERENCE_KEY [--env production]`; also needs
 `GRAVITY_API_KEY` for the ads), the var `GRAVITY_INFERENCE` (the highest
 the instant `gravity_inference` setting may go: unset or `off` is a hard
-off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA`) and
+off, `testers`, `all`), `GRAVITY_INFERENCE_COUNTRIES` (default `US,CA,GB,AU`) and
 `GRAVITY_INFERENCE_BASE` (default `https://inference.trygravity.ai/v1`).
 Missing any key, the account state leaves `freeModels` out and the routes
 answer `free_models_off`.
 
 DAEX's own key (`src/cloud/freeModelsFallback.ts`, migration `0090`) runs
-GPT-6.1 Terra and GPT-6.2 Sol, which Gravity doesn't host, for the accounts
-the instant `free_models_own_key` setting reaches (`off`, `testers`, `all`),
-and directly serves all offered OpenRouter-backed models for viewers in
-`GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (default `GB,AU`)
+Muse Ember 1.1, MiniMax M3.1 Flash, GPT-6 Luna and Claude Haiku 5.5
+(80K estimated input limit), plus Particle-1, GPT-6.1 Terra and GPT-6.2 Sol on
+paid plans. The setting `free_models_own_key` controls this rollout (`off`,
+`testers`, `all`). If a deployment narrows the inference list, DAEX's key
+directly serves viewers in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES`
 without calling Gravity Inference (still enforcing consent v2+, the GitHub
 lock, Gravity ads meter, and the daily bar).
 It is also the paid fallback of the models Gravity hosts: only for an account whose yes is to
@@ -1427,9 +1435,11 @@ call Gravity refuses under an older yes gets the
 answer it gets without it. Tried first (`only`, or a chat inside its
 stretch), any refusal there sends the call on to Gravity; after Gravity
 couldn't answer the call (its capacity, a call still uncovered after the
-server's card request, unreachable or no stream within 60 s, a 5xx, a limit
+server's card request, unreachable or no stream within 190 s, a 5xx, a limit
 of its own, DAEX's key refused, or a model it dropped), only a refusal of the request
-itself (400, 413, 422) reaches the person. A call it never answered counts nowhere. Configuration: the
+itself (400, 413, 422) reaches the person. A user slowdown returns a 429 with a bounded
+`Retry-After`. User suspensions and policy refusals stop the call. None of
+these three outcomes triggers fallback or a shared outage alert. Configuration: the
 secret `OPENROUTER_FREE_MODELS_KEY` (`wrangler secret put
 OPENROUTER_FREE_MODELS_KEY [--env production]`) and the var
 `FREE_MODELS_FALLBACK` (the highest the instant `free_models_fallback`

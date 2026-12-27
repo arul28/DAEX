@@ -476,10 +476,10 @@ struct CloudAdPriceWords: Equatable {
   /// `adTimeLine` for the cloud iPhone (desktop `CLOUD_PHONE_AD_TIME_HOLDS_LINE`).
   static let phoneAdTimeLine = "The phone keeps the price with ads until its current ad time ends."
   /// The notice and the question say, in plain words, that ads turn off any time (the desktop's line).
-  static let noticeFineLine = "One ad under a finished reply. You can turn ads off any time in Settings\u{00A0}›\u{00A0}\(Brand.cloudName)."
+  static let noticeFineLine = "An ad can appear during or after a reply. You can turn ads off any time in Settings\u{00A0}›\u{00A0}\(Brand.cloudName)."
   /// The data line (today's consent facts). The phone sends the hashed email
   /// only with App Tracking Transparency allowed (`CloudSponsoredTracking`).
-  static let dataLine = "To pick an ad, \(Brand.name) sends Gravity, our ad partner, your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Ads are for people 18 or older."
+  static let dataLine = "To pick an ad, \(Brand.name) sends our ad partner your last message and the reply (or the agent's search), your IP address, your device type and a hashed copy of your account email. Ads are for people 18 or older."
   static let switchLabel = "Ads"
   static let switchNote = "Ads show under replies in chats that use \(Brand.cloudName). Starting or waking a computer yourself counts as use, so it gets the price with ads from its first minute. CLI sessions, automations and work an outside agent starts always use the full price."
   static let keepAds = "Keep ads"

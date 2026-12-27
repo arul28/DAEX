@@ -222,7 +222,7 @@ export function SponsoredRoutedSlot({ instanceId, sessionId, events, turnActive,
   };
   const gravityAd = card.ad.gravity;
   const label = card.proved ? cloudRoutedCardLabel(card.routed.laneName ? laneDisplayName({ name: card.routed.laneName }) : null) : null;
-  const routedWhy: SponsoredWhyContext = { kind: "routed", laneName: card.routed.laneName, proved: card.proved };
+  const routedWhy: SponsoredWhyContext = { kind: "routed", chatId: card.routed.chatId, laneName: card.routed.laneName, proved: card.proved };
   return createPortal(
     <div className="ade-sponsored-routed">
       {label ? <p className="ade-sponsored-routed-label">{label}</p> : null}

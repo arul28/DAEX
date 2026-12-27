@@ -19,7 +19,16 @@ export function freeModelsUsageInCards(state: CloudFreeModelsState | null | unde
  * level, so no pin. It is current when it opens, and follows running chats
  * while the window is in front.
  */
-export function FreeModelsDayBar({ usage, title }: { usage: CloudFreeModelsUsage; title?: string }) {
+export function FreeModelsDayBar({
+  usage,
+  title,
+  hasNoBarModels = false,
+}: {
+  usage: CloudFreeModelsUsage;
+  title?: string;
+  /** True when DeepSeek/GLM no-bar models remain available even at 0%. */
+  hasNoBarModels?: boolean;
+}) {
   useEffect(() => {
     const read = () => {
       if (document.visibilityState === "visible" && document.hasFocus()) refreshCloudAccountIfOlder(REFRESH_MS / 2);
@@ -50,6 +59,12 @@ export function FreeModelsDayBar({ usage, title }: { usage: CloudFreeModelsUsage
       >
         <span style={{ width: `${leftPercent}%` }} />
       </div>
+      {leftPercent === 0 && hasNoBarModels ? (
+        <div className="ade-fm-day-nobar" data-testid="free-models-day-nobar">
+          <span className="ade-fm-day-nobar-dot" aria-hidden />
+          <span>DeepSeek &amp; GLM are still available</span>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -170,6 +170,7 @@ struct WorkSponsoredReplySlot: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle
     )
   }
@@ -188,7 +189,7 @@ struct WorkSponsoredReplySlot: View {
   /// the reply when the chat has no place for it.
   private var shownFormat: CloudSponsoredFormat {
     // A turn already asked visibly stays in that format so `displayAd(for:format:)` stays consistent.
-    // (`sendTurnAdIfNeeded` does not write `askedFormats`, so a stopped `.inline` turn without a reply row falls back to `.belowReply` below.)
+    // Only a filled immediate Send sets a format before reply-end. Inline can still fall back below.
     if let asked = store.askedFormats[turnKey] { return asked }
     switch freeModels?.format ?? sponsored?.format ?? .belowReply {
     case .belowReply: return .belowReply
@@ -212,7 +213,7 @@ struct WorkSponsoredReplySlot: View {
     } else {
       guard cloudChatAdsMayShow() else { return false }
     }
-    return turn.isFresh() && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
+    return turn.isFresh() && !store.sendInFlight.contains(turnKey) && !store.hiddenTurns.contains(turnKey) && store.appActive && slot.chatVisible
   }
 
   /// Another sponsored unit (a pick card, another chat's card) holds the one place.
@@ -319,6 +320,13 @@ struct WorkSponsoredReplySlot: View {
     let delivers = deliversNotice
     guard cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt || delivers, !store.hasConfirmedTurn(turnKey),
           store.noticeTurns[turnKey] == nil else { return }
+    if !delivers {
+      // Wait for an in-flight Send request before recording `.belowReply` so a fast turn cannot
+      // steal a docked Send placement before its `.abovePrompt` format is recorded.
+      await store.waitForSend(turnKey: turnKey)
+      guard !Task.isCancelled, cardsGranted, wanted, seen, !placeTaken, shownFormat != .abovePrompt,
+            !store.hasConfirmedTurn(turnKey), store.noticeTurns[turnKey] == nil else { return }
+    }
     if delivers { store.noteAdsNoticeTurn(turnKey) }
     await workSponsoredAsk(instanceId: instanceId, sessionId: sessionId, turn: turn, format: delivers ? .belowReply : shownFormat, freeModels: freeModels, store: store)
     // The notice went out with this request (or it failed): read the account so the
@@ -386,11 +394,13 @@ func workSponsoredAsk(
 func workSponsoredPlacedAllowed(_ placed: WorkSponsoredPlacedAd, slot: WorkSponsoredSlotModel, store: CloudSponsoredStore, account: AccountCloudStore, freeModels: CloudFreeModelsState? = nil) -> Bool {
   let held = store.displayAd(for: placed.turnKey, format: placed.format)
   if let freeModels {
-    guard freeModels.granted, freeModels.format == placed.format, held?.id == placed.ad.id else { return false }
+    guard freeModels.granted else { return false }
   } else {
-    guard cloudChatAdsOn(), cloudChatAdsFormat() == placed.format, held?.id == placed.ad.id else { return false }
+    guard cloudChatAdsOn() else { return false }
   }
-  return store.appActive && slot.chatVisible && !store.hiddenTurns.contains(placed.turnKey)
+  let format = freeModels?.format ?? cloudChatAdsFormat()
+  let sendDock = placed.format == .abovePrompt && format != .inline && store.displayedAtSend.contains(placed.turnKey)
+  return (format == placed.format || sendDock) && held?.id == placed.ad.id && store.appActive && slot.chatVisible
 }
 
 /// Gravity's test ads: the ADE Free Models state's flag in their chats, else the Free plan's.
@@ -427,6 +437,7 @@ struct WorkSponsoredInlineOutlet: View {
       freeModels: freeModels,
       holdsPhone: holdsPhone,
       instanceId: instanceId,
+      chatId: sessionId,
       chatTitle: chatTitle
     )
   }
@@ -863,7 +874,7 @@ struct WorkSponsoredAdCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
@@ -909,7 +920,7 @@ struct WorkSponsoredAdCard: View {
 struct WorkSponsoredDockCard: View {
   let ad: CloudSponsoredAd
   let test: Bool
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   let onHide: () -> Void
 
@@ -951,7 +962,7 @@ struct WorkSponsoredInlineLine: View {
   let ad: CloudSponsoredAd
   let test: Bool
   @ObservedObject var slot: WorkSponsoredSlotModel
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   @ObservedObject private var store = CloudSponsoredStore.shared
   @State private var whyOpen = false
   let onHide: () -> Void
@@ -1000,9 +1011,7 @@ struct WorkSponsoredInlineLine: View {
         else { workSponsoredOpen(url.absoluteString) }
         return .handled
       })
-      .sheet(isPresented: $whyOpen) {
-        WorkSponsoredWhySheet(context: whyContext)
-      }
+      .workSponsoredWhySheet(isPresented: $whyOpen, context: whyContext)
       .accessibilityLabel("Sponsored, \(ad.brand): \(ad.text)")
       .accessibilityAddTraits(.isLink)
       .accessibilityAction { workSponsoredOpen(ad.clickUrl) }
@@ -1077,7 +1086,7 @@ struct WorkSponsoredGravityCard: View {
   /// The chat: the renderer's session (it only labels feedback, which ADE leaves off).
   let sessionId: String
   var place: WorkSponsoredGravityPlace = .transcript
-  var whyContext: WorkSponsoredWhyContext = .cloud(chatTitle: nil)
+  var whyContext: WorkSponsoredWhyContext = .init(kind: .cloud)
   /// The card as its hide names it: with it, the thumbs up and down show.
   var feedback: CloudSponsoredFeedbackTarget? = nil
   let onHide: () -> Void
@@ -1265,6 +1274,7 @@ struct WorkSponsoredViewerBeacon: View {
           turnId: sent.turnId,
           messages: sent.messages,
           format: prewarmFormat,
+          dockVisible: { dockAvailable && slot?.chatVisible == true },
           pausedRecovery: freeModels != nil
         )
       }

@@ -22,6 +22,11 @@ export type AuthStatus = "ok" | "unauthed" | "limited";
 
 export type RailSelection = "harnesses" | "favorites" | "recents" | "free" | `provider:${ProviderFamily}`;
 
+/** Programmatic rail target when another surface opens the Model Picker directly. */
+export type ModelPickerOpenTarget =
+  | { kind: "provider"; rail: ProviderFamily }
+  | { kind: "smart" };
+
 export type ModelPickerRailProps = {
   entries: readonly RailEntry[];
   selected: RailSelection;

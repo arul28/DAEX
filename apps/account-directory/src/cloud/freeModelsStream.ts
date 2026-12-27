@@ -143,14 +143,25 @@ function deltaText(choice: unknown, encoder: TextEncoder): number {
   return total;
 }
 
+/** Minimum interval between in-flight stream activity heartbeats (bounds DB writes on long streams). */
+const STREAM_ACTIVITY_INTERVAL_MS = 15 * 60_000;
+
 /**
  * An upstream's stream, passed through untouched while `lines` reads it:
  * `ended` runs once however the stream ends (done, broken, or stopped by the
  * person), with what `lines` found, so the call is always charged.
+ * `onActivity` (optional) fires at most once per `STREAM_ACTIVITY_INTERVAL_MS`
+ * while chunks keep flowing, stopping automatically when the stream ends.
  */
-export function watchedStream<Read>(source: ReadableStream<Uint8Array>, lines: { push(chunk: Uint8Array): void; end(): Read }, ended: (read: Read) => Promise<unknown>): ReadableStream<Uint8Array> {
+export function watchedStream<Read>(
+  source: ReadableStream<Uint8Array>,
+  lines: { push(chunk: Uint8Array): void; end(): Read },
+  ended: (read: Read) => Promise<unknown>,
+  onActivity?: () => void,
+): ReadableStream<Uint8Array> {
   const reader = source.getReader();
   let over = false;
+  let lastActivityAt = Date.now();
   const finish = async () => {
     if (over) return;
     over = true;
@@ -170,6 +181,13 @@ export function watchedStream<Read>(source: ReadableStream<Uint8Array>, lines: {
         await finish();
         controller.close();
         return;
+      }
+      if (onActivity) {
+        const now = Date.now();
+        if (now - lastActivityAt >= STREAM_ACTIVITY_INTERVAL_MS) {
+          lastActivityAt = now;
+          onActivity();
+        }
       }
       lines.push(next.value);
       controller.enqueue(next.value);
@@ -228,7 +246,15 @@ export function relayPlain(text: string, status: number, headers: Record<string,
 }
 
 /** An upstream's refusal, read once: its status, and its OpenAI-shaped error's code and message when it sent one. */
-export type UpstreamRefusal = { status: number; code: string; message: string };
+export type UpstreamRefusal = { status: number; code: string; message: string; retryAfterMs?: number | null; gravityLimit?: string | null };
+
+/** Retry-After accepts seconds or an HTTP date. Bound the wait OpenCode receives. */
+function retryAfterMs(raw: string | null): number | null {
+  if (!raw) return null;
+  const seconds = Number(raw);
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(raw) - Date.now();
+  return Number.isFinite(ms) ? Math.max(1_000, Math.min(600_000, Math.ceil(ms))) : null;
+}
 
 /** The start of a refusal's body, enough for its error: the rest is never read. An unreadable body is empty. */
 async function refusalText(upstream: Response): Promise<string> {
@@ -250,7 +276,7 @@ async function refusalText(upstream: Response): Promise<string> {
   } finally {
     await reader.cancel().catch(() => undefined);
   }
-  return text.slice(0, 4_000);
+  return text + decoder.decode();
 }
 
 export async function readRefusal(upstream: Response): Promise<UpstreamRefusal> {
@@ -264,7 +290,9 @@ export async function readRefusal(upstream: Response): Promise<UpstreamRefusal> 
   }
   return {
     status: upstream.status,
+    retryAfterMs: retryAfterMs(upstream.headers.get("retry-after")),
+    gravityLimit: upstream.headers.get("x-gravity-limit")?.trim().toLowerCase() ?? null,
     code: typeof error.code === "string" ? error.code.slice(0, 64) : "",
-    message: typeof error.message === "string" ? error.message : "",
+    message: typeof error.message === "string" ? error.message.slice(0, 4_000) : "",
   };
 }

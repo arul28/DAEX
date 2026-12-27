@@ -238,16 +238,32 @@ export type CloudFreeModelsFacts = {
   throttle?: string | null;
   /** What is left of the account's day; left out by an older server. */
   usage?: CloudFreeModelsUsage;
+  /** Models that do not draw from the daily bar right now and remain usable at 0%. */
+  noBarModelIds?: readonly string[];
 };
+
+/** Whether a specific DAEX Free Model does NOT draw from the daily bar right now. */
+export function daexFreeModelSkipsBar(
+  modelId: string | null | undefined,
+  free: Pick<CloudFreeModelsFacts, "noBarModelIds"> | null | undefined,
+): boolean {
+  const id = modelId?.trim();
+  if (!id || !free?.noBarModelIds?.length) return false;
+  return free.noBarModelIds.includes(id);
+}
 
 /**
  * Whether DAEX Free Models take a chat for this person now: available where they
- * are, not locked, not paused, and room left in the day (at 0% every one stops
- * until midnight UTC; unknown reads as room). Their answer about the ads is not
- * part of it: a new chat may start before one, a switch in a chat may not.
+ * are, not locked, not paused, and either room left in the day OR at least one
+ * no-bar model still available at 0% (unknown usage reads as room). Their answer
+ * about the ads is not part of it: a new chat may start before one, a switch in
+ * a chat may not.
  */
 export function daexFreeModelsRunNow(free: CloudFreeModelsFacts, now = Date.now()): boolean {
-  return Boolean(free.available) && !free.locked && free.throttle !== "paused" && (!free.usage || adeFreeUsageNow(free.usage, now).leftPercent > 0);
+  if (!free.available || free.locked || free.throttle === "paused") return false;
+  if (!free.usage) return true;
+  if (adeFreeUsageNow(free.usage, now).leftPercent > 0) return true;
+  return (free.noBarModelIds?.length ?? 0) > 0;
 }
 
 /**
@@ -257,9 +273,9 @@ export function daexFreeModelsRunNow(free: CloudFreeModelsFacts, now = Date.now(
  * (`GET /cloud/models`), so the picker shows what the chat runs.
  *
  * The first of `ADE_FREE_DEFAULT_MODEL_IDS` listed when the account state has `freeModels` and
- * they run for this person now (available, not locked, not paused, room left in the day) and the
- * person has not said no to their ads (a yes, or no answer yet: the first
- * message of such a chat asks for it, in the composer's send); otherwise,
+ * they run for this person now (available, not locked, not paused, room left in the day or
+ * no-bar models available at 0%) and the person has not said no to their ads (a yes, or no answer
+ * yet: the first message of such a chat asks for it, in the composer's send); otherwise,
  * and after a no, OpenCode Zen's free model (`zenFreeDefaultModelId`).
  *
  * iOS mirrors it in `workCloudFreeDefaultModelId` (`WorkFreeModels.swift`).
@@ -267,11 +283,15 @@ export function daexFreeModelsRunNow(free: CloudFreeModelsFacts, now = Date.now(
 export function cloudChatFreeDefaultModelId(input: {
   freeModels: CloudFreeModelsFacts | null | undefined;
   listedModelIds: readonly string[];
+  now?: number;
 }): string | null {
   const listed = new Set(input.listedModelIds);
   const free = input.freeModels;
-  if (free && daexFreeModelsRunNow(free) && free.consent !== "declined") {
-    const daex = ADE_FREE_DEFAULT_MODEL_IDS.find((id) => listed.has(id));
+  const now = input.now ?? Date.now();
+  if (free && daexFreeModelsRunNow(free, now) && free.consent !== "declined") {
+    const barZero = Boolean(free.usage && adeFreeUsageNow(free.usage, now).leftPercent === 0);
+    const noBar = barZero ? new Set(free.noBarModelIds ?? []) : null;
+    const daex = ADE_FREE_DEFAULT_MODEL_IDS.find((id) => listed.has(id) && (!noBar || noBar.has(id)));
     if (daex) return daex;
   }
   return zenFreeDefaultModelId(input.listedModelIds);
