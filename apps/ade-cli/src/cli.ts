@@ -8099,6 +8099,8 @@ function outputOnlyTextCommand(command: readonly string[]): boolean {
   const family = command[0]?.toLowerCase() ?? "";
   const name = CLI_COMMAND_ALIASES[family] ?? family;
   if (OUTPUT_ONLY_TEXT_COMMANDS.has(name)) return true;
+  // A machine name can precede the verb. Only terminal write takes text as input.
+  if (name === "terminal") return firstStandalonePositional(command.slice(1))?.toLowerCase() === "watch";
   const verb = command.slice(1).find((word) => !word.startsWith("-"))?.toLowerCase() ?? "";
   if (name === "chat") return verb === "group" || verb === "wait-event" || verb === "event-waits";
   if (family !== "apple" && family !== "ios" && family !== "ios-sim" && family !== "simulator") return false;
@@ -14252,6 +14254,22 @@ function buildSearchPlan(args: string[]): CliPlan {
   };
 }
 
+const TERMINAL_WATCH_FLAGS: StrictFlagSpec = {
+  values: {
+    "--chat": "chat", "--chat-session": "chat", "--chat-session-id": "chat",
+    "--command": "command", "-c": "command",
+    "--pty": "ptyId", "--pty-id": "ptyId",
+    "--terminal": "terminalId", "--terminal-id": "terminalId",
+    "--match": "match", "--grep": "match",
+    "--lifetime": "lifetime", "--for": "lifetime",
+    "--lane": "laneId", "--lane-id": "laneId",
+  },
+  booleans: {},
+  // A missing filter must not turn `--lifetime 30m` into a watch on terminal "30m".
+  allowLeadingDash: (key, value) => key === "match" && value !== "--"
+    && (!value.startsWith("--") || !Object.hasOwn(TERMINAL_WATCH_FLAGS.values, value.split("=")[0]!)),
+};
+
 function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = null): CliPlan {
   const sub = firstPositional(args) ?? "active";
   if (sub === "actions")
@@ -14387,11 +14405,14 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
     };
   }
   if (sub === "watch") {
-    // The chat to wake: an agent's own shell names it in ADE_CHAT_SESSION_ID.
-    const explicitChat = readValue(args, ["--chat", "--chat-session", "--chat-session-id"]);
-    const command = readValue(args, ["--command", "-c"]);
-    const ptyId = readValue(args, ["--pty", "--pty-id"]);
-    const terminalId = readValue(args, ["--terminal", "--terminal-id"]) ?? firstStandalonePositional(args);
+    // Read in order so a filter like "-c" cannot become a command or a terminal id.
+    const { values, positional } = parseStrictFlags("terminal watch", args, TERMINAL_WATCH_FLAGS, {
+      createUsageError: (message) => new CliUsageError(message),
+      positionalName: "terminal id",
+    });
+    const { chat: explicitChat, command, ptyId, match, lifetime, laneId } = values;
+    if (values.terminalId && positional) throw new CliUsageError("terminal watch takes only one terminal id.");
+    const terminalId = values.terminalId ?? positional;
     if (remote != null) {
       if (command?.trim()) {
         throw new CliUsageError(
@@ -14414,11 +14435,11 @@ function buildTerminalPlan(args: string[], remote: ShellRemoteTarget | null = nu
       // From an agent's own shell the agent armed it.
       armedBy: explicitChat ? "user" : "agent",
     };
-    maybePut(input, "match", readValue(args, ["--match", "--grep"]) ?? undefined);
-    maybePut(input, "lifetime", readValue(args, ["--lifetime", "--for"]) ?? undefined);
+    maybePut(input, "match", match ?? undefined);
+    maybePut(input, "lifetime", lifetime ?? undefined);
     maybePut(input, "command", command ?? undefined);
     if (command?.trim()) Object.assign(input, callerProviderHomeEnv(remote != null));
-    maybePut(input, "laneId", readValue(args, ["--lane", "--lane-id"]) ?? undefined);
+    maybePut(input, "laneId", laneId ?? undefined);
     maybePut(input, "ptyId", ptyId ?? undefined);
     maybePut(input, "terminalId", terminalId ?? undefined);
     return {
