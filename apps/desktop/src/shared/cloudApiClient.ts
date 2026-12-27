@@ -267,6 +267,8 @@ export const CLOUD_LAUNCH_START_TIMEOUT_MS = 6 * 60_000;
 
 type RequestOptions = {
   body?: unknown;
+  /** Recheck cancellation after authentication, including a token refresh, before sending. */
+  beforeSend?: () => void;
   raw?: { bytes: BodyInit; contentType: string };
   /** No bearer: the computer's join. */
   anonymous?: boolean;
@@ -384,6 +386,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         return markExpected(new CloudApiError(timedOut ? `${BRAND.CLOUD_NAME} did not answer in time. Try again.` : `${BRAND.CLOUD_NAME} can't be reached. Check your connection.`, timedOut ? "timeout" : "network", 0), "network");
       };
       let response: Response;
+      init.beforeSend?.();
       try {
         response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
       } catch (error) {
@@ -628,8 +631,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
-      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest, beforeSend?: () => void) =>
+      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, beforeSend, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
     activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),

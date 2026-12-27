@@ -584,7 +584,9 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       while (isCurrent(record, attempt)) {
         try {
           sent = true;
-          const server = await cloud().startLaunch(request);
+          const server = await cloud().startLaunch(request, () => {
+            if (!isCurrent(record, attempt)) throw new LaunchFailure("This launch was cancelled.");
+          });
           if (!isCurrent(record, attempt)) break;
           record.starting = false;
           deps.onStarted?.();
