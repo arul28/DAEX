@@ -108,8 +108,10 @@ once per launch.
 
 When iOS source changes, the desktop beta workflow starts the simulator
 check in parallel. TestFlight reuses a pass only for the same workflow run,
-commit and Xcode build. Otherwise it runs the check before archiving.
-Look in the `ios-stack` job or the TestFlight build log for screen readings.
+commit and Xcode build. A reported peak above 640 KB for this run and commit
+stops the iPhone beta. If no usable result arrives, TestFlight runs the full
+check before archiving. Look in the `ios-stack` job or the TestFlight build
+log for screen readings. Stable iPhone releases keep their separate check.
 
 ## Connect your phone
 

@@ -486,7 +486,7 @@ jobs:
 
   # Measure the optimized simulator app while desktop builds. Keep this off
   # the signing runner and outside the lock that serializes build numbers.
-  # Only a successful measurement produces evidence for the archive job.
+  # Report a measured overage separately from an unavailable simulator.
   ios-stack:
     needs: resolve
     if: ${{ needs.resolve.outputs.ios_changed == 'true' && needs.resolve.outputs.skip == 'false' && needs.resolve.outputs.preview == 'false' }}
@@ -496,7 +496,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      verified: ${{ steps.stack.outputs.verified }}
+      result: ${{ steps.stack.outputs.result }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -521,8 +521,17 @@ jobs:
           sha="$(git rev-parse HEAD)"
           xcode="$(xcodebuild -version | paste -s -d ' ' -)"
           export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
-          bash scripts/ci/ios-main-stack.sh
-          echo "verified=$GITHUB_RUN_ID $sha $xcode" >> "$GITHUB_OUTPUT"
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if IOS_STACK_LIMIT_REPORT="$report" bash scripts/ci/ios-main-stack.sh; then
+            echo "result=passed $GITHUB_RUN_ID $sha $xcode" >> "$GITHUB_OUTPUT"
+          elif [[ -s "$report" ]]; then
+            # Deliver a definite failure to the archive job, even if the
+            # simulator would give a lower reading on a second attempt.
+            echo "result=over-limit $GITHUB_RUN_ID $sha" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
 
   # The ADE Beta iPhone app build for this beta (a separate TestFlight app; the
   # normal app gets stable builds only). It runs beside the feed, never before
@@ -545,7 +554,7 @@ jobs:
     with:
       label: ${{ needs.resolve.outputs.tag }}
       sha: ${{ needs.resolve.outputs.sha }}
-      stack_verified: ${{ needs.ios-stack.outputs.verified }}
+      stack_result: ${{ needs.ios-stack.outputs.result }}
     secrets: inherit
 
   # Moves beta's `default` and `founder` rings to this beta, each only when the

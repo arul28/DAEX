@@ -199,14 +199,16 @@ export ADE_POSTHOG_PROJECT_TOKEN_SECRET="${ADE_POSTHOG_PROJECT_TOKEN:-}" ADE_POS
 } > "$POSTHOG_XCCONFIG"
 
 # --- Main-thread stack -----------------------------------------------------
-# Only beta.yml can supply a measurement from the parallel job. A failed,
-# skipped or mismatched check leaves the complete inline check in place.
-if [[ "${GITHUB_ACTIONS:-}" == true && -n "${GITHUB_RUN_ID:-}" && -n "${IOS_STACK_VERIFIED:-}" ]] \
+# An actual overage on this commit stops the beta even if the archive host
+# has another Xcode build. Only a matching pass can replace the inline check.
+if [[ "${GITHUB_ACTIONS:-}" == true && -n "${GITHUB_RUN_ID:-}" && "${IOS_STACK_RESULT:-}" == "over-limit $GITHUB_RUN_ID $SHA" ]]; then
+  fail "the parallel iPhone check exceeded the main-thread stack limit; see the ios-stack job for the screen and peak"
+elif [[ "${GITHUB_ACTIONS:-}" == true && -n "${GITHUB_RUN_ID:-}" && -n "${IOS_STACK_RESULT:-}" ]] \
   && xcode="$(xcodebuild -version | paste -s -d ' ' -)" \
-  && [[ "$xcode" == "Xcode "*" Build version "* && "$IOS_STACK_VERIFIED" == "$GITHUB_RUN_ID $SHA $xcode" ]]; then
+  && [[ "$xcode" == "Xcode "*" Build version "* && "$IOS_STACK_RESULT" == "passed $GITHUB_RUN_ID $SHA $xcode" ]]; then
   log "main-thread stack passed in this beta run for ${SHA:0:9} with $xcode"
 else
-  if [[ -n "${IOS_STACK_VERIFIED:-}" ]]; then log "parallel stack result did not match this run, commit or Xcode build"; fi
+  if [[ -n "${IOS_STACK_RESULT:-}" ]]; then log "parallel stack result did not match this run, commit or Xcode build"; fi
   log "checking the main thread's stack"
   bash scripts/ci/ios-main-stack.sh >&2 \
     || fail "the main-thread stack check stopped the build; its error is above"
