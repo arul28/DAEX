@@ -147,9 +147,16 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   its own field (`restLine`) beside the Lead's own words (`statusNote`), which a restore gives back unchanged. Only the
   client joins them to show (`leadLineAtRest`): the rest line, else the whole note told as the past ("Asleep. Last note:
   Tests in flight: 3 passed"). DAEX never guesses what a note means.
-- **Deterministic `Needs you` bubbling:** Blocking pending-input cards on managed
-  children mirror into the Lead's composer queue (`scoutMirroredChildCards.ts`) and
-  switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
+- **Deterministic `Needs you` bubbling:** A blocking pending-input card of a chat in the
+  crew shows once, in the composer queue of the **nearest Lead above it** (`routeChildCard`,
+  `scoutMirroredChildCards.ts`): a subagent or a peer nobody took over, at any depth and
+  on any computer. The chats between show no copy; a chat with a parent on another
+  computer passes the card on (`child_card:<that chat>:child_card:…`). An answer in any
+  place closes it everywhere. It moves when a parent, the spawn type or a Lead changes
+  (`moveChildCards`), and closes when its chat is deleted or its cloud computer is gone
+  (`closeCardsOfLostChild`). A scout has only its own subagents' cards. A crew chat that
+  waits with no card there gets one line above the composer with its agent's words
+  (`askWordsOf`). Both switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
   (DAEX's pose on both platforms, not the engine's `!`). "Where should iPhone work
   run?" mirrors too: it lets the child go on, but only the person can answer it. It
   stays open when the child's turn ends (`pendingInputRequestOutlivesItsTurn`).

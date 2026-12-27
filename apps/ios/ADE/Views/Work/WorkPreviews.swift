@@ -4567,6 +4567,7 @@ enum WorkListPreviewData {
       session.lastActivityAt = at
       session.lead = row.lead
       session.statusNote = row.statusNote
+      if needsYou { session.attentionMessage = preview }
       if row.isQuietOnHost { session.settledAt = at }
       if snoozed || row.isQuietOnHost {
         session.snoozedAt = at
@@ -4578,7 +4579,6 @@ enum WorkListPreviewData {
       case "cli-failed": session.lastTurnFailedAt = at
       case "cli-signin":
         session.attentionRequestedAt = at
-        session.attentionMessage = row.preview
         session.signInNeeded = TerminalSignInNeed(provider: row.provider, reason: "signed-out-screen")
       default: break
       }
