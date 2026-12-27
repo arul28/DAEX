@@ -65,7 +65,13 @@ struct LaunchGate<Content: View>: View {
 @MainActor
 enum LaunchGateState {
   /// The first screen is made, or being made: what it opens on is decided.
-  fileprivate(set) static var isOpen = false
+  fileprivate(set) static var isOpen = false {
+    didSet {
+      if isOpen && !oldValue {
+        CrashReporting.breadcrumb("launch", message: "first screen build started")
+      }
+    }
+  }
   private static var isShown = false
   private static var waiting: [() -> Void] = []
 

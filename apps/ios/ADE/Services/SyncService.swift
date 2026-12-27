@@ -15742,6 +15742,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       action: "cto.getAttention",
       targetProjectId: target.projectId,
       targetProjectRootPath: target.rootPath,
+      decodeResponseOffMain: true,
       as: CtoAttention.self
     )
   }
@@ -33602,6 +33603,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     keepsProjectForRuntimeAction: Bool = false,
     commandId: String? = nil,
     queueWhenOffline: Bool = true,
+    decodeResponseOffMain: Bool = false,
     as type: T.Type
   ) async throws -> T {
     let response = try await sendCommand(
@@ -33619,6 +33621,9 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     if let payload = response as? [String: Any], payload["queued"] as? Bool == true {
       throw QueuedRemoteCommandError(action: action)
     }
+    // Even the attention probe hit the watchdog in adeJSONData (ADE-IOS-48).
+    // Opt in only where the caller rechecks its generation after the extra await.
+    if decodeResponseOffMain { return try await decodeOffMain(response, as: type) }
     return try decode(response, as: type)
   }
 
