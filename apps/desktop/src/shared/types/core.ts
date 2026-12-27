@@ -924,10 +924,12 @@ export type AppNavigationTarget =
       kind: "settings";
       tab?: string | null;
       anchor?: string | null;
-      /** A manifest entry id; its tab and anchor win over `tab`/`anchor`. */
+      /** What a settings link names, a card's or a page's id; it wins over `tab`/`anchor`. */
       entryId?: string | null;
       /** The machine a Computer page opens for. Null or absent: the default. */
       machineId?: string | null;
+      /** The account project (`ap_…`) to open on Your projects. */
+      settingsProjectId?: string | null;
       /**
        * An ADE Cloud invite code to fill in Settings › Account's code box
        * (`ade://invite/<CODE>`). The page gets it as `?invite=<CODE>`.

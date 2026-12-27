@@ -16,6 +16,7 @@ import {
   ADE_DEEPLINK_HTTPS_PATH,
   buildDeeplink,
   deeplinkTargetTakesOwnership,
+  isAccountProjectId,
   isAdeDeeplinkHttpsHost,
   isValidRepoRelativePath,
   parseDeeplink,
@@ -26,6 +27,7 @@ import {
   withNewLinkScheme,
 } from "../../../desktop/src/shared/deeplinks";
 import { WEB_CLIENT_BASE_URL, buildWebClientUrl } from "../../../desktop/src/shared/webClientUrl";
+import { resolveSettingsLink, settingsLinkTab } from "../../../desktop/src/shared/settingsManifest";
 import { isBotId } from "../../../desktop/src/shared/types/bots";
 import { copyToClipboard } from "../lib/clipboard";
 import { BRAND } from "../../../desktop/src/shared/brand";
@@ -94,6 +96,8 @@ const HELP_LINK = [
   "  daex link branch <owner/repo> <branch> [--pr <number>]",
   "  daex link pr <owner/repo> <number>",
   "  daex link linear-issue <ADE-123> [--branch <branch>]",
+  "  daex link settings <page-or-card-id>   # find the id with `daex settings find <words>`",
+  "  daex link settings projects <ap_…>     # one project, by its id in `daex projects list --account --text`",
   "  daex link call bot <scout-id>",
   "  daex link call session <session-id> [--lane <lane-uuid>]",
   "  daex link <url>            # round-trip — parse + re-print canonical form",
@@ -395,7 +399,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
   // A word past the verb's own arguments is a mistake (a misplaced flag value,
   // a second id): refused, never dropped while a link for the first is printed.
   const expectedPositionals: Readonly<Record<string, number>> = {
-    lane: 2, session: 2, call: 3, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2,
+    lane: 2, session: 2, call: 3, file: 2, commit: 2, artifact: 2, branch: 3, pr: 3, "linear-issue": 2, settings: 3,
   };
   const expected = verb ? expectedPositionals[verb] : undefined;
   if (expected !== undefined && positional.length > expected) {
@@ -517,6 +521,22 @@ function buildLinkPlan(args: string[]): LinkPlan {
     return plan(branchHint
       ? { kind: "linear-issue", issueIdentifier, branch: branchHint }
       : { kind: "linear-issue", issueIdentifier });
+  }
+
+  if (verb === "settings") {
+    const link = resolveSettingsLink(positional[1] ?? "");
+    const projectId = positional[2];
+    if (!link) {
+      throw new CliDeeplinkUsageError(
+        positional[1]
+          ? `${BRAND.NAME} has no setting or settings page "${positional[1]}". Find it with \`daex settings find <words>\`.`
+          : "daex link settings <page-or-card-id>",
+      );
+    }
+    if (projectId && (settingsLinkTab(link) !== "projects" || !isAccountProjectId(projectId))) {
+      throw new CliDeeplinkUsageError("Only `daex link settings projects` takes a second id: an account project's (`ap_…`, from `daex projects list --account --text`).");
+    }
+    return plan({ kind: "settings", entryId: link.kind === "card" ? link.entry.id : link.tab, ...(projectId ? { projectId } : {}) });
   }
 
   throw new CliDeeplinkUsageError(HELP_LINK);
