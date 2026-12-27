@@ -433,6 +433,7 @@ import {
   formatChildRaisedHandAnnotation,
   formatHumanChildMessageAnnotation,
   isActiveTurnUserMessage,
+  isChildCompletionOnlyTurn,
   isHumanChildMessage,
   isOpeningTurnUserMessage,
   isRoutineLeadMilestoneTurn,
@@ -656,6 +657,7 @@ import {
   externalChatContext,
   getExternalParentRouter,
   isChildCardNotWaitingError,
+  leadReportModeOf,
   movedChatOfDeletedCopy,
   readLeadChildReportMode,
   rememberExternalChat,
@@ -7164,6 +7166,8 @@ type ManagedChatSession = {
   alertParent?: { turnId: string; parentId: string; reason?: string };
   /** A DAEX Lead's turn that background work opened (`markLeadTurnSilent`). Cleared by the turn's `done`. */
   leadWakeTurn?: LeadWakeTurn | null;
+  /** Turn id of the just-finished Lead turn that ended via explicit `no-reply` with no surfaced issue or `lead-update`. */
+  lastLeadNoReplyTurnId?: string | null;
   /** A person wrote in the running turn, so a wake that joins it is not a background turn. */
   leadTurnPersonWrote?: boolean;
   /**
@@ -34367,6 +34371,14 @@ export function createAgentChatService(args: {
         && !hasMirroredChildPendingInput(managed)
         && !sessionRowIfAnswering(managed.session.id)?.attentionRequestedAt,
       );
+      managed.lastLeadNoReplyTurnId = (
+        leadWake?.silent === true
+        && !leadWake.surfaced
+        && !leadWake.updated
+        && leadQuietDone
+      )
+        ? (decoratedEvent.turnId?.trim() || "__lead_no_reply__")
+        : null;
       managed.leadWakeTurn = null;
       managed.leadTurnPersonWrote = false;
       const quiet = (managed.session.identityKey === "cto" && ctoTurnEndsQuiet(managed.ctoTurn, decoratedEvent.turnId))
@@ -35933,6 +35945,7 @@ export function createAgentChatService(args: {
             : !activeTurnId && !managed.turnStartContinuations)
         );
         if (isNewOpening) {
+          managed.lastLeadNoReplyTurnId = null;
           if (managed.quietReport && (!msgTurnId || managed.quietReport.turnId !== msgTurnId)) {
             delete managed.quietReport;
           }
@@ -36550,6 +36563,7 @@ export function createAgentChatService(args: {
       if (normalizedEvent.waitedOnPerson !== true) {
         reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId, { quietReport: options.quietReport });
       }
+      managed.lastLeadNoReplyTurnId = null;
       const doneTurnId = normalizedEvent.turnId?.trim();
       if (
         managed.turnStartContinuations
@@ -68852,16 +68866,39 @@ export function createAgentChatService(args: {
       spawnKind,
       resultStatus,
       summary,
-      spawnCompletion,
     } = delivery;
+    // Re-evaluate automatic milestone quiet against the parent's current live
+    // Lead mode so a remote child with a stale cached `on_milestone` still
+    // wakes a parent that switched to `immediate` or demoted. Never override
+    // explicit `--quiet-report`, parent Stop, or `peer` takeover.
+    const parentIsLocalChat = parentChatStillExists(parentSessionId);
+    const liveParentLeadMode = parentIsLocalChat ? getSessionLead(parentSessionId)?.childReportMode : undefined;
+    const staleAutoMilestoneQuiet = delivery.routeQuietly === true
+      && spawnKind === "subagent"
+      && resultStatus === "completed"
+      && delivery.spawnCompletion.quietProgress === true
+      && delivery.spawnCompletion.milestoneQuiet === true
+      && parentIsLocalChat
+      && liveParentLeadMode !== "on_milestone";
+    const spawnCompletion: AgentChatSpawnCompletion = staleAutoMilestoneQuiet
+      ? (() => {
+          const { quietProgress: _q, milestoneQuiet: _m, ...rest } = delivery.spawnCompletion;
+          return rest;
+        })()
+      : delivery.spawnCompletion;
+    const routeQuietly = staleAutoMilestoneQuiet ? false : delivery.routeQuietly === true;
     const childTurnId = spawnCompletion.childTurnId ?? "";
     const deliveryKey = spawnDeliveryKey(parentSessionId, childSessionId, childTurnId);
     if (spawnCompletionDeliveriesInFlight.has(deliveryKey)) return;
     // A remote child cannot know that a tracked CLI parent has no transcript.
     // Deliver its progress normally there. Other quiet routes stay quiet.
     const progressToCli = spawnCompletion.quietProgress && isTrackedAgentCliSession(parentSessionId);
-    const parentShouldWake = spawnKind === "subagent" && (delivery.routeQuietly !== true || progressToCli === true);
-    const parentWake = parentWakeOf(delivery);
+    const parentShouldWake = spawnKind === "subagent" && (routeQuietly !== true || progressToCli === true);
+    const parentWake = parentWakeOf({
+      ...delivery,
+      spawnCompletion,
+      ...(routeQuietly ? { routeQuietly: true } : { routeQuietly: undefined }),
+    });
     // Shutting down, or the database closed under the delivery: a session read
     // from here would throw outside it, and says nothing about the parent.
     // Failed, not gone: the outbox keeps the report for the next start.
@@ -70197,6 +70234,18 @@ export function createAgentChatService(args: {
       ? leadAvatars.editedLead(sessionId, previousLead, args.lead)
       : args.lead);
     if (!updated) return null;
+    // Keep cross-scope/remote children from reading a stale `on_milestone`
+    // mode after this Lead switches to `immediate` or demotes.
+    const cachedExternal = externalChatContext(sessionId);
+    if (cachedExternal) {
+      rememberExternalChat(sessionId, {
+        scope: cachedExternal.scope,
+        machineKey: cachedExternal.machineKey,
+        machineName: cachedExternal.machineName,
+        permissionLevel: cachedExternal.permissionLevel,
+        childReportMode: leadReportModeOf({ lead: updated.lead ?? null }),
+      });
+    }
     if (parent && Boolean(previousLead) !== Boolean(args.lead)) {
       onLeadModeSet?.({ provider: parent.session.provider, outcome: args.lead ? "enabled" : "disabled" });
     }
@@ -70816,15 +70865,15 @@ export function createAgentChatService(args: {
     const parentReportMode = parentIsExternal
       ? externalChatContext(parentSessionId)?.childReportMode
       : getSessionLead(parentSessionId)?.childReportMode;
-    const isIntermediateTurn = source === "done"
+    const isCompletedUnblockedSubagentTurn = source === "done"
       && resultStatus === "completed"
       && spawnKind === "subagent"
       && !relinkNote
       && !raisedHandAnnotation
       && !childRow?.attentionRequestedAt
       && child.asyncQuestions.size === 0
-      && collectPendingInputRequests(child).length === 0
-      && Boolean(activeContinuation);
+      && collectPendingInputRequests(child).length === 0;
+    const isIntermediateTurn = isCompletedUnblockedSubagentTurn && Boolean(activeContinuation);
     const explicitQuietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
       && isIntermediateTurn
       && Boolean(assistantFinal?.trim())
@@ -70839,8 +70888,21 @@ export function createAgentChatService(args: {
         continuationsAtStart: matchedTurnStartContinuations,
         continuationsAtEnd: endContinuations,
       });
-    const quietProgress = !alertArmed && (explicitQuietProgress || leadMilestoneQuiet);
+    const matchedNestedLeadNoReply = child.lastLeadNoReplyTurnId != null
+      && (child.lastLeadNoReplyTurnId === resolvedTurnId
+        || (child.lastLeadNoReplyTurnId === "__lead_no_reply__" && resolvedTurnId.startsWith("event-")));
+    const nestedLeadNoReplyQuiet = parentReportMode === "on_milestone"
+      && isCompletedUnblockedSubagentTurn
+      && !hasMirroredChildPendingInput(child)
+      && humanMessageCount === 0
+      && Boolean(getSessionLead(childSessionId))
+      && matchedNestedLeadNoReply
+      && isChildCompletionOnlyTurn(readChildHistory(), resolvedTurnId)
+      && countRunningCrew(childSessionId) > 0;
+    const autoMilestoneQuiet = !alertArmed && !explicitQuietProgress && (leadMilestoneQuiet || nestedLeadNoReplyQuiet);
+    const quietProgress = !alertArmed && (explicitQuietProgress || autoMilestoneQuiet);
     if (quietProgress) spawnCompletion.quietProgress = true;
+    if (autoMilestoneQuiet && !stoppedByParent) spawnCompletion.milestoneQuiet = true;
     if (quiet?.turnId === resolvedTurnId) delete child.quietReport;
     const effectiveSummary = alertArmed && alert?.reason?.trim()
       ? `${LEAD_CHILD_ALERT_PREFIX}${alert.reason.trim()}]\n\n${summary}`

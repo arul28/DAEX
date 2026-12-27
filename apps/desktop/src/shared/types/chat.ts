@@ -616,8 +616,10 @@ export type AgentChatSpawnKind = (typeof AGENT_CHAT_SPAWN_KIND_VALUES)[number];
  * detail — one shape both producer and every renderer consumer narrow off.
  */
 export type AgentChatSpawnCompletion = {
-  /** A child explicitly left routine progress in a chat parent's transcript. */
+  /** A child left routine progress in a chat parent's transcript without waking it. */
   quietProgress?: true;
+  /** Set only when `quietProgress` was chosen automatically for an `on_milestone` Lead (never for explicit `--quiet-report`, Stop, or `peer`). Receivers re-evaluate against the parent's current Lead mode. */
+  milestoneQuiet?: true;
   /** The child asked to wake its Lead now (`daex chat note --alert-parent`), so this is never folded as routine progress. */
   alertParent?: boolean;
   childSessionId: string;

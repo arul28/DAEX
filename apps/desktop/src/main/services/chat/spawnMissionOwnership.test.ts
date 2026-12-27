@@ -7,6 +7,7 @@ import {
   didTurnArmNewContinuation,
   formatChildRaisedHandAnnotation,
   formatHumanChildMessageAnnotation,
+  isChildCompletionOnlyTurn,
   isHumanChildMessage,
   isRoutineLeadMilestoneTurn,
   HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS,
@@ -486,10 +487,11 @@ describe("isRoutineLeadMilestoneTurn & didTurnArmNewContinuation", () => {
     prWatches,
     wakeups: new Set(wakeups),
   });
-  const w1: ActivePrWatchIdentity = { watchId: "w1", prId: "pr-1", githubPrNumber: 1, startedAt: "2026-12-27T03:00:00.000Z" };
-  const w1Carried: ActivePrWatchIdentity = { watchId: "w1-local", prId: "local-pr-1", githubPrNumber: 1, startedAt: "2026-12-27T03:00:00.000Z" };
-  const w1Restarted: ActivePrWatchIdentity = { watchId: "w1", prId: "pr-1", githubPrNumber: 1, startedAt: "2026-12-27T04:00:00.000Z" };
-  const w2: ActivePrWatchIdentity = { watchId: "w2", prId: "pr-2", githubPrNumber: 2, startedAt: "2026-12-27T03:05:00.000Z" };
+  const w1: ActivePrWatchIdentity = { watchId: "w1", prId: "gh:acme/widgets#1", githubPrNumber: 1, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" };
+  const w1Carried: ActivePrWatchIdentity = { watchId: "w1-local", prId: "local-pr-1", githubPrNumber: 1, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" };
+  const w1OtherRepo: ActivePrWatchIdentity = { watchId: "w1-other", prId: "gh:acme/other#1", githubPrNumber: 1, repoOwner: "acme", repoName: "other", startedAt: "2026-12-27T03:00:00.000Z" };
+  const w1Restarted: ActivePrWatchIdentity = { watchId: "w1", prId: "gh:acme/widgets#1", githubPrNumber: 1, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T04:00:00.000Z" };
+  const w2: ActivePrWatchIdentity = { watchId: "w2", prId: "pr-2", githubPrNumber: 2, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:05:00.000Z" };
   const card = { cardId: "c1", variant: "pr_watch_wake" as const, state: "terminal" as const, title: "PR", fallbackText: "PR" };
   const prWakeEv = (
     turnId: string | undefined,
@@ -497,7 +499,10 @@ describe("isRoutineLeadMilestoneTurn & didTurnArmNewContinuation", () => {
       watchId?: string;
       prId?: string;
       githubPrNumber?: number;
+      repoOwner?: string;
+      repoName?: string;
       checksPassed?: true;
+      stopReason?: "exhausted" | "merged" | "closed" | "unreadable";
       changeKinds?: Array<"remarks" | "checks_passed" | "checks_failed" | "conflicting" | "no_checks" | "merge_queue_removed" | "merged" | "closed" | "unreadable">;
     },
   ) => userMessage({
@@ -505,10 +510,13 @@ describe("isRoutineLeadMilestoneTurn & didTurnArmNewContinuation", () => {
     metadata: {
       prWatchWake: {
         watchId: opts.watchId ?? "w1",
-        prId: opts.prId ?? "pr-1",
+        prId: opts.prId ?? "gh:acme/widgets#1",
         githubPrNumber: opts.githubPrNumber ?? 1,
+        ...(opts.repoOwner ? { repoOwner: opts.repoOwner } : {}),
+        ...(opts.repoName ? { repoName: opts.repoName } : {}),
         mode: "watch",
         ...(opts.checksPassed ? { checksPassed: true } : {}),
+        ...(opts.stopReason ? { stopReason: opts.stopReason } : {}),
         ...(opts.changeKinds ? { changeKinds: opts.changeKinds } : {}),
         card,
       },
@@ -616,5 +624,55 @@ describe("isRoutineLeadMilestoneTurn & didTurnArmNewContinuation", () => {
     expect(isRoutineLeadMilestoneTurn({
       history: codexHumanHistory, turnId: "codex-h1", continuationsAtStart: snap([w1]), continuationsAtEnd: snap([w1]),
     })).toBe(false);
+    // countHumanChildMessagesForTurn uses the same active turn ownership for optimistic Codex openings without reassigning prior/queued/failed messages.
+    expect(countHumanChildMessagesForTurn([
+      userMessage({ turnId: "codex-prev" }),
+      { sessionId: CHILD, sequence: ++sequence, timestamp: "2026-08-11T00:00:00.000Z", event: { type: "done", turnId: "codex-prev", status: "completed" } },
+      userMessage({ deliveryState: "queued" }),
+      userMessage({ deliveryState: "failed" }),
+      userMessage({ steerId: "s-unreached", deliveryState: "accepted" }),
+      ...codexHumanHistory,
+    ], "codex-h1")).toBe(1);
+
+    // Later direct parent follow-up (Turn 2+), parent steer (including delivered id-less Codex steer), and mixed turns wake even if they arm a new continuation.
+    const followUpHistory: AgentChatEventEnvelope[] = [
+      parentDispatch("t-init"),
+      { sessionId: CHILD, sequence: ++sequence, timestamp: "2026-08-11T00:00:00.000Z", event: { type: "done", turnId: "t-init", status: "completed" } },
+      parentDispatch("t-followup"),
+    ];
+    expect(isRoutineLeadMilestoneTurn({
+      history: followUpHistory, turnId: "t-followup", continuationsAtStart: snap(), continuationsAtEnd: snap([w1]),
+    })).toBe(false);
+
+    const mixedCodexDeliveredSteer: AgentChatEventEnvelope[] = [
+      prWakeEv(undefined, { changeKinds: ["remarks"] }),
+      { sessionId: CHILD, sequence: ++sequence, timestamp: "2026-08-11T00:00:00.000Z", event: { type: "status", turnStatus: "started", turnId: "codex-mixed" } },
+      userMessage({ steerId: "s-parent", deliveryState: "delivered", metadata: { spawnDispatch: { parentSessionId: "lead-1", dispatchedAt: "2026-08-11T00:00:00.000Z" } } }),
+    ];
+    expect(isRoutineLeadMilestoneTurn({
+      history: mixedCodexDeliveredSteer, turnId: "codex-mixed", continuationsAtStart: snap([w1]), continuationsAtEnd: snap([w1], ["wake-new"]),
+    })).toBe(false);
+
+    // Exhausted PR watch stop (changeKinds: ["remarks"], stopReason: "exhausted") wakes even if the turn schedules a new wakeup.
+    expect(isRoutineLeadMilestoneTurn({
+      history: [prWakeEv("t-exhausted", { changeKinds: ["remarks"], stopReason: "exhausted" })],
+      turnId: "t-exhausted", continuationsAtStart: snap([w1]), continuationsAtEnd: snap([], ["wake-next"]),
+    })).toBe(false);
+
+    // Cross-repo identical PR number is NOT treated as the same active PR watch.
+    expect(didTurnArmNewContinuation(snap([w1]), snap([w1OtherRepo]))).toBe(true);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [prWakeEv("t-xrepo", { watchId: "w1", prId: "gh:acme/widgets#1", githubPrNumber: 1, repoOwner: "acme", repoName: "widgets", changeKinds: ["remarks"] })],
+      turnId: "t-xrepo", continuationsAtStart: snap([w1, w1OtherRepo]), continuationsAtEnd: snap([w1OtherRepo]),
+    })).toBe(false);
+
+    // Nested Lead child-completion-only turn helper rejects human, parent, PR, and relay mixes.
+    const completionOnly = userMessage({
+      turnId: "t-nest",
+      metadata: { spawnCompletion: { childSessionId: "c1", childTitle: "C1", spawnKind: "subagent", status: "completed" } },
+    });
+    expect(isChildCompletionOnlyTurn([completionOnly], "t-nest")).toBe(true);
+    expect(isChildCompletionOnlyTurn([completionOnly, parentDispatch("t-nest")], "t-nest")).toBe(false);
+    expect(isChildCompletionOnlyTurn([completionOnly, humanMessage("t-nest")], "t-nest")).toBe(false);
   });
 });

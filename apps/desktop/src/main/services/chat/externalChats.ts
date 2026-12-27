@@ -829,8 +829,12 @@ export function readExternalParentWake(
       ...(typeof completion.summary === "string" ? { summary: cutTextAtCodePoint(completion.summary, 4_000) } : {}),
       ...(failureKind ? { failureKind } : {}),
       ...(typeof completion.humanMessageCount === "number" ? { humanMessageCount: completion.humanMessageCount } : {}),
+      ...(status === "stopped" && completion.restartCut === true ? { restartCut: true as const } : {}),
       ...(record.routeQuietly === true && status === "completed" && spawnKind === "subagent"
-        && completion.quietProgress === true ? { quietProgress: true as const } : {}),
+        && completion.quietProgress === true ? {
+          quietProgress: true as const,
+          ...(completion.milestoneQuiet === true ? { milestoneQuiet: true as const } : {}),
+        } : {}),
       ...(completion.alertParent === true ? { alertParent: true } : {}),
       ...(completion.ctoQuiet === "orphan" ? { ctoQuiet: "orphan" as const } : {}),
       // Where the child ran, when a forwarding machine names a third one.

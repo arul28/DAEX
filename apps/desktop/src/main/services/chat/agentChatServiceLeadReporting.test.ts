@@ -8,7 +8,7 @@ import {
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
 import { ACTIVE_PR_WATCHES_READ_FAILED } from "../prs/prChatWatchStore";
-import { rememberExternalChat, setExternalParentRouter } from "./externalChats";
+import { externalChatContext, readExternalParentWake, rememberExternalChat, setExternalParentRouter } from "./externalChats";
 import { describe, expect, it, vi } from "vitest";
 
 function eventsOf(events: AgentChatEventEnvelope[], sessionId: string, type: string): Array<any> {
@@ -349,12 +349,13 @@ describe("DAEX Lead milestone reporting provenance", () => {
       await vi.waitFor(() => expect(quietFor()).toHaveLength(2));
       expect(eventsOf(events, lead.id, "done")).toHaveLength(1);
 
-      // Turn 4: Direct human message to Codex child while PR watch is armed -> wakes Lead.
+      // Turn 4: Direct human message to Codex child while PR watch is armed -> wakes Lead with humanMessageCount = 1.
       await service.sendMessage({ sessionId: codex.id, text: "Switch target branch to release." });
       await waitStart("turn-4");
       finishCodex("turn-4", "Switched base branch per user.");
       await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(2), { timeout: 5_000 });
       expect(wakesFor()).toHaveLength(2);
+      expect(wakesFor()[1].metadata.spawnCompletion.humanMessageCount).toBe(1);
     } finally {
       mockState.delayedCodexMethods.clear();
     }
@@ -454,7 +455,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
       githubPrNumber: number;
       startedAt: string;
       fingerprint: string;
-      watches?: Array<{ watchId: string; prId: string; githubPrNumber: number; startedAt: string }>;
+      watches?: Array<{ watchId: string; prId: string; githubPrNumber: number; repoOwner?: string; repoName?: string; startedAt: string }>;
     }>();
     const holdLost = deferred(), lostStarted = deferred();
     const holdCarry = deferred(), carryStarted = deferred();
@@ -497,7 +498,7 @@ describe("DAEX Lead milestone reporting provenance", () => {
             githubPrNumber: 7003,
             startedAt: "2026-12-27T03:00:00.000Z",
             fingerprint: "local-pr-7003",
-            watches: [{ watchId: "w-local-7003", prId: "local-pr-7003", githubPrNumber: 7003, startedAt: "2026-12-27T03:00:00.000Z" }],
+            watches: [{ watchId: "w-local-7003", prId: "local-pr-7003", githubPrNumber: 7003, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }],
           });
         });
       }
@@ -744,5 +745,240 @@ describe("DAEX Lead milestone reporting provenance", () => {
     expect(everyWakePrompts[0]).toContain("Keep routine wakes short.");
     expect(everyWakePrompts[0]).not.toContain("Skip routine noise.");
     expect(everyWakePrompts[0]).not.toContain("DAEX Lead wake:");
+  });
+
+  it("preserves alert/quiet across queued messages, wakes on follow-up/mixed/exhausted/cross-repo/aborted-start turns, re-evaluates remote milestoneQuiet, and quiets nested Lead no-reply while crew runs", async () => {
+    const events: AgentChatEventEnvelope[] = [];
+    const activePrWatches = new Map<string, {
+      count: number;
+      githubPrNumber: number;
+      startedAt: string;
+      fingerprint: string;
+      watches: Array<{ watchId: string; prId: string; githubPrNumber: number; repoOwner: string; repoName: string; startedAt: string }>;
+    }>();
+    const holdAlertTurn = deferred(), alertTurnStarted = deferred();
+    const holdQuietTurn = deferred(), quietTurnStarted = deferred();
+    const holdFollowupArm = deferred(), followupArmStarted = deferred();
+    const holdExhausted = deferred(), exhaustedStarted = deferred();
+    const holdNestedWorker = deferred(), nestedWorkerStarted = deferred();
+    const holdLeadBFirst = deferred(), leadBFirstStarted = deferred();
+    let followupChildId = "";
+    let exhaustedChildId = "";
+    let leadBId = "";
+
+    const { service } = createService({
+      onEvent: (env: AgentChatEventEnvelope) => events.push(env),
+      listActivePrWatches: () => activePrWatches as any,
+    });
+    const sentPrompts: string[] = [];
+    const makeHandle = (needsWarmup: boolean) => {
+      let streamCall = 0;
+      return {
+        send: vi.fn(async (msg: unknown) => { sentPrompts.push(JSON.stringify(msg)); }),
+        stream: vi.fn(() => (async function* () {
+          streamCall += 1;
+          if (needsWarmup && streamCall === 1) {
+            yield { type: "system", subtype: "init", session_id: `sdk-g2-${Math.random()}`, slash_commands: [] };
+            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+            return;
+          }
+          const prompt = sentPrompts.at(-1) ?? "";
+          let reply = "Done.";
+          if (prompt.includes("ALERT_QUEUED_TURN")) {
+            alertTurnStarted.resolve();
+            await holdAlertTurn.promise;
+            reply = "Blocked on migration.";
+          } else if (prompt.includes("QUIET_QUEUED_TURN")) {
+            quietTurnStarted.resolve();
+            await holdQuietTurn.promise;
+            reply = "Still watching quietly.";
+          } else if (prompt.includes("FOLLOWUP_REARM_TURN")) {
+            followupArmStarted.resolve();
+            await holdFollowupArm.promise;
+            await service.createScheduledWork({ sessionId: followupChildId, delaySeconds: 600, prompt: "Follow-up timer" });
+            reply = "Answered Lead and scheduled timer.";
+          } else if (prompt.includes("EXHAUSTED_SCHEDULE_TURN")) {
+            exhaustedStarted.resolve();
+            await holdExhausted.promise;
+            await service.createScheduledWork({ sessionId: exhaustedChildId, delaySeconds: 600, prompt: "Backup timer" });
+            reply = "Watch exhausted; scheduled backup.";
+          } else if (prompt.includes("NESTED_WORKER_LONG")) {
+            nestedWorkerStarted.resolve();
+            await holdNestedWorker.promise;
+            reply = "Worker 2 finished final check.";
+          } else if (prompt.includes("NESTED_WORKER_FAST")) {
+            reply = "Worker 1 intermediate done.";
+          } else if (prompt.includes("Worker 1 intermediate done.") && leadBId) {
+            leadBFirstStarted.resolve();
+            await holdLeadBFirst.promise;
+            expect(service.markLeadTurnSilent({ sessionId: leadBId })).toEqual({ silent: true });
+            reply = "";
+          } else if (prompt.includes("Worker 2 finished final check.")) {
+            reply = "All nested workers verified.";
+          }
+          if (reply) {
+            yield { type: "stream_event", event: { type: "message_start", message: { id: `m-${Math.random()}` } } };
+            yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } };
+            yield { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: reply } } };
+          }
+          yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-g2",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any;
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(() => makeHandle(true));
+    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(() => makeHandle(false));
+
+    const leadA = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Lead A" });
+    await service.setSessionLead({ sessionId: leadA.id, lead: createDefaultLeadConfig({ seed: leadA.id, childReportMode: "on_milestone" }) });
+    const dispatchMeta = (parentId = leadA.id) => ({ spawnDispatch: { parentSessionId: parentId, dispatchedAt: "2026-12-27T04:00:00.000Z" } });
+    const wakesAt = (parentId: string, childId: string) =>
+      eventsOf(events, parentId, "user_message").filter((e) => e.metadata?.spawnCompletion?.childSessionId === childId);
+    const quietAt = (parentId: string, childId: string) =>
+      events.filter((e) => e.sessionId === parentId && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.childSessionId === childId && (e.event as any).detail?.spawnCompletion?.quietProgress === true);
+    const card = { cardId: "c-g2", variant: "pr_watch_wake" as const, state: "terminal" as const, title: "PR", fallbackText: "PR" };
+
+    // 1. Unrelated queued message must NOT clear active --alert-parent or --quiet-report.
+    const cAlert = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-alert-q", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    activePrWatches.set(cAlert.id, { count: 1, githubPrNumber: 8001, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "pr-8001", watches: [{ watchId: "w-8001", prId: "pr-8001", githubPrNumber: 8001, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }] });
+    const alertTurn = service.messageSession({
+      sessionId: cAlert.id, kind: "wake", text: "ALERT_QUEUED_TURN",
+      metadata: { prWatchWake: { watchId: "w-8001", prId: "pr-8001", githubPrNumber: 8001, repoOwner: "acme", repoName: "widgets", mode: "watch", changeKinds: ["remarks"], card } },
+    });
+    await alertTurnStarted.promise;
+    expect(service.requestAlertParent(cAlert.id, "Migration blocked")).toEqual({ armed: true });
+    // Queue an unrelated message while the turn is running.
+    await service.sendMessage({ sessionId: cAlert.id, text: "Later queued note", queueIfBusy: true });
+    holdAlertTurn.resolve();
+    await alertTurn;
+    await vi.waitFor(() => expect(wakesAt(leadA.id, cAlert.id).some((e) => e.metadata.spawnCompletion.alertParent === true)).toBe(true), { timeout: 5_000 });
+    expect(wakesAt(leadA.id, cAlert.id)[0].metadata.spawnCompletion.summary).toContain("Migration blocked");
+
+    const cQuiet = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-quiet-q", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    activePrWatches.set(cQuiet.id, { count: 1, githubPrNumber: 8002, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "pr-8002", watches: [{ watchId: "w-8002", prId: "pr-8002", githubPrNumber: 8002, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }] });
+    const quietTurn = service.messageSession({ sessionId: cQuiet.id, kind: "auto", text: "QUIET_QUEUED_TURN", metadata: dispatchMeta() });
+    await quietTurnStarted.promise;
+    expect(service.requestQuietReport(cQuiet.id, true)).toEqual({ armed: true });
+    await service.messageSession({ sessionId: cQuiet.id, kind: "auto", text: "Queued parent follow-up", metadata: dispatchMeta(), queueIfBusy: true });
+    holdQuietTurn.resolve();
+    await quietTurn;
+    await vi.waitFor(() => expect(quietAt(leadA.id, cQuiet.id)).toHaveLength(1), { timeout: 5_000 });
+
+    // 2. Turn 2 direct parent follow-up wakes Lead even if it arms a new timer.
+    const cFollow = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-followup", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    followupChildId = cFollow.id;
+    await service.messageSession({ sessionId: cFollow.id, kind: "auto", text: "Initial task.", metadata: dispatchMeta() });
+    await vi.waitFor(() => expect(wakesAt(leadA.id, cFollow.id)).toHaveLength(1), { timeout: 5_000 });
+    const f2 = service.messageSession({ sessionId: cFollow.id, kind: "auto", text: "FOLLOWUP_REARM_TURN", metadata: dispatchMeta() });
+    await followupArmStarted.promise;
+    holdFollowupArm.resolve();
+    await f2;
+    await vi.waitFor(() => expect(wakesAt(leadA.id, cFollow.id)).toHaveLength(2), { timeout: 5_000 });
+
+    // 3. Exhausted PR watch stop (changeKinds: ["remarks"], stopReason: "exhausted") wakes even when scheduling a new timer, and cross-repo identical PR number wakes.
+    const cExh = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-exhausted", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    exhaustedChildId = cExh.id;
+    const exhSend = service.messageSession({
+      sessionId: cExh.id, kind: "wake", text: "EXHAUSTED_SCHEDULE_TURN",
+      metadata: { prWatchWake: { watchId: "w-exh", prId: "gh:acme/repo-a#777", githubPrNumber: 777, repoOwner: "acme", repoName: "repo-a", mode: "watch", changeKinds: ["remarks"], stopReason: "exhausted", card } },
+    });
+    await exhaustedStarted.promise;
+    holdExhausted.resolve();
+    await exhSend;
+    await vi.waitFor(() => expect(wakesAt(leadA.id, cExh.id)).toHaveLength(1), { timeout: 5_000 });
+
+    const cXRepo = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "C-xrepo", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    activePrWatches.set(cXRepo.id, { count: 1, githubPrNumber: 777, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "gh:acme/repo-b#777", watches: [{ watchId: "w-b", prId: "gh:acme/repo-b#777", githubPrNumber: 777, repoOwner: "acme", repoName: "repo-b", startedAt: "2026-12-27T03:00:00.000Z" }] });
+    await service.messageSession({
+      sessionId: cXRepo.id, kind: "wake", text: "Comment on repo-a #777",
+      metadata: { prWatchWake: { watchId: "w-a", prId: "gh:acme/repo-a#777", githubPrNumber: 777, repoOwner: "acme", repoName: "repo-a", mode: "watch", changeKinds: ["remarks"], card } },
+    });
+    await vi.waitFor(() => expect(wakesAt(leadA.id, cXRepo.id)).toHaveLength(1), { timeout: 5_000 });
+
+    // 4. Stale turnId:null after Codex abort does not make an existing PR watch look newly armed on the next turn.
+    const cAbort = await service.createSession({ laneId: "lane-2", provider: "codex", model: "gpt-5.4", title: "C-codex-abort", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    try {
+      mockState.delayedCodexMethods.add("turn/start");
+      const abortedSend = service.messageSession({ sessionId: cAbort.id, kind: "auto", text: "Aborted opening", metadata: dispatchMeta() });
+      await vi.waitFor(() => expect(mockState.pendingCodexResponses).toHaveLength(1));
+      await service.interrupt({ sessionId: cAbort.id });
+      mockState.pendingCodexResponses.shift()!();
+      await abortedSend.catch(() => {});
+      await vi.waitFor(() => expect(eventsOf(events, cAbort.id, "done").length).toBeGreaterThanOrEqual(1));
+      mockState.delayedCodexMethods.clear();
+      // Now arm a pre-existing watch and run Turn 2 (direct parent follow-up) -> must wake Lead.
+      activePrWatches.set(cAbort.id, { count: 1, githubPrNumber: 8009, startedAt: "2026-12-27T03:00:00.000Z", fingerprint: "pr-8009", watches: [{ watchId: "w-8009", prId: "pr-8009", githubPrNumber: 8009, repoOwner: "acme", repoName: "widgets", startedAt: "2026-12-27T03:00:00.000Z" }] });
+      await service.messageSession({ sessionId: cAbort.id, kind: "auto", text: "Second turn after abort", metadata: dispatchMeta() });
+      const startedAfterAbort = await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === cAbort.id && e.event.type === "status" && e.event.turnStatus === "started" && Boolean(e.event.turnId));
+      const tAfter = (startedAfterAbort.event as any).turnId as string;
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { turnId: tAfter, delta: "Recovered answer." } });
+      mockState.emitCodexPayload({ jsonrpc: "2.0", method: "turn/completed", params: { turn: { id: tAfter, status: "completed" } } });
+      await vi.waitFor(() => expect(wakesAt(leadA.id, cAbort.id).some((e) => e.metadata.spawnCompletion.summary?.includes("Recovered answer."))).toBe(true), { timeout: 5_000 });
+    } finally {
+      mockState.delayedCodexMethods.clear();
+    }
+
+    // 5. External transport preserves restartCut + milestoneQuiet; setSessionLead refreshes cache; receiver re-evaluates ONLY automatic milestoneQuiet.
+    const parsedRestart = readExternalParentWake({
+      childSessionId: "c-r", childTitle: "R", childProvider: "claude", spawnKind: "subagent", resultStatus: "stopped",
+      summary: "Stopped.", wakeText: "Stopped.",
+      spawnCompletion: { childSessionId: "c-r", childTitle: "R", spawnKind: "subagent", childTurnId: "t-r", status: "stopped", restartCut: true },
+    });
+    expect(parsedRestart?.spawnCompletion.restartCut).toBe(true);
+    const parsedAutoQuiet = readExternalParentWake({
+      childSessionId: "c-mq", childTitle: "MQ", childProvider: "claude", spawnKind: "subagent", resultStatus: "completed",
+      summary: "Watched.", wakeText: "Watched.", routeQuietly: true,
+      spawnCompletion: { childSessionId: "c-mq", childTitle: "MQ", spawnKind: "subagent", childTurnId: "t-mq", status: "completed", quietProgress: true, milestoneQuiet: true },
+    });
+    expect(parsedAutoQuiet?.spawnCompletion).toMatchObject({ quietProgress: true, milestoneQuiet: true });
+
+    const remoteModeLead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Mode Switch Lead" });
+    await service.setSessionLead({ sessionId: remoteModeLead.id, lead: createDefaultLeadConfig({ seed: remoteModeLead.id, childReportMode: "on_milestone" }) });
+    rememberExternalChat(remoteModeLead.id, { scope: { kind: "project", projectId: "p1" }, machineKey: null, machineName: null, permissionLevel: "auto", childReportMode: "on_milestone" });
+    // Still on_milestone -> automatic milestoneQuiet stays quiet.
+    expect(await service.deliverExternalChildCompletion({ parentSessionId: remoteModeLead.id, ...parsedAutoQuiet! })).toBe("delivered");
+    await vi.waitFor(() => expect(quietAt(remoteModeLead.id, "c-mq")).toHaveLength(1));
+    expect(wakesAt(remoteModeLead.id, "c-mq")).toHaveLength(0);
+    // Switch to immediate -> refreshes externalChatContext cache AND receiver wakes on automatic milestoneQuiet, while preserving explicit --quiet-report & parent Stop!
+    await service.setSessionLead({ sessionId: remoteModeLead.id, lead: createDefaultLeadConfig({ seed: remoteModeLead.id, childReportMode: "immediate" }) });
+    expect(externalChatContext(remoteModeLead.id)?.childReportMode).toBe("immediate");
+    expect(await service.deliverExternalChildCompletion({
+      parentSessionId: remoteModeLead.id, ...parsedAutoQuiet!,
+      spawnCompletion: { ...parsedAutoQuiet!.spawnCompletion, childTurnId: "t-mq-2" },
+    })).toBe("delivered");
+    await vi.waitFor(() => expect(wakesAt(remoteModeLead.id, "c-mq")).toHaveLength(1), { timeout: 5_000 });
+    expect(wakesAt(remoteModeLead.id, "c-mq")[0].metadata.spawnCompletion.quietProgress).toBeUndefined();
+    expect(wakesAt(remoteModeLead.id, "c-mq")[0].metadata.spawnCompletion.milestoneQuiet).toBeUndefined();
+    // Explicit --quiet-report (no milestoneQuiet) is NEVER overridden even after demoting Lead to plain chat.
+    await service.setSessionLead({ sessionId: remoteModeLead.id, lead: null });
+    expect(externalChatContext(remoteModeLead.id)?.childReportMode).toBe("immediate");
+    expect(await service.deliverExternalChildCompletion({
+      parentSessionId: remoteModeLead.id, childSessionId: "c-exp", childTitle: "Exp", childProvider: "claude",
+      spawnKind: "subagent", resultStatus: "completed", summary: "Explicit quiet.", wakeText: "Explicit quiet.", routeQuietly: true,
+      spawnCompletion: { childSessionId: "c-exp", childTitle: "Exp", spawnKind: "subagent", childTurnId: "t-exp", status: "completed", quietProgress: true },
+    })).toBe("delivered");
+    await vi.waitFor(() => expect(quietAt(remoteModeLead.id, "c-exp")).toHaveLength(1));
+    expect(wakesAt(remoteModeLead.id, "c-exp")).toHaveLength(0);
+
+    // 6. Nested Lead B explicitly no-replying on a child-completion-only turn while real worker C2 runs stays quiet to Lead A, then wakes Lead A on the final result.
+    const leadB = await service.createSession({ laneId: "lane-2", provider: "claude", model: "opus", title: "Lead B", orchestrationParentSessionId: leadA.id, spawnKind: "subagent" });
+    leadBId = leadB.id;
+    await service.setSessionLead({ sessionId: leadB.id, lead: createDefaultLeadConfig({ seed: leadB.id, childReportMode: "immediate", quietBackgroundWakes: true }) });
+    const wFast = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "W1", orchestrationParentSessionId: leadB.id, spawnKind: "subagent" });
+    const wLong = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "W2", orchestrationParentSessionId: leadB.id, spawnKind: "subagent" });
+    const longSend = service.messageSession({ sessionId: wLong.id, kind: "auto", text: "NESTED_WORKER_LONG", metadata: dispatchMeta(leadB.id) });
+    await nestedWorkerStarted.promise;
+    await service.messageSession({ sessionId: wFast.id, kind: "auto", text: "NESTED_WORKER_FAST", metadata: dispatchMeta(leadB.id) });
+    await leadBFirstStarted.promise;
+    holdLeadBFirst.resolve();
+    await vi.waitFor(() => expect(quietAt(leadA.id, leadB.id)).toHaveLength(1), { timeout: 5_000 });
+    expect(wakesAt(leadA.id, leadB.id)).toHaveLength(0);
+    // Finish last worker -> Lead B finishes with final result -> wakes Lead A!
+    holdNestedWorker.resolve();
+    await longSend;
+    await vi.waitFor(() => expect(wakesAt(leadA.id, leadB.id)).toHaveLength(1), { timeout: 5_000 });
+    expect(wakesAt(leadA.id, leadB.id)[0].metadata.spawnCompletion.summary).toContain("All nested workers verified.");
   });
 });

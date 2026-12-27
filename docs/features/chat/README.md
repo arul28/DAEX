@@ -178,7 +178,15 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   `changeKinds`, `merged`, `closed`, `unreadable`, `no_checks`, `merge_queue_removed`) wake
   the Lead even if the turn arms a new watch or timer. Explicit `--quiet-report` and
   `--alert-parent` keep their overrides (unrelated queued messages do not clear an active
-  alert or quiet mark; a human steer still clears `--quiet-report`). A child in another
+  alert or quiet mark; a human steer still clears `--quiet-report`). A nested Lead that
+  explicitly ends a child-completion-only coordination turn with `daex chat no-reply` (with
+  no surfaced issue, `lead-update`, mirrored card, alert, or human/parent steer) also stays
+  quiet to its `on_milestone` parent Lead while other real crew (`countRunningCrew`) are
+  still actively running, waking on its final result. Automatic milestone quiet carries
+  `milestoneQuiet` through the outbox and external transport so the receiving parent
+  re-evaluates it against its live Lead mode (switching to `immediate` or demoting wakes
+  instead of muting, without overriding explicit `--quiet-report`, Stop, or `peer`), and
+  `setSessionLead` refreshes any cached `externalChatContext`. A child in another
   project or on another computer gets the mode from its Lead's calls there
   (`leadReportModeOf`). Child reports arriving while a Lead is mid-turn wait until the turn finishes (never splicing a reply mid-sentence), and sibling completions
   coalesce up to 12 s while siblings run (immediate bypass on failure/needs-you/alert).

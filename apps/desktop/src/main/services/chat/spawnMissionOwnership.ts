@@ -409,6 +409,29 @@ const isParentDirectMessage = (
 ): boolean => Boolean(event.metadata?.spawnDispatch || event.metadata?.sentBy);
 
 /**
+ * True when `turnId` was driven solely by child-completion wake(s) with no
+ * human message, parent follow-up/steer, PR watch wake, timer/terminal wake,
+ * or agent relay. Used to keep a nested Lead's explicit `no-reply` quiet while
+ * more of its real crew is still actively running.
+ */
+export const isChildCompletionOnlyTurn = (
+  history: readonly AgentChatEventEnvelope[],
+  turnId: string,
+): boolean => {
+  const analyzed = analyzeTurnUserMessages(history, turnId);
+  return analyzed.messages.length > 0
+    && analyzed.messages.every(({ event }) =>
+      !isHumanChildMessage(event)
+      && !isParentDirectMessage(event)
+      && !event.metadata?.prWatchWake
+      && !event.metadata?.scheduledWake
+      && !event.metadata?.terminalWatchWake
+      && !event.metadata?.agentRelay
+      && Boolean(event.metadata?.spawnCompletion),
+    );
+};
+
+/**
  * Decides whether a completed subagent turn qualifies as routine intermediate
  * progress for an `on_milestone` Lead, using only structured host provenance:
  * - Unknown/missing `continuationsAtStart` (e.g. lost snapshot across restart)
