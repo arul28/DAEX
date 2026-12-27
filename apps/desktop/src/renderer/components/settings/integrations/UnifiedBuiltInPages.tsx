@@ -12,6 +12,8 @@
  */
 
 import React, { useEffect, useMemo, useState } from "react";
+import { CheckCircle, GitBranch, GitPullRequest } from "@phosphor-icons/react";
+import { useNavigate } from "react-router-dom";
 import type { GitHubStatus } from "../../../../shared/types";
 import { BRAND } from "../../../../shared/brand";
 import { machineScopeUpdateMessage } from "../../../../shared/machineScope";
@@ -20,7 +22,11 @@ import { connectGithubForCloud } from "../../../lib/githubConnect";
 import { useGithubAccountApp } from "../../../lib/useGithubAccountApp";
 import { useStreamerMode } from "../../../lib/streamerMode";
 import { useAppStore } from "../../../state/appStore";
-import { SettingsLead } from "../primitives/SettingsLead";
+import { SettingsSubPageHeader } from "../primitives";
+import { SettingsEmptyPage, type SettingsEmptyPoint } from "../primitives/SettingsEmptyPage";
+import { IntegrationTile, PlugArt } from "../../chat/promptCardArt";
+import "../../chat/promptCard.css";
+import { integrationBrand } from "./integrationBrand";
 import { useCurrentProject } from "../../../lib/useCurrentProject";
 import { withMachineTimeout } from "../../../state/projectMachines";
 import { accountReadStamp } from "../../../state/accountScopedStorage";
@@ -72,24 +78,51 @@ function describeComputerGitHub(read: ComputerGitHubRead): { tone: IntegrationTo
  * GitHub on the web with no project open. Only the account's own connection
  * can answer; the rest of the page asks a computer, and there is none.
  */
+const GITHUB_POINTS: readonly SettingsEmptyPoint[] = [
+  { icon: <GitBranch size={18} weight="duotone" />, title: "Your code", text: "Open a repository, and each task gets its own branch." },
+  { icon: <GitPullRequest size={18} weight="duotone" />, title: "Pull requests", text: "Agents open them, and you review and merge them here." },
+  { icon: <CheckCircle size={18} weight="duotone" />, title: "Checks and reviews", text: "Agents can fix a failed check or answer a comment." },
+];
+
 function GitHubAccountPage() {
   const github = useGithubAccountApp();
   const login = useStreamerMode() ? null : github.status?.githubLogin?.trim() || null;
+  const navigate = useNavigate();
+  const setStandaloneSettingsOpen = useAppStore((state) => state.setStandaloneSettingsOpen);
   if (!github.loaded) return null;
+  const goHome = () => {
+    setStandaloneSettingsOpen(false);
+    navigate("/work");
+  };
   return (
-    <SettingsLead
-      fact={github.connected ? <>GitHub is connected{login ? <span data-ph-mask="">{` as ${login}`}</span> : null}</> : github.needsReauth ? "Connect GitHub again" : "Connect GitHub to work on your own repositories"}
-      sub={github.connected
-        ? "Your agents can open your repositories and make pull requests."
-        : github.needsReauth
-          ? "GitHub ended the sign-in. Your projects are safe."
-          : "You can start without it. A new project doesn't need GitHub."}
-      action={github.connected ? null : (
-        <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => connectGithubForCloud("settings", { waitingToast: true })}>
-          {github.connecting ? "Waiting for GitHub…" : "Connect GitHub"}
-        </button>
-      )}
-    />
+    <>
+      <SettingsSubPageHeader title="GitHub" backLabel="Back to Integrations" />
+      <SettingsEmptyPage
+        art={<span className="ade-empty-page-plug"><PlugArt app={<IntegrationTile brand={integrationBrand("github")} size={56} />} state={github.connected ? "in" : github.connecting ? "near" : "apart"} /></span>}
+        sky="24% 58%"
+        title={github.connected
+          ? <>GitHub is connected{login ? <span data-ph-mask="">{` as ${login}`}</span> : null}</>
+          : github.needsReauth ? "Connect GitHub again" : "Work on your own repositories"}
+        text={github.connected
+          ? `Your agents can use your repositories. Start a task and pick one, and this page fills in with that project's GitHub settings.`
+          : github.needsReauth
+            ? "GitHub ended the sign-in. Your projects are safe. Connect again to keep opening repositories and pull requests."
+            : "Connect GitHub so your agents can open your code, push their changes and make pull requests. You choose which repositories they see."}
+        actions={(
+          <>
+            {github.connected ? null : (
+              <button type="button" className="ade-modern-btn" data-tone="primary" onClick={() => connectGithubForCloud("settings", { waitingToast: true })}>
+                {github.connecting ? "Waiting for GitHub…" : "Connect GitHub"}
+              </button>
+            )}
+            <button type="button" className="ade-modern-btn" data-tone={github.connected ? "primary" : undefined} onClick={goHome}>
+              {github.connected ? "Start a task" : "Start without GitHub"}
+            </button>
+          </>
+        )}
+        points={GITHUB_POINTS}
+      />
+    </>
   );
 }
 

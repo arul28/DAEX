@@ -85,6 +85,7 @@ import {
 } from "./settingsManifest";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { decodeSettingsHash } from "./settingsHash";
+import { useAccountProvidersInSettings } from "./useAccountProviders";
 import { ADE_CLOUD_NAME } from "../remoteTargets/cloudBrand";
 import "./integrations/integrationStyles";
 
@@ -117,25 +118,6 @@ export function providerIdFromHash(hash: string): string | null {
   const raw = decodeSettingsHash(hash);
   if (!raw.startsWith(PROVIDER_ANCHOR_PREFIX)) return null;
   return raw.slice(PROVIDER_ANCHOR_PREFIX.length) || null;
-}
-
-/**
- * ADE Web with no computer of the person's own connected (none, or all
- * offline): the providers' ADE Cloud sign-ins live in Settings, read from the
- * account. An offline computer can't answer for them.
- */
-function useAccountProvidersInSettings(): boolean {
-  const ownOn = useOwnWebComputers().some((machine) => machine.status === "live");
-  const computed = !ownOn && isWebClientMode() && accountCloudLaunchesAvailable();
-  const hasActiveSignIn = useHasActiveSignIn();
-  const lockedValueRef = useRef(computed);
-  // While a sign-in sheet is actively running in Hosted Web, hold the current
-  // panel branch so a brief `machine.status` reconnect flicker does not swap
-  // between WebAiAccountsPage and AccountCloudProvidersPanel and unmount it.
-  if (!hasActiveSignIn) {
-    lockedValueRef.current = computed;
-  }
-  return hasActiveSignIn ? lockedValueRef.current : computed;
 }
 
 /**
@@ -432,7 +414,7 @@ function IntegrationsTabContent({
       : builtInSection.entryIds;
     return (
       <IntegrationRoute>
-        <WebSettingsSection entryIds={builtInSection.noWebScope ? [] : entryIds}>
+        <WebSettingsSection entryIds={builtInSection.noWebScope || standalone ? [] : entryIds}>
           {builtInSection.render({
             standalone,
             mcp: requested === "mcp" ? { registry, scopes, onOpenServer: open } : undefined,

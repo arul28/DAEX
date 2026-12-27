@@ -129,7 +129,7 @@ export function SettingsPage({
   // nav, search and the palette all consult, and it has no store of its own —
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
-  const { bound: machineBound, githubRepo, repoReading, resolver } = useWebProject(active);
+  const { bound: machineBound, githubRepo, accountProviders, repoReading, resolver } = useWebProject(active);
   const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
   // Installed during render ONLY while this SettingsPage is active, so a
   // parked project's SettingsPage never overwrites the front tab's resolver.
@@ -163,12 +163,12 @@ export function SettingsPage({
     () => {
       const all = availableSettingsTabs();
       // With no project open its pages have nothing to show.
-      return standalone ? all.filter((tab) => STANDALONE_TAB_IDS.has(tab.id) && !isProjectSettingsTab(tab.id)) : all;
+      return standalone ? all.filter((tab) => (STANDALONE_TAB_IDS.has(tab.id) || (tab.id === "agents" && accountProviders)) && !isProjectSettingsTab(tab.id)) : all;
     },
     // `machineBound`, `githubRepo` and `cloudEnabled` are read by the manifest's resolvers,
     // not here: the list has to be recomputed when they change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [machineBound, githubRepo, standalone, cloudEnabled],
+    [machineBound, githubRepo, accountProviders, standalone, cloudEnabled],
   );
   const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
   let linkMachine: SettingsLinkMachine = "here";

@@ -1382,7 +1382,7 @@ export function AdeUsageSection() {
       </SettingsHeaderActions>}
 
       {firstTime ? (
-        <UsageFirstTime account={account} />
+        <UsageFirstTime />
       ) : loadFailed ? (
         <>
           <Banner layout="inline" model={{ id: "ade-usage-error", tone: "warning", title: error, actions: [tryAgain] }} />

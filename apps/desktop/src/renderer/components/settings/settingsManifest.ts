@@ -54,6 +54,7 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
   }
   if (entry.web === "hidden") return false;
   if (webCardNeedsProject(entry) && !hasWebMachineBinding()) return false;
+  if (entry.id === "agents.accounts" && webProjectResolver?.().accountProviders) return true;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
   // be a write with nowhere to land — the same reason `hidden` exists.
@@ -145,8 +146,12 @@ export function sectionWebScope(entryIds: readonly string[]): SettingWebScope | 
  */
 let webProjectResolver: (() => WebProject) | null = null;
 
-/** The hosted client's open project: whether one is bound, and whether it has a GitHub repository. */
-export type WebProject = { bound: boolean; githubRepo: boolean };
+/**
+ * The hosted client's open project: whether one is bound, and whether it has a
+ * GitHub repository. `accountProviders`: Providers answers from the account
+ * (no computer of the person's own is on), so it needs no project.
+ */
+export type WebProject = { bound: boolean; githubRepo: boolean; accountProviders: boolean };
 
 export function setWebProjectResolver(resolve: (() => WebProject) | null): void {
   webProjectResolver = resolve;

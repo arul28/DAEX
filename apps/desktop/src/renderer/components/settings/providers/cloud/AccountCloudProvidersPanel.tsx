@@ -5,6 +5,7 @@ import { openExternalUrl } from "../../../../lib/openExternal";
 import { extractError } from "../../../../lib/format";
 import { Banner } from "../../../ui/notice";
 import { confirmDialog } from "../../../ui/dialog";
+import { ProviderLogo } from "../../../shared/ProviderLogos";
 import { BRAND } from "../../../../../shared/brand";
 
 /**
@@ -198,7 +199,9 @@ function ProviderRow({
   };
 
   return (
-    <div className="flex flex-col gap-1.5 py-2" style={{ borderBottom: "1px solid var(--kit-line, color-mix(in srgb, var(--color-fg) 6%, transparent))" }}>
+    <div className="flex items-start gap-3 py-3" style={{ borderBottom: "1px solid var(--kit-line, color-mix(in srgb, var(--color-fg) 6%, transparent))" }}>
+      <span className="grid size-8 shrink-0 place-items-center" aria-hidden><ProviderLogo family={provider.provider} size={24} /></span>
+      <div className="flex min-w-0 flex-1 flex-col gap-1">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{provider.label}</span>
         <span className="kit-tag shrink-0" data-tone={kind === "api_key" && saved ? "ok" : undefined}>{status}</span>
@@ -257,6 +260,7 @@ function ProviderRow({
           }}
         />
       ) : null}
+      </div>
     </div>
   );
 }
