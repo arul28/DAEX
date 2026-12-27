@@ -226,6 +226,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
   }
 
   type RequestInitOptions = {
+    /** Check after authentication. Once sent, keep the reply for any late-start cleanup. */
+    beforeSend?: () => void;
     body?: unknown;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -260,6 +262,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
       const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
+      init.beforeSend?.();
       const controller = new AbortController();
       const timedOut = () => init.signal?.aborted
         ? new CloudProviderError("Cancelled.", "cancelled", 0)
@@ -908,13 +911,14 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       await request("POST", CLOUD_PATHS.phoneChat, { body: { phoneId: input.phoneId, chatId: input.chatId } });
     },
 
-    async phoneStart(input): Promise<CloudPhoneStart> {
+    async phoneStart(input, beforeSend): Promise<CloudPhoneStart> {
       // `providers`: the phones this brain can drive; a server picks Revyl only for a brain that names it.
       // `launchValues`: this brain passes launch arguments and env values to every provider's launch.
       return await request("POST", CLOUD_PATHS.phone, {
         // Provider device boot (especially Revyl cold start + build metadata check) can exceed 20s;
         // match the Worker's start budget so desktop never times out while a billable phone is starting.
         timeoutMs: 135_000,
+        beforeSend,
         body: {
           ...(input.device ? { device: input.device } : {}),
           ...(input.attach ? { attach: true } : {}),

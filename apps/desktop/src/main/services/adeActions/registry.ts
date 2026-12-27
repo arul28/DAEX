@@ -5789,10 +5789,7 @@ function cloudPhoneCallsFor(runtime: AdeRuntime, approvePhoneStart: CloudPhoneSt
     planGuard(args);
     const gate = cloudPhoneStartGateFor(runtime, service, approvePhoneStart, args);
     rememberCloudPhoneChat(args, runtime);
-    await refuseMovedOffCloudIphone(runtime, args);
-    return gate
-      ? await service.withStartApproval(gate, () => run(args))
-      : await run(args);
+    return service.withStartApproval(gate, () => run(args), { args, prepare: () => refuseMovedOffCloudIphone(runtime, args) });
   };
   return {
     ...service,
@@ -6097,7 +6094,7 @@ function cloudPhoneStartGateFor(
     ...(stamp.viaAdeMcp === true ? { viaAdeMcp: true } : {}),
     ...(stamp.automation === true ? { automation: true } : {}),
   };
-  return async ({ device: startDevice, slot: startSlot, attach }) => {
+  return async ({ device: startDevice, slot: startSlot, attach, check }) => {
     const level = chatSessionId ? chats?.getPermissionCeiling?.({ actor: { kind: "agent", chatSessionId } }) ?? null : null;
     if (level === "plan") throw planModeRefusal();
     const device = startDevice ?? requestedDevice;
@@ -6118,6 +6115,7 @@ function cloudPhoneStartGateFor(
     // the wait loop and claiming `cloudPhoneApprovalLocks`.
     while (cloudPhoneApprovalLocks.has(lockKey)) {
       await cloudPhoneApprovalLocks.get(lockKey)!.catch(() => undefined);
+      check();
     }
     let releaseLock!: () => void;
     const lockPromise = new Promise<void>((resolve) => { releaseLock = resolve; });
@@ -6147,7 +6145,9 @@ function cloudPhoneStartGateFor(
       if (!active && hasSpendCap) {
         await enforceCloudPhoneDailySpendCap(runtime, service, args, { slot: phoneSlot, reusingLiveSlot: false });
       }
+      check();
       if (!active) await approvePhoneStart({ approval, device });
+      check();
       // Re-check spend-cap presence after approval in case the person saved a cap while the card was open.
       const hasSpendCapNow = hasSpendCap || hasActiveCloudIphoneSpendCapInDb(runtime.db, projectId, runtime.logger);
       let cap: { enforced: boolean; capMinutesPerDay: number | null; maxSessionMinutes: number | null } = {
