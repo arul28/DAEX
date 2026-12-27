@@ -2916,14 +2916,20 @@ and cloud automations send it with no computer. Routes:
   other one is `failed`: a move, a cleanup or a lost computer is not a delete by
   the person. A Retry makes a new computer only while the agent stage has not
   begun, so no prompt runs twice. The record's `computerDeleted` marks all of
-  these. Rows saved as failed before this rule read by it too (`recordOf`).
-  The apps ask the server how the launch ended and never guess: no answer, or a
-  launch that the server has not closed yet, waits for the next check
-  (`endWithoutComputer` in `cloudLaneLaunchService.ts` and
-  `cloudChatLaunchHost.ts`). A quiet end has the title "This lane was deleted",
-  leaves the lists, and wakes no parent agent (`cloudLaunchParents.ts`). A
-  failure offers Retry only when it works (`retryRefused`). A failed launch says
-  "failed" in its row and never "needs you".
+  these; `computerDeletedBy` says who deleted the lane's last computer. Rows saved as failed before this rule read by it too (`recordOf`).
+  Only an answer of the server ends a launch in the apps (`cloudLaunchVerdict` in
+  `cloudLaunchCard.ts`). No answer, or a computer that a list does not name,
+  leaves it as it is, with the title "Checking the lane…". An answer about another
+  computer means that a Retry elsewhere moved it: the app follows that one. Each
+  launch that an app saved as failed is read once at start. A Retry asks the
+  server first, on every client (`cloudLaunchRetryRoute`, on the iPhone in
+  `CloudLaunchContract.swift`): it has none when the agent stage had begun, when
+  the lane was deleted, or when the server does not know the launch. A quiet end
+  has the title "This lane was deleted" and leaves the lists. A queued message
+  of a launch that ended with its computer always says to check the chat. A
+  parent agent hears once about a child that had not reported
+  (`cloudLaunchParents.ts`): its lane was deleted, or its computer is gone. A
+  failed launch says "failed" in its row and never "needs you".
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
   (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`

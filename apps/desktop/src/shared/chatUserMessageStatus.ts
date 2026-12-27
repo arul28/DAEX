@@ -2,6 +2,11 @@ import type { AgentChatEvent } from "./types/chat";
 
 export const LAUNCH_DELIVERY_ERROR_METADATA_KEY = "launchDeliveryError";
 
+/** For all that a launch had to send when it ended with its computer. It never says "wasn't sent": an answer from there can be lost. */
+export const LAUNCH_CHECK_THE_CHAT = "Check the chat, and send it again if it isn't there.";
+/** The same as a queued message's `deliveryError`: nothing sends that message again. */
+export const LAUNCH_MESSAGE_LOST_SENTENCE = `The computer was deleted. ${LAUNCH_CHECK_THE_CHAT}`;
+
 /**
  * The `user_message.metadata` key of a message that is still on its way to the
  * chat's computer. Only the client that sent it sets it; no host writes it.
@@ -54,6 +59,9 @@ export function describeUserMessageStatus(event: UserMessageEvent): UserMessageS
   switch (event.deliveryState) {
     case "failed": {
       const launchDeliveryError = event.metadata?.[LAUNCH_DELIVERY_ERROR_METADATA_KEY];
+      if (launchDeliveryError === LAUNCH_MESSAGE_LOST_SENTENCE) {
+        return { kind: "send_failed", label: LAUNCH_CHECK_THE_CHAT, tone: "warning", icon: "warning", title: LAUNCH_MESSAGE_LOST_SENTENCE };
+      }
       if (typeof launchDeliveryError === "string" && launchDeliveryError.trim()) {
         return {
           kind: "launch_retrying",

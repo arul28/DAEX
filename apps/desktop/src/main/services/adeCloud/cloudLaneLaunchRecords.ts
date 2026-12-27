@@ -42,6 +42,8 @@ export type CloudLaneLaunchRecord = {
    * itself, so it is deleted and the launch starts again on the server.
    */
   via?: "server";
+  /** The DAEX account it was started on: another account's server knows nothing of it. Older records lack it. */
+  accountUserId?: string;
   /** The next start asks the server to begin a launch whose computer failed again (a Retry). */
   retryOnServer?: boolean;
   /** Files from this computer already sent to the server launcher: local path to the file there. */

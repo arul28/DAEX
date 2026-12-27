@@ -101,6 +101,7 @@ import {
   boughtPlanIdOf,
   linkAdoptedLaunchStatement,
   LAUNCH_COMPUTER_DELETED,
+  deletedByPerson,
   LAUNCH_ENDED_WITH_COMPUTER,
   LEGACY_LAUNCH_COMPUTER_DELETED,
   PENDING_TIMEOUT_MS,
@@ -816,6 +817,26 @@ function noteSignInStep(env: CloudEnv, deps: Pick<LaunchRouteDeps, "waitUntil">,
   }
 }
 
+/**
+ * `computerDeletedBy` of an ended launch. Its own computer can be gone while its lane goes on, on the computer of a
+ * move: while any of them is there, nobody deleted the lane. After that, the one deleted last says who.
+ */
+async function computerDeletedByOf(env: CloudEnv, row: LaunchRow): Promise<CloudLaunchRecord["computerDeletedBy"]> {
+  const last = await env.DB.prepare(`
+    with recursive lived (id, hop) as (
+      select ?1, 0
+      union all
+      select m.target_instance_id, lived.hop + 1 from lived join cloud_computer_moves m on m.source_instance_id = lived.id and m.user_id = ?2
+      where lived.hop < 50
+    )
+    select c.deleted_at, (select d.reason from cloud_delete_log d where d.instance_id = c.instance_id order by d.created_at limit 1) as reason
+    from cloud_computers c where c.user_id = ?2 and (c.instance_id in (select id from lived) or c.lane_id = ?3)
+    order by c.deleted_at is null desc, c.deleted_at desc limit 1
+  `).bind(row.instance_id, row.user_id, row.lane_id).first<{ deleted_at: number | null; reason: string | null }>();
+  if (last?.deleted_at == null) return undefined;
+  return deletedByPerson({ reason: last.reason ?? "" }) ? "person" : "other";
+}
+
 /** One row of `GET /cloud/launches?active=1`. */
 function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
   const record = recordOf(row, now);
@@ -839,6 +860,7 @@ function summaryOf(row: LaunchRow, now: number): CloudLaunchSummary {
     // A cancel's warning reads these from the list too (`daex cloud jobs cancel`, the phone).
     computerInUse: record.computerInUse ?? false,
     keptComputerId: record.keptComputerId ?? null,
+    ...(record.computerDeleted ? { computerDeleted: true } : {}),
     ...(record.snapshot ? { snapshot: record.snapshot } : {}),
     ...(record.bot ? { bot: record.bot } : {}),
     provider: record.request?.chat?.provider ?? null,
@@ -1190,7 +1212,7 @@ const primaryBusy = (): Response => fail("primary_busy", "The main checkout is b
  * Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them.
  * `skipped`: the launch was stopped on the computer (an app's cancel asks it before this server), and its agent never ran.
  */
-export function agentStartedIn(row: LaunchRow): boolean {
+function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
   return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
 }
@@ -3321,6 +3343,10 @@ export async function routeLaunches(request: Request, path: string, env: CloudEn
       if (record.request?.checkoutMode === "primary" && record.laneId) record.request.lane.id = record.laneId;
       record.request = requestForReader(record.request, new URL(request.url).searchParams.get(CLOUD_KNOWN_FREE_MODELS_QUERY));
       await withSignInFacts(env, [{ row: current, answer: record }], deps);
+      if (current.instance_id && ["failed", "cancelled", "done"].includes(record.state)) {
+        const by = await computerDeletedByOf(env, current);
+        if (by) record.computerDeletedBy = by;
+      }
       return json(await withMacFacts(env, record, userId));
     }
     if (request.method === "DELETE") return await followedBy(await handleCancel(env, row, deps, request), env, launchId, deps);
@@ -3379,13 +3405,13 @@ async function handleActiveList(
       -- A failure stays for its window with its error and Retry; a Retry in flight stays too.
       and (state in ('failed', 'retrying')
         or not exists (select 1 from cloud_computers c where c.instance_id = cloud_launches.instance_id and c.deleted_at is not null))
-      -- A failure a later launch of the same lane replaced has nothing left to retry, also when that one ended with its computer.
+      -- A failure a later launch of the same lane replaced has nothing left to retry, whatever became of that one.
       and (state <> 'failed' or lane_id is null or not exists (
         select 1 from cloud_launches later
         where later.user_id = cloud_launches.user_id and later.lane_id = cloud_launches.lane_id
-          and later.created_at > cloud_launches.created_at and (later.state not in ('draft', 'cancelled') or later.error = ?)))
+          and later.created_at > cloud_launches.created_at and later.state <> 'draft'))
     order by created_at desc limit ?
-  `).bind(userId, now - ACTIVE_FAILED_MS, LAUNCH_ENDED_WITH_COMPUTER, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
+  `).bind(userId, now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
   // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
   const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
   await withSignInFacts(env, entries, deps);

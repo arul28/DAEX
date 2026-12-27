@@ -4351,6 +4351,13 @@ export type CloudLaunchRecord = {
    */
   computerDeleted?: boolean;
   /**
+   * The computer that the lane of an ended launch was on last (after a move,
+   * the new one) is deleted, and by whom: the `person` (the lane or its
+   * project), or `other` (a cleanup, a free, a provider that lost it). Only on
+   * a launch read by its id. Absent while that computer is there.
+   */
+  computerDeletedBy?: "person" | "other";
+  /**
    * A cancelled launch whose computer someone had used, cancelled without the
    * person's confirm to delete that work (`CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER`):
    * the launch ended and its computer stays on the account, a plain computer,
@@ -4847,7 +4854,7 @@ export type CloudLaunchList = { launches: CloudLaunchSummary[] };
 export type CloudLaunchSummary = Pick<
   CloudLaunchRecord,
   "launchId" | "state" | "kind" | "projectOrigin" | "laneId" | "laneName" | "instanceId" | "approval" | "sessionId" | "error" | "createdAt" | "updatedAt"
-> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "keptComputerId" | "snapshot" | "bot"> & {
+> & Pick<CloudLaunchRecord, "endNote" | "computerInUse" | "computerDeleted" | "keptComputerId" | "snapshot" | "bot"> & {
   /** The stage running now, or the last one (`CloudLaunchStage.id`). */
   stage: CloudLaunchStage | null;
   signIn: CloudLaunchSignIn | null;

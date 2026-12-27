@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { expireChatMessages } from "../src/cloud/chatMessages";
 import type { CloudLaunchList, CloudLaunchRecord } from "../src/cloud/contract";
-import { closedComputerStatements, COMPUTER_DELETED_CLAIMED_ERROR, COMPUTER_DELETED_MESSAGE_ERROR, goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
+import { closedComputerStatements, COMPUTER_DELETED_CLAIMED_ERROR, goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
 import { buildCloudHarness, computer, NOW, OWNER, providerCalls, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
@@ -69,7 +69,7 @@ it.each([
 ])("a launch whose agent started never failed, with a setup step still running: %s", async (_label, goes) => {
   await reports("running", "done");
   await goes();
-  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true, computerInUse: false });
+  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true, computerInUse: false, computerDeletedBy: goes === personDeletes ? "person" : "other" });
   expect(await listed()).toEqual([]);
 });
 
@@ -128,18 +128,19 @@ it("a row saved as failed after its agent started reads cancelled, leaves the li
   expect(computersMade()).toBe(1);
 });
 
-it("a launch that ended with its computer still hides the older failure of its lane", async () => {
+it("a later launch hides the older failure of its lane, also after a cancel", async () => {
   await personDeletes();
   harness.exec(`insert into cloud_launches (launch_id, user_id, kind, state, error, lane_id, stages_json, created_at, updated_at, expires_at)
     select 'older', user_id, kind, 'failed', 'The clone failed.', lane_id, '[]', created_at - 1000, updated_at, expires_at from cloud_launches where launch_id = ?`, LAUNCH);
   expect(await listed()).toEqual([]);
-  // One that the person cancelled leaves the older failure and its Retry, as before.
   harness.exec("update cloud_launches set error = 'Cancelled.' where launch_id = ?", LAUNCH);
+  expect(await listed()).toEqual([]);
+  harness.exec("update cloud_launches set state = 'draft' where launch_id = ?", LAUNCH);
   expect(await listed()).toEqual(["older"]);
 });
 
-it.each([["failed", "running"], ["cancelled", "done"]])(
-  "asks for a message again only when it surely did not go out: a %s launch with its agent stage %s", async (ended, agent) => {
+it.each([["failed", "pending"], ["failed", "running"], ["cancelled", "done"]])(
+  "never says that a message was not sent: a %s launch with its agent stage %s", async (ended, agent) => {
     harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
     const messages = `/cloud/launches/${LAUNCH}/messages`;
     for (const messageId of ["waits", "claimed"]) expect((await harness.send(OWNER, "POST", messages, { messageId, text: messageId })).status).toBe(201);
@@ -155,10 +156,28 @@ it.each([["failed", "running"], ["cancelled", "done"]])(
     const first = harness.rows("select message_id from cloud_launch_messages where seq = 1")[0]!.message_id as string;
     await providerLoses();
     expect((await record()).state).toBe(ended);
-    const words = { waits: COMPUTER_DELETED_MESSAGE_ERROR, claimed: COMPUTER_DELETED_CLAIMED_ERROR, [first]: COMPUTER_DELETED_CLAIMED_ERROR };
+    const words = { waits: COMPUTER_DELETED_CLAIMED_ERROR, claimed: COMPUTER_DELETED_CLAIMED_ERROR, [first]: COMPUTER_DELETED_CLAIMED_ERROR };
     const queue = (await (await harness.send(OWNER, "GET", `/cloud/chats/key-new/${LAUNCH}/messages`)).json() as { messages: Array<{ messageId: string; error: string }> }).messages;
     expect(Object.fromEntries(queue.map((message) => [message.messageId, message.error]))).toEqual(words);
     // The minute tick saves the same words.
     await expireChatMessages(harness.env, clock);
     expect(Object.fromEntries(harness.rows("select message_id, error from cloud_chat_messages").map((saved) => [saved.message_id, saved.error]))).toEqual(words);
   });
+
+it("a finished launch says who deleted its computer, and follows its lane to the computer of a move", async () => {
+  await reports("done", "done");
+  expect(await record()).toMatchObject({ state: "done" });
+  expect((await record()).computerDeletedBy).toBeUndefined();
+  // The move's new computer has the lane: nothing is lost.
+  harness.insert("cloud_computers", { ...harness.rows("select * from cloud_computers where instance_id = ?", MADE)[0]!, instance_id: "movednew1234", machine_key: "key-moved", request_id: null });
+  harness.insert("cloud_computer_moves", { source_instance_id: MADE, target_instance_id: "movednew1234", user_id: OWNER, created_at: clock });
+  // A move whose delete of the old computer failed leaves that one there.
+  harness.exec("update cloud_computers set deleted_at = ? where instance_id = 'movednew1234'", clock);
+  expect((await record()).computerDeletedBy).toBeUndefined();
+  harness.exec("update cloud_computers set deleted_at = null where instance_id = 'movednew1234'");
+  await laneMoves();
+  expect((await record()).computerDeletedBy).toBeUndefined();
+  clock += 1000;
+  expect((await harness.send(OWNER, "DELETE", "/cloud/instances/movednew1234")).status).toBe(200);
+  expect(await record()).toMatchObject({ state: "done", computerDeletedBy: "person" });
+});

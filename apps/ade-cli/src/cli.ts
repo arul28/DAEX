@@ -39973,6 +39973,7 @@ async function runServe(
     cloudLaunchParents = createCloudLaunchParents({
       chats: crossScopeChats,
       cancelCloudLaunch,
+      launchStatus: async (launchId) => await (await accountCloudApi())?.launchStatus(launchId) ?? null,
       thisMachine: async () => {
         const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
         if (!deviceId || !machineKey) return null;

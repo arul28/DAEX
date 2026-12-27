@@ -429,4 +429,28 @@ final class CloudSizesTests: XCTestCase {
       XCTAssertEqual(record.laneDeleted, !c.listed, c.state)
     }
   }
+
+  /// The server's answer decides a Retry, as on the desktop (`cloudLaunchRetryRoute`): no prompt runs twice.
+  func testARetryAsksTheServerWhereItGoes() throws {
+    func record(_ state: String, instance: String? = "box-1", agent: String = "pending", gone: String? = nil) throws -> CloudLaunchRecord {
+      var fields: [String: Any] = ["launchId": "l1", "state": state, "stages": [["id": "agent", "label": "Start", "status": agent]]]
+      fields["instanceId"] = instance
+      if let gone { fields["computerDeleted"] = true; fields["computerDeletedBy"] = gone }
+      return try JSONDecoder().decode(CloudLaunchRecord.self, from: JSONSerialization.data(withJSONObject: fields))
+    }
+    let held = try record("failed")
+    let cases: [(CloudLaunchRecord?, CloudLaunchRetryRoute, String)] = [
+      (nil, .refused, "expired: a start would run the prompt again"),
+      (try record("failed", gone: "other"), .server, "lost before the agent"),
+      (try record("failed", agent: "running", gone: "other"), .refused, "lost while the agent started"),
+      (try record("cancelled", agent: "done", gone: "person"), .follow, "its lane was deleted"),
+      (try record("cancelled", gone: "person"), .follow, "its lane was deleted before the agent"),
+      (try record("running", instance: "box-2"), .follow, "retried on another device"),
+      (try record("failed", instance: "box-2"), .follow, "retried on another device, and failed there"),
+      (try record("failed", agent: "failed"), .computer, "its computer has the Retry"),
+      (try record("failed"), .server, "failed before the agent"),
+    ]
+    for (server, route, why) in cases { XCTAssertEqual(cloudLaunchRetryRoute(held: held, server: server), route, why) }
+    XCTAssertEqual(cloudLaunchRetryRoute(held: try record("draft", instance: nil), server: nil), .server)
+  }
 }

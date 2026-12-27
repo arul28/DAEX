@@ -373,13 +373,13 @@ extension SyncService {
     try await sendChatLaunchAction("chat.startLaunchNow", launchId: launchId)
   }
 
-  /// `startChatLaunchNow` for a cloud launch the phone knows only from the
+  /// `chat.startLaunchNow` or `chat.retryLaunch` for a cloud launch the phone knows only from the
   /// account server: sent to the launch's own computer, in its copy of the
   /// project. The computer is connected already (`connectLaunchedCloudComputer`);
   /// its project list may land a moment later.
-  func startCloudLaunchNow(launchId: String, instanceId: String, origin: String?) async throws {
+  func sendCloudLaunchAction(_ action: String, launchId: String, instanceId: String, origin: String?) async throws {
     guard let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else {
-      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "This chat's computer is gone. Retry starts the chat again."])
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) doesn't list this chat's computer right now. Try again in a moment."])
     }
     let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
     let identity = workRepoIdentity(originUrl: origin)
@@ -415,14 +415,15 @@ extension SyncService {
       }
     }
     let response = try await performCommandRequest(
-      action: "chat.startLaunchNow",
+      action: action,
       args: ["launchId": launchId],
       disconnectOnTimeout: false,
       targetProjectId: target?.projectId,
       targetProjectRootPath: target?.rootPath
     )
     guard response is [String: Any] else {
-      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. Retry starts the chat again."])
+      let next = action == "chat.retryLaunch" ? "Check the chat, and send the prompt in a new chat if it isn't there." : "Retry starts the chat again."
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "The computer no longer has this start. \(next)"])
     }
   }
 

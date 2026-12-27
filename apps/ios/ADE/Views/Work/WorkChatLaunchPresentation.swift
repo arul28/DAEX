@@ -234,7 +234,7 @@ func chatLaunchCardTitle(
   case .awaitingClient:
     return "Starting CLI session…"
   case .running:
-    return "Setting up lane…"
+    return launch.cloud?.checking == true ? "Checking the lane…" : "Setting up lane…"
   }
 }
 
@@ -379,7 +379,7 @@ let chatLaunchDeliveryFailureTitle = "Couldn't send — retrying"
 /// "Start anyway" only makes sense once the lane exists and the thing that
 /// failed was the environment (template, env files, setup script…).
 func chatLaunchCanStartAnyway(_ launch: ChatLaunchSnapshot) -> Bool {
-  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted else { return false }
+  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted, launch.cloud?.computerGone != true else { return false }
   return launch.stages.first { $0.status == .failed }?.id == .environment
 }
 

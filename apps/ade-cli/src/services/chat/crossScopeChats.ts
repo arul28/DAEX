@@ -2184,6 +2184,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
   const remoteChild = (childSessionId: string): Readonly<RemoteChildRecord> | null =>
     remoteChildren.find((entry) => entry.childSessionId === childSessionId) ?? null;
 
+  /** The DAEX Cloud children of chats here that still owe a report, and whose agent runs (or ran). */
+  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> => {
+    const at = now();
+    return remoteChildren.filter((child) => child.cloud && child.working && !child.provisioning && at - child.usedAt < REMOTE_CHILD_WORKING_MS);
+  };
+
   /** Marks a DAEX Cloud child as no longer provisioning (started or cancelled). */
   const markRemoteChildStarted = (childSessionId: string): void => {
     const child = remoteChildren.find((entry) => entry.childSessionId === childSessionId);
@@ -5079,6 +5085,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     noteRemoteChildWorking,
     markRemoteChildStarted,
     remoteChild,
+    workingCloudChildren,
     bindRemoteChild,
     countActiveRemoteChildren,
     rebindRemoteChildrenParent,

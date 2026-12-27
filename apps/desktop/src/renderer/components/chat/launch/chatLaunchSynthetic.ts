@@ -5,7 +5,7 @@ import type {
   ChatLaunchSnapshot,
   TerminalSessionSummary,
 } from "../../../../shared/types";
-import { LAUNCH_DELIVERY_ERROR_METADATA_KEY } from "../../../../shared/chatUserMessageStatus";
+import { LAUNCH_DELIVERY_ERROR_METADATA_KEY, LAUNCH_MESSAGE_LOST_SENTENCE } from "../../../../shared/chatUserMessageStatus";
 import type { AdeCardPayload } from "../../../../shared/adeCard";
 import { getModelById, resolveProviderGroupForModel } from "../../../../shared/modelRegistry";
 import { buildLaneSetupCard, isChatLaunchPending, laneSetupCardId } from "../../../../shared/chatLaunch";
@@ -396,7 +396,8 @@ export function buildChatLaunchThreadEvents(
     out.push(...realEvents);
   }
   for (const queued of visibleQueuedMessages(snapshot)) {
-    const deliveryError = queued.deliveryError?.trim() || null;
+    const problem = queued.deliveryError?.trim() || null;
+    const deliveryError = problem && snapshot.cloud?.computerGone ? LAUNCH_MESSAGE_LOST_SENTENCE : problem;
     out.push({
       sessionId,
       timestamp: queued.createdAt,

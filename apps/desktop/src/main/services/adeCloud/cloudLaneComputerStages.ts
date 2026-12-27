@@ -5,6 +5,7 @@ import { cloudCatalogOf } from "../../../shared/adeCloud";
 import {
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
   cloudLaunchAgentBegan,
+  cloudLaunchComputerGone,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
   cloudLaunchOnSignIn,
@@ -53,7 +54,7 @@ import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
   LaunchCancelled,
   LaunchCancelledOnServer,
-  LaunchComputerGone,
+  LaunchEndedOnServer,
   LaunchStepError,
   githubClone,
   type CloudLaneLaunchDeps,
@@ -272,6 +273,8 @@ export function createCloudLaneComputerStages(
     let waitUntil: number | null = null;
     for (;;) {
       try {
+        // The same id starts a launch that the server no longer has from the beginning, and its prompt may have run.
+        if (record.snapshot.cloud.instanceId && await readOnServer(record) === null) throw new LaunchEndedOnServer(null);
         const answer = await api.startLaunch(body);
         if (record.retryOnServer) {
           record.retryOnServer = false;
@@ -298,8 +301,10 @@ export function createCloudLaneComputerStages(
     }
   };
 
-  /** The launch as the server has it now, or null when it has none. Throws when it doesn't answer. */
+  /** The launch as the server has it now, or null when it has none. Throws when it doesn't answer, or can't know: another account. */
   const readOnServer = async (record: CloudLaneLaunchRecord): Promise<CloudLaunchRecord | null> => {
+    const account = deps.creator.getAccountUserId?.() ?? null;
+    if (record.accountUserId && account && account !== record.accountUserId) throw new Error("This launch is on another account.");
     try {
       return await launcher().launchStatus(record.snapshot.launchId);
     } catch (error) {
@@ -414,6 +419,7 @@ export function createCloudLaneComputerStages(
     let server = await startOnServer(record, signal, (token) => { startToken = token; });
     // Bind approval to the account that authenticated `startOnServer` (JWT `sub` wins over live status if an account switch raced).
     ownerAccountId = jwtSubject(startToken) ?? ownerAccountId ?? deps.creator.getAccountUserId?.() ?? null;
+    if (ownerAccountId) record.accountUserId = ownerAccountId;
     adoptServerOrigin(record, server);
     await adoptServerSize(record, server);
     /** When the clone was done: the time to find the launch there counts from it, not from the join (a clone can take minutes). */
@@ -476,7 +482,7 @@ export function createCloudLaneComputerStages(
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
         showServerRecord(record, server, desktopApproval);
-        if (server.computerDeleted) throw new LaunchComputerGone(server);
+        if (cloudLaunchComputerGone(server)) throw new LaunchEndedOnServer(server);
         if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
@@ -523,6 +529,7 @@ export function createCloudLaneComputerStages(
           return next;
         }).catch((error: unknown) => {
           // A read that didn't land is read again; the server's own refusal ends the launch here.
+          if (error instanceof CloudApiError && error.status === 404 && record.snapshot.cloud.instanceId) throw new LaunchEndedOnServer(null);
           if (error instanceof CloudApiError && error.status === 404) throw new LaunchStepError(`${BRAND.CLOUD_NAME} no longer has this launch. Cancel it and send again.`);
           logger.info("cloud_lane_launch.server_read_failed", { launchId, error: getErrorMessage(error) });
           return server;

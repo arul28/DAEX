@@ -540,6 +540,8 @@ struct WorkChatLaunchQueuedMessageView: View {
   let message: ChatLaunchQueuedMessage
   /// The host sends a failed message again; ADE Cloud does not.
   var retries = true
+  /// The launch's computer is gone: nothing sends it again, and nobody knows that it was not sent.
+  var computerGone = false
   /// `sending` while the phone's send has no answer yet; `queued` after.
   var deliveryState = "queued"
 
@@ -560,7 +562,7 @@ struct WorkChatLaunchQueuedMessageView: View {
       )
       WorkChatLaunchIssueChips(issues: message.contextAttachments)
       if let error = message.deliveryError {
-        WorkChatLaunchDeliveryFailureNote(error: error, retries: retries)
+        WorkChatLaunchDeliveryFailureNote(error: computerGone ? cloudLaunchCheckTheChat : error, retries: retries, computerGone: computerGone)
       }
     }
     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -606,12 +608,13 @@ struct WorkChatLaunchIssueChips: View {
 struct WorkChatLaunchDeliveryFailureNote: View {
   let error: String
   var retries = true
+  var computerGone = false
 
-  private var title: String { retries ? chatLaunchDeliveryFailureTitle : "Couldn't send" }
+  private var title: String { computerGone ? "The computer was deleted" : retries ? chatLaunchDeliveryFailureTitle : "Couldn't send" }
 
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: 5) {
-      Image(systemName: retries ? "arrow.clockwise" : "exclamationmark.triangle.fill")
+      Image(systemName: retries && !computerGone ? "arrow.clockwise" : "exclamationmark.triangle.fill")
         .font(.system(size: 9, weight: .bold))
       VStack(alignment: .leading, spacing: 1) {
         Text(title)

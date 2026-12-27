@@ -140,9 +140,9 @@ export class LaunchCancelledOnServer extends Error {
   constructor(readonly endNote: string | null, readonly keptComputerId: string | null = null) { super("Launch cancelled on the server."); }
 }
 
-/** The launch's computer is gone, and the server says how the launch ended (`CloudLaunchRecord.computerDeleted`). */
-export class LaunchComputerGone extends Error {
-  constructor(readonly server: CloudLaunchRecord) { super("The launch's computer is gone."); }
+/** The launch ended with its computer, and the server says how; null: the server has no such launch any more. */
+export class LaunchEndedOnServer extends Error {
+  constructor(readonly server: CloudLaunchRecord | null) { super("The launch ended on the server."); }
 }
 
 /**

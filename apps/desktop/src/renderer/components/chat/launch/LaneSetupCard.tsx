@@ -193,6 +193,7 @@ export function laneSetupTitle(snapshot: ChatLaunchSnapshot, nowMs = Date.now())
     case "awaiting-client":
       return "Starting CLI session…";
     default:
+      if (snapshot.cloud?.checking) return "Checking the lane…";
       return "Setting up lane…";
   }
 }
@@ -629,7 +630,7 @@ export function LaneSetupCard({
         </div>
       ) : null}
 
-      {snapshot.phase === "cancelled" && snapshot.cloud?.endNote ? (
+      {(snapshot.phase === "cancelled" || isChatLaunchLaneDeleted(snapshot)) && snapshot.cloud?.endNote ? (
         <p data-testid="lane-setup-end-note" className={cn("mt-1.5 text-muted-fg", metaSize)}>{snapshot.cloud.endNote}</p>
       ) : null}
 

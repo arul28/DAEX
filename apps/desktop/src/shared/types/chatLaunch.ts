@@ -203,6 +203,10 @@ export type ChatLaunchCloudState = {
    */
   computerGone?: boolean;
   retryRefused?: boolean;
+  /** With `computerGone`: who deleted it (`CloudLaunchRecord.computerDeletedBy`). */
+  computerDeletedBy?: "person" | "other";
+  /** Its computer doesn't answer, and DAEX Cloud has not said that the launch ended: the card says that it looks. */
+  checking?: boolean;
   /** The server's note on a launch cancelled in its sign-in step: what the wait cost (`CloudLaunchRecord.endNote`). */
   endNote?: string | null;
   /**
