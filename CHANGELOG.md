@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.155] - 2026-12-27
+
+DAEX 1.2.155 keeps your drafts safe on the web, makes long chat lists more responsive and restores access to remote lists after a project ID changes.
+
+### Improved
+
+- DAEX stays responsive while loading long chat lists and checking projects on other computers (#4141).
+
+### Fixed
+
+- DAEX Web keeps your draft when a computer rejects a chat setting or a background download needs a refresh (#4141).
+- Reopening a stale Claude conversation no longer marks the whole provider as unavailable (#4141).
+- Remote lane, session and pull request lists can recover when a project’s ID changes and the computer confirms the same checkout (#4141).
+- Android setup accepts the selected SDK licenses and shows completion for the right installation (#4141).
+
+### Windows
+
+- Claude account checks stay responsive while DAEX starts syncing skills (#4141).
+
+### Linux
+
+- Runtime installations and updates work in more restricted containers by keeping local file ownership (#4141).
+
 ## [1.2.154] - 2026-12-27
 
 DAEX 1.2.154 introduces Leads. Give a Lead a goal and it can split up the work, coordinate agents across computers and bring their questions back to one chat. You can also choose which accounts agents use in each project and see exactly which chats a deletion affects.
@@ -3297,7 +3320,8 @@ ADE is now DAEX. Existing projects, chats and the `ade` command keep working.
 
 - Initial public release.
 
-[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.154...HEAD
+[Unreleased]: https://github.com/arul28/DAEX/compare/v1.2.155...HEAD
+[1.2.155]: https://github.com/arul28/DAEX/compare/v1.2.154...v1.2.155
 [1.2.154]: https://github.com/arul28/DAEX/compare/v1.2.153...v1.2.154
 [1.2.153]: https://github.com/arul28/DAEX/compare/v1.2.152...v1.2.153
 [1.2.152]: https://github.com/arul28/DAEX/compare/v1.2.151...v1.2.152
