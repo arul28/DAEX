@@ -267,6 +267,8 @@ export const CLOUD_LAUNCH_START_TIMEOUT_MS = 6 * 60_000;
 
 type RequestOptions = {
   body?: unknown;
+  /** Recheck cancellation after authentication, including a token refresh, before sending. */
+  beforeSend?: () => void;
   raw?: { bytes: BodyInit; contentType: string };
   /** No bearer: the computer's join. */
   anonymous?: boolean;
@@ -384,6 +386,7 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
         return markExpected(new CloudApiError(timedOut ? `${BRAND.CLOUD_NAME} did not answer in time. Try again.` : `${BRAND.CLOUD_NAME} can't be reached. Check your connection.`, timedOut ? "timeout" : "network", 0), "network");
       };
       let response: Response;
+      init.beforeSend?.();
       try {
         response = await fetcher(requestUrl, { method, headers, body, signal: AbortSignal.timeout(leftMs) });
       } catch (error) {
@@ -628,8 +631,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * message, Small). A scout's own computer is `CloudBotLaunchRequest`
      * (`kind: "bot"`).
      */
-    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest) =>
-      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
+    startLaunch: (launch: CloudServerLaunchRequest | CloudLaunchStartRequest | CloudBotLaunchRequest | CloudRunnerLaunchRequest, beforeSend?: () => void) =>
+      request<CloudLaunchRecord>("POST", launchUrl(CLOUD_PATHS.launches), { body: launch, beforeSend, timeoutMs: Math.max(timeoutMs * 4, CLOUD_LAUNCH_START_TIMEOUT_MS) }),
     launchStatus: (launchId: string) => request<CloudLaunchRecord>("GET", launchUrl(launchPath(launchId))),
     /** The caller's launches still in progress (and failures of the last day). */
     activeLaunches: () => request<CloudLaunchList>("GET", launchUrl(CLOUD_PATHS.launches, "active=1"), { conditional: true }),
@@ -646,12 +649,12 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
      * `deleteComputer`: the person saw that someone used its computer (`computerInUse`) and chose to delete
      * that work too. Without it, a used computer is kept (`keptComputerId` on the answer).
      */
-    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null } = {}) =>
+    cancelLaunch: (launchId: string, options: { deleteComputer?: boolean; /** The computer that yes is for. */ computerId?: string | null; beforeSend?: () => void } = {}) =>
       request<CloudLaunchRecord>("DELETE", launchUrl(
         launchPath(launchId),
         ...(options.deleteComputer ? [CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER] : []),
         ...(options.deleteComputer && options.computerId ? [`${CLOUD_LAUNCH_CANCEL_COMPUTER_QUERY}=${encodeURIComponent(options.computerId)}`] : []),
-      )),
+      ), { beforeSend: options.beforeSend }),
     /** A chat waiting in its sign-in step starts on a free model instead, the server's pick (409 `launch_not_waiting`, `free_models_consent`, `free_models_unavailable`). */
     launchFreeModel: (launchId: string) => request<CloudLaunchRecord>("POST", launchUrl(`${launchPath(launchId)}/free-model`), { body: {} }),
     /** A chat waiting in its sign-in step switches to ANY chosen provider/model on the same cloud computer. */

@@ -76,6 +76,7 @@ import { registerCloudLaneBackupIpc } from "./cloudLaneBackupIpc";
 import type { CloudProvider } from "./cloudProvider";
 import { setCloudAsleepCheck, setCloudRestChanged, setCloudUpdateBlocker, setCloudWakeForUse } from "./cloudWakeHook";
 import { startCloudSleepWatch } from "./cloudSleepWatch";
+import { withPendingWake } from "./cloudPendingWakes";
 import { setCloudDesktopActions } from "./cloudDesktopActions";
 import { effectiveAppVersion } from "../updates/effectiveAppVersion";
 import type { CloudCopyDeps } from "./cloudMachineCopy";
@@ -676,13 +677,14 @@ export function registerCloudIpc(args: {
   // Remote connections wake a sleeping box the person is about to use. Only a
   // machine known as a cloud box is looked up (`knowsBox`: at most one bounded
   // read for an unknown one), so a Connect to a laptop barely waits.
-  setCloudWakeForUse(async (target, use) => {
+  setCloudWakeForUse((target, use) => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     const machineKey = target.pairedMachine?.machineKey?.trim();
     if (!machineKey || !(await machines.knowsBox(machineKey))) return false;
     const client = await savedClient().catch(() => null);
     if (!client) return false;
     // The start's cause is log truth only (the power log): who may wake and the price stay as they are.
     const result = await wakeCloudMachineForUse(client, { machineKey, hostname: target.hostname }, {
+      beforeWake,
       logger,
       reason: use.reason,
       adProof: use.adProof ?? null,
@@ -706,7 +708,7 @@ export function registerCloudIpc(args: {
     sendToAllWindows(IPC.cloudStatusChanged);
     // A Mac's start takes minutes: the connect waits that long for it.
     return isCloudMacId(result.instanceId) ? { mac: true } : true;
-  });
+  }));
 
   // A call to a sleeping computer times out on a relay tunnel that still looks
   // open. One bounded, coalesced read of the account's computers says whether
@@ -1144,7 +1146,7 @@ export function registerCloudIpc(args: {
 
   // The ADE Cloud lane launch makes its computer with these same pieces.
   /** Contract C2's wake before a pairing: a sleeping cloud computer of this account, by machine key. */
-  const wakeForPair = async (machineKey: string): Promise<MachineWakeResult> => {
+  const wakeForPair = (machineKey: string): Promise<MachineWakeResult> => withPendingWake(credentials.accountId()?.trim() || machines.run, async (beforeWake) => {
     // Not `knowsBox`: it answers no until this app has read ADE Cloud access,
     // and a pairing is rare and started by a person. One bounded list read.
     const client = await savedClient().catch((error: unknown) => {
@@ -1152,10 +1154,10 @@ export function registerCloudIpc(args: {
       return null;
     });
     if (!client) return { state: "not_cloud" };
-    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true });
+    const result = await wakeCloudMachineForUse(client, { machineKey }, { logger, reason: "user_command", notConnected: true, beforeWake });
     if (result.state === "woken") sendToAllWindows(IPC.cloudStatusChanged);
     return result.state === "refused" ? { state: "refused", message: result.message } : { state: result.state };
-  };
+  });
   return {
     machineCreatorDeps,
     machines,

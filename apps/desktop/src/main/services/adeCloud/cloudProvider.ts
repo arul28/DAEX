@@ -149,7 +149,7 @@ export type CloudProvider = {
   /** The deleted lane's saved work goes now. */
   removeDeletedLane(laneId: string): Promise<void>;
   /** Checkpoints a running machine: memory and processes kept. Answers with the new status. */
-  sleepInstance(id: string): Promise<string>;
+  sleepInstance(id: string, beforeSend?: () => void): Promise<string>;
   /**
    * The machine asks to be slept (idle three minutes); the server stops instead at 0 hours. `backupReportId`
    * names the lane backup report it made just before: it rests with those backups. Answers with the new status.
@@ -320,7 +320,7 @@ export type CloudProvider = {
   /** Starts the account's phone, or answers its live one, with a token for that phone only. */
   /** `attach`: only the live phone's token; never starts one (`phone_not_running`). */
   /** `builds`: build tools the project needs; `missing`: that phone's build just failed for want of one (the server may swap the phone). */
-  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string }): Promise<CloudPhoneStart>;
+  phoneStart?(input: { device?: CloudPhoneDevice; attach?: boolean; needs?: readonly CloudPhoneAbility[]; builds?: readonly CloudPhoneBuildNeed[]; missing?: { phoneId: string; need: CloudPhoneBuildNeed }; slot?: string; strictProvider?: boolean; maxMinutes?: number; dailyCapMinutes?: number; appPackage?: string; buildVersion?: string }, beforeSend?: () => void): Promise<CloudPhoneStart>;
   /** A link that shows the live phone to this account alone. */
   phoneView?(input: { control: boolean; phoneId?: string; slot?: string }): Promise<CloudPhoneView>;
   /**
@@ -353,10 +353,12 @@ export type CloudProvider = {
    * account (a held cloud iPhone belongs to one).
    */
   readonly account?: string;
+  /** Same user id as the machine list, without the directory URL in the provider cache key. */
+  readonly wakeScope?: string;
 };
 
 /** A person's message that wakes a computer (`POST /cloud/instances/:id/start` `adProof`). */
 export type CloudWakeAdProof = { chatId: string; messageId: string };
 
 /** How a start is asked (`CloudProvider.startInstance`). */
-export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call" };
+export type CloudStartOptions = { origin?: "mcp"; adProof?: CloudWakeAdProof; cause?: "machine_call"; beforeSend?: () => void };

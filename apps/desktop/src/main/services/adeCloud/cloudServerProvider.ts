@@ -109,6 +109,7 @@ export type CloudServerProviderDeps = {
   logger?: { warn(event: string, meta?: Record<string, unknown>): void };
   /** The account this client is made for (`CloudProvider.account`, `cloudAccessKey`). */
   account: string;
+  wakeScope?: string;
   /** The account signed in now (`cloudAccessKey`): every call checks its token is still `account`'s. */
   signedInAccount?: () => string;
 };
@@ -226,6 +227,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
   }
 
   type RequestInitOptions = {
+    /** Check after authentication. Once sent, keep the reply for any late-start cleanup. */
+    beforeSend?: () => void;
     body?: unknown;
     timeoutMs?: number;
     signal?: AbortSignal;
@@ -260,6 +263,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       // check, which every signed-in account polls: the id goes only to an
       // account ADE Cloud lets in.
       const computer = path === CLOUD_PATHS.access ? null : await deps.computer?.().catch(() => null) ?? null;
+      init.beforeSend?.();
       const controller = new AbortController();
       const timedOut = () => init.signal?.aborted
         ? new CloudProviderError("Cancelled.", "cancelled", 0)
@@ -370,6 +374,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
   return {
     account: deps.account,
+    wakeScope: deps.wakeScope,
 
     async accessEnabled(): Promise<boolean> {
       return record(await request("GET", "/cloud/access"))?.enabled === true;
@@ -536,8 +541,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       await request("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`);
     },
 
-    async sleepInstance(id: string): Promise<string> {
-      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "sleeping");
+    async sleepInstance(id: string, beforeSend?: () => void): Promise<string> {
+      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend }), "unknown");
     },
 
     async keepIdleComputer(id: string): Promise<void> {
@@ -566,7 +571,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
         ...(options?.origin === "mcp" ? { origin: "mcp" } : options?.adProof ? { adProof: options.adProof } : {}),
         ...(options?.cause ? { cause: options.cause } : {}),
       };
-      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "running");
+      return statusOf(await request("POST", instancePath(id, "start"), { body, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend: options?.beforeSend }), "running");
     },
 
     async signInInstance(id: string, ask: CloudSignInAsk): Promise<CloudComputerSignInAnswer> {
@@ -908,13 +913,14 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       await request("POST", CLOUD_PATHS.phoneChat, { body: { phoneId: input.phoneId, chatId: input.chatId } });
     },
 
-    async phoneStart(input): Promise<CloudPhoneStart> {
+    async phoneStart(input, beforeSend): Promise<CloudPhoneStart> {
       // `providers`: the phones this brain can drive; a server picks Revyl only for a brain that names it.
       // `launchValues`: this brain passes launch arguments and env values to every provider's launch.
       return await request("POST", CLOUD_PATHS.phone, {
         // Provider device boot (especially Revyl cold start + build metadata check) can exceed 20s;
         // match the Worker's start budget so desktop never times out while a billable phone is starting.
         timeoutMs: 135_000,
+        beforeSend,
         body: {
           ...(input.device ? { device: input.device } : {}),
           ...(input.attach ? { attach: true } : {}),
