@@ -36248,7 +36248,7 @@ function removeDeadDevAccountStores(root: string): void {
   }
 }
 
-type ServeStartupReport = { mode: "off" | "capture" | "flush" };
+type ServeStartupReport = { mode: "off" | "capture" | "flush"; recoveryCode?: AdeRecoveryErrorCode };
 
 async function runServe(
   rest: string[],
@@ -43378,6 +43378,7 @@ async function runServe(
         socketPath: serveSocketPath,
         component: /sync host|mobile sync/i.test(details) ? "sync_host" : "brain_startup",
       });
+      startupReport.recoveryCode = code;
       if (code === "socket_owned_by_other" && startupReport.mode === "capture") startupReport.mode = "off";
     }
     throw error;
@@ -53864,7 +53865,7 @@ async function runParsedCli(
         // The wipe and sync-loop error logs already create issues. Other
         // startup failures reach main as handled errors before forced exit.
         if (startupReport.mode === "flush" || (startupReport.mode === "capture" && !isExpectedRefusal && !(error instanceof CliToolError))) {
-          if (startupReport.mode === "capture") reportBrainFailure("serve", error);
+          if (startupReport.mode === "capture") reportBrainFailure("serve", error, startupReport.recoveryCode);
           await withTimeout(flushSentry(2_000), 2_000, "Brain startup report timed out").catch(() => {});
         }
         throw error;

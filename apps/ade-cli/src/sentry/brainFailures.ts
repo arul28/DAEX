@@ -55,7 +55,29 @@ function failureKind(stage: Stage, error: Error): string | null {
   return stage === "serve" || stage === "sync_initialize" ? "unexpected" : null;
 }
 
-export function reportBrainFailure(stage: Stage, error: unknown): void {
+// The shared filter only retains these closed codes. Do not attach a
+// platform message, SQL statement or the full recovery record.
+const detailCodes = new Set([
+  "EIO", "EMFILE", "ENFILE", "ENOMEM", "MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND", "ERR_DLOPEN_FAILED",
+  "ERR_INTERNAL_ASSERTION", "ERR_ASSERTION", "db_integrity", "migration_incomplete", "migration_unknown_state",
+]);
+const sqliteDetails = new Map([
+  [1, "SQLITE_ERROR"], [8, "SQLITE_READONLY"], [10, "SQLITE_IOERR"], [11, "SQLITE_CORRUPT"],
+  [14, "SQLITE_CANTOPEN"], [19, "SQLITE_CONSTRAINT"], [21, "SQLITE_MISUSE"], [26, "SQLITE_NOTADB"],
+]);
+
+function detailCode(error: Error, recoveryCode?: string): string | undefined {
+  const { code, errcode } = error as Error & { code?: unknown; errcode?: unknown };
+  if (typeof errcode === "number") return sqliteDetails.get(errcode & 0xff);
+  if (typeof code === "string" && detailCodes.has(code)) return code;
+  if (typeof code === "string" && code.startsWith("SQLITE_")) {
+    for (const key of sqliteDetails.values()) if (code === key || code.startsWith(key + "_")) return key;
+  }
+  if (recoveryCode && detailCodes.has(recoveryCode)) return recoveryCode;
+  return undefined;
+}
+
+export function reportBrainFailure(stage: Stage, error: unknown, recoveryCode?: string): void {
   try {
     if (!limiter || !(error instanceof Error) || reported.has(error) || wasReportedToSentry(error)) return;
     const kind = failureKind(stage, error);
@@ -65,7 +87,10 @@ export function reportBrainFailure(stage: Stage, error: unknown): void {
     reported.add(error);
     captureProblem("DAEX operation failed", {
       level: stage === "serve" ? "fatal" : "error",
-      tags: { daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind },
+      tags: {
+        daex_isolated: "brain_failure", area: "brain", stage, failure_kind: kind,
+        detail_code: detailCode(error, recoveryCode),
+      },
       fingerprint: ["brain", stage, kind],
     });
   } catch {
