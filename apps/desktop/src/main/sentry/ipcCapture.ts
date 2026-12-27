@@ -251,6 +251,10 @@ function reportRepeatedPersonFailure(channel: string, label: string, error: unkn
   const failure = personFailureKind(error);
   if (!personFailureRepeats([label, ...failure].join("\u0000"), Date.now())) return;
   const failureClass = failure[0];
+  // The Windows driver's save check can fail before a session opens. Attribute
+  // only this known disconnect on the triggering attempt, never free text.
+  const logonFailed = label === "mac_desktop.setupWindows" && failureClass === "WINDOWS_DESKTOP_SIGN_IN_FAILED"
+    && error instanceof Error && error.message.endsWith("(Remote Desktop 2055)");
   // No message: it can name the person's machine or files. The Sentry Log
   // `ipc.expected.<label>` beside it has the scrubbed text.
   captureProblem(`${label} keeps failing for a person: ${failureClass}`, {
@@ -264,6 +268,7 @@ function reportRepeatedPersonFailure(channel: string, label: string, error: unkn
     extra: {
       expectedKind: expectedErrorKind(error) ?? null,
       logEvent: `ipc.expected.${label}`,
+      ...(logonFailed ? { rdpDisconnectReason: 2055 } : {}),
     },
     fingerprint: ["ipc-expected-repeat", label, ...failure],
   });
