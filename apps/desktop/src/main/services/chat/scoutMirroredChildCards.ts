@@ -78,9 +78,10 @@ export type ChildCardLink = { parentId: string; subagent: boolean; stays: boolea
 /**
  * Where a child's card shows: in `toId` here, or (`away`) with a parent this
  * service does not have, reached through the last chat of `path`. `path` starts
- * with the chat that asks (or that brought the card here).
+ * with the chat that asks (or that brought the card here). `fromPeer` (away
+ * only): that last chat reports to nobody, so a scout there does not show it.
  */
-export type ChildCardRoute = { toId: string; away: boolean; path: readonly string[] };
+export type ChildCardRoute = { toId: string; away: boolean; path: readonly string[]; fromPeer?: true };
 
 /**
  * The nearest Lead above a chat, by the crew Work shows under it (`crewOf`): a
@@ -100,7 +101,8 @@ export function routeChildCard(
   for (let at = link; at?.stays && !path.includes(at.parentId); at = deps.linkOf(at.parentId)) {
     const place = deps.placeOf(at.parentId);
     if (place === "none" || (place === "scout" && (passedOn || path.length > 1 || !at.subagent))) return null;
-    if (place !== "between") return { toId: at.parentId, away: place === "away", path };
+    if (place === "away") return { toId: at.parentId, away: true, path, ...(at.subagent ? {} : { fromPeer: true as const }) };
+    if (place !== "between") return { toId: at.parentId, away: false, path };
     path.push(at.parentId);
   }
   return null;

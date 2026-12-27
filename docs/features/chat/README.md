@@ -156,7 +156,9 @@ capabilities with no 55% thread wipes, no repo-write lockout, and no 30-wake cap
   computer passes the card on (`child_card:<that chat>:child_card:…`). An answer in any
   place closes it everywhere. It moves when a parent, the spawn type or a Lead changes
   (`moveChildCards`), and closes when its chat is deleted or its cloud computer is gone
-  (`closeCardsOfLostChild`). A scout has only its own subagents' cards. A crew chat that
+  (`closeCardsOfLostChild`). When the project of a chat between is closed, the card is passed
+  on as it opens (`passOnWaitingChildCards`), and a card that ends meanwhile closes at the
+  Lead without it (`closePassedOnCard`). A scout has only its own subagents' cards. A crew chat that
   waits with no card there gets one line above the composer with its agent's words
   (`askWordsOf`). Both switch the Lead's avatar to `blocked`: its own shape, head tilted, eyes on the person
   (DAEX's pose on both platforms, not the engine's `!`). "Where should iPhone work

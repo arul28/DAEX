@@ -205,6 +205,14 @@ describe("cards of a Lead's crew", () => {
       open = [card];
       expect(service.receiveExternalChildPendingInput(card)).toBe(true);
       expect(sent).toEqual([{ kind: "open", parentSessionId: "lead-far", childSessionId: middle, childItemId: itemId }]);
+      // Its project was closed as the card came: opening it passes the card on, once.
+      sent.length = 0;
+      service.passOnWaitingChildCards();
+      expect(sent).toEqual([{ kind: "open", parentSessionId: "lead-far", childSessionId: middle, childItemId: itemId }]);
+      open = [card, { ...card, parentSessionId: "lead-far", childSessionId: middle, childItemId: itemId }];
+      service.passOnWaitingChildCards();
+      expect(sent).toHaveLength(1);
+      open = [card];
 
       // Both ask the chat between about the card, as an answer from the Lead does.
       expect(service.isUserOnlyPendingInput({ sessionId: middle, itemId })).toBe(false);
@@ -214,11 +222,72 @@ describe("cards of a Lead's crew", () => {
       // It never opened there, so nothing closes there.
       expect([cards(middle), told(middle, itemId)]).toEqual([[], []]);
 
+      // The question ended while this project was closed: opening it brings nothing back, and a late answer goes nowhere.
+      open = [];
+      sent.length = 0;
+      respond.mockClear();
+      service.passOnWaitingChildCards();
+      await expect(service.respondToInput({ sessionId: middle, itemId, decision: "accept" })).rejects.toThrow();
+      expect([sent, respond.mock.calls, cards(middle)]).toEqual([[], [], []]);
+
       // A scout shows only its own subagents' cards, not a peer's.
       open = [{ ...card, parentSessionId: scout, fromPeer: true }];
       expect(service.receiveExternalChildPendingInput(open[0]!)).toBe(false);
       expect(service.isUserOnlyPendingInput({ sessionId: scout, itemId })).toBe(false);
       expect(cards(scout)).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
+
+  it("keeps the card at its Lead when the chat between is replaced and then deleted", async () => {
+    const { service, chat, lead, cards, ask, told } = crew();
+    const top = await lead("Lead");
+    const first = await chat("First", top);
+    const second = await chat("Second", top);
+    const deep = await chat("Deep", first);
+    const { itemId, answer } = await ask(deep);
+    const id = mirroredChildCardItemId(deep, itemId);
+    service.setParent({ sessionId: deep, parentSessionId: second });
+    await service.deleteSession({ sessionId: first });
+    expect(cards(top).map((card) => card.itemId)).toEqual([id]);
+    expect(told(top, id)).toEqual(["open"]);
+    await service.respondToInput({ sessionId: top, itemId: id, decision: "accept", answers: { target: "prod" } });
+    expect(await answer).toMatchObject({ decision: "accept" });
+    expect(told(top, id)).toEqual(["open", "accepted"]);
+  });
+
+  it("tells a parent elsewhere when the chat becomes a peer and a subagent again: a scout follows, a Lead keeps its one card", async () => {
+    const { service, chat, lead, cards, ask, told } = crew();
+    const top = await lead("Lead");
+    const scout = (await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" })).id;
+    const sent: ExternalChildPendingInputEvent[] = [];
+    const restore = setExternalParentRouter({
+      route: () => true,
+      respondToExternalChildPendingInput: async () => undefined,
+      mirrorChildPendingInput: (event) => { sent.push(event); },
+    });
+    try {
+      rememberExternalChat("parent-far", { scope: null, machineKey: "mac-far", machineName: "Mac", permissionLevel: "full-auto" });
+      const helper = await chat("Helper", "parent-far");
+      const { itemId, answer } = await ask(helper);
+      service.setSpawnKind({ sessionId: helper, spawnKind: "peer", actingAgentSessionId: "parent-far" });
+      service.setSpawnKind({ sessionId: helper, spawnKind: "subagent", actingAgentSessionId: "parent-far" });
+      expect(sent.map((event) => [event.kind, event.kind === "open" && event.fromPeer === true])).toEqual([["open", false], ["open", true], ["open", false]]);
+
+      // The same three events, as a scout and a Lead on that side get them.
+      const steps = (parentSessionId: string) => sent.map((event) => {
+        service.receiveExternalChildPendingInput({ ...event, parentSessionId, childSessionId: "helper-far" });
+        return cards(parentSessionId).length;
+      });
+      const id = mirroredChildCardItemId("helper-far", itemId);
+      expect(steps(scout)).toEqual([1, 0, 1]);
+      expect(told(scout, id)).toEqual(["open", "cancelled", "open"]);
+      service.receiveExternalChildPendingInput({ kind: "resolved", parentSessionId: scout, childSessionId: "helper-far", childItemId: itemId, resolution: "cancelled" });
+      expect(steps(top)).toEqual([1, 1, 1]);
+      expect(told(top, id)).toEqual(["open"]);
+      await service.respondToInput({ sessionId: helper, itemId, decision: "cancel" });
+      await answer;
     } finally {
       restore();
     }

@@ -69413,7 +69413,7 @@ export function createAgentChatService(args: {
       childProjectRoot: projectRoot,
       childItemId,
       ...(turnId ? { childTurnId: turnId } : {}),
-      ...(childCardLinkOf(viaId)?.subagent === false ? { fromPeer: true } : {}),
+      ...(route.fromPeer ? { fromPeer: true } : {}),
       eventKind: descriptor.kind,
       ...(descriptor.requestKind ? { requestKind: descriptor.requestKind } : {}),
       description: descriptor.description,
@@ -69521,7 +69521,10 @@ export function createAgentChatService(args: {
     for (const [id, { route, childId, itemId }] of shown) {
       const now = opening.get(id)?.route ?? (shownChildCards.has(id) ? childCardRouteOf(childId) : null);
       if (now && sameChildCardRoute(now, route)) {
-        opening.delete(id);
+        // The way there can differ: the chat it passed before must not take the card down when it goes.
+        if (shownChildCards.has(id)) shownChildCards.set(id, { childId, itemId, route: now });
+        // A parent elsewhere decides by `fromPeer`, so it hears a change of it.
+        if (now.fromPeer === route.fromPeer) opening.delete(id);
         continue;
       }
       shownChildCards.delete(id);
@@ -69532,6 +69535,22 @@ export function createAgentChatService(args: {
       if (!openChildCardAt(card.route, card.childId, card.itemId, mirroredCardDescriptor(card.request), card.request, card.turnId)) continue;
       if (!card.external) shownChildCards.set(id, { childId: card.childId, itemId: card.itemId, route: card.route });
       else if (!card.route.away) rememberExternalCard(id, card.external, card.route.toId);
+    }
+  };
+
+  /**
+   * As this project opens: passes on the open cards that came for a chat here
+   * while it was closed. Those that are with the next parent already stay.
+   */
+  const passOnWaitingChildCards = (): void => {
+    const router = getExternalParentRouter();
+    for (const { childId, itemId, route, request, external } of openChildCards().values()) {
+      if (!external || !route.away) continue;
+      const viaId = route.path.at(-1)!;
+      const passedId = cardIdFrom(viaId, childId, itemId);
+      const there = router?.collectExternalChildPendingInputs?.(route.toId) ?? [];
+      if (there.some((card) => card.childSessionId === viaId && card.childItemId === passedId)) continue;
+      openChildCardAt(route, childId, itemId, mirroredCardDescriptor(request), request);
     }
   };
 
@@ -69653,8 +69672,19 @@ export function createAgentChatService(args: {
       mirroredCardsChangedIn(shownIn);
       return true;
     }
-    if (!route) return false;
+    if (!route) {
+      // Its chat became a peer: a scout shows it no more.
+      if (takeExternalMirroredCard(parentSessionId, mirroredId)) {
+        closeMirroredCard(parentSessionId, mirroredId, { resolution: "cancelled" });
+        mirroredCardsChangedIn(parentSessionId);
+      }
+      return false;
+    }
     if (!route.away) {
+      const known = externalMirroredChildCards.get(mirroredId);
+      // Only that changed: the same card stays, without a second open.
+      const staysOpen = known !== undefined && externalCardShownIn(known) === route.toId
+        && Boolean(known.fromPeer) !== Boolean(event.fromPeer);
       rememberExternalCard(mirroredId, {
         parentSessionId,
         childSessionId: event.childSessionId,
@@ -69663,6 +69693,7 @@ export function createAgentChatService(args: {
         request: event.request,
         ...(event.fromPeer ? { fromPeer: true } : {}),
       }, route.toId);
+      if (staysOpen) return true;
     }
     return openChildCardAt(route, event.childSessionId, event.childItemId, { ...event, kind: event.eventKind }, event.request);
   };
@@ -117648,6 +117679,7 @@ ${schedule.prompt}`
       });
     },
     receiveExternalChildPendingInput,
+    passOnWaitingChildCards,
     /**
      * The brain's wake router could not reach this child's parent elsewhere:
      * it is gone, or every retry for a day failed. Leaves the same notice the

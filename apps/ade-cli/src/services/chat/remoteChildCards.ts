@@ -215,6 +215,11 @@ export function createRemoteCardSender(deps: {
       else cards.set(key, { event, ...target, attempts: 0, queuedAt: at, nextAttemptAt: at, sending: false });
       void flush(key);
     },
+    /** The parent id an open card went to, by the chat that brought it there. */
+    openParentOf(childSessionId: string, childItemId: string): string | null {
+      const card = cards.get(`${childSessionId}\0${childItemId}`);
+      return card?.event.kind === "open" ? card.event.parentSessionId : null;
+    },
     /** Sends what is due: a card that did not arrive, or an open one worth saying again. */
     async retryDue(): Promise<void> {
       await Promise.all([...cards].filter(([, card]) => card.nextAttemptAt <= deps.now()).map(([key]) => flush(key)));

@@ -95,7 +95,7 @@ import {
   type RemoteCardAnswerPayload,
   type RemoteCardPayload,
 } from "./remoteChildCards";
-import { isPassedOnCard } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
+import { isPassedOnCard, mirroredChildCardItemId } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 
 /** What one machine sends another to wake a parent there. */
 export type RemoteWakePayload = {
@@ -3671,6 +3671,17 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (child.provisioning) markRemoteChildStarted(child.childSessionId);
   };
 
+  /** A card ended while the project of its parent is closed, so that chat cannot say it where it passed the card on. */
+  const closePassedOnCard = (event: ExternalChildPendingInputEvent): void => {
+    if (event.kind !== "resolved") return;
+    const childSessionId = event.parentSessionId.trim();
+    const childItemId = mirroredChildCardItemId(event.childSessionId, event.childItemId);
+    const parentSessionId = [...activeMirroredCards.values()]
+      .find((card) => card.childSessionId === childSessionId && card.childItemId === childItemId)?.parentSessionId
+      ?? cardSender?.openParentOf(childSessionId, childItemId);
+    if (parentSessionId) router.mirrorChildPendingInput?.({ ...event, parentSessionId, childSessionId, childItemId });
+  };
+
   /** Shows (or closes) a mirrored card in the parent, when its scope is open; an opening one reads `activeMirroredCards`. */
   const showMirroredCard = async (event: ExternalChildPendingInputEvent, parentScope: ExternalChatScope | null): Promise<void> => {
     const key = mirroredCardKey(event.parentSessionId, event.childSessionId, event.childItemId);
@@ -3684,6 +3695,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       const service = located?.runtime.agentChatService;
       if (!located || !service?.receiveExternalChildPendingInput) {
         if (event.kind === "open") clearShown();
+        else closePassedOnCard(event);
         return;
       }
       const accepted: boolean | void = service.receiveExternalChildPendingInput(event);
@@ -3837,6 +3849,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     if (existing) {
       existing.childMachineKey = child.machineKey;
       existing.lastSeenAt = now();
+      const wasPeer = existing.fromPeer;
+      existing.fromPeer = card.fromPeer;
       // Only suppress repeat pushes when the live coordinator runtime already
       // accepted this card; if the parent was promoted/warmed since the first
       // push or its runtime booted/restarted, re-emit cleanly now.
@@ -3846,7 +3860,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         delete existing.shownRuntime;
         return "delivered";
       }
-      if (existing.shownRuntime?.deref() === located.runtime) return "delivered";
+      if (existing.shownRuntime?.deref() === located.runtime && wasPeer === card.fromPeer) return "delivered";
       await showMirroredCard(toMirrorOpenEvent(existing), child.parentScope);
       return "delivered";
     }
@@ -4318,6 +4332,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     warnEvent: string,
     warnMeta: Record<string, unknown>,
     fn: (runtime: AdeRuntime) => void,
+    whenClosed?: () => void,
   ): void => {
     const context = externalChatContext(parentSessionId);
     const scope = context?.scope ?? null;
@@ -4328,10 +4343,14 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     } else if (scope.kind === "project") {
       runtimePromise = deps.scopeRegistry.getIfBooted(scope.projectId)?.then((found) => found.runtime) ?? null;
     }
-    if (!runtimePromise) return;
+    if (!runtimePromise) {
+      whenClosed?.();
+      return;
+    }
     void runtimePromise
       .then((runtime) => {
         if (runtime) fn(runtime);
+        else whenClosed?.();
       })
       .catch((error: unknown) => {
         deps.logger?.warn(warnEvent, {
@@ -4798,7 +4817,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           if (accepted !== false && active) active.shownRuntime = new WeakRef(runtime);
           else if (active) delete active.shownRuntime;
         }
-      });
+      }, () => closePassedOnCard(event));
     },
     collectExternalChildPendingInputs(parentSessionId: string) {
       const trimmed = parentSessionId.trim();
