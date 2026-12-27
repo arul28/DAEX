@@ -1,3 +1,4 @@
+import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
 import { createProjectCopyService } from "../projects/projectCopyService";
 import { COPY_ACTIONS, hostedCreateInput, projectSyncOptions } from "../../../shared/projectCopyPlan";
 import { MAX_DICTATION_PREVIEW_SAMPLES } from "../../../shared/voiceCapture";
@@ -374,7 +375,8 @@ import type {
   RestoreLaneResult,
   ResolveLaneBranchDriftArgs,
   ResolveLaneBranchDriftResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteLaneRequest,
   RestoreDeletedLaneArgs,
   DockLayout,
   FileChangeEvent,
@@ -8571,11 +8573,13 @@ export function registerIpc({
     }
   });
 
-  handle(IPC.lanesDelete, async (_event, arg: DeleteLaneArgs): Promise<void> => {
+  handle(IPC.lanesDelete, async (_event, request: DeleteLaneRequest) => {
+    const arg = { ...request, ...readDeleteLaneTarget(request) };
     const ctx = ensureLaneContext();
     const teardownEnv = await buildLaneEnvTeardown(ctx, arg.laneId, { includeArchived: true });
-    await ctx.laneService.delete(arg, { teardownEnv });
+    const result = await ctx.laneService.delete(arg, { teardownEnv });
     releaseLaneRuntimeResources(ctx, arg.laneId);
+    return result;
   });
 
   handle(IPC.lanesDeleteCancel, async (_event, arg: { laneId: string }) => {
@@ -8597,6 +8601,9 @@ export function registerIpc({
 
   handle(IPC.lanesRestoreDeleted, async (_event, arg: RestoreDeletedLaneArgs) =>
     ensureLaneContext().laneService.restoreDeletedLane(arg));
+
+  handle(IPC.lanesDeleteGithubBranch, async (_event, arg: DeleteGithubBranchArgs) =>
+    ensureLaneContext().laneService.deleteGithubBranch(arg));
 
   handle(IPC.lanesRemoveDeleted, async (_event, arg: { id: string }) =>
     ensureLaneContext().laneService.removeDeletedLane(arg));

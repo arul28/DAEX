@@ -71,7 +71,7 @@ import {
   type CloudSponsoredConsent,
 } from "../shared/adeCloud";
 import { ADE_FREE_MODELS, adeFreeNextReset } from "../shared/adeFreeModels";
-import { cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot } from "../shared/cloudLaneLife";
+import { CLOUD_LINUX_AT_REST_WORK_MESSAGE, cloudLaneJobSizeFields, cloudLaneJobStageIds, type CloudLaneChangeTierArgs, type CloudLaneJobSnapshot, type CloudLaneWorkState } from "../shared/cloudLaneLife";
 import { cloudAllSizes, cloudShapeOfSizeId, cloudTierKindOf, cloudTierOfMachine } from "../shared/cloudTiers";
 import { githubRepoOf, type CloudLaneMachine, type CloudLaneWithoutComputer } from "../shared/cloudLaneLaunch";
 import {
@@ -788,6 +788,20 @@ function mockCleanup(machines: CloudLaneMachine[], planId: "free" | "plus" | "pr
   const computers = choices.slice(0, Math.max(0, choices.length - computerLimit));
   const facts = { planId, usedGb, limitGb: usedGb, computerCount: choices.length, computerLimit };
   return { ...facts, computers, choices, startsAt, freeing: null, sentence: planCleanupSentence(facts) };
+}
+
+/** As the real check answers: a lane marked `unpushed` has work, one that sleeps with neither mark can't be read. */
+function mockWorkState(spec: LaneSpec | undefined): CloudLaneWorkState {
+  if (spec?.unpushed) {
+    const laneName = spec.lane ?? "";
+    return {
+      unpushed: true,
+      unpushedLanes: [{ laneId: mockLaneIdOf(spec), laneName, branchRef: `ade/${laneName}`, primary: false, dirty: true, files: 3, ahead: 2, state: "unpushed" }],
+      message: null,
+    };
+  }
+  if (spec?.state === "asleep" && !spec.clean) return { unpushed: null, unpushedLanes: [], message: CLOUD_LINUX_AT_REST_WORK_MESSAGE, canWakeToCheck: true };
+  return { unpushed: false, unpushedLanes: [], message: null };
 }
 
 /** Saved chats whose computer ADE deleted, for the `idle` preview: fake ids and text only. */
@@ -1513,7 +1527,7 @@ export function applyBrowserMockCloud(ade: any): void {
         return { ok: true };
       }
       if (method === "listJobs") return [];
-      if (method === "workState") return { unpushed: false, checked: true };
+      if (method === "workState") return mockWorkState(fix.lanes.find((spec) => spec.id === (args as { instanceId: string }).instanceId));
       console.info(`[browser mock] cloud.laneLife ${method}`);
       if (method === "changeTier") return mockTierJob(machines, args as CloudLaneChangeTierArgs);
       if (method === "retryJob" || method === "promoteJobNow" || method === "cancelJob" || method === "dismissJob") return null;

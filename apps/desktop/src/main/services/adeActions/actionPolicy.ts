@@ -1032,6 +1032,7 @@ export const ADE_ACTION_ALLOWLIST: Partial<Record<AdeActionDomain, readonly stri
     "refreshSnapshots",
     "removeDeletedLane",
     "restoreDeletedLane",
+    "deleteGithubBranch",
     "rebaseAbort",
     "rebasePush",
     "rebaseRollback",
