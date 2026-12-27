@@ -116,7 +116,8 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     message: null,
     copyKept: true,
     githubBranch: risk.remoteBranchExists,
-    canKeepChats: risk.canKeepChats === true,
+    // Keeping chats needs a host that understands the protected delete request.
+    canKeepChats: risk.canKeepChats === true && risk.canBindBranch === true,
     canBindBranch: risk.canBindBranch === true,
     running: risk.activeChatCount + risk.activePtyCount,
     ...(risk.folderOnlyCommitCount ? { folderOnlyCommits: risk.folderOnlyCommitCount } : {}),

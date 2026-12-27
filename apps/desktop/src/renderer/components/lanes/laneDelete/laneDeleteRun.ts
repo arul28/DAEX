@@ -103,14 +103,14 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   const { target, choices } = pick;
   if (!pin) return { pick, deleted: false, stays: ["Its computer isn't connected."] };
   const canBind = pick.work.canBindBranch === true;
-  if ((choices.keepChats && pick.work.canKeepChats !== true) || (choices.githubBranch && (!canBind || !target.branchRef))) {
+  if ((choices.keepChats && (!canBind || pick.work.canKeepChats !== true)) || (choices.githubBranch && (!canBind || !target.branchRef))) {
     return { pick, deleted: false, stays: ["This computer couldn't confirm those choices. Open Delete again."] };
   }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
   try {
     const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete({
-      ...(canBind || choices.keepChats ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
+      ...(canBind ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
       expectedBranchRef: target.branchRef,
       force: pick.takeWork,
       deleteBranch: choices.localBranch,
