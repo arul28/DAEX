@@ -38438,28 +38438,35 @@ async function runServe(
         listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
-      const projects = records
-        .map((record, index) => {
-          // The checks above are the only look at the folder: a blocking one
-          // on a mount that never answers would hold the whole brain. A
-          // refused project is there (it froze while opening), and a disk
-          // that did not answer in time may still hold its folder.
-          const refused = scopeRegistry.isOpenBlocked(record.projectId);
-          const state = refused ? "unknown" : states[index];
-          return toMobileProjectSummary(record, {
-            isAvailable: state === "present" || state === "unknown",
-            ...(state === "gone" ? { exists: false } : {}),
-            // Registry rows carry no lane data; read the count off disk so the
-            // catalog does not advertise "0 lanes" for every project. A root
-            // that isn't on this machine has nothing to read — skip the disk
-            // work and leave the summary's default count.
-            // Nor for a folder that is refused or does not answer: the count
-            // opens its database, on the drive that would freeze the brain.
-            ...(state === "present"
-              ? { laneCount: headlessProjectLaneCount(record.rootPath) }
-              : {}),
-          });
-        });
+      // Cold counts synchronously open each project's SQLite database and
+      // inspect its worktrees. Give other requests a turn during long scans.
+      const projects: SyncMobileProjectSummary[] = [];
+      let sliceStart = performance.now();
+      for (const [index, record] of records.entries()) {
+        if (performance.now() - sliceStart >= 8) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          sliceStart = performance.now();
+        }
+        // The checks above are the only look at the folder: a blocking one
+        // on a mount that never answers would hold the whole brain. A
+        // refused project is there (it froze while opening), and a disk
+        // that did not answer in time may still hold its folder.
+        const refused = scopeRegistry.isOpenBlocked(record.projectId);
+        const state = refused ? "unknown" : states[index];
+        projects.push(toMobileProjectSummary(record, {
+          isAvailable: state === "present" || state === "unknown",
+          ...(state === "gone" ? { exists: false } : {}),
+          // Registry rows carry no lane data; read the count off disk so the
+          // catalog does not advertise "0 lanes" for every project. A root
+          // that isn't on this machine has nothing to read — skip the disk
+          // work and leave the summary's default count.
+          // Nor for a folder that is refused or does not answer: the count
+          // opens its database, on the drive that would freeze the brain.
+          ...(state === "present"
+            ? { laneCount: headlessProjectLaneCount(record.rootPath) }
+            : {}),
+        }));
+      }
       return {
         projects: markActiveHostProjectOpen(projects, activeHostProjectId),
       };
