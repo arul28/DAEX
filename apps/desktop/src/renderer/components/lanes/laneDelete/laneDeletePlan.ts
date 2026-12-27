@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { BRAND } from "../../../../shared/brand";
 import { cloudWorkLanesFromBackups, type CloudLaneWorkLane } from "../../../../shared/cloudLaneLife";
-import type { OpenProjectBinding, PrSummary } from "../../../../shared/types";
+import type { OpenProjectBinding, PrSummary, TerminalSessionSummary } from "../../../../shared/types";
 import { ipcErrorMessage } from "../../../lib/format";
 import { sameRepositoryNow } from "../../../state/accountProjectListStore";
 import { useActiveRepositoryReader } from "../../../state/repositoryScope";
@@ -38,6 +38,26 @@ export type LaneDeletePlace =
 /** What the delete of a lane with no computer left behind, or null when all of it went. */
 export type LaneRemains = { stays: string | null };
 
+/** One chat listed under a lane in Delete Lead. Individual ticks appear only when `onChange` is provided. */
+export type LeadLaneChat = {
+  session: TerminalSessionSummary;
+  role: "lead" | "crew" | "other";
+  checked: boolean;
+  isNew?: boolean;
+  done?: boolean;
+  onChange?: (checked: boolean) => void;
+};
+
+/** Lead-only row details rendered inside the shared `LaneDeleteForm`. */
+export type LeadLaneDetails = {
+  own: boolean;
+  mark?: { emoji?: string | null; icon?: string | null; color: string | null };
+  computer?: string;
+  error?: string;
+  done?: boolean;
+  chats: readonly LeadLaneChat[];
+};
+
 export type LaneDeleteTarget = {
   /** Its row's key: two computers can hold the same lane id. */
   key: string;
@@ -59,6 +79,10 @@ export type LaneDeleteTarget = {
   releaseChats?: () => Promise<void>;
   /** Its tick can't be changed, and why. */
   fixed?: { ticked: boolean; why: string };
+  /** Runs immediately before each destructive attempt (including a Cloud retry without a copy); throw to abort on change. */
+  beforeDelete?: () => Promise<void>;
+  /** Delete Lead row presentation: groups, mark, computer, failure/done state, and named chats. */
+  leadDetails?: LeadLaneDetails;
 };
 
 /** What a lane holds that is nowhere else, as its own check read it. */
