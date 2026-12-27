@@ -36,7 +36,7 @@ import { compareUpdateVersions } from "../../../shared/updateVersions";
 export const ANNOUNCEMENTS_SEEN_STORAGE_KEY = "ade.announcements.seen.v1";
 const LAST_SHOWN_STORAGE_KEY = "ade.announcements.lastShownAt.v1";
 export const FIRST_AVAILABLE_STORAGE_KEY = "ade.announcements.firstAvailableAt.v1";
-const HELD_STORAGE_KEY = "ade.announcements.held.v1";
+const HELD_PAGES_STORE = "ade.announcements.held.v1";
 const LAST_AFTER_UPDATE_SHOWN_STORAGE_KEY = "ade.announcements.lastAfterUpdateAt.v1";
 const LAST_ANNOUNCED_VERSION_STORAGE_KEY = "ade.announcements.lastAnnouncedVersion.v1";
 
@@ -91,7 +91,7 @@ const announcementsLastShownStore = createLocalStore({
 type HeldPages = { version: string | null; ids: readonly string[] };
 const NOTHING_HELD: HeldPages = { version: null, ids: [] };
 const heldStore = createLocalStore<HeldPages>({
-  key: HELD_STORAGE_KEY,
+  key: HELD_PAGES_STORE,
   event: "ade:announcements-held",
   parse: (stored) => {
     const record = storedRecord(stored);
