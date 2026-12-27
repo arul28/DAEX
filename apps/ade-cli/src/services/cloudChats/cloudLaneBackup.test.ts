@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_BACKUP_MAX_REPORT_LANES, SAVED_STASHES_LINE_ID } from "../../../../account-directory/src/cloud/contract";
-import { fakeServer } from "../../test/cloudLaneBackupServer";
+import { fakeServer, setOriginUrl } from "../../test/cloudLaneBackupServer";
 import { pushCloudComputerWork, saveStashesAfterPush, withStashLine } from "../power/cloudPushWork";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
@@ -56,20 +56,6 @@ const write = (dir: string, file: string, content: string | Buffer) => {
   fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
   fs.writeFileSync(path.join(dir, file), content);
 };
-
-/** Rewrites `[remote "origin"]`'s `url` in a copied `.git/config` so each test stays isolated from the shared template. */
-function setOriginUrl(repoDir: string, originPath: string): void {
-  const configPath = path.join(repoDir, ".git", "config");
-  const raw = fs.readFileSync(configPath, "utf8");
-  const normalized = originPath.replace(/\\/g, "/");
-  let replaced = false;
-  const updated = raw.replace(/(\[remote "origin"\][\s\S]*?^\s*url\s*=\s*).+$/m, (_match, prefix: string) => {
-    replaced = true;
-    return `${prefix}${normalized}`;
-  });
-  if (!replaced) throw new Error(`Could not rewrite origin url in ${configPath}`);
-  fs.writeFileSync(configPath, updated, "utf8");
-}
 
 /** GitHub as a bare repository with `main` and the lane's branch at one pushed commit, copied from the once-seeded template. */
 function seedOrigin(): { origin: string; source: string } {
@@ -453,11 +439,13 @@ describe("lane backups", () => {
     expect(treeOf(target)).toEqual(treeOf(source));
   }, TEST_TIMEOUT_MS);
 
-  it.each(["detached", "other branch"])("a clean unpushed ancestor on %s returns with the recorded branch", async (checkout) => {
+  it.each(["detached", "other branch", "pushed branch"])("a clean ancestor on %s returns with the recorded branch", async (checkout) => {
     const { origin, source } = seedOrigin();
     const server = fakeServer();
-    write(source, "edit.txt", "first\n");
-    git(source, "commit", "-qam", "first");
+    if (checkout !== "pushed branch") {
+      write(source, "edit.txt", "first\n");
+      git(source, "commit", "-qam", "first");
+    }
     const first = git(source, "rev-parse", "HEAD");
     write(source, "edit.txt", "second\n");
     git(source, "commit", "-qam", "second");
@@ -473,12 +461,25 @@ describe("lane backups", () => {
     expect(git(target, "rev-parse", "HEAD", "HEAD^")).toBe([second, first].join("\n"));
     expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8")).toBe("second\n");
 
-    // A copy tied to the recorded branch cannot be replaced by files from the checkout.
-    git(source, "switch", "-q", BRANCH);
     fs.appendFileSync(path.join(source, ".git/info/exclude"), "\nlocal-only\n");
+    const key = `key-old/${ignoredCopyId(LANE)}`;
+    write(source, "local-only", "other");
+    expect(await save(server, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });
+    expect(server.rows.has(key)).toBe(false);
+    if (checkout === "pushed branch") {
+      git(source, "switch", "-q", BRANCH);
+      const racing = fakeServer();
+      const commit = racing.api.commitLaneBackup;
+      racing.api.commitLaneBackup = (...args) => {
+        git(source, "switch", "-q", "other");
+        return commit(...args);
+      };
+      expect(await save(racing, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });
+      expect(racing.rows.has(key)).toBe(false);
+    }
+    git(source, "switch", "-q", BRANCH);
     write(source, "local-only", "recorded");
     expect(await save(server, source)).toMatchObject({ state: "current" });
-    const key = `key-old/${ignoredCopyId(LANE)}`;
     const previous = server.rows.get(key);
     expect(previous?.ignoredOf?.branchRef).toBe(BRANCH);
     git(source, "switch", "-q", ...(checkout === "detached" ? ["--detach", first] : ["other"]));

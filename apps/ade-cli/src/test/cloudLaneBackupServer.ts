@@ -1,5 +1,21 @@
+import fs from "node:fs";
+import path from "node:path";
 import type { CloudBackupReport, CloudLaneBackup, CloudLaneBackupFacts } from "../../../account-directory/src/cloud/contract";
 import type { CloudApiClient } from "../../../desktop/src/shared/cloudApiClient";
+
+/** Rewrites `[remote "origin"]`'s `url` in a copied `.git/config` so each test stays isolated from the shared template. */
+export function setOriginUrl(repoDir: string, originPath: string): void {
+  const configPath = path.join(repoDir, ".git", "config");
+  const raw = fs.readFileSync(configPath, "utf8");
+  const normalized = originPath.replace(/\\/g, "/");
+  let replaced = false;
+  const updated = raw.replace(/(\[remote "origin"\][\s\S]*?^\s*url\s*=\s*).+$/m, (_match, prefix: string) => {
+    replaced = true;
+    return `${prefix}${normalized}`;
+  });
+  if (!replaced) throw new Error(`Could not rewrite origin url in ${configPath}`);
+  fs.writeFileSync(configPath, updated, "utf8");
+}
 
 /** The account server as the computer sees it: backups in memory, one per (machine, lane). */
 export function fakeServer() {
