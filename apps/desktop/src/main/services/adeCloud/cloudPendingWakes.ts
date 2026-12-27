@@ -47,8 +47,8 @@ export async function orderWakeTransition<T>(
 ): Promise<T> {
   const earlier = [...transitions].filter((task) => task.scope === scope && task.id === id
     && (task.kind === "cleanup") !== (kind === "cleanup"));
-  let finish!: () => void;
-  const done = new Promise<void>((resolve) => { finish = resolve; });
+  let release!: () => void;
+  const done = new Promise<void>((resolve) => { release = resolve; });
   const task = { scope, id, kind, done };
   transitions.add(task);
   try {
@@ -62,7 +62,7 @@ export async function orderWakeTransition<T>(
     return result;
   } finally {
     transitions.delete(task);
-    finish();
+    release();
   }
 }
 
