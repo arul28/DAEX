@@ -164,14 +164,11 @@ export function leadAttempt(input: {
       const place = { ...pick.target.place, remove: () => removeChats(row) };
       return [{ ...pick, target: { ...pick.target, place } }];
     }
-    // The shared runner treats releases as best effort. Reuse the same result
-    // at the final gate so a failed release can never become a successful Keep.
-    let releasing: Promise<void> | undefined;
+    // The runner verifies before releasing and again before each Cloud delete.
     const releaseChats = row.kind === "cloud" && row.source.state === "live" && pick.choices.keepChats
-      ? () => releasing ??= releaseKept(row)
+      ? () => releaseKept(row)
       : undefined;
     const beforeDelete = async () => {
-      if (releaseChats) await releaseChats();
       if (!pick.choices.keepChats && row.chats.some(({ session }) => progress.released.has(chatKey(row, session.id)))) {
         throw new Error("A chat has already been released. Keep chats or untick this lane.");
       }

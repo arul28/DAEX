@@ -110,7 +110,10 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         ? { place: { kind: "cloud" as const, instanceId: source.cloud.instanceId, hasLane: true, pin: source.pin },
             origin: source.cloud.projectOrigin,
             unseenChats: source.state === "asleep" ? `${laneName} is asleep. Deleting it also deletes any chats missing from this list.` : null }
-        : { place: { kind: "local" as const, pin: source.pin } }),
+        : {
+            place: { kind: "local" as const, pin: source.pin },
+            expectedSessionIds: row.chats.map(({ session }) => session.id),
+          }),
     };
   };
   const plan = useLaneDelete({ targets: rows.map(targetFor), active: true, mayBeEmpty: true });
@@ -195,7 +198,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
       };
     });
     const leadDetails = {
-      own: row.own, mark: row.mark, done, chats, error: errors[row.key],
+      own: row.own, mark: row.mark, still: source.state !== "live", done, chats, error: errors[row.key],
       computer: source.cloud ? BRAND.CLOUD_NAME : source.name + (source.state === "off" ? ", off" : ""),
     };
     return { ...state, target: { ...state.target, leadDetails } };
@@ -268,7 +271,7 @@ export function DeleteLeadDialog(props: DeleteLeadDialogProps) {
         setArrivals((before) => new Set([...before, ...fresh]));
         failure.lead = `${count(added, "new chat")}. Check them, then try again.`;
       } else if (!Object.keys(failure).length) {
-        failure.lead = ("subjectError" in result && typeof result.subjectError === "string" && result.subjectError) || "The Lead couldn't be deleted.";
+        failure.lead = result.subjectError || "The Lead couldn't be deleted.";
       }
     } catch (error) {
       failure.lead = message(error);
