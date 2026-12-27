@@ -838,10 +838,10 @@ sends `timersDontCount` (`idleCleanupEntries`). A warning always gives its full 
 computer that only a schedule kept is never deleted the day this began.
 
 A computer is deleted only while it rests with every lane saved
-(`saveBeforeDelete`, needs `backup_rest_at`); otherwise it is held with a reason
+(the delete gate's `rested_save`, needs `backup_rest_at`); otherwise it is held with a reason
 and re-read with a doubling wait. The lane stays (reason `idle_cleanup`) and the
-next message makes a new computer. The warning lists ignored files that would be
-lost (`cloudIgnoredFiles.ts`); for a disk over 20 GB it also says why the
+next message makes a new computer. The warning counts ignored files that no
+save holds (`cloudIgnoredFiles.ts`; an older computer saves none of them); for a disk over 20 GB it also says why the
 computer goes sooner and that nothing outside the lane's folder (Docker volumes,
 virtual machines) is saved. A disk grow that shortens the days says so before
 it runs and on its chat card (`idleDaysAfterGrowSentence`).
@@ -904,8 +904,9 @@ for the current branch tips.
   `setAside`) until the lane gets them back or the 30 days end.
 - **A local branch that no lane names** (made by hand, or kept when its lane was
   deleted) is work too, while it has commits that no branch or pull request on
-  GitHub, no lane's own branch and no squash merge holds (`unownedBranches.ts`,
-  a fixed number of git calls a round). The save makes one more entry for it,
+  GitHub and no lane's own branch holds (`unownedBranches.ts`,
+  a fixed number of git calls a round). Files that look the same on GitHub are
+  no proof: a commit and its revert give the base's files. The save makes one more entry for it,
   `branch:<hash>`, after the lanes: the time can end during a long list of old
   branches. The work check (`cloudPushWork.ts`) and the
   dashboard name it; a free never pushes it. When GitHub doesn't say which pull
@@ -944,30 +945,122 @@ for the current branch tips.
 - **A new file staged past the ignore rules** (`git add -f`) stays staged after a
   restore, so the next save still sees it.
 
+- **Small files git ignores**, such as `.env`, are one more entry a lane,
+  `ignored:<hash>` (`cloudIgnoredCopy.ts`): sealed like the rest, put back at
+  the same path with the same mode, and never in a commit, a log or an error. Inside
+  the seal it names its lane and branch (`ignoredOf`), so a lane with no other
+  saved work comes back as itself. Limits:
+  2 MB a file, 20 MB a lane (`CLOUD_IGNORED_FILE_MAX_BYTES`,
+  `CLOUD_IGNORED_FILES_MAX_BYTES`), inside the lane and account caps. Dependency,
+  build and cache folders are left out (`REBUILDABLE`, `cloudIgnoredFiles.ts`). A file outside
+  them that doesn't fit fails the save, so the computer stays. No name reaches
+  the server: the disk report has counts only, and `copied` is the server's own
+  record of the last save (`cloud_computer_saves`). Migration 0163 removes the
+  names that older reports left there. A file that can't go back
+  (another one is there, or a link on Windows) leaves every copy that has it
+  stored, the lane's and the main folder's, and the person is told how many
+  (`savedWorkLeftSentence`).
 - After each save, `POST /cloud/backups/report` names every lane and those branches; it is
   `current` only when each is clean or saved. A report holds 200 lines: above
   that, saved branches are left out first, then clean lanes. The sleep request names the report,
   then `backup_rest_at` is set; any start clears it.
-- Every cleanup uses `saveBeforeDelete`. Non-idle cleanups first run
-  `prepare-stop --for-delete`, which freezes new turns and terminals
-  (`cloudDeleteFreeze.ts`) so nothing is written after the save.
-- **Restore**: a lane launch applies the newest backup (`applyHandoffGitBundle`)
+- **One gate for every delete** (`deleteGate.ts`): `deleteComputer` takes a
+  `DeletePass`, and only the gate makes one, for a lane delete, a scout's, an
+  archive, the idle cleanup, a plan change, a free, a move and the retry job. It takes
+  the delete's claim first, then reads the computer (`getInstance`: only that
+  read says "gone", never a 404 of a command) and the reason again. The reasons:
+  - the last save holds everything: it is the very report, and the very rest,
+    that this delete counts on, and it says `ignored_saved = 1`. A count of
+    zero files from an older report proves nothing;
+  - a person said to delete it without a copy (`withoutCopy`: "Delete without a
+    copy", "Delete anyway"). No cleanup has this reason: it keeps the computer
+    and says why;
+  - another computer took its place, with its files.
+- **Moving a lane to this computer.** The app sends `verifiedGit` to
+  `POST /cloud/lanes/without-computer/:lane/moved` only after checking the Git
+  work arrived or was already there. It names the source machine key and the
+  saved fingerprint. Only that retired copy can go, while it still matches
+  the lane, repository and branch and has no pending replacement. Other Git
+  versions stay. With `keepBackups` or no receipt (older apps), the move still
+  finishes and all Git copies stay. Staged versions are handled separately.
+  Eligible ignored files go to the 30-day undo when cleanup runs. Shared
+  main-folder files stay while a sibling needs them.
+- **One gate decides every delete of a computer** (`deleteThroughGate`,
+  `cloud/deleteGate.ts`, whose header lists every proof it takes). First the
+  claim, then the proof, read by the gate itself, then the delete. A computer
+  that anyone used goes only with a complete save made under that claim while
+  `prepare-stop --for-delete` froze it (`cloudDeleteFreeze.ts`), with the save it
+  went to sleep with and no start since (the provider's own history shows that
+  sleep and nothing after it), or with the person's "Delete without a copy" for
+  that very computer (`cloud_delete_asks`). One that never joined the account
+  goes with that word only: DAEX can't see if it holds work. For one the
+  provider says it doesn't have, only the row closes: the provider never gets a
+  delete, now or later, so were that answer wrong, the computer is still there. A delete that doesn't happen ends its own
+  freeze, never another's. When the provider doesn't answer, the computer may be
+  gone: it stays claimed, stopped and free (`owedDeletes.ts`) until the provider
+  confirms. `check-repo-invariants.mjs` refuses a delete outside the gate.
+- **A person's delete ends without its caller.** Cloudflare ends a request's work 30
+  seconds after its caller left, and a save can take minutes. So the claim
+  writes down what was asked (`cloud_delete_asks`), and 10 minutes later the
+  minute cron takes the claim over and does the same delete through the same
+  gate, once, with a new save (`cloud/deleteAsks.ts`). It never uses a "Delete
+  without a copy": cut off, that delete ends. A delete that ends with the
+  computer still there gives everything back, and the person gets one email that
+  the lane was not deleted: its row stays until the mail service took it, five
+  tries at most. A server job's or an app's own delete has no row there, nor the
+  one that an installed app does for a deleted chat's borrowed computer (it names
+  that chat as `who`). While the provider says that the computer is gone, or
+  doesn't say, the claim stays, however old: the close finds the row by it. What runs
+  after a delete (the undo's copies, the saved chats) is written in the batch that
+  closes the row, also when the minute cron finds the computer gone because the
+  delete's request died right after the provider did it. The same table and
+  tick delete the computer a deleted chat had borrowed, while that chat is still
+  deleted; that one is tried again every 15 minutes while it can't be saved.
+- **Restore**: a lane launch applies the newest retired backup of its project and branch (`applyHandoffGitBundle`)
   unless the lane has its own diverging work. After that,
   `restoreUnownedBranches` makes the old computer's other branches again from
   its backups of the same project. A branch that exists is never touched, a
   failure never stops the lane, and such a backup goes as a lane's does: marked
   restored, then deleted once the new computer's own copy is stored. A lane
-  moved to the person's own computer deletes it as soon as the branch is there.
+  moved to the person's own computer releases these separate branches by id.
+  When something of it isn't back, that move stops before its cleanup, so the
+  lane stays on DAEX Cloud with its copies and a new try goes on.
 - **Get this lane's work** (`CloudLaneSavedWork.tsx`): download the patch, or on
   desktop open it as a new `ade-saved/...` branch in this computer's own copy of
   the project, whichever copy the tab shows.
 - **What people are told**: backups are always on, with no switch. The **Saved
   lane work** card in Settings > DAEX Cloud (desktop and web) always shows,
-  with or without saved work, and says what is saved, that ignored files are
-  not, where it is kept and that DAEX's servers can open it, the caps, how long
+  with or without saved work, and says what is saved, which ignored files are,
+  where it is kept and that DAEX's servers can open it, the caps, how long
   it stays, and to push to GitHub. The words are `CLOUD_BACKUP_ABOUT_SENTENCES`
   (`contract.ts`), which the website's `/security` page also uses; change them
   with the code they describe.
+- **A deleted lane's copies stay 30 days** (`deletedLanes.ts`,
+  `CLOUD_DELETED_LANE_KEEP_MS`), as a local lane's do, listed in Settings ›
+  Deleted & Archived › Recently deleted (`GET /cloud/lanes/deleted`), with the
+  files git ignores. So do those of a computer that held no lane, and of a
+  deleted Scout's. The server makes the last save itself (the gate above), also
+  for an older app. 409 `work_not_saved` or
+  `work_changed` deletes nothing; `withoutCopy` ("Delete without a copy") is the
+  person's way past it, also for a sleeping lane whose save DAEX can't be sure of. Restore makes it a lane without a computer again, until
+  the 30 days end. A removal claims its lane first (`removing_at`), so a restore
+  and a cleanup never both win, and a delete cleans up only what it kept itself
+  (`deleted_at`): a lane restored while its delete still runs keeps its copies.
+  When the account's 1 GB is full, the oldest
+  deleted lane goes first. An account delete removes all at once.
+- **An archived lane keeps no computer** (`laneArchive.ts`). Every report before a
+  rest says whether the lane is archived (`archivedAt`, null when it is in use)
+  and which lanes on the computer are in use (`lanesInUse`). A last report with
+  `allSaved` says that its chats, histories and ignored files are saved too. The
+  minute tick then deletes the computer, only while it still rests from that
+  report, no other lane there is in use and no message or timed wake-up waits;
+  a report that doesn't say so (an older computer) keeps it. The lane stays,
+  archived, with its chats, and its next message after Unarchive makes a new
+  computer. A lane whose computer sleeps is archived and unarchived with
+  `/cloud/lanes/archived/:lane`, with no wake: its computer asks what changed
+  when it next wakes, before any message goes on (`cloudLaneArchiveAsks.ts`). If
+  a save fails or doesn't fit, the lane is archived and its computer stays
+  asleep with the work: the answer says why (`computerStays`).
 - Sealed with the account key (encryption at rest, not end to end). Git LFS and
   submodule changes can't travel (that lane fails its backup and the computer is
   kept). A main folder with no commit yet is read against `FIRST_COMMIT`: with no
@@ -2650,9 +2743,9 @@ A chat can keep its agent where it runs while offloading heavy tools (`app-contr
 - **"Safe to delete" needs proof (`provenSafe`, `cloudDashboardModel.ts`).** The row and "Free up space" say it only for a computer that rests, whose own checks from this very rest (not older than its last save report, `backups.savedAt`) say that every lane is saved and on GitHub, that no file git ignores would be lost, that Docker holds no container or volume (`CloudLaneWork.dockerData`), and that the pull request of the lane's current branch is merged (`CloudLaneWork.prs`, one for each lane; the pull request of an earlier branch never counts). Anything unread, older or incomplete gives no advice: the button is then "Open". Older computers and servers leave these fields out, so they give none either. The checks don't read files outside the lanes' folders.
 - **UI:** The chat header shows the chat's own cloud computer first, then one pill + `CloudMachineCard` per borrowed one ("Mac · borrowed · On"; `CloudLaneHeaderButton`, `useCloudRunnersForChat`), a CLI session's header included; Settings › DAEX Cloud marks it "Borrowed", and its tools stream inside the Work tools pane (`workToolCatalog.ts`). The iPhone app shows the same pair (`CloudLaneHeaderStateButton.swift`), in a CLI session too, and names a borrowed computer on its Cloud page and in the sheet of the computer limit (`CloudComputerLimitSheet.swift`).
 - **Pricing v3 ads: one ad covers one computer.** In a chat on the person's own machine, a message counts for the computer it borrowed (`adProof.ts`, `useActiveCloudRunnerForChat`). In a chat on a DAEX Cloud computer it counts for that computer only, so the borrowed one is full price: the approval card, the header card and `cloudAdPriceWords.ts` (`cloudChatRunner`) say so. The bottom-left sidebar card (`sponsoredCards.ts`) is a separate ad for one other awake computer, a borrowed one included.
-- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; a Lead deleted without its threads takes only what it borrowed itself (`DeleteLeadDialog`, `WorkLeadActions.swift`); archiving puts it to sleep; reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`); the machine it arrives on says so too (`finishCrossMachineArrival`), since the one it left can go offline first. The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`). Before it asks, the desktop reads the chats that own a borrowed computer, and the parents above them, that no list holds, on every connected machine (`readBorrowers`), and draws the sentence on its own line (`borrowedLead.tsx`). For a lane whose computer is gone it reads the lane's saved chats and CLI sessions from the account, and the question says so when it couldn't read them all (`readWarningForLaneWithoutComputer`). The iPhone does the same read (`readUnlistedBorrowers` in `SyncService+Cloud.swift`), only in the open projects of a repository a computer was borrowed for: a request that names a closed project would start it. Its words are in `CloudBorrowedDeleteWords`. For a whole cloud computer it goes by what the server said about each borrowing chat (`runnerChatInstanceIds`). A borrowed computer deleted by itself gets one question that says what goes, with no check for unpushed work: it holds no lane. A dialog that draws it itself uses `useBorrowedWarning`, which the React compiler leaves alone: it reads stores.
+- **It goes with its chat.** Deleting a chat, its side chat or its lane deletes what those chats borrowed; a Lead deleted without its threads takes only what it borrowed itself (`DeleteLeadDialog`, `WorkLeadActions.swift`); archiving puts it to sleep, and the server then deletes it when it rests with no work of its own (`laneArchive.ts`, `POST /cloud/runner-chat/archived`); reopening a chat cancels a delete that is still waiting. A chat that goes on under a new id (moved to another machine, made into a scout, or reopened from Recently deleted) takes its computer along (`chatMoved`, `POST /cloud/runner-chat`); the machine it arrives on says so too (`finishCrossMachineArrival`), since the one it left can go offline first. The delete questions on desktop, web and iPhone, and the approval cards an agent's delete shows, name the borrowed computer first (`cloudRunnerDeleteWords.ts`, `cloudRunnerDeleteNotice.ts`, `cloudPrependingBorrowedDelete`). Before it asks, the desktop reads the chats that own a borrowed computer, and the parents above them, that no list holds, on every connected machine (`readBorrowers`), and draws the sentence on its own line (`borrowedLead.tsx`). For a lane whose computer is gone it reads the lane's saved chats and CLI sessions from the account, and the question says so when it couldn't read them all (`readWarningForLaneWithoutComputer`). The iPhone does the same read (`readUnlistedBorrowers` in `SyncService+Cloud.swift`), only in the open projects of a repository a computer was borrowed for: a request that names a closed project would start it. Its words are in `CloudBorrowedDeleteWords`. For a whole cloud computer it goes by what the server said about each borrowing chat (`runnerChatInstanceIds`). A borrowed computer deleted by itself gets one question that says what goes; when the server can't save its work, the app asks again ("Delete without a copy"). A dialog that draws it itself uses `useBorrowedWarning`, which the React compiler leaves alone: it reads stores.
   - The machine the chat lives on does it: `cloudRunnerRelease.ts` (one per brain) writes the delete to `cloud/runner-releases.json` in the brain's home first, so it survives a restart or a lost connection, and keeps watching until a launch still in flight could no longer add one. Signed out, what waits is for the account that was signed in last (a brain that started signed out doesn't know it: the idle cleanup removes that computer), and a sign-in starts it again at once; an account with no DAEX Cloud access keeps its waiting deletes and is asked again hours later. Only a delete DAEX Cloud itself keeps refusing for a week is given up. A chat's move to its new id waits in the same file and goes first: a chat deleted before its computer reached it takes the computer along, one reopened again keeps it.
-  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) marks the computer owed, which stops its meter, then deletes it; the sweep retries a refusal (`owedDeletes.ts`, `deleteOwedComputers`). It skips a chat that also lives on another computer, one a size change moved it to included: the new computer saves a chat only after new work, so `cloud_computer_moves` keeps which computer took the place of which, for chats in a lane and in none. It is written when a move is done, never while one runs: when the old computer closes, whoever closes it, or when both stay (a chat with later work on the old one lives only there and goes with it; the old one's other saved chats outlive it, `replacedAt` in `store.ts`). A server's move that failed, or whose copy never started, writes none: its lane stayed on the old computer. A change or a delete that an app still sends to the old computer goes to the new one by it (`movedTo`, `sessionEdits.ts`), and what the old one had not read yet goes with it (`closedComputerStatements`). The list of computers says on which cloud computers the chat of each borrowed one lives (`runnerChatInstanceIds`, read the same way). A freed lane that comes back on a new computer isn't that: a CLI copy the old one left behind ends there. Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A borrowed computer deleted by itself is marked owed first too, so a refusal never keeps charging: from the mark on its time costs nothing, whoever closes it (`stretchChargeEnd`, and `cronReconcile.ts` for the day's check). When a cloud computer or a saved chat goes, what it borrowed is released first, and the saved copy stays until that worked: a chat delete that could not do it answers 503, never "nothing to delete". What a failed runner launch left is deleted too, and the chat's next start never gets it.
+  - The server does it when that machine can't: a deleted cloud lane's own brain is gone with its computer, and a chat deleted while its computer sleeps is not heard there. `releaseBorrowedComputersForChats` (`runnerComputers.ts`) notes the release, and the minute tick deletes the computer through the delete gate once its own work is saved (`laneArchive.ts`); until then it stays listed and charged, and one asleep without a complete save stays until someone wakes or deletes it. Undoing the chat's delete before that keeps it. It skips a chat that also lives on another computer, one a size change moved it to included: the new computer saves a chat only after new work, so `cloud_computer_moves` keeps which computer took the place of which, for chats in a lane and in none. It is written when a move is done, never while one runs: when the old computer closes, whoever closes it, or when both stay (a chat with later work on the old one lives only there and goes with it; the old one's other saved chats outlive it, `replacedAt` in `store.ts`). A server's move that failed, or whose copy never started, writes none: its lane stayed on the old computer. A change or a delete that an app still sends to the old computer goes to the new one by it (`movedTo`, `sessionEdits.ts`), and what the old one had not read yet goes with it (`closedComputerStatements`). The list of computers says on which cloud computers the chat of each borrowed one lives (`runnerChatInstanceIds`, read the same way). A freed lane that comes back on a new computer isn't that: a CLI copy the old one left behind ends there. Deleting saved chats or CLI copies whose computer is already gone releases too, only when the request says they end there (`?ended=1`, `CLOUD_CHATS_ENDED_QUERY`, `releaseComputersOfEndedCopies`); a move clears the same copies without it, and a chat that moved to the person's own machine keeps what it borrowed whatever copy is deleted. A delete that passed the gate and that the provider refused is owed, so a refusal never keeps charging: from the mark on its time costs nothing, whoever closes it (`stretchChargeEnd`, and `cronReconcile.ts` for the day's check). When a cloud computer or a saved chat goes, what it borrowed is released first, and the saved copy stays until that worked: a chat delete that could not do it answers 503, never "nothing to delete". What a failed runner launch left is deleted too, and the chat's next start never gets it.
   - A move, a size change, freeing a lane's computer and the idle cleanup leave the borrowed computer alone.
 
 ### A new lane
@@ -2880,7 +2973,10 @@ and cloud automations send it with no computer. Routes:
   computer before it makes a new one. The exception is a computer the person
   used before the chat started (`launchComputerUse.ts`): a terminal or work
   named by its brain (`/use`, the activity report), another chat's copy or ad
-  proof on it, an outside agent's message, or an automation run. The server
+  proof on it, an outside agent's message, an automation run, or a command that an
+  app ran there (`/exec`), also before it joined, and also one sent with
+  `onlyIfRunning`. No command runs before that use is written (503 when it can't
+  be) or while a delete holds the computer (409). The server
   keeps such a computer, and a Retry makes the new one beside it, within the
   computer limit. The launch record's `computerInUse` says so (on the active
   list too). A cancel keeps such a computer as well: the launch ends, and the
@@ -2912,7 +3008,7 @@ and cloud automations send it with no computer. Routes:
 - **A launch whose computer goes away** (`endLaunchOfComputerStatement`): a chat
   or lane launch is `cancelled` when its agent had started (its agent stage is
   `done` or `warning`; a setup step still in the background fails nothing), or
-  when the person deleted the lane or its project, also if it had failed. Any
+  when the person deleted the lane or its project, or archived the lane, also if it had failed. Any
   other one is `failed`: a move, a cleanup or a lost computer is not a delete by
   the person. A Retry makes a new computer only while the agent stage has not
   begun, so no prompt runs twice. The record's `computerDeleted` marks all of
@@ -3059,7 +3155,7 @@ no answer starts no move.
 Other account routes: `POST /cloud/instances/:id/sign-in` (the computer's own
 DAEX sign-in, again), `POST /cloud/instances/:id/sign-ins` (remote provider
 sign-in, `CLOUD_REMOTE_SIGN_IN`), `POST /cloud/projects/computers/delete` (a
-project's computers, `saveBeforeDelete`). The typed client is
+project's computers, through the delete gate). The typed client is
 `apps/desktop/src/shared/cloudApiClient.ts`; `/cloud/*` answers a browser only on
 `WEB_CLIENT_ORIGIN`.
 
@@ -3129,7 +3225,7 @@ never a pin.
   wake): its warning shows that read's work, Delete waits for the read, and
   it sends that read's stamp the same way.
   The server deletes only while the computer still rests from that same
-  rest, in the claim's one write (`claimSavedDelete`); a start since, from
+  rest, read again under the claim (`passDeleteGate`); a start since, from
   any device, refuses it with `409 work_changed` or `computer_awake`, nothing
   is deleted, and the person checks again (a notice, not a failure).
 - **Keep the lane on a fresh computer**: push first, then the server deletes the
@@ -3185,8 +3281,9 @@ never a pin.
     computer in the write that checks this (`claimComputerDelete`,
     `idle_deleting_at`) and gives it back when the provider refuses, so a move
     and a delete never run on one computer at once, nor two deletes (409
-    `computer_deleting`). A delete runs to its end when its caller goes away; a
-    claim left by one that died counts for nothing after 20 minutes
+    `computer_deleting`, "This lane is being deleted."). A delete whose request was
+    cut off is finished or ended by the minute cron after 10 minutes (`cloud/deleteAsks.ts`);
+    any other claim whose holder died counts for nothing after 20
     (`deleteClaimCutoff`), and the computer reads as its own status again. When the
     provider deleted the computer but its row couldn't be closed
     (`ComputerCloseError`), the claim and the lane's keep mark stay: the next tick
@@ -3229,7 +3326,7 @@ never a pin.
     (`moveFromInstanceId`) charges both from the start.
   - An undone move deletes its new computer. While the provider refuses that delete
     the computer is stopped, gone from every list and free, and the minute sweep
-    tries again until it goes (`markDeleteOwed`, as for a cancelled start).
+    tries again until it goes (`owedDeletes.ts`, as for a cancelled start).
 - **A failed move that kept its new computer** (`keepTarget`: the old one is
   gone) offers **Open the new computer** in place of Retry
   (`openKeptMoveTarget`): it connects that computer and opens the lane there, or
