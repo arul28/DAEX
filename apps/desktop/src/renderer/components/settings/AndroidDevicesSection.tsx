@@ -749,8 +749,29 @@ function AndroidSdkPageBody({
             value={checkingReadySdk ? "Checking…" : moreSummary || undefined}
           >
             {checkingReadySdk ? (
-              <p className="ade-modern-muted">Checking SDK components on {machineLabel}…</p>
+              <ModernRows>
+                <ModernRow
+                  title="Android SDK"
+                  hint={`Checking SDK components on ${machineLabel}…`}
+                  control={!running ? (
+                    <button
+                      type="button"
+                      className="ade-modern-btn"
+                      data-size="sm"
+                      onClick={() => void pickOwnSdk()}
+                      data-android-setup-use-mine=""
+                    >
+                      {sdk.found ? "Use another…" : "Use mine…"}
+                    </button>
+                  ) : undefined}
+                />
+              </ModernRows>
             ) : checklistContent}
+            {showLeadInstall && !running ? (
+              <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 10 }}>
+                {checkAgainButton}
+              </div>
+            ) : null}
           </SettingsMoreRow>
         </SettingsMore>
       ) : null}
