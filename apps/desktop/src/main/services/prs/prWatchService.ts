@@ -657,9 +657,12 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
               watchId: record.id,
               prId: pr.id,
               githubPrNumber: pr.githubPrNumber,
+              ...(pr.repoOwner ? { repoOwner: pr.repoOwner } : {}),
+              ...(pr.repoName ? { repoName: pr.repoName } : {}),
               mode: record.mode,
               ...(checksPassed ? { checksPassed: true as const } : {}),
               changeKinds,
+              ...(evaluation.stop ? { stopReason: evaluation.stop } : {}),
               card: {
                 ...buildPrWatchWakeCard({ ...ctx, watchId: record.id, deliveredAt }),
                 navTarget: {

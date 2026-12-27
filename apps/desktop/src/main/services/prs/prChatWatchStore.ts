@@ -107,6 +107,8 @@ export type ActiveChatWatchEntry = {
   watchId: string;
   prId: string;
   githubPrNumber: number | null;
+  repoOwner?: string | null;
+  repoName?: string | null;
   startedAt: string;
 };
 
@@ -199,10 +201,19 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
    */
   const activeBySession = (): Map<string, ActiveChatWatch> => {
     const bySession = new Map<string, ActiveChatWatch>();
-    let rows: Array<{ id: string; session_id: string; pr_id: string; started_at: string; github_pr_number: number | null }> = [];
+    let rows: Array<{
+      id: string;
+      session_id: string;
+      pr_id: string;
+      started_at: string;
+      github_pr_number: number | null;
+      repo_owner: string | null;
+      repo_name: string | null;
+    }> = [];
     try {
       rows = db.all(
-        `select w.id, w.session_id, w.pr_id, w.started_at, p.github_pr_number
+        `select w.id, w.session_id, w.pr_id, w.started_at,
+                p.github_pr_number, p.repo_owner, p.repo_name
            from pull_request_chat_watches w
            left join pull_requests p on p.id = w.pr_id
           where w.project_id = ? and w.stopped_at is null
@@ -215,14 +226,19 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     }
     for (const row of rows) {
       const existing = bySession.get(row.session_id);
-      // A watch on a PR with no row here (`gh:owner/repo#n`) carries its number in the id.
-      const githubPrNumber = row.github_pr_number ?? parseSyntheticGithubPrId(row.pr_id)?.githubPrNumber ?? null;
+      // A watch on a PR with no row here (`gh:owner/repo#n`) carries its repo + number in the id.
+      const synthetic = parseSyntheticGithubPrId(row.pr_id);
+      const githubPrNumber = row.github_pr_number ?? synthetic?.githubPrNumber ?? null;
+      const repoOwner = row.repo_owner ?? synthetic?.repoOwner ?? null;
+      const repoName = row.repo_name ?? synthetic?.repoName ?? null;
       // Replacing even a non-oldest watch invalidates a quiet report.
       const key = JSON.stringify([row.pr_id, row.started_at]);
       const entry: ActiveChatWatchEntry = {
         watchId: row.id,
         prId: row.pr_id,
         githubPrNumber,
+        ...(repoOwner ? { repoOwner } : {}),
+        ...(repoName ? { repoName } : {}),
         startedAt: row.started_at,
       };
       if (existing) {

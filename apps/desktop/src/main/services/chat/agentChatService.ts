@@ -432,6 +432,8 @@ import {
   countHumanChildMessagesForTurn,
   formatChildRaisedHandAnnotation,
   formatHumanChildMessageAnnotation,
+  isActiveTurnUserMessage,
+  isHumanChildMessage,
   isOpeningTurnUserMessage,
   isRoutineLeadMilestoneTurn,
   messageClearsAttentionMarkers,
@@ -35822,29 +35824,64 @@ export function createAgentChatService(args: {
       turnEnds.beginDone(managed.session.id, event.turnId);
     }
     if (event.type === "user_message" && !options.historicalReceipt) {
-      delete managed.quietReport;
-      delete managed.alertParent;
-      if (managed.session.spawnKind === "subagent" && isOpeningTurnUserMessage(event)) {
-        managed.turnStartContinuations = {
-          turnId: event.turnId?.trim() || null,
-          snapshot: readContinuationSnapshot(managed.session.id),
-        };
+      if (isActiveTurnUserMessage(event)) {
+        const msgTurnId = event.turnId?.trim() || "";
+        const activeTurnId = activeTurnIdForManaged(managed);
+        const isNewOpening = isOpeningTurnUserMessage(event) && (
+          !event.steerId?.trim()
+          || event.codexQueuedOpening === true
+          || (msgTurnId
+            ? msgTurnId !== activeTurnId && managed.turnStartContinuations?.turnId !== msgTurnId
+            : !activeTurnId && !managed.turnStartContinuations)
+        );
+        if (isNewOpening) {
+          if (managed.quietReport && (!msgTurnId || managed.quietReport.turnId !== msgTurnId)) {
+            delete managed.quietReport;
+          }
+          if (managed.alertParent && (!msgTurnId || managed.alertParent.turnId !== msgTurnId)) {
+            delete managed.alertParent;
+          }
+          if (managed.session.spawnKind === "subagent") {
+            managed.turnStartContinuations = {
+              turnId: msgTurnId || null,
+              snapshot: readContinuationSnapshot(managed.session.id),
+            };
+          }
+        } else if (isHumanChildMessage(event)) {
+          // A human steering into the active turn overrides --quiet-report;
+          // keep --alert-parent until delivered or the actual turn changes.
+          delete managed.quietReport;
+        }
       }
-    } else if (
-      event.type === "status"
-      && event.turnStatus === "started"
-      && !options.historicalReceipt
-      && managed.session.spawnKind === "subagent"
-    ) {
-      const startedTurnId = event.turnId?.trim();
-      if (startedTurnId) {
-        if (managed.turnStartContinuations && managed.turnStartContinuations.turnId === null) {
-          managed.turnStartContinuations.turnId = startedTurnId;
-        } else if (managed.turnStartContinuations?.turnId !== startedTurnId) {
-          managed.turnStartContinuations = {
-            turnId: startedTurnId,
-            snapshot: readContinuationSnapshot(managed.session.id),
-          };
+    } else if (event.type === "status" && !options.historicalReceipt) {
+      if (event.turnStatus === "started") {
+        const startedTurnId = event.turnId?.trim();
+        if (startedTurnId) {
+          if (managed.alertParent && managed.alertParent.turnId !== startedTurnId) {
+            delete managed.alertParent;
+          }
+          if (managed.quietReport && managed.quietReport.turnId !== startedTurnId) {
+            delete managed.quietReport;
+          }
+          if (managed.session.spawnKind === "subagent") {
+            if (managed.turnStartContinuations && managed.turnStartContinuations.turnId === null) {
+              managed.turnStartContinuations.turnId = startedTurnId;
+            } else if (managed.turnStartContinuations?.turnId !== startedTurnId) {
+              managed.turnStartContinuations = {
+                turnId: startedTurnId,
+                snapshot: readContinuationSnapshot(managed.session.id),
+              };
+            }
+          }
+        }
+      } else if (event.turnStatus === "interrupted" || event.turnStatus === "failed") {
+        const endedTurnId = event.turnId?.trim();
+        if (
+          managed.turnStartContinuations
+          && (managed.turnStartContinuations.turnId === null
+            || (endedTurnId && managed.turnStartContinuations.turnId === endedTurnId))
+        ) {
+          delete managed.turnStartContinuations;
         }
       }
     }
@@ -36410,6 +36447,14 @@ export function createAgentChatService(args: {
       maybeMoveChainOnFailedTurn(managed, normalizedEvent);
       if (normalizedEvent.waitedOnPerson !== true) {
         reportChildSpawnEnded(managed.session.id, normalizedEvent.status, "done", normalizedEvent.turnId, { quietReport: options.quietReport });
+      }
+      const doneTurnId = normalizedEvent.turnId?.trim();
+      if (
+        managed.turnStartContinuations
+        && (managed.turnStartContinuations.turnId === null
+          || (doneTurnId && managed.turnStartContinuations.turnId === doneTurnId))
+      ) {
+        delete managed.turnStartContinuations;
       }
       managed.lastTurnInterrupted = normalizedEvent.status === "interrupted";
       // Also for a turn that waited on the person: its lines are not
@@ -67753,11 +67798,14 @@ export function createAgentChatService(args: {
               watchId: entry.watchId,
               prId: entry.prId,
               githubPrNumber: entry.githubPrNumber,
+              ...(entry.repoOwner ? { repoOwner: entry.repoOwner } : {}),
+              ...(entry.repoName ? { repoName: entry.repoName } : {}),
               startedAt: entry.startedAt,
             }))
           : [{
               ...(watch.fingerprint ? { prId: watch.fingerprint } : {}),
               githubPrNumber: watch.githubPrNumber,
+              legacyNumberOnly: true as const,
               startedAt: watch.startedAt,
             }];
       }
@@ -80549,6 +80597,9 @@ export function createAgentChatService(args: {
   };
 
   const emitDispatchedSendFailure = (prepared: PreparedSendMessage, error: unknown): void => {
+    if (prepared.managed.turnStartContinuations?.turnId === null) {
+      delete prepared.managed.turnStartContinuations;
+    }
     // The provider path already emitted this turn's error/failed/done set.
     if (error instanceof ChildNoteDeferred || isCursorTurnAlreadyReported(error)) return;
     // A Stop ended the turn it showed. A Codex process that never answered still goes.
