@@ -48,7 +48,7 @@ vi.mock("./parentWakeBatcher", async (importOriginal) => {
 
 describe("DAEX Leads runtime contracts", () => {
   /** One entry per provider turn, in the order turns start: its text, or its messages as they are written. */
-  type Reply = string | (() => AsyncGenerator<string>);
+  type Reply = string | { text: string; tasks: Array<{ task_id: string; task_type: string }> } | (() => AsyncGenerator<string>);
   function mockClaudeReplies(replies: Reply[]): ReturnType<typeof vi.fn> {
     let replyIdx = 0;
     let sessionIdx = 0;
@@ -64,7 +64,11 @@ describe("DAEX Leads runtime contracts", () => {
           return;
         }
         const idx = replyIdx++;
-        const reply = replies[idx] ?? "Done.";
+        const turn = replies[idx] ?? "Done.";
+        const reply = typeof turn === "object" ? turn.text : turn;
+        if (typeof turn === "object") {
+          yield { type: "system", subtype: "background_tasks_changed", tasks: turn.tasks };
+        }
         let part = 0;
         for await (const text of typeof reply === "string" ? [reply] : reply()) {
           const id = `msg-${sid}-${idx}-${part++}`;
@@ -75,10 +79,7 @@ describe("DAEX Leads runtime contracts", () => {
         yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
       })());
       return {
-        send,
-        stream,
-        close: vi.fn(),
-        sessionId: sid,
+        send, stream, close: vi.fn(), sessionId: sid,
         setPermissionMode: vi.fn().mockResolvedValue(undefined),
       } as any;
     };
@@ -186,7 +187,7 @@ describe("DAEX Leads runtime contracts", () => {
     };
     const wakePr = (sessionId: string, num: number, mode: "watch" | "ship", checksPassed?: true) => service.messageSession({
       sessionId, kind: "wake", text: `Update on PR #${num}: ${checksPassed ? "All required checks passed." : "1 new comment."}`,
-      metadata: { prWatchWake: { watchId: `w-${num}`, prId: `pr-${num}`, githubPrNumber: num, mode, ...(checksPassed ? { checksPassed: true as const } : {}), card: { cardId: `card-${num}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${num}`, fallbackText: `PR #${num}` } } },
+      metadata: { prWatchWake: { watchId: `w-${num}`, prId: `pr-${num}`, githubPrNumber: num, mode, ...(checksPassed ? { checksPassed: true as const } : {}), changeKinds: [checksPassed ? "checks_passed" as const : "remarks" as const], card: { cardId: `card-${num}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${num}`, fallbackText: `PR #${num}` } } },
     });
     const waitDone = (id: string, n: number) => vi.waitFor(() => expect(eventsOf(events, id, "done")).toHaveLength(n), { timeout: 5_000 });
     const waitQuiet = (n: number) => vi.waitFor(() => expect(events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.quietProgress === true)).toHaveLength(n));
@@ -403,7 +404,7 @@ describe("DAEX Leads runtime contracts", () => {
       async function* () { yield "Working on it."; endSilently(); },
       "Step one is through.",
       async function* () { yield "Queued step two."; service.postLeadUserUpdate({ sessionId: leadId, text: "Step one shipped." }); endSilently(); yield "Noted."; },
-      "Everything passes.",
+      { text: "Everything passes.", tasks: [{ task_id: "watch", task_type: "monitor" }] },
       async function* () { yield `The mission is done. ${"Every check passes on the final build. ".repeat(6)}`; endSilently(); },
     ]);
     leadId = await createLead(service);
@@ -428,7 +429,7 @@ describe("DAEX Leads runtime contracts", () => {
     const history = (await service.getChatEventHistory(leadId)).events.map((entry) => entry.event as any);
     expect(history.filter((event) => event.type === "text" && event.turnId === quietDone.turnId)).toHaveLength(wakeTexts.length);
 
-    // The crew is done and the answer is written: a stray no-reply cannot swallow it.
+    // Only a passive monitor remains. A stray no-reply must leave the final answer visible.
     await service.sendMessage({ sessionId: child, text: "Step two" });
     await vi.waitFor(() => expect(eventsOf(events, leadId, "done")).toHaveLength(3), { timeout: 5_000 });
     expect(outcomes[2].silent).toBe(false);

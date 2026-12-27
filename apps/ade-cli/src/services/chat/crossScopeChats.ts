@@ -1713,6 +1713,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     runtime.agentChatService?.permissionLevelOf(sessionId) != null
     || runtime.sessionService?.get(sessionId) != null;
 
+  /** The runtime of a scope that is open now. Never boots it. */
+  const openRuntimeOf = async (scope: ExternalChatScope): Promise<AdeRuntime | null> =>
+    scope.kind === "project"
+      ? (await deps.scopeRegistry.getIfBooted(scope.projectId)?.catch(() => null))?.runtime ?? null
+      : await (scope.kind === "bots" ? deps.botsScope : deps.personalChatScope)?.peekRuntime()?.catch(() => null) ?? null;
+
   /** Every runtime open on this machine: projects, personal chats, scouts. Never boots one. */
   const openRuntimes = async (): Promise<AdeRuntime[]> => {
     const projects = deps.projectRegistry.list().map(async (record) =>
@@ -2292,11 +2298,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       return true;
     }
     for (const scope of findChatsOnDisk(sessionId)) {
-      const runtime = scope.kind === "project"
-        ? (await deps.scopeRegistry.getIfBooted(scope.projectId)?.catch(() => null))?.runtime ?? null
-        : scope.kind === "bots"
-          ? await deps.botsScope?.peekRuntime()?.catch(() => null) ?? null
-          : await deps.personalChatScope?.peekRuntime()?.catch(() => null) ?? null;
+      const runtime = await openRuntimeOf(scope);
       // If the scope finished booting concurrently after `locateChat` missed it
       // and actually holds `sessionId`, treat as pending so retry heals instead
       // of permanently deleting the card.
@@ -4102,6 +4104,23 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     // When this outbox gives it up: a delivery that has to wait where it lands
     // (a CLI's turn boundary) stops then, never arriving after its notice.
     const wake = { ...rest, giveUpAt: entry.firstQueuedAt + GIVE_UP_AFTER_MS };
+    if (wake.startupReport) {
+      // It can wait long for a stopped Lead. If the child was taken over,
+      // deleted, or worked again meanwhile, it wakes nobody and only closes the
+      // card. A child's project that is not open cannot say yet, so it waits. A
+      // report passed on for a moved parent can have its child on another machine.
+      const childScope = scopeOfProjectRoot(entry.wake.childProjectRoot);
+      const located = await locateChat(wake.childSessionId, { boot: false, hint: childScope });
+      const childRuntime = located?.runtime ?? (entry.forwardedFrom ? null : await openRuntimeOf(childScope));
+      if (!childRuntime?.agentChatService) {
+        if (!entry.forwardedFrom) return "pending";
+      } else if (!childRuntime.agentChatService.startupReportStands({
+        childSessionId: wake.childSessionId,
+        childTurnId: wake.spawnCompletion.childTurnId ?? "",
+      })) {
+        delete wake.startupReport;
+      }
+    }
     if (entry.target.kind === "local" && entry.target.scope) {
       return await deliverInScope(entry.target.scope, entry.wake.parentSessionId, wake, entry.wake.childProjectRoot);
     }

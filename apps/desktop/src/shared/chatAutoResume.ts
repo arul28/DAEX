@@ -697,10 +697,15 @@ export function restartInterruptedNotice(args: {
   announceThisTurn: boolean;
   hold: Exclude<RestartResumeHold, "awaiting_user"> | null;
   cancelledLine: string;
+  /** The continue is armed but waits: scheduled work is paused. */
+  paused?: boolean;
 }): string {
   const { hold, cancelledLine } = args;
   if (args.announceThisTurn) {
     return `${BRAND.NAME} restarted while this response was running. The interrupted turn was closed; the agent is told on this turn.${cancelledLine}`;
+  }
+  if (hold === null && args.paused) {
+    return `${BRAND.NAME} restarted while this response was running. Scheduled work is paused, so the agent waits. Resume scheduled work or send a message to continue.${cancelledLine}`;
   }
   if (hold === null) {
     return `${BRAND.NAME} restarted while this response was running. The agent picks up where it stopped.${cancelledLine}`;
