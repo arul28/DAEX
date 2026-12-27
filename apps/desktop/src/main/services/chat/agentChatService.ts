@@ -429,6 +429,7 @@ import {
   messageClearsAttentionMarkers,
   resolveSpawnEndedTurnId,
   spawnDeliveryFailedChildTurnId,
+  turnHasChecksPassedPrWatchWake,
 } from "./spawnMissionOwnership";
 import { planGitFileRewind, type GitFileRewindRestore, type GitFileRewindPlan } from "./gitFileRewindPlan";
 import { matchRewindPoint, type RewindMessage } from "./rewindPointMatch";
@@ -70496,7 +70497,9 @@ export function createAgentChatService(args: {
       && isIntermediateTurn
       && Boolean(assistantFinal?.trim())
       && activeContinuation === quiet.continuation;
-    const leadMilestoneQuiet = parentReportMode === "on_milestone" && isIntermediateTurn;
+    const leadMilestoneQuiet = parentReportMode === "on_milestone"
+      && isIntermediateTurn
+      && !turnHasChecksPassedPrWatchWake(readChildHistory(), resolvedTurnId);
     const quietProgress = !alertArmed && (explicitQuietProgress || leadMilestoneQuiet);
     if (quietProgress) spawnCompletion.quietProgress = true;
     if (quiet?.turnId === resolvedTurnId) delete child.quietReport;

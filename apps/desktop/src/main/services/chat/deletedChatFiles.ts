@@ -21,7 +21,7 @@ import { legacyChatTranscriptPaths } from "../storage/legacyChatTranscripts";
 /** As long as a deleted lane's save: a chat restored with its lane finds its history. */
 export const DELETED_CHAT_FILES_KEEP_DAYS = DELETED_LANE_KEEP_DAYS;
 
-type KeptChatLayout = Pick<AdeLayoutPaths, "cacheDir" | "chatSessionsDir" | "chatTranscriptsDir" | "transcriptsDir">;
+type KeptChatLayout = Pick<AdeLayoutPaths, "projectRoot" | "cacheDir" | "chatSessionsDir" | "chatTranscriptsDir" | "transcriptsDir">;
 
 const RECORD_NAME = "session.json";
 const TRANSCRIPT_NAME = "transcript.jsonl";
@@ -94,7 +94,7 @@ export function keepDeletedChatFiles(layout: KeptChatLayout, sessionId: string):
   const record = path.join(layout.chatSessionsDir, `${id}.json`);
   if (!transcript && !exists(record)) return false;
   // A kept copy from an earlier delete of the same id is older than this one.
-  fs.rmSync(dir, { recursive: true, force: true });
+  if (isAtOwnPlace(layout.projectRoot, dir)) fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
   if (exists(record)) moveFile(record, path.join(dir, RECORD_NAME));
   if (exists(`${record}.lkg`)) moveFile(`${record}.lkg`, path.join(dir, `${RECORD_NAME}.lkg`));
@@ -109,10 +109,10 @@ export function findKeptChatTranscript(layout: KeptChatLayout, sessionId: string
   return [path.join(dir, TRANSCRIPT_NAME), path.join(dir, `${TRANSCRIPT_NAME}.gz`)].find(exists) ?? null;
 }
 
-/** Drops a deleted chat's kept files. Never throws. */
+/** Drops a deleted chat's kept files, only from the project's own folder. Never throws. */
 export function discardKeptChatFiles(layout: KeptChatLayout, sessionId: string): void {
   const dir = keptDirFor(layout, sessionId);
-  if (!dir) return;
+  if (!dir || !isAtOwnPlace(layout.projectRoot, dir)) return;
   try {
     fs.rmSync(dir, { recursive: true, force: true });
   } catch {
@@ -127,7 +127,7 @@ export function discardKeptChatFiles(layout: KeptChatLayout, sessionId: string):
  * tried again on the next prune.
  */
 export function pruneKeptChatFiles(
-  layout: KeptChatLayout & Pick<AdeLayoutPaths, "projectRoot">,
+  layout: KeptChatLayout,
   keep: (sessionId: string) => boolean,
   onRemoveFailed?: (sessionId: string, error: unknown) => void,
 ): number {

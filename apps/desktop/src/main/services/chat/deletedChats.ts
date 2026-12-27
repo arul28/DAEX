@@ -1106,7 +1106,10 @@ export function createDeletedChatsService(deps: DeletedChatsServiceDeps) {
       if (live.has(`${row.externalProvider}:${row.externalId}`)) continue;
       try {
         // Neither the agent's copy nor DAEX's kept history: it stays here, as listed.
-        if (!(await reopenSourceFor(row))) continue;
+        if (!(await reopenSourceFor(row))) {
+          out.failed += 1;
+          continue;
+        }
         const result = await reopen({ id: row.id, laneId: args.toLaneId });
         out.reopened.push({ chatSessionId: result.chatSessionId, title: row.title });
       } catch (error) {

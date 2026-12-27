@@ -1868,6 +1868,8 @@ export type AgentChatPrWatchWakeMetadata = {
   prId: string;
   githubPrNumber: number;
   mode: "watch" | "ship";
+  /** Set by PR Watch only when this wake delivers a `checks_passed` change. */
+  checksPassed?: true;
   card: AdeCardPayload;
 };
 

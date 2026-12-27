@@ -32,6 +32,7 @@ import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { personActiveWithin } from "../../state/sponsoredPresence";
+import { clearAdBlockDetected, noteSponsoredBeaconDelivered, reportPotentialAdBlock } from "../../state/sponsoredAdBlocker";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
 const PERSON_ACTIVE_MS = 150_000;
@@ -283,6 +284,16 @@ export function createWebCloudNamespace(
   const { client, commands } = infra;
   const billing = createWebCloudBilling(accountClient);
   const cloudApi = () => webAccountCloudApi(accountClient);
+  const verifyCloudApiReachable = async (): Promise<boolean> => {
+    const api = webAccountCloudApi(accountClient);
+    if (!api) return false;
+    return api.access().then(() => true, () => false);
+  };
+  const isBlockedNetworkError = (error: unknown): boolean => {
+    if (error instanceof Error && error.name === "AbortError") return false;
+    if (error instanceof CloudApiError) return error.code === "network";
+    return error instanceof TypeError;
+  };
   // One change at a time per computer: a size change in place (this tab's) or a move (ADE's server's).
   // A delete or free waits for it; the resizes and the moves each refuse a
   // second change or a Retry, by their own state and the other's.
@@ -908,21 +919,41 @@ export function createWebCloudNamespace(
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };
       // This browser is the web surface: its own Gravity placements.
-      return api.sponsoredAd({ ...input, surface: "web" }).catch((error: unknown) => {
-        if (!(error instanceof Error && error.name === "AbortError")) {
-          forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
-            phase: input.phase ?? "reply",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-        return { ad: null, reason: "unavailable" as const };
-      });
+      return api.sponsoredAd({ ...input, surface: "web" })
+        .then((answer) => {
+          if (input.turnId !== "probe:adblock") clearAdBlockDetected();
+          return answer;
+        })
+        .catch((error: unknown) => {
+          if (isBlockedNetworkError(error)) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "ad" });
+          }
+          if (!(error instanceof Error && error.name === "AbortError")) {
+            forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
+              phase: input.phase ?? "reply",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return { ad: null, reason: "unavailable" as const };
+        });
     },
     // This page may reach Gravity itself (`_headers`: `connect-src https:`).
     sponsoredViewed: async (impUrl) => {
       if (!isGravityUrl(impUrl)) return false;
       // An opaque answer is all a page gets; only a network failure is worth sending again.
-      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(() => true, () => false);
+      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(
+        () => {
+          noteSponsoredBeaconDelivered();
+          return true;
+        },
+        (error: unknown) => {
+          if (error instanceof Error && error.name === "AbortError") return false;
+          if (typeof navigator === "undefined" || navigator.onLine !== false) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "beacon", beaconUrl: impUrl });
+          }
+          return false;
+        },
+      );
     },
     // ADE Free Models: account level, no pin, straight to the account server like the cards.
     setFreeModelsConsent: async (consent, termsVersion) => (await webAccountCloudApi(accountClient)?.freeModelsConsent(consent, termsVersion)) ?? null,

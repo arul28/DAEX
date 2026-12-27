@@ -374,6 +374,7 @@ export const LONG_RUNNING_LOCAL_RUNTIME_ACTION_TIMEOUTS: ReadonlyMap<string, num
   // "Push this branch?" before an ADE Cloud launch: one push of the start branch.
   ["lane.pushCloudStartBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
   ["lane.restoreDeletedLane", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
+  ["lane.deleteGithubBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
   ["lane.switchBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
   ["git.checkoutBranch", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],
   ["lane.unarchive", LANE_GIT_WRITE_ACTION_TIMEOUT_MS],

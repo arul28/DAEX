@@ -701,7 +701,9 @@ import type {
   ResolveLaneBranchDriftResult,
   ArchiveAndReclaimLaneArgs,
   ArchiveAndReclaimLaneResult,
-  DeleteLaneArgs,
+  DeleteGithubBranchArgs,
+  DeleteGithubBranchResult,
+  DeleteLaneRequest,
   DeleteLaneResult,
   DevToolsCheckResult,
   DiffChanges,
@@ -9365,30 +9367,34 @@ const adeBridge = {
       clearGitReadCaches();
       return result;
     },
-    delete: async (args: DeleteLaneArgs, pin?: OpenProjectBinding | null): Promise<void> => {
+    delete: async (args: DeleteLaneRequest, pin?: OpenProjectBinding | null): Promise<DeleteLaneResult> => {
       clearGitReadCaches();
-      rememberLaneDeleteOrigin(args.laneId, pin ?? currentProjectBinding);
+      const laneId = "checkedLaneId" in args ? args.checkedLaneId : args.laneId;
+      rememberLaneDeleteOrigin(laneId, pin ?? currentProjectBinding);
       // A lane on another machine: the machine answers once the delete is
       // under way, and short progress reads say when it is done, so a slow or
       // dropped link cannot fail it (shared/laneDeleteFollow.ts). The machine
       // is fixed here, for the start and every read.
       const remotePin = pin ? (pin.kind === "remote" ? pin : null)
         : currentProjectBinding?.kind === "remote" ? currentProjectBinding : null;
+      let result: DeleteLaneResult | null | undefined;
       if (remotePin) {
-        await deleteLaneAndFollow({
-          laneId: args.laneId,
+        result = await deleteLaneAndFollow({
+          laneId,
           start: () => callPinnedRuntimeAction<DeleteLaneResult>(remotePin, "lane", "delete", { args: { ...args, background: true } }),
           readProgress: () => callPinnedRuntimeAction<LaneDeleteProgress[]>(remotePin, "lane", "listDeleteProgress", {}),
           wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         });
       } else if (pin) {
-        await callPinnedRuntimeAction<void>(pin, "lane", "delete", { args });
+        result = await callPinnedRuntimeAction<DeleteLaneResult>(pin, "lane", "delete", { args });
       } else {
-        await callProjectRuntimeActionOr("lane", "delete", { args }, () =>
+        result = await callProjectRuntimeActionOr<DeleteLaneResult>("lane", "delete", { args }, () =>
           ipcRenderer.invoke(IPC.lanesDelete, args),
         );
       }
       clearGitReadCaches();
+      // An old DAEX deletes the lane and answers with nothing.
+      return result ?? { leftoverWorktree: null };
     },
     cancelDelete: async (
       args: { laneId: string },
@@ -9405,6 +9411,7 @@ const adeBridge = {
     listDeleteProgress: bindScopedInvokeWithoutArgs<LaneDeleteProgress[]>("lane", "listDeleteProgress", IPC.lanesListDeleteProgress),
     listDeleted: bindScopedInvokeWithoutArgs<DeletedLaneSnapshot[]>("lane", "listDeletedLanes", IPC.lanesListDeleted),
     restoreDeleted: bindScopedInvoke<RestoreDeletedLaneArgs, RestoreDeletedLaneResult>("lane", "restoreDeletedLane", IPC.lanesRestoreDeleted),
+    deleteGithubBranch: bindScopedInvoke<DeleteGithubBranchArgs, DeleteGithubBranchResult>("lane", "deleteGithubBranch", IPC.lanesDeleteGithubBranch),
     removeDeleted: bindScopedInvoke<{ id: string }, { removed: boolean }>("lane", "removeDeletedLane", IPC.lanesRemoveDeleted),
     /**
      * "Push this branch?" before an ADE Cloud launch, on the machine that has
