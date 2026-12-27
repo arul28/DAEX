@@ -62,6 +62,100 @@ export const countHumanChildMessagesForTurn = (
   return count;
 };
 
+const isActiveTurnUserMessage = (
+  event: Extract<AgentChatEvent, { type: "user_message" }>,
+): boolean => {
+  if (event.deliveryState === "queued" || event.deliveryState === "failed" || event.deliveryState === "unprocessed") {
+    return false;
+  }
+  const steerId = event.steerId?.trim();
+  if (steerId && !steerReachedModel(event.deliveryState)) return false;
+  return true;
+};
+
+const ownTurnEventId = (event: AgentChatEvent): string => {
+  switch (event.type) {
+    case "user_message":
+    case "status":
+    case "done":
+    case "text":
+    case "reasoning":
+    case "tool_call":
+    case "tool_result":
+    case "error":
+      return event.turnId?.trim() || "";
+    default:
+      return "";
+  }
+};
+
+/**
+ * True when `turnId` was opened (or steered) by a PR Watch / Ship wake whose
+ * structured metadata reported `checksPassed: true`. Handles both direct
+ * `user_message.turnId` (Claude/ACP) and id-less opening `user_message` rows
+ * whose turn id lands on a subsequent own turn event (Codex optimistic start),
+ * without bleeding into later turns.
+ */
+export const turnHasChecksPassedPrWatchWake = (
+  history: readonly AgentChatEventEnvelope[],
+  turnId: string,
+): boolean => {
+  const targetTurnId = turnId.trim();
+  if (!targetTurnId) return false;
+  let historyHasTargetTurnId: boolean | null = null;
+  const hasOwnTargetTurnId = (): boolean => {
+    if (historyHasTargetTurnId !== null) return historyHasTargetTurnId;
+    historyHasTargetTurnId = history.some((envelope) => {
+      if (envelope.provenance?.targetKind === "codex_subagent") return false;
+      return ownTurnEventId(envelope.event) === targetTurnId;
+    });
+    return historyHasTargetTurnId;
+  };
+  for (let index = 0; index < history.length; index += 1) {
+    const envelope = history[index];
+    if (envelope.provenance?.targetKind === "codex_subagent") continue;
+    const event = envelope.event;
+    if (event?.type !== "user_message") continue;
+    if (event.metadata?.prWatchWake?.checksPassed !== true) continue;
+    if (!isActiveTurnUserMessage(event)) continue;
+    const messageTurnId = event.turnId?.trim();
+    if (messageTurnId) {
+      if (messageTurnId === targetTurnId) return true;
+      continue;
+    }
+    if (event.steerId?.trim()) continue;
+    let resolvedId: string | null = null;
+    let boundaryReached = false;
+    for (let next = index + 1; next < history.length; next += 1) {
+      const nextEnvelope = history[next];
+      if (nextEnvelope.provenance?.targetKind === "codex_subagent") continue;
+      const nextEvent = nextEnvelope.event;
+      if (nextEvent.type === "user_message") {
+        if (!nextEvent.steerId?.trim() && isActiveTurnUserMessage(nextEvent)) {
+          boundaryReached = true;
+          break;
+        }
+        continue;
+      }
+      const nextTurnId = ownTurnEventId(nextEvent);
+      if (nextTurnId) {
+        resolvedId = nextTurnId;
+        break;
+      }
+      if (nextEvent.type === "done") {
+        boundaryReached = true;
+        break;
+      }
+    }
+    if (resolvedId) {
+      if (resolvedId === targetTurnId) return true;
+    } else if (!boundaryReached && !hasOwnTargetTurnId()) {
+      return true;
+    }
+  }
+  return false;
+};
+
 export const formatHumanChildMessageAnnotation = (count: number): string | null => {
   if (count <= 0) return null;
   if (count === 1) return "The user also sent 1 message to this chat.";

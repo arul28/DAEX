@@ -11,6 +11,7 @@ import {
   messageClearsAttentionMarkers,
   resolveSpawnEndedTurnId,
   stripHostAuthoredMessageProvenance,
+  turnHasChecksPassedPrWatchWake,
 } from "./spawnMissionOwnership";
 
 const PARENT = "parent-session";
@@ -343,5 +344,102 @@ describe("messageClearsAttentionMarkers", () => {
     expect(messageClearsAttentionMarkers({
       boardMove: { from: "working", to: "needs_you", at: "2026-09-11T00:00:00.000Z", moveId: "m" },
     } as never)).toBe(false);
+  });
+});
+
+describe("turnHasChecksPassedPrWatchWake", () => {
+  const envelopeOf = (
+    event: AgentChatEvent,
+    provenance?: AgentChatEventEnvelope["provenance"],
+  ): AgentChatEventEnvelope => {
+    sequence += 1;
+    return {
+      sessionId: CHILD,
+      sequence,
+      timestamp: new Date(Date.UTC(2026, 7, 11, 0, sequence)).toISOString(),
+      ...(provenance ? { provenance } : {}),
+      event,
+    };
+  };
+  const prWake = (extra: Partial<Extract<AgentChatEvent, { type: "user_message" }>> & { checksPassed?: true }) => {
+    const { checksPassed, ...rest } = extra;
+    return userMessage({
+      ...rest,
+      metadata: {
+        prWatchWake: {
+          watchId: "w-1",
+          prId: "pr-1",
+          githubPrNumber: 4101,
+          mode: "watch",
+          ...(checksPassed ? { checksPassed: true } : {}),
+          card: {
+            cardId: "card-pr-4101",
+            variant: "pr_watch_wake",
+            state: "terminal",
+            title: "PR #4101",
+            fallbackText: "PR #4101",
+          },
+        },
+      },
+    });
+  };
+
+  it("matches only the exact turn carrying a checksPassed PR watch wake", () => {
+    const history = [
+      prWake({ turnId: "t1" }),
+      prWake({ turnId: "t2", checksPassed: true }),
+      prWake({ turnId: "t3" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(history, "t1")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(history, "t2")).toBe(true);
+    expect(turnHasChecksPassedPrWatchWake(history, "t3")).toBe(false);
+  });
+
+  it("matches Codex optimistic id-less opening user_message to its turn without bleeding into later turns", () => {
+    const history = [
+      prWake({ checksPassed: true }),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "sub-1" }, { targetKind: "codex_subagent" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-1" }),
+      envelopeOf({ type: "text", text: "Ready to merge", turnId: "codex-1" }),
+      envelopeOf({ type: "done", status: "completed", turnId: "codex-1" }),
+      prWake({}),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+      envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-2" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(history, "codex-1")).toBe(true);
+    expect(turnHasChecksPassedPrWatchWake(history, "codex-2")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(history, "sub-1")).toBe(false);
+  });
+
+  it("matches an id-less opening wake finishing with a fallback turn id, but never an earlier turn or failed wake", () => {
+    const activeFallback = [
+      prWake({ turnId: "t0" }),
+      envelopeOf({ type: "done", status: "completed", turnId: "t0" }),
+      prWake({ checksPassed: true }),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(activeFallback, "event-99")).toBe(true);
+    expect(turnHasChecksPassedPrWatchWake(activeFallback, "t0")).toBe(false);
+
+    const abortedThenComment = [
+      prWake({ checksPassed: true }),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+      envelopeOf({ type: "done", turnId: "", status: "failed" }),
+      prWake({}),
+      envelopeOf({ type: "status", turnStatus: "started" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(abortedThenComment, "event-100")).toBe(false);
+
+    const ignoredStates = [
+      prWake({ turnId: "t-queued", checksPassed: true, deliveryState: "queued" }),
+      prWake({ turnId: "t-failed", checksPassed: true, deliveryState: "failed" }),
+      prWake({ turnId: "t-steer-accepted", checksPassed: true, steerId: "s1", deliveryState: "accepted" }),
+      prWake({ turnId: "t-steer-reached", checksPassed: true, steerId: "s2", deliveryState: "inline" }),
+    ];
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-queued")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-failed")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-steer-accepted")).toBe(false);
+    expect(turnHasChecksPassedPrWatchWake(ignoredStates, "t-steer-reached")).toBe(true);
   });
 });

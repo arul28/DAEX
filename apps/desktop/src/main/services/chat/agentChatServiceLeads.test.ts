@@ -159,119 +159,104 @@ describe("DAEX Leads runtime contracts", () => {
     expect(service.planWorkGroupForRemoteChild(parent.id)).toMatchObject({ createdForParent: false });
   });
 
-  it("auto-quiets intermediate child turns for a Lead in on_milestone mode and wakes on --alert-parent", async () => {
+  it("auto-quiets intermediate child turns for on_milestone Leads, wakes on --alert-parent and PR checks_passed, and preserves quiet-report, takeover, and external outbox", async () => {
     const events: AgentChatEventEnvelope[] = [];
-    mockClaudeReplies([
-      "PR checks started, watching #3750.",
-      "Lead acknowledged alert.",
-    ]);
     const activePrWatches = new Map<string, { count: number; githubPrNumber: number; startedAt: string; fingerprint: string }>();
-    const { service } = createService({
-      onEvent: (env: AgentChatEventEnvelope) => events.push(env),
-      listActivePrWatches: () => activePrWatches as any,
-    });
-
+    const holdAlert = deferred(), alertStarted = deferred(), holdQuiet = deferred(), quietStarted = deferred();
+    const routedExternal: Array<{ parentSessionId: string; routeQuietly?: boolean; quietProgress?: boolean }> = [];
+    mockClaudeReplies([
+      "Reviewed bot comment; still waiting on CI.",
+      async function* () { alertStarted.resolve(); await holdAlert.promise; yield "Shared auth failed on CI."; },
+      "Lead acknowledged alert.",
+      "PR #3750 checks passed and is ready to merge.",
+      "Lead received ready-to-merge report.",
+      "Ignored follow-up bot countdown notice.",
+      async function* () { quietStarted.resolve(); await holdQuiet.promise; yield "Still waiting on human sign-off."; },
+      "Taken-over peer PR #3750 checks passed.",
+      "External lane PR #4102 checks passed.",
+      "External lane saw follow-up comment.",
+    ]);
+    const { service } = createService({ onEvent: (env: AgentChatEventEnvelope) => events.push(env), listActivePrWatches: () => activePrWatches as any });
     const lead = await service.createSession({ laneId: "lane-1", provider: "claude", model: "opus", title: "Release lead" });
-    await service.setSessionLead({
-      sessionId: lead.id,
-      lead: createDefaultLeadConfig({ seed: lead.id, childReportMode: "on_milestone" }),
+    await service.setSessionLead({ sessionId: lead.id, lead: createDefaultLeadConfig({ seed: lead.id, childReportMode: "on_milestone" }) });
+    const child = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Watch PR #3750", orchestrationParentSessionId: lead.id, spawnKind: "subagent" });
+    activePrWatches.set(child.id, { count: 1, githubPrNumber: 3750, startedAt: "2026-12-24T00:00:00.000Z", fingerprint: "pr-3750-v1" });
+    const prWake = (prId: string, githubPrNumber: number, mode: "watch" | "ship", checksPassed?: true) => ({
+      prWatchWake: {
+        watchId: `w-${githubPrNumber}`, prId, githubPrNumber, mode, ...(checksPassed ? { checksPassed: true as const } : {}),
+        card: { cardId: `card-${githubPrNumber}`, variant: "pr_watch_wake" as const, state: "terminal" as const, title: `PR #${githubPrNumber}`, fallbackText: `PR #${githubPrNumber}` },
+      },
     });
+    const quietNotices = () => events.filter((e) => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).detail?.spawnCompletion?.quietProgress === true);
 
-    const child = await service.createSession({
-      laneId: "lane-2",
-      provider: "claude",
-      model: "sonnet",
-      title: "Watch PR #3750",
-      orchestrationParentSessionId: lead.id,
-      spawnKind: "subagent",
-    });
-    activePrWatches.set(child.id, {
-      count: 1,
-      githubPrNumber: 3750,
-      startedAt: "2026-12-24T00:00:00.000Z",
-      fingerprint: "pr-3750-v1",
-    });
+    // 1. Ordinary comment-only PR watch wake stays quiet under on_milestone.
+    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: 1 new comment.", metadata: prWake("pr-3750", 3750, "watch") });
+    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(1));
+    await vi.waitFor(() => expect(quietNotices()).toHaveLength(1));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(0);
 
-    // Intermediate turn with active PR watch: stays quiet automatically, does NOT wake Lead.
-    await service.sendMessage({ sessionId: child.id, text: "Check PR #3750" });
-    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child.id && e.event.type === "done");
-    const quietNotice = await waitForEvent(
-      events,
-      (e): e is AgentChatEventEnvelope => e.sessionId === lead.id && e.event.type === "system_notice" && (e.event as any).status === "spawn_completed",
-    );
-    expect((quietNotice.event as any).detail?.spawnCompletion?.quietProgress).toBe(true);
-    expect(events.some((e) => e.sessionId === lead.id && e.event.type === "done")).toBe(false);
-
-    // Next intermediate turn WITH --alert-parent armed: overrides milestone quiet mode and wakes Lead immediately.
-    let resolveTurn!: () => void;
-    const hold = new Promise<void>((r) => { resolveTurn = r; });
-    let alertSessionIdx = 0;
-    const makeAlertHandle = () => {
-      const mySession = alertSessionIdx++;
-      let streamCall = 0;
-      return {
-        send: vi.fn().mockResolvedValue(undefined),
-        stream: vi.fn(() => (async function* () {
-          streamCall += 1;
-          if (streamCall === 1) {
-            yield { type: "system", subtype: "init", session_id: `sdk-alert-${mySession}`, slash_commands: [] };
-            yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
-            return;
-          }
-          if (mySession === 0) await hold;
-          yield {
-            type: "assistant",
-            message: {
-              id: `alert-msg-${mySession}-${streamCall}`,
-              role: "assistant",
-              content: [{ type: "text", text: mySession === 0 ? "Shared auth failed on CI." : "Coordinating fix." }],
-            },
-          };
-          yield { type: "result", usage: { input_tokens: 10, output_tokens: 5 } };
-        })()),
-        close: vi.fn(),
-        sessionId: `sdk-alert-${mySession}`,
-        setPermissionMode: vi.fn().mockResolvedValue(undefined),
-      } as any;
-    };
-    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(makeAlertHandle);
-    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(makeAlertHandle);
-
-    const child2 = await service.createSession({
-      laneId: "lane-2",
-      provider: "claude",
-      model: "sonnet",
-      title: "Auth lane",
-      orchestrationParentSessionId: lead.id,
-      spawnKind: "subagent",
-    });
-    activePrWatches.set(child2.id, {
-      count: 1,
-      githubPrNumber: 3751,
-      startedAt: "2026-12-24T00:00:00.000Z",
-      fingerprint: "pr-3751-v1",
-    });
-
+    // 2. --alert-parent overrides milestone quiet mode and wakes Lead immediately.
+    const child2 = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Auth lane", orchestrationParentSessionId: lead.id, spawnKind: "subagent" });
+    activePrWatches.set(child2.id, { count: 1, githubPrNumber: 3751, startedAt: "2026-12-24T00:00:00.000Z", fingerprint: "pr-3751-v1" });
     await service.sendMessage({ sessionId: child2.id, text: "Run CI" });
-    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === child2.id && e.event.type === "status" && (e.event as any).turnStatus === "started");
-    const armed = service.requestAlertParent(child2.id, "Shared auth broken");
-    expect(armed).toEqual({ armed: true });
-    resolveTurn();
+    await alertStarted.promise;
+    expect(service.requestAlertParent(child2.id, "Shared auth broken")).toEqual({ armed: true });
+    holdAlert.resolve();
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(1));
+    expect(eventsOf(events, lead.id, "user_message").find((e) => e.metadata?.spawnCompletion?.childSessionId === child2.id)?.metadata?.spawnCompletion?.summary).toContain("Shared auth broken");
 
-    await waitForEvent(events, (e): e is AgentChatEventEnvelope => e.sessionId === lead.id && e.event.type === "done");
-    const alertWake = events.find(
-      (e) => e.sessionId === lead.id
-        && e.event.type === "user_message"
-        && (e.event as any).metadata?.spawnCompletion?.childSessionId === child2.id,
-    );
-    expect(alertWake).toBeTruthy();
-    expect((alertWake?.event as any)?.metadata?.spawnCompletion?.summary).toContain("Shared auth broken");
+    // 3. checks_passed PR watch wake wakes Lead ONCE even though PR watch remains armed.
+    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "watch", true) });
+    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(2));
+    await vi.waitFor(() => expect(eventsOf(events, lead.id, "done")).toHaveLength(2), { timeout: 5_000 });
+    const childWakes = () => eventsOf(events, lead.id, "user_message").filter((e) => e.metadata?.spawnCompletion?.childSessionId === child.id);
+    expect(childWakes()).toHaveLength(1);
+    expect(childWakes()[0].metadata.spawnCompletion.summary).toContain("ready to merge");
+    expect(childWakes()[0].metadata.spawnCompletion.quietProgress).toBeUndefined();
+
+    // 4. Later comment-only turn stays quiet again (no bleed from checks_passed).
+    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: 1 new comment.", metadata: prWake("pr-3750", 3750, "watch") });
+    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(3));
+    await vi.waitFor(() => expect(quietNotices()).toHaveLength(2));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
+
+    // 5. Explicit --quiet-report on a checks_passed turn still suppresses the wake.
+    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "ship", true) });
+    await quietStarted.promise;
+    expect(service.requestQuietReport(child.id, true)).toEqual({ armed: true });
+    holdQuiet.resolve();
+    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(4));
+    await vi.waitFor(() => expect(quietNotices()).toHaveLength(3));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
+
+    // 6. Takeover (demoted to peer) never wakes the Lead even on checks_passed.
+    service.setSpawnKind({ sessionId: child.id, spawnKind: "peer" });
+    await service.messageSession({ sessionId: child.id, kind: "wake", text: "Update on PR #3750: All required checks passed.", metadata: prWake("pr-3750", 3750, "watch", true) });
+    await vi.waitFor(() => expect(eventsOf(events, child.id, "done")).toHaveLength(5));
+    expect(eventsOf(events, lead.id, "done")).toHaveLength(2);
+    expect(childWakes()).toHaveLength(1);
+
+    // 7. Cross-machine / external on_milestone Lead via outbox router wakes on checks_passed and stays quiet on comment-only.
+    const externalLeadId = "remote-lead-4102";
+    rememberExternalChat(externalLeadId, { machineKey: "remote-mac", machineName: "Studio Mac", permissionLevel: "auto", childReportMode: "on_milestone" });
+    setExternalParentRouter({ route: (wake) => { routedExternal.push({ parentSessionId: wake.parentSessionId, routeQuietly: wake.routeQuietly, quietProgress: wake.spawnCompletion.quietProgress }); return true; } });
+    try {
+      const extChild = await service.createSession({ laneId: "lane-2", provider: "claude", model: "sonnet", title: "Remote #4102", orchestrationParentSessionId: externalLeadId, spawnKind: "subagent" });
+      activePrWatches.set(extChild.id, { count: 1, githubPrNumber: 4102, startedAt: "2026-12-27T02:00:00.000Z", fingerprint: "pr-4102-v1" });
+      await service.messageSession({ sessionId: extChild.id, kind: "wake", text: "Update on PR #4102: All required checks passed.", metadata: prWake("pr-4102", 4102, "watch", true) });
+      await vi.waitFor(() => expect(routedExternal).toHaveLength(1));
+      expect(routedExternal[0]).toEqual({ parentSessionId: externalLeadId, routeQuietly: undefined, quietProgress: undefined });
+      await service.messageSession({ sessionId: extChild.id, kind: "wake", text: "Update on PR #4102: 1 new comment.", metadata: prWake("pr-4102", 4102, "watch") });
+      await vi.waitFor(() => expect(routedExternal).toHaveLength(2));
+      expect(routedExternal[1]).toEqual({ parentSessionId: externalLeadId, routeQuietly: true, quietProgress: true });
+    } finally {
+      setExternalParentRouter(null);
+    }
   });
 
   function deferred(): { promise: Promise<void>; resolve: () => void } {
     let resolve!: () => void;
-    const promise = new Promise<void>((done) => { resolve = done; });
-    return { promise, resolve };
+    return { promise: new Promise<void>((done) => { resolve = done; }), resolve };
   }
 
   async function createLead(service: ReturnType<typeof createService>["service"]): Promise<string> {
