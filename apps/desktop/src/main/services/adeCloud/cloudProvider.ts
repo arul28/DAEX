@@ -149,7 +149,7 @@ export type CloudProvider = {
   /** The deleted lane's saved work goes now. */
   removeDeletedLane(laneId: string): Promise<void>;
   /** Checkpoints a running machine: memory and processes kept. Answers with the new status. */
-  sleepInstance(id: string): Promise<string>;
+  sleepInstance(id: string, beforeSend?: () => void): Promise<string>;
   /**
    * The machine asks to be slept (idle three minutes); the server stops instead at 0 hours. `backupReportId`
    * names the lane backup report it made just before: it rests with those backups. Answers with the new status.
@@ -353,6 +353,8 @@ export type CloudProvider = {
    * account (a held cloud iPhone belongs to one).
    */
   readonly account?: string;
+  /** Same user id as the machine list, without the directory URL in the provider cache key. */
+  readonly wakeScope?: string;
 };
 
 /** A person's message that wakes a computer (`POST /cloud/instances/:id/start` `adProof`). */

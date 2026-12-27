@@ -109,6 +109,7 @@ export type CloudServerProviderDeps = {
   logger?: { warn(event: string, meta?: Record<string, unknown>): void };
   /** The account this client is made for (`CloudProvider.account`, `cloudAccessKey`). */
   account: string;
+  wakeScope?: string;
   /** The account signed in now (`cloudAccessKey`): every call checks its token is still `account`'s. */
   signedInAccount?: () => string;
 };
@@ -373,6 +374,7 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
 
   return {
     account: deps.account,
+    wakeScope: deps.wakeScope,
 
     async accessEnabled(): Promise<boolean> {
       return record(await request("GET", "/cloud/access"))?.enabled === true;
@@ -539,8 +541,8 @@ export function createCloudServerProvider(deps: CloudServerProviderDeps): CloudP
       await request("DELETE", `${CLOUD_PATHS.deletedLanes}/${encodeURIComponent(laneId)}`);
     },
 
-    async sleepInstance(id: string): Promise<string> {
-      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS }), "sleeping");
+    async sleepInstance(id: string, beforeSend?: () => void): Promise<string> {
+      return statusOf(await request("POST", instancePath(id, "sleep"), { body: {}, timeoutMs: LIFECYCLE_TIMEOUT_MS, beforeSend }), "sleeping");
     },
 
     async keepIdleComputer(id: string): Promise<void> {

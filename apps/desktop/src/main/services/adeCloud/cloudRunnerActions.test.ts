@@ -187,6 +187,46 @@ describe("stopping a borrowed runner before it starts", () => {
     expect(env.ran).toEqual(["sleep:mac1"]);
   });
 
+  it.each(["wake", "joining", "done", "new wake"])("keeps Sleep effective across a late %s response", async (stage) => {
+    const sent = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    const box = { instanceId: "late1", machineKey: "key", state: "stopped", runnerChatId: CHAT };
+    const waking = stage === "wake" || stage === "new wake";
+    const env = setupRunner({
+      runners: waking ? [box] : [],
+      apiOverrides: {
+        startLaunch: async ({ launchId }) => {
+          sent.resolve();
+          await reply.promise;
+          return { launchId, state: stage, instanceId: box.instanceId, runner: { chatSessionId: CHAT, os: "linux" } };
+        },
+      },
+    });
+    const machines = createCloudMachines({
+      accountId: () => "runner-test",
+      client: async () => ({
+        sleepInstance: async () => { env.ran.push("sleep"); return "sleeping"; },
+        startInstance: async (_id: string, options?: { beforeSend?: () => void }) => {
+          options?.beforeSend?.();
+          env.ran.push("wake");
+          if (env.ran.length === 1) { sent.resolve(); await reply.promise; }
+          return "running";
+        },
+      } as unknown as CloudProvider),
+      removeAccountMachine: async () => {},
+    });
+    env.runnerDeps.machines = machines;
+    const first = env.actions.runner_ensure({ os: "linux", approval: agent });
+    await sent.promise;
+    if (waking) await env.actions.runner_stop({ approval: agent });
+    else await machines.run({ action: "sleep", instanceId: box.instanceId });
+    if (stage === "new wake") await machines.run({ action: "wake", instanceId: box.instanceId });
+    reply.resolve();
+    await expect(first).rejects.toMatchObject({ adeExpected: "user" });
+    expect(env.ran).toEqual(waking ? ["wake", "sleep", stage === "new wake" ? "wake" : "sleep"] : ["sleep", "sleep"]);
+    expect(env.cancelledLaunches).toEqual([]);
+  });
+
   it("finishes late cleanup before a fresh wake even if a plan-mode request intervenes", async () => {
     const sent = Promise.withResolvers<void>();
     const reply = Promise.withResolvers<void>();

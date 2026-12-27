@@ -976,7 +976,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
 
   const wakeScope = () => deps.accountScope?.()?.trim() || deps.machines.run;
   const runAction = async (box: CloudMachine, action: Parameters<typeof deps.machines.run>[0], beforeWake?: () => void): Promise<CloudMachineActionResult> => {
-    if (action.action === "sleep" || action.action === "delete") cancelPendingWakes(wakeScope(), box.instanceId);
+    if (action.action === "sleep" || action.action === "delete") cancelPendingWakes(wakeScope(), box.instanceId, action.action);
     const result = await deps.machines.run(action, { beforeWake });
     beforeWake?.();
     if (!result.ok) throw new Error(result.message);
@@ -1825,7 +1825,7 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.
           && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
-      cancelPendingWakes(wakeScope(), box.instanceId);
+      cancelPendingWakes(wakeScope(), box.instanceId, "delete");
       const result = await deps.machines.run({
         instanceId: box.instanceId,
         action: "delete",

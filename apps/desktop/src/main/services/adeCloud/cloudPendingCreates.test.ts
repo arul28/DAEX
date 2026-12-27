@@ -13,6 +13,7 @@ const createProvider = ({ fetch, accessToken = async () => "account-token" }: {
   createCloudServerProvider({ accessToken, baseUrl: () => "https://directory.invalid", account: "https://directory.invalid|account", fetch });
 import { createCloudMachine, type CloudMachineCreatorDeps } from "./cloudMachineCreator";
 import { wakeThroughTransition } from "./cloudInstanceOps";
+import { wakeCloudMachineForUse } from "./cloudSleep";
 import { createCloudMachines } from "./cloudMachines";
 import {
   createCloudPendingCreateStore,
@@ -482,6 +483,29 @@ describe("a push on a Mac it just started", () => {
       expect(ran).toEqual([instanceId]);
       if (reads.length === 0) expect(reading).toBe(0);
     }
+  });
+
+  it("stops a machine command from retrying its wake after Sleep", async () => {
+    vi.useFakeTimers();
+    const start = vi.fn().mockRejectedValueOnce(new CloudProviderError("busy", "try_again", 503)).mockResolvedValue("running");
+    const client = {
+      account: "account",
+      listInstances: async () => [{ id: "box123", metadata: {}, status: "sleeping" }],
+      startInstance: start,
+      sleepInstance: async () => "sleeping",
+      getInstance: async () => ({ status: "running" }),
+    } as never;
+    const machines = createCloudMachines({ accountId: () => "account", client: async () => client, removeAccountMachine: async () => {} });
+    const wake = () => wakeCloudMachineForUse(client, { machineKey: "key", hostname: "box123" }, { cause: "machine_call" });
+    const pending = wake();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start).toHaveBeenCalledTimes(1);
+    expect((await machines.run({ action: "sleep", instanceId: "box123" })).ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(pending).resolves.toMatchObject({ state: "refused" });
+    expect(start).toHaveBeenCalledTimes(1);
+    await expect(wake()).resolves.toMatchObject({ state: "woken" });
+    expect(start).toHaveBeenCalledTimes(2);
   });
 
   it("recovers slow wakes past the 15 s window via getInstance or one bounded follow-up retry", async () => {

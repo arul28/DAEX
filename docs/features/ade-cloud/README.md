@@ -2736,7 +2736,9 @@ refuses one that is not signed out, because the sign-in restarts DAEX there.
 
 Stopping a chat's runners also cancels starts waiting on that brain for checks,
 approval or sign-in. Sleeping one computer cancels its pending wakes, including
-those requested through a chat. A later start can proceed. If a start already
+those requested through a chat, a connection or a machine command. If a wake
+finishes after Sleep, DAEX asks that computer to sleep again unless a newer
+wake or delete has taken its place. A later start can proceed. If a start already
 went out, DAEX tries to cancel its own unfinished launch or put its new runner
 to sleep if it finished starting. Check runner status for a computer that was
 already in use or that DAEX couldn't reach.

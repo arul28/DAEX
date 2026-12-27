@@ -47,7 +47,7 @@ import type { CloudApproval, CloudDeviceWork } from "./cloudAgentActions";
 import { readApproval, record, text } from "./cloudActionArgs";
 import type { CloudLogger } from "./cloudProvider";
 import type { createCloudMachines } from "./cloudMachines";
-import { trackPendingWake } from "./cloudPendingWakes";
+import { cancelPendingWakes, trackPendingWake } from "./cloudPendingWakes";
 import { adeCloudComputerOs, cloudRunnerSameOsRefusal } from "./cloudComputerRules";
 import { RUNNER_PERSON_PLACE, startLinuxRunnerCard, startMacRunnerCard, wakeRunnerCard, type CloudRunnerCard } from "./cloudRunnerCards";
 import { ANDROID_CLOUD_SIZE } from "../devicePicks/devicePlaces";
@@ -63,6 +63,7 @@ type InFlightRunnerPromise = Promise<CloudRunnerSummary & { created: boolean; wo
 type RunnerAttempt = {
   instanceId?: string | null; // undefined until the list resolves, null for a new runner
   stoppedInstances: Set<string>;
+  superseded: Set<string>;
   stopped?: boolean;
   sent?: boolean;
   settled?: boolean;
@@ -437,6 +438,22 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     logger.info?.("cloud.runner_launch_start", { launchId, chatSessionId, os, sizeId: effectiveSize ?? null, hasOrigin: Boolean(projectOrigin) });
     let recordNow: CloudLaunchRecord = await api.startLaunch(payload, beforeSend);
     const deadline = now() + (os === "mac" ? MAC_READY_TIMEOUT_MS : LINUX_READY_TIMEOUT_MS);
+    const ownsLaunch = () => recordNow.launchId === launchId
+      && (!recordNow.instanceId || !existedBefore.has(recordNow.instanceId))
+      && (!recordNow.runner || (recordNow.runner.chatSessionId === chatSessionId && recordNow.runner.os === os));
+    const sleepLateRunner = async () => {
+      const id = recordNow.instanceId;
+      if (!id || !ownsLaunch() || !wasStopped(attempt) || attempt.superseded.has(id)) return;
+      try {
+        const result = await deps.machines.run({ action: "sleep", instanceId: id }, {
+          lateRunnerCleanup: () => { if (attempt.superseded.has(id)) checkStart(); },
+        });
+        if (!result.ok && !attempt.superseded.has(id)) throw new Error(result.message);
+      } catch (sleepError) {
+        logger.warn?.("cloud.runner_late_sleep_failed", { instanceId: id, error: String(sleepError) });
+        throw new AdeExpectedError(`The runner couldn't be put to sleep. Stop it in Settings › ${BRAND.CLOUD_NAME}.`, "user");
+      }
+    };
 
     while (recordNow.state !== "done") {
       attempt.instanceId = recordNow.instanceId ?? null;
@@ -455,9 +472,12 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (recordNow.state === "failed" || recordNow.state === "cancelled") {
         throw new Error(recordNow.error || `${BRAND.CLOUD_NAME} runner failed to start.`);
       }
-      // A computer-level Sleep ends the wait. It never requests deletion of
-      // the computer via launch cancellation.
-      if (!attempt.stopped) checkStart();
+      // Sleep may have reached the server before the start returned. Reapply
+      // it without cancelling the launch, which can delete the computer.
+      if (wasStopped(attempt) && (!attempt.stopped || (recordNow.instanceId && attempt.superseded.has(recordNow.instanceId)))) {
+        await sleepLateRunner();
+        checkStart();
+      }
       if (!attempt.stopped && recordNow.state === "needs_approval" && recordNow.approval?.url) {
         throw new AdeExpectedError(
           `${BRAND.CLOUD_NAME} needs approval to finish starting this runner: open ${recordNow.approval.url} (code ${recordNow.approval.userCode}).`,
@@ -467,9 +487,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
       if (attempt.stopped || now() >= deadline) {
         // The server may reuse a launch for the same chat and OS. Only cancel
         // our own unfinished create, never another launch or a reused computer.
-        if (recordNow.launchId === launchId && typeof api.cancelLaunch === "function"
-          && (!recordNow.instanceId || !existedBefore.has(recordNow.instanceId))
-          && (!recordNow.runner || recordNow.runner.chatSessionId === chatSessionId)) {
+        if (ownsLaunch() && typeof api.cancelLaunch === "function") {
           let cancelled = false;
           let keptComputerId: string | null = null;
           try {
@@ -518,17 +536,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
     } catch (error) {
       // Stop's list may predate this response. A finished launch can't be
       // cancelled. Sleep only the new runner belonging to this request.
-      const id = recordNow.instanceId;
-      if (attempt.stopped && created && !attempt.stoppedInstances.has(id)
-        && (!recordNow.runner || (recordNow.runner.chatSessionId === chatSessionId && recordNow.runner.os === os))) {
-        try {
-          const result = await deps.machines.run({ action: "sleep", instanceId: id }, { lateRunnerCleanup: true });
-          if (!result.ok) throw new Error(result.message);
-        } catch (sleepError) {
-          logger.warn?.("cloud.runner_late_sleep_failed", { instanceId: id, error: String(sleepError) });
-          throw new AdeExpectedError(`The runner finished starting and couldn't be put to sleep. Stop it in Settings › ${BRAND.CLOUD_NAME}.`, "user");
-        }
-      }
+      await sleepLateRunner();
       throw error;
     }
     const summary = summarizeRunner(ready.box, ready.all);
@@ -600,9 +608,9 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
         if (tooSmall) throw new AdeExpectedError(tooSmall, "user");
         return result;
       }
-      const attempt: RunnerAttempt = { sent: existingFlight?.attempt.sent, stoppedInstances: new Set() };
+      const attempt: RunnerAttempt = { sent: existingFlight?.attempt.sent, stoppedInstances: new Set(), superseded: new Set() };
       // The computer list's Sleep action can stop a borrowed runner too.
-      const finish = trackPendingWake(deps.accountScope?.()?.trim() || deps.machines.run, attempt.stoppedInstances);
+      const finish = trackPendingWake(deps.accountScope?.()?.trim() || deps.machines.run, attempt.stoppedInstances, attempt.superseded);
       const run = allowed.then(async () => {
         // An already sent launch can be reused by the server. Let its cancellation
         // finish before the next launch, without inheriting the old result.
@@ -650,6 +658,7 @@ export function buildCloudRunnerActions(deps: CloudRunnerActionDeps) {
           continue;
         }
         attempt.stopped = true;
+        if (attempt.instanceId) cancelPendingWakes(deps.accountScope?.()?.trim() || deps.machines.run, attempt.instanceId);
         if (attempt.sent) sent = true;
         else {
           map.delete(key);
