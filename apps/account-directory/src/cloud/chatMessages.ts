@@ -34,15 +34,15 @@ import { BOT_ASK_MAX_HOPS, isBotId } from "../../../desktop/src/shared/types/bot
 import { BRAND } from "../../../desktop/src/shared/brand";
 import { launchOriginOf, ROW_ID, UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, clippedText, fail, json, knowsPricingV3, readJson, shortString } from "./http";
 import { addLaunchMessage, cancelLaunchMessageStatement, LAUNCH_MESSAGE_ID, launchMessageOf } from "./launchMessages";
-import { noteLaunchComputerUse } from "./launchComputerUse";
-import { activeContinueLaunch, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
+import { LAUNCH_AGENT_STAGE, noteLaunchComputerUse } from "./launchComputerUse";
+import { activeContinueLaunch, agentStartedIn, parseAttachments, parseSignIn, recordOf, type LaunchRow, type ParsedLaunchRequest } from "./launches";
 import { cloneOriginOf } from "./repositoryAddresses";
 import { draftsFull, insertDraft, r2KeyOf } from "./launchFiles";
 import { LEGACY_SIZE_MESSAGE, askedSize, cloudSizeForTier, isLegacySize, launchSizeFields, sizeOfKey, type CloudSize } from "./plans";
 import { macReaches } from "./macSwitch";
 import { laneSizeOf } from "./lanesWithoutComputer";
 import { openJson, sealJson, userKeys, type UserKeys } from "./seal";
-import { COMPUTER_DELETED_MESSAGE_ERROR, handOverQueuedMessagesStatements, LAUNCH_ENDED_WITH_COMPUTER, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
+import { COMPUTER_DELETED_CLAIMED_ERROR, COMPUTER_DELETED_MESSAGE_ERROR, handOverQueuedMessagesStatements, LAUNCH_COMPUTER_DELETED, LAUNCH_ENDED_WITH_COMPUTER, LEGACY_LAUNCH_COMPUTER_DELETED, logCloud, namesFeature, ownedComputer, reportCloudFailure, takeRequest, withBotLink, type CloudEnv, type ComputerRow } from "./store";
 import { copyRow, openSummary, type CopyRow } from "./chats";
 import { cliSessionCopy } from "./sessionCopies";
 import { scoutsHomedOn } from "./scoutFacts";
@@ -328,6 +328,16 @@ export async function carryLaunchMessagesForComputer(env: CloudEnv, instanceId: 
 const LAUNCH_CANCELLED_SENTENCE = "The new computer for this chat was cancelled, so this message wasn't sent. Send it again.";
 const LAUNCH_FAILED_SENTENCE = "The new computer for this chat didn't start, so this message wasn't sent. Send it again.";
 
+/**
+ * The sentence of an unfinished message whose launch ended with its computer. It surely never went out only while it
+ * waited: nobody claimed it, and for the launch's own first message (`seq` 1, or no row left) the agent had not begun.
+ * `expireChatMessages` saves the same answer.
+ */
+function computerDeletedSentence(launch: LaunchRow, carried: CloudLaunchMessage | null): string {
+  const mayHaveGone = carried && carried.seq > 1 ? carried.state !== "queued" : agentStartedIn(launch);
+  return mayHaveGone ? COMPUTER_DELETED_CLAIMED_ERROR : COMPUTER_DELETED_MESSAGE_ERROR;
+}
+
 /** A launch message's state as a queued chat message's. */
 function stateFromLaunch(message: CloudLaunchMessage): CloudChatMessageState {
   if (message.state === "failed" && message.error === "Cancelled.") return "cancelled";
@@ -356,7 +366,8 @@ async function messageOf(env: CloudEnv, keys: UserKeys, row: ChatMessageRow, ope
       } else if (record.state === "failed" || record.state === "cancelled") {
         // The launch failed, timed out or was cancelled: say so in the chat, never a message that waits forever.
         state = "failed";
-        error = record.state === "cancelled" ? (record.computerDeleted ? COMPUTER_DELETED_MESSAGE_ERROR : LAUNCH_CANCELLED_SENTENCE) : record.error ?? LAUNCH_FAILED_SENTENCE;
+        error = record.computerDeleted && (record.state === "cancelled" || agentStartedIn(launch)) ? computerDeletedSentence(launch, carried)
+          : record.state === "cancelled" ? LAUNCH_CANCELLED_SENTENCE : record.error ?? LAUNCH_FAILED_SENTENCE;
       } else if (launch.state === "waiting_for_sign_in" && launch.sign_in_json) {
         state = "waiting_for_sign_in";
         signIn = signInOf({ ...row, sign_in_json: launch.sign_in_json });
@@ -1573,21 +1584,29 @@ export async function expireChatMessages(env: Pick<CloudEnv, "DB">, now = Date.n
       limit ?
     )
   `).bind(now, CRON_BATCH).run();
+  // A launch that ended with its computer: `computerDeletedSentence`.
+  const agentStarted = `exists (select 1 from json_each(case when json_valid(l.stages_json) then l.stages_json else '[]' end)
+    where json_extract(value, '$.id') = '${LAUNCH_AGENT_STAGE}' and coalesce(json_extract(value, '$.status'), '') not in ('pending', 'skipped'))`;
   const neverSent = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed',
       error = coalesce(
-        (select case when l.error = ? then ? when l.state = 'cancelled' then ? when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
-        ?),
-      updated_at = ?
+        (select case
+          when l.error = ?1 or (l.state = 'failed' and l.error in (?2, ?3) and ${agentStarted}) then iif(coalesce(
+            (select lm.state <> 'queued' from cloud_launch_messages lm where lm.launch_id = l.launch_id and lm.message_id = cloud_chat_messages.message_id and lm.seq > 1),
+            ${agentStarted}), ?4, ?5)
+          when l.state = 'cancelled' then ?6 when l.state = 'failed' then l.error end from cloud_launches l where l.launch_id = cloud_chat_messages.launch_id),
+        ?7),
+      updated_at = ?8
     where rowid in (
       select m.rowid from cloud_chat_messages m left join cloud_launches l on l.launch_id = m.launch_id
       where m.state in ${OPEN_STATES} and m.via_launch = 1
         and (l.launch_id is null or l.state in ('failed', 'cancelled')
-          or (l.state in ('joining', 'needs_approval') and l.join_expires_at is not null and l.join_expires_at <= ?))
+          or (l.state in ('joining', 'needs_approval') and l.join_expires_at is not null and l.join_expires_at <= ?8))
         and not exists (select 1 from cloud_launch_messages lm where lm.launch_id = m.launch_id and lm.message_id = m.message_id and lm.state = 'delivered')
-      limit ?
+      limit ?9
     )
-  `).bind(LAUNCH_ENDED_WITH_COMPUTER, COMPUTER_DELETED_MESSAGE_ERROR, LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, now, CRON_BATCH).run();
+  `).bind(LAUNCH_ENDED_WITH_COMPUTER, LAUNCH_COMPUTER_DELETED, LEGACY_LAUNCH_COMPUTER_DELETED, COMPUTER_DELETED_CLAIMED_ERROR, COMPUTER_DELETED_MESSAGE_ERROR,
+    LAUNCH_CANCELLED_SENTENCE, LAUNCH_FAILED_SENTENCE, now, CRON_BATCH).run();
   const launchSettled = (finished.meta?.changes ?? 0) + (neverSent.meta?.changes ?? 0);
   const expired = await env.DB.prepare(`
     update cloud_chat_messages set state = 'failed', error = ?, updated_at = ?

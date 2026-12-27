@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { expireChatMessages } from "../src/cloud/chatMessages";
 import type { CloudLaunchList, CloudLaunchRecord } from "../src/cloud/contract";
-import { closedComputerStatements, goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
+import { closedComputerStatements, COMPUTER_DELETED_CLAIMED_ERROR, COMPUTER_DELETED_MESSAGE_ERROR, goneFromProviderStatements, LAUNCH_COMPUTER_DELETED, type ComputerRow } from "../src/cloud/store";
 import { buildCloudHarness, computer, NOW, OWNER, providerCalls, seedAccount, type Harness } from "./cloudAccountHarness";
 import { mintToken } from "./jwks";
 
@@ -104,6 +105,7 @@ it("a computer lost while its agent started says so, runs no prompt twice, and i
   const lost = await record();
   expect(lost).toMatchObject({ state: "failed", computerDeleted: true });
   expect(lost.error).not.toMatch(/Retry/);
+  expect(lost.error).toMatch(/Check the chat/);
   await retry();
   expect(computersMade()).toBe(1);
   expect(await listed()).toEqual([LAUNCH]);
@@ -125,3 +127,38 @@ it("a row saved as failed after its agent started reads cancelled, leaves the li
   await retry();
   expect(computersMade()).toBe(1);
 });
+
+it("a launch that ended with its computer still hides the older failure of its lane", async () => {
+  await personDeletes();
+  harness.exec(`insert into cloud_launches (launch_id, user_id, kind, state, error, lane_id, stages_json, created_at, updated_at, expires_at)
+    select 'older', user_id, kind, 'failed', 'The clone failed.', lane_id, '[]', created_at - 1000, updated_at, expires_at from cloud_launches where launch_id = ?`, LAUNCH);
+  expect(await listed()).toEqual([]);
+  // One that the person cancelled leaves the older failure and its Retry, as before.
+  harness.exec("update cloud_launches set error = 'Cancelled.' where launch_id = ?", LAUNCH);
+  expect(await listed()).toEqual(["older"]);
+});
+
+it.each([["failed", "running"], ["cancelled", "done"]])(
+  "asks for a message again only when it surely did not go out: a %s launch with its agent stage %s", async (ended, agent) => {
+    harness.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 4).toString("base64");
+    const messages = `/cloud/launches/${LAUNCH}/messages`;
+    for (const messageId of ["waits", "claimed"]) expect((await harness.send(OWNER, "POST", messages, { messageId, text: messageId })).status).toBe(201);
+    harness.exec("insert into cloud_chat_copies (user_id, machine_key, chat_id, lane_id, r2_key, updated_at) values (?, 'key-new', ?, ?, 'chats/x', ?)", OWNER, LAUNCH, start.lane.id, NOW);
+    expect((await harness.send(OWNER, "PUT", `/cloud/instances/${MADE}/metadata`, { metadata: { ade_machine_key: "key-new" } })).status).toBe(200);
+    await reports("running", agent);
+    expect((await harness.send(OWNER, "POST", `${messages}/claimed/claim`, { claimId: "claim-dddddddddddddddd" })).status).toBe(200);
+    // The launch's own first message, as a continued chat holds it until its new computer reports the chat.
+    harness.exec("update cloud_launch_messages set state = 'queued' where launch_id = ? and seq = 1", LAUNCH);
+    harness.exec(`insert into cloud_chat_messages (user_id, machine_key, chat_id, message_id, instance_id, launch_id, via_launch, seq, body_sealed, provider, model_id, state, created_at, updated_at)
+      select m.user_id, m.machine_key, m.chat_id, lm.message_id, m.instance_id, m.launch_id, 1, 99, m.body_sealed, m.provider, m.model_id, 'queued', m.created_at, m.updated_at
+      from cloud_chat_messages m join cloud_launch_messages lm on lm.launch_id = m.launch_id and lm.seq = 1 where m.message_id = 'waits'`);
+    const first = harness.rows("select message_id from cloud_launch_messages where seq = 1")[0]!.message_id as string;
+    await providerLoses();
+    expect((await record()).state).toBe(ended);
+    const words = { waits: COMPUTER_DELETED_MESSAGE_ERROR, claimed: COMPUTER_DELETED_CLAIMED_ERROR, [first]: COMPUTER_DELETED_CLAIMED_ERROR };
+    const queue = (await (await harness.send(OWNER, "GET", `/cloud/chats/key-new/${LAUNCH}/messages`)).json() as { messages: Array<{ messageId: string; error: string }> }).messages;
+    expect(Object.fromEntries(queue.map((message) => [message.messageId, message.error]))).toEqual(words);
+    // The minute tick saves the same words.
+    await expireChatMessages(harness.env, clock);
+    expect(Object.fromEntries(harness.rows("select message_id, error from cloud_chat_messages").map((saved) => [saved.message_id, saved.error]))).toEqual(words);
+  });

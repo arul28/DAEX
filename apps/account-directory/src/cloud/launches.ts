@@ -342,7 +342,7 @@ const joinNotReady = () => fail("join_not_ready", "The computer is still being s
 /** The stages before which a cancel still deletes the computer: nothing of the agent ran yet. */
 const AGENT_STAGE = LAUNCH_AGENT_STAGE;
 /** The error of a launch whose computer went away while its agent started: the first message may have reached it. */
-const COMPUTER_DELETED_AT_AGENT_START = `This launch's ${BRAND.CLOUD_NAME} computer was deleted while its agent started. Send the prompt again in a new chat.`;
+const COMPUTER_DELETED_AT_AGENT_START = `This launch's ${BRAND.CLOUD_NAME} computer was deleted while its agent started. Check the chat, and send the prompt again if it isn't there.`;
 
 /** `/cloud/launches/<id>/<action>/<rest...>`, or null for any other path. */
 export function launchRouteOf(path: string): { launchId: string; action: string | undefined; rest: string[] } | null {
@@ -1190,7 +1190,7 @@ const primaryBusy = (): Response => fail("primary_busy", "The main checkout is b
  * Whether the computer reported its agent's stage: from then on the lane is the person's, never deleted for them.
  * `skipped`: the launch was stopped on the computer (an app's cancel asks it before this server), and its agent never ran.
  */
-function agentStartedIn(row: LaunchRow): boolean {
+export function agentStartedIn(row: LaunchRow): boolean {
   const stages = parseJsonColumn<CloudLaunchStage[]>(row.stages_json, [], { launchId: row.launch_id, column: "stages_json" });
   return stages.some((stage) => stage.id === AGENT_STAGE && stage.status !== "pending" && stage.status !== "skipped");
 }
@@ -3379,13 +3379,13 @@ async function handleActiveList(
       -- A failure stays for its window with its error and Retry; a Retry in flight stays too.
       and (state in ('failed', 'retrying')
         or not exists (select 1 from cloud_computers c where c.instance_id = cloud_launches.instance_id and c.deleted_at is not null))
-      -- A failure a later launch of the same lane replaced has nothing left to retry.
+      -- A failure a later launch of the same lane replaced has nothing left to retry, also when that one ended with its computer.
       and (state <> 'failed' or lane_id is null or not exists (
         select 1 from cloud_launches later
         where later.user_id = cloud_launches.user_id and later.lane_id = cloud_launches.lane_id
-          and later.created_at > cloud_launches.created_at and later.state not in ('draft', 'cancelled')))
+          and later.created_at > cloud_launches.created_at and (later.state not in ('draft', 'cancelled') or later.error = ?)))
     order by created_at desc limit ?
-  `).bind(userId, now - ACTIVE_FAILED_MS, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
+  `).bind(userId, now - ACTIVE_FAILED_MS, LAUNCH_ENDED_WITH_COMPUTER, ACTIVE_LIST_LIMIT).all<LaunchRow>()).results ?? [];
   // A stored failure can read as cancelled (`recordOf`): an ended launch, not listed.
   const entries = rows.map((row) => ({ row, answer: summaryOf(row, now) })).filter((entry) => entry.answer.state !== "cancelled");
   await withSignInFacts(env, entries, deps);
