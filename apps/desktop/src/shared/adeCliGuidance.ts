@@ -416,7 +416,7 @@ export function buildAdeBootstrapGuidance(
     // Naming the case ("an existing image file") matters: without it agents
     // opened the browser skill for "put this screenshot in your answer". Do
     // not add "a chart" here; it pulls chart requests away from scenes.
-    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (stage non-sensitive captures outside the lane workspace/OS temp dir into `.ade/tmp/` first; never copy files from credential, secret, settings, or private agent-data folders); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (a picture or video attaches from any folder; copy another file, such as a log, into `.ade/tmp/` first, never one from a credential, secret, settings or private agent-data folder); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
     // cited proof as links GitHub cannot show. For non-GitHub projects, replace
@@ -428,7 +428,7 @@ export function buildAdeBootstrapGuidance(
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only
     // the user can answer, and the value never reaches the agent.
-    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Read only requested `daex secrets`; never print them or `.env` files. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button, so don't send them to `/mcp`.",
+    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Use a stored key by name (`daex secrets exec --env NAME -- <cmd>`); never print one or a `.env` file. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button, so don't send them to `/mcp`.",
     adeOtherSystemGuidance(),
     // One default per scenario: same chat and lane, subagents for other
     // models, and one wake per thing waited on, so an agent never polls.

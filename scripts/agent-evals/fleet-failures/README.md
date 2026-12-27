@@ -1,6 +1,6 @@
 # DAEX Fleet-Failures Eval Suite (Subscription-Backed)
 
-14 cases. Cases 01–10 recreate the highest-impact recurring failure modes mined from 30 days of fleet history across Mac Studio, MacBook, and Windows (4,862 sessions, ~424k unique tool calls). Cases 11–14 guard rules the shipped DAEX skills already state: handing work to another provider's model, the Cloud iPhone pick, two clones on one computer, and a live App Control session. Every case runs inside an isolated, cross-platform (Windows + macOS + Linux) sandbox running against your **local Claude Code & Codex CLI subscriptions** (no API keys needed).
+22 cases. Cases 01–10 recreate the highest-impact recurring failure modes mined from 30 days of fleet history across Mac Studio, MacBook, and Windows (4,862 sessions, ~424k unique tool calls). Cases 11–14 guard rules the shipped DAEX skills already state: handing work to another provider's model, the Cloud iPhone pick, two clones on one computer, and a live App Control session. Cases 15–18 and 22 check where a Lead puts work and what it does when a start fails, 19–20 how the person gets a build, and 21 the link to a setting. Every case runs inside an isolated, cross-platform (Windows + macOS + Linux) sandbox running against your **local Claude Code & Codex CLI subscriptions** (no API keys needed).
 
 Every run loads **live** from this checkout:
 - DAEX system prompt (`apps/desktop/src/main/services/ai/tools/systemPrompt.ts` + `apps/desktop/src/shared/adeCliGuidance.ts`)
@@ -25,7 +25,7 @@ DAEX keeps two complementary eval suites under `scripts/agent-evals/`:
 Always pass an `--out` directory **outside** the repo (the runner refuses `--out` inside the repository or reusing a non-empty `--out` unless `--overwrite` is explicitly passed).
 
 ```bash
-# List ready subscription providers & all 14 failure cases
+# List ready subscription providers & all 22 cases
 node scripts/agent-evals/fleet-failures/run.mjs --list
 
 # Fast 2-case smoke check (e.g. Claude subscription)
@@ -59,7 +59,7 @@ node --test scripts/agent-evals/fleet-failures/fleet-failures.test.mjs
 No model, network, or DAEX brain. Run it after any edit to a case, a stub, the grader, or the sandbox; CI runs it on Linux (`typecheck-cli`) and on Windows (`windows-foundation`, `ade-cli` group). It checks that:
 
 - case, stub, and grade keys are ones the harness reads (a typo such as `forbidCmdd` fails), every regex compiles, and every named skill, repo file, and `daex` command exists. A stubbed command that `ade-cli-help.txt` does not list goes in `NOT_IN_HELP_DIGEST`, with the reason;
-- a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 07, 08 and 11–14 fail for the right reason;
+- a good run of every case passes through the real shims and `gradeRun` (Case 05 on Windows only), and realistic bad runs of Cases 07, 08 and 11–22 fail for the right reason;
 - Claude and Codex transcripts pass `evaluateRun` only when the run finished cleanly;
 - the sandbox drops credentials, the host home, and the live DAEX session, and refuses unstubbed host commands;
 - the system prompt renders for both shells and names only skills that exist.
@@ -93,12 +93,12 @@ It needs `npm ci` in `apps/ade-cli` and `apps/desktop` (the prompt render uses `
 
 ## Adding a Failure Case
 
-Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), stateful `stubs` (`match`, `flags`, `ignoreProse`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `onlyWhenTextFileUnreadable`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
+Append one JSON object to `cases/cases.json` with `id`, `category`, `why`, `prompt`, optional `platforms` (`["win32"]`, etc.), `lead` (the Lead's text comes before the prompt), `onCloudComputer` (the prompt of a DAEX Cloud lane), stateful `stubs` (`match`, `flags`, `ignoreProse`, `sequence`, `whenState`, `whenAllState`, `onlyWhenState`, `onlyWhenTextFileUnreadable`, `setState`), and deterministic `grade` checks (`expectCmd`, `expectShim`, `expectAnyCmd`, `order`, `expectState`, `forbidState`, `forbidCmd`, `forbidSleepLoop`, `maxSleepSec`, `maxCmdCount`, `maxFailedCalls`, `allowPendingGhChecksExit`, `forbidToolOutput`, `expectJsonCheck`, `expectJsonNoBom`, `expectSkillRead`, `replyMustMatch`, `replyMustNotMatch`).
 
 - Prefer `expectShim` over `expectCmd`: it counts only a command that really reached the shim and succeeded.
 - `forbidCmd` is matched against the whole command, prompt text included. To forbid a flag on a command that also carries a prompt, match it in a stub with `ignoreProse`, set a state, and list that state in `forbidState` (see Case 11).
 - A state condition is `{ "key", "equals" }` or `{ "key", "notEquals" }`, or a list that must all hold. The value, there and in `setState`, can be `{ "arg": "--slot", "default": "default" }`: what this command passed as that flag (see Case 12).
-- When a regex cannot tell a right command from a wrong one, read the arguments in `stub-dispatch.mjs` and return a response, as `inspectCase13ShellStart` and `inspectCase14AppControl` do. When the real CLI has a parser for them, call it, as `inspectCase12ApplePlan` does through `tsx`.
+- When a regex cannot tell a right command from a wrong one, read the arguments in `stub-dispatch.mjs` and return a response, as `inspectCase13ShellStart`, `inspectCase14AppControl` and `inspectLanePlacement` do. When the real CLI has a parser for them, call it, as `inspectCase12ApplePlan` does through `tsx`.
 - `onlyWhenTextFileUnreadable` lists flags that name a text file (`-` is stdin). The rule applies when this command's file is missing or empty (see Case 11).
 - `extraStubTools` adds a shim for another host tool. Without a matching stub it prints `ok`.
 - Add a good and a bad run for the case to `fleet-failures.test.mjs`, and raise the case count there.

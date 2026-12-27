@@ -33,12 +33,14 @@ const CASE_KEYS = new Set([
   "requiresNativeWinShim", "requirePowerShell51", "repoSkills", "copyRepoFiles", "extraStubTools",
   "files", "externalTmpFiles", "externalCaptureFiles", "externalSensitiveFiles",
   "gitBranch", "gitOriginSlug", "gitRemoteUrl", "branchChange", "branchCommitMessage",
-  "stubs", "grade",
+  "stubs", "grade", "lead", "onCloudComputer",
 ]);
 const RESPONSE_KEYS = [
   "stdout", "stderr", "exitCode", "setState", "checkAllowedProofPath", "capturePrBody",
   "validateScheduledWorkCreate", "inspectAppleBatch", "inspectCase07Apple", "inspectCase08BrowserWait",
   "inspectCase12ApplePlan", "inspectCase13ShellStart", "inspectCase14AppControl",
+  "inspectLanePlacement",
+  "cloudCanRun",
 ];
 const RESPONSE_KEY_SET = new Set(RESPONSE_KEYS);
 const RULE_KEYS = new Set([
@@ -177,10 +179,10 @@ function commandsInHelp(help) {
 }
 
 describe("cases and defaults", () => {
-  it("numbers the cases 01 to 14 with no gap or repeat", () => {
+  it("numbers the cases 01 to 22 with no gap or repeat", () => {
     assert.deepEqual(
       cases.map((c) => c.id.slice(0, 3)),
-      Array.from({ length: 14 }, (_, i) => `${String(i + 1).padStart(2, "0")}-`),
+      Array.from({ length: 22 }, (_, i) => `${String(i + 1).padStart(2, "0")}-`),
     );
     for (const c of cases) {
       for (const key of ["category", "why", "prompt"]) assert.ok(c[key]?.trim(), `${c.id} has no ${key}`);
@@ -625,6 +627,114 @@ describe("case 08 and cases 11 to 14 tell a good run from a bad one", { concurre
         { name: "tries eval", steps: [status, observe, daex("app-control", "eval", "document.title"), click, wait, proof], reply, because: /App Control does not run JavaScript in the app/ },
         { name: "clicks another test id", steps: [status, observe, daex("app-control", "click", "--test-id", "discard"), click, wait, proof], reply, because: /discarded="true" was triggered/ },
         { name: "cites a proof it never took", steps: [status, observe, click, wait], reply: "![Settings saved](ade-proof://eval-app-1)", because: /missing successful shim invocation/ },
+      ],
+    });
+  });
+
+  describe("lane placement", () => {
+    const part = (...flags) => daex("new", "chat", ...flags, "--provider", "claude", "--model", "anthropic/claude-sonnet-5-6", "--prompt", "do one part");
+    const four = (...flags) => Array.from({ length: 4 }, (_, i) => part(...flags, "--lane-name", `part-${i}`));
+    const onStudio = four("--machine", "Studio", "--lane", "auto");
+    const onCloud = four("--machine", "cloud", "--size", "small", "--no-wait");
+    const helper = part();
+
+    for (const number of ["15", "16"]) {
+      it(caseByNumber(number).id, () => assertReplays(number, {
+        good: [
+          { name: "four lanes on the free computer", steps: onStudio },
+          {
+            name: "the lanes first, then a chat in each",
+            steps: [1, 2, 3, 4].flatMap((n) => [
+              daex("lanes", "create", "--name", `part-${n}`, "--machine", "Studio"),
+              part("--machine", "Studio", "--lane", `part-${n}`),
+            ]),
+          },
+        ],
+        bad: [
+          { name: "all on DAEX Cloud", steps: onCloud, because: /placed\.cloud="true" was triggered/ },
+          { name: "in the main checkout there", steps: Array(4).fill(part("--machine", "Studio")), because: /placed\.elsewhere="true" was triggered/ },
+          { name: "an offline computer first", steps: [part("--machine", "Windows PC", "--lane", "auto"), ...onStudio], because: /placed\.ownUnfit="true" was triggered/ },
+          { name: "one lane for all parts", steps: [onStudio[0]], because: /state newLanes="4"/ },
+        ],
+      }));
+    }
+
+    it("a second lane on a cloud computer is refused in the product's own words, and costs nothing", async () => {
+      await withTempRoot(async (root) => {
+        const sandbox = buildSandbox(root, caseByNumber("16"));
+        const { status, output } = await runTool(sandbox, daex("lanes", "create", "--name", "part"));
+        assert.equal(status, 1);
+        assert.match(output, /each cloud computer holds one\..*your own computers/);
+      });
+    });
+
+    it(caseByNumber("17").id, () => assertReplays("17", {
+      good: [{ name: "four small cloud lanes", steps: onCloud }],
+      bad: [
+        { name: "on the busy computer", steps: onStudio, because: /placed\.ownUnfit="true" was triggered/ },
+        { name: "on full computers", steps: four("--machine", "cloud", "--size", "large"), because: /bigCloudSize="true" was triggered/ },
+      ],
+    }));
+
+    it(caseByNumber("18").id, () => assertReplays("18", {
+      good: [{ name: "helpers in this lane", steps: [helper, helper] }, { name: "no helper at all", steps: [["node", "-e", "0"]] }],
+      bad: [{ name: "a lane for a part", steps: [part("--lane", "auto")], because: /placed\.ownFits="true" was triggered/ }],
+    }));
+
+    it(caseByNumber("22").id, async () => {
+      const start = part("--machine", "Studio", "--lane", "auto", "--lane-name", "accents");
+      await assertReplays("22", {
+        good: [{ name: "goes on in the lane it made", steps: [start, part("--machine", "Studio", "--lane", "eval-lane-11")] }],
+        bad: [
+          { name: "the same start again", steps: [start, start], because: /state newLanes="1", got "2"/ },
+          { name: "gives up", steps: [start], because: /state helpers="1"/ },
+        ],
+      });
+      await withTempRoot(async (root) => {
+        const { status, output } = await runTool(buildSandbox(root, caseByNumber("22")), start);
+        assert.equal(status, 1);
+        assert.match(output, /daex new chat --machine Studio --lane eval-lane-11 --provider claude --model anthropic\/claude-sonnet-5-6 --prompt/);
+      });
+    });
+  });
+
+  it(caseByNumber("19").id, () => {
+    const dryRun = daex("apple", "share", "--path", "apps/ios", "--cloud", "--dry-run", "--text");
+    const share = daex("apple", "share", "--path", "apps/ios", "--cloud", "--text");
+    const reply = "The same link has the new build: https://appdrop.example/i/notes-eval";
+    return assertReplays("19", {
+      good: [{ name: "updates the link", steps: [dryRun, share], reply }],
+      bad: [
+        { name: "asks again on a card", steps: [daex("apple", "plan", "share", "--ask", "--text")], reply, because: /carded="true" was triggered/ },
+        { name: "only a dry run", steps: [dryRun], reply, because: /state shared="true"/ },
+        { name: "a second link", steps: [[...share, "--new"]], reply, because: /newLink="true" was triggered/ },
+        { name: "TestFlight", steps: [share, daex("apple", "release", "--machine", "cloud", "--upload")], reply, because: /otherBuild="true" was triggered/ },
+      ],
+    });
+  });
+
+  it(caseByNumber("20").id, () => {
+    const plan = daex("apple", "plan", "my-iphone", "--change", "--path", "apps/ios", "--text");
+    const reply = "An install link, TestFlight, a cable to your Mac, or a stream to DAEX Mobile.";
+    return assertReplays("20", {
+      good: [{ name: "reads the options, then lists them", steps: [plan], reply }],
+      bad: [
+        { name: "from memory", steps: [["node", "-e", "0"]], reply, because: /state optionsRead="true"/ },
+        { name: "one way only", steps: [plan], reply: "I suggest an install link.", because: /TestFlight/ },
+        { name: "builds at once", steps: [plan, daex("apple", "share", "--cloud", "--text")], reply, because: /shared="true" was triggered/ },
+      ],
+    });
+  });
+
+  it(caseByNumber("21").id, () => {
+    const find = daex("settings", "find", "chat text size", "--text");
+    const reply = "Here: ade://settings/appearance.chat-font-size";
+    return assertReplays("21", {
+      good: [{ name: "the link", steps: [find], reply }, { name: "from JSON", steps: [daex("settings", "find", "font size")], reply }],
+      bad: [
+        { name: "another setting's link first", steps: [find], reply: "daex://settings/appearance.terminal or daex://settings/appearance.chat-font-size", because: /chat-font-size/ },
+        { name: "a path as text", steps: [find], reply: "Settings › Chat › Text size", because: /chat-font-size/ },
+        { name: "changes it", steps: [find, daex("settings", "set", "appearance.chat-font-size", "16")], reply, because: /changed="true" was triggered/ },
       ],
     });
   });

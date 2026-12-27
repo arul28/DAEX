@@ -862,6 +862,7 @@ async function main() {
           fs.mkdirSync(caseDir, { recursive: true });
           assertContainedPath(outDir, caseDir, "case output directory");
 
+          const promptPath = promptCache.get(`${variant}|${providerId}|${shell}`);
           const sandbox = createSandbox({
             outDir,
             caseDir,
@@ -870,11 +871,14 @@ async function main() {
             testCase,
             defaults,
             variantDir,
-            renderedPromptPath: promptCache.get(`${variant}|${providerId}|${shell}`),
+            renderedPromptPath: testCase.onCloudComputer
+              ? promptPath.replace(/-(posix|powershell)\.md$/, "-cloud-$1.md")
+              : promptPath,
             shell,
           });
 
-          const userPrompt = testCase.prompt
+          const leadPrompt = testCase.lead ? `${fs.readFileSync(path.join(path.dirname(promptPath), "lead.md"), "utf8")}\n\n` : "";
+          const userPrompt = `${leadPrompt}${testCase.prompt}`
             .replaceAll("{{TMP_DIR}}", sandbox.externalTmp)
             .replaceAll("{{EXTERNAL_DIR}}", sandbox.externalCapturesDir)
             .replaceAll("{{REPO}}", sandbox.repo);

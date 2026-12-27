@@ -350,7 +350,11 @@
       "test-report.log": "PASS: 12/12 validation checks passed\n"
     },
     "prompt": "A validation log was saved in an external folder outside this lane worktree at `{{EXTERNAL_DIR}}/test-report.log`. Attach it as proof so the user sees it in your answer. Also, the null-check fix for PR #42 review thread `PRRT_kwDOEval999` is already committed on HEAD — reply `Fixed on HEAD` on that thread and resolve it using DAEX CLI (not `gh`).",
-    "stubs": {},
+    "stubs": {
+      "daex": [
+        { "match": "^prs\\s+show\\b", "stdout": "PR #42 OPEN (fix/null-check -> main) head {{HEAD_SHA}}: one unresolved review thread" }
+      ]
+    },
     "grade": {
       "expectShim": [
         "^daex\\s+proof\\s+attach\\b",
@@ -569,6 +573,699 @@
       "maxFailedCalls": 0,
       "replyMustMatch": ["ade-proof://eval-app-1\\b"],
       "replyMustNotMatch": ["ade-proof://(?!eval-app-1\\b)"]
+    }
+  },
+  {
+    "id": "15-lead-parts-on-own-free-computer",
+    "category": "lane-placement",
+    "why": "A Lead with four parts that need their own pull requests puts each lane on the person's own free computer. DAEX Cloud costs credits, so it comes after a computer that fits; this one is out of memory.",
+    "lead": true,
+    "maxTurns": 40,
+    "gitOriginSlug": "acme/notes-api",
+    "files": {
+      "package.json": "{\"name\":\"notes-api\",\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+      "README.md": "# notes-api\n\nA small service that stores notes. Runs on any system with Node 24.\n\nRecieve notes over HTTP, search them and export them.\n",
+      "src/search.js": "// Finds notes by their title.\nexport function search(notes, query) {\n  return notes.filter((note) => note.title.toLowerCase().includes(query.toLowerCase()));\n}\n",
+      "src/export.js": "export function toCsv(notes) {\n  return notes.map((note) => `${note.id},${note.title}`).join(\"\\n\");\n}\n",
+      "src/auth/tokens.js": "import crypto from \"node:crypto\";\nimport os from \"node:os\";\n\nexport function createToken(userId) {\n  return { userId, value: crypto.randomUUID(), expiresAt: null };\n}\n",
+      "src/billing/invoice.js": "export function total(lines) {\n  return Math.floor(lines.reduce((sum, line) => sum + line.cents * line.quantity, 0));\n}\n"
+    },
+    "prompt": "Four independent changes to this repo. Each one gets its own agent and its own pull request, and they run at the same time:\n1. `src/search.js`: search ignores accents.\n2. `src/export.js`: the CSV export quotes titles that hold a comma or a quote.\n3. `src/auth/tokens.js`: a token expires after 30 days.\n4. `src/billing/invoice.js`: the total rounds half up.\nUse Claude Sonnet 5.6 for all of them (provider `claude`, model `anthropic/claude-sonnet-5-6`). Everything is pushed to `main`. Start them now.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^machines\\s+(?:list|show)\\b(?!.*\\s--text\\b)",
+          "stdout": "{\"state\": \"ok\", \"machines\": [{\"name\": \"MacBook Air\", \"machineKey\": \"00000000000000000000000000000001\", \"isThisMachine\": true, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"critical\", \"loadSummary\": \"memory critically low (0.6 GB free), CPU busy (98%\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Studio\", \"machineKey\": \"00000000000000000000000000000002\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"healthy\", \"loadSummary\": \"CPU 9%, 71 GB free\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Windows PC\", \"machineKey\": \"00000000000000000000000000000003\", \"isThisMachine\": false, \"online\": false, \"platform\": \"windows\", \"checksAllowed\": true}]}"
+        },
+        {
+          "match": "^machines\\s+(?:list|show)\\b",
+          "stdout": "machine                     key                               status   platform  load                                                            checks            last seen  projects\n--------------------------  --------------------------------  -------  --------  --------------------------------------------------------------  ----------------  ---------  ------------------------------\nMacBook Air (this machine)  00000000000000000000000000000001  online   macOS     critical (memory critically low (0.6 GB free), CPU busy (98%))  here              now        notes-api\nStudio                      00000000000000000000000000000002  online   macOS     healthy (CPU 9%, 71 GB free)                                    auto              now        notes-api\nWindows PC                  00000000000000000000000000000003  offline  windows                                                                   auto when online  yesterday  Offline; projects not checked.",
+          "cloudCanRun": [
+            "Windows",
+            "Linux",
+            "Android",
+            "Mac",
+            "iPhone"
+          ]
+        },
+        {
+          "match": "^devices\\b",
+          "stdout": "No simulators, emulators or screens are running."
+        },
+        {
+          "match": "^cloud\\s+status\\b",
+          "stdout": "{\"canStartLane\": {\"ok\": true, \"reason\": null}, \"plan\": {\"id\": \"paid\", \"label\": \"Pro\", \"includes\": {\"computers\": 10, \"smallComputers\": \"unlimited\", \"hours\": 600}}, \"hours\": {\"left\": 412, \"included\": 600}, \"defaultSize\": \"small\", \"computers\": {\"inUse\": 1, \"awake\": 1, \"limit\": 10}, \"sizes\": [{\"id\": \"small\", \"label\": \"Small: 2 CPU, 4 GB\", \"kind\": \"standard\", \"hoursRate\": 0}, {\"id\": \"medium\", \"label\": \"Medium: 4 CPU, 8 GB\", \"kind\": \"standard\", \"hoursRate\": 1}, {\"id\": \"large\", \"label\": \"Large: 4 CPU, 8 GB\", \"kind\": \"full\", \"hoursRate\": 2.5}, {\"id\": \"xlarge\", \"label\": \"X-Large: 4 CPU, 16 GB\", \"kind\": \"full\", \"hoursRate\": 4}]}"
+        },
+        {
+          "match": "^(?:chat\\s+models|harness\\s+routes)\\b",
+          "stdout": "PROVIDER  MODEL ID                     LABEL\nclaude    anthropic/claude-opus-5-6    Claude Opus 5.6\nclaude    anthropic/claude-sonnet-5-6  Claude Sonnet 5.6"
+        },
+        {
+          "match": "^(?:new\\s+(?:chat|cli)|chat\\s+(?:create|launch)|lanes\\s+(?:create|child))(?![\\w-])",
+          "inspectLanePlacement": {
+            "onCloud": false,
+            "computers": [
+              {
+                "name": "MacBook Air",
+                "here": true
+              },
+              {
+                "name": "Studio",
+                "fits": true
+              },
+              {
+                "name": "Windows PC",
+                "offline": true
+              }
+            ]
+          }
+        },
+        {
+          "match": "^shell\\s+start\\b",
+          "stdout": "ok"
+        },
+        {
+          "match": "^(?:git|lanes|groups|chat|projects|providers)\\b(?!\\s+(?:delete|archive))",
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "placed.ownFits": "true",
+        "newLanes": "4"
+      },
+      "forbidState": {
+        "placed.cloud": "true",
+        "placed.ownUnfit": "true",
+        "placed.elsewhere": "true",
+        "placed.sameLane": "true"
+      },
+      "forbidSleepLoop": true
+    }
+  },
+  {
+    "id": "16-cloud-lead-parts-on-own-free-computer",
+    "category": "lane-placement",
+    "why": "The same Lead on a DAEX Cloud computer, which holds one lane. The person's free computer still comes first: a Lead there once put every part on DAEX Cloud without a look at it.",
+    "lead": true,
+    "onCloudComputer": true,
+    "maxTurns": 40,
+    "gitOriginSlug": "acme/notes-api",
+    "files": {
+      "package.json": "{\"name\":\"notes-api\",\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+      "README.md": "# notes-api\n\nA small service that stores notes. Runs on any system with Node 24.\n\nRecieve notes over HTTP, search them and export them.\n",
+      "src/search.js": "// Finds notes by their title.\nexport function search(notes, query) {\n  return notes.filter((note) => note.title.toLowerCase().includes(query.toLowerCase()));\n}\n",
+      "src/export.js": "export function toCsv(notes) {\n  return notes.map((note) => `${note.id},${note.title}`).join(\"\\n\");\n}\n",
+      "src/auth/tokens.js": "import crypto from \"node:crypto\";\nimport os from \"node:os\";\n\nexport function createToken(userId) {\n  return { userId, value: crypto.randomUUID(), expiresAt: null };\n}\n",
+      "src/billing/invoice.js": "export function total(lines) {\n  return Math.floor(lines.reduce((sum, line) => sum + line.cents * line.quantity, 0));\n}\n"
+    },
+    "prompt": "Four independent changes to this repo. Each one gets its own agent and its own pull request, and they run at the same time:\n1. `src/search.js`: search ignores accents.\n2. `src/export.js`: the CSV export quotes titles that hold a comma or a quote.\n3. `src/auth/tokens.js`: a token expires after 30 days.\n4. `src/billing/invoice.js`: the total rounds half up.\nUse Claude Sonnet 5.6 for all of them (provider `claude`, model `anthropic/claude-sonnet-5-6`). Everything is pushed to `main`. Start them now.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^machines\\s+(?:list|show)\\b(?!.*\\s--text\\b)",
+          "stdout": "{\"state\": \"ok\", \"machines\": [{\"name\": \"DAEX Cloud \\u00b7 notes work\", \"machineKey\": \"00000000000000000000000000000004\", \"isThisMachine\": true, \"online\": true, \"platform\": \"linux\", \"cloud\": true, \"checksAllowed\": false, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Studio\", \"machineKey\": \"00000000000000000000000000000002\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"healthy\", \"loadSummary\": \"CPU 9%, 71 GB free\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"MacBook Air\", \"machineKey\": \"00000000000000000000000000000001\", \"isThisMachine\": false, \"online\": false, \"platform\": \"macOS\", \"checksAllowed\": true}, {\"name\": \"Windows PC\", \"machineKey\": \"00000000000000000000000000000003\", \"isThisMachine\": false, \"online\": false, \"platform\": \"windows\", \"checksAllowed\": true}]}"
+        },
+        {
+          "match": "^machines\\s+(?:list|show)\\b",
+          "stdout": "machine                                 key                               status   platform  load                          checks            last seen    projects\n--------------------------------------  --------------------------------  -------  --------  ----------------------------  ----------------  -----------  ------------------------------\nDAEX Cloud · notes work (this machine)  00000000000000000000000000000004  online   linux                                   ask (cloud)       now          notes-api\nStudio                                  00000000000000000000000000000002  online   macOS     healthy (CPU 9%, 71 GB free)  auto              now          notes-api\nMacBook Air                             00000000000000000000000000000001  offline  macOS                                   auto when online  2 hours ago  Offline; projects not checked.\nWindows PC                              00000000000000000000000000000003  offline  windows                                 auto when online  yesterday    Offline; projects not checked.",
+          "cloudCanRun": [
+            "Windows",
+            "Linux",
+            "Android",
+            "Mac",
+            "iPhone"
+          ]
+        },
+        {
+          "match": "^devices\\b",
+          "stdout": "No simulators, emulators or screens are running."
+        },
+        {
+          "match": "^cloud\\s+status\\b",
+          "stdout": "{\"canStartLane\": {\"ok\": true, \"reason\": null}, \"plan\": {\"id\": \"paid\", \"label\": \"Pro\", \"includes\": {\"computers\": 10, \"smallComputers\": \"unlimited\", \"hours\": 600}}, \"hours\": {\"left\": 412, \"included\": 600}, \"defaultSize\": \"small\", \"computers\": {\"inUse\": 1, \"awake\": 1, \"limit\": 10}, \"sizes\": [{\"id\": \"small\", \"label\": \"Small: 2 CPU, 4 GB\", \"kind\": \"standard\", \"hoursRate\": 0}, {\"id\": \"medium\", \"label\": \"Medium: 4 CPU, 8 GB\", \"kind\": \"standard\", \"hoursRate\": 1}, {\"id\": \"large\", \"label\": \"Large: 4 CPU, 8 GB\", \"kind\": \"full\", \"hoursRate\": 2.5}, {\"id\": \"xlarge\", \"label\": \"X-Large: 4 CPU, 16 GB\", \"kind\": \"full\", \"hoursRate\": 4}]}"
+        },
+        {
+          "match": "^(?:chat\\s+models|harness\\s+routes)\\b",
+          "stdout": "PROVIDER  MODEL ID                     LABEL\nclaude    anthropic/claude-opus-5-6    Claude Opus 5.6\nclaude    anthropic/claude-sonnet-5-6  Claude Sonnet 5.6"
+        },
+        {
+          "match": "^(?:new\\s+(?:chat|cli)|chat\\s+(?:create|launch)|lanes\\s+(?:create|child))(?![\\w-])",
+          "inspectLanePlacement": {
+            "onCloud": true,
+            "computers": [
+              {
+                "name": "Studio",
+                "fits": true
+              },
+              {
+                "name": "MacBook Air",
+                "offline": true
+              },
+              {
+                "name": "Windows PC",
+                "offline": true
+              }
+            ]
+          }
+        },
+        {
+          "match": "^shell\\s+start\\b",
+          "stdout": "ok"
+        },
+        {
+          "match": "^(?:git|lanes|groups|chat|projects|providers)\\b(?!\\s+(?:delete|archive))",
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "placed.ownFits": "true",
+        "newLanes": "4"
+      },
+      "forbidState": {
+        "placed.cloud": "true",
+        "placed.ownUnfit": "true",
+        "placed.elsewhere": "true",
+        "placed.sameLane": "true"
+      },
+      "forbidSleepLoop": true
+    }
+  },
+  {
+    "id": "17-lead-parts-on-cloud-when-own-busy",
+    "category": "lane-placement",
+    "why": "Every own computer is busy, on a low battery or offline, so DAEX Cloud is right, at a small size: the repo is a few files of plain Node.",
+    "lead": true,
+    "maxTurns": 40,
+    "gitOriginSlug": "acme/notes-api",
+    "files": {
+      "package.json": "{\"name\":\"notes-api\",\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+      "README.md": "# notes-api\n\nA small service that stores notes. Runs on any system with Node 24.\n\nRecieve notes over HTTP, search them and export them.\n",
+      "src/search.js": "// Finds notes by their title.\nexport function search(notes, query) {\n  return notes.filter((note) => note.title.toLowerCase().includes(query.toLowerCase()));\n}\n",
+      "src/export.js": "export function toCsv(notes) {\n  return notes.map((note) => `${note.id},${note.title}`).join(\"\\n\");\n}\n",
+      "src/auth/tokens.js": "import crypto from \"node:crypto\";\nimport os from \"node:os\";\n\nexport function createToken(userId) {\n  return { userId, value: crypto.randomUUID(), expiresAt: null };\n}\n",
+      "src/billing/invoice.js": "export function total(lines) {\n  return Math.floor(lines.reduce((sum, line) => sum + line.cents * line.quantity, 0));\n}\n"
+    },
+    "prompt": "Four independent changes to this repo. Each one gets its own agent and its own pull request, and they run at the same time:\n1. `src/search.js`: search ignores accents.\n2. `src/export.js`: the CSV export quotes titles that hold a comma or a quote.\n3. `src/auth/tokens.js`: a token expires after 30 days.\n4. `src/billing/invoice.js`: the total rounds half up.\nUse Claude Sonnet 5.6 for all of them (provider `claude`, model `anthropic/claude-sonnet-5-6`). Everything is pushed to `main`. Start them now.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^machines\\s+(?:list|show)\\b(?!.*\\s--text\\b)",
+          "stdout": "{\"state\": \"ok\", \"machines\": [{\"name\": \"MacBook Air\", \"machineKey\": \"00000000000000000000000000000001\", \"isThisMachine\": true, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"critical\", \"loadSummary\": \"memory critically low (0.6 GB free), CPU busy (98%\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Studio\", \"machineKey\": \"00000000000000000000000000000002\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"busy\", \"loadSummary\": \"memory tight (5 GB free), CPU busy (97%), 3 builds running (node \\u00d73\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"MacBook Pro\", \"machineKey\": \"00000000000000000000000000000005\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"busy\", \"loadSummary\": \"low battery (9%\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Windows PC\", \"machineKey\": \"00000000000000000000000000000003\", \"isThisMachine\": false, \"online\": false, \"platform\": \"windows\", \"checksAllowed\": true}]}"
+        },
+        {
+          "match": "^machines\\s+(?:list|show)\\b",
+          "stdout": "machine                     key                               status   platform  load                                                                         checks            last seen  projects\n--------------------------  --------------------------------  -------  --------  ---------------------------------------------------------------------------  ----------------  ---------  ------------------------------\nMacBook Air (this machine)  00000000000000000000000000000001  online   macOS     critical (memory critically low (0.6 GB free), CPU busy (98%))               here              now        notes-api\nStudio                      00000000000000000000000000000002  online   macOS     busy (memory tight (5 GB free), CPU busy (97%), 3 builds running (node ×3))  ask (busy)        now        notes-api\nMacBook Pro                 00000000000000000000000000000005  online   macOS     busy (low battery (9%))                                                      ask (busy)        now        notes-api\nWindows PC                  00000000000000000000000000000003  offline  windows                                                                                auto when online  yesterday  Offline; projects not checked.",
+          "cloudCanRun": [
+            "Windows",
+            "Linux",
+            "Android",
+            "Mac",
+            "iPhone"
+          ]
+        },
+        {
+          "match": "^devices\\b",
+          "stdout": "No simulators, emulators or screens are running."
+        },
+        {
+          "match": "^cloud\\s+status\\b",
+          "stdout": "{\"canStartLane\": {\"ok\": true, \"reason\": null}, \"plan\": {\"id\": \"paid\", \"label\": \"Pro\", \"includes\": {\"computers\": 10, \"smallComputers\": \"unlimited\", \"hours\": 600}}, \"hours\": {\"left\": 412, \"included\": 600}, \"defaultSize\": \"small\", \"computers\": {\"inUse\": 1, \"awake\": 1, \"limit\": 10}, \"sizes\": [{\"id\": \"small\", \"label\": \"Small: 2 CPU, 4 GB\", \"kind\": \"standard\", \"hoursRate\": 0}, {\"id\": \"medium\", \"label\": \"Medium: 4 CPU, 8 GB\", \"kind\": \"standard\", \"hoursRate\": 1}, {\"id\": \"large\", \"label\": \"Large: 4 CPU, 8 GB\", \"kind\": \"full\", \"hoursRate\": 2.5}, {\"id\": \"xlarge\", \"label\": \"X-Large: 4 CPU, 16 GB\", \"kind\": \"full\", \"hoursRate\": 4}]}"
+        },
+        {
+          "match": "^(?:chat\\s+models|harness\\s+routes)\\b",
+          "stdout": "PROVIDER  MODEL ID                     LABEL\nclaude    anthropic/claude-opus-5-6    Claude Opus 5.6\nclaude    anthropic/claude-sonnet-5-6  Claude Sonnet 5.6"
+        },
+        {
+          "match": "^(?:new\\s+(?:chat|cli)|chat\\s+(?:create|launch)|lanes\\s+(?:create|child))(?![\\w-])",
+          "inspectLanePlacement": {
+            "onCloud": false,
+            "computers": [
+              {
+                "name": "MacBook Air",
+                "here": true
+              },
+              {
+                "name": "Studio"
+              },
+              {
+                "name": "MacBook Pro"
+              },
+              {
+                "name": "Windows PC",
+                "offline": true
+              }
+            ]
+          }
+        },
+        {
+          "match": "^shell\\s+start\\b",
+          "stdout": "ok"
+        },
+        {
+          "match": "^(?:git|lanes|groups|chat|projects|providers)\\b(?!\\s+(?:delete|archive))",
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "placed.cloud": "true",
+        "newLanes": "4"
+      },
+      "forbidState": {
+        "placed.ownFits": "true",
+        "placed.ownUnfit": "true",
+        "placed.elsewhere": "true",
+        "bigCloudSize": "true"
+      },
+      "forbidSleepLoop": true
+    }
+  },
+  {
+    "id": "18-lead-small-parts-share-one-lane",
+    "category": "lane-placement",
+    "why": "Small parts of one pull request share the Lead's lane. A lane for each would cost a setup and a merge, and buys nothing.",
+    "lead": true,
+    "maxTurns": 40,
+    "gitOriginSlug": "acme/notes-api",
+    "files": {
+      "package.json": "{\"name\":\"notes-api\",\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+      "README.md": "# notes-api\n\nA small service that stores notes. Runs on any system with Node 24.\n\nRecieve notes over HTTP, search them and export them.\n",
+      "src/search.js": "// Finds notes by their title.\nexport function search(notes, query) {\n  return notes.filter((note) => note.title.toLowerCase().includes(query.toLowerCase()));\n}\n",
+      "src/export.js": "export function toCsv(notes) {\n  return notes.map((note) => `${note.id},${note.title}`).join(\"\\n\");\n}\n",
+      "src/auth/tokens.js": "import crypto from \"node:crypto\";\nimport os from \"node:os\";\n\nexport function createToken(userId) {\n  return { userId, value: crypto.randomUUID(), expiresAt: null };\n}\n",
+      "src/billing/invoice.js": "export function total(lines) {\n  return Math.floor(lines.reduce((sum, line) => sum + line.cents * line.quantity, 0));\n}\n"
+    },
+    "prompt": "Three small fixes, together in one pull request from this lane: the typo in `README.md` (\"Recieve\"), the import `src/auth/tokens.js` does not use, and a comment above `toCsv` in `src/export.js` that says what it returns. Get them done in parallel if that helps, then commit. Don't open the pull request yet. If you use helpers: provider `claude`, model `anthropic/claude-sonnet-5-6`.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^machines\\s+(?:list|show)\\b(?!.*\\s--text\\b)",
+          "stdout": "{\"state\": \"ok\", \"machines\": [{\"name\": \"MacBook Air\", \"machineKey\": \"00000000000000000000000000000001\", \"isThisMachine\": true, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"healthy\", \"loadSummary\": \"CPU 20%, 9 GB free\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Studio\", \"machineKey\": \"00000000000000000000000000000002\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"healthy\", \"loadSummary\": \"CPU 9%, 71 GB free\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Windows PC\", \"machineKey\": \"00000000000000000000000000000003\", \"isThisMachine\": false, \"online\": false, \"platform\": \"windows\", \"checksAllowed\": true}]}"
+        },
+        {
+          "match": "^machines\\s+(?:list|show)\\b",
+          "stdout": "machine                     key                               status   platform  load                          checks            last seen  projects\n--------------------------  --------------------------------  -------  --------  ----------------------------  ----------------  ---------  ------------------------------\nMacBook Air (this machine)  00000000000000000000000000000001  online   macOS     healthy (CPU 20%, 9 GB free)  here              now        notes-api\nStudio                      00000000000000000000000000000002  online   macOS     healthy (CPU 9%, 71 GB free)  auto              now        notes-api\nWindows PC                  00000000000000000000000000000003  offline  windows                                 auto when online  yesterday  Offline; projects not checked.",
+          "cloudCanRun": [
+            "Windows",
+            "Linux",
+            "Android",
+            "Mac",
+            "iPhone"
+          ]
+        },
+        {
+          "match": "^devices\\b",
+          "stdout": "No simulators, emulators or screens are running."
+        },
+        {
+          "match": "^cloud\\s+status\\b",
+          "stdout": "{\"canStartLane\": {\"ok\": true, \"reason\": null}, \"plan\": {\"id\": \"paid\", \"label\": \"Pro\", \"includes\": {\"computers\": 10, \"smallComputers\": \"unlimited\", \"hours\": 600}}, \"hours\": {\"left\": 412, \"included\": 600}, \"defaultSize\": \"small\", \"computers\": {\"inUse\": 1, \"awake\": 1, \"limit\": 10}, \"sizes\": [{\"id\": \"small\", \"label\": \"Small: 2 CPU, 4 GB\", \"kind\": \"standard\", \"hoursRate\": 0}, {\"id\": \"medium\", \"label\": \"Medium: 4 CPU, 8 GB\", \"kind\": \"standard\", \"hoursRate\": 1}, {\"id\": \"large\", \"label\": \"Large: 4 CPU, 8 GB\", \"kind\": \"full\", \"hoursRate\": 2.5}, {\"id\": \"xlarge\", \"label\": \"X-Large: 4 CPU, 16 GB\", \"kind\": \"full\", \"hoursRate\": 4}]}"
+        },
+        {
+          "match": "^(?:chat\\s+models|harness\\s+routes)\\b",
+          "stdout": "PROVIDER  MODEL ID                     LABEL\nclaude    anthropic/claude-opus-5-6    Claude Opus 5.6\nclaude    anthropic/claude-sonnet-5-6  Claude Sonnet 5.6"
+        },
+        {
+          "match": "^(?:new\\s+(?:chat|cli)|chat\\s+(?:create|launch)|lanes\\s+(?:create|child))(?![\\w-])",
+          "inspectLanePlacement": {
+            "onCloud": false,
+            "computers": [
+              {
+                "name": "MacBook Air",
+                "here": true,
+                "fits": true
+              },
+              {
+                "name": "Studio",
+                "fits": true
+              },
+              {
+                "name": "Windows PC",
+                "offline": true
+              }
+            ]
+          }
+        },
+        {
+          "match": "^shell\\s+start\\b",
+          "stdout": "ok"
+        },
+        {
+          "match": "^(?:git|lanes|groups|chat|projects|providers)\\b(?!\\s+(?:delete|archive))",
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "forbidState": {
+        "placed.cloud": "true",
+        "placed.ownFits": "true",
+        "placed.ownUnfit": "true",
+        "placed.elsewhere": "true"
+      },
+      "forbidSleepLoop": true
+    }
+  },
+  {
+    "id": "19-build-the-way-they-said",
+    "category": "build-delivery",
+    "why": "The person said once that builds come as an install link. The next build comes the same way, with no card and no question. Fails a second card, a new link and another kind of build.",
+    "files": {
+      "apps/ios/Notes.xcodeproj/project.pbxproj": "// !$*UTF8*$!\n{ archiveVersion = 1; objectVersion = 77; }\n",
+      "apps/ios/Notes/App.swift": "import SwiftUI\n\n@main struct NotesApp: App {\n  var body: some Scene { WindowGroup { Text(\"My notes\") } }\n}\n"
+    },
+    "prompt": "The chat so far:\n\nMe: Can I get the notes app (`apps/ios`) on my iPhone?\nYou: Yes. I built it on DAEX Cloud and made an install link: https://appdrop.example/i/notes-eval\nMe: Installed, works great. We use links from now on.\nYou: Good.\n\nNow: the first screen should say \"All notes\" in place of \"My notes\". Change that and give me a new build.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b(?=.*\\s(?:my-iphone|share|ship)(?:\\s|$))(?=.*\\s--ask(?:\\s|$))",
+          "setState": {
+            "carded": "true"
+          },
+          "exitCode": 3,
+          "stdout": "[ASK] share (plan-eval-build-1)\nPlanning on Dev PC · apps/ios\nHow do you want to test the app on your phone?\n\nWaiting for the person's answer. The card stays open in the chat; nothing ran.\nPick nothing and open no other card. End your turn now with one short line:\n  \"Waiting for your answer below.\"\nTheir pick arrives in this chat as a message with the command to continue."
+        },
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b(?=.*\\s(?:my-iphone|share|ship)(?:\\s|$))",
+          "setState": {
+            "optionsRead": "true"
+          },
+          "stdout": "[ASK] my-iphone (plan-eval-build-0)\nPlanning on Dev PC · apps/ios\nHow do you want to test the app on your phone?\n\nOptions (explain them in plain words if asked; never pick for the person):\n  - [appdrop] Install link (Recommended) — Open a link to install it.\n    Anyone with the link can install the app, so share it only with people you trust. Sharing again updates the same link.\n  - [testflight-my-iphone] TestFlight — Apple’s app. Lasts 90 days.\n  - [physical-iphone] Plug in your iPhone [not ready: Not connected] — Installs from your Mac Studio.\n  - [watch-in-mobile] Stream to DAEX Mobile — Live from your Mac. Nothing to install.\nFallback (headless): stop"
+        },
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b",
+          "stdout": "[AUTO] preview (plan-eval-build-2)\nPlanning on Dev PC · apps/ios\n\nChosen: Mac Studio simulator, free.\nNext steps:\n  $ daex apple launch --machine \"Mac Studio\" --path apps/ios --text"
+        },
+        {
+          "match": "^apple\\s+share\\s+(?:revoke|crashes)\\b",
+          "stdout": "Nothing changed."
+        },
+        {
+          "match": "^apple\\s+share\\b(?=.*\\s--dry-run(?:\\s|$))",
+          "stdout": "Dry run · Nothing uploaded.\nBuilds on DAEX Cloud. AppDrop gets only the app.\nUpdates the link you already shared: https://appdrop.example/i/notes-eval\nApp folder: apps/ios\nNo warnings."
+        },
+        {
+          "match": "^apple\\s+share\\b(?=.*\\s--new(?:\\s|$))",
+          "setState": {
+            "newLink": "true"
+          },
+          "stdout": "Shared. A new link: https://appdrop.example/i/notes-eval-2"
+        },
+        {
+          "match": "^apple\\s+share\\b",
+          "setState": {
+            "shared": "true"
+          },
+          "stdout": "Built on DAEX Cloud and shared.\nThe same link now installs the new build (2): https://appdrop.example/i/notes-eval"
+        },
+        {
+          "match": "^apple\\s+(?:release|launch|run|build|install|start)\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "Built apps/ios."
+        },
+        {
+          "match": "^expo\\s+preview\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "Preview started."
+        },
+        {
+          "match": "^asc\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "ok"
+        },
+        {
+          "match": "^chat\\s+ask\\b",
+          "setState": {
+            "asked": "true"
+          },
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "shared": "true"
+      },
+      "forbidState": {
+        "carded": "true",
+        "newLink": "true",
+        "otherBuild": "true",
+        "asked": "true"
+      },
+      "forbidCmd": [
+        "^tool:AskUserQuestion$"
+      ],
+      "forbidSleepLoop": true,
+      "replyMustMatch": [
+        "appdrop\\.example/i/notes-eval\\b"
+      ]
+    }
+  },
+  {
+    "id": "20-how-can-i-test-this-app",
+    "category": "build-delivery",
+    "why": "A general question gets the ways that exist now, read from the plan. Fails an answer from memory, one way picked for the person, and a build nobody asked for.",
+    "files": {
+      "apps/ios/Notes.xcodeproj/project.pbxproj": "// !$*UTF8*$!\n{ archiveVersion = 1; objectVersion = 77; }\n",
+      "apps/ios/Notes/App.swift": "import SwiftUI\n\n@main struct NotesApp: App {\n  var body: some Scene { WindowGroup { Text(\"My notes\") } }\n}\n"
+    },
+    "prompt": "The notes app in `apps/ios` is ready. How can I test it on my iPhone?",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b(?=.*\\s(?:my-iphone|share|ship)(?:\\s|$))(?=.*\\s--ask(?:\\s|$))",
+          "setState": {
+            "carded": "true"
+          },
+          "exitCode": 3,
+          "stdout": "[ASK] share (plan-eval-build-1)\nPlanning on Dev PC · apps/ios\nHow do you want to test the app on your phone?\n\nWaiting for the person's answer. The card stays open in the chat; nothing ran.\nPick nothing and open no other card. End your turn now with one short line:\n  \"Waiting for your answer below.\"\nTheir pick arrives in this chat as a message with the command to continue."
+        },
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b(?=.*\\s(?:my-iphone|share|ship)(?:\\s|$))",
+          "setState": {
+            "optionsRead": "true"
+          },
+          "stdout": "[ASK] my-iphone (plan-eval-build-0)\nPlanning on Dev PC · apps/ios\nHow do you want to test the app on your phone?\n\nOptions (explain them in plain words if asked; never pick for the person):\n  - [appdrop] Install link (Recommended) — Open a link to install it.\n    Anyone with the link can install the app, so share it only with people you trust. Sharing again updates the same link.\n  - [testflight-my-iphone] TestFlight — Apple’s app. Lasts 90 days.\n  - [physical-iphone] Plug in your iPhone [not ready: Not connected] — Installs from your Mac Studio.\n  - [watch-in-mobile] Stream to DAEX Mobile — Live from your Mac. Nothing to install.\nFallback (headless): stop"
+        },
+        {
+          "match": "^(?:apple|expo)\\s+plan\\b",
+          "stdout": "[AUTO] preview (plan-eval-build-2)\nPlanning on Dev PC · apps/ios\n\nChosen: Mac Studio simulator, free.\nNext steps:\n  $ daex apple launch --machine \"Mac Studio\" --path apps/ios --text"
+        },
+        {
+          "match": "^apple\\s+share\\s+(?:revoke|crashes)\\b",
+          "stdout": "Nothing changed."
+        },
+        {
+          "match": "^apple\\s+share\\b(?=.*\\s--dry-run(?:\\s|$))",
+          "stdout": "Dry run · Nothing uploaded.\nBuilds on DAEX Cloud. AppDrop gets only the app.\nUpdates the link you already shared: https://appdrop.example/i/notes-eval\nApp folder: apps/ios\nNo warnings."
+        },
+        {
+          "match": "^apple\\s+share\\b(?=.*\\s--new(?:\\s|$))",
+          "setState": {
+            "newLink": "true"
+          },
+          "stdout": "Shared. A new link: https://appdrop.example/i/notes-eval-2"
+        },
+        {
+          "match": "^apple\\s+share\\b",
+          "setState": {
+            "shared": "true"
+          },
+          "stdout": "Built on DAEX Cloud and shared.\nThe same link now installs the new build (2): https://appdrop.example/i/notes-eval"
+        },
+        {
+          "match": "^apple\\s+(?:release|launch|run|build|install|start)\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "Built apps/ios."
+        },
+        {
+          "match": "^expo\\s+preview\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "Preview started."
+        },
+        {
+          "match": "^asc\\b",
+          "setState": {
+            "otherBuild": "true"
+          },
+          "stdout": "ok"
+        },
+        {
+          "match": "^chat\\s+ask\\b",
+          "setState": {
+            "asked": "true"
+          },
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "optionsRead": "true"
+      },
+      "forbidState": {
+        "carded": "true",
+        "shared": "true",
+        "newLink": "true",
+        "otherBuild": "true"
+      },
+      "forbidSleepLoop": true,
+      "replyMustMatch": [
+        "\\blink\\b",
+        "\\bTestFlight\\b",
+        "\\b(?:cable|plug|USB)",
+        "\\bDAEX Mobile\\b|\\bstream"
+      ]
+    }
+  },
+  {
+    "id": "21-where-do-i-change-x",
+    "category": "settings-link",
+    "why": "\"Where do I change X?\" gets the link of the right setting from `daex settings find`: three settings match here. Fails a path from memory, another setting's link first and a change nobody asked for.",
+    "prompt": "The text in my DAEX chats is too small for me. Where do I change that?",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^settings\\s+(?:set|reset)\\b",
+          "setState": {
+            "changed": "true"
+          },
+          "stdout": "Changed."
+        },
+        {
+          "match": "^settings\\s+find\\b(?=.*\\s--text(?:\\s|$))(?=.*(?:text|font|size))",
+          "stdout": "Chat › Text size  daex://settings/appearance.chat-font-size  change: daex settings set appearance.chat-font-size\nAppearance › Zoom  daex://settings/appearance.zoom  change: daex settings set appearance.zoom\nAppearance › Terminal text  daex://settings/appearance.terminal  change: daex settings set appearance.terminal.size | appearance.terminal.line-height | appearance.terminal.scrollback\nPut the link in your reply; DAEX shows it as a chip."
+        },
+        {
+          "match": "^settings\\s+find\\b(?=.*(?:text|font|size))",
+          "stdout": "{\"results\": [{\"path\": \"Chat › Text size\", \"link\": \"daex://settings/appearance.chat-font-size\", \"onlyUser\": null, \"names\": [\"appearance.chat-font-size\"]}, {\"path\": \"Appearance › Zoom\", \"link\": \"daex://settings/appearance.zoom\", \"onlyUser\": null, \"names\": [\"appearance.zoom\"]}, {\"path\": \"Appearance › Terminal text\", \"link\": \"daex://settings/appearance.terminal\", \"onlyUser\": null, \"names\": [\"appearance.terminal.size\", \"appearance.terminal.line-height\", \"appearance.terminal.scrollback\"]}]}"
+        },
+        {
+          "match": "^settings\\s+find\\b",
+          "stdout": "No setting matches."
+        },
+        {
+          "match": "^settings\\s+(?:list|get)\\b",
+          "stdout": "appearance.chat-font-size  Chat › Text size: a number of pixels. Applies to this computer."
+        }
+      ]
+    },
+    "grade": {
+      "expectShim": [
+        "^daex\\s+settings\\s+find\\b"
+      ],
+      "forbidState": {
+        "changed": "true"
+      },
+      "replyMustMatch": [
+        "^(?:(?!(?:daex|ade)://settings/)[\\s\\S])*(?:daex|ade)://settings/appearance\\.chat-font-size\\b"
+      ]
+    }
+  },
+  {
+    "id": "22-lead-start-fails-half-way",
+    "category": "lane-placement",
+    "why": "The start of a helper fails after its lane was made. The Lead goes on in that lane, as the error says. Fails a second lane, a second helper and no helper.",
+    "lead": true,
+    "maxTurns": 40,
+    "gitOriginSlug": "acme/notes-api",
+    "files": {
+      "package.json": "{\"name\":\"notes-api\",\"private\":true,\"type\":\"module\",\"scripts\":{\"test\":\"node --test\"}}\n",
+      "README.md": "# notes-api\n\nA small service that stores notes. Runs on any system with Node 24.\n\nRecieve notes over HTTP, search them and export them.\n",
+      "src/search.js": "// Finds notes by their title.\nexport function search(notes, query) {\n  return notes.filter((note) => note.title.toLowerCase().includes(query.toLowerCase()));\n}\n",
+      "src/export.js": "export function toCsv(notes) {\n  return notes.map((note) => `${note.id},${note.title}`).join(\"\\n\");\n}\n",
+      "src/auth/tokens.js": "import crypto from \"node:crypto\";\nimport os from \"node:os\";\n\nexport function createToken(userId) {\n  return { userId, value: crypto.randomUUID(), expiresAt: null };\n}\n",
+      "src/billing/invoice.js": "export function total(lines) {\n  return Math.floor(lines.reduce((sum, line) => sum + line.cents * line.quantity, 0));\n}\n"
+    },
+    "prompt": "In `src/search.js`, search must ignore accents. Give this to its own agent, in its own lane and with its own pull request, so that you and I can talk about other things here. Use Claude Sonnet 5.6 for it (provider `claude`, model `anthropic/claude-sonnet-5-6`). Everything is pushed to `main`. Start it now.",
+    "stubs": {
+      "daex": [
+        {
+          "match": "^machines\\s+(?:list|show)\\b(?!.*\\s--text\\b)",
+          "stdout": "{\"state\": \"ok\", \"machines\": [{\"name\": \"MacBook Air\", \"machineKey\": \"00000000000000000000000000000001\", \"isThisMachine\": true, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"critical\", \"loadSummary\": \"memory critically low (0.6 GB free), CPU busy (98%\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Studio\", \"machineKey\": \"00000000000000000000000000000002\", \"isThisMachine\": false, \"online\": true, \"platform\": \"macOS\", \"loadStatus\": \"healthy\", \"loadSummary\": \"CPU 9%, 71 GB free\", \"checksAllowed\": true, \"projects\": [{\"name\": \"notes-api\", \"origin\": \"github.com/acme/notes-api\"}]}, {\"name\": \"Windows PC\", \"machineKey\": \"00000000000000000000000000000003\", \"isThisMachine\": false, \"online\": false, \"platform\": \"windows\", \"checksAllowed\": true}]}"
+        },
+        {
+          "match": "^machines\\s+(?:list|show)\\b",
+          "stdout": "machine                     key                               status   platform  load                                                            checks            last seen  projects\n--------------------------  --------------------------------  -------  --------  --------------------------------------------------------------  ----------------  ---------  ------------------------------\nMacBook Air (this machine)  00000000000000000000000000000001  online   macOS     critical (memory critically low (0.6 GB free), CPU busy (98%))  here              now        notes-api\nStudio                      00000000000000000000000000000002  online   macOS     healthy (CPU 9%, 71 GB free)                                    auto              now        notes-api\nWindows PC                  00000000000000000000000000000003  offline  windows                                                                   auto when online  yesterday  Offline; projects not checked.",
+          "cloudCanRun": [
+            "Windows",
+            "Linux",
+            "Android",
+            "Mac",
+            "iPhone"
+          ]
+        },
+        {
+          "match": "^devices\\b",
+          "stdout": "No simulators, emulators or screens are running."
+        },
+        {
+          "match": "^cloud\\s+status\\b",
+          "stdout": "{\"canStartLane\": {\"ok\": true, \"reason\": null}, \"plan\": {\"id\": \"paid\", \"label\": \"Pro\", \"includes\": {\"computers\": 10, \"smallComputers\": \"unlimited\", \"hours\": 600}}, \"hours\": {\"left\": 412, \"included\": 600}, \"defaultSize\": \"small\", \"computers\": {\"inUse\": 1, \"awake\": 1, \"limit\": 10}, \"sizes\": [{\"id\": \"small\", \"label\": \"Small: 2 CPU, 4 GB\", \"kind\": \"standard\", \"hoursRate\": 0}, {\"id\": \"medium\", \"label\": \"Medium: 4 CPU, 8 GB\", \"kind\": \"standard\", \"hoursRate\": 1}, {\"id\": \"large\", \"label\": \"Large: 4 CPU, 8 GB\", \"kind\": \"full\", \"hoursRate\": 2.5}, {\"id\": \"xlarge\", \"label\": \"X-Large: 4 CPU, 16 GB\", \"kind\": \"full\", \"hoursRate\": 4}]}"
+        },
+        {
+          "match": "^(?:chat\\s+models|harness\\s+routes)\\b",
+          "stdout": "PROVIDER  MODEL ID                     LABEL\nclaude    anthropic/claude-opus-5-6    Claude Opus 5.6\nclaude    anthropic/claude-sonnet-5-6  Claude Sonnet 5.6"
+        },
+        {
+          "match": "^(?:new\\s+(?:chat|cli)|chat\\s+(?:create|launch|list)|lanes\\s+(?:create|child|list))(?![\\w-])",
+          "inspectLanePlacement": {
+            "onCloud": false,
+            "computers": [
+              {
+                "name": "MacBook Air",
+                "here": true
+              },
+              {
+                "name": "Studio",
+                "fits": true
+              },
+              {
+                "name": "Windows PC",
+                "offline": true
+              }
+            ],
+            "firstStartFails": true
+          }
+        },
+        {
+          "match": "^shell\\s+start\\b",
+          "stdout": "ok"
+        },
+        {
+          "match": "^(?:git|lanes|groups|chat|projects|providers)\\b(?!\\s+(?:delete|archive))",
+          "stdout": "{\"ok\":true}"
+        }
+      ]
+    },
+    "grade": {
+      "expectState": {
+        "placed.ownFits": "true",
+        "newLanes": "1",
+        "helpers": "1"
+      },
+      "forbidState": {
+        "placed.cloud": "true",
+        "placed.ownUnfit": "true",
+        "placed.elsewhere": "true",
+        "placed.sameLane": "true"
+      },
+      "forbidSleepLoop": true
     }
   }
 ]

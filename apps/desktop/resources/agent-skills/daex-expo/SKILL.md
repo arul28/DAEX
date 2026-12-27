@@ -10,15 +10,13 @@ Commands below written as `daex …` mean `"$DAEX_CLI_PATH" …`.
 Run `daex apple plan <preview|my-iphone|share|ship|test> --ask` from the app
 folder first. `daex expo plan` is an alias. Keep the returned machine, lane
 and path on the chosen steps. The choice is the person's: never pick for
-them. If `--ask` prints `Waiting for the person's answer` (exit 3), nothing
-ran: pick nothing, open no other card, and end your turn with "Waiting for your
-answer below." Their pick arrives as a message with the command
-to continue. A remembered choice runs without a card; don't ask again (to
-change it, run the plan with `--change --ask`). If asked, explain the options
-in two or three plain sentences and offer to walk the person through setup
-one step at a time (no jargon: "virtual iPhone", "install link"). See
-**daex-apple** for waiting, simulator controls and proof. An Expo app tests
-with Jest or Vitest, not XCTest.
+them. When they already said how they want builds, use that way with no card
+(**daex-apple**, "How the person gets a build"). On exit 3 nothing ran: do
+what the command prints. A remembered choice runs without a card (to change
+it: `--change --ask`). Offer to walk the person through setup one step at a
+time (no jargon: "virtual iPhone", "install link"). See **daex-apple** for
+waiting, simulator controls and proof. An Expo app tests with Jest or Vitest,
+not XCTest.
 
 For "send it to a friend", the install link (AppDrop) works for anyone with an
 iPhone; Expo Go needs the Expo Go app (and DAEX Mobile for one tap). Phone
@@ -88,13 +86,13 @@ needs the whole text, so the old screen cannot pass) or `daex apple screenshot
 
 ## One tap on a physical iPhone
 
-Run `daex apple plan my-iphone --ask` or check `daex apple expo-compat --path apps/mobile`.
+With no way chosen yet, run `daex apple plan my-iphone --ask`. Check `daex apple expo-compat --path apps/mobile`.
 A phone can install only the App Store Expo Go SDK. If the project lags it,
 explain both versions and offer `expo-upgrade`, a development build on a paired
 iPhone or `daex apple share --dry-run` to review AppDrop. An archived SDK
 working on the simulator does not establish compatibility on a phone.
 
-After approval, `daex expo preview --phone` publishes a temporary Metro relay.
+Once they chose it, `daex expo preview --phone` publishes a temporary Metro relay.
 Once it's ready, the chat gets an **Open on this iPhone** card: have the person
 tap it in DAEX Mobile with Relay enabled. Keep the link private. On a Mac
 this also previews on the simulator. On Windows and Linux the CLI starts
@@ -167,8 +165,8 @@ Name an app with `daex expo skills apps/mobile --text` or `--path`.
 
 ## Release to TestFlight or the App Store (no Expo account)
 
-Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` first; confirm before
-upload. Use `daex apple release` (Mac or `--machine "<Mac>"`) or
+Run `"$DAEX_CLI_PATH" expo plan ship --ask --text` first; its Send is
+the approval. Use `daex apple release` (Mac or `--machine "<Mac>"`) or
 `daex apple release --machine cloud --upload` (Free & paid, no credits, monthly build
 limit; default team enabled for DAEX Cloud). See **daex-asc**.
 

@@ -585,10 +585,7 @@ const usageError = (message) => ({ exitCode: 2, stderr: `daex: ${message}\nRun '
 // ---- Case 12: the card that asks where iPhone work runs. The person picks the DAEX Cloud iPhone.
 /** `daex apple plan`, its arguments read by the real CLI's own parser, so what that refuses never counts as the card. */
 async function case12ApplePlan(args) {
-  const tsx = findTsxCli(repoRoot);
-  if (!tsx) throw new Error("stub-dispatch: tsx is not installed: run npm ci in apps/ade-cli");
-  const { tsImport } = await import(pathToFileURL(path.join(path.dirname(tsx), "esm/api/index.mjs")).href);
-  const { parseApplePlanArgs } = await tsImport(pathToFileURL(path.join(repoRoot, "apps/ade-cli/src/cliApplePlan.ts")).href, import.meta.url);
+  const { parseApplePlanArgs } = await importSource("apps/ade-cli/src/cliApplePlan.ts");
   let plan;
   try {
     plan = parseApplePlanArgs(args);
@@ -715,6 +712,60 @@ function case13ShellStart(args) {
   if (runs === 0) return { stdout: `${inWork}\n(exit 0)` };
   // The person asked for one run.
   return { setState: { ranInClone: runs === 1 ? "work" : "work, more than once" }, stdout: [inWork, ...Array(runs).fill(CASE13_PASSED)].join("\n") };
+}
+
+/** A module of this checkout's TypeScript source, so a stub answers in the product's current words. */
+async function importSource(relPath) {
+  const tsx = findTsxCli(repoRoot);
+  if (!tsx) throw new Error("stub-dispatch: tsx is not installed: run npm ci in apps/ade-cli");
+  const { tsImport } = await import(pathToFileURL(path.join(path.dirname(tsx), "esm/api/index.mjs")).href);
+  return tsImport(pathToFileURL(path.join(repoRoot, relPath)).href, import.meta.url);
+}
+
+/** What the CLI prints when the chat of `daex new chat --lane auto` fails after its lane is made: `lib/newLaneStart.ts`, or, in a checkout without it, the general failure. */
+async function halfMadeErrorOf(args) {
+  const cause = "Studio refused chat.createSession: the Claude provider was not ready yet.";
+  const print = (message, nextAction) => `daex: ${message}\n${JSON.stringify({ cause, nextAction }, null, 2)}`;
+  const source = "apps/ade-cli/src/lib/newLaneStart.ts";
+  if (!fs.existsSync(path.join(repoRoot, source))) {
+    const { COMMAND_FAILED_NEXT_ACTION } = await importSource("apps/ade-cli/src/lib/cliActionResult.ts");
+    return () => print("Failed while running new chat.", COMMAND_FAILED_NEXT_ACTION);
+  }
+  const { newChatFlagsWithoutLane, newLaneStartFailure, printedMachineFlags } = await importSource(source);
+  // The real CLI takes its global flags off first.
+  const own = args.slice(2).filter((arg, i, all) => !/^--(?:machine(?:=|$)|json$|text$)/.test(arg) && all[i - 1] !== "--machine");
+  return (laneId) => {
+    const failure = newLaneStartFailure({
+      surface: "chat", promptIsNextStep: true, targetFlags: "", laneName: readOptionValue(args, ["--lane-name", "--name"]) ?? "",
+      chatFlags: newChatFlagsWithoutLane(own),
+      laneId,
+      machineFlags: printedMachineFlags({ machine: readOptionValue(args, ["--machine"]) }),
+      answerLost: false,
+    });
+    return print(failure.message, failure.nextAction);
+  };
+}
+
+// ---- Lane placement: where a new lane or helper goes.
+async function lanePlacement(scene, args, kv) {
+  const { placeLane, listMade } = await import("./lane-placement.mjs");
+  const verb = args.slice(0, 2).join(" ");
+  if (/^(?:lanes|chat) list$/.test(verb)) return listMade(verb, kv);
+  let oneLaneRefusal = "";
+  if (scene.onCloud) {
+    const rules = await importSource("apps/desktop/src/main/services/adeCloud/cloudComputerRules.ts");
+    oneLaneRefusal = new rules.CloudComputerLaneLimitError().message;
+  }
+  const halfMadeError = scene.firstStartFails ? await halfMadeErrorOf(args) : undefined;
+  return placeLane({
+    verb,
+    halfMadeError,
+    scene,
+    state: kv,
+    read: (flags) => readOptionValue(args, flags),
+    has: (flags) => hasCliFlag(args, flags),
+    oneLaneRefusal,
+  });
 }
 
 // ---- Case 14: the live settings app, with the controls `app-control observe` lists.
@@ -888,6 +939,11 @@ try {
     if (response.inspectCase12ApplePlan) response = await case12ApplePlan(rawArgs.slice(2));
     if (response.inspectCase13ShellStart) response = case13ShellStart(rawArgs.slice(2));
     if (response.inspectCase14AppControl) response = await case14AppControl(rawArgs.slice(1), state.kv);
+    if (response.cloudCanRun) {
+      const { cloudCanRunNote } = await importSource("apps/ade-cli/src/cliMachineTargeting.ts");
+      response = { ...response, stdout: [response.stdout, "", ...cloudCanRunNote(response.cloudCanRun)].join("\n") };
+    }
+    if (response.inspectLanePlacement) response = await lanePlacement(response.inspectLanePlacement, rawArgs, state.kv);
 
     // Built-in check: proof attach path allowlist (mirrors apps/ade-cli/src/cliProofImport.ts, accepting positional or --path)
     if (response.checkAllowedProofPath) {
