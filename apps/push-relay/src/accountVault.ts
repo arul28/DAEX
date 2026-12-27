@@ -58,6 +58,7 @@ import {
   type AttentionRelayEnv,
 } from "./attentionShared";
 import { WHERE_AS_BEFORE_KEY, whereAllowsMachine, type WhereScope } from "../../account-directory/src/whereScope";
+import { reportRelayFailure } from "./sentry";
 
 /**
  * The key this Worker seals vault values with. Required: a vault that silently
@@ -124,7 +125,10 @@ async function sealValue(key: CryptoKey, value: string, aad: Uint8Array<ArrayBuf
 
 async function openValue(key: CryptoKey, stored: string, aadV2: Uint8Array<ArrayBuffer>): Promise<string | null> {
   const parts = stored.split(".");
-  if (parts.length !== 3 || (parts[0] !== "v1" && parts[0] !== "v2")) return null;
+  if (parts.length !== 3 || (parts[0] !== "v1" && parts[0] !== "v2")) {
+    reportRelayFailure("vault_unreadable", "open_value", "invalid_envelope");
+    return null;
+  }
   const additionalData = parts[0] === "v2" ? aadV2 : VAULT_AAD_V1;
   try {
     const opened = await crypto.subtle.decrypt(
@@ -137,11 +141,13 @@ async function openValue(key: CryptoKey, stored: string, aadV2: Uint8Array<Array
     // A row this key cannot open is reported as unreadable rather than dropped:
     // a rotated key must look like "ADE cannot read this", never like "you
     // never saved it", or a client would helpfully overwrite it.
+    reportRelayFailure("vault_unreadable", "open_value", "open_failed");
     return null;
   }
 }
 
 function vaultUnavailable(): Response {
+  reportRelayFailure("vault_not_configured", "vault_access");
   return json(
     {
       ok: false,

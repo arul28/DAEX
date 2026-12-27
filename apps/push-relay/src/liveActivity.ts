@@ -19,6 +19,7 @@
  * six-group rule those builds read, pinned to `activityStateGroup.cases.json`.
  */
 import { sha256Hex } from "../../worker-common/src/crypto";
+import { reportRelayFailure } from "./sentry";
 import {
   sendApnsPush,
   type ApnsEnvironment,
@@ -604,7 +605,10 @@ export async function deliverAccountLiveActivity(
   preloaded?: LiveActivityPreloaded,
 ): Promise<{ headRevision?: number }> {
   const config = apnsConfig(env);
-  if (!config) return {};
+  if (!config) {
+    reportRelayFailure("apns_not_configured", "live_activity");
+    return {};
+  }
   const activityId = "agent-runs";
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -866,6 +870,7 @@ export async function deliverAccountLiveActivity(
     let result: ApnsSendResult;
     try {
       result = await sendApnsPush(config, {
+        operation: "live_activity",
         environment: device.aps_environment as ApnsEnvironment,
         deviceToken,
         topic: `${device.bundle_id}.push-type.liveactivity`,
