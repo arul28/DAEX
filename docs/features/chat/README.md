@@ -1471,6 +1471,11 @@ decides for every restart kind.
   one durable continue row (`armRestartResume`). Only chats active within 6 h
   (`RESTART_RESUME_MAX_AGE_MS`); archived chats stay asleep; a chat at rest
   resumes only if the restart stopped background work it waited on.
+- **Managed subagents:** the parent hears one report for a cut-off turn. The
+  "stopped" report is held and saved (`restartHeldStopTurnId`) until the next
+  turn starts, which reports instead. A continue that is paused, cancelled,
+  refused or never armed sends it (`reportRestartContinueEnded`). A Stop of
+  the child also cancels its waiting continue.
 - **Updates:** `armUpdateResume` continues each chat at work; the desktop
   retries unarmed chats at 15 s, 60 s, 3 min, 10 min.
 - **Tracked agent CLIs** (`cliReopenAfterRestart.ts`): a planned stop saves open

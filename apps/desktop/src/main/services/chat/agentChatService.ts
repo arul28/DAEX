@@ -3939,6 +3939,8 @@ type PersistedChatState = {
   ctoAccountApplied?: string;
   /** See ManagedChatSession.pendingRestartNote. */
   pendingRestartNote?: string | null;
+  /** See ManagedChatSession.restartHeldStopTurnId. */
+  restartHeldStopTurnId?: string | null;
   /** See ManagedChatSession.backgroundLossWakePending. */
   backgroundLossWakePending?: true;
   /** See ManagedChatSession.reportedRestartLossIds. */
@@ -7136,7 +7138,11 @@ type ManagedChatSession = {
    * turn instead of a "stopped" after every restart.
    */
   restartContinuingTurnId?: string | null;
-  /** The stop report recovery held back; sent if the resume is not armed after all. */
+  /**
+   * The stop report recovery held back for the continue. Dropped when a later
+   * turn starts (that turn reports); sent when the continue ends without one
+   * (`releaseRestartHeldStopReport`). Saved, so a second restart keeps it.
+   */
   restartHeldStopTurnId?: string | null;
   // A child may leave progress in the parent's transcript for one live turn.
   // Forget this on restart, a new message or any change of ownership.
@@ -19211,6 +19217,9 @@ export function createAgentChatService(args: {
         });
       }
     }
+    // This message's turn is what the parent hears, not the stop held for the continue.
+    const managed = managedSessions.get(sessionId);
+    if (managed) dropRestartHeldStopReport(managed);
     void cancelPendingUpdateResume(sessionId);
   };
   // Listeners for "this chat is over" (deleted or archived). Services that hold
@@ -29243,6 +29252,7 @@ export function createAgentChatService(args: {
         ? managed.pendingTranscriptReplay
         : null,
       pendingRestartNote: managed.pendingRestartNote?.trim() ? managed.pendingRestartNote : null,
+      restartHeldStopTurnId: managed.restartHeldStopTurnId ?? null,
       // Live state only, so the first message's save drops it.
       ...(() => {
         const forkNaming = persistedForkNamingOf(managed);
@@ -29991,6 +30001,9 @@ export function createAgentChatService(args: {
           : {}),
         ...(typeof record.pendingRestartNote === "string" && record.pendingRestartNote.trim()
           ? { pendingRestartNote: record.pendingRestartNote }
+          : {}),
+        ...(typeof record.restartHeldStopTurnId === "string" && record.restartHeldStopTurnId.trim()
+          ? { restartHeldStopTurnId: record.restartHeldStopTurnId }
           : {}),
         ...(() => {
           const forkNaming = normalizePersistedForkNaming(record.forkNaming);
@@ -31865,8 +31878,9 @@ export function createAgentChatService(args: {
       // Settled chats resume too: settle stops nothing, and the resumed turn
       // takes the chat out of settled.
       if (!row || !isSchedulableAgentSession(row) || row.archivedAt) return;
-      if ((scheduledWorkScheduler.list(sessionId) ?? []).some(isPendingUpdateResumeScheduledWork)) {
-        resumeWillRun = true;
+      const pending = (scheduledWorkScheduler.list(sessionId) ?? []).find(isPendingUpdateResumeScheduledWork);
+      if (pending) {
+        resumeWillRun = pending.status !== "paused";
         return;
       }
       const restartResumeStreak = restartResumeStreakFor(managed);
@@ -31889,7 +31903,7 @@ export function createAgentChatService(args: {
       }
       const createdAt = Date.now();
       try {
-        await scheduledWorkScheduler.upsert({
+        const armed = await scheduledWorkScheduler.upsert({
           id: updateResumeScheduleId(sessionId),
           sessionId,
           kind: "wakeup",
@@ -31903,11 +31917,13 @@ export function createAgentChatService(args: {
           source: UPDATE_RESUME_SCHEDULED_WORK_SOURCE,
           restartResumeStreak,
         });
-        resumeWillRun = true;
+        // Armed while scheduled work is paused, the row waits for the person.
+        resumeWillRun = armed.status !== "paused";
         logger.info("agent_chat.restart_resume_armed", {
           sessionId,
           provider: managed.session.provider,
           streak: restartResumeStreak,
+          status: armed.status,
         });
         // For the window's restart banner; counted only after an unplanned restart.
         if (restartContinue) noteRestartContinuation("chat");
@@ -31922,21 +31938,52 @@ export function createAgentChatService(args: {
       // The gate re-checks: held while the continue is still due, and its turn drains them at its end.
       redrainBotAsks(managed);
       // Recovery held back the parent's "stopped" report for a resume that
-      // will not run (capped, archived, the arm failed): send it now, or the
-      // parent waits on a child that is not coming back.
-      if (!restartContinue) return;
-      if (resumeWillRun) managed.restartHeldStopTurnId = null;
-      else releaseRestartHeldStopReport(managed);
+      // will not run (capped, archived, paused, the arm failed): send it now, or
+      // the parent waits on a child that is not coming back. One that will run
+      // keeps it until its turn starts (`reportRestartContinueEnded`).
+      if (restartContinue && !resumeWillRun) releaseRestartHeldStopReport(managed);
     });
   };
 
-  const releaseRestartHeldStopReport = (managed: ManagedChatSession): void => {
+  /** A child that reports to a parent (a taken-over child is a `peer`). */
+  const isManagedSubagent = (session: Pick<AgentChatSession, "spawnKind" | "orchestrationParentSessionId">): boolean =>
+    session.spawnKind === "subagent" && Boolean(session.orchestrationParentSessionId?.trim());
+
+  /** Whether a restart continue of this chat would wait on a pause instead of running. */
+  const restartContinuePaused = (sessionId: string): boolean =>
+    projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true
+    || scheduledWorkScheduler?.isSessionPaused(sessionId) === true
+    || (scheduledWorkScheduler?.list(sessionId) ?? []).some((schedule) =>
+      isPendingUpdateResumeScheduledWork(schedule) && schedule.status === "paused");
+
+  const releaseRestartHeldStopReport = (managed: ManagedChatSession, options?: { quietReport?: boolean }): void => {
     // Not closed yet: its `done` then reports as usual.
     managed.restartContinuingTurnId = null;
     const turnId = managed.restartHeldStopTurnId;
     if (!turnId) return;
+    dropRestartHeldStopReport(managed);
+    reportChildSpawnEnded(managed.session.id, "interrupted", "done", turnId, options);
+  };
+
+  /** Forgets the held report: sent, or a later turn is what the parent hears. */
+  const dropRestartHeldStopReport = (managed: ManagedChatSession): void => {
+    if (!managed.restartHeldStopTurnId) return;
     managed.restartHeldStopTurnId = null;
-    reportChildSpawnEnded(managed.session.id, "interrupted", "done", turnId);
+    persistChatState(managed);
+  };
+
+  /**
+   * A restart continue stopped waiting to run: paused, cancelled, or refused
+   * before a turn. A turn that started, or a message sent instead, already
+   * dropped the held report, so one still held is owed to the parent now.
+   */
+  const reportRestartContinueEnded = (sessionId: string): void => {
+    if (serviceDisposed) return;
+    const loaded = managedSessions.get(sessionId);
+    // Not loaded yet after a second restart: the saved chat says it is owed.
+    if (!loaded && (!readPersistedState(sessionId)?.restartHeldStopTurnId
+      || !chatAutoAdoptable(sessionId, undefined, { quiet: true }))) return;
+    releaseRestartHeldStopReport(loaded ?? ensureManagedSession(sessionId));
   };
 
   /**
@@ -32083,7 +32130,12 @@ export function createAgentChatService(args: {
       // (`settleUnclaimedPendingInput`). Only background work it lost is news.
       const waitedOnPerson = hold === "awaiting_user";
       const notice = !waitedOnPerson
-        ? restartInterruptedNotice({ announceThisTurn, hold, cancelledLine })
+        ? restartInterruptedNotice({
+            announceThisTurn,
+            hold,
+            cancelledLine,
+            paused: willContinue && isManagedSubagent(managed.session) && restartContinuePaused(managed.session.id),
+          })
         : cancelled.length
           ? `${BRAND.NAME} restarted and cut off ${cancelled.length === 1 ? "1 background job" : `${cancelled.length} background jobs`}; the agent is told which.`
           : null;
@@ -36130,6 +36182,8 @@ export function createAgentChatService(args: {
       // the parent hears. Dropped without a word.
       managed.fallbackChainHeldReportTurnId = null;
       managed.fallbackChainHeldReportStatus = null;
+      // The same for a stop a restart continue held.
+      dropRestartHeldStopReport(managed);
       usageLimitReleaseKicks.delete(managed);
       // "Cleared when the next turn starts" is the contract of
       // `last_turn_failed_at`, and a turn can start without the user typing:
@@ -42045,6 +42099,7 @@ export function createAgentChatService(args: {
     if (typeof persisted?.pendingRestartNote === "string" && persisted.pendingRestartNote.trim()) {
       managed.pendingRestartNote = persisted.pendingRestartNote;
     }
+    if (persisted?.restartHeldStopTurnId) managed.restartHeldStopTurnId = persisted.restartHeldStopTurnId;
     const forkNaming = persisted?.forkNaming;
     if (forkNaming) {
       // A saved provisional title is still the fork's to replace: the first
@@ -70422,9 +70477,15 @@ export function createAgentChatService(args: {
       if (status === "interrupted" && (!turnId || turnId === continuingTurnId)) {
         // Kept until the resume is armed; released as a report if it is not.
         child.restartHeldStopTurnId = continuingTurnId;
+        persistChatState(child);
         logger.info("agent_chat.spawn_completion_skipped_restart_continue", { childSessionId, turnId: continuingTurnId });
         return;
       }
+    }
+    // A deleted child still owes the stop it held; any other end is a later turn's.
+    if (child.restartHeldStopTurnId) {
+      if (source === "delete") turnId = child.restartHeldStopTurnId;
+      dropRestartHeldStopReport(child);
     }
     let parentSessionId = child.session.orchestrationParentSessionId?.trim();
     if (!parentSessionId || parentSessionId === childSessionId) return;
@@ -95145,6 +95206,8 @@ export function createAgentChatService(args: {
       // Never throws; the sweep is a local scheduler write.
       if (internalOptions.cancelAutoResume) {
         await autoResume.cancelForSession(args.sessionId, "stopped");
+        // So is a continue a restart armed for a managed child that waits for its start.
+        if (stopped && isManagedSubagent(stopped.session)) await cancelPendingUpdateResume(args.sessionId);
         // A chain's armed retry went with the resume: it is not spent.
         chatFallbackChains.forgetFailureRetry(args.sessionId);
       }
@@ -100387,8 +100450,9 @@ export function createAgentChatService(args: {
   /**
    * Drops this chat's pending update-resume row, and nothing else.
    *
-   * A user typing into the chat is the intervening event that makes the arm
-   * wrong: the agent is already being told what to do. Scoped to the
+   * A user typing into the chat (or a Stop of a managed child) is the
+   * intervening event that makes the arm wrong: the agent is already being told
+   * what to do. Scoped to the
    * `update_restart` tag so a usage-limit resume or a user-scheduled wakeup is
    * never collateral.
    */
@@ -107441,6 +107505,9 @@ export function createAgentChatService(args: {
     // Archiving a main chat ends its side chat: a side chat has no life of its own.
     await deleteSideChatOf(trimmedSessionId);
     await scheduledWorkReady;
+    // Put away on purpose: its parent's card closes, and the parent is not woken.
+    const heldStop = managedSessions.get(trimmedSessionId);
+    if (heldStop) releaseRestartHeldStopReport(heldStop, { quietReport: true });
     if (scheduledWorkScheduler) {
       const providerSchedules = scheduledWorkScheduler.list(trimmedSessionId).filter((schedule) =>
         schedule.provider === "claude"
@@ -115636,6 +115703,9 @@ ${schedule.prompt}`
       if (schedule.id.startsWith("cron-tool:")) {
         emitTransientChatEnvelope(schedule.sessionId, { type: "session_meta_updated" });
         return;
+      }
+      if (isUpdateResumeScheduledWork(schedule) && status !== "scheduled" && status !== "fired") {
+        reportRestartContinueEnded(schedule.sessionId);
       }
       // The user-cancel mark is spent by this transition; a provider-side
       // cancel already reported it, so it must not linger for a later one.
