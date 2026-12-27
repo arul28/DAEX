@@ -1546,7 +1546,7 @@ export type CliPlan =
       /** The answer names the chat or CLI session it made: the output adds its `ade link session` link. */
       printsSessionLink?: boolean;
       /** This plan makes a lane, then a chat in it: the lane's name, and the chat's flags for a start that goes on in that lane. */
-      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; chatFlags: string };
+      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; promptIsNextStep: boolean; chatFlags: string };
       visualizer?: "lanes";
       summary?: "status" | "doctor" | "auth";
       formatter?: FormatterId;
@@ -11235,7 +11235,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
 
   const steps: InvocationStep[] = [];
   const startsInNewLane = lane.autoCreateLane
-    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, chatFlags } }
+    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, promptIsNextStep: mode === "chat" && Boolean(prompt), chatFlags } }
     : {};
   if (lane.autoCreateLane) {
     const create = { ...(lane.createLaneArgs ?? {}) };

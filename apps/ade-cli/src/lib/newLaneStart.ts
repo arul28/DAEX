@@ -55,6 +55,8 @@ export function newLaneStartFailure(start: {
   laneName: string;
   /** `daex new chat` or `daex new cli`. */
   surface: "chat" | "cli";
+  /** The prompt goes out in a step after the chat's own, so a chat whose answer got lost never got it. */
+  promptIsNextStep: boolean;
   /** `printedTargetFlags` of the command. */
   targetFlags: string;
   /** `newChatFlagsWithoutLane` of the command. */
@@ -76,11 +78,14 @@ export function newLaneStartFailure(start: {
       nextAction: `Look for the lane first: \`${daex} lanes list${on} --text\`. It is there: start the chat in it with ${goOn}. It is not there: it may still be on its way, so look again after a minute, and only then start again.`,
     };
   }
+  const sendPrompt = start.promptIsNextStep
+    ? ` It is there: it did not get its first message, so send it with \`${daex} chat message <its id> --kind auto${on} --text "<the same prompt>"\`.`
+    : "";
   return answerLost
     ? {
         message: `${BRAND.NAME} made lane ${laneId}, but the answer about its chat got lost, so the chat may exist.`,
         laneId,
-        nextAction: `Look for the chat first: \`${daex} chat list --lane ${laneId}${on} --text\`. It is not there: start it in that lane with ${goOn}.`,
+        nextAction: `Look for the chat first: \`${daex} chat list --lane ${laneId}${on} --text\`.${sendPrompt} It is not there: look again after a minute, and only then start it in that lane with ${goOn}.`,
       }
     : {
         message: `${BRAND.NAME} made lane ${laneId}, but its chat did not start.`,

@@ -147,6 +147,8 @@ it.each<["chat" | "cli", string, string, string, string]>([
   expect(failure?.message).toContain(message);
   const daex = `daex --socket ${quotePrintedWord(socketPath())} --project-root ${quotePrintedWord(dir)}`;
   expect(failure?.details.nextAction).toContain(`\`${daex} ${firstCommand}`);
+  const unsent = `${daex} chat message <its id> --kind auto --text "<the same prompt>"`;
+  expect(failure?.details.nextAction.includes(unsent)).toBe(message.startsWith("answer about its chat"));
   const lane = failing === "create_lane" ? "<its id>" : "lane-made";
   expect(failure?.details.nextAction)
     .toContain(`${daex} new ${surface} --lane ${lane} --provider codex --model openai/gpt-5.6-sol --prompt "<the same prompt>"`);
