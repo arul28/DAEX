@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 
 import { isWebClientMode } from "../../lib/webClientMode";
+import { reportPersistenceFailure } from "../../lib/reportPersistenceFailure";
+import { storageErrorCategory } from "../../lib/storageErrorCategory";
 import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
 import { accountScope, onAccountScope, type AccountScope } from "../../state/accountScopedStorage";
 
@@ -564,8 +566,11 @@ async function clearIndexedDbStore(generation: number): Promise<void> {
     const tx = db.transaction(ENTRIES_STORE, "readwrite");
     tx.objectStore(ENTRIES_STORE).clear();
     await transactionDone(tx);
-  } catch {
+  } catch (error) {
     // Best effort: account-switch clear never throws.
+    if (generation === cacheGeneration && storageErrorCategory(error) !== "blocked") {
+      reportPersistenceFailure("scene_cache", "clear_failed");
+    }
   }
   if (generation === cacheGeneration) hydratedGeneration = generation;
 }

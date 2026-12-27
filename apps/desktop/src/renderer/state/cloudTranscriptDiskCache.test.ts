@@ -364,6 +364,18 @@ describe("cloudTranscriptDiskCache", () => {
   });
 
   it("degrades gracefully when IndexedDB is unavailable or throws QuotaExceededError", async () => {
+    const reports: string[][] = [];
+    const observeReports = async () => {
+      // freshWindow resets modules, including the Sentry connection.
+      const { connectSentry } = await import("../../shared/sentry/capture");
+      connectSentry({
+        withScope: (run) => run({
+          setFingerprint: (value) => reports.push(value),
+          setTag() {}, setExtras() {}, setLevel() {},
+        }),
+        captureException() {}, addBreadcrumb() {}, logger: { warn() {}, error() {} },
+      });
+    };
     // 1. IndexedDB completely absent (Node/hardened browser): hot mirror still works.
     vi.stubGlobal("indexedDB", undefined);
     const noIdb = await freshWindow("user-a");
@@ -376,30 +388,36 @@ describe("cloudTranscriptDiskCache", () => {
     const quotaOnce = createFakeIndexedDb({ failWriteOnceWithQuota: true });
     vi.stubGlobal("indexedDB", quotaOnce.indexedDB);
     const retrySession = await freshWindow("user-a");
+    await observeReports();
     retrySession.cache.writeCloudTranscriptDiskCache("old-1", { events: [makeEvent("old-1", "a", 1)] });
     retrySession.cache.writeCloudTranscriptDiskCache("new-2", { events: [makeEvent("new-2", "b", 1)] });
     await expect(retrySession.cache.flushCloudTranscriptDiskWrites()).resolves.toBeUndefined();
     expect(retrySession.cache.peekCloudTranscriptDiskCache("old-1")).toBeNull();
     expect(retrySession.cache.peekCloudTranscriptDiskCache("new-2")).not.toBeNull();
     expect(quotaOnce.store.has("new-2")).toBe(true);
+    expect(reports).toEqual([]);
 
     // 3. Persistent QuotaExceededError disables disk writes without throwing.
     const quotaAlways = createFakeIndexedDb({ alwaysFailQuota: true });
     vi.stubGlobal("indexedDB", quotaAlways.indexedDB);
     const degraded = await freshWindow("user-a");
+    await observeReports();
     degraded.cache.writeCloudTranscriptDiskCache("c1", { events: [makeEvent("c1", "hello", 1)] });
     await expect(degraded.cache.flushCloudTranscriptDiskWrites()).resolves.toBeUndefined();
     expect(degraded.cache.cloudTranscriptDiskCacheStatsForTests().diskDisabled).toBe(true);
+    expect(reports).toEqual([["renderer", "transcript_cache", "quota_exhausted"]]);
 
     // 4. Transient non-quota write failure re-queues the batch and persists on retry.
     const transient = createFakeIndexedDb({ failWriteOnceTransient: true });
     vi.stubGlobal("indexedDB", transient.indexedDB);
     const retrying = await freshWindow("user-a");
+    await observeReports();
     retrying.cache.writeCloudTranscriptDiskCache("retry-1", { events: [makeEvent("retry-1", "keep me", 1)] });
     await retrying.cache.flushCloudTranscriptDiskWrites();
     expect(transient.store.has("retry-1")).toBe(false);
     await retrying.cache.flushCloudTranscriptDiskWrites();
     expect(transient.store.has("retry-1")).toBe(true);
+    expect(reports).toHaveLength(1);
   });
 
   it("aligns event-count trims to assistant message boundaries so streamed scenes are never cached mid-fence, and persists delta resume metadata", async () => {
