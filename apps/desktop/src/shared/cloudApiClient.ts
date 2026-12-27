@@ -1074,10 +1074,11 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
       orNullOn404(() => request<{ deleted: boolean }>("DELETE", cloudCapsulePath(machineKey, chatId))),
     /* ---- Lane backups at rest (`laneBackups.ts`) ---- */
     /** The account's newest lane backups (of one lane with `laneId`; with `machineKey` all that one computer made or restored), newest first; empty from an older server. */
-    laneBackups: async (laneId?: string | null, machineKey?: string | null): Promise<CloudLaneBackup[]> => {
+    laneBackups: async (laneId?: string | null, machineKey?: string | null, includeIgnored = false): Promise<CloudLaneBackup[]> => {
       const query = new URLSearchParams();
       if (laneId) query.set("laneId", laneId);
       if (machineKey) query.set("machineKey", machineKey);
+      if (includeIgnored) query.set("includeIgnored", "1");
       const all = new Map<string, CloudLaneBackup>();
       // `next` gets smaller with each page, so this ends; an older server names none and gives its first 200.
       for (let before = Infinity; ;) {
