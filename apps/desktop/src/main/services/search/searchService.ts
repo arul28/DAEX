@@ -24,6 +24,7 @@ import type {
 import type { MaintenanceStepResult } from "../../../shared/types/storage";
 import type { Logger } from "../logging/logger";
 import {
+  SEARCH_INDEX_BUSY_MS,
   SEARCH_INDEX_SCHEMA_VERSION,
   clearSearchIndex,
   compactSearchIndex,
@@ -52,6 +53,7 @@ import {
 import { laneCandidate, resolveSearchLane, searchFileWorkspace } from "./searchLanes";
 import { hydrateFtsSnippets } from "./searchSnippets";
 import { chunkTerminalTranscript, sanitizeIndexedText } from "./terminalChunking";
+import { retrySqliteBusy } from "../state/sqliteErrors";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 
 /**
@@ -278,7 +280,7 @@ export function createSearchService(deps: SearchServiceDeps) {
    */
   let unavailable: SearchIndexFts5UnavailableError | null = null;
 
-  const ensureDb = (): SearchIndexDb => {
+  const ensureDb = (busyTimeoutMs = SEARCH_INDEX_BUSY_MS): SearchIndexDb => {
     // A source processor resuming from an await after dispose() must not
     // re-open the just-closed database (handle leak + writes after teardown);
     // the throw is caught and logged by the queue drain's per-source catch.
@@ -286,7 +288,7 @@ export function createSearchService(deps: SearchServiceDeps) {
     if (unavailable) throw unavailable;
     if (!index) {
       try {
-        index = openSearchIndexDb(deps.cacheDir);
+        index = openSearchIndexDb(deps.cacheDir, busyTimeoutMs);
       } catch (error) {
         if (error instanceof SearchIndexFts5UnavailableError) {
           unavailable = error;
@@ -1341,6 +1343,18 @@ export function createSearchService(deps: SearchServiceDeps) {
     });
   };
 
+  // Scope the zero timeout to synchronous work, including a cold open.
+  // Other users of this connection keep their usual timeout across awaits.
+  const tryPrIndex = (work: () => void): void => {
+    const db = ensureDb(0).db;
+    db.exec("PRAGMA busy_timeout = 0");
+    try {
+      work();
+    } finally {
+      db.exec(`PRAGMA busy_timeout = ${SEARCH_INDEX_BUSY_MS}`);
+    }
+  };
+
   /**
    * Re-write the chat meta docs whose PR terms just changed. The terms are read
    * by `upsertSessionMetaDoc`, which otherwise runs only when the chat itself
@@ -1356,16 +1370,18 @@ export function createSearchService(deps: SearchServiceDeps) {
       const link = sessionDeepLink(session, await envelopeForLane(session.laneId), linkOwnershipNow());
       const metaFields = sessionMetaFields(session, "chat", link);
       const sourceId = `chat:${session.id}`;
-      const source = getSource(sourceId);
-      const priorState = parseSessionSourceState(source.state);
-      const nextState = serializeSessionSourceState({
-        ...(priorState ?? {}),
-        metaHash: metaFields.metaHash,
-        metaUpdatedAt: metaFields.updatedAt,
-      });
-      withTransaction(() => {
-        upsertSessionMetaDoc(session, "chat", link, metaFields);
-        putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
+      tryPrIndex(() => {
+        const source = getSource(sourceId);
+        const priorState = parseSessionSourceState(source.state);
+        const nextState = serializeSessionSourceState({
+          ...(priorState ?? {}),
+          metaHash: metaFields.metaHash,
+          metaUpdatedAt: metaFields.updatedAt,
+        });
+        withTransaction(() => {
+          upsertSessionMetaDoc(session, "chat", link, metaFields);
+          putSourceIfChanged(source, sourceId, "chat-session", source.cursor, source.docSeq, nextState);
+        });
       });
     }
   };
@@ -1416,12 +1432,31 @@ export function createSearchService(deps: SearchServiceDeps) {
     return prSummariesPass;
   };
 
-  const processPr = async (prId: string): Promise<void> => {
-    if (!deps.prs) return;
-    const summaries = await prSummariesForPass(deps.prs);
+  // The desktop and brain can index the same project. A locked schema can
+  // block even a SELECT. Retry the whole operation with fresh summaries, and
+  // restore the normal timeout before yielding the connection to other work.
+  const withPrIndex = async (indexRows: (summaries: PrSummary[]) => void): Promise<void> => {
+    const prs = deps.prs;
+    if (!prs) return;
+    await retrySqliteBusy(async () => {
+      if (disposed) return;
+      const summaries = await prSummariesForPass(prs);
+      try {
+        tryPrIndex(() => indexRows(summaries));
+      } catch (error) {
+        prSummariesPass = null;
+        throw error;
+      }
+    });
+  };
+
+  const processPr = (prId: string): Promise<void> => withPrIndex((summaries) => {
     const summary = summaries.find((pr) => pr.id === prId);
+    const docId = `pr:${prId}`;
     if (!summary) {
-      withTransaction(() => deleteDocsWhere("doc_id = ?", [`pr:${prId}`]));
+      if (getRow("SELECT 1 FROM docs WHERE doc_id = ?", [docId])) {
+        withTransaction(() => deleteDocsWhere("doc_id = ?", [docId]));
+      }
       return;
     }
     // Index local PR rows only. `getDetail` / `getComments` hit GitHub REST
@@ -1447,36 +1482,39 @@ export function createSearchService(deps: SearchServiceDeps) {
     } catch {
       deepLink = summary.githubUrl;
     }
+    // Sweeps enqueue every PR. Compare the actual indexed fields (including
+    // FTS content) so a deleted then restored PR or a same-timestamp edit
+    // cannot be skipped because an old source row survived the deletion.
+    const title = `#${summary.githubPrNumber} ${summary.title}`;
+    const laneId = summary.laneId || null;
+    const snippetSource = summary.title.slice(0, 240);
+    if (getRow(
+      `SELECT 1 FROM docs d JOIN docs_fts f ON f.rowid = d.id
+       WHERE d.doc_id = ? AND d.kind = 'pr' AND d.lane_id IS ? AND d.title = ?
+         AND d.rank_title = ? AND d.snippet_source = ? AND d.deep_link = ? AND d.updated_at = ?
+         AND f.rank_title = ? AND f.body = ?`,
+      [docId, laneId, title, summary.title, snippetSource, deepLink, summary.updatedAt, summary.title, clampBody(body)]
+    )) return;
     withTransaction(() => {
       upsertDoc({
-        docId: `pr:${prId}`,
-        kind: "pr",
-        laneId: summary.laneId || null,
-        laneName: null,
-        sessionId: null,
-        title: `#${summary.githubPrNumber} ${summary.title}`,
-        rankTitle: summary.title,
-        snippetSource: summary.title.slice(0, 240),
-        deepLink,
-        updatedAt: summary.updatedAt,
-        body
+        docId, kind: "pr", laneId, laneName: null, sessionId: null,
+        title, rankTitle: summary.title, snippetSource, deepLink, updatedAt: summary.updatedAt, body
       });
-      putSource(`pr:${prId}`, "pr", 0, 0, null);
+      putSource(docId, "pr", 0, 0, null);
     });
-  };
+  });
 
-  const processPrSweep = async (): Promise<void> => {
-    if (!deps.prs) return;
-    const summaries = await prSummariesForPass(deps.prs);
+  const processPrSweep = (): Promise<void> => withPrIndex((summaries) => {
     const liveIds = new Set(summaries.map((pr) => `pr:${pr.id}`));
     const indexed = all<{ doc_id: string }>("SELECT doc_id FROM docs WHERE kind = 'pr'");
-    withTransaction(() => {
-      for (const row of indexed) {
-        if (!liveIds.has(row.doc_id)) deleteDocsWhere("doc_id = ?", [row.doc_id]);
-      }
-    });
+    const stale = indexed.filter((row) => !liveIds.has(row.doc_id));
+    if (stale.length) {
+      withTransaction(() => {
+        for (const row of stale) deleteDocsWhere("doc_id = ?", [row.doc_id]);
+      });
+    }
     for (const summary of summaries) enqueue("pr", summary.id, 0);
-  };
+  });
 
   const processLaneGit = async (laneId: string): Promise<void> => {
     if (!deps.git || !deps.lanes) return;

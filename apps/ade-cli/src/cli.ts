@@ -38259,7 +38259,7 @@ async function runServe(
     // the moment the phone opened it.
     await scopeRegistry.get(record.projectId);
     return toMobileProjectSummary(record, {
-      laneCount: headlessProjectLaneCount(record.rootPath),
+      laneCount: await headlessProjectLaneCount(record.rootPath),
       isOpen: true,
       ...overrides,
     });
@@ -38438,7 +38438,7 @@ async function runServe(
         listed.find((record) => record.projectId === catalogHostProjectId) ?? null,
       );
       const states = await readProjectFolderStates(records);
-      // Cold counts synchronously open each project's SQLite database and
+      // Cold counts still open each project's SQLite database and
       // inspect its worktrees. Give other requests a turn during long scans.
       const projects: SyncMobileProjectSummary[] = [];
       let sliceStart = performance.now();
@@ -38463,7 +38463,7 @@ async function runServe(
           // Nor for a folder that is refused or does not answer: the count
           // opens its database, on the drive that would freeze the brain.
           ...(state === "present"
-            ? { laneCount: headlessProjectLaneCount(record.rootPath) }
+            ? { laneCount: await headlessProjectLaneCount(record.rootPath) }
             : {}),
         }));
       }
@@ -38521,7 +38521,7 @@ async function runServe(
         // the phone sees on connect matches the one it just tapped.
         const readyProject = toMobileProjectSummary(record, {
           isOpen: true,
-          laneCount: headlessProjectLaneCount(record.rootPath),
+          laneCount: await headlessProjectLaneCount(record.rootPath),
         });
         const activeScope = await scopeRegistry.resolveActiveSyncHost();
         const activeStatus = await activeScope?.runtime.syncService?.getStatus();

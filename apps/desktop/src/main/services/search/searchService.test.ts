@@ -1480,6 +1480,12 @@ describe("searchService PR indexing stays off GitHub", () => {
       now: () => NOW,
     });
 
+    // Another writer releases the index on the next loop turn. A blocking
+    // busy wait prevents that turn and loses this update.
+    await service.query({ query: "quotabrake", kinds: ["pr"] });
+    const writer = openSearchIndexDb(path.join(root, "cache"));
+    writer.db.exec("BEGIN IMMEDIATE");
+    setImmediate(() => writer.close());
     service.notifyPrChanged("pr-quota");
     await service.processPendingNow();
     const byTitle = await service.query({ query: "quotabrake", kinds: ["pr"] });
