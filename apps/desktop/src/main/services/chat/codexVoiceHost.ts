@@ -211,7 +211,7 @@ export async function startCodexVoiceHost(args: VoiceHostOptions): Promise<Codex
       config: { model_reasoning_effort: "low" },
     });
     const threadId = typeof started?.thread?.id === "string" ? started.thread.id : "";
-    if (!threadId) throw new Error("Codex did not start a voice thread.");
+    if (!threadId) throw new Error("Codex did not start a voice session.");
     logger.info("agent_chat.codex_voice_host_ready", { sessionId, threadId, planType });
     return { threadId, serverVersion, request, close };
   } catch (error) {

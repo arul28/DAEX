@@ -329,7 +329,7 @@ cross-project message or mutation routing.
 
 In a Claude chat, run another Claude model (Opus, Sonnet, Haiku) with the
 native `Agent` tool and its `model` override. It is a subagent in the same
-thread. Use a DAEX subagent chat for a model from another provider.
+chat. Use a DAEX subagent chat for a model from another provider.
 
 A raw background CLI (`codex exec` in a shell) is not tracked by DAEX. Prefer
 a DAEX subagent chat. If you must, close its stdin (`</dev/null`), capture the

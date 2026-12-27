@@ -1977,7 +1977,7 @@ describe("createAgentChatService", () => {
         await pumpUntil("carried steer cancelled", () => events.some((event) =>
           event.event.type === "system_notice"
           && typeof event.event.steerId === "string"
-          && event.event.message.includes("recycled the Cursor thread")));
+          && event.event.message.includes("recycled the Cursor session")));
 
         const cancelNotices = events.filter((event) =>
           event.event.type === "system_notice"
@@ -1986,7 +1986,7 @@ describe("createAgentChatService", () => {
         expect(cancelNotices).toHaveLength(1);
         expect(cancelNotices[0]?.event).toMatchObject({
           type: "system_notice",
-          message: "Queued message cancelled because DAEX recycled the Cursor thread — resend it if still needed.",
+          message: "Queued message cancelled because DAEX recycled the Cursor session — resend it if still needed.",
         });
       } finally {
         vi.useRealTimers();

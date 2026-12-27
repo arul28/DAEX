@@ -60,7 +60,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
   cto_state: {
     refreshContext: {
       description:
-        "Give the CTO a fresh provider thread. The conversation, notes, open work and the last 40 messages carry over. "
+        "Give the CTO a fresh provider session. The conversation, notes, open work and the last 40 messages carry over. "
         + "A CTO that is mid-turn is refreshed when the turn ends. CTO-only.",
       input: "none",
       example: "daex --role cto actions run cto_state.refreshContext --json",
@@ -379,7 +379,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex cloud runner status --text",
     },
     runner_ensure: {
-      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the thread before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
+      description: "Ensure a live borrowed DAEX Cloud runner (Linux small/medium/large/xlarge, or Mac) for the calling local chat so tools (App Control, screen, shell, Android, iOS) run in the cloud while the chat stays local. Reuses and wakes an existing matching runner for this chat, or boots a new one (using warm per-repo snapshots when available). Always ask/confirm in the chat before starting unless the user explicitly requested DAEX Cloud or tagged @DAEX Cloud.",
       input: "object { os?: \"linux\" | \"mac\", size?: \"auto\" | \"small\" | \"medium\" | \"large\" | \"xlarge\", projectOrigin?: string, name?: string }",
       example: "daex app-control launch --machine cloud --os linux --size medium -- npm run dev",
     },
@@ -701,7 +701,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     getRouterEfficiency: {
       description:
-        "Report what the router would have saved: it replays every chat thread from the turn ledger at its free switch points and prices the router's pick against what really ran, then summarizes the shadow-logged subagents. Dollars are list prices and the saving is an estimate.",
+        "Report what the router would have saved: it replays every chat from the turn ledger at its free switch points and prices the router's pick against what really ran, then summarizes the shadow-logged subagents. Dollars are list prices and the saving is an estimate.",
       input: "object { days?: number (1-90, default 7) }",
       example: "daex router efficiency --days 7 --text",
     },
@@ -972,12 +972,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resumeUsageLimitNow --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     continueUsageLimitOnAlternate: {
-      description: "Continue a usage-limited chat on another signed-in account that still has room. Starts a new chat; the original thread stays parked.",
+      description: "Continue a usage-limited chat on another signed-in account that still has room. Starts a new chat; the original chat stays parked.",
       input: "object { sessionId: string }",
       example: "daex actions run chat.continueUsageLimitOnAlternate --input-json '{\"sessionId\":\"chat-123\"}' --text",
     },
     switchAccount: {
-      description: "Move a Claude or Codex chat to another signed-in account of the same provider. Same chat and thread; the next turn runs on that account. Refused while a turn runs. Account ids come from `daex providers accounts list`.",
+      description: "Move a Claude or Codex chat to another signed-in account of the same provider. Same chat and history; the next turn runs on that account. Refused while a turn runs. Account ids come from `daex providers accounts list`.",
       input: "object { sessionId: string, instanceId: string }",
       example: "daex actions run chat.switchAccount --input-json '{\"sessionId\":\"chat-123\",\"instanceId\":\"claude-2\"}' --text",
     },
@@ -1024,7 +1024,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.getChatEventHistoryPage --input-json '{\"sessionId\":\"chat-123\",\"beforeOffset\":4096,\"maxBytes\":65536}' --json",
     },
     openBundle: {
-      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending thread comments in one round trip.",
+      description: "Batched remote chat-open read returning event history plus optional session summary/list, AI status, project config, slash commands, and pending chat comments in one round trip.",
       input: "object { sessionId: string, laneId?: string, includeLeadingMessage?: boolean, maxEvents?: number, maxBytes?: number, afterOffset?: number, historyGeneration?: number, includeSummary?: boolean, includeSessions?: boolean, includeAiStatus?: boolean, includeProjectConfig?: boolean, includeSlashCommands?: boolean, includeThreadComments?: boolean, provider?: string }",
       example: "daex actions run chat.openBundle --input-json '{\"sessionId\":\"chat-123\",\"maxEvents\":1000,\"includeAiStatus\":true}' --json",
     },
@@ -1054,7 +1054,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.answerCopilotShellAuthPrompt --input-json '{\"sessionId\":\"chat-123\",\"promptId\":\"p-1\",\"action\":\"cancel\"}' --json",
     },
     listThreadComments: {
-      description: "List a chat's pending thread comments (the user's unsent notes on parts of agent replies). User clients only.",
+      description: "List a chat's pending chat comments (the user's unsent notes on parts of agent replies). User clients only.",
       input: "object { sessionId: string }",
       example: "daex actions run chat.listThreadComments --input-json '{\"sessionId\":\"chat-123\"}' --json",
     },
@@ -1064,12 +1064,12 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.createThreadComment --input-json '{\"sessionId\":\"chat-123\",\"messageKey\":\"message:m1\",\"messageExcerpt\":\"Here is the plan\",\"anchor\":{\"kind\":\"text\",\"quote\":\"step two\",\"prefix\":\"\",\"suffix\":\"\"},\"body\":\"skip this\"}'",
     },
     updateThreadComment: {
-      description: "Edit a pending thread comment, or hold it back from the next send. User clients only.",
+      description: "Edit a pending chat comment, or hold it back from the next send. User clients only.",
       input: "object { sessionId: string, commentId: string, body?: string, includeInNextSend?: boolean, expectedRevision?: number }",
       example: "daex actions run chat.updateThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\",\"includeInNextSend\":false}'",
     },
     deleteThreadComment: {
-      description: "Delete a pending thread comment. User clients only.",
+      description: "Delete a pending chat comment. User clients only.",
       input: "object { sessionId: string, commentId: string }",
       example: "daex actions run chat.deleteThreadComment --input-json '{\"sessionId\":\"chat-123\",\"commentId\":\"c-1\"}'",
     },
@@ -1119,7 +1119,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.resolveSourceFavicons --input-json '{\"domains\":[\"github.com\",\"zed.dev\"]}' --json",
     },
     recoverCodexTurn: {
-      description: "Recover a stalled Codex turn by waiting, nudging it, retrying on the same thread, or restarting and resuming the thread.",
+      description: "Recover a stalled Codex turn by waiting, nudging it, retrying in the same chat, or restarting and resuming the chat.",
       input: "object { sessionId: string, turnId: string, action: \"wait\" | \"steer\" | \"interrupt_retry_same_thread\" | \"restart_resume_thread\" }",
       example: "daex actions run chat.recoverCodexTurn --input-json '{\"sessionId\":\"chat-123\",\"turnId\":\"turn-456\",\"action\":\"wait\"}'",
     },
@@ -1139,7 +1139,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
       example: "daex actions run chat.reactToMessage --input-json '{\"sessionId\":\"chat-123\",\"targetKey\":\"message:msg-456\",\"emoji\":\"👍\"}'",
     },
     recoverContinuity: {
-      description: "Explicitly reconnect, reconstruct, or supersede a chat whose provider thread could not be resumed.",
+      description: "Explicitly reconnect, reconstruct, or supersede a chat whose provider session could not be resumed.",
       input: "object { sessionId: string, mode: \"retry_original\" | \"recover_from_history\" | \"start_new_chat\" }",
       example: "daex actions run chat.recoverContinuity --input-json '{\"sessionId\":\"chat-123\",\"mode\":\"retry_original\"}'",
     },
@@ -1188,7 +1188,7 @@ const ADE_ACTION_INPUT_CONTRACTS: AdeActionInputContractTable = {
     },
     handoffSession: {
       description:
-        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh thread; "
+        "Hand a chat to a different model or lane. \"brief\" writes a summary and starts a fresh chat; "
         + "\"fork\" carries the full transcript (using the provider's native fork on the same provider and lane, "
         + "or portable transcript replay when switching provider or lane). Both modes accept targetLaneId (any active lane in the project) "
         + "and throughTurnId (cut off later turns on a chat). "

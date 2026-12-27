@@ -25,10 +25,10 @@ export function leadWaitsForLine(lead: SessionWaits, nowMs: number = Date.now())
 
 /** What a Lead waits for through the children that only wait themselves; null when none does. */
 export function crewWaitsForLine(waiting: readonly SessionWaits[], nowMs: number = Date.now()): string | null {
-  if (waiting.length !== 1) return waiting.length > 1 ? `Waiting for ${waiting.length} threads` : null;
+  if (waiting.length !== 1) return waiting.length > 1 ? `Waiting for ${waiting.length} chats` : null;
   const only = waiting[0]!;
   if (only.activePrWatch) return leadWaitsForLine(only, nowMs);
-  return leadWaitsForLine(only, nowMs) ? "Waiting for a thread's next check" : "Waiting for 1 thread";
+  return leadWaitsForLine(only, nowMs) ? "Waiting for a chat's next check" : "Waiting for 1 chat";
 }
 
 /**
@@ -44,7 +44,7 @@ export function leadRestLine(args: {
   stopped: boolean;
 }): string | null {
   if (args.needsPerson) return "Needs you";
-  if (args.crewAtWork > 0) return `Waiting for ${args.crewAtWork} ${args.crewAtWork === 1 ? "thread" : "threads"}`;
+  if (args.crewAtWork > 0) return `Waiting for ${args.crewAtWork} ${args.crewAtWork === 1 ? "chat" : "chats"}`;
   if (args.waitsFor) return args.waitsFor;
   return args.hasNote || args.stopped ? null : "Done";
 }
