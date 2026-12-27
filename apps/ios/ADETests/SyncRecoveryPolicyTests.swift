@@ -1854,7 +1854,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
 
     service.resetOutboundEnvelopeCaptureForTesting()
     do {
-      try await service.deleteWorkSession(sessionId: "session-1")
+      try await service.deleteWorkSession(sessionId: "session-1", at: service.place(ofSession: "session-1"))
       XCTFail("Deleting against a host that never advertised work.deleteSession must throw.")
     } catch {
       XCTAssertTrue(
@@ -1890,7 +1890,7 @@ final class SyncRecoveryPolicyTests: XCTestCase {
 
     service.resetOutboundEnvelopeCaptureForTesting()
     do {
-      try await service.deleteWorkSession(sessionId: "session-1")
+      try await service.deleteWorkSession(sessionId: "session-1", at: service.place(ofSession: "session-1"))
       XCTFail("A viewer-denied delete must throw rather than reach the host.")
     } catch {
       // The message is the same "update your desktop" copy: from the phone's

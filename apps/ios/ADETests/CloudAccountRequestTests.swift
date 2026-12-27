@@ -976,6 +976,11 @@ extension CloudAccountRequestTests {
       XCTAssertNil(row.lead)
       XCTAssertEqual(row.saysLead, says, field)
     }
+    // An older server sends none of the crew's facts; a newer one sends them all.
+    XCTAssertTrue(saved.reportingTakenOver == nil && saved.restLine == nil)
+    let crew = try JSONDecoder().decode(CloudSavedChatRow.self, from: Data(#"{"machineKey":"mk","chatId":"c","updatedAt":1,"startedAt":"2026-12-25T09:00:00.000Z","statusNote":"Fixes the login","restLine":"Waiting for PR #7","spawnKind":"peer","parentChatId":"chat-1","reportingTakenOver":false}"#.utf8))
+    XCTAssertEqual([crew.startedAt, crew.statusNote, crew.restLine], ["2026-12-25T09:00:00.000Z", "Fixes the login", "Waiting for PR #7"])
+    XCTAssertEqual(crew.reportingTakenOver, false)
     let lookup = CloudSavedChatLookup(copy: saved, computerDeleted: false, failed: false)
     XCTAssertEqual(
       ownedLinkSavedChatAnswer(lookup, copyLaneId: "lane-1", stage: .notConnected, computerResting: true),

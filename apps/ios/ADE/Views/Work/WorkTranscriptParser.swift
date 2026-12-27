@@ -1350,6 +1350,9 @@ func parseWorkChatTranscript(_ raw: String) -> [WorkChatEnvelope] {
           guard let value = metadata[name] else { return false }
           return !(value is NSNull)
         }
+        parsed.userMessageIsAutomatic = agentChatMessageIsAutomatic(
+          boardMoveTo: (metadata["boardMove"] as? [String: Any])?["to"] as? String
+        ) { name in metadata[name].map { !($0 is NSNull) } ?? false }
         if let sideChat = metadata[agentChatSideChatMetadataKey], !(sideChat is NSNull) {
           parsed.userMessageFromSideChat = true
         }

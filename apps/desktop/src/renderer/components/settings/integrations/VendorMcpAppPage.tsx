@@ -20,7 +20,7 @@ import { showToast } from "../../app/toast/toastStore";
 import { Button } from "../../ui/Button";
 import { confirmDialog } from "../../ui/dialog";
 import { Banner } from "../../ui/notice";
-import { ModernRow, ModernRows } from "../primitives";
+import { ModernRow, ModernRows, SettingsSubPageHeader } from "../primitives";
 import { SolidLogo } from "../providers/ProviderHero";
 import { mcpCatalogueBrand } from "../mcp/mcpCatalogueBrand";
 import { McpAccountSetup } from "../mcp/McpAccountSetup";
@@ -219,35 +219,23 @@ export function VendorMcpAppPage({
 
   return (
     <div className="ade-ig-page ade-app-page">
-      <header className="ade-app-hero">
-        <span className="ade-ca-mark" style={{ ...brand.banner, width: 56, height: 56 }} aria-hidden>
-          <SolidLogo spec={{ ...brand.logo, size: 32 }} straight />
-        </span>
-        <div className="ade-app-hero-text">
-          <h2>{entry.name}</h2>
-          <p>{entry.description}</p>
-        </div>
-        <div className="ade-app-hero-actions">
-          {accounts.length > 0 ? (
-            <Button
-              size="md"
-              variant="ghost"
-              casing="sentence"
-              aria-label="Refresh"
-              title="Refresh"
-              onClick={() => void registry.reload(true)}
-            >
-              <ArrowsClockwise size={14} />
-            </Button>
-          ) : null}
-          {accounts.length > 0 && !isWeb ? (
-            <Button size="md" variant="outline" casing="sentence" disabled={registry.phase !== "ready"}
-              onClick={() => setAdding(true)}>
-              <Plus size={13} weight="bold" /> Add another account
-            </Button>
-          ) : null}
-        </div>
-      </header>
+      <SettingsSubPageHeader
+        icon={(
+          <span className="ade-ca-mark" style={{ ...brand.banner, width: 28, height: 28 }} aria-hidden>
+            <SolidLogo spec={{ ...brand.logo, size: 16 }} straight />
+          </span>
+        )}
+        iconKey={entry.id}
+        title={entry.name}
+        subtitle={entry.description}
+        backLabel="Back to Integrations"
+        actions={accounts.length > 0 && !isWeb ? (
+          <Button size="md" variant="outline" casing="sentence" disabled={registry.phase !== "ready"}
+            onClick={() => setAdding(true)}>
+            <Plus size={13} weight="bold" /> Add another account
+          </Button>
+        ) : null}
+      />
 
       {isWeb ? (
         <Banner
@@ -288,11 +276,18 @@ export function VendorMcpAppPage({
             </button>
           ) : null}
         </p>
-        {!isWeb ? (
-          <button type="button" className="ade-app-inline-link" onClick={onOpenAdvanced}>
-            All MCP servers &amp; import
-          </button>
-        ) : null}
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 14 }}>
+          {accounts.length > 0 ? (
+            <button type="button" className="ade-app-inline-link" onClick={() => void registry.reload(true)}>
+              <ArrowsClockwise size={12} aria-hidden /> Refresh
+            </button>
+          ) : null}
+          {!isWeb ? (
+            <button type="button" className="ade-app-inline-link" onClick={onOpenAdvanced}>
+              All MCP servers &amp; import
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {adding ? (

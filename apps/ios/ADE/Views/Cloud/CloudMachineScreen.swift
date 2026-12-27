@@ -1088,6 +1088,21 @@ enum CloudLaneComputerDelete {
     var checkAgain = false
   }
 
+  /// The server answers "not found" both for a computer already gone and for
+  /// one on another account; only the first is a delete that worked. Nil: go on.
+  static func notOnThisAccount(_ instanceId: String, client: CloudServerClient) async -> String? {
+    do {
+      _ = try await client.instance(instanceId)
+    } catch CloudServerClient.Failure.noAccess {
+      if (try? await client.instances())?.contains(where: { $0.id == instanceId && !$0.isGone }) != true {
+        return "This computer isn't on the \(Brand.name) account this phone is signed in to, so \(Brand.name) can't delete it from here. Sign in with the account that owns it, then try again."
+      }
+    } catch {
+      // A read that didn't answer: the delete says whether it worked.
+    }
+    return nil
+  }
+
   @MainActor
   static func run(
     client: CloudServerClient,
@@ -1268,17 +1283,9 @@ struct CloudLaneDeleteSheet: View {
       actions.toast = ADEToastMessage(text: "Couldn't delete \(target.laneName)", kind: .failure, detail: why)
     }
     failure = nil
-    // The server answers "not found" both for a computer already gone and for
-    // one on another account; only the first is a delete that worked.
-    do {
-      _ = try await client.instance(target.instanceId)
-    } catch CloudServerClient.Failure.noAccess {
-      if (try? await client.instances())?.contains(where: { $0.id == target.instanceId && !$0.isGone }) != true {
-        fail("This computer isn't on the \(Brand.name) account this phone is signed in to, so \(Brand.name) can't delete it from here. Sign in with the account that owns it, then try again.")
-        return
-      }
-    } catch {
-      // A read that didn't answer: the delete below says whether it worked.
+    if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) {
+      fail(why)
+      return
     }
     let outcome = await CloudLaneComputerDelete.run(
       client: client,

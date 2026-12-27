@@ -385,11 +385,18 @@ struct CloudSavedChatRow: Decodable, Equatable {
   /// the row says nothing of one (`saysLead`): an older computer or server.
   let lead: SessionLeadConfig?
   let saysLead: Bool
+  /// When the chat started, its status note, and what a Lead at rest waits
+  /// for. Older computers and servers leave them out.
+  let startedAt: String?
+  let statusNote: String?
+  let restLine: String?
+  /// A peer only: whether the person took it out from its parent.
+  let reportingTakenOver: Bool?
 
   private enum CodingKeys: String, CodingKey {
     case machineKey, chatId, instanceId, title, laneId, laneName, status, toolType, provider, model
     case projectKey, projectId, projectRoot, lastActivityAt, lastSeq, updatedAt, computer, parentChatId, spawnKind, settings, laneColor, settledAt
-    case pinned, snoozedUntil, workGroup, lead
+    case pinned, snoozedUntil, workGroup, lead, startedAt, statusNote, restLine, reportingTakenOver
   }
 
   init(from decoder: Decoder) throws {
@@ -424,6 +431,10 @@ struct CloudSavedChatRow: Decodable, Equatable {
     lead = c.lenient(SessionLeadConfig.self, forKey: .lead)
     // A role this version can't read says nothing: it is not "no Lead".
     saysLead = lead != nil || ((try? c.decodeNil(forKey: .lead)) ?? false)
+    startedAt = c.lenient(String.self, forKey: .startedAt)
+    statusNote = c.lenient(String.self, forKey: .statusNote)
+    restLine = c.lenient(String.self, forKey: .restLine)
+    reportingTakenOver = c.lenient(Bool.self, forKey: .reportingTakenOver)
   }
 }
 

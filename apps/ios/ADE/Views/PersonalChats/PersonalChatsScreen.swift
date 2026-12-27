@@ -971,7 +971,7 @@ struct PersonalChatNewScreen: View {
     // A DAEX Cloud computer belongs to one lane (or a CTO): a chat with no
     // project started there would strand when it sleeps, so it is no choice
     // here, as on desktop and the web. Chats already on one still list.
-    // No computer known or connected: no phantom "This machine" to pick.
+    // No computer known or connected: no phantom "This computer" to pick.
     if !syncService.isAccountProjectScope, !syncService.isCloudFleetKey(syncService.focusedMachineKey),
        syncService.focusedMachineKey != nil || syncService.presentedLink.showsLive {
       options.append(WorkNewChatMachineOption(

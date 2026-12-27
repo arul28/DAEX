@@ -104,15 +104,18 @@ export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
 /**
  * A project as a partial first snapshot (and a paged roster) carries it: every
  * chat a client shows in a column other than Done (running, waiting for input,
- * failed, snoozed, or with a scheduled wake), every pinned chat, then the most
- * recent others up to the cap, plus the parent of any chat kept (so a subagent
- * never shows without its parent), in the project's own order. So every chat
+ * failed, snoozed, or with a scheduled wake), every pinned chat, every Lead
+ * that is not archived (a client keeps Leads open at the top; a quiet one is
+ * outside the cap, so many Leads never push recent chats off), then the most
+ * recent others up to the cap, plus every ancestor of any chat kept (so a
+ * subagent never shows without its parent), in the project's own order. So every chat
  * left out is a Done chat, and a client can count them from `chatTotal`.
  * Counts and lanes are unchanged.
  */
 export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_PRIORITY_SNAPSHOT_CHATS): SyncRosterProject {
   if (project.chats.length <= cap) return project;
   const keep = new Set<string>();
+  let quietLeads = 0;
   for (const chat of project.chats) {
     if (
       chat.status === "running"
@@ -126,6 +129,9 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       || chat.awaitingOwnWorkAt
     ) {
       keep.add(chat.id);
+    } else if (chat.lead && !chat.archived) {
+      keep.add(chat.id);
+      quietLeads += 1;
     }
   }
   const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
@@ -142,7 +148,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
   };
   const byRecency = [...project.chats].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
   for (const chat of byRecency) {
-    if (keep.size >= cap) break;
+    if (keep.size - quietLeads >= cap) break;
     if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }
@@ -151,14 +157,13 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       ?? byId.get(id)?.orchestrationParentSessionId
       ?? byId.get(id)?.launchedBySessionId
       ?? null;
-    let guard = 0;
-    while (parentId && byId.has(parentId) && !keep.has(parentId) && guard < 8) {
+    // Each step adds a row, so a cycle ends too.
+    while (parentId && byId.has(parentId) && !keep.has(parentId)) {
       keep.add(parentId);
       parentId = byId.get(parentId)?.chatSessionId
         ?? byId.get(parentId)?.orchestrationParentSessionId
         ?? byId.get(parentId)?.launchedBySessionId
         ?? null;
-      guard += 1;
     }
   }
   return { ...project, chats: project.chats.filter((chat) => keep.has(chat.id)) };
@@ -233,14 +238,12 @@ export function rosterChatsPage(
   const parents: SyncRosterChat[] = [];
   for (const chat of page) {
     let parentId = chat.chatSessionId ?? chat.orchestrationParentSessionId ?? null;
-    let guard = 0;
-    while (parentId && !headIds.has(parentId) && !pageIds.has(parentId) && guard < 8) {
+    while (parentId && !headIds.has(parentId) && !pageIds.has(parentId)) {
       const parent = byId.get(parentId);
       if (!parent) break;
       parents.push(parent);
       pageIds.add(parentId);
       parentId = parent.chatSessionId ?? parent.orchestrationParentSessionId ?? null;
-      guard += 1;
     }
   }
   const hasMore = start + limit < rest.length;

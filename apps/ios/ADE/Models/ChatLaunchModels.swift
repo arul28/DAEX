@@ -347,6 +347,10 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   var shapeId: String?
   /// Why the computer is bigger than the size asked for, ready to show.
   var sizeNote: String?
+  /// The new computer waits for the chat's provider sign-in, or for the person
+  /// to approve that it joins. False from an older brain.
+  var waitsForSignIn = false
+  var waitsForApproval = false
   /// The computer is gone; on a launch that did not fail, its lane was deleted.
   var computerGone: Bool?
   /// Its prompt may have run on a computer that is gone: no Retry works.
@@ -358,6 +362,9 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
 
   private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote, computerGone, retryRefused, checking }
+
+  private enum WaitKeys: String, CodingKey { case signIn, approvalUrl }
+  private struct Presence: Decodable {}
 
   init(instanceId: String? = nil, computerInUse: Bool? = nil) {
     self.instanceId = instanceId
@@ -371,6 +378,9 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
     sizeId = try? c.decodeIfPresent(String.self, forKey: .sizeId)
     shapeId = try? c.decodeIfPresent(String.self, forKey: .shapeId)
     sizeNote = try? c.decodeIfPresent(String.self, forKey: .sizeNote)
+    let waits = try decoder.container(keyedBy: WaitKeys.self)
+    waitsForSignIn = ((try? waits.decodeIfPresent(Presence.self, forKey: .signIn)) ?? nil) != nil
+    waitsForApproval = nonEmptyTrimmed((try? waits.decodeIfPresent(String.self, forKey: .approvalUrl)) ?? nil) != nil
     computerGone = try? c.decodeIfPresent(Bool.self, forKey: .computerGone)
     retryRefused = try? c.decodeIfPresent(Bool.self, forKey: .retryRefused)
     checking = try? c.decodeIfPresent(Bool.self, forKey: .checking)
@@ -420,6 +430,12 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
   /// The Workstream Group the chat joins, so its row is in the group from the
   /// start; nil outside a group and from an older brain.
   var workGroup: SessionWorkGroup? = nil
+  /// The Lead role the chat starts with, and the chat that started it with the
+  /// kind of that link, so its row is in its place from the first frame. Nil
+  /// when nobody did, and from an older brain.
+  var lead: SessionLeadConfig? = nil
+  var orchestrationParentSessionId: String? = nil
+  var spawnKind: AgentChatSpawnKind? = nil
   /// This phone runs the start itself, step by step (`WorkPhoneLaunch.swift`):
   /// no host knows the launch id, so no host command ever names it. Local
   /// only; never encoded or decoded.
@@ -491,12 +507,16 @@ struct ChatLaunchSnapshot: Codable, Equatable, Identifiable {
     case worktreePath, templateName, title, prompt, modelId, phase, stages, error
     case laneCreated, sessionCreated, agentStarted, queuedMessages, originClientId
     case startedAt, endedAt, updatedAt, sequence, cloud, workGroup
+    case lead, orchestrationParentSessionId, spawnKind
   }
 
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     cloud = try? c.decodeIfPresent(ChatLaunchCloudFacts.self, forKey: .cloud)
     workGroup = try? c.decodeIfPresent(SessionWorkGroup.self, forKey: .workGroup)
+    lead = try? c.decodeIfPresent(SessionLeadConfig.self, forKey: .lead)
+    orchestrationParentSessionId = nonEmptyTrimmed((try? c.decodeIfPresent(String.self, forKey: .orchestrationParentSessionId)) ?? nil)
+    spawnKind = try? c.decodeIfPresent(AgentChatSpawnKind.self, forKey: .spawnKind)
     launchId = try c.decode(String.self, forKey: .launchId)
     kind = (try? c.decodeIfPresent(ChatLaunchKind.self, forKey: .kind)) ?? .chat
     mode = (try? c.decodeIfPresent(ChatLaunchMode.self, forKey: .mode)) ?? .foreground
@@ -807,7 +827,7 @@ func chatLaunchOptimisticSnapshot(
   now: Date = Date()
 ) -> ChatLaunchSnapshot {
   let timestamp = chatLaunchTimestampFormatter.string(from: now)
-  return ChatLaunchSnapshot(
+  var snapshot = ChatLaunchSnapshot(
     launchId: request.launchId,
     kind: .chat,
     mode: .foreground,
@@ -829,6 +849,8 @@ func chatLaunchOptimisticSnapshot(
     updatedAt: timestamp,
     sequence: -1
   )
+  snapshot.lead = request.chat.lead
+  return snapshot
 }
 
 let chatLaunchTimestampFormatter: ISO8601DateFormatter = {
@@ -865,7 +887,11 @@ func mergeChatLaunchSnapshot(
   _ next: ChatLaunchSnapshot
 ) -> ChatLaunchSnapshot {
   guard let current, current.launchId == next.launchId else { return next }
-  return next.sequence >= current.sequence ? next : current
+  guard next.sequence >= current.sequence else { return current }
+  var merged = next
+  // An older computer does not say the role that this phone asked for.
+  merged.lead = next.lead ?? current.lead
+  return merged
 }
 
 /// Session id → launch id, for an `ade_card` whose cardId is `lane-setup:<launchId>`.
