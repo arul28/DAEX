@@ -1380,7 +1380,7 @@ func noticeTitle(for kind: String) -> String {
   case "hook": return "Hook notice"
   case "file_persist": return "File persistence"
   case "provider_health": return "Provider health"
-  case "thread_error": return "Thread notice"
+  case "thread_error": return "Chat notice"
   case "warning": return "Warning"
   case "error": return "Error"
   case "config": return "Configuration notice"

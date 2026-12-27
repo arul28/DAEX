@@ -13,15 +13,35 @@ import SwiftUI
 struct ADEMenu<Label: View, Content: View>: View {
   private let content: Content
   private let label: Label
+  private var primaryAction: (() -> Void)?
 
   init(@ViewBuilder content: () -> Content, @ViewBuilder label: () -> Label) {
     self.content = content()
     self.label = label()
   }
 
+  /// A tap runs `primaryAction` and a long press opens the menu. For one of
+  /// several targets in a `List` row: such a row opens the first
+  /// `adeContextMenu` in it, whichever target the person pressed.
+  init(
+    @ViewBuilder content: () -> Content,
+    @ViewBuilder label: () -> Label,
+    primaryAction: @escaping () -> Void
+  ) {
+    self.content = content()
+    self.label = label()
+    self.primaryAction = primaryAction
+  }
+
   var body: some View {
-    Menu { content } label: { label }
-      .adeMenuHold()
+    Group {
+      if let primaryAction {
+        Menu { content } label: { label } primaryAction: { primaryAction() }
+      } else {
+        Menu { content } label: { label }
+      }
+    }
+    .adeMenuHold()
   }
 }
 

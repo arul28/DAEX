@@ -7,6 +7,11 @@ import { isReaderAuthoredMessage } from "../chat/chatUserMinimap.logic";
 
 type RowEvent = ChatTranscriptGroupedEnvelope["event"];
 
+/** Keep the reduction and any retry outside both turn folds and quiet wake chains. */
+export function isLeadCompactionResult(event: RowEvent): boolean {
+  return (event.type === "context_compact" || event.type === "codex_context_compaction") && event.state !== "started";
+}
+
 /** The host marks what a Lead writes on a quiet background wake; an explicit update to the person is not. */
 function isLeadInternalEvent(event: RowEvent): boolean {
   if (event.type !== "text" && event.type !== "reasoning") return false;
@@ -87,6 +92,9 @@ function isForPerson(event: RowEvent): boolean {
       return event.deliveryState === "unprocessed" || isReaderAuthoredMessage(event.metadata);
     case "system_notice":
       return PROBLEM_NOTICE_KINDS.has(event.noticeKind);
+    case "context_compact":
+    case "codex_context_compaction":
+      return isLeadCompactionResult(event);
     case "error":
     case "approval_request":
     case "structured_question":
@@ -129,10 +137,6 @@ function isConversationRow(event: RowEvent): boolean {
       return typeof event.status === "string" && ACTION_NOTICE_STATUSES.has(event.status);
     case "auto_approval_review":
       return classifyTurnFoldEvent(event) === "keep";
-    case "context_compact":
-    case "codex_context_compaction":
-      // It says why, and offers Retry.
-      return event.state === "failed";
     case "completion_report":
     case "conversation_reset":
     case "interrupt_receipt":
@@ -151,7 +155,7 @@ function isConversationRow(event: RowEvent): boolean {
  * A Lead's thread as the person reads it: their words, the Lead's answers,
  * questions, media and problems. Every turn hides its workings (steps,
  * thoughts, short lines about the next step, CI, pull request and lane news,
- * compaction): the status line at the end says what goes on now, and each end
+ * live compaction): the status line at the end says what goes on now, and each end
  * line opens its turn's steps. Crew reports and quiet background turns are
  * left out whole. "Show every step" in the chat's menu brings all of it back.
  * Returns `rows` itself when nothing is hidden.

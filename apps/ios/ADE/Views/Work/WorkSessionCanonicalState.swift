@@ -483,6 +483,8 @@ struct WorkSessionRowPresentation: Equatable {
   /// The row's ONE status slot. See `workSessionStatusSlot` for the overlay
   /// precedence this answers, and why settled resolves to nil.
   let status: WorkSessionStatusPresentation?
+  /// `running` only because a PR watch is live between turns.
+  var restingOnPrWatch = false
 }
 
 /// The one derivation behind every Work row — the phase, the capsule, the dot
@@ -568,7 +570,8 @@ func workSessionRowPresentation(
     tone: usageLimitOwnsSlot
       ? (usageLimitStatus?.tone ?? .neutral)
       : (restingWordOwnsSlot ? .neutral : resolved.presentation.tone),
-    status: slot.presentation
+    status: slot.presentation,
+    restingOnPrWatch: state.restingOnPrWatch
   )
 }
 
@@ -823,8 +826,9 @@ func workCanonicalSessionState(
     lastOutputPreview: session.lastOutputPreview,
     lastActivityAt: workSessionStaleActivityTimestamp(session: session, summary: summary),
     exitCode: session.exitCode,
-    settledAt: session.settledAt,
-    settleOverride: session.settleOverride,
+    // A Lead stays open: an older host can still send a settle for one.
+    settledAt: session.isLead ? nil : session.settledAt,
+    settleOverride: session.isLead ? nil : session.settleOverride,
     attentionRequestedAt: session.attentionRequestedAt,
     lastTurnFailedAt: session.lastTurnFailedAt,
     backgroundTaskCount: summary?.activeBackgroundTaskCount ?? 0,
@@ -980,7 +984,7 @@ func nextSessionSnoozeDeadline(
 ) -> Date? {
   var soonest: Date?
   for session in sessions {
-    guard let until = sessionSnoozeParsedDate(session.snoozedUntil), until > now else { continue }
+    guard let until = sessionSnoozeParsedDate(session.snoozeState.snoozedUntil), until > now else { continue }
     if let current = soonest, current <= until { continue }
     soonest = until
   }
@@ -1152,9 +1156,10 @@ func workSnoozeOptions(
 }
 
 extension TerminalSessionSummary {
-  /// The row's snooze columns as the shared derivation input.
+  /// The row's snooze columns as the shared derivation input. A Lead is never
+  /// snoozed, whatever an older host sends.
   var snoozeState: SessionSnoozeState {
-    SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt)
+    isLead ? SessionSnoozeState() : SessionSnoozeState(snoozedUntil: snoozedUntil, snoozedAt: snoozedAt)
   }
 
   /// True while the snooze window is still open. Purely derived from the clock.
@@ -1178,6 +1183,7 @@ extension TerminalSessionSummary {
   /// backend ever wrote a marker) falls back to the shared resolver so timer
   /// wakes still explain themselves. Mirrors the desktop `sessionWokeMarker`.
   func wokeMarker(now: Date = Date()) -> SessionWakeReason? {
+    if isLead { return nil }
     if sessionSnoozeParsedDate(wokeAt) != nil {
       let raw = wokeReason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       // An empty persisted reason means "the snooze lapsed"; an unrecognized

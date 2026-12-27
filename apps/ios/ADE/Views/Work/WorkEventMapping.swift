@@ -617,7 +617,7 @@ func makeWorkChatEvent(from event: AgentChatEvent) -> WorkChatEvent {
     let duration = durationMs.map { $0 < 1000 ? "\($0)ms" : "\(($0 + 500) / 1000)s" }
     return .codexState(title: "Wait", message: duration.map { "Sleeping \($0)" } ?? "Sleeping", icon: "hourglass", turnId: turnId)
   case .codexThreadDeleted(_, let turnId):
-    return .codexState(title: "Thread", message: "Deleted upstream. Next message starts fresh.", icon: "exclamationmark.triangle", turnId: turnId)
+    return .codexState(title: "Codex chat", message: "Deleted upstream. Next message starts fresh.", icon: "exclamationmark.triangle", turnId: turnId)
   case .codexTurnStalled(
     let turnId,
     _,

@@ -406,6 +406,7 @@ private struct CloudWorkFixture: View {
     lane.laneType = "worktree"
     return WorkSessionListRow(
       session: session,
+      place: SyncPlace(machineKey: nil, projectId: nil, rootPath: nil),
       lane: lane,
       chatSummary: summary,
       isArchived: false,
