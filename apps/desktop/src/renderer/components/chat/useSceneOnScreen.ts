@@ -1,7 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 
-import { isInParkedSurface } from "../../lib/parkedSurface";
-
 /**
  * When a scene's frame should be up: on (or about to come on) screen, without
  * delaying at-rest chat opens, while still gating mounts (and `scene.prepare` /
@@ -11,12 +9,14 @@ import { isInParkedSurface } from "../../lib/parkedSurface";
 
 /** Dwell before mounting while the user is actively scrolling: a fast scroll past mounts nothing. */
 export const SCENE_ACTIVATE_DWELL_MS = 120;
-/** Off screen this long in a visible chat before a frame unmounts back to its still. */
+/** Tighter dwell when no static still covers the box, so blank frames boot promptly once scrolling slows. */
+export const SCENE_NO_STILL_DWELL_MS = 45;
+/** Off screen this long before a frame unmounts back to its still (keeps brief scroll glances and tab switches warm). */
 export const SCENE_DEACTIVATE_LINGER_MS = 15_000;
-/** Faster teardown when the chat surface is parked (`content-visibility: hidden`) or window is hidden. */
-export const SCENE_HIDDEN_DEACTIVATE_LINGER_MS = 4_000;
-/** How far outside the transcript's viewport counts as "about to be on screen". */
+/** How far outside the transcript's viewport counts as "about to be on screen" for iframe mount. */
 const SCENE_ACTIVATE_MARGIN = "240px 0px";
+/** Wider prefetch runway for HTML document build / `scene.prepare` / three.js while resting near a scene. */
+const SCENE_PREFETCH_MARGIN = "640px 0px";
 /**
  * User-initiated scrolling must have paused this long before a frame mounts. A
  * reader moving through a transcript sees stills; frames load where they stop.
@@ -24,6 +24,8 @@ const SCENE_ACTIVATE_MARGIN = "240px 0px";
  * core in mounts when frames loaded as they passed.
  */
 export const SCENE_SCROLL_QUIET_MS = 150;
+/** Tighter quiet gate when no static still covers the scene box. */
+export const SCENE_NO_STILL_QUIET_MS = 60;
 /** Window connecting a `scroll` event to a recent user scroll gesture (covers touch inertia). */
 const USER_SCROLL_CONTINUATION_MS = 250;
 
@@ -188,22 +190,25 @@ ensureScrollTrackerInstalled();
  * How many milliseconds remain before `scroller` is quiet from user scrolling.
  * Returns `0` when the scroller is at rest (or only saw programmatic scrolls).
  */
-function userScrollQuietRemainingMs(scroller: HTMLElement | null): number {
+function userScrollQuietRemainingMs(
+  scroller: HTMLElement | null,
+  quietMs = SCENE_SCROLL_QUIET_MS,
+): number {
   const scrollerKey: EventTarget = scroller ?? document;
   const state = scrollerActivity.get(scrollerKey);
-  if (state?.pointerDown) return SCENE_SCROLL_QUIET_MS;
+  if (state?.pointerDown) return quietMs;
   const now = performance.now();
   let remaining = 0;
   if (state) {
     const sinceScroll = elapsedSince(state.lastUserScrollAt, now);
-    if (sinceScroll < SCENE_SCROLL_QUIET_MS) {
-      remaining = Math.max(remaining, SCENE_SCROLL_QUIET_MS - sinceScroll);
+    if (sinceScroll < quietMs) {
+      remaining = Math.max(remaining, quietMs - sinceScroll);
     }
   }
   if (lastUserGesture !== null && gestureMatchesScroller(scrollerKey, lastUserGesture.target)) {
     const sinceGesture = elapsedSince(lastUserGesture.at, now);
-    if (sinceGesture < SCENE_SCROLL_QUIET_MS) {
-      remaining = Math.max(remaining, SCENE_SCROLL_QUIET_MS - sinceGesture);
+    if (sinceGesture < quietMs) {
+      remaining = Math.max(remaining, quietMs - sinceGesture);
     }
   }
   return remaining;
@@ -235,18 +240,20 @@ export type SceneViewportState = {
  * - During active user scroll: holds `nearScreen` and `onScreen` behind the
  *   120 ms dwell + 150 ms quiet gate so fast scrolling through a transcript
  *   mounts zero frames and fires zero passing `scene.prepare` / Three.js loads.
- * - Off screen: lingers 15 s in a visible chat (avoids thrashing on small
- *   up/down glances) and tears down after 4 s when parked or hidden.
+ * - Off screen: lingers 15 s (avoids thrashing on small up/down glances and
+ *   brief tab switches) before tearing down back to its still.
  */
 export function useSceneViewportState(
   target: React.RefObject<HTMLElement | null>,
   enabled: boolean,
-  options: { ignoreScroll?: boolean } = {},
+  options: { ignoreScroll?: boolean; hasStill?: boolean } = {},
 ): SceneViewportState {
   const [onScreen, setOnScreen] = useState(false);
   const [nearScreen, setNearScreen] = useState(false);
   const ignoreScrollRef = useRef(Boolean(options.ignoreScroll));
   ignoreScrollRef.current = Boolean(options.ignoreScroll);
+  const hasStillRef = useRef(Boolean(options.hasStill));
+  hasStillRef.current = Boolean(options.hasStill);
 
   useEffect(() => {
     const element = target.current;
@@ -260,62 +267,102 @@ export function useSceneViewportState(
 
     ensureScrollTrackerInstalled();
     const scroller = scrollParentOf(element);
-    let timer: number | null = null;
-    const clear = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    };
     let intersecting = false;
+    let prefetchIntersecting = false;
 
-    // Mount only once user scrolling has paused; keep checking until it has.
-    const activateWhenQuiet = () => {
-      if (!intersecting) {
-        timer = null;
-        return;
-      }
-      if (!ignoreScrollRef.current) {
-        const remaining = userScrollQuietRemainingMs(scroller);
-        if (remaining > 0) {
-          timer = window.setTimeout(activateWhenQuiet, remaining);
+    const quietThresholdMs = () => (hasStillRef.current ? SCENE_SCROLL_QUIET_MS : SCENE_NO_STILL_QUIET_MS);
+    const dwellThresholdMs = () => (hasStillRef.current ? SCENE_ACTIVATE_DWELL_MS : SCENE_NO_STILL_DWELL_MS);
+
+    const createBandScheduler = (isActive: () => boolean, onActivate: () => void, onDeactivate: () => void) => {
+      let timer: number | null = null;
+      const clear = () => {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const activateWhenQuiet = () => {
+        if (!isActive()) {
+          timer = null;
           return;
         }
-      }
-      timer = null;
-      setNearScreen(true);
-      setOnScreen(true);
+        if (!ignoreScrollRef.current) {
+          const remaining = userScrollQuietRemainingMs(scroller, quietThresholdMs());
+          if (remaining > 0) {
+            timer = window.setTimeout(activateWhenQuiet, remaining);
+            return;
+          }
+        }
+        timer = null;
+        onActivate();
+      };
+      return {
+        clear,
+        scheduleActivate: () => {
+          clear();
+          if (ignoreScrollRef.current || userScrollQuietRemainingMs(scroller, quietThresholdMs()) === 0) {
+            onActivate();
+          } else {
+            timer = window.setTimeout(activateWhenQuiet, dwellThresholdMs());
+          }
+        },
+        scheduleDeactivate: () => {
+          clear();
+          timer = window.setTimeout(() => {
+            timer = null;
+            onDeactivate();
+          }, SCENE_DEACTIVATE_LINGER_MS);
+        },
+      };
     };
+
+    const prefetchScheduler = createBandScheduler(
+      () => prefetchIntersecting,
+      () => setNearScreen(true),
+      () => {
+        if (!intersecting && !prefetchIntersecting) setNearScreen(false);
+      },
+    );
+    const activeScheduler = createBandScheduler(
+      () => intersecting,
+      () => {
+        setNearScreen(true);
+        setOnScreen(true);
+      },
+      () => {
+        setOnScreen(false);
+        if (!prefetchIntersecting) setNearScreen(false);
+      },
+    );
 
     // Rooted at the transcript's own scroller: a margin on the viewport root
     // is clipped by that scroller and would prefetch nothing.
+    const prefetchObserver = new IntersectionObserver((entries) => {
+      const near = entries.some((entry) => entry.isIntersecting);
+      prefetchIntersecting = near;
+      if (near) {
+        prefetchScheduler.scheduleActivate();
+      } else {
+        prefetchScheduler.scheduleDeactivate();
+      }
+    }, { root: scroller, rootMargin: SCENE_PREFETCH_MARGIN, threshold: 0 });
+    prefetchObserver.observe(element);
+
     const observer = new IntersectionObserver((entries) => {
       const visible = entries.some((entry) => entry.isIntersecting);
       intersecting = visible;
-      clear();
       if (visible) {
-        if (ignoreScrollRef.current || userScrollQuietRemainingMs(scroller) === 0) {
-          // Already visible at rest (or programmatic open/pin-to-bottom): 0 ms dwell.
-          setNearScreen(true);
-          setOnScreen(true);
-        } else {
-          timer = window.setTimeout(activateWhenQuiet, SCENE_ACTIVATE_DWELL_MS);
-        }
-        return;
+        activeScheduler.scheduleActivate();
+      } else {
+        activeScheduler.scheduleDeactivate();
       }
-      const lingerMs = document.hidden || isInParkedSurface(element)
-        ? SCENE_HIDDEN_DEACTIVATE_LINGER_MS
-        : SCENE_DEACTIVATE_LINGER_MS;
-      timer = window.setTimeout(() => {
-        timer = null;
-        setOnScreen(false);
-        setNearScreen(false);
-      }, lingerMs);
     }, { root: scroller, rootMargin: SCENE_ACTIVATE_MARGIN, threshold: 0 });
     observer.observe(element);
 
     return () => {
-      clear();
+      activeScheduler.clear();
+      prefetchScheduler.clear();
+      prefetchObserver.disconnect();
       observer.disconnect();
     };
   }, [target, enabled]);

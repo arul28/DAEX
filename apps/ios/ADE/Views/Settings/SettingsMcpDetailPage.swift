@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Unified mobile detail page for any MCP server (custom or vendor),
-/// matching desktop `CustomMcpAppPage` and iOS `SettingsComposioAppDetailPage`.
+/// Unified mobile detail page for any direct MCP server (custom or vendor),
+/// supporting precise All / All except / Only computer and project scopes,
+/// multiple accounts per service, encrypted vault credentials, and accurate
+/// desktop-only browser sign-in guidance.
 struct SettingsMcpDetailPage: View {
   let serverName: String
   let syncService: SyncService
@@ -10,7 +12,16 @@ struct SettingsMcpDetailPage: View {
   @ObservedObject private var accountProjects = AccountProjectStore.shared
   @Environment(\.dismiss) private var dismiss
 
+  @State private var originalAccess: McpRegistryServerItem?
+  @State private var accessDraft: McpRegistryServerItem?
+  @State private var validComputers = true
   @State private var showingEdit = false
+  @State private var actionTarget: McpRegistryServerItem?
+  @State private var resetGrid = 0
+  @State private var accessError: String?
+  @State private var showingAddAccount = false
+  @State private var showingRename = false
+  @State private var renameDraft = ""
   @State private var secretEditor: SecretTarget?
   @State private var secretDraftValue = ""
   @State private var secretError: String?
@@ -18,6 +29,7 @@ struct SettingsMcpDetailPage: View {
   @State private var confirmsRemove = false
 
   struct SecretTarget: Identifiable {
+    let original: McpRegistryServerItem
     let field: McpSecretField
     let name: String
     var id: String { "\(field.rawValue):\(name)" }
@@ -43,7 +55,9 @@ struct SettingsMcpDetailPage: View {
 
   var body: some View {
     Group {
-      if let server {
+      if !store.isCurrent {
+        ADESettingsPage(title: "Connection") { ADESettingsNotice(message: "Reopen Integrations in your current account.", tone: .neutral) }
+      } else if let server {
         detailBody(server)
       } else {
         ADESettingsPage(title: serverName) {
@@ -51,16 +65,55 @@ struct SettingsMcpDetailPage: View {
         }
       }
     }
+    .task {
+      #if DEBUG
+      if store.previewProjects != nil { return }
+      #endif
+      accountProjects.refreshIfStale()
+      // Project details read only the non-secret settings index.
+      if store.phase != .ready && !store.saving { await store.load() }
+    }
+    .refreshable { if !store.saving, accessDraft == nil { await store.load() } }
+  }
+
+  private func discardAccess() {
+    originalAccess = nil
+    accessDraft = nil
+    validComputers = true
+    accessError = nil
+    resetGrid += 1
+  }
+
+  private func stage(_ original: McpRegistryServerItem, _ change: (inout McpRegistryServerItem) -> Void) {
+    accessError = nil
+    let first = originalAccess ?? original
+    var next = accessDraft ?? original
+    change(&next)
+    originalAccess = next == first ? nil : first
+    accessDraft = next == first ? nil : next
+  }
+
+  private func applyAccess() async {
+    guard let originalAccess, let accessDraft, validComputers else { return }
+    if let error = await store.saveServer(accessDraft, secrets: [], editing: originalAccess) {
+      if store.isCurrent { accessError = error }
+    } else {
+      discardAccess()
+    }
   }
 
   private func detailBody(_ server: McpRegistryServerItem) -> some View {
+    let access = accessDraft ?? server
     let badge = store.statusBadge(for: server, machines: machines)
     let hasOAuth = store.hasOAuthToken(for: server)
-    let needsOAuth = store.oauthRequired(for: server) && !hasOAuth
+    let needsDesktopSignIn = store.needsDesktopSignIn(for: server)
+    let hasOwnAuthHeader = store.hasSavedAuthHeader(for: server)
     let includesCloud = server.effectiveWhere.allowsCloud
+    let siblings = store.siblingServers(for: server)
+    let otherSiblings = siblings.filter { $0.name != server.name }
 
     return ADESettingsPage(title: server.displayName) {
-      // Hero summary on its own card, matching SettingsComposioAppDetailPage
+      // Hero summary card
       HStack(alignment: .center, spacing: 14) {
         ADESettingsIconTile(
           symbol: server.transport.symbol,
@@ -88,49 +141,68 @@ struct SettingsMcpDetailPage: View {
             .lineLimit(2)
             .truncationMode(.middle)
             .fixedSize(horizontal: false, vertical: true)
+          if server.displayName.caseInsensitiveCompare(server.name) != .orderedSame {
+            Text(server.name)
+              .font(.adeMono(11))
+              .foregroundStyle(ADEColor.textMuted)
+              .lineLimit(1)
+          }
         }
         Spacer(minLength: 0)
       }
       .padding(ADEKit.inset)
       .adeKitCard(padding: nil)
 
-      if let error = store.errorMessage {
+      if !store.settings.canWrite {
+        ADESettingsNotice(message: McpRegistryClientError.unsupported.userMessage, tone: .neutral)
+      } else if let error = store.errorMessage, error != accessError {
         ADESettingsNotice(message: error, tone: .crit, dismiss: { store.errorMessage = nil })
       }
 
-      // Master enable switch + Projects scope
+      if store.retryCredentialsFor?.vaultSlot == server.vaultSlot {
+        ADESettingsActionRow(title: "Retry credential sync") {
+          Task { await store.retryCredentialUpdate() }
+        }
+        .disabled(store.saving)
+      }
+
+      // Stage the account toggle and both scopes as one change.
       ADESettingsSection("Availability", symbol: "slider.horizontal.3", tint: .blue) {
         ADESettingsRows {
           ADESettingsToggleRow(
             title: "Enabled",
-            hint: server.enabled
-              ? "Active for the computers and projects selected below."
+            hint: access.enabled
+              ? "Active in project chats on the computers and projects selected below."
               : "Paused on every computer and \(Brand.cloudName).",
             isOn: Binding(
-              get: { server.enabled },
-              set: { next in Task { await store.toggleEnabled(name: server.name, on: next) } }
+              get: { access.enabled },
+              set: { next in stage(server) { $0.enabled = next } }
             ),
             disabled: store.saving
           )
           ADESettingsLink(
             title: "Projects",
-            hint: server.effectiveProjects.mode == "only" ? "New projects don't get it." : "New projects get it.",
+            hint: projectScopeHint(access.effectiveProjects),
             symbol: "folder",
-            value: server.effectiveProjects.summary(knownProjects: projects),
+            value: access.effectiveProjects.summary(knownProjects: projects, includePersonalChats: false),
             tint: .blue
           ) {
             SettingsMcpProjectsPickerPage(
               title: "Projects",
               knownProjects: projects,
-              scope: server.effectiveProjects
+              scope: access.effectiveProjects,
+              hidePersonalChats: true,
+              disabled: store.saving
             ) { next in
-              Task { await store.updateProjects(name: server.name, projects: next) }
+              stage(server) { $0.projects = next.isOmissibleDefault ? nil : next }
             }
           }
         }
       }
 
-      // Provider-style "Use it on" computer tiles (including DAEX Cloud + server-side vault enforcement)
+      .disabled(!store.settings.canWrite)
+
+      // All / All except / Only computer picker (including DAEX Cloud + server-side vault enforcement)
       ADESettingsSection(
         "Computers",
         symbol: "desktopcomputer",
@@ -143,20 +215,54 @@ struct SettingsMcpDetailPage: View {
       ) {
         SettingsMcpComputersGrid(
           machines: machines,
-          scope: server.effectiveWhere,
+          scope: access.effectiveWhere,
           disabled: store.saving,
-          showsVaultSecurityHint: true
+          showsVaultSecurityHint: true,
+          commitStyle: .immediate,
+          onValidityChange: { validComputers = $0 }
         ) { next in
-          Task { await store.updateWhere(name: server.name, whereScope: next) }
+          stage(server) { $0.whereScope = next.isEverywhere ? nil : next }
         }
+        .id(resetGrid)
+        .disabled(!store.settings.canWrite)
       }
 
+      projectExceptions(access)
+      if accessDraft != nil || !validComputers {
+        if let accessError {
+          ADESettingsNotice(message: accessError, tone: .crit, actionTitle: "Reload", action: {
+            discardAccess()
+            Task { await store.load() }
+          })
+        }
+        HStack {
+          Button("Cancel") { discardAccess() }
+          Spacer()
+          Button(store.saving ? "Saving…" : "Apply changes") { Task { await applyAccess() } }
+            .buttonStyle(.borderedProminent)
+            .disabled(!validComputers || !store.settings.canWrite)
+        }
+        .disabled(store.saving)
+      }
+
+      // Multi-account management & account label
+      accountsSection(server: server, otherSiblings: otherSiblings)
+        .disabled(accessDraft != nil || !validComputers || store.saving)
+
       // Sign-in & Credentials
-      credentialsSection(server: server, hasOAuth: hasOAuth, needsOAuth: needsOAuth, includesCloud: includesCloud)
+      credentialsSection(
+        server: server,
+        hasOAuth: hasOAuth,
+        needsDesktopSignIn: needsDesktopSignIn,
+        hasOwnAuthHeader: hasOwnAuthHeader,
+        includesCloud: includesCloud
+      )
+      .disabled(accessDraft != nil || !validComputers || store.saving)
 
       // Connection details & actions
       ADESettingsSection("Connection", symbol: "link", tint: .slate) {
         ADESettingsRows {
+          ADESettingsValueRow(title: "Server ID", value: server.name, mono: true)
           ADESettingsValueRow(title: "Transport", value: server.transport.label)
           if server.transport == .stdio {
             ADESettingsValueRow(title: "Command", value: server.command ?? "", mono: true)
@@ -167,39 +273,172 @@ struct SettingsMcpDetailPage: View {
             ADESettingsValueRow(title: "Server URL", value: server.url ?? "", mono: true)
           }
           ADESettingsActionRow(title: "Edit connection") {
+            actionTarget = server
             showingEdit = true
           }
+          .disabled(accessDraft != nil || !validComputers || store.saving)
           ADESettingsActionRow(title: "Remove server", destructive: true) {
+            actionTarget = server
             confirmsRemove = true
           }
+          .disabled(accessDraft != nil || !validComputers || store.saving)
           .alert(
             "Remove \(server.displayName)?",
             isPresented: $confirmsRemove
           ) {
             Button("Remove", role: .destructive) {
               Task {
-                if await store.removeServer(name: server.name) {
+                if let actionTarget, await store.removeServer(actionTarget) {
                   dismiss()
                 }
               }
             }
             Button("Cancel", role: .cancel) {}
           } message: {
-            Text("Removes \(server.displayName) and deletes all saved sign-ins and keys from your account.")
+            Text(otherSiblings.isEmpty
+              ? "Removes \(server.displayName) and deletes its saved sign-ins and keys from your account."
+              : "Removes \(server.displayName) and deletes its saved sign-ins and keys. Your other \(server.serviceDisplayName) accounts stay intact.")
           }
         }
       }
+      .disabled(!store.settings.canWrite)
+    }
+    .alert("Account label", isPresented: $showingRename) {
+      TextField("e.g. Work, Personal", text: $renameDraft)
+      Button("Cancel", role: .cancel) {}
+      Button("Save") {
+        if let actionTarget { Task { await store.updateLabel(original: actionTarget, label: renameDraft) } }
+      }
+    } message: {
+      Text("Helps tell multiple \(server.serviceDisplayName) accounts apart. Leave blank to clear.")
     }
     .sheet(isPresented: $showingEdit) {
       SettingsMcpAddEditSheet(
-        mode: .edit(server),
+        mode: .edit(actionTarget ?? server),
+        machines: machines,
+        knownProjects: projects,
+        store: store
+      )
+    }
+    .sheet(isPresented: $showingAddAccount) {
+      SettingsMcpAddEditSheet(
+        mode: .addAccount(basedOn: actionTarget ?? server),
         machines: machines,
         knownProjects: projects,
         store: store
       )
     }
     .sheet(item: $secretEditor) { target in
-      secretEntrySheet(server: server, target: target)
+      secretEntrySheet(server: target.original, target: target)
+    }
+  }
+
+  @ViewBuilder
+  private func projectExceptions(_ connection: McpRegistryServerItem) -> some View {
+    let excluded = projects.compactMap { project -> String? in
+      let keys = project.mcpScopeKeys
+      guard connection.effectiveProjects.allowsProject(keys: keys) else { return nil }
+      let rules = store.settings.project(project, includeDeviceRules: false)
+      return rules.off.contains(connection.name) || !rules.access.allowsConnection(connection, projectKeys: keys)
+        ? project.shownName : nil
+    }
+    if !excluded.isEmpty {
+      ADESettingsNotice(
+        message: "Off in \(excluded.joined(separator: ", ")). Manage project choices in Settings › Your projects.",
+        tone: .neutral
+      )
+    }
+  }
+
+  private func projectScopeHint(_ scope: IntegrationProjectsScope) -> String {
+    switch scope.projectsMode {
+    case .all:
+      return "All current and future projects. Pick per-project overrides in Settings › Your projects."
+    case .except:
+      return "Current and future projects except excluded ones."
+    case .only:
+      return "Only selected projects. Future projects won't get it."
+    }
+  }
+
+  @ViewBuilder
+  private func accountsSection(
+    server: McpRegistryServerItem,
+    otherSiblings: [McpRegistryServerItem]
+  ) -> some View {
+    let atServerLimit = store.servers.count >= McpRegistryLimits.maxServers
+    ADESettingsSection(
+      otherSiblings.isEmpty ? "Account" : "\(server.serviceDisplayName) accounts",
+      hint: otherSiblings.isEmpty
+        ? "Add another account if different projects need separate credentials."
+        : "Choose which \(server.serviceDisplayName) account each project uses in Settings › Your projects.",
+      symbol: "person.2",
+      tint: .teal
+    ) {
+      ADESettingsRows {
+        ADESettingsRow(
+          title: "Account label",
+          hint: server.label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? server.label
+            : "None (optional, e.g. Work or Personal)"
+        ) {
+          Button(server.label == nil ? "Add label" : "Rename") {
+            renameDraft = server.label ?? ""
+            actionTarget = server
+            showingRename = true
+          }
+          .buttonStyle(ADEKitButtonStyle())
+          .disabled(store.saving || !store.settings.canWrite)
+        }
+
+        ForEach(otherSiblings) { sibling in
+          let siblingBadge = store.statusBadge(for: sibling, machines: machines)
+          let siblingScope = "\(sibling.effectiveWhere.summary(machines: machines)) · \(sibling.effectiveProjects.summary(knownProjects: projects, includePersonalChats: false))"
+          ADESettingsPageLink(title: sibling.displayName) {
+            SettingsMcpDetailPage(
+              serverName: sibling.name,
+              syncService: syncService,
+              store: store
+            )
+          } label: { _, _ in
+            ADESettingsRow(
+              title: sibling.accountDisplayLabel,
+              hint: siblingScope,
+              symbol: "person.crop.circle",
+              tint: sibling.enabled ? .teal : .slate
+            ) {
+              HStack(spacing: 6) {
+                ADEKitDot(tone: siblingBadge.tone)
+                Text(siblingBadge.label)
+                  .font(.system(size: 12.5, weight: .medium))
+                  .foregroundStyle(siblingBadge.tone == .warn ? ADEColor.warning : ADEColor.textSecondary)
+                ADESettingsChevron()
+              }
+            }
+          }
+        }
+
+        ADESettingsActionRow(
+          title: "Add another \(server.serviceDisplayName) account",
+          symbol: "plus.circle",
+          disabled: store.saving || !store.settings.canWrite || atServerLimit
+        ) {
+          actionTarget = server
+          showingAddAccount = true
+        }
+      }
+    }
+  }
+
+  private func scopeDeliveryPhrase(for scope: IntegrationWhereScope) -> String {
+    let includesCloud = scope.allowsCloud
+    switch scope.whereMode {
+    case .everywhere:
+      return "all your current and future computers and \(Brand.cloudName) receive it automatically"
+    case .except:
+      return "your allowed computers\(includesCloud ? " and \(Brand.cloudName)" : "") receive it automatically"
+    case .only:
+      return "the selected computers above\(includesCloud ? " (including \(Brand.cloudName))" : "") receive it automatically"
     }
   }
 
@@ -207,7 +446,8 @@ struct SettingsMcpDetailPage: View {
   private func credentialsSection(
     server: McpRegistryServerItem,
     hasOAuth: Bool,
-    needsOAuth: Bool,
+    needsDesktopSignIn: Bool,
+    hasOwnAuthHeader: Bool,
     includesCloud: Bool
   ) -> some View {
     let fieldPairs: [(field: McpSecretField, name: String)] =
@@ -216,23 +456,32 @@ struct SettingsMcpDetailPage: View {
 
     if hasSection {
       ADESettingsSection("Sign-in & credentials", symbol: "key.fill", tint: .amber) {
-        if needsOAuth {
+        if needsDesktopSignIn {
           ADESettingsNotice(
-            message: "\(server.displayName) requires browser sign-in. Open Settings › Integrations on a computer to sign in once — your selected computers\(includesCloud ? " and \(Brand.cloudName)" : "") get it automatically."
+            message: "\(server.displayName) signs in through a browser on a computer. Open \(Brand.name) on Mac, Windows, or Linux › Settings › Integrations to sign in once — \(scopeDeliveryPhrase(for: server.effectiveWhere))."
           )
         }
 
         ADESettingsRows {
           if hasOAuth {
+            let signedInHint: String = {
+              switch server.effectiveWhere.whereMode {
+              case .everywhere:
+                return "Saved in your encrypted vault for all current and future computers, including \(Brand.cloudName). Re-sign in or switch accounts on a computer."
+              case .except:
+                return "Saved in your encrypted vault for allowed computers\(includesCloud ? " and \(Brand.cloudName)" : "") (excluded computers aren't sent it). Re-sign in on a computer."
+              case .only:
+                return "Saved in your encrypted vault only for the selected computers above\(includesCloud ? "" : " (\(Brand.cloudName) excluded)"). Re-sign in on a computer."
+              }
+            }()
             ADESettingsRow(
               "Signed in",
-              hint: server.effectiveWhere.isEverywhere
-                ? "Shared with all computers, including \(Brand.cloudName)."
-                : "Synced only to the selected computers above.",
+              hint: signedInHint,
               symbol: "checkmark.shield.fill",
               tint: .green
             )
             ADESettingsActionRow(title: "Sign out", destructive: true) {
+              actionTarget = server
               confirmsSignOut = true
             }
             .alert(
@@ -240,24 +489,24 @@ struct SettingsMcpDetailPage: View {
               isPresented: $confirmsSignOut
             ) {
               Button("Sign out", role: .destructive) {
-                Task { await store.signOut(name: server.name) }
+                if let actionTarget { Task { await store.signOut(actionTarget) } }
               }
               Button("Cancel", role: .cancel) {}
             } message: {
-              Text("Agents on all computers and \(Brand.cloudName) will stop using this sign-in.")
+              Text("Agents on all computers and \(Brand.cloudName) will stop using this sign-in. Sign back in from \(Brand.name) on a computer.")
             }
-          } else if server.transport != .stdio && !needsOAuth && fieldPairs.isEmpty {
+          } else if server.transport != .stdio && !needsDesktopSignIn && !hasOwnAuthHeader && fieldPairs.isEmpty {
             ADESettingsRow(
-              "No sign-in stored",
-              hint: "If this server requires OAuth, sign in once from \(Brand.name) on a computer.",
-              symbol: "person.badge.key",
+              "Browser sign-in (computer only)",
+              hint: "If this server requires OAuth, sign in once from \(Brand.name) on a computer. For an API key, add a header in Edit connection.",
+              symbol: "desktopcomputer",
               tint: .slate
             )
           }
 
           ForEach(fieldPairs, id: \.name) { pair in
             let saved = store.vaultKeys.contains(
-              McpRegistryServerItem.vaultSecretKey(server: server.name, field: pair.field, name: pair.name)
+              McpRegistryServerItem.vaultSecretKey(server: server.vaultSlot, field: pair.field, name: pair.name)
             )
             ADESettingsRow(
               title: pair.name,
@@ -268,7 +517,7 @@ struct SettingsMcpDetailPage: View {
               Button(saved ? "Update" : "Set value") {
                 secretDraftValue = ""
                 secretError = nil
-                secretEditor = SecretTarget(field: pair.field, name: pair.name)
+                secretEditor = SecretTarget(original: server, field: pair.field, name: pair.name)
               }
               .buttonStyle(ADEKitButtonStyle(prominent: !saved))
             }
@@ -279,15 +528,22 @@ struct SettingsMcpDetailPage: View {
   }
 
   private func secretEntrySheet(server: McpRegistryServerItem, target: SecretTarget) -> some View {
-    NavigationStack {
+    let vaultScopeHint: String = {
+      switch server.effectiveWhere.whereMode {
+      case .everywhere:
+        return "Stored in your encrypted \(Brand.name) vault and synced to all current and future computers, including \(Brand.cloudName)."
+      case .except:
+        return "Stored in your encrypted \(Brand.name) vault and synced to all computers except those excluded for \(server.displayName)."
+      case .only:
+        return "Stored in your encrypted \(Brand.name) vault and synced only to the computers selected for \(server.displayName)."
+      }
+    }()
+    return NavigationStack {
       ADESettingsPage(title: target.name) {
         if let secretError {
           ADESettingsNotice(message: secretError, tone: .crit)
         }
-        ADESettingsSection(
-          target.field.label,
-          hint: "Stored in your encrypted \(Brand.name) vault and synced only to the computers selected for \(server.displayName)."
-        ) {
+        ADESettingsSection(target.field.label, hint: vaultScopeHint) {
           ADESettingsRows {
             SecureField("Paste secret value", text: $secretDraftValue)
               .font(.adeMono(14))
@@ -307,7 +563,7 @@ struct SettingsMcpDetailPage: View {
           Button(store.saving ? "Saving…" : "Save") {
             Task {
               let err = await store.setSecret(
-                server: server.name,
+                server: server,
                 field: target.field,
                 fieldName: target.name,
                 value: secretDraftValue
@@ -324,327 +580,5 @@ struct SettingsMcpDetailPage: View {
       }
     }
     .presentationDetents([.medium])
-  }
-}
-
-// MARK: - Add / Edit MCP server sheet (with provider-style "Use it on" computer tiles)
-
-struct SettingsMcpAddEditSheet: View {
-  enum Mode {
-    case create
-    case edit(McpRegistryServerItem)
-
-    var isNew: Bool {
-      if case .create = self { return true }
-      return false
-    }
-  }
-
-  struct SecretFieldRow: Identifiable {
-    let id = UUID()
-    var name: String
-    var value: String
-    var alreadySaved: Bool = false
-  }
-
-  let mode: Mode
-  let machines: [IntegrationMachineOption]
-  let knownProjects: [AccountProject]
-  @ObservedObject var store: McpRegistryStore
-  @Environment(\.dismiss) private var dismiss
-
-  @State private var name: String
-  @State private var transport: McpTransport
-  @State private var url: String
-  @State private var command: String
-  @State private var argsText: String
-  @State private var whereScope: IntegrationWhereScope
-  @State private var projectsScope: IntegrationProjectsScope
-  @State private var secretRows: [SecretFieldRow]
-  @State private var errorMessage: String?
-
-  init(
-    mode: Mode,
-    machines: [IntegrationMachineOption],
-    knownProjects: [AccountProject],
-    store: McpRegistryStore,
-    initialWhere: IntegrationWhereScope? = nil
-  ) {
-    self.mode = mode
-    self.machines = machines
-    self.knownProjects = knownProjects
-    self.store = store
-    switch mode {
-    case .create:
-      _name = State(initialValue: "")
-      _transport = State(initialValue: .http)
-      _url = State(initialValue: "")
-      _command = State(initialValue: "")
-      _argsText = State(initialValue: "")
-      _whereScope = State(initialValue: initialWhere ?? .everywhere)
-      _projectsScope = State(initialValue: .all)
-      _secretRows = State(initialValue: [])
-    case .edit(let server):
-      _name = State(initialValue: server.name)
-      _transport = State(initialValue: server.transport)
-      _url = State(initialValue: server.url ?? "")
-      _command = State(initialValue: server.command ?? "")
-      _argsText = State(initialValue: server.args.joined(separator: "\n"))
-      _whereScope = State(initialValue: server.effectiveWhere)
-      _projectsScope = State(initialValue: server.effectiveProjects)
-      let existingNames = server.transport == .stdio ? server.envNames : server.headerNames
-      _secretRows = State(initialValue: existingNames.map {
-        SecretFieldRow(name: $0, value: "", alreadySaved: true)
-      })
-    }
-  }
-
-  private var secretField: McpSecretField {
-    transport == .stdio ? .env : .header
-  }
-
-  var body: some View {
-    NavigationStack {
-      ScrollView {
-        VStack(alignment: .leading, spacing: ADEKit.sectionGap) {
-          if let errorMessage {
-            ADESettingsNotice(message: errorMessage, tone: .crit)
-          }
-
-          ADESettingsSection("Server", symbol: "puzzlepiece.extension", tint: .violet) {
-            ADESettingsRows {
-              VStack(alignment: .leading, spacing: 6) {
-                Text("Name")
-                  .font(.system(size: 12.5, weight: .medium))
-                  .foregroundStyle(ADEColor.textSecondary)
-                TextField("e.g. sentry, higgsfield, context7", text: $name)
-                  .font(.system(size: 15))
-                  .textInputAutocapitalization(.never)
-                  .autocorrectionDisabled(true)
-                  .disabled(!mode.isNew)
-                  .foregroundStyle(mode.isNew ? ADEColor.textPrimary : ADEColor.textSecondary)
-              }
-              .padding(.horizontal, ADEKit.inset)
-              .padding(.vertical, 11)
-
-              VStack(alignment: .leading, spacing: 8) {
-                Text("Transport")
-                  .font(.system(size: 12.5, weight: .medium))
-                  .foregroundStyle(ADEColor.textSecondary)
-                Picker("Transport", selection: $transport) {
-                  ForEach(McpTransport.allCases) { kind in
-                    Text(kind.label).tag(kind)
-                  }
-                }
-                .pickerStyle(.segmented)
-              }
-              .padding(.horizontal, ADEKit.inset)
-              .padding(.vertical, 11)
-
-              if transport == .stdio {
-                VStack(alignment: .leading, spacing: 6) {
-                  Text("Command")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(ADEColor.textSecondary)
-                  TextField("e.g. npx, uvx, node", text: $command)
-                    .font(.adeMono(14))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                }
-                .padding(.horizontal, ADEKit.inset)
-                .padding(.vertical, 11)
-
-                VStack(alignment: .leading, spacing: 6) {
-                  Text("Arguments (one per line)")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(ADEColor.textSecondary)
-                  TextField("-y\n@upstash/context7-mcp@latest", text: $argsText, axis: .vertical)
-                    .font(.adeMono(13.5))
-                    .lineLimit(2...5)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                }
-                .padding(.horizontal, ADEKit.inset)
-                .padding(.vertical, 11)
-              } else {
-                VStack(alignment: .leading, spacing: 6) {
-                  Text("Server URL")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(ADEColor.textSecondary)
-                  TextField(
-                    "",
-                    text: $url,
-                    prompt: Text(verbatim: "https://mcp.example.com/mcp").foregroundStyle(ADEColor.textMuted)
-                  )
-                  .font(.adeMono(14))
-                  .foregroundStyle(ADEColor.textPrimary)
-                  .keyboardType(.URL)
-                  .textInputAutocapitalization(.never)
-                  .autocorrectionDisabled(true)
-                }
-                .padding(.horizontal, ADEKit.inset)
-                .padding(.vertical, 11)
-              }
-            }
-          }
-
-          // Provider-style "Use it on" computer tiles right inside the Add/Edit flow!
-          ADESettingsSection("Where it runs", symbol: "desktopcomputer", tint: .accent) {
-            SettingsMcpComputersGrid(
-              machines: machines,
-              scope: whereScope,
-              showsVaultSecurityHint: true
-            ) { next in
-              whereScope = next
-            }
-
-            ADESettingsRows {
-              ADESettingsLink(
-                title: "Projects",
-                symbol: "folder",
-                value: projectsScope.summary(knownProjects: knownProjects),
-                tint: .blue
-              ) {
-                SettingsMcpProjectsPickerPage(
-                  title: "Projects",
-                  knownProjects: knownProjects,
-                  scope: projectsScope
-                ) { next in
-                  projectsScope = next
-                }
-              }
-            }
-          }
-
-          // Optional Headers / Environment variables (sealed straight into vault with `whereScope`)
-          ADESettingsSection(
-            transport == .stdio ? "Environment variables" : "Headers (optional)",
-            hint: "Values are sealed in your encrypted vault and only sent to the computers picked above.",
-            symbol: "key.fill",
-            tint: .amber,
-            trailing: {
-              Button {
-                secretRows.append(SecretFieldRow(name: "", value: ""))
-              } label: {
-                Label("Add", systemImage: "plus")
-                  .font(.system(size: 13, weight: .semibold))
-                  .foregroundStyle(ADEColor.accent)
-              }
-              .buttonStyle(.plain)
-            }
-          ) {
-            if secretRows.isEmpty {
-              ADESettingsRows {
-                ADESettingsRow(
-                  transport == .stdio ? "No environment variables" : "No custom headers",
-                  hint: transport == .stdio
-                    ? "Tap Add to include an API key or token."
-                    : "Leave empty for OAuth or public servers, or tap Add for an API key header."
-                )
-              }
-            } else {
-              ADESettingsRows {
-                ForEach($secretRows) { $row in
-                  VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                      TextField(
-                        transport == .stdio ? "API_KEY" : "Authorization",
-                        text: $row.name
-                      )
-                      .font(.adeMono(13.5))
-                      .textInputAutocapitalization(.never)
-                      .autocorrectionDisabled(true)
-                      Button {
-                        secretRows.removeAll { $0.id == row.id }
-                      } label: {
-                        Image(systemName: "minus.circle.fill")
-                          .foregroundStyle(ADEColor.textMuted)
-                          .frame(width: 32, height: 32)
-                      }
-                      .buttonStyle(.plain)
-                      .accessibilityLabel("Remove \(row.name.isEmpty ? "field" : row.name)")
-                    }
-                    SecureField(
-                      row.alreadySaved ? "Saved — enter to replace" : "Secret value",
-                      text: $row.value
-                    )
-                    .font(.adeMono(13.5))
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled(true)
-                  }
-                  .padding(.horizontal, ADEKit.inset)
-                  .padding(.vertical, 10)
-                }
-              }
-            }
-          }
-        }
-        .frame(maxWidth: ADESettingsPageLayout.readingWidth, alignment: .leading)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 32)
-      }
-      .background(ADEColor.pageBackground.ignoresSafeArea())
-      .navigationTitle(mode.isNew ? "Add MCP server" : "Edit \(name)")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
-        }
-        ToolbarItem(placement: .confirmationAction) {
-          Button(store.saving ? "Saving…" : "Save") {
-            Task { await submit() }
-          }
-          .disabled(store.saving || whereScope.selectedCount(in: machines) == 0)
-        }
-      }
-    }
-  }
-
-  private func submit() async {
-    let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    let cleanFieldNames = secretRows
-      .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-    for fieldName in cleanFieldNames where !McpRegistryServerItem.isValidFieldName(fieldName) {
-      errorMessage = "Invalid \(secretField.label.lowercased()) name: \(fieldName)."
-      return
-    }
-    let drafts: [McpSecretDraft] = secretRows.compactMap { row in
-      let key = row.name.trimmingCharacters(in: .whitespacesAndNewlines)
-      let val = row.value.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !key.isEmpty, !val.isEmpty else { return nil }
-      return McpSecretDraft(field: secretField, name: key, value: val)
-    }
-    let existing: McpRegistryServerItem? = {
-      if case .edit(let s) = mode { return s }
-      return nil
-    }()
-    let parsedArgs = argsText
-      .split(whereSeparator: \.isNewline)
-      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { !$0.isEmpty }
-
-    let item = McpRegistryServerItem(
-      name: trimmedName,
-      label: existing?.label,
-      catalogueId: existing?.catalogueId,
-      transport: transport,
-      command: transport == .stdio ? command.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-      args: transport == .stdio ? parsedArgs : [],
-      url: transport == .stdio ? nil : url.trimmingCharacters(in: .whitespacesAndNewlines),
-      envNames: transport == .stdio ? cleanFieldNames : [],
-      headerNames: transport == .stdio ? [] : cleanFieldNames,
-      enabled: existing?.enabled ?? true,
-      whereScope: whereScope,
-      projects: projectsScope
-    )
-
-    if let err = await store.saveServer(item, secrets: drafts, isNew: mode.isNew) {
-      errorMessage = err
-    } else {
-      dismiss()
-    }
   }
 }

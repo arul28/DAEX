@@ -586,7 +586,7 @@ import { CARD_REQUEST_DEFAULT_TIMEOUT_MS } from "../../desktop/src/main/services
 import { CONNECT_PROVIDER_IDS, connectProviderSpec, isConnectProviderId } from "../../desktop/src/shared/integrationConnect";
 import { ASC_HELP } from "./cliAscHelp";
 import { MCP_CATALOGUE_SETTINGS_INDEX } from "../../desktop/src/shared/mcpCatalogueIndex";
-import { isValidMcpFieldName } from "../../desktop/src/shared/mcpRegistry";
+import { isValidMcpFieldName, MCP_REGISTRY_LABEL_MAX_LENGTH } from "../../desktop/src/shared/mcpRegistry";
 import { createProjectCopyService } from "./services/projects/projectCopyService";
 import { getDefaultFolder } from "./services/projects/defaultProjectsFolder";
 import { browseProjectDirectories } from "../../desktop/src/main/services/projects/projectBrowserService";
@@ -2132,7 +2132,7 @@ const TOP_LEVEL_HELP = `${ADE_BANNER}
     $ daex scouts list | show | ask | create        ${BRAND.BOTS_NAME}: the person's permanent helpers (alias: bots)
     $ daex integrations status | connect <provider>   See and connect GitHub, Linear, Jira and App Store Connect
     $ daex asc <asc args…>                          App Store Connect (TestFlight, releases, signing) with the account's key
-    $ daex mcp servers | servers add|remove <name>  Read the MCP servers your agents get; ask to add or remove one
+    $ daex mcp servers | servers add|remove <name>  List, add or remove MCP connections. Use add --another <label> for a second account
     $ daex settings list <words>                    Settings you can change by name, and what each accepts
     $ daex settings get|set|reset <id> [value]      Read or change one; --on "<computer>" where it can differ per computer
     $ daex settings path                            The file with this project's settings on this computer
@@ -4738,6 +4738,7 @@ ${CHAT_CLOUD_HELP}    $ daex chat actions --personal --text            List mach
                                                     Drag inside a window (--real: onto another app)
     $ daex screen present main | display --text     Show the lane's windows on the user's screen, and back (Mac)
     $ daex screen wait --label "Done" --timeout 8000 --text
+    $ daex screen wait --window 42 --gone "Saving" --text
     $ daex screen watch --pattern "Build succeeded" --text
                                                     Watch for a settled screen change (also watches, unwatch, settle)
 
@@ -6279,17 +6280,16 @@ ${ASC_HELP}`,
   "mcp servers": `${ADE_BANNER}
   ${BRAND.NAME} MCP servers (daex://settings/mcp.servers)
 
-  The MCP servers every agent ${BRAND.NAME} launches gets, defined once for the
-  person's account. Values (tokens, keys) live in the account vault and are
-  never shown: the list says only whether each one is set.
+  The list shows what this project and computer can use. The account vault
+  holds credentials. The list shows only whether each one is set.
 
-    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, where it is on, what is set;
-                                                     and servers other tools' configs here have that ${BRAND.NAME} does not
+    $ daex mcp servers --text                        Every server in ${BRAND.NAME}, its state for this computer and project,
+                                                     what is set, and servers other tools' configs here have that ${BRAND.NAME} does not
 
-  Asking the person to add one (agents: use this, never ask them to paste a
-  key into chat). The chat shows an MCP server card with exactly what runs;
-  the person approves it, in every permission mode, and types any values.
-  ${BRAND.NAME} saves the server to their account, on all their machines:
+  The person approves each request on a card, chooses access, and enters any
+  keys there. Never ask for a key in chat. A first connection defaults to all
+  current and future projects and computers, including ${BRAND.CLOUD_NAME}.
+  Individual project and computer restrictions still apply.
 
     $ daex mcp servers add notion --reason "To read the spec page"
       A quick setup from ${BRAND.NAME}'s catalogue: the vendor's own address. Names:
@@ -6298,12 +6298,19 @@ ${ASC_HELP}`,
     $ daex mcp servers add sentry --import --reason "To read the crash"
       A server another tool here already has (see the list); its values are copied.
     $ daex mcp servers add team-db --reason "To query the staging data" --env DB_TOKEN -- npx -y @example/db-mcp
-      A local server: the command line after --. --env NAME for each value it reads.
+      A local server: the command line after -- (every argument after -- is passed through untouched). --env NAME for each value it reads.
     $ daex mcp servers add team-wiki --reason "To read the runbook" --url https://mcp.example.com/mcp [--sse] [--header Authorization]
       A remote server.
-      --timeout 30m (default, 2h at most). Returns at once if ${BRAND.NAME} already has that name, URL, or command line.
+    $ daex mcp servers add sentry --another "Work" --reason "To read issues for this client"
+      Request a separate account with a distinct label (up to ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters).
+      The card offers to use just this account in the current project or keep both.
+      --timeout 30m (default, 2h at most). An active match normally returns immediately.
       Prints {name, added: true, missing, next} | {name, already: true, existing, next} | {name, declined: true}
         | {name, integration, connected, next} (github, linear, atlassian)
+
+  If the server is off here, respect that choice. Link daex://settings/projects.list
+  to change accounts for a project or daex://settings/mcp.servers to review access.
+  Use --another only when the person wants a separate account.
 
   Never guess a server's address. If you do not know the server, say so and
   ask the person for its link, or offer to search for it; raise the card only
@@ -27131,6 +27138,45 @@ function formatCloudResult(value: unknown): string {
   return JSON.stringify(raw, null, 2);
 }
 
+const MCP_SERVERS_FENCE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--reason", "--why", "--message", "--timeout", "--session", "--session-id",
+  "--command", "--url", "--transport", "--name", "--arg", "--env", "--header",
+]);
+
+/** Keep --arg and other literal field values distinct from MCP flags when
+ * the shared value readers subsequently consume the options in any order. */
+function mcpAddOptions(args: string[]): string[] {
+  const options: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]!;
+    if (ANYWHERE_OUTPUT_SWITCHES.has(flag)) continue;
+    if (flag !== "--another" && !MCP_SERVERS_FENCE_VALUE_FLAGS.has(flag)) {
+      options.push(flag);
+      continue;
+    }
+    const value = args[++i];
+    if (value == null || (flag === "--another" && value.startsWith("-"))) {
+      throw new CliUsageError(`${flag} requires a value.`);
+    }
+    options.push(`${flag}=${value}`);
+  }
+  return options;
+}
+
+function validateMcpAnotherLabel(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new CliUsageError("--another requires a non-empty account label (for example, --another \"Work\").");
+  }
+  if (Array.from(trimmed).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) {
+    throw new CliUsageError("--another label must be a single line with no control characters.");
+  }
+  if (trimmed.length > MCP_REGISTRY_LABEL_MAX_LENGTH) {
+    throw new CliUsageError(`--another label must be at most ${MCP_REGISTRY_LABEL_MAX_LENGTH} characters.`);
+  }
+  return trimmed;
+}
+
 /** `ade mcp servers …`: the MCP registry. `args` are the words after `servers`. */
 function buildMcpServersPlan(args: string[]): CliPlan {
   if (hasHelpFlag(args)) {
@@ -27138,10 +27184,16 @@ function buildMcpServersPlan(args: string[]): CliPlan {
   }
   // The command line of a local server is everything after `--`, split off
   // before any flag reader can take a token from it.
-  const fence = args.indexOf("--");
+  const fence = terminatorIndex(args, MCP_SERVERS_FENCE_VALUE_FLAGS);
   const commandLine = fence >= 0 ? args.splice(fence).slice(1) : [];
   const sub = firstPositional(args) ?? "list";
+  if (sub === "help") {
+    return { kind: "help", text: HELP_BY_COMMAND["mcp servers"] ?? topLevelHelpText() };
+  }
   if (sub === "list" || sub === "ls" || sub === "status") {
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     return {
       kind: "execute",
       label: "mcp servers",
@@ -27150,6 +27202,10 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     };
   }
   if (sub === "add" || sub === "request") {
+    args = mcpAddOptions(args);
+    const labels = readRepeatedValues(args, ["--another"]);
+    if (labels.length > 1) throw new CliUsageError("Pass --another once with a single account label.");
+    const another = labels.length ? validateMcpAnotherLabel(labels[0]!) : null;
     const reason = readValue(args, ["--reason", "--why", "--message"]);
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
@@ -27169,6 +27225,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const envNames = fieldNames("--env");
     const headerNames = fieldNames("--header");
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.length) {
+      throw new CliUsageError("Unexpected MCP server option. Choose project and computer access on the card. Put command arguments after --.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers add <name> --reason \"…\" …");
     if (!reason?.trim()) {
       throw new CliUsageError("mcp servers add needs --reason \"…\": one line telling the person why you want it.");
@@ -27191,6 +27250,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         // A bare name: ADE's catalogue entry when there is one, else another
         // tool's server. The host decides; --import forces the other tool's.
         ...(describes ? { source: "agent" } : imported ? { source: "imported" } : {}),
+        ...(another ? { another } : {}),
         ...(command ? { command, args: commandArgs } : {}),
         ...(url?.trim() ? { url: url.trim(), transport: sse ? "sse" : (transport?.trim() || "http") } : {}),
         ...(envNames.length ? { envNames } : {}),
@@ -27201,7 +27261,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
       // The wait for the person is the point of the command; the transport
       // must outlive it.
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to add the MCP server ${name} in the chat. Waiting for them to add it or decline…`,
+      progressNotice: another
+        ? `Requesting approval in chat to add ${name} (${another}) as a separate MCP account…`
+        : `Requesting approval in chat to add the MCP server ${name}…`,
     };
   }
   if (sub === "remove" || sub === "rm" || sub === "delete") {
@@ -27209,6 +27271,9 @@ function buildMcpServersPlan(args: string[]): CliPlan {
     const timeoutValue = readValue(args, ["--timeout"]);
     const sessionId = readValue(args, ["--session", "--session-id"]);
     const name = (readValue(args, ["--name"]) ?? firstPositional(args) ?? "").trim();
+    if (args.some((arg) => arg === "--another" || arg.startsWith("--another="))) {
+      throw new CliUsageError("--another is only for `daex mcp servers add <name> --another <label> --reason \"…\"`.");
+    }
     if (!name) throw new CliUsageError("Name the server: daex mcp servers remove <name>");
     const timeoutMs = timeoutValue ? parseSnoozeDurationMs(timeoutValue, "--timeout") : CARD_REQUEST_DEFAULT_TIMEOUT_MS;
     return {
@@ -27222,7 +27287,7 @@ function buildMcpServersPlan(args: string[]): CliPlan {
         ...(sessionId ? { chatSessionId: sessionId } : {}),
       })],
       minTimeoutMs: timeoutMs + 30_000,
-      progressNotice: `Asked the user to remove the MCP server ${name} in the chat. Waiting for them to answer…`,
+      progressNotice: `Requesting approval in chat to remove the MCP server ${name}…`,
     };
   }
   throw new CliUsageError(`Unknown 'daex mcp servers' command "${sub}". Use list, add or remove.`);
@@ -48633,12 +48698,15 @@ function formatMcpServers(value: unknown): string {
     const lines: string[] = [];
     if (typeof record.notice === "string" && record.notice) lines.push(record.notice, "");
     const servers = record.servers.filter(isRecord);
-    lines.push(servers.length ? `In ${BRAND.NAME} (every agent ${BRAND.NAME} launches gets these):` : `${BRAND.NAME}'s MCP registry is empty.`);
+    lines.push(servers.length ? `In ${BRAND.NAME} (state shown for this computer and project):` : `${BRAND.NAME}'s MCP registry is empty.`);
     for (const server of servers) {
       const where = server.state === "on" ? "on"
         : server.state === "off-account" ? "off everywhere"
           : server.state === "off-machine" ? "off on this machine" : "off in this project";
-      lines.push(`  ${cell(server.name)}  ${cell(server.transport)}  ${where}`);
+      const label = typeof server.label === "string" && server.label.trim() && server.label.trim() !== String(server.name ?? "")
+        ? ` (${server.label.trim()})`
+        : "";
+      lines.push(`  ${cell(server.name)}${label}  ${cell(server.transport)}  ${where}`);
       lines.push(`    ${server.transport === "stdio" ? "runs" : "url"}: ${cell(server.runs)}`);
       const secrets = Array.isArray(server.secrets) ? server.secrets.filter(isRecord) : [];
       if (secrets.length) {

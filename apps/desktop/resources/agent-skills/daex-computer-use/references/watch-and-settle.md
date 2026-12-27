@@ -6,9 +6,12 @@ Never use `sleep` to wait for UI updates. Use `screen wait` to block on a label 
 
 ```bash
 daex screen wait --label "Saved" --timeout 8000 --text
+daex screen wait --window 42 --gone "Saving" --text
 ```
 
 Use after `open`, clicks, or form submits when you know the label or window title that will appear.
+Use the window ID from `screen windows` when another window could show the same text.
+This applies to waits in `screen batch --window` too. An incomplete or empty read cannot confirm `--gone`.
 
 ## 2. Wait for visual quiet (`screen settle`)
 

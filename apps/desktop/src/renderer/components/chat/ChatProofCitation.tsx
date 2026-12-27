@@ -30,6 +30,11 @@ import { BRAND } from "../../../shared/brand";
 import { SavedProofPicture, useHelperSavedProof, useSavedChatProof } from "./SavedChatProof";
 import { useProofFileSource } from "./proofFileSource";
 import { runFileCopy } from "../files/v2/fileTransfer";
+import {
+  proofImageDimensionsKey,
+  rememberChatImageDimensions,
+  reservedProofImageStyle,
+} from "./chatImageDimensions";
 
 /**
  * What the transcript already knows about proof, so a citation in an answer
@@ -179,6 +184,20 @@ function CitationPlaceholder({ children, tone = "muted" }: { children: React.Rea
   );
 }
 
+function ProofLoadingTile({ reservedStyle }: { reservedStyle?: React.CSSProperties }) {
+  return (
+    <span
+      className={cn(
+        "flex max-w-full items-center justify-center rounded-xl border border-fg/[0.06] bg-black/20 text-muted-fg/35",
+        reservedStyle ? null : "min-h-40 w-[420px]",
+      )}
+      style={reservedStyle}
+    >
+      <SpinnerGap size={18} className="animate-spin" aria-label="Loading proof" />
+    </span>
+  );
+}
+
 /**
  * One cited artifact: the picture or the video at a readable size, the
  * caption under it, and where it came from. Everything is a span, because a
@@ -212,6 +231,8 @@ function CitedProofMedia({
   const text = caption?.trim() || artifact.description?.trim() || artifact.title;
   const olderLine = proofRecordedBeforeRequestLine(readProofProvenance(artifact.metadata));
   const mediaHeight = compact ? "max-h-[300px]" : "max-h-[440px]";
+  const dimsKey = proofImageDimensionsKey(artifact.id);
+  const reservedStyle = image ? reservedProofImageStyle(artifact.id, compact) : undefined;
   const copySource = useProofFileSource(artifact);
   // The computer rests or is gone: the copy it saved before it rested, read from the account.
   const saved = useSavedChatProof(artifact.id, failed && fallback == null);
@@ -257,12 +278,10 @@ function CitedProofMedia({
         // One width for every waiting tile: a message that fits its text
         // would otherwise give each tile its caption's width.
         <SlowLinkHeldPicture title={text} bytes={held.bytes} onShow={showHeld} className="min-h-40 w-[420px] max-w-full" />
-      ) : loading || (failed && saved.status === "loading") ? (
-        <span className="flex min-h-40 w-[420px] max-w-full items-center justify-center rounded-xl border border-fg/[0.06] bg-black/20 text-muted-fg/35">
-          <SpinnerGap size={18} className="animate-spin" aria-label="Loading proof" />
-        </span>
+      ) : loading || (failed && saved.status === "loading") || (!failed && !preview && (image || video)) ? (
+        <ProofLoadingTile reservedStyle={reservedStyle} />
       ) : failed && saved.status === "ready" ? (
-        <SavedProofPicture proof={saved.proof} label={text} compact={compact} onWake={retryLabel === "Wake" ? retry : null} />
+        <SavedProofPicture artifactId={artifact.id} proof={saved.proof} label={text} compact={compact} onWake={retryLabel === "Wake" ? retry : null} />
       ) : failed ? (
         <span className="block">
           <React.Suspense fallback={null}>
@@ -279,6 +298,8 @@ function CitedProofMedia({
           <img
             src={preview}
             alt={text}
+            style={reservedStyle}
+            onLoad={(event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)}
             onError={onMediaError}
             className={cn("m-0 block h-auto max-w-full object-contain", mediaHeight)}
           />
@@ -374,6 +395,7 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
     return (
       <span data-proof-citation={artifactId} className="block min-w-0" {...mediaAttributes}>
         <SavedProofPicture
+          artifactId={artifactId}
           proof={shown}
           label={label}
           compact={compact}
@@ -388,20 +410,17 @@ export function CitedProofSlot({ artifactId, caption, compact, fallback, renderN
       </span>
     );
   }
-  if (saved.status === "loading") {
+  if (saved.status === "loading" || state.status === "loading" || helper.status === "loading") {
+    const reservedStyle = reservedProofImageStyle(artifactId, compact);
     return (
-      <CitationPlaceholder>
-        <SpinnerGap size={14} className="animate-spin" aria-hidden />
-        {caption?.trim() || "Loading proof"}
-      </CitationPlaceholder>
-    );
-  }
-  if (state.status === "loading" || helper.status === "loading") {
-    return (
-      <CitationPlaceholder>
-        <SpinnerGap size={14} className="animate-spin" aria-hidden />
-        {caption?.trim() || "Loading proof"}
-      </CitationPlaceholder>
+      <span data-proof-citation={artifactId} className="block min-w-0">
+        <ProofLoadingTile reservedStyle={reservedStyle} />
+        {caption?.trim() ? (
+          <span className="mt-1.5 block min-w-0 font-sans text-[length:calc(var(--chat-font-size)*11.5/14)] not-italic leading-5 text-fg/70">
+            {caption.trim()}
+          </span>
+        ) : null}
+      </span>
     );
   }
   if (state.status === "missing") {

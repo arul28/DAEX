@@ -11753,7 +11753,7 @@ function AgentChatComposerImpl({
               responding={approvalResponding ?? false}
               error={pendingInputError ?? null}
               chatProvider={sessionProvider}
-              onAdd={(answers) => { void onApproval("accept", null, answers); }}
+              onAdd={(answers) => onApproval("accept", null, answers, undefined, askQuestionRequest.itemId)}
               onDecline={() => { void onApproval("decline"); }}
             />
           );

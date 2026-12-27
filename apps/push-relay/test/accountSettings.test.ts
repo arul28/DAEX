@@ -78,6 +78,67 @@ describe("account settings store", () => {
     expect(settings.find((s) => s.key === "chat.font-size")?.value).toBe(14);
   });
 
+  it("commits the MCP account and its project choice together only against the reviewed rows", async () => {
+    const path = "/attention/account/settings";
+    const registry = { scope: "all", key: "mcp.servers" };
+    const rule = { scope: "repo:github.com/acme/store", key: "mcp.access" };
+    const alias = { ...rule, scope: "repo:github.com/acme/shop" };
+    const original = { ...registry, value: [{ name: "work" }] };
+    const personal = { ...registry, value: [...original.value, { name: "personal" }] };
+    const pin = { ...rule, value: { version: 1, mode: "all", selections: { "vendor.sentry": ["personal"] } } };
+    await put([{ ...alias, value: pin.value }], OTHER_USER);
+    await put([original, { scope: "all", key: "appearance.theme", value: "dark" }]);
+    const read = async () => {
+      const page = await call("GET", path + "?mcp=1");
+      expect(page.body.conditionalMcpWrites).toBe(true);
+      return page.body.settings as Array<{ scope: string; key: string; updatedAt: string; value: unknown }>;
+    };
+    const before = await read();
+    expect(before).toMatchObject([original]);
+    const expected = [
+      { ...registry, revision: before[0]!.updatedAt }, { ...rule, revision: null }, { ...alias, revision: null },
+    ];
+    const save = (guards = expected) => call("PUT", path + "/mcp", {
+      deviceId: "phone", settings: [personal, pin], expected: guards,
+    });
+    expect((await save(expected.slice(0, 1))).status).toBe(400);
+    await put([{ ...alias, value: { mode: "only" } }]);
+    expect((await save()).status).toBe(409);
+    const refreshed = await read();
+    expect(refreshed).toHaveLength(2);
+    expect(refreshed.find(row => row.key === registry.key)).toMatchObject(original);
+    expected[2]!.revision = refreshed.find(row => row.scope === alias.scope)!.updatedAt;
+    expect((await save()).body).toMatchObject({ ok: true, written: 2 });
+    const after = await read();
+    expect(after).toEqual(expect.arrayContaining([expect.objectContaining(personal), expect.objectContaining(pin)]));
+    expect((await save()).status).toBe(409);
+    // A second edit must change the revision even if the relay clock repeats a millisecond.
+    const future = "2090-01-01T00:00:00.040Z";
+    raw.prepare("update account_settings set updated_at = ? where user_id = ? and setting_key = ?")
+      .run(future, USER, registry.key);
+    const edit = () => call("PUT", path + "/mcp", {
+      deviceId: "phone", settings: [original], expected: [{ ...registry, revision: future }],
+    });
+    const firstEdit = await edit();
+    expect(firstEdit.status).toBe(200);
+    const advanced = (await read()).find(row => row.key === registry.key)!.updatedAt;
+    expect(advanced > future).toBe(true);
+    expect(firstEdit.body.updatedAt).toBe(advanced);
+    expect((await edit()).status).toBe(409);
+    const local = { scope: "all", key: "mcp.access.mac_a.project_123" };
+    const localSave = (revision: string) => call("PUT", path + "/mcp", {
+      settings: [{ ...local, value: pin.value }],
+      expected: [{ ...registry, revision }, { ...local, revision: null }],
+    });
+    const desktopEdit = await put([personal]);
+    expect((await localSave(advanced)).status).toBe(409);
+    const latest = desktopEdit.body.updatedAt as string;
+    expect((await localSave(latest)).status).toBe(200);
+    expect((await localSave(latest)).status).toBe(409);
+    expect((await call("DELETE", path + "/all/" + local.key)).body.deleted).toBe(true);
+    expect((await localSave(latest)).status).toBe(200);
+  });
+
   it("separates the two scope axes", async () => {
     await put([
       { scope: "all", key: "lanes-git.auto-rebase", value: true },

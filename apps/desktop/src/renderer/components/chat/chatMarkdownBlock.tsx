@@ -36,6 +36,11 @@ import { MathFormula } from "./MathFormula";
 import { ProofCitationFigure, ProofCompareFigure } from "./ChatProofCitation";
 import { ChatInlineMedia } from "./ChatInlineMedia";
 import { SceneAnswerContext, SceneFrame } from "./SceneFrame";
+import {
+  peekChatImageDimensions,
+  rememberChatImageDimensions,
+  reservedChatImageStyle,
+} from "./chatImageDimensions";
 import { TranscriptChip } from "./ChipText";
 import { useChatRuntimeScope } from "./ChatRuntimeScope";
 import { useChatLinkContextMenu } from "./useChatLinkContextMenu";
@@ -286,7 +291,8 @@ export function streamingOpenCodeFence(tail: string): { code: string; language: 
 /** An inline workspace image, on the chat's own machine and lane. */
 function ScopedChatInlineMedia({ src, alt, onOpen }: { src: string; alt: string; onOpen: (path: string) => void }) {
   const scope = useChatRuntimeScope();
-  return <ChatInlineMedia src={src} alt={alt} pin={scope.pin} laneId={scope.laneId} onOpen={onOpen} />;
+  const { sceneScopeKey } = useContext(MarkdownCodeRuntimeContext);
+  return <ChatInlineMedia src={src} alt={alt} pin={scope.pin} laneId={scope.laneId} cacheVersion={sceneScopeKey} onOpen={onOpen} />;
 }
 
 /** A `markdown` / `md` fence, which a settled reply can show rendered. */
@@ -662,7 +668,20 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           />
         );
       }
-      return <img src={typeof src === "string" ? src : undefined} alt={alt ?? ""} />;
+      const rawSrc = typeof src === "string" ? src : undefined;
+      const dimsKey = rawSrc && !rawSrc.startsWith("data:") ? `md:${rawSrc}` : null;
+      const reservedStyle = reservedChatImageStyle(peekChatImageDimensions(dimsKey), { maxHeightPx: 440 });
+      return (
+        <img
+          src={rawSrc}
+          alt={alt ?? ""}
+          className="h-auto max-h-[440px] max-w-full object-contain"
+          style={reservedStyle}
+          onLoad={dimsKey
+            ? (event) => rememberChatImageDimensions(dimsKey, event.currentTarget.naturalWidth, event.currentTarget.naturalHeight)
+            : undefined}
+        />
+      );
     },
     // Sized from the chat font, not the root font, and spaced here rather than
     // by `prose-headings:*`: a section heading must read as one at every chat

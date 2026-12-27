@@ -91,7 +91,7 @@ export function scrubValue<T>(value: T, depth = 0): T {
 type WorkerEvent = {
   request?: { data?: unknown; cookies?: unknown };
   user?: unknown;
-  exception?: { values?: Array<{ type?: string; value?: string }> };
+  exception?: { values?: Array<{ type?: string; value?: string; mechanism?: { synthetic?: boolean } }> };
   fingerprint?: string[];
   transaction?: string;
   message?: string;
@@ -118,6 +118,21 @@ export function scrubEvent<T extends WorkerEvent>(event: T): T {
   return scrubbed;
 }
 
+/**
+ * Names a `captureMessage` event after its message. The SDK attaches the stack
+ * as an exception with no type, marked synthetic, and Sentry then titles the
+ * issue after the function that sent it ("sendCloudFailure") for every failure.
+ */
+export function titleMessageEvent<T extends WorkerEvent>(event: T): T {
+  for (const exception of event.exception?.values ?? []) {
+    if (exception.type || !exception.mechanism?.synthetic || !exception.value) continue;
+    exception.type = exception.value;
+    exception.value = "";
+    exception.mechanism.synthetic = false;
+  }
+  return event;
+}
+
 // Console lines are free text. The Worker's structured logs already keep them.
 export function scrubBreadcrumb<T extends { category?: string }>(breadcrumb: T): T | null {
   if (breadcrumb.category === "console") return null;
@@ -132,7 +147,7 @@ export function scrubSpan<T extends { name?: string; attributes?: Record<string,
 }
 
 // One isolate's hourly budget: a few events per failure and a hard total. The
-// organization has 5,000 errors a month and no server-side rate limit, and a
+// organization has 50,000 errors a month and no server-side rate limit, and a
 // bad deploy on a hot route throws once per request. Isolates are many, so
 // this bounds a burst rather than the month; it is the difference between
 // thousands of copies and millions.
