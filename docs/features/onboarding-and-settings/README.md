@@ -625,21 +625,24 @@ stepped transforms only and stop while the window is behind others.
   itself. A page whose feature depends on the account (`available`) is unknown
   until the account answers, which is not the same as not there: it is not
   shown, and a window that opens meanwhile holds its chance for the next
-  version (`heldStore`), never for a second window in this one. It stays held
-  while another account that lacks the feature uses this computer or phone. An answer
-  belongs to one account and goes with it. Only a showing with
-  pages spends the unasked budget, when it opens; the release notes alone do
-  not. While it waits for a quiet moment it holds the budget in memory
+  version (`heldStore`), never for a second window in this one, and for 21 days
+  at most. That next window follows the same rule: a held page behind two newer
+  ones has had its turn and stays in Help. It stays held while another account
+  that lacks the feature uses this computer or phone. An answer belongs to one
+  account and goes with it. Only a showing with pages spends the unasked budget,
+  when it opens; the release notes alone do not. While it waits for a quiet moment it holds the budget in memory
   (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
+- **One window at a time**: two windows ready at the same moment cannot both open
+  it by themselves (`claimShowing`, a Web Lock).
 - **Not over writing**: it waits while a focused field holds text, an IME
   composition is open, or a focused terminal was typed in within the last
   minute. A terminal an agent works in stays focused for hours, so focus alone
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
-  never opens empty. Help > What's new shows every page at once; it asks again
-  while an account answer is missing, and the page joins the open list when it
-  comes. Opened while the after-update showing still waits, it takes its place:
-  the update's notes are the last page and closing it puts the notice away.
+  never opens empty. Help > What's new shows every page at once; it asks for the
+  scout texting answer each time, and again while an account answer is missing,
+  and the page joins the open list when it comes. Opened
+  while the after-update showing still waits, it takes its place: the update's notes are the last page and closing it puts the notice away.
 - **iPhone and iPad**: `apps/ios/ADE/App/WhatsNew.swift` has the same pages, ids
   and order, with phone copy; `check-repo-invariants.mjs` fails when the two
   lists differ, so add a page to both. `WhatsNewSheet.swift` is the full-screen
@@ -735,8 +738,11 @@ interruptions: the toast is bound by the budget, not by the count.
 Everything DAEX shows unasked (What's new opening by itself, tip cards,
 "Found" toasts, surveys, situational suggestions) shares one budget
 (`renderer/onboarding/unaskedBudget.ts`): at most one per 20 hours, nothing in
-a new account's first three days. A suggestion is not held back by it, but
-spends it; only in the account's first seven days does a suggestion also wait
+a new account's first three days. One exception: What's new after an update the
+person installed opens without checking the budget, and spends it only when it
+brings catalogue pages; the release notes alone spend nothing. What's new inside
+a project checks it before it opens, and spends it. A suggestion is not held
+back by it, but spends it; only in the account's first seven days does a suggestion also wait
 until 20 hours have passed since the last unasked showing. The sidebar nudges (invite, star) have their own schedule
 (`lib/nudgePill.ts`) and wait while the tour runs.
 

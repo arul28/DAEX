@@ -13,6 +13,11 @@ export type LocalStore<T> = {
   readonly key: string;
   /** The current value: the stored one, re-read after another window changed it. */
   get(): T;
+  /**
+   * Drops the copy, so the next `get` sees what another window wrote before its
+   * `storage` event arrives here. A value that could not be stored stays.
+   */
+  reread(): void;
   /** Stores `next` (only for this session when storage is unavailable) and tells subscribers. */
   set(next: T): void;
   /** Tells subscribers something that depends on the value changed, with nothing to store. */
@@ -31,6 +36,7 @@ export function createLocalStore<T>({
   parse: (stored: unknown) => T;
 }): LocalStore<T> {
   let snapshot: { value: T } | null = null;
+  let sessionOnly = false;
   let watchingOtherWindows = false;
 
   const read = (): T => {
@@ -59,11 +65,16 @@ export function createLocalStore<T>({
       snapshot ??= { value: read() };
       return snapshot.value;
     },
+    reread() {
+      if (!sessionOnly) snapshot = null;
+    },
     set(next) {
       try {
         window.localStorage.setItem(key, JSON.stringify(next));
+        sessionOnly = false;
       } catch {
         // Storage unavailable: the value holds for this session only.
+        sessionOnly = true;
       }
       snapshot = { value: next };
       window.dispatchEvent(new Event(event));

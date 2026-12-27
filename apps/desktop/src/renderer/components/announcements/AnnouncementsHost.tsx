@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject } from "react";
 import { ArrowLeft, ArrowRight, X } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { useAppStore } from "../../state/appStore";
@@ -11,10 +11,12 @@ import { holdUnasked, unaskedAllowed } from "../../onboarding/unaskedBudget";
 import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } from "../ui/overlayState";
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
+  afterUpdateAnnounced,
   allAnnouncements,
   announcementOffered,
   announcementsRunningVersion,
   announcementsUndecided,
+  claimShowing,
   decideAfterUpdateAnnouncement,
   dueAnnouncements,
   markAfterUpdateAnnounced,
@@ -44,9 +46,9 @@ import {
 } from "./whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
 import { WhatsNewSky } from "./WhatsNewSky";
-import { retryScoutTextsOffer, scoutTextsOfferReady, useScoutTextsOffer } from "./scoutTextsOffer";
+import { refreshScoutTextsOffer, retryScoutTextsOffer, scoutTextsOfferReady, useScoutTextsOffer } from "./scoutTextsOffer";
 import { trackWhatsNewPageViewed, type WhatsNewPageEnd } from "./whatsNewAnalytics";
-import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
+import type { WhatsNewPageAnalyticsId, WhatsNewTrigger } from "../../../shared/types/productAnalytics";
 
 /**
  * The "What's new" modal. It opens three ways:
@@ -63,7 +65,8 @@ import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
  *   waits for a quiet moment like the in-project showing, and the logo then
  *   rises in the middle of the window instead. Only a showing with catalogue
  *   pages spends the unasked budget; the release notes alone do not, so an
- *   update does not cost the day's tip.
+ *   update does not cost the day's tip. It never waits for the budget: the
+ *   person just installed this.
  *   The other two ways open with the plain dialog fade.
  * - **Inside a project**, by itself: up to two of the unseen catalogue pages
  *   an update brought, once per update (a window that already opened since
@@ -170,8 +173,8 @@ export function AnnouncementsHost() {
   useEffect(() => {
     // Anchor newly shipped catalogue pages' freshness to when this machine
     // first ran a build containing them, and keep lastAnnouncedVersion safe
-    // against rollbacks (using preload's live appVersion so builds without
-    // bundled MDX still rewind after a rollback). Also watch keys from boot so
+    // against rollbacks (with preload's appVersion for builds without bundled
+    // notes, so those still rewind after a rollback). Also watch keys from boot so
     // silent updates know if the person already started typing.
     watchKeysOnce();
     recordAvailableAnnouncementPages();
@@ -201,6 +204,7 @@ export function AnnouncementsHost() {
         trigger: "whats_new_help",
         onClose: update?.detail.onClose,
       });
+      refreshScoutTextsOffer();
     };
     const openAfterUpdate = (event: Event) => {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
@@ -218,6 +222,7 @@ export function AnnouncementsHost() {
           onClose: detail.onClose,
           trigger: "whats_new_update_pill",
         });
+        refreshScoutTextsOffer();
         return;
       }
       if (typeof __ADE_DEV_HARNESS__ === "boolean" && __ADE_DEV_HARNESS__ && window.ade?.app?.devHarness) {
@@ -274,13 +279,34 @@ export function AnnouncementsHost() {
       };
       let cancelled = false;
       let quietTimer: number | null = null;
-      const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
+      const stopWaiting = () => {
         pending = null;
         inputWatch.stop();
+        release?.();
+      };
+      /** False when it did not open and may later: another window has the claim, or something changed meanwhile. */
+      const show = async (quiet: () => boolean, fromSplash: boolean): Promise<boolean> => {
+        const claim = await claimShowing();
+        if (cancelled || !claim) {
+          claim?.release();
+          return cancelled;
+        }
+        if (afterUpdateAnnounced(detail.version)) {
+          // Another window showed it while this one waited; closing it there puts the notice away.
+          claim.release();
+          stopWaiting();
+          return true;
+        }
+        const pages = pick();
+        if (!loader.ready(pages) || !quiet()) {
+          claim.release();
+          return false;
+        }
         // Without pages too: this was the update's window, so a page the account's answer allows later opens no second one.
         markShowing({ unasked: pages.length > 0 });
         markAfterUpdateAnnounced(detail.version);
-        release?.();
+        claim.opened();
+        stopWaiting();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
         present({
@@ -291,6 +317,7 @@ export function AnnouncementsHost() {
           unasked: true,
           trigger: "whats_new_after_update",
         });
+        return true;
       };
       const cancelSplash = afterBootSplash(() => {
         void accountRead.then(async () => {
@@ -306,45 +333,44 @@ export function AnnouncementsHost() {
             pages = pick();
           }
           // Straight from the splash only when nobody has touched ADE yet.
+          const untouched = () => inputWatch.lastInputAt() === null && quietNow(inputWatch, null)
+            && (!detail.silent || (lastKeyAt === null && performance.now() <= COLD_LAUNCH_WINDOW_MS));
+          if (untouched() && await show(untouched, true)) return;
+          if (cancelled) return;
           if (detail.silent) {
-            const isColdLaunchQuiet =
-              inputWatch.lastInputAt() === null
-              && lastKeyAt === null
-              && performance.now() <= COLD_LAUNCH_WINDOW_MS
-              && quietNow(inputWatch, null);
-            if (isColdLaunchQuiet) return show(pages, true);
             // A silent/automatic update never pops What's New mid-work: stay quiet,
             // keep the installed notice undismissed (do not call detail.onClose) so
             // the next quiet cold launch can show it, leave lastAnnouncedVersion
             // untouched, and do not consume this launch's in-project showing budget.
-            pending = null;
-            inputWatch.stop();
-            release?.();
+            stopWaiting();
             setShownThisLaunch(false);
             return;
           }
-          if (inputWatch.lastInputAt() === null && quietNow(inputWatch, null)) return show(pages, true);
           // Otherwise wait for a quiet moment, then rise in the middle. The pages are picked again
           // then (Help may have shown some meanwhile), and a new first page loads before it opens.
+          const quiet = () => quietNow(inputWatch, inputWatch.lastInputAt());
+          let opening = false;
           quietTimer = window.setInterval(() => {
-            if (cancelled || !quietNow(inputWatch, inputWatch.lastInputAt())) return;
+            if (cancelled || opening || !quiet()) return;
             const current = pick();
             if (!loader.ready(current)) {
               void loader.prepare(current);
               return;
             }
-            if (quietTimer != null) window.clearInterval(quietTimer);
-            quietTimer = null;
-            show(current, false);
+            opening = true;
+            void show(quiet, false).then((done) => {
+              opening = false;
+              if (!done || quietTimer == null) return;
+              window.clearInterval(quietTimer);
+              quietTimer = null;
+            });
           }, CHECK_INTERVAL_MS);
         });
       });
       cancelArrival = () => {
         cancelled = true;
-        pending = null;
         cancelSplash();
-        inputWatch.stop();
-        release?.();
+        stopWaiting();
         if (quietTimer != null) window.clearInterval(quietTimer);
       };
     };
@@ -376,9 +402,12 @@ export function AnnouncementsHost() {
     // The first page loads while the project settles (`firstPageLoader`).
     const loader = firstPageLoader();
     void loader.prepare(dueAnnouncements());
-    const check = () => {
-      if (showingRef.current || !accountRead || Date.now() - since < SETTLE_MS) return;
-      if (!quietNow(input, input.lastInputAt() ?? since)) return;
+    const quiet = () => quietNow(input, input.lastInputAt() ?? since);
+    let opening = false;
+    let stopped = false;
+    const check = async () => {
+      if (opening || showingRef.current || !accountRead || Date.now() - since < SETTLE_MS) return;
+      if (!quiet()) return;
       // Onboarding that was not done before this launch cannot become so
       // until the next one: this launch's chance is gone, so the check stops.
       if (!onboardingSettledBeforeThisLaunch()) {
@@ -391,13 +420,31 @@ export function AnnouncementsHost() {
         void loader.prepare(pages);
         return;
       }
+      if (pages.length === 0) {
+        setShownThisLaunch(true);
+        return;
+      }
+      opening = true;
+      const claim = await claimShowing();
+      opening = false;
+      // Judged again with the claim: another window may just have shown them.
+      const current = dueAnnouncements();
+      if (!claim || stopped || showingRef.current || !quiet() || !loader.ready(current)) {
+        claim?.release();
+        return;
+      }
       setShownThisLaunch(true);
-      if (pages.length === 0) return;
+      if (current.length === 0) {
+        claim.release();
+        return;
+      }
       markShowing({ unasked: true });
-      present({ pages, notes: null, unasked: true, trigger: "whats_new_in_project" });
+      claim.opened();
+      present({ pages: current, notes: null, unasked: true, trigger: "whats_new_in_project" });
     };
-    const interval = window.setInterval(check, CHECK_INTERVAL_MS);
+    const interval = window.setInterval(() => { void check(); }, CHECK_INTERVAL_MS);
     return () => {
+      stopped = true;
       window.clearInterval(interval);
       input.stop();
     };
@@ -626,23 +673,7 @@ function AnnouncementsModal({
     endRef.current = "completed";
     closeShowing();
   }, [closeShowing]);
-  const pageId = item.page?.id ?? "release-notes";
-  useEffect(() => {
-    if (!dialogReady) return undefined;
-    const since = performance.now();
-    let sent = false;
-    const send = (end: WhatsNewPageEnd) => {
-      if (sent || countedRef.current.has(pageId)) return;
-      sent = true;
-      if (trackWhatsNewPageViewed({ pageId, trigger, durationMs: performance.now() - since, end })) countedRef.current.add(pageId);
-    };
-    const abandon = () => send("abandoned");
-    window.addEventListener("pagehide", abandon);
-    return () => {
-      window.removeEventListener("pagehide", abandon);
-      send(endRef.current);
-    };
-  }, [dialogReady, pageId, trigger]);
+  const reading = <PageReading pageId={item.page?.id ?? "release-notes"} trigger={trigger} countedRef={countedRef} endRef={endRef} />;
   // The next page loads while this one is read, so Next never lands on an empty page.
   const nextPage = items[index + 1]?.page ?? null;
   useEffect(() => {
@@ -744,18 +775,48 @@ function AnnouncementsModal({
           <X size={13} weight="bold" />
         </button>
         {Page ? (
-          <Suspense fallback={<div className="ade-whats-new-loading" />}>
-            <Page key={item.key} close={closeFromPage} />
+          <Suspense key={item.key} fallback={<div className="ade-whats-new-loading" />}>
+            <Page close={closeFromPage} />
+            {reading}
           </Suspense>
         ) : notes ? (
-          <ReleaseNotesPage
-            notes={notes.digest}
-            resumedChats={notes.resumedChats}
-            changelogUrl={notes.changelogUrl}
-            githubReleaseUrl={notes.githubReleaseUrl}
-          />
+          <>
+            <ReleaseNotesPage
+              notes={notes.digest}
+              resumedChats={notes.resumedChats}
+              changelogUrl={notes.changelogUrl}
+              githubReleaseUrl={notes.githubReleaseUrl}
+            />
+            {reading}
+          </>
         ) : null}
       </Dialog>
     </>
   );
+}
+
+/** Counts one page while its content is on screen. Beside the page, so a page still loading is not being read. */
+function PageReading({ pageId, trigger, countedRef, endRef }: {
+  pageId: WhatsNewPageAnalyticsId;
+  trigger: WhatsNewTrigger;
+  countedRef: MutableRefObject<Set<string>>;
+  endRef: MutableRefObject<WhatsNewPageEnd>;
+}) {
+  useEffect(() => {
+    const counted = countedRef.current;
+    const since = performance.now();
+    let sent = false;
+    const send = (end: WhatsNewPageEnd) => {
+      if (sent || counted.has(pageId)) return;
+      sent = true;
+      if (trackWhatsNewPageViewed({ pageId, trigger, durationMs: performance.now() - since, end })) counted.add(pageId);
+    };
+    const abandon = () => send("abandoned");
+    window.addEventListener("pagehide", abandon);
+    return () => {
+      window.removeEventListener("pagehide", abandon);
+      send(endRef.current);
+    };
+  }, [countedRef, endRef, pageId, trigger]);
+  return null;
 }

@@ -313,13 +313,16 @@ final class WhatsNewOffers: ObservableObject {
 /// window that opens after it arrives with an app update. One left over then
 /// waits in Settings, so an update without new pages opens nothing. Only a page
 /// that window could not offer yet (the account's answer had not come) keeps
-/// its chance, for the next version's window: never a second one in this one.
+/// its chance, for the next version's window: never a second one in this one,
+/// and never after `heldFor`. Behind two newer pages there, it is left over too.
 enum WhatsNewSeen {
   private static let seenKey = "ade.whatsNew.seen.v1"
   private static let offeredKey = "ade.whatsNew.offered.v1"
   private static let heldKey = "ade.whatsNew.held.v1"
   private static let heldVersionKey = "ade.whatsNew.heldVersion.v1"
   private static let pagesAtOnce = 2
+  /// A held page then only waits in Settings (desktop `FRESH_MS`).
+  private static let heldFor: TimeInterval = 21 * 24 * 60 * 60
   /// The pages of the versions before `offeredKey`: not new to a phone that ran one.
   private static let firstPages = ["free-gpt-models", "free-models", "ade-cloud", "phone-pull-requests", "chats-every-machine"]
 
@@ -345,10 +348,20 @@ enum WhatsNewSeen {
   static func hasChance(_ id: String, _ defaults: UserDefaults = .standard) -> Bool {
     guard let seen = defaults.stringArray(forKey: seenKey), !seen.contains(id) else { return false }
     if !(defaults.stringArray(forKey: offeredKey) ?? firstPages).contains(id) { return true }
-    return held(defaults).contains(id) && defaults.string(forKey: heldVersionKey) != runningVersion
+    return held(defaults)[id] != nil && isNewest(defaults)
   }
 
-  private static func held(_ defaults: UserDefaults) -> [String] { defaults.stringArray(forKey: heldKey) ?? [] }
+  /// No window opened in this version or a newer one: going back to an earlier version brings none.
+  private static func isNewest(_ defaults: UserDefaults) -> Bool {
+    guard let version = defaults.string(forKey: heldVersionKey) else { return true }
+    return runningVersion.compare(version, options: .numeric) == .orderedDescending
+  }
+
+  /// The held pages, and when each was first held.
+  private static func held(_ defaults: UserDefaults) -> [String: Double] {
+    let oldest = Date().timeIntervalSince1970 - heldFor
+    return (defaults.dictionary(forKey: heldKey) as? [String: Double] ?? [:]).filter { $0.value >= oldest }
+  }
 
   private static var runningVersion: String {
     let info = Bundle.main.infoDictionary
@@ -364,24 +377,30 @@ enum WhatsNewSeen {
   /// not known yet to be there for this account, now or when the window's pages
   /// were picked (`undecidedAtPick`): an answer between the two is in neither.
   /// A held page stays held until a window could show it: another account here
-  /// that does not have it does not use up its chance.
+  /// that does not have it does not use up its chance, and neither does an
+  /// older build without the page.
   @MainActor static func markOpened(undecidedAtPick: [String] = [], _ defaults: UserDefaults = .standard) {
     let heldBefore = held(defaults), seen = defaults.stringArray(forKey: seenKey) ?? []
-    let stillHeld = WhatsNewPage.all.filter { page in
-      guard !seen.contains(page.id) else { return false }
+    let here = WhatsNewPage.all.map(\.id)
+    var stillHeld = heldBefore.filter { !here.contains($0.key) }
+    for page in WhatsNewPage.all where !seen.contains(page.id) {
       let hadChance = hasChance(page.id, defaults)
       let undecided = page.isOffered == nil || undecidedAtPick.contains(page.id)
-      if heldBefore.contains(page.id) { return undecided || !hadChance || page.isOffered != true }
-      return hadChance && undecided
+      if let since = heldBefore[page.id] {
+        if undecided || !hadChance || page.isOffered != true { stillHeld[page.id] = since }
+      } else if hadChance && undecided {
+        stillHeld[page.id] = Date().timeIntervalSince1970
+      }
     }
-    defaults.set(stillHeld.map(\.id), forKey: heldKey)
-    defaults.set(runningVersion, forKey: heldVersionKey)
-    defaults.set(WhatsNewPage.all.map(\.id), forKey: offeredKey)
+    defaults.set(stillHeld, forKey: heldKey)
+    if isNewest(defaults) { defaults.set(runningVersion, forKey: heldVersionKey) }
+    let newer = (defaults.stringArray(forKey: offeredKey) ?? []).filter { !here.contains($0) }
+    defaults.set(here + newer, forKey: offeredKey)
   }
 
   /// Settings lists these now: a held one among them has had its chance.
   static func markListed(_ ids: [String], _ defaults: UserDefaults = .standard) {
-    let before = held(defaults), left = before.filter { !ids.contains($0) }
+    let before = held(defaults), left = before.filter { !ids.contains($0.key) }
     if left.count < before.count { defaults.set(left, forKey: heldKey) }
   }
 }

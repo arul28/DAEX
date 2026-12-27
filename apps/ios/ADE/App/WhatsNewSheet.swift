@@ -72,8 +72,10 @@ struct WhatsNewLiveSheet: View {
       .task { if showing == nil { await askUntilKnown() } }
   }
 
-  /// Asks again while an answer is missing (offline, a failed read).
+  /// Asks once for the answer now, known or not, then again while one is
+  /// missing (offline, a failed read).
   private func askUntilKnown() async {
+    if offers.scoutTexts != nil { await offers.read() }
     while !Task.isCancelled, WhatsNewPage.all.contains(where: { $0.isOffered == nil }) {
       if offers.scoutTexts == nil { await offers.read() }
       if cloud.account == nil, let sync = SyncService.shared { await cloud.refreshFreeModelsUsage(using: sync) }
@@ -158,6 +160,8 @@ struct WhatsNewSheet: View {
     .onChange(of: pages.map(\.id)) { old, new in
       // The open page left the list: stay on the one that took its place.
       guard let current, !new.contains(current) else { return }
+      // With no page left the window closes, and nothing else counts this one.
+      if new.isEmpty { left(current, end: .movedOn) }
       self.current = new.isEmpty ? nil : new[min(old.firstIndex(of: current) ?? 0, new.count - 1)]
     }
     .onChange(of: scenePhase) { _, phase in
