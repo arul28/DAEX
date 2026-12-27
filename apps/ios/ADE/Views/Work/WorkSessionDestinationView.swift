@@ -1419,6 +1419,7 @@ struct WorkSessionDestinationContent: View {
   @State var localEchoMessages: [WorkLocalEchoMessage] = []
   /// Picks held while a turn ran (`heldModelPick`).
   @ObservedObject var heldPicks = WorkHeldModelPickStore.shared
+  @ObservedObject private var leadSteps = WorkLeadStepsStore.shared
   /// Post-send reconciliation runs behind the composer rather than in front of
   /// it, so `sending` can drop the moment the host accepts the message. Chained
   /// rather than fire-and-forget: two quick sends must not interleave two
@@ -6426,7 +6427,7 @@ extension WorkSessionDestinationContent {
         modelId: summary?.modelId,
         usageLimitTurnId: usageLimitResume?.isWaiting == true ? usageLimitResume?.turnId : nil,
         hasUsageLimitResume: usageLimitResume != nil,
-        isLead: chatLead != nil,
+        isLead: chatLead != nil && !leadSteps.isShown(sessionId),
         pendingInputItemId: hostPendingInputItemId,
         claudeGoal: summary?.claudeGoal,
         chatGoal: summary?.chatGoal,

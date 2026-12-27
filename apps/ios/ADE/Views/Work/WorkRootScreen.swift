@@ -1161,6 +1161,7 @@ struct WorkRootListScreen: View, Equatable {
   /// `errorMessage`, which every successful projection load clears — an action
   /// the host rejected has to outlive the reload that reconciles the rollback.
   @State var actionErrorMessage: String?
+  @State var menuQuestion: WorkMenuQuestion?
   @State var bulkExportShare: WorkArtifactShareItem?
   @State var bulkBusy: Bool = false
   @State var bulkDeleteConfirmPresented: Bool = false
@@ -4026,6 +4027,7 @@ struct WorkRootListScreen: View, Equatable {
         Text(workGroupErrorMessage ?? "")
       }
       .modifier(leadPresentations)
+      .modifier(WorkMenuQuestions(question: $menuQuestion, onRenameBranch: renameBranch, onSetEmoji: setLaneEmoji))
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .workTabTask(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") { key in
@@ -4151,6 +4153,11 @@ struct WorkRootListScreen: View, Equatable {
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
       canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
+      canRenameBranch: { [syncService] lane in
+        syncService.canInvokeRemoteAction("lanes.renameBranch", targetProjectId: nil, laneId: lane.id)
+      },
+      shareTarget: { [syncService] lane in syncService.laneShareMenuTarget(for: lane) },
+      onOpenInLanes: { openInLanes($0.id) },
       onStartChat: startChatInLane,
       onToggleWorkPin: toggleWorkPin,
       isWorkPinned: { workPinnedLaneIds.contains($0.id) },
@@ -4158,8 +4165,12 @@ struct WorkRootListScreen: View, Equatable {
       onCopyLaneLink: copyLaneLink,
       onCopyBranchLink: copyLaneBranchLink,
       onCopyLinearLink: copyLaneLinearLink,
+      onCopyBranchName: copyLaneBranchName,
       onCopyPath: copyLanePath,
       onSetColor: setLaneColor,
+      onSetEmoji: setLaneEmoji,
+      onAskEmoji: { menuQuestion = .emoji($0) },
+      onRenameBranch: askRenameBranch,
       onManage: manageLane,
       onWakeComputer: wakeLaneComputer,
       onDelete: deleteCloudLane
@@ -4830,6 +4841,16 @@ struct WorkRootListScreen: View, Equatable {
       : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
+    let summary = effectiveChatSummaries[session.id]
+    let parentReference = summary?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+    var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
+    // A side chat stays on its main chat's model.
+    if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
+      rowMoreMenu.onFallbackChain = { menuQuestion = .fallbackChain(WorkSessionTarget(session: $0, place: place)) }
+    }
+    if let parentReference, workParentChatRowId(parentReference) != nil {
+      rowMoreMenu.onOpenParent = { [syncService] row in syncService.openParentChat(of: row, sessionId: row.id, reportingTo: parentReference) }
+    }
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
     let computer = workIsPendingChatCreationSession(session) ? WorkRowComputer() : workRowComputer(
       laneId: session.laneId,
@@ -4909,6 +4930,7 @@ struct WorkRootListScreen: View, Equatable {
       restartAvailable: offers.restart,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       leadMenu: rowLeadMenu,
+      moreMenu: rowMoreMenu,
       localHandoffAvailable: offers.localHandoff,
       crossMachineHandoffAvailable: offers.crossMachineHandoff
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,

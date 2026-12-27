@@ -659,8 +659,8 @@ struct WorkSidebarSectionHeader: View {
 /// a colour row that silently fails.
 ///
 /// Desktop items with no phone analogue are deliberately absent, not forgotten:
-/// Open in / Remove from Split, Close Other Tabs, Select All Lanes and Reveal in
-/// Finder all describe a windowing model a phone does not have.
+/// Open in / Remove from Split, Close Other Tabs and Select All Lanes need tabs
+/// and splits; Reveal in Finder and Open in an editor need the lane's own files.
 struct WorkSessionLaneMenuActions {
   var colorAvailable: Bool = false
   var manageAvailable: Bool = false
@@ -678,6 +678,11 @@ struct WorkSessionLaneMenuActions {
   /// Per lane: it has its own DAEX Cloud computer, so the account can delete
   /// it, awake or asleep.
   var canDelete: (LaneSummary) -> Bool = { _ in false }
+  /// Per lane: its computer renames branches.
+  var canRenameBranch: (LaneSummary) -> Bool = { _ in false }
+  /// The lane's share target, or nil when the phone can't share it now.
+  var shareTarget: (LaneSummary) -> LaneShareTarget? = { _ in nil }
+  var onOpenInLanes: (LaneSummary) -> Void = { _ in }
   var onStartChat: (LaneSummary) -> Void = { _ in }
   var onToggleWorkPin: (LaneSummary) -> Void = { _ in }
   var isWorkPinned: (LaneSummary) -> Bool = { _ in false }
@@ -685,8 +690,12 @@ struct WorkSessionLaneMenuActions {
   var onCopyLaneLink: (LaneSummary) -> Void = { _ in }
   var onCopyBranchLink: (LaneSummary) -> Void = { _ in }
   var onCopyLinearLink: (LaneSummary) -> Void = { _ in }
+  var onCopyBranchName: (LaneSummary) -> Void = { _ in }
   var onCopyPath: (LaneSummary) -> Void = { _ in }
   var onSetColor: (LaneSummary, String?) -> Void = { _, _ in }
+  var onSetEmoji: (LaneSummary, String?) -> Void = { _, _ in }
+  var onAskEmoji: (LaneSummary) -> Void = { _ in }
+  var onRenameBranch: (LaneSummary) -> Void = { _ in }
   var onManage: (LaneSummary) -> Void = { _ in }
   var onWakeComputer: (LaneSummary) -> Void = { _ in }
   var onDelete: (LaneSummary) -> Void = { _ in }
@@ -718,8 +727,17 @@ struct WorkLaneContextMenuContent: View {
   let actions: WorkSessionLaneMenuActions
   /// Its computer takes nothing now: only what needs no computer stays.
   var isBlocked = false
+  /// The chat's own menu has "Go to lane" and "Share lane…" beside this one.
+  var isInChatMenu = false
 
   var body: some View {
+    if !isInChatMenu {
+      Button {
+        actions.onOpenInLanes(lane)
+      } label: {
+        Label("Open in Lanes", systemImage: "arrow.up.forward.square")
+      }
+    }
     if !isBlocked {
       Button {
         actions.onStartChat(lane)
@@ -741,6 +759,9 @@ struct WorkLaneContextMenuContent: View {
     } label: {
       Label("Open in web", systemImage: "safari")
     }
+    if !isInChatMenu, !isBlocked, let shareTarget = actions.shareTarget(lane) {
+      LaneShareMenuButton(target: shareTarget)
+    }
     ADEMenu {
       Button {
         actions.onCopyLaneLink(lane)
@@ -757,6 +778,13 @@ struct WorkLaneContextMenuContent: View {
           actions.onCopyLinearLink(lane)
         } label: {
           Label("Linear issue link", systemImage: "square.on.square")
+        }
+      }
+      if !lane.branchRef.isEmpty {
+        Button {
+          actions.onCopyBranchName(lane)
+        } label: {
+          Label("Branch name", systemImage: "textformat")
         }
       }
       Button {
@@ -793,6 +821,38 @@ struct WorkLaneContextMenuContent: View {
         }
       } label: {
         Label("Color", systemImage: "paintpalette")
+      }
+      ADEMenu {
+        ForEach(workLaneEmojis, id: \.emoji) { option in
+          Button {
+            actions.onSetEmoji(lane, option.emoji)
+          } label: {
+            Text("\(option.emoji)  \(option.name)")
+            if lane.emoji == option.emoji { Image(systemName: "checkmark") }
+          }
+        }
+        Divider()
+        Button {
+          actions.onAskEmoji(lane)
+        } label: {
+          Label("Other…", systemImage: "face.smiling")
+        }
+        if lane.emoji != nil {
+          Button {
+            actions.onSetEmoji(lane, nil)
+          } label: {
+            Label("No emoji", systemImage: "circle.dashed")
+          }
+        }
+      } label: {
+        Label(lane.emoji.map { "Emoji \($0)" } ?? "Emoji", systemImage: "face.smiling")
+      }
+    }
+    if !resting, lane.laneType == "worktree", actions.canRenameBranch(lane) {
+      Button {
+        actions.onRenameBranch(lane)
+      } label: {
+        Label("Rename branch…", systemImage: "arrow.triangle.branch")
       }
     }
     if resting {
@@ -885,6 +945,14 @@ struct WorkSessionLeadMenuActions {
   let onToggleArchive: (TerminalSessionSummary) -> Void
   /// Nil where the Lead's computer can't make a scout.
   var onSaveAsScout: ((TerminalSessionSummary) -> Void)? = nil
+}
+
+/// The rest of the desktop's session menu. A nil action is not offered.
+struct WorkSessionMoreMenuActions {
+  var onOpenInWeb: ((TerminalSessionSummary) -> Void)? = nil
+  var onFallbackChain: ((TerminalSessionSummary) -> Void)? = nil
+  /// Opens the chat that started this one.
+  var onOpenParent: ((TerminalSessionSummary) -> Void)? = nil
 }
 
 /// "Save as Scout" on a Lead, with the scout's own face.
@@ -996,6 +1064,7 @@ struct WorkSessionListRow: View {
   var onRestartAgent: (TerminalSessionSummary) -> Void = { _ in }
   /// Lead menu actions. Nil hides Lead items when the host cannot accept Lead mutations.
   var leadMenu: WorkSessionLeadMenuActions? = nil
+  var moreMenu = WorkSessionMoreMenuActions()
   /// `Hand off ▸` destinations, asked of the brain that owns THIS chat. Each
   /// false hides its item: `chat.handoff`, `chat.startCrossMachineHandoff`, and
   /// the three `automations.*` rule commands.
@@ -1523,11 +1592,20 @@ struct WorkSessionListRow: View {
         }
       }
       if isChat {
-        Button {
-          PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
+        ADEMenu {
+          Button {
+            PushNotificationService.shared.setMuted(!isMuted, sessionId: session.id)
+          } label: {
+            Label(isMuted ? "Unmute notifications" : "Mute notifications",
+                  systemImage: isMuted ? "bell" : "bell.slash")
+          }
+          Button {
+            SyncMenuSafePublisher.shared.service.presentSettings(.notifications)
+          } label: {
+            Label("Notification settings…", systemImage: "gearshape")
+          }
         } label: {
-          Label(isMuted ? "Unmute notifications" : "Mute notifications",
-                systemImage: isMuted ? "bell" : "bell.slash")
+          Label(isMuted ? "Notifications, muted" : "Notifications", systemImage: isMuted ? "bell.slash" : "bell")
         }
       }
       if includesSelect {
@@ -1637,14 +1715,28 @@ struct WorkSessionListRow: View {
   /// Section 5 — the agent itself: restart, Lead promotion/customization, promote / demote.
   @ViewBuilder
   fileprivate var agentMenuSection: some View {
-    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent) {
+    if isChat && (restartAvailable || leadMenu != nil || canDemoteToPeer || canPromoteToSubagent
+      || moreMenu.onFallbackChain != nil || moreMenu.onOpenParent != nil) {
       Section {
+        if let onOpenParent = moreMenu.onOpenParent {
+          Button {
+            onOpenParent(session)
+          } label: {
+            Label("Open \(parentChatTitle ?? "the chat that started it")", systemImage: "arrow.up.left")
+          }
+        }
         if let leadMenu {
           if session.isLead {
             Button {
               leadMenu.onCustomize(session)
             } label: {
               Label("Customize Lead…", systemImage: "sparkles")
+            }
+            let showsSteps = WorkLeadStepsStore.shared.isShown(session.id)
+            Button {
+              WorkLeadStepsStore.shared.setShown(!showsSteps, session.id)
+            } label: {
+              Label(showsSteps ? "Hide the steps" : "Show every step", systemImage: showsSteps ? "eye.slash" : "eye")
             }
             if let saveAsScout = leadMenu.onSaveAsScout {
               Button {
@@ -1664,6 +1756,13 @@ struct WorkSessionListRow: View {
             } label: {
               Label("Promote to Lead", systemImage: "sparkles")
             }
+          }
+        }
+        if let onFallbackChain = moreMenu.onFallbackChain {
+          Button {
+            onFallbackChain(session)
+          } label: {
+            Label("Fallback chain…", systemImage: "arrow.triangle.swap")
           }
         }
         if restartAvailable {
@@ -1740,7 +1839,7 @@ struct WorkSessionListRow: View {
       }
       if let lane, let laneMenu {
         ADEMenu {
-          WorkLaneContextMenuContent(lane: lane, actions: laneMenu)
+          WorkLaneContextMenuContent(lane: lane, actions: laneMenu, isInChatMenu: true)
         } label: {
           Label("Lane", systemImage: "square.stack.3d.up")
         }
@@ -1751,6 +1850,13 @@ struct WorkSessionListRow: View {
   /// Section 7 — Copy ▸.
   fileprivate var copyMenuSection: some View {
     Section {
+      if let onOpenInWeb = moreMenu.onOpenInWeb {
+        Button {
+          onOpenInWeb(session)
+        } label: {
+          Label("Open in web", systemImage: "safari")
+        }
+      }
       ADEMenu {
         Button {
           onCopyId(session)
@@ -1783,15 +1889,6 @@ struct WorkSessionListRow: View {
       }
     }
     copyMenuSection
-    if let lane, let laneMenu {
-      Section {
-        Button {
-          laneMenu.onOpenInWeb(lane)
-        } label: {
-          Label("Open in web", systemImage: "safari")
-        }
-      }
-    }
   }
 
   /// Destructive, last, and behind a divider — the whole point of the reorder.
@@ -1810,7 +1907,7 @@ struct WorkSessionListRow: View {
         Button(role: .destructive) {
           onDelete(session)
         } label: {
-          Label(session.isLead ? "Delete Lead" : "Delete chat", systemImage: "trash")
+          Label(session.isLead ? "Delete Lead…" : "Delete chat", systemImage: "trash")
         }
       }
       if canDeleteStoppedSession(status: status) {

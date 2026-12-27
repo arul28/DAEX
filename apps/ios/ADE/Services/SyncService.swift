@@ -17011,6 +17011,16 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     database.fetchLaneIds()
   }
 
+  /// The open project's lanes on this phone, archived ones included.
+  func localLanes() -> [LaneSummary] {
+    database.fetchLanes(includeArchived: true)
+  }
+
+  /// The open project's pull requests on this phone.
+  func localPullRequests() -> [PullRequestListItem] {
+    database.fetchPullRequestListItems()
+  }
+
   /// Whether the focused computer's open project has the lane, archived or not.
   func hasLocalLane(id laneId: String) -> Bool {
     localLaneIds().contains(laneId)
@@ -17338,7 +17348,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     workLoadingMoreSessionsToken += 1
   }
 
-  private func evictWorkExtraRetainedSession(id: String, recordTombstone: Bool = true) {
+  func evictWorkExtraRetainedSession(id: String, recordTombstone: Bool = true) {
     let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return }
     workExtraRetainedSessions.removeValue(forKey: trimmed)
@@ -21904,8 +21914,18 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     )
   }
 
-  func updateLaneAppearance(_ laneId: String, color: String? = nil, icon: String? = nil, tags: [String]? = nil) async throws {
+  /// `emoji`: `.some(nil)` takes the lane's emoji away.
+  func updateLaneAppearance(
+    _ laneId: String,
+    color: String? = nil,
+    emoji: String?? = nil,
+    icon: String? = nil,
+    tags: [String]? = nil
+  ) async throws {
     var args: [String: Any] = ["laneId": laneId]
+    if let emoji {
+      args["emoji"] = emoji ?? NSNull()
+    }
     if let color {
       args["color"] = color
     }
@@ -21946,6 +21966,11 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     deleteRemoteBranch: Bool = false,
     remoteName: String = "origin",
     force: Bool = false,
+    /// The branch and the remote commit that the person saw. An older computer ignores them.
+    expectedBranch: String? = nil,
+    expectedRemoteCommit: String? = nil,
+    /// False: now or not at all, for a caller that says what became of the lane.
+    queueWhenOffline: Bool = true,
     targetProjectId namedProjectId: String? = nil,
     targetProjectRootPath namedProjectRootPath: String? = nil
   ) async throws {
@@ -21963,13 +21988,22 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       keptProjectId = repo.markedProjectId
       keptRootPath = repo.rootPath
     }
-    let response = try await sendCommand(action: "lanes.delete", args: [
+    var args: [String: Any] = [
       "laneId": laneId,
       "deleteBranch": deleteBranch,
       "deleteRemoteBranch": deleteRemoteBranch,
       "remoteName": remoteName,
       "force": force,
-    ], targetProjectId: targetProjectId, targetProjectRootPath: targetProjectRootPath)
+    ]
+    if let expectedBranch { args["expectedBranch"] = expectedBranch }
+    if let expectedRemoteCommit { args["expectedRemoteCommit"] = expectedRemoteCommit }
+    let response = try await sendCommand(
+      action: "lanes.delete",
+      args: args,
+      targetProjectId: targetProjectId,
+      targetProjectRootPath: targetProjectRootPath,
+      queueWhenOffline: queueWhenOffline
+    )
     if let repo { SyncLaneCheckouts.shared.forget(laneId: laneId, projectId: repo.projectId) }
     // A queued delete or an older host answers without it.
     guard let payload = response as? [String: Any], let savedWork = payload["savedWork"], !(savedWork is NSNull) else { return }

@@ -789,8 +789,7 @@ func workLeadThreads(
   return sessions.filter { session in
     let summary = chatSummaries[session.id]
     let rawParentId = workOrchestrationParentId(session, summary: summary)
-    guard session.archivedAt == nil,
-          workSpawnKind(session, summary: summary) == .subagent,
+    guard workSpawnKind(session, summary: summary) == .subagent,
           workParentChatRowId(rawParentId) == leadId
     else { return false }
     if let foreign = workParseForeignCallerSessionId(rawParentId) {

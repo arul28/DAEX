@@ -918,3 +918,19 @@ func workRemoteMachineRosterChat(sessionId: String, in repos: [WorkRemoteMachine
   }
   return nil
 }
+
+extension SyncService {
+  /// The lane as Manage lane needs it, from its own computer. Nil: the lane is gone.
+  func manageLaneSnapshots(of laneId: String) async throws -> (snapshots: [LaneListSnapshot], target: LaneListSnapshot)? {
+    if let repo = try laneRepo(laneId: laneId) {
+      let raw = try await fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
+      let copyIds = copyLaneIds(of: checkoutsOfActiveProject(on: repo.machineKey)) { copy in
+        copy.id == repo.id ? raw.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
+      }
+      return workResolveManageLaneSnapshots(raw, targetLaneId: laneId, repo: repo, copyIds: copyIds)
+    } else {
+      let snapshots = try await fetchLaneListSnapshots(includeArchived: true)
+      return workResolveManageLaneSnapshots(snapshots, targetLaneId: laneId, repo: nil, copyIds: nil)
+    }
+  }
+}

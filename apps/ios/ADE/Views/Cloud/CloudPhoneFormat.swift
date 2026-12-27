@@ -838,16 +838,6 @@ private func cloudBorrowedPhrase(_ borrowed: [CloudServerInstance]) -> String {
   return "the \(borrowed.count) \(Brand.cloudName) computers"
 }
 
-/// What a Lead's delete question says of borrowed computers: its own go either
-/// way, its threads' only with the threads.
-func cloudBorrowedLeadDeleteSentence(lead: [CloudServerInstance], threads: [CloudServerInstance]) -> String? {
-  let sentences = [
-    cloudBorrowedDeleteSentence(lead, subject: .chat),
-    threads.isEmpty ? nil : "Deleting its chats also deletes \(cloudBorrowedPhrase(threads)) they borrowed. \(cloudBorrowedFilesGo(threads.count))",
-  ].compactMap { $0 }
-  return sentences.isEmpty ? nil : sentences.joined(separator: " ")
-}
-
 /// Prepends `cloudBorrowedDeleteSentence` before `base` when `borrowed` is non-empty,
 /// so the borrowed computer is always named first in delete questions.
 func cloudPrependingBorrowedDelete(

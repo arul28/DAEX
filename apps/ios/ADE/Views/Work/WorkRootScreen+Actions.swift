@@ -103,20 +103,6 @@ extension WorkRootListScreen {
     }
   }
 
-  /// `keepsThreads`: the person's answer to the Lead's delete question.
-  @MainActor
-  func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
-    do {
-      try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
-      setArchiveMarks([WorkSessionTarget(session: plan.lead, place: plan.place)], archived: false)
-      ADEHaptics.success()
-    } catch {
-      ADEHaptics.error()
-      leadErrorMessage = error.localizedDescription
-    }
-    await reloadAfterLeadChange(refreshRemote: true)
-  }
-
   /// Shows a change at once (it is in this phone's database before the machine
   /// answers), then reads the list again, also after a failure puts it back.
   @MainActor
@@ -159,7 +145,10 @@ extension WorkRootListScreen {
       onChanged: { _ in
         await reloadAfterLeadChange()
       },
-      onDelete: deleteLead,
+      onDeleted: { plan in
+        setArchiveMarks([WorkSessionTarget(session: plan.lead, place: plan.place)], archived: false)
+        await reloadAfterLeadChange(refreshRemote: true)
+      },
       onMadeScout: { Task { await reloadAfterLeadChange(refreshRemote: true) } }
     )
   }
@@ -1083,11 +1072,20 @@ extension WorkRootListScreen {
   }
 
   func copySessionDeepLink(_ session: TerminalSessionSummary) {
+    UIPasteboard.general.string = sessionDeepLink(session)
+  }
+
+  func openSessionInWeb(_ session: TerminalSessionSummary) {
+    guard let url = workWebClientURL(for: sessionDeepLink(session)) else { return }
+    UIApplication.shared.open(url)
+  }
+
+  private func sessionDeepLink(_ session: TerminalSessionSummary) -> String {
     let laneId = resolvedWorkNavigationLaneId(for: session, lanes: lanes)
     let lane = lanes.first(where: { $0.id == laneId })
     let pullRequest = pullRequests.first(where: { $0.laneId == laneId })
     let target = syncService.laneDeeplinkTarget(laneId: syncService.laneId(laneId, ofChat: session.id))
-    UIPasteboard.general.string = workSessionDeepLink(
+    return workSessionDeepLink(
       sessionId: session.id,
       laneId: target.laneId,
       envelope: LaneDeeplinkHelpers.envelope(lane: lane, pullRequest: pullRequest),
@@ -1096,7 +1094,10 @@ extension WorkRootListScreen {
   }
 
   func goToLane(_ session: TerminalSessionSummary) {
-    let laneId = syncService.laneId(resolvedWorkNavigationLaneId(for: session, lanes: lanes), ofChat: session.id)
+    openInLanes(syncService.laneId(resolvedWorkNavigationLaneId(for: session, lanes: lanes), ofChat: session.id))
+  }
+
+  func openInLanes(_ laneId: String) {
     Task { @MainActor in
       // Context-menu actions fire before iOS finishes dismissing the menu. Wait
       // briefly so Lanes can present detail without feeling sluggish.
@@ -1629,7 +1630,7 @@ extension WorkRootListScreen {
       }
       return
     }
-    // A Lead's delete is also about its threads: ask what happens to them (the question names what they borrowed too).
+    // A Lead's delete is also about its lanes and chats: its sheet asks which of them go.
     if !confirmed, let plan = leadDeletePlan(for: session, at: place) {
       leadDeletePlan = plan
       return
@@ -1774,6 +1775,65 @@ extension WorkRootListScreen {
     UIPasteboard.general.string = url
   }
 
+  func copyLaneBranchName(_ lane: LaneSummary) {
+    UIPasteboard.general.string = normalizedPrBranchName(lane.branchRef)
+  }
+
+  func setLaneEmoji(_ lane: LaneSummary, _ emoji: String?) {
+    Task {
+      do {
+        try await syncService.updateLaneAppearance(lane.id, emoji: .some(emoji))
+        await reload(refreshRemote: true)
+      } catch {
+        ADEHaptics.error()
+        actionErrorMessage = SyncUserFacingError.message(for: error)
+      }
+    }
+  }
+
+  /// The computer says first whether the branch can have a new name: one that
+  /// is on GitHub or has a pull request can't.
+  func askRenameBranch(_ lane: LaneSummary) {
+    Task { @MainActor in
+      do {
+        let place = try syncService.place(ofLane: lane.id)
+        let check = try await syncService.renameLaneBranch(lane.id, to: nil, at: place)
+        if !sayBranchStays(check) {
+          menuQuestion = .renameBranch(lane, branch: normalizedPrBranchName(check.branchRef), place: place)
+        }
+      } catch {
+        sayRenameFailed(error)
+      }
+    }
+  }
+
+  func renameBranch(_ lane: LaneSummary, to name: String, at place: SyncPlace) {
+    Task { @MainActor in
+      do {
+        let result = try await syncService.renameLaneBranch(lane.id, to: name, at: place)
+        if !sayBranchStays(result) { await reload(refreshRemote: true) }
+      } catch {
+        sayRenameFailed(error)
+      }
+    }
+  }
+
+  private func sayBranchStays(_ result: LaneBranchRename) -> Bool {
+    guard let reason = result.blocked else { return false }
+    ADEHaptics.warning()
+    CloudLaneActions.shared.toast = ADEToastMessage(
+      text: "Can’t rename \(normalizedPrBranchName(result.branchRef))", kind: .failure, detail: reason
+    )
+    return true
+  }
+
+  private func sayRenameFailed(_ error: Error) {
+    ADEHaptics.error()
+    CloudLaneActions.shared.toast = ADEToastMessage(
+      text: "Couldn’t rename the branch", kind: .failure, detail: SyncUserFacingError.message(for: error)
+    )
+  }
+
   func copyLanePath(_ lane: LaneSummary) {
     UIPasteboard.general.string = lane.worktreePath
   }
@@ -1825,17 +1885,7 @@ extension WorkRootListScreen {
       // Presenting a sheet into that dismissal drops it silently.
       try? await Task.sleep(for: .milliseconds(450))
       do {
-        let resolved: (snapshots: [LaneListSnapshot], target: LaneListSnapshot)?
-        if let repo = try syncService.laneRepo(laneId: lane.id) {
-          let raw = try await syncService.fetchRemoteLaneSnapshots(repo: repo, timeoutNanoseconds: 8_000_000_000)
-          let copyIds = syncService.copyLaneIds(of: syncService.checkoutsOfActiveProject(on: repo.machineKey)) { copy in
-            copy.id == repo.id ? raw.compactMap { workParseRemoteLaneId($0.lane.id)?.laneId } : []
-          }
-          resolved = workResolveManageLaneSnapshots(raw, targetLaneId: lane.id, repo: repo, copyIds: copyIds)
-        } else {
-          let snapshots = try await syncService.fetchLaneListSnapshots(includeArchived: true)
-          resolved = workResolveManageLaneSnapshots(snapshots, targetLaneId: lane.id, repo: nil, copyIds: nil)
-        }
+        let resolved = try await syncService.manageLaneSnapshots(of: lane.id)
         guard let resolved else {
           actionErrorMessage = "That lane is no longer on this machine."
           return

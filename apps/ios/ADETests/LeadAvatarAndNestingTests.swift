@@ -707,9 +707,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     // `gone-dev` is no computer this phone knows, so it is not known to be the Lead's.
     XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
     XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
-    XCTAssertEqual(plan.deletedThreadCount, 2)
-    XCTAssertTrue(plan.permanentlyDeletesThread(threadOnGoneCloud.id))
-    XCTAssertTrue(plan.permanentlyDeletesThread(savedCliCopyOnGoneCloud.id))
 
     // Inverse: when focusedMachineKey is a deleted Cloud computer, an unrouted
     // thread on a live non-Cloud machine must NOT be marked `.deleted`.
@@ -746,12 +743,8 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     ))
     XCTAssertTrue(focusedGonePlan.leadComputerGone)
     XCTAssertEqual(focusedGonePlan.threads.map(\.id), [threadOnRemoteMac.id, threadOnAsleepCloudOfLead.id])
+    // Only these are deleted for good: a sleeping or a live computer's threads never are.
     XCTAssertTrue(focusedGonePlan.deletedThreadIds.isEmpty)
-    XCTAssertFalse(
-      focusedGonePlan.permanentlyDeletesThread(threadOnAsleepCloudOfLead.id),
-      "Deleted Lead computer must not pass permanent: true to threads on other Cloud computers"
-    )
-    XCTAssertFalse(focusedGonePlan.permanentlyDeletesThread(threadOnRemoteMac.id))
   }
 
   func testSleepingCloudSavedCopyRosterPreservesOpenLeadIdentityWhileLiveDemoteClearsIt() throws {
@@ -1119,7 +1112,7 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     XCTAssertEqual(unpickedDraft.spec.id, "rocket")
   }
 
-  func testLeadAuditUnfilteredCrewMarksAndAsleepDeleteNoticeContracts() {
+  func testLeadAuditUnfilteredCrewMarks() {
     let now = workParsedDate("2026-12-24T10:00:00Z")!
     let leadConfig = createDefaultLeadConfig(seed: "lead-wait", promotedAt: "2026-12-24T09:00:00Z")
     let lead = makeSession(
@@ -1157,12 +1150,6 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       XCTAssertEqual(mark?.status, .running, "Archived failed child must not poison live Lead crew mark")
       XCTAssertEqual(workLeadStatus(session: lead, summary: nil, crew: mark, now: now).appearance.state, .working)
     }
-
-    // Sleeping Lead computer notice on WorkLeadDeletePlan.
-    let place = SyncPlace(machineKey: nil, projectId: nil, rootPath: nil)
-    let awakePlan = WorkLeadDeletePlan(lead: lead, place: place, threads: [runningChild], threadPlaces: [:], threadCount: 1, cloudCount: 0, leadComputerAsleep: false)
-    let asleepPlan = WorkLeadDeletePlan(lead: lead, place: place, threads: [runningChild], threadPlaces: [:], threadCount: 1, cloudCount: 0, leadComputerAsleep: true)
-    XCTAssertNotEqual(asleepPlan.message, awakePlan.message)
   }
 
   @MainActor
