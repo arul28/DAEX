@@ -114,6 +114,8 @@ export type LaneDeleteFollowDeps = {
   laneId: string;
   /** The renderer checked the first attempt. A resend needs a fresh check. */
   beforeRetry?: () => Promise<void>;
+  /** Read the exact lane on the original host without reconciling worktrees. */
+  isLaneGone?: () => Promise<boolean>;
   /** Sends `lane.delete` with `background: true` to the lane's machine. */
   start: () => Promise<DeleteLaneResult | null | undefined | void>;
   /** Reads `lane.listDeleteProgress` on the same machine. */
@@ -152,17 +154,33 @@ export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<D
   });
 
   let sent = false;
+  let mayHaveStarted = false;
   /** "follow" when the delete runs there; a result when it is over. */
   const sendStart = async (): Promise<DeleteLaneResult | "follow"> => {
     const startedAt = now();
     for (;;) {
-      // Keep a refusal outside the transport catch. Even "Lane not found"
-      // from the membership read is not a successful delete.
-      if (sent && deps.beforeRetry) await deps.beforeRetry();
-      sent = true;
+      let sending = false;
       try {
+        if (sent && deps.beforeRetry) {
+          // A lost start reply or lost progress can mean the original delete
+          // finished. The old roster cannot be verified on a deleted lane.
+          if (mayHaveStarted && await deps.isLaneGone?.()) {
+            const progress = (await deps.readProgress()).find((entry) => entry.laneId === deps.laneId);
+            if (progress?.overallStatus === "running") return "follow";
+            if (progress && progress.overallStatus !== "completed" && progress.overallStatus !== "completed_with_warnings") {
+              throw terminalError(progress);
+            }
+            return done(progress);
+          }
+          await deps.beforeRetry();
+        }
+        sent = true;
+        sending = true;
         const answer = await deps.start();
-        if (answer && typeof answer === "object" && answer.accepted === true) return "follow";
+        if (answer && typeof answer === "object" && answer.accepted === true) {
+          mayHaveStarted = true;
+          return "follow";
+        }
         // Done already, gone already, or an older ADE that answers when done.
         return done(answer || null);
       } catch (error) {
@@ -170,8 +188,15 @@ export async function deleteLaneAndFollow(deps: LaneDeleteFollowDeps): Promise<D
         // An older ADE answers a start the old way: a running delete is
         // followed, and a lane that is gone counts as deleted (a current ADE
         // answers `alreadyDeleted` instead).
-        if (/Lane delete is already running/i.test(message)) return "follow";
-        if (/^Lane not found/i.test(message)) return done(null);
+        // A roster check saying "Lane not found" proves nothing about deletion.
+        if (sending) {
+          if (/Lane delete is already running/i.test(message)) {
+            mayHaveStarted = true;
+            return "follow";
+          }
+          if (/^Lane not found/i.test(message)) return done(null);
+          if (isRemoteOutcomeUnknownError(error)) mayHaveStarted = true;
+        }
         // A refusal (unsaved work, a lock) is the answer, and is not sent again.
         if (!isTransientStartError(error)) throw error;
         if (now() - startedAt >= LANE_DELETE_START_RETRY_BUDGET_MS) {

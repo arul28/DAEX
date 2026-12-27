@@ -155,6 +155,7 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   const check = beforeDelete && (async () => {
     try {
       await beforeDelete();
+      refusal = null;
     } catch (error) {
       refusal = errorText(error);
       throw error;

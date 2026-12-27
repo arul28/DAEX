@@ -193,7 +193,7 @@ async function readRemainingWork(laneId: string, kept: boolean): Promise<Omit<La
 }
 
 /** Reads what a lane has that is nowhere else. A check that fails says so: the person is asked as if there were work. */
-export async function readLaneDeleteWork(target: LaneDeleteTarget): Promise<LaneDeleteWork> {
+export async function readLaneDeleteWork(target: LaneDeleteTarget, options?: { throwOnReadError?: boolean }): Promise<LaneDeleteWork> {
   const { place } = target;
   try {
     const work = place.kind === "local"
@@ -205,6 +205,9 @@ export async function readLaneDeleteWork(target: LaneDeleteTarget): Promise<Lane
           : { ...UNKNOWN_WORK, unchecked: false, canKeepChats: true };
     return { ...work, readAt: Date.now() };
   } catch (error) {
+    // Preserve a transport failure for the remote retry loop. A preview can
+    // instead show an unchecked row with a readable reason.
+    if (options?.throwOnReadError) throw error;
     console.warn("[lanes] checking a lane's work before its delete failed", error);
     return {
       ...UNKNOWN_WORK,

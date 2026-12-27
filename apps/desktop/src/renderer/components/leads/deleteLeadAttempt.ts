@@ -21,7 +21,7 @@ export function leadProgress(): LeadProgress {
 /** Snapshot the actual losses, including the folder-only case where the branch stays. */
 async function verifyWork(pick: LaneDeletePick) {
   const { target, work, choices } = pick;
-  const fresh = await withinCheck(readLaneDeleteWork(target));
+  const fresh = await withinCheck(readLaneDeleteWork(target, { throwOnReadError: target.place.kind === "local" }));
   const losses = (answer: typeof work) => laneDeleteLoss(target, answer, choices)
     .map(({ kind, laneId, branchRef, dirty, files, ahead, reason }) =>
       JSON.stringify([kind, laneId, branchRef, dirty, files, ahead, reason])).sort();

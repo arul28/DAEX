@@ -9385,6 +9385,9 @@ const adeBridge = {
         result = await deleteLaneAndFollow({
           laneId,
           beforeRetry,
+          isLaneGone: async () => (await callPinnedRuntimeAction<LaneSummary | null>(
+            remotePin, "lane", "getSummary", { args: { laneId, includeStatus: false } },
+          )) === null,
           start: () => callPinnedRuntimeAction<DeleteLaneResult>(remotePin, "lane", "delete", { args: { ...args, background: true } }),
           readProgress: () => callPinnedRuntimeAction<LaneDeleteProgress[]>(remotePin, "lane", "listDeleteProgress", {}),
           wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),

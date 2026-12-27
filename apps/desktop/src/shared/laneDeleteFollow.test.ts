@@ -20,9 +20,10 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
   let clock = 0;
   return {
     sent,
-    run: (beforeRetry?: () => Promise<void>) => deleteLaneAndFollow({
+    run: (beforeRetry?: () => Promise<void>, isLaneGone?: () => Promise<boolean>) => deleteLaneAndFollow({
       laneId: "lane-1",
       beforeRetry,
+      isLaneGone,
       start: () => next(starts, sent.starts++),
       readProgress: () => next(reads, sent.reads++),
       wait: async (ms) => {
@@ -36,6 +37,35 @@ function scriptedMachine(starts: Answer<DeleteLaneResult>[], reads: Answer<LaneD
 const accepted: DeleteLaneResult = { leftoverWorktree: null, savedWork: null, accepted: true };
 
 describe("deleteLaneAndFollow", () => {
+  it.each([
+    { name: "lost reply", first: new Error(LOST), reads: [[progress("completed_with_warnings", { warnings: [] })]] },
+    { name: "lost progress", first: accepted, reads: [[], []] },
+  ])("confirms a finished remote delete after $name without needing the vanished roster", async ({ first, reads }) => {
+    const machine = scriptedMachine([first], reads);
+    const result = await machine.run(async () => { throw new Error("Roster gone"); }, async () => true);
+    expect(result.leftoverWorktree).toBeNull();
+    expect(machine.sent.starts).toBe(1);
+    expect(machine.sent.reads).toBe(reads.length);
+  });
+
+  it("retries a disconnected roster read but only sends again after a fresh successful check", async () => {
+    const machine = scriptedMachine([new Error(LOST), accepted], [[progress("completed")]]);
+    let checks = 0;
+    await machine.run(async () => {
+      expect(machine.sent.starts).toBe(1);
+      if (++checks === 1) throw new Error("Remote target is not connected");
+    }, async () => false);
+    expect(checks).toBe(2);
+    expect(machine.sent.starts).toBe(2);
+  });
+
+  it("bounds disconnected checks without resending a delete", async () => {
+    const machine = scriptedMachine([new Error(LOST)], []);
+    await expect(machine.run(async () => { throw new Error(LOST); }, async () => false))
+      .rejects.toThrow(/before DAEX could confirm the action result/);
+    expect(machine.sent.starts).toBe(1);
+  });
+
   it.each([
     { name: "a lost reply", first: new Error(LOST) },
     { name: "missing progress", first: accepted },
