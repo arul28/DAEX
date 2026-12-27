@@ -106,6 +106,7 @@ export function isSameTurnProviderRetrySteer(event: AgentChatEvent): boolean {
   switch (event.deliveryState) {
     case "queued":
     case "inline":
+    case "submitted":
     case "accepted":
     case "processed":
     case "unconfirmed":

@@ -7,6 +7,11 @@ import { isReaderAuthoredMessage } from "../chat/chatUserMinimap.logic";
 
 type RowEvent = ChatTranscriptGroupedEnvelope["event"];
 
+/** Keep the reduction and any retry outside both turn folds and quiet wake chains. */
+export function isLeadCompactionResult(event: RowEvent): boolean {
+  return (event.type === "context_compact" || event.type === "codex_context_compaction") && event.state !== "started";
+}
+
 /** The host marks what a Lead writes on a quiet background wake; an explicit update to the person is not. */
 function isLeadInternalEvent(event: RowEvent): boolean {
   if (event.type !== "text" && event.type !== "reasoning") return false;
@@ -89,9 +94,7 @@ function isForPerson(event: RowEvent): boolean {
       return PROBLEM_NOTICE_KINDS.has(event.noticeKind);
     case "context_compact":
     case "codex_context_compaction":
-      // The footer owns the live state. Keep the reduction and any retry,
-      // even if the Lead ended a background wake with no reply.
-      return event.state !== "started";
+      return isLeadCompactionResult(event);
     case "error":
     case "approval_request":
     case "structured_question":

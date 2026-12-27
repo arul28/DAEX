@@ -237,6 +237,7 @@ export function isSettledSteerDeliveryState(
 ): boolean {
   switch (state) {
     case "queued":
+    case "submitted":
     case "accepted":
       return false;
     case "inline":
@@ -268,6 +269,7 @@ export function isDroppedSteerDeliveryState(
       return true;
     case "unconfirmed":
     case "queued":
+    case "submitted":
     case "accepted":
     case "inline":
     case "delivered":
@@ -290,6 +292,7 @@ function steerLeftQueueDeliveryState(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
   switch (state) {
+    case "submitted":
     case "accepted":
     case "inline":
     case "delivered":
@@ -364,6 +367,7 @@ function steerStayedInLiveTurn(
   state: AgentChatUserMessageDeliveryState | undefined,
 ): boolean {
   switch (state) {
+    case "submitted":
     case "accepted":
     case "inline":
     case "processed":

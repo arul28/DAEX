@@ -1969,11 +1969,12 @@ export type AgentChatWorkflowProgress = {
  *   staged), `delivered` (sent as its own turn), or `failed` (went nowhere).
  * - Claude: `inline` only.
  *
- * `queued` and `accepted` are the only unsettled states; see
+ * `queued`, `submitted` and `accepted` are the only unsettled states; see
  * `isSettledSteerDeliveryState` in `shared/chatTranscript.ts`.
  */
 export type AgentChatUserMessageDeliveryState =
   | "queued"
+  | "submitted" // Request sent, RPC acceptance unknown.
   | "accepted"
   | "processed"
   | "unprocessed"

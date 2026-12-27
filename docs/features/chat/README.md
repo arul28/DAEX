@@ -2446,13 +2446,20 @@ workers whose owner pid is dead (shared helpers in
 Codex steers carry the same client ID through a direct send or a hold during
 automatic compaction. DAEX matches a `userMessage` receipt to that ID in the
 same turn. Only live items without an ID can match by unique input text,
-including attachment labels. A late receipt updates the original bubble.
-An interrupted steer without a receipt offers **Run next**, **Edit** and **Dismiss**
+including attachment labels. A provider item can acknowledge only one
+message across its start and completion. When the turn ends before the
+request returns, a `submitted` row anchors the bubble without claiming
+acceptance. A late receipt updates that bubble. Recent Codex steer send
+IDs remain protected against client retries across interruptions and restarts.
+
+An interrupted accepted steer offers **Run next**, **Edit** and **Dismiss**
 (`chat.resolveUnprocessedMessage`, durable `user_message_resolution`).
-A normal turn end without a receipt leaves the message `unconfirmed`.
-Desktop shows **Read status unknown** with **Edit** and **Dismiss**.
-On reconnect, DAEX checks the five most recent turns for matching IDs.
-It never retries a message because a receipt was missing.
+On reconnect and before replay, DAEX checks the five most recent turns.
+**Run next** requires the original interrupted turn with a full item list
+and no matching or ambiguous receipt. DAEX checks for a late receipt
+again immediately before dispatch. If verification fails, or a normal
+turn ends without a receipt, desktop shows **Read status unknown** with
+**Edit** and **Dismiss**. A missing receipt never triggers a retry.
 
 `user_message_reaction` (CTO emoji on a user message) and
 `assistant_message_reaction` (person's emoji on a CTO reply) are keyed by

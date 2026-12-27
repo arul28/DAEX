@@ -107,6 +107,8 @@ export function describeUserMessageStatus(event: UserMessageEvent): UserMessageS
         icon: "steer",
         title: "The agent read this during the running turn.",
       };
+    case "submitted":
+      return { kind: "sending", label: "Sent", tone: "muted", icon: "steer", title: "Waiting for Codex to confirm acceptance." };
     case "accepted":
       return {
         kind: "steering",

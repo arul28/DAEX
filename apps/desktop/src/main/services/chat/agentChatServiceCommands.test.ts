@@ -630,47 +630,50 @@ describe("createAgentChatService", () => {
       expect(mockState.codexRequestPayloads.filter((p) => p.method === "turn/start")).toHaveLength(2);
     });
 
-    it("runs the turn Codex starts from its own queue as the queued message's turn", async () => {
-      // Codex 0.172 starts a queued submission itself when the running turn
-      // ends; DAEX sends no turn/start, and the turn names its message only in
-      // the userMessage item's clientId (the steer id DAEX queued it under).
+    it.each([true, false])("consumes both frames of the queue opening item exactly once (clientId %s)", async (identified) => {
       const { service, session, events } = await setupQueuedCodexTurn();
-      const { steerId } = await service.steer({ sessionId: session.id, text: "check in" });
-      mockState.emitCodexPayload({
-        jsonrpc: "2.0",
-        method: "turn/completed",
-        params: { turn: { id: "turn-1", status: "completed" } },
-      });
-      await vi.waitFor(() => {
-        expect(events.some((event) => event.event.type === "done" && event.event.turnId === "turn-1")).toBe(true);
-      });
-      mockState.emitCodexPayload({
-        jsonrpc: "2.0",
-        method: "turn/started",
-        params: { turn: { id: "queue-turn-2", status: "inProgress", items: [] } },
-      });
-      mockState.emitCodexPayload({
-        jsonrpc: "2.0",
-        method: "item/started",
-        params: {
-          turnId: "queue-turn-2",
-          item: { id: "user-item-2", type: "userMessage", clientId: steerId, content: [{ type: "text", text: "check in" }] },
-        },
-      });
+      const sessionId = session.id;
+      const text = "inspect this build";
+      const { steerId } = await service.steer({ sessionId, text });
+      mockState.emitCodexPayload({ method: "item/completed", params: { turnId: "turn-1", item: { id: "compact-1", type: "contextCompaction" } } });
+      const turnId = "queue-turn-2";
+      const state = (id: string) => events.findLast(({ event }) => event.type === "user_message" && event.steerId === id)?.event;
+      mockState.emitCodexPayload({ method: "turn/completed", params: { turn: { id: "turn-1", status: "completed" } } });
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "done" && event.turnId === "turn-1")).toBe(true));
+      mockState.emitCodexPayload({ method: "turn/started", params: { turn: { id: turnId, status: "inProgress", items: [] } } });
+      const item = { id: "queue-item", type: "userMessage", clientId: identified ? steerId : null, content: [{ type: "text", text }] };
+      mockState.emitCodexPayload({ method: "item/started", params: { turnId, item } });
+      await vi.waitFor(() => expect(state(steerId)).toMatchObject({ deliveryState: "delivered", turnId }));
+      expect(events.some(({ event }) => event.type === "status" && event.turnStatus === "started" && event.turnId === turnId)).toBe(true);
+      const inline = await service.steer({ sessionId, text, dispatchMode: "inline" });
+      expect(state(inline.steerId)).toMatchObject({ deliveryState: "accepted" });
+      mockState.emitCodexPayload({ method: "item/completed", params: { turnId, item } });
+      // A fresh idless item with two possible recipients is also insufficient.
+      await service.steer({ sessionId, text: "other staged work" });
+      const staged = await service.steer({ sessionId, text });
+      for (const method of ["item/started", "item/completed"]) {
+        mockState.emitCodexPayload({ method, params: { turnId, item: { ...item, id: "ambiguous", clientId: null } } });
+      }
+      mockState.emitCodexPayload({ method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+      expect(state(staged.steerId)).toMatchObject({ deliveryState: "queued" });
+      await vi.waitFor(() => expect(state(inline.steerId)).toMatchObject({ deliveryState: "unconfirmed" }));
+    });
 
-      await vi.waitFor(() => {
-        expect(events.some((event) =>
-          event.event.type === "user_message"
-          && event.event.steerId === steerId
-          && event.event.deliveryState === "delivered"
-          && event.event.turnId === "queue-turn-2",
-        )).toBe(true);
-      });
-      expect(events.some((event) =>
-        event.event.type === "status"
-        && event.event.turnStatus === "started"
-        && event.event.turnId === "queue-turn-2",
-      )).toBe(true);
+    it("does not give the opening item's completion to a later identical steer", async () => {
+      pin149();
+      const events: AgentChatEventEnvelope[] = [];
+      const { service } = createService({ onEvent: (e: AgentChatEventEnvelope) => events.push(e) });
+      const { id: sessionId } = await service.createSession({ laneId: "lane-1", provider: "codex", model: "gpt-5.4" });
+      const text = "same prompt";
+      await service.sendMessage({ sessionId, text }, { awaitDispatch: true });
+      const turnId = "turn-1";
+      const item = { type: "userMessage", id: "original", text };
+      mockState.emitCodexPayload({ method: "item/started", params: { turnId, item } });
+      const { steerId } = await service.steer({ sessionId, text, dispatchMode: "inline" });
+      mockState.emitCodexPayload({ method: "item/completed", params: { turnId, item } });
+      mockState.emitCodexPayload({ method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });
+      await vi.waitFor(() => expect(events.some(({ event }) => event.type === "user_message"
+        && event.steerId === steerId && event.deliveryState === "unconfirmed")).toBe(true));
     });
 
     it("cancels a queued Codex message and clears the staged chip", async () => {
