@@ -1,0 +1,219 @@
+name: Render website builds with the macOS WebKit framework
+on:
+  push:
+    branches:
+      - daex/verify-release-paths-f2586c09
+    paths:
+      - .github/workflows/trial-webkit.yml
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1 && github.event.before == '0c34d376058b3a87af4d5458c6e2934b3e1f5114'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ef21724065a05d40c0a80e7466f7ca9b4dc39249
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 009d52729e5a9125de72019e5794f618bd2265f9
+          sparse-checkout: apps/web
+          persist-credentials: false
+          path: tools-update
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Compile the Apple WebKit render test
+        run: |-
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          cat > server.cjs <<'ENDTRIAL'
+          const http=require('node:http'),fs=require('node:fs'),path=require('node:path');
+          const types={'.js':'application/javascript','.mjs':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.html':'text/html','.json':'application/json','.jpg':'image/jpeg','.webp':'image/webp','.png':'image/png','.mp4':'video/mp4','.webm':'video/webm','.woff2':'font/woff2','.woff':'font/woff','.gif':'image/gif','.ico':'image/x-icon','.avif':'image/avif'};
+          for(const [dir,port] of [['old',18201],['candidate',18202]]){
+           const root=path.resolve(process.env.RUNNER_TEMP,dir);
+           http.createServer((req,res)=>{
+            try {
+             const loc=new URL(req.url,'http://127.0.0.1'),u=decodeURIComponent(loc.pathname);
+             if(u.startsWith('/api/')){res.writeHead(404,{'Content-Type':'application/json'});res.end('{}');return;}
+             let key=u==='/'?'index.html':u.substring(1);
+             if(key==='download')key='spa.html';
+             const file=[key,key+'.html',key+'/index.html'].map(k=>path.resolve(root,k)).find(p=>p.startsWith(root+path.sep)&&fs.statSync(p,{throwIfNoEntry:false})?.isFile());
+             if(!file){res.writeHead(404);res.end();return}
+             const headers={'Content-Type':types[path.extname(file)]||'application/octet-stream','Cache-Control':'no-store','Content-Security-Policy':"connect-src 'self'; frame-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; img-src 'self' blob: data:; font-src 'self' data:; media-src 'self' blob: data:; form-action 'none'"};
+             res.writeHead(200,headers);
+             fs.createReadStream(file).pipe(res);
+            }catch{res.writeHead(500);res.end()}
+           }).listen(port,'127.0.0.1',()=>console.log('WebKit test ready',port));
+          }
+
+          ENDTRIAL
+          cat > compare.swift <<'ENDTRIAL'
+          import Cocoa
+          import WebKit
+          import Foundation
+          struct TrialError: Error, CustomStringConvertible {
+           let description: String
+           init(_ message: String) { description = message }
+          }
+          @MainActor func sample(url: URL, width: Int, height: Int, dest: URL) async throws {
+           let cfg = WKWebViewConfiguration()
+           cfg.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+           let hooks = """
+           window.__errors=[];
+           addEventListener('error',e=>{if(e.message)window.__errors.push(String(e.message).slice(0,180))});
+           addEventListener('unhandledrejection',e=>window.__errors.push(String(e.reason).slice(0,180)));
+           const oldLog=console.error;
+           console.error=(...args)=>{window.__errors.push(args.map(String).join(" ").slice(0,180)); oldLog(...args)};
+           """
+           cfg.userContentController.addUserScript(WKUserScript(source:hooks,injectionTime:.atDocumentStart,forMainFrameOnly:true))
+           let frame = NSRect(x:0,y:0,width:CGFloat(width),height:CGFloat(height))
+           let view=WKWebView(frame:frame, configuration:cfg)
+           let window=NSWindow(contentRect:frame, styleMask:.borderless, backing:.buffered, defer:false)
+           window.isReleasedWhenClosed=false
+           window.contentView=view
+           window.orderFrontRegardless()
+           defer {view.stopLoading();window.orderOut(nil);window.close()}
+           view.load(URLRequest(url:url))
+           let check="document.readyState === 'complete' && document.documentElement.classList.contains('dx-js') && document.fonts.status === 'loaded' && (document.getElementById('root')?.innerText || '').trim().length > 80"
+           var ok=false
+           for _ in 0..<95 {
+            try await Task.sleep(nanoseconds:100_000_000)
+            if let flag=try? await view.evaluateJavaScript(check) as? Bool, flag {ok=true;break}
+           }
+           try await Task.sleep(nanoseconds:1_100_000_000)
+           let js=try String(contentsOfFile:"inspect.js",encoding:.utf8)
+           let answer=try await view.evaluateJavaScript(js)
+           guard let readings=answer as? String else {throw TrialError("No WebKit measurements")}
+           try readings.write(to:dest,atomically:true,encoding:.utf8)
+           print("WebKit \(url.path) \(width)px \(dest.lastPathComponent) ready=\(ok)")
+           fflush(stdout)
+           if !ok {throw TrialError("No render \(readings.prefix(280))")}
+          }
+          @MainActor func runSuite() async throws {
+           let base=URL(fileURLWithPath:FileManager.default.currentDirectoryPath)
+           print(ProcessInfo.processInfo.operatingSystemVersionString)
+           print("WebKit", Bundle(for: WKWebView.self).object(forInfoDictionaryKey:"CFBundleVersion") ?? "system")
+           var failures=0
+           for route in ["/","/pricing","/ios","/upstream","/download"] {
+            for (w,h) in [(390,844),(1440,900)] {
+             for (idx,port) in [18201,18202].enumerated() {
+              let url=URL(string:"http://127.0.0.1:\(port)\(route)")!
+              let key=route == "/" ? "home" : String(route.dropFirst())
+              do {try await sample(url:url,width:w,height:h,dest:base.appendingPathComponent("\(key)-\(w)-\(idx).json"))}
+              catch {print("Render failed",error); failures += 1}
+             }
+            }
+           }
+           if failures != 0 {throw TrialError("\(failures) renders failed")}
+          }
+          let app=NSApplication.shared
+          app.setActivationPolicy(.accessory)
+          Task { @MainActor in
+           do {try await runSuite(); exit(0)}
+           catch {print(error);exit(1)}
+          }
+          app.run()
+
+          ENDTRIAL
+          cat > compare.cjs <<'ENDTRIAL'
+          const {readFileSync}=require("node:fs");
+          const {isDeepStrictEqual:eq}=require('node:util');
+          let failures=0,compared=0,moved=0,styleDiff=0,changedGradients=0,sharedErrors=0;
+          for(const route of ['home','pricing','ios','upstream','download']){
+           for(const width of [390,1440]){
+            const key=route+'-'+width
+            let a,b
+            try{[a,b]=[0,1].map(i=>JSON.parse(readFileSync(key+'-'+i+'.json','utf8')))}catch{console.log("Missing pair",key);failures++;continue}
+            const assert=(pass,reason,context)=>{if(!pass){console.log('CHECK',key,reason,JSON.stringify(context)?.slice(0,340));failures++}}
+            assert(a.ready&&b.ready&&a.textSize>80&&b.textSize>80,'client and fonts ready',[a.ready,b.ready,a.textSize,b.textSize])
+            assert(a.path===b.path && a.path===({home:'/',download:'/desktop'}[route]||'/'+route),'route final path',[a.path,b.path])
+            assert(a.view===b.view&&a.view===width,'viewport',[a.view,b.view])
+            assert(b.width<=a.width+1,'new overflow',[a.width,b.width])
+            assert(!b.errors.length,'script errors',[a.errors,b.errors])
+            assert(eq(b.broken,a.broken),'broken images',[a.broken,b.broken])
+            assert(a.boxes.length>0&&a.boxes.length===b.boxes.length,'heading and landmark counts',[a.boxes.length,b.boxes.length])
+            let delta=0,styles=0,renamed=0
+            for(const [i,p] of a.boxes.entries()){
+             const q=b.boxes[i];if(!q)continue
+             const d=Math.max(...q.b.map((n,j)=>Math.abs(n-p.b[j])))
+             delta=Math.max(delta,d)
+             if(p.tag!==q.tag||p.name!==q.name)renamed++
+             if(d>1){if(moved<9)console.log('Layout delta',key,p.name,p.b,q.b);moved++}
+             if(!eq(p.style,q.style)){styles++;styleDiff++;if(styleDiff<4)console.log('Style change',key,p.name,p.style,q.style)}
+             compared++
+            }
+            const ag=Object.keys(a.grad),bg=Object.keys(b.grad),gradientDelta=bg.filter(g=>!ag.includes(g)).length+ag.filter(g=>!bg.includes(g)).length;
+            if(gradientDelta){changedGradients+=gradientDelta;console.log('Only baseline gradient',key,ag.find(k=>!bg.includes(k))?.slice(0,185));console.log('Only candidate gradient',key,bg.find(k=>!ag.includes(k))?.slice(0,185))}
+            console.log('RESULT',key,JSON.stringify({boxes:a.boxes.length,delta,styles,renamed,body:[a.width,b.width],gradients:[ag.length,bg.length,gradientDelta],images:[a.logos,b.logos],broken:[a.broken.length,b.broken.length],scriptErrors:[a.errors.length,b.errors.length],links:[a.links.length,b.links.length],linkDelta:!eq(a.links,b.links),rounded:[a.shapes,b.shapes]}))
+           }
+          }
+          console.log({compared,moved,styleDiff,changedGradients,failures});
+          if(failures)process.exitCode=1;
+          ENDTRIAL
+          cat > inspect.js <<'ENDTRIAL'
+          (() => {
+           const path = location.pathname;
+           const ready=document.readyState==="complete" && document.documentElement.classList.contains('dx-js') && document.fonts.status==="loaded";
+           const text = (e) => (e.innerText || e.textContent || '').replace(/\s+/g,' ').trim().slice(0,65);
+           const looks = (e) => {const b=e.getBoundingClientRect(),s=getComputedStyle(e);return b.width>0 && b.height>0 && s.visibility!=='hidden'};
+           const pixels = (e) => {const b=e.getBoundingClientRect(); return [b.x,b.y,b.width,b.height].map(k=>Math.round(k*2)/2)};
+           const headings=[...document.querySelectorAll('h1,h2,h3,main,nav,header,footer,[role=heading]')].filter(looks);
+           const boxes=headings.map(e=>{const cs=getComputedStyle(e);return {tag:e.localName,name:/^h\d$/.test(e.localName)?text(e):e.localName,b:pixels(e),style:[cs.fontSize,cs.fontWeight,cs.lineHeight,cs.color,cs.textAlign,cs.display,cs.justifyContent,cs.alignItems]}});
+           const bodyWidth=document.documentElement.scrollWidth;
+           const logos=[...document.querySelectorAll('img')].filter(looks);
+           const broken=logos.filter(e=>e.complete && !e.naturalWidth).map(e=>e.alt.slice(0,38));
+           const grad={};let shapes=0
+           for(const e of document.querySelectorAll('#root *')){
+              if(e.closest('svg'))continue;
+              const s=getComputedStyle(e);
+              if(s.display==="none")continue;
+              const bg=s.backgroundImage;
+              if(bg.includes('gradient(')){
+                const k=bg.replace(/url\([^)]+\)/g,'url').replace(/\s/g,'');grad[k]=(grad[k]||0)+1;
+              }
+              if(s.borderTopLeftRadius!=="0px" && s.display!=="inline")shapes++
+           }
+           const links=[...document.querySelectorAll('a[href]')].filter(looks).map(e=>[text(e),e.getAttribute('href')].join('|')).sort();
+           return JSON.stringify({path,ready,view:innerWidth,width:bodyWidth,boxes,links,logos:logos.length,broken,grad,shapes,errors:window.__errors||[],textSize:document.getElementById('root')?.innerText.trim().length || 0})
+          })()
+          ENDTRIAL
+          swiftc -swift-version 5 compare.swift -o compare-app
+          node --check server.cjs
+          node --check inspect.js
+          node --check compare.cjs
+      - name: Build both versions on identical main sources
+        env:
+          VITE_ADE_ACCOUNT_DIRECTORY_URL: /
+          CI: "true"
+        run: |-
+          set -euo pipefail
+          echo "Source $(git rev-parse HEAD) and tool upgrade $(git -C tools-update rev-parse HEAD)"
+          for version in old candidate; do
+            if [[ "$version" == candidate ]]; then
+              for f in package.json package-lock.json vite.config.ts; do cp "tools-update/apps/web/$f" "apps/web/$f"; done
+            fi
+            npm --prefix apps/web ci --no-audit --no-fund
+            npm --prefix apps/web ls --depth=0 vite @vitejs/plugin-react
+            npm --prefix apps/web run build > "$RUNNER_TEMP/$version.log" 2>&1 || { tail -n 35 "$RUNNER_TEMP/$version.log"; exit 1; }
+            tail -n 5 "$RUNNER_TEMP/$version.log"
+            mv apps/web/dist "$RUNNER_TEMP/$version"
+          done
+      - name: Measure five routes at two widths on each build
+        run: |-
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          node server.cjs &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl --retry 4 --retry-connrefused -fsS http://127.0.0.1:18201/ >/dev/null
+          curl --retry 4 --retry-connrefused -fsS http://127.0.0.1:18202/ >/dev/null
+          rc=0
+          ./compare-app || rc=$?
+          node compare.cjs
+          exit "$rc"
+        timeout-minutes: 6
