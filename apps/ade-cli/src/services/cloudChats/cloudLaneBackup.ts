@@ -41,7 +41,7 @@
  *   has to succeed for it. It goes when another backup or GitHub has it. In a
  *   round that didn't save everything, a delete asks the same question first.
  * - **Restore:** when a lane starts on a computer (`restoreLaneBackupIfNeeded`,
- *   from the lane launch), the newest backup of that lane from another
+ *   from the lane launch), the newest backup of that lane from a retired
  *   machine is applied when the lane lacks it, and never over newer local
  *   work: a dirty lane, a lane past the backup, or a branch that went another
  *   way is left as it is, and the backup stays for the person. The branches
@@ -80,6 +80,7 @@ import {
   IGNORED_FILES_ID_PREFIX,
   type CloudBackupLaneReport,
   type CloudBackupSaveSummary,
+  type CloudInstance,
   type CloudLaneBackup,
   type CloudLaneBackupFacts,
 } from "../../../../account-directory/src/cloud/contract";
@@ -1064,9 +1065,36 @@ export type LaneRestoreOutcome =
   | "kept_branch_differs"
   | "failed";
 
+/** A live fork can have backups of secondary lanes. Marking one restored would let our next save prune it. */
+function retiredSources(computers: CloudInstance[], destination: string) {
+  const liveKeys = new Set([destination.toLowerCase()]);
+  const liveIds = new Set<string>();
+  for (const computer of computers) {
+    liveIds.add(computer.id);
+    const key = computer.metadata[CLOUD_MACHINE_KEY_METADATA]?.trim();
+    if (key) liveKeys.add(key.toLowerCase());
+  }
+  const retiredKey = (key: string | null | undefined): key is string => !!key && !liveKeys.has(key.toLowerCase());
+  const retiredCopy = (copy: CloudLaneBackup) => retiredKey(copy.machineKey) && (!copy.instanceId || !liveIds.has(copy.instanceId));
+  return { retiredKey, retiredCopy };
+}
+
+/** Check ownership before ranking, including when preparing a branch that was never pushed. */
+async function newestRetiredLaneCopy(
+  { api, machineKey, laneId }: { api: CloudApiClient; machineKey: string; laneId: string },
+  branch?: string,
+): Promise<CloudLaneBackup | undefined> {
+  const candidates = (await api.laneBackups(laneId)).filter((entry) =>
+    entry.laneId === laneId && entry.machineKey !== machineKey && (branch === undefined || entry.branchRef === branch));
+  if (!candidates.length) return undefined;
+  // An unreadable computer list fails the restore just like an unreadable backup list.
+  const { retiredCopy } = retiredSources(await api.listComputers(), machineKey);
+  return candidates.filter(retiredCopy).sort((a, b) => b.savedAt - a.savedAt)[0];
+}
+
 /**
  * When a lane starts on this computer: the newest backup of the same lane
- * from another machine, applied when the lane lacks its work. Never over
+ * from a retired machine, applied when the lane lacks its work. Never over
  * newer local work: uncommitted changes the backup doesn't hold, commits past
  * the backup, or a branch that went another way leave the lane as it is (the
  * backup stays). A backup the lane holds now is marked restored, so it goes
@@ -1083,8 +1111,7 @@ export async function restoreLaneBackupIfNeeded(args: {
   logger: Logger;
 }): Promise<LaneRestoreOutcome> {
   const { api, laneId, logger } = args;
-  const backups = (await api.laneBackups(laneId)).filter((entry) => entry.laneId === laneId && entry.machineKey !== args.machineKey);
-  const backup = backups.sort((a, b) => b.savedAt - a.savedAt)[0];
+  const backup = await newestRetiredLaneCopy(args);
   if (!backup) return "none";
   const tip = backup.headSha;
   const snapshot = backup.snapshotSha;
@@ -1309,9 +1336,7 @@ export async function prepareLaneBranchFromBackup(args: {
   // The launch fetched origin already; one more look at GitHub itself, so a branch pushed meanwhile wins.
   const remote = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "origin", `refs/heads/${branch}`], { cwd, timeoutMs: 30_000, env: READ_ENV });
   if (remote.exitCode === 0 && remote.stdout.trim()) return { created: false };
-  const backup = (await args.api.laneBackups(args.laneId))
-    .filter((entry) => entry.laneId === args.laneId && entry.machineKey !== args.machineKey && entry.branchRef === branch)
-    .sort((a, b) => b.savedAt - a.savedAt)[0];
+  const backup = await newestRetiredLaneCopy(args, branch);
   const local = await resolveCommit(cwd, `refs/heads/${branch}`);
   if (!backup) {
     // No backup and not on GitHub: the lane had nothing GitHub lacked when its
@@ -1483,32 +1508,23 @@ export async function restoreUnownedBranches(args: {
     // lane was kept without one, and its saved chats and CLIs do, each once no computer has that key.
     const stagedId = stagedVersionId(laneId);
     const projectKey = normalizeGitRemoteIdentity(readGitOriginUrl(cwd));
-    const [laneCopies, stagedCopies, history] = await Promise.all([
+    const [laneCopies, stagedCopies, chats, clis, computers] = await Promise.all([
       api.laneBackups(laneId),
       api.laneBackups(stagedId),
-      Promise.all([api.savedChats({ laneId, notMachineKey: args.machineKey, limit: 100 }), api.savedSessions({ laneId, notMachineKey: args.machineKey }), api.listComputers()]).then(([chats, clis, computers]) => {
-        const live = new Set(computers.map((computer) => computer.metadata[CLOUD_MACHINE_KEY_METADATA]?.trim().toLowerCase()));
-        const destinations = computers.filter((computer) => computer.id === args.instanceId);
-        const destination = destinations.length === 1 ? destinations[0]?.metadata : undefined;
-        const keptOn = destination?.[CLOUD_LANE_METADATA.laneId] === laneId ? destination : undefined;
-        const keys = [...chats.chats, ...(clis?.sessions ?? [])].filter((row) => row.laneId === laneId).map((row) => row.machineKey)
-          .concat(keptOn?.[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] ?? [])
-          .filter((key) => !live.has(key.toLowerCase()));
-        return { keys, keptOn, live };
-      }).catch((error: unknown) => {
-        logger.warn("cloud.branch_restore_computers_unread", { laneId, error: errorText(error).slice(0, 200) });
-        // The old computer may be known from nothing else.
-        result.failed = true;
-        return null;
-      }),
+      api.savedChats({ laneId, notMachineKey: args.machineKey, limit: 100 }),
+      api.savedSessions({ laneId, notMachineKey: args.machineKey }),
+      api.listComputers(),
     ]);
+    // A failed list goes to the outer catch before any import, mark or forget.
+    const { retiredKey, retiredCopy } = retiredSources(computers, args.machineKey);
     // Git branches and stashes can come from several old machines. Only the kept lane can authorize
     // putting ignored files back. Neither a timestamp nor a saved chat establishes that ownership.
-    const metadata = history?.keptOn;
+    const destinations = computers.filter((computer) => computer.id === args.instanceId);
+    const destination = destinations.length === 1 ? destinations[0]?.metadata : undefined;
+    const metadata = destination?.[CLOUD_LANE_METADATA.laneId] === laneId ? destination : undefined;
     const sourceKey = args.instanceId ? metadata?.[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA] : args.formerMachineKey;
     const destinationKey = metadata?.[CLOUD_MACHINE_KEY_METADATA];
-    if (sourceKey && history && !history.live.has(sourceKey.toLowerCase()) && sourceKey.toLowerCase() !== args.machineKey.toLowerCase()
-      && (!destinationKey || destinationKey.toLowerCase() === args.machineKey.toLowerCase())) {
+    if (retiredKey(sourceKey) && (!destinationKey || destinationKey.toLowerCase() === args.machineKey.toLowerCase())) {
       const ignored = await restoreIgnoredOf(args, {
         key: sourceKey,
         project: metadata?.[CLOUD_LANE_METADATA.projectOrigin] ?? args.keptProject ?? undefined,
@@ -1518,12 +1534,11 @@ export async function restoreUnownedBranches(args: {
       result.failed ||= ignored.failed;
     } else if (sourceKey) {
       result.failed = true;
-    } else if (history) {
+    } else {
       // With no former key, warn about possible work left behind, never take it. Live machines keep their own copies.
       const leftBehind = async (id: string): Promise<boolean> => {
         const copies = await api.laneBackups(id, null, true).catch(() => null);
-        return !copies || copies.some((copy) => copy.laneId === id && copy.machineKey !== args.machineKey
-          && !history.live.has(copy.machineKey.toLowerCase()));
+        return !copies || copies.some((copy) => copy.laneId === id && retiredKey(copy.machineKey));
       };
       result.failed = await leftBehind(ignoredCopyId(laneId))
         || (!args.instanceId && await leftBehind(mainFolderIgnoredCopyId(projectKey, cwd)));
@@ -1531,20 +1546,22 @@ export async function restoreUnownedBranches(args: {
     // Only Git copies can identify an earlier Git source. Its project never substitutes for the checkout's.
     const former = [...laneCopies, ...stagedCopies]
       .filter((entry) => (entry.laneId === laneId || entry.laneId === stagedId)
-        && entry.machineKey !== args.machineKey && (!entry.projectKey || entry.projectKey === projectKey))
+        && retiredCopy(entry) && (!entry.projectKey || entry.projectKey === projectKey))
       .sort((a, b) => b.savedAt - a.savedAt)[0];
     const oldKeys = new Set([
       args.formerMachineKey,
       former?.machineKey,
-      ...(history?.keys ?? []),
-    ].filter((key): key is string => Boolean(key) && key !== args.machineKey));
+      ...[...chats.chats, ...(clis?.sessions ?? [])].filter((row) => row.laneId === laneId).map((row) => row.machineKey),
+      metadata?.[CLOUD_KEPT_LANE_MACHINE_KEY_METADATA],
+    ].filter(retiredKey));
     for (const oldKey of oldKeys) {
       // The lane's own staged version is known by its id, also when its save couldn't read the project's address. That
       // of another lane waits for that lane: a computer that took it would let go of the copy the lane still needs.
       const isKept = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(KEPT_COMMITS_ID_PREFIX);
       const isStash = (entry: CloudLaneBackup): boolean => entry.laneId.startsWith(STASH_ID_PREFIX);
-      // Its own, and those of an older computer that it brought back and never saved again itself.
-      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => (entry.machineKey === oldKey || entry.restoredByMachineKey === oldKey)
+      // A match through restoredByMachineKey can still belong to a live computer. Check the actual owner too.
+      const copies = (await api.laneBackups(null, oldKey)).filter((entry) => retiredCopy(entry)
+        && (entry.machineKey === oldKey || entry.restoredByMachineKey === oldKey)
         && (entry.laneId === stagedId
           ? !entry.projectKey || entry.projectKey === projectKey
           : entry.laneId.startsWith(UNOWNED_BRANCH_ID_PREFIX) && !!projectKey && entry.projectKey === projectKey))

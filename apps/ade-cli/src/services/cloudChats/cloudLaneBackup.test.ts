@@ -323,6 +323,14 @@ describe("lane backups", () => {
     const project = path.join(root, "project");
     git(root, "clone", "-q", origin, project);
 
+    // A fork saved the same secondary lane later. Neither preparation nor restore may take its copy.
+    const fork = copyBranchClone(origin, "fork");
+    git(fork, "checkout", "-q", "-b", "ade/never-pushed", "main");
+    write(fork, "edit.txt", "fork only");
+    git(fork, "commit", "-qam", "live");
+    await save(server, fork, "key-live");
+    server.api.listComputers = async () => [{ id: "fork", metadata: { ade_machine_key: "KEY-LIVE", ade_lane_id: "other" } }] as never;
+
     // The desktop's restart names `origin/<branch>`; the server's continue names the branch.
     const made = await prepareLaneBranchFromBackup({ api: server.api, machineKey: "key-new", laneId: LANE, branchRef: "origin/ade/never-pushed", projectRoot: project, logger });
 
@@ -335,6 +343,7 @@ describe("lane backups", () => {
     const expected = treeOf(source);
     delete expected["secret.env"];
     expect(treeOf(project)).toEqual(expected);
+    expect(server.rows.get(`key-live/${LANE}`)!.restoredByMachineKey).toBeNull();
     expect(git(origin, "for-each-ref")).toBe(originBefore);
   }, TEST_TIMEOUT_MS);
 
@@ -757,6 +766,42 @@ describe("lane backups", () => {
     expect(server.rows.size).toBe(3);
   }, TEST_TIMEOUT_MS);
 
+  it("a live fork keeps its branches and stashes even through a previous restore, until it retires", async () => {
+    const { origin, source } = seedOrigin();
+    const server = fakeServer();
+    const project = normalizeGitRemoteIdentity(readGitOriginUrl(source))!;
+    const target = copyBranchClone(origin);
+    const tip = git(source, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "fork");
+    git(source, "branch", "fork-only", tip);
+    write(source, "edit.txt", "stash");
+    git(source, "stash", "push", "-q");
+    expect(await runLaneBackups({
+      api: server.api, instanceId: "box", machineKey: "key-live", logger, mayGoOn: () => true,
+      lanes: async () => ({ ...await backupLanes(source, project)(), projects: [{ rootPath: source, projectKey: project, laneRefs: [BRANCH] }] }),
+    })).toMatchObject({ state: "current", saved: 2 });
+    for (const row of server.rows.values()) row.restoredByMachineKey = "key-previous";
+    const restore = (formerMachineKey: string | null, instanceId: string | null = null) => restoreUnownedBranches({
+      api: server.api, instanceId, machineKey: "key-new", laneId: LANE, formerMachineKey, worktreePath: target, projectRoot: target, logger,
+    });
+    server.api.listComputers = async () => { throw new Error("offline"); };
+    expect(await restore("key-previous")).toMatchObject({ failed: true });
+    server.api.listComputers = async () => [{ id: "box", metadata: { ade_machine_key: "key-live" } }] as never;
+    expect(await restore("key-live")).toMatchObject({ failed: true });
+    expect(await restore(null)).toMatchObject({ failed: false });
+    await restore("key-previous", "box2");
+    expect(git(target, "branch", "--list", "fork-only")).toBe("");
+    expect(git(target, "stash", "list")).toBe("");
+    expect([...server.rows.values()].map((row) => row.restoredByMachineKey)).toEqual(["key-previous", "key-previous"]);
+    await save(server, target, "key-new", project);
+    expect(server.rows.size).toBe(2);
+
+    server.api.listComputers = async () => [];
+    expect(await restore("key-previous")).toMatchObject({ failed: false });
+    expect(git(target, "rev-parse", "fork-only")).toBe(tip);
+    expect(git(target, "show", "stash:edit.txt")).toBe("stash");
+    expect(server.rows.size).toBe(0);
+  }, TEST_TIMEOUT_MS);
+
   it("an ignored copy cannot select a Git source or authorize another project's branches and stashes", async () => {
     const { origin, source } = seedOrigin();
     const server = fakeServer();
@@ -1004,8 +1049,16 @@ describe("lane backups", () => {
     expect([...server.rows.values()][0]).toBe(stored[0]);
     expect(server.deleted).toEqual([]);
 
+    // A legacy launch knows no former key. Rank retired sources only, even for a staged-only save.
+    write(source, "edit.txt", "fork staged");
+    git(source, "add", "edit.txt");
+    write(source, "edit.txt", "v1\n");
+    expect(await save(server, source, "key-live", project)).toMatchObject({ saved: 1 });
+    const live = [...server.rows.values()].find((row) => row.machineKey === "key-live")!;
+    server.api.listComputers = async () => [{ id: "fork", metadata: { ade_machine_key: "key-live" } }] as never;
     const target = copyBranchClone(origin);
-    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
+    await restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId: LANE, worktreePath: target, projectRoot: target, logger });
+    expect(live.restoredByMachineKey).toBeNull();
     expect(git(target, "show", `${BRANCH}-staged:edit.txt`)).toBe("v2 staged");
     expect(git(target, "rev-parse", `${BRANCH}-staged^`)).toBe(git(source, "rev-parse", "HEAD"));
     expect(git(target, "status", "--porcelain")).toBe("");
