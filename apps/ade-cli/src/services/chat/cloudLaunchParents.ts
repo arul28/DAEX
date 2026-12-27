@@ -41,7 +41,7 @@ const LOST_COMPUTER_CHECK_MS = 5 * 60_000;
 
 export function createCloudLaunchParents(deps: {
   chats: Pick<CrossScopeChats, "locateChat" | "recordRemoteChild" | "noteRemoteChildWorking" | "remoteChild" | "bindRemoteChild" | "reportForRemoteChild" | "parentReboundSince">
-    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound" | "workingCloudChildren">>;
+    & Partial<Pick<CrossScopeChats, "markRemoteChildStarted" | "findChat" | "locateChatBootingIfFound" | "workingCloudChildren" | "closeCardsOfLostChild">>;
   /** This machine on the account; null before it has an identity. */
   thisMachine(): Promise<{ deviceId: string; machineKey: string; name: string } | null>;
   /** Optional synchronous check for parents deleted mid-preflight. */
@@ -175,6 +175,7 @@ export function createCloudLaunchParents(deps: {
    * `by`: null when nobody can say who deleted the computer.
    */
   const reportGone = (childId: string, title: string, childTurnId: string, by: "person" | "other" | null, quietly: boolean): boolean => {
+    chats.closeCardsOfLostChild?.(childId);
     const child = chats.remoteChild(childId);
     if (!child?.working) return false;
     const spawnKind = child.peer ? "peer" as const : "subagent" as const;
