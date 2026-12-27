@@ -6238,7 +6238,7 @@ export function createLaneService({
    * starts to stop and remove things: a `background` caller answers there.
    */
   const runLaneDelete = async (
-    args: DeleteLaneArgs & { expectedSessionIds?: string[] },
+    args: DeleteLaneArgs,
     runtimeOpts: LaneDeleteRuntimeOptions | undefined,
     onAccepted: () => void,
   ): Promise<DeleteLaneResult> => {
@@ -10068,7 +10068,7 @@ export function createLaneService({
      * gone; a lane already deleted answers `alreadyDeleted`.
      */
     async delete(
-      args: DeleteLaneArgs & { expectedSessionIds?: string[] },
+      args: DeleteLaneArgs,
       runtimeOpts?: LaneDeleteRuntimeOptions
     ): Promise<DeleteLaneResult> {
       const laneId = args.laneId;
@@ -10319,7 +10319,7 @@ export function createLaneService({
       return await laneServiceApi.cloudStartBranch(args);
     },
 
-    async getDeleteRisk(laneId: string): Promise<LaneDeleteRisk & { canBindSessions?: boolean }> {
+    async getDeleteRisk(laneId: string): Promise<LaneDeleteRisk> {
       const row = getLaneRow(laneId);
       if (!row) throw new Error(`Lane not found: ${laneId}`);
       const worktreeExists = Boolean(row.worktree_path) && fs.existsSync(row.worktree_path);
