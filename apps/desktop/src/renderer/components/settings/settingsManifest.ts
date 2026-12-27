@@ -18,6 +18,7 @@ import {
   type SettingsTab,
   type SettingsTabId,
 } from "../../../shared/settingsManifest";
+import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../shared/adeCloudMachine";
 import { adeCloudEnabled } from "../../state/cloudAccess";
 import { isMacPlatform } from "../../lib/platform";
 import { isWebClientMode } from "../../lib/webClientMode";
@@ -193,7 +194,8 @@ export function searchSettingsEntries(query: string, options: { limit?: number; 
 export function settingUnavailableReason(entry: SettingEntry): string | null {
   if (isSettingAvailable(entry)) return null;
   if (entry.macOnly && !isMacPlatform()) return "This setting is only on macOS.";
-  if (entry.webOnly) return `This setting is only in the ${BRAND.NAME} web app.`;
+  if (isAdeCloudSettingEntry(entry) && !adeCloudEnabled()) return ADE_CLOUD_SIGNED_OUT_SENTENCE;
+  if (entry.webOnly && !isWebClientMode()) return `This setting is only in the ${BRAND.NAME} web app.`;
   if (isWebClientMode()) {
     if (entry.web === "hidden") return `Open ${BRAND.NAME} on your computer to change this.`;
     return "Connect to a project to change this.";

@@ -256,8 +256,8 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
-import { searchSettings } from "../../desktop/src/shared/settingsSearch";
+import { isAdeCloudSettingEntry, settingsEntryLabel, settingsLinkLabelPath } from "../../desktop/src/shared/settingsManifest";
+import { findSettingsLinks } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
@@ -25582,12 +25582,16 @@ type SettingsFindRow = {
 };
 
 /**
- * `ade settings find <words>`: where a setting (or an ADE page) is, as a link
- * the chat draws as a chip. Read from the manifest this binary ships with, so
+ * `ade settings find <words>`: where a setting, a whole settings page or an
+ * ADE page is, as a link the chat draws as a chip. Read from the manifest this binary ships with, so
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
+  const rows: SettingsFindRow[] = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((found) => {
+    if (found.kind === "page") {
+      return { path: `${settingsLinkLabelPath(found).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${found.tab}`, onlyUser: null };
+    }
+    const { entry } = found;
     const access = settingAgentAccess(entry.id);
     return {
       path: settingsEntryLabel(entry),

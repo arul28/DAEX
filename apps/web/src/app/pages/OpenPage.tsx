@@ -48,7 +48,7 @@ type OpenTarget =
   | { kind: "branch"; repo: string; branch: string; pr?: number }
   | { kind: "pr"; repo?: string; number: number; tab?: string; ownership?: OpenOwnership; accountProjectId?: string }
   | { kind: "linear-issue"; issueIdentifier: string; branch?: string }
-  | { kind: "settings"; entryId: string; machineId?: string }
+  | { kind: "settings"; entryId: string; machineId?: string; projectId?: string }
   | { kind: "lane-share"; grantId: string }
   | { kind: "lane-share-link"; token: string }
   | { kind: "bot"; botId: string }
@@ -78,6 +78,7 @@ type OpenEnvelope = {
 const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 
 // The desktop parser's shapes (`shared/deeplinks.ts`): ADE refuses anything else.
+const ACCOUNT_PROJECT_ID_RE = /^ap_[0-9a-f]{32}$/;
 const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
 const BOT_ID_RE = /^(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})$/;
 // A lane share invite names its grant only; the account directory decides who may see it.
@@ -148,7 +149,7 @@ function readSessionMachineHint(params: URLSearchParams): string | null {
 function readAccountProjectId(params: URLSearchParams): string | undefined | null {
   const raw = params.get("accountProjectId");
   if (raw == null) return undefined;
-  return /^ap_[0-9a-f]{32}$/.test(raw.trim()) ? raw.trim() : null;
+  return ACCOUNT_PROJECT_ID_RE.test(raw.trim()) ? raw.trim() : null;
 }
 
 function parseQuery(search: string): OpenTarget {
@@ -297,9 +298,13 @@ function parseQuery(search: string): OpenTarget {
     const entryId = (params.get("id") ?? "").toLowerCase();
     if (SETTINGS_ENTRY_ID_RE.test(entryId)) {
       const machineId = (params.get("machine") ?? "").trim();
-      return machineId && machineId.length <= 512 && !MACHINE_ID_BAD_RE.test(machineId)
-        ? { kind: "settings", entryId, machineId }
-        : { kind: "settings", entryId };
+      const projectId = params.get("project") ?? "";
+      return {
+        kind: "settings",
+        entryId,
+        ...(machineId && machineId.length <= 512 && !MACHINE_ID_BAD_RE.test(machineId) ? { machineId } : {}),
+        ...(ACCOUNT_PROJECT_ID_RE.test(projectId) ? { projectId } : {}),
+      };
     }
   }
   return { kind: "unknown" };
@@ -369,7 +374,7 @@ function buildAdeUrl(target: OpenTarget): string | null {
       return target.branch ? `${base}?branch=${encodeURIComponent(target.branch)}` : base;
     }
     case "settings":
-      return appendQuery(`${LINK_SCHEME}://settings/${encodeURIComponent(target.entryId)}`, [["machine", target.machineId]]);
+      return appendQuery(`${LINK_SCHEME}://settings/${encodeURIComponent(target.entryId)}`, [["machine", target.machineId], ["project", target.projectId]]);
     case "lane-share":
       return `${LINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
     case "lane-share-link":

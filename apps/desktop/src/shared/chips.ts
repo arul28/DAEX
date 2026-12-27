@@ -37,7 +37,7 @@ import { formatChatMentionToken, parseChatMentions, parsePersonMentionId } from 
 import { parseAttachmentTokens, type AttachmentLabelKind } from "./attachmentLabels";
 import { looksLikeAdeDeeplink, parseDeeplink, type DeeplinkTarget } from "./deeplinks";
 import { openPlaceById } from "./openPlaces";
-import { settingsEntryById, settingsEntryLabel } from "./settingsManifest";
+import { resolveSettingsLink, settingsLinkLabelPath } from "./settingsManifest";
 import { getModelById, resolveProviderGroupForModel } from "./modelRegistry";
 import { modelMentionChipLabel, parseModelMentions, type ModelMention } from "./modelMentions";
 import { cloudMentionChipLabel, parseCloudMentions, type CloudMention } from "./cloudMentions";
@@ -329,9 +329,9 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
       // The label is the manifest's path, never anything the agent wrote, so
       // a chip cannot claim to be a setting it is not. The renderer adds the
       // chat machine's name to a Computer page.
-      const entry = settingsEntryById(target.entryId);
-      if (!entry) return { kind: "ade_link", token: url, label: `${BRAND.NAME} · settings/${target.entryId}`, source };
-      return { kind: "setting", token: url, label: settingsEntryLabel(entry), source };
+      const link = resolveSettingsLink(target.entryId);
+      if (!link) return { kind: "ade_link", token: url, label: `${BRAND.NAME} · settings/${target.entryId}`, source };
+      return { kind: "setting", token: url, label: settingsLinkLabelPath(link).join(" › "), source };
     }
     case "lane-share":
       // An invite link: an address only; the shared lanes page decides.
@@ -366,7 +366,7 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
  * than plain text.
  */
 export function isKnownDeeplinkTarget(target: DeeplinkTarget): boolean {
-  if (target.kind === "settings") return settingsEntryById(target.entryId) != null;
+  if (target.kind === "settings") return resolveSettingsLink(target.entryId) != null;
   if (target.kind === "open") return openPlaceById(target.place) != null;
   return true;
 }

@@ -322,11 +322,16 @@ export type DeeplinkLinearIssueTarget = {
   branch?: string;
 };
 
-/** One card in Settings, by manifest id. `machineId` picks the Computer page's machine. */
+/**
+ * One card in Settings (`appearance.theme`) or a whole page (`appearance`), by
+ * manifest id (`resolveSettingsLink`). `machineId` picks the Computer page's
+ * machine; `projectId` (`ap_…`) opens one project on Your projects.
+ */
 export type DeeplinkSettingsTarget = {
   kind: "settings";
   entryId: string;
   machineId?: string;
+  projectId?: string;
 };
 
 /** A page from the `open` list (`shared/openPlaces.ts`). Chat clicks only. */
@@ -764,7 +769,11 @@ function buildAdeUrl(target: DeeplinkTarget): string {
     }
     case "settings": {
       const base = `${ADE_DEEPLINK_SCHEME}://settings/${encodeURIComponent(target.entryId)}`;
-      return target.machineId ? `${base}?machine=${encodeURIComponent(target.machineId)}` : base;
+      const params = new URLSearchParams();
+      if (target.machineId) params.set("machine", target.machineId);
+      if (target.projectId) params.set("project", target.projectId);
+      const qs = params.toString();
+      return qs ? `${base}?${qs}` : base;
     }
     case "lane-share":
       return `${ADE_DEEPLINK_SCHEME}://lane-share/${encodeURIComponent(target.grantId)}`;
@@ -859,6 +868,7 @@ function buildHttpsUrl(target: Exclude<DeeplinkTarget, DeeplinkOpenPlaceTarget |
       params.set("type", "settings");
       params.set("id", target.entryId);
       if (target.machineId) params.set("machine", target.machineId);
+      if (target.projectId) params.set("project", target.projectId);
       break;
     case "lane-share":
       params.set("type", "lane-share");
@@ -1127,7 +1137,15 @@ function buildSettingsTarget(entryIdRaw: string, searchParams: URLSearchParams, 
   if (machineId && !isValidOpaqueId(machineId)) {
     return { ok: false, error: { kind: "malformed", reason: "invalid machine id" }, rawUrl };
   }
-  return { ok: true, target: { kind: "settings", entryId, ...(machineId ? { machineId } : {}) }, rawUrl };
+  const projectId = searchParams.get("project")?.trim() ?? "";
+  if (projectId && !isAccountProjectId(projectId)) {
+    return { ok: false, error: { kind: "malformed", reason: "invalid project id" }, rawUrl };
+  }
+  return {
+    ok: true,
+    target: { kind: "settings", entryId, ...(machineId ? { machineId } : {}), ...(projectId ? { projectId } : {}) },
+    rawUrl,
+  };
 }
 
 function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
@@ -1539,7 +1557,7 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
         branch: target.branch ?? null,
       };
     case "settings":
-      return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null };
+      return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null, settingsProjectId: target.projectId ?? null };
     case "lane-share":
       return { kind: "lane-share", grantId: target.grantId };
     case "lane-share-link":

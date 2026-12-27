@@ -356,18 +356,10 @@ final class DeepLinkRouter {
         }
       }
     case "settings":
-      // `ade://settings/<entryId>`: opens the matching Settings page in this
-      // app and scrolls directly to the named card when one exists (e.g.
-      // `integrations.github` → Integrations › GitHub, `integrations.ade-cloud-sign-ins`
-      // → DAEX Cloud › Sign-ins on DAEX Cloud).
-      routedCount += 1
-      let entryId = pathComponents.first?.lowercased() ?? ""
-      let target = Self.settingsTarget(for: entryId)
-      if let route = target.route {
-        SyncService.shared?.presentSettings(route, anchor: target.anchor)
-      } else {
-        SyncService.shared?.settingsPresented = true
-      }
+      routeSettings(
+        id: pathComponents.first ?? "",
+        query: URLComponents(url: url, resolvingAgainstBaseURL: false).map(ADEDeepLinkURLParsing.adeQueryValues(from:)) ?? [:]
+      )
     case "workspace", "linear-oauth":
       // `ade://workspace` is the widgets' "just open ADE" link, and the Linear
       // OAuth callback is captured by its own web session. Opening the app is
@@ -414,10 +406,41 @@ final class DeepLinkRouter {
     }
   }
 
-  /// Maps a desktop settings manifest entry id (`ade://settings/<id>`) to its
-  /// iOS Settings route and optional scroll target card id.
-  static func settingsTarget(for entryId: String) -> (route: SettingsRoute?, anchor: String?) {
-    switch entryId {
+  /// `ade://settings/<id>`: one card (`integrations.github`) or a whole page
+  /// (`appearance`), named by the desktop's ids. `?project=ap_…` opens one
+  /// project on Projects. Settings always opens; what this phone has no page
+  /// for says so there.
+  private func routeSettings(id: String, query: [String: String]) {
+    routedCount += 1
+    let target = Self.settingsTarget(for: id)
+    guard let route = target.route else {
+      SyncService.shared?.settingsLinkNotice = Self.settingsNotice(for: id)
+      SyncService.shared?.settingsPresented = true
+      return
+    }
+    if route == .deletedArchived, let path = WorkSettingsCatalog.settings[id.lowercased()]?.path {
+      SyncService.shared?.presentDeletedArchived(path == WorkSettingsCatalog.settings["archive.items"]?.path ? .archive : .recentlyDeleted)
+      return
+    }
+    let project = route == .projects ? query["project"] : nil
+    SyncService.shared?.presentSettings(route, anchor: project ?? target.anchor, cards: Self.settingsCards(for: id))
+  }
+
+  /// Why a settings link opens no page here.
+  static func settingsNotice(for id: String) -> ADEToastMessage {
+    let id = id.lowercased()
+    guard let path = WorkSettingsCatalog.settings[id]?.path ?? WorkSettingsCatalog.pages[id]?.path else {
+      return ADEToastMessage(text: "Setting not found", kind: .info, detail: "This version of \(Brand.name) has no setting with that link.")
+    }
+    return ADEToastMessage(text: path, kind: .info, detail: "Open \(Brand.name) on your computer to change this.")
+  }
+
+  /// The page (and card, where the page scrolls to it) a desktop settings id
+  /// opens on the phone. The desktop's page decides; only the differences are
+  /// named here. No route: the phone has no such page, or no such id exists.
+  static func settingsTarget(for id: String) -> (route: SettingsRoute?, anchor: String?) {
+    let id = id.lowercased()
+    switch id {
     case "integrations.github", "integrations.github-reminders", "integrations.github-issues-top-bar":
       return (.integrations, "github")
     case "integrations.linear", "integrations.linear-top-bar":
@@ -426,46 +449,53 @@ final class DeepLinkRouter {
       return (.integrations, "jira")
     case "integrations.appstore":
       return (.integrations, "appstore")
+    case "mcp.servers", "mcp.found", _ where id.hasPrefix("integrations.mcp-"):
+      return (.integrations, "mcp")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
+    case "ade-cloud.invite":
+      return (.adeCloud, "cloud-invite")
     case "integrations.ade-cloud-agent-limits":
       return (.adeCloud, CloudAlwaysAllowedRows.anchor)
-    case "integrations.ade-cloud", "integrations.ade-cloud-spending":
-      return (.adeCloud, nil)
-    case _ where entryId.hasPrefix("ade-cloud."):
-      return (.adeCloud, nil)
-    case _ where entryId.hasPrefix("integrations.") || entryId.hasPrefix("mcp."):
-      return (.integrations, nil)
     case "agents.budget":
       return (.agents, nil)
-    case _ where entryId.hasPrefix("agents.provider") || entryId == "agents.providers":
-      return (.providers, nil)
-    case _ where entryId.hasPrefix("account."):
+    // The profile header is the phone's Account page; the desktop has it on top of General.
+    case "account.profile", "account.sign-out", "account.promo-code", "account", "profile":
       return (.account, nil)
-    case _ where entryId.hasPrefix("machines."):
-      return (.machines, nil)
-    case _ where entryId.hasPrefix("sharing."):
-      return (.sharing, nil)
-    case _ where entryId.hasPrefix("archive.") || entryId == "storage.recentlydeleted":
-      return (.deletedArchived, nil)
-    case _ where entryId.hasPrefix("stats."):
-      return (.usage, nil)
-    case _ where entryId.hasPrefix("notifications.") || entryId.hasPrefix("activity."):
-      return (.notifications, nil)
-    case _ where entryId.hasPrefix("lanes-git."):
-      return (.lanes, nil)
-    case "chat.voice-conversations", "agents.dictation":
-      return (.voice, nil)
-    case _ where entryId.hasPrefix("chat."):
-      return (.chat, nil)
-    case _ where entryId.hasPrefix("appearance."):
-      return (.appearance, nil)
-    case _ where entryId.hasPrefix("advanced."):
-      return (.advanced, nil)
-    case _ where entryId.hasPrefix("general.") || entryId.hasPrefix("overview."):
-      return (.general, nil)
     default:
-      return (nil, nil)
+      guard let page = WorkSettingsCatalog.settings[id]?.page ?? WorkSettingsCatalog.pages[id]?.id else { return (nil, nil) }
+      return (SettingsRoute.allCases.first { $0.desktopPage == page }, nil)
+    }
+  }
+
+  /// Where the phone's page shows a desktop card: the title of its section or
+  /// row there. None: the phone does not have the card, or it is the page's first.
+  static func settingsCards(for id: String) -> Set<String> {
+    let id = id.lowercased()
+    switch id {
+    case "account.sign-out": return ["Leaving"]
+    case "account.promo-code": return ["Invite", "Promo code"]
+    case "agents.dictation": return ["Dictation"]
+    case "agents.harnesses": return ["Custom providers"]
+    case "appearance.streamer-mode": return ["Streamer mode"]
+    case "chat.fast-mode": return ["Allow Fast mode"]
+    case "chat.send-with-enter": return [SettingsChatTopic.composer.title]
+    case "chat.prompt-suggestions", "chat.prompt-suggestions-claude": return [SettingsChatTopic.nextPrompt.title]
+    case "chat.model-hint", _ where id.hasPrefix("chat.smart-"): return [SettingsChatTopic.smartDecisions.title]
+    case "chat.agent-questions", "chat.pi-extensions": return [SettingsChatTopic.agents.title]
+    case "chat.claude-mods": return [SettingsChatTopic.claudeMods.title]
+    case "agents.scheduled-work": return [SettingsChatTopic.scheduledWork.title]
+    case "integrations.apps": return ["Connect apps"]
+    case "lanes-git.new-lane-start": return ["Start from"]
+    case "lanes-git.new-lane-branch-pattern": return ["Branch names"]
+    case "lanes-git.lane-templates": return ["Templates"]
+    case "lanes-git.pr-deeplink-footer": return ["Include \(Brand.name) link in PRs"]
+    case "lanes-git.pr-chat-transcripts": return ["Attach chat transcripts"]
+    case "lanes-git.pr-check-interval": return ["Check for PR updates"]
+    case "notifications.events", "notifications.pull-requests": return ["Events"]
+    case "notifications.quiet-hours": return ["Quiet hours"]
+    case "notifications.escalation", "notifications.focus-suppression": return ["Wait while at a computer"]
+    default: return []
     }
   }
 
@@ -625,6 +655,8 @@ final class DeepLinkRouter {
             ADEDeepLinkURLParsing.isValidBranch(query["branch"] ?? "main")
               || query["branch"] == nil else { return true }
       routeLinearIssue(identifier: identifier, url: url)
+    case "settings":
+      routeSettings(id: query["id"] ?? "", query: query)
     case "lane-share-link":
       // `https://ade-app.dev/open?type=lane-share-link&id=<token>`: open natively in `LaneShareLinkSheet`.
       guard let token = query["id"], LaneShareValidation.isValidLinkToken(token) else {

@@ -25,6 +25,8 @@ import {
   clearStandaloneSettingsResolver,
   type SettingsTabId,
   DEFAULT_SETTINGS_TAB,
+  SETTINGS_LINK_PARAM,
+  SETTINGS_PROJECT_PARAM,
   isAccountOnlyTab,
   isMachineSelectableSettingsTab,
   isMachineSettingsTab,
@@ -49,6 +51,7 @@ import {
   settingsTabPickerKind,
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
+import { useSettingsLinkNotice } from "../settings/useSettingsLinkNotice";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
 /**
@@ -183,6 +186,7 @@ export function SettingsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [machineBound, standalone, cloudEnabled],
   );
+  useSettingsLinkNotice(active, tabs);
   // Explicit, so reordering the sidebar cannot move where Settings opens.
   const defaultTab = tabs.some((tab) => tab.id === DEFAULT_SETTINGS_TAB)
     ? DEFAULT_SETTINGS_TAB
@@ -269,16 +273,18 @@ export function SettingsPage({
   }, [active, resolvedTab, section]);
 
   // Rewrite a legacy ?tab= to its canonical id, so the URL a user copies out
-  // of the address bar is the one we would have generated.
+  // of the address bar is the one we would have generated. A page this window
+  // can't show yet (DAEX Cloud before the sign-in is read) keeps its own id, so
+  // it opens when it can.
   useEffect(() => {
     if (!active) return;
-    if (!tabParam || !resolvedTab || tabParam === resolvedTab) return;
+    if (!tabParam || !requestedTab || tabParam === requestedTab) return;
     const nextParams = new URLSearchParams(searchParams);
-    nextParams.set("tab", resolvedTab);
+    nextParams.set("tab", requestedTab);
     // A legacy tab that was one integration's page (`?tab=github`,
     // `?tab=mcp`) opens that page, unless the link already names one.
     const legacyIntegration = tabParam.trim().toLowerCase().replace(/^mcp-servers$/, "mcp");
-    if (resolvedTab === "integrations" && !location.hash && !nextParams.has("integration")
+    if (requestedTab === "integrations" && !location.hash && !nextParams.has("integration")
       && (legacyIntegration === "mcp" || isIntegrationId(legacyIntegration))) {
       nextParams.set("integration", legacyIntegration);
     }
@@ -292,7 +298,7 @@ export function SettingsPage({
       { pathname: location.pathname, search: `?${nextParams.toString()}`, hash: legacyAnchor ? `#${legacyAnchor}` : location.hash },
       { replace: true },
     );
-  }, [active, location.hash, location.pathname, navigate, resolvedTab, searchParams, tabParam]);
+  }, [active, location.hash, location.pathname, navigate, requestedTab, searchParams, tabParam]);
 
   // A card on a computer's own page, linked without a computer (`#keep-awake`): this one.
   useEffect(() => {
@@ -354,6 +360,9 @@ export function SettingsPage({
     // So does one integration's page; a setting on one opens it by its hash.
     nextParams.delete("integration");
     nextParams.delete("mcpServer");
+    // What a link asked for ends with the link.
+    nextParams.delete(SETTINGS_LINK_PARAM);
+    nextParams.delete(SETTINGS_PROJECT_PARAM);
     // The machine travels with Machines pages only. Account and Project pages
     // have no machine, and a stale one in the URL would mislead the next link.
     // Appearance describes this computer's own screen, so it never carries one.

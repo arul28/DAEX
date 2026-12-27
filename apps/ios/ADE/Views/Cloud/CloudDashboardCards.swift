@@ -63,6 +63,7 @@ struct CloudDashboardScreen: View {
     CloudFreeModelsCard(pageAccount: store.account, syncService: store.syncService)
     if let referral = store.account?.referral {
       CloudInviteCard(referral: referral, syncService: store.syncService, words: CloudBalanceWords(store.account))
+        .id("cloud-invite")
     }
   }
 
@@ -151,7 +152,7 @@ struct CloudDashboardScreen: View {
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
-    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
+    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", "cloud-invite", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
     // Keep the scroll request until its card actually renders (not while
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }

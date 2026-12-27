@@ -9,7 +9,7 @@
 
 import { INVITE_SETTINGS_ENTRY_ID, botRoutePath, type DeeplinkTarget } from "../../../shared/deeplinks";
 import { openPlaceById } from "../../../shared/openPlaces";
-import { settingsRouteFor } from "../../../shared/settingsManifest";
+import { settingsLinkRoute, settingsRouteFor } from "../../../shared/settingsManifest";
 
 /** Map a deeplink target to the shared App route that renders it. */
 export function targetToWebPath(target: DeeplinkTarget): string {
@@ -57,8 +57,8 @@ export function targetToWebPath(target: DeeplinkTarget): string {
       return withQuery("/work", params);
     case "settings":
       // The web client has one machine (the bound one), so `machineId` has
-      // no page to pick here; an unknown id opens Settings itself.
-      return settingsRouteFor(target.entryId);
+      // no page to pick here.
+      return settingsLinkRoute({ entryId: target.entryId, projectId: target.projectId });
     case "lane-share":
       params.set("grant", target.grantId);
       return withQuery("/shared", params);

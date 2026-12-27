@@ -58,7 +58,7 @@ import { chipMenuExtras, isChipActionable, openChipTarget, type ChipActionContex
 import { useScoutTranscriptLinks } from "./chatPrProjectOpen";
 import { useChatMachineWake } from "./useChatMachineWake";
 import { useMachineFacts } from "./useMachineFacts";
-import { isComputerSettingsEntry, settingsEntryById, settingsEntryLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
+import { isComputerSettingsEntry, resolveSettingsLink, settingsEntryLabelPath, settingsLinkLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
 import { settingIsProtected } from "../../../shared/settingsAgentAccess";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import { useCrossMachineSessionById } from "../../state/crossMachineLanes";
@@ -80,8 +80,10 @@ type SettingChipFacts = {
  */
 function settingChipFacts(chip: Chip, machineName: string): SettingChipFacts | null {
   if (chip.kind !== "setting" || chip.source.origin !== "deeplink" || chip.source.target.kind !== "settings") return null;
-  const entry = settingsEntryById(chip.source.target.entryId);
-  if (!entry) return null;
+  const link = resolveSettingsLink(chip.source.target.entryId);
+  if (!link) return null;
+  if (link.kind === "page") return { parts: settingsLinkLabelPath(link), locked: false, unavailable: null };
+  const { entry } = link;
   // A link that names its own machine opens that one, so the chat machine's
   // name would be wrong; leave the machine out of the path.
   const named = isComputerSettingsEntry(entry) && !chip.source.target.machineId;

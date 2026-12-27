@@ -164,7 +164,7 @@ function MenuItem({ icon, children, onClick, danger, checked, hint }: { icon?: R
 export function PasswordsSection() {
   if (isWebClientMode()) {
     return (
-      <div className="ade-pw-page">
+      <div id="passwords-web" className="ade-pw-page">
         <ModernPage>
           <Banner
             layout="inline"

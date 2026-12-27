@@ -45,6 +45,9 @@ struct ADESettingsPage<Content: View>: View {
       .scrollIndicators(.hidden)
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
+      .onChange(of: SettingsLinkFocus.shared.drawn) { _, drawn in
+        if drawn { scroll(proxy, to: SettingsLinkFocus.scrollId) }
+      }
     }
     .background {
       if let backdrop {
@@ -58,6 +61,10 @@ struct ADESettingsPage<Content: View>: View {
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
     guard let target = scrollToId, !target.isEmpty else { return }
+    scroll(proxy, to: target, then: onScrolled)
+  }
+
+  private func scroll(_ proxy: ScrollViewProxy, to target: String, then done: (() -> Void)? = nil) {
     DispatchQueue.main.async {
       if reduceMotion {
         proxy.scrollTo(target, anchor: .top)
@@ -66,7 +73,38 @@ struct ADESettingsPage<Content: View>: View {
           proxy.scrollTo(target, anchor: .top)
         }
       }
-      onScrolled?()
+      done?()
+    }
+  }
+}
+
+/// The heading or row a settings link names, by its title on this phone. The
+/// page scrolls to it once, when it is first drawn: many rows wait for a
+/// computer's answer.
+@MainActor @Observable
+final class SettingsLinkFocus {
+  static let shared = SettingsLinkFocus()
+  static let scrollId = "settings-link-focus"
+  private(set) var titles: Set<String> = []
+  fileprivate(set) var drawn = false
+
+  func request(_ titles: Set<String>) {
+    drawn = false
+    self.titles = titles
+  }
+}
+
+private struct SettingsLinkTarget: ViewModifier {
+  let title: String?
+
+  func body(content: Content) -> some View {
+    content.background(alignment: .top) {
+      if let title, SettingsLinkFocus.shared.titles.contains(title) {
+        Color.clear
+          .frame(height: 1)
+          .id(SettingsLinkFocus.scrollId)
+          .onAppear { SettingsLinkFocus.shared.drawn = true }
+      }
     }
   }
 }
@@ -266,6 +304,7 @@ struct ADESettingsSection<Content: View, Trailing: View>: View {
     VStack(alignment: .leading, spacing: 12) {
       if title != nil || hint != nil {
         ADESettingsHeader(title: title, hint: hint, symbol: symbol, tint: tint, trailing: trailing)
+          .modifier(SettingsLinkTarget(title: title))
       }
       content()
     }
@@ -358,6 +397,7 @@ struct ADESettingsRow<Control: View>: View {
     .padding(.horizontal, ADEKit.inset)
     .padding(.vertical, 11)
     .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+    .modifier(SettingsLinkTarget(title: title))
   }
 }
 

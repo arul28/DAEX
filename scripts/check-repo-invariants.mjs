@@ -54,7 +54,7 @@
  *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
  *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
  */
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -1808,7 +1808,46 @@ export function checkSettingsMap(root = DEFAULT_ROOT, { cache = null } = {}) {
       errors.push(`${manifestRel}: ${id} links to #${anchor}, but no card has that anchor.`);
     }
   }
+
+  // `daex://settings/<id>` names a card or a page, read in lowercase: a card's
+  // id has a dot and a page's has none, so the two never meet.
+  const linkIds = new Set();
+  for (const { id } of entries) {
+    if (!id.includes(".")) errors.push(`${manifestRel}: ${id} needs a dot, or its link reads as a page's.`);
+    if (linkIds.has(id.toLowerCase())) errors.push(`${manifestRel}: two settings have the link id ${id.toLowerCase()}.`);
+    linkIds.add(id.toLowerCase());
+  }
+  for (const tab of tabIds) {
+    if (tab.includes(".")) errors.push(`${manifestRel}: the page id ${tab} has a dot, so its link reads as a card's.`);
+    linkIds.add(tab);
+  }
+  for (const name of ["LEGACY_TAB_ALIASES", "LEGACY_ENTRY_ALIASES"]) {
+    const body = new RegExp(`${name}\\b[^{]*\\{([\\s\\S]*?)\\n\\};`).exec(manifest)?.[1] ?? "";
+    for (const [, key] of body.matchAll(/^ {2}"?([\w.-]+)"?: "/gm)) linkIds.add(key.toLowerCase());
+  }
+  for (const { file, id } of writtenSettingsLinks(root)) {
+    if (!linkIds.has(id) && !id.startsWith("integrations.mcp-")) errors.push(`${file}: the link settings/${id} names no setting or settings page in ${manifestRel}.`);
+  }
   return errors;
+}
+
+/** Every `daex://settings/<id>` in code, skills and docs; none where git has no files to list (a test's folder). */
+function writtenSettingsLinks(root) {
+  if (!fs.existsSync(path.join(root, ".git"))) return [];
+  const found = spawnSync("git", ["grep", "-IoE", "(ade|daex)://settings/[A-Za-z0-9][A-Za-z0-9.-]*", "--", "apps", "docs", ".claude", ".agents", ":!*.test.*", ":!*/__fixtures__/*", ":!*Tests/*"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  });
+  // 1 is "no match"; anything else is git failing, which must not pass as "no bad link".
+  if (found.status !== 0 && found.status !== 1) throw new Error(`git grep failed: ${found.stderr || found.error?.message}`);
+  return found.stdout.split("\n").filter(Boolean).flatMap((line) => {
+    const at = line.indexOf(":");
+    const id = line.slice(at + 1).replace(/^\w+:\/\/settings\//, "").toLowerCase();
+    // `mcp-<id>` and `mcp-${id}` are templates; a last dot is the sentence's own.
+    return id.endsWith("-") ? [] : [{ file: line.slice(0, at), id: id.replace(/\.+$/, "") }];
+  });
 }
 
 /** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
