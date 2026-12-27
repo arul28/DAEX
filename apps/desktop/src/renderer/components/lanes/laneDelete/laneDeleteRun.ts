@@ -1,3 +1,4 @@
+import { captureError } from "../../../../shared/sentry/capture";
 import { stripElectronErrorWrapper } from "../../../../shared/codedError";
 import { BRAND } from "../../../../shared/brand";
 import { DELETED_LANE_KEEP_DAYS } from "../../../../shared/laneCleanup";
@@ -129,7 +130,11 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   } catch (error) {
     // The answer was lost, not the delete: a lane that left the list was deleted after all.
     const gone = row.machineId != null && isRemoteOutcomeUnknownError(error)
-      && await confirmForeignLaneDeleted(row.machineId, target.laneId).catch(() => false);
+      && await confirmForeignLaneDeleted(row.machineId, target.laneId).catch((confirmError) => {
+        captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
+        return false;
+      });
+    if (!gone) console.warn("[lanes] deleting a lane failed", error);
     row.leave();
     if (row.machineId) requestCrossMachineLanesForMachine(row.machineId);
     return gone ? { pick, deleted: true, stays: [], copied: pick.takeWork } : { pick, deleted: false, stays: [errorText(error)] };
@@ -146,6 +151,7 @@ async function deleteGithubBranchOf({ target, repositoryPin }: LaneDeletePick): 
     await window.ade.lanes.deleteGithubBranch({ branchRef: branch }, repositoryPin);
     return null;
   } catch (error) {
+    console.warn("[lanes] deleting a lane's branch on GitHub failed", error);
     return `The branch ${branch} stays on GitHub: ${errorText(error)}`;
   }
 }
@@ -159,7 +165,9 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
   const row = place.kind === "cloud" && place.pin ? markRow(store, place.pin, target.laneId) : null;
   try {
     // Best effort: a chat that still names the Lead shows as a normal one once the Lead is gone.
-    if (choices.keepChats) await target.releaseChats?.().catch(() => undefined);
+    if (choices.keepChats) {
+      await target.releaseChats?.().catch((error) => console.warn("[lanes] releasing a Lead's kept chats failed", error));
+    }
     if (place.kind === "chats") {
       await place.remove(choices.keepChats);
       return { pick, deleted: true, stays };
@@ -185,6 +193,7 @@ async function deleteElsewhere(store: AppStoreApi, pick: LaneDeletePick, onStep:
       if (choices.keepChats && !place.onlyChats) keptChats = "Its chats stay in Work to read.";
     }
   } catch (error) {
+    console.warn("[lanes] deleting a lane failed", error);
     row?.leave();
     return { pick, deleted: false, stays: [errorText(error)] };
   }

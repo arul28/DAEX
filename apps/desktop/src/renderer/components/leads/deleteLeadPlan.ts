@@ -137,7 +137,10 @@ export function useLeadLaneUsers(
       else {
         listSessionsCached({ laneId, limit: null }, { force: true }, binding)
           .then((sessions) => settle(key, from(sessions), true))
-          .catch(() => settle(key, "Couldn't check who else uses it.", false));
+          .catch((error) => {
+            console.warn("[leads] checking who else uses a lane failed", error);
+            settle(key, "Couldn't check who else uses it.", false);
+          });
       }
     }
     return () => {

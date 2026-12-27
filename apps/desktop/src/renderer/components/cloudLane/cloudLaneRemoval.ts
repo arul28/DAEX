@@ -87,7 +87,7 @@ export async function removeCloudLane(input: {
     if (!mayLose && work.restedAt == null && Date.now() - work.readAt > CHECK_FRESH_MS) {
       onStep("Checking for work that isn't on GitHub…");
       const now = await cloudLaneWorkState(instanceId);
-      if (now.unpushed !== false) return { deleted: false, message: "It has new work since the check. Delete it again to see it." };
+      if (now.unpushed !== false) return { deleted: false, message: "Something changed on it since the check. Delete it again to see what." };
     }
     setCloudLaneDeletePhase(instanceId, "deleting");
     const remove = (withoutCopy: boolean) => {
