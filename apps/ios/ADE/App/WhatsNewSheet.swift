@@ -19,9 +19,16 @@ struct WhatsNewMetrics: Equatable {
   var isSide: Bool { size.width > 600 && size.width > size.height * 0.95 }
   /// A phone on its side.
   var isLow: Bool { size.height < 500 }
+  /// An iPad: the small words and the cards grow with the picture.
+  var big: CGFloat { min(size.width, size.height) > 700 ? 1.32 : 1 }
   var gutter: CGFloat { isLow ? 28 : max(22, min(size.width * 0.06, 56)) }
   var topBar: CGFloat { isLow ? 46 : 58 }
   var footer: CGFloat { isLow ? 60 : 84 }
+
+  /// The cards over a picture: a short one has room for one.
+  func callouts(_ page: WhatsNewPage, over height: CGFloat) -> [WhatsNewPage.Callout] {
+    height < 350 ? Array(page.callouts.prefix(1)) : page.callouts
+  }
 
   var headline: CGFloat {
     let fitted = isSide
@@ -30,9 +37,15 @@ struct WhatsNewMetrics: Equatable {
     return fitted * min(type, 1.12)
   }
   var sentence: CGFloat {
-    let fitted = isSide ? min(max(size.height * 0.026, 14.5), 20) : min(max(size.width * 0.0425, 15), 21)
+    let fitted = isSide ? min(max(size.height * 0.026, 14.5), 22) : min(max(size.width * 0.0425, 15), 24)
     return fitted * type
   }
+}
+
+/// Cuts a page at its sides only: a window running off the right edge must not
+/// show on the next page, while a phone still runs on under the buttons.
+private struct WhatsNewPageEdges: Shape {
+  func path(in rect: CGRect) -> Path { Path(rect.insetBy(dx: 0, dy: -400)) }
 }
 
 struct WhatsNewSheet: View {
@@ -58,11 +71,16 @@ struct WhatsNewSheet: View {
         size: proxy.size, type: min(max(typeScale, 1), 1.3), bottomInset: proxy.safeAreaInsets.bottom
       )
       ZStack(alignment: .top) {
+        // Edge to edge: a page is as wide as the screen, so paging lands on it even
+        // beside a notch on its side. Its content keeps inside the safe area.
         ScrollView(.horizontal) {
           LazyHStack(spacing: 0) {
             ForEach(pages) { page in
               WhatsNewPageView(page: page, metrics: metrics, isCurrent: page.id == pages[index].id)
                 .frame(width: metrics.size.width, height: metrics.size.height)
+                .padding(.leading, proxy.safeAreaInsets.leading)
+                .padding(.trailing, proxy.safeAreaInsets.trailing)
+                .clipShape(WhatsNewPageEdges())
                 .id(page.id)
             }
           }
@@ -73,6 +91,7 @@ struct WhatsNewSheet: View {
         .scrollClipDisabled()
         .scrollPosition(id: $current)
         .disabled(pages.count < 2)
+        .ignoresSafeArea(.container, edges: .horizontal)
         // In front of the pages: a phone taller than its page stands in the clouds.
         WhatsNewClouds(page: index)
         VStack(spacing: 0) {
@@ -130,10 +149,10 @@ struct WhatsNewSheet: View {
       Image("BrandGlyph")
         .resizable()
         .scaledToFit()
-        .frame(height: 19)
+        .frame(height: 19 * metrics.big)
         .accessibilityHidden(true)
       Text("What's new in \(Brand.name)")
-        .font(.system(size: 16 * metrics.type, weight: .semibold))
+        .font(.system(size: 16 * metrics.type * metrics.big, weight: .semibold))
         .lineLimit(1)
         .minimumScaleFactor(0.8)
       Spacer(minLength: 8)
@@ -280,12 +299,12 @@ private struct WhatsNewPageView: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 9) {
         Image(systemName: page.symbol)
-          .font(.system(size: 14, weight: .semibold))
-          .frame(width: 30, height: 30)
+          .font(.system(size: 14 * metrics.big, weight: .semibold))
+          .frame(width: 30 * metrics.big, height: 30 * metrics.big)
           .background(WhatsNewInk.glass, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
           .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(WhatsNewInk.edge.opacity(0.24)))
           .accessibilityHidden(true)
-        Text(page.place).font(.system(size: 14.5 * metrics.type, weight: .semibold))
+        Text(page.place).font(.system(size: 14.5 * metrics.type * metrics.big, weight: .semibold))
       }
       .foregroundStyle(WhatsNewInk.quiet)
       headline
@@ -303,7 +322,7 @@ private struct WhatsNewPageView: View {
         .lineSpacing(metrics.sentence * 0.18)
         .foregroundStyle(WhatsNewInk.quiet)
         .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: 560, alignment: .leading)
+        .frame(maxWidth: 560 * metrics.big, alignment: .leading)
         .padding(.top, metrics.isLow ? 8 : 11)
     }
     .layoutPriority(1)
@@ -426,8 +445,8 @@ private struct WhatsNewPhone: View {
     .frame(height: visible, alignment: .top)
     .overlay {
       WhatsNewCallouts(
-        callouts: page.callouts, frame: CGSize(width: width, height: visible),
-        margin: (shown.width - width) / 2, type: metrics.type, arrived: arrived
+        callouts: metrics.callouts(page, over: visible), frame: CGSize(width: width, height: visible),
+        margin: (shown.width - width) / 2, type: metrics.type, arrived: arrived, k: metrics.big
       )
     }
     .rotation3DEffect(.degrees(metrics.isSide ? -7 : 0), axis: (x: 0, y: 1, z: 0), perspective: 0.35)
@@ -475,8 +494,8 @@ private struct WhatsNewWindow: View {
     .frame(width: frame.width, height: height, alignment: .topLeading)
     .overlay {
       WhatsNewCallouts(
-        callouts: page.callouts, frame: frame, margin: fits ? (shown.width - width) / 2 : 14,
-        type: metrics.type, arrived: arrived, hangs: true, runsOff: !fits
+        callouts: metrics.callouts(page, over: visible), frame: frame, margin: fits ? (shown.width - width) / 2 : 14,
+        type: metrics.type, arrived: arrived, hangs: !metrics.isLow, runsOff: !fits, k: metrics.big
       )
     }
     .padding(.top, headroom + max(0, (visible - height) * 0.3))
@@ -499,15 +518,18 @@ private struct WhatsNewCallouts: View {
   var hangs = false
   /// The picture runs off the right edge: keep the cards on the screen.
   var runsOff = false
+  var k: CGFloat = 1
 
   var body: some View {
-    let overhang = min(max(margin - 12, 0), 64)
+    // Alone, over a short picture, the card stands partly beside it.
+    let alone = callouts.count == 1
+    let overhang = min(max(margin - 12, 0), alone ? 110 : 64 * k)
     ZStack {
       ForEach(Array(callouts.enumerated()), id: \.offset) { order, callout in
-        let trailing = order % 2 == 1 || callouts.count == 1
+        let trailing = order % 2 == 1 || alone
         card(callout)
           .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: min(frame.width * 0.86, 290 * type), alignment: trailing ? .trailing : .leading)
+          .frame(maxWidth: alone ? 290 * type : min(frame.width * 0.86, 290 * type * k), alignment: trailing ? .trailing : .leading)
           .offset(x: trailing ? (runsOff ? -12 : overhang) : -overhang)
           .frame(width: frame.width, height: frame.height, alignment: alignment(order, trailing: trailing))
           .offset(y: offset(order))
@@ -525,28 +547,28 @@ private struct WhatsNewCallouts: View {
 
   private func offset(_ order: Int) -> CGFloat {
     // One over the other, low, so the top of the picture stays readable.
-    let up: CGFloat = order == 0 && callouts.count > 1 ? 74 * type : 0
-    return (hangs ? 34 : -24) - up
+    let up: CGFloat = order == 0 && callouts.count > 1 ? 74 * type * k : 0
+    return (hangs ? 34 : -24 * k) - up
   }
 
   private func card(_ callout: WhatsNewPage.Callout) -> some View {
-    HStack(spacing: 11) {
+    HStack(spacing: 11 * k) {
       Image(systemName: callout.symbol)
-        .font(.system(size: 15, weight: .semibold))
+        .font(.system(size: 15 * k, weight: .semibold))
         .foregroundStyle(.white)
-        .frame(width: 34, height: 34)
-        .background(callout.tint.gradient, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(width: 34 * k, height: 34 * k)
+        .background(callout.tint.gradient, in: RoundedRectangle(cornerRadius: 10 * k, style: .continuous))
       VStack(alignment: .leading, spacing: 1) {
-        Text(callout.title).font(.system(size: 14.5 * type, weight: .bold)).foregroundStyle(WhatsNewInk.words)
-        Text(callout.detail).font(.system(size: 12.5 * type, weight: .medium)).foregroundStyle(WhatsNewInk.quiet)
+        Text(callout.title).font(.system(size: 14.5 * type * k, weight: .bold)).foregroundStyle(WhatsNewInk.words)
+        Text(callout.detail).font(.system(size: 12.5 * type * k, weight: .medium)).foregroundStyle(WhatsNewInk.quiet)
       }
       .fixedSize(horizontal: false, vertical: true)
     }
-    .padding(.leading, 10)
-    .padding(.trailing, 15)
-    .padding(.vertical, 10)
-    .background(WhatsNewInk.glass.opacity(0.96), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
-    .overlay(RoundedRectangle(cornerRadius: 17, style: .continuous).strokeBorder(WhatsNewInk.edge.opacity(0.3)))
+    .padding(.leading, 10 * k)
+    .padding(.trailing, 15 * k)
+    .padding(.vertical, 10 * k)
+    .background(WhatsNewInk.glass.opacity(0.96), in: RoundedRectangle(cornerRadius: 17 * k, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 17 * k, style: .continuous).strokeBorder(WhatsNewInk.edge.opacity(0.3)))
     .shadow(color: callout.tint.opacity(0.3), radius: 16)
     .shadow(color: .black.opacity(0.5), radius: 14, y: 9)
     .accessibilityElement(children: .combine)
@@ -603,7 +625,8 @@ private struct WhatsNewClouds: View {
       var x = (canvas.width - base * shares.reduce(0, +) / 100 * 0.86) / 2
       for (index, share) in shares.enumerated() {
         let width = base * share / 100
-        let height = width * 0.5 * (low ? 0.6 : 1)
+        // Wide on an iPad, never so tall that they cover a page.
+        let height = min(width * 0.5, 124) * (low ? 0.6 : 1)
         let box = CGRect(x: x, y: canvas.height - height + (back ? -20 : 34), width: width, height: height + 60)
         let bounds = cloud.boundingRect
         let place = CGAffineTransform(translationX: box.minX, y: box.minY)
