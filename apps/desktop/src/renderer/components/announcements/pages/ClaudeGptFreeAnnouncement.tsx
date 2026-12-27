@@ -15,7 +15,7 @@ export default function ClaudeGptFreeAnnouncement({ close }: AnnouncementPagePro
       scout={cat}
       callouts={[
         { spot: "top-left", icon: <InfinityIcon weight="bold" />, tint: TINT.green, title: "Unlimited in normal use", detail: "DeepSeek and GLM" },
-        { spot: "bottom-right", icon: <Sparkle weight="fill" />, tint: TINT.amber, title: "More with Plus", detail: "GPT-6.2 Sol, GPT-6.1 Terra, Particle-1" },
+        { spot: "bottom-right", icon: <Sparkle weight="fill" />, tint: TINT.amber, title: "More with Plus", detail: "GPT-6.2 Sol and two others" },
       ]}
       action={{ tipId: "free-models", label: "Try it in a new chat" }}
       picture={{ src: picture, alt: "The model picker open on the free models, with what is left today above them" }}

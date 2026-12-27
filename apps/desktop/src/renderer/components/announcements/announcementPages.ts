@@ -127,7 +127,7 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
   },
   {
     id: "claude-gpt-free",
-    added: "2026-12-27",
+    added: "2026-12-26",
     title: "Claude and GPT for free",
     available: freeClaudeAndGptOffered,
     ...lazyPage(() => import("./pages/ClaudeGptFreeAnnouncement")),
