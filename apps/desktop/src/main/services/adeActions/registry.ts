@@ -1,3 +1,4 @@
+import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
 import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
@@ -213,7 +214,7 @@ import type {
   GetLaneDependencyStatusArgs,
   LaneDependencyStatus,
   ArchiveAndReclaimLaneArgs,
-  DeleteLaneArgs,
+  DeleteLaneRequest,
   DeleteLaneResult,
   FileChangeEvent,
   LaneEnvInitProgress,
@@ -3502,8 +3503,8 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       await runtime.laneService.archive({ laneId }, args?.automatic === true ? { automatic: true } : {});
       releaseLaneRuntimeResources(runtime, laneId);
     },
-    delete: async (args?: DeleteLaneArgs & { automatic?: boolean }): Promise<DeleteLaneResult> => {
-      const laneId = requireNonEmptyString(args?.laneId, "laneId");
+    delete: async (args?: DeleteLaneRequest & { automatic?: boolean }): Promise<DeleteLaneResult> => {
+      const { laneId } = readDeleteLaneTarget(args ?? {});
       const automatic = args?.automatic === true ? { automatic: true } : {};
       const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);

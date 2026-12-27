@@ -132,8 +132,8 @@ export type CloudLaneWorkState = {
   macAtRest?: true;
   /**
    * A resting Linux computer whose backups were not saved at rest: DAEX did
-   * not wake it to check for unpushed work; the caller may offer an explicit
-   * "Wake & check" button (`workState({ instanceId, wake: true })`).
+   * not wake it to check for unpushed work. `workState({ instanceId, wake: true })`
+   * does; no screen offers it.
    */
   canWakeToCheck?: true;
 };

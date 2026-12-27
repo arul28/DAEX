@@ -1,8 +1,12 @@
-import { describe, expect, it } from "vitest";
-import type { CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
+import { describe, expect, it, vi } from "vitest";
+import type { CloudLaneLifeCallRequest, CloudLaneWithoutComputer } from "../../../shared/cloudLaneLife";
 import { SAVED_CHATS_MACHINE_PREFIX } from "../../../shared/cloudSavedChats";
 import { cloudTierHoldsDisk, type CloudTier, type CloudTierShape } from "../../../shared/cloudTiers";
 import type { OpenProjectBinding } from "../../../shared/types/core";
+import type { LaneDeletePick } from "../lanes/laneDelete/laneDeletePlan";
+import { runLaneDeletes } from "../lanes/laneDelete/laneDeleteRun";
+import { confirmDialog } from "../ui/dialog";
+import { dismissToast, getToasts } from "../app/toast/toastStore";
 import { cloudLaneWithoutComputerForBinding } from "./cloudLaneStores";
 import { tierChangeComputerOf, tierChangeRefusal } from "./cloudTierChangeFacts";
 
@@ -120,4 +124,60 @@ describe("grandfathered and legacy disks stay allowed on matching sizes (keepsIt
     expect(tierChangeRefusal({ to, computer: box(1), from: null })).toBeNull();
     expect(tierChangeRefusal({ to, computer: box(1, { type: "performance", os: "mac" }), from: null })).toContain("Mac");
   });
+});
+
+vi.mock("../ui/dialog", async (original) => ({
+  ...await original<typeof import("../ui/dialog")>(),
+  confirmDialog: vi.fn(),
+}));
+
+it("keeps the refreshed rest and chat scope through a batch with a failed save, retry and cancellation", async () => {
+  const pick = (instanceId: string, onlyChats?: string[]): LaneDeletePick => ({
+    target: {
+      key: instanceId, laneId: instanceId, laneName: instanceId, branchRef: null, usedBy: null,
+      place: { kind: "cloud", instanceId, hasLane: true, onlyChats },
+    },
+    choices: { keepChats: true, localBranch: true, githubBranch: false },
+    work: {
+      lines: [], unchecked: false, copyKept: true, readAt: Date.now() - 61_000, message: null,
+      githubBranch: null, canKeepChats: true, running: 0,
+    },
+    takeWork: false,
+    repositoryPin: null,
+  });
+  const deletes: unknown[] = [];
+  let rest = 100;
+  const laneLife = async ({ method, args }: CloudLaneLifeCallRequest) => {
+    if (method === "workState") return { unpushed: false, checkedBy: "backups", restedAt: ++rest };
+    if (method !== "deleteLane") throw new Error(method);
+    deletes.push(args);
+    const { instanceId, withoutCopy, keepChats } = args as Record<string, unknown>;
+    return withoutCopy || instanceId === "saved"
+      ? { ok: true, chatsKept: keepChats }
+      : { ok: false, notSaved: true, message: "Incomplete save" };
+  };
+  const confirm = vi.mocked(confirmDialog).mockResolvedValueOnce(true).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  vi.stubGlobal("window", { ade: { cloud: { laneLife } }, setTimeout: () => 0 });
+  try {
+    const { outcomes, done } = await runLaneDeletes({} as never, [
+      pick("keep"), pick("move", ["moved-chat"]), pick("cancel"), pick("saved"),
+    ]);
+    const first = { instanceId: "keep", skipCheck: true, keepChats: true, onlyIfRestedAt: 101 };
+    const moved = { ...first, instanceId: "move", keepChats: false, onlyChats: ["moved-chat"], onlyIfRestedAt: 102 };
+    expect(deletes).toEqual([
+      first, { ...first, withoutCopy: true }, moved, { ...moved, withoutCopy: true },
+      { ...first, instanceId: "cancel", onlyIfRestedAt: 103 },
+      { ...first, instanceId: "saved", onlyIfRestedAt: 104 },
+    ]);
+    expect(done).toBe(false);
+    expect(outcomes.map(row => [row.deleted, !!row.keptChats, row.stays.length])).toEqual([
+      [true, false, 1], [true, false, 1], [false, false, 0], [true, true, 0],
+    ]);
+    const result = getToasts().find(toast => toast.id === "lane-delete:keep");
+    for (const row of outcomes.slice(0, 2)) expect(result?.message).toContain(row.stays[0]);
+  } finally {
+    dismissToast("lane-delete:keep");
+    confirm.mockReset();
+    vi.unstubAllGlobals();
+  }
 });

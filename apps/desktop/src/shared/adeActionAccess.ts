@@ -93,7 +93,7 @@ export const ADE_ACTION_ACCESS: AdeActionAccessTable = {
       "acknowledgeDependencyStatus", "archive", "archiveAndReclaim", "attachLinearIssueToSession", "attachGitHubIssueToSession",
       "attachJiraIssueToSession",
       "cancelDelete", "cancelGitWrite", "create", "pushCloudStartBranch",
-      "delete", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
+      "delete", "deleteGithubBranch", "deleteLeftoverWorktree", "deleteTemplate", "detachLinearIssueFromSession",
       "detachGitHubIssueFromSession", "diagnosticsActivateFallback",
       "detachJiraIssueFromSession",
       "diagnosticsDeactivateFallback", "diagnosticsRunFullCheck", "diagnosticsRunHealthCheck",

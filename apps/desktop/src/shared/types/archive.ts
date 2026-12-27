@@ -38,7 +38,7 @@ export type ArchivedItem = {
   parentChatId?: string | null;
   /** Lane: the worktree folder is still on disk. */
   worktreePresent?: boolean;
-  /** Lane: the git branch, which a delete from the archive keeps. */
+  /** Lane: the git branch. */
   branchRef?: string | null;
   /**
    * Lane: its folder is still on disk and was archived longer ago than the

@@ -450,6 +450,7 @@ export const IPC = {
   lanesListDeleteProgress: "ade.lanes.delete.progress.list",
   lanesListDeleted: "ade.lanes.deleted.list",
   lanesRestoreDeleted: "ade.lanes.deleted.restore",
+  lanesDeleteGithubBranch: "ade.lanes.deleteGithubBranch",
   lanesRemoveDeleted: "ade.lanes.deleted.remove",
   lanesGetDeleteRisk: "ade.lanes.delete.risk",
   lanesGetReclaimRisk: "ade.lanes.reclaim.risk",
