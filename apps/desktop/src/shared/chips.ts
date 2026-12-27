@@ -361,12 +361,11 @@ export function chipFromDeeplinkTarget(url: string, target: DeeplinkTarget): Chi
 }
 
 /**
- * Whether a deeplink names something this build knows. A setting or page id
- * that is not in this build's lists draws no chip: a guessed pointer is worse
- * than plain text.
+ * Whether a deeplink names something this build can open. A place that is not
+ * in this build's list draws no chip: a guessed pointer is worse than plain
+ * text. An unknown setting does open: Settings says it was not found.
  */
 export function isKnownDeeplinkTarget(target: DeeplinkTarget): boolean {
-  if (target.kind === "settings") return resolveSettingsLink(target.entryId) != null;
   if (target.kind === "open") return openPlaceById(target.place) != null;
   return true;
 }

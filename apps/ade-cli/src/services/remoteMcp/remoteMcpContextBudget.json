@@ -1,4 +1,4 @@
 {
-  "read": { "instructions": 682, "tools": 14220 },
-  "write": { "instructions": 795, "tools": 25182 }
+  "read": { "instructions": 708, "tools": 14220 },
+  "write": { "instructions": 821, "tools": 25182 }
 }

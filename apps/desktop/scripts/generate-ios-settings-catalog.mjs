@@ -110,7 +110,7 @@ function render({ LEGACY_ENTRY_ALIASES, LEGACY_TAB_ALIASES, SETTINGS_ENTRIES, SE
     const link = resolveSettingsLink(id);
     const key = swiftString(id.toLowerCase());
     if (link.kind === "card") {
-      settings.push(`    ${key}: Setting(path: ${swiftString(settingsEntryLabel(link.entry))}, page: ${swiftString(link.entry.tab)}, locked: ${settingIsProtected(link.entry.id)}),`);
+      settings.push(`    ${key}: Setting(id: ${swiftString(link.entry.id.toLowerCase())}, path: ${swiftString(settingsEntryLabel(link.entry))}, page: ${swiftString(link.entry.tab)}, locked: ${settingIsProtected(link.entry.id)}),`);
     } else {
       pages.push(`    ${key}: Page(path: ${swiftString(settingsLinkLabelPath(link).join(" › "))}, id: ${swiftString(link.tab)}),`);
     }
@@ -126,6 +126,8 @@ import Foundation
 
 enum WorkSettingsCatalog {
   struct Setting: Equatable {
+    /// Today's id: an older name of a setting gives the one that took over.
+    let id: String
     /// Where the setting sits, as the desktop sidebar names it.
     let path: String
     /// The desktop page it is on.

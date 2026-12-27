@@ -132,6 +132,7 @@ struct CloudDashboardScreen: View {
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: store.syncService.settingsRequestedAnchor) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: store.phase) { _, _ in scrollIfRequested(proxy) }
+      .onChange(of: store.account == nil) { _, _ in scrollIfRequested(proxy) }
     }
     .onGeometryChange(for: Bool.self) { $0.size.width >= ADESettingsPageLayout.readingWidth } action: { wide = $0 }
     .adeAtmosphericBackground(onClose == nil ? .subtle : .sheet, accent: CloudBrandColor.mark)
@@ -157,6 +158,8 @@ struct CloudDashboardScreen: View {
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }
     if case .failed = store.phase { return }
+    // The invite card comes with the account, after the computers.
+    if target == "cloud-invite", store.account == nil { return }
     DispatchQueue.main.async {
       if reduceMotion {
         proxy.scrollTo(target, anchor: .top)

@@ -20,7 +20,7 @@ import { focusWorkSession } from "../../lib/workSessionRequests";
 import { chatDraftMachineId, openStartChatDraft } from "../../lib/workDraft";
 import { laneOwnedByBranch } from "../app/InboundDeeplinkModal";
 import { showToast } from "../app/toast/toastStore";
-import { isComputerSettingsEntry, resolveSettingsLink, settingsRouteFor, settingUnavailableReason } from "../settings/settingsManifest";
+import { isComputerSettingsEntry, resolveSettingsLink, settingsLinkUnavailableReason, settingsRouteFor, settingsTabLabel } from "../settings/settingsManifest";
 import { requestWorkTool } from "../terminals/workToolRequests";
 import { rootAppStoreApi, selectActiveProjectStateKey } from "../../state/appStore";
 import type { ContextMenuEntry } from "../ui/ContextMenu";
@@ -111,7 +111,8 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
     });
     return;
   }
-  if (chip.kind === "ade_link") {
+  // An unknown setting still opens Settings, which says it was not found.
+  if (chip.kind === "ade_link" && !(source.origin === "deeplink" && source.target.kind === "settings")) {
     if (source.origin === "deeplink" && source.target.kind === "call") {
       openAdeDeeplink(source.url);
       return;
@@ -223,9 +224,9 @@ export function openChipTarget(chip: Chip, context: ChipActionContext): void {
  */
 function openSettingFromChat(target: DeeplinkSettingsTarget, scope: ChatRuntimeScope): void {
   const link = resolveSettingsLink(target.entryId);
-  const unavailable = link?.kind === "card" ? settingUnavailableReason(link.entry) : null;
-  if (link?.kind === "card" && unavailable) {
-    showToast({ title: link.entry.label, message: unavailable });
+  const unavailable = link ? settingsLinkUnavailableReason(link) : null;
+  if (link && unavailable) {
+    showToast({ title: link.kind === "card" ? link.entry.label : settingsTabLabel(link.tab), message: unavailable });
     return;
   }
   navigateToAppTarget({
@@ -236,7 +237,7 @@ function openSettingFromChat(target: DeeplinkSettingsTarget, scope: ChatRuntimeS
     machineId: link?.kind === "card" && isComputerSettingsEntry(link.entry)
       ? target.machineId ?? chatSettingsMachineId(scope)
       : target.machineId ?? null,
-    settingsProjectId: target.projectId ?? null,
+    ...(target.projectId ? { settingsProjectId: target.projectId } : {}),
   });
 }
 

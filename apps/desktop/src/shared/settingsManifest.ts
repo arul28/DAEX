@@ -24,6 +24,9 @@ import { PROVIDER_DISPLAY_NAME } from "./providers";
 import { type SettingScope, type SettingWebScope } from "./types/settingsScope";
 import { BRAND } from "./brand";
 import { THIS_MACHINE_ID } from "./machineIdentity";
+import { SETTINGS_PROJECT_PARAM } from "./settingsLinkParams";
+
+export { SETTINGS_PROJECT_PARAM };
 export type { SettingScope, SettingWebScope } from "./types/settingsScope";
 
 export const SETTINGS_TAB_IDS = [
@@ -2284,7 +2287,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
   {
     id: "passwords.logins",
     label: "Saved logins",
-    keywords: ["password", "login", "sign in", "site", "username", "vault", "credential", "authenticator", "2fa"],
+    keywords: ["password", "login", "sign in", "site", "username", "vault", "credential", "authenticator", "2fa", "2fa code"],
     tab: "passwords",
     anchor: "passwords-logins",
     scope: "account",
@@ -2509,11 +2512,22 @@ export const LEGACY_TAB_ANCHORS: Readonly<Record<string, string>> = {
   "session-lifecycle": "session-lifecycle",
   "project-location": "project-location",
   "project-agents": "budget-cap",
+  // One integration's page opens from its card.
+  github: "github-connection",
+  linear: "linear-connection",
+  jira: "jira-connection",
+  mcp: "mcp-servers",
+  "mcp-servers": "mcp-servers",
 };
+
+/** A link can name anything (`constructor`): only the list's own keys count. */
+function legacyName(names: Readonly<Record<string, string>>, key: string): string | null {
+  return Object.prototype.hasOwnProperty.call(names, key) ? names[key]! : null;
+}
 
 export function legacyTabAnchor(value: string | null | undefined): string | null {
   const raw = value?.trim().toLowerCase() ?? "";
-  return raw ? (LEGACY_TAB_ANCHORS[raw] ?? null) : null;
+  return raw ? legacyName(LEGACY_TAB_ANCHORS, raw) : null;
 }
 
 /**
@@ -2549,6 +2563,8 @@ export const LEGACY_HASH_ALIASES: Readonly<Record<string, string>> = {
   "cloud-ready": "integrations.ade-cloud-spending",
   // Legacy Browser settings anchor.
   "browser-settings": "general.browser-settings",
+  // The card is not built yet (`BRING_YOUR_OWN_CLOUD_ENABLED`).
+  "cloud-own-provider": "integrations.ade-cloud",
 };
 
 /** ADE Cloud's settings: they do not exist for an account not on its access list. */
@@ -2575,7 +2591,7 @@ export function isSettingsTabId(value: string): value is SettingsTabId {
 
 export function settingsEntryById(id: string): SettingEntry | null {
   const raw = id.trim().toLowerCase();
-  return ENTRIES_BY_ID.get(raw) ?? ENTRIES_BY_ID.get(LEGACY_ENTRY_ALIASES[raw] ?? "") ?? null;
+  return ENTRIES_BY_ID.get(raw) ?? ENTRIES_BY_ID.get(legacyName(LEGACY_ENTRY_ALIASES, raw) ?? "") ?? null;
 }
 
 /**
@@ -2586,7 +2602,7 @@ export function resolveSettingsTab(value: string | null | undefined): SettingsTa
   const raw = value?.trim().toLowerCase() ?? "";
   if (!raw) return null;
   if (isSettingsTabId(raw)) return raw;
-  return LEGACY_TAB_ALIASES[raw] ?? null;
+  return legacyName(LEGACY_TAB_ALIASES, raw) as SettingsTabId | null;
 }
 
 /**
@@ -2598,7 +2614,7 @@ export function resolveSettingsHash(hash: string | null | undefined): SettingEnt
   if (!raw) return null;
   const direct = ENTRIES_BY_ANCHOR.get(raw);
   if (direct) return direct;
-  const aliased = LEGACY_HASH_ALIASES[raw];
+  const aliased = legacyName(LEGACY_HASH_ALIASES, raw);
   return aliased ? settingsEntryById(aliased) : null;
 }
 
@@ -2633,8 +2649,6 @@ export function settingsLinkLabelPath(link: SettingsLink, machineName?: string |
 
 /** The param that names the link itself, so Settings can say why it can't show it. */
 export const SETTINGS_LINK_PARAM = "link";
-/** The param that opens one project's page in Your projects. */
-export const SETTINGS_PROJECT_PARAM = "projectDetails";
 
 /**
  * The `/settings` route a `daex://settings/<id>` link opens. Settings reads

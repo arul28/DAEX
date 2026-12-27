@@ -277,7 +277,7 @@ export function createRemoteMcpProtocol(deps: {
     "Pass `machine` (name, hostname or key from machines_list; or \"all\" on list tools) when multiple machines are online; chat-id tools, machines_list, bots_*, follow and events_poll need none.",
     "`project` takes a local id, cross-machine accountProjectId (`ap_…`), owner/name, name or path.",
     "Track chats live with `follow` (pushes if a webhook is set, else poll `events_poll` with ISO `since`).",
-    "DAEX settings: `settings find <words>`; link one as `https://ade-app.dev/open?type=settings&id=<id>`.",
+    "DAEX settings: run `settings find <words>` and put its link in your reply, as `https://ade-app.dev/open?type=settings&id=<id>`.",
     "Read `daex-mcp-client` prompt (or `skill show daex-mcp-client`) for full workflow.",
     // Only for an account with ADE Cloud: the same answer that lists the `daex-cloud` prompt.
     ...(isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills()) ? [] : ["Before a DAEX Cloud lane, run `cloud status` and follow `daex-cloud`."]),

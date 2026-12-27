@@ -46,7 +46,7 @@ struct ADESettingsPage<Content: View>: View {
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: scrollToId) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: SettingsLinkFocus.shared.drawn) { _, drawn in
-        if drawn { scroll(proxy, to: SettingsLinkFocus.scrollId) }
+        if drawn { scroll(proxy, to: SettingsLinkFocus.scrollId) { SettingsLinkFocus.shared.finish() } }
       }
     }
     .background {
@@ -91,6 +91,16 @@ final class SettingsLinkFocus {
   func request(_ titles: Set<String>) {
     drawn = false
     self.titles = titles
+  }
+
+  /// Once: a row drawn again later (a refresh, Back) must not scroll. The
+  /// scroll still needs its target, so this waits until it ends.
+  fileprivate func finish() {
+    let done = titles
+    Task {
+      try? await Task.sleep(for: .milliseconds(500))
+      if titles == done { request([]) }
+    }
   }
 }
 

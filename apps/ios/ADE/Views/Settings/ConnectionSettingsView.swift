@@ -1298,7 +1298,8 @@ private struct SettingsProjectsPage: View {
     }
     // After the publish: the new value is not readable, or clearable, inside it.
     .onReceive(syncService.$settingsRequestedAnchor) { _ in Task { @MainActor in openLinkedProject() } }
-    .onChange(of: projects.isEmpty) { _, _ in openLinkedProject() }
+    .onChange(of: store.phase) { _, _ in openLinkedProject() }
+    .onChange(of: account.phase) { _, _ in openLinkedProject() }
     .task(id: account.phase == .signedIn) {
       if account.phase == .signedIn && store.liveProjects.isEmpty {
         await store.refresh()
@@ -1306,10 +1307,12 @@ private struct SettingsProjectsPage: View {
     }
   }
 
-  /// Once the list is read: before that, every project looks removed.
+  /// Once the first read ends: before that, every project looks removed. With
+  /// no list (signed out, offline), the page says why and the link is spent.
   private func openLinkedProject() {
-    guard let id = syncService.settingsRequestedAnchor, id.hasPrefix("ap_"), account.phase == .signedIn, !projects.isEmpty else { return }
+    guard let id = syncService.settingsRequestedAnchor, ADEDeepLinkURLParsing.isAccountProjectId(id), account.phase != .loading else { return }
+    if account.phase == .signedIn, projects.isEmpty, store.phase == .inactive || store.phase == .loading { return }
     syncService.settingsRequestedAnchor = nil
-    linkedProject = LinkedProject(id: id)
+    if account.phase == .signedIn, !projects.isEmpty || store.phase == .ready { linkedProject = LinkedProject(id: id) }
   }
 }

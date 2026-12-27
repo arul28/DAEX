@@ -80,7 +80,7 @@ import { permissionModePresentation } from "../shared/permissionModePickerOption
 import { fixedFrameOf, fixedRect, fixedViewport } from "../../lib/webZoom";
 import type { ChatMentionSuggestion } from "../../../shared/types/chatMentions";
 import { McpMentionCardBody } from "./McpMentionCardBody";
-import { resolveSettingsLink, settingsEntryLabel, settingsLinkLabelPath, settingUnavailableReason } from "../settings/settingsManifest";
+import { resolveSettingsLink, settingsEntryLabel, settingsLinkLabelPath, settingsLinkUnavailableReason } from "../settings/settingsManifest";
 import { settingAgentAccess, settingIsProtected } from "../../../shared/settingsAgentAccess";
 import { withChatPin } from "./chatMachinePin";
 import { laneDisplayName, sessionLaneDisplayName } from "../../../shared/laneDisplayName";
@@ -409,7 +409,7 @@ export async function loadChipCardData(
     // Read from this build's own lists, never the chat: nothing to fetch.
     const link = resolveSettingsLink(target.entryId);
     if (!link) return null;
-    if (link.kind === "page") return { kind: "setting", path: settingsLinkLabelPath(link).join(" › "), accessNote: null, locked: false, unavailable: null };
+    if (link.kind === "page") return { kind: "setting", path: settingsLinkLabelPath(link).join(" › "), accessNote: null, locked: false, unavailable: settingsLinkUnavailableReason(link) };
     const { entry } = link;
     const access = settingAgentAccess(entry.id);
     return {
@@ -417,7 +417,7 @@ export async function loadChipCardData(
       path: settingsEntryLabel(entry),
       accessNote: access.agent === "can" ? null : `${access.agent === "asks" ? "Agents ask you before they change this." : "Only you can change this."} ${access.explanation}`,
       locked: settingIsProtected(entry.id),
-      unavailable: settingUnavailableReason(entry),
+      unavailable: settingsLinkUnavailableReason(link),
     };
   }
   if (target.kind === "skill") {

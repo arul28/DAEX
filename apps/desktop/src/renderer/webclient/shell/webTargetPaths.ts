@@ -56,9 +56,7 @@ export function targetToWebPath(target: DeeplinkTarget): string {
       if (target.branch) params.set("branch", target.branch);
       return withQuery("/work", params);
     case "settings":
-      // The web client has one machine (the bound one), so `machineId` has
-      // no page to pick here.
-      return settingsLinkRoute({ entryId: target.entryId, projectId: target.projectId });
+      return settingsLinkRoute(target);
     case "lane-share":
       params.set("grant", target.grantId);
       return withQuery("/shared", params);

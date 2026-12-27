@@ -97,7 +97,7 @@ const HELP_LINK = [
   "  daex link pr <owner/repo> <number>",
   "  daex link linear-issue <ADE-123> [--branch <branch>]",
   "  daex link settings <page-or-card-id>   # find the id with `daex settings find <words>`",
-  "  daex link settings projects <ap_…>     # one project, by its id in `daex projects list`",
+  "  daex link settings projects <ap_…>     # one project, by its id in `daex projects list --account --text`",
   "  daex link call bot <scout-id>",
   "  daex link call session <session-id> [--lane <lane-uuid>]",
   "  daex link <url>            # round-trip — parse + re-print canonical form",
@@ -534,7 +534,7 @@ function buildLinkPlan(args: string[]): LinkPlan {
       );
     }
     if (projectId && (settingsLinkTab(link) !== "projects" || !isAccountProjectId(projectId))) {
-      throw new CliDeeplinkUsageError("Only `daex link settings projects` takes a second id: an account project's (`ap_…`, from `daex projects list`).");
+      throw new CliDeeplinkUsageError("Only `daex link settings projects` takes a second id: an account project's (`ap_…`, from `daex projects list --account --text`).");
     }
     return plan({ kind: "settings", entryId: link.kind === "card" ? link.entry.id : link.tab, ...(projectId ? { projectId } : {}) });
   }

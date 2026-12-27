@@ -1,5 +1,8 @@
 import { LANE_SHARE_GRANT_ID_PATTERN, laneShareLinkTokenOf } from "./laneShareDirectory";
 import { isBotId } from "./types/bots";
+import { isAccountProjectId, isValidOpaqueId, readSettingsLink, type SettingsLinkTarget } from "./settingsLinkParams";
+
+export { ACCOUNT_PROJECT_ID_PATTERN, isAccountProjectId } from "./settingsLinkParams";
 // ---------------------------------------------------------------------------
 // ADE deeplinks — URL builder + parser shared across main / renderer / CLI.
 // ---------------------------------------------------------------------------
@@ -134,13 +137,6 @@ export type DeeplinkOwnership = {
    */
   accountProjectId?: string;
 };
-
-/** The account project id pattern of the account directory (`ap_` and 32 hex). */
-export const ACCOUNT_PROJECT_ID_PATTERN = /^ap_[0-9a-f]{32}$/;
-
-export function isAccountProjectId(value: unknown): value is string {
-  return typeof value === "string" && ACCOUNT_PROJECT_ID_PATTERN.test(value);
-}
 
 /** Link kinds that name the computer and project they belong to. */
 export type OwnedDeeplinkTarget =
@@ -327,12 +323,7 @@ export type DeeplinkLinearIssueTarget = {
  * manifest id (`resolveSettingsLink`). `machineId` picks the Computer page's
  * machine; `projectId` (`ap_…`) opens one project on Your projects.
  */
-export type DeeplinkSettingsTarget = {
-  kind: "settings";
-  entryId: string;
-  machineId?: string;
-  projectId?: string;
-};
+export type DeeplinkSettingsTarget = SettingsLinkTarget;
 
 /** A page from the `open` list (`shared/openPlaces.ts`). Chat clicks only. */
 export type DeeplinkOpenPlaceTarget = {
@@ -444,10 +435,7 @@ const LINEAR_ID_RE = /^[A-Za-z][A-Za-z0-9]{0,9}-\d{1,9}$/;
 const BRANCH_BAD_RE = /(^|\/)\.\.($|\/)|[\x00-\x1f\x7f]/;
 const OPAQUE_ID_BAD_RE = /[\x00-\x1f\x7f]/;
 const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
-// Manifest ids (`agents.provider.claude`) and place names (`prs`). Checked for
-// shape only: whether the id is a real setting is the reader's call, so a link
-// from a newer ADE still parses on an older one and simply draws no chip.
-const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
+// Place names (`prs`), checked for shape only: whether one is real is the reader's call.
 const OPEN_PLACE_RE = /^[a-z][a-z0-9-]{0,39}$/;
 
 function isValidGhOwner(value: string): boolean {
@@ -466,13 +454,6 @@ function isValidBranch(value: string): boolean {
   if (!value || value.length > 255) return false;
   if (value.startsWith("/") || value.endsWith("/") || value.endsWith(".lock")) return false;
   if (BRANCH_BAD_RE.test(value)) return false;
-  return true;
-}
-
-function isValidOpaqueId(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > 512) return false;
-  if (OPAQUE_ID_BAD_RE.test(trimmed)) return false;
   return true;
 }
 
@@ -1129,23 +1110,9 @@ function buildLaneShareTarget(grantIdRaw: string, rawUrl: string): ParseResult {
 }
 
 function buildSettingsTarget(entryIdRaw: string, searchParams: URLSearchParams, rawUrl: string): ParseResult {
-  const entryId = entryIdRaw.trim().toLowerCase();
-  if (!SETTINGS_ENTRY_ID_RE.test(entryId)) {
-    return { ok: false, error: { kind: "malformed", reason: "invalid setting id" }, rawUrl };
-  }
-  const machineId = searchParams.get("machine")?.trim() ?? "";
-  if (machineId && !isValidOpaqueId(machineId)) {
-    return { ok: false, error: { kind: "malformed", reason: "invalid machine id" }, rawUrl };
-  }
-  const projectId = searchParams.get("project")?.trim() ?? "";
-  if (projectId && !isAccountProjectId(projectId)) {
-    return { ok: false, error: { kind: "malformed", reason: "invalid project id" }, rawUrl };
-  }
-  return {
-    ok: true,
-    target: { kind: "settings", entryId, ...(machineId ? { machineId } : {}), ...(projectId ? { projectId } : {}) },
-    rawUrl,
-  };
+  const target = readSettingsLink(entryIdRaw, searchParams);
+  if (typeof target === "string") return { ok: false, error: { kind: "malformed", reason: `invalid ${target} id` }, rawUrl };
+  return { ok: true, target, rawUrl };
 }
 
 function parseHttpsParams(url: URL, rawUrl: string): ParseResult {
@@ -1557,7 +1524,7 @@ export function deeplinkToNavigationTarget(target: DeeplinkTarget): AppNavigatio
         branch: target.branch ?? null,
       };
     case "settings":
-      return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null, settingsProjectId: target.projectId ?? null };
+      return { kind: "settings", entryId: target.entryId, machineId: target.machineId ?? null, ...(target.projectId ? { settingsProjectId: target.projectId } : {}) };
     case "lane-share":
       return { kind: "lane-share", grantId: target.grantId };
     case "lane-share-link":

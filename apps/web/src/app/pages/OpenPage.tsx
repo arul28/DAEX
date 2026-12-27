@@ -26,6 +26,7 @@ import { cn } from "../../lib/cn";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { MARKETING_FEATURES } from "../../lib/marketingAnalytics";
 import { BRAND } from "../../../../desktop/src/shared/brand";
+import { isAccountProjectId, readSettingsLink } from "../../../../desktop/src/shared/settingsLinkParams";
 
 type OpenTarget =
   | { kind: "lane"; laneId: string; envelope?: OpenEnvelope; ownership?: OpenOwnership; accountProjectId?: string }
@@ -78,8 +79,6 @@ type OpenEnvelope = {
 const CANONICAL_OPEN_ORIGIN = "https://ade-app.dev";
 
 // The desktop parser's shapes (`shared/deeplinks.ts`): ADE refuses anything else.
-const ACCOUNT_PROJECT_ID_RE = /^ap_[0-9a-f]{32}$/;
-const SETTINGS_ENTRY_ID_RE = /^[a-z0-9][a-z0-9.-]{0,95}$/;
 const BOT_ID_RE = /^(?:cto_[a-z2-7]{20}|bot_[a-z2-7]{26})$/;
 // A lane share invite names its grant only; the account directory decides who may see it.
 const LANE_SHARE_GRANT_ID_RE = /^ls_[0-9a-f]{32}$/;
@@ -149,7 +148,7 @@ function readSessionMachineHint(params: URLSearchParams): string | null {
 function readAccountProjectId(params: URLSearchParams): string | undefined | null {
   const raw = params.get("accountProjectId");
   if (raw == null) return undefined;
-  return ACCOUNT_PROJECT_ID_RE.test(raw.trim()) ? raw.trim() : null;
+  return isAccountProjectId(raw.trim()) ? raw.trim() : null;
 }
 
 function parseQuery(search: string): OpenTarget {
@@ -295,17 +294,8 @@ function parseQuery(search: string): OpenTarget {
     }
   }
   if (type === "settings") {
-    const entryId = (params.get("id") ?? "").toLowerCase();
-    if (SETTINGS_ENTRY_ID_RE.test(entryId)) {
-      const machineId = (params.get("machine") ?? "").trim();
-      const projectId = params.get("project") ?? "";
-      return {
-        kind: "settings",
-        entryId,
-        ...(machineId && machineId.length <= 512 && !MACHINE_ID_BAD_RE.test(machineId) ? { machineId } : {}),
-        ...(ACCOUNT_PROJECT_ID_RE.test(projectId) ? { projectId } : {}),
-      };
-    }
+    const target = readSettingsLink(params.get("id") ?? "", params);
+    if (typeof target !== "string") return target;
   }
   return { kind: "unknown" };
 }

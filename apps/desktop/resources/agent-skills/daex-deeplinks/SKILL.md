@@ -76,8 +76,8 @@ daex://open/<page>            # a DAEX page (prs, lanes, history, connections…
   account"). Do not guess an id: a wrong one only opens Settings with a message.
 - Outside a DAEX chat (an email, Slack, a PR), send the https form:
   `daex link settings <id>`.
-- `daex link settings projects <ap_…>` opens one project (`daex projects list`
-  prints the id).
+- `daex link settings projects <ap_…>` opens one project
+  (`daex projects list --account --text` prints the id).
 
 - The chip's label comes from DAEX's own settings list, not from your text,
   and a click opens the card; a page for one computer opens on the chat's

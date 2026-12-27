@@ -418,11 +418,11 @@ final class DeepLinkRouter {
       SyncService.shared?.settingsPresented = true
       return
     }
-    if route == .deletedArchived, let path = WorkSettingsCatalog.settings[id.lowercased()]?.path {
-      SyncService.shared?.presentDeletedArchived(path == WorkSettingsCatalog.settings["archive.items"]?.path ? .archive : .recentlyDeleted)
+    if route == .deletedArchived, let card = WorkSettingsCatalog.settings[id.lowercased()] {
+      SyncService.shared?.presentDeletedArchived(card.id == "archive.items" ? .archive : .recentlyDeleted)
       return
     }
-    let project = route == .projects ? query["project"] : nil
+    let project = route == .projects && ADEDeepLinkURLParsing.isAccountProjectId(query["project"]) ? query["project"] : nil
     SyncService.shared?.presentSettings(route, anchor: project ?? target.anchor, cards: Self.settingsCards(for: id))
   }
 
@@ -435,21 +435,42 @@ final class DeepLinkRouter {
     return ADEToastMessage(text: path, kind: .info, detail: "Open \(Brand.name) on your computer to change this.")
   }
 
+  /// Desktop cards the phone's page of the same name does not have. Their link
+  /// says so instead of opening a page without them. A desktop page the phone
+  /// does not have at all needs no line here.
+  static let settingsNotOnPhone: Set<String> = [
+    "account.privatenetwork", "ade-mcp.computers", "general.quit-confirmation", "general.keep-awake",
+    "behaviour.terminal-shell", "chat.continue-after-restart",
+    "general.update-track", "general.auto-updates",
+    "advanced.import-apps", "advanced.database-copies", "general.background-service", "general.ade-cli",
+    "general.reset", "machines.memory",
+    "appearance.background", "appearance.schedule", "appearance.interface-font", "appearance.code-font",
+    "appearance.zoom", "appearance.reduce-motion", "appearance.terminal",
+    "lanes-git.lanes", "storage.session-lifecycle", "lanes-git.release-settled",
+    "mcp.found", "integrations.github-reminders", "integrations.github-issues-top-bar",
+    "integrations.linear-top-bar", "integrations.jira-top-bar", "integrations.jira-projects",
+    "notifications.completion-sound", "notifications.notch", "activity.sounds", "activity.dock-badge", "activity.machines",
+    "passwords.settings",
+  ]
+
   /// The page (and card, where the page scrolls to it) a desktop settings id
   /// opens on the phone. The desktop's page decides; only the differences are
-  /// named here. No route: the phone has no such page, or no such id exists.
+  /// named here. No route: the phone has no such page or card, or no such id exists.
   static func settingsTarget(for id: String) -> (route: SettingsRoute?, anchor: String?) {
-    let id = id.lowercased()
+    let card = WorkSettingsCatalog.settings[id.lowercased()]
+    let id = card?.id ?? id.lowercased()
+    // The look of the desktop's chats is on its Chat page; the phone has none of it.
+    if settingsNotOnPhone.contains(id) || (card?.page == "chat" && id.hasPrefix("appearance.")) { return (nil, nil) }
     switch id {
-    case "integrations.github", "integrations.github-reminders", "integrations.github-issues-top-bar":
+    case "integrations.github":
       return (.integrations, "github")
-    case "integrations.linear", "integrations.linear-top-bar":
+    case "integrations.linear":
       return (.integrations, "linear")
-    case "integrations.jira", "integrations.jira-projects", "integrations.jira-top-bar":
+    case "integrations.jira":
       return (.integrations, "jira")
     case "integrations.appstore":
       return (.integrations, "appstore")
-    case "mcp.servers", "mcp.found", _ where id.hasPrefix("integrations.mcp-"):
+    case "mcp.servers", _ where id.hasPrefix("integrations.mcp-"):
       return (.integrations, "mcp")
     case "integrations.ade-cloud-sign-ins":
       return (.adeCloud, "cloud-sign-ins")
@@ -463,15 +484,15 @@ final class DeepLinkRouter {
     case "account.profile", "account.sign-out", "account.promo-code", "account", "profile":
       return (.account, nil)
     default:
-      guard let page = WorkSettingsCatalog.settings[id]?.page ?? WorkSettingsCatalog.pages[id]?.id else { return (nil, nil) }
+      guard let page = card?.page ?? WorkSettingsCatalog.pages[id]?.id else { return (nil, nil) }
       return (SettingsRoute.allCases.first { $0.desktopPage == page }, nil)
     }
   }
 
   /// Where the phone's page shows a desktop card: the title of its section or
-  /// row there. None: the phone does not have the card, or it is the page's first.
+  /// row there. None: the page's first card, or the page itself shows it.
   static func settingsCards(for id: String) -> Set<String> {
-    let id = id.lowercased()
+    let id = WorkSettingsCatalog.settings[id.lowercased()]?.id ?? id.lowercased()
     switch id {
     case "account.sign-out": return ["Leaving"]
     case "account.promo-code": return ["Invite", "Promo code"]

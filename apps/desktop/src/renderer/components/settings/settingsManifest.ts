@@ -17,6 +17,8 @@ import {
   type SettingWebScope,
   type SettingsTab,
   type SettingsTabId,
+  settingsLinkTab,
+  type SettingsLink,
 } from "../../../shared/settingsManifest";
 import { ADE_CLOUD_SIGNED_OUT_SENTENCE } from "../../../shared/adeCloudMachine";
 import { adeCloudEnabled } from "../../state/cloudAccess";
@@ -198,7 +200,24 @@ export function settingUnavailableReason(entry: SettingEntry): string | null {
   if (entry.webOnly && !isWebClientMode()) return `This setting is only in the ${BRAND.NAME} web app.`;
   if (isWebClientMode()) {
     if (entry.web === "hidden") return `Open ${BRAND.NAME} on your computer to change this.`;
-    return "Connect to a project to change this.";
+    return CONNECT_A_PROJECT_REASON;
   }
   return "Open a project to change this.";
+}
+
+/** The web app has no computer to write to. The page's own banner says it too. */
+export const CONNECT_A_PROJECT_REASON = "Connect to a project to change this.";
+
+/**
+ * Why this window can't show what a settings link names (a card or a whole
+ * page), or null when it can. A chat's chip, a link from outside and the web
+ * app all ask here.
+ */
+export function settingsLinkUnavailableReason(link: SettingsLink, tabs: readonly SettingsTab[] = availableSettingsTabs()): string | null {
+  const tab = settingsLinkTab(link);
+  const pageOpen = tabs.some((candidate) => candidate.id === tab);
+  if (link.kind === "page" && pageOpen) return null;
+  const entry = link.kind === "card" ? link.entry : SETTINGS_ENTRIES.find((candidate) => candidate.tab === tab && !candidate.webOnly);
+  // The page can be out of reach though its card is not: Settings with no project.
+  return (entry ? settingUnavailableReason(entry) : null) ?? (pageOpen ? null : "Open a project to change this.");
 }
