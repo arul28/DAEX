@@ -797,6 +797,10 @@ export class RemoteConnectionPool {
   private readonly uploadMeterByTargetId = new Map<string, LinkMeter>();
   /** The live connection's client per machine: the link summary log, its liveness, a ping on it (`pingOpenLink`). */
   private readonly clientByTargetId = new Map<string, RuntimeRpcClient>();
+  private readonly projectRefusals = new WeakMap<RuntimeRpcClient, {
+    target: RemoteRuntimeTarget;
+    ids: WeakMap<Error, string>;
+  }>();
   /** The link check out per machine: maintenance, a waiting call and a timed-out call share it. */
   private readonly linkChecks = new SharedLinkChecks();
   private readonly evictionListeners = new Set<
@@ -1171,6 +1175,13 @@ export class RemoteConnectionPool {
       ssh: ssh.ssh,
       result: ssh.result,
     };
+  }
+
+  /** Only the open link that refused this id can answer a follow-up list and read. */
+  projectRefusalLink(targetId: string, projectId: string, error: unknown): { target: RemoteRuntimeTarget } | null {
+    const client = this.openClient(targetId);
+    const link = client && this.projectRefusals.get(client);
+    return error instanceof Error && link?.ids.get(error) === projectId ? link : null;
   }
 
   async projects(targetId: string): Promise<unknown> {
@@ -1838,6 +1849,17 @@ export class RemoteConnectionPool {
     try {
       value = await callWith(conditionalKey ? this.conditionalResults.etagFor(conditionalKey) : null);
     } catch (error) {
+      // ProjectScopeRegistry.get refuses before dispatch. An action's own
+      // { ok: false } reply below can contain the same text and must stand.
+      if (error instanceof Error && !expectedErrorKind(error)
+        && error.message === `Remote ${BRAND.NAME} service method ade/actions/call failed (code -32603): Unknown projectId: ${projectId}`) {
+        let link = this.projectRefusals.get(entry.client);
+        if (!link) {
+          link = { target: entry.result.target, ids: new WeakMap() };
+          this.projectRefusals.set(entry.client, link);
+        }
+        link.ids.set(error, projectId);
+      }
       if (optionalFallback && optionalFallbackKey && isRemoteActionNotCallableError(error)) {
         this.unsupportedOptionalActionKeys.add(optionalFallbackKey);
         return optionalFallback;
