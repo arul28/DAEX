@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { CLOUD_BACKUP_MAX_REPORT_LANES, SAVED_STASHES_LINE_ID } from "../../../../account-directory/src/cloud/contract";
-import { fakeServer, setOriginUrl } from "../../test/cloudLaneBackupServer";
+import { fakeServer, setOriginUrl, treeOf } from "../../test/cloudLaneBackupServer";
 import { pushCloudComputerWork, saveStashesAfterPush, withStashLine } from "../power/cloudPushWork";
 import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { initializeOrRepairAdeProject } from "../../../../desktop/src/main/services/projects/adeProjectService";
@@ -92,23 +92,6 @@ function makeUnpushedWork(source: string): void {
   fs.symlinkSync("README.md", path.join(source, "link-to-readme"));
   write(source, ".gitignore", "secret.env\n");
   write(source, "secret.env", "TOKEN=ignored\n");
-}
-
-/** Every file a person sees in the lane (not .git), with its bytes or its link target. */
-function treeOf(dir: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const walk = (rel: string) => {
-    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
-      if (entry.name === ".git") continue;
-      const next = path.join(rel, entry.name);
-      const full = path.join(dir, next);
-      if (entry.isSymbolicLink()) out[next] = `link:${fs.readlinkSync(full)}`;
-      else if (entry.isDirectory()) walk(next);
-      else out[next] = fs.readFileSync(full).toString("base64");
-    }
-  };
-  walk("");
-  return out;
 }
 
 const projectKeyOf = (folder: string) => normalizeGitRemoteIdentity(readGitOriginUrl(folder));
@@ -492,6 +475,23 @@ describe("lane backups", () => {
     git(source, "switch", "-q", BRANCH);
     expect(await save(server, source)).toMatchObject({ state: "current" });
     expect(server.rows.has(key)).toBe(false);
+  }, TEST_TIMEOUT_MS);
+
+  it("keeps ignored files when the work read fails on the right branch", async () => {
+    const { source } = seedOrigin();
+    const server = fakeServer();
+    fs.appendFileSync(path.join(source, ".git/info/exclude"), "\nlocal-only\n");
+    write(source, "local-only", "saved");
+    await save(server, source);
+    const previous = server.rows.get(`key-old/${ignoredCopyId(LANE)}`)!;
+    git(source, "update-ref", "-d", `refs/heads/${BRANCH}`);
+    write(source, "local-only", "changed");
+    expect(await save(server, source)).toMatchObject({ state: "failed", failed: 2, ignoredFilesLeft: true });
+    expect(server.reports.at(-1)!.lanes.map(row => row.failurePhase)).toEqual(["read", "read"]);
+    expect(previous?.ignoredOf?.branchRef).toBe(BRANCH);
+    fs.unlinkSync(path.join(source, "local-only"));
+    expect(await save(server, source)).toMatchObject({ state: "failed", ignoredFilesLeft: true });
+    expect(server.rows.get(`key-old/${ignoredCopyId(LANE)}`)).toBe(previous);
   }, TEST_TIMEOUT_MS);
 
   it("a stopped save distinguishes unread projects and missing folders from interrupted lanes", async () => {

@@ -979,17 +979,18 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       fail(lane, report, error, phase);
     }
   };
-  const saveAll = async (lanes: readonly BackupLane[]): Promise<void> => {
+  const saveAll = async (lanes: readonly BackupLane[]): Promise<Entry[]> => {
     const entries = lanes.map((lane): Entry => ({ lane, report: reportOf(lane) }));
     reports.push(...entries.map(({ report }) => report));
     const later: Entry[] = [];
     for (const entry of entries) await saveEntry(entry, later);
     for (const entry of later) await saveEntry(entry);
+    return entries;
   };
   const ignoredIdOf = (lane: BackupLane): string => (lane.isProjectFolder ? mainFolderIgnoredCopyId(lane.projectKey, lane.worktreePath) : ignoredCopyId(lane.laneId));
   /** The lane's files that git ignores, as an entry of their own. A lane with none has no line in the report. */
   let ignoredLeft = !listed.complete;
-  const saveIgnored = async (lane: BackupLane): Promise<void> => {
+  const saveIgnored = async ({ lane, report: workReport }: Entry): Promise<void> => {
     const laneId = ignoredIdOf(lane);
     const report: CloudBackupLaneReport = { laneId, laneName: lane.laneName, state: "failed" };
     try {
@@ -1015,7 +1016,14 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         if (selected.checkout !== branchRef || branchRef !== after || selected.tip !== tip) throw switchBranch();
       }
       if (ignoredOf && (pack || stored || restoredHere.has(laneId))) {
-        if (!selected) throw switchBranch();
+        // A failed work read cannot establish ownership, even on the correct
+        // branch. A cap or stop can also leave no selection without a read error.
+        if (!selected) {
+          throw new LaneBackupRefused(
+            `${BRAND.NAME} couldn't verify the lane's branch. Resolve the lane's save problem, then retry to back up ignored files.`,
+            "failed", workReport.failurePhase === "read" ? "read" : "ignored",
+          );
+        }
         if (branchRef && selected.branch !== branchRef) {
           throw new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged");
         }
@@ -1077,8 +1085,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
     }
   };
   // The lanes first: the time can end during a long list of old branches, and today's work is in the lanes.
-  await saveAll(listed.lanes);
-  for (const lane of listed.lanes) if (!lane.folderGone) await saveIgnored(lane);
+  const workEntries = await saveAll(listed.lanes);
+  for (const entry of workEntries) if (!entry.lane.folderGone) await saveIgnored(entry);
   summary.ignoredFilesLeft = ignoredLeft;
   await readBranches();
   await saveAll(branches);
