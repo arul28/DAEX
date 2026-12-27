@@ -24,7 +24,7 @@ struct WorkLaneSetupTranscriptCard: View {
         payloadCard
       }
       ForEach(undelivered) { message in
-        WorkChatLaunchQueuedMessageView(message: message)
+        WorkChatLaunchQueuedMessageView(message: message, computerGone: snapshot?.cloud?.computerGone == true)
       }
     }
   }

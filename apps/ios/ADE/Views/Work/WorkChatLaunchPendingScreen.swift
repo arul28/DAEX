@@ -85,7 +85,7 @@ struct WorkChatLaunchPendingScreen: View {
           )
           .id("launch-card")
           ForEach(snapshot.queuedMessages) { message in
-            WorkChatLaunchQueuedMessageView(message: message)
+            WorkChatLaunchQueuedMessageView(message: message, computerGone: snapshot.cloud?.computerGone == true)
               .transition(.opacity.combined(with: .move(edge: .bottom)))
           }
           if let failure = store.sendFailures[launchId] {

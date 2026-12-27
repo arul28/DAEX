@@ -186,8 +186,16 @@ func chatLaunchParseTimestampMs(_ value: String) -> Double? {
 /// an environment that failed after Start now) or failed: it must not read as
 /// a clean setup (desktop `laneSetupTitle` / `LaneSetupTranscriptCard`).
 func chatLaunchCompletedWithWarnings(_ launch: ChatLaunchSnapshot) -> Bool {
-  launch.phase == .completed
+  launch.phase == .completed && !chatLaunchLaneDeleted(launch)
     && launch.stages.contains { $0.status == .warning || $0.status == .failed }
+}
+
+/// Desktop `CHAT_LAUNCH_LANE_DELETED_TITLE`, word for word.
+let chatLaunchLaneDeletedTitle = "This lane was deleted"
+
+/// The launch ended with its lane, and nothing failed (desktop `isChatLaunchLaneDeleted`).
+func chatLaunchLaneDeleted(_ launch: ChatLaunchSnapshot) -> Bool {
+  launch.cloud?.computerGone == true && (launch.phase == .completed || launch.phase == .cancelled)
 }
 
 /// "Lane set up in 4.2s" / "Lane set up with warnings in 4.2s", without the
@@ -214,6 +222,7 @@ func chatLaunchCardTitle(
     case .running, .awaitingClient: return launch.kind == .cli ? "Starting CLI…" : "Starting chat…"
     }
   }
+  if chatLaunchLaneDeleted(launch) { return chatLaunchLaneDeletedTitle }
   switch launch.phase {
   case .failed: return "Lane setup failed"
   case .cancelled: return "Lane setup cancelled"
@@ -225,7 +234,7 @@ func chatLaunchCardTitle(
   case .awaitingClient:
     return "Starting CLI session…"
   case .running:
-    return "Setting up lane…"
+    return launch.cloud?.checking == true ? "Checking the lane…" : "Setting up lane…"
   }
 }
 
@@ -370,7 +379,7 @@ let chatLaunchDeliveryFailureTitle = "Couldn't send — retrying"
 /// "Start anyway" only makes sense once the lane exists and the thing that
 /// failed was the environment (template, env files, setup script…).
 func chatLaunchCanStartAnyway(_ launch: ChatLaunchSnapshot) -> Bool {
-  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted else { return false }
+  guard launch.phase == .failed, launch.laneCreated, !launch.agentStarted, launch.cloud?.computerGone != true else { return false }
   return launch.stages.first { $0.status == .failed }?.id == .environment
 }
 
