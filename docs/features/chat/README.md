@@ -1494,6 +1494,13 @@ decides for every restart kind.
   not age, so chats cut off by an older version stay as they are. A stopped
   Lead is told after its next completed turn. Reports marked `restartCut`
   gather into one wake per wave.
+  For a recorded parent in another project or on another computer the outbox
+  carries the stop with `startupReport` + `routeQuietly`, and the parent's side
+  decides (`deliverStartupReport`): a live Lead is woken, a stopped one answers
+  `pending`, any other parent gets only the closed card. The sender drops the
+  mark when the child worked again, moved, or changed its parent
+  (`startupReportStands`). An older receiver stays quiet, and a sleeping cloud
+  computer is not woken for it.
 - **Updates:** `armUpdateResume` continues each chat at work; the desktop
   retries unarmed chats at 15 s, 60 s, 3 min, 10 min.
 - **Tracked agent CLIs** (`cliReopenAfterRestart.ts`): a planned stop saves open

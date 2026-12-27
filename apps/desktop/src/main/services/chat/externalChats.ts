@@ -702,6 +702,13 @@ export type ExternalParentWake = {
   giveUpAt?: number;
   /** Stopped as part of the parent's own Stop: close the card, do not wake it. */
   routeQuietly?: boolean;
+  /**
+   * A stop a restart caused, found at the child's startup. Only the parent's
+   * own side knows if it is a DAEX Lead that takes it now: a live Lead is
+   * woken, a stopped one later, any other parent only gets its card closed.
+   * Sent with `routeQuietly`, so an older build closes the card and wakes nobody.
+   */
+  startupReport?: true;
   /** The PR the child's report names, for the CTO's one line. */
   ctoPrNumber?: number;
 };
@@ -849,6 +856,8 @@ export function readExternalParentWake(
       ? { hostReason: record.hostReason as HostForwardReason }
       : {}),
     ...(record.routeQuietly === true ? { routeQuietly: true } : {}),
+    ...(record.startupReport === true && record.routeQuietly === true && status === "stopped" && spawnKind === "subagent"
+      ? { startupReport: true as const } : {}),
     ...(typeof record.giveUpAt === "number" && Number.isFinite(record.giveUpAt) ? { giveUpAt: record.giveUpAt } : {}),
     ...(typeof record.ctoPrNumber === "number" && Number.isSafeInteger(record.ctoPrNumber) && record.ctoPrNumber > 0
       ? { ctoPrNumber: record.ctoPrNumber }

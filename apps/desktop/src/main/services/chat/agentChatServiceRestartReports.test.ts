@@ -15,7 +15,7 @@ import {
   writePersistedChatState,
 } from "./agentChatService.testHarness";
 import { createDefaultLeadConfig } from "../../../shared/lead";
-import { setExternalParentRouter, type ExternalParentWake } from "./externalChats";
+import { readExternalParentWake, rememberExternalChat, rememberMovedParentWakeToken, setExternalParentRouter, type ExternalParentWake } from "./externalChats";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /**
@@ -171,7 +171,7 @@ describe("a restart that cuts off a managed subagent", () => {
     const wakes = (events: AgentChatEventEnvelope[]) => events.filter(({ sessionId, event }) =>
       sessionId === parent.id && event.type === "status" && event.turnStatus === "started").length;
     const continueRow = (id = childId) => store.readState()?.schedules.find((row) => row.sessionId === id && row.source === "update_restart");
-    return { provider, host, before, stop, start, parentId: parent.id, childId, children, reports, wakes, continueRow };
+    return { store, provider, host, before, stop, start, parentId: parent.id, childId, children, reports, wakes, continueRow };
   }
 
   it("reports the continued turn only, once", async () => {
@@ -420,15 +420,22 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run.wakes(events)).toBe(2);
     });
 
-    it.each(["continuing is off", "work is paused"])("does not wake a stopped Lead, and tells it after its next turn, when %s", async (why) => {
+    it.each(["continuing is off", "work is paused", "each child continued too often"])("does not wake a stopped Lead, and tells it after its next turn, when %s", async (why) => {
       const run = await cutOff({ children: 3, lead: true });
       if (why === "work is paused") run.host.paused = true;
-      else run.host.continues = false;
+      else if (why === "continuing is off") run.host.continues = false;
       void run.before.service.sendMessage({ sessionId: run.parentId, text: "Lead them." });
       await settle();
       await run.before.service.interrupt({ sessionId: run.parentId });
       await settle();
-      await run.stop(run.before);
+      let last = run.before;
+      for (let restart = 0; why === "each child continued too often" && restart < 3; restart += 1) {
+        await run.stop(last);
+        last = await run.start(false, true);
+        await settle(60_000);
+        expect(childTurns(run, last.events)).toBe(3);
+      }
+      await run.stop(last);
       run.provider.turn = "finish";
       const { service, events } = await run.start(false, true);
       await settle(240_000);
@@ -547,6 +554,193 @@ describe("a restart that cuts off a managed subagent", () => {
       expect(run2.continueRow(waiting)?.status).toBe("cancelled");
       expect(second2.events.some((e) => e.sessionId === waiting && e.event.type === "status" && e.event.turnStatus === "started")).toBe(false);
       expect(run2.reports(second2.events)).toContain(`${run2.children.indexOf(waiting)}:stopped`);
+    });
+
+    describe("of children whose recorded parent is elsewhere", () => {
+      const parentElsewhere = "elsewhere-lead-1";
+      const childrenOf = (run: Awaited<ReturnType<typeof cutOff>>, parentId: string) => {
+        for (const id of run.children) writePersistedChatState(id, { ...readPersistedChatState(id), orchestrationParentSessionId: parentId });
+      };
+      const routeInto = (routed: ExternalParentWake[]) =>
+        ends.push(setExternalParentRouter({ route: (wake) => { routed.push(wake); return true; }, queueLocal: () => false }));
+
+      it.each([
+        ["another project", { scope: { kind: "project", projectId: "other" } as const, machineKey: null, machineName: null }],
+        ["another computer", { scope: null, machineKey: "machine:other", machineName: "Other" }],
+      ])("sends each stop once to %s, for that side to decide, and continues no child", async (_name, where) => {
+        const run = await cutOff({ children: 4 });
+        run.host.continues = false;
+        const taken = run.children[3]!;
+        run.before.service.setSpawnKind({ sessionId: taken, spawnKind: "peer" });
+        await run.stop(run.before);
+        rememberExternalChat(parentElsewhere, { ...where, permissionLevel: null, childReportMode: "immediate" });
+        childrenOf(run, parentElsewhere);
+        const routed: ExternalParentWake[] = [];
+        routeInto(routed);
+        const first = await run.start(false, true);
+        await settle(240_000);
+        const cut = run.children.slice(0, 3);
+        expect(routed.map((wake) => wake.childSessionId).sort()).toEqual([...cut].sort());
+        for (const wake of routed) {
+          expect(wake).toMatchObject({ parentSessionId: parentElsewhere, startupReport: true, routeQuietly: true, spawnCompletion: { status: "stopped", restartCut: true } });
+        }
+        expect(childTurns(run, first.events)).toBe(0);
+
+        // A queued report wakes only for a stop that is still the child's last word, to the same parent.
+        const stands = (service: typeof first.service, wake: ExternalParentWake) =>
+          service.startupReportStands({ childSessionId: wake.childSessionId, childTurnId: wake.spawnCompletion.childTurnId! });
+        expect(routed.map((wake) => stands(first.service, wake))).toEqual([true, true, true]);
+
+        await run.stop(first);
+        const second = await run.start(false, true);
+        await settle(240_000);
+        expect(routed).toHaveLength(3);
+        expect(routed.map((wake) => stands(second.service, wake))).toEqual([true, true, true]);
+        expect(childTurns(run, second.events)).toBe(0);
+        const [works, takenLater, moved] = routed as [ExternalParentWake, ExternalParentWake, ExternalParentWake];
+        run.provider.turn = "finish";
+        await second.service.sendMessage({ sessionId: works.childSessionId, text: "Go on." });
+        await settle(5_000);
+        second.service.setSpawnKind({ sessionId: takenLater.childSessionId, spawnKind: "peer" });
+        second.service.setParent({ sessionId: moved.childSessionId, parentSessionId: run.parentId });
+        expect([works, takenLater, moved].map((wake) => stands(second.service, wake))).toEqual([false, false, false]);
+      });
+
+      it("sends nothing for a parent that no record names", async () => {
+        const run = await cutOff({ children: 2 });
+        run.host.continues = false;
+        await run.stop(run.before);
+        childrenOf(run, "unrecorded-parent");
+        const routed: ExternalParentWake[] = [];
+        routeInto(routed);
+        const { events } = await run.start(false, true);
+        await settle(240_000);
+        expect(routed).toEqual([]);
+        expect(events).toEqual([]);
+      });
+    });
+
+    describe("received from elsewhere", () => {
+      const stopOf = (parentSessionId: string, index = 0): ExternalParentWake => ({
+        parentSessionId, childSessionId: `remote-child-${index}`, childTitle: `Child ${index}`, childProvider: "claude",
+        spawnKind: "subagent", resultStatus: "stopped", summary: "Stopped before finishing.", wakeText: `Child ${index} stopped.`,
+        spawnCompletion: { childSessionId: `remote-child-${index}`, childTitle: `Child ${index}`, spawnKind: "subagent", childTurnId: `turn-${index}`, status: "stopped", restartCut: true },
+        childProjectRoot: "/elsewhere", routeQuietly: true, startupReport: true,
+      });
+      const heard = (events: AgentChatEventEnvelope[]) => events.flatMap(({ event }) => {
+        const found = event.type === "user_message" ? event.metadata?.spawnCompletion
+          : event.type === "system_notice" && event.status === "spawn_completed" ? (event.detail as any)?.spawnCompletion : null;
+        return found ? [found.childSessionId as string] : [];
+      }).sort();
+      /** What the outbox does: asks again until it is delivered. */
+      const send = async (service: Awaited<ReturnType<typeof cutOff>>["before"]["service"], wake: ExternalParentWake) => {
+        const answer = service.deliverExternalChildCompletion(wake);
+        await settle(1_000);
+        return await answer;
+      };
+
+      it("wakes a live Lead once for all, and a repeat wakes nobody", async () => {
+        const run = await cutOff({ children: 0, lead: true });
+        run.provider.turn = "finish";
+        const { service, events } = run.before;
+        const wakes = [0, 1, 2].map((index) => stopOf(run.parentId, index));
+        const first = Promise.all(wakes.map((wake) => service.deliverExternalChildCompletion(wake)));
+        await settle(120_000);
+        expect(await first).toEqual(["pending", "pending", "pending"]);
+        expect(heard(events)).toEqual(["remote-child-0", "remote-child-1", "remote-child-2"]);
+        expect(run.wakes(events)).toBe(1);
+        for (const wake of wakes) expect(await send(service, wake)).toBe("delivered");
+        await settle(60_000);
+        expect(heard(events)).toHaveLength(3);
+        expect(run.wakes(events)).toBe(1);
+      });
+
+      it("waits for a stopped Lead, also across its restart, and tells it after its next turn", async () => {
+        const run = await cutOff({ children: 0, lead: true });
+        void run.before.service.sendMessage({ sessionId: run.parentId, text: "Lead them." });
+        await settle();
+        await run.before.service.interrupt({ sessionId: run.parentId });
+        await settle();
+        expect(await send(run.before.service, stopOf(run.parentId))).toBe("pending");
+        await run.stop(run.before);
+        run.provider.turn = "finish";
+        const { service, events } = await run.start(false);
+        expect(await send(service, stopOf(run.parentId))).toBe("pending");
+        expect(events).toEqual([]);
+
+        await service.sendMessage({ sessionId: run.parentId, text: "Go on." });
+        await settle(5_000);
+        void service.deliverExternalChildCompletion(stopOf(run.parentId));
+        await settle(60_000);
+        expect(heard(events)).toEqual(["remote-child-0"]);
+        expect(run.wakes(events)).toBe(2);
+      });
+
+      it("waits for a Lead that asks the person", async () => {
+        const run = await cutOff({ children: 0, lead: true });
+        await run.stop(run.before);
+        writePersistedChatState(run.parentId, { ...readPersistedChatState(run.parentId), awaitingInput: true });
+        const { service, events } = await run.start(false);
+        expect(await send(service, stopOf(run.parentId))).toBe("pending");
+        expect(events).toEqual([]);
+      });
+
+      it.each(["ordinary", "archived"])("closes the card and wakes nobody for an %s parent", async (kind) => {
+        const run = await cutOff({ children: 0, lead: kind === "archived" });
+        if (kind === "archived") await run.before.service.archiveSession({ sessionId: run.parentId });
+        run.before.events.length = 0;
+        expect(await send(run.before.service, stopOf(run.parentId))).toBe("delivered");
+        await settle(60_000);
+        expect(heard(run.before.events)).toEqual(["remote-child-0"]);
+        expect(run.wakes(run.before.events)).toBe(0);
+      });
+
+      it("passes the stop on to a moved Lead's new computer, with its marks, once that is saved", async () => {
+        const run = await cutOff({ children: 0, lead: true });
+        const { service, events } = run.before;
+        const target = { targetMachineKey: "mac-target", targetMachineName: "Other" };
+        const move = (state: string) => run.store.db.setJson(`agent-chat-cross-machine-move:v1:${run.parentId}`, {
+          request: { sourceSessionId: run.parentId, ...target, mode: "move" },
+          record: { handoffId: "move-1", state, ...target, targetSessionId: "moved-lead", updatedAt: new Date().toISOString() },
+        });
+        rememberMovedParentWakeToken(run.parentId, "moved-lead", "token");
+        const routed: ExternalParentWake[] = [];
+        let saves = false;
+        ends.push(setExternalParentRouter({ route: (wake) => { if (saves) routed.push(wake); return saves; } }));
+        events.length = 0;
+        move("sending");
+        expect(await send(service, stopOf(run.parentId))).toBe("pending");
+        move("continued");
+        expect(await send(service, stopOf(run.parentId))).toBe("failed");
+        expect(heard(events)).toEqual([]);
+        saves = true;
+        expect(await send(service, stopOf(run.parentId))).toBe("delivered");
+        expect(routed.map((wake) => wake.parentSessionId)).toEqual(["remote:mac-target:moved-lead"]);
+        expect(heard(events)).toEqual(["remote-child-0"]);
+        expect(run.wakes(events)).toBe(0);
+
+        // The other computer reads the marks, and only on a stop.
+        expect(readExternalParentWake(routed[0])).toMatchObject({ routeQuietly: true, startupReport: true, spawnCompletion: { restartCut: true } });
+        const finished = readExternalParentWake({ ...routed[0], resultStatus: "completed", spawnCompletion: { ...routed[0]!.spawnCompletion, status: "completed" } });
+        expect([finished?.startupReport, finished?.spawnCompletion.restartCut]).toEqual([undefined, undefined]);
+      });
+
+      it("does not open an ordinary parent whose turn a restart cut off", async () => {
+        const run = await cutOff({ children: 0 });
+        await run.stop(run.before);
+        for (const row of mockState.sessions.values() as Iterable<any>) row.status = "detached";
+        const { service, events } = await run.start(false);
+        expect(await send(service, stopOf(run.parentId))).toBe("pending");
+        expect(events).toEqual([]);
+      });
+
+      it("answers that a deleted parent is gone", async () => {
+        const run = await cutOff({ children: 0, lead: true });
+        await run.before.service.deleteSession({ sessionId: run.parentId });
+        run.before.events.length = 0;
+        expect(await send(run.before.service, stopOf(run.parentId))).toBe("parent_gone");
+        expect(run.wakes(run.before.events)).toBe(0);
+      });
     });
   });
 });

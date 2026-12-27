@@ -623,7 +623,7 @@ import {
   PARENT_SESSION_DELETED_MESSAGE,
   PARENT_WAKE_BATCH_HOLD_MS,
 } from "./parentWakeBatcher";
-import { createRestartStoppedReportPass } from "./restartStoppedReportPass";
+import { createRestartStoppedReportPass, type RestartReportLeadState } from "./restartStoppedReportPass";
 import {
   carryMissedLeadReports,
   parseMissedLeadReports,
@@ -3958,6 +3958,8 @@ type PersistedChatState = {
   openTurn?: true;
   /** See ManagedChatSession.missedLeadReports. */
   missedLeadReports?: MissedLeadReport[];
+  /** See ManagedChatSession.startupReportTurnId. */
+  startupReportTurnId?: string;
   /** See ManagedChatSession.backgroundLossWakePending. */
   backgroundLossWakePending?: true;
   /** See ManagedChatSession.reportedRestartLossIds. */
@@ -7166,6 +7168,11 @@ type ManagedChatSession = {
    * start, a restart cut that turn off (`restartStoppedReportPass.ts`).
    */
   openTurn?: true;
+  /**
+   * The cut-off turn whose stop waits in the outbox for a parent elsewhere
+   * (`ExternalParentWake.startupReport`). The child's next turn makes that stop old news.
+   */
+  startupReportTurnId?: string;
   /** Restart recovery is closing the cut-off turn now: its report says so (`restartCut`). */
   closingRestartCutTurn?: boolean;
   // A child may leave progress in the parent's transcript for one live turn.
@@ -29284,6 +29291,7 @@ export function createAgentChatService(args: {
       restartHeldStopTurnId: managed.restartHeldStopTurnId ?? null,
       ...(managed.openTurn ? { openTurn: true as const } : {}),
       ...(managed.missedLeadReports?.length ? { missedLeadReports: managed.missedLeadReports } : {}),
+      ...(managed.startupReportTurnId ? { startupReportTurnId: managed.startupReportTurnId } : {}),
       // Live state only, so the first message's save drops it.
       ...(() => {
         const forkNaming = persistedForkNamingOf(managed);
@@ -30038,6 +30046,7 @@ export function createAgentChatService(args: {
           : {}),
         ...(record.openTurn === true ? { openTurn: true as const } : {}),
         ...(record.missedLeadReports ? { missedLeadReports: parseMissedLeadReports(record.missedLeadReports) } : {}),
+        ...(typeof record.startupReportTurnId === "string" && record.startupReportTurnId ? { startupReportTurnId: record.startupReportTurnId } : {}),
         ...(() => {
           const forkNaming = normalizePersistedForkNaming(record.forkNaming);
           return forkNaming ? { forkNaming } : {};
@@ -32005,9 +32014,27 @@ export function createAgentChatService(args: {
 
   /** Chats being loaded only to report: restart recovery closes their turn and arms nothing. */
   const restartReportOnlyIds = new Set<string>();
+  /** Chats a startup pass is loading, not a person: a stop found now does not wake a stopped Lead. */
+  const restartStartupIds = new Set<string>();
   /** Loading the chat would by itself start a turn: a saved fallback move, or notes from its own children. */
   const loadStartsWork = (state: PersistedChatState): boolean =>
     Boolean(state.fallbackChainState?.pendingMove || state.deferredChildNotes?.length);
+
+  const restartReportLeadState = (parentId: string): RestartReportLeadState => {
+    const lead = managedSessions.get(parentId);
+    const row = sessionService.get(parentId);
+    if (!row) return externalParentReachable(parentId) ? "elsewhere" : "gone";
+    if (lead?.deleted || row.archivedAt) return "gone";
+    if (chatMoveHoldsDelivery(parentId)) return "elsewhere";
+    if (isSettleTupleSettled(row) || !getSessionLead(parentId)) return "gone";
+    if (lead) {
+      if (lead.session.status === "active" || runtimeMidTurn(lead)) return "live";
+      return lastTurnWasStopped(lead) || lead.openTurn || lead.awaitingInputAtLoad || hasLivePendingInput(lead) ? "stopped" : "live";
+    }
+    const saved = readPersistedStateReadOnly(parentId);
+    if (!saved || !chatAutoAdoptable(parentId, saved, { quiet: true })) return "gone";
+    return saved.lastTurnInterrupted || saved.openTurn || saved.awaitingInput || loadStartsWork(saved) ? "stopped" : "live";
+  };
 
   const restartStoppedReports = createRestartStoppedReportPass({
     listChildren: () => {
@@ -32016,8 +32043,8 @@ export function createAgentChatService(args: {
           `select s.id as childId, l.orchestration_parent_session_id as parentId
              from session_spawn_lineage l
              join terminal_sessions s on s.id = l.session_id
-             join terminal_sessions p on p.id = l.orchestration_parent_session_id
-            where l.spawn_kind = 'subagent' and p.archived_at is null
+             left join terminal_sessions p on p.id = l.orchestration_parent_session_id
+            where l.spawn_kind = 'subagent' and (p.id is null or p.archived_at is null)
               and s.archived_at is null and s.status in ('detached', 'running')
               and s.tool_type in (${CHAT_SESSION_TOOL_TYPES.map(() => "?").join(", ")})`,
           [...CHAT_SESSION_TOOL_TYPES],
@@ -32028,24 +32055,12 @@ export function createAgentChatService(args: {
         return parentId && (row.status === "detached" || row.status === "running") ? [{ childId: row.id, parentId }] : [];
       });
     },
-    leadState: (parentId) => {
-      const lead = managedSessions.get(parentId);
-      const row = sessionService.get(parentId);
-      if (!row || lead?.deleted || row.archivedAt || isSettleTupleSettled(row) || !getSessionLead(parentId)) return "gone";
-      if (getCrossMachineMoveLock(parentId, "subagent_report") || chatMoveSending(parentId)) return "gone";
-      if (lead) {
-        if (lead.session.status === "active" || runtimeMidTurn(lead)) return "live";
-        return lastTurnWasStopped(lead) || lead.openTurn || lead.awaitingInputAtLoad || hasLivePendingInput(lead) ? "stopped" : "live";
-      }
-      const saved = readPersistedStateReadOnly(parentId);
-      if (!saved || !chatAutoAdoptable(parentId, saved, { quiet: true })) return "gone";
-      return saved.lastTurnInterrupted || saved.openTurn || saved.awaitingInput || loadStartsWork(saved) ? "stopped" : "live";
-    },
+    leadState: restartReportLeadState,
     owesReport: (childId) => {
       const child = managedSessions.get(childId);
       if (child && (child.deleted || child.session.status === "active" || runtimeMidTurn(child) || hasTurnStartInFlight(childId))) return false;
       const saved = readPersistedStateReadOnly(childId);
-      if (!saved || (!saved.openTurn && !saved.restartHeldStopTurnId)) return false;
+      if (!saved || (!saved.openTurn && !saved.restartHeldStopTurnId) || chatMoveHoldsDelivery(childId)) return false;
       if (!isManagedSubagent(child?.session ?? saved) || saved.awaitingInput || loadStartsWork(saved)) return false;
       // Its continue still waits for its start: that turn, or its end without one, reports.
       if ((scheduledWorkScheduler?.list(childId) ?? []).some((schedule) =>
@@ -32054,6 +32069,7 @@ export function createAgentChatService(args: {
     },
     report: (childId) => {
       restartReportOnlyIds.add(childId);
+      restartStartupIds.add(childId);
       try {
         const child = ensureManagedSession(childId);
         runRestartRecoveryIfPending(child, { reason: "startup_sweep" });
@@ -32065,12 +32081,13 @@ export function createAgentChatService(args: {
         }
       } finally {
         restartReportOnlyIds.delete(childId);
+        restartStartupIds.delete(childId);
       }
     },
     onError: (error, sessionId) => logger.warn("agent_chat.restart_report_pass_failed", { sessionId, error: getErrorMessage(error) }),
   });
 
-  const releaseRestartHeldStopReport = (managed: ManagedChatSession, options?: { quietReport?: boolean }): void => {
+  const releaseRestartHeldStopReport = (managed: ManagedChatSession, options?: { quietReport?: boolean; startupReport?: boolean }): void => {
     // Not closed yet: its `done` then reports as usual.
     managed.restartContinuingTurnId = null;
     const turnId = managed.restartHeldStopTurnId;
@@ -32081,11 +32098,13 @@ export function createAgentChatService(args: {
 
   /** The same when the restart itself, not a person, ended the continue: a stopped Lead is told after its next turn. */
   const releaseRestartHeldStopAtStartup = (managed: ManagedChatSession): void => {
-    const parentId = managed.session.orchestrationParentSessionId?.trim();
-    if (managed.restartHeldStopTurnId && parentId && isManagedSubagent(managed.session)
-      && restartStoppedReports.waitsForLead(parentId)) return;
-    releaseRestartHeldStopReport(managed);
+    if (managed.restartHeldStopTurnId && restartStopWaitsForLead(managed)) return;
+    releaseRestartHeldStopReport(managed, { startupReport: true });
   };
+
+  const restartStopWaitsForLead = (managed: ManagedChatSession): boolean =>
+    isManagedSubagent(managed.session)
+    && restartStoppedReports.waitsForLead(managed.session.orchestrationParentSessionId!.trim());
 
   /** Forgets the held report: sent, or a later turn is what the parent hears. */
   const dropRestartHeldStopReport = (managed: ManagedChatSession): void => {
@@ -36353,6 +36372,7 @@ export function createAgentChatService(args: {
       dropRestartHeldStopReport(managed);
       if (!managed.openTurn && (isManagedSubagent(managed.session) || getSessionLead(managed.session.id))) {
         managed.openTurn = true;
+        delete managed.startupReportTurnId;
         persistChatState(managed);
       }
       usageLimitReleaseKicks.delete(managed);
@@ -42287,6 +42307,7 @@ export function createAgentChatService(args: {
     if (persisted?.restartHeldStopTurnId) managed.restartHeldStopTurnId = persisted.restartHeldStopTurnId;
     if (persisted?.openTurn) managed.openTurn = true;
     if (persisted?.missedLeadReports?.length) managed.missedLeadReports = persisted.missedLeadReports;
+    if (persisted?.startupReportTurnId) managed.startupReportTurnId = persisted.startupReportTurnId;
     const forkNaming = persisted?.forkNaming;
     if (forkNaming) {
       // A saved provisional title is still the fork's to replace: the first
@@ -68096,6 +68117,8 @@ export function createAgentChatService(args: {
     const previousSpawnKind = managed.session.spawnKind ?? null;
     delete managed.quietReport;
     delete managed.alertParent;
+    // A stop on its way to the former parent wakes nobody now.
+    delete managed.startupReportTurnId;
     if (parentSessionId === undefined) throw new Error("parentSessionId is required (null detaches the chat).");
     const nextParent = typeof parentSessionId === "string" ? parentSessionId.trim() : "";
     const previousParentLive = previousParent !== null
@@ -70736,6 +70759,8 @@ export function createAgentChatService(args: {
       quietReport?: boolean;
       /** The turn ended because a restart cut it off. */
       restartCut?: boolean;
+      /** The restart, not a person, ends the wait for this stop: a parent elsewhere is woken only if it is a live Lead. */
+      startupReport?: boolean;
     },
   ): void => {
     const child = managedSessions.get(childSessionId);
@@ -70752,6 +70777,13 @@ export function createAgentChatService(args: {
         logger.info("agent_chat.spawn_completion_skipped_restart_continue", { childSessionId, turnId: continuingTurnId });
         return;
       }
+    }
+    // The startup sweep closes a turn nothing continues, and the Lead is stopped: said after its next turn.
+    if (child.closingRestartCutTurn && source === "done" && status === "interrupted" && turnId
+      && restartStartupIds.has(childSessionId) && restartStopWaitsForLead(child)) {
+      child.restartHeldStopTurnId = turnId;
+      persistChatState(child);
+      return;
     }
     // A deleted child still owes the stop it held; any other end is a later turn's.
     if (child.restartHeldStopTurnId) {
@@ -70987,6 +71019,15 @@ export function createAgentChatService(args: {
       ...(ctoPrNumber != null ? { ctoPrNumber } : {}),
     }, readChildHistory);
     const router = getExternalParentRouter();
+    if (spawnCompletion.restartCut && !wake.routeQuietly && spawnKind === "subagent"
+      && (options?.startupReport || restartStartupIds.has(childSessionId))
+      && (parentIsExternal || chatMoveHoldsDelivery(parentSessionId))) {
+      wake.routeQuietly = true;
+      wake.startupReport = true;
+      // Before the route: its delivery asks for it (`startupReportStands`).
+      child.startupReportTurnId = resolvedTurnId;
+      persistChatState(child);
+    }
     if (parentIsExternal) {
       const routed = router?.route(wake) ?? false;
       if (!routed) noteUnreachableParent(child, parentSessionId, "parent_missing");
@@ -71264,24 +71305,82 @@ export function createAgentChatService(args: {
     // never comes. Not `failed`: this machine is not dark for its other reports.
     const inFlightKey = spawnDeliveryKey(wake.parentSessionId, wake.childSessionId, wake.spawnCompletion.childTurnId);
     if (spawnCompletionDeliveriesInFlight.has(inFlightKey)) return Promise.resolve("pending");
-    return new Promise((resolve) => {
-      deliverChildCompletionToParent({
-        ...wake,
-        ctoPrNumber: wake.ctoPrNumber ?? readChildPullRequestNumber(null, wake.summary),
-        // A service shutting down cannot tell a gone parent from its own
-        // teardown; the outbox keeps the report for the next start.
-        onParentGone: () => resolve(serviceDisposed ? "failed" : "parent_gone"),
-        onDeliveryFailed: () => resolve("failed"),
-        // As the hold above: the move began sending meanwhile.
-        onHeldForMove: () => resolve("pending"),
-        // `pending`, not `delivered`: the hold is in memory, so the sender
-        // keeps its copy until the Lead really has the report. A Lead's turn
-        // outlasts a remote call, and would block every report behind this one.
-        onHeldByLead: () => resolve("pending"),
-        onDelivered: () => resolve("delivered"),
-      });
-    });
+    if (wake.startupReport) return deliverStartupReport(wake);
+    return deliverExternalCompletionHere(wake);
   };
+
+  /** Whether this chat's history already has the completion of this child turn. */
+  const chatHasSpawnCompletion = async (sessionId: string, childSessionId: string, childTurnId: string): Promise<boolean> => {
+    const has = (envelopes: readonly AgentChatEventEnvelope[]): boolean => envelopes.some(({ sessionId: at, event }) => {
+      if (at !== sessionId) return false;
+      const found = event.type === "user_message" ? event.metadata?.spawnCompletion
+        : event.type === "system_notice" && event.detail && typeof event.detail === "object" && !event.detail.spawnCompletionMovedAway
+          ? event.detail.spawnCompletion : undefined;
+      return found?.childSessionId === childSessionId && found.childTurnId === childTurnId;
+    });
+    if (has(chatRingEnvelopes(sessionId))) return true;
+    const tail = await readChatTranscriptTail(sessionId, "agent_chat.parent_delivery_read_failed");
+    return tail ? has(tail) : false;
+  };
+
+  /**
+   * A stop another scope or machine found at its startup
+   * (`ExternalParentWake.startupReport`): this side knows the parent, so it
+   * decides, by the rules of the startup report pass. A moved parent's new
+   * machine decides instead. A parent whose load could start work is not loaded.
+   */
+  const deliverStartupReport = async (
+    { startupReport, ...wake }: Omit<ExternalParentWake, "childProjectRoot">,
+  ): Promise<ExternalWakeDeliveryResult> => {
+    const { parentSessionId, childSessionId } = wake;
+    const childTurnId = wake.spawnCompletion.childTurnId ?? "";
+    const moveLock = getCrossMachineMoveLock(parentSessionId, "subagent_report");
+    if (moveLock) {
+      const forwarded = forwardToMovedParent(parentSessionId, moveLock, { ...wake, startupReport, childProjectRoot: projectRoot });
+      if (forwarded === "unsaved") return "failed";
+      // Quiet here: this copy's card closes, and nothing more is passed on.
+      return await deliverExternalCompletionHere(wake);
+    }
+    if (await chatHasSpawnCompletion(parentSessionId, childSessionId, childTurnId)) return "delivered";
+    if (serviceDisposed) return "failed";
+    // It can have changed, or another try can have begun, during the read.
+    if (chatMoveHoldsDelivery(parentSessionId)
+      || spawnCompletionDeliveriesInFlight.has(spawnDeliveryKey(parentSessionId, childSessionId, childTurnId))) return "pending";
+    const lead = restartReportLeadState(parentSessionId);
+    if (lead === "stopped" || (lead === "gone" && parentLoadCouldStartWork(parentSessionId))) {
+      logger.info("agent_chat.startup_report_held", { parentSessionId, childSessionId, childTurnId, parent: lead });
+      return "pending";
+    }
+    return await deliverExternalCompletionHere(lead === "live" ? { ...wake, routeQuietly: false } : wake);
+  };
+
+  /** A chat not loaded, with saved work or a row a restart left: opening it can continue its turn. */
+  const parentLoadCouldStartWork = (parentId: string): boolean => {
+    if (managedSessions.has(parentId) || !parentChatStillExists(parentId)) return false;
+    const status = sessionService.get(parentId)?.status;
+    const saved = readPersistedStateReadOnly(parentId);
+    return !saved || loadStartsWork(saved) || status === "detached" || status === "running";
+  };
+
+  const deliverExternalCompletionHere = (
+    wake: Omit<ExternalParentWake, "childProjectRoot">,
+  ): Promise<ExternalWakeDeliveryResult> => new Promise((resolve) => {
+    deliverChildCompletionToParent({
+      ...wake,
+      ctoPrNumber: wake.ctoPrNumber ?? readChildPullRequestNumber(null, wake.summary),
+      // A service shutting down cannot tell a gone parent from its own
+      // teardown; the outbox keeps the report for the next start.
+      onParentGone: () => resolve(serviceDisposed ? "failed" : "parent_gone"),
+      onDeliveryFailed: () => resolve("failed"),
+      // As the hold above: the move began sending meanwhile.
+      onHeldForMove: () => resolve("pending"),
+      // `pending`, not `delivered`: the hold is in memory, so the sender
+      // keeps its copy until the Lead really has the report. A Lead's turn
+      // outlasts a remote call, and would block every report behind this one.
+      onHeldByLead: () => resolve("pending"),
+      onDelivered: () => resolve("delivered"),
+    });
+  });
 
   /**
    * The account config home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`) a tracked CLI
@@ -108587,6 +108686,7 @@ export function createAgentChatService(args: {
       .slice(0, RESTART_RECOVERY_SWEEP_LIMIT);
     for (const row of rows) {
       if (restartRecoverySweepStopped) return;
+      restartStartupIds.add(row.id);
       try {
         const loaded = managedSessions.get(row.id);
         if (!loaded) {
@@ -108602,6 +108702,8 @@ export function createAgentChatService(args: {
           sessionId: row.id,
           error: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        restartStartupIds.delete(row.id);
       }
       // Each load reads a transcript; let the event loop breathe between them.
       await new Promise<void>((resolve) => setImmediate(resolve));
@@ -118262,6 +118364,14 @@ ${schedule.prompt}`
       return true;
     },
     deliverExternalChildCompletion,
+    /** Whether a queued startup report may still wake: the child is here, reports to a parent, and started no later turn. */
+    startupReportStands: ({ childSessionId, childTurnId }: { childSessionId: string; childTurnId: string }): boolean => {
+      const child = managedSessions.get(childSessionId);
+      const saved = child ? null : readPersistedStateReadOnly(childSessionId);
+      const session = child?.session ?? saved;
+      return Boolean(session && isManagedSubagent(session)) && !child?.deleted && !chatMoveHoldsDelivery(childSessionId)
+        && (child ?? saved)?.startupReportTurnId === childTurnId;
+    },
     passMessageToMovedChat,
     /**
      * Something this chat's copy passed on after the chat moved away (a

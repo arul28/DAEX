@@ -15,16 +15,18 @@
 export const RESTART_REPORT_PASS_LIMIT = 100;
 export const RESTART_REPORT_PASS_REST_MS = 60_000;
 
-type RestartReportLeadState =
+export type RestartReportLeadState =
   /** Idle or at work: takes a report now. */
   | "live"
   /** Stopped, cut off itself, or waiting on the person: told after its next finished turn. */
   | "stopped"
+  /** In another project or on another computer: its own side decides (`ExternalParentWake.startupReport`). */
+  | "elsewhere"
   /** Not a Lead here, or put away: nobody waits. */
   | "gone";
 
 export function createRestartStoppedReportPass(deps: {
-  /** Children that report to a parent in this project, by saved rows. */
+  /** Children that report to a parent, by saved rows; the parent can be elsewhere. */
   listChildren: () => Array<{ childId: string; parentId: string }>;
   leadState: (parentId: string) => RestartReportLeadState;
   /** Reads the child's saved state; true if a restart left it owing a report and reporting starts no work. */
@@ -70,7 +72,7 @@ export function createRestartStoppedReportPass(deps: {
           // Read again for each child: the person can stop the Lead meanwhile.
           const state = deps.leadState(parentId);
           if (state === "stopped") waiting.add(parentId);
-          if (state !== "live") break;
+          if (state !== "live" && state !== "elsewhere") break;
           deps.report(childId);
           reported += 1;
         } catch (error) {
