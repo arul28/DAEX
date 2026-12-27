@@ -1727,24 +1727,30 @@ private struct WorkFreeModelRecoveryChoices: View {
 
   var body: some View {
     let models = choices
-    Text(instruction(for: models))
-      .font(.footnote)
-      .foregroundStyle(ADEColor.textSecondary)
-      .fixedSize(horizontal: false, vertical: true)
-      .padding(.top, 3)
-    ForEach(models, id: \.id) { model in
-      Button {
-        onSelect(model.id)
-      } label: {
-        HStack {
-          Text(model.displayName).font(.footnote.weight(.medium))
-          Spacer(minLength: 4)
-          WorkFreeModelUsage(cost: model.cost, unlimited: true)
+    VStack(alignment: .leading, spacing: 0) {
+      Text(instruction(for: models))
+        .font(.footnote)
+        .foregroundStyle(ADEColor.textSecondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 3)
+      ForEach(models, id: \.id) { model in
+        Button {
+          onSelect(model.id)
+        } label: {
+          HStack {
+            Text(model.displayName).font(.footnote.weight(.medium))
+            Spacer(minLength: 4)
+            WorkFreeModelUsage(cost: model.cost, unlimited: true)
+          }
+          .frame(minHeight: 44)
+          .contentShape(Rectangle())
         }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
       }
-      .buttonStyle(.plain)
+    }
+    .task {
+      // Refresh cached Free Models eligibility when the daily-limit recovery card appears.
+      SyncMenuSafePublisher.shared.service.refreshCloudServerIfStale(force: true)
     }
   }
 }

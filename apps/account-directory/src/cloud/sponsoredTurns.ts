@@ -97,7 +97,12 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   if (!row || now - row.created_at > TURN_TTL_MS) return null;
   const claimedAt = row.created_at;
   const noFill: CloudSponsoredAdAnswer = { ad: null, reason: "no_fill" };
-  if (row.hidden_at != null) return { answer: noFill, state: "answer", claimedAt, hidden: true, ...decodePrefetchReason(row.reason) };
+  const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
+  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
+  if (row.hidden_at != null) {
+    const shownElsewhere = Boolean(prefetched && row.shown_by && row.shown_by !== placementId);
+    return { answer: noFill, state: "answer", claimedAt, hidden: true, ...prefetchMeta, ...(shownElsewhere ? { shownElsewhere: true as const } : {}) };
+  }
   if (!row.ad_json && row.reason === PENDING_TURN) return { answer: noFill, state: "pending", claimedAt };
   if (!row.ad_json && row.reason === PENDING_RETRY) return { answer: noFill, state: "retrying", claimedAt };
   if (!row.ad_json && row.reason === SEND_NO_FILL) return { answer: noFill, state: "send_no_fill", claimedAt };
@@ -105,8 +110,6 @@ export async function readTurn(env: GravityEnv, userId: string, chatId: string, 
   if (!row.ad_json) {
     return { answer: here ? { ad: null, reason: (row.reason || "no_fill") as CloudSponsoredNoAdReason } : noFill, state: "answer", claimedAt };
   }
-  const { prefetched, prefetchTargets } = decodePrefetchReason(row.reason);
-  const prefetchMeta = prefetched ? { prefetched: true as const, ...(prefetchTargets ? { prefetchTargets } : {}) } : {};
   // Shown on another surface: seen once already (preserve prefetch classification so non-owners skip proof/meter effects).
   if (row.shown_by && row.shown_by !== placementId) {
     return { answer: noFill, state: "answer", claimedAt, ...prefetchMeta, ...(prefetched ? { shownElsewhere: true as const } : {}) };

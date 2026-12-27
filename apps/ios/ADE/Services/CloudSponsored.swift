@@ -662,6 +662,7 @@ extension CloudServerClient {
     let turnId: String
     let phase: String?
     let displayNow: Bool?
+    let freeModels: Bool?
     let stopped: Bool?
     /// When the turn began (ms): a cloud iPhone that ended before it backs no card. Sent with or without a held
     /// phone, since the server may find the chat's ended phone itself.
@@ -674,7 +675,7 @@ extension CloudServerClient {
     /// Gravity's renderer the card is drawn with: the answer carries Gravity's own ad.
     let renderer: String
 
-    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, displayNow, stopped, turnStartedAt, messages, device, format, surface, renderer }
+    private enum CodingKeys: String, CodingKey { case instanceId, phoneId, chatId, turnId, phase, displayNow, freeModels, stopped, turnStartedAt, messages, device, format, surface, renderer }
 
     /// `instanceId` is sent as an explicit null, not left out.
     func encode(to encoder: Encoder) throws {
@@ -685,6 +686,7 @@ extension CloudServerClient {
       try c.encode(turnId, forKey: .turnId)
       try c.encodeIfPresent(phase, forKey: .phase)
       try c.encodeIfPresent(displayNow, forKey: .displayNow)
+      try c.encodeIfPresent(freeModels, forKey: .freeModels)
       try c.encodeIfPresent(stopped, forKey: .stopped)
       try c.encodeIfPresent(turnStartedAt, forKey: .turnStartedAt)
       try c.encode(messages, forKey: .messages)
@@ -730,6 +732,7 @@ extension CloudServerClient {
     turnId: String,
     phase: String? = nil,
     displayNow: Bool? = nil,
+    freeModels: Bool? = nil,
     stopped: Bool = false,
     turnStartedAt: Date? = nil,
     messages: [CloudSponsoredMessage],
@@ -743,6 +746,7 @@ extension CloudServerClient {
       turnId: turnId,
       phase: phase,
       displayNow: phase == "send" && format == .abovePrompt ? displayNow : nil,
+      freeModels: freeModels == true ? true : nil,
       stopped: stopped ? true : nil,
       turnStartedAt: turnStartedAt.map { Int64(($0.timeIntervalSince1970 * 1000).rounded()) },
       messages: messages,
@@ -1114,6 +1118,7 @@ final class CloudSponsoredStore: ObservableObject {
           turnId: turnId,
           phase: "send",
           displayNow: displayNow ? true : nil,
+          freeModels: pausedRecovery ? true : nil,
           messages: messages,
           device: .current,
           format: displayNow ? .abovePrompt : resolvedFormat

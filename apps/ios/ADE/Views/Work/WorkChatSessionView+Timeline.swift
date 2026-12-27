@@ -886,7 +886,10 @@ extension WorkChatSessionView {
         onPickProvider: openModelPicker == nil || chatSummaryContext.isSideChat ? nil : { provider in
           modelPickerRequest = ModelPickerRequest(provider: provider)
         },
-        freeModelVersion: (providerSignInHost as? MachineConnection)?.hostAppVersion,
+        freeModelVersion: (providerSignInHost as? MachineConnection)?.hostAppVersion
+          ?? (providerSignInHost as? SyncService).flatMap { sync in
+            sync.focusedMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
+          },
         onSelectFreeModel: sponsoredChatFreeModels == nil ? nil : { id in
           guard !modelUpdateInFlight else { return }
           modelUpdateInFlight = true

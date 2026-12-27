@@ -26892,7 +26892,9 @@ function AgentChatPaneContent({
       ? <CloudTierRequestsAboveComposer cards={cloudTierRequestCards} sessionId={selectedSessionId} />
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
-    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
+    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId)
+      ? <AdeFreeModelsComposerNote active={isTileVisible} hasSession={Boolean(selectedSessionId)} />
+      : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
       && (!chatLeadStatus.lead || promotingLeadId === selectedSessionId) && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (

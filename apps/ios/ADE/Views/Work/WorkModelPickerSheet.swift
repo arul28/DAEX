@@ -936,13 +936,20 @@ struct WorkModelPickerSheet: View {
     // A page picked while the list loaded stays.
     guard !userPickedRail else { return }
     // "Change model" from an exhausted Free Model recovery card routes to
-    // Favorites -> Recents -> first signed-in provider instead of reopening Free.
+    // Favorites -> Recents -> first signed-in provider instead of reopening Free,
+    // skipping collections that only contain exhausted Free Models.
     if preferNonFreeDefault {
-      if !picker.favorites.isEmpty {
+      let hasUsableNonFree: ([String]) -> Bool = { ids in
+        ids.contains { id in
+          guard scoped[id] != nil else { return false }
+          return !workIsAdeFreeModel(id)
+        }
+      }
+      if hasUsableNonFree(picker.favorites) {
         selection = .favorites
         return
       }
-      if !picker.recents.isEmpty {
+      if hasUsableNonFree(picker.recents) {
         selection = .recents
         return
       }

@@ -31,15 +31,17 @@ type Note = {
   short: string;
 };
 
-export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote({ active }: {
+export const AdeFreeModelsComposerNote = memo(function AdeFreeModelsComposerNote({ active, hasSession = true }: {
   /** The pane's chat runs on an ADE Free Model and is on screen. */
   active: boolean;
+  /** False on a sessionless draft (where `SponsoredReplySlot` renders no replacement card). */
+  hasSession?: boolean;
 }) {
   const freeModels = useCloudAccount(active)?.freeModels ?? null;
   const adBlocker = useSponsoredAdBlocker();
   if (!active || !freeModels) return null;
-  // On Web when the inline ad-blocker recovery card (or its calm confirmation) is active, avoid stacking a redundant no_cards throttle strip.
-  const adBlockerCardActive = (adBlocker.detected || Boolean(adBlocker.recoveredNote)) && isCssZoomedBrowserSurface();
+  // On Web when the inline ad-blocker recovery card (or its calm confirmation) is rendered for this chat, avoid stacking a redundant no_cards throttle strip.
+  const adBlockerCardActive = hasSession && (adBlocker.detected || Boolean(adBlocker.recoveredNote)) && isCssZoomedBrowserSurface();
   let note: Note | null = null;
   if (freeModels.locked) {
     note = freeModels.locked.reason === "checking"

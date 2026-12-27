@@ -33,6 +33,8 @@ const INITIAL_STATE: SponsoredAdBlockerState = {
 let state: SponsoredAdBlockerState = INITIAL_STATE;
 /** Monotonic generation bumped on clear, manual recheck, and account reset so stale in-flight probes cannot trip `detected`. */
 let stateGeneration = 0;
+/** Bumped on every successful Gravity beacon delivery (and resets) so earlier in-flight beacon failure probes cannot trip `detected`. */
+let beaconGeneration = 0;
 /** Bumped only on account reset so an in-flight manual recheck ignores results from a previous account. */
 let accountResetGeneration = 0;
 let consecutiveBlockedBeacons = 0;
@@ -64,6 +66,7 @@ function browserIsOnline(): boolean {
 
 registerAccountOwnedCache("sponsored: ad-blocker state", () => {
   stateGeneration += 1;
+  beaconGeneration += 1;
   accountResetGeneration += 1;
   consecutiveBlockedBeacons = 0;
   blockedSource = null;
@@ -79,6 +82,7 @@ export function getSponsoredAdBlockDetails(): { source: PotentialAdBlockSource |
 
 /** Reset the consecutive blocked beacon counter whenever a Gravity impression beacon delivers. */
 export function noteSponsoredBeaconDelivered(): void {
+  beaconGeneration += 1;
   consecutiveBlockedBeacons = 0;
   if (blockedSource === "beacon") {
     stateGeneration += 1;
@@ -94,6 +98,7 @@ export function clearAdBlockDetected(source: PotentialAdBlockSource = "ad"): voi
   // Don't clear a Gravity-domain beacon block just because DAEX's own ad endpoint succeeded.
   if (source === "ad" && blockedSource === "beacon" && state.detected) return;
   stateGeneration += 1;
+  beaconGeneration += 1;
   consecutiveBlockedBeacons = 0;
   blockedSource = null;
   lastBlockedBeaconUrl = null;
@@ -123,6 +128,7 @@ export function reportPotentialAdBlock(
   if (state.detected) return Promise.resolve(true);
 
   const gen = stateGeneration;
+  const bGen = beaconGeneration;
   const verify = inFlightVerify && inFlightVerify.gen === gen
     ? inFlightVerify.promise
     : (() => {
@@ -136,7 +142,7 @@ export function reportPotentialAdBlock(
       })();
 
   return verify.then((reachable) => {
-    if (gen !== stateGeneration || !browserIsOnline()) return false;
+    if (gen !== stateGeneration || (source === "beacon" && bGen !== beaconGeneration) || !browserIsOnline()) return false;
     if (!reachable) {
       if (source === "beacon") consecutiveBlockedBeacons = 0;
       return false;

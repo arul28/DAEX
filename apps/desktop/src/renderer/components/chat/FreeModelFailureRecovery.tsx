@@ -7,9 +7,11 @@ import {
   adeFreeModelById,
   adeFreeNextReset,
   adeFreeResetTime,
+  adeFreeUsageNow,
   computerRunsAdeFreeModel,
   type AdeFreeModel,
 } from "../../../shared/adeFreeModels";
+import { daexFreeModelSkipsBar } from "../../../shared/freeModels";
 import { BRAND } from "../../../shared/brand";
 import type { ChatErrorPresentation } from "../../../shared/chatErrorPresentation";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -127,10 +129,14 @@ export function FreeModelFailureRecovery({
     const allowed = new Set(eligibleModelIds);
     return orderedNoBarModels(freeModels.noBarModelIds.filter((id) => allowed.has(id)));
   }, [daexDayUsed, eligibleModelIds, freeModels?.noBarModelIds]);
-  const freePlanFallback = useMemo(
-    () => (planRequired ? pickAvailableFreePlanModel(eligibleModelIds) : null),
-    [planRequired, eligibleModelIds],
-  );
+  const freePlanFallback = useMemo(() => {
+    if (!planRequired || !freeModels) return null;
+    const barEmpty = Boolean(freeModels.usage && adeFreeUsageNow(freeModels.usage, Date.now()).leftPercent === 0);
+    const candidates = barEmpty
+      ? eligibleModelIds.filter((id) => daexFreeModelSkipsBar(id, freeModels))
+      : eligibleModelIds;
+    return pickAvailableFreePlanModel(candidates);
+  }, [planRequired, freeModels, eligibleModelIds]);
 
   const info = useMemo(() => {
     if (planRequired) {

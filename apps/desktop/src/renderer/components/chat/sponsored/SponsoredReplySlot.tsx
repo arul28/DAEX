@@ -433,12 +433,14 @@ function SponsoredReplySlotOn({
   }, [turnKey]);
 
   // Hydrate synchronously ONLY from ads this surface already claimed (`markTurnShown` or immediate Send display),
-  // so re-opening or transitioning running -> finished paints at 0 ms with zero flicker.
+  // including when an active chat remounts while its Send turn is still running.
+  const activeHydrateKey = turnKey ?? (turnActive ? activeSentKey : null);
   const [ad, setAd] = useState<{ key: string; turnId: string; format: CloudSponsoredFormat; ad: CloudSponsoredAd } | null>(() => {
-    if (!turnKey || hidden || (noticeDelivers && noticeDue)) return null;
-    const initialFormat = askedFormats.get(turnKey) ?? format;
-    const ready = getReadyAd(turnKey, initialFormat);
-    return ready ? { key: turnKey, turnId: turn?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad } : null;
+    if (!activeHydrateKey || hiddenSponsoredKeys.has(activeHydrateKey) || (noticeDelivers && noticeDue)) return null;
+    if (!turnKey && !sentDisplayedKeys.has(activeHydrateKey)) return null;
+    const initialFormat = askedFormats.get(activeHydrateKey) ?? (turnKey ? format : "above_prompt");
+    const ready = getReadyAd(activeHydrateKey, initialFormat);
+    return ready ? { key: activeHydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad } : null;
   });
 
   // Where the card draws: the dock, the reply's end, or (no such place in this pane) under the reply.
@@ -537,6 +539,7 @@ function SponsoredReplySlotOn({
       turnId: sentTurnId,
       phase: "send" as const,
       ...(canDisplayAtSend ? { displayNow: true } : {}),
+      ...(pausedRecovery ? { freeModels: true } : {}),
       messages: sentMessageText(sentEvents, sent),
       device: sponsoredDevice(),
       format: resolvedFormat,
@@ -565,10 +568,18 @@ function SponsoredReplySlotOn({
       .then((answer) => {
         if (cloudAccountGeneration() !== generation) return;
         const live = sendLiveRef.current;
-        if (!cancelled && answer.ad && isGravityUrl(answer.ad.clickUrl)) {
+        if (answer.ad && isGravityUrl(answer.ad.clickUrl)) {
           if (resolvedFormat !== "inline") preloadGravityRenderer();
+          if (canDisplayAtSend && !hiddenSponsoredKeys.has(key)) {
+            // Always retain a server-claimed Send ad across brief visibility changes or remounts
+            // so returning to the running turn renders it immediately without losing the placement.
+            sentDisplayedKeys.add(key);
+            evictOldest(sentDisplayedKeys, ANSWER_CACHE_LIMIT);
+            rememberReadyAd(key, { turnId: sentTurnId, format: "above_prompt", ad: answer.ad });
+          }
           if (
-            canDisplayAtSend
+            !cancelled
+            && canDisplayAtSend
             && live.visible
             && live.turnActive
             && live.dockReady
@@ -577,9 +588,6 @@ function SponsoredReplySlotOn({
             && holdSponsoredPlace(slotId, { card: key })
           ) {
             noteChatCardAnchor(sessionId);
-            sentDisplayedKeys.add(key);
-            evictOldest(sentDisplayedKeys, ANSWER_CACHE_LIMIT);
-            rememberReadyAd(key, { turnId: sentTurnId, format: "above_prompt", ad: answer.ad });
             setAd((current) => (current?.key === key && current.ad.id === answer.ad!.id
               ? current
               : { key, turnId: sentTurnId, format: "above_prompt", ad: answer.ad! }));
@@ -623,12 +631,17 @@ function SponsoredReplySlotOn({
   }, [consent, format]);
 
   useEffect(() => {
-    if (!turnKey || hidden || (noticeDelivers && noticeDue)) return;
-    const ready = getReadyAd(turnKey, shownFormat);
+    const hydrateKey = turnKey ?? (turnActive && activeSentKey && sentDisplayedKeys.has(activeSentKey) ? activeSentKey : null);
+    if (!hydrateKey || hiddenSponsoredKeys.has(hydrateKey) || (noticeDelivers && noticeDue)) return;
+    if (!turnKey && (!visible || !placeFree || dock === null)) return;
+    const hydrateFormat = turnKey ? shownFormat : (askedFormats.get(hydrateKey) ?? "above_prompt");
+    const ready = getReadyAd(hydrateKey, hydrateFormat);
     if (ready) {
-      setAd((current) => (current?.key === turnKey ? current : { key: turnKey, turnId: turn?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad }));
+      if (!turnKey && !holdSponsoredPlace(slotId, { card: hydrateKey })) return;
+      setAd((current) => (current?.key === hydrateKey ? current : { key: hydrateKey, turnId: turn?.turnId ?? runningSent?.turnId ?? ready.turnId, format: ready.format, ad: ready.ad }));
+      if (!turnKey) setLastTurnKey(hydrateKey);
     }
-  }, [turnKey, turn?.turnId, hidden, shownFormat, noticeDelivers, noticeDue]);
+  }, [turnKey, turn?.turnId, turnActive, activeSentKey, runningSent?.turnId, hidden, visible, placeFree, dock, slotId, shownFormat, noticeDelivers, noticeDue]);
   // A running turn's timed card (`phase: "timed"`), under the server's key; see the timed ask below.
   const [timedAd, setTimedAd] = useState<{ key: string; ad: CloudSponsoredAd } | null>(null);
   // The reply that delivered the notice (module-wide, for every pane); this state only redraws on it.
@@ -857,15 +870,16 @@ function SponsoredReplySlotOn({
       }).catch((): CloudSponsoredAdAnswer => ({ ad: null, reason: "unavailable" }));
       if (probe.reason === "unavailable") return false;
       if (cloudAccountGeneration() !== generation) return false;
-      // When detection was triggered by blocked Gravity impression beacons, confirm the Gravity host
-      // itself is reachable (without firing a duplicate impression URL) before claiming recovery.
+      // When detection was triggered by blocked Gravity impression beacons, re-probe that exact blocked
+      // beacon URL (which never reached Gravity when blocked) instead of `/favicon.ico`, so path-based
+      // filter rules are genuinely re-tested without double-counting.
       if (blockDetails.source === "beacon" && blockDetails.beaconUrl && isGravityUrl(blockDetails.beaconUrl)) {
-        const originReachable = await fetch(`${new URL(blockDetails.beaconUrl).origin}/favicon.ico`, {
+        const beaconDelivered = await fetch(blockDetails.beaconUrl, {
           mode: "no-cors",
           credentials: "omit",
           cache: "no-store",
         }).then(() => true, () => false);
-        if (!originReachable || cloudAccountGeneration() !== generation) return false;
+        if (!beaconDelivered || cloudAccountGeneration() !== generation) return false;
       }
 
       const wasPaused = freeModelsThrottle === "paused" || cloudAccountNow()?.freeModels?.throttle === "paused";
@@ -909,6 +923,7 @@ function SponsoredReplySlotOn({
               turnId: runningSent.turnId,
               phase: "send",
               ...(canDisplay ? { displayNow: true } : {}),
+              ...(pausedRecovery ? { freeModels: true } : {}),
               messages: sentMessageText(events, runningSent),
               device: sponsoredDevice(),
               format: realFormat,

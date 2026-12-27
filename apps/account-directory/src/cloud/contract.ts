@@ -6721,6 +6721,8 @@ export type CloudSponsoredAdRequest = {
    * the reply finishes. Older clients omit this and wait until reply end.
    */
   displayNow?: boolean;
+  /** True when sent from a DAEX Free Models chat; scopes provisional `launch:*` matching on Turn #1 Send. */
+  freeModels?: boolean;
   /**
    * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
    * after running at least 2 minutes. The server independently verifies the

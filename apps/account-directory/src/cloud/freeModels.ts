@@ -438,11 +438,13 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
 async function handleModels(env: GravityEnv, userId: string, now: number): Promise<Response> {
   const settings = await readCloudSettings(env);
   if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return refusal("free_models_off");
-  const [account, offered] = await Promise.all([loadAccount(env, userId, now), offeredFreeModels(env, userId, settings, now)]);
-  const freePlan = planIdOf(account) === "free";
+  const [account, consent] = await Promise.all([loadAccount(env, userId, now), readFreeConsent(env, userId)]);
+  const paidAccount = planIdOf(account) !== "free";
+  const allowOtherProviders = consent?.consent !== "granted" || yesNamesOtherProviders(consent);
+  const offered = await offeredFreeModels(env, userId, settings, now, undefined, { paidAccount, allowOtherProviders });
   return json({
     object: "list",
-    data: offered.filter((model) => !freePlan || !model.paidOnly).map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
+    data: offered.map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
   });
 }
 
@@ -602,8 +604,9 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   const bar = await readFreeModelsBar(env, userId, settings, now);
   const isBarEmpty = barEmpty(bar);
   const gravityWeightPct = Number(settings.free_models_gravity_weight_pct);
-  if (isBarEmpty && (fallbackOnly || gravityWeightPct > 0)) {
-    const canSwitch = !fallbackOnlyCountry && gravityWeightPct === 0 && await hasGravityRoom(env, day, userId);
+  const forcedFallback = fallbackMode(env, settings) === "only";
+  if (isBarEmpty && (fallbackOnly || gravityWeightPct > 0 || forcedFallback)) {
+    const canSwitch = !fallbackOnlyCountry && !forcedFallback && gravityWeightPct === 0 && await hasGravityRoom(env, day, userId);
     return refuse("free_models_limit", canSwitch ? MODEL_DAY_USED_MESSAGE : DAY_USED_MESSAGE);
   }
 

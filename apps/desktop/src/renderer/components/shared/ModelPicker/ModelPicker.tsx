@@ -682,11 +682,13 @@ export const ModelPicker = memo(function ModelPicker({
         }
         : options;
       // A chat that reports to its parent never runs one: say why, pick nothing.
-      const refusedInThisChat = (): boolean => {
+      const refusedInThisChat = (options?: { skipExhausted?: boolean }): boolean => {
         // Metered DAEX Free Models pause at 0%; no-bar models stay freely clickable.
+        // Skip the exhaustion short-circuit before the unlock flow so locked accounts at 0% can still unlock.
         const currentFree = adeFreeStateRef.current;
         if (
-          isAdeFreeModelId(modelId)
+          !options?.skipExhausted
+          && isAdeFreeModelId(modelId)
           && currentFree?.usage
           && adeFreeUsageNow(currentFree.usage, Date.now()).leftPercent === 0
           && !daexFreeModelSkipsBar(modelId, currentFree)
@@ -718,7 +720,7 @@ export const ModelPicker = memo(function ModelPicker({
         if (selection) onChange(modelId, selection);
         else onChange(modelId);
       };
-      if (refusedInThisChat()) return;
+      if (refusedInThisChat({ skipExhausted: Boolean(adeFreeLockedRef.current) })) return;
       // A locked ADE Free Model is never picked: the unlock sheet first, then
       // the consent sheet if the account hasn't said yes, then the pick.
       if (isAdeFreeModelId(modelId) && adeFreeLockedRef.current) {

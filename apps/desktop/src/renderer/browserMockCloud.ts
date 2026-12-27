@@ -1201,7 +1201,7 @@ export function applyBrowserMockCloud(ade: any): void {
     state = {
       ...state,
       freeModels: {
-        modelIds: [...MOCK_FREE_PLAN_MODEL_IDS],
+        modelIds: state.plan === "free" ? [...MOCK_FREE_PLAN_MODEL_IDS] : ADE_FREE_MODELS.map((model) => model.id),
         noBarModelIds: [...MOCK_NO_BAR_MODEL_IDS],
         ...(state.plan === "free" ? { upgradeModelIds: [...MOCK_UPGRADE_MODEL_IDS] } : {}),
         available: freeModelsParam !== "abroad",

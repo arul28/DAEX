@@ -960,7 +960,7 @@ export async function freeModelAdGate(
   chatId: string,
   who: SponsoredRequester,
   now: number,
-  { reportedOpen = false, instanceId = null, phoneId = null }: { reportedOpen?: boolean; instanceId?: string | null; phoneId?: string | null } = {},
+  { reportedOpen = false, freeModelsHint = false, instanceId = null, phoneId = null }: { reportedOpen?: boolean; freeModelsHint?: boolean; instanceId?: string | null; phoneId?: string | null } = {},
 ): Promise<FreeModelAdGate | null> {
   const chat = await readFreeModelChat(env, userId, chatId, 0);
   if (!chat) {
@@ -968,8 +968,9 @@ export async function freeModelAdGate(
       reportedOpen ? null : readFreeModelMeter(env, userId),
       // A send can beat both /seen and the first model call. Only fall back to a
       // pending Free Models launch stand-in when the chat isn't already saved as an
-      // ordinary cloud chat copy, isn't a phone-only chat, and (if a cloud computer
-      // is named) matches that launch's own instance_id.
+      // ordinary cloud copy, isn't a phone-only chat, and (if a cloud computer is
+      // named) the client explicitly flagged a Free Models chat matching that
+      // launch's own instance_id.
       env.DB.prepare(`
         select coalesce(
           (select seen_at >= ?3 from cloud_free_model_viewers where user_id = ?1 and chat_id = ?2),
@@ -979,13 +980,13 @@ export async function freeModelAdGate(
             and exists (
               select 1 from cloud_free_model_viewers v
               where v.user_id = ?1 and v.chat_id glob 'launch:*' and v.seen_at >= ?5
-                and (?6 is null or exists (
+                and (?6 is null or (?8 and exists (
                   select 1 from cloud_launches l
                   where l.user_id = ?1 and l.launch_id = substr(v.chat_id, 8) and l.instance_id = ?6
-                ))
+                )))
             )
         ) as hit
-      `).bind(userId, chatId, now - TURN_TTL_MS, reportedOpen ? 1 : 0, now - LAUNCH_CLAIM_MS, instanceId ?? null, phoneId ?? null).first<{ hit: number }>(),
+      `).bind(userId, chatId, now - TURN_TTL_MS, reportedOpen ? 1 : 0, now - LAUNCH_CLAIM_MS, instanceId ?? null, phoneId ?? null, freeModelsHint ? 1 : 0).first<{ hit: number }>(),
     ]);
     if (!seen?.hit || !(reportedOpen || (meter && throttleOf(meter, now)))) return null;
   } else if (chat.last_at < now - TURN_TTL_MS && !throttleOf(await readFreeModelMeter(env, userId), now)) return null;
@@ -1130,7 +1131,7 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // A chat ADE Free Models served lately, on any machine and plan, has its own rules. The ask sent with a
     // message counts a chat the app reported open with them as one too: a new chat's first message reaches here
     // before its first model call.
-    freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend, instanceId: shortString(body.instanceId, 160), phoneId: shortString(body.phoneId, 160) }),
+    freeModelAdGate(env, userId, chatId, who, now, { reportedOpen: atSend, freeModelsHint: body.freeModels === true, instanceId: shortString(body.instanceId, 160), phoneId: shortString(body.phoneId, 160) }),
     early(ownCloudComputer(env, userId, body.instanceId)),
     // A chat-level warm-up (`turnId: "latest"`) names no turn, so it can't show the turn began before an ended phone.
     early(ownEligiblePhone(env, userId, body.phoneId, chatId, now, !atSend && !timed && !prefetchLatest ? { turnId, startedAt: readTurnStartedAt(body.turnStartedAt) } : null)),
@@ -1296,6 +1297,18 @@ async function handleAd(request: Request, env: GravityEnv, userId: string, now: 
     // plus a live Cloud iPhone linked to this chat mid-turn (`cloud_phone_chats`).
     const turn = await timedTurnOf(env, userId, chatId, turnId, now);
     if (!turn) return none("no_turn");
+    // With Pricing v3 off, verify the Free Models chat is actually still active (had recent
+    // inference or a fresh Send row within the 45-minute card cover window) so a completed
+    // turn whose reply-end call was dropped cannot claim timed cards for 12 hours.
+    if (free && !v3) {
+      const freshCutoff = now - 45 * 60_000;
+      const activeChat = await env.DB.prepare(`
+        select
+          exists (select 1 from cloud_free_model_chats where user_id = ?1 and chat_id = ?2 and last_at >= ?3)
+          or exists (select 1 from cloud_sponsored_turns where user_id = ?1 and chat_id = ?2 and turn_id = ?4 and created_at >= ?3) as active
+      `).bind(userId, chatId, freshCutoff, turnId).first<{ active: number }>();
+      if (!activeChat?.active) return none("no_turn");
+    }
     const baseNamed = namedByTurn(targets, turn.named);
     const linkedLivePhone = targets.phoneId && !baseNamed.phoneId && eligiblePhone?.live && (eligiblePhone.linked || await phoneLinkedToChat(env, userId, targets.phoneId, chatId))
       ? targets.phoneId

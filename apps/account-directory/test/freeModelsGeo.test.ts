@@ -573,14 +573,25 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
     const v1FreeIds = v1Catalog.providers.flatMap((p) => p.models.map((m) => m.id)).filter((id) => id.includes("ade-free/"));
     expect(v1FreeIds.some((id) => id.endsWith("/glm-5.3-flash"))).toBe(true);
     expect(v1FreeIds.some((id) => id.endsWith("/muse-ember-1.1") || id.endsWith("/gpt-6.2-sol"))).toBe(false);
+    // OpenAI-compatible `/cloud/free-models/v1/models` also withholds own-key models under legacy v1 consent.
+    const v1Aliases = ((await (await sendAsPerson("GET", CLOUD_PATHS.freeModelsModels, undefined, { country: "US" })).json()) as { data: { id: string }[] }).data.map((m) => m.id);
+    expect(v1Aliases).toEqual(["glm-5.3-flash", "deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"]);
 
     db.exec("update cloud_free_model_consent set terms_version = ? where user_id = ?", CLOUD_FREE_MODELS_TERMS_VERSION, OWNER);
     env.FREE_MODELS_FALLBACK = "only";
     setSetting("free_models_fallback", "only");
     const forced = ((await (await sendAsPerson("GET", CLOUD_PATHS.account, undefined, { country: "US" })).json()) as CloudAccountState).freeModels;
     expect(forced?.noBarModelIds ?? []).toEqual([]);
+    // Empty bar under forced fallback agrees with empty `noBarModelIds`: hosted calls are refused too.
+    db.exec(
+      "insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, country, seen_at) values (?, 'chat-geo-1', ?, 'ADE/1', 'desktop', 'macos', 'US', ?)",
+      OWNER, PERSON_IP, NOW,
+    );
+    db.exec("insert or replace into cloud_free_model_spend (day, user_id, micros, calls) values (?, ?, ?, 1)", new Date(NOW).toISOString().slice(0, 10), OWNER, 3_000_000);
+    const forcedRefused = await chat();
+    expect([forcedRefused.status, await errorCode(forcedRefused), inferenceCalls.length, openRouterCalls.length]).toEqual([403, "free_models_limit", 0, 0]);
 
-    // A pending Free Models launch on another computer must never hijack an unrelated saved cloud chat's Send ad.
+    // A pending Free Models launch must never hijack an unrelated cloud chat's Send ad — neither on another computer nor on the same computer.
     db.exec(
       "insert into cloud_free_model_viewers (user_id, chat_id, ip, ua, device_type, os, country, seen_at) values (?, 'launch:launch-free-1', ?, 'ADE/1', 'desktop', 'macos', 'US', ?)",
       OWNER, PERSON_IP, NOW,
@@ -590,19 +601,25 @@ describe("DAEX Free Models routing between Gravity and OpenRouter", () => {
       OWNER, NOW, NOW, NOW + 3_600_000,
     );
     db.exec(
-      "insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('inst-other-1', ?, 'mk-other-1', 'Other', 'box', 2, 4, 20, 1000, 'running', ?, ?)",
-      OWNER, NOW, NOW,
+      "insert into cloud_computers (instance_id, user_id, machine_key, name, type, cpu, memory_gb, disk_gb, multiplier_milli, status, status_changed_at, created_at) values ('inst-other-1', ?, 'mk-other-1', 'Other', 'box', 2, 4, 20, 1000, 'running', ?, ?), ('inst-free-1', ?, 'mk-free-1', 'Free', 'box', 2, 4, 20, 1000, 'running', ?, ?)",
+      OWNER, NOW, NOW, OWNER, NOW, NOW,
     );
-    const unrelated = await sendAsPerson("POST", CLOUD_PATHS.sponsoredAd, {
-      instanceId: "inst-other-1",
-      chatId: "chat-unrelated-1",
-      turnId: "turn-unrelated-1",
-      phase: "send",
-      messages: [{ role: "user", content: "hello" }],
-      device: DEVICE,
-    }, { country: "US" });
-    const unrelatedBody = (await unrelated.json()) as { ad: unknown; reason?: string };
-    // Went through the ordinary cloud path (`off`), never inheriting Free Models' `launch:*` stand-in.
-    expect([unrelatedBody.ad, unrelatedBody.reason, adCalls.length]).toEqual([null, "off", 0]);
+    for (const [instanceId, chatId, turnId] of [
+      ["inst-other-1", "chat-unrelated-1", "turn-unrelated-1"],
+      ["inst-free-1", "chat-unrelated-same-box", "turn-unrelated-same-box"],
+    ] as const) {
+      const unrelated = await sendAsPerson("POST", CLOUD_PATHS.sponsoredAd, {
+        instanceId,
+        chatId,
+        turnId,
+        phase: "send",
+        displayNow: true,
+        messages: [{ role: "user", content: "hello" }],
+        device: DEVICE,
+      }, { country: "US" });
+      const unrelatedBody = (await unrelated.json()) as { ad: unknown; reason?: string };
+      // Went through the ordinary cloud path (`off`), never inheriting Free Models' `launch:*` stand-in.
+      expect([unrelatedBody.ad, unrelatedBody.reason, adCalls.length]).toEqual([null, "off", 0]);
+    }
   });
 });
