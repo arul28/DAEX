@@ -17,6 +17,12 @@ stored?".
 4. A project, its lanes or its disk space: **Projects**.
 5. Repair, reset, or rarely opened: **More**.
 
+Each page and each card has a link: `daex://settings/<page id>` (`appearance`)
+and `daex://settings/<card id>` (`appearance.theme`). A card id has a dot and a
+page id has none. A right click on a page in the sidebar copies its link; on the
+iPhone, a long press on its row. `docs/features/deeplinks/README.md` has the
+rules.
+
 One setting has one home. Another page may link to it with
 `settingsRouteFor("<entry id>")`, but it does not draw a second control.
 
@@ -77,18 +83,21 @@ Never hide it without a word.
 
 ## Add a setting
 
-1. Add the entry to `settingsManifest.ts`: `tab` from the table, the `label`
-   exactly as the row says it, and a new `anchor`.
+1. Add the entry to `settingsManifest.ts`: an `id` with a dot, `tab` from the
+   table, the `label` exactly as the row says it, and a new `anchor`.
 2. Put that anchor on the row (`<ModernRow anchor="…">`).
 3. Add to `keywords` the words that people say ("too loud", "disk full"), not
    only our own words. Cmd-K, the sidebar and `daex settings find` use one
-   search (`shared/settingsSearch.ts`).
+   search (`shared/settingsSearch.ts`). A page has `keywords` too.
 4. When an agent may change it, add it to `shared/settingValues.ts`. Give it an
    `ask` reason when it spends money, publishes, deletes work, changes the
    computer or widens what agents may do: the person then gets a card first.
 5. Run `node apps/desktop/scripts/generate-ios-settings-catalog.mjs`. The iPhone
    reads its labels from the result.
 
-When you move or rename a setting, keep its `id`. An old anchor goes in
+Do not add a setting before its card shows: a link to it would open nothing.
+
+When you move or rename a setting, keep its `id`. If a setting goes away, point
+its `id` at what replaced it in `LEGACY_ENTRY_ALIASES`. An old anchor goes in
 `LEGACY_HASH_ALIASES`, and an old page id in `LEGACY_TAB_ALIASES`, so old links
 still open.

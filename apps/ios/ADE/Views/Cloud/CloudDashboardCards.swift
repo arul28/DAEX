@@ -63,6 +63,7 @@ struct CloudDashboardScreen: View {
     CloudFreeModelsCard(pageAccount: store.account, syncService: store.syncService)
     if let referral = store.account?.referral {
       CloudInviteCard(referral: referral, syncService: store.syncService, words: CloudBalanceWords(store.account))
+        .id("cloud-invite")
     }
   }
 
@@ -131,6 +132,7 @@ struct CloudDashboardScreen: View {
       .onAppear { scrollIfRequested(proxy) }
       .onChange(of: store.syncService.settingsRequestedAnchor) { _, _ in scrollIfRequested(proxy) }
       .onChange(of: store.phase) { _, _ in scrollIfRequested(proxy) }
+      .onChange(of: store.account == nil) { _, _ in scrollIfRequested(proxy) }
     }
     .onGeometryChange(for: Bool.self) { $0.size.width >= ADESettingsPageLayout.readingWidth } action: { wide = $0 }
     .adeAtmosphericBackground(onClose == nil ? .subtle : .sheet, accent: CloudBrandColor.mark)
@@ -151,11 +153,13 @@ struct CloudDashboardScreen: View {
   }
 
   private func scrollIfRequested(_ proxy: ScrollViewProxy) {
-    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
+    guard let target = store.syncService.settingsRequestedAnchor, ["cloud-sign-ins", "cloud-invite", CloudAlwaysAllowedRows.anchor].contains(target) else { return }
     // Keep the scroll request until its card actually renders (not while
     // loading empty or showing an error banner before a retry succeeds).
     if case .loading = store.phase, store.machines.isEmpty, store.account == nil { return }
     if case .failed = store.phase { return }
+    // The invite card comes with the account, after the computers.
+    if target == "cloud-invite", store.account == nil { return }
     DispatchQueue.main.async {
       if reduceMotion {
         proxy.scrollTo(target, anchor: .top)
