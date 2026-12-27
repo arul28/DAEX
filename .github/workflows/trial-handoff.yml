@@ -1,0 +1,253 @@
+name: iPhone decision on fixture data
+on:
+  workflow_call:
+    inputs:
+      kind:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  CASE_NAME: ${{ inputs.kind }}
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    if: github.repository == 'arul28/DAEX' && github.event_name == 'push' && github.ref == 'refs/heads/daex/verify-release-paths-f2586c09' && github.run_attempt == 1
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      preview: ${{ steps.resolve.outputs.preview }}
+      skip: ${{ steps.resolve.outputs.skip }}
+      ios_changed: ${{ steps.ios_hint.outputs.changed }}
+    steps:
+      - name: Local Git fixture only
+        run: |
+          set -euo pipefail
+          git init -q -b main
+          git config user.email actions@localhost.invalid
+          git config user.name fixture
+          export GIT_AUTHOR_DATE=2026-12-20T00:00:00Z GIT_COMMITTER_DATE=2026-12-20T00:00:00Z
+          mkdir -p apps/ios scripts/ci scripts/release-tools
+          echo before > apps/ios/fixture
+          git add apps/ios
+          git commit -qm base
+          git tag ios-beta-v0.0.0-build1
+          if [[ "$CASE_NAME" == no_early_check ]]; then
+            echo fixture > scripts/release-tools/ios-testflight-ci.sh
+          else
+            echo changed > apps/ios/fixture
+          fi
+          git add apps scripts
+          git commit -qm change
+      - id: resolve
+        run: |-
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=fixture" >> "$GITHUB_OUTPUT"
+          echo "preview=false" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+      - name: Look for iOS source changes since the last TestFlight beta
+        id: ios_hint
+        if: ${{ steps.resolve.outputs.skip == 'false' && steps.resolve.outputs.preview == 'false' }}
+        timeout-minutes: 1
+        continue-on-error: true
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          base="$(git for-each-ref --count=1 --sort=-creatordate --format='%(refname)' 'refs/tags/ios-beta-v*-build*')"
+          [[ -n "$base" && "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          status=0
+          git diff --quiet --no-renames "$base" "$TARGET_SHA" -- apps/ios || status=$?
+          if [[ "$status" == 1 ]]; then echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    needs: resolve
+    steps:
+      - run: echo "Fixture completed, no desktop release"
+  ios-stack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    needs: resolve
+    if: ${{ needs.resolve.outputs.ios_changed == 'true' && needs.resolve.outputs.skip == 'false' && needs.resolve.outputs.preview == 'false' }}
+    outputs:
+      result: ${{ steps.stack.outputs.result }}
+    continue-on-error: true
+    steps:
+      - name: Local Git fixture only
+        run: |
+          set -euo pipefail
+          git init -q -b main
+          git config user.email actions@localhost.invalid
+          git config user.name fixture
+          export GIT_AUTHOR_DATE=2026-12-20T00:00:00Z GIT_COMMITTER_DATE=2026-12-20T00:00:00Z
+          mkdir -p apps/ios scripts/ci scripts/release-tools
+          echo before > apps/ios/fixture
+          git add apps/ios
+          git commit -qm base
+          git tag ios-beta-v0.0.0-build1
+          if [[ "$CASE_NAME" == no_early_check ]]; then
+            echo fixture > scripts/release-tools/ios-testflight-ci.sh
+          else
+            echo changed > apps/ios/fixture
+          fi
+          git add apps scripts
+          git commit -qm change
+      - run: |-
+          set -euo pipefail
+          cat > scripts/ci/ios-main-stack.sh <<'TRIAL'
+          set -euo pipefail
+          echo "executed phase=$PHASE value=$READING" >> "$TRACE"
+          if [[ "$READING" == startup ]]; then exit 7; fi
+          if [[ "$READING" == timeout ]]; then tail -f /dev/null; exit 1; fi
+          sim=fixture
+          bundle=test
+          screens=(duo-work)
+          measure() { if [[ "$READING" != none ]]; then printf '%s\n' "$READING"; fi; }
+          xcrun() { :; }
+          limit_kb=640
+          failed=0
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          printf '### iPhone main-thread stack (limit %s KB of 1008)\n\n| Screen | Peak |\n|---|---|\n' "$limit_kb" >> "$summary"
+          for screen in "${screens[@]}"; do
+            peak="$(measure "$screen")"
+            # A busy runner can fail one reading; a crash fails both.
+            [[ -n "$peak" ]] || peak="$(measure "$screen")"
+            # 0 is "could not read", never a small stack.
+            if [[ -z "$peak" || "$peak" == 0 ]]; then
+              failed=1
+              echo "::error::$screen gave no steady reading: the app crashed, froze or did not start."
+              peak="no reading"
+            elif (( peak > limit_kb )); then
+              failed=1
+              echo "::error::$screen uses $peak KB of main-thread stack (limit $limit_kb KB). Build its largest view in separate parts: see WorkSessionDestinationContent.body."
+              if [[ -n "${IOS_STACK_LIMIT_REPORT:-}" ]]; then
+                echo "$screen $peak" > "$IOS_STACK_LIMIT_REPORT"
+                echo "| $screen | $peak KB, too much |" >> "$summary"
+                exit 1
+              fi
+              peak="$peak KB, too much"
+            else
+              peak="$peak KB"
+            fi
+            printf '%-22s %s\n' "$screen" "$peak"
+            echo "| $screen | $peak |" >> "$summary"
+          done
+          xcrun simctl terminate "$sim" "$bundle" >/dev/null 2>&1 || true
+          if (( failed )); then
+            echo "::error::A screen needs too much main-thread stack, or did not open: it would crash phones."
+            exit 1
+          fi
+
+          TRIAL
+          cat > scripts/release-tools/ios-testflight-ci.sh <<'TRIAL'
+          set -euo pipefail
+          log() { echo "[ios-ci $(date +%H:%M:%S)] $*" >&2; }
+          fail() { if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::error::$*" >&2; else log "ERROR: $*"; fi; exit 1; }
+
+          # --- Main-thread stack -----------------------------------------------------
+          # An actual overage on this commit stops the beta even if the archive host
+          # has another Xcode build. Only a matching pass can replace the inline check.
+          if [[ "${GITHUB_ACTIONS:-}" == true && -n "${GITHUB_RUN_ID:-}" && "${IOS_STACK_RESULT:-}" == "over-limit $GITHUB_RUN_ID $SHA" ]]; then
+            fail "the parallel iPhone check exceeded the main-thread stack limit; see the ios-stack job for the screen and peak"
+          elif [[ "${GITHUB_ACTIONS:-}" == true && -n "${GITHUB_RUN_ID:-}" && -n "${IOS_STACK_RESULT:-}" ]] \
+            && xcode="$(xcodebuild -version | paste -s -d ' ' -)" \
+            && [[ "$xcode" == "Xcode "*" Build version "* && "$IOS_STACK_RESULT" == "passed $GITHUB_RUN_ID $SHA $xcode" ]]; then
+            log "main-thread stack passed in this beta run for ${SHA:0:9} with $xcode"
+          else
+            if [[ -n "${IOS_STACK_RESULT:-}" ]]; then log "parallel stack result did not match this run, commit or Xcode build"; fi
+            log "checking the main thread's stack"
+            bash scripts/ci/ios-main-stack.sh >&2 \
+              || fail "the main-thread stack check stopped the build; its error is above"
+          fi
+
+          echo "ARCHIVE_BOUNDARY" >> "$TRACE"
+
+          TRIAL
+          cat > xcodebuild <<'TRIAL'
+          #!/bin/bash
+          [[ "$*" == -version ]] || exit 99
+          echo 'Xcode 27.1'
+          echo "Build version $XCODE"
+          TRIAL
+          chmod +x xcodebuild
+          echo "$PWD" >> "$GITHUB_PATH"
+          echo "TRACE=$PWD/trace" >> "$GITHUB_ENV"
+          : > trace
+          echo "PHASE=first" >> "$GITHUB_ENV"
+          echo "XCODE=27A9275" >> "$GITHUB_ENV"
+          case "$CASE_NAME" in
+            over_limit) v=656 ;;
+            runner_error|fallback_over) v=startup ;;
+            fallback_no_read) v=none ;;
+            time_limit) v=timeout ;;
+            *) v=480 ;;
+          esac
+          echo "READING=$v" >> "$GITHUB_ENV"
+      - name: Check main-thread stack use before the TestFlight archive
+        id: stack
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          xcode="$(xcodebuild -version | paste -s -d ' ' -)"
+          export IOS_CLONED_SOURCE_PACKAGES_DIR="$HOME/spm-packages"
+          report="$(mktemp)"
+          trap 'rm -f "$report"' EXIT
+          if IOS_STACK_LIMIT_REPORT="$report" bash scripts/ci/ios-main-stack.sh; then
+            echo "result=passed $GITHUB_RUN_ID $sha $xcode" >> "$GITHUB_OUTPUT"
+          elif [[ -s "$report" ]]; then
+            # Deliver a definite failure to the archive job, even if the
+            # simulator would give a lower reading on a second attempt.
+            echo "result=over-limit $GITHUB_RUN_ID $sha" >> "$GITHUB_OUTPUT"
+          else
+            exit 1
+          fi
+  ios:
+    needs:
+      - resolve
+      - publish
+      - ios-stack
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.resolve.outputs.preview == 'false' }}
+    uses: ./.github/workflows/trial-archive.yml
+    permissions:
+      contents: read
+    with:
+      label: ${{ needs.resolve.outputs.tag }}
+      sha: ${{ needs.resolve.outputs.sha }}
+      stack_result: ${{ needs.ios-stack.outputs.result }}
+      kind: ${{ inputs.kind }}
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+    needs:
+      - ios
+      - ios-stack
+      - publish
+    if: always()
+    steps:
+      - env:
+          OUTCOME: ${{ needs.ios.result }}
+          P: ${{ needs.publish.result }}
+          PRODUCER: ${{ needs.ios-stack.result }}
+          MARK: ${{ needs.ios-stack.outputs.result }}
+          RECEIVED: ${{ needs.ios.outputs.checked }}
+        run: |-
+          set -euo pipefail
+          echo "$CASE_NAME producer=$PRODUCER receipt=$MARK consumer=$OUTCOME verified=$RECEIVED desktop=$P"
+          [[ "$OUTCOME" == success && "$P" == success && "$RECEIVED" == "$CASE_NAME" ]]
+          case "$CASE_NAME" in
+            matched|xcode_change) [[ "$MARK" == "passed "* ]] ;;
+            over_limit) [[ "$MARK" == "over-limit "* ]] ;;
+            no_early_check) [[ "$PRODUCER" == skipped && -z "$MARK" ]] ;;
+            *) [[ -z "$MARK" && "$PRODUCER" != skipped ]] ;;
+          esac
