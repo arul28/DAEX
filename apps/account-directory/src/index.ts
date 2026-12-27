@@ -38,6 +38,7 @@ import { handleCloudBillingPublicRequest, isCloudBillingPublicRequest, reportExt
 import type { CloudEnv } from "./cloud/store";
 import * as Sentry from "@sentry/cloudflare";
 import { handleRequest } from "./directory";
+import { scheduledTaskFailed } from "./operationalFailures";
 import { logScheduledCleanupFailure } from "./logging";
 import { cloudflareTransientKind, logCloudflareTransient, retryD1Reads, transientUnavailableResponse } from "../../worker-common/src/cloudflareTransient";
 import { reportJobFailure, reportRequest, type PostHogLogsEnv } from "../../worker-common/src/posthogLogs";
@@ -280,14 +281,14 @@ export default Sentry.withSentry(sentryOptions, {
           (error: unknown) => {
             logScheduledCleanupFailure({ task, error });
             reportJobFailure(env, ctx, WORKER_NAME, task, error);
+            scheduledTaskFailed(task, error, event.scheduledTime);
           },
         );
     // One Sentry cron monitor (the Team plan includes one; never add
     // `cronTriggersIntegration`, which makes a billed monitor per trigger).
     // It is upserted by the check-in, alerts when a minute's tick goes
     // missing, and is reached only from `production` (src/sentry.ts sends
-    // nothing else). Each sweep's own failure is a log line above, not a
-    // failed check-in.
+    // nothing else). Individual sweep failures are reported separately.
     //
     // One closing check-in per tick, captured here rather than through
     // `Sentry.withMonitor`: that forks the isolation scope and loses the

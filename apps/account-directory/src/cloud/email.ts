@@ -4,6 +4,7 @@
  * line and carries on. A failed send never fails the work that asked for it.
  */
 
+import { emailDeliveryFailed, type DeliveryFailure } from "../operationalFailures";
 import { COLORS, escapeHtml, FONT, paragraph, renderEmailPage, type EmailAction } from "../emailFrame";
 import { isQuotaError, noteQuotaSpent, noteResendSent } from "./resendBudget";
 import { reportCloudFailure } from "./store";
@@ -32,7 +33,7 @@ export type CloudEmailEnv = {
 export type CloudEmail = { subject: string; text: string; kind?: string; idempotencyKey?: string; failure?: { event: string; meta?: Record<string, unknown> } } & (
   /** `percentUsed` draws the hours meter. */
   | { userId: string; percentUsed?: number }
-  | { owner: true }
+  | { owner: true; retryOnFailure?: true }
 );
 
 function hoursMeter(percentUsed: number): string {
@@ -256,11 +257,25 @@ export async function accountEmail(env: CloudEmailEnv, userId: string): Promise<
 /** `skipped`: no sender is set up or the account has no address, so trying again won't help. `failed`: refused or not reached, Clerk's lookup of the address too. */
 export type CloudEmailResult = "sent" | "skipped" | "failed";
 
+function deliveryCode(status: number): DeliveryFailure {
+  if (status === 401 || status === 403) return "auth_refused";
+  if (status === 429) return "rate_limited";
+  return status >= 500 ? "provider" : "refused";
+}
+
 export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Promise<CloudEmailResult> {
   const target = "owner" in email ? "owner" : "account";
   const meta = { target, email: email.kind ?? "cloud_notice" };
-  const failed = (): "failed" => {
-    if (email.failure) reportCloudFailure(email.failure.event, email.failure.meta);
+  const failed = (code: DeliveryFailure): "failed" => {
+    if (email.failure) {
+      try {
+        reportCloudFailure(email.failure.event, { component: target, code, reason: code === "address_unavailable" ? "clerk_lookup" : "resend_send", ...email.failure.meta });
+      } catch {
+        // Keep the caller's original retry decision if telemetry fails.
+      }
+    }
+    // Keyed notices have a backstop. Some owner alerts also release their claim for another attempt.
+    else emailDeliveryFailed(target, code, Boolean(email.idempotencyKey || ("owner" in email && email.retryOnFailure)));
     return "failed";
   };
   const resendKey = env.RESEND_API_KEY?.trim();
@@ -272,6 +287,7 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
     warnEmailSkipped({ ...meta, reason: "no_clerk_key" });
     return "skipped";
   }
+  let lookingUp = target === "account";
   try {
     let to: string | null;
     if ("owner" in email) to = env.CLOUD_ALERT_EMAIL?.trim() || null;
@@ -280,7 +296,7 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       if (lookup.kind === "unavailable") {
         // Clerk refused or failed: the account may well have an address, so this is worth another try.
         logEmail("cloud.email_failed", { ...meta, reason: "address_unavailable" });
-        return failed();
+        return failed("address_unavailable");
       }
       to = lookup.kind === "found" ? lookup.user.email : null;
     }
@@ -292,17 +308,18 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       logEmail("cloud.email_skipped", { ...meta, reason: "example_address" });
       return "skipped";
     }
+    lookingUp = false;
     const answer = await postToResend(env, resendKey, target === "owner" ? "owner" : meta.email, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
     // 409 under a key: an earlier try reached Resend; that email is the one that went.
     if (!answer.ok && !(email.idempotencyKey && answer.status === 409)) {
       logEmail("cloud.email_refused", { ...meta, status: answer.status, ...answer.refusal });
-      return answer.quotaSpent ? "failed" : failed();
+      return answer.quotaSpent ? "failed" : failed(deliveryCode(answer.status));
     }
     logEmail("cloud.email_sent", { ...meta, status: answer.status });
     return "sent";
   } catch {
     logEmail("cloud.email_failed", meta);
-    return failed();
+    return failed(lookingUp ? "address_unavailable" : "unreachable");
   }
 }
 
@@ -402,12 +419,15 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
     });
     if (!answer.ok) {
       logEmail("lane_share.email_refused", { status: answer.status, ...answer.refusal });
+      // The giver types the address. A recipient validation refusal is not an outage.
+      if (!answer.quotaSpent && answer.status !== 400 && answer.status !== 422) emailDeliveryFailed("invite", deliveryCode(answer.status), false);
       return "failed";
     }
     logEmail("lane_share.email_sent", { status: answer.status });
     return "sent";
   } catch {
     logEmail("lane_share.email_failed", {});
+    emailDeliveryFailed("invite", "unreachable", false);
     return "failed";
   }
 }

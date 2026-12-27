@@ -1,12 +1,27 @@
 import * as Sentry from "@sentry/cloudflare";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { admitEvent } from "../../worker-common/src/sentryScrub";
+import directory from "../src/index";
+import { routeSavedChats } from "../src/cloud/chats";
+import { sendCloudEmail, sendLaneShareInviteEmail } from "../src/cloud/email";
+import { routeForkCapsules } from "../src/cloud/forkCapsules";
+import { routeSessionCopies } from "../src/cloud/sessionCopies";
+import type { CloudEnv } from "../src/cloud/store";
+import { memoryBucket } from "./memoryBucket";
 import { runJob } from "../src/cloud/jobs";
 import { routeLaneBackups } from "../src/cloud/laneBackups";
 import { createCloudProvider } from "../src/cloud/provider";
 import { logCloud, sendCloudFailure } from "../src/cloud/store";
 import { sentryOptions } from "../src/sentry";
-import { buildCloudHarness, HOUR, INSTANCE, OWNER, provide, seedComputer, type Harness } from "./cloudAccountHarness";
+import type * as WorkerSentry from "../src/sentry";
+import { mintToken } from "./jwks";
+import { buildCloudHarness, HOUR, INSTANCE, OWNER, provide, seedAccount, seedComputer, type Harness } from "./cloudAccountHarness";
+
+// Other suites may already have run the cron with Sentry disabled on this Vitest thread.
+vi.mock("../src/sentry", async importOriginal => {
+  const { sentryOptions } = await importOriginal<typeof WorkerSentry>();
+  return { sentryOptions: (env: Parameters<typeof sentryOptions>[0]) => ({ ...sentryOptions(env), cacheClient: false }) };
+});
 
 /**
  * The Worker's hourly Sentry budget, and what it does with Cloudflare's own
@@ -81,16 +96,17 @@ afterEach(() => {
 });
 
 /** Runs `work` as one request and returns the envelope items Sentry got and the emails sent. */
-async function request(work: (harness: Harness) => void | Promise<void>, answer: () => Response) {
-  const harness = buildCloudHarness({ getToken: () => undefined, getClock: () => Date.now() });
+async function request(work: (harness: Harness) => void | Promise<void>, answer: () => Response, options: { resend?: () => Response; path?: string; ticks?: number; token?: string } = {}) {
+  const harness = buildCloudHarness({ getToken: () => options.token, getClock: () => Date.now() });
   const items: Array<{ type: string; body: any }> = [];
   const emails: Array<{ subject: string; text: string }> = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
     if (String(url) === "https://api.resend.com/emails") {
       emails.push(JSON.parse(String(init.body)));
-      return Response.json({ id: "email" });
+      return options.resend?.() ?? Response.json({ id: "email" });
     }
-    if (!String(url).includes("ingest.example")) return Response.json({});
+    if (options.resend && String(url).startsWith("https://api.clerk.com/")) return new Response(null, { status: 503 });
+    if (!String(url).includes("ingest.example")) return options.token ? harness.net.fetchStub(url, init) : Response.json({});
     const body = typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
     const lines = body.split("\n").filter(Boolean).map((line) => JSON.parse(line));
     for (let index = 1; index + 1 < lines.length; index += 2) items.push({ type: lines[index].type, body: lines[index + 1] });
@@ -107,9 +123,19 @@ async function request(work: (harness: Harness) => void | Promise<void>, answer:
   const pending: Promise<unknown>[] = [];
   const ctx = { waitUntil: (promise: Promise<unknown>) => void pending.push(promise), passThroughOnException() {}, props: {} };
   // A client of its own: the SDK keeps one per isolate, with the first request's env and its rate limits.
-  const worker = Sentry.withSentry(((from: any) => ({ ...sentryOptions(from), cacheClient: false })) as never, { fetch: async () => { await work(harness); return new Response("ok"); } } as never) as any;
+  const worker = Sentry.withSentry(sentryOptions as never, { fetch: async () => { await work(harness); return new Response("ok"); } } as never) as any;
   // The SDK sends once the answer has been read.
-  await (await worker.fetch(new Request("https://directory.test/cloud"), env, ctx)).text();
+  if (options.ticks) {
+    await work(harness);
+    for (let minute = 0; minute < options.ticks; minute++) {
+      await directory.scheduled(
+        { scheduledTime: Date.UTC(2026, 11, 27, 12, minute), cron: "* * * * *" } as ScheduledEvent,
+        { ...env, AGENT37_API_KEY: undefined, MODEL_REGISTRY_REFRESH: "0" } as never, ctx as ExecutionContext,
+      );
+    }
+  } else {
+    await (await worker.fetch(new Request("https://directory.test" + (options.path ?? "/cloud")), env, ctx)).text();
+  }
   await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
   for (let index = 0; index < pending.length; index += 1) await pending[index];
   return { items, emails, harness };
@@ -250,7 +276,7 @@ it("keeps free failures in one hourly warning with a closed reason and no job de
   for (const event of events) {
     expect(event).toMatchObject({
       level: "warning", fingerprint: ["cloud.job_failed"],
-      tags: { area: "cloud", failure_kind: "free", failure_step: "check" },
+      tags: { area: "cloud", failure_kind: "free", failure_step: "check", failure_reason: event.tags.failure_code === "step_exception" ? "retries_exhausted" : "step_failed" },
     });
   }
   expect(JSON.stringify(events)).not.toMatch(/private-job-|private provider details|user_owner|abcde12345/);
@@ -272,4 +298,117 @@ it("titles a failure by its name, and emails the owner once when Sentry is full"
   expect(event.fingerprint).toEqual(["cloud.phone_release_failed.signing"]);
   await vi.waitFor(() => expect(harness.rows("select kind from cloud_owner_alerts where sent_at is not null")).toEqual([{ kind: "sentry_full" }]));
   expect(emails.map((email) => email.subject)).toEqual(["Sentry is full: DAEX crash reports have stopped"]);
+});
+
+it("reports only committed storage failures, without request paths, content or identifiers", async () => {
+  const path = "/cloud/chats/private-machine/private-chat";
+  const { items } = await request(async h => {
+    const now = Date.now();
+    const bucket = memoryBucket();
+    const env: CloudEnv = { ...h.env, CLOUD_CHATS: bucket, CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") };
+    const row = { user_id: OWNER, machine_key: "private-machine", updated_at: now };
+    h.insert("cloud_lane_backups", { ...row, lane_id: "private-lane", upload_id: "private-upload", r2_prefix: "private-prefix/", bundle_parts: 1, saved_at: now });
+    h.insert("cloud_chat_copies", { ...row, chat_id: "private-chat", r2_key: "private-chat/", last_seq: 1 });
+    h.insert("cloud_session_copies", { ...row, session_id: "private-session", kind: "cli", r2_key: "private-session" });
+    h.insert("cloud_fork_capsules", { ...row, chat_id: "private-chat", r2_key: "private-capsule/", created_at: now, committed_at: now, parts: 1 });
+    await bucket.put("private-session", "private-data");
+    const get = async (path: string) => {
+      const url = new URL(path, "https://directory.test");
+      const req = new Request(url);
+      if (path.startsWith("/cloud/capsules")) return routeForkCapsules(req, path, env, OWNER, now);
+      const route = path.startsWith("/cloud/backups") ? routeLaneBackups : path.startsWith("/cloud/chats") ? routeSavedChats : routeSessionCopies;
+      return route(req, url, path, env, OWNER, now);
+    };
+    const backup = "/cloud/backups/private-machine/private-lane/bundle/";
+    expect((await get(backup + "2")).status).toBe(404);
+    const original = bucket.get;
+    bucket.get = async () => {
+      h.exec("update cloud_lane_backups set upload_id = 'new', r2_prefix = 'new/'");
+      return null;
+    };
+    expect((await get(backup + "1")).status).toBe(503);
+    bucket.get = original;
+    for (const target of [path, path, "/cloud/sessions/private-machine/private-session", "/cloud/capsules/private-machine/private-chat/parts/1"]) {
+      expect((await get(target)).status).toBe(503);
+    }
+    env.CLOUD_CHATS = undefined;
+    expect((await get(backup + "1")).status).toBe(503);
+  }, () => Response.json({}), { path });
+  const events = items.filter(item => item.type === "event").map(item => item.body);
+  expect(events.map(e => [e.message, e.fingerprint, e.tags.component, e.tags.failure_code])).toEqual(
+    [["chat", "missing"], ["session", "unreadable"], ["capsule", "missing"], ["backup", "unavailable"]]
+      .map(([component, code]) => ["cloud.storage_access_failed", ["cloud.storage_access_failed"], component, code]),
+  );
+  expect(JSON.stringify(events)).not.toMatch(/private-|user_owner|directory.test/);
+});
+
+it("reports scheduled rejections separately from the monitor and counts D1 bursts once per tick", async () => {
+  const run = (ticks: number) => request(h => {
+    h.injectFault(sql => {
+      if (/diagnostics_upload_days/.test(sql)) throw new Error("private-failure");
+      if (/usage_research|device_authorizations/.test(sql)) throw new Error("D1_ERROR: internal error; reference = private-ref");
+      return false;
+    });
+  }, () => Response.json({}), { ticks });
+  const { items } = await run(2);
+  const failures = (sent: typeof items) => sent.filter(item => item.type === "event").map(item => item.body);
+  expect(failures(items)).toMatchObject([{ message: "scheduled_task_failed", tags: { component: "diagnostics_upload_days", failure_code: "unexpected", stage: "scheduled", outcome: "rejected" } }]);
+  expect(items.filter(item => item.type === "check_in").map(item => item.body.status)).toEqual(["ok", "ok"]);
+  const again = await run(4);
+  expect(failures(again.items)).toMatchObject([{ message: "scheduled_transient", tags: { failure_code: "d1-internal-error" } }]);
+  expect(JSON.stringify([...failures(items), ...failures(again.items)])).not.toContain("private-");
+});
+
+it("isolates terminal transactional send failures from validation, retries, and the existing quota report", async () => {
+  let status = 503;
+  const { items, emails } = await request(async h => {
+    const env = { ...h.env, RESEND_API_KEY: "private-key", CLOUD_ALERT_EMAIL: "private-owner@person.test", CLERK_SECRET_KEY: "private-clerk" };
+    const notice = { subject: "private-subject", text: "private-content", kind: "private-kind" };
+    const invite = { to: "private-person@person.test", giverLabel: "private-name", link: "https://private-link.test" };
+    expect(await sendCloudEmail(env, { ...notice, owner: true, retryOnFailure: true })).toBe("failed");
+    expect(await sendCloudEmail(env, { ...notice, userId: OWNER })).toBe("failed");
+    expect(await sendCloudEmail(env, { ...notice, owner: true, failure: { event: "cloud.owner_alert_not_sent" } })).toBe("failed");
+    status = 409;
+    expect(await sendCloudEmail(env, { ...notice, owner: true, idempotencyKey: "private-key" })).toBe("sent");
+    status = 403;
+    expect(await sendCloudEmail(env, { ...notice, owner: true })).toBe("failed");
+    for (status of [422, 429, 503, 503]) expect(await sendLaneShareInviteEmail(env, invite)).toBe("failed");
+  }, () => Response.json({}), { resend: () => Response.json(status === 429 ? { name: "daily_quota_exceeded" } : { message: "private-refusal" }, { status }) });
+  expect(emails).toHaveLength(8);
+  const events = items.filter(item => item.type === "event").map(item => item.body);
+  expect(events).toMatchObject([
+    { message: "cloud.email_delivery_failed", tags: { component: "account", failure_code: "address_unavailable" } },
+    { message: "cloud.owner_alert_not_sent", tags: { failure_code: "provider", failure_reason: "resend_send" } },
+    { message: "cloud.email_delivery_failed", tags: { component: "owner", failure_code: "auth_refused", stage: "resend_send", retry: "no_automatic_retry" } },
+    { message: "cloud.email_quota_spent" },
+    { message: "cloud.email_delivery_failed", tags: { component: "invite", failure_code: "provider" } },
+  ]);
+  expect(JSON.stringify(events)).not.toMatch(/private-|user_owner/);
+});
+
+it("keeps messages queued when a running computer refuses the drain and reports the stage once", async () => {
+  const token = await mintToken({ sub: OWNER });
+  const { items } = await request(async h => {
+    h.env.CLOUD_CHAT_MASTER_KEY = Buffer.alloc(32, 7).toString("base64");
+    h.env.CLOUD_CHATS = memoryBucket();
+    seedAccount(h, OWNER);
+    seedComputer(h, { machine_key: "private-machine" });
+    provide(h);
+    const path = "/cloud/chats/private-machine/private-chat";
+    expect((await h.send(OWNER, "PUT", path + "/parts/1", {
+      instanceId: INSTANCE, text: "{}\n", row: { lastSeq: 1, projectKey: "github.com/private-org/private-repo", provider: "claude" },
+    })).status).toBe(200);
+    for (const messageId of ["private-one", "private-two"]) {
+      h.net.once.push({ match: /\/exec$/, reply: Response.json({ error: { code: "private-code" } }, { status: 500 }) });
+      const response = await h.send(OWNER, "POST", path + "/messages", { messageId, text: "private-content" });
+      expect(response.status).toBe(201);
+    }
+    expect(h.rows("select state from cloud_chat_messages")).toEqual([{ state: "queued" }, { state: "queued" }]);
+  }, () => Response.json({}), { token });
+  const events = items.filter(x => x.type === "event").map(x => x.body);
+  expect(events).toMatchObject([{
+    message: "cloud.chat_message_wake_failed", fingerprint: ["cloud.chat_message_wake_failed"],
+    tags: { operation: "message", platform: "linux", stage: "drain", failure_code: "provider_5xx", outcome: "queued" },
+  }]);
+  expect(JSON.stringify(events)).not.toMatch(/private-|user_owner|abcde12345/);
 });

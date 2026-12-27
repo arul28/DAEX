@@ -423,7 +423,7 @@ export async function sendOwnerAlert(env: OwnerAlertEnv, event: OwnerAlert, now:
       ...(alert.more?.length ? ["Accounts:", ...alert.more] : []),
       ...(alert.userId ? [`Block it: ${blockCommand(env, alert.userId, alert.kind)}`] : []),
     ].join("\n");
-    const result = await sendCloudEmail(env, { owner: true, subject: alert.subject, text });
+    const result = await sendCloudEmail(env, { owner: true, retryOnFailure: true, subject: alert.subject, text });
     if (result === "failed") {
       await giveBackAlertKey(env, keys);
       claimed = null;

@@ -1,3 +1,4 @@
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_NATIVE_SUBAGENT_SPAWN_KIND,
   CLOUD_CHAT_MAX_ACCOUNT_BYTES,
@@ -86,7 +87,10 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 const notFound = () => fail("not_found", "That saved chat doesn't exist.", 404);
-export const unavailable = () => fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+export const unavailable = () => {
+  storageAccessFailed("chat", "unavailable");
+  return fail("unavailable", "Saved chats aren't available right now. Try again soon.", 503);
+};
 
 const partAad = (userId: string, machineKey: string, chatId: string, seq: number): string =>
   `ade.cloud.chat.part.v1\0${userId}\0${machineKey}\0${chatId}\0${seq}`;
@@ -596,6 +600,7 @@ async function handleGetProof(env: CloudEnv, userId: string, machineKey: string,
   const kind = opened ? cloudChatProofKindOf(opened) : null;
   if (!opened || !kind) {
     logCloud("cloud.chat_proof_unreadable", { userId, machineKey, chatId });
+    storageAccessFailed("proof", "unreadable");
     return fail("chat_unreadable", "This saved proof can't be read right now.", 503);
   }
   const source: CloudChatProofSource = object.customMetadata?.source === "video" ? "video" : "image";
@@ -1077,10 +1082,15 @@ async function handleGetChat(url: URL, env: CloudEnv, userId: string, machineKey
       if (item.status === "missing") {
         // A part R2 no longer has: the copy is damaged. Say so instead of hiding the gap.
         logCloud("cloud.chat_part_missing", { userId, machineKey, chatId, seq: item.partSeq });
+        await checkMissingObject("chat", async () => {
+          const live = await copyRow(env, userId, row.machine_key, row.chat_id);
+          return live?.r2_key === row.r2_key && live.last_seq >= item.partSeq && !await sessionDeleted(env, userId, row.chat_id);
+        });
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       if (item.status === "unreadable") {
         logCloud("cloud.chat_part_unreadable", { userId, machineKey, chatId, seq: item.partSeq });
+        storageAccessFailed("chat", "unreadable");
         return fail("chat_unreadable", "This saved chat can't be read right now.", 503);
       }
       // An empty part only carried a row (a title, settings or lane color changed with no new text):

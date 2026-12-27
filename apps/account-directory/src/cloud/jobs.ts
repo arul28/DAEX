@@ -298,13 +298,16 @@ export async function runJob(env: CloudEnv, jobId: string, deps: CloudJobDeps, o
           released = true;
           return;
         }
-        result = { kind: "fail", code: kind.stepExceptionCode, error: asSentence(errorText(error)) };
+        result = { kind: "fail", code: kind.stepExceptionCode ?? "step_exception", error: asSentence(errorText(error)) };
       }
       const after = clock();
       if (result.kind === "fail") {
         if (result.refused) logCloud("cloud.job_refused", { jobId, job: job.kind, step: job.step, ...(result.code ? { code: result.code } : {}), message: result.error });
         else if (result.reported) logCloud("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
-        else reportCloudFailure("cloud.job_failed", { jobId, job: job.kind, step: job.step, code: result.code, message: result.error });
+        else reportCloudFailure("cloud.job_failed", {
+          jobId, job: job.kind, step: job.step, code: result.code ?? "step_failed", message: result.error,
+          reason: result.code === "step_exception" ? "retries_exhausted" : "step_failed", outcome: "failed",
+        });
         await writeJob(env, jobId, leaseId, after, { patch: kind.failed(job, result.error), step: UNDO_STEP, attempts: 0, nextAt: after });
         continue;
       }

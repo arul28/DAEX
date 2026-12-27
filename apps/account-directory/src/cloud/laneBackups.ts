@@ -1,3 +1,4 @@
+import { checkMissingObject, storageAccessFailed } from "../operationalFailures";
 import {
   CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_FAILURE_PHASES,
@@ -106,7 +107,10 @@ type BackupRow = {
 };
 
 const notFound = () => fail("not_found", "DAEX Cloud has no saved work for that lane.", 404);
-const unavailable = () => fail("unavailable", "Saved lane work isn't available right now. Try again soon.", 503);
+const unavailable = () => {
+  storageAccessFailed("backup", "unavailable");
+  return fail("unavailable", "Saved lane work isn't available right now. Try again soon.", 503);
+};
 const tooLarge = () => fail("backup_too_large", CLOUD_BACKUP_TOO_LARGE_SENTENCE, 413);
 const accountFull = () => fail("backup_account_full", CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE, 413);
 const noComputer = () => fail("not_found", "DAEX Cloud has no such computer.", 404);
@@ -432,6 +436,11 @@ async function handleReadPart(request: Request, env: CloudEnv, userId: string, m
   const opened = object ? await openBytes(keys.aes, backupPartAad(userId, machineKey, laneId, row.upload_id, kind, part), new Uint8Array(await object.arrayBuffer())) : null;
   if (!opened) {
     logCloud("cloud.backup_part_unreadable", { userId, partKind: kind, part });
+    if (object) storageAccessFailed("backup", "unreadable");
+    else await checkMissingObject("backup", async () => {
+      const live = await readLiveRow(env, userId, machineKey, laneId);
+      return live?.upload_id === row.upload_id && live.r2_prefix === row.r2_prefix;
+    });
     return fail("backup_unreadable", "This lane's saved work can't be read right now.", 503);
   }
   return new Response(opened as Uint8Array<ArrayBuffer>, { status: 200, headers: { "content-type": "application/octet-stream", "cache-control": "no-store" } });

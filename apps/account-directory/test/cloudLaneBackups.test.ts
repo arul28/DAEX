@@ -1345,3 +1345,15 @@ it("a project's delete waits for another delete of the same computer, and never 
   harness.exec("update cloud_computers set idle_deleting_at = null");
   expect(await run()).toEqual(["deleted", 1]);
 });
+
+it("keeps the committed backup and original 503 even if reporting its missing part throws", async () => {
+  seedBackup("key-a", null);
+  exec("update cloud_lane_backups set r2_prefix = 'prefix/', bundle_parts = 1");
+  const url = new URL("https://directory.test/cloud/backups/key-a/lane-1/bundle/1");
+  sentry.mockImplementationOnce(() => { throw new Error("SDK unavailable"); });
+  const result = await routeLaneBackups(new Request(url), url, url.pathname,
+    { ...env, CLOUD_CHATS: memoryBucket(), CLOUD_CHAT_MASTER_KEY: Buffer.alloc(32, 7).toString("base64") }, COMPUTER.user_id, NOW);
+  expect(result.status).toBe(503);
+  expect(await left()).toEqual(["key-a"]);
+  expect(sentry).toHaveBeenCalledWith(expect.stringContaining("cloud.storage_access_failed"), "warning");
+});

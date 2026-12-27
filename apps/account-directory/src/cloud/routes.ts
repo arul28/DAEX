@@ -3765,7 +3765,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       if (refused) return refused;
       return { state: awake && !wakeUpdating && computer.idle_claimed_at == null ? "awake" : "waking" };
     },
-    wakeAndDrain: async (computer) => {
+    wakeAndDrain: async (computer, at) => {
       if (!provider) {
         reportCloudFailure("cloud.no_provider_key");
         return;
@@ -3777,6 +3777,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // only. A failed read stops no message: nothing asks for this wake again.
       if (await isSignedOut(env, computer.instance_id).catch(() => false)) {
         if (!isRestingStatus(computer.status) && (await provider.getInstance(computer.instance_id).catch(() => null))?.status === "running") {
+          at("drain");
           await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
         }
         return;
@@ -3789,6 +3790,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
         if (computer.status === "sleeping" || computer.status === "stopped") {
           const seen = await provider.getInstance(computer.instance_id).catch(() => null);
           if (!seen || !AWAKE_OR_WAKING_STATUSES.has(seen.status)) {
+            at("wake");
             await finishRestingUpdateWake(env, provider, computer, now, "chat_message");
           }
         } else if (computer.status === "running" && !isMacRow(computer)) {
@@ -3801,11 +3803,13 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // not later than the row's read, or than the start of a wake under way: a new Sleep may have come since.
       let sleptAt = isMeteredStatus(computer.status) || isMacRow(computer) ? null : isRestingStatus(computer.status) ? now : computer.status_changed_at;
       if (sleptAt != null && isRestingStatus(computer.status) && now - computer.status_changed_at < JUST_RESTED_MS) {
+        at("check_status");
         const seen = await settledStatus(provider, computer.instance_id);
         if (seen) sleptAt = seen === "running" ? null : Date.now();
       }
       let updated = false;
       if (!wasAwake) {
+        at("wake");
         ({ updated } = await wakeOrUpdateComputer(env, provider, computer, now, "chat_message"));
       }
       // A Mac that just started (`starting`/`waking`) or a Linux computer that just
@@ -3814,6 +3818,7 @@ function chatWakeFor(request: Request, env: CloudEnv, userId: string, provider: 
       // (including one that was idle-claimed and kept its brain across `startInstance`)
       // and a Linux computer resumed without an image update gets exec.
       if (!updated && (!isMacRow(computer) || isMeteredStatus(computer.status))) {
+        at("drain");
         if (sleptAt != null) await drainAfterWake(provider, computer.instance_id, sleptAt);
         else await provider.exec(computer.instance_id, CLOUD_COMPUTER_COMMANDS.drainMessages, DRAIN_EXEC_TIMEOUT_MS);
       }
