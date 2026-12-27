@@ -566,6 +566,8 @@ async function deletionCosts() {
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (providers.broken?.test(`${init?.method} ${url}`)) return Response.json({}, { status: 500 });
+    const instance = init?.method === "DELETE" ? null : /agent37.*\/instances\/([^/?]+)$/.exec(url);
+    if (instance) return Response.json({ id: instance[1], status: "running" });
     // Seconds of iPhone builds a day, at $0.001.
     return Response.json({ meters: [{ meter: "ios_build_seconds", unit_price_usd: 0.001 }], usage: [{ feature: "ios_build_seconds", seconds: providers.buildSeconds }] });
   });

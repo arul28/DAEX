@@ -233,7 +233,7 @@ export const HARNESS_SUBAGENT_SUPPORT: Record<HarnessPresetBody, HarnessSubagent
     model: true,
     effort: false,
     agentTypes: subagentTypes("explore", "plan", "generalPurpose"),
-    reason: "Grok takes a model per subagent type and no thinking level, so its subagents keep the main thread's effort.",
+    reason: "Grok takes a model per subagent type and no thinking level, so its subagents keep the main chat's effort.",
   },
   opencode: {
     model: true,

@@ -8,7 +8,7 @@
  *
  * - One lane per cloud computer, across every project on it: people manage
  *   lanes, not computers, so a new lane gets its own computer. An archived
- *   lane still holds its computer. The check runs where a lane row comes to
+ *   lane holds its computer until that is freed (`laneArchive.ts`). The check runs where a lane row comes to
  *   exist (`laneService.ts`), with the computer-wide count in
  *   `cloudComputerLaneHold.ts`. Every sentence it can give is in this file.
  * - Codex runs with full access there: the computer itself is the sandbox
@@ -125,7 +125,7 @@ export const CLOUD_COMPUTER_LANE_CHECK_BUSY_MESSAGE =
 
 /**
  * What a person or an agent reads when the lane a cloud computer holds is
- * archived. An archived lane keeps its computer (one-click restore), so the
+ * archived. It keeps its computer until that rests with its work saved, so the
  * computer is still taken.
  */
 function cloudComputerArchivedLaneMessage(laneName: string): string {

@@ -154,7 +154,9 @@ The cleanup, in order (reads wake nothing):
      the plan's computers.
    - `daex cloud lanes delete <lane>`: the lane, its computer and its saved
      chats. DAEX checks the work first and names it on the card; the card
-     also offers Keep for later. A person always decides, even for a
+     also offers Keep for later. Work that isn't on GitHub stays 30 days in
+     Settings › Deleted & Archived › Recently deleted (`--without-copy`
+     deletes it for good). A person always decides, even for a
      computer your chat made. To keep the lane and its chats, use `free`.
      A lane whose computer was deleted has only its chats left: deleting it
      deletes them.
@@ -171,9 +173,10 @@ chat's event can wake keeps its plan's days. On Free, messages,
 automations and routines that run on a schedule don't count as use; a watched pull request
 does. Each lane's unpushed work is saved
 in DAEX Cloud first (nothing is committed or pushed) and the lane stays; a
-computer whose work isn't saved is kept. Files git ignores (`.env`, a local
-database) and anything outside the lane's folder (Docker volumes, virtual
-machines) are not saved. `dueForDeletion` in the account lists the
+computer whose work isn't saved is kept. Small files git ignores (`.env`, up to
+2 MB each and 20 MB together) are saved too; a bigger one keeps the computer.
+Dependency and build folders (`node_modules`, `dist`) and anything outside the
+lane's folder (Docker volumes, virtual machines) are not saved. `dueForDeletion` in the account lists the
 warnings; using the computer, or "Keep it" in Settings › DAEX Cloud, keeps it.
 
 ## 6. The DAEX Cloud iPhone
@@ -212,10 +215,10 @@ daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
 ```
 
-- **Never start paid cloud compute automatically.** Start a borrowed runner only when the person asks directly or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`). If the local machine is under heavy load, **offer in the chat thread** (naming the size/OS and credit rate from `daex cloud status`) instead of auto-starting or popping unsolicited approval cards.
+- **Never start paid cloud compute automatically.** Start a borrowed runner only when the person asks directly or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`). If the local machine is under heavy load, **offer in the chat** (naming the size/OS and credit rate from `daex cloud status`) instead of auto-starting or popping unsolicited approval cards.
 - **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
 - **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
-- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep. Push or copy back anything you need from it first.
+- **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep, and removes it when it holds no work. Push or copy back anything you need from it first.
 - **Visibility & ads:** The runner streams live into this chat's Work tools pane, appears in the chat header's DAEX Cloud card, and follows the standard Pricing v3 ad and idle-sleep lifecycle.
 
 ## 7. Recommendations (DAEX Cloud Free)

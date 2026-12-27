@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { runGit } from "./git";
+import { withoutSetupFiles } from "./setupFiles";
 import { isWithinDir } from "../shared/utils";
 import { adeScaffoldFileContents, withoutAdeRootIgnoreRules } from "../../../shared/adeLayout";
 import { markExpected } from "../../../shared/expectedError";
@@ -19,6 +20,16 @@ export const UNCOMMITTED_CHANGES_REASON = "Lane has uncommitted changes.";
  * worktree's own git dir, so removing the worktree removes their commits too.
  */
 export async function describeUnsavedWorktreeWork(worktreePath: string, timeoutMs = 8_000): Promise<string | null> {
+  if (await countUnsavedFiles(worktreePath, timeoutMs) > 0) return UNCOMMITTED_CHANGES_REASON;
+  return await describeUnsavedSubmoduleWork(worktreePath, timeoutMs);
+}
+
+/**
+ * How many files of the checkout are not in a commit: what `git status`
+ * lists, without what DAEX or the lane's setup wrote. A new folder counts as
+ * one. Throws when git can't say.
+ */
+export async function countUnsavedFiles(worktreePath: string, timeoutMs = 8_000): Promise<number> {
   const result = await runGit(["status", "--porcelain=v1", "--ignore-submodules=none"], { cwd: worktreePath, timeoutMs });
   if (result.exitCode !== 0) {
     // Git's own reason (a timeout, a missing folder, an index lock), so the
@@ -32,14 +43,15 @@ export async function describeUnsavedWorktreeWork(worktreePath: string, timeoutM
     // (ADE-DESKTOP-C7). Git failing outright stays a report.
     throw result.timedOut ? markExpected(refusal, "environment") : refusal;
   }
-  if (result.stdout.trim().length > 0) {
-    // ADE's own `.ade/` scaffold, as ADE wrote it, is no one's work: a cloud
-    // computer's main checkout of a repository that never committed it would
-    // otherwise always read as unsaved, and its lane could never be freed.
-    const changed = await countChangedFilesOutsideAdeScaffold(worktreePath, result.stdout, timeoutMs);
-    if (changed !== 0) return UNCOMMITTED_CHANGES_REASON;
-  }
-  return await describeUnsavedSubmoduleWork(worktreePath, timeoutMs);
+  const lines = nonEmptyLines(result.stdout);
+  if (lines.length === 0) return 0;
+  // ADE's own `.ade/` scaffold, as ADE wrote it, is no one's work: a cloud
+  // computer's main checkout of a repository that never committed it would
+  // otherwise always read as unsaved, and its lane could never be freed.
+  // So is what the setup of a new lane left behind.
+  const left = await withoutSetupFiles(worktreePath, lines);
+  // Unknown counts as work.
+  return left.length === 0 ? 0 : await countChangedFilesOutsideAdeScaffold(worktreePath, left.join("\n"), timeoutMs) ?? left.length;
 }
 
 function nonEmptyLines(raw: string): string[] {
@@ -141,7 +153,13 @@ export async function countChangedFilesOutsideAdeScaffold(checkoutPath: string, 
 
 /** True when removing the worktree would lose work; see describeUnsavedWorktreeWork. */
 export async function readWorktreeDirty(worktreePath: string, timeoutMs = 8_000): Promise<boolean> {
-  return (await describeUnsavedWorktreeWork(worktreePath, timeoutMs)) !== null;
+  return (await readWorktreeWork(worktreePath, timeoutMs)).dirty;
+}
+
+/** The same with how many files that is; 0 when it is work inside a submodule. */
+export async function readWorktreeWork(worktreePath: string, timeoutMs = 8_000): Promise<{ dirty: boolean; files: number }> {
+  const files = await countUnsavedFiles(worktreePath, timeoutMs);
+  return { files, dirty: files > 0 || (await describeUnsavedSubmoduleWork(worktreePath, timeoutMs)) !== null };
 }
 
 const SUBMODULE_INSPECT_MAX_DEPTH = 4;

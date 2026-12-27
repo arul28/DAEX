@@ -597,7 +597,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
                 </span>
               ) : null}
               <span className="min-w-0 truncate text-sm text-[var(--color-fg)]">
-                {highlightTitle(session.title || "Untitled thread", query)}
+                {highlightTitle(session.title || "Untitled chat", query)}
               </span>
             </div>
             <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-[var(--color-muted-fg)]">
@@ -605,7 +605,7 @@ export const ThreadResultRow = React.memo(function ThreadResultRow({
                 {contextCaption}
                 {isCurrent ? (
                   <span className="text-[var(--color-accent)]">
-                    {contextCaption ? " · " : ""}Current thread
+                    {contextCaption ? " · " : ""}Current chat
                   </span>
                 ) : null}
               </span>
@@ -742,7 +742,7 @@ export function ThreadOverflowNote({
   if (total <= shown) return null;
   return (
     <li className="mx-2 px-3 py-1.5 text-[11px] text-[var(--color-muted-fg)]">
-      Showing {shown} of {total} threads — keep typing to narrow.
+      Showing {shown} of {total} chats — keep typing to narrow.
     </li>
   );
 }

@@ -9450,7 +9450,7 @@ export function createPtyService({
       const transcript = await sessionService.readTranscriptTail(resolvedSession.transcriptPath, 220_000);
       if (isCodexCliUpdateTranscript(transcript)) {
         throw ptySendPreDeliveryError(
-          `Codex updated and exited before ${BRAND.NAME} could create a resumable thread. Start a new Codex session.`,
+          `Codex updated and exited before ${BRAND.NAME} could create a resumable session. Start a new Codex session.`,
         );
       }
       return throwMissingResumeTarget();

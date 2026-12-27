@@ -624,7 +624,7 @@ describe("createAgentChatService", () => {
       await expect(resumed.setCodexGoal({
         sessionId: session.id,
         objective: "Keep shipping",
-      })).rejects.toThrow("Could not resume this Codex thread for goal controls");
+      })).rejects.toThrow("Could not resume this Codex chat for goal controls");
 
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/resume")).toBe(true);
       expect(mockState.codexRequestPayloads.some((payload) => payload.method === "thread/start")).toBe(false);

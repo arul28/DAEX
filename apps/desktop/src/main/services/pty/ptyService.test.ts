@@ -5632,7 +5632,7 @@ describe("ptyService", () => {
       await expect(service.sendToSession({
         sessionId: "session-codex-update-only",
         text: "continue",
-      })).rejects.toThrow(/before DAEX could create a resumable thread/i);
+      })).rejects.toThrow(/before DAEX could create a resumable session/i);
       expect(loadPty).not.toHaveBeenCalled();
     });
 

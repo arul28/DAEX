@@ -642,7 +642,7 @@ export function LaneSetupCard({
             className="kit-btn"
             data-size="sm"
             data-testid="lane-setup-computer-limit"
-            onClick={() => openCloudComputerLimitCard(snapshot.cloud?.refusal?.computerLimit ?? null)}
+            onClick={() => openCloudComputerLimitCard(snapshot.cloud?.refusal?.computerLimit ?? null, snapshot.laneId)}
           >
             See your options
           </button>

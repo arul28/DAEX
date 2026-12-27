@@ -19,10 +19,10 @@ import { confirmDialog } from "../ui/dialog";
 import { readBorrowedComputersAgain, readWarningForLaneWithoutComputer } from "./cloudRunnerDeleteNotice";
 import { borrowedLead } from "./borrowedLead";
 import { cn } from "../ui/cn";
-import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
+import { CLOUD_LANE_LIFE_UNAVAILABLE, cloudLaneLifeAvailable, cloudLaneUndoKept, forgetCloudLaneWithoutComputer } from "./cloudLaneActions";
 import { listedProjectLanesNow, requestCloudSavedChatsRead } from "../../state/crossMachineLanes";
 import { CloudLaneSavedWork } from "./CloudLaneSavedWork";
-import { keptLaneFateSentence, noteKeptLaneDeleted } from "./cloudLanesWithoutComputer";
+import { KEPT_LANE_UNDO_SENTENCE, keptLaneFateSentence, noteKeptLaneDeleted } from "./cloudLanesWithoutComputer";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
 
@@ -146,12 +146,12 @@ export function CloudLaneWithoutComputerNotice({
   const onForget = async () => {
     setForgetting(true);
     try {
-      const runnerWarning = await readWarningForLaneWithoutComputer(lane.laneId);
+      const [runnerWarning, undo] = await Promise.all([readWarningForLaneWithoutComputer(lane.laneId), cloudLaneUndoKept()]);
       // Settings closed during the read: no question about a row that is no longer on the screen.
       if (!mounted.current) return;
       const ok = await confirmDialog({
         title: `Forget ${lane.laneName}?`,
-        message: borrowedLead(runnerWarning, "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
+        message: borrowedLead(runnerWarning, undo ? `Deletes its saved chats. ${KEPT_LANE_UNDO_SENTENCE} Its branch stays.` : "Deletes its saved chats and its saved work that isn't on GitHub. Download that work first if you need it. Its branch stays."),
         confirmLabel: "Forget lane",
       });
       if (!ok) return;
