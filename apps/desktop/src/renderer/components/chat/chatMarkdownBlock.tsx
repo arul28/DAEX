@@ -25,7 +25,7 @@ import {
   resolveWorkspacePathFromHref,
   type WorkspacePathLocation,
 } from "./chatWorkspacePaths";
-import { HighlightedCode } from "./CodeHighlighter";
+import { HighlightedCode, type CodeHighlight } from "./CodeHighlighter";
 import { MarkdownRenderBoundary } from "./ChatRenderBoundary";
 import { MarkdownTableFrame } from "./MarkdownTable";
 import { CODE_BLOCK_ACTION_BUTTON_CLASS, CODE_BLOCK_ACTION_BUTTON_STYLE } from "./codeBlockActionButton";
@@ -73,6 +73,7 @@ type MarkdownCodeRuntime = {
   previewMarkdownFences: boolean;
   settledHasStreamingMermaid: boolean;
   streamingMermaidBodyRef: React.RefObject<string | null>;
+  streamingHighlightRef?: React.MutableRefObject<CodeHighlight | null>;
   onOpenWorkspacePath?: (path: string | WorkspacePathLocation) => void;
 };
 
@@ -115,6 +116,7 @@ function MarkdownCodeElement({
     runnableCode,
     previewMarkdownFences,
     streamingMermaidBodyRef,
+    streamingHighlightRef,
     onOpenWorkspacePath,
   } = useContext(MarkdownCodeRuntimeContext);
   const enclosingLink = useContext(EnclosingLinkContext);
@@ -170,6 +172,7 @@ function MarkdownCodeElement({
       code={text}
       language={language}
       streaming={isStreamingMermaid}
+      streamingHighlightRef={streamingHighlightRef}
       runnable={runnableCode && !sceneLive && !bubble && !thought}
     />
   ) : workspacePath ? (
@@ -550,6 +553,9 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
   const streamingMermaidBody = openTail?.language === "mermaid" ? openTail.body.trimEnd() : null;
   const streamingMermaidBodyRef = useRef(streamingMermaidBody);
   streamingMermaidBodyRef.current = streamingMermaidBody;
+  // Closing a fence remounts its code block. Keep its colored prefix with
+  // this reply so another chat streaming at the same time cannot replace it.
+  const streamingHighlightRef = useRef<CodeHighlight | null>(null);
   // Always false under paced `useSplitRevealed` (which never splits an open
   // fence); only flips when a caller passes an unclosed mermaid fence in
   // `markdown` that closes via `tailMarkdown`, ensuring `MarkdownBody` updates.
@@ -583,6 +589,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
     previewMarkdownFences,
     settledHasStreamingMermaid,
     streamingMermaidBodyRef,
+    streamingHighlightRef,
     onOpenWorkspacePath,
   }), [
     sceneScopeKey,
@@ -834,7 +841,7 @@ export const MarkdownBlock = React.memo(function MarkdownBlock({
           ))
           : <MarkdownBody markdown={mathMarkdown} source={markdown} components={components} remarkPlugins={remarkPlugins} />}
         {openFenceTail
-          ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming />
+          ? <HighlightedCode code={openFenceTail.code} language={openFenceTail.language} streaming streamingHighlightRef={streamingHighlightRef} />
           : mathTail ? <MarkdownBody markdown={mathTail} source={tailMarkdown ?? ""} components={components} remarkPlugins={tailRemarkPlugins} /> : null}
         {linkContextMenu}
       </div>

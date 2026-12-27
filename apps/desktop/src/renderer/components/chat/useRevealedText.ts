@@ -203,36 +203,38 @@ export function useSplitRevealed(
   revealedLength: number,
   paced = false,
 ): { settled: string; settledSegments?: readonly string[]; tail: string } {
-  const cacheRef = useRef<{ scan: SplitScanState; settled: string; segments: readonly string[] } | null>(null);
+  const cacheRef = useRef<{ text: string; scan: SplitScanState; settled: string; segments: readonly string[] } | null>(null);
   if (!paced && revealedLength >= text.length) {
     cacheRef.current = null;
     return { settled: text, tail: "" };
   }
   const previous = cacheRef.current;
-  // The cached scan is only reusable when it stopped at or before the point we
-  // now need, and its settled string still matches the cut it recorded.
+  // A snapshot can replace the text under the same row key. Both the settled
+  // pieces and the scan's open fence belong to the previous source.
   const resumable = previous
     && previous.scan.scannedTo <= revealedLength
-    && previous.settled.length === previous.scan.settledEnd
-    ? previous.scan
+    && text.slice(0, previous.text.length) === previous.text
+    ? previous
     : null;
-  const scan = advanceSplitScan(resumable, text, revealedLength);
-  const parts = splitRevealed(text, revealedLength, scan);
-  // Identity reuse: an unmoved cut point must yield the very same string.
-  const settled = previous && previous.settled.length === scan.settledEnd
-    ? previous.settled
-    : parts.settled;
+  const scan = advanceSplitScan(resumable?.scan ?? null, text, revealedLength);
+  if (resumable && scan.settledEnd === resumable.scan.settledEnd) {
+    cacheRef.current = { ...resumable, text, scan };
+    return {
+      settled: resumable.settled,
+      settledSegments: resumable.segments,
+      tail: text.slice(scan.settledEnd, revealedLength),
+    };
+  }
+  const { settled, tail } = splitRevealed(text, revealedLength, scan);
   // A resumed scan only moves the cut forward over text it already settled, so
   // the new piece is appended and every earlier piece keeps its identity. A
   // scan that restarted (the text was replaced) starts the pieces over as one.
   let segments: readonly string[];
-  if (previous && settled === previous.settled) {
-    segments = previous.segments;
-  } else if (resumable && previous && settled.slice(0, previous.settled.length) === previous.settled) {
-    segments = [...previous.segments, settled.slice(previous.settled.length)];
+  if (resumable) {
+    segments = [...resumable.segments, settled.slice(resumable.scan.settledEnd)];
   } else {
     segments = settled.length > 0 ? [settled] : [];
   }
-  cacheRef.current = { scan, settled, segments };
-  return { settled, settledSegments: segments, tail: parts.tail };
+  cacheRef.current = { text, scan, settled, segments };
+  return { settled, settledSegments: segments, tail };
 }
