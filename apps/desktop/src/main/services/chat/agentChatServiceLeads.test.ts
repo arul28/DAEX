@@ -788,7 +788,7 @@ describe("DAEX Leads runtime contracts", () => {
     const mirroredEvents: ExternalChildPendingInputEvent[] = [];
     const restoreRouter = setExternalParentRouter({
       route: () => true,
-      collectExternalChildPendingInputs: (parentId) => externalCards.filter((c) => c.parentSessionId === parentId),
+      externalChildCardParentIds: () => externalCards.map((c) => c.parentSessionId), collectExternalChildPendingInputs: (parentId) => externalCards.filter((c) => c.parentSessionId === parentId),
       mirrorChildPendingInput: (event) => {
         mirroredEvents.push(event);
         if (event.kind === "resolved") {

@@ -20,8 +20,8 @@ export type LeadWorkingInfo = {
   threadTitles: readonly string[];
   /** The status line of the crew's only member, when that is a child chat. */
   onlyThreadNote: string | null;
-  /** The first child chat that waits for the person, and how many others do. */
-  waitingThread: { title: string; others: number; onOpen: () => void } | null;
+  /** The first child chat that waits for the person with no card here, what it asks, and how many others do. */
+  waitingThread: { title: string; asks: string; others: number; onOpen: () => void } | null;
   /** The Lead's own turn runs. */
   leadAtWork: boolean;
   /** What a Lead waits for while neither it nor its crew works. */
@@ -167,9 +167,9 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   const crewAtWork = work.subagentLabels.length + work.threadTitles.length;
   const atWork = work.leadAtWork || crewAtWork > 0;
   const others = waitingThread?.others ?? 0;
-  const ask = others > 0 ? `and ${others} more need you` : "needs you";
+  const asks = waitingThread ? `${waitingThread.asks}${others > 0 ? ` (and ${others} more)` : ""}` : "";
   const title = waitingThread
-    ? others > 0 ? `${waitingThread.title} ${ask}\nShow managed threads` : `Open ${waitingThread.title}`
+    ? `${waitingThread.title} needs you: ${asks}\n${others > 0 ? "Show managed threads" : "Open the chat"}`
     : `${line}\n${work.threadTitles.length > 0 ? "Show managed threads" : "Show activity"}`;
   return (
     <>
@@ -186,8 +186,13 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
           className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
         >
           <span className="min-w-0 truncate">{line}</span>
-          {/* Never clipped: it is what asks the person to act. */}
-          {waitingThread ? <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.amber)}> {ask}</span> : null}
+          {waitingThread ? (
+            <>
+              {/* Never clipped: it is what asks the person to act. */}
+              <span className={cn("shrink-0 whitespace-pre", SESSION_TONE_TEXT_CLASS.amber)}> needs you: </span>
+              <span className="min-w-0 shrink-[0.4] truncate" data-testid="lead-waiting-asks">{asks}</span>
+            </>
+          ) : null}
           {waitingThread && atWork ? (
             <span className="shrink-0 whitespace-pre">{crewAtWork > 0 ? ` · ${crewAtWork} working` : " · working"}</span>
           ) : null}
@@ -195,7 +200,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         </span>
       </button>
       {/* Read aloud only when the person must act, not at every step. */}
-      <span role="status" className="sr-only">{waitingThread ? `${waitingThread.title} ${ask}` : ""}</span>
+      <span role="status" className="sr-only">{waitingThread ? `${waitingThread.title} needs you: ${asks}` : ""}</span>
     </>
   );
 });

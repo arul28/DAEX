@@ -535,9 +535,9 @@ export type LeadCrewSummary = {
   totalCrewCount: number;
   /** The child chats among the active crew. */
   activeThreads: readonly TerminalSessionSummary[];
-  /** The first child chat that waits for the person. */
+  /** The first child chat that waits for the person and has no card in the Lead's own thread. */
   waitingThread: TerminalSessionSummary | null;
-  /** How many child chats wait for the person. */
+  /** How many such child chats there are. */
   waitingThreadCount: number;
   needsYou: boolean;
   /** Something failed and nobody works on: a crew at work outranks an old failure. */
@@ -550,6 +550,11 @@ export type LeadCrewSummary = {
   waitsFor: string | null;
 };
 
+/** What a chat that needs the person asks, in its agent's own words. */
+export function askWordsOf(session: Pick<TerminalSessionSummary, "attentionMessage" | "signInNeeded">): string {
+  return session.attentionMessage?.replace(/\s+/g, " ").trim() || (session.signInNeeded ? "Sign in needed" : "Open to answer");
+}
+
 /**
  * One reading of a Lead and its crew for every place that shows it. What it
  * says is ranked: needs you, then at work, then failed. `live` is what an open
@@ -559,7 +564,13 @@ export function summarizeLeadCrew(
   lead: TerminalSessionSummary | null,
   children: readonly TerminalSessionSummary[],
   nowMs: number,
-  live: { isTurnRunning?: boolean; needsInput?: boolean; nativeSubagentCount?: number } = {},
+  live: {
+    isTurnRunning?: boolean;
+    needsInput?: boolean;
+    nativeSubagentCount?: number;
+    /** The child chats whose card the Lead's own thread shows. */
+    shownCardIds?: ReadonlySet<string>;
+  } = {},
 ): LeadCrewSummary {
   const leadInput = lead ? canonicalInputFromSummary(lead, nowMs) : null;
   const leadState = leadInput ? sessionCanonicalUiState(leadInput) : null;
@@ -573,11 +584,14 @@ export function summarizeLeadCrew(
   const restingThreads: TerminalSessionSummary[] = [];
   let waitingThread: TerminalSessionSummary | null = null;
   let waitingThreadCount = 0;
+  let anyWaiting = false;
   let anyFailed = phase === "failed";
   for (const child of children) {
     const input = canonicalInputFromSummary(child, nowMs);
     const { phase: childPhase, liveness } = sessionCanonicalUiState(input);
     if (childPhase === "needs_you" || sessionNeedsYou(input)) {
+      anyWaiting = true;
+      if (live.shownCardIds?.has(child.id)) continue;
       waitingThread ??= child;
       waitingThreadCount += 1;
       continue;
@@ -594,7 +608,7 @@ export function summarizeLeadCrew(
   const activeCrewCount = activeThreads.length + (live.nativeSubagentCount ?? 0);
   const atWork = isLeadRunning || activeCrewCount > 0;
   const needsYou = live.needsInput === true
-    || waitingThread != null
+    || anyWaiting
     || phase === "needs_you"
     || Boolean(leadInput && sessionNeedsYou(leadInput));
   const hasFailed = anyFailed && !needsYou && !atWork;

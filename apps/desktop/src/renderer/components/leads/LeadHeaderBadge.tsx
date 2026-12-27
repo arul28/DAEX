@@ -50,8 +50,10 @@ export function useChatLeadStatus(args: {
   leadNeedsInput: boolean;
   /** Provider-native subagents at work in this session; they can outlive the turn that started them. */
   nativeSubagentCount: number;
+  /** The child chats whose card this thread shows. */
+  shownCardIds?: ReadonlySet<string>;
 }): LeadHeaderStatus {
-  const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount } = args;
+  const { sessionId, binding, rootPath, isLeadTurnRunning, leadNeedsInput, nativeSubagentCount, shownCardIds } = args;
   const pinnedSessions = useSessionsForPin(binding ?? null);
   const boundSessions = useAppStore((state) => {
     if (binding) return null;
@@ -101,6 +103,7 @@ export function useChatLeadStatus(args: {
       isTurnRunning: isLeadTurnRunning,
       needsInput: leadNeedsInput,
       nativeSubagentCount,
+      shownCardIds,
     });
     const waitingId = summary.waitingThread?.id ?? null;
     const waitingThreadBinding = waitingId
@@ -131,6 +134,7 @@ export function useChatLeadStatus(args: {
     nativeSubagentCount,
     nowMs,
     sessionSummary,
+    shownCardIds,
     tabBindingInfo.binding,
   ]);
 }

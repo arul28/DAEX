@@ -795,7 +795,7 @@ import {
 } from "../leads/LeadHeaderBadge";
 import { LeadPromotionCard } from "../leads/LeadPromotionCard";
 import type { LeadWorkingInfo } from "../leads/LeadWorkingFooter";
-import { OPTIMISTIC_LAUNCH_TTL_MS, setSessionLead, showLaunchedLead } from "../leads/leadApi";
+import { askWordsOf, OPTIMISTIC_LAUNCH_TTL_MS, setSessionLead, showLaunchedLead } from "../leads/leadApi";
 import { endLeadDraft, launchLeadOf, sendLeadDraft, setLeadDraftMode, type WithLaunchLead } from "../leads/leadDraft";
 import { LeadDraftAvatarPublisher } from "../leads/useLeadAvatarSuggestion";
 import { WorkActivityModule } from "../usage/ActivityModule";
@@ -26808,6 +26808,7 @@ function AgentChatPaneContent({
     isLeadTurnRunning: Boolean(selectedSessionId && turnActiveBySession[selectedSessionId] === true),
     leadNeedsInput: selectedLeadNeedsInput,
     nativeSubagentCount: runningNativeSubagents.length,
+    shownCardIds: waitingSubagentKeys,
   });
   // A send still starting, an optimistically-closed card answer in flight, or a
   // launch whose agent just started shows the live working indicator unless the
@@ -26830,12 +26831,13 @@ function AgentChatPaneContent({
   const showsLeadWaiting = !chatComputerAway
     && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
   const showsLeadWorking = chatLead != null
-    && !selectedLeadNeedsInput
+    && (!selectedLeadNeedsInput || chatLeadWaitingThread != null)
     && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
   const waitingThreadTitle = chatLeadWaitingThread ? primarySessionLabel(chatLeadWaitingThread) : null;
+  const waitingThreadAsks = chatLeadWaitingThread ? askWordsOf(chatLeadWaitingThread) : "";
   const leadWorkingInfo = useMemo<LeadWorkingInfo | null>(() => (chatLead && showsLeadWorking ? {
     lead: chatLead,
     seed: selectedSession?.title?.trim() || selectedSessionId || "lead",
@@ -26846,6 +26848,7 @@ function AgentChatPaneContent({
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
+          asks: waitingThreadAsks,
           others: chatLeadWaitingThreadCount - 1,
           onOpen: () => {
             const targetBinding = chatLeadWaitingThreadBinding
@@ -26859,7 +26862,7 @@ function AgentChatPaneContent({
     leadAtWork: showsWorkingTurn,
     waitsFor: chatLeadWaitsFor,
     onOpenManaging: openChatActionsPane,
-  } : null), [chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadAsks, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   // The chat reads as a Lead before the backend answers; its promotion card stays until then.
   const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);

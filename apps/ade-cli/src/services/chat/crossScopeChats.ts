@@ -95,6 +95,7 @@ import {
   type RemoteCardAnswerPayload,
   type RemoteCardPayload,
 } from "./remoteChildCards";
+import { isPassedOnCard } from "../../../../desktop/src/main/services/chat/scoutMirroredChildCards";
 
 /** What one machine sends another to wake a parent there. */
 export type RemoteWakePayload = {
@@ -2188,9 +2189,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * The DAEX Cloud children of chats here that still owe a report, and whose agent runs (or ran). Also a day and more
    * after their last report, when a parent no longer counts them as active: their computer can go at any time, and the
    * parent still waits. A record stays longer (`REMOTE_CHILD_UNUSED_MS`) than the server keeps the launch.
+   * One with a card open here counts too: the person must not be asked for a computer that is gone.
    */
-  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> =>
-    remoteChildren.filter((child) => child.cloud && child.working && !child.provisioning);
+  const workingCloudChildren = (): Array<Readonly<RemoteChildRecord>> => {
+    const withCards = new Set([...activeMirroredCards.values()].filter((card) => card.childMachineKey).map((card) => card.childSessionId));
+    return remoteChildren.filter((child) => child.cloud && !child.provisioning && (child.working || withCards.has(child.childSessionId)));
+  };
 
   /** Marks a DAEX Cloud child as no longer provisioning (started or cancelled). */
   const markRemoteChildStarted = (childSessionId: string): void => {
@@ -3702,7 +3706,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
    * - Explicit answer (`options.childItemId`): closes that exact card regardless of `childTurnId`.
    * - Turn completion (`!options.childItemId`): closes cards when any of:
    *   1. `endedTurnId` or `open.childTurnId` is absent, or `open.childTurnId === endedTurnId`, and the
-   *      card is not one that waits past its own turn ("Where should iPhone work run?");
+   *      card is not one that waits past its own turn ("Where should iPhone work run?") or one the
+   *      child only passes on for a chat below it, whose turn goes on;
    *   2. `pendingAnsweredMirroredCards.has(key)` (the parent already answered this card into `"pending"`,
    *      so any subsequent child turn completion closes it even on a new turn ID after restart/sleep);
    *   3. `open` has gone unrefreshed past `STALE_REMOTE_CARD_MS` (longer than the child's repeat-open
@@ -3730,7 +3735,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       if (!open.childMachineKey || open.parentSessionId !== parentSessionId || open.childSessionId !== childSessionId) continue;
       if (targetItemId) {
         if (open.childItemId !== targetItemId) continue;
-      } else if (pendingInputRequestOutlivesItsTurn(open.request)
+      } else if (pendingInputRequestOutlivesItsTurn(open.request) || isPassedOnCard(open.childItemId)
         || (endedTurnId && open.childTurnId && open.childTurnId !== endedTurnId)) {
         const staleCard = at - open.lastSeenAt > STALE_REMOTE_CARD_MS
           && (wakeQueuedAt === null || wakeQueuedAt >= open.openedAt);
@@ -3747,6 +3752,21 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
       }, options?.parentScope ?? null));
     }
     if (closings.length) await Promise.all(closings);
+  };
+
+  /** The child's computer is gone: nobody waits for the answer to any card it brought here. */
+  const closeCardsOfLostChild = (childSessionId: string): void => {
+    for (const [key, card] of [...activeMirroredCards]) {
+      if (!card.childMachineKey || card.childSessionId !== childSessionId) continue;
+      deleteMirroredCard(key);
+      void showMirroredCard({
+        kind: "resolved",
+        parentSessionId: card.parentSessionId,
+        childSessionId,
+        childItemId: card.childItemId,
+        resolution: "cancelled",
+      }, remoteChild(childSessionId)?.parentScope ?? null);
+    }
   };
 
   /** A card of a child this brain started on another machine, by the same proof as its reports. */
@@ -3811,7 +3831,8 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     bindFromReport(child, record.fromMachineKey);
     if (!child.machineKey) return "pending";
     // Said again every few minutes while open, so a child waiting on the person stays counted.
-    noteRemoteChildWorking(child.childSessionId, true);
+    // A card it passes on says nothing about its own work.
+    if (!isPassedOnCard(card.childItemId)) noteRemoteChildWorking(child.childSessionId, true);
     const existing = activeMirroredCards.get(key);
     if (existing) {
       existing.childMachineKey = child.machineKey;
@@ -4788,6 +4809,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
         childProjectRoot: string;
         childItemId: string;
         request: Extract<ExternalChildPendingInputEvent, { kind: "open" }>["request"];
+        fromPeer?: boolean;
       }> = [];
       for (const entry of activeMirroredCards.values()) {
         if (entry.parentSessionId !== trimmed) continue;
@@ -4797,10 +4819,12 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
           childProjectRoot: entry.childProjectRoot,
           childItemId: entry.childItemId,
           request: entry.request,
+          ...(entry.fromPeer ? { fromPeer: true } : {}),
         });
       }
       return out;
     },
+    externalChildCardParentIds: () => [...new Set([...activeMirroredCards.values()].map((card) => card.parentSessionId.trim()))],
     noteExternalChildSpawned(args) {
       withBootedParentRuntime(args.parentSessionId, "cross_scope_chats.note_external_child_spawned_failed", {
         childSessionId: args.childSessionId,
@@ -5096,6 +5120,7 @@ export function createCrossScopeChats(deps: CrossScopeChatsDeps) {
     markRemoteChildStarted,
     remoteChild,
     workingCloudChildren,
+    closeCardsOfLostChild,
     bindRemoteChild,
     countActiveRemoteChildren,
     rebindRemoteChildrenParent,
