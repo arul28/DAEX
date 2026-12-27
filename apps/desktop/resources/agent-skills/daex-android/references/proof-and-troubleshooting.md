@@ -54,4 +54,4 @@ A="$DAEX_CLI_PATH"
 | `ANDROID_LANE_DEVICE_BUSY` | Device is recording, streaming, testing, installing, or leased — wait, then retry. |
 | `ANDROID_DEVICE_IS_EXTRA` | Promote first with `device-promote --device <avd>`. |
 | `ANDROID_SDK_NOT_FOUND` | Run `android sdk status`, then ask user to set up SDK. |
-| `ANDROID_NO_ACCELERATION` | Cloud box lacks virtualization — start a lane on a full computer (`--size large`, see **daex-cloud**; never make a computer). Elsewhere enable KVM/WHPX. |
+| `ANDROID_NO_ACCELERATION` | Cloud box lacks virtualization — use an emulator on an own computer that fits, else a lane on a full computer (**daex-cloud**, end of the file). Elsewhere enable KVM/WHPX. |
