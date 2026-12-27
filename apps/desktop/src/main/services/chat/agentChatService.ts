@@ -624,6 +624,14 @@ import {
   PARENT_WAKE_BATCH_HOLD_MS,
 } from "./parentWakeBatcher";
 import { createRestartStoppedReportPass } from "./restartStoppedReportPass";
+import {
+  carryMissedLeadReports,
+  parseMissedLeadReports,
+  withMissedLeadReports,
+  withoutLeadReports,
+  type LeadReportHold,
+  type MissedLeadReport,
+} from "./missedLeadReports";
 import { createLeadAvatarLifecycle } from "./leadAvatarLifecycle";
 import {
   buildLeadPrompt,
@@ -3948,6 +3956,8 @@ type PersistedChatState = {
   restartHeldStopTurnId?: string | null;
   /** See ManagedChatSession.openTurn. */
   openTurn?: true;
+  /** See ManagedChatSession.missedLeadReports. */
+  missedLeadReports?: MissedLeadReport[];
   /** See ManagedChatSession.backgroundLossWakePending. */
   backgroundLossWakePending?: true;
   /** See ManagedChatSession.reportedRestartLossIds. */
@@ -7359,6 +7369,8 @@ type ManagedChatSession = {
    * next turn does not lose it.
    */
   pendingRestartNote: string | null;
+  /** Child reports of this Lead that its provider never got (`missedLeadReports.ts`). */
+  missedLeadReports?: MissedLeadReport[];
   /**
    * ADE shut down while this chat, its turn over, still waited on background
    * work, and that work died with the process. Restart recovery then wakes the
@@ -8244,6 +8256,7 @@ type PreparedSendMessage = {
   optimisticCodexTurnStart?: boolean;
   runtime?: AgentChatRuntime;
   cloudOverrides?: AgentChatCloudOverrides;
+  leadReports?: LeadReportHold;
 };
 
 /**
@@ -15047,6 +15060,8 @@ function provesWorkAfterTurnFailure(event: AgentChatEvent): boolean {
  */
 type MessageSessionHostOptions = {
   trustedSpawnCompletion?: boolean;
+  /** The child reports this wake delivers to a Lead (`missedLeadReports.ts`). */
+  leadReports?: readonly MissedLeadReport[];
   sentByUser?: boolean;
   wakeChain?: "person" | "uncounted" | "housekeeping";
 };
@@ -29270,6 +29285,7 @@ export function createAgentChatService(args: {
       pendingRestartNote: managed.pendingRestartNote?.trim() ? managed.pendingRestartNote : null,
       restartHeldStopTurnId: managed.restartHeldStopTurnId ?? null,
       ...(managed.openTurn ? { openTurn: true as const } : {}),
+      ...(managed.missedLeadReports?.length ? { missedLeadReports: managed.missedLeadReports } : {}),
       // Live state only, so the first message's save drops it.
       ...(() => {
         const forkNaming = persistedForkNamingOf(managed);
@@ -30023,6 +30039,7 @@ export function createAgentChatService(args: {
           ? { restartHeldStopTurnId: record.restartHeldStopTurnId }
           : {}),
         ...(record.openTurn === true ? { openTurn: true as const } : {}),
+        ...(record.missedLeadReports ? { missedLeadReports: parseMissedLeadReports(record.missedLeadReports) } : {}),
         ...(() => {
           const forkNaming = normalizePersistedForkNaming(record.forkNaming);
           return forkNaming ? { forkNaming } : {};
@@ -38625,6 +38642,7 @@ export function createAgentChatService(args: {
     resetAutoTitleState(managed);
     managed.runtimeTitleAdopted = false;
     managed.recentConversationEntries = [];
+    managed.missedLeadReports = undefined;
     managed.pendingReconstructionContext = null;
     managed.pendingReconstructionSections = null;
     // The provider threw the conversation away and opened another one. Nothing
@@ -42267,6 +42285,7 @@ export function createAgentChatService(args: {
     }
     if (persisted?.restartHeldStopTurnId) managed.restartHeldStopTurnId = persisted.restartHeldStopTurnId;
     if (persisted?.openTurn) managed.openTurn = true;
+    if (persisted?.missedLeadReports?.length) managed.missedLeadReports = persisted.missedLeadReports;
     const forkNaming = persisted?.forkNaming;
     if (forkNaming) {
       // A saved provisional title is still the fork's to replace: the first
@@ -42676,6 +42695,7 @@ export function createAgentChatService(args: {
       optimisticCodexTurnStart?: boolean;
       /** See `CursorSdkTurnArgs.steerId`. */
       steerId?: string;
+      leadReports?: LeadReportHold;
       onDispatched?: () => void;
     },
   ): Promise<void> => {
@@ -43564,6 +43584,7 @@ export function createAgentChatService(args: {
         ...(args.metadata ? { metadata: args.metadata } : {}),
         ...(args.steerId ? { steerId: args.steerId } : {}),
       };
+      markLeadReportsHandedOver(managed, args.leadReports);
       result = await dispatchRequest<{ turn?: { id?: string } }>("turn/start", {
         threadId: managed.session.threadId,
         input,
@@ -45941,6 +45962,7 @@ export function createAgentChatService(args: {
       suppressUserEcho?: boolean;
       /** This run is the single retry after the Mac's keychain did not answer Claude's sign-in read. */
       keychainRetry?: boolean;
+      leadReports?: LeadReportHold;
     },
   ): Promise<void> => {
     chatSendTiming.mark(managed.session.id, "turnStart");
@@ -46376,6 +46398,7 @@ export function createAgentChatService(args: {
       pushClaudeMessage(managed, runtime, runtime.inputPump, messageToSend);
       messageSent = true;
       undispatchedTurnContext = null;
+      markLeadReportsHandedOver(managed, args.leadReports);
       chatSendTiming.mark(managed.session.id, "promptWritten");
       captureTurnBeforeSha(managed);
       settleClaudeInitialInputDispatch(runtime);
@@ -68286,7 +68309,7 @@ export function createAgentChatService(args: {
       return Boolean(parent && (parent.session.status === "active" || runtimeMidTurn(parent)));
     },
     hasRunningSibling: hasRunningSiblingForParent,
-    deliverWake: async (parentSessionId, text, lead) => {
+    deliverWake: async (parentSessionId, text, lead, reports) => {
       if (!parentChatStillExists(parentSessionId) && isTrackedAgentCliSession(parentSessionId)) {
         // Moved away while the wake was held: each child's delivery passes
         // its own report on (`deliverChildCompletionToParent`). Being sent:
@@ -68301,7 +68324,18 @@ export function createAgentChatService(args: {
         kind: "wake",
         text,
         metadata: { spawnCompletion: lead },
-      }, { trustedSpawnCompletion: true });
+      }, {
+        trustedSpawnCompletion: true,
+        ...(getSessionLead(parentSessionId)
+          ? {
+              leadReports: reports.map((report) => ({
+                childSessionId: report.childSessionId,
+                childTurnId: report.spawnCompletion.childTurnId ?? null,
+                text: report.wakeText.trim(),
+              })),
+            }
+          : {}),
+      });
     },
     recordBatchedCompletion: (parentSessionId, completion) => {
       // A CLI parent has no transcript to write the row into.
@@ -89200,6 +89234,7 @@ export function createAgentChatService(args: {
         laneDirectiveKey,
         providerSlashCommand,
         optimisticCodexTurnStart,
+        leadReports: prepared.leadReports,
         onDispatched: onBackendDispatched ?? onDispatched,
       });
       markEpochDirectivesDelivered();
@@ -89256,6 +89291,7 @@ export function createAgentChatService(args: {
       providerSlashCommand,
       forceClaudeUserMessage,
       steerId,
+      leadReports: prepared.leadReports,
       onDispatched,
       onBackendDispatched,
     });
@@ -89525,6 +89561,8 @@ export function createAgentChatService(args: {
     pendingTurnStart?: PendingTurnStartHandle;
     /** The send was accepted, then its provider refused the turn. Does not delay or change acceptance. */
     onDispatchFailed?: () => void;
+    /** The child reports this message delivers to a Lead. */
+    leadReports?: readonly MissedLeadReport[];
     /** `messageSession` already passed this send through the scout wake chain (`gateScoutWake`). */
     scoutWakeGated?: boolean;
     /** `queueClearsOf` when the message came in: a Stop since then takes it back. A person's own send always has one. */
@@ -89655,6 +89693,7 @@ export function createAgentChatService(args: {
       rerunToken?: symbol;
       pendingTurnStart?: PendingTurnStartHandle;
       onDispatchFailed?: () => void;
+      leadReports?: readonly MissedLeadReport[];
       scoutWakeGated?: boolean;
       queueClearsAtStart?: number;
       autoTitleSeedOverride?: string | null;
@@ -90012,13 +90051,72 @@ export function createAgentChatService(args: {
     });
   }
 
+  /** Keeps a failed turn's own reports for the Lead's next turn, unless its provider may have them. */
+  function stageMissedLeadReports(sessionId: string, hold: LeadReportHold): void {
+    if (hold.handedOver || !hold.own.length) return;
+    const managed = managedSessions.get(sessionId);
+    if (!managed || managed.deleted) return;
+    const waiting = withoutLeadReports(managed.missedLeadReports ?? [], hold.own).length + hold.own.length;
+    managed.missedLeadReports = withMissedLeadReports(managed.missedLeadReports ?? [], hold.own);
+    persistChatState(managed);
+    const kept = managed.missedLeadReports.length;
+    logger.info("agent_chat.lead_reports_missed", { sessionId, kept, dropped: waiting - kept });
+  }
+
+  /** The provider has this turn's prompt, or may have it: none of its reports is sent again. */
+  function markLeadReportsHandedOver(managed: ManagedChatSession, hold: LeadReportHold | undefined): void {
+    if (!hold) return;
+    hold.handedOver = true;
+    if (!managed.missedLeadReports?.length) return;
+    managed.missedLeadReports = withoutLeadReports(managed.missedLeadReports, [...hold.own, ...hold.carried]);
+    persistChatState(managed);
+  }
+
+  /** A child the person took over, or its Lead released, reports to nobody. */
+  function childReportsToNobody(leadSessionId: string, childSessionId: string): boolean {
+    const child = managedSessions.get(childSessionId)?.session ?? readPersistedState(childSessionId);
+    if (child) return child.spawnKind === "peer" && child.orchestrationParentSessionId?.trim() === leadSessionId;
+    return sessionService.get(childSessionId)?.resumeMetadata?.spawnKind === "peer";
+  }
+
+  /** Puts the reports this Lead's provider never got into the prompt of the turn that starts now. */
+  function holdLeadReports(prepared: PreparedSendMessage, hold: LeadReportHold): void {
+    const { managed, sessionId } = prepared;
+    prepared.leadReports = hold;
+    const provider = managed.session.provider;
+    if (managed.missedLeadReports?.length) {
+      const staysLead = Boolean(getSessionLead(sessionId));
+      managed.missedLeadReports = managed.missedLeadReports.filter((report) =>
+        staysLead && !childReportsToNobody(sessionId, report.childSessionId));
+      // A command must stay first in its prompt, and a provider with a byte
+      // limit drops text with no error: the reports wait for another turn.
+      if (!prepared.submittedText.trimStart().startsWith("/") && typeof replayMaxCharsForProvider(provider) !== "object") {
+        const next = carryMissedLeadReports(
+          managed.missedLeadReports,
+          prepared.promptText,
+          provider === "codex" ? CODEX_APP_SERVER_INPUT_MAX_CHARS : undefined,
+        );
+        prepared.promptText = next.promptText;
+        hold.carried = next.carried;
+      }
+    }
+    // Only Claude and Codex say when they take the prompt. For the others, a
+    // turn that starts may have reached the model.
+    if (provider !== "claude" && provider !== "codex") markLeadReportsHandedOver(managed, hold);
+  }
+
   async function sendMessageWithoutReview(
     rawArgs: AgentChatSendArgs,
     options?: SendMessageOptions,
   ): Promise<void | AgentChatSteerResult> {
     const ownTurnStartSlot: { handle: PendingTurnStartHandle | null } = { handle: null };
+    const leadReports: LeadReportHold = { own: options?.leadReports ?? [], carried: [], accepted: false, handedOver: false };
     try {
-      return await sendMessageWithoutReviewInner(rawArgs, options, ownTurnStartSlot);
+      const result = await sendMessageWithoutReviewInner(rawArgs, options, ownTurnStartSlot, leadReports);
+      // Refused with its row in the chat: DAEX started no provider for it. A
+      // refusal that throws keeps the outbox copy instead.
+      if (!leadReports.accepted) stageMissedLeadReports(rawArgs.sessionId, leadReports);
+      return result;
     } finally {
       if (ownTurnStartSlot.handle && !ownTurnStartSlot.handle.handedOff) {
         ownTurnStartSlot.handle.release();
@@ -90030,6 +90128,7 @@ export function createAgentChatService(args: {
     rawArgs: AgentChatSendArgs,
     options: SendMessageOptions | undefined,
     ownTurnStartSlot: { handle: PendingTurnStartHandle | null },
+    leadReports: LeadReportHold,
   ): Promise<void | AgentChatSteerResult> {
     // Its callers (`sendMessage`) already took the chat back and marked the
     // send as activity; this is the same entry point every internal sender
@@ -90226,6 +90325,7 @@ export function createAgentChatService(args: {
       // re-stamp it: steerWithOptions expands too, and the blocks must not be
       // appended twice.
       ownTurnStartSlot.handle?.release();
+      leadReports.accepted = true;
       return steerUserMessage(
         mentionsExpandedHere ? markChatMentionsExpanded(rerouted) : rerouted,
         options?.releasingHeldSteer,
@@ -90294,6 +90394,7 @@ export function createAgentChatService(args: {
         ...(options?.rerunToken ? { rerunToken: options.rerunToken } : {}),
         ...(options?.autoTitleSeedOverride !== undefined ? { autoTitleSeedOverride: options.autoTitleSeedOverride } : {}),
       });
+    leadReports.accepted = true;
     if (!prepared) return;
     prepared.managed.acceptedSends = (prepared.managed.acceptedSends ?? 0) + 1;
     clearUserTurnMarkers();
@@ -90451,6 +90552,8 @@ export function createAgentChatService(args: {
       }
       activeTurnStart.handedOff = true;
     }
+    holdLeadReports(prepared, leadReports);
+    const stopsBeforeStart = prepared.managed.requestedStops;
     void executePreparedSendMessage(prepared).catch((error) => {
       logger.warn("agent_chat.turn_dispatch_failed", {
         sessionId: prepared.sessionId,
@@ -90461,6 +90564,8 @@ export function createAgentChatService(args: {
       emitDispatchedSendFailure(prepared, error);
       options?.onDispatchFailed?.();
     }).finally(() => {
+      // The person's Stop ends the report too, as it does after the prompt is sent.
+      if (prepared.managed.requestedStops === stopsBeforeStart) stageMissedLeadReports(prepared.sessionId, leadReports);
       if (codexStart) {
         if (codexTurnStarts.get(prepared.sessionId) === codexStart) codexTurnStarts.delete(prepared.sessionId);
         settleTurnShownBeforeRuntime(prepared.managed, codexStart.turnId);
@@ -93482,6 +93587,7 @@ export function createAgentChatService(args: {
         {
           awaitDispatch: false, pendingTurnStart, scoutWakeGated: true,
           ...(eventWaitId ? { onDispatchFailed: () => failDispatchedEventWait(sessionId, eventWaitId) } : {}),
+          ...(options?.leadReports ? { leadReports: options.leadReports } : {}),
         },
       );
     } finally {
@@ -114401,6 +114507,11 @@ export function createAgentChatService(args: {
       conversationRollback,
       historyGeneration,
     });
+
+    // The person replaced this message, so its missed reports do not come back.
+    if (edited && managed.missedLeadReports?.length) {
+      managed.missedLeadReports = managed.missedLeadReports.filter((report) => !target.text.includes(report.text));
+    }
 
     // The old message is already gone from the history. When the resend did
     // not write its own message, the text must not be lost: the history shows

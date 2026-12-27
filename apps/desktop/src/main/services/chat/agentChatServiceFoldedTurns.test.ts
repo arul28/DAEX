@@ -21,6 +21,84 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 describe("createAgentChatService", () => {
+  it("carries a report its Lead's provider never got into the next turn, once", async () => {
+    let provider: "missing" | "works" | "dies after the prompt" = "works";
+    const prompts: string[] = [];
+    const session = () => {
+      if (provider === "missing") throw new Error("spawn claude ENOENT");
+      return {
+        send: vi.fn(async (message: unknown) => { prompts.push(JSON.stringify(message)); }),
+        stream: vi.fn(() => (async function* () {
+          yield { type: "system", subtype: "init", session_id: "sdk-missed", slash_commands: [] };
+          if (provider === "dies after the prompt") throw new Error("Claude stopped");
+          yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } };
+        })()),
+        close: vi.fn(),
+        sessionId: "sdk-missed",
+        setPermissionMode: vi.fn().mockResolvedValue(undefined),
+      } as any;
+    };
+    vi.mocked(claudeSdkCreateSessionCompat).mockImplementation(session);
+    vi.mocked(claudeSdkResumeSessionCompat).mockImplementation(session);
+    const events: AgentChatEventEnvelope[] = [];
+    let diskFull = false;
+    const startBrain = () => createService({
+      onEvent: (event: AgentChatEventEnvelope) => events.push(event),
+      diskPressureMonitor: {
+        canPerform: () => diskFull ? { allowed: false, state: "exhausted", message: "The disk is full." } : { allowed: true },
+      },
+    }).service;
+    let service = startBrain();
+    const turnEnds = (status: string) => events.filter((e) => e.event.type === "done" && e.event.status === status).length;
+    const untilTurnEnds = async (status: "completed" | "failed", start: () => Promise<unknown>) => {
+      const before = turnEnds(status);
+      await start();
+      await vi.waitFor(() => expect(turnEnds(status)).toBe(before + 1), { timeout: 5_000 });
+    };
+    provider = "missing";
+    const lead = await service.createSession({
+      laneId: "lane-1", provider: "claude", model: "opus", lead: createDefaultLeadConfig({ seed: "missed" }),
+    });
+    const send = (text: string) => service.sendMessage({ sessionId: lead.id, text });
+    const report = (child: string) => service.deliverExternalChildCompletion({
+      parentSessionId: lead.id, childSessionId: child, childTitle: child, childProvider: "claude",
+      spawnKind: "subagent", resultStatus: "completed", summary: `RESULT ${child}`, wakeText: `RESULT ${child}`,
+      spawnCompletion: {
+        childSessionId: child, childTitle: child, childTurnId: `turn-${child}`,
+        spawnKind: "subagent", status: "completed", summary: `RESULT ${child}`,
+      },
+    });
+
+    // Two kinds of definite refusal, then a turn of the person that fails the same way.
+    await untilTurnEnds("failed", () => report("no-start"));
+    diskFull = true;
+    await untilTurnEnds("failed", () => report("no-disk"));
+    diskFull = false;
+    await untilTurnEnds("failed", () => send("Still broken?"));
+    expect(prompts).toEqual([]);
+    await service.disposeAll();
+
+    provider = "works";
+    service = startBrain();
+    await untilTurnEnds("completed", () => send("What came back?"));
+    const carrying = prompts.filter((prompt) => prompt.includes("RESULT"));
+    expect(carrying).toHaveLength(1);
+    // The new thread's conversation tail, ahead of this section, may quote them as history.
+    const section = carrying[0]!.split("Reports from your crew.")[1]!;
+    expect(section.match(/RESULT [a-z-]+|What came back\?/g)).toEqual(["RESULT no-start", "RESULT no-disk", "What came back?"]);
+
+    // Claude had this prompt before it failed, so its report is not sent on a guess.
+    provider = "dies after the prompt";
+    await untilTurnEnds("failed", () => report("sent"));
+    provider = "works";
+    await untilTurnEnds("completed", () => send("And now?"));
+    for (const child of ["no-start", "no-disk", "sent"]) {
+      expect(prompts.filter((prompt) => prompt.includes(`RESULT ${child}`))).toHaveLength(1);
+      expect(events.filter((e) => e.event.type === "user_message" && e.event.text.includes(`RESULT ${child}`))).toHaveLength(1);
+    }
+    await service.disposeAll();
+  });
+
   describe("tracked CLI children (--mode cli)", () => {
     const CLI_ENDED_AT = "2026-09-23T10:00:00.000Z";
 

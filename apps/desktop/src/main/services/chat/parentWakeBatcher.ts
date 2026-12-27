@@ -16,10 +16,14 @@ export const PARENT_BUSY_RECHECK_MS = 1_000;
 /** The longest a batch waits for more of a wave (`gatherMsFor`), however many keep coming. */
 const PARENT_WAKE_GATHER_MAX_MS = 60_000;
 
-type PendingEntry = {
+/** One child's report in a wake. */
+export type ParentWakeReport = {
   childSessionId: string;
   wakeText: string;
   spawnCompletion: AgentChatSpawnCompletion;
+};
+
+type PendingEntry = ParentWakeReport & {
   resolve: (delivered: boolean) => void;
   reject: (error: unknown) => void;
 };
@@ -56,8 +60,13 @@ export function createParentWakeBatcher(deps: {
   holdsWhileBusy?: (parentSessionId: string) => boolean;
   /** True while another subagent of the parent is still running. */
   hasRunningSibling: (parentSessionId: string, exceptChildId: string) => boolean;
-  /** Send one wake carrying `text`, anchored on the lead child's completion. */
-  deliverWake: (parentSessionId: string, text: string, lead: AgentChatSpawnCompletion) => Promise<void>;
+  /** Send one wake carrying `text`, anchored on the lead child's completion. `reports`: what it joins. */
+  deliverWake: (
+    parentSessionId: string,
+    text: string,
+    lead: AgentChatSpawnCompletion,
+    reports: readonly ParentWakeReport[],
+  ) => Promise<void>;
   /** Write a batched (non-lead) child's own completion row after its wake landed. */
   recordBatchedCompletion: (parentSessionId: string, completion: AgentChatSpawnCompletion) => void;
   onDelivered: (event: { parentSessionId: string; completions: number; heldMs: number; joinedLiveTurn: boolean }) => void;
@@ -86,7 +95,7 @@ export function createParentWakeBatcher(deps: {
       const text = rest.length
         ? [`${batch.entries.length} of your subagents finished:`, ...batch.entries.map((entry) => entry.wakeText)].join("\n\n")
         : lead.wakeText;
-      await deps.deliverWake(parentSessionId, text, lead.spawnCompletion);
+      await deps.deliverWake(parentSessionId, text, lead.spawnCompletion, batch.entries);
       // Written only once the wake landed: each row is also that child's
       // delivery dedupe anchor, so a failed wake must leave them undelivered.
       for (const entry of rest) {
@@ -149,7 +158,7 @@ export function createParentWakeBatcher(deps: {
     ): Promise<boolean> {
       const existing = pending.get(parentSessionId);
       if (!existing && deps.isParentBusy(parentSessionId) && deps.holdsWhileBusy?.(parentSessionId) !== true) {
-        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion).then(() => {
+        return deps.deliverWake(parentSessionId, wakeText, spawnCompletion, [{ childSessionId, wakeText, spawnCompletion }]).then(() => {
           try {
             deps.onDelivered({ parentSessionId, completions: 1, heldMs: 0, joinedLiveTurn: true });
           } catch {
