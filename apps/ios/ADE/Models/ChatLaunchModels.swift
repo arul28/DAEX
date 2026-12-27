@@ -347,11 +347,17 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
   var shapeId: String?
   /// Why the computer is bigger than the size asked for, ready to show.
   var sizeNote: String?
+  /// The computer is gone; on a launch that did not fail, its lane was deleted.
+  var computerGone: Bool?
+  /// Its prompt may have run on a computer that is gone: no Retry works.
+  var retryRefused: Bool?
+  /// Its computer doesn't answer, and the server has not said how the launch stands.
+  var checking: Bool?
 
   /// The key of that size (`cloudSizeKey`).
   var sizeKey: String? { cloudSizeKey(shapeId: shapeId, sizeId: sizeId) }
 
-  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote }
+  private enum CodingKeys: String, CodingKey { case instanceId, computerInUse, sizeId, shapeId, sizeNote, computerGone, retryRefused, checking }
 
   init(instanceId: String? = nil, computerInUse: Bool? = nil) {
     self.instanceId = instanceId
@@ -365,6 +371,9 @@ struct ChatLaunchCloudFacts: Codable, Equatable {
     sizeId = try? c.decodeIfPresent(String.self, forKey: .sizeId)
     shapeId = try? c.decodeIfPresent(String.self, forKey: .shapeId)
     sizeNote = try? c.decodeIfPresent(String.self, forKey: .sizeNote)
+    computerGone = try? c.decodeIfPresent(Bool.self, forKey: .computerGone)
+    retryRefused = try? c.decodeIfPresent(Bool.self, forKey: .retryRefused)
+    checking = try? c.decodeIfPresent(Bool.self, forKey: .checking)
   }
 }
 

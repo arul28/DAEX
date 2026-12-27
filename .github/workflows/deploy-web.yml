@@ -157,6 +157,7 @@ jobs:
               - "apps/desktop/src/shared/leadAvatarCatalog.ts"
               - "apps/desktop/src/shared/planCards/**"
               - "apps/desktop/src/shared/promoReward.ts"
+              - "apps/desktop/src/shared/settingsLinkParams.ts"
               - "apps/desktop/src/shared/updateTrack.ts"
               - "apps/desktop/src/shared/updateVersions.ts"
               - "apps/desktop/src/shared/upstreamJoin/**"

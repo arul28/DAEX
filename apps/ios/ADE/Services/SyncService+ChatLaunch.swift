@@ -373,13 +373,13 @@ extension SyncService {
     try await sendChatLaunchAction("chat.startLaunchNow", launchId: launchId)
   }
 
-  /// `startChatLaunchNow` for a cloud launch the phone knows only from the
+  /// `chat.startLaunchNow` for a cloud launch the phone knows only from the
   /// account server: sent to the launch's own computer, in its copy of the
   /// project. The computer is connected already (`connectLaunchedCloudComputer`);
   /// its project list may land a moment later.
   func startCloudLaunchNow(launchId: String, instanceId: String, origin: String?) async throws {
     guard let accountKey = cloudServerInstances.first(where: { $0.id == instanceId })?.machineKey else {
-      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "This chat's computer is gone. Retry starts the chat again."])
+      throw NSError(domain: "ADE", code: 44, userInfo: [NSLocalizedDescriptionKey: "\(Brand.cloudName) doesn't list this chat's computer right now. Try again in a moment."])
     }
     let fleetKey = cloudFleetKey(accountMachineKey: accountKey)
     let identity = workRepoIdentity(originUrl: origin)

@@ -299,7 +299,9 @@ struct WorkSmartLink: Equatable {
     // Only ids this build's catalog knows: an unknown one stays a generic ADE
     // link, exactly as on the desktop.
     case "settings":
-      return segments.count == 2 && WorkSettingsCatalog.settings[segments[1].lowercased()] != nil ? .setting : nil
+      guard segments.count == 2 else { return nil }
+      let id = segments[1].lowercased()
+      return WorkSettingsCatalog.settings[id] != nil || WorkSettingsCatalog.pages[id] != nil ? .setting : nil
     case "open":
       return segments.count == 2 && WorkSettingsCatalog.places[segments[1].lowercased()] != nil ? .place : nil
     default:
@@ -335,7 +337,9 @@ struct WorkSmartLink: Equatable {
     case .artifact: return "Artifact \(shortId(segments[1]))"
     case .branch: return segments[4...].joined(separator: "/")
     case .linearIssue: return segments[1].uppercased()
-    case .setting: return WorkSettingsCatalog.settings[segments[1].lowercased()]?.path
+    case .setting:
+      let id = segments[1].lowercased()
+      return WorkSettingsCatalog.settings[id]?.path ?? WorkSettingsCatalog.pages[id]?.path
     case .place: return WorkSettingsCatalog.places[segments[1].lowercased()]
     default:
       return nil

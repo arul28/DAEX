@@ -85,6 +85,7 @@ func workCloudLaunchSteps(_ entry: AccountCloudLaunchStore.Entry) -> CloudSetupS
 /// The step a launch is at, in the words of the row's status line.
 func workCloudLaunchStatusLine(_ entry: AccountCloudLaunchStore.Entry, providerLabel: String) -> String {
   let record = entry.record
+  if entry.laneDeleted { return "Lane deleted" }
   if entry.cancelled {
     let ended = entry.isLane ? "Stopped" : "Cancelled"
     return entry.deleteOwed == nil ? ended : "\(ended) · \(Brand.cloudName) deletes its computer soon"
@@ -168,6 +169,7 @@ struct WorkCloudLaunchRow: View {
   @ObservedObject private var launches = AccountCloudLaunchStore.shared
   /// Cancel asks first when someone used the computer (its work goes too).
   @State private var cancelConfirmationPresented = false
+  @State private var retryProblem: String?
   private var syncService: SyncService { syncPublishes.service }
 
   private var waitsForPerson: Bool { entry.record?.waitsForPerson == true }
@@ -239,9 +241,9 @@ struct WorkCloudLaunchRow: View {
     .buttonStyle(.plain)
     .adeContextMenu {
       if entry.failed {
-        if !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances) {
+        if !entry.cancelled && !entry.retryRefused && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances) {
           Button {
-            Task { await launches.retry(entry.launchId, using: syncService) }
+            Task { retryProblem = await launches.retry(entry.launchId, using: syncService) }
           } label: {
             Label("Retry", systemImage: "arrow.clockwise")
           }
@@ -279,6 +281,11 @@ struct WorkCloudLaunchRow: View {
       Button("Keep", role: .cancel) {}
     } message: {
       Text(workCloudLaunchCancelMessage(entry))
+    }
+    .alert("Couldn't retry", isPresented: Binding(get: { retryProblem != nil }, set: { if !$0 { retryProblem = nil } })) {
+      Button("OK", role: .cancel) {}
+    } message: {
+      Text(retryProblem ?? "")
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(workCloudLaunchTitle(entry)), \(Brand.cloudName), \(laneName), \(statusLine)")
@@ -319,7 +326,7 @@ struct WorkCloudLaunchPendingScreen: View {
   private var entry: AccountCloudLaunchStore.Entry? { launches.entries.first { $0.launchId == launchId } }
   /// The chat to open: a chat launch the computer runs.
   private var readyChatId: String? {
-    guard let entry, !entry.isLane else { return nil }
+    guard let entry, !entry.isLane, !entry.laneDeleted else { return nil }
     return entry.record?.sessionId
   }
   private var laterMessages: [CloudLaunchMessage] { launches.laterMessages[launchId] ?? [] }
@@ -386,8 +393,8 @@ struct WorkCloudLaunchPendingScreen: View {
               id: message.messageId,
               text: message.text,
               createdAt: workCloudLaunchIso(ms: message.createdAt) ?? workCloudLaunchStartedAt(entry),
-              deliveryError: message.state == "failed" ? (message.error ?? "\(Brand.cloudName) couldn't send it.") : nil
-            ), retries: false, deliveryState: message.state == AccountCloudLaunchStore.sendingState ? "sending" : "queued")
+              deliveryError: message.state == "failed" || entry.laneDeleted ? (message.error ?? "\(Brand.cloudName) couldn't send it.") : nil
+            ), retries: false, computerGone: entry.record?.computerGone == true, deliveryState: message.state == AccountCloudLaunchStore.sendingState ? "sending" : "queued")
             .transition(.opacity.combined(with: .move(edge: .bottom)))
           }
           if launches.messageReadFailed.contains(launchId) {
@@ -445,7 +452,9 @@ struct WorkCloudLaunchPendingScreen: View {
   }
 
   private func composerHint(_ entry: AccountCloudLaunchStore.Entry) -> String {
+    if entry.laneDeleted { return "This lane was deleted." }
     if entry.cancelled { return "This chat was cancelled." }
+    if entry.retryRefused { return "Setup failed. Start a new chat to send your messages." }
     if entry.failed { return "Setup failed. Retry it to send your messages." }
     if entry.record?.sessionId != nil {
       switch launches.connectPhases[launchId] {
@@ -583,7 +592,7 @@ struct WorkCloudLaunchSetupCard: View {
   @Environment(\.scenePhase) private var scenePhase
   @State private var busy: String?
   @State private var cancelError: String?
-  @State private var startAnywayError: String?
+  @State private var goOnError: String?
   @State private var cancelConfirmationPresented = false
   @State private var detailsExpanded = false
   @State private var openedGitHubInstallURL = false
@@ -591,7 +600,9 @@ struct WorkCloudLaunchSetupCard: View {
   private var record: CloudLaunchRecord? { entry.record }
   private var steps: CloudSetupStepStates { workCloudLaunchSteps(entry) }
   /// A chat launch is done once its chat exists; a lane launch once its computer has the lane.
-  private var running: Bool { record?.sessionId != nil || record?.reachedRunning == true }
+  private var running: Bool { !entry.laneDeleted && (record?.sessionId != nil || record?.reachedRunning == true) }
+  /// Nothing runs any more: it failed, was cancelled, or its lane was deleted.
+  private var stopped: Bool { entry.failed || entry.laneDeleted }
   private var providerLabel: String { workCloudLaunchProviderLabel(entry, catalog: launches.catalog) }
   private var laneName: String { nonEmptyTrimmed(record?.laneName) ?? entry.laneName ?? "" }
 
@@ -601,7 +612,7 @@ struct WorkCloudLaunchSetupCard: View {
       WorkChatLaunchProgressRail(segments: workCloudLaunchRail(entry))
         .padding(.top, 12)
       HStack(spacing: 8) {
-        if !entry.failed && !running && !entry.cancelled {
+        if !stopped && !running {
           ProgressView()
             .controlSize(.mini)
             .tint(ADEColor.textMuted)
@@ -694,7 +705,7 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 4)
       }
-      if !entry.failed, !entry.cancelled, record?.snapshot?.showsFirstLaunchNotice == true {
+      if !stopped, record?.snapshot?.showsFirstLaunchNotice == true {
         HStack(alignment: .top, spacing: 6) {
           Image(systemName: "bolt.fill")
             .font(.caption2)
@@ -764,8 +775,8 @@ struct WorkCloudLaunchSetupCard: View {
         .disabled(busy != nil)
         .padding(.top, 8)
       }
-      if let startAnywayError {
-        Text(startAnywayError)
+      if let goOnError {
+        Text(goOnError)
           .font(.caption)
           .foregroundStyle(ADEColor.warningText)
           .fixedSize(horizontal: false, vertical: true)
@@ -819,6 +830,10 @@ struct WorkCloudLaunchSetupCard: View {
   private var note: String? {
     // The server's note after a wait in the sign-in step ("Nothing was charged for the wait.").
     let endNote = record?.endNote.map { " \($0)" } ?? ""
+    if entry.laneDeleted {
+      // Nobody can say what went out, also when the agent had started: an answer from there can be lost.
+      return entry.isLane ? nil : cloudLaunchCheckTheChat + endNote
+    }
     if entry.cancelled {
       // Its computer's delete waits; the server tries again by itself.
       if let owed = entry.deleteOwed { return owed + endNote }
@@ -841,13 +856,14 @@ struct WorkCloudLaunchSetupCard: View {
   // MARK: Header
 
   private var phaseStatus: ChatLaunchStageStatus {
-    if entry.cancelled { return .skipped }
+    if entry.laneDeleted || entry.cancelled { return .skipped }
     if entry.failed { return .failed }
     if running { return .done }
     return .running
   }
 
   private var title: String {
+    if entry.laneDeleted { return chatLaunchLaneDeletedTitle }
     if entry.isLane {
       if entry.cancelled { return "Computer stopped" }
       if entry.failed { return "Couldn't make the computer" }
@@ -863,7 +879,7 @@ struct WorkCloudLaunchSetupCard: View {
   }
 
   private var headerSymbol: String {
-    if entry.cancelled { return "minus" }
+    if entry.laneDeleted || entry.cancelled { return "minus" }
     if entry.failed { return "exclamationmark.triangle.fill" }
     return running ? "checkmark" : "cloud"
   }
@@ -884,7 +900,7 @@ struct WorkCloudLaunchSetupCard: View {
             .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: title)
           Spacer(minLength: 8)
           // Only while it runs: ADE Cloud keeps no end time to measure a finished one to.
-          if !entry.failed && !running {
+          if !stopped && !running {
             HStack(spacing: 4) {
               WorkChatLaunchDurationText(startedAt: workCloudLaunchStartedAt(entry), endedAt: nil, isLive: true)
               Text("· \(record?.snapshot?.used == true ? "~10s" : "~30s")")
@@ -985,15 +1001,15 @@ struct WorkCloudLaunchSetupCard: View {
   /// While a cloud launch is actively starting, Cancel lives quietly inline
   /// beside Details so the card doesn't render an empty hairline footer strip.
   private var canCancel: Bool {
-    !entry.failed && !running && record != nil
+    !stopped && !running && record != nil
   }
 
   @ViewBuilder
   private var footer: some View {
     // A failed launch a later one replaced is not retried (a second computer).
-    let canRetry = entry.failed && !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
+    let canRetry = entry.failed && !entry.cancelled && !entry.retryRefused && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
     let canOpen = showsOpen && running && !entry.isLane && record?.sessionId != nil
-    let canHide = entry.failed || (running && entry.isLane)
+    let canHide = stopped || (running && entry.isLane)
     if canRetry || canOpen || canHide {
       VStack(alignment: .leading, spacing: 0) {
         WorkChatLaunchHairline()
@@ -1024,8 +1040,9 @@ struct WorkCloudLaunchSetupCard: View {
     if canRetry {
       WorkChatLaunchCapsuleButton(title: "Retry", symbol: "arrow.clockwise", primary: true, busy: busy == "retry") {
         busy = "retry"
+        goOnError = nil
         Task {
-          await launches.retry(entry.launchId, using: syncService)
+          goOnError = await launches.retry(entry.launchId, using: syncService)
           busy = nil
         }
       }
@@ -1033,9 +1050,9 @@ struct WorkCloudLaunchSetupCard: View {
       if entry.canStartAnyway {
         WorkChatLaunchCapsuleButton(title: "Start anyway", symbol: "play.fill", busy: busy == "start") {
           busy = "start"
-          startAnywayError = nil
+          goOnError = nil
           Task {
-            startAnywayError = await launches.startAnyway(entry.launchId, using: syncService)
+            goOnError = await launches.startAnyway(entry.launchId, using: syncService)
             busy = nil
           }
         }

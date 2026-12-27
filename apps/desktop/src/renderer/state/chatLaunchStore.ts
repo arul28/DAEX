@@ -1239,6 +1239,8 @@ export function chatLaunchAwaitsHostRow(
     && snapshot.kind === "chat"
     && Boolean(snapshot.sessionId)
     && snapshot.sessionCreated
+    // No host lists the chat of a deleted lane any more.
+    && !snapshot.cloud?.computerGone
     && isChatLaunchSucceeded(snapshot);
 }
 
@@ -1508,6 +1510,7 @@ function rowSignature(source: ChatLaunchRowSource): string {
     s.sessionCreated ? "created" : "reserved",
     isChatLaunchPending(s) ? "pending" : "started",
     isChatLaunchSucceeded(s) ? "succeeded" : "unsucceeded",
+    s.cloud?.computerGone ? "gone" : "",
     source.pendingEndedAtMs ?? "",
     source.bridgeRetired ? "retired" : "",
     source.bindingKey,
@@ -1562,6 +1565,7 @@ function samePaneSnapshot(a: ChatLaunchSnapshot | null, b: ChatLaunchSnapshot | 
     && a.laneId === b.laneId
     && a.laneName === b.laneName
     && (a.cloud != null) === (b.cloud != null)
+    && a.cloud?.computerGone === b.cloud?.computerGone
     && (a.cloud?.binding?.key ?? null) === (b.cloud?.binding?.key ?? null)
     && (aAgent?.endedAt ?? aAgent?.startedAt ?? null) === (bAgent?.endedAt ?? bAgent?.startedAt ?? null)
     && a.prompt.text === b.prompt.text
