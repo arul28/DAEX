@@ -71,6 +71,8 @@ export type LaneDeleteWork = {
   copyKept: boolean;
   githubBranch: boolean | null;
   canKeepChats: boolean;
+  /** This DAEX can bind a GitHub branch delete to the lane's own remote branch. */
+  canBindBranch?: boolean;
   /** Chats and terminals the delete stops. */
   running: number;
   readAt: number;
@@ -89,12 +91,17 @@ const UNKNOWN_WORK: Omit<LaneDeleteWork, "readAt"> = {
   copyKept: true,
   githubBranch: null,
   canKeepChats: false,
+  canBindBranch: false,
   running: 0,
+};
+
+type LocalDeleteRisk = Awaited<ReturnType<typeof window.ade.lanes.getDeleteRisk>> & {
+  canBindBranch?: boolean;
 };
 
 async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding | null): Promise<Omit<LaneDeleteWork, "readAt">> {
   if (!pin) return { ...UNKNOWN_WORK, message: "Its computer isn't connected." };
-  const risk = await window.ade.lanes.getDeleteRisk({ laneId: target.laneId }, pin);
+  const risk: LocalDeleteRisk = await window.ade.lanes.getDeleteRisk({ laneId: target.laneId }, pin);
   const ahead = risk.unpushedCommitCount || (risk.hasUnpushedCommits ? 1 : 0);
   return {
     lines: risk.dirty || ahead ? [{
@@ -114,6 +121,7 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     copyKept: true,
     githubBranch: risk.remoteBranchExists,
     canKeepChats: risk.canKeepChats === true,
+    canBindBranch: risk.canBindBranch === true,
     running: risk.activeChatCount + risk.activePtyCount,
     ...(risk.folderOnlyCommitCount ? { folderOnlyCommits: risk.folderOnlyCommitCount } : {}),
   };
@@ -187,7 +195,7 @@ export function laneDeleteLoss(target: LaneDeleteTarget, work: LaneDeleteWork, c
 /** A choice of one lane: whether it is on, and why the person can't change it. */
 export type LaneDeleteChoiceState = { on: boolean; fixed: string | null };
 
-function choiceState(
+export function laneDeleteChoiceState(
   target: LaneDeleteTarget,
   work: LaneDeleteWork | null,
   choice: LaneDeleteChoice,
@@ -203,6 +211,16 @@ function choiceState(
       if (place.kind === "chats") return { on: false, fixed: "It stays." };
       if (!target.branchRef) return { on: false, fixed: `${BRAND.NAME} doesn't know its branch.` };
       if (work?.githubBranch === false) return { on: false, fixed: "Not on GitHub." };
+      if (place.kind === "local" && work?.canBindBranch !== true) {
+        return {
+          on: false,
+          fixed: !work
+            ? "Checking whether its GitHub branch can be deleted."
+            : work.unchecked
+              ? "Couldn't check whether its GitHub branch can be deleted."
+              : `Update ${BRAND.NAME} on that computer to delete its GitHub branch.`,
+        };
+      }
       if (place.kind !== "local" && !sameRepositoryNow(target.origin, repository)) {
         return { on: false, fixed: "Open the lane's project first." };
       }
@@ -212,8 +230,15 @@ function choiceState(
       if (place.kind === "cloud" && place.borrowed) return { on: false, fixed: "The chat that borrowed it stays." };
       if (place.kind === "cloud" && place.onlyChats) return { on: true, fixed: "The chats that moved go. Any others stay." };
       if (place.kind === "gone") return { on: false, fixed: "Its computer is gone, so its chats go too." };
-      if (place.kind === "local" && work && !work.unchecked && !work.canKeepChats) {
-        return { on: false, fixed: `Update ${BRAND.NAME} on that computer to keep them.` };
+      if (place.kind === "local" && work?.canKeepChats !== true) {
+        return {
+          on: false,
+          fixed: !work
+            ? "Checking whether chats can be kept."
+            : work.unchecked
+              ? "Couldn't check whether that computer can keep chats."
+              : `Update ${BRAND.NAME} on that computer to keep them.`,
+        };
       }
       return { on: wanted, fixed: null };
   }
@@ -240,8 +265,10 @@ export type LaneDeleteRow = {
   /** Null while it is read. */
   work: LaneDeleteWork | null;
   choices: Record<LaneDeleteChoice, LaneDeleteChoiceState>;
-  /** Its choices differ from the ones for every lane. */
+  /** Its choices are frozen apart from the shared ones until explicitly reset. */
   own: boolean;
+  /** Keep the chats was requested, but this local lane's check didn't prove it can keep them. */
+  keepChatsUnavailable: boolean;
   loss: readonly CloudLaneWorkLane[];
   /** Something of it may be lost: work that is nowhere else, or a check that failed. */
   atRisk: boolean;
@@ -278,64 +305,178 @@ export type LaneDeletePlan = {
 /** Reads at a time: a batch of twenty lanes doesn't start twenty git checks at once. */
 const READS_AT_ONCE = 4;
 
-function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean) {
-  const [work, setWork] = useState<Readonly<Record<string, LaneDeleteWork>>>({});
-  /** Goes up when the dialog closes, and for a lane read again: an older answer is dropped. */
-  const reads = useRef(new Map<string, number>());
-  const queue = useRef<Array<() => Promise<void>>>([]);
-  const running = useRef(0);
-  const next = () => {
-    if (running.current >= READS_AT_ONCE) return;
-    const read = queue.current.shift();
-    if (!read) return;
-    running.current += 1;
-    void read().finally(() => {
-      running.current -= 1;
-      next();
+/** Process-wide monotonic token so a slow read from before a close/reopen never collides with a new read. */
+let nextLaneDeleteReadToken = 0;
+
+export function laneDeleteTargetSignature(target: LaneDeleteTarget): string {
+  const { place } = target;
+  const pinSig = (pin: OpenProjectBinding | null | undefined) => (pin
+    ? `${pin.kind}:${pin.key}:${pin.kind === "remote" ? `${pin.targetId}:${pin.projectId}` : pin.rootPath}`
+    : "");
+  const placeSig = place.kind === "local"
+    ? `local\0${pinSig(place.pin)}\0${place.archived ? "1" : "0"}`
+    : place.kind === "cloud"
+      ? `cloud\0${place.instanceId}\0${place.hasLane ? "1" : "0"}\0${place.borrowed ? "1" : "0"}\0${pinSig(place.pin)}\0${place.onlyChats?.join("\x1f") ?? ""}`
+      : place.kind === "gone"
+        ? `gone\0${place.kept ? "1" : "0"}`
+        : `chats\0${place.cantKeep ?? ""}`;
+  return `${target.key}\0${target.laneId}\0${target.branchRef ?? ""}\0${target.origin ?? ""}\0${placeSig}`;
+}
+
+export function createLaneDeleteWorkController({
+  reader = readLaneDeleteWork,
+  onAnswer,
+  onDrop,
+  onClear,
+}: {
+  reader?: (target: LaneDeleteTarget) => Promise<LaneDeleteWork>;
+  onAnswer: (key: string, answer: LaneDeleteWork) => void;
+  onDrop: (keys: readonly string[]) => void;
+  onClear: () => void;
+}) {
+  const reads = new Map<string, { token: number; signature: string }>();
+  const queue: Array<{ current: () => boolean; run: () => Promise<void> }> = [];
+  let runState = { running: 0 };
+  let isActive = false;
+
+  const next = (session = runState) => {
+    while (queue.length && !queue[0]!.current()) queue.shift();
+    if (session !== runState || session.running >= READS_AT_ONCE) return;
+    const item = queue.shift();
+    if (!item) return;
+    session.running += 1;
+    void item.run().finally(() => {
+      session.running -= 1;
+      next(session);
     });
   };
-  const read = (target: LaneDeleteTarget) => {
-    const turn = (reads.current.get(target.key) ?? 0) + 1;
-    reads.current.set(target.key, turn);
-    const current = () => reads.current.get(target.key) === turn;
-    queue.current.push(async () => {
-      if (!current()) return;
-      const answer = await readLaneDeleteWork(target);
-      if (current()) setWork((known) => ({ ...known, [target.key]: answer }));
+
+  const startRead = (target: LaneDeleteTarget, signature: string) => {
+    const token = ++nextLaneDeleteReadToken;
+    reads.set(target.key, { token, signature });
+    const current = () => {
+      if (!isActive) return false;
+      const entry = reads.get(target.key);
+      return entry != null && entry.token === token && entry.signature === signature;
+    };
+    queue.push({
+      current,
+      run: async () => {
+        if (!current()) return;
+        const answer = await reader(target);
+        if (current()) onAnswer(target.key, answer);
+      },
     });
     next();
   };
-  const keys = active ? targets.map((target) => target.key).join("\n") : "";
-  useEffect(() => {
-    if (!active) {
-      reads.current = new Map();
-      queue.current = [];
-      setWork({});
-      return;
-    }
-    for (const target of targets) if (!reads.current.has(target.key)) read(target);
-    // `targets` is rebuilt on each render; `keys` says when the lanes changed.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, keys]);
-  useEffect(() => () => { reads.current = new Map(); queue.current = []; }, []);
+
   return {
-    work,
+    sync: (targets: readonly LaneDeleteTarget[], active: boolean) => {
+      if (!active) {
+        isActive = false;
+        reads.clear();
+        queue.length = 0;
+        runState = { running: 0 };
+        onClear();
+        return;
+      }
+      isActive = true;
+      const nextSignatures = new Map<string, string>();
+      for (const target of targets) nextSignatures.set(target.key, laneDeleteTargetSignature(target));
+      const stale: string[] = [];
+      for (const [key, entry] of [...reads.entries()]) {
+        if (nextSignatures.get(key) !== entry.signature) {
+          reads.delete(key);
+          stale.push(key);
+        }
+      }
+      if (stale.length) onDrop(stale);
+      for (const target of targets) {
+        const signature = nextSignatures.get(target.key)!;
+        if (reads.get(target.key)?.signature !== signature) startRead(target, signature);
+      }
+    },
     checkAgain: (target: LaneDeleteTarget) => {
-      setWork(({ [target.key]: _old, ...others }) => others);
-      read(target);
+      if (!isActive) return;
+      const signature = laneDeleteTargetSignature(target);
+      onDrop([target.key]);
+      startRead(target, signature);
+    },
+    dispose: () => {
+      isActive = false;
+      reads.clear();
+      queue.length = 0;
+      runState = { running: 0 };
     },
   };
 }
 
-type Ticks = Readonly<Record<string, boolean>>;
-type OwnChoices = Readonly<Record<string, Partial<LaneDeleteChoices>>>;
+function useLaneDeleteWork(targets: readonly LaneDeleteTarget[], active: boolean) {
+  const [work, setWork] = useState<Readonly<Record<string, LaneDeleteWork>>>({});
+  const controllerRef = useRef<ReturnType<typeof createLaneDeleteWorkController> | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createLaneDeleteWorkController({
+      onAnswer: (key, answer) => setWork((known) => ({ ...known, [key]: answer })),
+      onDrop: (keys) => setWork((known) => {
+        let changed = false;
+        const nextWork: Record<string, LaneDeleteWork> = { ...known };
+        for (const key of keys) {
+          if (key in nextWork) {
+            delete nextWork[key];
+            changed = true;
+          }
+        }
+        return changed ? nextWork : known;
+      }),
+      onClear: () => setWork({}),
+    });
+  }
+  const signatures = active ? targets.map(laneDeleteTargetSignature).join("\n") : "";
+  useEffect(() => {
+    controllerRef.current?.sync(targets, active);
+    // `targets` is rebuilt on each render; `signatures` says when the lanes or their identities changed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, signatures]);
+  useEffect(() => () => { controllerRef.current?.dispose(); }, []);
+  return {
+    work,
+    checkAgain: (target: LaneDeleteTarget) => controllerRef.current?.checkAgain(target),
+  };
+}
 
-/** Only what differs from the shared choices is a lane's own: the rest follows them, also when they change later. */
-function ownChoices(all: OwnChoices, shared: LaneDeleteChoices): OwnChoices {
-  return Object.fromEntries(Object.entries(all).flatMap(([key, choices]) => {
-    const differing = Object.entries(choices).filter(([choice, on]) => shared[choice as LaneDeleteChoice] !== on);
-    return differing.length ? [[key, Object.fromEntries(differing)]] : [];
-  }));
+type Ticks = Readonly<Record<string, boolean>>;
+type OwnChoices = Readonly<Record<string, LaneDeleteChoices>>;
+
+export type LaneDeleteChoiceStateMap = {
+  shared: LaneDeleteChoices;
+  own: OwnChoices;
+};
+
+/**
+ * Updates shared choices or freezes all three choices for one customized lane.
+ * Shared edits never leak into a customized lane until the person explicitly resets it.
+ */
+export function applyLaneDeleteChoice(
+  state: LaneDeleteChoiceStateMap,
+  choice: LaneDeleteChoice,
+  on: boolean,
+  key?: string,
+  baseChoices?: LaneDeleteChoices,
+): LaneDeleteChoiceStateMap {
+  if (!key) {
+    return { shared: { ...state.shared, [choice]: on }, own: state.own };
+  }
+  const base = state.own[key] ?? baseChoices ?? state.shared;
+  return {
+    shared: state.shared,
+    own: { ...state.own, [key]: { ...base, [choice]: on } },
+  };
+}
+
+export function resetLaneDeleteChoice(state: LaneDeleteChoiceStateMap, key: string): LaneDeleteChoiceStateMap {
+  if (!(key in state.own)) return state;
+  const { [key]: _own, ...others } = state.own;
+  return { shared: state.shared, own: others };
 }
 
 /** What a tick on "delete this work too" covers: more work found later needs a new one. */
@@ -355,8 +496,11 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
   /** Something else goes with the lanes, so no lane has to be ticked. */
   mayBeEmpty?: boolean;
 }): LaneDeletePlan {
-  const [shared, setShared] = useState<LaneDeleteChoices>({ ...DEFAULT_CHOICES, ...initial });
-  const [own, setOwn] = useState<OwnChoices>({});
+  const [choiceStateMap, setChoiceStateMap] = useState<LaneDeleteChoiceStateMap>(() => ({
+    shared: { ...DEFAULT_CHOICES, ...initial },
+    own: {},
+  }));
+  const { shared, own } = choiceStateMap;
   const [ticks, setTicks] = useState<Ticks>({});
   const [covered, setCovered] = useState<ReadonlySet<string>>(new Set());
   /** The order of the list once the person touched it: rows don't move under the pointer. */
@@ -369,8 +513,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
 
   useEffect(() => {
     if (active) return;
-    setShared({ ...DEFAULT_CHOICES, ...initial });
-    setOwn({});
+    setChoiceStateMap({ shared: { ...DEFAULT_CHOICES, ...initial }, own: {} });
     setTicks({});
     setCovered(new Set());
     setHeldOrder(null);
@@ -380,8 +523,8 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
 
   const unordered = targets.map((target): LaneDeleteRow => {
     const known = work[target.key] ?? null;
-    const wanted = { ...shared, ...own[target.key] };
-    const state = (choice: LaneDeleteChoice) => choiceState(target, known, choice, wanted[choice], repository);
+    const wanted = own[target.key] ?? shared;
+    const state = (choice: LaneDeleteChoice) => laneDeleteChoiceState(target, known, choice, wanted[choice], repository);
     const choices = { localBranch: state("localBranch"), githubBranch: state("githubBranch"), keepChats: state("keepChats") };
     const loss = known ? laneDeleteLoss(target, known, { ...wanted, localBranch: choices.localBranch.on }) : [];
     return {
@@ -390,6 +533,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       work: known,
       choices,
       own: own[target.key] != null,
+      keepChatsUnavailable: target.place.kind === "local" && wanted.keepChats && known != null && known.canKeepChats !== true,
       loss,
       atRisk: known != null && (known.unchecked || loss.length > 0),
       openPrs: openPrsOf(target, prs),
@@ -404,6 +548,7 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
   const picked = rows.filter((row) => row.ticked);
   const atRisk = lossKeys(picked);
   const takeWork = atRisk.length > 0 && atRisk.every((key) => covered.has(key));
+  const blockedKeep = picked.filter((row) => row.keepChatsUnavailable);
   const checking = picked.some((row) => row.work == null) || rows.some((row) => row.target.usedBy === undefined && !row.target.fixed);
   const holdOrder = () => setHeldOrder((held) => held ?? rows.map((row) => row.target.key));
 
@@ -413,11 +558,17 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     shared,
     setChoice: (choice, on, key) => {
       holdOrder();
-      const nextShared = key ? shared : { ...shared, [choice]: on };
-      setShared(nextShared);
-      setOwn((all) => ownChoices(key ? { ...all, [key]: { ...all[key], [choice]: on } } : all, nextShared));
+      const row = key ? rows.find((entry) => entry.target.key === key) : undefined;
+      const baseChoices = row
+        ? {
+          localBranch: row.choices.localBranch.on,
+          githubBranch: row.choices.githubBranch.on,
+          keepChats: row.choices.keepChats.on || (row.target.place.kind === "local" && (own[row.target.key] ?? shared).keepChats),
+        }
+        : undefined;
+      setChoiceStateMap((current) => applyLaneDeleteChoice(current, choice, on, key, baseChoices));
     },
-    resetLane: (key) => setOwn(({ [key]: _own, ...others }) => others),
+    resetLane: (key) => setChoiceStateMap((current) => resetLaneDeleteChoice(current, key)),
     setTicked: (key, on) => {
       holdOrder();
       setTicks((all) => ({ ...all, [key]: on }));
@@ -426,22 +577,31 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
     setTakeWork: (on) => setCovered(new Set(on ? atRisk : [])),
     checkAgain: (key) => {
       const target = targets.find((entry) => entry.key === key);
-      if (target) checkAgain(target);
+      if (!target) return;
+      setCovered((prev) => {
+        const next = [...prev].filter((entry) => entry !== key && !entry.startsWith(`${key}\n`));
+        return next.length === prev.size ? prev : new Set(next);
+      });
+      checkAgain(target);
     },
     checking,
     blocked: checking
       ? "Checking for work that is only here…"
       : picked.length === 0 && !mayBeEmpty
         ? "Tick a lane to delete"
-        : atRisk.length > 0 && !takeWork
-          ? "Tick the box above to delete this work too"
-          : null,
-    picks: () => picked.flatMap((row) => (row.work ? [{
+        : blockedKeep.length > 0
+          ? blockedKeep.length === 1
+            ? `Can't confirm keeping chats for ${blockedKeep[0]!.target.laneName}`
+            : `Can't confirm keeping chats for ${blockedKeep.length} lanes`
+          : atRisk.length > 0 && !takeWork
+            ? "Tick the box above to delete this work too"
+            : null,
+    picks: () => (blockedKeep.length > 0 ? [] : picked.flatMap((row) => (row.work ? [{
       target: row.target,
       choices: { localBranch: row.choices.localBranch.on, githubBranch: row.choices.githubBranch.on, keepChats: row.choices.keepChats.on },
       work: row.work,
       takeWork: row.atRisk && takeWork,
       repositoryPin,
-    }] : [])),
+    }] : []))),
   };
 }

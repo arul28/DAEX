@@ -187,7 +187,16 @@ function LaneRow({ row, plan, disabled }: { row: LaneDeleteRow; plan: LaneDelete
             onChange={(choice, on) => plan.setChoice(choice, on, target.key)}
           />
           {row.own ? (
-            <button type="button" className="kit-btn kit-btn-ghost" data-size="xs" disabled={disabled} onClick={() => plan.resetLane(target.key)}>
+            <button
+              type="button"
+              className="kit-btn kit-btn-ghost"
+              data-size="xs"
+              disabled={disabled}
+              onClick={() => {
+                plan.resetLane(target.key);
+                setOpen(false);
+              }}
+            >
               Same as the others
             </button>
           ) : null}
@@ -280,6 +289,51 @@ function useDeleteBorrowedWarning(picked: readonly LaneDeleteRow[]): string | nu
   );
 }
 
+/** Warns when Keep the chats was requested on a local lane whose check didn't prove Keep is available. */
+function KeepChatsBlock({ plan, disabled }: { plan: LaneDeletePlan; disabled: boolean }) {
+  const blocked = plan.picked.filter((row) => row.keepChatsUnavailable);
+  if (!blocked.length) return null;
+  return (
+    <section className="lane-del-work" aria-label="Chats can't be kept">
+      <p className="lane-del-work-title">
+        {blocked.length === 1
+          ? `Can't confirm keeping chats for ${blocked[0]!.target.laneName}`
+          : `Can't confirm keeping chats for ${blocked.length} lanes`}
+      </p>
+      <ul>
+        {blocked.map((row) => (
+          <li key={row.target.key}>
+            {blocked.length > 1 ? `${row.target.laneName}: ` : ""}
+            {row.choices.keepChats.fixed ?? "This computer didn't confirm that chats can be kept."}
+          </li>
+        ))}
+      </ul>
+      <div className="lane-del-check">
+        {blocked.map((row) => (
+          <button
+            key={row.target.key}
+            type="button"
+            className="kit-btn"
+            data-size="sm"
+            disabled={disabled}
+            onClick={() => plan.setChoice("keepChats", false, row.own || plan.rows.length > 1 ? row.target.key : undefined)}
+          >
+            {blocked.length === 1 ? "Delete chats instead" : `Delete ${row.target.laneName}'s chats instead`}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/** Truthful label for the shared controls when some picked lanes have their own frozen choices. */
+export function sharedChoicesLabel(together: readonly LaneDeleteRow[], pickedCount: number): string | null {
+  if (!together.length || together.length >= pickedCount) return null;
+  if (together.length === 1) return `Applies only to ${together[0]!.target.laneName}`;
+  const allLanes = together.every(hasLane);
+  return `Applies to the other ${together.length} ${allLanes ? "lanes" : "items"}`;
+}
+
 export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowedWarning, alwaysList = false }: {
   plan: LaneDeletePlan;
   disabled?: boolean;
@@ -296,8 +350,9 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
   const own = useDeleteBorrowedWarning(borrowedWarning === undefined ? picked : []);
   const warning = borrowedWarning === undefined ? own : borrowedWarning;
   const running = picked.reduce((sum, row) => sum + (row.work?.running ?? 0), 0);
-  // A lane with choices of its own is set in its row; the shared ones don't rule it.
+  // A lane with choices of its own is frozen in its row; the shared ones apply only to the rest.
   const together = picked.filter((row) => !row.own);
+  const sharedScope = sharedChoicesLabel(together, picked.length);
   const list = (alwaysList && rows.length > 0) || rows.length > 1 || rows.some((row) => row.target.usedBy || row.target.fixed);
   return (
     <div className="lane-del" data-lane-delete-form="">
@@ -310,12 +365,16 @@ export function LaneDeleteForm({ plan, disabled = false, onLeave, note, borrowed
         </ul>
       ) : null}
       {together.length ? (
-        <ChoiceRows
-          views={choiceViews(together, (choice) => plan.shared[choice])}
-          disabled={disabled}
-          onChange={(choice, on) => plan.setChoice(choice, on)}
-        />
+        <>
+          {sharedScope ? <p className="lane-del-note">{sharedScope}</p> : null}
+          <ChoiceRows
+            views={choiceViews(together, (choice) => plan.shared[choice])}
+            disabled={disabled}
+            onChange={(choice, on) => plan.setChoice(choice, on)}
+          />
+        </>
       ) : null}
+      <KeepChatsBlock plan={plan} disabled={disabled} />
       <WorkBlock plan={plan} disabled={disabled} onLeave={onLeave} />
       {running > 0 || note ? (
         <p className="lane-del-note">
