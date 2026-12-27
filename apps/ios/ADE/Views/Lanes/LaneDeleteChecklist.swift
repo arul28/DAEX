@@ -41,11 +41,13 @@ struct LaneDeleteRisk: Decodable, Equatable {
 /// A delete's tick. `on` nil: what it stands for differs.
 struct LaneDeleteTick: View {
   let on: Bool?
+  /// Where only the button is red.
+  var quiet = false
 
   var body: some View {
     Image(systemName: on == true ? "checkmark.square.fill" : (on == nil ? "minus.square.fill" : "square"))
       .font(.callout.weight(.semibold))
-      .foregroundStyle(on == false ? ADEColor.textMuted : ADEColor.danger)
+      .foregroundStyle(on == false ? ADEColor.textMuted : quiet ? ADEColor.textSecondary : ADEColor.danger)
       .accessibilityHidden(true)
   }
 }
@@ -66,6 +68,7 @@ struct LaneDeleteChecklist: View {
   var worktreeLocked = false
   /// The first two are on its own DAEX Cloud computer, which always goes.
   var cloud = false
+  var quiet = false
   /// Why the remote branch can't be picked.
   var remoteBlocked: String?
   let onToggle: (Part, _ on: Bool) -> Void
@@ -128,7 +131,7 @@ struct LaneDeleteChecklist: View {
       onToggle(part, on != true)
     } label: {
       HStack(spacing: 10) {
-        LaneDeleteTick(on: on)
+        LaneDeleteTick(on: on, quiet: quiet)
           .opacity(locked ? 0.5 : 1)
         Image(systemName: symbol)
           .font(.caption.weight(.medium))

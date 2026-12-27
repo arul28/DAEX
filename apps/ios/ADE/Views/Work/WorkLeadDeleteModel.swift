@@ -53,9 +53,8 @@ struct WorkLeadDeleteRow: Identifiable {
   var crew: [TerminalSessionSummary]
 
   struct Machine: Equatable {
-    var isMac = false
-    var kind: String?
-    var size: String?
+    /// "Linux, full computer, Large".
+    var facts: String?
   }
 
   struct Target: Equatable {
@@ -101,6 +100,16 @@ struct WorkLeadDeleteChat: Identifiable {
 struct WorkLeadDeleteDepth: Equatable {
   var localBranch = true
   var remoteBranch = false
+}
+
+extension WorkLeadDeleteDepth {
+  mutating func set(_ part: LaneDeleteChecklist.Part, _ on: Bool) {
+    switch part {
+    case .worktree: break
+    case .localBranch: localBranch = on
+    case .remoteBranch: remoteBranch = on
+    }
+  }
 }
 
 struct WorkLeadDeleteFailure: Identifiable, Equatable {
@@ -164,6 +173,8 @@ final class WorkLeadDeleteModel: ObservableObject {
   private var asked: [WorkLeadCopy] = []
   private var answers: [String: [TerminalSessionSummary]] = [:]
   private var unread: Set<String> = []
+  /// The computers that this sheet showed as off. One that comes back adds nothing.
+  private var wasOff: Set<String?> = []
   /// Every chat that was on screen at the last press. A chat that came since
   /// then stops the next one, also when it has a line by now.
   private var seen: Set<String>?
@@ -200,23 +211,18 @@ final class WorkLeadDeleteModel: ObservableObject {
     return title.isEmpty ? "Untitled" : title
   }
 
+  /// What the person did not choose goes, but only when it was there before the
+  /// first press and its computer was on all the time.
+  private func isTickedAtFirst(_ row: WorkLeadDeleteRow) -> Bool { !confirmed && !wasOff.contains(row.place.machineKey) }
+
   /// Whether anything but the Lead goes from it.
   func goes(_ row: WorkLeadDeleteRow) -> Bool {
     guard !row.off else { return false }
     switch row.kind {
-    case .lane, .cloud: return ticks[row.id] ?? !confirmed
+    case .lane, .cloud: return ticks[row.id] ?? isTickedAtFirst(row)
     case .chats: return crewChats(row).contains { goes($0, in: row) }
     case .unknown: return false
     }
-  }
-
-  /// Whether all of it goes. Nil: only a part.
-  func tick(_ row: WorkLeadDeleteRow) -> Bool? {
-    guard row.kind == .chats else { return goes(row) }
-    // The Lead always goes, so its own chat says nothing about the others.
-    let list = crewChats(row)
-    if list.allSatisfy({ goes($0, in: row) }) { return true }
-    return list.contains { goes($0, in: row) } ? nil : false
   }
 
   /// Where no lane goes the chat is the choice; anywhere else it goes with its lane.
@@ -224,13 +230,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     if chat.role == .lead { return true }
     guard row.kind == .chats else { return goes(row) }
     guard !row.off else { return false }
-    return row.mustGo || (chatTicks[chat.id] ?? !confirmed) || followsParent(chat, in: row)
+    return row.mustGo || (chatTicks[chat.id] ?? isTickedAtFirst(row)) || followsParent(chat, in: row)
   }
 
   /// A saved copy on a deleted computer goes with the chat that started it,
   /// which can be in another lane there.
   private func followsParent(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Bool {
-    goneAncestors(of: chat, in: row).contains { chatTicks[$0] ?? !confirmed }
+    goneAncestors(of: chat, in: row).contains { chatTicks[$0] ?? isTickedAtFirst(row) }
   }
 
   private func goneAncestors(of chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Set<String> {
@@ -258,7 +264,6 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   func isLocked(_ row: WorkLeadDeleteRow) -> Bool {
     isRunning || row.off || row.mustGo || row.kind == .unknown || states[row.id] == .done
-      || (row.kind == .chats && crewChats(row).allSatisfy { deletedChats.contains($0.id) })
   }
 
   /// This phone does not know what the lane holds, so only Manage lane, with Force, can delete it.
@@ -268,6 +273,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   struct Fact: Identifiable {
     let text: String
     var warns = false
+    var isBranch = false
     var id: String { text }
   }
 
@@ -280,50 +286,64 @@ final class WorkLeadDeleteModel: ObservableObject {
     return row.branch
   }
 
-  /// What is worth knowing of this lane alone. What is the same for more lanes
-  /// stands once, under them.
+  /// What stands under a lane's name. What is the same for more lanes stands once.
   func facts(_ row: WorkLeadDeleteRow) -> [Fact] {
-    guard !row.off else { return [] }
-    switch row.kind {
-    case .unknown: return [Fact(text: "Can’t reach it", warns: true)]
-    case .chats: return [Fact(text: "\(row.gone ? "Its computer was deleted." : "The lane stays.") Only the ticked chats go.")]
-    case .lane, .cloud: break
-    }
-    guard goes(row) else { return [] }
     var facts: [Fact] = []
-    switch work[row.id] {
-    case .failed: facts.append(Fact(text: "Couldn’t check for unsaved work", warns: true))
-    case .lane(let risk): if let fact = risk.workFact { facts.append(Fact(text: fact, warns: true)) }
-    case .cloud(let unpushed, _):
-      if unpushed == true { facts.append(Fact(text: "Work not on GitHub", warns: true)) }
-      if unpushed == nil { facts.append(Fact(text: "Couldn’t check for unsaved work", warns: true)) }
-    case .checking, nil: break
+    switch states[row.id] {
+    case .deleting: facts.append(Fact(text: "Deleting…"))
+    case .done: facts.append(Fact(text: "Deleted"))
+    case .failed: facts.append(Fact(text: "Not deleted", warns: true))
+    case nil: break
     }
-    if row.kind == .lane {
-      let depth = depth(row)
-      let takesRemote = depth.remoteBranch && remoteBlocked(row) == nil
-      if depth.localBranch {
-        if takesRemote { facts.append(Fact(text: "Remote branch too")) }
-      } else {
-        facts.append(Fact(text: takesRemote ? "Keeps its local branch" : "Keeps its branches"))
+    if row.off {
+      let isFirst = rows.first { $0.off && $0.place.machineKey == row.place.machineKey }?.id == row.id
+      if isFirst, row.computer != leadComputerOff {
+        facts.append(Fact(text: "Nothing on \(checkName(row)) goes. Its chats become normal chats."))
+      }
+    } else if row.kind == .unknown {
+      facts.append(Fact(text: "Can’t reach it, so it stays"))
+    } else if row.kind == .chats {
+      facts.append(Fact(text: "\(row.gone ? "Its computer was deleted." : "The lane stays.") Only the ticked chats go."))
+    } else if isNew(row) {
+      facts.append(Fact(text: "New lane"))
+    }
+    if hasDepth(row) {
+      let work = workFact(row)
+      if let work { facts.append(work) } else if row.isMerged { facts.append(Fact(text: "Merged")) }
+      if row.kind == .lane {
+        let depth = depth(row)
+        let takesRemote = depth.remoteBranch && remoteBlocked(row) == nil
+        if !depth.localBranch {
+          facts.append(Fact(text: takesRemote ? "Keeps its local branch" : "Keeps its branches"))
+        } else if takesRemote {
+          facts.append(Fact(text: "Remote branch too"))
+        }
+        // The branch goes with the lane, so it is on screen also in a closed row.
+        if let branch = branch(row), branch != row.name { facts.append(Fact(text: branch, isBranch: true)) }
       }
     }
+    if let machine = row.machine?.facts { facts.append(Fact(text: machine)) }
     return facts
   }
 
-  func isCheckingWork(_ row: WorkLeadDeleteRow) -> Bool { goes(row) && work[row.id] == .checking }
+  private func workFact(_ row: WorkLeadDeleteRow) -> Fact? {
+    switch work[row.id] {
+    case .failed, .cloud(unpushed: nil, _): return Fact(text: "Couldn’t check for unsaved work", warns: true)
+    case .lane(let risk): return risk.workFact.map { Fact(text: $0, warns: true) }
+    case .cloud(let unpushed, _): return unpushed == true ? Fact(text: "Work not on GitHub", warns: true) : nil
+    case .checking, nil: return nil
+    }
+  }
+
+  /// Whether there is something to choose for a lane that goes.
+  func hasDepth(_ row: WorkLeadDeleteRow) -> Bool {
+    goes(row) && row.kind != .chats && states[row.id] != .done && states[row.id] != .deleting
+  }
 
   /// Without its computer the Lead can't go, so nothing goes.
   var leadComputerOff: String? {
     guard !plan.leadComputerGone, !plan.leadComputerAsleep, sync.leadComputerIsOff(plan.place) else { return nil }
     return sync.machineName(of: plan.place)
-  }
-
-  /// The computers that are off, once each. The Lead's own has its own line.
-  var offComputers: [String] {
-    let lead = leadComputerOff
-    return unique(rows.filter { $0.off && !$0.own && $0.computer != lead }.map(checkName))
-      .map { $0.prefix(1).uppercased() + $0.dropFirst() }
   }
 
   /// Which rows are on a computer that is off at this moment.
@@ -339,13 +359,13 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   /// The quiet word at the right of a chat, when its state matters.
   func word(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow) -> Fact? {
-    if isDeleted(chat, in: row) { return Fact(text: "Deleted") }
+    // Of a lane that is gone, the lane says so.
+    if isDeleted(chat, in: row) { return row.kind == .chats ? Fact(text: "Deleted") : nil }
+    if chat.role == .lead { return Fact(text: "This Lead") }
     let new = newChats.contains(chat.id) ? "New" : nil
     let stranger = chat.role == .outsider ? "Not from this Lead" : nil
     let going = goes(chat, in: row)
-    // Of a lane that stays, the lane says so.
-    let stays = row.kind == .chats && !row.off ? "Stays" : nil
-    let words = (going ? [new, stranger, chat.role == .lead ? nil : chat.word] : [new, stays]).compactMap { $0 }
+    let words = [new, going ? stranger : nil, chat.word].compactMap { $0 }
     guard let first = words.first else { return nil }
     return Fact(
       text: ([first] + words.dropFirst().map { $0 == stranger ? "not from this Lead" : $0.lowercased() }).joined(separator: ", "),
@@ -355,11 +375,12 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   /// The computers that did not say which chats they have, in one line.
   var moreChatsLine: String? {
-    let open = rows.filter { partial.contains($0.id) && !$0.off && $0.kind != .unknown && states[$0.id] != .done && ($0.kind == .chats || goes($0)) }
+    guard !isChecking else { return nil }
+    let open = rows.filter { partial.contains($0.id) && goes($0) && states[$0.id] != .done }
     let named = Set(rows.compactMap { $0.target?.projectId })
-    let others = asked.filter { unread.contains($0.target.projectId) && !named.contains($0.target.projectId) }.map(\.computer)
-    let names = unique(open.map(checkName) + others)
-    return names.isEmpty ? nil : "There can be more chats on \(names.formatted(.list(type: .and)))."
+    let others = asked.filter { unread.contains($0.target.projectId) && !named.contains($0.target.projectId) }
+    let places = unique(open.map { $0.machine == nil ? "on \($0.computer)" : "in \($0.name)" } + others.map { "on \($0.computer)" })
+    return places.isEmpty ? nil : "There can be more chats \(places.formatted(.list(type: .and)))."
   }
 
   private func checkName(_ row: WorkLeadDeleteRow) -> String {
@@ -384,7 +405,8 @@ final class WorkLeadDeleteModel: ObservableObject {
     switch work[row.id] {
     case .lane(let risk): return risk.remoteBranchBlocked
     case .failed: return "Couldn’t check the remote"
-    default: return nil
+    case .checking, nil: return row.kind == .lane ? "Checking the remote…" : nil
+    case .cloud: return nil
     }
   }
 
@@ -404,8 +426,9 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   var line: String {
     if !lanesGoing.isEmpty {
-      let allGo = rows.allSatisfy { $0.kind == .chats || states[$0.id] == .done || goes($0) }
-      return "The ticked lanes and their chats go with it." + (allGo ? "" : " The other lanes and their chats stay.")
+      let chatsMove = rows.contains { $0.kind != .chats && $0.kind != .unknown && !$0.off && !goes($0) && !crewChats($0).isEmpty }
+      return (lanesGoing.count == 1 ? "The ticked lane and its chats go with it." : "The ticked lanes and their chats go with it.")
+        + (chatsMove ? " Chats in the other lanes move to your Work list." : "")
     }
     if !chatsGoing.isEmpty { return "The ticked chats go with it. Every lane stays." }
     return rows.contains { ($0.kind != .chats && $0.kind != .unknown) || !$0.crew.isEmpty }
@@ -419,10 +442,11 @@ final class WorkLeadDeleteModel: ObservableObject {
     let also = [(lanesGoing.count, "lane"), (chats.count - terminals, "chat"), (terminals, "terminal")]
       .filter { $0.0 > 0 }
       .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+    let verb = hasProblems ? "Retry: delete Lead" : "Delete Lead"
     switch also.count {
-    case 0: return "Delete Lead"
-    case 1: return "Delete Lead and \(also[0])"
-    default: return "Delete Lead, \(also.dropLast().joined(separator: ", ")) and \(also[also.count - 1])"
+    case 0: return verb
+    case 1: return "\(verb) and \(also[0])"
+    default: return "\(verb), \(also.dropLast().joined(separator: ", ")) and \(also[also.count - 1])"
     }
   }
 
@@ -478,20 +502,30 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   // MARK: Subagent lanes together
 
-  var subagentRows: [WorkLeadDeleteRow] { rows.filter { !$0.own && !$0.off && $0.kind != .unknown } }
-  private var changeableRows: [WorkLeadDeleteRow] { subagentRows.filter { !$0.mustGo && states[$0.id] != .done } }
-  var subagentLanesGoing: [WorkLeadDeleteRow] { subagentRows.filter { $0.kind != .chats && goes($0) && states[$0.id] != .done } }
-  var canChangeSubagents: Bool { !isRunning && !changeableRows.isEmpty }
+  /// The lanes that one tick stands for. A main checkout is not one of them: its
+  /// chats have their own ticks, and a kept one must not come back with the lanes.
+  var subagentLanes: [WorkLeadDeleteRow] {
+    rows.filter { !$0.own && !$0.off && !$0.mustGo && ($0.kind == .lane || $0.kind == .cloud) }
+  }
+  private var openSubagentLanes: [WorkLeadDeleteRow] { subagentLanes.filter { states[$0.id] != .done } }
+  var subagentLanesGoing: [WorkLeadDeleteRow] { openSubagentLanes.filter(goes) }
+  var canChangeSubagents: Bool { !isRunning && !openSubagentLanes.isEmpty }
   /// Nil: only a part of them goes.
   var subagentTick: Bool? {
-    let ticks = subagentRows.map(tick)
-    return ticks.allSatisfy { $0 == true } ? true : ticks.allSatisfy { $0 == false } ? false : nil
+    let ticks = openSubagentLanes.map(goes)
+    return ticks.allSatisfy { $0 } ? true : ticks.contains(true) ? nil : false
   }
 
-  func toggleSubagents(_ tick: Bool) { toggle(changeableRows, tick) }
+  func toggleSubagents(_ tick: Bool) { toggle(openSubagentLanes, tick) }
 
-  func setSubagentDepth(_ change: (inout WorkLeadDeleteDepth) -> Void) {
-    for row in subagentRows where row.kind == .lane { setDepth(row, change) }
+  /// The ticked lanes whose branches can go. The remote one only where the
+  /// lane's computer said that it is there.
+  func subagentLanes(for part: LaneDeleteChecklist.Part) -> [WorkLeadDeleteRow] {
+    subagentLanesGoing.filter { $0.kind == .lane && (part != .remoteBranch || remoteBlocked($0) == nil) }
+  }
+
+  func setSubagentDepth(_ part: LaneDeleteChecklist.Part, _ on: Bool) {
+    for row in subagentLanes(for: part) { setDepth(row) { $0.set(part, on) } }
   }
 
   // MARK: Choices
@@ -504,7 +538,6 @@ final class WorkLeadDeleteModel: ObservableObject {
       ticks[row.id] = tick
       // The person looked at these.
       if tick { seen?.formUnion((chats[row.id] ?? []).map(\.id)) }
-      if row.kind == .chats { for chat in chats[row.id] ?? [] { chatTicks[chat.id] = tick } }
       // A lane that failed and stays now is no problem any more.
       if states[row.id] == .failed { states[row.id] = nil }
       failures.removeAll { $0.id == row.id }
@@ -576,6 +609,11 @@ final class WorkLeadDeleteModel: ObservableObject {
     } else {
       rows = fresh
     }
+    for row in before.values where row.off {
+      wasOff.insert(row.place.machineKey)
+      ticks[row.id] = false
+      for chat in chats[row.id] ?? [] { chatTicks[chat.id] = false }
+    }
     for row in rows where states[row.id] != .done {
       if let sessions = row.target.flatMap({ answers[$0.projectId] }) {
         listed[row.id] = row.cloud == nil ? sessions.filter { $0.laneId == row.laneId } : sessions
@@ -638,6 +676,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     // Nobody asks a computer that is off, and nothing waits for it.
     guard !row.off else { return }
     work[row.id] = .checking
+    depths[row.id]?.remoteBranch = false
     let limit = Task { [weak self] in
       try await Task.sleep(for: Self.checkLimit)
       if self?.work[row.id] == .checking { self?.work[row.id] = .failed }
@@ -659,6 +698,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     stopped = nil
     newChats = []
     Self.running[plan.id] = self
+    // This try and every later one take only what is ticked at this moment.
+    // What comes while the computers answer stays.
+    ticks = Dictionary(rows.map { ($0.id, $0.kind != .chats && goes($0)) }, uniquingKeysWith: { first, _ in first })
+    for row in rows where row.kind == .chats {
+      for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
+    }
+    confirmed = true
     Task {
       if await showsNewChats() {
         isRunning = false
@@ -670,12 +716,6 @@ final class WorkLeadDeleteModel: ObservableObject {
         return
       }
       failures = []
-      // Another try takes only what is on the screen now.
-      ticks = Dictionary(rows.map { ($0.id, goes($0)) }, uniquingKeysWith: { first, _ in first })
-      for row in rows where row.kind == .chats {
-        for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
-      }
-      confirmed = true
       opened = []
       UIAccessibility.post(notification: .announcement, argument: "Deleting Lead")
       await run()
@@ -703,13 +743,13 @@ final class WorkLeadDeleteModel: ObservableObject {
     }
     if !newChats.isEmpty {
       texts.append(newChats.count == 1
-        ? "1 new chat. Check it, then delete again."
-        : "\(newChats.count) new chats. Check them, then delete again.")
+        ? "1 new chat. Check it, then try again."
+        : "\(newChats.count) new chats. Check them, then try again.")
     }
     let silent = lanesGoing.filter { !$0.resting && partial.contains($0.id) }
     if !silent.isEmpty {
       let names = unique(silent.map(checkName))
-      texts.append("\(Brand.name) couldn’t check \(names.formatted(.list(type: .and))) for new chats. Untick \(names.count == 1 ? "its" : "their") lanes or try again.")
+      texts.append("Couldn’t read the chats on \(names.formatted(.list(type: .and))). Untick \(names.count == 1 ? "its" : "their") lanes, or try again.")
     }
     stopped = texts.isEmpty ? nil : texts.joined(separator: " ")
     return stopped != nil
@@ -743,7 +783,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     guard failures.isEmpty else {
       refresh()
       ADEHaptics.error()
-      UIAccessibility.post(notification: .announcement, argument: failureTitle)
+      UIAccessibility.post(notification: .announcement, argument: "Lead not deleted")
       if hidden { tellFailures() }
       return
     }
@@ -773,7 +813,7 @@ final class WorkLeadDeleteModel: ObservableObject {
         // A cloud lane's delete goes to the account, not to its computer.
         if row.kind != .cloud { throw leadComputerOffError(row.computer) }
       }
-      for chat in row.crew where !released.contains(chat.id) && !deletedChats.contains(chat.id) && stays(chat, in: row) {
+      for chat in row.crew where !released.contains(chat.id) && !deletedChats.contains(chat.id) && stays(chat, in: row) && !keepsParent(chat) {
         if let target = row.target, !row.resting, !row.gone {
           if isChatSession(chat) { try await sync.releaseLeadThread(id: chat.id, in: target) }
         } else {
@@ -824,6 +864,12 @@ final class WorkLeadDeleteModel: ObservableObject {
     return chats[row.id]?.first { $0.id == session.id }.map { !goes($0, in: row) } ?? true
   }
 
+  /// One whose own parent stays too still reports to it.
+  private func keepsParent(_ session: TerminalSessionSummary) -> Bool {
+    guard let parentId = workParentChatRowId(session.orchestrationParentSessionId) else { return false }
+    return rows.contains { row in crewChats(row).contains { $0.id == parentId && !goes($0, in: row) } }
+  }
+
   private func deleteLane(_ row: WorkLeadDeleteRow) async throws {
     let depth = depth(row)
     var risk: LaneDeleteRisk?
@@ -865,8 +911,13 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   // MARK: Failures
 
-  var failureTitle: String {
-    "Lead not deleted: \(failures.count) problem\(failures.count == 1 ? "" : "s")"
+  /// Why the last press did not delete the Lead.
+  var problems: [String] { [stopped].compactMap { $0 } + failures.map(text(of:)) }
+  private var hasProblems: Bool { stopped != nil || !failures.isEmpty }
+
+  func hideProblems() {
+    stopped = nil
+    failures = []
   }
 
   private func fail(_ id: String, _ name: String, _ error: Error) {
@@ -900,9 +951,9 @@ final class WorkLeadDeleteModel: ObservableObject {
 
   private func tellFailures() {
     CloudLaneActions.shared.toast = ADEToastMessage(
-      text: failures.isEmpty ? "Lead not deleted" : failureTitle,
+      text: "Lead not deleted",
       kind: .failure,
-      detail: ([stopped].compactMap { $0 } + failures.map(text(of:))).joined(separator: "\n")
+      detail: problems.joined(separator: "\n")
     )
   }
 
@@ -938,10 +989,10 @@ final class WorkLeadDeleteModel: ObservableObject {
     self.newChats = newChats
     self.stopped = stopped
     live = []
+    rebuildChats()
     self.states = states
     self.failures = failures
     self.opened = opened
-    rebuildChats()
   }
   #endif
 }
@@ -1086,14 +1137,14 @@ extension SyncService {
     }
     func order(_ row: WorkLeadDeleteRow) -> Int {
       if row.own { return 0 }
-      if row.off { return 3 }
+      if row.off { return 2 }
       switch row.kind {
       case .lane, .cloud: return 1
-      case .chats: return 2
-      case .unknown: return 3
+      case .chats: return 3
+      case .unknown: return 4
       }
     }
-    return (0...3).flatMap { place in rows.filter { order($0) == place } }
+    return (0...4).flatMap { place in rows.filter { order($0) == place } }
   }
 
   private func leadCloudMachine(_ instanceId: String?, at place: SyncPlace) -> WorkLeadDeleteRow.Machine {
@@ -1101,20 +1152,15 @@ extension SyncService {
     guard let instance = cloudServerInstances.first(where: { instance in
       instanceId.map { instance.id == $0 } ?? (key != nil && instance.machineKey?.lowercased() == key)
     }) else { return WorkLeadDeleteRow.Machine() }
-    let isMac = instance.os == "mac"
-    let shape = instance.resources
-    if isMac {
-      return WorkLeadDeleteRow.Machine(isMac: true, size: shape.map { "\($0.cpu) CPU, \(cloudGbText($0.memory)) GB" })
-    }
+    if instance.os == "mac" { return WorkLeadDeleteRow.Machine(facts: "Mac") }
     let kind = cloudSizeKind(computerType: instance.type)
-    let sizeKey = kind.flatMap { kind in
-      shape.flatMap { cloudSizeKey(shapeId: "\(kind == .full ? "vm" : "c")-\($0.cpu)x\(cloudGbText($0.memory))", sizeId: nil) }
+    let size = instance.resources.map { shape in
+      let cpu = "\(shape.cpu) CPU, \(cloudGbText(shape.memory)) GB"
+      return kind.flatMap { cloudSizeKey(shapeId: "\($0 == .full ? "vm" : "c")-\(shape.cpu)x\(cloudGbText(shape.memory))", sizeId: nil) }
+        .flatMap(cloudPhoneTierLabel(id:)) ?? cpu
     }
-    // A size with no name spells its kind itself.
-    let named = sizeKey.flatMap(cloudPhoneTierLabel(id:))
     return WorkLeadDeleteRow.Machine(
-      kind: kind?.label,
-      size: named ?? shape.map { "\($0.cpu) CPU, \(cloudGbText($0.memory)) GB" }
+      facts: ["Linux", kind.map { "\($0.label.lowercased()) computer" }, size].compactMap { $0 }.joined(separator: ", ")
     )
   }
 

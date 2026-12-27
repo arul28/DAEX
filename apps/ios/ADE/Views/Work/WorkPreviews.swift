@@ -4316,7 +4316,7 @@ enum WorkListPreviewData {
           ? CloudLaneDeleteTarget(instanceId: "wl-del-cloud", accountMachineKey: nil, laneId: lane.id, laneName: name, unpushed: unpushed)
           : nil,
         off: off, color: color, icon: icon,
-        machine: kind == .cloud ? .init(kind: "Standard", size: "Medium") : nil,
+        machine: kind == .cloud ? .init(facts: "Linux, standard computer, Medium") : nil,
         crew: sessions.filter { $0.orchestrationParentSessionId == leadId }
       ))
       listed[name] = sessions
@@ -4348,14 +4348,13 @@ enum WorkListPreviewData {
         ] + (index < 2 ? ["Check the texts|archived"] : []))
       }
     }
-    add("Main checkout", kind: .chats, [
-      "Speed up the product search", "Tax label follows the store currency", "List the pages that link to the checkout|archived",
-    ])
-
     if screen == .leadDeleteOff {
       add("gift-cards", color: "#06b6d4", computer: "MacBook Pro", off: true, ["Build the gift cards", "Review the gift cards|settled"])
       add("order-emails", color: "#f59e0b", computer: "MacBook Pro", off: true, ["Write the order emails"])
     }
+    add("Main checkout", kind: .chats, [
+      "Speed up the product search", "Tax label follows the store currency", "List the pages that link to the checkout|archived",
+    ])
 
     let plan = WorkLeadDeletePlan(lead: leadDeleteLead, place: place, threads: [], threadPlaces: [:], threadCount: 0)
     let firstChatOnMain = "wl-del-Main checkout-1"
@@ -4377,7 +4376,7 @@ enum WorkListPreviewData {
     case .leadDeleteNew:
       return WorkLeadDeleteModel(
         previewPlan: plan, rows: rows, work: work, listed: listed, newChats: ["wl-del-tax-rules-0"],
-        stopped: "1 new chat. Check it, then delete again."
+        stopped: "1 new chat. Check it, then try again."
       )
     case .leadDeleteMain:
       return WorkLeadDeleteModel(

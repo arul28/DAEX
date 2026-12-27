@@ -984,8 +984,13 @@ drift).
   lanes that go once more: when a chat that would go was not on screen, or a
   computer does not answer, nothing goes and the sheet says why. Force goes only
   to a lane whose check showed work that would be lost. A lane on a computer
-  that is off never goes. A computer that sleeps is not woken for the list: the
-  sheet shows the known chats and says that there can be more.
+  that is off never goes, and one that comes back is not ticked. A press fixes
+  the ticks before anything is read again, so this try and a later one add
+  nothing. The one tick of a group changes only its lanes that can still go,
+  never a chat on the main checkout; its remote branch choice changes only the
+  ticked lanes whose computer found that branch. A computer that sleeps is not
+  woken for the list: the sheet shows the known chats and says that there can be
+  more.
 - `hubChatBoardState` is the Swift copy of the brain's `rosterBoardColumn`.
 
 ### Work session list rows

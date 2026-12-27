@@ -1431,6 +1431,10 @@ final class LeadAvatarAndNestingTests: XCTestCase {
     let childChat = try XCTUnwrap(model.chats["gone-b"]?.first)
     model.toggle(try XCTUnwrap(model.chats["gone-a"]?.first), in: rows[3], false)
     XCTAssertFalse(model.goes(childChat, in: rows[4]))
+    // The one tick for all lanes brings back no kept chat, and no branch that nobody saw.
+    model.toggleSubagents(true)
+    model.setSubagentDepth(.remoteBranch, true)
+    XCTAssertFalse(model.depth(rows[1]).remoteBranch)
     XCTAssertEqual(model.chatsGoing.map(\.id).sorted(), ["helper", "stranger"])
   }
 
