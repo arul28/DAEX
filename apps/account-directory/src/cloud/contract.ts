@@ -3218,6 +3218,7 @@ export type CloudSaveForRestReport = {
  *   POST   /cloud/backups/:m/:lane/uploads/:id/commit     CloudLaneBackup   (from the computer: CloudBackupUploadCommit)
  *   DELETE /cloud/backups/:m/:lane                        { deleted }   (from the computer: the lane's work has been pushed)
  *   POST   /cloud/backups/:m/:lane/restored               { ok }   (from the computer that applied it)
+ *   POST   /cloud/backups/restore-result                  { ok }   (from the computer: CloudRestoreResult)
  *   POST   /cloud/backups/report                          { state }   (from the computer: CloudBackupReport)
  *
  * Only a computer of the account writes, and only under its own machine key.
@@ -3352,6 +3353,14 @@ export type CloudBackupReport = {
   /** The save's last report: the chats, their history and the CLI and shell copies are on the account too, so an archived lane's computer may go (`laneArchive.ts`). */
   allSaved?: boolean;
 };
+/** A restore on the destination computer, separate from putting the lane back in the list. */
+export const CLOUD_RESTORE_RESULTS = [
+  "applied", "already_here", "kept_newer_local_work", "kept_branch_differs",
+  "git_failed", "tree_mismatch", "branch_prepare_failed", "mark_failed",
+  "extra_work_failed", "kept_extra_branch", "extras_applied", "files_left", "files_failed", "files_applied",
+] as const;
+export type CloudRestoreResult = typeof CLOUD_RESTORE_RESULTS[number];
+
 export type CloudBackupReportAnswer = { state: CloudBackupReportState };
 /**
  * What the person did to a computer's lane while it slept: its brain reads this at each wake, before any message, and at

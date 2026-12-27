@@ -11,6 +11,7 @@ import {
 } from "./computerCommands";
 import { notMarkerSql } from "./adPrice";
 import { SAVED_STASHES_LINE_ID, type CloudFreeRecord, type CloudFreeState } from "./contract";
+import { captureCloudWork } from "./analytics";
 import { NO_LANE_CODE, deleteThroughGate } from "./deleteGate";
 import { UNREADABLE_REQUEST_MESSAGE, UUID_PATTERN, badRequest, fail, json, readJson } from "./http";
 import { COMPUTER_RESIZING_MESSAGE, JOB_RECORD_TTL_MS, deleteClaimCutoff, jobMayStartSql, jobStartRefusal, nudgeJob, readJob, registerJobKind, runJob, type CloudJobDeps, type JobContext, type JobRow, type StepResult } from "./jobs";
@@ -413,9 +414,17 @@ async function putBackToRest(env: CloudEnv, job: JobRow, ctx: JobContext): Promi
 
 async function runFreeStep(env: CloudEnv, job: JobRow, ctx: JobContext): Promise<StepResult> {
   switch (job.step) {
-    case "check": return await check(env, job, ctx);
-    case "push": return await push(env, job, ctx);
-    case "recheck": return await recheck(env, job, ctx);
+    case "check":
+    case "push":
+    case "recheck": {
+      const step = job.step;
+      const result = await ({ check, push, recheck })[step](env, job, ctx);
+      if (result.kind === "fail") {
+        const computer = await computerOf(env, job).catch(() => null);
+        if (computer) captureCloudWork(env, computer, "free", result.refused ? "held" : "failed", `free_${step}`, Date.now());
+      }
+      return result;
+    }
     case "delete": return await remove(env, job, ctx);
     case "confirm_delete": return await confirmDelete(env, job, ctx);
     default: return { kind: "fail", error: "DAEX Cloud lost track of this job." };

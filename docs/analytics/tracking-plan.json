@@ -1167,6 +1167,14 @@
       ]
     },
     {
+      "name": "ade_cloud_work",
+      "platforms": ["server"],
+      "owner": "apps/account-directory/src/cloud/analytics.ts",
+      "source": "server",
+      "purpose": "Save, delete, free and restore outcomes on DAEX Cloud, including safe refusals and deferred deletes. Restoring the listing and applying the saved work are separate steps.",
+      "properties": ["client", "is_internal", "action", "outcome", "reason", "platform"]
+    },
+    {
       "name": "ade_cloud_idle_cleanup",
       "platforms": [
         "server"

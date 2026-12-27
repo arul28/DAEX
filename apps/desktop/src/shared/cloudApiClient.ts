@@ -68,6 +68,7 @@ import {
   type CloudBackupKind,
   type CloudBackupReport,
   type CloudBackupReportAnswer,
+  type CloudRestoreResult,
   type CloudBackupUploadCommit,
   type CloudBackupUploadStart,
   type CloudBackupUploadStarted,
@@ -1117,6 +1118,8 @@ export function createCloudApiClient(options: CloudApiClientOptions) {
     /** From a cloud computer: it applied this backup (the one with `fingerprint`) to its own lane. */
     markLaneBackupRestored: (machineKey: string, laneId: string, instanceId: string, fingerprint: string) =>
       request<{ ok: true }>("POST", cloudBackupPath(machineKey, laneId, "restored"), { body: { instanceId, fingerprint } }),
+    reportCloudRestore: (instanceId: string, result: CloudRestoreResult) =>
+      request<{ ok: true }>("POST", `${CLOUD_PATHS.backups}/restore-result`, { body: { instanceId, result }, timeoutMs: 3_000 }),
     /** From the person: deletes one lane's saved work for good. */
     forgetLaneBackup: (machineKey: string, laneId: string) =>
       request<{ deleted: number }>("POST", cloudBackupPath(machineKey, laneId, "forget"), { body: {} }),
