@@ -947,7 +947,7 @@ private final class DuoLinearFixtureSync: LinearPaneSyncing {
   static let issues: [NormalizedLinearIssue] = [
     issue("lin-1", "ADE-412", "Duo: edge bar for the Work tools pane", state: "In Progress", type: "started", project: "p-ios", priority: 2, assignee: "Arul"),
     issue("lin-2", "ADE-418", "Files window: open a second `EditorGroup`", state: "In Progress", type: "started", project: "p-ios", priority: 1, assignee: "Arul"),
-    issue("lin-3", "ADE-377", "Brain reconnect drops the CTO thread", state: "Todo", type: "unstarted", project: "p-sync", priority: 1, assignee: nil),
+    issue("lin-3", "ADE-377", "Brain reconnect drops the CTO chat", state: "Todo", type: "unstarted", project: "p-sync", priority: 1, assignee: nil),
     issue("lin-4", "ADE-390", "Lane dashboard: stack section", state: "Todo", type: "unstarted", project: "p-desk", priority: 3, assignee: "Arul"),
     issue("lin-5", "ADE-401", "Settings: two-column on the inner display", state: "Backlog", type: "backlog", project: "p-ios", priority: 4, assignee: nil),
     issue("lin-6", "ADE-355", "PR checks graph on phone", state: "Done", type: "completed", project: "p-ios", priority: 3, assignee: "Arul"),

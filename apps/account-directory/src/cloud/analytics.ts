@@ -706,7 +706,7 @@ export type FreeModelsRefusalCode = CloudFreeModelsErrorCode | "provider_rate_li
 /**
  * Which rule refused, for the codes that several rules share:
  * - `gate`: a rule before any limit (switch, GitHub lock, yes, watcher, country);
- * - `paused` / `slowed`: no card asked for in too long (`free_models_no_cards`, a 403 or the 429 OpenCode waits out);
+ * - `paused` / `slowed`: no card requested for too long, a background turn or an upstream per-user slowdown;
  * - `account_minute` / `global_minute`: the account's minute, or every account's minute together (429s);
  * - `daily`: the account's daily bar is used up (`free_models_limit`, a 403);
  * - `unverified_daily`: the own-key day of an account with neither GitHub nor a card is used up (`free_models_connect_github`);

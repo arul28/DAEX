@@ -1808,12 +1808,15 @@ export function buildCloudAgentActionsBundle(deps: CloudAgentActionDeps) {
           // Or it borrowed it: a chat that moved has a new id, which only the link knows.
           && (instance?.[CLOUD_MADE_BY_CHAT_METADATA] === approval.chatSessionId || box.runnerChatId === approval.chatSessionId),
       });
-      return await runAction(box, {
+      const result = await deps.machines.run({
         instanceId: box.instanceId,
         action: "delete",
         machineKey: box.machineKey,
         who: approval.by === "agent" && approval.chatSessionId ? `chat ${approval.chatSessionId}` : null,
       });
+      if (result.ok) return result;
+      const laneId = result.notSaved ? (box as CloudLaneMachine).lane?.laneId : null;
+      throw new Error(laneId ? `${result.message} Nothing was deleted. To delete the lane without a copy: daex cloud lanes delete ${laneId} --without-copy` : result.message);
     },
 
     /** Moves the computer to ADE's current image: it restarts, running work stops. */

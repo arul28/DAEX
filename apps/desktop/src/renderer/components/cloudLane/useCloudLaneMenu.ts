@@ -1,5 +1,5 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
+import { Archive, Package, SignIn, SunHorizon, Trash } from "@phosphor-icons/react";
 import type { CloudComputerRestart } from "../../../shared/cloudComputerChange";
 import { CLOUD_COMPUTER_SIGN_IN_LABEL, CLOUD_MAC_NAME } from "../../../shared/cloudMac";
 import { machineIdForBinding } from "../../../shared/machineIdentity";
@@ -13,7 +13,10 @@ import { subscribeCloudConnectionTargets, subscribeSavedChatLocations } from "..
 import { cloudComputerGone, cloudMachineKeyAtRest, subscribeCloudConnectionOnline } from "../../state/cloudSavedChatsSync";
 import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import type { LaneMenuAction } from "../lanes/laneContextMenuItems";
+import { ipcErrorMessage } from "../../lib/format";
+import { showToast } from "../app/toast/toastStore";
 import { refreshCloudMachines } from "../remoteTargets/useCloudMachines";
+import { archiveLane } from "./archiveLane";
 import { cloudLaneComputerOfLane, cloudLaneLifeAvailable } from "./cloudLaneActions";
 import { useCloudLanePendingPower } from "./cloudLanePendingPower";
 import { signInCloudComputerAgain } from "./cloudSignInAgain";
@@ -37,7 +40,7 @@ export type CloudLaneMenu = {
   canManage: boolean;
   /** Wakes (or starts) the computer, or signs in one that lost its sign-in; null when it is not resting, or already on its way. */
   wake: LaneMenuAction | null;
-  /** Free computer and Delete lane, as the account lets this window do them. */
+  /** Free computer, Archive lane (one at rest: an awake one has the menu's own) and Delete lane, as the account lets this window do them. */
   life: LaneMenuAction[];
 };
 
@@ -106,6 +109,14 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
     onSelect: () => { onClose(); run(); },
   });
 
+  const archive = action("cloud-archive", "Archive lane", Archive, () => {
+    if (!laneId || !pin) return;
+    void archiveLane(laneId, pin).then(
+      () => showToast({ tone: "success", title: `Archived ${name}`, message: "Bring it back from Settings › Deleted & Archived.", replayMask: { title: true } }),
+      (error: unknown) => showToast({ tone: "error", title: `Couldn't archive ${name}`, message: ipcErrorMessage(error) || "Try again in a moment.", replayMask: { title: true } }),
+    );
+  });
+
   if (gone) {
     const kept = keptLanes.find((entry) => entry.laneId === laneId) ?? null;
     const ready = !cloudLaneLifeAvailable() || keptKnown;
@@ -115,7 +126,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
       canManage: false,
       wake: null,
       life: laneId && ready && canDeleteCloudLaneWithoutComputer({ kept })
-        ? [action("cloud-delete", CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL, Trash, () => {
+        ? [...(kept ? [archive] : []), action("cloud-delete", CLOUD_LANE_WITHOUT_COMPUTER_DELETE_LABEL, Trash, () => {
           void deleteCloudLaneWithoutComputer(cloudLaneWithoutComputerRowNow(laneId, kept, name));
         }, true)]
         : [],
@@ -149,6 +160,7 @@ export function useCloudLaneMenu({ laneId, laneName, pin, onClose }: {
         });
       }, mac));
     }
+    if (atRest) life.push(archive);
     life.push(action("cloud-delete", "Delete lane", Trash, () => {
       void deleteCloudLaneWithCheck({
         instanceId,

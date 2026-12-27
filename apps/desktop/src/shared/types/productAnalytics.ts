@@ -139,11 +139,11 @@ export type AppBannerAnalyticsAction = (typeof APP_BANNER_ANALYTICS_ACTIONS)[num
 export const WHATS_NEW_CATALOGUE_PAGE_IDS = [
   "leads",
   "text-your-scout",
+  "claude-gpt-free",
   "everyday-things",
   "daex-voice",
   "screen-control",
   "ademark",
-  "free-gpt-models",
   "iphone-apps",
   "agents-together",
   "share-a-lane",

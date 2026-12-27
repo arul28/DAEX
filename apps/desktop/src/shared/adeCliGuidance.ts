@@ -381,8 +381,8 @@ export const ADE_PUBLISH_GITHUB_CARD_GUIDANCE =
 export function adeOtherSystemGuidance(): string {
   const cloud = isAgentSkillNamed("daex-cloud", adeWithheldAgentSkills())
     ? ""
-    : " None fits (or the local computer is busy): DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone) — read `daex-cloud`, then ask with the cost before starting one.";
-  return `Wrong OS or hardware here (a Windows test on a Mac, an iOS check on Windows)? Before calling it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\` to check your online own computers, their live load (\`healthy\` vs \`busy\`), and \`checks\` policy. When an own local computer already has this project, is \`healthy\`, and the check is normal and non-invasive (tests/builds via \`daex shell start --machine "<name>"\`, or iOS/Android checks with \`checks: auto\`), run it directly without nagging first — unpushed commits sync automatically up to 16 MiB — and briefly state what ran where. Ask the person first (quoting the live load or trade-off) if that computer is \`busy\`/low-memory/low-battery, has \`checks: ask\`, does not have the project checked out yet (needs \`--clone\`), the work is heavy or opens windows on their desktop (App Control), or you need paid DAEX Cloud (for iOS/Android/App Control, let DAEX's card ask once rather than asking in chat and popping a second prompt).${cloud}`;
+    : " None fits: DAEX Cloud may run it (Windows, Mac, Linux, Android, iPhone). Read `daex-cloud`; DAEX's card asks about credits, so don't ask in chat.";
+  return `Wrong OS or hardware here (a Windows test on a Mac, an iOS check on Windows), or this computer is busy? Before calling it unverifiable, run \`daex machines list --projects --text\` and \`daex devices --text\`. On an own computer that is \`healthy\` and has this project, run a normal check at once (\`daex shell start --machine "<name>"\`; unpushed work syncs by itself) and say what ran where. Ask first, with the reason, if it is \`busy\`, low on memory or battery, has \`checks: ask\`, needs \`--clone\`, or the work is heavy or opens windows there.${cloud}`;
 }
 
 export function buildAdeBootstrapGuidance(
@@ -416,7 +416,7 @@ export function buildAdeBootstrapGuidance(
     // Naming the case ("an existing image file") matters: without it agents
     // opened the browser skill for "put this screenshot in your answer". Do
     // not add "a chart" here; it pulls chart requests away from scenes.
-    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (stage non-sensitive captures outside the lane workspace/OS temp dir into `.ade/tmp/` first; never copy files from credential, secret, settings, or private agent-data folders); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
+    "Images in answers: to show an existing image file, run `daex proof attach <file>` and paste its `cite:` line (a picture or video attaches from any folder; copy a log or other file into `.ade/tmp/` first, never one from a credential, secret, settings or private agent-data folder); a plain path may not show. Proof or demos for people: **daex-proof-artifacts**.",
     // Agents opened about two thirds of recent PRs with `gh`, and rewrote the
     // text of the rest with `gh pr edit`, which drops ADE's footer and leaves
     // cited proof as links GitHub cannot show. For non-GitHub projects, replace
@@ -428,7 +428,7 @@ export function buildAdeBootstrapGuidance(
     // Without this line an agent that needed Linear asked for the API key in
     // chat, where it stays in the transcript. Each command shows a card only
     // the user can answer, and the value never reaches the agent.
-    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Read only requested `daex secrets`; never print them or `.env` files. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button, so don't send them to `/mcp`.",
+    "Credentials: never ask in chat. `daex secrets request` (a key), `daex integrations connect` (GitHub/Linear/Jira) and `daex mcp servers add` (MCP) show the user a card. Use a stored key by name (`daex secrets exec --env NAME -- <cmd>`); never print one or a `.env` file. An MCP server that says to sign in or run `/mcp`: DAEX shows the user its Sign in button; don't send them there.",
     adeOtherSystemGuidance(),
     // One default per scenario: same chat and lane, subagents for other
     // models, and one wake per thing waited on, so an agent never polls.
@@ -437,7 +437,7 @@ export function buildAdeBootstrapGuidance(
     // `ade drafts` and `ade settings find` stay named here: without them the
     // 2026-11-16 discovery bench lost both features.
     `Providers: ${CHAT_PROVIDER_IDS.join(", ")} (\`daex providers status --text\`).`,
-    `Stay in this chat and lane unless asked.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. DAEX settings: \`daex settings find <words>\`. Stop processes you start; \`daex help <command>\` shows usage.`,
+    `Stay in this chat and lane unless asked or a part needs separate code.${options.subagentRouteStated ? "" : " Another model works as your subagent (`daex new chat --mode chat --provider <p> --model <id>`)."} Subagents report back; ${isNonGithub ? "to wait on a terminal use `daex terminal watch`, else `daex chat scheduled-work create`" : "to wait on a PR use `daex prs watch`, on a terminal `daex terminal watch`, else `daex chat scheduled-work create`"}. Save an automation only when the user asks for one. \`daex drafts\` sends a message as the user. Asked about a DAEX setting: run \`daex settings find <words>\` yourself before you answer, never guess, and reply with its link. Stop processes you start; \`daex help <command>\` shows usage.`,
     ADE_SESSION_STATUS_PROTOCOL_GUIDANCE,
     ...(isAgentLedgerPromptEnabled() ? [ADE_AGENT_LEDGER_GUIDANCE] : []),
   ].join("\n");

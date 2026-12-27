@@ -27,6 +27,8 @@ struct LaneManageSheet: View {
   @State private var confirmBorrowedDelete = false
   @State private var busyAction: String?
   @State private var errorMessage: String?
+  /// Where the lane was as the sheet opened: the copy its archive and delete are about.
+  @State private var place: Result<SyncPlace, Error>
 
   init(
     snapshot: LaneListSnapshot,
@@ -42,6 +44,7 @@ struct LaneManageSheet: View {
     self.onRenamed = onRenamed
     self.onChange = onChange
     self.onComplete = onComplete
+    _place = State(initialValue: Result { try SyncMenuSafePublisher.shared.service.place(ofLane: snapshot.lane.id) })
     _displayedName = State(initialValue: snapshot.lane.name)
     _renameText = State(initialValue: snapshot.lane.name)
     _colorText = State(initialValue: snapshot.lane.color ?? "")
@@ -429,11 +432,7 @@ struct LaneManageSheet: View {
           : LaneDeleteSelection(worktree: true, localBranch: true, remoteBranch: true)
       } label: {
         HStack(spacing: 8) {
-          Image(systemName: deleteSelection.allSelected
-            ? "checkmark.square.fill"
-            : (deleteSelection.hasAny ? "minus.square.fill" : "square"))
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(deleteSelection.hasAny ? ADEColor.danger : ADEColor.textMuted)
+          LaneDeleteTick(on: deleteSelection.allSelected ? true : (deleteSelection.hasAny ? nil : false))
           Text("Select everything")
             .font(.system(size: 13.5, weight: .medium))
             .foregroundStyle(ADEColor.textPrimary)
@@ -445,51 +444,19 @@ struct LaneManageSheet: View {
       .buttonStyle(.plain)
       .disabled(!canRunLiveActions || busyAction != nil)
 
-      VStack(spacing: 0) {
-        deleteChecklistRow(
-          title: "Worktree",
-          subtitle: "Removes the working folder and \(Brand.name) registration.",
-          symbol: "shippingbox",
-          isSelected: deleteSelection.worktree
-        ) {
-          toggleDeleteTarget(.worktree, !deleteSelection.worktree)
-        }
-
-        Rectangle().fill(ADEKit.rule).frame(height: 0.75)
-
-        deleteChecklistRow(
-          title: "Local branch",
-          subtitle: branchLabel,
-          symbol: "arrow.triangle.branch",
-          isSelected: deleteSelection.localBranch,
-          monoSubtitle: true
-        ) {
-          toggleDeleteTarget(.localBranch, !deleteSelection.localBranch)
-        }
-
-        Rectangle().fill(ADEKit.rule).frame(height: 0.75)
-
-        deleteChecklistRow(
-          title: "Remote branch",
-          subtitle: "origin · \(branchLabel)",
-          symbol: "cloud",
-          isSelected: deleteSelection.remoteBranch,
-          monoSubtitle: true
-        ) {
-          toggleDeleteTarget(.remoteBranch, !deleteSelection.remoteBranch)
-        }
-      }
-      .background(ADEKit.track.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      LaneDeleteChecklist(
+        worktree: deleteSelection.worktree,
+        localBranch: deleteSelection.localBranch,
+        remoteBranch: deleteSelection.remoteBranch,
+        branchLabel: branchLabel,
+        onToggle: toggleDeletePart
+      )
+      .disabled(!canRunLiveActions || busyAction != nil)
     }
   }
 
-  private enum DeleteTarget {
-    case worktree, localBranch, remoteBranch
-  }
-
-  private func toggleDeleteTarget(_ key: DeleteTarget, _ next: Bool) {
-    switch key {
+  private func toggleDeletePart(_ part: LaneDeleteChecklist.Part, _ next: Bool) {
+    switch part {
     case .worktree:
       deleteSelection = next
         ? LaneDeleteSelection(worktree: true, localBranch: deleteSelection.localBranch, remoteBranch: deleteSelection.remoteBranch)
@@ -501,43 +468,6 @@ struct LaneManageSheet: View {
       deleteSelection.remoteBranch = next
       if next { deleteSelection.worktree = true }
     }
-  }
-
-  private func deleteChecklistRow(
-    title: String,
-    subtitle: String,
-    symbol: String,
-    isSelected: Bool,
-    isIndeterminate: Bool = false,
-    monoSubtitle: Bool = false,
-    action: @escaping () -> Void
-  ) -> some View {
-    Button(action: action) {
-      HStack(spacing: 10) {
-        Image(systemName: isSelected ? "checkmark.square.fill" : (isIndeterminate ? "minus.square.fill" : "square"))
-          .font(.system(size: 16, weight: .semibold))
-          .foregroundStyle(isSelected || isIndeterminate ? ADEColor.danger : ADEColor.textMuted)
-        Image(systemName: symbol)
-          .font(.system(size: 12, weight: .medium))
-          .foregroundStyle(ADEColor.textMuted)
-          .frame(width: 22)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(title)
-            .font(.system(size: 13.5, weight: .medium))
-            .foregroundStyle(ADEColor.textPrimary)
-          Text(subtitle)
-            .font(monoSubtitle ? .adeMono(11) : .system(size: 12))
-            .foregroundStyle(ADEColor.textMuted)
-            .lineLimit(2)
-        }
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, 12)
-      .padding(.vertical, 10)
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .disabled(!canRunLiveActions || busyAction != nil)
   }
 
   private var appearanceTab: some View {
@@ -602,12 +532,12 @@ struct LaneManageSheet: View {
 
       if snapshot.lane.archivedAt == nil {
         ADEKitActionButton(title: "Archive lane", symbol: "archivebox", tint: ADEColor.warning) {
-          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
+          perform("archive lane", laneArchiveChange(snapshot.lane.id, archived: true, at: place, sync: syncService))
         }
         .disabled(!canRunLiveActions || !canArchive)
       } else {
         ADEKitActionButton(title: "Restore lane", symbol: "tray.and.arrow.up") {
-          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
+          perform("restore lane", laneArchiveChange(snapshot.lane.id, archived: false, at: place, sync: syncService))
         }
         .disabled(!canRunLiveActions)
       }
@@ -645,8 +575,17 @@ struct LaneManageSheet: View {
       return
     }
     errorMessage = nil
+    let place: SyncPlace
+    do {
+      place = try self.place.get()
+    } catch {
+      ADEHaptics.error()
+      errorMessage = error.localizedDescription
+      return
+    }
     guard syncService.beginLaneDeletion(
       snapshot.lane.id,
+      at: place,
       deleteBranch: deleteSelection.localBranch,
       deleteRemoteBranch: deleteSelection.remoteBranch,
       force: deleteForce

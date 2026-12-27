@@ -289,6 +289,7 @@ import { TurnHealthCard } from "./TurnHealthCard";
 import { VoiceSessionCard } from "./VoiceSessionCard";
 import { TurnFailureCard, type TurnFailureAction } from "./TurnFailureCard";
 import { FreeModelFailureRecovery } from "./FreeModelFailureRecovery";
+import type { ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPickerRail";
 import { isFreeModelFailureEvent } from "./freeModelFailure";
 import { freeModelFailureMark } from "./freeModelFailureMark";
 import { adeFreeModelsRefusalOf, adeFreeModelsRefusalPresentation } from "./adeFreeModelsRefusal";
@@ -367,7 +368,7 @@ import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } fr
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
 import { useLeadBackgroundActivityShown } from "../leads/leadApi";
-import { leadTranscriptRows } from "../leads/leadTranscriptFolds";
+import { isLeadCompactionResult, leadTranscriptRows } from "../leads/leadTranscriptFolds";
 import { LeadWorkingFooter, type LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
 import {
@@ -1356,14 +1357,14 @@ function UnprocessedMessageAction({
     <>
       <UserMessageStatusLine status={status} />
       <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5">
-        <button
+        {event.deliveryState !== "unconfirmed" && <button
           type="button"
           disabled={running || !onRun}
           className="rounded-md border border-amber-200/22 bg-amber-300/[0.1] px-2.5 py-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] font-semibold text-amber-50/88 transition-colors hover:border-amber-100/35 hover:bg-amber-300/[0.16] disabled:pointer-events-none disabled:opacity-55"
           onClick={() => void run()}
         >
           {running ? "Working…" : "Run next"}
-        </button>
+        </button>}
         {onEdit ? (
           <button
             type="button"
@@ -3281,7 +3282,8 @@ function renderEvent(
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
     latestCompactionKey?: string | null;
     onChooseProviderFailureModel?: () => void;
-    onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
+    onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
+    onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
     onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
     onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
     onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -5175,11 +5177,15 @@ function renderEvent(
         />
       );
     }
-    // The account's day is over for every DAEX Free Model, so the next one is from OpenCode Zen.
-    const daexDayUsed = freeModelsRefusal === "used_up";
+    // The account's day is over for metered DAEX Free Models; no-bar models (DeepSeek & GLM) may still be available.
+    const daexDayUsed = freeModelsRefusal === "used_up" || freeModelsRefusal === "metered_day_used";
+    const planRequired = freeModelsRefusal === "plan_required";
     const switchFreeModel = options?.onSwitchFreeModel
       ? () => options.onSwitchFreeModel!({ withoutDaex: daexDayUsed })
       : options?.onChooseProviderFailureModel;
+    const selectFreeModel = options?.onSwitchFreeModel
+      ? (modelId: string) => options.onSwitchFreeModel!({ modelId })
+      : undefined;
     const turnModelId = options?.turnModel?.modelId ?? options?.turnModel?.model ?? null;
     const failureMark = freeModelFailureMark(freeModelsRefusal, turnModelId);
     if (isFreeModelFailureEvent(event, turnModelId, freeModelsRefusal)) {
@@ -5191,9 +5197,13 @@ function renderEvent(
             modelLabel={options?.turnModel?.label ?? null}
             mark={failureMark}
             daexDayUsed={daexDayUsed}
+            planRequired={planRequired}
+            resetAtMs={daexDayUsed ? (Date.parse(envelope.timestamp) || Date.now()) : undefined}
             repeatCount={envelope.repeatCount ?? 1}
             disabled={Boolean(options?.sessionTurnActive)}
             onTryAnotherFreeModel={switchFreeModel}
+            onSelectFreeModel={selectFreeModel}
+            onOpenModelPicker={options?.onOpenModelPicker}
             onRetry={options?.onRetryProviderFailure
               ? () => options.onRetryProviderFailure!(event.turnId ?? null)
               : undefined}
@@ -6133,7 +6143,8 @@ type EventRowProps = SpawnedChatProviderProps & {
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
+  onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -6233,6 +6244,7 @@ function EventRowContent({
   onRetryCompaction,
   latestCompactionKey,
   onChooseProviderFailureModel,
+  onOpenModelPicker,
   onSwitchFreeModel,
   onRunUnprocessedMessage,
   onEditUnprocessedMessage,
@@ -6389,6 +6401,7 @@ function EventRowContent({
             onRetryCompaction,
             latestCompactionKey,
             onChooseProviderFailureModel,
+            onOpenModelPicker,
             onSwitchFreeModel,
             onRunUnprocessedMessage,
             onEditUnprocessedMessage,
@@ -7144,6 +7157,7 @@ function AgentChatMessageListMain({
   onRetryCompaction,
   latestCompactionKey,
   onChooseProviderFailureModel,
+  onOpenModelPicker,
   onSwitchFreeModel,
   onRunUnprocessedMessage,
   onEditUnprocessedMessage,
@@ -7247,7 +7261,8 @@ function AgentChatMessageListMain({
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
   latestCompactionKey?: string | null;
   onChooseProviderFailureModel?: () => void;
-  onSwitchFreeModel?: (options?: { withoutDaex?: boolean }) => void;
+  onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
+  onSwitchFreeModel?: (options?: { withoutDaex?: boolean; modelId?: string }) => void;
   onRunUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
   onEditUnprocessedMessage?: (event: UserMessageEvent) => void;
   onDismissUnprocessedMessage?: (event: UserMessageEvent) => void | Promise<void>;
@@ -8130,7 +8145,12 @@ function AgentChatMessageListMain({
     },
     [collapseCacheState, hidesLeadBackground, leadTurnLive, rows, surfaceProfile, tailGrowthInfo],
   );
-  const allGroupedRows = allGroupedStage.rows;
+  // "Show every step" bypasses leadTranscriptRows, but the Lead still
+  // has one live compaction indicator. Keep the raw grouping cache intact.
+  const allGroupedRows = useMemo(() => leadSurface && leadBackgroundShown
+    ? allGroupedStage.rows.filter(({ event }) =>
+        !((event.type === "context_compact" || event.type === "codex_context_compaction") && event.state === "started"))
+    : allGroupedStage.rows, [allGroupedStage.rows, leadBackgroundShown, leadSurface]);
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
   const checkpointDiffTurnIds = useMemo(
@@ -8495,7 +8515,11 @@ function AgentChatMessageListMain({
   // (rules: shared/chatTurnFold.ts). Derived in one O(n) pass per rows
   // identity; the keep-visible decisions read the turn-end snapshots the
   // collapse pass recorded when each `done` arrived, so they never move later.
+  const keepOutsideFold = useCallback((row: TranscriptGroupedEnvelope) =>
+    (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
+    || (leadSurface && isLeadCompactionResult(row.event)), [leadSurface]);
   const turnFoldsCacheRef = useRef<{
+    keepOutsideFold: typeof keepOutsideFold;
     inputRows: readonly TranscriptGroupedEnvelope[];
     collapseCacheState: typeof collapseCacheState;
     ctoTurnChips: typeof ctoTurnChips;
@@ -8510,8 +8534,9 @@ function AgentChatMessageListMain({
         && prev.inputRows === presentedStage.prevRows
         && prev.collapseCacheState === collapseCacheState
         && prev.ctoTurnChips === ctoTurnChips
+        && prev.keepOutsideFold === keepOutsideFold
       ) {
-        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
+        turnFoldsCacheRef.current = { keepOutsideFold, inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
         return prev.value;
       }
       const value = deriveChatTranscriptTurnFolds(
@@ -8520,12 +8545,11 @@ function AgentChatMessageListMain({
         // The CTO's state chips stay visible under its fold: they are what
         // the turn changed, not how it got there.
         // An ask's handoff card stays too: it is where its answer lands.
-        (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
-          || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
+        (row) => keepOutsideFold(row) || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
       );
-      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
+      turnFoldsCacheRef.current = { keepOutsideFold, inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
       return value;
-    }, [collapseCacheState, ctoTurnChips, presentedRows, presentedStage]),
+    }, [collapseCacheState, ctoTurnChips, keepOutsideFold, presentedRows, presentedStage]),
     sameTurnFolds,
   );
   // Copy turn follows the readable transcript: prose hidden inside a closed
@@ -8987,6 +9011,7 @@ function AgentChatMessageListMain({
     activeTurnId: string | null;
     checkpointDiffTurnIds: Set<string>;
     ctoSurface: boolean;
+    keepOutsideFold: typeof keepOutsideFold;
     foldedTurnEndKeys: Set<string>;
     openTurnFolds: ReadonlySet<string>;
     rowDrawContext: TranscriptRowDrawContext;
@@ -9014,6 +9039,7 @@ function AgentChatMessageListMain({
       && prevDeps.activeTurnId === activeTurnId
       && prevDeps.checkpointDiffTurnIds === checkpointDiffTurnIds
       && prevDeps.ctoSurface === ctoSurface
+      && prevDeps.keepOutsideFold === keepOutsideFold
       && prevDeps.foldedTurnEndKeys === foldedTurnEndKeys
       && prevDeps.openTurnFolds === openTurnFolds
       && prevDeps.rowDrawContext === rowDrawContext
@@ -9057,8 +9083,7 @@ function AgentChatMessageListMain({
       wakeChains,
       openTurnFolds,
       previousWakeChainRowsRef.current,
-      // An ask's handoff card stays out of a closed chain too: it is where its answer lands.
-      (row) => row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries),
+      keepOutsideFold,
     );
     const chainRows = new Map<string, TranscriptGroupedEnvelope>();
     if (wakeChains.length) {
@@ -9110,6 +9135,7 @@ function AgentChatMessageListMain({
       activeTurnId,
       checkpointDiffTurnIds,
       ctoSurface,
+      keepOutsideFold,
       foldedTurnEndKeys,
       openTurnFolds,
       rowDrawContext,
@@ -9128,7 +9154,7 @@ function AgentChatMessageListMain({
       wakeTurnIds,
     };
     return { rows: regrouped, structureRows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
-  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, keepOutsideFold, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
   const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
   // can still reveal their fold) with post-fold mappings (covers grids merged
@@ -11572,6 +11598,7 @@ function AgentChatMessageListMain({
           onRetryCompaction={onRetryCompaction}
           latestCompactionKey={latestCompactionKey}
           onChooseProviderFailureModel={onChooseProviderFailureModel}
+          onOpenModelPicker={onOpenModelPicker}
           onSwitchFreeModel={onSwitchFreeModel}
           onRunUnprocessedMessage={onRunUnprocessedMessage}
           onEditUnprocessedMessage={onEditUnprocessedMessage}
@@ -11663,6 +11690,7 @@ function AgentChatMessageListMain({
         onRetryCompaction={onRetryCompaction}
         latestCompactionKey={latestCompactionKey}
         onChooseProviderFailureModel={onChooseProviderFailureModel}
+        onOpenModelPicker={onOpenModelPicker}
         onSwitchFreeModel={onSwitchFreeModel}
         onRunUnprocessedMessage={onRunUnprocessedMessage}
         onEditUnprocessedMessage={onEditUnprocessedMessage}
@@ -11725,7 +11753,7 @@ function AgentChatMessageListMain({
         turnWorkInFold={turnWorkInFold}
       />
     );
-  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
+  }, [activeTurnId, quietTurnId, foldedTurnEndKeys, openTurnFolds, toggleTurnFold, anchoredRowKey, assistantLabel, assistantTurnCopyByTurnId, interimTextRowKeys, turnEndTextRowKeys, checkpointDiffTurnIds, surfaceMode, surfaceProfile, turnModelState, handleApproval, rowMeasure, observeRow, openWorkspacePath, handleNavigateSuggestion, handleReviewChanges, sessionModelDescriptor, onQuietTurnRecovery, onRecoverContinuity, isScoutContinuity, onRetryProviderFailure, onChooseProviderFailureModel, onOpenModelPicker, onSwitchFreeModel, onRunUnprocessedMessage, onEditUnprocessedMessage, onDismissUnprocessedMessage, onReactToMessage, handleOpenReactionMenu, handleJumpToReplyTarget, replyToShownRowKeys, replyToJumpPending, replyToUnavailableRowKey, ctoTurnChips, ctoTurnTrackedSpawns, ctoStallNudgeOutcomes, onInsertDraft, onRevealChatTerminal, onRewindFiles, turnDiffSummaries, respondingApprovalIds, pendingApprovalIds, resolvedInputStates, resolvedInputAnswers, laneId, sessionId, sessionProvider, resolveSpawnedChatProvider, resolveSpawnedChatTitle, sessionTurnActive, sessionEnded, usageLimitResumeActive, usageLimitResumeTurnId, usageLimitResumeResetAtMs, runtimeName, rowRuntimePin, jiraIssueSnapshotsById, rowScrollToRowKey, forkHistoryDividerRowKey, staleInterruptReceipts, settledQueueRecoveryIds, sentSubagentAnswers, onCancelQueuedMessage, onRestoreCancelledQueue, onStopSubagent, transcriptToolActivity, turnEndDurationByRowKey, turnProofByRowKey, scheduledWorkByTurnEndKey, wakeTurnFoldIdByTurnEndKey, wakeChainByAnchorKey, inlineProofByRowKey, onOpenProofDrawer, turnSourcesByTurnId, onOpenTurnSources, onForkFromTurn, pacedTextRowKey, liveThinkingDrawnKey, compactOnlyTurnIds]);
 
   // Compute the bottom spacer height for virtualized mode.
   const bottomSpacerHeight = useMemo(() => {

@@ -7,8 +7,8 @@ import { clearActiveSponsoredChatContext, setActiveSponsoredChatContext } from "
 import { compactSponsoredTailEvents, lastFinishedTurn, lastUserMessage } from "./sponsored/sponsoredTurn";
 import { SponsoredDockOutlet, SponsoredOutletsContext, useNewSponsoredOutlets } from "./sponsored/sponsoredOutlets";
 import { noteFreeModelChatSend, useFreeModelViewer } from "./sponsored/useSponsoredViewer";
-import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
-import { cloudChatFreeDefaultModelId, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
+import { ADE_FREE_MODELS_REPORTING_CHANGE_SHORT, ADE_FREE_MODELS_REPORTING_CHAT_MESSAGE, adeFreeUsageNow, chatReportsToParent, isAdeFreeModelId } from "../../../shared/adeFreeModels";
+import { cloudChatFreeDefaultModelId, daexFreeModelSkipsBar, daexFreeModelsRunNow, freeModelEntry, isFreeModelId } from "../../../shared/freeModels";
 import { askAdeFreeModelsConsentAnswer } from "../shared/ModelPicker/AdeFreeModelsConsentDialog";
 import { msToNextBeat } from "../../lib/workBeat";
 import { useDocumentVisible } from "../../lib/useDocumentVisible";
@@ -16,7 +16,6 @@ import { sentenceCase } from "../../lib/format";
 import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
 import { MUSE_LOGIN_COMMAND, PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { captureError } from "../../../shared/sentry/capture";
-import { unwrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { compactFirstOffer } from "../../../shared/compactFirst";
 import { isSteerNoLongerQueuedError } from "../../../shared/steerOrder";
@@ -251,7 +250,7 @@ import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, type ChatThreadComment } from "../../../shared/threadComments";
+import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
 import {
   buildOffChatNoticeToast,
   buildUnsentMessageToast,
@@ -572,7 +571,7 @@ import {
   useOnAccountOwnedDrop,
 } from "../../state/accountOwnedCaches";
 import { accountReadStamp, isAccountReadCurrent, useAccountScope, type AccountReadStamp } from "../../state/accountScopedStorage";
-import { ModelPicker } from "../shared/ModelPicker/ModelPicker";
+import { ModelPicker, type ModelPickerOpenTarget } from "../shared/ModelPicker/ModelPicker";
 import { useFreeModelsDraft } from "./useFreeModelsDraft";
 import { useModelUpgradeSuggestion } from "./useModelUpgradeSuggestion";
 import { ModelUpgradeStrip } from "./ModelUpgradeStrip";
@@ -6136,12 +6135,15 @@ function AgentChatPaneContent({
     key: number;
     sessionId: string | null;
     laneId: string | null;
+    target?: ModelPickerOpenTarget;
   } | undefined>();
   const modelPickerOpenRequestSessionId = lockSessionId ?? selectedSessionId;
-  const modelPickerOpenRequestKey = modelPickerOpenRequest?.sessionId === modelPickerOpenRequestSessionId
+  const activeModelPickerOpenRequest = modelPickerOpenRequest?.sessionId === modelPickerOpenRequestSessionId
     && modelPickerOpenRequest.laneId === laneId
-    ? modelPickerOpenRequest.key
+    ? modelPickerOpenRequest
     : undefined;
+  const modelPickerOpenRequestKey = activeModelPickerOpenRequest?.key;
+  const modelPickerOpenRequestTarget = activeModelPickerOpenRequest?.target ?? null;
   const handleModelPickerOpenRequestHandled = useCallback(() => {
     setModelPickerOpenRequest(undefined);
   }, []);
@@ -24410,9 +24412,21 @@ function AgentChatPaneContent({
   );
   const handleEditUnprocessedMessage = useCallback(
     (event: Extract<AgentChatEvent, { type: "user_message" }>) => {
-      insertComposerDraft(unwrapCtoMidTaskText(event.displayText?.trim() || event.text));
+      const text = userMessageTextWithReview(event);
+      if (!event.attachments?.length && !event.contextAttachments?.length) {
+        insertComposerDraft(text);
+        return;
+      }
+      mergeRestoredIntoComposer({
+        text,
+        attachments: event.attachments ?? [],
+        combine: (current, restored) => current.trim() ? current.trimEnd() + "\n\n" + restored : restored,
+      });
+      setContextAttachments((current) => mergeChatContextAttachments(current, event.contextAttachments ?? []));
+      clearPromptSuggestionForSession(selectedSessionId);
+      setComposerCaretToEndRequest((current) => current + 1);
     },
-    [insertComposerDraft],
+    [clearPromptSuggestionForSession, insertComposerDraft, mergeRestoredIntoComposer, selectedSessionId, setContextAttachments],
   );
   const handleDismissUnprocessedMessage = useCallback(
     async (event: Extract<AgentChatEvent, { type: "user_message" }>) => {
@@ -24510,6 +24524,19 @@ function AgentChatPaneContent({
       key: (request?.key ?? 0) + 1,
       sessionId: modelPickerOpenRequestSessionId,
       laneId,
+    }));
+  }, [chooseScopeModel, laneId, modelPickerOpenRequestSessionId, turnActive]);
+  const handleListOpenModelPicker = useCallback((target: ModelPickerOpenTarget) => {
+    if (turnActive) return;
+    if (chooseScopeModel) {
+      chooseScopeModel();
+      return;
+    }
+    setModelPickerOpenRequest((request) => ({
+      key: (request?.key ?? 0) + 1,
+      sessionId: modelPickerOpenRequestSessionId,
+      laneId,
+      target,
     }));
   }, [chooseScopeModel, laneId, modelPickerOpenRequestSessionId, turnActive]);
 
@@ -26822,16 +26849,26 @@ function AgentChatPaneContent({
     waitingThread: chatLeadWaitingThread,
     waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
-    onlyThreadNote: chatLeadOnlyThreadNote,
+    crewProgress: chatLeadCrewProgress,
     waitsFor: chatLeadWaitsFor,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   // At rest, with a crew or a watch: the line says what the Lead waits for.
   const showsLeadWaiting = !chatComputerAway
     && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
+  // A manual compaction may have neither a usage sample nor a streaming turn.
+  const leadCompacting = useMemo(() => {
+    if (!chatLead || chatComputerAway || selectedSession?.status === "ended") return false;
+    for (let index = selectedEventsForDisplay.length - 1; index >= 0; index--) {
+      const event = selectedEventsForDisplay[index]!.event;
+      if (event.type === "context_compact" || event.type === "codex_context_compaction") return event.state === "started";
+      if (event.type === "done" || (event.type === "status" && event.turnStatus === "started")) return false;
+    }
+    return false;
+  }, [chatLead, chatComputerAway, selectedSession?.status, selectedEventsForDisplay]);
   const showsLeadWorking = chatLead != null
     && !selectedLeadNeedsInput
-    && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
+    && (leadCompacting || showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
@@ -26842,7 +26879,7 @@ function AgentChatPaneContent({
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
-    onlyThreadNote: chatLeadOnlyThreadNote,
+    crewProgress: chatLeadCrewProgress,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26857,9 +26894,10 @@ function AgentChatPaneContent({
         }
       : null,
     leadAtWork: showsWorkingTurn,
+    compacting: leadCompacting,
     waitsFor: chatLeadWaitsFor,
     onOpenManaging: openChatActionsPane,
-  } : null), [chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [leadCompacting, chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadCrewProgress, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   // The chat reads as a Lead before the backend answers; its promotion card stays until then.
   const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);
@@ -26876,7 +26914,9 @@ function AgentChatPaneContent({
       ? <CloudTierRequestsAboveComposer cards={cloudTierRequestCards} sessionId={selectedSessionId} />
       : null;
     // An ADE Free Models chat (or a draft on one) that the account locked, slowed or paused: one calm line (it renders nothing otherwise).
-    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId) ? <AdeFreeModelsComposerNote active={isTileVisible} /> : null;
+    const freeModelsNote = freeModelChat || isAdeFreeModelId(modelId)
+      ? <AdeFreeModelsComposerNote active={isTileVisible} hasSession={Boolean(selectedSessionId)} />
+      : null;
     const leadPromotion = !showDraftLaunchControls && selectedSessionId && chatLeadStatus.sessionSummary
       && (!chatLeadStatus.lead || promotingLeadId === selectedSessionId) && !chatComputerAway && chatLeadStatus.managedCount >= LEAD_PROMOTION_MANAGED_THRESHOLD
       ? (
@@ -27086,8 +27126,24 @@ function AgentChatPaneContent({
   // switch made them new one render after the switch mounted the rows, and
   // every row rendered a second time in the same task.
   const listRetryProviderFailure = useLatestCallback(handleListRetryProviderFailure);
-  const listSwitchFreeModel = useLatestCallback((options?: { withoutDaex?: boolean }) => {
+  const listSwitchFreeModel = useLatestCallback((options?: { withoutDaex?: boolean; modelId?: string }) => {
     if (turnActive) return;
+    const requestedId = options?.modelId?.trim();
+    if (requestedId) {
+      const outcome = latestPickHandlersRef.current.picker?.(requestedId)
+        ?? personModelChangeRef.current?.(requestedId)
+        ?? false;
+      if (outcome === "pending") return;
+      if (outcome) {
+        const nextDesc = resolveScopedModelDescriptor(requestedId, composerModelCatalogScopeKey);
+        showToast({
+          tone: "info",
+          title: `Switched to ${nextDesc?.displayName ?? requestedId}`,
+          message: "Click Retry or send a message to continue on the new free model.",
+        });
+        return;
+      }
+    }
     const currentId = composerModelIdRef.current || selectedSessionModelRef.current.modelId || "";
     const free = cloudAccountNow()?.freeModels;
     const canUseDaexFree = Boolean(
@@ -27097,12 +27153,19 @@ function AgentChatPaneContent({
       && free.consent === "granted"
       && freeModelSendSeenRef.current,
     );
+    const barZero = Boolean(free?.usage && adeFreeUsageNow(free.usage, Date.now()).leftPercent === 0);
+    const offeredDaex = free?.modelIds?.length ? new Set(free.modelIds) : null;
     const pool = adeCloudFreeDraft && adeCloudModelIds ? adeCloudModelIds : effectiveAvailableModelIds;
     const alternatives = pool.filter((id) => {
       if (id === currentId) return false;
       const entry = freeModelEntry({ id });
       if (!entry) return false;
-      if (entry.badge === "ad-supported") return canUseDaexFree;
+      if (entry.badge === "ad-supported") {
+        if (!canUseDaexFree) return false;
+        if (offeredDaex && !offeredDaex.has(id)) return false;
+        if (barZero && !daexFreeModelSkipsBar(id, free)) return false;
+        return true;
+      }
       return true;
     });
     const nextModelId = alternatives.find((id) => isAdeFreeModelId(id)) ?? alternatives[0] ?? null;
@@ -29445,6 +29508,7 @@ function AgentChatPaneContent({
             // no endpoint (`shared/harnessPresetCliGate.ts`) as unavailable.
             onOpenHarnessSettings={openHarnessSettings}
             modelPickerOpenRequestKey={modelPickerOpenRequestKey}
+            modelPickerOpenRequestTarget={modelPickerOpenRequestTarget}
             onModelPickerOpenRequestHandled={handleModelPickerOpenRequestHandled}
             // Cloud mode narrows the picker to the models Cursor Cloud can actually run. Leaving
             // it (or picking a non-cursor model another way) restores the full list.
@@ -30728,6 +30792,7 @@ function AgentChatPaneContent({
                         onRetryCompaction={retryCompaction}
                         latestCompactionKey={latestCompactionKey}
                         onChooseProviderFailureModel={handleListChooseProviderFailureModel}
+                        onOpenModelPicker={handleListOpenModelPicker}
                         onSwitchFreeModel={listSwitchFreeModel}
                         onStopSubagent={listStopSubagent}
                         unreadSince={subagentView ? null : unreadSince}

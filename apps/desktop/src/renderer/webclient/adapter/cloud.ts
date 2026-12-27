@@ -32,6 +32,7 @@ import { markExpected } from "../../../shared/expectedError";
 import type { OpenProjectBinding } from "../../../shared/types";
 import { BRAND } from "../../../shared/brand";
 import { personActiveWithin } from "../../state/sponsoredPresence";
+import { clearAdBlockDetected, noteSponsoredBeaconDelivered, reportPotentialAdBlock } from "../../state/sponsoredAdBlocker";
 
 /** Keep-awake interaction cutoff (2.5 min), matching desktop `CloudToolGate` for both window and framed streams. */
 const PERSON_ACTIVE_MS = 150_000;
@@ -283,6 +284,16 @@ export function createWebCloudNamespace(
   const { client, commands } = infra;
   const billing = createWebCloudBilling(accountClient);
   const cloudApi = () => webAccountCloudApi(accountClient);
+  const verifyCloudApiReachable = async (): Promise<boolean> => {
+    const api = webAccountCloudApi(accountClient);
+    if (!api) return false;
+    return api.access().then(() => true, () => false);
+  };
+  const isBlockedNetworkError = (error: unknown): boolean => {
+    if (error instanceof Error && error.name === "AbortError") return false;
+    if (error instanceof CloudApiError) return error.code === "network";
+    return error instanceof TypeError;
+  };
   // One change at a time per computer: a size change in place (this tab's) or a move (ADE's server's).
   // A delete or free waits for it; the resizes and the moves each refuse a
   // second change or a Retry, by their own state and the other's.
@@ -554,7 +565,7 @@ export function createWebCloudNamespace(
       const instanceId = typeof args?.instanceId === "string" ? args.instanceId.trim() : "";
       if (!api) return { ok: false, blocker: null, message: `Sign in to your ${BRAND.NAME} account here to change this computer.` };
       if (!isCloudInstanceId(instanceId)) return { ok: false, blocker: null, message: `${BRAND.NAME} doesn't know that computer.` };
-      return await life.deleteComputer(instanceId);
+      return await life.deleteComputer(instanceId, args.withoutCopy === true);
     }
     if (!api) {
       if (args.action !== "sleep" && args.action !== "wake") {
@@ -658,6 +669,7 @@ export function createWebCloudNamespace(
             skipCheck: record.skipCheck === true,
             keepChats: record.keepChats === true,
             keepLane: record.keepLane === true,
+            withoutCopy: record.withoutCopy === true,
             ...(Array.isArray(record.onlyChats) ? { onlyChats: record.onlyChats.filter((id): id is string => typeof id === "string") } : {}),
             ...(typeof record.onlyIfRestedAt === "number" && Number.isFinite(record.onlyIfRestedAt) ? { onlyIfRestedAt: record.onlyIfRestedAt } : {}),
             ...(typeof record.onlyBefore === "number" && Number.isFinite(record.onlyBefore) ? { onlyBefore: record.onlyBefore } : {}),
@@ -670,6 +682,17 @@ export function createWebCloudNamespace(
           const laneId = args && typeof args === "object" ? (args as { laneId?: unknown }).laneId : null;
           if (typeof laneId !== "string" || !laneId.trim()) throw new Error(`${BRAND.NAME} doesn't know that lane.`);
           return { forgotten: (await api.forgetLaneWithoutComputer(laneId.trim())).forgotten === true };
+        }
+        case "deletedLanes":
+          return await api.deletedLanes();
+        case "archiveLane":
+        case "restoreDeletedLane":
+        case "removeDeletedLane": {
+          const { laneId, archived } = (args ?? {}) as { laneId?: unknown; archived?: unknown };
+          if (typeof laneId !== "string" || !laneId.trim()) throw new Error("laneId is required.");
+          if (method === "archiveLane") return { answer: await api.archiveLane(laneId.trim(), archived !== false) };
+          await (method === "restoreDeletedLane" ? api.restoreDeletedLane(laneId.trim()) : api.removeDeletedLane(laneId.trim()));
+          return { ok: true };
         }
         // A move to the other kind runs on ADE's server (`cloudMoves.ts`); one of the same kind runs here.
         case "changeTier":
@@ -896,21 +919,41 @@ export function createWebCloudNamespace(
       const api = webAccountCloudApi(accountClient);
       if (!api) return { ad: null, reason: "unavailable" };
       // This browser is the web surface: its own Gravity placements.
-      return api.sponsoredAd({ ...input, surface: "web" }).catch((error: unknown) => {
-        if (!(error instanceof Error && error.name === "AbortError")) {
-          forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
-            phase: input.phase ?? "reply",
-            message: error instanceof Error ? error.message : String(error),
-          });
-        }
-        return { ad: null, reason: "unavailable" as const };
-      });
+      return api.sponsoredAd({ ...input, surface: "web" })
+        .then((answer) => {
+          if (input.turnId !== "probe:adblock") clearAdBlockDetected();
+          return answer;
+        })
+        .catch((error: unknown) => {
+          if (isBlockedNetworkError(error)) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "ad" });
+          }
+          if (!(error instanceof Error && error.name === "AbortError")) {
+            forwardSignalToSentry("web.cloud_sponsored_ad_failed", {
+              phase: input.phase ?? "reply",
+              message: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return { ad: null, reason: "unavailable" as const };
+        });
     },
     // This page may reach Gravity itself (`_headers`: `connect-src https:`).
     sponsoredViewed: async (impUrl) => {
       if (!isGravityUrl(impUrl)) return false;
       // An opaque answer is all a page gets; only a network failure is worth sending again.
-      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(() => true, () => false);
+      return fetch(impUrl, { mode: "no-cors", credentials: "omit", keepalive: true }).then(
+        () => {
+          noteSponsoredBeaconDelivered();
+          return true;
+        },
+        (error: unknown) => {
+          if (error instanceof Error && error.name === "AbortError") return false;
+          if (typeof navigator === "undefined" || navigator.onLine !== false) {
+            void reportPotentialAdBlock(verifyCloudApiReachable, { source: "beacon", beaconUrl: impUrl });
+          }
+          return false;
+        },
+      );
     },
     // ADE Free Models: account level, no pin, straight to the account server like the cards.
     setFreeModelsConsent: async (consent, termsVersion) => (await webAccountCloudApi(accountClient)?.freeModelsConsent(consent, termsVersion)) ?? null,

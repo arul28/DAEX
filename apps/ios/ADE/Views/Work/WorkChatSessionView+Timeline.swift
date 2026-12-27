@@ -448,7 +448,7 @@ extension WorkChatSessionView {
       ContentUnavailableView(
         "Message not found",
         systemImage: "text.badge.xmark",
-        description: Text("This message is no longer in the thread.")
+        description: Text("This message is no longer in the chat.")
       )
       .presentationDetents([.medium])
     }
@@ -876,7 +876,28 @@ extension WorkChatSessionView {
         onToggleDetails: { toggleCard(card.id, entryId: entryId) },
         retryDisabled: !canSend || isStreamingTurn || sendingSnapshot,
         onRetry: hasRetryableUserPrompt(forTurnId: card.turnId) ? { retryFailedTurn(turnId: card.turnId, allowFallback: false) } : nil,
-        onSwitchModel: openModelPicker,
+        onSwitchModel: openModelPicker == nil ? nil : {
+          if card.freeModelRefusal == .modelDayOver {
+            modelPickerRequest = ModelPickerRequest(preferNonFreeDefault: true)
+          } else {
+            openModelPicker?()
+          }
+        },
+        onPickProvider: openModelPicker == nil || chatSummaryContext.isSideChat ? nil : { provider in
+          modelPickerRequest = ModelPickerRequest(provider: provider)
+        },
+        freeModelVersion: (providerSignInHost as? MachineConnection)?.hostAppVersion
+          ?? (providerSignInHost as? SyncService).flatMap { sync in
+            sync.focusedMachineKey.flatMap { sync.hostAppVersionByMachineKey[$0] }
+          },
+        onSelectFreeModel: sponsoredChatFreeModels == nil ? nil : { id in
+          guard !modelUpdateInFlight else { return }
+          modelUpdateInFlight = true
+          Task { @MainActor in
+            defer { modelUpdateInFlight = false }
+            _ = await onSelectModel(id, "opencode")
+          }
+        },
         onSignIn: isAccountSignedIn ? nil : { accountSignInSheetPresented = true }
       )
       .equatable()

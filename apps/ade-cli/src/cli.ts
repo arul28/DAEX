@@ -256,8 +256,8 @@ export { formatBrainStatus };
 import { readDesktopUpdateInstallMode } from "../../desktop/src/main/services/native/desktopUpdateInstallMode";
 import { readInstalledDesktopApp } from "../../desktop/src/main/services/native/nativeHelperPaths";
 import { SCENE_GUIDE } from "../../desktop/src/shared/sceneGuide";
-import { isAdeCloudSettingEntry, settingsEntryLabel } from "../../desktop/src/shared/settingsManifest";
-import { searchSettings } from "../../desktop/src/shared/settingsSearch";
+import { isAdeCloudSettingEntry, settingsEntryLabel, settingsLinkLabelPath, settingsTabLabel, type SettingEntry } from "../../desktop/src/shared/settingsManifest";
+import { findSettingsLinks, searchSettings } from "../../desktop/src/shared/settingsSearch";
 import { settingAgentAccess } from "../../desktop/src/shared/settingsAgentAccess";
 import { SETTING_VALUES } from "../../desktop/src/shared/settingValues";
 import { setAdeCloudSkillVisible, setAgentSkillAccessRefresh } from "../../desktop/src/shared/agentSkillRoots";
@@ -677,6 +677,7 @@ import {
   jsonRpcErrorFromReply,
   type DescribeBrainConnectionLoss,
 } from "./lib/brainConnectionLoss";
+import { lostFirstMessageAction, newChatFlagsWithoutLane, newLaneStartFailure, printedMachineFlags, printedTargetFlags } from "./lib/newLaneStart";
 import { BRAIN_CONNECTION_LOST_CODE } from "../../desktop/src/shared/brainConnectionLoss";
 import {
   ADE_RPC_AUTH_PARAM,
@@ -1544,6 +1545,8 @@ export type CliPlan =
       steps: InvocationStep[];
       /** The answer names the chat or CLI session it made: the output adds its `ade link session` link. */
       printsSessionLink?: boolean;
+      /** This plan makes a lane, then a chat in it: the lane's name, and the chat's flags for a start that goes on in that lane. */
+      startsInNewLane?: { laneName: string; surface: "chat" | "cli"; promptIsNextStep: boolean; chatFlags: string };
       visualizer?: "lanes";
       summary?: "status" | "doctor" | "auth";
       formatter?: FormatterId;
@@ -3254,7 +3257,7 @@ ${LANES_CLOUD_HELP}  daex lanes defaults [--text|--json]
                                                     env init before returning, a plain unarchive returns immediately
                                                     and restarts Docker in the background (watch lane env init events).
                                                     Run "daex lanes action initEnv --arg laneId=<lane>" for the full sequence
-    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--force]
+    $ daex lanes delete <lane> [--dry-run] [--delete-branch] [--delete-remote-branch] [--keep-chats] [--force]
                                                     Delete a lane and clean up its worktree (optionally also delete its local
                                                     and/or remote branch). Uncommitted files and commits no other branch or
                                                     remote holds are kept for ${DELETED_LANE_KEEP_DAYS} days
@@ -6180,7 +6183,9 @@ ${ASC_HELP}`,
                                                     cleanup, biggest disk first. --deleted, --project <origin>
     $ daex cloud lanes <lane> --text              One lane and its saved chats (<lane>: name, id, branch or link)
     $ daex cloud lanes delete <lane>              Delete the lane, its computer and its saved chats.
-                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later
+                                                    ${BRAND.NAME} checks its work first; the card also offers Keep for later.
+                                                    Work that isn't on GitHub is kept 30 days (Settings, Recently
+                                                    deleted). --without-copy: delete it for good
     $ daex cloud lanes free <lane>                Keep for later: push its work, remove its computer, keep the lane
     $ daex cloud lanes start <lane> [--size medium | --type standard --memory 16]
                                                     A new computer for a lane whose computer was deleted, on its branch
@@ -10479,9 +10484,10 @@ function buildLanePlan(args: string[]): CliPlan {
     const force = readFlag(args, ["--force"]);
     const deleteBranch = readFlag(args, ["--delete-branch"]);
     const deleteRemoteBranch = readFlag(args, ["--delete-remote-branch"]);
+    const keepChats = readFlag(args, ["--keep-chats"]);
     if (isRemoteWorkLaneId(laneId)) {
       // A chat's code on another machine: no lane row, no branch of its own, and nothing to preview.
-      if (dryRun || deleteBranch || deleteRemoteBranch) {
+      if (dryRun || deleteBranch || deleteRemoteBranch || keepChats) {
         throw new CliUsageError(`${laneId} is a chat's code on another machine, not a lane: only --force and --machine go with it.`);
       }
       return remoteWorkCopyDeletePlan(laneId, force);
@@ -10491,6 +10497,7 @@ function buildLanePlan(args: string[]): CliPlan {
       force,
       deleteBranch,
       deleteRemoteBranch,
+      ...(keepChats ? { keepChats } : {}),
     });
     if (dryRun) {
       return { kind: "static", value: { ok: true, dryRun: true, action: "lane.delete", input }, formatter: "action-result" };
@@ -11084,6 +11091,7 @@ function applyMergedProviderTitle(input: JsonObject): void {
 }
 
 function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan {
+  const chatFlags = newChatFlagsWithoutLane(args);
   const mode = readNewChatMode(args, defaultMode);
   const prompt = readNewChatPrompt(args);
   const lane = resolveNewChatLaneArgs(args, prompt);
@@ -11230,6 +11238,9 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
   }
 
   const steps: InvocationStep[] = [];
+  const startsInNewLane = lane.autoCreateLane
+    ? { startsInNewLane: { laneName: asString(lane.createLaneArgs?.name) ?? "", surface: defaultMode, promptIsNextStep: mode === "chat" && Boolean(prompt), chatFlags } }
+    : {};
   if (lane.autoCreateLane) {
     const create = { ...(lane.createLaneArgs ?? {}) };
     const start = laneStartFromFlags(isRecord(create._startFlags) ? create._startFlags as LaneStartFlags : null);
@@ -11260,6 +11271,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
       formatter: "pty-create",
       printsSessionLink: true,
       steps,
+      ...startsInNewLane,
       ...laneSetupTimeout,
     };
   }
@@ -11312,6 +11324,7 @@ function buildNewChatPlan(args: string[], defaultMode: "chat" | "cli"): CliPlan 
     label: "new chat",
     printsSessionLink: true,
     steps,
+    ...startsInNewLane,
     ...laneSetupTimeout,
   };
 }
@@ -15077,6 +15090,8 @@ export function formatChatLaunch(value: unknown): string {
     // Someone used its computer meanwhile: `launch-cancel` keeps it, and only `--delete-computer` deletes that work too.
     ["cancel", isRecord(snapshot.cloud) && snapshot.cloud.computerInUse === true && (snapshot.phase === "running" || snapshot.phase === "failed") ? `${CLOUD_LAUNCH_IN_USE_CANCEL_NOTE.replace(/; that work is deleted too\.$/, ".")} launch-cancel keeps the computer; launch-cancel --delete-computer deletes it and that work.` : null],
     ["error", snapshot.error],
+    // It ended with its computer: what to do about the prompt (`LAUNCH_CHECK_THE_CHAT`). A plain cancel says nothing here.
+    ["note", isRecord(snapshot.cloud) && snapshot.cloud.computerGone === true && snapshot.phase !== "failed" ? asString(snapshot.cloud.endNote) : null],
     // A cancel whose computer isn't deleted yet (`error` says who keeps trying): a cancel sent again tries at once.
     ["delete", isRecord(snapshot.cloud) && snapshot.cloud.computerLeft === true ? `daex chat launch-cancel ${asString(snapshot.launchId) ?? "<launch>"} --machine cloud again tries the delete now.` : null],
     ["wait", wrapper?.error === "timed_out" ? `timed out after ${String(wrapper.elapsedMs)}ms` : null],
@@ -25582,20 +25597,28 @@ type SettingsFindRow = {
 };
 
 /**
- * `ade settings find <words>`: where a setting (or an ADE page) is, as a link
- * the chat draws as a chip. Read from the manifest this binary ships with, so
+ * `ade settings find <words>`: where a setting, a whole settings page or an
+ * ADE page is, as a link the chat draws as a chip. Read from the manifest this binary ships with, so
  * it needs no brain and costs one short line per hit.
  */
 function findSettings(query: string): { query: string; results: SettingsFindRow[] } {
-  const rows: SettingsFindRow[] = searchSettings(query, { limit: 3, excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) }).map((entry) => {
+  const cardRow = (entry: SettingEntry): SettingsFindRow => {
     const access = settingAgentAccess(entry.id);
     return {
-      path: settingsEntryLabel(entry),
+      path: `${settingsEntryLabel(entry)}${entry.webOnly ? ` (only in ${BRAND.NAME} Web)` : ""}`,
       link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${entry.id}`,
       onlyUser: access.agent === "owner-only" ? access.explanation : null,
       names: SETTING_VALUES.filter((value) => value.entryId === entry.id).slice(0, 4).map((value) => value.id),
     };
-  });
+  };
+  const found = findSettingsLinks(query, { excluded: (entry) => entry.webOnly === true || (!cliCloudEnabled && isAdeCloudSettingEntry(entry)) });
+  const rows: SettingsFindRow[] = found.map((link) => (link.kind === "card"
+    ? cardRow(link.entry)
+    : { path: `${settingsLinkLabelPath(link).join(" › ")} (whole page)`, link: `${BRAND.LINK_SCHEME_FOR_NEW_LINKS}://settings/${link.tab}`, onlyUser: null }));
+  // Last, so DAEX Web's own cards never take a place from a setting every app has.
+  // One named like its page is that page.
+  const [webCard] = searchSettings(query, { limit: 1, everyWord: true, excluded: (entry) => entry.webOnly !== true });
+  if (webCard && webCard.label !== settingsTabLabel(webCard.tab)) rows.push(cardRow(webCard));
   const words = new Set(query.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean));
   for (const place of OPEN_PLACES) {
     if (rows.length >= 4) break;
@@ -26971,7 +26994,7 @@ function buildCloudLanesPlan(args: string[], flags: { project: string | null; si
       if (args.includes("--keep-chats")) {
         throw new CliUsageError("--keep-chats is gone: the delete card asks the person. Delete lane deletes the lane, its computer and its saved chats; to keep the lane and its chats, run: daex cloud lanes free <lane>");
       }
-      return cloudStep("lane delete", "lane_delete", { lane }, "cloud-result", true);
+      return cloudStep("lane delete", "lane_delete", { lane, ...(args.includes("--without-copy") ? { withoutCopy: true } : {}) }, "cloud-result", true);
   }
 }
 
@@ -40038,6 +40061,7 @@ async function runServe(
     cloudLaunchParents = createCloudLaunchParents({
       chats: crossScopeChats,
       cancelCloudLaunch,
+      launchStatus: async (launchId) => await (await accountCloudApi())?.launchStatus(launchId) ?? null,
       thisMachine: async () => {
         const { deviceId, machineKey } = machineIdentity.getOrCreateLocalAccountMachineIdentity();
         if (!deviceId || !machineKey) return null;
@@ -40557,11 +40581,16 @@ async function runServe(
         const machineKey = thisMachineKey();
         if (!api || !machineKey) return null;
         // After it, also when it throws: in a project with no commit yet, another branch would hide that from it.
+        let left: string | null = null;
         const outcome = await laneBackup.restoreLaneBackupIfNeeded({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger })
-          .finally(() => laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, projectRoot, logger: headlessProjectLogger }));
-        return outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
+          .finally(async () => {
+            left = laneBackup.savedWorkLeftSentence(await laneBackup.restoreUnownedBranches({ api, instanceId: cloudInstanceId, machineKey, laneId, worktreePath, projectRoot, logger: headlessProjectLogger }));
+          });
+        const note = outcome === "kept_newer_local_work" || outcome === "kept_branch_differs"
           ? `This lane has other work than its saved work on ${BRAND.CLOUD_NAME}, so ${BRAND.NAME} left the lane as it is. Download the saved work from the lane to compare.`
           : outcome === "applied" ? `${BRAND.NAME} put back this lane's work that wasn't on GitHub.` : null;
+        // A copy that is not back stays stored with the lane.
+        return [note, left ? `${left} ${BRAND.CLOUD_NAME} keeps the saved copy.` : null].filter(Boolean).join(" ") || null;
       },
     });
   }
@@ -40756,6 +40785,17 @@ async function runServe(
         return "failed";
       }
     };
+    const { applyLaneArchiveAsks } = await import("./services/cloudChats/cloudLaneArchiveAsks");
+    const applyLaneArchive = async (): Promise<number> => {
+      const api = await accountCloudApi().catch(() => null);
+      return api ? await applyLaneArchiveAsks({
+        api,
+        instanceId: cloudInstanceId,
+        runtimes: async () => await Promise.all(projectRegistry.list({ skipOrigins: true }).map(async (record) =>
+          await scopeRegistry.get(record.projectId).then((scope) => scope.runtime, () => null))),
+        logger: headlessProjectLogger,
+      }) : 0;
+    };
     const restSave = createCloudRestSave({
       adeHome: layout.adeDir,
       instanceId: cloudInstanceId,
@@ -40776,6 +40816,7 @@ async function runServe(
         ];
       },
       flushChats: (timeoutMs) => uploadPendingCloudChats(timeoutMs),
+      applyLaneArchive,
       accountUserId: () => brainAccountAuthService.getStatus().userId ?? null,
       textsHookId: () => scouts?.router.textsHookId() ?? null,
       uploadSubagentCopy: uploadSubagentCloudCopy,
@@ -40935,7 +40976,7 @@ async function runServe(
       },
       ...(holdCloudWork ? { holdFor: holdCloudWork } : {}),
     });
-    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: applySavedCloudChanges });
+    cloudRest.attach({ save: restSave, queue: chatQueue, applySavedChanges: async () => await applyLaneArchive() + await applySavedCloudChanges() });
     if (scouts) {
       const { createCloudScoutHandoff } = await import("./services/bots/cloudScoutHandoff");
       cloudScoutHandoff = createCloudScoutHandoff({
@@ -52012,7 +52053,16 @@ async function sessionLinkOn(
   });
 }
 
-function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, machine: string | null, hostName: string): CliExecutionError {
+/** The request went out and no answer came back, so it may have run (`machineBridge.ts` words the other machine's cases). */
+function isLostAnswer(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return error instanceof RpcRequestTimeoutError
+    || message.includes(BRAIN_CONNECTION_LOST_CODE)
+    || /may (?:still|or may not) have run/i.test(message)
+    || /^Failed to parse .* endpoint response/.test(message);
+}
+
+function firstTurnFailure(error: unknown, sessionId: string, provider: string | null, target: GlobalOptions, hostName: string): CliExecutionError {
   const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   const source = isRecord(details.error) ? details.error : details;
   const code = source.code ?? source.status ?? details.code ?? (isRecord(error) ? error.code : null);
@@ -52031,10 +52081,18 @@ function firstTurnFailure(error: unknown, sessionId: string, provider: string | 
     : /(?:^| )32601\b|rpc method not found|method not found.*chat\.messagesession|unsupported (?:chat |rpc )method|(?:incompatible|unsupported) (?:runtime )?protocol|protocol version mismatch/.test(reason)
       ? `Update and restart ${BRAND.NAME} on ${hostName}`
     : `Check the reported error on ${hostName}`;
-  const target = machine ? ` --machine '${machine.replaceAll("'", process.platform === "win32" ? "''" : "'\\''")}'` : "";
+  const daex = `daex${printedTargetFlags(target)}`;
+  const on = printedMachineFlags(target);
+  const sendPrompt = `\`${daex} chat message ${sessionId} --kind auto${on} --text "<prompt>"\``;
+  if (isLostAnswer(error)) {
+    return new CliExecutionError(`${BRAND.NAME} created chat ${sessionId}, but the answer about its first message got lost.`, {
+      cause, sessionId, hostName,
+      nextAction: lostFirstMessageAction(`${daex} chat read ${sessionId}${on}`, sendPrompt),
+    });
+  }
   return new CliExecutionError(
     `${BRAND.NAME} created chat ${sessionId}, but the connected brain could not start its first turn.`,
-    { cause, sessionId, hostName, nextAction: `${advice}, then retry with \`daex chat message ${sessionId} --kind auto${target} --text "<prompt>"\`.` },
+    { cause, sessionId, hostName, nextAction: `${advice}, then retry with ${sendPrompt}.` },
   );
 }
 
@@ -52189,9 +52247,21 @@ async function executePlan(
           }
           const createdSessionId = madeChatId;
           if (createdSessionId && step.key === "result") {
-            const machine = options.machine?.trim() || null;
-            const host = connection.targetMachineName ?? machine ?? os.hostname();
-            throw firstTurnFailure(error, createdSessionId, createdProvider, machine, host);
+            const host = connection.targetMachineName ?? (options.machine?.trim() || os.hostname());
+            throw firstTurnFailure(error, createdSessionId, createdProvider, options, host);
+          }
+          const halfMade = plan.startsInNewLane
+            ? newLaneStartFailure({
+                ...plan.startsInNewLane,
+                targetFlags: printedTargetFlags(options),
+                laneId: laneIdFromCreateLaneValue(values.lane),
+                machineFlags: printedMachineFlags(options),
+                answerLost: isLostAnswer(error),
+              })
+            : null;
+          if (halfMade) {
+            const { message, ...details } = halfMade;
+            throw new CliExecutionError(message, { cause: error instanceof Error ? error.message : String(error), ...details });
           }
           if (plan.proofFiling) {
             const details = error instanceof CliToolError && isRecord(error.details) ? error.details : null;

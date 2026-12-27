@@ -664,11 +664,21 @@ export type RecreateMissingWorktreeResult =
 
 export type DeleteLaneArgs = {
   laneId: string;
+  /** Exact branch shown at confirmation. Omitted by legacy callers. */
+  expectedBranchRef?: string | null;
   deleteBranch?: boolean;
   deleteRemoteBranch?: boolean;
   requireRemoteBranchDelete?: boolean;
   remoteName?: string;
   force?: boolean;
+  /**
+   * Its chats go on in the main checkout, each as a copy, once the lane is gone.
+   * One that can't is in Recently deleted, as without this. An older DAEX
+   * ignores it (`LaneDeleteRisk.canKeepChats`).
+   */
+  keepChats?: boolean;
+  /** Settings lists it as archived: a lane restored since then stays. An older DAEX ignores it. */
+  onlyIfArchived?: boolean;
   /**
    * Answer once the delete's checks passed (`accepted`), not when it is done;
    * the delete then finishes on its machine even if the caller is gone. A lane
@@ -678,6 +688,19 @@ export type DeleteLaneArgs = {
    */
   background?: boolean;
 };
+
+/**
+ * Protected requests omit laneId on the wire. An older dispatcher that drops
+ * unknown fields then has no target, even if the host changed after preview.
+ */
+export type DeleteLaneRequest = DeleteLaneArgs | (Omit<DeleteLaneArgs, "laneId"> & {
+  checkedLaneId: string;
+  expectedBranchRef: string | null;
+});
+
+/** The branch on GitHub of a lane whose computer is gone: any copy of the project can delete it. */
+export type DeleteGithubBranchArgs = { branchRef: string };
+export type DeleteGithubBranchResult = { deleted: boolean };
 
 /**
  * An external checkout Git no longer recognizes. The lane row is gone; the
@@ -698,6 +721,10 @@ export type DeleteLaneResult = {
   accepted?: boolean;
   /** A `background` delete of a lane that was already gone. */
   alreadyDeleted?: boolean;
+  /** The lane is gone, and this of it stayed: the step that failed, and why. Absent from an older DAEX. */
+  warnings?: Array<{ step: LaneDeleteStepName; message: string }>;
+  /** With `keepChats`: the chats that go on in the main checkout, and how many stayed in Recently deleted. */
+  keptChats?: RestoredLaneChats;
 };
 
 /**
@@ -827,6 +854,9 @@ export type LaneDeleteProgress = {
   leftoverWorktree?: LaneDeleteLeftoverWorktree | null;
   /** Work the delete kept (uncommitted files, unpushed commits); see DeletedLaneSnapshot. */
   savedWork?: DeletedLaneSnapshot | null;
+  /** What of the lane stayed, and the chats that go on; see DeleteLaneResult. Set with the end of the delete. */
+  warnings?: DeleteLaneResult["warnings"];
+  keptChats?: RestoredLaneChats;
   /** Why a failed or stopped delete ended; set with that terminal status. */
   errorMessage?: string;
 };
@@ -935,13 +965,27 @@ export type LaneDeleteRisk = {
   laneId: string;
   branchRef: string | null;
   dirty: boolean;
+  /** How many files `dirty` means. Absent from an older DAEX, and when the work is inside a submodule. */
+  changedFileCount?: number;
   hasUnpushedCommits: boolean;
   unpushedCommitCount: number;
+  /**
+   * GitHub couldn't be read: say "could not check", never that the commits are
+   * lost and never that they are saved. `hasUnpushedCommits` is true then too,
+   * for a reader that doesn't know this field; the count can be 0.
+   */
+  unpushedUnchecked?: boolean;
+  /** Commits only the folder holds (it is on no branch): they go with it even when the branch stays. */
+  folderOnlyCommitCount?: number;
   remoteBranchExists: boolean;
   activeChatCount: number;
   activePtyCount: number;
   activeWatcherCount: number;
   envInitialized: boolean;
+  /** This DAEX knows `DeleteLaneArgs.keepChats`. */
+  canKeepChats?: boolean;
+  /** Accepts checkedLaneId and enforces expectedBranchRef on delete. */
+  canBindBranch?: boolean;
 };
 
 export type PushMode = "none" | "review_then_push";

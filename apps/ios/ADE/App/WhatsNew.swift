@@ -67,6 +67,17 @@ struct WhatsNewPage: Identifiable, Equatable {
       art: .scene(.texts)
     ),
     WhatsNewPage(
+      id: "claude-gpt-free", title: "Claude and GPT for free", symbol: "sparkle", place: "\(Brand.name) Free Models",
+      headline: "Claude and GPT, *for free*.",
+      sentence: "Claude Haiku 5.5, GPT-6 Luna and five more, with no AI account or key. Ads in the chat pay for them.",
+      art: .phone("WhatsNewClaudeGptFree", label: "The model picker with \(Brand.name) Free Models and what is left today"),
+      callouts: [
+        Callout(symbol: "infinity", tint: WhatsNewTint.green, title: "Unlimited in normal use", detail: "DeepSeek and GLM"),
+        Callout(symbol: "sparkle", tint: WhatsNewTint.amber, title: "More with Plus", detail: "GPT-6.2 Sol and two others"),
+      ],
+      scout: .cat
+    ),
+    WhatsNewPage(
       id: "everyday-things", title: "Small things, every day", symbol: "heart.fill", place: "Everyday",
       headline: "Small things, *every day*.",
       sentence: "A few new ones that make a normal day easier, and some you may have missed.",
@@ -100,17 +111,6 @@ struct WhatsNewPage: Identifiable, Equatable {
       art: .scene(.benchmark)
     ),
     WhatsNewPage(
-      id: "free-gpt-models", title: "GPT-6 for free", symbol: "sparkle", place: "\(Brand.name) Free Models",
-      headline: "GPT-6, *for free*.",
-      sentence: "GPT-6.2 Sol and GPT-6.1 Terra join DeepSeek and GLM, and one bar shows what you have left today.",
-      art: .phone("WhatsNewFreeGptModels", label: "The model picker with \(Brand.name) Free Models and what is left today"),
-      callouts: [
-        Callout(symbol: "sparkle", tint: WhatsNewTint.green, title: "One daily allowance", detail: "Cheaper models make it last"),
-        Callout(symbol: "megaphone.fill", tint: WhatsNewTint.amber, title: "Supported by ads", detail: "No AI account or key"),
-      ],
-      scout: .cat
-    ),
-    WhatsNewPage(
       id: "iphone-apps", title: "Build and ship iPhone apps", symbol: "apple.logo", place: "iPhone apps",
       headline: "Build *iPhone apps* anywhere.",
       sentence: "On Windows or Linux, your app runs on an iPhone in \(Brand.cloudName). Your agent can put it on this phone too.",
@@ -120,7 +120,7 @@ struct WhatsNewPage: Identifiable, Equatable {
       id: "agents-together", title: "Agents that work together", symbol: "person.2.fill", place: "Agent teams",
       headline: "Agents that *work together*.",
       sentence: "Type @ and pick any model, from any provider, to take part of the task. Each one runs on its own and reports back.",
-      art: .phone("WhatsNewAgentsTogether", label: "The @ menu in a chat, open on its models"),
+      art: .phone("WhatsNewAgentsTogether", label: "A chat that gave parts of a task to two models, and what each one reported"),
       callouts: [
         Callout(symbol: "at", tint: WhatsNewTint.violet, title: "Type @", detail: "Any model, any provider"),
         Callout(symbol: "text.bubble.fill", tint: WhatsNewTint.green, title: "Reports back", detail: "Each one in its own card"),
@@ -246,9 +246,9 @@ struct WhatsNewPage: Identifiable, Equatable {
   /// Whether this account can use it. Asked each time, never kept.
   @MainActor var isAvailable: Bool {
     switch id {
-    case "free-gpt-models":
+    case "claude-gpt-free":
       guard let state = AccountCloudStore.shared.account?.freeModels, state.available else { return false }
-      return state.modelIds.contains { workAdeFreeModel(modelId: $0)?.alias == "gpt-6.2-sol" }
+      return state.modelIds.contains { workAdeFreeModel(modelId: $0)?.alias == "gpt-6-luna" }
     case Self.textYourScoutId:
       return WhatsNewOffers.scoutTexts
     default:

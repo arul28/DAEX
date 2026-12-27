@@ -83,10 +83,10 @@ function notchPageAvailable(): boolean {
   return notchSupported ?? isMacRuntimeTarget();
 }
 
-/** The account may pick GPT-6.2 Sol as a DAEX Free Model (opened to testers first). */
-function freeGptOffered(): boolean {
+/** The account may pick GPT-6 Luna as a DAEX Free Model: every plan has it, where the server offers it. */
+function freeClaudeAndGptOffered(): boolean {
   const state = cloudAccountNow()?.freeModels;
-  return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6.2-sol");
+  return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6-luna");
 }
 
 /**
@@ -109,6 +109,7 @@ function freeGptOffered(): boolean {
  *   `updates-on-their-own`, `agent-cards` and `usage-at-a-glance` (removed)
  *   (all 2026-12-18).
  * - `ways-to-chat` (now `everyday-things`, 2026-12-26).
+ * - `free-gpt-models` (now `claude-gpt-free`, 2026-12-27).
  */
 export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
   {
@@ -123,6 +124,13 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     title: `Text your ${BRAND.BOT_NOUN}`,
     available: scoutTextsOffered,
     ...lazyPage(() => import("./pages/TextYourScoutAnnouncement")),
+  },
+  {
+    id: "claude-gpt-free",
+    added: "2026-12-27",
+    title: "Claude and GPT for free",
+    available: freeClaudeAndGptOffered,
+    ...lazyPage(() => import("./pages/ClaudeGptFreeAnnouncement")),
   },
   {
     id: "everyday-things",
@@ -148,13 +156,6 @@ export const ANNOUNCEMENT_PAGES: readonly AnnouncementPageDef[] = [
     added: "2026-12-18",
     title: "Faster and lighter",
     ...lazyPage(() => import("./pages/AdemarkAnnouncement")),
-  },
-  {
-    id: "free-gpt-models",
-    added: "2026-12-16",
-    title: "GPT-6 for free",
-    available: freeGptOffered,
-    ...lazyPage(() => import("./pages/FreeGptModelsAnnouncement")),
   },
   {
     id: "iphone-apps",

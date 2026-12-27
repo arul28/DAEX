@@ -1,4 +1,5 @@
 import { goneTargetMachineKey } from "../machines/goneTargets";
+import { CLOUD_SAVE_FIRST_TIMEOUT_MS } from "../../../../../account-directory/src/cloud/contract";
 import { BOTS_CALL_WRITE_TIMEOUT_MS, botsCallRpcTimeoutMs } from "../bots/botCallRouter";
 import { BOTS_CALL_NON_WAKING_METHODS } from "../adeActions/actionPolicy";
 import { MCP_SIGN_IN_TIMEOUT_MS } from "../mcp/mcpOAuth";
@@ -91,6 +92,7 @@ const RUNTIME_ACTION_CHANNEL: Record<string, Record<string, string>> = {
     create: IPC.lanesCreate,
     importBranch: IPC.lanesImportBranch,
     restoreDeletedLane: IPC.lanesRestoreDeleted,
+    deleteGithubBranch: IPC.lanesDeleteGithubBranch,
     switchBranch: IPC.lanesSwitchBranch,
     unarchive: IPC.lanesUnarchive,
     archiveAndReclaim: IPC.lanesArchiveAndReclaim,
@@ -176,6 +178,8 @@ const GONE_PIN_PAIRING_BUDGET_MS = WOKEN_MACHINE_CONNECT_WAIT_MS + 30_000;
 const REMOTE_RUNTIME_BOOTSTRAP_TIMEOUT_MS = 12 * 60_000;
 /** A cloud lane's work check on its computer (a wake, a Mac's start, the check), then a delete's request. */
 const CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS = CLOUD_WOKEN_PUSH_WORK_MS + 60_000;
+/** The same delete, which saves the lane's work first. */
+const CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS = CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS + CLOUD_SAVE_FIRST_TIMEOUT_MS;
 /**
  * A cloud lane's free: the agent read, the push on the woken computer, the
  * check again on the same computer (running by then: no second Mac start),
@@ -374,7 +378,9 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
     case IPC.cloudLaneLifeCall:
       if (!isRecord(args[0])) return 30_000;
       if (args[0].method === "freeLane") return CLOUD_LANE_FREE_IPC_TIMEOUT_MS;
-      return args[0].method === "workState" || args[0].method === "deleteLane" ? CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS : 30_000;
+      if (args[0].method === "deleteLane") return CLOUD_LANE_SAVE_FIRST_IPC_TIMEOUT_MS;
+      if (args[0].method === "archiveLane") return 60_000;
+      return args[0].method === "workState" ? CLOUD_LANE_WORK_CHECK_IPC_TIMEOUT_MS : 30_000;
     // Pairs through the account (25 s) when needed, then connects, which can wake a cloud computer.
     case IPC.machinesConnect:
     case IPC.cloudFollowLane:
@@ -453,6 +459,8 @@ export function ipcInvokeTimeoutMs(channel: string, args: readonly unknown[] = [
       return localRuntimeActionIpcTimeoutMs("lane", "importBranch");
     case IPC.lanesRestoreDeleted:
       return localRuntimeActionIpcTimeoutMs("lane", "restoreDeletedLane");
+    case IPC.lanesDeleteGithubBranch:
+      return localRuntimeActionIpcTimeoutMs("lane", "deleteGithubBranch");
     case IPC.lanesSwitchBranch:
       return localRuntimeActionIpcTimeoutMs("lane", "switchBranch");
     // The lane branch picker's switch: the same checkout as lane.switchBranch.

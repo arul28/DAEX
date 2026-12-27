@@ -2193,6 +2193,8 @@ struct WorkSubagentSnapshot: Identifiable, Hashable {
   var needsInput: Bool = false
   /// The child chat's own status line, from its Work row.
   var childStatusNote: String? = nil
+  /// What the row's child chat waits for while it does not work; nil else.
+  var childWaitsLine: String? = nil
   /// The agent's first start is not in the loaded transcript: the snapshot
   /// began at a result or a resumed start whose spawn sits in an older page.
   var startNotLoaded: Bool = false
@@ -2600,8 +2602,8 @@ struct WorkEventCardModel: Identifiable, Hashable {
   var offersModelSwitch = false
   /// Connecting GitHub is a way out (a free model's smaller day without it): the failure block shows its button.
   var offersGitHubConnect = false
-  /// Every DAEX Free Model stopped, not only this chat's: the card wears their gift, not the model's mark.
-  var stopsEveryFreeModel = false
+  /// Keep the refusal separate from the localized text so the card can offer the right recovery.
+  var freeModelRefusal: WorkAdeFreeHeldRefusal? = nil
   /// `kind == "error"`: how often this same failure came in a row, this one
   /// included (desktop `repeatCount`).
   var failureCount = 1
@@ -2981,6 +2983,8 @@ struct WorkChatEnvelope: Identifiable, Equatable {
   var textPhase: String? = nil
   /// True for a user message that ADE wrote for the user, not the reader.
   var userMessageWrittenByAde = false
+  /// True for a user message that DAEX or another agent put in the chat.
+  var userMessageIsAutomatic = false
   /// True for a user message a side chat sent to this chat (`metadata.sideChat`).
   var userMessageFromSideChat = false
   /// Why ADE wrote this user message (`metadata.hostContinuation.reason`); nil

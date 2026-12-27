@@ -476,7 +476,7 @@ private struct WhatsNewWindow: View {
     .overlay {
       WhatsNewCallouts(
         callouts: page.callouts, frame: frame, margin: fits ? (shown.width - width) / 2 : 14,
-        type: metrics.type, arrived: arrived, hangs: true
+        type: metrics.type, arrived: arrived, hangs: true, runsOff: !fits
       )
     }
     .padding(.top, headroom + max(0, (visible - height) * 0.3))
@@ -497,6 +497,8 @@ private struct WhatsNewCallouts: View {
   let arrived: Bool
   /// The last one hangs off the bottom edge (a window has one; a phone runs on).
   var hangs = false
+  /// The picture runs off the right edge: keep the cards on the screen.
+  var runsOff = false
 
   var body: some View {
     let overhang = min(max(margin - 12, 0), 64)
@@ -506,7 +508,7 @@ private struct WhatsNewCallouts: View {
         card(callout)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: min(frame.width * 0.86, 290 * type), alignment: trailing ? .trailing : .leading)
-          .offset(x: trailing ? overhang : -overhang)
+          .offset(x: trailing ? (runsOff ? -12 : overhang) : -overhang)
           .frame(width: frame.width, height: frame.height, alignment: alignment(order, trailing: trailing))
           .offset(y: offset(order))
           .scaleEffect(arrived ? 1 : 0.8)
@@ -524,7 +526,7 @@ private struct WhatsNewCallouts: View {
   private func offset(_ order: Int) -> CGFloat {
     // One over the other, low, so the top of the picture stays readable.
     let up: CGFloat = order == 0 && callouts.count > 1 ? 74 * type : 0
-    return (hangs ? 34 : -6) - up
+    return (hangs ? 34 : -24) - up
   }
 
   private func card(_ callout: WhatsNewPage.Callout) -> some View {

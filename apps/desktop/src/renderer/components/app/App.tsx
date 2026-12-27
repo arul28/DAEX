@@ -27,8 +27,10 @@ import { AppShell } from "./AppShell";
 import {
   ACCOUNT_SETTINGS_ROUTE,
   isMachineSelectableSettingsTab,
+  resolveSettingsLink,
   resolveSettingsTab,
-  settingsEntryById,
+  settingsLinkRoute,
+  settingsLinkTab,
 } from "../settings/settingsManifest";
 import { openPlaceById } from "../../../shared/openPlaces";
 import { THIS_MACHINE_ID } from "../../../shared/machineIdentity";
@@ -2579,15 +2581,18 @@ function AppNavigationBridge() {
       // owns its tab and anchor. A Computer page also names its machine, so a
       // chip in a chat on another machine opens that machine's page; a machine
       // this window does not know lands on no machine's page (SettingsPage).
-      const entry = target.entryId ? settingsEntryById(target.entryId) : null;
-      const tab = entry?.tab ?? resolveSettingsTab(target.tab ?? null);
-      const anchor = entry?.anchor ?? target.anchor?.trim();
-      const params = new URLSearchParams();
+      const link = target.entryId ? resolveSettingsLink(target.entryId) : null;
+      const linked = target.entryId
+        ? new URL(settingsLinkRoute({ entryId: target.entryId, projectId: target.settingsProjectId }), "http://ade.local")
+        : null;
+      const tab = link ? settingsLinkTab(link) : resolveSettingsTab(target.tab ?? null);
+      const anchor = linked?.hash.slice(1) || target.anchor?.trim();
+      const params = new URLSearchParams(linked?.search);
       if (tab) params.set("tab", tab);
       const machineId = target.machineId?.trim();
       // Providers with no machine shows every computer, so a link to one
       // provider on This computer names it.
-      const namesMachine = machineId !== THIS_MACHINE_ID || entry?.id.startsWith("agents.provider.") === true;
+      const namesMachine = machineId !== THIS_MACHINE_ID || (link?.kind === "card" && link.entry.id.startsWith("agents.provider."));
       if (tab && machineId && namesMachine && isMachineSelectableSettingsTab(tab)) params.set("machine", machineId);
       // `ade://invite/<CODE>`: Settings › Account reads `invite` and fills its code box.
       const inviteCode = target.inviteCode?.trim();

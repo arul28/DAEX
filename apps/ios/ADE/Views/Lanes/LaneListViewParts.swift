@@ -87,16 +87,7 @@ extension LanesTabView {
           ForEach(openLaneSnapshots) { snapshot in
             let pinned = pinnedLaneIds.contains(snapshot.lane.id)
             let tint = openLaneChipTint(snapshot)
-            Button {
-              openLane(snapshot.lane.id)
-            } label: {
-              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
-                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(ADEPressableCardStyle())
-            .adeContextMenu {
+            ADEMenu {
               manageLaneButton(snapshot)
               Button {
                 togglePin(snapshot.lane.id)
@@ -113,7 +104,16 @@ extension LanesTabView {
               } label: {
                 Label("Close others", systemImage: "rectangle.on.rectangle.slash")
               }
+            } label: {
+              LaneOpenChip(snapshot: snapshot, isPinned: pinned)
+                .overlay(Capsule().strokeBorder(tint.opacity(pinned ? 0.52 : 0.22), lineWidth: 1))
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            } primaryAction: {
+              openLane(snapshot.lane.id)
             }
+            .menuStyle(.button)
+            .buttonStyle(ADEPressableCardStyle())
           }
         }
       }
@@ -485,17 +485,18 @@ extension LanesTabView {
   @ViewBuilder
   func archiveOrRestoreButton(_ snapshot: LaneListSnapshot, archiveRole: ButtonRole? = nil) -> some View {
     let laneLive = canRunLiveActions(for: snapshot.lane.id)
+    let place = Result { try syncService.place(ofLane: snapshot.lane.id) }
     if snapshot.lane.laneType != "primary" {
       if snapshot.lane.archivedAt == nil {
         Button(role: archiveRole) {
-          archiveLane(snapshot)
+          setLane(snapshot, archived: true, at: place)
         } label: {
           Label("Archive", systemImage: "archivebox")
         }
         .disabled(!laneLive)
       } else {
         Button {
-          restoreLane(snapshot)
+          setLane(snapshot, archived: false, at: place)
         } label: {
           Label("Restore", systemImage: "tray.and.arrow.up")
         }
@@ -907,12 +908,8 @@ extension LanesTabView {
     }
   }
 
-  func archiveLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: true, sync: syncService))
-  }
-
-  func restoreLane(_ snapshot: LaneListSnapshot) {
-    changeLane(laneArchiveChange(snapshot.lane.id, archived: false, sync: syncService))
+  func setLane(_ snapshot: LaneListSnapshot, archived: Bool, at place: Result<SyncPlace, Error>) {
+    changeLane(laneArchiveChange(snapshot.lane.id, archived: archived, at: place, sync: syncService))
   }
 
   /// The row changes with the tap; a refusal puts it back and says why.
@@ -935,6 +932,13 @@ extension LanesTabView {
         openLane(snapshot.lane.id)
       } label: {
         Label("Open lane", systemImage: "square.stack.3d.up")
+      }
+    }
+    if canRunLiveActions(for: snapshot.lane.id), !laneRestsOnCloud(snapshot.lane.id, sync: syncService) {
+      Button {
+        syncService.requestedWorkLaneNavigation = WorkLaneNavigationRequest(laneId: snapshot.lane.id, startsChat: true)
+      } label: {
+        Label("Start chat in lane", systemImage: "plus.bubble")
       }
     }
     if let chip = laneMachineChips.chip(forLaneId: snapshot.lane.id) {
@@ -1007,6 +1011,20 @@ extension LanesTabView {
       } label: {
         Label("Color", systemImage: "paintpalette")
       }
+      if laneLive {
+        LaneEmojiMenu(
+          lane: snapshot.lane,
+          onSet: { applyLaneEmoji($0, to: snapshot.lane.id) },
+          onAsk: { menuQuestion = .emoji(snapshot.lane) }
+        )
+        if syncService.canRenameBranch(of: snapshot.lane) {
+          Button {
+            Task { menuQuestion = await LaneBranchRenaming.ask(snapshot.lane, sync: syncService) }
+          } label: {
+            Label("Rename branch…", systemImage: "arrow.triangle.branch")
+          }
+        }
+      }
     }
     Button {
       openLaneIds = [snapshot.lane.id]
@@ -1035,11 +1053,18 @@ extension LanesTabView {
       archiveOrRestoreButton(snapshot, archiveRole: .destructive)
     }
     cloudLaneDeleteButton(snapshot)
-    Button {
-      UIPasteboard.general.string = snapshot.lane.worktreePath
-    } label: {
-      Label("Copy path", systemImage: "doc.on.doc")
-    }
+    let pullRequest = model.pullRequests.first { $0.laneId == snapshot.lane.id }
+    LaneOpenInWebMenuItem(lane: snapshot.lane, pullRequest: pullRequest)
+    LaneCopyMenu(lane: snapshot.lane, pullRequest: pullRequest)
+  }
+
+  func applyLaneEmoji(_ emoji: String?, to laneId: String) {
+    changeLane(LaneChange(
+      laneId: laneId,
+      failure: "Couldn’t change the emoji",
+      draw: { $0.emoji = emoji },
+      send: { try await syncService.updateLaneAppearance(laneId, emoji: .some(emoji)) }
+    ))
   }
 
   func applyLaneColor(_ hex: String, to laneId: String) {

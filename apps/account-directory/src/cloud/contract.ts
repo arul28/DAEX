@@ -127,7 +127,16 @@ import type { CloudPlanId } from "./billingPaths";
  * sends it only then, because an older server ignores it.
  * `{ onlyIfRestedAt }` (the `backups.restedAt` a work check read the lane's
  * work from): the same guard for any delete, and the rest must still be that
- * one; else 409 `work_changed` (or the codes above), and nothing is deleted.
+ * one; else 409 `work_changed` (or the codes above), and nothing is deleted. A person's delete (`reason: "user"`) whose
+ * save isn't sure answers `work_not_saved` in place of the two `backup_` codes, so `withoutCopy` is always a way out.
+ * Every delete of a computer that DAEX ran on saves its work first, whatever the client sends (a person's lane, for the
+ * 30-day undo, `CloudDeletedLane`): 409 `work_not_saved` with the reason when not all of it could be saved, and nothing
+ * is deleted. `{ saveFirst: true }`: the client then asks the person itself. `{ withoutCopy: true }`, with or without
+ * `keepLane`: the person said to delete it without a new copy. `reason: "moved"` skips the save only when the server
+ * sees the computer that took its place, and this one's DAEX is still paused from before the copy; else 409 `work_changed`.
+ * An answer of the provider that says nothing (a time-out) is a delete for the client: the server finishes it. An older server ignores `saveFirst` and `withoutCopy` and saves nothing.
+ * A client that leaves before the answer cancels nothing: the server finishes a person's delete within some minutes, or
+ * keeps the computer when its work can't be saved, and emails that it stays. A second delete meanwhile is a 409 `computer_deleting`.
  * `POST /cloud/instances` with `{ moveFromInstanceId }` gives the new computer
  * that computer's disk (a move). A move never counts against the computer
  * limit (its computer replaces the old one).
@@ -247,6 +256,8 @@ export const CLOUD_PATHS = {
   launches: "/cloud/launches",
   /** `POST CloudRunnerChatMoveRequest`: what a chat borrowed follows it to its new chat id (`runnerComputers.ts`). Rows only; wakes nothing. */
   runnerChat: "/cloud/runner-chat",
+  /** `POST { chatIds, archived }`: these chats were archived, so what they borrowed goes once it rests with nothing to lose (`laneArchive.ts`), or came back. An older server answers 404. */
+  runnerChatsArchived: "/cloud/runner-chat/archived",
   /** A computer moved to the other kind by the server (`moves.ts`): `GET` the list, `GET`/`DELETE` `/:move`. Started with `POST /cloud/instances/:id/move`. */
   moves: "/cloud/moves",
   frees: "/cloud/frees",
@@ -270,6 +281,13 @@ export const CLOUD_PATHS = {
   mentions: "/cloud/mentions",
   /** Fork capsules saved at rest (`forkCapsules.ts`). */
   capsules: "/cloud/capsules",
+  /** Lanes the person deleted in the last 30 days, with saved work (`deletedLanes.ts`). */
+  deletedLanes: "/cloud/lanes/deleted",
+  /**
+   * `POST /:lane { archived: boolean }`: archives or unarchives a lane with nothing awake (`laneArchive.ts`). `GET` and
+   * `POST` without a lane are its computer's (`CloudLaneArchiveAsks`). An older server answers 404.
+   */
+  laneArchive: "/cloud/lanes/archived",
   /** Lane backups saved at rest: each lane's unpushed work (`laneBackups.ts`). */
   backups: "/cloud/backups",
   /** Per-repo warm snapshots scoped strictly to the authenticated account (`repoSnapshots.ts`). */
@@ -509,16 +527,46 @@ export const CLOUD_KEPT_LANE_MACHINE_KEY_METADATA = "ade_kept_lane_machine_key";
  * computer on the same branch, and that computer's create ends this record.
  */
 /**
- * `POST /cloud/lanes/without-computer/:lane/moved`: the kept lane came back on
- * the person's own machine (`toMachineKey`). The record goes, and so does the
- * lane's data under every other machine key; what moved to `toMachineKey`
- * stays. `keepBackups`: the lane there has other work than its backup, so the
- * backup stays for the person.
+ * `POST /cloud/lanes/without-computer/:lane/moved` keeps the chats moved to
+ * `toMachineKey`. Only the exact Git copy verified on that machine may go.
+ * Without a receipt (older apps), or with keepBackups, Git copies stay.
+ * Staged versions and the undo of ignored files have independent ownership.
  */
-export type CloudLaneMovedRequest = { toMachineKey: string; keepBackups: boolean };
+export type CloudLaneMovedRequest = {
+  toMachineKey: string;
+  keepBackups: boolean;
+  verifiedGit?: Pick<CloudLaneBackup, "machineKey" | "fingerprint">;
+};
 
 /** A lane's last size: one of the four sizes, or a DAEX Cloud Mac (`CloudLaneWithoutComputer.sizeId`). */
 export type CloudLaneSizeId = CloudTierId | "mac";
+
+/** How long the saved work of a deleted cloud lane is kept: as long as a local lane's (`DELETED_LANE_KEEP_DAYS`). */
+export const CLOUD_DELETED_LANE_KEEP_MS = 30 * 24 * 60 * 60_000;
+
+/** The refusal of a lane's delete whose work couldn't all be saved: nothing was deleted. */
+export const CLOUD_WORK_NOT_SAVED_CODE = "work_not_saved";
+/** Longest a save before a delete takes (`saveFrozen`), as a client waits for it. */
+export const CLOUD_SAVE_FIRST_TIMEOUT_MS = 7 * 60_000;
+
+/**
+ * A cloud lane the person deleted, whose saved work can still come back:
+ *   GET    /cloud/lanes/deleted                { lanes: CloudDeletedLane[] }
+ *   POST   /cloud/lanes/deleted/:lane/restore  { ok }: a lane without a computer again; its next message makes one, with the work
+ *   DELETE /cloud/lanes/deleted/:lane          { ok }: the saved work goes now
+ * An older server answers 404 to each. `commits` and `files` count what was not on GitHub.
+ */
+export type CloudDeletedLane = {
+  laneId: string;
+  laneName: string;
+  projectOrigin: string | null;
+  branchRef: string | null;
+  deletedAt: number;
+  expiresAt: number;
+  commits: number;
+  files: number;
+  bytes: number;
+};
 
 export type CloudLaneWithoutComputer = {
   laneId: string;
@@ -561,6 +609,8 @@ export type CloudLaneWithoutComputer = {
   formerMachineKey: string | null;
   /** When the computer went, in ms. */
   since: number;
+  /** The person archived the lane, in ms: listed with the archived lanes, not the active ones. Left out for a lane that isn't. */
+  archivedAt?: number;
 };
 
 export type CloudInstance = {
@@ -1064,14 +1114,17 @@ export type CloudComputerStatus = {
 /**
  * Files git ignores in the computer's lanes (`.env`, a local database): the
  * idle cleanup's save never pushes them, so a delete loses them. The brain
- * reads them at its idle step, while it is awake anyway. `paths` are the
- * first `CLOUD_IGNORED_FILES_MAX_PATHS` (a folder ends in `/`), `more` counts
- * the rest. Folders that come back with a build or an install
+ * counts them at its idle step, while it is awake anyway. `more` is the count.
+ * `paths` is always empty: a name can say a secret, so none leaves the computer
+ * (an older brain sent the first `CLOUD_IGNORED_FILES_MAX_PATHS`, which the
+ * server only counts). Folders that come back with a build or an install
  * (`node_modules`, `dist`) are left out and only counted in `rebuildable`.
  * `incomplete`: some lane couldn't be read (a timeout, a broken worktree), so
- * there may be more than listed; an older brain leaves it out.
+ * there may be more than listed; an older brain leaves it out. `copied`: they
+ * are in the saved copy of the computer's last save, as the server recorded it
+ * (`CloudBackupReport.ignoredSaved`), so a cleanup loses none of them.
  */
-export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean };
+export type CloudIgnoredFiles = { checkedAt: number; paths: string[]; more: number; rebuildable: number; incomplete?: boolean; copied?: boolean };
 export const CLOUD_IGNORED_FILES_MAX_PATHS = 10;
 
 /**
@@ -1848,6 +1901,7 @@ export function ignoredFilesList(ignored: Pick<CloudIgnoredFiles, "paths" | "mor
  */
 export function ignoredFilesSentence(ignored: CloudIgnoredFiles | null | undefined): string {
   if (!ignored) return "DAEX doesn't know yet which files git ignores on it (such as .env or a local database); those are never saved, so they won't be kept.";
+  if (ignored.copied) return "Files that Git ignores (such as .env) are saved too.";
   const list = ignoredFilesList(ignored);
   const builds = ignored.rebuildable > 0 ? " Build and install folders such as node_modules aren't listed: they come back when you build." : "";
   if (ignored.incomplete) {
@@ -1937,9 +1991,12 @@ export const CLOUD_BACKUP_MISSING_FOLDER_SENTENCE = `This lane's folder is missi
 export const CLOUD_BACKUP_SAVE_STOPPED_SENTENCE = `The save stopped before this lane; ${BRAND.NAME} saves it at the next rest.`;
 /** Ends a refusal that names what to fix in the lane's files (a path git can't carry, for one). */
 export const CLOUD_BACKUP_UNTIL_THEN_SUFFIX = `${BRAND.NAME} can't save this lane's work until then.`;
-// The reasons the server's own save check stops (`saveBeforeDelete`, the idle cleanup).
+// The reasons the server's own save check stops (`deleteSave.ts`, the idle cleanup).
 export const CLOUD_SAVE_PREPARE_FAILED_SENTENCE = `${BRAND.NAME} on the computer couldn't stop its agents and save its chats.`;
 export const CLOUD_SAVE_ADE_TOO_OLD_SENTENCE = `This computer's ${BRAND.NAME} is too old to save its lanes' work. It saves them after it updates, the next time it rests.`;
+// The save worked, but doesn't say that it has everything (`deleteGate.ts`).
+export const CLOUD_SAVE_FILES_LEFT_SENTENCE = `The last save doesn't include the files that Git ignores, such as .env. ${BRAND.NAME} saves them after it updates, the next time this is used and rests.`;
+export const CLOUD_SAVE_CHATS_LEFT_SENTENCE = `The last save doesn't include every chat. ${BRAND.NAME} saves them the next time this is used and rests.`;
 export const CLOUD_SAVE_UNREACHABLE_SENTENCE = `${BRAND.CLOUD_NAME} couldn't reach the computer to check its saved work.`;
 
 /**
@@ -1964,7 +2021,7 @@ const knownSentencesNow = (): ReadonlyArray<readonly [RegExp, string]> => (known
   CLOUD_BACKUP_NOT_SAVED_SENTENCE, CLOUD_BACKUP_NEVER_SAVED_SENTENCE, CLOUD_BACKUP_TOO_LARGE_SENTENCE, CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE,
   CLOUD_BACKUP_STAGED_ONLY_SENTENCE, CLOUD_BACKUP_SUBMODULE_SENTENCE, CLOUD_BACKUP_NO_COMMIT_SENTENCE, CLOUD_BACKUP_GITHUB_UNREACHABLE_SENTENCE,
   CLOUD_BACKUP_MISSING_FOLDER_SENTENCE, CLOUD_BACKUP_SAVE_STOPPED_SENTENCE, CLOUD_BACKUP_UNTIL_THEN_SUFFIX, CLOUD_SAVE_PREPARE_FAILED_SENTENCE,
-  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE,
+  CLOUD_SAVE_ADE_TOO_OLD_SENTENCE, CLOUD_SAVE_UNREACHABLE_SENTENCE, CLOUD_SAVE_FILES_LEFT_SENTENCE, CLOUD_SAVE_CHATS_LEFT_SENTENCE,
 ].map((sentence) => [new RegExp(underEitherName(sentence), "g"), sentence] as const));
 
 /** A stored reason in today's words: each sentence DAEX stored under the old name reads with the current one. */
@@ -2058,7 +2115,7 @@ export function idleHeldWords(
   if (laneName && reason.startsWith(`${laneName}: `)) reason = reason.slice(laneName.length + 2);
   const ignored = entry.ignoredFiles ?? null;
   const list = ignored ? ignoredFilesList(ignored) : null;
-  const ignoredLine = !ignored
+  const ignoredLine = ignored?.copied ? null : !ignored
     ? "Files git ignores, such as .env, are never saved."
     : list
       ? `Files git ignores are never saved: ${list}.${ignored.incomplete ? ` ${BRAND.NAME} couldn't read every lane, so there may be more.` : ""}`
@@ -3153,7 +3210,7 @@ export type CloudSaveForRestReport = {
  * the part). This is encryption at rest, not end-to-end: the server can open
  * it, so it can give it back to the account.
  *
- *   GET    /cloud/backups[?laneId=][&machineKey=][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest
+ *   GET    /cloud/backups[?laneId=][&machineKey=][&includeIgnored=1][&before=] { backups: CloudLaneBackup[], next? }: the newest 200; `next` is the `before` of the rest; `ignored:` copies need `includeIgnored=1` with `laneId` or `machineKey`
  *   GET    /cloud/backups/:m/:lane                        CloudLaneBackup
  *   GET    /cloud/backups/:m/:lane/:kind/:part            the part's bytes (`bundle` only from a native caller)
  *   POST   /cloud/backups/:m/:lane/uploads                CloudBackupUploadStarted   (from the computer: CloudBackupUploadStart)
@@ -3171,6 +3228,17 @@ export type CloudBackupKind = "bundle" | "patch";
 export const CLOUD_BACKUP_MAX_BYTES = 50 * 1024 * 1024;
 /** One part of a backup: under the Worker's memory, as a capsule part. */
 export const CLOUD_BACKUP_MAX_PART_BYTES = 6 * 1024 * 1024;
+/**
+ * The files of a lane that git ignores (`.env`), in a backup of their own beside the lane's, with this id prefix:
+ * a delete of the lane takes them at once, while the lane's own work is kept for the undo. Never in git, on GitHub, in a
+ * log, an error or an event.
+ */
+export const IGNORED_FILES_ID_PREFIX = "ignored:";
+/** Larger ones are not saved, and the computer is then kept: one file, and all files of a lane together. */
+export const CLOUD_IGNORED_FILE_MAX_BYTES = 2 * 1024 * 1024;
+export const CLOUD_IGNORED_FILES_MAX_BYTES = 20 * 1024 * 1024;
+/** Said when a lane's ignored files don't fit. Never names one. */
+export const CLOUD_BACKUP_IGNORED_FILES_SENTENCE = "Some files here that Git ignores (such as a local database) are too large to save. Until then, DAEX keeps this lane's computer.";
 /** Most stored bytes of one account's backups, as the fork capsules: about 20 lanes at the full lane cap. */
 export const CLOUD_BACKUP_MAX_ACCOUNT_BYTES = 1024 * 1024 * 1024;
 /** The `work-state` line of stashes that the computer's last push saved. Stashes made since have another id. */
@@ -3189,10 +3257,10 @@ export const CLOUD_BACKUP_ACCOUNT_FULL_SENTENCE = `This account's saved lane wor
  */
 export const CLOUD_BACKUP_ABOUT_SENTENCES: readonly string[] = [
   "Before a DAEX Cloud computer rests, DAEX saves each lane's unpushed commits, uncommitted changes and new files that git doesn't ignore.",
-  "Files git ignores, such as an ignored .env, are not saved.",
+  `Small files git ignores, such as an ignored .env, are saved too: up to ${CLOUD_IGNORED_FILE_MAX_BYTES / (1024 * 1024)} MB each and ${CLOUD_IGNORED_FILES_MAX_BYTES / (1024 * 1024)} MB together. Dependency and build folders, such as node_modules, are not.`,
   "Saved work is kept in DAEX's storage, encrypted at rest. It is not end-to-end encrypted: DAEX's servers can open it so they can give it back to you.",
   `Each lane can save up to ${CLOUD_BACKUP_MAX_BYTES / (1024 * 1024)} MB, and your account up to ${CLOUD_BACKUP_MAX_ACCOUNT_BYTES / (1024 * 1024 * 1024)} GB. Work over that is not saved, and its computer is kept instead.`,
-  "DAEX keeps the backup until you push all your work to the repository, delete the backup or delete the lane.",
+  "DAEX keeps the backup until you push all your work to the repository or delete the backup. After you delete the lane, DAEX keeps all of it for 30 more days so you can undo it.",
 ];
 /** The one sentence a cleanup gives when a lane has no current backup. */
 export const CLOUD_BACKUP_NOT_SAVED_SENTENCE = "DAEX couldn't save this lane's work.";
@@ -3216,7 +3284,11 @@ export type CloudLaneBackupFacts = {
   commits: number;
   /** Files the snapshot changes. */
   files: number;
+  /** The lane whose files git ignores this copy holds (`IGNORED_FILES_ID_PREFIX`), when it is one: its id is only a hash of it. */
+  ignoredOf?: CloudIgnoredCopyLane;
 };
+
+export type CloudIgnoredCopyLane = { laneId: string; laneName: string | null; branchRef: string | null };
 
 export type CloudLaneBackup = CloudLaneBackupFacts & {
   machineKey: string;
@@ -3271,7 +3343,27 @@ export type CloudBackupReport = {
   reportId: string;
   complete: boolean;
   lanes: CloudBackupLaneReport[];
+  /** Every lane on this computer is archived, since then (ms); null: one is in use. Left out when it is not known, and by an older DAEX. */
+  archivedAt?: number | null;
+  /** The files git ignores are in the saved copies too. */
+  ignoredSaved?: boolean;
+  /** The lanes on this computer that are not archived, but for the main folders. Left out when they are not known. */
+  lanesInUse?: string[];
+  /** The save's last report: the chats, their history and the CLI and shell copies are on the account too, so an archived lane's computer may go (`laneArchive.ts`). */
+  allSaved?: boolean;
 };
+export type CloudBackupReportAnswer = { state: CloudBackupReportState };
+/**
+ * What the person did to a computer's lane while it slept: its brain reads this at each wake, before any message, and at
+ * each save, does the same there, and says each is done (`POST { instanceId, laneId, archived }`).
+ */
+export type CloudLaneArchiveAsks = { asks: Array<{ laneId: string; archived: boolean }> };
+/**
+ * The answer to an archive or unarchive of a lane with nothing awake (`POST /cloud/lanes/archived/:lane`).
+ * `computerStays`: the lane is archived, and its computer is still there, asleep; why, in one sentence for the person.
+ * Left out when it went, and by an older server.
+ */
+export type CloudLaneArchived = { ok: true; computerStays?: string };
 /** `current`: every lane is clean or has its backup on the server. */
 export type CloudBackupReportState = "current" | "failed";
 export type CloudBackupSaveSummary = {
@@ -3281,6 +3373,8 @@ export type CloudBackupSaveSummary = {
   unchanged: number;
   clean: number;
   failed: number;
+  /** Some files that git ignores are not in a saved copy, so a delete would lose them. An older DAEX saves none and leaves it out. */
+  ignoredFilesLeft?: boolean;
 };
 /** What the person sees of a computer whose lanes are not all saved (the cleanup keeps it). */
 export type CloudBackupProblem = { laneId: string; laneName: string | null; reason: string };
@@ -3516,6 +3610,8 @@ export type CloudLaneOverview = {
     /** Older servers leave these out. */
     & Partial<Pick<CloudLaneWithoutComputer, "type" | "cpu" | "memoryGb">> | null;
   prState: CloudLaneWork["prState"];
+  /** The person archived the lane, in ms: no active list shows it or its chats. Left out for a lane that isn't, and by older servers. */
+  archivedAt?: number;
   /**
    * The lane's pull requests, at most `CLOUD_LANE_MAX_PRS`: the one of its
    * Upstream task when the computer saved no row for it, then what the computer
@@ -4345,15 +4441,15 @@ export type CloudLaunchRecord = {
   computerInUse?: boolean;
   /**
    * The launch ended because its computer was deleted. `cancelled`: nothing is
-   * left to do, its agent had started or the person deleted the lane.
+   * left to do, its agent had started or the person deleted or archived the lane.
    * `failed`: neither, and a Retry makes a new computer unless the agent
    * stage had begun. Absent otherwise, and from an older server.
    */
   computerDeleted?: boolean;
   /**
    * The computer that the lane of an ended launch was on last (after a move,
-   * the new one) is deleted, and by whom: the `person` (the lane or its
-   * project), or `other` (a cleanup, a free, a provider that lost it). Only on
+   * the new one) is deleted, and by whom: the `person` (deleted the lane or
+   * its project, or archived the lane), or `other` (a cleanup, a free, a provider that lost it). Only on
    * a launch read by its id. Absent while that computer is there.
    */
   computerDeletedBy?: "person" | "other";
@@ -6440,8 +6536,29 @@ export type CloudFreeModelsState = {
   locked?: CloudFreeModelsLock;
   /** Absent: running normally. */
   throttle?: CloudFreeModelsThrottle;
+  /**
+   * Why `throttle` is active, when known: `background` (user stepped away or
+   * switched tabs while a turn ran, slowed smoothly until they return) or
+   * `no_cards` (no ad request reached the server, e.g. ad blocker or headless
+   * use). Absent on older servers.
+   */
+  throttleReason?: CloudFreeModelsThrottleReason;
   /** The account's daily bar. Absent: an older server. */
   usage?: CloudFreeModelsUsage;
+  /**
+   * Model ids that do NOT draw from the daily bar right now (and remain usable
+   * even when `usage.leftPercent === 0`), e.g. standard models under their
+   * daily hosted cap in supported regions. Absent on older servers or when
+   * every model uses the bar.
+   */
+  noBarModelIds?: string[];
+  /**
+   * Paid-plan DAEX Free Models (`paidOnly: true`, e.g. Particle-1, GPT-6.1
+   * Terra, GPT-6.2 Sol) that are available on Plus / Pro / Max but locked for
+   * a Free-plan account. Kept separate from `modelIds` so older clients never
+   * list unusable rows while current clients show them as a Plus upgrade perk.
+   */
+  upgradeModelIds?: string[];
 };
 /**
  * What is left of the account's DAEX Free Models today, one bar for every
@@ -6473,6 +6590,7 @@ export type CloudFreeModelsLock = {
  * answers.
  */
 export type CloudFreeModelsThrottle = "slowed" | "paused";
+export type CloudFreeModelsThrottleReason = "no_cards" | "background";
 /** `PUT /cloud/free-models/consent`. */
 export type CloudFreeModelsConsentRequest = {
   consent: CloudSponsoredConsent;
@@ -6501,6 +6619,7 @@ export type CloudFreeModelsSeenRequest = { chatId: string; device: CloudSponsore
  *   runs wait for a real one. The other models go on. The turn's own ad request still goes: a real ad ends it.
  * - `free_models_connect_github`: an unverified account reached its smaller daily limit on DAEX's own
  *   key or its network's limit. A GitHub account at least 30 days old or a card raises these limits.
+ * - `free_models_plan_required`: the requested model is a paid-plan DAEX Free Model (Plus / Pro / Max).
  */
 export type CloudFreeModelsErrorCode =
   | "free_models_off"
@@ -6514,7 +6633,8 @@ export type CloudFreeModelsErrorCode =
   | "free_models_locked"
   | "free_models_no_cards"
   | "free_models_no_ads"
-  | "free_models_connect_github";
+  | "free_models_connect_github"
+  | "free_models_plan_required";
 
 /** One message of the chat as an ad request sends it: the latest request and reply only. */
 export type CloudSponsoredMessage = { role: "user" | "assistant"; content: string };
@@ -6592,6 +6712,17 @@ export type CloudSponsoredAdRequest = {
    * (writing one window proof for that target, which renews its ad price).
    */
   phase?: "send" | "prefetch" | "timed" | "routed" | "sidebar";
+  /**
+   * `send` only: the caller will paint the returned card immediately docked
+   * above the composer while the turn runs (when its pane is visible and the
+   * window's card slot is free). The server atomically claims `shown_by` for
+   * this placement before returning the ad so no other surface double-shows
+   * the same turn's card; the Pricing v3 ad-price proof is still written once
+   * the reply finishes. Older clients omit this and wait until reply end.
+   */
+  displayNow?: boolean;
+  /** True when sent from a DAEX Free Models chat; scopes provisional `launch:*` matching on Turn #1 Send. */
+  freeModels?: boolean;
   /**
    * Reply-end or `prefetch` only: the turn ended early (stopped or failed)
    * after running at least 2 minutes. The server independently verifies the

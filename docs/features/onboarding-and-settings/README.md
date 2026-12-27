@@ -1431,8 +1431,9 @@ by itself. Settings -> Deleted & Archived, `daex archive` and a weekly desktop
 banner read `archive.list` / `archive.summary`.
 
 - **Delete is the person's alone**: `archive.delete` is `ADE_ACTION_USER_ONLY`,
-  `archive.restore` is `ADE_ACTION_CTO_ONLY`. Deleting a lane keeps its branch;
-  a dirty worktree needs a confirmed forced delete.
+  `archive.restore` is `ADE_ACTION_CTO_ONLY`. In Settings a lane is deleted in
+  the same window as everywhere ([lanes](../lanes/README.md)); the action
+  itself keeps the branch, and a dirty worktree needs a forced delete.
 - **The reminder asks, never acts** (`app/useArchiveReminderBanner.tsx`): at
   most once per project per `ARCHIVE_REMINDER_INTERVAL_MS` (a week), when
   something passes the machine's "Free up space after" (14 days by default).

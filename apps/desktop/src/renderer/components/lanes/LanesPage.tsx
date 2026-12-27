@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { captureError } from "../../../shared/sentry/capture";
 import { useLaneBackgroundSetups } from "../../state/chatLaunchStore";
 import { laneDisplayName } from "../../../shared/laneDisplayName";
 import type { LaneDiffMode, OpenProjectBinding } from "../../../shared/types";
@@ -33,14 +32,16 @@ import { LaneGitActionsPane } from "./LaneGitActionsPane";
 import { CreateLaneDialogHost, type CreateLanePrefill, type LaneCreatedHandler } from "./CreateLaneDialogHost";
 import { laneCreatedToastId, stopPendingLaneCreate, usePendingLaneCreates } from "../../lib/pendingLaneCreates";
 import { useActiveRef } from "../../lib/useActiveRef";
+import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
+import { useLaneDeleteRun } from "./laneDelete/LaneDeleteDialog";
+import type { LaneDeletePick } from "./laneDelete/laneDeletePlan";
+import { laneDeleteTarget, useLaneDeleteTargets } from "./laneDelete/laneDeleteTargets";
+import { isLaneDeleteHere } from "../app/toast/laneDeletesHere";
 import {
   ManageLaneDialog,
-  EMPTY_LANE_DELETE_SELECTION,
   laneActionErrorTone,
   type LaneActionError,
-  type LaneDeleteSelection,
   type ManageLaneTab,
-  lanesToDelete,
 } from "./ManageLaneDialog";
 import { LaneDashboard } from "./overview/LaneDashboard";
 import { useDialogBus } from "../../lib/useDialogBus";
@@ -50,7 +51,6 @@ import {
   lanePrTagRoutePath,
   resolveLaneIdsDeepLinkSelection,
   resolveLaneSelectionAfterDelete,
-  runLaneDeleteBatchWithConcurrency,
   selectLanePrs,
   selectLaneTabPrTags,
   selectVisibleLanePrRefreshIds,
@@ -93,14 +93,14 @@ import {
 import { LANES_MACHINE_FILTER_ALL } from "../../state/laneMachineFilterIds";
 import { useLanesPageMachines } from "./useLanesPageMachines";
 import { laneCompareBase, laneRebaseLine, useLaneRebaseNeeds, type LaneRebaseLine, type LaneRebaseScanMachine } from "./laneRebaseNeeds";
-import { confirmForeignLaneDeleted, requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
+import { requestCrossMachineLanesForMachine } from "../../state/crossMachineLanes";
 import { cloudMachineKeyAtRest } from "../../state/cloudSavedChatsSync";
-import { deleteCloudLaneWithCheck, useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
+import { archiveLane } from "../cloudLane/archiveLane";
+import { useCloudLaneDelete } from "../cloudLane/deleteCloudLane";
 import { RestingCloudLaneDetail } from "./RestingCloudLaneDetail";
 import { RemoteMachineUpdateGate } from "../remoteTargets/RemoteMachineUpdateGate";
 import { CloudLaneWithoutComputerDetail } from "../cloudLane/CloudLaneComputerDeletedBanner";
 import { runAdeCloudTrayAction, type AdeCloudTrayAction } from "../chat/useAdeCloudDraft";
-import { isRemoteOutcomeUnknownError } from "../../../shared/runtimeErrors";
 import { getGitHubSnapshotCoalesced, invalidatePrListCache, refreshPrsCoalesced } from "../../lib/prReadCache";
 import {
   EMPTY_LANE_GITHUB_PR_ROWS,
@@ -118,11 +118,9 @@ import { logRendererDebugEvent } from "../../lib/debugLog";
 import { shouldRefreshSessionListForChatEvent } from "../../lib/chatSessionEvents";
 import { useLaneListInvalidation } from "../../hooks/useLaneListInvalidation";
 import {
-  createPendingLaneDeleteProgress,
   isLaneDeleteProgressActive,
 } from "../../lib/laneDeleteProgress";
 import type {
-  DeleteLaneArgs,
   GitCommitSummary,
   GitHubPrListItem,
   LaneListSnapshot,
@@ -135,7 +133,6 @@ import { pickPrimaryPr } from "../../../shared/primaryPr";
 import { eventMatchesBinding, getEffectiveBinding } from "../../lib/keybindings";
 import { historyCommitsPath } from "../history/historyUrlHydration";
 import { settingsRouteFor } from "../settings/settingsManifest";
-import type { CloudLaneDeleteOptions } from "../../../shared/cloudLaneLife";
 import { BRAND } from "../../../shared/brand";
 
 export function shouldRetryLaneGithubSnapshotForceRefresh({
@@ -431,12 +428,9 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   const pendingLaneCreates = usePendingLaneCreates(activeProjectStateKey);
   const pageActiveRef = useActiveRef(active);
   const canCreateLane = Boolean(activeProjectRoot);
-  const [deleteSelection, setDeleteSelection] = useState<LaneDeleteSelection>(EMPTY_LANE_DELETE_SELECTION);
-  const [deleteForce, setDeleteForce] = useState(false);
   const [laneActionBusy, setLaneActionBusy] = useState(false);
   const [laneActionStatus, setLaneActionStatus] = useState<string | null>(null);
   const [laneActionError, setLaneActionError] = useState<LaneActionError | null>(null);
-  const [laneActionKind, setLaneActionKind] = useState<"delete" | "archive" | null>(null);
   const deleteProgressByLaneId = useAppStore((s) => s.laneDeleteProgressByLaneId);
   const setDeleteProgressByLaneId = useAppStore((s) => s.setLaneDeleteProgressByLaneId);
   const laneDeleteWarningMessagesRef = useRef<Map<string, LaneDeleteWarning>>(new Map());
@@ -813,16 +807,32 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   );
   // The managed lanes that live on their own ADE Cloud computer: the dialog shows them the cloud delete.
   const cloud = useCloudLaneDelete();
+  const isRestingCloudLane = useCallback((row: MachineLane): boolean => !row.online && restingMachineIds.has(row.machineId)
+    && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id), [cloud, restingMachineIds]);
+  /** Where a row's archive or delete goes. The account does both for a sleeping cloud lane, with no wake. */
+  const resolveManagedLane = useCallback((key: string): ReturnType<typeof resolveLaneTarget> => {
+    const row = foreignRowByKey.get(key);
+    if (row?.pin && isRestingCloudLane(row)) return { ok: true, laneId: row.lane.id, pin: row.pin, machineId: row.machineId, name: row.lane.name };
+    return resolveLaneTarget(key);
+  }, [foreignRowByKey, isRestingCloudLane, resolveLaneTarget]);
+  const { computers: cloudLaneComputers } = useAdeCloudLaneComputers();
+  const managedDeleteTargets = useMemo(() => {
+    const targets = managedLanes.length > 0 ? managedLanes : managedLane && managedLane.laneType !== "primary" ? [managedLane] : [];
+    return targets.map((lane) => {
+      const target = resolveManagedLane(lane.id);
+      return laneDeleteTarget({
+        lane: target.ok ? { ...lane, id: target.laneId } : lane,
+        // An unreachable one says so itself: nothing is sent without a pin.
+        pin: target.ok ? target.pin : null,
+        key: lane.id,
+        machineName: foreignRowByKey.get(lane.id)?.machineName,
+      }, cloudLaneComputers);
+    });
+  }, [cloudLaneComputers, foreignRowByKey, managedLane, managedLanes, resolveManagedLane]);
   const managedCloudLaneIds = useMemo(() => {
-    const targets = managedLanes.length > 0 ? managedLanes : managedLane ? [managedLane] : [];
-    const ids = new Set<string>();
-    for (const lane of targets) {
-      const target = resolveLaneTarget(lane.id);
-      // The tab's own copy counts too: it carries its pin, and its `machineId` is null.
-      if (target.ok && cloud.isCloudLane(target.pin, target.laneId)) ids.add(lane.id);
-    }
-    return ids.size ? ids : null;
-  }, [cloud, managedLane, managedLanes, resolveLaneTarget]);
+    const ids = managedDeleteTargets.flatMap((target) => (target.place.kind === "cloud" ? [target.key] : []));
+    return ids.length ? new Set(ids) : null;
+  }, [managedDeleteTargets]);
   const refreshLanePrTags = useCallback(async (options?: { refreshMapped?: boolean }) => {
     const requestId = ++lanePrTagsRequestRef.current;
     const startedRoot = getActiveProjectRoot();
@@ -960,6 +970,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       if (overallStatus === "failed" || overallStatus === "cancelled") {
         laneDeleteWarningMessagesRef.current.delete(laneId);
         completedLaneDeleteRefreshesRef.current.delete(laneId);
+        // A delete this window started says so in its own toast.
+        if (isLaneDeleteHere(laneId)) return;
         const laneName = lanesByIdRef.current?.get(laneId)?.name ?? laneId;
         setLaneActionError(
           overallStatus === "cancelled"
@@ -975,7 +987,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       if (selectedLaneIdRef.current === laneId) selectLane(null);
       setManagedLaneIds((prev) => prev.filter((id) => id !== laneId));
       clearLaneInspectorTab(laneId);
-      if (overallStatus === "completed_with_warnings") {
+      if (overallStatus === "completed_with_warnings" && !isLaneDeleteHere(laneId)) {
         const laneName = lanesByIdRef.current?.get(laneId)?.name ?? laneId;
         laneDeleteWarningMessagesRef.current.set(laneId, formatLaneDeleteWarning(event.progress, laneName));
         setLaneActionError(laneDeleteWarnings(laneDeleteWarningMessagesRef.current));
@@ -1423,10 +1435,8 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   const runLaneAction = async (
     fn: () => Promise<void>,
     status: string,
-    kind: "delete" | "archive" = "delete",
   ): Promise<boolean> => {
     setLaneActionBusy(true);
-    setLaneActionKind(kind);
     setLaneActionStatus(status);
     setLaneActionError(null);
     try {
@@ -1440,7 +1450,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     } finally {
       setLaneActionBusy(false);
       setLaneActionStatus(null);
-      setLaneActionKind(null);
     }
   };
 
@@ -1456,13 +1465,13 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       const errors: string[] = [];
       const touchedMachineIds = new Set<string>();
       for (const lane of actionable) {
-        const target = resolveLaneTarget(lane.id);
+        const target = resolveManagedLane(lane.id);
         if (!target.ok) {
           errors.push(`${lane.name}: ${target.reason}`);
           continue;
         }
         try {
-          await window.ade.lanes.archive({ laneId: target.laneId }, target.pin);
+          await archiveLane(target.laneId, target.pin);
           if (target.machineId && target.pin) touchedMachineIds.add(target.machineId);
         } catch (err) {
           errors.push(`${lane.name}: ${machineErrorText(err)}`);
@@ -1470,7 +1479,7 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
       }
       for (const machineId of touchedMachineIds) requestCrossMachineLanesForMachine(machineId);
       if (errors.length > 0) throw new Error(errors.join("\n"));
-    }, actionable.length > 1 ? `Archiving ${actionable.length} lanes...` : "Archiving lane...", "archive");
+    }, actionable.length > 1 ? `Archiving ${actionable.length} lanes...` : "Archiving lane...");
   };
 
   const moveAwayFromDeletingLanes = useCallback((laneIds: string[]) => {
@@ -1567,106 +1576,23 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     };
   }, [active, activeProjectRoot, appStore, moveAwayFromDeletingLanes, queueLaneDeleteRefresh, setDeleteProgressByLaneId]);
 
-  const deleteManagedLanes = async (options?: CloudLaneDeleteOptions) => {
-    const targets = managedLanes.length > 0 ? managedLanes : managedLane ? [managedLane] : [];
-    // ADE Cloud lanes go with their computers (one account-level delete each, warned only when
-    // work isn't on GitHub), split off before the local rules: no Force gate, no branch picks.
-    const cloudDeletes = targets.flatMap((lane) => {
-      if (lane.laneType === "primary") return [];
-      const target = resolveLaneTarget(lane.id);
-      const cloudLane = target.ok ? cloud.computerOf(target.pin, target.laneId) : null;
-      return cloudLane && target.ok ? [{ lane, cloudLane, machineId: target.machineId }] : [];
-    });
-    const cloudLaneIds = new Set(cloudDeletes.map((entry) => entry.lane.id));
-    // The brain still refuses a lane that turned dirty since the dialog.
-    const actionable = lanesToDelete(targets.filter((lane) => !cloudLaneIds.has(lane.id)), deleteForce, targets.length > 1);
-
-    // Close the dialog and reset the transient delete UI before any async work.
-    // The delete itself runs in the background: each lane's row shows the live
-    // progress, and the user can leave the Lanes tab while it finishes. The
-    // modal must never be what holds them on this screen.
+  const runLaneDelete = useLaneDeleteRun();
+  const deleteLanes = (picks: LaneDeletePick[]) => {
+    // Close the dialog before any async work: each lane's row shows that it goes, a toast says how it
+    // ended, and the person can leave the page meanwhile.
     setManageOpen(false);
+    setForeignManageKey(null);
     setLaneActionBusy(false);
     setLaneActionStatus(null);
-    setLaneActionKind(null);
     setLaneActionError(null);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setMultiSelectedLaneIds(EMPTY_LANE_ID_SET);
-    if (cloudDeletes.length) {
-      void (async () => {
-        // One at a time: each may ask about its own unpushed work.
-        for (const entry of cloudDeletes) {
-          await deleteCloudLaneWithCheck({
-            instanceId: entry.cloudLane.instanceId,
-            laneName: entry.lane.name,
-            askFirst: false,
-            keepChats: options?.keepChats,
-            onDeleted: () => {
-              if (entry.machineId) requestCrossMachineLanesForMachine(entry.machineId);
-              else void refreshLaneListInBackground();
-            },
-          });
-        }
-      })().catch((err) => {
-        setLaneActionError({ message: machineErrorText(err), kind: "failure" });
-      });
-    }
-    if (actionable.length === 0) return;
-
-    const deleteArgsByLaneId = new Map<string, DeleteLaneArgs>();
-    for (const lane of actionable) {
-      // Keyed by row key; `args.laneId` is filled with the lane's real id on
-      // its own machine at run time (see the runner below).
-      const args: DeleteLaneArgs = { laneId: lane.id, force: deleteForce };
-      args.deleteBranch = deleteSelection.localBranch;
-      if (deleteSelection.remoteBranch) {
-        args.deleteRemoteBranch = true;
-        args.remoteName = "origin";
-      }
-      deleteArgsByLaneId.set(lane.id, args);
-    }
-
-    const laneIds = actionable.map((lane) => lane.id);
+    const laneIds = picks.map((pick) => pick.target.key);
     completedLaneDeleteRefreshesRef.current = new Set(
       Array.from(completedLaneDeleteRefreshesRef.current).filter((laneId) => !laneIds.includes(laneId)),
     );
-    setDeleteProgressByLaneId((prev) => {
-      const next = { ...prev };
-      for (const laneId of laneIds) {
-        next[laneId] = createPendingLaneDeleteProgress(laneId);
-      }
-      return next;
-    });
     laneDeleteWarningMessagesRef.current.clear();
     moveAwayFromDeletingLanes(laneIds);
-
-    void (async () => {
-      const errors: string[] = [];
-      const results = await runLaneDeleteBatchWithConcurrency(
-        actionable,
-        async (lane) => {
-          const args = deleteArgsByLaneId.get(lane.id);
-          if (!args) return;
-          const target = resolveLaneTarget(lane.id);
-          if (!target.ok) throw new Error(target.reason);
-          await window.ade.lanes.delete({ ...args, laneId: target.laneId }, target.pin);
-          if (target.pin && target.machineId) requestCrossMachineLanesForMachine(target.machineId);
-        },
-      );
-      results.forEach((result) => {
-        if (result.status === "fulfilled") return;
-        const lane = result.lane;
-        errors.push(`${lane.name}: ${machineErrorText(result.reason)}`);
-        setDeleteProgressByLaneId((prev) => {
-          const next = { ...prev };
-          delete next[lane.id];
-          return next;
-        });
-      });
-      if (errors.length > 0) {
-        setLaneActionError({ message: errors.join("\n"), kind: "failure" });
-      }
-    })();
+    void runLaneDelete(picks);
   };
 
   // Why a bulk action leaves a lane out, or null when it acts on it: lanes must
@@ -1674,14 +1600,14 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   // is fine: archive/delete split it per machine and pin each lane to its own.
   const bulkSkipReason = useCallback((id: string): string | null => {
     const foreignRow = foreignRowByKey.get(id);
-    const blocked = foreignRow ? machineBlockedReason(foreignRow) : null;
+    const blocked = foreignRow && !isRestingCloudLane(foreignRow) ? machineBlockedReason(foreignRow) : null;
     if (blocked) return blocked;
     const lane = lanesById.get(id);
     if (!lane) return "no longer listed";
     if (lane.laneType === "primary") return "primary lane";
     if (deletingLaneIds.has(id)) return "already being deleted";
     return null;
-  }, [deletingLaneIds, foreignRowByKey, lanesById]);
+  }, [deletingLaneIds, foreignRowByKey, isRestingCloudLane, lanesById]);
   const bulkActionableLaneIds = useCallback(
     (laneIds: string[]) => laneIds.filter((id) => bulkSkipReason(id) == null),
     [bulkSkipReason],
@@ -1700,8 +1626,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     setManageInitialTab(initialTab);
     setManagedLaneIds(manageable);
     setLaneActionError(null);
-    setDeleteForce(false);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setManageOpen(true);
   }, [bulkActionableLaneIds, foreignRowByKey]);
 
@@ -1809,8 +1733,6 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     if (!lane || lane.laneType === "primary" || deletingLaneIds.has(targetId)) return;
     setManagedLaneIds([targetId]);
     setLaneActionError(null);
-    setDeleteForce(false);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setManageOpen(true);
     setPulsingLaneId(targetId);
     navigate(`${location.pathname}${buildLaneActionClearedSearch(location.search)}`, { replace: true });
@@ -2235,25 +2157,13 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     setManageInitialTab(null);
     setManagedLaneIds([laneId]);
     setLaneActionError(null);
-    setDeleteForce(false);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setManageOpen(true);
   }, [deletingLaneIds, foreignRowByKeyRef, revealLanesUnderMachineFilter, selectLane]);
 
   /* ---- Lanes on other machines: manage, archive, delete ---- */
 
   const foreignManageRow = foreignManageKey ? foreignRowByKey.get(foreignManageKey) ?? null : null;
-  const foreignManageMachineId = foreignManageRow?.machineId ?? null;
-  const foreignManageSessions = useRootAppStore((state) =>
-    foreignManageMachineId
-      ? (state.crossMachineLanesByMachineId[foreignManageMachineId]?.sessions ?? null)
-      : null,
-  );
-  const foreignManageSessionCount = useMemo(() => {
-    if (!foreignManageRow) return undefined;
-    const sessions = foreignManageSessions ?? [];
-    return sessions.filter((session) => session.laneId === foreignManageRow.lane.id && session.status === "running").length;
-  }, [foreignManageRow, foreignManageSessions]);
+  const foreignDeleteTargets = useLaneDeleteTargets(foreignManageRow?.lane, foreignManageRow?.pin, foreignManageRow?.key);
   // The lane left its machine's list (deleted elsewhere, machine gone): close.
   useEffect(() => {
     if (foreignManageKey && !foreignManageRow && !laneActionBusy) setForeignManageKey(null);
@@ -2262,48 +2172,38 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
   const openForeignManage = useCallback((row: MachineLane, initialTab: ManageLaneTab | null = null) => {
     if (row.lane.laneType === "primary") return;
     // A sleeping ADE Cloud lane is managed from the account: its size, free
-    // and delete need no wake. It opens on its Computer tab.
-    const restingCloudLane = !row.online && restingMachineIds.has(row.machineId)
-      && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id);
-    if (machineBlockedReason(row) && !restingCloudLane) return;
+    // and delete need no wake.
+    if (machineBlockedReason(row) && !isRestingCloudLane(row)) return;
     // Its row may be hidden by the Computer filter; the dialog comes first.
     revealLanesUnderMachineFilter([foreignLaneKey(row.machineId, row.lane.id)]);
-    setManageInitialTab(restingCloudLane ? "computer" : initialTab);
+    setManageInitialTab(initialTab);
     setLaneActionError(null);
-    setDeleteForce(false);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
     setForeignManageKey(row.key);
-  }, [cloud, restingMachineIds, revealLanesUnderMachineFilter]);
+  }, [isRestingCloudLane, revealLanesUnderMachineFilter]);
   openForeignManageRef.current = openForeignManage;
 
   /**
-   * Run one archive/delete against a lane on another machine. The target is
+   * Archives a lane on another machine. The target is
    * re-resolved from its row key at click time, so the pin is always the one
    * of the machine that reports this lane right now — never the tab's.
    */
-  const runForeignLaneAction = useCallback(async (
-    kind: "delete" | "archive",
-    status: string,
-    fn: (row: MachineLane & { pin: NonNullable<MachineLane["pin"]> }) => Promise<void>,
-  ): Promise<boolean> => {
+  const archiveForeignLane = useCallback(async (): Promise<boolean> => {
     const key = foreignManageKey;
     const row = key ? foreignRowByKeyRef.current.get(key) ?? null : null;
     if (!row || row.lane.laneType === "primary") return false;
-    const reason = machineBlockedReason(row);
+    // The account archives a sleeping cloud lane, with no wake.
+    const reason = isRestingCloudLane(row) ? null : machineBlockedReason(row);
     if (reason || !row.pin) {
       setLaneActionError({ message: reason ?? `${row.machineName} is unavailable`, kind: "status" });
       return false;
     }
-    const target = { ...row, pin: row.pin };
     setLaneActionBusy(true);
-    setLaneActionKind(kind);
-    setLaneActionStatus(status);
+    setLaneActionStatus("Archiving lane...");
     setLaneActionError(null);
     try {
-      await fn(target);
+      await archiveLane(row.lane.id, row.pin);
       clearForeignSelection(row.key);
       setForeignManageKey(null);
-      setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
       return true;
     } catch (err) {
       setLaneActionError({ message: machineErrorText(err), kind: "failure" });
@@ -2311,108 +2211,10 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
     } finally {
       setLaneActionBusy(false);
       setLaneActionStatus(null);
-      setLaneActionKind(null);
       // That machine has no change feed here; ask the shared union to re-read it.
       requestCrossMachineLanesForMachine(row.machineId);
     }
-  }, [clearForeignSelection, foreignManageKey, foreignRowByKeyRef]);
-
-  const archiveForeignLane = useCallback(() => runForeignLaneAction(
-    "archive",
-    "Archiving lane...",
-    (row) => window.ade.lanes.archive({ laneId: row.lane.id }, row.pin),
-  ), [runForeignLaneAction]);
-
-  const deleteForeignLane = useCallback((options?: CloudLaneDeleteOptions) => {
-    const key = foreignManageKey;
-    const row = key ? foreignRowByKeyRef.current.get(key) ?? null : null;
-    if (!row || row.lane.laneType === "primary") return;
-    // A sleeping ADE Cloud lane is deleted from the account, with no wake.
-    const restingCloudLane = !row.online && restingMachineIds.has(row.machineId)
-      && row.pin != null && cloud.isCloudLane(row.pin, row.lane.id);
-    const reason = restingCloudLane ? null : machineBlockedReason(row);
-    if (reason || !row.pin) {
-      setLaneActionError({ message: reason ?? `${row.machineName} is unavailable`, kind: "status" });
-      return;
-    }
-    const target = { ...row, pin: row.pin };
-    // An ADE Cloud lane goes with its computer: one account-level delete, warned only when work isn't on GitHub.
-    if (cloud.deleteIfCloudLane({
-      pin: target.pin,
-      laneId: target.lane.id,
-      laneName: target.lane.name,
-      machineId: target.machineId,
-      keepChats: options?.keepChats,
-      onDeleted: () => clearForeignSelection(target.key),
-    })) {
-      setForeignManageKey(null);
-      setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
-      setLaneActionError(null);
-      return;
-    }
-    const args: DeleteLaneArgs = {
-      laneId: target.lane.id,
-      force: deleteForce,
-      deleteBranch: deleteSelection.localBranch,
-    };
-    if (deleteSelection.remoteBranch) {
-      args.deleteRemoteBranch = true;
-      args.remoteName = "origin";
-    }
-
-    // Background it like the local path and the Work tab do: close the dialog
-    // first, mark the row as deleting, and let the delete run on its own. That
-    // machine has no change feed here, so the pending entry is cleared when the
-    // promise settles rather than by a progress event.
-    setDeleteProgressByLaneId((prev) => ({
-      ...prev,
-      [target.key]: createPendingLaneDeleteProgress(target.key),
-    }));
-    setForeignManageKey(null);
-    setDeleteSelection(EMPTY_LANE_DELETE_SELECTION);
-    setLaneActionError(null);
-
-    void window.ade.lanes.delete(args, target.pin)
-      .then(() => {
-        clearForeignSelection(target.key);
-      })
-      .catch(async (error) => {
-        // The answer was lost, not the delete: the row stays "deleting" while
-        // that machine is checked, and a lane that left was deleted after all.
-        if (isRemoteOutcomeUnknownError(error) && await confirmForeignLaneDeleted(target.machineId, target.lane.id).catch((confirmError) => {
-          captureError(confirmError, { fingerprint: ["lanes", "confirm-foreign-delete"] });
-          return false;
-        })) {
-          clearForeignSelection(target.key);
-          return;
-        }
-        showToast({
-          title: `Could not delete ${target.lane.name}`,
-          message: machineErrorText(error),
-          tone: "error",
-          durationMs: 0,
-        });
-      })
-      .finally(() => {
-        setDeleteProgressByLaneId((prev) => {
-          if (!prev[target.key]) return prev;
-          const next = { ...prev };
-          delete next[target.key];
-          return next;
-        });
-        requestCrossMachineLanesForMachine(target.machineId);
-      });
-  }, [
-    clearForeignSelection,
-    cloud,
-    deleteForce,
-    deleteSelection,
-    foreignManageKey,
-    foreignRowByKeyRef,
-    requestCrossMachineLanesForMachine,
-    restingMachineIds,
-    setDeleteProgressByLaneId,
-  ]);
+  }, [clearForeignSelection, foreignManageKey, foreignRowByKeyRef, isRestingCloudLane]);
 
   const contextMenuForeignRow = laneContextMenu ? foreignRowByKey.get(laneContextMenu.laneId) ?? null : null;
   const contextMenuForeignLanesById = useMemo(
@@ -2800,17 +2602,12 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
         managedLane={managedLane}
         managedLanes={managedLanes}
         allLanes={lanes}
-        deleteSelection={deleteSelection}
-        setDeleteSelection={setDeleteSelection}
-        deleteForce={deleteForce}
-        setDeleteForce={setDeleteForce}
-        chatSessionCount={managedLane ? (laneRuntimeById.get(managedLane.id)?.sessionCount ?? 0) : undefined}
+        deleteTargets={managedDeleteTargets}
         laneActionBusy={laneActionBusy}
         laneActionStatus={laneActionStatus}
         laneActionError={laneActionError}
-        laneActionKind={laneActionKind}
         onArchive={() => archiveManagedLanes().catch(() => false)}
-        onDelete={(options) => { deleteManagedLanes(options).catch(() => {}); }}
+        onDelete={deleteLanes}
         onAppearanceChanged={refreshLaneListInBackground}
         initialTab={manageInitialTab}
         runtimePin={tabLanePin}
@@ -2824,22 +2621,17 @@ export function LanesPage({ active = true }: { active?: boolean } = {}) {
           managedLane={foreignManageRow.lane}
           managedLanes={[foreignManageRow.lane]}
           allLanes={foreignLanes.realLanesByMachineId.get(foreignManageRow.machineId) ?? EMPTY_LANES}
-          deleteSelection={deleteSelection}
-          setDeleteSelection={setDeleteSelection}
-          deleteForce={deleteForce}
-          setDeleteForce={setDeleteForce}
-          chatSessionCount={foreignManageSessionCount}
+          deleteTargets={foreignDeleteTargets}
           laneActionBusy={laneActionBusy}
           laneActionStatus={laneActionStatus}
           laneActionError={laneActionError}
-          laneActionKind={laneActionKind}
           onArchive={archiveForeignLane}
-          onDelete={(options) => { void deleteForeignLane(options); }}
+          onDelete={deleteLanes}
           onAppearanceChanged={() => requestCrossMachineLanesForMachine(foreignManageRow.machineId)}
           initialTab={manageInitialTab}
           runtimePin={foreignManageRow.pin}
           cloudLaneIds={cloud.isCloudLane(foreignManageRow.pin, foreignManageRow.lane.id) ? new Set([foreignManageRow.lane.id]) : null}
-          resting={!foreignManageRow.online && restingMachineIds.has(foreignManageRow.machineId) && cloud.isCloudLane(foreignManageRow.pin, foreignManageRow.lane.id)}
+          resting={isRestingCloudLane(foreignManageRow)}
         />
       ) : null}
 

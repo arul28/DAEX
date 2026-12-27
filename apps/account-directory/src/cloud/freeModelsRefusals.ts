@@ -1,6 +1,7 @@
 import {
   ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL,
   ADE_FREE_MODELS_NO_ADS_REFUSAL,
+  ADE_FREE_MODELS_PLAN_REQUIRED_REFUSAL,
 } from "../../../desktop/src/shared/adeFreeModels";
 import type { FreeModelsRefusalCode, FreeModelsRefusalScope } from "./analytics";
 import type { CloudFreeModelsErrorCode } from "./contract";
@@ -15,7 +16,7 @@ import { json } from "./http";
 export const openAiError = (code: string, message: string, status: number, type = "invalid_request_error"): Response =>
   json({ error: { message, type, code } }, status);
 
-const COUNTRY_INFERENCE_ONLY_MESSAGE = "DAEX Free Models are available only in the US and Canada for now.";
+const COUNTRY_INFERENCE_ONLY_MESSAGE = "DAEX Free Models aren't available in your country right now.";
 const COUNTRY_WITH_FALLBACK_MESSAGE = "DAEX Free Models are available only in the US, Canada, the UK, and Australia for now.";
 export const countryRefusalMessage = (fallbackExpanded: boolean): string =>
   (fallbackExpanded ? COUNTRY_WITH_FALLBACK_MESSAGE : COUNTRY_INFERENCE_ONLY_MESSAGE);
@@ -33,6 +34,7 @@ const MESSAGES: Record<CloudFreeModelsErrorCode, string> = {
   // Its opening words are how older apps know this refusal (`adeFreeModelsRefusal.ts`, the iPhone's `CloudSponsored.swift`): keep them.
   free_models_no_cards: "DAEX Free Models are paid for by the ads in your chats. They are paused because no ad was asked for during a long stretch of work. Send a message with this chat on screen in DAEX: the ad it asks for brings them back.",
   free_models_no_ads: ADE_FREE_MODELS_NO_ADS_REFUSAL,
+  free_models_plan_required: ADE_FREE_MODELS_PLAN_REQUIRED_REFUSAL,
   free_models_connect_github: ADE_FREE_MODELS_CONNECT_GITHUB_REFUSAL,
 };
 export const STATUS: Record<CloudFreeModelsErrorCode, number> = {
@@ -48,6 +50,7 @@ export const STATUS: Record<CloudFreeModelsErrorCode, number> = {
   free_models_locked: 403,
   free_models_no_cards: 403,
   free_models_no_ads: 403,
+  free_models_plan_required: 403,
   free_models_connect_github: 403,
 };
 
@@ -88,6 +91,9 @@ export function retryAfter(answer: Response, waitMs: number): Response {
 
 /** A slowed account's (`free_models_no_cards`). */
 export const SLOWED_MESSAGE = "DAEX Free Models are slowed because no ad was asked for during a long stretch of work. Keep this chat on screen in DAEX; after this reply, your next message there brings back full speed.";
+export const BACKGROUND_SLOWED_MESSAGE = "Running at a slower pace while this chat is in the background. Open this chat in DAEX to return to full speed.";
+export const USER_SLOWED_MESSAGE = "You're temporarily slowed down due to heavy use. Please wait a moment.";
+export const MODEL_DAY_USED_MESSAGE = "You've used today's allowance for this model. It resets at midnight UTC. DeepSeek V4.1 Flash and GLM 5.3 Flash are still available right now.";
 /** The account's minute (`free_models`). */
 export const ACCOUNT_MINUTE_MESSAGE = "DAEX Free Models are at this account's limit for the minute.";
 /** The account's daily bar is used up. Apps show the reset in the person's own time beside it. */
@@ -97,13 +103,13 @@ export const GRAVITY_DAY_USED_MESSAGE = "You've reached today's limit for DeepSe
 /** Every account's minute together (`free_models_all`). */
 export const BUSY_MESSAGE = "DAEX Free Models are busy.";
 /** Every account's day on DAEX's own key is used up, for a model only that key runs. DeepSeek and GLM go on where Gravity runs them. */
-export const FLEET_DAY_USED_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek or GLM, or your own provider.";
-/** The same for a viewer in the UK or Australia, where every model runs on that key, so there is no DeepSeek or GLM to switch to. */
-export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to an OpenCode Zen free model or your own provider.";
+export const FLEET_DAY_USED_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to DeepSeek, GLM, or another provider you already have an account for.";
+/** The same for a viewer where every model runs on that key, so there is no DeepSeek or GLM to switch to. */
+export const FLEET_DAY_USED_ALL_MODELS_MESSAGE = "DAEX has given out all of today's free use of this model. It comes back at midnight UTC. Until then, switch to another provider you already have an account for.";
 /** `free_models_connect_github` where every model runs on DAEX's own key, so there is no DeepSeek or GLM to switch to. */
-export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. To raise it, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
+export const CONNECT_GITHUB_ALL_MODELS_MESSAGE = "You've used the smaller daily limit for these models. It resets at midnight UTC. Connect a GitHub account at least 30 days old in Settings to raise it, or switch to another provider you already have an account for.";
 /** Too many unverified accounts or calls on one network (`unverifiedLimit`). */
-export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. To keep using this model, connect a GitHub account at least 30 days old in Settings. Or switch to an OpenCode Zen free model or your own provider.";
+export const NETWORK_LIMIT_MESSAGE = "This network has reached its limit for unverified accounts. Connect a GitHub account at least 30 days old in Settings to keep using this model, or switch to another provider you already have an account for.";
 /** The turn's own ad request is still with Gravity: its answer decides a `free_models_no_ads`. */
 export const AD_CHECK_MESSAGE = "Checking for an ad to pay for this model.";
 export const AD_CHECK_WAIT_SECONDS = 3;

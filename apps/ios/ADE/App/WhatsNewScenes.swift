@@ -29,7 +29,7 @@ struct WhatsNewSceneView: View {
   private static let width: CGFloat = 346
 
   private var scale: CGFloat {
-    let fitted = min((shown.width - 44) / Self.width, (shown.height - 26) / scene.height)
+    let fitted = min((shown.width - 44) / Self.width, (shown.height - 44) / scene.height)
     return min(max(fitted, 0.86), 1.7)
   }
 

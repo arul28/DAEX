@@ -173,12 +173,52 @@
 .ade-sponsored-facts li[data-fine] svg { margin-top: 2px; }
 .ade-sponsored--consent .ade-sponsored-actions { margin-top: 14px; }
 
-/* Above the prompt box: the composer's width, the latest reply's card. The
-   top row holds the buttons, so the ad gets the full width and wraps, never cut off. */
+/* Above the prompt box: the composer's width, ultra-clean docked sponsored card.
+   Subtle surface separation, crisp Sponsored micro-label pill, balanced padding,
+   and clean ? / X buttons in both dark and light mode. */
 .ade-sponsored--dock {
-  gap: 3px;
+  gap: 5px;
   margin: 0;
-  padding: 8px 10px 9px 12px;
+  padding: 9px 11px 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--kit-rule) 92%, transparent);
+  border-radius: var(--radius-lg, 12px);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+  box-shadow: 0 1px 2px color-mix(in srgb, #000 8%, transparent);
+}
+.ade-sponsored--dock .ade-sponsored-head {
+  gap: 6px;
+}
+.ade-sponsored--dock .ade-sponsored-brand + .ade-sponsored-label::before {
+  content: none;
+  margin-right: 0;
+}
+.ade-sponsored--dock .ade-sponsored-label {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--kit-rule) 95%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-fg) 3.5%, transparent);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  line-height: 1.35;
+  color: var(--kit-text-3);
+}
+.ade-sponsored--dock .ade-sponsored-cta {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.ade-sponsored--dock .ade-sponsored-why,
+.ade-sponsored--dock .ade-sponsored-hide {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 .ade-sponsored-dock-line {
   min-width: 0;
@@ -186,6 +226,8 @@
   border: 0;
   background: transparent;
   text-align: left;
+  font-size: 12.5px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
@@ -193,6 +235,117 @@
 .ade-sponsored-dock-line:focus-visible { outline: 2px solid var(--adec-400); outline-offset: 1px; }
 .ade-sponsored-dock-title { font-weight: 600; color: var(--color-fg); }
 .ade-sponsored-dock-text { color: var(--kit-text-2); }
+
+/* Web ad-blocker inline recovery card (`SponsoredAdBlockerCard` in SponsoredCards.tsx).
+   Follows DAEX's quiet-ink chat card design language (`chatCardPrimitives.tsx`, `turnFailureCard.css`):
+   translucent neutral surface, crisp hairline border, subtle 2px accent rail, amber/emerald glyph only. */
+.ade-sponsored--adblock {
+  position: relative;
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  column-gap: 11px;
+  margin: 0;
+  padding: 11px 13px 11px 14px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  border-radius: var(--radius-lg, 12px);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+}
+.ade-sponsored--adblock::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: color-mix(in srgb, var(--kit-warn, #f59e0b) 72%, transparent);
+}
+.ade-sponsored-adblock-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 8%, transparent);
+  color: var(--kit-warn, #f59e0b);
+}
+.ade-sponsored-adblock-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 3px;
+}
+.ade-sponsored--adblock .ade-sponsored-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  line-height: 1.35;
+  color: var(--color-fg);
+}
+.ade-sponsored-adblock-copy {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--kit-text-2);
+}
+.ade-sponsored-adblock-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+  flex-wrap: wrap;
+}
+.ade-sponsored-adblock-hint {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--kit-text-2);
+}
+.ade-sponsored--adblock-ok {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 9px;
+  margin: 0;
+  padding: 9px 12px 9px 14px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  border-radius: var(--radius-lg, 12px);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, var(--chat-panel-bg-strong, var(--color-bg, transparent)));
+}
+.ade-sponsored--adblock-ok::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: color-mix(in srgb, #10b981 72%, transparent);
+}
+.ade-sponsored-adblock-ok-icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 8%, transparent);
+  color: color-mix(in srgb, #10b981 85%, var(--color-fg));
+}
+.ade-sponsored-adblock-ok-copy {
+  margin: 0;
+  min-width: 0;
+  flex: 1;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--color-fg);
+}
 /* A card for a lane this chat made: one quiet line above it names the lane it keeps at the ad price. */
 .ade-sponsored-routed { display: flex; flex-direction: column; gap: 3px; width: 100%; }
 .ade-sponsored-routed-label {
@@ -391,17 +544,11 @@
   flex-direction: column;
   gap: 12px;
 }
-.ade-sponsored-why-kicker {
-  font-size: 10.5px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--adec-400);
-}
 .ade-sponsored-why-title {
-  margin: 2px 0 0;
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   line-height: 1.3;
   color: var(--color-fg);
 }
@@ -411,40 +558,124 @@
   line-height: 1.5;
   color: var(--kit-text-2);
 }
-.ade-sponsored-why-box {
+.ade-sponsored-why-source-wrap {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--kit-rule);
-  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
 }
 .ade-sponsored-why-box-label {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.03em;
+  letter-spacing: 0.04em;
   color: var(--kit-text-3);
 }
-.ade-sponsored-why-row {
+.ade-sponsored-why-source {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  align-items: center;
   gap: 10px;
-  font-size: 12px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--kit-rule);
+  background: color-mix(in srgb, var(--color-fg) 2.5%, transparent);
+  text-align: left;
+  color: var(--color-fg);
 }
-.ade-sponsored-why-row-name { font-weight: 500; color: var(--color-fg); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ade-sponsored-why-row-meta { font-size: 11px; color: var(--kit-text-3); flex: none; }
-.ade-sponsored-why-note { margin: 0; padding-top: 7px; border-top: 1px solid var(--kit-rule); font-size: 11.5px; line-height: 1.45; color: var(--kit-text-3); }
-.ade-sponsored-why-turnoff {
+.ade-sponsored-why-source--link {
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.ade-sponsored-why-source--link:hover {
+  border-color: color-mix(in srgb, var(--color-fg) 18%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+}
+.ade-sponsored-why-source--link:focus-visible {
+  outline: 2px solid var(--adec-400);
+  outline-offset: 1px;
+}
+.ade-sponsored-why-source-icon {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-fg) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-fg) 8%, transparent);
+  color: var(--kit-text-2);
+}
+.ade-sponsored-why-live-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 2px solid var(--color-bg, #111);
+  background: #10b981;
+  box-sizing: content-box;
+}
+.ade-sponsored-why-source-main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--kit-rule) 85%, transparent);
-  background: color-mix(in srgb, var(--color-fg) 3.5%, transparent);
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
 }
-.ade-sponsored-why-turnoff-title { font-size: 12px; font-weight: 600; color: var(--color-fg); }
-.ade-sponsored-why-turnoff-copy { margin: 0; font-size: 11.5px; line-height: 1.48; color: var(--kit-text-2); }
+.ade-sponsored-why-source-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--color-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ade-sponsored-why-source-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.ade-sponsored-why-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--color-fg) 9%, transparent);
+  background: color-mix(in srgb, var(--color-fg) 3%, transparent);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--kit-text-2);
+}
+.ade-sponsored-why-pill--current {
+  border-color: color-mix(in srgb, var(--adec-400) 28%, transparent);
+  background: color-mix(in srgb, var(--adec-400) 10%, transparent);
+  color: var(--color-fg);
+}
+.ade-sponsored-why-source-action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--kit-text-3);
+  transition: color 120ms ease, transform 120ms ease;
+}
+.ade-sponsored-why-source--link:hover .ade-sponsored-why-source-action {
+  color: var(--color-fg);
+}
+.ade-sponsored-why-source--link:hover .ade-sponsored-why-source-action svg {
+  transform: translateX(2px);
+}
+.ade-sponsored-why-controls {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.48;
+  color: var(--kit-text-3);
+}
