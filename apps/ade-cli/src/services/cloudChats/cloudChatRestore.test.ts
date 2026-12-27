@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -57,8 +58,22 @@ describe("restoreCloudChat for a CLI", () => {
       },
     } satisfies CloudChatRestoreDeps;
     const args = { fromMachineKey: "key-old", chatId: "cli-1", laneId: "lane-1", modelId: null, prompt: "Go on.", clientMessageId: "m1", kind: "cli" as const };
-    return { steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
+    return { api, steps, groups, places, warnings, run: () => restoreCloudChat(deps, args) };
   };
+
+  it("falls back to a fresh CLI after an unavailable or corrupt capsule, reporting only the corrupt one", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const busy = setup({ copy: true });
+      busy.api.readCapsulePart = async () => { throw new Error("busy"); };
+      await busy.run();
+      expect(issues).toEqual([]);
+      const damaged = setup({ copy: true });
+      damaged.api.readCapsulePart = async () => Buffer.alloc(capsuleBytes.length);
+      await damaged.run();
+      expect(damaged.steps[0]).toBe("restore cli-1 fresh");
+      expect(issues).toEqual([["brain", "cloud_restore", "capsule_corrupt"]]);
+    });
+  });
 
   it("moves the saved copy only after the CLI runs here, moves nothing for a capsule-only CLI, and keeps a running CLI when the move fails", async () => {
     const withCopy = setup({ copy: true });

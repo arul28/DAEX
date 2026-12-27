@@ -42,6 +42,7 @@
  * log line names a chat's text, a lane name or a path.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -66,7 +67,7 @@ import {
   CLOUD_SESSION_MAX_PER_COMPUTER,
   cloudLaneColorOf,
 } from "../../../../account-directory/src/cloud/contract";
-import type { CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
+import { CloudApiError, type CloudApiClient } from "../../../../desktop/src/shared/cloudApiClient";
 import { nativeSubagentCopyId } from "../../../../desktop/src/shared/cloudSavedChats";
 import {
   ROUTINE_EVENT_FILTERS_PER_TOPIC,
@@ -1395,6 +1396,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
         report.sessions += 1;
       } catch (error) {
         copiesSaved = false;
+        if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+          reportBrainServiceProblem("cloud_save", "session_bad_request");
+        }
         logger.warn("cloud.rest_save_session_failed", { sessionId: row.id, error: errorText(error) });
       }
     });
@@ -1627,6 +1631,9 @@ export function createCloudRestSave(deps: CloudRestSaveDeps): CloudRestSave {
             // A chat with a turn running, a server that refused: tried again at the next save.
             copiesSaved = false;
             report.skipped += 1;
+            if (error instanceof CloudApiError && error.status === 400 && error.code === "bad_request") {
+              reportBrainServiceProblem("cloud_save", "capsule_bad_request");
+            }
             logger.warn("cloud.rest_capsule_failed", { sessionId: row.id, error: errorText(error) });
           }
         });

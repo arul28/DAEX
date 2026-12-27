@@ -10,6 +10,7 @@
  * failure here never touches the chat. No chat text reaches the logs.
  */
 
+import { reportBrainServiceProblem } from "../../sentry/brainServiceProblem";
 import fs from "node:fs";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -829,6 +830,10 @@ export function createCloudChatUploader(deps: CloudChatUploaderDeps): CloudChatU
       }
       if (!response.ok) {
         const code = await response.json().then((body: { error?: { code?: string } }) => body?.error?.code ?? null).catch(() => null);
+        // Only malformed parts fail deterministically. Quota, conflict and network failures can clear.
+        if ((response.status === 400 && code === "bad_request") || (response.status === 413 && code === "part_too_large")) {
+          reportBrainServiceProblem("cloud_save", response.status === 400 ? "chat_bad_request" : "chat_part_too_large");
+        }
         // The account cap gets its own line so it's easy to spot. Either way the next turn tries again.
         log?.warn(code === "account_full" ? "cloud.chat_upload_account_full" : "cloud.chat_upload_failed", { sessionId, seq, status: response.status, code });
         stillStale();

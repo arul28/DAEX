@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import { createRequire } from "node:module";
 import { describe, expect, it, vi } from "vitest";
 import { createLaneShareRightsStore, ensureLaneShareRightsSchema } from "../../../../desktop/src/main/services/lanes/laneShareRightsStore";
@@ -513,6 +514,25 @@ describe("lane share move consent", () => {
     expect(await ended(moveId("8"))).toBe("cancelled");
     expect(await discardedOnce).toBe("lane-new");
     moves.dispose();
+  });
+
+  it("reports only a local landing defect when a shared move fails after acceptance", async () => {
+    await withBrainIssueRecorder(async (issues) => {
+      const { moves, landed, ended } = makeMoves();
+      try {
+        for (const [n, error] of [["a", new Error("Repository unavailable")], ["b", new TypeError("private branch")]] as const) {
+          landed.mockRejectedValueOnce(error);
+          await offer(moves, n);
+          moves.respond({ moveId: moveId(n), accept: true });
+          await moves.guestCommand(guest(), { op: "begin", moveId: moveId(n), payload: payload(moveId(n)) });
+          await moves.guestCommand(guest(), { op: "finish", moveId: moveId(n) });
+          expect(await ended(moveId(n))).toBe("failed");
+          expect(issues).toEqual(n === "a" ? [] : [["brain", "lane_share_move", "land_defect"]]);
+        }
+      } finally {
+        moves.dispose();
+      }
+    });
   });
 
   it("never lands a bundle whose checksum does not match", async () => {

@@ -1,3 +1,4 @@
+import { withBrainIssueRecorder } from "../../test/brainIssueRecorder";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,7 +7,7 @@ import {
   createAccountVaultStore,
   type AccountVaultRelay,
 } from "./accountVaultStore";
-import { PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
+import { PushRelayUnreachableError, PushRelayRequestError, type AccountVaultItem } from "../push/pushRelayClient";
 import { recordAccountChangeMarks } from "./accountChangeMarks";
 import { isAccountVaultItemUploaded } from "../../../../desktop/src/shared/types/accountVault";
 
@@ -63,6 +64,27 @@ describe("account vault store", () => {
       getDeviceId: () => "this-machine",
       ...override,
     });
+
+  it("keeps a pending vault write through malformed replies and reports only the sustained upload failure", async () => {
+    vi.useFakeTimers();
+    try {
+      await withBrainIssueRecorder(async (issues) => {
+        const store = makeStore();
+        store.set("all", "provider_key", "anthropic", "private-fixture");
+        for (let pass = 0; pass < 3; pass += 1) {
+          vi.setSystemTime(Date.now() + 180_000);
+          relay.putAccountVault.mockRejectedValueOnce(new PushRelayUnreachableError("invalid_response"));
+          expect(await store.sync()).toBe("failed");
+        }
+        expect(issues).toEqual([["brain", "vault_sync", "upload_stalled_invalid_response"]]);
+        expect(await store.sync()).toBe("ready");
+        expect(relay.putAccountVault).toHaveBeenCalledTimes(4);
+        expect(store.get("all", "provider_key", "anthropic")).toBe("private-fixture");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("answers a read from the cache without touching the network", () => {
     const store = makeStore();
