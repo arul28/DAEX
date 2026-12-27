@@ -5,7 +5,7 @@ description: "Create, inspect, sync, commit, push, archive or rebase DAEX lanes 
 
 # DAEX lanes and git
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 ## Lanes
 

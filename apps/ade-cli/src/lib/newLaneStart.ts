@@ -1,0 +1,69 @@
+import { BRAND } from "../../../desktop/src/shared/brand";
+import { quotePrintedWord } from "../../../desktop/src/shared/shell";
+
+const LANE_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--lane", "--lane-id", "--lane-name", "--name", "--description", "--desc", "--from", "--on", "--branch-name", "--existing-branch",
+]);
+const LANE_FLAGS: ReadonlySet<string> = new Set(["--auto-create-lane", "--create-lane", "--new-lane"]);
+const PROMPT_FLAGS: ReadonlySet<string> = new Set(["--prompt", "--message", "--initial-input", "--prompt-file", "--text-file"]);
+
+/** The `daex new chat` flags that are about the chat, ready to paste: no lane flag, and the prompt as a placeholder. */
+export function newChatFlagsWithoutLane(args: readonly string[]): string {
+  const kept: string[] = [];
+  let hasPrompt = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    if (token === "--") {
+      hasPrompt = true;
+      break;
+    }
+    const flag = token.split("=", 1)[0]!;
+    if (LANE_FLAGS.has(flag)) continue;
+    const isPrompt = PROMPT_FLAGS.has(flag);
+    if (isPrompt || LANE_VALUE_FLAGS.has(flag)) {
+      hasPrompt ||= isPrompt;
+      if (token === flag) index += 1;
+      continue;
+    }
+    kept.push(quotePrintedWord(token));
+  }
+  return [...kept, ...(hasPrompt ? ['--prompt "<the same prompt>"'] : [])].join(" ");
+}
+
+/**
+ * `daex new chat --lane auto` stopped after it made the lane, or may have: the
+ * same command again would make a second lane and a second helper, so the error
+ * names the one that goes on. Null when nothing was made.
+ */
+export function newLaneStartFailure(start: {
+  laneName: string;
+  /** `newChatFlagsWithoutLane` of the command. */
+  chatFlags: string;
+  /** The lane it made; null when that answer never came. */
+  laneId: string | null;
+  machine: string | null;
+  /** The failed step may have run: no answer came back. */
+  answerLost: boolean;
+}): { message: string; laneId?: string; nextAction: string } | null {
+  const { laneId, answerLost } = start;
+  if (!laneId && !answerLost) return null;
+  const on = start.machine ? ` --machine ${quotePrintedWord(start.machine)}` : "";
+  const goOn = `\`daex new chat${on} --lane ${laneId ?? "<its id>"}${start.chatFlags ? ` ${start.chatFlags}` : ""}\``;
+  if (!laneId) {
+    return {
+      message: `The answer got lost, so lane "${start.laneName}" may exist. No chat was started.`,
+      nextAction: `Look for the lane first: \`daex lanes list${on} --text\`. It is there: start the chat in it with ${goOn}. It is not there: start again.`,
+    };
+  }
+  return answerLost
+    ? {
+        message: `${BRAND.NAME} made lane ${laneId}, but the answer about its chat got lost, so the chat may exist.`,
+        laneId,
+        nextAction: `Look for the chat first: \`daex chat list --lane ${laneId}${on} --text\`. It is not there: start it in that lane with ${goOn}.`,
+      }
+    : {
+        message: `${BRAND.NAME} made lane ${laneId}, but its chat did not start.`,
+        laneId,
+        nextAction: `Start the chat in that lane, never in a second one: ${goOn}.`,
+      };
+}

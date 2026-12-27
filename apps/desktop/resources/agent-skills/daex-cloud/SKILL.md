@@ -5,12 +5,12 @@ description: "Before DAEX Cloud work (`daex cloud`): account plan prices/feature
 
 # DAEX Cloud
 
-DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same (older transcripts and prompts use it).
+DAEX was called ADE: the CLI is `daex`, and `ade …` still works the same.
 
 DAEX Cloud gives a lane its own Linux computer on the person's DAEX account. The
 computer sleeps when idle. The person manages lanes, not computers.
 
-It also has systems the person may lack. Ask first, with the cost in credits:
+It also has systems the person may lack, for when none of their own computers fits:
 - **Windows** (free 90-day trial, nothing to buy): `references/windows-vm.md`.
 - **Android:** a full computer (end of this file).
 - **Mac**, **iPhone:** only when `mac` or `iphone` is in the status (sections 2 and 6).
@@ -70,13 +70,13 @@ here or memory):
 - On some accounts, the DAEX Cloud iPhone: an iOS Simulator any machine uses,
   paid from the same credits (section 6). Only when `iphone` is in the status.
 
-Before you start a lane here, check that it belongs here: a new lane goes to one of the person's own computers first, also when you run on DAEX Cloud (daex-cli-control-plane, **Where a new lane goes**). A lane on DAEX Cloud gets its own computer at the size you pick (section 2); never make a computer without a lane.
+Before you start a lane here, check that it belongs here: the person named DAEX Cloud, or none of their own computers fits (daex-cli-control-plane, **Where a new lane goes**). A lane on DAEX Cloud gets its own computer at the size you pick (section 2); never make a computer without a lane.
 
 ## 1. Read the status first, every time
 
 `daex cloud status --json`. Over DAEX MCP: the `daex` tool with `["cloud","status","--json"]`.
 
-- If `canStartLane.ok` is false, tell the person `canStartLane.reason` as it is, and stop.
+- If `canStartLane.ok` is false, tell the person `canStartLane.reason` as it is, and go on with other work.
 - Never work around a limit: no other size, no copy, no delete to make room.
 - Take sizes, credit rates, credits, computers, limits and prices from this answer, never from memory. Plan questions: `plans` lists each plan's price, computers, credits (`hoursOnSizes` says them as time on each size), whether outside agents may use it and the price of an extra hour (`current` is theirs).
 - Say credits as time on a size ("50 hours on a Medium, 20 on a Large"), never as a multiplier, and never say Small uses "0 credits": Small computers never use credits.
@@ -212,7 +212,7 @@ daex cloud runner stop --text                     # put it to sleep when done
 daex cloud runner delete --text                   # remove it when no longer needed
 ```
 
-- **Never start paid cloud compute automatically.** Start a borrowed runner only when the person asks directly or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`). If the local machine is under heavy load, **offer in the chat thread** (naming the size/OS and credit rate from `daex cloud status`) instead of auto-starting or popping unsolicited approval cards.
+- **When to borrow:** the person asks or tags `@DAEX Cloud` (`@cloud:linux`, `@cloud:linux?size=medium`, `@cloud:mac`), or this computer is busy or lacks the system and none of their own computers fits. DAEX's card asks, with the cost: don't ask in chat.
 - **OS & size:** Linux supports `small`, `medium`, `large`, and `xlarge` (`--size`, default `defaultSize`); macOS uses `--os mac` (fixed spec). Linux runners reuse warm per-repo snapshots when present.
 - **Isolation & limits:** Each borrowing chat gets its own private runner (counts toward the plan's computer limit; no 1-per-account cap). Never target another DAEX Cloud lane's computer with `--machine` — per-lane cloud VMs are internal and refused for cross-machine borrowing.
 - **It goes with the chat:** deleting the chat or its lane deletes what it borrowed; archiving puts it to sleep. Push or copy back anything you need from it first.
@@ -294,7 +294,8 @@ Use `daex cloud update <machine>` only to update now or to retry a failed one.
 
 Android needs a full computer. Start the lane at that size: `daex chat create
 --machine cloud --size large ...` (`xlarge` for a big build). Your chat needs
-Android but runs on a standard computer (`daex android start` says so): tell the
+Android but runs on a standard computer (`daex android start` says so): use an
+emulator on an own computer that fits (`daex devices --text`). None fits: tell the
 person, commit and push the lane's branch, then start a lane on a full computer
 on that branch: `daex lanes create --machine cloud --size large --existing-branch
 <branch> --name "<name>"`. Then start a chat there: `daex chat create --machine
