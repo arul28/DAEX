@@ -249,6 +249,7 @@ const CopilotShellAuthCard = lazy(() =>
 import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
+import { isUnsupportedRemoteCommandError } from "../../webclient/adapter/infra/commandCaller";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
 import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
 import {
@@ -24710,6 +24711,8 @@ function AgentChatPaneContent({
       ? pendingNativeControlUpdateRef.current.promise
       : null;
     const updateId = ++nativeControlUpdateCounterRef.current;
+    const unsupportedWebUpdate = (error: unknown) =>
+      isWebClientMode() && isUnsupportedRemoteCommandError(error) && error.action === "chat.updateSession";
 
     const updatePromise = (async () => {
       if (previousUpdate) {
@@ -24743,7 +24746,9 @@ function AgentChatPaneContent({
         void refreshSessions().catch(() => {});
       } catch (err) {
         void refreshSessions().catch(() => {});
-        setError(plainErrorText(err, `${BRAND.NAME} couldn't change that chat setting.`));
+        setError(unsupportedWebUpdate(err)
+          ? `That chat setting wasn't saved. Reconnect or update ${BRAND.NAME} on that computer and try again.`
+          : plainErrorText(err, `${BRAND.NAME} couldn't change that chat setting.`));
         throw err;
       } finally {
         const pending = pendingNativeControlUpdateRef.current;
@@ -24762,7 +24767,15 @@ function AgentChatPaneContent({
       promise: updatePromise,
     };
 
-    await updatePromise;
+    // Send awaits the original rejection above and keeps the draft. The
+    // pickers fire and forget, so report the refusal here instead of leaking
+    // a second rejected promise to the browser.
+    try {
+      await updatePromise;
+    } catch (error) {
+      if (!unsupportedWebUpdate(error)) throw error;
+      captureError(error, { handled: true, level: "error" });
+    }
   }, [
     draftLaunchConfigScopeKey,
     isPersistentIdentitySurface,
