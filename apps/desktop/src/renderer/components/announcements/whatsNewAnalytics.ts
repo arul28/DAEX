@@ -7,18 +7,19 @@ export type WhatsNewPageEnd = "completed" | "moved_on" | "dismissed" | "abandone
 const READ_FROM_MS = 1_000;
 
 /**
- * One "What's new" page read, sent once when the person leaves it: one event a
- * page, so paging through the whole catalogue from Help stays within the
- * minute's budget. Never the account, project or what the page showed.
+ * One "What's new" page read, sent when the person leaves it. True when it
+ * counted: the window then never sends that page again, so paging through the
+ * whole catalogue from Help and back stays within the minute's budget. Never
+ * the account, project or what the page showed.
  */
 export function trackWhatsNewPageViewed({ pageId, trigger, durationMs, end }: {
   pageId: WhatsNewPageAnalyticsId;
   trigger: WhatsNewTrigger;
   durationMs: number;
   end: WhatsNewPageEnd;
-}): void {
+}): boolean {
   // Its button was pressed, however fast: that counts.
-  if (durationMs < READ_FROM_MS && end !== "completed") return;
+  if (durationMs < READ_FROM_MS && end !== "completed") return false;
   void window.ade?.analytics?.capture({
     event: "ade_feature_used",
     properties: {
@@ -32,4 +33,5 @@ export function trackWhatsNewPageViewed({ pageId, trigger, durationMs, end }: {
       duration_ms: Math.round(durationMs),
     },
   }).catch(() => undefined);
+  return true;
 }

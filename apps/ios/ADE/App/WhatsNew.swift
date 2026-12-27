@@ -243,20 +243,21 @@ struct WhatsNewPage: Identifiable, Equatable {
     ),
   ]
 
-  /// Whether this account can use it. Asked each time, never kept.
-  @MainActor var isAvailable: Bool {
+  /// Whether this account can use it, nil while that is not known yet: the page
+  /// does not show then, but keeps its chance to (`WhatsNewSeen`). Asked each
+  /// time, never kept.
+  @MainActor var isOffered: Bool? {
     switch id {
     case "claude-gpt-free":
-      guard let state = AccountCloudStore.shared.account?.freeModels, state.available else { return false }
+      guard let account = AccountCloudStore.shared.account else { return nil }
+      guard let state = account.freeModels, state.available else { return false }
       return state.modelIds.contains { workAdeFreeModel(modelId: $0)?.alias == "gpt-6-luna" }
     case Self.textYourScoutId:
-      return WhatsNewOffers.scoutTexts
+      return WhatsNewOffers.shared.scoutTexts
     default:
       return true
     }
   }
-
-  @MainActor static var available: [WhatsNewPage] { all.filter(\.isAvailable) }
 }
 
 /// Tile colours shared across pages (desktop `TINT`).
@@ -269,18 +270,33 @@ enum WhatsNewTint {
 
 /// What only the account server knows about a page.
 @MainActor
-enum WhatsNewOffers {
-  /// This account may text a scout. The server hides it while it is off or no
-  /// spot is left, and the page must not promise it then. Unknown is no.
-  private(set) static var scoutTexts = false
+final class WhatsNewOffers: ObservableObject {
+  static let shared = WhatsNewOffers()
 
-  static func read() async {
-    guard let client = await SyncService.shared?.cloudServerClient(),
-          let texts = try? await client.scoutTexts() else {
-      scoutTexts = false
-      return
-    }
-    if case .hidden = texts { scoutTexts = false } else { scoutTexts = true }
+  @Published private var scoutTextsAnswer: (userId: String, offered: Bool)?
+
+  /// This account may text a scout. The server hides it while it is off or no
+  /// spot is left, and the page must not promise it then. Nil while the
+  /// account signed in now has no answer: another account's never counts.
+  var scoutTexts: Bool? {
+    guard let answer = scoutTextsAnswer, answer.userId == AccountService.shared.identity?.userId else { return nil }
+    return answer.offered
+  }
+
+  /// A read that fails keeps this account's last answer.
+  func read() async {
+    guard let userId = AccountService.shared.identity?.userId,
+          let client = await SyncService.shared?.cloudServerClient() else { return }
+    let offered: Bool
+    do {
+      switch try await client.scoutTexts() {
+      // Nil: an older server, without texting.
+      case nil, .hidden?: offered = false
+      default: offered = true
+      }
+    } catch { return }
+    guard AccountService.shared.identity?.userId == userId else { return }
+    scoutTextsAnswer = (userId, offered)
   }
 }
 
@@ -288,10 +304,14 @@ enum WhatsNewOffers {
 ///
 /// Once per update, like the desktop: a page has its one chance in the first
 /// window that opens after it arrives with an app update. One left over then
-/// waits in Settings, so an update without new pages opens nothing.
+/// waits in Settings, so an update without new pages opens nothing. Only a page
+/// that window could not offer yet (the account's answer had not come) keeps
+/// its chance, for the next version's window: never a second one in this one.
 enum WhatsNewSeen {
   private static let seenKey = "ade.whatsNew.seen.v1"
   private static let offeredKey = "ade.whatsNew.offered.v1"
+  private static let heldKey = "ade.whatsNew.held.v1"
+  private static let heldVersionKey = "ade.whatsNew.heldVersion.v1"
   private static let pagesAtOnce = 2
   /// The pages of the versions before `offeredKey`: not new to a phone that ran one.
   private static let firstPages = ["free-gpt-models", "free-models", "ade-cloud", "phone-pull-requests", "chats-every-machine"]
@@ -306,13 +326,21 @@ enum WhatsNewSeen {
 
   /// The pages to open by itself now, newest first, or none.
   @MainActor static func due(_ defaults: UserDefaults = .standard) -> [WhatsNewPage] {
-    Array(WhatsNewPage.available.filter { !isPast($0.id, defaults) }.prefix(pagesAtOnce))
+    Array(WhatsNewPage.all.filter { hasChance($0.id, defaults) && $0.isOffered == true }.prefix(pagesAtOnce))
   }
 
-  /// This page was shown here, or had its chance to be.
-  static func isPast(_ id: String, _ defaults: UserDefaults = .standard) -> Bool {
-    guard let seen = defaults.stringArray(forKey: seenKey) else { return true }
-    return seen.contains(id) || (defaults.stringArray(forKey: offeredKey) ?? firstPages).contains(id)
+  /// This page was not shown here, and may still open by itself in this version.
+  static func hasChance(_ id: String, _ defaults: UserDefaults = .standard) -> Bool {
+    guard let seen = defaults.stringArray(forKey: seenKey), !seen.contains(id) else { return false }
+    if !(defaults.stringArray(forKey: offeredKey) ?? firstPages).contains(id) { return true }
+    return held(defaults).contains(id) && defaults.string(forKey: heldVersionKey) != runningVersion
+  }
+
+  private static func held(_ defaults: UserDefaults) -> [String] { defaults.stringArray(forKey: heldKey) ?? [] }
+
+  private static var runningVersion: String {
+    let info = Bundle.main.infoDictionary
+    return "\(info?["CFBundleShortVersionString"] ?? "") (\(info?["CFBundleVersion"] ?? ""))"
   }
 
   static func markSeen(_ page: WhatsNewPage, _ defaults: UserDefaults = .standard) {
@@ -320,9 +348,22 @@ enum WhatsNewSeen {
     if !seen.contains(page.id) { defaults.set(seen + [page.id], forKey: seenKey) }
   }
 
-  /// A window opened: every page this version has got its chance.
-  static func markOpened(_ defaults: UserDefaults = .standard) {
+  /// A window opened: every page this version has got its chance, but for one
+  /// not known yet to be there for this account.
+  @MainActor static func markOpened(_ defaults: UserDefaults = .standard) {
+    let heldBefore = held(defaults), seen = defaults.stringArray(forKey: seenKey) ?? []
+    let undecided = WhatsNewPage.all.filter { page in
+      page.isOffered == nil && !seen.contains(page.id) && (hasChance(page.id, defaults) || heldBefore.contains(page.id))
+    }
+    defaults.set(undecided.map(\.id), forKey: heldKey)
+    defaults.set(runningVersion, forKey: heldVersionKey)
     defaults.set(WhatsNewPage.all.map(\.id), forKey: offeredKey)
+  }
+
+  /// Settings lists these now: a held one among them has had its chance.
+  static func markListed(_ ids: [String], _ defaults: UserDefaults = .standard) {
+    let before = held(defaults), left = before.filter { !ids.contains($0) }
+    if left.count < before.count { defaults.set(left, forKey: heldKey) }
   }
 }
 

@@ -48,6 +48,40 @@ private struct WhatsNewPageEdges: Shape {
   func path(in rect: CGRect) -> Path { Path(rect.insetBy(dx: 0, dy: -400)) }
 }
 
+/// The window as the app opens it: only pages this account is known to have.
+/// It follows the account's answers while it is open. A page an answer allows
+/// joins the list of all pages; one that hung on an account that is gone
+/// leaves.
+struct WhatsNewLiveSheet: View {
+  /// The pages it opened by itself for, or nil for all of them (Settings).
+  var showing: WhatsNewShowing? = nil
+
+  @ObservedObject private var account = AccountService.shared
+  @ObservedObject private var cloud = AccountCloudStore.shared
+  @ObservedObject private var offers = WhatsNewOffers.shared
+  @Environment(\.dismiss) private var dismiss
+
+  private var pages: [WhatsNewPage] { (showing?.pages ?? WhatsNewPage.all).filter { $0.isOffered == true } }
+
+  var body: some View {
+    let ids = pages.map(\.id)
+    WhatsNewSheet(pages: pages, automatic: showing != nil)
+      .onChange(of: ids, initial: true) {
+        if ids.isEmpty { dismiss() } else if showing == nil { WhatsNewSeen.markListed(ids) }
+      }
+      .task { if showing == nil { await askUntilKnown() } }
+  }
+
+  /// Asks again while an answer is missing (offline, a failed read).
+  private func askUntilKnown() async {
+    while !Task.isCancelled, WhatsNewPage.all.contains(where: { $0.isOffered == nil }) {
+      if offers.scoutTexts == nil { await offers.read() }
+      if cloud.account == nil, let sync = SyncService.shared { await cloud.refreshFreeModelsUsage(using: sync) }
+      try? await Task.sleep(for: .seconds(15))
+    }
+  }
+}
+
 struct WhatsNewSheet: View {
   let pages: [WhatsNewPage]
   /// It opened by itself (the Hub), or the person asked for it (Settings).
@@ -118,6 +152,11 @@ struct WhatsNewSheet: View {
       guard let old, let new, old != new else { return }
       left(old, end: .movedOn)
       if let page = pages.first(where: { $0.id == new }) { WhatsNewSeen.markSeen(page) }
+    }
+    .onChange(of: pages.map(\.id)) { old, new in
+      // The open page left the list: stay on the one that took its place.
+      guard let current, !new.contains(current) else { return }
+      self.current = new.isEmpty ? nil : new[min(old.firstIndex(of: current) ?? 0, new.count - 1)]
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { readSince = Date() }

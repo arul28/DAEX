@@ -8,7 +8,8 @@ import {
   seenAnnouncementsCover,
   type SeenAnnouncementsMap,
 } from "../../../shared/announcementsSeen";
-import { updateTrackOfVersion } from "../../../shared/updateTrack";
+import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
+import { shippedVersionOrNull, updateTrackOfVersion } from "../../../shared/updateTrack";
 import { compareUpdateVersions } from "../../../shared/updateVersions";
 
 /**
@@ -35,6 +36,7 @@ import { compareUpdateVersions } from "../../../shared/updateVersions";
 export const ANNOUNCEMENTS_SEEN_STORAGE_KEY = "ade.announcements.seen.v1";
 const LAST_SHOWN_STORAGE_KEY = "ade.announcements.lastShownAt.v1";
 export const FIRST_AVAILABLE_STORAGE_KEY = "ade.announcements.firstAvailableAt.v1";
+const HELD_STORAGE_KEY = "ade.announcements.held.v1";
 const LAST_AFTER_UPDATE_SHOWN_STORAGE_KEY = "ade.announcements.lastAfterUpdateAt.v1";
 const LAST_ANNOUNCED_VERSION_STORAGE_KEY = "ade.announcements.lastAnnouncedVersion.v1";
 
@@ -80,6 +82,23 @@ const announcementsLastShownStore = createLocalStore({
   event: "ade:announcements-last-shown",
   parse: (stored) => finiteNumber(stored) ?? 0,
 });
+/**
+ * Pages a window could not offer because it was not known yet whether this
+ * account has them (offline, a failed or slow read), and the version that ran.
+ * They keep their chance for the next update's window: never a second window
+ * in the same version. Ids only, never an account's answer.
+ */
+type HeldPages = { version: string | null; ids: readonly string[] };
+const NOTHING_HELD: HeldPages = { version: null, ids: [] };
+const heldStore = createLocalStore<HeldPages>({
+  key: HELD_STORAGE_KEY,
+  event: "ade:announcements-held",
+  parse: (stored) => {
+    const record = storedRecord(stored);
+    if (!Array.isArray(record?.ids)) return NOTHING_HELD;
+    return { version: parseVersionString(record.version), ids: record.ids.filter((id): id is string => typeof id === "string") };
+  },
+});
 const firstAvailableStore = createLocalStore<FirstAvailableState | null>({
   key: FIRST_AVAILABLE_STORAGE_KEY,
   event: "ade:announcements-first-available",
@@ -109,10 +128,19 @@ export function announcementAddedAt(page: Pick<AnnouncementPageDef, "added">): n
   return Number.isFinite(time) ? time : 0;
 }
 
-const availableHere = (page: AnnouncementPageDef) => {
+/** Null while it is not known yet whether this account has the feature. */
+const availableHere = (page: AnnouncementPageDef): boolean | null => {
   if (page.desktopOnly && isWebClientMode()) return false;
-  return page.available?.() ?? true;
+  return page.available ? page.available() : true;
 };
+
+/** Known to be there for this account: only such a page may show. */
+export const announcementOffered = (page: AnnouncementPageDef): boolean => availableHere(page) === true;
+
+/** The version running now; null in a development build. */
+export function announcementsRunningVersion(): string | null {
+  return shippedVersionOrNull(window.ade?.app?.appVersion) ?? bundledReleaseNotes.version;
+}
 
 /** Newest first; pages added the same day keep catalogue order. */
 function newestFirst(pages: readonly AnnouncementPageDef[]): AnnouncementPageDef[] {
@@ -177,6 +205,30 @@ export function useFirstAvailableAnnouncements(): Record<string, number> {
   );
 }
 
+/** The held pages whose chance is now: those held by another version. */
+function heldFromEarlierVersion(): readonly string[] {
+  const held = heldStore.get();
+  return held.version === announcementsRunningVersion() ? NOTHING_HELD.ids : held.ids;
+}
+
+/** Unseen pages that still have their chance, newest first, whether or not this account has them. */
+function pagesWithChance(
+  seen: SeenMap,
+  now: number,
+  createdAt: number | null,
+  firstAvailable: Readonly<Record<string, number>>,
+  lastShownAt: number,
+  held: readonly string[],
+): AnnouncementPageDef[] {
+  return newestFirst(ANNOUNCEMENT_PAGES).filter((page) => {
+    if (seen[page.id] !== undefined) return false;
+    const added = announcementAddedAt(page);
+    if (createdAt != null && added < createdAt) return false;
+    const anchor = firstAvailable[page.id] ?? added;
+    return (anchor > lastShownAt || held.includes(page.id)) && now - anchor <= FRESH_MS;
+  });
+}
+
 /**
  * The next pages to show by themselves: unseen, still fresh (anchored to when
  * this machine first ran a build containing each page, falling back to `added`),
@@ -184,7 +236,9 @@ export function useFirstAvailableAnnouncements(): Record<string, number> {
  *
  * Once per update: a page has its one chance in the first window that opens
  * after it arrived here. One left over then waits in Help › What's new, so
- * the window never opens again until an update brings new pages.
+ * the window never opens again until an update brings new pages. Only a page
+ * the window could not offer yet (`heldStore`) gets its chance in the next
+ * update's window instead.
  */
 export function dueAnnouncements(
   seen: SeenMap = seenStore.get(),
@@ -193,21 +247,20 @@ export function dueAnnouncements(
   firstAvailable: Readonly<Record<string, number>> = readFirstAvailableAnnouncements(),
   lastShownAt = announcementsLastShownStore.get(),
 ): AnnouncementPageDef[] {
-  return newestFirst(ANNOUNCEMENT_PAGES)
-    .filter((page) => {
-      if (seen[page.id] !== undefined) return false;
-      const added = announcementAddedAt(page);
-      if (createdAt != null && added < createdAt) return false;
-      const anchor = firstAvailable[page.id] ?? added;
-      // Asked last: it can start a server read, which a page past its time never needs.
-      return anchor > lastShownAt && now - anchor <= FRESH_MS && availableHere(page);
-    })
+  return pagesWithChance(seen, now, createdAt, firstAvailable, lastShownAt, heldFromEarlierVersion())
+    // Asked last: it can start a server read, which a page past its time never needs.
+    .filter(announcementOffered)
     .slice(0, PAGES_PER_SHOWING);
 }
 
-/** Every page, newest first, for Help › What's new. */
+/** Every page this account has, newest first, for Help › What's new. */
 export function allAnnouncements(): AnnouncementPageDef[] {
-  return newestFirst(ANNOUNCEMENT_PAGES).filter(availableHere);
+  return newestFirst(ANNOUNCEMENT_PAGES).filter(announcementOffered);
+}
+
+/** A page waits to learn whether this account has it, so the list of all pages may still grow. */
+export function announcementsUndecided(): boolean {
+  return ANNOUNCEMENT_PAGES.some((page) => availableHere(page) === null);
 }
 
 export type AfterUpdateAnnouncementDecision = {
@@ -348,12 +401,28 @@ export function markAnnouncementSeen(page: AnnouncementPageDef, now = Date.now()
 }
 
 /**
- * Called when a window with pages opens: every page that has arrived so far had
- * its chance. One that opened by itself also spends the day's unasked budget.
+ * Called when a window opens: every page that has arrived so far had its
+ * chance, but for one not known yet to be there for this account, which is
+ * held for the next update. One that opened by itself with pages also spends
+ * the day's unasked budget.
  */
 export function markShowing({ unasked }: { unasked: boolean }, now = Date.now()): void {
+  const held = heldStore.get().ids;
+  const undecided = pagesWithChance(
+    seenStore.get(), now, accountCreatedAt, readFirstAvailableAnnouncements(), announcementsLastShownStore.get(), held,
+  ).filter((page) => availableHere(page) === null);
+  if (held.length > 0 || undecided.length > 0) {
+    heldStore.set({ version: announcementsRunningVersion(), ids: undecided.map((page) => page.id) });
+  }
   announcementsLastShownStore.set(now);
   if (unasked) markUnaskedShown(now);
+}
+
+/** The list of all pages shows these now: a held one among them has had its chance. */
+export function markAnnouncementsListed(pages: readonly AnnouncementPageDef[]): void {
+  const held = heldStore.get();
+  const ids = held.ids.filter((id) => !pages.some((page) => page.id === id));
+  if (ids.length < held.ids.length) heldStore.set({ ...held, ids });
 }
 
 /** This computer's seen pages, for the account sync. */

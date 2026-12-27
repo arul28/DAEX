@@ -3,9 +3,8 @@ import { ArrowLeft, ArrowRight, X } from "@phosphor-icons/react";
 import { Dialog } from "../ui/dialog";
 import { useAppStore } from "../../state/appStore";
 import { useAppearanceStore } from "../../state/appearanceStore";
-import { cloudAccountReady, useCloudAccount } from "../../state/cloudAccountStore";
+import { cloudAccountNow, cloudAccountReady, retryCloudAccountRead, useCloudAccount } from "../../state/cloudAccountStore";
 import { bundledReleaseNotes } from "../../../shared/bundledReleaseNotes";
-import { shippedVersionOrNull } from "../../../shared/updateTrack";
 import type { UpdateInterruptedChat } from "../../../shared/types";
 import { onboardingSettledBeforeThisLaunch } from "../../onboarding/onboardingProgress";
 import { holdUnasked, unaskedAllowed } from "../../onboarding/unaskedBudget";
@@ -13,10 +12,14 @@ import { editingTextNow, floatingLayerBusy, launchGateOpen, terminalFocused } fr
 import type { AnnouncementPageDef } from "./announcementPages";
 import {
   allAnnouncements,
+  announcementOffered,
+  announcementsRunningVersion,
+  announcementsUndecided,
   decideAfterUpdateAnnouncement,
   dueAnnouncements,
   markAfterUpdateAnnounced,
   markAnnouncementSeen,
+  markAnnouncementsListed,
   markShowing,
   reconcileAnnouncedVersionForRunningBuild,
   recordAvailableAnnouncementPages,
@@ -41,7 +44,7 @@ import {
 } from "./whatsNewEvents";
 import { BRAND } from "../../../shared/brand";
 import { WhatsNewSky } from "./WhatsNewSky";
-import { scoutTextsOfferReady, useScoutTextsOffer } from "./scoutTextsOffer";
+import { retryScoutTextsOffer, scoutTextsOfferReady, useScoutTextsOffer } from "./scoutTextsOffer";
 import { trackWhatsNewPageViewed, type WhatsNewPageEnd } from "./whatsNewAnalytics";
 import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
 
@@ -76,7 +79,10 @@ import type { WhatsNewTrigger } from "../../../shared/types/productAnalytics";
  *   composer by itself, and a terminal an agent works in stays focused for
  *   hours.
  * - **Help › What's new** or the command palette: every catalogue page,
- *   newest first, then this version's notes.
+ *   newest first, then this version's notes. It opens at once and lists a page
+ *   that depends on the account when the account's answer comes. Opened while
+ *   an after-update showing still waits, it takes that showing's place: its
+ *   release notes are the last page, and closing it puts the notice away.
  *
  * A showing that opens by itself focuses the panel, not a button, so a key
  * meant for the work behind it (an Enter) does nothing.
@@ -103,6 +109,8 @@ const INPUT_QUIET_MS = 8_000;
 const TERMINAL_DRAFT_MS = 60_000;
 /** How long a showing waits to learn what the account has. */
 const ACCOUNT_WAIT_MS = 5_000;
+/** While Help lists every page, how often it asks again for an account answer that failed. */
+const UNDECIDED_RETRY_MS = 30_000;
 /** A silent/automatic update may only show What's New during cold launch (within this window of renderer boot). */
 const COLD_LAUNCH_WINDOW_MS = 60_000;
 
@@ -117,7 +125,8 @@ type NotesPage = {
 type Arrival = { version: string; from: ScreenBox | null };
 
 type Showing = {
-  pages: readonly AnnouncementPageDef[];
+  /** The pages it opened with; "all" follows the catalogue while it is open. */
+  pages: readonly AnnouncementPageDef[] | "all";
   notes: NotesPage | null;
   /** Opened by itself (after an update, or in a project), not from Help. */
   unasked?: boolean;
@@ -127,6 +136,18 @@ type Showing = {
   /** After an update: the logo flies in, from the splash's last logo box when there is one. */
   arrival?: Arrival;
 };
+
+const NO_PAGES: readonly AnnouncementPageDef[] = [];
+
+/** The release notes page after an update. */
+function updateNotes(detail: AfterUpdateDetail, fromVersion: string | null): NotesPage {
+  return {
+    digest: releaseNotesDigest(detail.version, fromVersion),
+    resumedChats: detail.resumedChats,
+    changelogUrl: detail.changelogUrl,
+    githubReleaseUrl: detail.githubReleaseUrl,
+  };
+}
 
 export function AnnouncementsHost() {
   useAnnouncementSeenSync();
@@ -138,6 +159,12 @@ export function AnnouncementsHost() {
   const anyDue = dueAnnouncements(seen, undefined, undefined, firstAvailable).length > 0;
   const inProject = useAppStore((state) => Boolean(state.project) && !state.showWelcome);
   const [showing, setShowing] = useState<Showing | null>(null);
+  // Set with the state, so a request that comes right after another sees what it opened.
+  const showingRef = useRef<Showing | null>(null);
+  const present = useCallback((next: Showing | null) => {
+    showingRef.current = next;
+    setShowing(next);
+  }, []);
   const [shownThisLaunch, setShownThisLaunch] = useState(false);
 
   useEffect(() => {
@@ -148,24 +175,33 @@ export function AnnouncementsHost() {
     // silent updates know if the person already started typing.
     watchKeysOnce();
     recordAvailableAnnouncementPages();
-    const runningVersion = shippedVersionOrNull(window.ade?.app?.appVersion) ?? bundledReleaseNotes.version;
-    reconcileAnnouncedVersionForRunningBuild(runningVersion);
+    reconcileAnnouncedVersionForRunningBuild(announcementsRunningVersion());
   }, []);
 
   useEffect(() => {
+    let cancelArrival = () => {};
+    // An after-update showing still waiting to open, and the version its notes start from.
+    let pending: { detail: AfterUpdateDetail; fromVersion: string | null } | null = null;
     const openAll = () => {
-      const version = bundledReleaseNotes.version;
-      const digest = releaseNotesDigest(version);
-      // Asked for, so it opens at once: a page still loading shows its placeholder, and has no arrival to wait out.
+      const open = showingRef.current;
       // The after-update showing stays: replacing it would drop its onClose, and the next launch would show it again.
+      if (open?.onClose || open?.pages === "all") return;
+      // One still waiting never opens over this window: its notes and its notice come here.
+      const update = pending;
+      cancelArrival();
+      if (update) markAfterUpdateAnnounced(update.detail.version);
+      const digest = update ? null : releaseNotesDigest(bundledReleaseNotes.version);
+      // Asked for, so it opens at once: a page still loading shows its placeholder, and has no arrival to wait out.
       markShowing({ unasked: false });
-      setShowing((current) => current?.onClose ? current : {
-        pages: allAnnouncements(),
-        notes: digest ? { digest, resumedChats: [], changelogUrl: null, githubReleaseUrl: null } : null,
+      present({
+        pages: "all",
+        notes: update
+          ? updateNotes(update.detail, update.fromVersion)
+          : digest ? { digest, resumedChats: [], changelogUrl: null, githubReleaseUrl: null } : null,
         trigger: "whats_new_help",
+        onClose: update?.detail.onClose,
       });
     };
-    let cancelArrival = () => {};
     const openAfterUpdate = (event: Event) => {
       const detail = (event as CustomEvent<AfterUpdateDetail>).detail;
       if (!detail) return;
@@ -176,14 +212,9 @@ export function AnnouncementsHost() {
         markAfterUpdateAnnounced(detail.version);
         const pages = dueAnnouncements();
         markShowing({ unasked: false });
-        setShowing({
+        present({
           pages,
-          notes: {
-            digest: releaseNotesDigest(detail.version, detail.fromVersion),
-            resumedChats: detail.resumedChats,
-            changelogUrl: detail.changelogUrl,
-            githubReleaseUrl: detail.githubReleaseUrl,
-          },
+          notes: updateNotes(detail, detail.fromVersion),
           onClose: detail.onClose,
           trigger: "whats_new_update_pill",
         });
@@ -213,6 +244,21 @@ export function AnnouncementsHost() {
       // else unasked takes the day while the showing waits, and a quit before it opens spends nothing.
       setShownThisLaunch(true);
       cancelArrival();
+      const open = showingRef.current;
+      if (open) {
+        // Help came first: the update's notes join the open window, and closing it puts the notice away.
+        markAfterUpdateAnnounced(detail.version);
+        present({
+          ...open,
+          notes: updateNotes(detail, effectiveFromVersion),
+          onClose: () => {
+            open.onClose?.();
+            detail.onClose();
+          },
+        });
+        return;
+      }
+      pending = { detail, fromVersion: effectiveFromVersion };
       const inputWatch = watchInput();
       // The account's copy is read while the splash plays, and the pages are
       // picked once it is in (or given up on), like the in-project showing.
@@ -229,20 +275,17 @@ export function AnnouncementsHost() {
       let cancelled = false;
       let quietTimer: number | null = null;
       const show = (pages: readonly AnnouncementPageDef[], fromSplash: boolean) => {
+        pending = null;
         inputWatch.stop();
-        if (pages.length > 0) markShowing({ unasked: true });
+        // Without pages too: this was the update's window, so a page the account's answer allows later opens no second one.
+        markShowing({ unasked: pages.length > 0 });
         markAfterUpdateAnnounced(detail.version);
         release?.();
         // Read now, not when the splash went: after a long wait the box is stale, and the logo rises in the middle.
         const from = fromSplash ? bootSplashLogoBox() : null;
-        setShowing({
+        present({
           pages,
-          notes: {
-            digest: releaseNotesDigest(detail.version, effectiveFromVersion),
-            resumedChats: detail.resumedChats,
-            changelogUrl: detail.changelogUrl,
-            githubReleaseUrl: detail.githubReleaseUrl,
-          },
+          notes: updateNotes(detail, effectiveFromVersion),
           onClose: detail.onClose,
           arrival: { version: detail.version, from },
           unasked: true,
@@ -269,6 +312,7 @@ export function AnnouncementsHost() {
             // keep the installed notice undismissed (do not call detail.onClose) so
             // the next quiet cold launch can show it, leave lastAnnouncedVersion
             // untouched, and do not consume this launch's in-project showing budget.
+            pending = null;
             inputWatch.stop();
             release?.();
             setShownThisLaunch(false);
@@ -292,6 +336,7 @@ export function AnnouncementsHost() {
       });
       cancelArrival = () => {
         cancelled = true;
+        pending = null;
         cancelSplash();
         inputWatch.stop();
         release?.();
@@ -308,7 +353,7 @@ export function AnnouncementsHost() {
       window.removeEventListener(WHATS_NEW_AFTER_UPDATE_EVENT, openAfterUpdate);
       cancelArrival();
     };
-  }, []);
+  }, [present]);
 
   // Wait for a quiet moment inside a project, once per launch and once per update with new pages.
   const waiting = !showing && !shownThisLaunch && inProject && anyDue
@@ -327,7 +372,7 @@ export function AnnouncementsHost() {
     const loader = firstPageLoader();
     void loader.prepare(dueAnnouncements());
     const check = () => {
-      if (!accountRead || Date.now() - since < SETTLE_MS) return;
+      if (showingRef.current || !accountRead || Date.now() - since < SETTLE_MS) return;
       if (!quietNow(input, input.lastInputAt() ?? since)) return;
       // Onboarding that was not done before this launch cannot become so
       // until the next one: this launch's chance is gone, so the check stops.
@@ -344,25 +389,51 @@ export function AnnouncementsHost() {
       setShownThisLaunch(true);
       if (pages.length === 0) return;
       markShowing({ unasked: true });
-      setShowing({ pages, notes: null, unasked: true, trigger: "whats_new_in_project" });
+      present({ pages, notes: null, unasked: true, trigger: "whats_new_in_project" });
     };
     const interval = window.setInterval(check, CHECK_INTERVAL_MS);
     return () => {
       window.clearInterval(interval);
       input.stop();
     };
-  }, [waiting]);
+  }, [present, waiting]);
 
-  const showingRef = useRef(showing);
-  showingRef.current = showing;
   const close = useCallback(() => {
-    showingRef.current?.onClose?.();
-    setShowing(null);
-  }, []);
-  if (!showing || (showing.pages.length === 0 && !showing.notes)) return null;
+    const onClose = showingRef.current?.onClose;
+    present(null);
+    onClose?.();
+  }, [present]);
+
+  const listsAll = showing?.pages === "all";
+  // Asked again on every render: a page the account's answer allows joins the list of all pages, and one that
+  // depends on an account that is gone (signed out, another signed in) leaves whichever window is open.
+  const pages = !showing ? NO_PAGES : showing.pages === "all" ? allAnnouncements() : showing.pages.filter(announcementOffered);
+  useEffect(() => {
+    if (listsAll) markAnnouncementsListed(pages);
+  });
+  const undecided = listsAll && announcementsUndecided();
+  useEffect(() => {
+    if (!undecided) return undefined;
+    const ask = () => {
+      retryScoutTextsOffer();
+      if (!cloudAccountNow()) retryCloudAccountRead();
+    };
+    ask();
+    window.addEventListener("online", ask);
+    const interval = window.setInterval(ask, UNDECIDED_RETRY_MS);
+    return () => {
+      window.removeEventListener("online", ask);
+      window.clearInterval(interval);
+    };
+  }, [undecided]);
+  const empty = showing != null && pages.length === 0 && !showing.notes;
+  useEffect(() => {
+    if (empty) close();
+  }, [close, empty]);
+  if (!showing || empty) return null;
   return (
     <AnnouncementsModal
-      pages={showing.pages}
+      pages={pages}
       notes={showing.notes}
       arrival={showing.arrival ?? null}
       unasked={showing.unasked === true}
@@ -516,20 +587,30 @@ function AnnouncementsModal({
     ...pages.map((page) => ({ key: page.id, title: page.title, page })),
     ...(notes ? [{ key: "and-more", title: pages.length > 0 ? "And more" : "What changed", page: null }] : []),
   ], [notes, pages]);
-  const [index, setIndex] = useState(0);
+  // Kept by page, not by number: the list of all pages can grow or shrink while one is read.
+  const [at, setAt] = useState(() => ({ key: items[0]!.key, index: 0 }));
+  const found = items.findIndex((entry) => entry.key === at.key);
+  const index = found >= 0 ? found : Math.min(at.index, items.length - 1);
+  const setIndex = (next: number) => setAt({ key: items[next]!.key, index: next });
   // The arrival's staggered entrance is for the first page only; a page turned to enters at once.
   const [turned, setTurned] = useState(false);
   useEffect(() => {
     if (index > 0) setTurned(true);
   }, [index]);
-  const item = items[Math.min(index, items.length - 1)]!;
+  const item = items[index]!;
   const last = index >= items.length - 1;
 
   // On screen means seen; pages closed before they were reached stay due.
   useEffect(() => {
     if (item.page) markAnnouncementSeen(item.page);
   }, [item.page]);
+  // The page that was open left the list: stay on the one that took its place.
+  useEffect(() => {
+    if (found < 0) setAt({ key: item.key, index });
+  }, [found, index, item.key]);
   // Each page is counted when it is left, with how it ended: until something closes the window, that is another page.
+  // Once counted, coming back to it (Back, or its name) is not counted again.
+  const countedRef = useRef(new Set<string>());
   const endRef = useRef<WhatsNewPageEnd>("moved_on");
   const onClose = useCallback(() => {
     endRef.current = "dismissed";
@@ -546,9 +627,9 @@ function AnnouncementsModal({
     const since = performance.now();
     let sent = false;
     const send = (end: WhatsNewPageEnd) => {
-      if (sent) return;
+      if (sent || countedRef.current.has(pageId)) return;
       sent = true;
-      trackWhatsNewPageViewed({ pageId, trigger, durationMs: performance.now() - since, end });
+      if (trackWhatsNewPageViewed({ pageId, trigger, durationMs: performance.now() - since, end })) countedRef.current.add(pageId);
     };
     const abandon = () => send("abandoned");
     window.addEventListener("pagehide", abandon);

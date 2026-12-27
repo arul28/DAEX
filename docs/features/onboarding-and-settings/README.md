@@ -622,7 +622,11 @@ stepped transforms only and stop while the window is behind others.
   new pages opens nothing. Any window that opened since a page arrived (Help and
   the update pill too) was its one chance: a page left over stays in Help >
   What's new. A page older than the account or than 21 days never shows by
-  itself. Only a showing with
+  itself. A page whose feature depends on the account (`available`) is unknown
+  until the account answers, which is not the same as not there: it is not
+  shown, and a window that opens meanwhile holds its chance for the next
+  version (`heldStore`), never for a second window in this one. An answer
+  belongs to one account and goes with it. Only a showing with
   pages spends the unasked budget, when it opens; the release notes alone do
   not. While it waits for a quiet moment it holds the budget in memory
   (`holdUnasked`), so no tip takes the day first and a quit spends nothing.
@@ -631,7 +635,10 @@ stepped transforms only and stop while the window is behind others.
   minute. A terminal an agent works in stays focused for hours, so focus alone
   does not hold it.
 - A self-opening showing waits for its first page's code to load, so the window
-  never opens empty. Help > What's new shows every page at once.
+  never opens empty. Help > What's new shows every page at once; it asks again
+  while an account answer is missing, and the page joins the open list when it
+  comes. Opened while the after-update showing still waits, it takes its place:
+  the update's notes are the last page and closing it puts the notice away.
 - **iPhone and iPad**: `apps/ios/ADE/App/WhatsNew.swift` has the same pages, ids
   and order, with phone copy; `check-repo-invariants.mjs` fails when the two
   lists differ, so add a page to both. `WhatsNewSheet.swift` is the full-screen
@@ -640,7 +647,8 @@ stepped transforms only and stop while the window is behind others.
   screen of the app (1206 × 2622, from `-adePreviewScreen`), or a scene drawn in
   `WhatsNewScenes.swift`. It opens by itself on the Hub once per app update that
   brings pages, two at most, never on a new install (`WhatsNewSeen`); Settings >
-  General opens them all. What a phone has shown stays on that phone. Check it
+  General opens them all. A page the account has not answered for is held and
+  joins the open list as on desktop (`WhatsNewLiveSheet`). What a phone has shown stays on that phone. Check it
   with `-adePreviewScreen whats-new -adePreviewPage <id>`.
 
 ### The agree line and the privacy policy notice

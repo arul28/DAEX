@@ -7,7 +7,9 @@ import { registerAccountOwnedCache } from "../../state/accountOwnedCaches";
  * server hides texting while it is switched off or no spot is left
  * (`hidden`), and the page must not promise it then. Read once per account,
  * and only when something asks: the page is due, or Help lists every page.
- * Unknown (not read yet, signed out, a failed read) counts as not offered.
+ * Null while unknown (not read yet, signed out, a failed read): the page then
+ * does not show, but it does not lose its chance to either. An account change
+ * drops the answer.
  */
 let offered: boolean | null = null;
 let reading: Promise<void> | null = null;
@@ -30,22 +32,29 @@ registerAccountOwnedCache("what's new: scout texting offer", () => {
   set(null);
 });
 
-function read(): Promise<void> {
-  if (offered !== null || Date.now() - failedAt < RETRY_MS) return Promise.resolve();
+function read(retryNow = false): Promise<void> {
+  if (offered !== null || (!retryNow && Date.now() - failedAt < RETRY_MS)) return Promise.resolve();
   const mine = generation;
   reading ??= runAccountCall({ call: "scoutTexts" }).then((answer) => {
     if (mine !== generation) return;
     reading = null;
-    if (answer?.ok && answer.result) set(answer.result.state !== "hidden");
+    // No account bridge, or a server without the route: texting is not there to offer.
+    if (!answer || (answer.ok && !answer.result)) set(false);
+    else if (answer.ok && answer.result) set(answer.result.state !== "hidden");
     else failedAt = Date.now();
   });
   return reading;
 }
 
-/** The last answer; the first ask starts the read. */
-export function scoutTextsOffered(): boolean {
+/** The last answer, null while unknown; the first ask starts the read. */
+export function scoutTextsOffered(): boolean | null {
   void read();
-  return offered === true;
+  return offered;
+}
+
+/** Asks again now if the answer is still unknown, without the wait after a failure: the person is looking at the list. */
+export function retryScoutTextsOffer(): void {
+  void read(true);
 }
 
 /** Resolves once the answer is in, or after `ms`. */

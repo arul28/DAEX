@@ -41,8 +41,12 @@ export type AnnouncementPageDef = {
   title: string;
   /** True for features that exist only in the desktop app (never shown or synced as seen by ADE Web). */
   desktopOnly?: boolean;
-  /** Whether this account on this computer can use it (default: yes). Asked each time, never kept. */
-  available?: () => boolean;
+  /**
+   * Whether this account on this computer can use it (default: yes). Null
+   * while that is not known yet: the page does not show, but keeps its chance
+   * to (`announcementSeen.ts`). Asked each time, never kept.
+   */
+  available?: () => boolean | null;
   Page: LazyExoticComponent<ComponentType<AnnouncementPageProps>>;
   /** Fetches the page's code ahead of showing it; `Page` then renders without waiting. */
   load: () => Promise<unknown>;
@@ -84,8 +88,10 @@ function notchPageAvailable(): boolean {
 }
 
 /** The account may pick GPT-6 Luna as a DAEX Free Model: every plan has it, where the server offers it. */
-function freeClaudeAndGptOffered(): boolean {
-  const state = cloudAccountNow()?.freeModels;
+function freeClaudeAndGptOffered(): boolean | null {
+  const account = cloudAccountNow();
+  if (!account) return null;
+  const state = account.freeModels;
   return state?.available === true && state.modelIds.some((id) => adeFreeModelById(id)?.alias === "gpt-6-luna");
 }
 

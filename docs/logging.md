@@ -393,8 +393,8 @@ collapse to family slugs or `"other"`). Never copy, paths, repos, or URLs.
 
 **What's new pages.** Each page of the "What's new" window is one
 `ade_feature_used` with `feature: "whats_new"` and `action:
-"whats_new_page_viewed"`, sent when the person leaves it after a second or
-more (`components/announcements/whatsNewAnalytics.ts`): the closed `page_id`,
+"whats_new_page_viewed"`, sent once a window, when the person first leaves it
+after a second or more (`components/announcements/whatsNewAnalytics.ts`): the closed `page_id`,
 what opened the window (`trigger`), `duration_ms`, and how it ended
 (`completed` is its button, `moved_on`, `dismissed`, `abandoned`). The catalogue
 takes only ids from `WHATS_NEW_CATALOGUE_PAGE_IDS`, so a new page cannot ship
