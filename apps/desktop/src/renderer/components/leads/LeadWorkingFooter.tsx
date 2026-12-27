@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import type { SessionLeadConfig } from "../../../shared/lead";
 import { basenameCrossPlatform } from "../../../shared/pathDisplay";
 import { SESSION_TONE_TEXT_CLASS } from "../../../shared/sessionStatusPresentation";
+import { usePrefersReducedMotion } from "../../hooks/usePrefersReducedMotion";
+import { useAppearanceStore } from "../../state/appearanceStore";
 import { clipWords, ctoLatestStepWords } from "../chat/cto/ctoToolWords";
 import type { ChatWorkLogEntry } from "../chat/chatTranscriptRows";
 import { cn } from "../ui/cn";
-import { LeadAvatar } from "./LeadAvatar";
+import { LeadWorkingAvatar } from "./LeadWorkingAvatar";
 import "./leadWorkingFooter.css";
 
 /** What the chat pane knows about a Lead and its crew; the transcript adds the live step. */
@@ -18,12 +20,13 @@ export type LeadWorkingInfo = {
   subagentLabels: readonly string[];
   /** The titles of the Lead's child chats at work. */
   threadTitles: readonly string[];
-  /** The status line of the crew's only member, when that is a child chat. */
-  onlyThreadNote: string | null;
+  /** The latest reported activity of a child chat at work. */
+  crewProgress: string | null;
   /** The first child chat that waits for the person with no card here, what it asks, and how many others do. */
   waitingThread: { title: string; asks: string; others: number; onOpen: () => void } | null;
   /** The Lead's own turn runs. */
   leadAtWork: boolean;
+  compacting: boolean;
   /** What a Lead waits for while neither it nor its crew works. */
   waitsFor: string | null;
   onOpenManaging: () => void;
@@ -97,25 +100,30 @@ function workingLine({
   statusNote,
   subagentLabels,
   threadTitles,
-  onlyThreadNote,
+  crewProgress,
   leadAtWork,
   waitsFor,
-}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "onlyThreadNote" | "leadAtWork" | "waitsFor"> & {
+}: Pick<LeadWorkingInfo, "statusNote" | "subagentLabels" | "threadTitles" | "crewProgress" | "leadAtWork" | "waitsFor"> & {
   toolEntries: readonly ChatWorkLogEntry[];
   activity: string | null;
 }): string {
   if (!leadAtWork && subagentLabels.length + threadTitles.length === 0) {
     return waitsFor ?? "Waiting for your next message";
   }
-  const step = liveStep(toolEntries);
+  const step = leadAtWork ? liveStep(toolEntries) : null;
   if (step && !VAGUE_STEPS.has(step)) return step;
   const said = activity?.trim();
+  const detail = said && !VAGUE_ACTIVITY.test(said) ? said.replace(/(?:…|\.{3})$/, "") : null;
+  if (leadAtWork && detail && !VAGUE_STEPS.has(detail)) return detail;
   // Its own line tells of its own turn: while only the crew works, it is from before.
+  const crew = usableNote(crewProgress);
+  const count = subagentLabels.length + threadTitles.length;
   return (leadAtWork ? usableNote(statusNote) : null)
-    ?? usableNote(onlyThreadNote)
+    ?? (crew && count > 1 ? count + " working · " + crew : crew)
     ?? crewLine(subagentLabels, threadTitles)
     ?? step
-    ?? (said && !VAGUE_ACTIVITY.test(said) ? said : "Thinking").replace(/(?:…|\.{3})$/, "");
+    ?? detail
+    ?? "Thinking";
 }
 
 /** Quick tool calls would swap the line several times a second; each one stays at least this long. */
@@ -138,9 +146,9 @@ function useSteadyLine(line: string, urgent: boolean): string {
 }
 
 /** Three dots after the line while work goes on. CSS only: nothing renders, and they keep their width. */
-function WorkingDots() {
+function WorkingDots({ still }: { still: boolean }) {
   return (
-    <span aria-hidden className="ade-lead-dots" data-testid="lead-working-dots">
+    <span aria-hidden className="ade-lead-dots" data-still={still || undefined} data-testid="lead-working-dots">
       <span>.</span><span>.</span><span>.</span>
     </span>
   );
@@ -163,9 +171,15 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
   /** The live turn's generic label ("Editing file App.tsx"), for when no tool call has plain words. */
   activity: string | null;
 }) {
-  const line = useSteadyLine(waitingThread ? crewLabel(waitingThread.title) : workingLine(work), waitingThread != null);
   const crewAtWork = work.subagentLabels.length + work.threadTitles.length;
-  const atWork = work.leadAtWork || crewAtWork > 0;
+  const atWork = work.compacting || work.leadAtWork || crewAtWork > 0;
+  const systemReduced = usePrefersReducedMotion();
+  const reduced = useAppearanceStore((s) => s.interfacePreferences.reduceMotion) || systemReduced;
+  const animate = atWork && !waitingThread && !reduced;
+  const line = useSteadyLine(
+    waitingThread ? crewLabel(waitingThread.title) : work.compacting ? "Compacting" : workingLine(work),
+    waitingThread != null || work.compacting || !atWork,
+  );
   const others = waitingThread?.others ?? 0;
   const asks = waitingThread ? `${waitingThread.asks}${others > 0 ? ` (and ${others} more)` : ""}` : "";
   const title = waitingThread
@@ -178,10 +192,10 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
         onClick={waitingThread && others === 0 ? waitingThread.onOpen : onOpenManaging}
         title={title}
         data-testid="lead-working-footer"
-        // The padding is room for the ring of an avatar being drawn: the transcript clips at its edge.
+        // Leave room for the avatar to lift without clipping at the transcript edge.
         className="group inline-flex min-w-0 max-w-full items-center gap-2.5 rounded-lg p-1 pr-2 text-left outline-none focus-visible:ring-1 focus-visible:ring-[var(--color-accent)]"
       >
-        <LeadAvatar lead={lead} seed={seed} size={28} state={waitingThread ? "blocked" : atWork ? "working" : "waiting"} still={!atWork && !waitingThread} />
+        <LeadWorkingAvatar lead={lead} seed={seed} active={animate} />
         <span
           className="flex min-w-0 text-[length:calc(var(--chat-font-size)*13/14)] text-fg/80 transition-colors group-hover:text-fg"
         >
@@ -196,7 +210,7 @@ export const LeadWorkingFooter = React.memo(function LeadWorkingFooter({
           {waitingThread && atWork ? (
             <span className="shrink-0 whitespace-pre">{crewAtWork > 0 ? ` · ${crewAtWork} working` : " · working"}</span>
           ) : null}
-          {atWork ? <WorkingDots /> : null}
+          {atWork ? <WorkingDots still={!animate} /> : null}
         </span>
       </button>
       {/* Read aloud only when the person must act, not at every step. */}

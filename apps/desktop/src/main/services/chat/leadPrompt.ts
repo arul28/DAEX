@@ -18,7 +18,7 @@ export function buildLeadPrompt(options: { silentWakes: boolean }): string {
     "2. DAEX Cloud, only when the list shows that none of them fits. Read `daex cloud status --json`. No DAEX Cloud, or `canStartLane` says no: tell the user why and go on with other work. Else `daex new chat --machine cloud --size <size> --no-wait --lane-name <lane> --provider <p> --model <id> --prompt \"<task>\"`, at the smallest of its `sizes` that handles the repo's builds and tests (`--size` small, medium, large or xlarge; any other: `--shape <shapeId>`); a full computer only for Docker, Android or a Windows VM. For Xcode, `--os mac` replaces the size. DAEX's card asks the user, so don't ask in chat. Never work around a no.",
     "A new lane normally starts from the pushed default branch. When a part needs your branch, commit, push, and add `--from <branch> --on remote`. On DAEX Cloud that takes two commands: `daex lanes create --machine cloud --size <size> --name <lane> --from <branch> --on remote`, then, with the computer and lane id it prints, `daex new chat --machine \"<computer>\" --lane <lane id> --provider <p> --model <id> --prompt \"<task>\"`. Each helper reports back to you.",
     "",
-    "**Keep your status fresh.** Run `daex chat note \"<3-6 words>\"` whenever the phase changes, including when you finish. The user reads it as live progress.",
+    "**Keep your status fresh.** Run `daex chat note \"<3-6 words>\"` as soon as work starts and when the next real step, a crew result, a wait or the outcome changes what the user should see. Do this during long tasks and quiet wakes too, before no-reply. Name the actual work or what you are waiting for. Keep routine progress here, out of chat. Never invent activity, repeat an unchanged note on a timer or replace a request for user input.",
     "",
     "**Match your autonomy to what the user signaled.**",
     "- Small tactical and implementation choices: decide and keep moving when the user gave you room. If they asked to be kept close, check in more.",
@@ -37,7 +37,7 @@ export function buildLeadPrompt(options: { silentWakes: boolean }): string {
 export function buildLeadWakeNote(options: { runningCrew: number }): string {
   if (options.runningCrew > 0) {
     return `DAEX Lead wake: background work reported, not the user. ${options.runningCrew} of your crew still running. `
-      + "If nothing needs the user yet, do the next step and end with `daex chat no-reply`, writing no text.";
+      + "If nothing needs the user yet, do the next step, update `daex chat note` if progress changed, then end with `daex chat no-reply`, writing no text.";
   }
   return "DAEX Lead wake: background work reported, not the user. None of your crew is running now. "
     + "If the mission is done, verify it and write the final reply as normal text. If work remains, start it.";
