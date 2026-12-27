@@ -26,8 +26,11 @@ import { expireCloudLaunches, failUnjoinedLaunches } from "./cloud/launches";
 import { runProjectComputerDeletes } from "./cloud/projectComputers";
 import { runCloudMoves } from "./cloud/moves";
 import { sweepStaleBackupUploads } from "./cloud/laneBackups";
+import { pruneDeletedLanes } from "./cloud/deletedLanes";
+import { runDeleteAsks } from "./cloud/deleteAsks";
+import { runLaneArchives } from "./cloud/laneArchive";
 import { runPlanCleanupPicks } from "./cloud/planCleanup";
-import { runIdleCleanup } from "./cloud/idleCleanup";
+import { runIdleCleanup, scrubIgnoredNames } from "./cloud/idleCleanup";
 import { runScoutTextsCron } from "./cloud/scoutTexts";
 import { runBotComputerReleases } from "./cloud/botComputerRelease";
 import { createComputerProvider } from "./cloud/computerProvider";
@@ -465,6 +468,22 @@ export default Sentry.withSentry(sentryOptions, {
         // Lane backup uploads nobody committed (`laneBackups.ts`): their parts
         // go. One indexed read when none is stale.
         settle("cloud_backup_uploads", () => sweepStaleBackupUploads(env, Date.now())),
+        // Deleted lanes past their 30 days: their saved work goes.
+        settle("cloud_deleted_lanes", () => pruneDeletedLanes(env, Date.now())),
+        // The names of ignored files that the last Worker still wrote: once.
+        settle("cloud_ignored_names", () => scrubIgnoredNames(env, Date.now())),
+        // The computers of archived lanes that rest with everything saved go,
+        // their lanes kept. One indexed read when there are none.
+        settle("cloud_lane_archives", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runLaneArchives(env, provider, Date.now());
+        }),
+        // The deletes no request is left to do: a person's that was cut off, and the computers that deleted chats had
+        // borrowed. One indexed read when there are none.
+        settle("cloud_delete_asks", async () => {
+          const provider = createComputerProvider(env);
+          if (provider) await runDeleteAsks(env, provider, Date.now());
+        }),
         // The computers a person picked to free for a cheaper plan: saved,
         // then freed, a few a tick. One indexed read when no pick waits.
         settle("cloud_plan_cleanups", async () => {

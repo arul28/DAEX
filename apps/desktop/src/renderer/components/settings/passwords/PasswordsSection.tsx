@@ -46,6 +46,7 @@ import "../../chat/promptCard.css";
 import { SkyWindow } from "../art/SettingsSky";
 import { ModernPage, SettingsLead } from "../primitives";
 import { isWebClientMode } from "../../../lib/webClientMode";
+import { SETTINGS_LINK_PARAM } from "../../../../shared/settingsManifest";
 import { WEB_PASSWORDS_SENTENCE } from "../../../../shared/adeCloud/accountCalls";
 import {
   ChangeValueDialog,
@@ -164,7 +165,7 @@ function MenuItem({ icon, children, onClick, danger, checked, hint }: { icon?: R
 export function PasswordsSection() {
   if (isWebClientMode()) {
     return (
-      <div className="ade-pw-page">
+      <div id="passwords-web" className="ade-pw-page">
         <ModernPage>
           <Banner
             layout="inline"
@@ -549,6 +550,8 @@ function PasswordsSectionBody() {
 
             {tab === "logins" ? (
               <LoginsView
+                // A link opens the list only: picking a login fetches its code.
+                autoSelect={!new URLSearchParams(location.search).has(SETTINGS_LINK_PARAM) && !(location.state as { fromLink?: boolean } | null)?.fromLink}
                 logins={logins}
                 onNew={() => setDialog({ kind: "new-login" })}
                 onImport={() => csvInputRef.current?.click()}
@@ -652,12 +655,14 @@ function PasswordsSectionBody() {
 }
 
 function LoginsView({
+  autoSelect,
   logins,
   onNew,
   onImport,
   onChange,
   onDelete,
 }: {
+  autoSelect: boolean;
   logins: PasswordItemSummary[];
   onNew: () => void;
   onImport: () => void;
@@ -671,7 +676,7 @@ function LoginsView({
     () => (query ? logins.filter((item) => `${item.title} ${item.username ?? ""} ${item.sites.join(" ")}`.toLowerCase().includes(query)) : logins),
     [logins, query],
   );
-  const selected = shown.find((item) => item.id === selectedId) ?? shown[0] ?? null;
+  const selected = shown.find((item) => item.id === selectedId) ?? (autoSelect ? shown[0] : null) ?? null;
 
   if (logins.length === 0) {
     return (

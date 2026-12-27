@@ -251,7 +251,11 @@ export function isMachineLocalCloudSelfApprovedAction(domain: string, action: st
  * The sign-ins for cloud machines live in cloudSignIns.ts.
  */
 
-/** The own-provider card in Settings: layout only until a provider is wired to it. */
+/**
+ * The own-provider card in Settings: layout only until a provider is wired to
+ * it. Settings search and links leave it out: with this on, add its entry
+ * (`ade-cloud.own-provider`) to `settingsManifest.ts`.
+ */
 export const BRING_YOUR_OWN_CLOUD_ENABLED = false;
 
 /** What the person picks: a sandboxed box, or a full VM. */
@@ -517,7 +521,7 @@ export function cloudAndroidNeedsVmCost(boxShape: CloudShape | null, kind: Cloud
  */
 export function cloudAndroidNeedsVmMessage(boxShape: CloudShape | null): string {
   return `${cloudAndroidNeedsVmCost(boxShape)} `
-    + `${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
+    + `One of your own computers may run it too. If none can, ${BRAND.NAME} can start a new lane on this lane's pushed branch with a full computer of that size and continue the task there. `
     + "This computer stays, and you can delete it later.";
 }
 
@@ -1536,6 +1540,10 @@ export type CloudMachineActionArgs = {
   keepChats?: boolean;
   /** For `delete`: go only while the computer still rests from this rest (`CloudLaneDeleteOptions.onlyIfRestedAt`). */
   onlyIfRestedAt?: number;
+  /** For `delete`: with no new copy of the lane's work (`CloudLaneDeleteOptions.withoutCopy`). */
+  withoutCopy?: boolean;
+  /** For `delete`: the end of a size change this app ran. The new computer has everything; the server checks that it is there. */
+  moved?: boolean;
 };
 
 export type CloudMachineActionResult = {
@@ -1550,6 +1558,8 @@ export type CloudMachineActionResult = {
   blocker: "rate_limited" | "out_of_hours" | "computer_limit" | "over_plan_limits" | null;
   /** With `computer_limit`: what the limit card shows (the server's `CloudComputerLimitDetail`). */
   computerLimit?: CloudComputerLimitDetail | null;
+  /** For `delete`: nothing was deleted, because the lane's work couldn't be saved. */
+  notSaved?: boolean;
   /** For `delete`: the box is gone but its account row could not be removed. */
   accountRowLeft?: boolean;
   /**

@@ -53,8 +53,11 @@
  *      that is not packaged can turn it on.
  *  18. Copilot chats keep MCP sign-ins in memory. Left out, the SDK saves them
  *      in `~/.copilot` for every Copilot on the computer, with no visible sign.
+ *  19. A cloud computer is deleted at its provider only through the delete gate
+ *      (`deleteGate.ts` gives `deleteComputer` its pass). Any other call can
+ *      delete the only copy of someone's work.
  */
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -1808,7 +1811,75 @@ export function checkSettingsMap(root = DEFAULT_ROOT, { cache = null } = {}) {
       errors.push(`${manifestRel}: ${id} links to #${anchor}, but no card has that anchor.`);
     }
   }
+
+  // `daex://settings/<id>` names a card or a page, read in lowercase: a card's
+  // id has a dot and a page's has none, so the two never meet.
+  const linkIds = new Set();
+  for (const { id } of entries) {
+    if (!id.includes(".")) errors.push(`${manifestRel}: ${id} needs a dot, or its link reads as a page's.`);
+    if (linkIds.has(id.toLowerCase())) errors.push(`${manifestRel}: two settings have the link id ${id.toLowerCase()}.`);
+    linkIds.add(id.toLowerCase());
+  }
+  for (const tab of tabIds) {
+    if (tab.includes(".")) errors.push(`${manifestRel}: the page id ${tab} has a dot, so its link reads as a card's.`);
+    linkIds.add(tab);
+  }
+  for (const name of ["LEGACY_TAB_ALIASES", "LEGACY_ENTRY_ALIASES"]) {
+    const body = new RegExp(`${name}\\b[^{]*\\{([\\s\\S]*?)\\n\\};`).exec(manifest)?.[1] ?? "";
+    for (const [, key] of body.matchAll(/^ {2}"?([\w.-]+)"?: "/gm)) linkIds.add(key.toLowerCase());
+  }
+  const services = path.join(root, "apps/desktop/src/shared/mcpCatalogueTargets.generated.ts");
+  if (fs.existsSync(services)) {
+    for (const [, id] of fs.readFileSync(services, "utf8").matchAll(/^ {2}\["([\w.-]+)"/gm)) linkIds.add(`integrations.mcp-${id.toLowerCase()}`);
+  }
+  for (const { file, id } of [...writtenSettingsLinks(root), ...phoneSettingsIds(root, errors)]) {
+    if (!linkIds.has(id)) errors.push(`${file}: the link settings/${id} names no setting or settings page in ${manifestRel}.`);
+  }
   return errors;
+}
+
+/** The setting and page ids the iPhone app names itself. The titles it scrolls to must be on one of its pages. */
+function phoneSettingsIds(root, errors) {
+  const routerRel = "apps/ios/ADE/App/DeepLinkRouter.swift";
+  const routeRel = "apps/ios/ADE/Views/Settings/SettingsRoute.swift";
+  if (!fs.existsSync(path.join(root, routerRel))) return [];
+  const part = (rel, from, to) => {
+    const text = fs.readFileSync(path.join(root, rel), "utf8");
+    const start = text.indexOf(from);
+    const end = text.indexOf(to, start);
+    if (start < 0 || end < 0) errors.push(`${rel}: this check cannot find its settings ids between "${from}" and "${to}".`);
+    return start < 0 || end < 0 ? "" : text.slice(start, end);
+  };
+  const router = part(routerRel, "private func routeSettings(", "private func routePairingURL(");
+  const pages = path.join(root, path.dirname(routeRel));
+  const drawn = fs.readdirSync(pages).filter((name) => name.endsWith(".swift")).map((name) => fs.readFileSync(path.join(pages, name), "utf8")).join("\n");
+  for (const [, titles] of router.matchAll(/return \[(".*")\]$/gm)) {
+    for (const title of titles.match(/"[^"]+"/g)) if (!drawn.includes(title)) errors.push(`${routerRel}: no Settings page on the iPhone shows the title ${title}.`);
+  }
+  // An id with a dot; one that ends in a dot or a dash is a prefix.
+  return [
+    ...[...router.matchAll(/"([a-z][a-z-]*\.[a-z0-9.-]*[a-z0-9])"/g)].map(([, id]) => ({ file: routerRel, id })),
+    ...[...part(routeRel, "var desktopPage", "var title").matchAll(/return "([^"]+)"/g)].map(([, id]) => ({ file: routeRel, id })),
+  ];
+}
+
+/** Every `daex://settings/<id>` in code, skills and docs; none where git has no files to list (a test's folder). */
+function writtenSettingsLinks(root) {
+  if (!fs.existsSync(path.join(root, ".git"))) return [];
+  const found = spawnSync("git", ["grep", "-IoE", "(ade|daex)://settings/[A-Za-z0-9][A-Za-z0-9.-]*", "--", "apps", "docs", ".claude", ".agents", ":!*.test.*", ":!*/__fixtures__/*", ":!*Tests/*"], {
+    cwd: root,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  });
+  // 1 is "no match"; anything else is git failing, which must not pass as "no bad link".
+  if (found.status !== 0 && found.status !== 1) throw new Error(`git grep failed: ${found.stderr || found.error?.message}`);
+  return found.stdout.split("\n").filter(Boolean).flatMap((line) => {
+    const at = line.indexOf(":");
+    const id = line.slice(at + 1).replace(/^\w+:\/\/settings\//, "").toLowerCase();
+    // `mcp-<id>` and `mcp-${id}` are templates; a last dot is the sentence's own.
+    return id.endsWith("-") ? [] : [{ file: line.slice(0, at), id: id.replace(/\.+$/, "") }];
+  });
 }
 
 /** Paths of the D1 migrations at the commit this branch left main; null when git cannot say. */
@@ -1946,6 +2017,32 @@ export function checkUnderscoreFunctionsHaveCallers(root = DEFAULT_ROOT) {
   return findUncalledUnderscoreFunctions(declared, mentionLines);
 }
 
+/**
+ * Everything that deletes a cloud computer or a Mac's drive for good, and the files that may do it, with how many times.
+ * `deleteComputer` (store.ts) needs a `DeletePass`, which only `deleteGate.ts` can make: the type sees to
+ * that, so a cast to it is refused as well. The rest:
+ * a snapshot's own fork, and the Macs of an account that is deleted (`forgetAccountMacs`).
+ */
+const CLOUD_DELETE_ENTRIES = [
+  [/\.deleteInstance\(/g, { "store.ts": 1, "repoSnapshotJob.ts": 1, "computerProvider.ts": 1 }],
+  [/"DELETE", instancePath\(/g, { "provider.ts": 1 }],
+  [/(?<!function )\bdeleteMac\(/g, { "computerProvider.ts": 1, "macProvider.ts": 1 }],
+  [/"DELETE", `\/labels\//g, { "macProvider.ts": 2 }],
+  [/\bas DeletePass\b/g, {}],
+];
+
+export function checkCloudDeletesPassTheGate(root = DEFAULT_ROOT, { cache = null } = {}) {
+  const dir = path.join(root, "apps/account-directory/src");
+  if (!fs.existsSync(dir)) return [];
+  return readSources(dir, cache).flatMap(({ file, text }) => CLOUD_DELETE_ENTRIES.flatMap(([entry, allowed]) => {
+    const calls = text.match(entry)?.length ?? 0;
+    return calls <= (allowed[path.basename(file)] ?? 0) ? [] : [
+      `${path.relative(root, file).split(path.sep).join("/")}: a cloud computer is deleted outside the delete gate (${entry.source}). ` +
+        "Use `deleteThroughGate` (`cloud/deleteGate.ts`), which checks that the computer's work is saved.",
+    ];
+  }));
+}
+
 export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
   const prefetched = options.prefetched ?? null;
   const cache = prefetched?.cache ?? createRunCache();
@@ -1979,6 +2076,7 @@ export function runRepoInvariantsCheck(root = DEFAULT_ROOT, options = {}) {
     ...checkAppVersionReads(root, { cache }),
     ...checkAccountAddressSource(root, { cache }),
     ...checkCopilotMcpSignInsInMemory(root, { cache }),
+    ...checkCloudDeletesPassTheGate(root, { cache }),
     ...checkBrainServicesWithoutElectron(root, { cache }),
     ...checkDevHarnessGuards(root, { cache }),
     ...checkProjectFlowNoRawHex(root),

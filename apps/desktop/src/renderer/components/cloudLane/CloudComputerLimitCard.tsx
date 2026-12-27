@@ -27,6 +27,8 @@ import { BORROWED_COMPUTER_GOES, borrowedLead } from "./borrowedLead";
 import { borrowedComputerName } from "../../../shared/cloudRunnerDeleteWords";
 import { useAdeCloudLaneComputers } from "../../state/adeCloudLaneIndex";
 import { borrowedRunnersWarningForCloudInstances, useBorrowedWarning } from "./cloudRunnerDeleteNotice";
+import { useCloudLanesWithoutComputer } from "./cloudLaneStores";
+import { CONTINUE_ON_OWN_COMPUTER_LABEL, openContinueOnOwnComputer } from "../laneMove/ContinueOnOwnComputer";
 import { cloudLaneChangesAvailable } from "./cloudLaneActions";
 import "./cloudLane.css";
 import { BRAND } from "../../../shared/brand";
@@ -44,6 +46,8 @@ import { BRAND } from "../../../shared/brand";
  * 2. Delete lane and computer (the ordinary cloud lane delete, which checks its work first).
  * 3. Move to the next plan (the ordinary checkout). On a paid plan the move
  *    charges the difference now: the step says so, and its button is the one ask.
+ * 4. Continue on my own computer, only for a lane the account keeps without a
+ *    computer (`laneId`): it moves to one of the person's own, with its work.
  *
  * It opens from a refusal (`computer_limit`, whose `CloudComputerLimitDetail`
  * names the computers) or before a new lane, from the account read. Account
@@ -52,7 +56,7 @@ import { BRAND } from "../../../shared/brand";
  * `CloudComputerLimitSheet` has the same shape.
  */
 
-type Way = "free" | "delete" | "move";
+type Way = "free" | "delete" | "move" | "own";
 
 /** The account's computers, least recently used first, from the list read (when no refusal named them). */
 function lanesOfMachines(machines: readonly CloudLaneMachine[]): CloudComputerLimitLane[] {
@@ -130,7 +134,9 @@ function LanePicker({ lanes, chosen, onChoose, freeOnly, now, label }: {
   );
 }
 
-function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitDetail | null; onClose: () => void }) {
+function CloudComputerLimitCard({ given, laneId, onClose }: { given: CloudComputerLimitDetail | null; laneId: string | null; onClose: () => void }) {
+  const { lanes: keptLanes } = useCloudLanesWithoutComputer(laneId != null);
+  const keptLane = laneId ? keptLanes.find((lane) => lane.laneId === laneId) ?? null : null;
   // The account's list: the computers to offer when no refusal named them, and the plan for the card's facts.
   const machines = useCloudMachines(true, { settle: false });
   const result = machines.result?.state === "ok" ? machines.result : null;
@@ -243,6 +249,11 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
     confirm = { label: onPaidPlan ? `Move to ${label} now` : `Continue to checkout · $${next.priceUsd} a month`, variant: "solid", onClick: () => { onClose(); void moveUp(next); } };
   }
 
+  if (way === "own" && keptLane) {
+    step = <p className="adecl-limit-what">{keptLane.laneName} moves to your computer with its chats and its saved work, and goes on there.</p>;
+    confirm = { label: CONTINUE_ON_OWN_COMPUTER_LABEL, variant: "solid", onClick: () => { onClose(); openContinueOnOwnComputer(keptLane); } };
+  }
+
   return (
     <Dialog
       open
@@ -251,15 +262,15 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
       icon={<CloudMark size={16} brand />}
       onOpenChange={(open) => { if (!open) onClose(); }}
       title={title}
-      description="Each cloud lane runs on its own computer. Make room for your new lane."
+      description={keptLane ? `Make room for ${keptLane.laneName}, or continue it on your own computer.` : "Each cloud lane runs on its own computer. Make room for your new lane."}
       actions={[...(confirm ? [{ ...confirm, autoFocus: true }] : []), { label: "Not now", variant: "secondary", onClick: onClose }]}
-      footerStart={!canChange && way !== "move" && way ? <span className="adecl-limit-empty">Free up or delete lanes from the {BRAND.NAME} desktop app.</span> : undefined}
+      footerStart={!canChange && way && way !== "move" && way !== "own" ? <span className="adecl-limit-empty">Free up or delete lanes from the {BRAND.NAME} desktop app.</span> : undefined}
     >
       {loading ? (
         <p className="adecl-limit-empty">Reading your computers…</p>
       ) : (
         <>
-          <div className="adecl-limit-ways" data-count={next ? 3 : 2}>
+          <div className="adecl-limit-ways" data-count={2 + (next ? 1 : 0) + (keptLane ? 1 : 0)}>
             <WayButton way="free" picked={way} onPick={setWay} icon={<Recycle size={14} />} title="Free up a computer" line="The lane and its chats stay" />
             <WayButton way="delete" picked={way} onPick={setWay} icon={<Trash size={14} />} title="Delete lane and computer" line="Its chats go too, unless you keep them" />
             {next ? (
@@ -272,8 +283,11 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
                 line={`${plural(next.computerLimit, "computer")}${detail && next.computerLimit > detail.limit ? `, ${next.computerLimit - detail.limit} more` : ""} · $${next.priceUsd} a month`}
               />
             ) : null}
+            {keptLane ? (
+              <WayButton way="own" picked={way} onPick={setWay} icon={<Desktop size={14} />} title={CONTINUE_ON_OWN_COMPUTER_LABEL} line="The lane moves there with its work" />
+            ) : null}
           </div>
-          {lanes.length === 0 && way && way !== "move" ? (
+          {lanes.length === 0 && way && way !== "move" && way !== "own" ? (
             <p className="adecl-limit-empty">{BRAND.NAME} couldn't list your computers here. Open Settings › {BRAND.CLOUD_NAME} to see every lane.</p>
           ) : step ? (
             <div className="adecl-limit-step">{step}</div>
@@ -287,8 +301,8 @@ function CloudComputerLimitCard({ given, onClose }: { given: CloudComputerLimitD
 /**
  * Opens the limit card on the dialog host. `detail`: the refusal's (it names
  * the computers); without it the card reads the account. One card at a time:
- * opening it again replaces the one up.
+ * opening it again replaces the one up. `laneId`: the lane that needs the computer.
  */
-export function openCloudComputerLimitCard(detail: CloudComputerLimitDetail | null = null): void {
-  openDialog((close) => <CloudComputerLimitCard given={detail} onClose={close} />, { key: "cloud-computer-limit" });
+export function openCloudComputerLimitCard(detail: CloudComputerLimitDetail | null = null, laneId: string | null = null): void {
+  openDialog((close) => <CloudComputerLimitCard given={detail} laneId={laneId} onClose={close} />, { key: "cloud-computer-limit" });
 }

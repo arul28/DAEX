@@ -24,6 +24,7 @@ import {
   type CloudPaidPlanId,
 } from "./plans";
 import { CloudProviderError, isTransientProviderError, TRY_AGAIN_CODE, type CloudProvider } from "./provider";
+import type { DeletePass } from "./deleteGate";
 import { deletedAccountKey } from "./deletedAccount";
 import { keepLaneStatement, laneFactsOf } from "./lanesWithoutComputer";
 import { LAUNCH_AGENT_STAGE } from "./launchComputerUse";
@@ -1356,7 +1357,7 @@ const DELETE_OWED_FREE_MS = 365 * 86_400_000;
 
 /**
  * A computer whose delete the person asked for but the provider refused (a
- * launch's or an undone move's owed delete, `markDeleteOwed` in launches.ts): charged up to `at`,
+ * launch's or an undone move's owed delete, `oweDelete` in owedDeletes.ts): charged up to `at`,
  * the delete's moment, then free until its delete closes it, as an update's
  * window is. A free window it already held (a sign-in wait) stays free. The
  * free time lands in `free_ms` at the close, so the stretch, the day rows and
@@ -1413,7 +1414,7 @@ export function powerLogStatement(env: CloudEnv, computer: Pick<ComputerRow, "in
 export const SAVED_DELETE_CLAIM_STALE_MS = 20 * 60_000;
 
 /**
- * A wake's side of the delete claim (`claimSavedDelete`, the idle cleanup's
+ * A wake's side of the delete claim (`claimComputerDelete`, the idle cleanup's
  * `claimDelete`): one conditional write, read fresh in D1, that holds only
  * while no delete claims the row or is owed, and that clears the backups it rested with,
  * which every delete claim needs. Of a wake and a delete claim at once,
@@ -1538,13 +1539,13 @@ export const LEGACY_LAUNCH_COMPUTER_DELETED = "This launch's ADE Cloud computer 
 /** The note of a `cancelled` launch that ended with its computer, with nothing for a person to do: its agent had started, or the person deleted the lane. */
 export const LAUNCH_ENDED_WITH_COMPUTER = "This launch ended when its computer was deleted.";
 
-/** The person deleted the lane or its project. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
-export const deletedByPerson = (by: Pick<DeleteArgs, "reason"> | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete";
+/** The person deleted the lane or its project, or archived the lane. Not a move, a freed lane, a cleanup, or a computer that its provider lost. */
+export const deletedByPerson = (by: Pick<DeleteArgs, "reason"> | undefined): boolean => by?.reason === "user" || by?.reason === "project_delete" || by?.reason === "lane_archived";
 
 /**
  * A deleted computer's unfinished launch ends too, or the web and phone list it as running for good.
  * A chat or lane launch is `cancelled`, which every app takes quietly, when its agent had started (a setup step still
- * in the background fails nothing) or when the person deleted the lane, also one that had failed. Any other one failed.
+ * in the background fails nothing) or when the person deleted or archived the lane, also one that had failed. Any other one failed.
  * "Started" is the agent stage's own end: a stored session id comes before the first message goes out.
  * Not a Retry in flight ('retrying'): that launch is getting a new computer.
  */
@@ -1710,7 +1711,7 @@ function handOverEditsStatements(env: CloudDb, computer: Pick<ComputerRow, "user
 export function closedComputerStatements(
   env: CloudDb,
   computer: ComputerRow,
-  args: DeleteArgs & { events: unknown[] | null },
+  args: DeleteArgs & { events: unknown[] | null; after?: object },
   now: number,
 ): D1PreparedStatement[] {
   return [
@@ -1732,6 +1733,16 @@ export function closedComputerStatements(
     `).bind(now, computer.user_id, computer.instance_id),
     ...handOverEditsStatements(env, computer)]),
     ...markDeletedStatements(env, computer, now, args),
+    // What is left to do once it is gone (`computerDeleteAfter.ts`), in the write that makes it gone: a request cut off
+    // right after it leaves the rest to the sweep. One whose delete was owed has it on its mark already. One the
+    // provider lost while a person's delete held it: that delete did it and died, and its ask says what is left.
+    ...(args.after ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = ?2 where instance_id = ?3 and deleted_at = ?1 and mac_delete_after_save_at is null
+    `).bind(now, JSON.stringify({ reason: args.reason, after: args.after }), computer.instance_id)] : args.reason === "gone_from_provider" ? [env.DB.prepare(`
+      update cloud_computers set mac_delete_after_save_at = ?1, mac_delete_after_save_json = a.body_json from cloud_delete_asks a
+      where cloud_computers.instance_id = ?2 and cloud_computers.deleted_at = ?1 and cloud_computers.mac_delete_after_save_at is null
+        and a.instance_id = ?2 and a.asked_at = cloud_computers.idle_deleting_at and json_extract(a.body_json, '$.after') is not null
+    `).bind(now, computer.instance_id)] : []),
     ...forgetMachineStatements(env, computer, now),
     // A message sent here for a chat it never brought back (`laneTargetOf`, `chatMessages.ts`), claimed
     // or not: it can be sent again now.
@@ -1744,6 +1755,9 @@ export function closedComputerStatements(
     // The topics that woke it at rest and its last event wake (`eventWakes.ts`) go with it.
     env.DB.prepare("delete from cloud_event_wakes where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_idle_email_tries where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_lane_archives where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_delete_asks where instance_id = ?").bind(computer.instance_id),
+    env.DB.prepare("delete from cloud_computer_saves where instance_id = ?").bind(computer.instance_id),
     env.DB.prepare("delete from cloud_event_wake_state where instance_id = ?").bind(computer.instance_id),
     // The pull requests the server watched for it at rest (`prWakes.ts`).
     env.DB.prepare("delete from cloud_pr_wakes where instance_id = ? and user_id = ?").bind(computer.instance_id, computer.user_id),
@@ -1827,34 +1841,36 @@ export class ComputerCloseError extends Error {
 }
 
 /**
- * Deletes a computer on the provider, then logs it and closes its row. Its events
- * go with it, so they're read first. Already gone counts as deleted; any other
+ * Deletes a computer that passed the gate (`deleteGate.ts`) on the provider, then logs it and closes its row, with the
+ * events the pass read before. One the provider said it doesn't have (`gone`) only gets its row closed: were that
+ * answer wrong, a delete would take work nobody saved. Already gone at the delete counts as deleted; any other
  * provider failure throws, with the row left open. A close that fails after
  * the provider's delete throws `ComputerCloseError`.
  */
 export async function deleteComputer(
   env: CloudDb,
-  provider: Pick<CloudProvider, "instanceEvents" | "deleteInstance">,
-  computer: ComputerRow,
-  args: DeleteArgs,
+  provider: Pick<CloudProvider, "deleteInstance">,
+  pass: DeletePass,
+  args: DeleteArgs & { after?: object },
   now: number,
 ): Promise<void> {
-  const events = await provider.instanceEvents(computer.instance_id).catch((error: unknown) => {
-    reportCloudFailure("cloud.delete_events_read_failed", { instanceId: computer.instance_id, code: error instanceof CloudProviderError ? error.code : "unknown" });
-    return null;
-  });
-  try {
-    await provider.deleteInstance(computer.instance_id);
-  } catch (error) {
-    if (!(error instanceof CloudProviderError && error.status === 404)) {
-      // A retry's refused tries read in order before its `delete`. Never in place of the error.
-      await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
-        .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
-      throw error;
+  const computer = pass.computer;
+  if (pass.proof === "gone") {
+    logCloud("cloud.delete_closed_gone", { userId: computer.user_id, instanceId: computer.instance_id, reason: args.reason });
+  } else {
+    try {
+      await provider.deleteInstance(computer.instance_id);
+    } catch (error) {
+      if (!(error instanceof CloudProviderError && error.status === 404)) {
+        // A retry's refused tries read in order before its `delete`. Never in place of the error.
+        await refusedDeleteStatement(env, computer, error, args.powerReason ?? args.reason, now).run()
+          .catch((logError: unknown) => reportCloudFailure("cloud.delete_failed_log_failed", { instanceId: computer.instance_id, message: logError instanceof Error ? logError.message : "unknown" }));
+        throw error;
+      }
     }
   }
   try {
-    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events }, now));
+    await env.DB.batch(closedComputerStatements(env, computer, { ...args, events: pass.events }, now));
   } catch (error) {
     throw new ComputerCloseError(error);
   }

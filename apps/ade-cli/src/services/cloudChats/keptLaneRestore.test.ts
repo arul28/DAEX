@@ -36,6 +36,7 @@ describe("kept lane restore", () => {
   const CLI_BOX = "boxid12345";
   const setup = (options: {
     laneFails?: boolean; chatFailsOnce?: string; alsoOnAnotherMachine?: boolean; asleep?: Asleep; cliOn?: CliBox;
+    notBack?: string;
     originUrl?: string; keptOrigin?: string; provedRepositoryKeys?: (own: string) => readonly string[];
   } = {}) => {
     const steps: string[] = [];
@@ -108,7 +109,7 @@ describe("kept lane restore", () => {
       restoreLane: async () => {
         steps.push("lane");
         if (options.laneFails) throw new Error("This computer can't get the commits the lane's saved work builds on from GitHub.");
-        return { localLaneId: LANE, keepBackups: false };
+        return { localLaneId: LANE, keepBackups: false, notBack: options.notBack ?? null };
       },
       hasSession: async (sessionId) => here.has(sessionId),
       restore: async (args) => {
@@ -228,6 +229,13 @@ describe("kept lane restore", () => {
       vi.unstubAllEnvs();
       fs.rmSync(home, { recursive: true, force: true });
     }
+  });
+
+  it("keeps the kept lane, whose forget deletes its saved copies, while some of its files didn't come back", async () => {
+    const { store, project, finished, keptOnServer } = setup({ notBack: "One file that Git ignores didn't come back." });
+    const record = await finished((await store.start(project, { laneId: LANE })).restoreId);
+    expect([record.state, record.localLaneId, keptOnServer()]).toEqual(["failed", LANE, true]);
+    expect(record.error).toMatch(/^One file that Git ignores didn't come back\. The lane stays on /);
   });
 
   it("restores no chat and forgets nothing when the lane can't come in", async () => {

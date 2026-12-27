@@ -15,7 +15,7 @@ import { isCtoPathname } from "./projectSidebarTabs";
 
 const DEFAULT_RETURN_ROUTE = "/work";
 const LAST_SETTINGS_ROUTE_STORAGE_KEY = "ade:last-settings-route";
-const ONE_SHOT_SETTINGS_PARAMS = ["add", "renew", "invite"] as const;
+const ONE_SHOT_SETTINGS_PARAMS = ["add", "renew", "invite", "link"] as const;
 
 const returnRouteByProject = new Map<string, string>();
 const settingsRouteByProject = new Map<string, string>();
@@ -38,7 +38,7 @@ export function isSettingsRoute(route: string): boolean {
 
 /**
  * Normalizes a Settings route for memory: strips one-shot action query params
- * (`add`, `renew`, `invite`) while preserving sub-page hashes (e.g.
+ * (`add`, `renew`, `invite`, `link`) while preserving sub-page hashes (e.g.
  * `#github-connection`, `#ai-provider-antigravity`). Returns null for bare
  * `/settings` with no tab or sub-page so it never clobbers a remembered page.
  */
