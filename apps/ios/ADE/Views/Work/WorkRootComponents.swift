@@ -1039,21 +1039,11 @@ struct WorkSessionListRow: View {
   /// settled, and the host refuses it anyway. iOS used to allow it, which let a
   /// user settle a session mid-turn.
   ///
-  /// Desktop's version carries one extra clause this deliberately does not:
-  /// there, live background work promotes a resting session back to `running`,
-  /// and such a row must still be settleable because settle is a classification
-  /// and its background work keeps running. iOS has no background-work promotion — `liveness` is not
-  /// part of this file's `CanonicalSessionState` and no session-level
-  /// background count reaches the phone — so a background-only session already
-  /// reads `ready`/`idle` here and Settle is already offered. The two agree on
-  /// behaviour by different routes; if iOS ever gains the promotion, it must
-  /// gain the `liveness == .turn` clause with it.
-  ///
-  /// A chat resting on a PR watch IS promoted here, so it carries that clause:
-  /// settling stops nothing, and the watch keeps running.
+  /// Between turns a watch can keep the chat running, even alongside a
+  /// background job. Settling the row leaves both running.
   fileprivate var isActivelyRunning: Bool {
     let state = workCanonicalSessionState(session: session, summary: chatSummary)
-    if state.restingOnPrWatch { return false }
+    if state.restingWork != nil { return false }
     return state.phase == .starting || state.phase == .running || state.phase == .stale
   }
 

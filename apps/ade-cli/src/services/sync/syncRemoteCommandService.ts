@@ -2857,6 +2857,14 @@ function projectChatLineage(
 ) {
   return {
     ...session,
+    // A watch survives a restart. A job or usage limit can outlast the watch.
+    ...(session.status === "running" || session.status === "detached" ? {
+      ...(chat.activePrWatch ? { activePrWatch: chat.activePrWatch } : {}),
+      ...(chat.activeBackgroundTaskCount ? { activeBackgroundTaskCount: chat.activeBackgroundTaskCount } : {}),
+      ...(chat.backgroundWork ? { backgroundWork: chat.backgroundWork } : {}),
+      ...(chat.backgroundWorkSince ? { backgroundWorkSince: chat.backgroundWorkSince } : {}),
+      ...(chat.usageLimitResume ? { usageLimitResume: chat.usageLimitResume } : {}),
+    } : {}),
     ...(chat.orchestrationParentSessionId
       ? { orchestrationParentSessionId: chat.orchestrationParentSessionId }
       : {}),

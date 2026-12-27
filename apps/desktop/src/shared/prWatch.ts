@@ -981,6 +981,8 @@ export type SessionActivePrWatch = {
   githubPrNumber: number | null;
   /** How many PRs this chat is watching. Always at least 1. */
   count: number;
+  /** Subset with explicit Ship orders. Older hosts only send the total. */
+  shipCount?: number;
 };
 
 /** What the watch is about, e.g. "PR #2130". Null when its PR row is gone. */

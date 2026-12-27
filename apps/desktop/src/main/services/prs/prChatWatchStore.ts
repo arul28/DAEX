@@ -205,6 +205,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       id: string;
       session_id: string;
       pr_id: string;
+      mode: string;
       started_at: string;
       github_pr_number: number | null;
       repo_owner: string | null;
@@ -212,7 +213,7 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
     }> = [];
     try {
       rows = db.all(
-        `select w.id, w.session_id, w.pr_id, w.started_at,
+        `select w.id, w.session_id, w.pr_id, w.mode, w.started_at,
                 p.github_pr_number, p.repo_owner, p.repo_name
            from pull_request_chat_watches w
            left join pull_requests p on p.id = w.pr_id
@@ -231,7 +232,8 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       const githubPrNumber = row.github_pr_number ?? synthetic?.githubPrNumber ?? null;
       const repoOwner = row.repo_owner ?? synthetic?.repoOwner ?? null;
       const repoName = row.repo_name ?? synthetic?.repoName ?? null;
-      // Replacing even a non-oldest watch invalidates a quiet report.
+      // Replacing even a non-oldest watch invalidates a quiet report. Changing mode does not.
+      const shipCount = row.mode === "ship" ? 1 : 0;
       const key = JSON.stringify([row.pr_id, row.started_at]);
       const entry: ActiveChatWatchEntry = {
         watchId: row.id,
@@ -243,10 +245,11 @@ export function createPrChatWatchStore(args: { db: AdeDb; projectId: string; log
       };
       if (existing) {
         existing.count += 1;
+        existing.shipCount = (existing.shipCount ?? 0) + shipCount;
         existing.fingerprint += key;
         existing.watches?.push(entry);
       } else {
-        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, fingerprint: key, watches: [entry] });
+        bySession.set(row.session_id, { startedAt: row.started_at, githubPrNumber, count: 1, shipCount, fingerprint: key, watches: [entry] });
       }
     }
     return bySession;

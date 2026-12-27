@@ -35799,7 +35799,7 @@ extension SyncService {
       case .failed: statusLower = "failed"
       }
     }
-    switch chat.status {
+    switch chat.turnStatus {
     case .running: runtimeLower = "running"
     case .awaiting: runtimeLower = isChat ? "running" : "waiting-input"
     case .idle: runtimeLower = "idle"
@@ -35857,6 +35857,7 @@ extension SyncService {
     let focusedIds = Set(input.focusedSessions.map(\.id))
     var seen = focusedIds
     var otherSessions: [TerminalSessionSummary] = []
+    var rosterWatchSummaries: [String: AgentChatSessionSummary] = [:]
     var machineBySession: [String: (id: String, name: String)] = [:]
     var projectBySession: [String: (id: String, name: String)] = [:]
     var chatIds = Set<String>()
@@ -35905,6 +35906,9 @@ extension SyncService {
           continue
         }
 
+        if chat.restingPrWatch != nil || summary?.activePrWatch != nil {
+          rosterWatchSummaries[chat.id] = chat.reconcilingWatch(in: summary)
+        }
         otherSessions.append(chat.asTerminalSessionSummary(laneName: laneName))
         if let machine { machineBySession[chat.id] = machine }
         projectBySession[chat.id] = (project.projectId, project.displayName)
@@ -35959,7 +35963,7 @@ extension SyncService {
       guard session.archivedAt == nil else { continue }
       guard !hiddenSessionIds.contains(session.id) else { continue }
 
-      let summary = input.chatSummaryCache[session.id]
+      let summary = rosterWatchSummaries[session.id] ?? input.chatSummaryCache[session.id]
       let canonical = workCanonicalSessionState(session: session, summary: summary, now: now)
       let status = session.status.lowercased()
       let isFailedStatus = canonical.phase == .failed
@@ -35971,7 +35975,7 @@ extension SyncService {
 
       let runtime = session.runtimeState.lowercased()
       let isRunningRuntime = runtime == "running"
-      let isWorking = isRunningRuntime || canonical.restingOnPrWatch
+      let isWorking = isRunningRuntime || canonical.restingWork != nil
       let isIdleRuntime = canonical.phase == .ready || canonical.phase == .idle
       let isEndedRuntime = runtime == "exited" || runtime == "killed" || runtime == "stopped"
 
