@@ -1324,7 +1324,7 @@ export function formatCuaChanges(value: unknown): string | null {
   const effect = isRecord(value.effect) ? value.effect : {};
   const timing = isRecord(value.timing) ? value.timing : {};
   const failedStep = isRecord(value.failedStep) ? value.failedStep : null;
-  const resolved = isRecord(value.resolved) ? value.resolved : null;
+  const resolved = isRecord(value.resolved) ? value.resolved : isRecord(value.matched) ? value.matched : null;
   const isObserveOnly = value.ok === undefined && value.outcome === undefined && typeof value.completed !== "number";
   const unchangedCount = typeof diff.unchangedCount === "number" ? diff.unchangedCount : null;
   const durationLabel = typeof timing.durationMs === "number" ? `${timing.durationMs}ms` : null;
