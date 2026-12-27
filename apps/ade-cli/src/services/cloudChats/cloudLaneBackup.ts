@@ -917,9 +917,14 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         // The rest of the lane's work is only here: what could be saved is, and the lane still isn't.
         if (otherWork) throw otherWork;
         if (!stagedSaved) {
+          const stagedReport = stagedReports.get(stagedVersionId(lane.laneId));
+          // A cap on the staged version alone is the same cap on this lane.
+          if (base.verified && stagedReport?.state === "too_large") {
+            throw new LaneBackupRefused(CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "too_large");
+          }
           // Only a stop at the staged entry's guard can interrupt the parent.
           // A failed upload followed by a stop is still an upload failure.
-          const stagedPhase = stagedReports.get(stagedVersionId(lane.laneId))?.failurePhase;
+          const stagedPhase = stagedReport?.failurePhase;
           const blocked = stagedPhase === "interrupted" && deps.mayGoOn() ? "unknown" : stagedPhase;
           throw new LaneBackupRefused(CLOUD_BACKUP_STAGED_ONLY_SENTENCE, "failed", blocked ?? "unknown");
         }

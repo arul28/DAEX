@@ -1187,6 +1187,9 @@ describe("lane backups", () => {
     write(source, "edit.txt", "fork staged");
     git(source, "add", "edit.txt");
     write(source, "edit.txt", "v1\n");
+    vi.spyOn(server.api, "startLaneBackup").mockRejectedValueOnce(new CloudApiError("limit", "backup_too_large", 413));
+    expect(await save(server, source, "key-old", project)).toMatchObject({ state: "failed", failed: 2 });
+    expect(server.reports.at(-1)!.lanes.map((row) => row.state)).toEqual(["too_large", "too_large"]);
     expect(await save(server, source, "key-live", project)).toMatchObject({ saved: 1 });
     const live = [...server.rows.values()].find((row) => row.machineKey === "key-live")!;
     server.api.listComputers = async () => [{ id: "fork", metadata: { ade_machine_key: "key-live" } }] as never;
