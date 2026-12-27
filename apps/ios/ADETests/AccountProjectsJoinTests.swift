@@ -1101,6 +1101,79 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertTrue(model.isDone)
   }
 
+  /// A lane can be checked again while its first check has no answer yet. The
+  /// late answer or time limit of the first one must not be what a delete counts on.
+  @MainActor
+  func testAnOlderCheckOfALaneNeverReplacesTheNewerOne() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let risk = SyncRemoteCommandDescriptor(action: "lanes.getDeleteRisk", policy: SyncRemoteCommandPolicy(viewerAllowed: true))
+    service.setRemoteCommandDescriptorsForTesting([risk])
+    let chats = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats)
+      .filter { $0.id != "chat-main" }.map { $0.asTerminalSessionSummary(laneName: "") }
+    let plan = try XCTUnwrap(service.leadDeletePlan(
+      for: try XCTUnwrap(chats.first { $0.id == "lead" }), at: service.place(ofSession: "lead"),
+      sessions: chats, chatSummaries: [:], listedCount: 0
+    ))
+    let model = WorkLeadDeleteModel.model(for: plan, sync: service) { _ in }
+    let row = try XCTUnwrap(model.rows.first)
+    func wait(_ isDone: () -> Bool) async {
+      let limit = Date().addingTimeInterval(20)
+      while !isDone(), Date() < limit { await Task.yield() }
+      XCTAssertTrue(isDone())
+    }
+    func asked() -> [String] {
+      service.capturedOutboundRequestIdsForTesting(type: "command")
+        .filter { service.capturedCommandForTesting(requestId: $0)?.action == "lanes.getDeleteRisk" }
+    }
+    func answer(_ id: String, commits: Int) {
+      service.completeCapturedRequestForTesting(requestId: id, result: ["dirty": false, "unpushedCommitCount": commits])
+    }
+    func commits() -> Int? {
+      guard case .lane(let risk) = model.work[row.id] else { return nil }
+      return risk.unpushedCommitCount
+    }
+
+    model.start()
+    await wait { asked().count == 1 }
+    // The computer goes off and comes back, so the lane is checked again.
+    service.disconnect(clearCredentials: false)
+    model.computersChanged()
+    XCTAssertEqual(model.rows.first?.off, true)
+    service.configureConnectedTransportForTesting()
+    service.setRemoteCommandDescriptorsForTesting([risk])
+    model.computersChanged()
+    await wait { asked().count == 2 }
+
+    let ids = asked()
+    answer(ids[0], commits: 1)
+    // A later question that goes the same way: once it is answered, so is the first one.
+    let later = Task { await service.leadWorkCheck(of: row) }
+    await wait { asked().count == 3 }
+    answer(asked()[2], commits: 3)
+    _ = await later.value
+    XCTAssertEqual(model.work[row.id], .checking)
+    answer(ids[1], commits: 2)
+    await wait { commits() != nil }
+    XCTAssertEqual(commits(), 2)
+
+    // The same with the time limits, which no test waits for.
+    var checks = WorkLeadWorkChecks()
+    let first = checks.start("lane")
+    checks.timeOut(first, of: "lane")
+    XCTAssertEqual(checks.answers["lane"], .failed)
+    checks.finish(first, of: "lane", .cloud(unpushed: false, restedAt: 5))
+    XCTAssertEqual(checks.answers["lane"], .cloud(unpushed: false, restedAt: 5), "a late answer of the current check counts")
+
+    let second = checks.start("lane")
+    checks.timeOut(first, of: "lane")
+    checks.finish(first, of: "lane", .cloud(unpushed: true, restedAt: 4))
+    XCTAssertEqual(checks.answers["lane"], .checking)
+    checks.finish(second, of: "lane", .failed)
+    checks.finish(first, of: "lane", .cloud(unpushed: true, restedAt: 4))
+    XCTAssertEqual(checks.answers["lane"], .failed)
+    XCTAssertEqual(checks.computer("lane"), .cloud(unpushed: false, restedAt: 5), "a failed check keeps the confirmed rest")
+  }
+
   /// A sleeping computer is not asked for its chats, so only the same one, in
   /// the same rest, may go with what the person saw.
   func testASleepingLaneGoesOnlyWithTheComputerThatThePersonSaw() throws {

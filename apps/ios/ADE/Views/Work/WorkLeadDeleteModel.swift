@@ -81,6 +81,42 @@ enum WorkLeadWorkCheck: Equatable {
   case cloud(unpushed: Bool?, restedAt: Double?)
 }
 
+/// The check of each lane. Only its newest one counts: the answer or the time
+/// limit of an older one changes nothing.
+struct WorkLeadWorkChecks {
+  private(set) var answers: [String: WorkLeadWorkCheck] = [:]
+  private var current: [String: Int] = [:]
+  /// The last answer about a cloud lane's computer. A check that fails later
+  /// takes nothing from the rest that the person saw.
+  private var computers: [String: WorkLeadWorkCheck] = [:]
+
+  init(_ answers: [String: WorkLeadWorkCheck] = [:]) { self.answers = answers }
+
+  mutating func start(_ lane: String) -> Int {
+    let check = (current[lane] ?? 0) + 1
+    current[lane] = check
+    answers[lane] = .checking
+    return check
+  }
+
+  mutating func timeOut(_ check: Int, of lane: String) {
+    if current[lane] == check, answers[lane] == .checking { answers[lane] = .failed }
+  }
+
+  /// Also after the time limit: an answer is better than "couldn't check".
+  mutating func finish(_ check: Int, of lane: String, _ answer: WorkLeadWorkCheck) {
+    guard current[lane] == check else { return }
+    answers[lane] = answer
+    if case .cloud = answer { computers[lane] = answer }
+  }
+
+  /// What a cloud delete may count on. Nil: nobody ever read the computer.
+  func computer(_ lane: String) -> WorkLeadWorkCheck? {
+    if case .cloud = answers[lane] { return answers[lane] }
+    return computers[lane]
+  }
+}
+
 /// What the owner of a lane says directly before the lane goes.
 enum WorkLeadOwnerAnswer {
   /// Every chat of the lane's project now.
@@ -143,7 +179,11 @@ final class WorkLeadDeleteModel: ObservableObject {
   private var plan: WorkLeadDeletePlan
   var lead: TerminalSessionSummary { plan.lead }
   @Published private(set) var rows: [WorkLeadDeleteRow] = []
-  @Published private(set) var work: [String: WorkLeadWorkCheck] = [:]
+  @Published private var checks = WorkLeadWorkChecks()
+  var work: [String: WorkLeadWorkCheck] { checks.answers }
+  /// The checks as the person saw them at the press. An answer that comes
+  /// during the delete is for the next press.
+  private var confirmedChecks = WorkLeadWorkChecks()
   /// The chats of each row, the Lead first.
   @Published private(set) var chats: [String: [WorkLeadDeleteChat]] = [:]
   /// The rows whose computer did not say which chats it has.
@@ -686,22 +726,20 @@ final class WorkLeadDeleteModel: ObservableObject {
     }
   }
 
-  /// An answer after the limit still replaces "couldn't check".
   private func checkWork(_ row: WorkLeadDeleteRow) {
     guard row.kind == .lane || row.kind == .cloud else { return }
     // Nobody asks a computer that is off, and nothing waits for it.
     guard !row.off else { return }
-    work[row.id] = .checking
+    let check = checks.start(row.id)
     depths[row.id]?.remoteBranch = false
     let limit = Task { [weak self] in
       try await Task.sleep(for: Self.checkLimit)
-      if self?.work[row.id] == .checking { self?.work[row.id] = .failed }
+      self?.checks.timeOut(check, of: row.id)
     }
     Task { [weak self, sync] in
       let answer = await sync.leadWorkCheck(of: row)
       limit.cancel()
-      guard let self, !self.isRunning || self.work[row.id] == .checking else { return }
-      self.work[row.id] = answer
+      self?.checks.finish(check, of: row.id, answer)
     }
   }
 
@@ -722,6 +760,7 @@ final class WorkLeadDeleteModel: ObservableObject {
       for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
     }
     if seen == nil { seen = chats.mapValues { Set($0.map(\.id)) } }
+    confirmedChecks = checks
     confirmed = true
     Task {
       if await holdsAny() {
@@ -770,7 +809,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     var said: [String: WorkLeadOwnerAnswer] = [:]
     await withTaskGroup(of: ([WorkLeadDeleteRow], WorkLeadOwnerAnswer?).self) { group in
       for lanes in owners.values {
-        let row = lanes[0], known = work[lanes[0].id]
+        let row = lanes[0], known = confirmedChecks.computer(lanes[0].id)
         group.addTask { [sync] in (lanes, await self.within { try await sync.leadOwnerAnswer(for: row, confirmed: known) }) }
       }
       for await (lanes, answer) in group {
@@ -965,16 +1004,17 @@ final class WorkLeadDeleteModel: ObservableObject {
   private func deleteLane(_ row: WorkLeadDeleteRow) async throws {
     let depth = depth(row)
     var risk: LaneDeleteRisk?
-    if case .lane(let known) = work[row.id] { risk = known }
+    if case .lane(let known) = confirmedChecks.answers[row.id] { risk = known }
     try await recheck(row)
     do {
       try await sync.deleteLeadLane(row, depth: depth, risk: risk)
     } catch {
       // The lane refused, or its answer was lost. Look again: its row says what
       // is new, and a lane that is gone did not fail.
+      let check = checks.start(row.id)
       let now = await sync.leadWorkCheck(of: row, goneIsNil: true)
       guard let now else { return }
-      work[row.id] = now
+      checks.finish(check, of: row.id, now)
       throw error
     }
   }
@@ -982,7 +1022,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   private func deleteCloudLane(_ row: WorkLeadDeleteRow) async throws {
     guard let target = row.cloud else { throw syncPlaceChangedError }
     var restedAt: Double?
-    if case .cloud(_, let stamp) = work[row.id] { restedAt = stamp }
+    if case .cloud(_, let stamp) = confirmedChecks.computer(row.id) { restedAt = stamp }
     let why = try await sync.deleteLeadCloudLane(target, onlyIfRestedAt: restedAt) { try await self.recheck(row) }
     guard let why else { return }
     checkWork(row)
@@ -1074,7 +1114,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     onDeleted = { _ in }
     started = true
     self.rows = rows
-    self.work = work
+    checks = WorkLeadWorkChecks(work)
     self.listed = listed
     self.partial = partial
     self.chatTicks = chatTicks
@@ -1395,12 +1435,17 @@ extension SyncService {
 
   /// What a lane's owner says of it now. It wakes nothing: the account says
   /// what a DAEX Cloud computer does, and only one that is awake is asked for
-  /// its chats. `confirmed`: what the person saw of the lane's work.
+  /// its chats. `confirmed`: what the person saw of a cloud lane's computer.
   func leadOwnerAnswer(for row: WorkLeadDeleteRow, confirmed work: WorkLeadWorkCheck?) async throws -> WorkLeadOwnerAnswer {
     if let cloud = row.cloud {
       guard let client = await cloudServerClient() else { throw syncPlaceChangedError }
       var restedAt: Double?
-      if case .cloud(_, let stamp) = work { restedAt = stamp }
+      if case .cloud(_, let stamp) = work {
+        restedAt = stamp
+      } else if row.resting {
+        // Nobody saw which rest this is.
+        return .changed
+      }
       guard cloud.isUnchanged(try await client.instance(cloud.instanceId), resting: row.resting, restedAt: restedAt) else { return .changed }
       if row.resting { return .asleep }
     } else {
