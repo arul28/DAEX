@@ -976,6 +976,19 @@ that chain is paused, a due row pauses with `autoPauseReason: "wake_chain"` and 
 retry timer, and the person's next message there lifts it
 (`noteHumanActivity`).
 
+### Rate limits on OpenCode Zen's free tier
+
+After three consecutive scheduled turns end at a Zen rate limit without text,
+output tokens or tool work, a recurring job skips runs until the reset OpenCode
+reports. Without a reset time, it aims for a 30-minute gap, keeping the cron's
+time zone and avoiding a delay past expiry or into another day's run window.
+Trying several Zen models in one turn counts once. The chat shows a notice
+when the delay begins. The job owns the retry so a separate automatic chat
+continuation does not run at reset. The desktop and web recovery card offers
+**Change model** and **Run now** for that job. A reply, resuming the
+job or a successful **Run now** restores its usual cadence. One-shot wakes
+and other jobs keep their own schedules.
+
 ### Schedules on a DAEX Free Model
 
 A DAEX Free Model runs only while the person has the chat open, so it takes no

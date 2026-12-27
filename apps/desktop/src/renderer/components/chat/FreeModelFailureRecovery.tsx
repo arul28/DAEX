@@ -83,6 +83,7 @@ function pickAvailableFreePlanModel(offeredIds: readonly string[] | undefined): 
  * provider or the model picker in the strip under it.
  */
 export function FreeModelFailureRecovery({
+  onRunRoutine,
   event,
   presentation,
   modelLabel,
@@ -97,6 +98,7 @@ export function FreeModelFailureRecovery({
   onOpenModelPicker,
   onRetry,
 }: {
+  onRunRoutine?: (scheduleId: string) => Promise<string | null>;
   event: Extract<AgentChatEvent, { type: "error" }>;
   presentation: ChatErrorPresentation;
   modelLabel?: string | null;
@@ -115,6 +117,7 @@ export function FreeModelFailureRecovery({
   onOpenModelPicker?: (target: ModelPickerOpenTarget) => void;
   onRetry?: () => Promise<string | null>;
 }) {
+  const routineId = typeof event.errorInfo === "object" ? event.errorInfo?.scheduledRoutineId : undefined;
   const scope = useChatRuntimeScope();
   const freeModels = useCloudAccount(daexDayUsed || planRequired)?.freeModels ?? null;
   const pickBinding = scope?.binding ?? scope?.homeBinding ?? null;
@@ -159,6 +162,15 @@ export function FreeModelFailureRecovery({
   }, [planRequired, daexDayUsed, noBarModels.length, freeModels?.usage?.resetsAt, resetAtMs, presentation.title, presentation.body, event, modelLabel]);
 
   const actions = useMemo<TurnFailureAction[]>(() => {
+    // The automatic free-model shortcut may pick a model that cannot run unattended.
+    if (routineId) {
+      return onOpenModelPicker ? [{
+        label: "Change model",
+        testId: "free-model-change-model",
+        disabled,
+        onClick: () => onOpenModelPicker({ kind: "smart" }),
+      }] : [];
+    }
     if (planRequired) {
       const list: TurnFailureAction[] = [{
         label: "Upgrade to Plus",
@@ -199,7 +211,7 @@ export function FreeModelFailureRecovery({
       disabled,
       onClick: onTryAnotherFreeModel,
     }] : [];
-  }, [planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
+  }, [routineId, onOpenModelPicker, planRequired, daexDayUsed, noBarModels, freePlanFallback, disabled, onSelectFreeModel, onTryAnotherFreeModel]);
 
   const openProvidersSettings = (desktopEntryId = "agents.providers") => {
     const binding = scope?.homeBinding ?? scope?.binding ?? null;
@@ -236,13 +248,16 @@ export function FreeModelFailureRecovery({
       testId="free-model-failure-recovery"
       presentation={presentation}
       title={info.headline}
-      body={info.summary}
+      body={routineId
+        ? "To try sooner, change the model and choose Run now. Otherwise, the routine retries automatically."
+        : info.summary}
       detailsIncludeTitle={!daexDayUsed && !planRequired}
       mark={mark}
       repeatCount={repeatCount}
       disabled={disabled}
       actions={actions}
-      onRetry={onRetry}
+      retryLabel={routineId ? "Run now" : undefined}
+      onRetry={routineId ? (onRunRoutine ? () => onRunRoutine(routineId) : undefined) : onRetry}
       retryTestId="free-model-retry"
       footer={(
         <>
@@ -275,7 +290,7 @@ export function FreeModelFailureRecovery({
             <Plus size={12} weight="bold" aria-hidden />
             More
           </button>
-          {onOpenModelPicker ? (
+          {!routineId && onOpenModelPicker ? (
             <button
               type="button"
               className="kit-btn ml-auto"

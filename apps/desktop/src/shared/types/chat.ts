@@ -2331,6 +2331,8 @@ export type AgentChatEvent =
       errorInfo?: string | {
         category: "auth" | "rate_limit" | "budget" | "network" | "busy" | "unknown" | "agent_cli_missing" | "agent_cli_auth";
         code?: AdeRecoveryErrorCode;
+        /** The routine owns the retry. Never replay this as a user message. */
+        scheduledRoutineId?: string;
         provider?: string;
         model?: string;
         presentation?: ChatErrorPresentation;

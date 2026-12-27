@@ -3276,7 +3276,7 @@ function renderEvent(
     onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
     onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
     isScoutContinuity?: boolean;
-    onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;
+    onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
     /** Re-runs compaction through the pane's guarded compact action. */
     onRetryCompaction?: () => void;
     /** Merge key of the chat's latest compaction; only that divider offers Retry. */
@@ -5192,6 +5192,9 @@ function renderEvent(
       return (
         <div className="flex flex-col gap-2">
           <FreeModelFailureRecovery
+            onRunRoutine={options?.onRetryProviderFailure
+              ? (scheduleId) => options.onRetryProviderFailure!(event.turnId ?? null, scheduleId)
+              : undefined}
             event={event}
             presentation={presentation}
             modelLabel={options?.turnModel?.label ?? null}
@@ -6137,7 +6140,7 @@ type EventRowProps = SpawnedChatProviderProps & {
   onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
-  onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;
+  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
   /** Re-runs compaction through the pane's guarded compact action. */
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
@@ -7255,7 +7258,7 @@ function AgentChatMessageListMain({
   onQuietTurnRecovery?: (args: AgentChatRecoverTurnArgs) => Promise<AgentChatRecoverTurnResult>;
   onRecoverContinuity?: (args: AgentChatRecoverContinuityArgs) => Promise<AgentChatContinuityRecoveryResult>;
   isScoutContinuity?: boolean;
-  onRetryProviderFailure?: (turnId: string | null) => Promise<string | null>;
+  onRetryProviderFailure?: (turnId: string | null, scheduleId?: string) => Promise<string | null>;
   /** Re-runs compaction through the pane's guarded compact action. */
   onRetryCompaction?: () => void;
   /** Merge key of the chat's latest compaction; only that divider offers Retry. */
