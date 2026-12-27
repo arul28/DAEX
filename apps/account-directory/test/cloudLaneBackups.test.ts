@@ -179,10 +179,6 @@ describe("a backup delete that an upload overtakes", () => {
       const api = createCloudApiClient({ baseUrl: "https://directory.test", accessToken: async () => "token", fetch: async (input, init) => {
         const request = new Request(input as string, init as RequestInit);
         const url = new URL(request.url);
-        // Aligns scoped backup list reads in this Worker-only copy until the runtime's `includeIgnored=1` commit is combined.
-        if (url.pathname === "/cloud/backups" && request.method === "GET" && (url.searchParams.has("laneId") || url.searchParams.has("machineKey")) && !url.searchParams.has("includeIgnored")) {
-          url.searchParams.set("includeIgnored", "1");
-        }
         if (url.pathname.startsWith("/cloud/backups")) return await routeLaneBackups(request, url, url.pathname, env, "user-1", NOW);
         if (url.pathname.startsWith("/cloud/lanes/deleted")) return await routeDeletedLanes(request, url.pathname, env, "user-1", NOW);
         if (url.pathname === "/cloud/lanes/without-computer") return await routeLanesWithoutComputer(request, url.pathname, env, "user-1");
