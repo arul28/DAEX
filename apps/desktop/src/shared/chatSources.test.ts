@@ -16,6 +16,8 @@ import {
   filterVisibleTranscriptRows,
   groupChatTranscriptRows,
 } from "../renderer/components/chat/chatTranscriptRows";
+import { deriveChatTranscriptTurnFolds } from "../renderer/components/chat/chatTranscriptTurnFolds";
+import { isLeadCompactionResult, leadTranscriptRows } from "../renderer/components/leads/leadTranscriptFolds";
 import { foldTurnFailureRows } from "../renderer/components/chat/turnFailureRows";
 import {
   deriveSentSubagentAnswersIncremental,
@@ -585,6 +587,26 @@ describe("deriveChatSources", () => {
 });
 
 describe("collapseChatTranscriptEvents partial-window steers", () => {
+  it.each(["context_compact", "codex_context_compaction"] as const)("keeps %s after a Lead reply or quiet wake on reload", (type) => {
+    const turnId = "reduced";
+    const events = [
+      envelope({ type: "user_message", text: "Check this", turnId }, 1),
+      envelope({ type, turnId, trigger: "auto", state: "started" }, 2),
+      envelope({ type, turnId, trigger: "auto", state: "completed" }, 3),
+      envelope({ type: "text", turnId, messageId: "answer", text: "Checked." }, 4),
+    ];
+    for (const quiet of [true, false]) {
+      const history = [...events, envelope({ type: "done", status: "completed", turnId, quiet: quiet || undefined }, 5)];
+      const rows = groupChatTranscriptRows(filterVisibleTranscriptRows(collapseChatTranscriptEvents(history)), []);
+      const lead = leadTranscriptRows(rows);
+      const reduction = lead.filter((row) => row.event.type === "context_compact");
+      expect(reduction.map((row) => row.event)).toEqual([expect.objectContaining({ state: "completed" })]);
+      const folds = deriveChatTranscriptTurnFolds(lead, new Map(), (row) => isLeadCompactionResult(row.event));
+      expect(folds.some((fold) => fold.hiddenKeys.has(reduction[0]!.key))).toBe(false);
+      if (!quiet) expect(deriveChatTranscriptTurnFolds(rows, new Map()).some((fold) => fold.hiddenKeys.has(reduction[0]!.key))).toBe(true);
+    }
+  });
+
   it("hides orphan Codex unprocessed steer transitions in partial tail windows until their original accepted message loads", () => {
     const earlierAccepted = envelope({
       type: "user_message",
@@ -658,6 +680,16 @@ describe("collapseChatTranscriptEvents partial-window steers", () => {
     const inWindowUserRows = inWindowRows.filter((row) => row.event.type === "user_message");
     expect(inWindowUserRows).toHaveLength(1);
     expect((inWindowUserRows[0]!.event as Extract<AgentChatEvent, { type: "user_message" }>).deliveryState).toBe("unprocessed");
+
+    // No RPC answer yet. The transport submission anchors the later updates.
+    const submitted = { type: "user_message", turnId: "turn-long", steerId: "pending", text: "Follow up" } as const;
+    const pending = [tailReply, envelope({ ...submitted, deliveryState: "submitted" }, 503),
+      envelope({ ...submitted, deliveryState: "unconfirmed" }, 504), tailDone];
+    for (const received of [false, true]) {
+      if (received) pending.push(envelope({ ...submitted, deliveryState: "processed" }, 505));
+      const bubbles = collapseChatTranscriptEvents(pending, { hasOlderHistory: true }).filter((row) => row.event.type === "user_message");
+      expect(bubbles.map((row) => row.event)).toEqual([expect.objectContaining({ deliveryState: received ? "processed" : "unconfirmed" })]);
+    }
 
     // Once older history loads (both `accepted` and `unprocessed` present), the
     // bubble renders once at its true earlier position with `unprocessed` merged.

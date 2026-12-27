@@ -367,7 +367,7 @@ import { ScheduledWorkChips, ScheduledWorkLine, WakeChainChip, WakeChainRow } fr
 import { SCHEDULED_WORK_PENDING_STATUSES } from "../../../shared/chatScheduledWork";
 import { applyWakeChains, foldIdsByHiddenRowKey, foldScheduledWorkRows, insertNewSinceDivider, moveScheduledWorkToTurnEnds } from "./chatScheduledWorkRows";
 import { useLeadBackgroundActivityShown } from "../leads/leadApi";
-import { leadTranscriptRows } from "../leads/leadTranscriptFolds";
+import { isLeadCompactionResult, leadTranscriptRows } from "../leads/leadTranscriptFolds";
 import { LeadWorkingFooter, type LeadWorkingInfo } from "../leads/LeadWorkingFooter";
 import { useWakeLoopFolds } from "./useWakeLoopFolds";
 import {
@@ -1356,14 +1356,14 @@ function UnprocessedMessageAction({
     <>
       <UserMessageStatusLine status={status} />
       <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5">
-        <button
+        {event.deliveryState !== "unconfirmed" && <button
           type="button"
           disabled={running || !onRun}
           className="rounded-md border border-amber-200/22 bg-amber-300/[0.1] px-2.5 py-1 font-sans text-[length:calc(var(--chat-font-size)*10/14)] font-semibold text-amber-50/88 transition-colors hover:border-amber-100/35 hover:bg-amber-300/[0.16] disabled:pointer-events-none disabled:opacity-55"
           onClick={() => void run()}
         >
           {running ? "Working…" : "Run next"}
-        </button>
+        </button>}
         {onEdit ? (
           <button
             type="button"
@@ -8134,7 +8134,12 @@ function AgentChatMessageListMain({
     },
     [collapseCacheState, hidesLeadBackground, leadTurnLive, rows, surfaceProfile, tailGrowthInfo],
   );
-  const allGroupedRows = allGroupedStage.rows;
+  // "Show every step" bypasses leadTranscriptRows, but the Lead still
+  // has one live compaction indicator. Keep the raw grouping cache intact.
+  const allGroupedRows = useMemo(() => leadSurface && leadBackgroundShown
+    ? allGroupedStage.rows.filter(({ event }) =>
+        !((event.type === "context_compact" || event.type === "codex_context_compaction") && event.state === "started"))
+    : allGroupedStage.rows, [allGroupedStage.rows, leadBackgroundShown, leadSurface]);
   // Same lookup-map shape as turnProofByRowKey / turnEndDurationByRowKey rather
   // than rescanning the summaries once per rendered row.
   const checkpointDiffTurnIds = useMemo(
@@ -8499,7 +8504,11 @@ function AgentChatMessageListMain({
   // (rules: shared/chatTurnFold.ts). Derived in one O(n) pass per rows
   // identity; the keep-visible decisions read the turn-end snapshots the
   // collapse pass recorded when each `done` arrived, so they never move later.
+  const keepOutsideFold = useCallback((row: TranscriptGroupedEnvelope) =>
+    (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
+    || (leadSurface && isLeadCompactionResult(row.event)), [leadSurface]);
   const turnFoldsCacheRef = useRef<{
+    keepOutsideFold: typeof keepOutsideFold;
     inputRows: readonly TranscriptGroupedEnvelope[];
     collapseCacheState: typeof collapseCacheState;
     ctoTurnChips: typeof ctoTurnChips;
@@ -8514,8 +8523,9 @@ function AgentChatMessageListMain({
         && prev.inputRows === presentedStage.prevRows
         && prev.collapseCacheState === collapseCacheState
         && prev.ctoTurnChips === ctoTurnChips
+        && prev.keepOutsideFold === keepOutsideFold
       ) {
-        turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
+        turnFoldsCacheRef.current = { keepOutsideFold, inputRows: presentedRows, collapseCacheState, ctoTurnChips, value: prev.value };
         return prev.value;
       }
       const value = deriveChatTranscriptTurnFolds(
@@ -8524,12 +8534,11 @@ function AgentChatMessageListMain({
         // The CTO's state chips stay visible under its fold: they are what
         // the turn changed, not how it got there.
         // An ask's handoff card stays too: it is where its answer lands.
-        (row) => (row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries))
-          || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
+        (row) => keepOutsideFold(row) || Boolean(ctoTurnChips?.byRowKey.has(row.key)),
       );
-      turnFoldsCacheRef.current = { inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
+      turnFoldsCacheRef.current = { keepOutsideFold, inputRows: presentedRows, collapseCacheState, ctoTurnChips, value };
       return value;
-    }, [collapseCacheState, ctoTurnChips, presentedRows, presentedStage]),
+    }, [collapseCacheState, ctoTurnChips, keepOutsideFold, presentedRows, presentedStage]),
     sameTurnFolds,
   );
   // Copy turn follows the readable transcript: prose hidden inside a closed
@@ -8991,6 +9000,7 @@ function AgentChatMessageListMain({
     activeTurnId: string | null;
     checkpointDiffTurnIds: Set<string>;
     ctoSurface: boolean;
+    keepOutsideFold: typeof keepOutsideFold;
     foldedTurnEndKeys: Set<string>;
     openTurnFolds: ReadonlySet<string>;
     rowDrawContext: TranscriptRowDrawContext;
@@ -9018,6 +9028,7 @@ function AgentChatMessageListMain({
       && prevDeps.activeTurnId === activeTurnId
       && prevDeps.checkpointDiffTurnIds === checkpointDiffTurnIds
       && prevDeps.ctoSurface === ctoSurface
+      && prevDeps.keepOutsideFold === keepOutsideFold
       && prevDeps.foldedTurnEndKeys === foldedTurnEndKeys
       && prevDeps.openTurnFolds === openTurnFolds
       && prevDeps.rowDrawContext === rowDrawContext
@@ -9061,8 +9072,7 @@ function AgentChatMessageListMain({
       wakeChains,
       openTurnFolds,
       previousWakeChainRowsRef.current,
-      // An ask's handoff card stays out of a closed chain too: it is where its answer lands.
-      (row) => row.event.type === "work_log_group" && hasScoutAskEntries(row.event.entries),
+      keepOutsideFold,
     );
     const chainRows = new Map<string, TranscriptGroupedEnvelope>();
     if (wakeChains.length) {
@@ -9114,6 +9124,7 @@ function AgentChatMessageListMain({
       activeTurnId,
       checkpointDiffTurnIds,
       ctoSurface,
+      keepOutsideFold,
       foldedTurnEndKeys,
       openTurnFolds,
       rowDrawContext,
@@ -9132,7 +9143,7 @@ function AgentChatMessageListMain({
       wakeTurnIds,
     };
     return { rows: regrouped, structureRows: regrouped, prevRows: prevDeps?.outputRows ?? null, isTailPatched: false };
-  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
+  }, [activeTurnId, checkpointDiffTurnIds, ctoSurface, foldedTurnEndKeys, keepOutsideFold, openTurnFolds, presentedRows, presentedStage, rowDrawContext, scheduledWorkByTurnEndKey, sessionEnded, transcriptToolActivity, turnProofByRowKey, turnProofTimeline, turnSourcesByTurnId, showStreamingIndicator, tailGrowthInfo, turnFolds, unreadSince, wakeChainByAnchorKey, wakeChains, wakeTurnFoldIdByTurnEndKey, wakeTurnIds]);
   const groupedRows = groupedStage.rows;
   // Merge pre-fold member mappings (covers cards inside closed folds so jumps
   // can still reveal their fold) with post-fold mappings (covers grids merged

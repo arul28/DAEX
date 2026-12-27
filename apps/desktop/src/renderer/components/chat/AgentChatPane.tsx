@@ -16,7 +16,6 @@ import { sentenceCase } from "../../lib/format";
 import { useServeRemoteBrowserCalls } from "../../lib/remoteBrowserCallHost";
 import { MUSE_LOGIN_COMMAND, PROVIDER_DISPLAY_NAME } from "../../../shared/providers";
 import { captureError } from "../../../shared/sentry/capture";
-import { unwrapCtoMidTaskText } from "../../../shared/chatOutputContext";
 import { Suspense, lazy, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useReducer, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { compactFirstOffer } from "../../../shared/compactFirst";
 import { isSteerNoLongerQueuedError } from "../../../shared/steerOrder";
@@ -251,7 +250,7 @@ import { registerDraftModelSetter } from "./draftModelSeam";
 import { useClaudeModsPrompt } from "./useClaudeModsPrompt";
 import { isWebClientMode } from "../../lib/webClientMode";
 import { useMachineSlotHold } from "../../lib/machineSlotHolds";
-import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, type ChatThreadComment } from "../../../shared/threadComments";
+import { formatThreadReviewBlock, threadReviewBatchSignature, threadReviewCountLabel, userMessageTextWithReview, type ChatThreadComment } from "../../../shared/threadComments";
 import {
   buildOffChatNoticeToast,
   buildUnsentMessageToast,
@@ -24410,9 +24409,21 @@ function AgentChatPaneContent({
   );
   const handleEditUnprocessedMessage = useCallback(
     (event: Extract<AgentChatEvent, { type: "user_message" }>) => {
-      insertComposerDraft(unwrapCtoMidTaskText(event.displayText?.trim() || event.text));
+      const text = userMessageTextWithReview(event);
+      if (!event.attachments?.length && !event.contextAttachments?.length) {
+        insertComposerDraft(text);
+        return;
+      }
+      mergeRestoredIntoComposer({
+        text,
+        attachments: event.attachments ?? [],
+        combine: (current, restored) => current.trim() ? current.trimEnd() + "\n\n" + restored : restored,
+      });
+      setContextAttachments((current) => mergeChatContextAttachments(current, event.contextAttachments ?? []));
+      clearPromptSuggestionForSession(selectedSessionId);
+      setComposerCaretToEndRequest((current) => current + 1);
     },
-    [insertComposerDraft],
+    [clearPromptSuggestionForSession, insertComposerDraft, mergeRestoredIntoComposer, selectedSessionId, setContextAttachments],
   );
   const handleDismissUnprocessedMessage = useCallback(
     async (event: Extract<AgentChatEvent, { type: "user_message" }>) => {
@@ -26831,16 +26842,26 @@ function AgentChatPaneContent({
     waitingThread: chatLeadWaitingThread,
     waitingThreadCount: chatLeadWaitingThreadCount,
     waitingThreadBinding: chatLeadWaitingThreadBinding,
-    onlyThreadNote: chatLeadOnlyThreadNote,
+    crewProgress: chatLeadCrewProgress,
     waitsFor: chatLeadWaitsFor,
   } = chatLeadStatus;
   const chatLeadStatusNote = chatLeadStatus.sessionSummary?.statusNote ?? null;
   // At rest, with a crew or a watch: the line says what the Lead waits for.
   const showsLeadWaiting = !chatComputerAway
     && (chatLeadStatus.isWaiting || (chatLeadStatus.isDone && chatLeadStatus.totalCrewCount > 0));
+  // A manual compaction may have neither a usage sample nor a streaming turn.
+  const leadCompacting = useMemo(() => {
+    if (!chatLead || chatComputerAway || selectedSession?.status === "ended") return false;
+    for (let index = selectedEventsForDisplay.length - 1; index >= 0; index--) {
+      const event = selectedEventsForDisplay[index]!.event;
+      if (event.type === "context_compact" || event.type === "codex_context_compaction") return event.state === "started";
+      if (event.type === "done" || (event.type === "status" && event.turnStatus === "started")) return false;
+    }
+    return false;
+  }, [chatLead, chatComputerAway, selectedSession?.status, selectedEventsForDisplay]);
   const showsLeadWorking = chatLead != null
     && !selectedLeadNeedsInput
-    && (showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
+    && (leadCompacting || showsWorkingTurn || chatLeadCrewCount > 0 || chatLeadWaitingThread != null || showsLeadWaiting);
   const activeManagedTitles = useStableIdentity(chatLeadStatus.activeManagedTitles, isStructurallyEqual);
   const waitingThreadId = chatLeadWaitingThread?.id ?? null;
   const waitingThreadLaneId = chatLeadWaitingThread?.laneId ?? null;
@@ -26851,7 +26872,7 @@ function AgentChatPaneContent({
     statusNote: chatLeadStatusNote,
     subagentLabels: runningNativeSubagents,
     threadTitles: activeManagedTitles,
-    onlyThreadNote: chatLeadOnlyThreadNote,
+    crewProgress: chatLeadCrewProgress,
     waitingThread: waitingThreadId && waitingThreadTitle
       ? {
           title: waitingThreadTitle,
@@ -26866,9 +26887,10 @@ function AgentChatPaneContent({
         }
       : null,
     leadAtWork: showsWorkingTurn,
+    compacting: leadCompacting,
     waitsFor: chatLeadWaitsFor,
     onOpenManaging: openChatActionsPane,
-  } : null), [chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadOnlyThreadNote, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
+  } : null), [leadCompacting, chatLeadWaitsFor, showsWorkingTurn, activeManagedTitles, chatLead, chatLeadCrewProgress, chatLeadStatusNote, chatLeadWaitingThreadBinding, chatLeadWaitingThreadCount, openChatActionsPane, runningNativeSubagents, selectedSession?.title, selectedSessionId, showsLeadWorking, waitingThreadId, waitingThreadLaneId, waitingThreadTitle]);
 
   // The chat reads as a Lead before the backend answers; its promotion card stays until then.
   const [promotingLeadId, setPromotingLeadId] = useState<string | null>(null);
