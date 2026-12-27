@@ -103,7 +103,7 @@ export type ResendAnswer =
  * so the day's count and a used-up quota are known to all (`resendBudget.ts`).
  * Throws when Resend can't be reached.
  */
-export async function postToResend(env: Pick<CloudEmailEnv, "DB">, resendKey: string, email: Record<string, unknown>, idempotencyKey?: string): Promise<ResendAnswer> {
+export async function postToResend(env: Pick<CloudEmailEnv, "DB">, resendKey: string, sender: string, email: Record<string, unknown>, idempotencyKey?: string): Promise<ResendAnswer> {
   const askedAt = Date.now();
   const response = await fetch(RESEND_URL, {
     method: "POST",
@@ -121,7 +121,7 @@ export async function postToResend(env: Pick<CloudEmailEnv, "DB">, resendKey: st
   }
   const refusal = await readResendRefusal(response);
   const quotaSpent = isQuotaError(refusal.resendError);
-  if (quotaSpent) await noteQuotaSpent(env, refusal, askedAt);
+  if (quotaSpent) await noteQuotaSpent(env, refusal, askedAt, sender);
   const retryAfter = Number(response.headers.get("retry-after"));
   return { ok: false, status: response.status, refusal, quotaSpent, retryAfterMs: Number.isFinite(retryAfter) && retryAfter > 0 ? Math.ceil(retryAfter * 1_000) : null };
 }
@@ -292,7 +292,7 @@ export async function sendCloudEmail(env: CloudEmailEnv, email: CloudEmail): Pro
       logEmail("cloud.email_skipped", { ...meta, reason: "example_address" });
       return "skipped";
     }
-    const answer = await postToResend(env, resendKey, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
+    const answer = await postToResend(env, resendKey, target === "owner" ? "owner" : meta.email, { from: FROM_ADDRESS, to: [to], subject: email.subject, text: email.text, html: renderCloudEmail(email) }, email.idempotencyKey);
     // 409 under a key: an earlier try reached Resend; that email is the one that went.
     if (!answer.ok && !(email.idempotencyKey && answer.status === 409)) {
       logEmail("cloud.email_refused", { ...meta, status: answer.status, ...answer.refusal });
@@ -388,7 +388,7 @@ export async function sendLaneShareInviteEmail(env: CloudEmailEnv, invite: LaneS
     `Open the invite: ${invite.link}`,
   ].join("\n");
   try {
-    const answer = await postToResend(env, resendKey, {
+    const answer = await postToResend(env, resendKey, "invite", {
       from: FROM_ADDRESS,
       to: [invite.to],
       subject,

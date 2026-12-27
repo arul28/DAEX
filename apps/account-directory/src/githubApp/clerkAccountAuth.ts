@@ -11,7 +11,7 @@ const CLERK_TIMEOUT_MS = 10_000;
 
 export type ResolveClerkUserResult =
   | { ok: true; userId: string; isNewAccount: boolean }
-  | { ok: false; kind: "not_configured" | "no_verified_email" | "two_factor_required" | "account_locked" | "transient" };
+  | { ok: false; kind: "not_configured" | "no_verified_email" | "two_factor_required" | "account_locked" | "transient"; clerkCreateStatus?: number };
 
 type ClerkRawUser = {
   id?: unknown;
@@ -341,12 +341,12 @@ export async function resolveOrCreateClerkUserForGithub(
     const retry = await findClerkUserByGithubOrEmails(secretKey, verifiedEmails, githubUser);
     if (retry.ok && retry.user) return gateMatchedUser(retry.user);
     logGithubApp({ event: "github_app.clerk_read_failed", userId: "create", status: 422, oauthError: code });
-    return { ok: false, kind: "transient" };
+    return { ok: false, kind: "transient", clerkCreateStatus: 422 };
   }
   if (!created.ok) {
     const code = await readClerkErrorCode(created);
     logGithubApp({ event: "github_app.clerk_read_failed", userId: "create", status: created.status, oauthError: code });
-    return { ok: false, kind: "transient" };
+    return { ok: false, kind: "transient", clerkCreateStatus: created.status };
   }
   const body = await created.json().catch(() => null) as { id?: unknown } | null;
   const newUserId = typeof body?.id === "string" && body.id.trim() ? body.id.trim() : null;
