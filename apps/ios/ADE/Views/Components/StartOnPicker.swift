@@ -210,7 +210,7 @@ extension SyncService {
     // The folder's own owner/name, else its origin as the machine last listed
     // it (as the Hub joins cards): a deleted computer's folder keeps only that.
     let identity = workRepoIdentity(owner: project.repoOwner, name: project.repoName)
-      ?? hubGitHubRepoIdentity(originUrl: rosterProject(for: project)?.repoOriginUrl)
+      ?? hubRepoIdentity(originUrl: rosterProject(for: project)?.repoOriginUrl)
     if let resolver {
       guard let id = accountProjectId(forCheckout: project, onMachine: machineKey, resolver: resolver),
             resolver.liveIds.contains(id) else { return nil }
@@ -229,7 +229,7 @@ extension SyncService {
       return byCopy
     }
     guard let identity else { return nil }
-    return live.first { accountProjectGitHubIdentities($0).contains(identity) }
+    return live.first { accountProjectIdentities($0).contains(identity) }
   }
 
   /// The id `resolver` gives one machine folder (nil = the primary): a live,
@@ -242,7 +242,7 @@ extension SyncService {
     resolver.accountProjectId(
       fleetKey: machineKey ?? focusedMachineKey,
       checkoutId: project.id,
-      gitHubIdentity: workRepoIdentity(owner: project.repoOwner, name: project.repoName),
+      repoIdentity: workRepoIdentity(owner: project.repoOwner, name: project.repoName),
       sentId: project.accountProjectId
     )
   }
@@ -354,7 +354,7 @@ extension SyncService {
             [project.owner, project.name].allSatisfy({ part in
               part != "." && part != ".." && part.range(of: "^[A-Za-z0-9_.-]+$", options: .regularExpression) != nil
             }) else {
-        throw PhoneCopyFailure("Update \(Brand.name) on this computer before copying this project.")
+        throw PhoneCopyFailure("Update \(Brand.name) on that computer before copying this project.")
       }
       let folder: String
       if let parent { folder = parent }
@@ -663,10 +663,10 @@ extension SyncService {
   /// removal lists only the copy that added it).
   func liveRosterHasFolder(of project: AccountProject, phoneKey: String) -> Bool {
     guard let roster = liveRoster(forPhoneKey: phoneKey) else { return false }
-    let identity = project.host == "github.com" ? "\(project.owner)/\(project.name)".lowercased() : nil
+    let identity = hubRepoIdentity(originUrl: project.canonicalCloudOrigin)
     return roster.contains { folder in
       folder.accountProjectId == project.id
-        || (identity != nil && hubGitHubRepoIdentity(originUrl: folder.repoOriginUrl) == identity)
+        || (identity != nil && hubRepoIdentity(originUrl: folder.repoOriginUrl) == identity)
     }
   }
 
@@ -877,7 +877,7 @@ struct StartOnSection: View {
     case .offline:
       return candidate.canWake
         ? "Computer is asleep. Wake to connect."
-        : "Open \(Brand.name) on this computer to start work."
+        : "Open \(Brand.name) on \(candidate.name) to start work."
     }
   }
 }

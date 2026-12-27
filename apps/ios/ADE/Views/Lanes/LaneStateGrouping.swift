@@ -281,9 +281,11 @@ struct LaneStateGroupSectionHeader: View {
   let collapsed: Bool
   let canRunLiveActions: Bool
   let onToggle: () -> Void
-  /// How many of the group's lanes this computer can manage; lanes of other
-  /// computers are listed but not batch-managed from here.
+  /// How many of the group's lanes the open computer can manage; lanes of
+  /// other computers are listed but not batch-managed from here.
   let manageableCount: Int
+  /// The open computer's name.
+  let machineName: String
   /// Opens the batch manage sheet for the group's local lanes.
   let onManage: () -> Void
 
@@ -325,7 +327,7 @@ struct LaneStateGroupSectionHeader: View {
               // Say so when some lanes live on another computer: the sheet
               // only holds this one's.
               if manageableCount < bucket.displayCount {
-                Text("\(manageableCount) of \(bucket.displayCount) are on this computer")
+                Text("\(manageableCount) of \(bucket.displayCount) are on \(machineName)")
               }
             } icon: {
               Image(systemName: "slider.horizontal.3")
