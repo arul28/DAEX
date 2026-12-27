@@ -288,13 +288,16 @@ async function adHocSignIfNeeded(binaryPath, identifier) {
   await run("codesign", args);
 }
 
-async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target) {
+async function assertStaticRuntimeVersion(binaryPath, expectedVersion, target, runtimeRoot) {
   if (!canExecuteTarget(target)) return;
   // Run it as a person does: a V8 flag in NODE_OPTIONS decides if the code cache fits.
   const env = { ...process.env, NODE_OPTIONS: "" };
   const { stdout, stderr } = await execFileAsync(binaryPath, ["--version"], {
     cwd: packageRoot,
-    env: { ...env, ADE_CLI_VERSION: "" },
+    env: {
+      ...env, ADE_CLI_VERSION: "",
+      ...(runtimeRoot && target.startsWith("linux-") ? { ADE_RUNTIME_ROOT: runtimeRoot, ADE_VERIFY_RUNTIME_DEPS: "1" } : {}),
+    },
   });
   const actual = stdout.trim().replace(/^(?:daex|ade)\s+/i, "");
   if (actual !== expectedVersion) {
@@ -445,6 +448,23 @@ if (__adeSeaRuntimeRoot) {
 var __adeSeaFilesystemRequire = __adeSeaModule.createRequire(
   __adeSeaRuntimeRoot ? __adeSeaPath.join(__adeSeaRuntimeRoot, ".ade-runtime.cjs") : process.execPath
 );
+// A plain --version skips the modules serve needs. Installers opt in on
+// Linux so older binaries still answer the same command. Resolve inside
+// this exact tree: NODE_PATH or a parent checkout could hide a missing file.
+if (process.platform === "linux" && process.env.ADE_VERIFY_RUNTIME_DEPS === "1"
+    && process.argv[2] === "--version") {
+  for (const name of ["zod", "ws"]) {
+    try {
+      const expected = __adeSeaFs.realpathSync(__adeSeaPath.join(process.env.ADE_RUNTIME_ROOT, "node_modules", name));
+      const resolved = __adeSeaFilesystemRequire.resolve(name);
+      if (!resolved.startsWith(expected + __adeSeaPath.sep)) throw new Error("Wrong runtime");
+      __adeSeaFilesystemRequire(resolved);
+    } catch {
+      process.stderr.write("DAEX runtime could not load " + name + " from its dependencies.\\n");
+      process.exit(78); // EX_CONFIG: remote bootstrap may repair this tree.
+    }
+  }
+}
 var __adeSeaBuiltinModules = new Set(__adeSeaModule.builtinModules || []);
 function __adeSeaIsBuiltinModuleId(id) {
   var bare = id.indexOf("node:") === 0 ? id.slice(5) : id;
@@ -788,7 +808,7 @@ async function main() {
           nativeArchivePath = path.join(args.outDir, `ade-${args.target}.native.tar.gz`);
         }
 
-        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target);
+        await assertStaticRuntimeVersion(targetBinaryPath, runtimeVersion, args.target, args.skipNativeDeps ? null : nativeStagingRoot);
       },
     }));
   } finally {

@@ -1070,22 +1070,46 @@ function parseRemotePreflightSections(stdout: string): Record<string, string> {
 async function readRemoteRuntimeIdentity(
   client: Client,
   layout: RemoteRuntimeLayout,
+  linuxTarget?: string,
 ): Promise<{
+  missingDependencies: boolean;
   markerVersion: string | null;
   executableVersion: string | null;
   remoteBinarySha256: string | null;
 }> {
+  // Check the preferred Linux install before an equal version can skip
+  // sidecar resolution. On failure keep the plain version for comparison.
+  const version = `test -x ${layout.binaryExpr} && ${layout.binaryExpr} --version 2>/dev/null || true`;
+  const identity = linuxTarget
+    ? [
+        `if test -x ${layout.binaryExpr}; then`,
+        `  ${linuxRuntimeProbe(layout, linuxTarget)} 2>/dev/null || {`,
+        "    probe_status=$?",
+        `    ${version}`,
+        // Only the SEA preflight's EX_CONFIG warrants replacing a matching install.
+        `    if test "$probe_status" = 78; then ${remotePreflightSection("missing_dependencies", "echo yes")}; fi`,
+        "  }",
+        "fi",
+      ].join("\n")
+    : version;
   const result = await execSsh(client, [
     remotePreflightSection("marker_version", `cat ${layout.versionExpr} 2>/dev/null || true`),
     remotePreflightSection("marker_sha256", `cat ${layout.sha256Expr} 2>/dev/null || true`),
-    remotePreflightSection("executable_version", `test -x ${layout.binaryExpr} && ${layout.binaryExpr} --version 2>/dev/null || true`),
+    remotePreflightSection("executable_version", identity),
   ].join("; "));
   const sections = parseRemotePreflightSections(result.stdout);
   return {
+    missingDependencies: sections.missing_dependencies === "yes",
     markerVersion: normalizeRuntimeVersion(sections.marker_version ?? ""),
     executableVersion: normalizeRuntimeVersion(sections.executable_version ?? ""),
     remoteBinarySha256: sections.marker_sha256 || null,
   };
+}
+
+// Linux SEA builds can load their startup packages without starting a service.
+// Older builds ignore the opt-in and retain their version check.
+function linuxRuntimeProbe(layout: RemoteRuntimeLayout, archLabel: string): string {
+  return `ADE_RUNTIME_ROOT="${layout.runtimeDirExpr}/${archLabel}" ADE_VERIFY_RUNTIME_DEPS=1 "${layout.binaryExpr}" --version`;
 }
 
 async function readRemoteRuntimeSupportStatus(args: {
@@ -1778,6 +1802,7 @@ async function uploadNativeDepsBundle(
         `rm -rf ${layout.runtimeDirExpr}/${archLabel}`,
         `mkdir -p ${layout.runtimeDirExpr}/${archLabel}`,
         `tar ${tarFlags} ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
+        ...(archLabel.startsWith("linux-") ? [`${linuxRuntimeProbe(layout, archLabel)} >/dev/null`] : []),
         `printf '%s\\n' ${shellQuote(appVersion)} > ${layout.runtimeDirExpr}/${archLabel}/.ade-version`,
       ].join(" && "),
       { timeoutMs: REMOTE_ARTIFACT_UPLOAD_TIMEOUT_MS },
@@ -2825,7 +2850,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     const preferredLayout = resolveRemoteRuntimeLayout();
     let layout = preferredLayout;
     let runtimeLayoutFallbackReason: string | null = null;
-    const identity = await readRemoteRuntimeIdentity(ssh, layout);
+    const identity = await readRemoteRuntimeIdentity(ssh, layout, arch.platform === "linux" ? arch.label : undefined);
     let markedRuntimeVersion = identity.markerVersion;
     let remoteBinarySha256 = identity.remoteBinarySha256;
     let executableRuntimeVersion = identity.executableVersion;
@@ -2869,14 +2894,19 @@ export async function bootstrapRemoteRuntime(rawArgs: {
       }
     }
 
+    const repairDependencies = identity.missingDependencies && !runtimeLayoutFallbackReason
+      && executableRuntimeVersion === args.appVersion;
     const sidecars = await resolveBootstrapRuntimeSidecars({
       resourcesPath: args.resourcesPath,
       archLabel: arch.label,
       appVersion: args.appVersion,
-      remoteRuntimeVersion: runtimeVersion,
+      remoteRuntimeVersion: repairDependencies ? null : runtimeVersion,
       bundledBinary,
       sidecarDeps: args.sidecarDeps,
     });
+    if (repairDependencies && !sidecars.nativeDepsPath) {
+      throw new Error(`Could not obtain the missing ${BRAND.NAME} runtime dependencies for ${arch.label}.`);
+    }
     const localBinary = sidecars.binaryPath;
     const localBinarySha256 = localBinary ? hashRuntimeBinary(localBinary) : null;
     const nativeDepsBundle = sidecars.nativeDepsPath;
@@ -2926,7 +2956,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
     });
     const shouldUploadNativeDeps = Boolean(
       nativeDepsBundle &&
-      (shouldUploadRuntime || !supportStatus.nativeDepsReady),
+      (shouldUploadRuntime || repairDependencies || !supportStatus.nativeDepsReady),
     );
     if (shouldUploadRuntime || shouldUploadNativeDeps) {
       await cleanupStaleRemoteUploadArtifacts(ssh, layout);
@@ -2959,7 +2989,7 @@ export async function bootstrapRemoteRuntime(rawArgs: {
 
     const ensureNativeDepsReady = async (forceUpload: boolean): Promise<boolean> => {
       if (!nativeDepsBundle) return false;
-      const shouldUploadNativeDeps = forceUpload || !supportStatus.nativeDepsReady;
+      const shouldUploadNativeDeps = forceUpload || repairDependencies || !supportStatus.nativeDepsReady;
       if (shouldUploadNativeDeps) {
         await uploadNativeDepsBundle(ssh, args.target, connectedRoute, uploadConnectionConfig, layout, arch.label, nativeDepsBundle, args.appVersion);
       }

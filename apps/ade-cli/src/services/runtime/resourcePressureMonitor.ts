@@ -20,6 +20,7 @@ import {
   takeDbWriteCounts,
 } from "../../../../desktop/src/main/services/state/dbActivity";
 import { writeTextAtomic } from "../../../../desktop/src/main/services/shared/utils";
+import { captureProblem, isSentryActive } from "../../../../desktop/src/shared/sentry/capture";
 import type { ProductAnalyticsCapture } from "../../../../desktop/src/shared/types/productAnalytics";
 import type { BrainStartFacts } from "../../../../desktop/src/main/services/runtime/brainRestartCause";
 import type { SimulatorReclaimEpisodeNote, SimulatorReclaimSample } from "./simulatorMemoryReclaimer";
@@ -47,6 +48,7 @@ export const RESOURCE_PRESSURE_EPISODES_KEPT = 5;
 /** Healthy this long closes an episode, so the next breach is a new one. */
 export const RESOURCE_PRESSURE_REARM_MS = 30 * 60_000;
 export const RESOURCE_PRESSURE_ANALYTICS_DEDUPE_MS = 6 * 60 * 60_000;
+const PRESSURE_ISSUE_COOLDOWN_MS = 24 * 60 * 60_000;
 
 /** Available memory below this share of RAM is a breach. */
 const MEMORY_AVAILABLE_SHARE = 0.10;
@@ -130,6 +132,7 @@ export type ResourcePressureEpisode = {
 
 export type ResourcePressureRecord = {
   version: 1;
+  lastIssueAtMs?: number;
   state: Pick<ResourcePressureState, "open" | "lastBreachAtMs" | "lastBreachKinds">;
   lastSample: ResourcePressureSample | null;
   episodes: ResourcePressureEpisode[];
@@ -247,6 +250,7 @@ export function readResourcePressureRecord(runtimeDir: string): ResourcePressure
     if (!parsed || parsed.version !== 1) return null;
     return {
       version: 1,
+      lastIssueAtMs: Number.isFinite(parsed.lastIssueAtMs) ? parsed.lastIssueAtMs : undefined,
       state: {
         open: parsed.state?.open && typeof parsed.state.open.id === "string" && Number.isFinite(parsed.state.open.openedAtMs)
           ? parsed.state.open
@@ -375,6 +379,9 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
     lastBreachKinds: stored?.state.lastBreachKinds ?? null,
   };
   let episodes: ResourcePressureEpisode[] = stored?.episodes ?? [];
+  let lastIssueAtMs = stored?.lastIssueAtMs;
+  let criticalTicks = 0;
+  let lastCriticalAtMs = 0;
   let lastCpu = cpuUsage();
   let lastCpuAtMs = now();
   let running = false;
@@ -382,6 +389,7 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
   const persist = (sample: ResourcePressureSample): void => {
     const record: ResourcePressureRecord = {
       version: 1,
+      lastIssueAtMs,
       state: { open: state.open, lastBreachAtMs: state.lastBreachAtMs, lastBreachKinds: state.lastBreachKinds ?? null },
       lastSample: sample,
       episodes: episodes.slice(-RESOURCE_PRESSURE_EPISODES_KEPT),
@@ -474,6 +482,33 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
     return processes;
   };
 
+  // An episode may start with a warning and turn critical later. Require three
+  // consecutive five-minute readings. A restart or a long pause breaks the run,
+  // but the one-per-episode and daily limits survive a brain restart.
+  const reportCriticalPressure = (sample: ResourcePressureSample, critical: boolean): void => {
+    const { atMs, memory } = sample;
+    if (!critical || !memory || !state.open || !isSentryActive()) {
+      criticalTicks = 0;
+      return;
+    }
+    const gap = atMs - lastCriticalAtMs;
+    criticalTicks = gap >= 4 * 60_000 && gap <= 6 * 60_000 ? criticalTicks + 1 : 1;
+    lastCriticalAtMs = atMs;
+    if (criticalTicks < 3) return;
+    if (lastIssueAtMs !== undefined
+      && (lastIssueAtMs >= state.open.openedAtMs || atMs - lastIssueAtMs < PRESSURE_ISSUE_COOLDOWN_MS)) return;
+    lastIssueAtMs = atMs;
+    captureProblem("Repeated critical memory pressure", {
+      level: "warning",
+      fingerprint: ["machine", "resource_pressure", platform],
+      tags: {
+        "pressure.signal": memory.pressure === "critical" ? "os" :
+          memory.availableMb !== null && memory.availableMb < memory.totalMb * MEMORY_AVAILABLE_CRITICAL_SHARE ? "available" : "swap",
+        "pressure.ram_gb": ramGbBucket(memory.totalMb),
+      },
+    });
+  };
+
   const tick = async (): Promise<void> => {
     if (running) return;
     running = true;
@@ -523,6 +558,11 @@ export function createResourcePressureMonitor(deps: ResourcePressureMonitorDeps)
         }).catch(() => null);
         const last = episodes[episodes.length - 1];
         if (reclaim && last?.id === episodeId) episodes = [...episodes.slice(0, -1), { ...last, simulatorReclaim: reclaim }];
+      }
+      try {
+        reportCriticalPressure(sample, result.breach?.severity === "critical");
+      } catch {
+        // Reporting must never prevent the local record from being saved.
       }
       persist(sample);
     } catch {

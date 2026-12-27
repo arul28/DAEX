@@ -212,12 +212,17 @@ picks one with `ADE_SENTRY_REPLAY_DEV=1` (with `ADE_SENTRY_DEV=1`) or
   (`notice.shown`, `ui/notice/NoticeReport.tsx`).
 - Connection failures to another machine (`remote.connect_failed`,
   `remoteRuntime/remoteDialTelemetry.ts`), a provider going `auth-failed`, a
-  resource-pressure episode (`machine.resource_pressure`,
+  resource-pressure episode opening (`machine.resource_pressure`,
   `resourcePressureMonitor.ts`), a slow project open (`project.open_slow`), and
   local hot-spare pool fallbacks/rejections (`lane.hot_spare.claim_fallback`,
   `cow_clone_rejected_strict`, `cow_clone_failed_fallback`, `recycle_rejected`,
   `warm_skipped_ineligible` via `forwardSignalToSentry`, carrying closed
   `reason` and `platform` only).
+- Three consecutive critical memory readings at the five-minute sampling cadence
+  also raise a Sentry warning issue, even when the episode began with a warning.
+  The brain reports once per episode and at most once in 24 hours across restarts.
+  It groups by platform and adds only the signal category and RAM bucket. The
+  warning skips diagnostic files and extra diagnostic contexts.
 - A DAEX Cloud computer that one busy reason kept awake for 3 hours
   (`cloud.long_hold`, `cloudKeepAwake.ts` in `ade-cli`): one line at 3 hours
   and one with `ended: true` when the reason stops, with `reason`, `since`,
