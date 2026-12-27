@@ -267,6 +267,14 @@ const inOpenChat = (messageSpot: SpotlightSpot, noMessageLabel: string): AdeTipA
   spots: [messageSpot, at("[data-chat-message-list-root]", noMessageLabel), spot("session-list", FIRST_CHAT)],
 });
 
+/** Places a What's new page's button goes to that have no tip of their own. */
+export const LEAD_DRAFT_ACTION = draft(spot("draft-mode-switch", "Pick Lead, then give it the whole job."));
+export const TEXT_SCOUT_ACTION = page(
+  "/bots",
+  at('[data-testid="bot-texting-note-ask"]', `Press this and your ${BRAND.BOT_NOUN} sets it up with you.`),
+  spot("new-scout", `Open a ${BRAND.BOT_NOUN}, or make one here, then ask it to set up texting.`),
+);
+
 const TIP_LIST = [
   // Free with DAEX
   {

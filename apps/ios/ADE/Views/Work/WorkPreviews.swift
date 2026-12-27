@@ -2120,7 +2120,8 @@ enum ADEPreviewScreen: String, CaseIterable {
   /// A Codex chat with auto-review rows: blocked with "Approve anyway" and
   /// "Why" open (`-adePreviewOpenWhy`), approved, and still checking.
   case chatAutoReview = "chat-auto-review"
-  /// Every What's new page, in the sheet that opens on the Hub.
+  /// Every What's new page, as Settings opens them; `-adePreviewPage <id>`
+  /// starts on one.
   case whatsNew = "whats-new"
   /// The New Chat page with fixture lanes and Claude/Codex limits. See
   /// `WorkNewChatPreviewHost` in `WorkNewChatScreen.swift`.
@@ -2854,7 +2855,7 @@ struct ADEPreviewScreenHost: View {
       .environmentObject(WorkPreviewData.syncService)
       .environmentObject(WorkPreviewData.dictationController)
     case .whatsNew:
-      Color.clear.sheet(isPresented: .constant(true)) { WhatsNewSheet(pages: WhatsNewPage.all) }
+      WhatsNewSheet(pages: WhatsNewPage.all, startPage: UserDefaults.standard.string(forKey: "adePreviewPage"))
     case .chatAutoReview:
       NavigationStack {
         workPreviewChatSessionView(
@@ -3520,7 +3521,7 @@ private struct WorkComposerModelChipsPreviewHost: View {
     Group {
       if seeded {
         NavigationStack {
-          workPreviewChatSessionView(transcript: WorkPreviewData.transcript)
+          workPreviewChatSessionView(transcript: WorkComposerModelChipsPreviewData.transcript)
         }
         .environmentObject(WorkPreviewData.syncService)
         .environmentObject(WorkPreviewData.dictationController)
@@ -3590,6 +3591,41 @@ private enum WorkComposerModelChipsPreviewData {
     )
   }
 
+  /// `-adePreviewTeam YES`: one task handed to two models with `@`, both
+  /// reported back. The What's New picture for agents that work together.
+  static var isTeam: Bool { UserDefaults.standard.bool(forKey: "adePreviewTeam") }
+
+  static var transcript: [WorkChatEnvelope] {
+    guard isTeam else { return WorkPreviewData.transcript }
+    func at(_ sequence: Int, _ event: WorkChatEvent) -> WorkChatEnvelope {
+      WorkPreviewData.envelope(sequence: sequence, event: event)
+    }
+    func started(_ id: String, _ label: String, _ model: String, _ task: String) -> WorkChatEvent {
+      .subagentStarted(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        description: task, background: false, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    func reported(_ id: String, _ label: String, _ model: String, _ summary: String) -> WorkChatEvent {
+      .subagentResult(
+        taskId: id, agentId: id, agentType: "general-purpose", parentToolUseId: "tool-\(id)",
+        status: "completed", summary: summary, label: label, model: model, reasoningEffort: nil, turnId: "turn-1"
+      )
+    }
+    return [
+      at(1, .userMessage(
+        text: "Build the checkout page. Give the API to @model:claude-opus-5-5?effort=medium and the design to @model:gpt-5.5-codex?effort=high ",
+        attachments: nil, turnId: "turn-1", steerId: nil, deliveryState: "delivered", processed: true
+      )),
+      at(2, .assistantText(text: "On it. Each one has its own part, and I'll put them together.", turnId: "turn-1", itemId: "msg-1")),
+      at(3, started("team-1", "Checkout API", "claude-opus-5-5", "Build the checkout API")),
+      at(4, started("team-2", "Checkout design", "gpt-5.5-codex", "Design the checkout page")),
+      at(5, reported("team-1", "Checkout API", "claude-opus-5-5", "Orders and payments work, and all 18 tests pass.")),
+      at(6, reported("team-2", "Checkout design", "gpt-5.5-codex", "The page is built for phones and computers.")),
+      at(7, .assistantText(text: "Both reported back. The API and the page are joined up, and a test order went through from start to finish.", turnId: "turn-1", itemId: "msg-2")),
+    ]
+  }
+
   static func seed() {
     let claudeTiers = ["low", "medium", "high", "xhigh", "max", "ultracode"]
     let catalog = AgentChatModelCatalog(
@@ -3614,7 +3650,7 @@ private enum WorkComposerModelChipsPreviewData {
     WorkModelMentionDirectory.shared.record(catalog: catalog)
     let key = WorkComposerDraftStore.chatKey(sessionId: WorkPreviewData.terminalSession.id)
     WorkComposerDraftStore.save(
-      "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
+      isTeam ? "" : "Let's do just 1 for now, including group c. U can use @model:claude-opus-5-5?effort=medium&perm=default ",
       for: key
     )
   }
@@ -5817,7 +5853,7 @@ enum WorkNewChatPreviewFixtures {
       ],
       accounts: [
         MobileUsageAccount(id: "claude-personal", provider: "claude", email: "arul@example.com", plan: "Claude Max", machines: machine, url: "https://claude.ai/settings/usage"),
-        MobileUsageAccount(id: "claude-work", provider: "claude", email: "arul@versic.dev", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
+        MobileUsageAccount(id: "claude-work", provider: "claude", email: "ada@work.example", plan: "Claude Team", machines: machine, url: "https://claude.ai/settings/usage"),
         MobileUsageAccount(id: "codex-personal", provider: "codex", email: "arul@example.com", plan: "ChatGPT Pro", machines: machine, url: "https://chatgpt.com/codex/settings/usage"),
         MobileUsageAccount(id: "antigravity-local", provider: "antigravity", email: "arul@example.com", plan: "Antigravity Starter Quota", machines: machine, url: "https://one.google.com/ai/credits"),
       ],

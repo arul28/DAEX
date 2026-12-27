@@ -18,7 +18,7 @@ export default function PasswordsAnnouncement({ close }: AnnouncementPageProps) 
         { spot: "bottom-left", icon: <Devices weight="fill" />, tint: TINT.sky, title: "On every computer", detail: "Encrypted on your account" },
       ]}
       action={{ tipId: "secrets", label: "Open Passwords & Secrets" }}
-      picture={{ src: picture, width: 1600, height: 974, alt: "A saved GitHub login with its password hidden and a live 2FA code" }}
+      picture={{ src: picture, width: 1124, height: 800, alt: "A saved GitHub login with its password hidden and a live 2FA code" }}
     />
   );
 }
