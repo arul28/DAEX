@@ -267,8 +267,10 @@ export type SettingEntry = {
    * its nav, search and palette must not offer an anchor it never draws.
    */
   webOnly?: true;
-  /** Its card shows only for an open project, so Settings with none open doesn't offer it. */
+  /** Read and saved through an open project, so it has no card in Settings with none open. */
   needsProject?: true;
+  /** On the web, the card shows only for an open project with a GitHub repository. */
+  webNeedsGithubRepo?: true;
   /** Only macOS has this capability; elsewhere nav, search and the palette never offer it. */
   macOnly?: true;
   /** On a computer's own page (Your computers › one computer), so a link needs a computer: this one unless it names another. */
@@ -1966,7 +1968,7 @@ export const SETTINGS_ENTRIES: readonly SettingEntry[] = [
     scope: "machine-repo",
     web: "browser",
     group: "GitHub",
-    needsProject: true,
+    webNeedsGithubRepo: true,
   },
   {
     id: "integrations.github",

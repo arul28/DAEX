@@ -164,12 +164,13 @@ import { RemoteTargetList } from "../remoteTargets/RemoteTargetList";
 import {
   availableSettingsEntries,
   availableSettingsTabs,
-  clearWebMachineBindingResolver,
+  clearWebProjectResolver,
   searchSettingsEntries,
-  setWebMachineBindingResolver,
+  setWebProjectResolver,
   settingsEntryPath,
   settingsTabLabel,
 } from "../settings/settingsManifest";
+import { useWebProject } from "../settings/useWebProject";
 import { useAdeCloudEnabled } from "../../state/cloudAccess";
 import { useUpstreamReaches } from "../../state/cloudAccountStore";
 import { useMachinesWithoutUpstream } from "../../state/upstreamLanes";
@@ -296,18 +297,11 @@ export function CommandPalette({
   repoUrl?: string;
 }) {
   // The palette lists settings, so it has to agree with the settings page about
-  // which ones exist. On web that depends on whether a project tab is bound —
-  // the manifest reads it back through this resolver even while closed.
-  const hasProjectBinding = useAppStore((s) => s.projectBinding != null);
-  const machineBoundRef = useRef(hasProjectBinding);
-  machineBoundRef.current = hasProjectBinding;
-  const resolverRef = useRef<() => boolean>();
-  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  setWebMachineBindingResolver(resolverRef.current);
-  useEffect(() => {
-    const installed = resolverRef.current!;
-    return () => clearWebMachineBindingResolver(installed);
-  }, []);
+  // which ones exist. On web that depends on the open project — the manifest
+  // reads it back through this resolver even while closed.
+  const { resolver } = useWebProject();
+  setWebProjectResolver(resolver);
+  useEffect(() => () => clearWebProjectResolver(resolver), [resolver]);
 
   // Keep the heavy palette body (store subscriptions, thread index, facet sorts)
   // unmounted while closed; remain mounted only while open or playing its exit

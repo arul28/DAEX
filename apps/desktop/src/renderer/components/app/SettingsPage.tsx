@@ -20,9 +20,10 @@ import {
   SETTINGS_ENTRIES,
   availableSettingsTabs,
   resolveSettingsHash,
+  resolveSettingsLink,
   resolveSettingsTab,
-  clearWebMachineBindingResolver,
-  setWebMachineBindingResolver,
+  clearWebProjectResolver,
+  setWebProjectResolver,
   setStandaloneSettingsResolver,
   clearStandaloneSettingsResolver,
   type SettingsTabId,
@@ -55,6 +56,7 @@ import {
 } from "../settings/settingsTabContent";
 import { isIntegrationId } from "../settings/integrations/integrationBrand";
 import { useSettingsLinkNotice, type SettingsLinkMachine } from "../settings/useSettingsLinkNotice";
+import { useWebProject } from "../settings/useWebProject";
 import { useSettingsPageMenu } from "../settings/useSettingsPageMenu";
 import { SETTINGS_FLASH_MS, keepCardInViewWhileSettling } from "../../lib/settingsAnchorLanding";
 
@@ -154,24 +156,19 @@ export function SettingsPage({
   // nav, search and the palette all consult, and it has no store of its own —
   // it reads this binding through the resolver, refreshed here because this is
   // the surface that re-renders when the binding changes.
-  const machineBound = useAppStore((state) => state.projectBinding) != null;
+  const { bound: machineBound, githubRepo, repoReading, resolver } = useWebProject(active);
   const activeRouteKey = useAppStore((state) => projectRouteKey(state.projectBinding?.key, state.project?.rootPath));
   // Installed during render ONLY while this SettingsPage is active, so a
   // parked project's SettingsPage never overwrites the front tab's resolver.
-  const machineBoundRef = useRef(false);
-  machineBoundRef.current = machineBound;
-  const resolverRef = useRef<() => boolean>();
-  if (!resolverRef.current) resolverRef.current = () => machineBoundRef.current;
-  if (active) setWebMachineBindingResolver(resolverRef.current);
+  if (active) setWebProjectResolver(resolver);
   useEffect(() => {
     if (!active) {
-      clearWebMachineBindingResolver(resolverRef.current!);
+      clearWebProjectResolver(resolver);
       return undefined;
     }
-    const installed = resolverRef.current!;
-    setWebMachineBindingResolver(installed);
-    return () => clearWebMachineBindingResolver(installed);
-  }, [active]);
+    setWebProjectResolver(resolver);
+    return () => clearWebProjectResolver(resolver);
+  }, [active, resolver]);
   const webMachineSectionsHidden = isWebClientMode() && !machineBound;
   const standaloneResolverRef = useRef<() => boolean>(() => true);
   if (standalone && active) setStandaloneSettingsResolver(standaloneResolverRef.current);
@@ -196,10 +193,10 @@ export function SettingsPage({
       // With no project open its pages have nothing to show.
       return standalone ? all.filter((tab) => STANDALONE_TAB_IDS.has(tab.id) && !isProjectSettingsTab(tab.id)) : all;
     },
-    // `machineBound` and `cloudEnabled` are read by the manifest's resolvers,
+    // `machineBound`, `githubRepo` and `cloudEnabled` are read by the manifest's resolvers,
     // not here: the list has to be recomputed when they change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [machineBound, standalone, cloudEnabled],
+    [machineBound, githubRepo, standalone, cloudEnabled],
   );
   const linkMachineId = searchParams.has(SETTINGS_LINK_PARAM) ? searchParams.get(PROVIDER_COMPUTER_PARAM) ?? machineParam : null;
   let linkMachine: SettingsLinkMachine = "here";
@@ -207,6 +204,9 @@ export function SettingsPage({
     if (!machinesEnabled) linkMachine = !machineBound || linkMachineId === chatSettingsMachineId({ pin: null }) ? "here" : "other";
     else if (!machines.some((machine) => machine.machineId === linkMachineId)) linkMachine = machinesSettled ? "gone" : "reading";
   }
+  // Wait for the repository before a link says that the project has none.
+  const link = repoReading ? resolveSettingsLink(searchParams.get(SETTINGS_LINK_PARAM) ?? "") : null;
+  if (linkMachine === "here" && link?.kind === "card" && link.entry.webNeedsGithubRepo) linkMachine = "reading";
   useSettingsLinkNotice(active, tabs, linkMachine);
   const pageMenu = useSettingsPageMenu();
   // Explicit, so reordering the sidebar cannot move where Settings opens.

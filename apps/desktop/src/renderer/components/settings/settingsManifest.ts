@@ -55,9 +55,9 @@ export function isSettingAvailable(entry: SettingEntry): boolean {
   if (entry.web === "hidden") return false;
   // A machine-scoped setting writes to the machine the active project tab is
   // bound to. With no tab open there is no such machine, so the control would
-  // be a write with nowhere to land — the same reason `hidden` exists. A card
-  // that needs a project isn't drawn then either, wherever it saves.
-  return (entry.web !== "machine" && entry.needsProject !== true) || hasWebMachineBinding();
+  // be a write with nowhere to land — the same reason `hidden` exists.
+  if (entry.webNeedsGithubRepo && !webProjectResolver?.().githubRepo) return false;
+  return entry.web !== "machine" || hasWebMachineBinding();
 }
 
 /**
@@ -131,10 +131,13 @@ export function sectionWebScope(entryIds: readonly string[]): SettingWebScope | 
  * from live app state instead of pushed here on a lifecycle event that may not
  * have run yet. The desktop never installs one, and never asks.
  */
-let webMachineBindingResolver: (() => boolean) | null = null;
+let webProjectResolver: (() => WebProject) | null = null;
 
-export function setWebMachineBindingResolver(resolve: (() => boolean) | null): void {
-  webMachineBindingResolver = resolve;
+/** The hosted client's open project: whether one is bound, and whether it has a GitHub repository. */
+export type WebProject = { bound: boolean; githubRepo: boolean };
+
+export function setWebProjectResolver(resolve: (() => WebProject) | null): void {
+  webProjectResolver = resolve;
 }
 
 /**
@@ -145,12 +148,12 @@ export function setWebMachineBindingResolver(resolve: (() => boolean) | null): v
  * down a resolver the OTHER surface had since installed, leaving the manifest
  * answering `false` for a machine that is in fact bound.
  */
-export function clearWebMachineBindingResolver(resolve: () => boolean): void {
-  if (webMachineBindingResolver === resolve) webMachineBindingResolver = null;
+export function clearWebProjectResolver(resolve: () => WebProject): void {
+  if (webProjectResolver === resolve) webProjectResolver = null;
 }
 
 export function hasWebMachineBinding(): boolean {
-  return webMachineBindingResolver?.() ?? false;
+  return webProjectResolver?.().bound ?? false;
 }
 
 /** Whether any of these settings is reachable right now. */
@@ -201,6 +204,7 @@ export function settingUnavailableReason(entry: SettingEntry): string | null {
   if (entry.webOnly && !isWebClientMode()) return `This setting is only in the ${BRAND.NAME} web app.`;
   if (isWebClientMode()) {
     if (entry.web === "hidden") return `Open ${BRAND.NAME} on your computer to change this.`;
+    if (entry.webNeedsGithubRepo && hasWebMachineBinding()) return "Open a project with a GitHub repository to change this.";
     return CONNECT_A_PROJECT_REASON;
   }
   return "Open a project to change this.";
