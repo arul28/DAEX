@@ -544,6 +544,7 @@ struct WorkLeadDeleteSheet: View {
 
   @ViewBuilder
   private var footnotes: some View {
+    let takesCloud = model.lanesGoing.contains { $0.kind == .cloud }
     VStack(alignment: .leading, spacing: 8) {
       if let more = model.moreChatsLine {
         Text(more)
@@ -556,7 +557,7 @@ struct WorkLeadDeleteSheet: View {
           dismiss()
           sync.presentDeletedArchived(.recentlyDeleted)
         } label: {
-          (Text("\(Brand.name) keeps deleted work for 30 days in ").foregroundStyle(ADEColor.textSecondary)
+          (Text("\(takesCloud ? "For lanes on your computers, " : "")\(Brand.name) keeps deleted work for 30 days in ").foregroundStyle(ADEColor.textSecondary)
             + Text("Settings › Deleted & Archived").foregroundStyle(ADEColor.textPrimary).underline()
             + Text(".").foregroundStyle(ADEColor.textSecondary)
             + Text(model.ignoredFilesLine.map { " \($0)" } ?? "").foregroundStyle(ADEColor.warningText))
@@ -568,7 +569,7 @@ struct WorkLeadDeleteSheet: View {
         .buttonStyle(.plain)
         .disabled(model.isRunning)
       }
-      if model.lanesGoing.contains(where: { $0.kind == .cloud }) {
+      if takesCloud {
         Text("Cloud lanes go with their computers.")
           .font(.footnote)
           .foregroundStyle(ADEColor.textSecondary)

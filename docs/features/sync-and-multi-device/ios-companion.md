@@ -982,7 +982,11 @@ drift).
   When the sheet opens it reads each copy of the repository on a computer that is
   on, once, so settled and archived chats show too. The red button reads the
   lanes that go once more: when a chat that would go was not on screen, or a
-  computer does not answer, nothing goes and the sheet says why. Force goes only
+  computer does not answer, nothing goes and the sheet says why. An earlier lane
+  can take minutes, so each lane's owner is asked again directly before that lane
+  goes (`leadOwnerAnswer`): a new chat, no answer or another computer keeps that
+  lane and the Lead. For a cloud lane the account answers first. One that sleeps
+  goes only as the same computer in the same rest, with no wake. Force goes only
   to a lane whose check showed work that would be lost. A lane on a computer
   that is off never goes, and one that comes back is not ticked. A press fixes
   the ticks before anything is read again, so this try and a later one add

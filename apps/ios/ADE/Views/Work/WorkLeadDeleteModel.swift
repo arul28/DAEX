@@ -81,6 +81,16 @@ enum WorkLeadWorkCheck: Equatable {
   case cloud(unpushed: Bool?, restedAt: Double?)
 }
 
+/// What the owner of a lane says directly before the lane goes.
+enum WorkLeadOwnerAnswer {
+  /// Every chat of the lane's project now.
+  case chats([TerminalSessionSummary])
+  /// The same DAEX Cloud computer still sleeps, so nothing new can be on it.
+  case asleep
+  /// That computer woke, slept again or is another one by now.
+  case changed
+}
+
 /// One chat under its lane.
 struct WorkLeadDeleteChat: Identifiable {
   enum Role { case lead, crew, outsider }
@@ -175,9 +185,14 @@ final class WorkLeadDeleteModel: ObservableObject {
   private var unread: Set<String> = []
   /// The computers that this sheet showed as off. One that comes back adds nothing.
   private var wasOff: Set<String?> = []
-  /// Every chat that was on screen at the last press. A chat that came since
-  /// then stops the next one, also when it has a line by now.
-  private var seen: Set<String>?
+  /// The chats that the person confirmed, by row. One that came since then
+  /// stops the delete of its lane, also when it has a line by now.
+  private var seen: [String: Set<String>]?
+  /// The lanes that the last press left, each with the reason.
+  private var held: [String: Hold] = [:]
+  private enum Hold { case newChats, silent, changed }
+  /// A lane did not go because of its `Hold`, which is no failure.
+  private struct Held: Error {}
   /// The chats that the lists here had before any computer was asked.
   private let live: Set<String>
 
@@ -537,7 +552,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     for row in targets {
       ticks[row.id] = tick
       // The person looked at these.
-      if tick { seen?.formUnion((chats[row.id] ?? []).map(\.id)) }
+      if tick { seen?[row.id, default: []].formUnion((chats[row.id] ?? []).map(\.id)) }
       // A lane that failed and stays now is no problem any more.
       if states[row.id] == .failed { states[row.id] = nil }
       failures.removeAll { $0.id == row.id }
@@ -547,7 +562,7 @@ final class WorkLeadDeleteModel: ObservableObject {
   func toggle(_ chat: WorkLeadDeleteChat, in row: WorkLeadDeleteRow, _ tick: Bool) {
     guard !isRunning else { return }
     chatTicks[chat.id] = tick
-    if tick { seen?.insert(chat.id) }
+    if tick { seen?[row.id, default: []].insert(chat.id) }
     if states[row.id] == .failed { states[row.id] = nil }
     failures.removeAll { $0.id == row.id }
   }
@@ -615,11 +630,7 @@ final class WorkLeadDeleteModel: ObservableObject {
       for chat in chats[row.id] ?? [] { chatTicks[chat.id] = false }
     }
     for row in rows where states[row.id] != .done {
-      if let sessions = row.target.flatMap({ answers[$0.projectId] }) {
-        listed[row.id] = row.cloud == nil ? sessions.filter { $0.laneId == row.laneId } : sessions
-      } else {
-        listed[row.id] = sync.leadKnownSessions(of: row)
-      }
+      listed[row.id] = sessions(of: row)
       // A new row, or one whose computer is on again.
       if before[row.id].map({ $0.off && !row.off }) ?? true { checkWork(row) }
       // It stays now, so it is no problem any more.
@@ -628,6 +639,11 @@ final class WorkLeadDeleteModel: ObservableObject {
     markPartial()
     rebuildChats()
     readNew()
+  }
+
+  private func sessions(of row: WorkLeadDeleteRow) -> [TerminalSessionSummary] {
+    guard let sessions = row.target.flatMap({ answers[$0.projectId] }) else { return sync.leadKnownSessions(of: row) }
+    return row.cloud == nil ? sessions.filter { $0.laneId == row.laneId } : sessions
   }
 
   private func markPartial() {
@@ -697,6 +713,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     isRunning = true
     stopped = nil
     newChats = []
+    held = [:]
     Self.running[plan.id] = self
     // This try and every later one take only what is ticked at this moment.
     // What comes while the computers answer stays.
@@ -704,9 +721,10 @@ final class WorkLeadDeleteModel: ObservableObject {
     for row in rows where row.kind == .chats {
       for chat in chats[row.id] ?? [] { chatTicks[chat.id] = goes(chat, in: row) }
     }
+    if seen == nil { seen = chats.mapValues { Set($0.map(\.id)) } }
     confirmed = true
     Task {
-      if await showsNewChats() {
+      if await holdsAny() {
         isRunning = false
         Self.running[plan.id] = nil
         readNew()
@@ -722,37 +740,101 @@ final class WorkLeadDeleteModel: ObservableObject {
     }
   }
 
-  /// A lane takes every chat in it, so its computer says once more which ones
-  /// it has. A chat that would go and was not on screen is there now, and
-  /// nothing goes. The same when a computer does not answer.
-  private func showsNewChats() async -> Bool {
-    let shown = seen ?? Set(chats.values.flatMap { $0.map(\.id) })
-    let projects = Set(lanesGoing.filter { !$0.resting }.compactMap { $0.target?.projectId })
-    let again = asked.filter { projects.contains($0.target.projectId) }
-    reading.formUnion(again.map(\.target.projectId))
-    await withTaskGroup(of: Void.self) { group in
-      for copy in again { group.addTask { await self.read(copy) } }
+  /// Before the first lane goes, the owners of all of them are asked, so what
+  /// is new stops the delete while everything is still there.
+  private func holdsAny() async -> Bool {
+    let targets = lanesGoing
+    let choices = rows.filter { $0.kind == .chats && goes($0) }
+    reading.insert(Self.leadItself)
+    let said = await ask(targets)
+    refresh()
+    reading.remove(Self.leadItself)
+    for row in targets { hold(row, said[row.id]) }
+    // The ticked chats of a computer that went off are not left out without a word.
+    for row in rows where row.off && choices.contains(where: { $0.id == row.id }) { held[row.id] = .silent }
+    for row in rows where row.kind == .chats { holdNewChats(in: row) }
+    tellHeld()
+    return stopped != nil
+  }
+
+  /// A lane takes every chat in it, and an earlier delete can take minutes. So
+  /// its owner is asked again directly before it goes.
+  private func recheck(_ row: WorkLeadDeleteRow) async throws {
+    hold(row, await ask([row])[row.id])
+    if held[row.id] != nil { throw Held() }
+  }
+
+  /// Lanes of one project get one answer. No entry: nobody could say.
+  private func ask(_ targets: [WorkLeadDeleteRow]) async -> [String: WorkLeadOwnerAnswer] {
+    let owners = Dictionary(grouping: targets) { $0.cloud == nil ? $0.target?.projectId ?? $0.id : $0.id }
+    var said: [String: WorkLeadOwnerAnswer] = [:]
+    await withTaskGroup(of: ([WorkLeadDeleteRow], WorkLeadOwnerAnswer?).self) { group in
+      for lanes in owners.values {
+        let row = lanes[0], known = work[lanes[0].id]
+        group.addTask { [sync] in (lanes, await self.within { try await sync.leadOwnerAnswer(for: row, confirmed: known) }) }
+      }
+      for await (lanes, answer) in group {
+        for row in lanes { said[row.id] = answer }
+        guard let projectId = lanes[0].target?.projectId else { continue }
+        if case .chats(let sessions) = answer {
+          answers[projectId] = sessions
+          unread.remove(projectId)
+        } else if answer == nil {
+          unread.insert(projectId)
+        }
+      }
     }
-    seen = Set(chats.values.flatMap { $0.map(\.id) })
+    return said
+  }
+
+  /// Notes why a confirmed lane can't go now, if there is a reason. A lane that
+  /// went off, or that no list names any more, is not left out without a word.
+  private func hold(_ confirmed: WorkLeadDeleteRow, _ answer: WorkLeadOwnerAnswer?) {
+    let row = rows.first { $0.id == confirmed.id }
+    if let row, row.resting == confirmed.resting, row.kind == confirmed.kind, goes(row), let answer {
+      switch answer {
+      case .changed:
+        held[row.id] = .changed
+      case .chats, .asleep:
+        listed[row.id] = sessions(of: row)
+        chats[row.id] = workLeadDeleteChats(of: row, listed: listed[row.id] ?? [], lead: plan.lead)
+        return holdNewChats(in: row)
+      }
+    } else {
+      held[confirmed.id] = row.map { $0.resting != confirmed.resting } == true ? .changed : .silent
+    }
+    // The next press is about what its computer is by then.
+    if held[confirmed.id] == .changed { checkWork(row ?? confirmed) }
+    tellHeld()
+  }
+
+  private func holdNewChats(in row: WorkLeadDeleteRow) {
+    let new = chatsGoing(in: row).map(\.id).filter { seen?[row.id]?.contains($0) != true }
+    guard !new.isEmpty else { return }
+    held[row.id] = .newChats
+    newChats.formUnion(new)
+    unfolded.insert(row.id)
+    // They are on screen from now on.
+    seen?[row.id, default: []].formUnion(new)
+    tellHeld()
+  }
+
+  private func tellHeld() {
+    func names(_ hold: Hold) -> [String] { unique(rows.filter { held[$0.id] == hold }.map(checkName)) }
     var texts: [String] = []
-    for row in rows {
-      let new = chatsGoing(in: row).map(\.id).filter { !shown.contains($0) }
-      guard !new.isEmpty else { continue }
-      newChats.formUnion(new)
-      unfolded.insert(row.id)
-    }
     if !newChats.isEmpty {
       texts.append(newChats.count == 1
         ? "1 new chat. Check it, then try again."
         : "\(newChats.count) new chats. Check them, then try again.")
     }
-    let silent = lanesGoing.filter { !$0.resting && partial.contains($0.id) }
+    let silent = names(.silent), changed = names(.changed)
     if !silent.isEmpty {
-      let names = unique(silent.map(checkName))
-      texts.append("Couldn’t read the chats on \(names.formatted(.list(type: .and))). Untick \(names.count == 1 ? "its" : "their") lanes, or try again.")
+      texts.append("Couldn’t read the chats on \(silent.formatted(.list(type: .and))). Untick \(silent.count == 1 ? "its" : "their") lanes, or try again.")
+    }
+    if !changed.isEmpty {
+      texts.append("This changed after you looked: \(changed.formatted(.list(type: .and))). Check \(changed.count == 1 ? "its lane" : "their lanes"), then try again.")
     }
     stopped = texts.isEmpty ? nil : texts.joined(separator: " ")
-    return stopped != nil
   }
 
   private func run() async {
@@ -765,30 +847,38 @@ final class WorkLeadDeleteModel: ObservableObject {
     async let clouds: Void = runTogether(crew.filter { $0.kind == .cloud })
     async let locals: Void = runInTurn(crew.filter { $0.kind != .cloud })
     _ = await (clouds, locals)
-    if failures.isEmpty {
+    if !hasProblems {
       do { try await releaseUnlisted() } catch { fail(Self.leadItself, title, error) }
     }
     var leadWentWithLane = false
-    if failures.isEmpty, let own, own.kind != .chats {
+    if !hasProblems, let own, own.kind != .chats {
       await run(own)
       leadWentWithLane = states[own.id] == .done
     }
-    if failures.isEmpty, !leadWentWithLane {
+    if !hasProblems, !leadWentWithLane {
       // The Lead's lane stays, so the Lead goes alone.
       do { try await sync.deleteLeadChat(plan) } catch { fail(Self.leadItself, title, error) }
     }
-    isRunning = false
-    Self.running[plan.id] = nil
-    try? await sync.refreshLaneSnapshots()
-    guard failures.isEmpty else {
+    // The next press can come during a wait below, and it clears the problems.
+    // So this one is over first, and what it did is not read again later.
+    guard !hasProblems else {
+      let computerChanged = held.values.contains(.changed)
+      isRunning = false
+      Self.running[plan.id] = nil
       refresh()
       ADEHaptics.error()
       UIAccessibility.post(notification: .announcement, argument: "Lead not deleted")
       if hidden { tellFailures() }
+      try? await sync.refreshLaneSnapshots()
+      if computerChanged { await sync.refreshCloudServerInstances() }
+      if !isRunning, !isDone { refresh() }
       return
     }
-    ADEHaptics.success()
+    try? await sync.refreshLaneSnapshots()
+    isRunning = false
+    Self.running[plan.id] = nil
     isDone = true
+    ADEHaptics.success()
     CloudLaneActions.shared.toast = ADEToastMessage(text: "Deleted Lead “\(title)”")
     await onDeleted(plan)
   }
@@ -810,7 +900,7 @@ final class WorkLeadDeleteModel: ObservableObject {
       // they are normal chats. One that went off after the press did not delete.
       if sync.leadComputerIsOff(row.place), !row.resting, !row.gone {
         guard goes(row) else { return }
-        // A cloud lane's delete goes to the account, not to its computer.
+        // The account says more about a cloud lane's computer (`recheck`).
         if row.kind != .cloud { throw leadComputerOffError(row.computer) }
       }
       for chat in row.crew where !released.contains(chat.id) && !deletedChats.contains(chat.id) && stays(chat, in: row) && !keepsParent(chat) {
@@ -851,6 +941,8 @@ final class WorkLeadDeleteModel: ObservableObject {
         return
       }
       states[row.id] = .done
+    } catch is Held {
+      states[row.id] = nil
     } catch {
       states[row.id] = .failed
       // Its branch can be another one now: the open row shows it before the next try.
@@ -874,6 +966,7 @@ final class WorkLeadDeleteModel: ObservableObject {
     let depth = depth(row)
     var risk: LaneDeleteRisk?
     if case .lane(let known) = work[row.id] { risk = known }
+    try await recheck(row)
     do {
       try await sync.deleteLeadLane(row, depth: depth, risk: risk)
     } catch {
@@ -890,7 +983,8 @@ final class WorkLeadDeleteModel: ObservableObject {
     guard let target = row.cloud else { throw syncPlaceChangedError }
     var restedAt: Double?
     if case .cloud(_, let stamp) = work[row.id] { restedAt = stamp }
-    guard let why = await sync.deleteLeadCloudLane(target, onlyIfRestedAt: restedAt) else { return }
+    let why = try await sync.deleteLeadCloudLane(target, onlyIfRestedAt: restedAt) { try await self.recheck(row) }
+    guard let why else { return }
     checkWork(row)
     throw NSError(domain: "ADE", code: 50, userInfo: [NSLocalizedDescriptionKey: why])
   }
@@ -1031,7 +1125,7 @@ func workLeadDeleteChats(
     let phase = workSessionRowPresentation(session: session, summary: nil, now: now).phase
     let isTerminal = ["", "shell"].contains(session.toolType?.trimmingCharacters(in: .whitespaces).lowercased() ?? "")
       && !crew.contains(session.id)
-    let isRunning = !row.resting && !row.off && (phase == .running || phase == .starting)
+    let isRunning = !row.resting && !row.gone && !row.off && (phase == .running || phase == .starting)
     let isCrew = crew.contains(session.id)
     let word = session.archivedAt != nil ? "Archived"
       : phase == .settled ? "Settled"
@@ -1052,6 +1146,15 @@ func workLeadDeleteChats(
   )
   return (row.own ? [leadChat] : [])
     + ranked.sorted { ($0.rank, $0.chat.session.startedAt, $0.chat.id) < ($1.rank, $1.chat.session.startedAt, $1.chat.id) }.map(\.chat)
+}
+
+extension CloudLaneDeleteTarget {
+  /// Whether `now` is the computer that the person confirmed: the same lane's,
+  /// and still awake, or still in the rest whose saved work the sheet showed.
+  func isUnchanged(_ now: CloudServerInstance, resting: Bool, restedAt: Double?) -> Bool {
+    now.id == instanceId && now.laneId == laneId && now.machineKey?.lowercased() == accountMachineKey?.lowercased()
+      && (resting ? now.isResting && now.savedRestStamp == restedAt : now.isAwake)
+  }
 }
 
 // MARK: - Rows and calls
@@ -1290,6 +1393,27 @@ extension SyncService {
     )
   }
 
+  /// What a lane's owner says of it now. It wakes nothing: the account says
+  /// what a DAEX Cloud computer does, and only one that is awake is asked for
+  /// its chats. `confirmed`: what the person saw of the lane's work.
+  func leadOwnerAnswer(for row: WorkLeadDeleteRow, confirmed work: WorkLeadWorkCheck?) async throws -> WorkLeadOwnerAnswer {
+    if let cloud = row.cloud {
+      guard let client = await cloudServerClient() else { throw syncPlaceChangedError }
+      var restedAt: Double?
+      if case .cloud(_, let stamp) = work { restedAt = stamp }
+      guard cloud.isUnchanged(try await client.instance(cloud.instanceId), resting: row.resting, restedAt: restedAt) else { return .changed }
+      if row.resting { return .asleep }
+    } else {
+      guard !row.resting, !leadComputerIsOff(row.place) else { throw leadComputerOffError(row.computer) }
+      // The account can still show a cloud computer awake that went to sleep.
+      if let key = row.place.machineKey, key != focusedMachineKey, isCloudFleetKey(key), machineFleet?.isLive(key) != true {
+        throw leadComputerOffError(row.computer)
+      }
+    }
+    guard let target = row.target else { throw syncPlaceChangedError }
+    return .chats(try await leadSessionList(in: target))
+  }
+
   /// `plan` with the chats that the computers' own lists have more, at each depth.
   func leadDeletePlan(
     _ plan: WorkLeadDeletePlan,
@@ -1393,9 +1517,15 @@ extension SyncService {
   }
 
   /// Why the lane's computer is still there; nil when it is gone.
-  func deleteLeadCloudLane(_ target: CloudLaneDeleteTarget, onlyIfRestedAt: Double?) async -> String? {
+  /// `recheck` is the last thing before the delete.
+  func deleteLeadCloudLane(
+    _ target: CloudLaneDeleteTarget,
+    onlyIfRestedAt: Double?,
+    recheck: () async throws -> Void
+  ) async throws -> String? {
     guard let client = await cloudServerClient() else { return "Sign in to \(Brand.name), then try again." }
     if let why = await CloudLaneComputerDelete.notOnThisAccount(target.instanceId, client: client) { return why }
+    try await recheck()
     let outcome = await CloudLaneComputerDelete.run(
       client: client,
       instanceId: target.instanceId,

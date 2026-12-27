@@ -1022,6 +1022,103 @@ final class AccountProjectsJoinTests: XCTestCase {
     XCTAssertEqual(current.projectId, "clone")
   }
 
+  /// A lane takes every chat in it. One that starts while an earlier lane is
+  /// deleted was on no screen, so its lane and the Lead stay, also when the
+  /// computer does not answer the next try.
+  @MainActor
+  func testALeadDeleteNeverTakesAChatThatCameAfterThePress() async throws {
+    let (service, _, _) = try serviceWithTwoClones()
+    let roster = try XCTUnwrap(service.rosterProjects.first { $0.projectId == "main" }?.chats)
+    var chats = roster.filter { $0.id != "chat-main" }.map { $0.asTerminalSessionSummary(laneName: "") }
+    var helper = try XCTUnwrap(chats.first { $0.id == "thread-main" })
+    helper.id = "helper"
+    helper.laneId = "lane-main"
+    chats.append(helper)
+    var late = helper
+    late.id = "late"
+    late.laneId = "lane-both"
+    let plan = try XCTUnwrap(service.leadDeletePlan(
+      for: try XCTUnwrap(chats.first { $0.id == "lead" }), at: service.place(ofSession: "lead"),
+      sessions: chats, chatSummaries: [:], listedCount: 0
+    ))
+    let model = WorkLeadDeleteModel.model(for: plan, sync: service) { _ in }
+
+    var answered: Set<String> = []
+    var deleted: [String] = []
+    var lists = 0
+    var silentAt: Int?
+    /// Answers as the computer until `isDone`.
+    func serve(until isDone: () -> Bool) async throws {
+      let limit = Date().addingTimeInterval(20)
+      while !isDone() {
+        guard Date() < limit else { return XCTFail("No end") }
+        for id in service.capturedOutboundRequestIdsForTesting(type: "command") where answered.insert(id).inserted {
+          let command = service.capturedCommandForTesting(requestId: id)
+          var result: Any = ["ok": true]
+          if command?.action == "lanes.delete" {
+            deleted.append(service.capturedCommandArgsForTesting(requestId: id)?["laneId"] as? String ?? "")
+          } else if command?.action == "chat.delete" {
+            deleted.append("chat")
+          } else if command?.action == "work.listSessions" {
+            let isMain = command?.projectId == "main"
+            if isMain { lists += 1 }
+            guard !isMain || lists != silentAt else {
+              service.failCapturedRequestForTesting(requestId: id, error: URLError(.timedOut))
+              continue
+            }
+            let now = deleted.isEmpty ? chats : chats.filter { $0.id != "helper" } + [late]
+            result = ["sessions": try JSONSerialization.jsonObject(with: JSONEncoder().encode(isMain ? now : []))]
+          }
+          service.completeCapturedRequestForTesting(requestId: id, result: result)
+        }
+        await Task.yield()
+      }
+    }
+    func press() async throws {
+      model.confirm()
+      XCTAssertTrue(model.isRunning)
+      try await serve { !model.isRunning }
+    }
+
+    model.start()
+    try await serve { !model.isChecking }
+    XCTAssertEqual(Set(model.lanesGoing.map(\.laneId)), ["lane-both", "lane-main"])
+
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main"])
+    XCTAssertEqual(model.newChats, ["late"])
+    XCTAssertNotNil(model.stopped)
+
+    // The next press confirms "late" too. The second list, right before the lane, does not come.
+    silentAt = lists + 2
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main"])
+    XCTAssertNotNil(model.stopped)
+    XCTAssertFalse(model.isDone)
+
+    try await press()
+    XCTAssertEqual(deleted, ["lane-main", "lane-both"])
+    XCTAssertTrue(model.isDone)
+  }
+
+  /// A sleeping computer is not asked for its chats, so only the same one, in
+  /// the same rest, may go with what the person saw.
+  func testASleepingLaneGoesOnlyWithTheComputerThatThePersonSaw() throws {
+    let target = CloudLaneDeleteTarget(instanceId: "box", accountMachineKey: "Key", laneId: "lane", laneName: "Lane", unpushed: false)
+    func isUnchanged(id: String = "box", status: String = "stopped", key: String = "key", lane: String = "lane", rest: Int = 5) throws -> Bool {
+      let json = #"{"id":"\#(id)","status":"\#(status)","metadata":{"ade_machine_key":"\#(key)","ade_lane_id":"\#(lane)"},"backups":{"saved":true,"restedAt":\#(rest)}}"#
+      let now = try JSONDecoder().decode(CloudServerInstance.self, from: Data(json.utf8))
+      return target.isUnchanged(now, resting: true, restedAt: 5)
+    }
+    XCTAssertTrue(try isUnchanged())
+    XCTAssertFalse(try isUnchanged(status: "running"))
+    XCTAssertFalse(try isUnchanged(status: "deleted"))
+    XCTAssertFalse(try isUnchanged(rest: 6))
+    XCTAssertFalse(try isUnchanged(id: "box-2"))
+    XCTAssertFalse(try isUnchanged(key: "other"))
+    XCTAssertFalse(try isUnchanged(lane: "other"))
+  }
+
   /// A chat asked for in one copy is there or nowhere: another copy's chat with
   /// the same id is other work.
   @MainActor
