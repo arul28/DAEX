@@ -1753,6 +1753,8 @@ async function uploadNativeDepsBundle(
 ): Promise<void> {
   const localSha256 = hashRuntimeBinary(localPath);
   const remoteArchiveExpr = `${layout.runtimeDirExpr}/ade-${archLabel}.native.tar.gz`;
+  // Linux root may lack CAP_CHOWN. Keep the SSH user's ownership on extraction.
+  const tarFlags = archLabel.startsWith("linux-") ? "-xozf" : "-xzf";
   const tempSuffix = remoteUploadTempSuffix();
   const tempExpr = `${remoteArchiveExpr}.${tempSuffix}`;
   await execSshOrThrow(
@@ -1774,7 +1776,7 @@ async function uploadNativeDepsBundle(
         `mv -f ${tempExpr} ${remoteArchiveExpr}`,
         `rm -rf ${layout.runtimeDirExpr}/${archLabel}`,
         `mkdir -p ${layout.runtimeDirExpr}/${archLabel}`,
-        `tar -xzf ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
+        `tar ${tarFlags} ${remoteArchiveExpr} -C ${layout.runtimeDirExpr}/${archLabel}`,
         `printf '%s\\n' ${shellQuote(appVersion)} > ${layout.runtimeDirExpr}/${archLabel}/.ade-version`,
       ].join(" && "),
       { timeoutMs: REMOTE_ARTIFACT_UPLOAD_TIMEOUT_MS },

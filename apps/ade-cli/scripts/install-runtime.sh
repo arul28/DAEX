@@ -655,7 +655,12 @@ chmod 755 "$staged_binary"
 
 rm -rf "$staged_runtime_dir" "$backup_runtime_dir"
 mkdir -p "$staged_runtime_dir"
-tar -xzf "$tmp_dir/native.tar.gz" -C "$staged_runtime_dir"
+# On Linux, -o keeps the installer's ownership even for root without CAP_CHOWN.
+case "$target" in
+  linux-*) tar_flags=-xozf ;;
+  *) tar_flags=-xzf ;;
+esac
+tar "$tar_flags" "$tmp_dir/native.tar.gz" -C "$staged_runtime_dir"
 [ -d "$staged_node_modules" ] || die "native dependency archive is missing node_modules"
 
 # The preflight copy lands in $dest_dir, not $TMPDIR -- see the noexec note

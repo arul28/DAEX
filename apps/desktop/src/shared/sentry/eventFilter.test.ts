@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { enableSentryDiagnostics, recordLogTailLine } from "./diagnostics";
+import { enableSentryDiagnostics, recordLogTailLine, registerSentryDiagnosticAttachment, type DiagnosticHint } from "./diagnostics";
 import {
   createSentryEventHooks,
   setSentryUpdateGateResolver,
@@ -273,7 +273,7 @@ describe("createSentryEventHooks", () => {
       .toEqual(["[path]", "fatal: final error"]);
   });
 
-  // Last in the file: it turns diagnostics on for the rest of this process.
+  // Keep diagnostics tests last: they turn diagnostics on for the rest of this process.
   it("attaches the log tail without its secrets, once per issue", () => {
     enableSentryDiagnostics();
     const pushToken = "pt_9f8e7d6c5b4a39281706f5e4"; // gitleaks:allow (a fake token the scrub must remove)
@@ -299,5 +299,38 @@ describe("createSentryEventHooks", () => {
     for (const secret of [pushToken, machineKey, "short-secret-123", "torn-key-7731"]) expect(text).not.toContain(secret);
     expect(repeatHint.attachments).toBeUndefined();
     expect(otherIssueHint.attachments?.some((file) => file.filename.startsWith("ade-log-tail"))).toBe(true);
+  });
+
+  it("admits quiet update causes separately but reads and sends diagnostic files only once across them", () => {
+    enableSentryDiagnostics();
+    recordLogTailLine(JSON.stringify({ event: "update", accessToken: "private-log-value" }));
+    let reads = 0;
+    const unregister = registerSentryDiagnosticAttachment("service", () => {
+      reads++;
+      return { filename: "service.txt", data: JSON.stringify({ accessToken: "private-file-value" }) };
+    });
+    try {
+      const hooks = createSentryEventHooks();
+      const send = (fingerprint: string[]) => {
+        const hint: DiagnosticHint = {};
+        const tags = { area: "auto_update", step: "brain_quiet_auto_update" };
+        const event = hooks.beforeSend(errorEvent("update failed", { fingerprint, level: "warning", tags }), hint);
+        expect(event).toMatchObject({ fingerprint, level: "warning", tags });
+        return hint.attachments;
+      };
+      const family = ["auto_update", "brain_quiet_auto_update_threw"];
+      const causes = ["tar_ownership", "download", "unknown"];
+      const burst = Array.from({ length: 8 }, (_, i) => send([...family, causes[i % causes.length]!]));
+      expect(reads).toBe(1);
+      expect(burst[0]?.map(file => file.filename)).toEqual(["ade-log-tail.jsonl", "service.txt"]);
+      expect(JSON.stringify(burst)).not.toMatch(/private-(log|file)-value/);
+      expect(burst.slice(1).every(files => files === undefined)).toBe(true);
+      expect(send(family)).toBeUndefined();
+      expect(send([...family, "other"])).toHaveLength(2);
+      expect(send([...family, "download", "extra"])).toHaveLength(2);
+      expect(send(["auto_update", "brain_quiet_auto_update_failed"])).toHaveLength(2);
+    } finally {
+      unregister();
+    }
   });
 });

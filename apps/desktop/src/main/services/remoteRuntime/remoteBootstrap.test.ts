@@ -1077,7 +1077,7 @@ describe("bootstrapRemoteRuntime upload flow", () => {
       ) return ok(`${fs.statSync(nativePath).size}\n`);
       if (
         command.includes("mv -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
-        command.includes("tar -xzf $HOME/.ade/runtime/ade-linux-x64.native.tar.gz")
+        command.includes("tar -xozf $HOME/.ade/runtime/ade-linux-x64.native.tar.gz")
       ) return { stdout: "", stderr: extractDetail, code: 1 };
       if (
         command.startsWith("rm -f $HOME/.ade/runtime/ade-linux-x64.native.tar.gz.upload-") &&
