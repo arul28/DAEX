@@ -31915,16 +31915,20 @@ export function createAgentChatService(args: {
     // A person already stopped or drove this chat in this brain: do not arm
     // another restart continuation when loading it (e.g. during Stop).
     if (updateResumeUserCancels.has(sessionId)) {
-      if (restartContinue) releaseRestartHeldStopAtStartup(managed);
+      if (restartContinue) releaseRestartHeldStopReport(managed);
       return;
     }
     let resumeWillRun = false;
+    let userCancelled = false;
     managed.restartContinueArming = true;
     void (async () => {
       await scheduledWorkReady;
       if (!scheduledWorkScheduler) return;
       const cancelsBefore = updateResumeUserCancels.get(sessionId) ?? 0;
-      if (cancelsBefore > 0) return;
+      if (cancelsBefore > 0) {
+        userCancelled = true;
+        return;
+      }
       const row = sessionService.get(sessionId);
       // Settled chats resume too: settle stops nothing, and the resumed turn
       // takes the chat out of settled.
@@ -31970,6 +31974,7 @@ export function createAgentChatService(args: {
         });
         // A Stop or user message arrived while the row was being written: drop it.
         if ((updateResumeUserCancels.get(sessionId) ?? 0) !== cancelsBefore) {
+          userCancelled = true;
           await scheduledWorkScheduler.cancel(armed.id).catch(() => {});
           return;
         }
@@ -31997,7 +32002,10 @@ export function createAgentChatService(args: {
       // will not run (capped, archived, paused, the arm failed): send it now, or
       // the parent waits on a child that is not coming back. One that will run
       // keeps it until its turn starts (`reportRestartContinueEnded`).
-      if (restartContinue && !resumeWillRun) releaseRestartHeldStopAtStartup(managed);
+      if (restartContinue && !resumeWillRun) {
+        if (userCancelled) releaseRestartHeldStopReport(managed);
+        else releaseRestartHeldStopAtStartup(managed);
+      }
     });
   };
 
