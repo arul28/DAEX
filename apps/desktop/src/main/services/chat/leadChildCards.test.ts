@@ -174,4 +174,53 @@ describe("cards of a Lead's crew", () => {
       restore();
     }
   });
+
+  it("keeps no copy in a chat that does not show the card, also after that chat was asked about it", async () => {
+    const { service, chat, cards, told } = crew();
+    rememberExternalChat("lead-far", { scope: null, machineKey: "mac-lead", machineName: "Mac", permissionLevel: "full-auto" });
+    const middle = await chat("Middle", "lead-far");
+    const scout = (await service.ensureIdentitySession({ identityKey: "cto", laneId: "lane-1" })).id;
+    const itemId = mirroredChildCardItemId("deep-far", "item-1");
+    let open: Extract<ExternalChildPendingInputEvent, { kind: "open" }>[] = [];
+    const sent: Array<Pick<ExternalChildPendingInputEvent, "kind" | "parentSessionId" | "childSessionId" | "childItemId">> = [];
+    const respond = vi.fn(async () => undefined);
+    const restore = setExternalParentRouter({
+      route: () => true,
+      externalChildCardParentIds: () => open.map((card) => card.parentSessionId),
+      collectExternalChildPendingInputs: (parentId) => open.filter((card) => card.parentSessionId === parentId),
+      mirrorChildPendingInput: ({ kind, parentSessionId, childSessionId, childItemId }) => {
+        sent.push({ kind, parentSessionId, childSessionId, childItemId });
+      },
+      respondToExternalChildPendingInput: respond,
+    });
+    try {
+      const card: (typeof open)[number] = {
+        kind: "open", parentSessionId: middle, childSessionId: "deep-far", childProjectRoot: "/far", childItemId: "item-1",
+        eventKind: "tool_call", description: "Which target?",
+        request: {
+          requestId: itemId, itemId, source: "claude", kind: "approval", title: "Which target?", description: "Which target?",
+          questions: [], allowsFreeform: false, blocking: true, canProceedWithoutAnswer: false, turnId: null,
+        },
+      };
+      open = [card];
+      expect(service.receiveExternalChildPendingInput(card)).toBe(true);
+      expect(sent).toEqual([{ kind: "open", parentSessionId: "lead-far", childSessionId: middle, childItemId: itemId }]);
+
+      // Both ask the chat between about the card, as an answer from the Lead does.
+      expect(service.isUserOnlyPendingInput({ sessionId: middle, itemId })).toBe(false);
+      await expect(service.dismissPendingInput({ sessionId: middle, itemId })).rejects.toThrow();
+      await service.respondToInput({ sessionId: middle, itemId, decision: "accept" });
+      expect(respond).toHaveBeenCalledWith(expect.objectContaining({ childSessionId: "deep-far", childItemId: "item-1" }));
+      // It never opened there, so nothing closes there.
+      expect([cards(middle), told(middle, itemId)]).toEqual([[], []]);
+
+      // A scout shows only its own subagents' cards, not a peer's.
+      open = [{ ...card, parentSessionId: scout, fromPeer: true }];
+      expect(service.receiveExternalChildPendingInput(open[0]!)).toBe(false);
+      expect(service.isUserOnlyPendingInput({ sessionId: scout, itemId })).toBe(false);
+      expect(cards(scout)).toEqual([]);
+    } finally {
+      restore();
+    }
+  });
 });
