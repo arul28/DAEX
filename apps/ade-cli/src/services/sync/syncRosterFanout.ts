@@ -105,7 +105,8 @@ export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
  * A project as a partial first snapshot (and a paged roster) carries it: every
  * chat a client shows in a column other than Done (running, waiting for input,
  * failed, snoozed, or with a scheduled wake), every pinned chat, every Lead
- * that is not archived (a client keeps Leads open at the top), then the most
+ * that is not archived (a client keeps Leads open at the top; a quiet one is
+ * outside the cap, so many Leads never push recent chats off), then the most
  * recent others up to the cap, plus every ancestor of any chat kept (so a
  * subagent never shows without its parent), in the project's own order. So every chat
  * left out is a Done chat, and a client can count them from `chatTotal`.
@@ -114,13 +115,13 @@ export const ROSTER_CHAT_PAGE_REUSE_MS = 1_000;
 export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_PRIORITY_SNAPSHOT_CHATS): SyncRosterProject {
   if (project.chats.length <= cap) return project;
   const keep = new Set<string>();
+  let quietLeads = 0;
   for (const chat of project.chats) {
     if (
       chat.status === "running"
       || chat.status === "awaiting"
       || chat.status === "failed"
       || chat.pinned
-      || (chat.lead && !chat.archived)
       || chat.awaitingInput
       || chat.snoozedUntil
       || chat.snoozedAt
@@ -128,6 +129,9 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
       || chat.awaitingOwnWorkAt
     ) {
       keep.add(chat.id);
+    } else if (chat.lead && !chat.archived) {
+      keep.add(chat.id);
+      quietLeads += 1;
     }
   }
   const byId = new Map(project.chats.map((chat) => [chat.id, chat]));
@@ -144,7 +148,7 @@ export function priorityRosterProject(project: SyncRosterProject, cap = ROSTER_P
   };
   const byRecency = [...project.chats].sort((a, b) => (b.lastActivityAt ?? "").localeCompare(a.lastActivityAt ?? ""));
   for (const chat of byRecency) {
-    if (keep.size >= cap) break;
+    if (keep.size - quietLeads >= cap) break;
     if (isQuietNestedSubagent(chat)) continue;
     keep.add(chat.id);
   }

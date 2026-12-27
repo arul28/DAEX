@@ -303,7 +303,7 @@ struct SyncHelloNegotiation {
   }
 }
 
-// MARK: - The place of a delete or an archive
+// MARK: - The place of a delete, an archive or a Lead change
 
 /// The computer and the project a delete or an archive is about. A menu or a
 /// question takes it when it opens, and every send compares it with where the
@@ -340,7 +340,7 @@ extension SyncService {
   }
 
   /// The project that is open on the focused computer.
-  private var openProjectPlace: SyncPlace {
+  var openProjectPlace: SyncPlace {
     place(
       machineKey: focusedMachineKey,
       projectId: activeProject.flatMap { rosterProject(for: $0) }?.projectId ?? activeProjectId,

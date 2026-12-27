@@ -1160,7 +1160,8 @@ struct WorkSessionDestinationContent: View {
     let archivedIds = resolvedWorkArchivedSessionIds(
       localStorage: localArchivedStorage,
       chatSummaries: scopedSummaries,
-      sessions: combined
+      sessions: combined,
+      openPlace: syncService.place(ofSession: sessionId)
     )
     let next = workChatChildRoster(
       parentId: sessionId,
@@ -1436,8 +1437,8 @@ struct WorkSessionDestinationContent: View {
   @State var chatInfoPresented = false
   @State var makeScoutPresented = false
   /// The open Lead's own sheets and questions (`WorkLeadPresentations`).
-  @State var customizeLeadTarget: TerminalSessionSummary?
-  @State var scoutLeadTarget: TerminalSessionSummary?
+  @State var customizeLeadTarget: WorkSessionTarget?
+  @State var scoutLeadTarget: WorkSessionTarget?
   @State var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
   /// The GitHub issue picker opened from the composer's Issue context menu.

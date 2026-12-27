@@ -704,12 +704,12 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       listedCount: 0
     ))
     XCTAssertTrue(plan.leadComputerGone)
+    // `gone-dev` is no computer this phone knows, so it is not known to be the Lead's.
+    XCTAssertEqual(plan.threads.map(\.id), [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
     XCTAssertEqual(plan.deletedThreadIds, [threadOnGoneCloud.id, savedCliCopyOnGoneCloud.id])
     XCTAssertEqual(plan.deletedThreadCount, 2)
     XCTAssertTrue(plan.permanentlyDeletesThread(threadOnGoneCloud.id))
     XCTAssertTrue(plan.permanentlyDeletesThread(savedCliCopyOnGoneCloud.id))
-    XCTAssertFalse(plan.permanentlyDeletesThread(threadOnAsleepCloud.id), "Deleted Lead computer must not pass permanent: true to threads on other Cloud computers")
-    XCTAssertFalse(plan.permanentlyDeletesThread(threadOnLiveMac.id))
 
     // Inverse: when focusedMachineKey is a deleted Cloud computer, an unrouted
     // thread on a live non-Cloud machine must NOT be marked `.deleted`.
@@ -722,17 +722,35 @@ final class LeadAvatarAndNestingTests: XCTestCase {
       spawnKind: .subagent,
       parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
     )
+    let threadOnAsleepCloudOfLead = makeSession(
+      id: "t-asleep-of-lead",
+      laneId: workRemoteLaneId(machineKey: "machine:cloud-asleep-dev", laneId: "lane-b"),
+      spawnKind: .subagent,
+      parentId: "remote:cloud-focused-gone:\(focusedGoneLead.id)"
+    )
+    // Its parent is a Lead with the same id on a computer that this phone does not know.
+    let threadOfUnknownComputer = makeSession(
+      id: "t-of-unknown",
+      laneId: workRemoteLaneId(machineKey: "machine:remote-mac", laneId: "lane-mac"),
+      spawnKind: .subagent,
+      parentId: "remote:unknown-mac:\(focusedGoneLead.id)"
+    )
     XCTAssertEqual(service.cloudSessionRest(for: focusedGoneLead), .deleted)
     XCTAssertNil(service.cloudSessionRest(for: threadOnRemoteMac))
     let focusedGonePlan = try XCTUnwrap(service.leadDeletePlan(
       for: focusedGoneLead,
       at: service.place(ofRow: focusedGoneLead),
-      sessions: [focusedGoneLead, threadOnRemoteMac],
+      sessions: [focusedGoneLead, threadOnRemoteMac, threadOnAsleepCloudOfLead, threadOfUnknownComputer],
       chatSummaries: [:],
       listedCount: 0
     ))
     XCTAssertTrue(focusedGonePlan.leadComputerGone)
+    XCTAssertEqual(focusedGonePlan.threads.map(\.id), [threadOnRemoteMac.id, threadOnAsleepCloudOfLead.id])
     XCTAssertTrue(focusedGonePlan.deletedThreadIds.isEmpty)
+    XCTAssertFalse(
+      focusedGonePlan.permanentlyDeletesThread(threadOnAsleepCloudOfLead.id),
+      "Deleted Lead computer must not pass permanent: true to threads on other Cloud computers"
+    )
     XCTAssertFalse(focusedGonePlan.permanentlyDeletesThread(threadOnRemoteMac.id))
   }
 

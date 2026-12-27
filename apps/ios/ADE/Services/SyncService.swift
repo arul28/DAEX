@@ -6915,6 +6915,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   /// The host honors `roster_subscribe.focusProjectId` and same-socket in-place
   /// `sinceSeq` focus switches (`features.rosterFocusV1`).
   private(set) var supportsRosterFocus = false
+  /// The host has a roster to send (`features.roster`). `rosterFocusV1` does not say that.
+  private var servesRoster = false
   private let chatSnapshotRequestCoalescingInterval: TimeInterval = 5
   private let chatEventUnsubscribeRetentionLimit = 4
   /// When this phone last told a cloud chat's computer someone is typing
@@ -18285,17 +18287,20 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     clearLead: Bool = false,
     generateAvatar: Bool = false,
     avatarPrompt: String? = nil,
-    projectKey: String? = nil
+    projectKey: String? = nil,
+    at place: SyncPlace? = nil
   ) async throws -> SessionLeadConfig? {
     let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty else { return nil }
     guard supportsLeadActions(sessionId: trimmedId) else {
       throw sessionLifecycleUnsupportedError("\(Brand.name) Leads")
     }
+    // `place` is where the chat was as its menu or sheet opened: refused here, nothing changes on this phone.
+    var scope = chatCommandScope(for: trimmedId)
+    if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let effectiveClear = clearLead || lead == nil
     let effectiveLead: SessionLeadConfig? = effectiveClear ? nil : lead
     leadMutationGenerationBySessionId[trimmedId] = (leadMutationGenerationBySessionId[trimmedId] ?? 0) &+ 1
-    let scope = chatCommandScope(for: trimmedId)
     let targetProjectId = projectKey ?? scope.projectId
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
     let baselineLocalRow = owner.keepsPhoneRow ? database.fetchSession(id: trimmedId) : nil
@@ -18417,7 +18422,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   func generateLeadAvatar(
     sessionId: String,
     request: LeadAvatarGenerationRequest,
-    projectKey: String? = nil
+    projectKey: String? = nil,
+    at place: SyncPlace? = nil
   ) async throws -> SessionLeadConfig {
     let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedId.isEmpty else {
@@ -18430,7 +18436,8 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
       throw sessionLifecycleUnsupportedError("Lead avatar generation")
     }
     let startGeneration = leadMutationGenerationBySessionId[trimmedId] ?? 0
-    let scope = chatCommandScope(for: trimmedId)
+    var scope = chatCommandScope(for: trimmedId)
+    if let place { scope = try commandTarget(ofSession: trimmedId, at: place) }
     let targetProjectId = projectKey ?? scope.projectId
     // An absent prompt means "the one it had", so an empty one goes along too.
     let owner = leadOwner(of: trimmedId, projectKey: projectKey)
@@ -31385,6 +31392,7 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
     supportsOpenCodeInboxSteer = featureEnabled("openCodeInboxSteer", "open_code_inbox_steer")
     supportsStackLayeredBypass = featureEnabled("prsStackLayeredBypass", "prs_stack_layered_bypass")
     supportsRosterFocus = featureEnabled("rosterFocusV1", "roster_focus_v1")
+    servesRoster = featureEnabled("roster")
     supportsChangesetAck = featureEnabled("changesetAck", "changeset_ack")
     terminalStream.acknowledgementsEnabled = featureEnabled("terminalInputAck", "terminal_input_ack")
     terminalStream.applyInputAckFeature(
@@ -33816,10 +33824,12 @@ final class SyncService: ObservableObject, PublishesOnlyChanges {
   ]
 
   /// The chat may be a Lead by now, and only the list that the computer sends
-  /// on this connection says so. A computer with no list to send is not waited for.
+  /// on this connection says so. A computer with no list to send is not waited
+  /// for, and a list that does not come holds the change for a minute only.
   private func pendingOperationWaitsForList(_ operation: PendingOperation) -> Bool {
-    operation.kind == "command" && Self.sessionRestActions.contains(operation.action)
-      && !rosterLiveOnConnection && (rosterSupported || supportsRosterFocus)
+    guard operation.kind == "command", Self.sessionRestActions.contains(operation.action),
+          servesRoster, !rosterLiveOnConnection, let connected = connectionEstablishedUptime else { return false }
+    return ProcessInfo.processInfo.systemUptime - connected < 60
   }
 
   /// A saved settle or snooze whose chat is a Lead now: it is not sent.

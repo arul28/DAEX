@@ -782,7 +782,9 @@ struct WorkLeadCustomizeSheet: View {
   @Environment(\.dismiss) private var dismiss
   @ObservedObject private var syncPublishes = SyncMenuSafePublisher.shared
   private var syncService: SyncService { syncPublishes.service }
-  let session: TerminalSessionSummary
+  /// The Lead, and where it was as the sheet opened: every change goes there or nowhere.
+  let target: WorkSessionTarget
+  private var session: TerminalSessionSummary { target.session }
   /// Something about the Lead changed: the caller's list reads it again.
   let onChanged: @MainActor () async -> Void
 
@@ -800,9 +802,10 @@ struct WorkLeadCustomizeSheet: View {
   @State private var requesting = false
   @State private var errorMessage: String?
 
-  init(session: TerminalSessionSummary, onChanged: @escaping @MainActor () async -> Void) {
-    self.session = session
+  init(target: WorkSessionTarget, onChanged: @escaping @MainActor () async -> Void) {
+    self.target = target
     self.onChanged = onChanged
+    let session = target.session
     let service = SyncService.shared
     let initial: SessionLeadConfig?
     if let service {
@@ -864,7 +867,7 @@ struct WorkLeadCustomizeSheet: View {
         let edits = draft
         let config = edits.config()
         do {
-          let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config) ?? config
+          let saved = try await syncService.setSessionLead(sessionId: session.id, lead: config, at: target.place) ?? config
           lastSyncedLead = saved
           draft.markSaved(edits, saved: saved)
           if clearingError {
@@ -902,7 +905,11 @@ struct WorkLeadCustomizeSheet: View {
     Task {
       var didSucceed = false
       do {
-        let made = try await syncService.generateLeadAvatar(sessionId: session.id, request: requested.generationRequest)
+        let made = try await syncService.generateLeadAvatar(
+          sessionId: session.id,
+          request: requested.generationRequest,
+          at: target.place
+        )
         guard liveLead != nil else {
           requesting = false
           if isConfirmedDemoted && !demoting { dismiss() }
@@ -937,7 +944,7 @@ struct WorkLeadCustomizeSheet: View {
     errorMessage = nil
     Task {
       do {
-        try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
+        try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true, at: target.place)
         ADEHaptics.success()
         dismiss()
         await onChanged()

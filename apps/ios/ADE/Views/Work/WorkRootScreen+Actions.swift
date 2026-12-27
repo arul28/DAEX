@@ -88,18 +88,18 @@ extension WorkRootListScreen {
 
   /// Turns a regular Work chat into a DAEX Lead.
   @MainActor
-  func promoteSessionToLead(_ session: TerminalSessionSummary) {
+  func promoteSessionToLead(_ session: TerminalSessionSummary, at place: SyncPlace) {
     guard workCanBeLead(toolType: session.toolType) else { return }
     changeLead {
-      try await syncService.promoteToLead(sessionId: session.id, title: session.title)
+      try await syncService.promoteToLead(sessionId: session.id, title: session.title, at: place)
     }
   }
 
   /// Turns a Lead back into a regular Work chat.
   @MainActor
-  func demoteSessionFromLead(_ session: TerminalSessionSummary) {
+  func demoteSessionFromLead(_ session: TerminalSessionSummary, at place: SyncPlace) {
     changeLead {
-      try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true)
+      try await syncService.setSessionLead(sessionId: session.id, lead: nil, clearLead: true, at: place)
     }
   }
 
@@ -108,7 +108,7 @@ extension WorkRootListScreen {
   func deleteLead(_ plan: WorkLeadDeletePlan, keepsThreads: Bool) async {
     do {
       try await syncService.deleteLead(plan, keepsThreads: keepsThreads)
-      forgetArchivedSession(plan.lead.id)
+      setArchiveMarks([WorkSessionTarget(session: plan.lead, place: plan.place)], archived: false)
       ADEHaptics.success()
     } catch {
       ADEHaptics.error()
@@ -236,6 +236,7 @@ extension WorkRootListScreen {
       syncChatSummaryCache: syncService.chatSummaryCache,
       activeRoster: activeRoster,
       focusedMachineKey: syncService.focusedMachineKey,
+      openPlace: syncService.openProjectPlace,
       focusedListed: focusedListed,
       remoteMachineRepos: remoteRowsAreCurrent ? inputs.remoteMachineRepos : [],
       activeLaunches: localProjectionIsCurrent && focusedListed ? syncService.activeProjectChatLaunches() : [],
@@ -888,24 +889,16 @@ extension WorkRootListScreen {
   func toggleArchive(_ session: TerminalSessionSummary, at place: SyncPlace) {
     Task {
       do {
+        let archives = !archivedSessionIds.contains(session.id)
         if isChatSession(session) {
-          if archivedSessionIds.contains(session.id) {
-            try await syncService.unarchiveChatSession(sessionId: session.id, at: place)
-            applyArchivedSessionOverride(sessionIds: [session.id], archived: false)
-          } else {
+          if archives {
             try await syncService.archiveChatSession(sessionId: session.id, at: place)
-            applyArchivedSessionOverride(sessionIds: [session.id], archived: true)
+          } else {
+            try await syncService.unarchiveChatSession(sessionId: session.id, at: place)
           }
-          await reload(refreshRemote: true)
-          return
         }
-        var archived = archivedSessionIds
-        if archived.contains(session.id) {
-          archived.remove(session.id)
-        } else {
-          archived.insert(session.id)
-        }
-        archivedSessionIdsStorage = archived.sorted().joined(separator: "\n")
+        applyArchivedSessionOverride([WorkSessionTarget(session: session, place: place)], archived: archives)
+        if isChatSession(session) { await reload(refreshRemote: true) }
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
@@ -1604,11 +1597,11 @@ extension WorkRootListScreen {
     let deletedCopy = syncService.cloudSessionRest(session.id) == .deleted
     let hasBorrowed = !syncService.cloudBorrowedInstances(deletingChats: [session.id]).isEmpty
     guard deletedCopy || hasBorrowed else { return false }
-    savedCopyDeleteTarget = WorkSessionDeleteTarget(session: session, place: place)
+    savedCopyDeleteTarget = WorkSessionTarget(session: session, place: place)
     return true
   }
 
-  func deleteSavedCopy(_ target: WorkSessionDeleteTarget) {
+  func deleteSavedCopy(_ target: WorkSessionTarget) {
     if isChatSession(target.session) {
       deleteChatSession(target.session, at: target.place, confirmed: true)
     } else {
@@ -1646,18 +1639,13 @@ extension WorkRootListScreen {
     Task {
       do {
         try await syncService.deleteChatSession(sessionId: session.id, at: place, permanent: confirmed && isDeletedCopy)
-        forgetArchivedSession(session.id)
+        setArchiveMarks([WorkSessionTarget(session: session, place: place)], archived: false)
         await reload(refreshRemote: true)
       } catch {
         ADEHaptics.error()
         errorMessage = error.localizedDescription
       }
     }
-  }
-
-  private func forgetArchivedSession(_ sessionId: String) {
-    let localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
-    archivedSessionIdsStorage = localIds.subtracting([sessionId]).sorted().joined(separator: "\n")
   }
 
   /// A start this phone runs is listed under its launch id, which no machine
@@ -2203,6 +2191,8 @@ struct WorkRootPresentationBuildInput: @unchecked Sendable {
   var syncChatSummaryCache: [String: AgentChatSessionSummary]
   var activeRoster: RemoteRosterProject?
   var focusedMachineKey: String? = nil
+  /// Where the open project's rows are, for the archive marks.
+  var openPlace: SyncPlace? = nil
   var focusedListed: Bool
   var remoteMachineRepos: [WorkRemoteMachineRepo]
   var activeLaunches: [ChatLaunchEntry]
@@ -2259,6 +2249,7 @@ extension WorkRootPresentationBuildInput {
       syncChatSummaryCache: sync.chatSummaryCache,
       activeRoster: roster,
       focusedMachineKey: sync.focusedMachineKey,
+      openPlace: sync.openProjectPlace,
       focusedListed: inputs.primaryListsWork,
       remoteMachineRepos: inputs.remoteMachineReposProjectId == project?.id ? inputs.remoteMachineRepos : [],
       activeLaunches: inputs.primaryListsWork ? sync.activeProjectChatLaunches() : [],
@@ -2511,7 +2502,8 @@ func workPrepareAndBuildRootSessionPresentation(
   let archivedSessionIdsSnapshot = resolvedWorkArchivedSessionIds(
     localStorage: input.archivedSessionIdsStorage,
     chatSummaries: effectiveChatSummaries,
-    sessions: sessionsSnapshot + Array(optimisticSessionsSnapshot.values)
+    sessions: sessionsSnapshot + Array(optimisticSessionsSnapshot.values),
+    openPlace: input.openPlace
   )
   let machineFilterSnapshot = workExpandMachineFilter(
     workParseMachineFilter(input.machineFilterStorage),

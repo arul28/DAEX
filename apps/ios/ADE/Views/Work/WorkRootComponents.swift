@@ -894,8 +894,8 @@ struct WorkSaveAsScoutLabel: View {
   }
 }
 
-/// A chat the person is asked about, with where it was as the question opened.
-struct WorkSessionDeleteTarget: Identifiable, Equatable {
+/// A chat that a menu, a question or a sheet is about, with where it was as that opened.
+struct WorkSessionTarget: Identifiable, Equatable {
   let session: TerminalSessionSummary
   let place: SyncPlace
   var id: String { session.id }
@@ -903,7 +903,7 @@ struct WorkSessionDeleteTarget: Identifiable, Equatable {
 
 struct WorkSessionListRow: View {
   let session: TerminalSessionSummary
-  /// Where the row's delete and archive go: the copy it was drawn for.
+  /// Where the row's delete, archive and Lead changes go: the copy it was drawn for.
   let place: SyncPlace
   let lane: LaneSummary?
   var pullRequest: LanePrTag? = nil

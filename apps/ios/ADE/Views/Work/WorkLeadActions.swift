@@ -15,7 +15,7 @@ func workCanBeLead(toolType: String?) -> Bool {
 extension SyncService {
   /// Makes a chat a Lead. It keeps its default look only until the machine has
   /// drawn one that fits the chat.
-  func promoteToLead(sessionId: String, title: String?) async throws {
+  func promoteToLead(sessionId: String, title: String?, at place: SyncPlace? = nil) async throws {
     let draws = supportsLeadAvatarGeneration(sessionId: sessionId)
     try await setSessionLead(
       sessionId: sessionId,
@@ -23,7 +23,8 @@ extension SyncService {
         seed: leadAvatarSeed(title: title, sessionId: sessionId),
         generating: draws
       ),
-      generateAvatar: draws
+      generateAvatar: draws,
+      at: place
     )
   }
 
@@ -151,12 +152,12 @@ extension SyncService {
     )
   }
 
-  /// Whether `remote:<deviceId>:<lead id>` is this Lead: its machine, and no
-  /// other project there has a chat with its id. An id two of them share cannot
-  /// say which one it means.
+  /// Whether `remote:<deviceId>:<lead id>` is this Lead, by the rule of the Work
+  /// list (`WorkSessionParents.chat`): the computer it names is the Lead's, and
+  /// no other project there has a chat with its id. A computer that this phone
+  /// does not know is never the Lead's.
   private func remoteParentIsLead(_ deviceId: String, leadId: String, copy: WorkSessionCopy) -> Bool {
-    let named = HiddenMachineStore.fleetKey(deviceId: deviceId)
-    if named != copy.machineKey, named == focusedMachineKey || machineFleet?.machine(for: named) != nil { return false }
+    guard copy.machineKey == HiddenMachineStore.fleetKey(deviceId: deviceId) else { return false }
     let projects = copy.machineKey == focusedMachineKey
       ? rosterProjectsIncludingOlderChats
       : copy.machineKey.flatMap { machineFleet?.machine(for: $0) }?.projects ?? []
@@ -381,8 +382,8 @@ struct WorkLeadDeletePlan: Identifiable, Equatable {
 /// Everything a Lead's actions put on screen, for the Work list and the open chat.
 struct WorkLeadPresentations: ViewModifier {
   private var syncService: SyncService { SyncMenuSafePublisher.shared.service }
-  @Binding var customizing: TerminalSessionSummary?
-  @Binding var savingAsScout: TerminalSessionSummary?
+  @Binding var customizing: WorkSessionTarget?
+  @Binding var savingAsScout: WorkSessionTarget?
   @Binding var deleting: WorkLeadDeletePlan?
   @Binding var errorMessage: String?
   let onChanged: @MainActor (_ sessionId: String) async -> Void
@@ -426,7 +427,7 @@ struct WorkLeadPresentations: ViewModifier {
       }
       .animation(.default, value: deletingLead)
       .sheet(item: $customizing) { lead in
-        WorkLeadCustomizeSheet(session: lead) {
+        WorkLeadCustomizeSheet(target: lead) {
           await onChanged(lead.id)
         }
       }
@@ -434,8 +435,8 @@ struct WorkLeadPresentations: ViewModifier {
         MakeScoutFromChatSheet(
           store: BotsStore.shared,
           sessionId: lead.id,
-          chatTitle: lead.title,
-          machineKey: syncService.remoteChatMachineKey(sessionId: lead.id),
+          chatTitle: lead.session.title,
+          machineKey: lead.place.machineKey == syncService.focusedMachineKey ? nil : lead.place.machineKey,
           machineName: syncService.chatMachineName(sessionId: lead.id) ?? "this computer",
           onMade: { _ in onMadeScout() }
         )

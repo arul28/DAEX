@@ -225,14 +225,17 @@ extension WorkSessionSettingsSheet {
           }
           Button {
             ADEHaptics.light()
-            customizeLeadTarget = syncService.ownLocalSession(id: sessionId)
+            let row = syncService.ownLocalSession(id: sessionId)
               ?? syncService.remoteMachineRosterChat(sessionId: sessionId)?.asTerminalSessionSummary(laneName: laneName)
+            customizeLeadTarget = row.map {
+              WorkSessionTarget(session: $0, place: leadPlace ?? syncService.place(ofSession: sessionId))
+            }
           } label: {
             leadButtonLabel("Customize Lead", systemImage: "paintpalette")
           }
           .buttonStyle(.bordered)
           Button {
-            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true) }
+            changeLead { try await syncService.setSessionLead(sessionId: sessionId, lead: nil, clearLead: true, at: leadPlace) }
           } label: {
             leadButtonLabel("Demote to chat", systemImage: "arrow.down.circle")
           }
@@ -242,7 +245,7 @@ extension WorkSessionSettingsSheet {
             .font(.caption)
             .foregroundStyle(ADEColor.textSecondary)
           Button {
-            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title) }
+            changeLead { try await syncService.promoteToLead(sessionId: sessionId, title: summary.title, at: leadPlace) }
           } label: {
             leadButtonLabel("Promote to Lead", systemImage: "sparkles")
           }
@@ -258,7 +261,7 @@ extension WorkSessionSettingsSheet {
       .disabled(leadBusy)
     }
     .sheet(item: $customizeLeadTarget) { lead in
-      WorkLeadCustomizeSheet(session: lead) {
+      WorkLeadCustomizeSheet(target: lead) {
         knownLead = syncService.currentLead(sessionId: sessionId)
         await onSaved()
       }

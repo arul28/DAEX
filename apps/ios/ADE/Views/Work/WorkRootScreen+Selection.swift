@@ -7,9 +7,9 @@ extension WorkRootListScreen {
   }
 
   /// The selected chats, each with where it is as the person asks.
-  func bulkTargets(where matches: (TerminalSessionSummary) -> Bool = { _ in true }) -> [WorkSessionDeleteTarget] {
+  func bulkTargets(where matches: (TerminalSessionSummary) -> Bool = { _ in true }) -> [WorkSessionTarget] {
     bulkSelectedSessions.filter { isChatSession($0) && matches($0) }
-      .map { WorkSessionDeleteTarget(session: $0, place: syncService.place(ofRow: $0)) }
+      .map { WorkSessionTarget(session: $0, place: syncService.place(ofRow: $0)) }
   }
 
   var bulkSelectedRunningCount: Int {
@@ -65,22 +65,30 @@ extension WorkRootListScreen {
     }
   }
 
-  @MainActor
-  func applyArchivedSessionOverride(sessionIds: Set<String>, archived: Bool) {
-    guard !sessionIds.isEmpty else { return }
-    var localIds = Set(archivedSessionIdsStorage.split(separator: "\n").map(String.init))
-    if archived {
-      localIds.formUnion(sessionIds)
-    } else {
-      localIds.subtract(sessionIds)
+  func setArchiveMarks(_ targets: [WorkSessionTarget], archived: Bool) {
+    var marks = WorkArchiveMark.marks(in: archivedSessionIdsStorage)
+    for target in targets {
+      if archived {
+        marks.insert(WorkArchiveMark(sessionId: target.id, place: target.place))
+      } else {
+        marks = marks.filter { !$0.isFor(target.id, at: target.place) }
+      }
     }
-    archivedSessionIdsStorage = localIds.sorted().joined(separator: "\n")
+    archivedSessionIdsStorage = WorkArchiveMark.storage(marks)
+  }
+
+  @MainActor
+  func applyArchivedSessionOverride(_ targets: [WorkSessionTarget], archived: Bool) {
+    guard !targets.isEmpty else { return }
+    setArchiveMarks(targets, archived: archived)
 
     let archivedAt = archived ? workDateFormatter.string(from: Date()) : nil
-    for sessionId in sessionIds {
-      guard var summary = chatSummaries[sessionId] else { continue }
+    // The summaries are the open project's.
+    let openPlace = syncService.openProjectPlace
+    for target in targets where target.place.isSame(as: openPlace) {
+      guard var summary = chatSummaries[target.id] else { continue }
       summary.archivedAt = archivedAt
-      chatSummaries[sessionId] = summary
+      chatSummaries[target.id] = summary
     }
     syncService.cacheChatSummaries(chatSummaries)
   }
@@ -151,7 +159,7 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: true)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: true)
     }
     await reload(refreshRemote: true)
     if failed > 0 {
@@ -188,7 +196,7 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: false)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: false)
     }
     await reload(refreshRemote: true)
     if failed > 0 {
@@ -227,7 +235,7 @@ extension WorkRootListScreen {
       }
     }
     if !succeededIds.isEmpty {
-      applyArchivedSessionOverride(sessionIds: succeededIds, archived: false)
+      applyArchivedSessionOverride(targets.filter { succeededIds.contains($0.id) }, archived: false)
     }
     await reload(refreshRemote: true)
     if failed > 0 {

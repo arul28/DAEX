@@ -2005,19 +2005,23 @@ extension WorkSessionDestinationContent {
     return row
   }
 
+  private var leadTarget: WorkSessionTarget? {
+    leadRow.map { WorkSessionTarget(session: $0, place: syncService.place(ofSession: sessionId)) }
+  }
+
   /// The header's Lead avatar opens its editor, where the computer takes changes.
   /// Nil at rest too: only the chat's own computer changes its Lead role, as in the list's menu.
   var customizeLeadAction: (() -> Void)? {
     guard chatLead != nil, syncService.cloudSessionRest(sessionId) == nil else { return nil }
     let toolType = (session ?? initialSession)?.toolType
     guard syncService.supportsLeadActions(sessionId: sessionId, knownToolType: toolType) else { return nil }
-    return { customizeLeadTarget = leadRow }
+    return { customizeLeadTarget = leadTarget }
   }
 
   var makeScoutAction: (() -> Void)? {
     if personalChat { return { makeScoutPresented = true } }
     guard chatLead != nil, syncService.canSaveLeadAsScout(sessionId: sessionId) else { return nil }
-    return { scoutLeadTarget = leadRow }
+    return { scoutLeadTarget = leadTarget }
   }
 
   var leadPresentations: WorkLeadPresentations {

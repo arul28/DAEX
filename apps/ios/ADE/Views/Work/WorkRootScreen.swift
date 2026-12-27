@@ -301,15 +301,84 @@ private struct WorkViewStateScopeModifier: ViewModifier {
   }
 }
 
+/// One line of `ade.work.archivedSessionIds`: a chat that this phone archived,
+/// and the copy of the project it is in. A line of an older version is the id
+/// alone; it does not say which copy, so it counts for each.
+struct WorkArchiveMark: Hashable {
+  let sessionId: String
+  private var machineKey: String?
+  private var projectId: String?
+  private var rootPath: String?
+
+  init(sessionId: String, place: SyncPlace) {
+    self.sessionId = sessionId
+    // The row of a saved copy already has its computer in its id.
+    guard let machineKey = place.machineKey, cloudSessionCopyRef(rowId: sessionId) == nil else { return }
+    self.machineKey = machineKey
+    projectId = place.projectId
+    rootPath = place.rootPath
+  }
+
+  init(line: Substring) {
+    let parts = line.split(separator: "\u{1}", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 4 else {
+      sessionId = String(line)
+      return
+    }
+    sessionId = parts[3]
+    machineKey = parts[0]
+    projectId = parts[1].isEmpty ? nil : parts[1]
+    rootPath = parts[2].isEmpty ? nil : parts[2]
+  }
+
+  static func marks(in storage: String) -> Set<WorkArchiveMark> {
+    Set(storage.split(separator: "\n").map(WorkArchiveMark.init(line:)))
+  }
+
+  static func storage(_ marks: Set<WorkArchiveMark>) -> String {
+    marks.map(\.line).sorted().joined(separator: "\n")
+  }
+
+  private var line: String {
+    guard let machineKey else { return sessionId }
+    return [machineKey, projectId ?? "", rootPath ?? "", sessionId].joined(separator: "\u{1}")
+  }
+
+  /// Whether this is the chat's mark at `place`; nil, or a place without a
+  /// computer, is one that the phone does not know.
+  func isFor(_ id: String, at place: SyncPlace?) -> Bool {
+    guard id == sessionId else { return false }
+    guard let machineKey, let place, place.machineKey != nil else { return true }
+    let marked = SyncPlace(machineKey: machineKey, projectId: projectId, rootPath: rootPath)
+    // A DAEX Cloud computer has one copy, so its mark names no project.
+    return marked.isSame(as: place) || (place.machineKey == machineKey && projectId == nil && rootPath == nil)
+  }
+}
+
+/// `openPlace` is where the rows with a plain lane id are.
 func resolvedWorkArchivedSessionIds(
   localStorage: String,
   chatSummaries: [String: AgentChatSessionSummary],
-  sessions: [TerminalSessionSummary] = []
+  sessions: [TerminalSessionSummary] = [],
+  openPlace: SyncPlace?
 ) -> Set<String> {
-  let local = Set(localStorage.split(separator: "\n").map(String.init))
-  let archivedChats = Set(chatSummaries.values.compactMap { summary in
+  let marks = Dictionary(grouping: WorkArchiveMark.marks(in: localStorage), by: \.sessionId)
+  let local = Set(marks.isEmpty ? [] : sessions.compactMap { session -> String? in
+    guard let marks = marks[session.id] else { return nil }
+    let copy = workSessionCopy(session, focusedMachineKey: openPlace?.machineKey)
+    let place = copy.isOpenProject
+      ? openPlace
+      : SyncPlace(machineKey: copy.machineKey, projectId: copy.projectId, rootPath: nil)
+    return marks.contains { $0.isFor(session.id, at: place) } ? session.id : nil
+  })
+  var archivedChats = Set(chatSummaries.values.compactMap { summary in
     summary.archivedAt == nil ? nil : summary.sessionId
   })
+  // A summary has no copy, and the open project's can have the id of another
+  // copy's row; that row says itself whether it is archived.
+  if !archivedChats.isEmpty {
+    for session in sessions where isWorkRemoteLaneId(session.laneId) { archivedChats.remove(session.id) }
+  }
   let archivedSessions = Set(sessions.compactMap { session in
     session.archivedAt == nil ? nil : session.id
   })
@@ -1053,7 +1122,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var renameText = ""
   @WorkBoxedState var stopRuntimeTarget: TerminalSessionSummary?
   /// A session of a deleted DAEX Cloud computer, asked about before its copy goes.
-  @WorkBoxedState var savedCopyDeleteTarget: WorkSessionDeleteTarget?
+  @WorkBoxedState var savedCopyDeleteTarget: WorkSessionTarget?
   /// Session-menu sheets and prompts added for desktop parity.
   @WorkBoxedState var tagTarget: TerminalSessionSummary?
   @State var tagText = ""
@@ -1085,7 +1154,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var bulkBusy: Bool = false
   @State var bulkDeleteConfirmPresented: Bool = false
   /// What the bulk delete question is about, taken when it opens.
-  @State var bulkDeleteTargets: [WorkSessionDeleteTarget] = []
+  @State var bulkDeleteTargets: [WorkSessionTarget] = []
   @State var navigationMutationPending = false
   /// Coalesces expensive per-lane `listChatSessions` refreshes when the work projection bumps during CRDT sync.
   @State var lastCoalescedChatSummaryRefresh = Date.distantPast
@@ -1128,8 +1197,8 @@ struct WorkRootListScreen: View, Equatable {
   @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
   /// Lead customization sheet target and error state.
-  @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
-  @WorkBoxedState var scoutLeadTarget: TerminalSessionSummary?
+  @WorkBoxedState var customizeLeadTarget: WorkSessionTarget?
+  @WorkBoxedState var scoutLeadTarget: WorkSessionTarget?
   /// A Lead waiting on what its delete does with its threads.
   @WorkBoxedState var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
@@ -1377,7 +1446,9 @@ struct WorkRootListScreen: View, Equatable {
     resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
       chatSummaries: effectiveChatSummaries,
-      sessions: sessions + Array(optimisticSessions.values)
+      // The rows as listed: the open project can have a chat with the id of another copy's row.
+      sessions: mergedSessions.isEmpty ? sessions + Array(optimisticSessions.values) : mergedSessions,
+      openPlace: syncService.openProjectPlace
     )
   }
 
@@ -4737,12 +4808,12 @@ struct WorkRootListScreen: View, Equatable {
       && syncService.supportsLeadActions(sessionId: session.id, knownToolType: session.toolType)
     let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
       ? WorkSessionLeadMenuActions(
-        onPromote: promoteSessionToLead,
-        onCustomize: { customizeLeadTarget = $0 },
-        onDemote: demoteSessionFromLead,
+        onPromote: { promoteSessionToLead($0, at: place) },
+        onCustomize: { customizeLeadTarget = WorkSessionTarget(session: $0, place: place) },
+        onDemote: { demoteSessionFromLead($0, at: place) },
         onToggleArchive: { toggleArchive($0, at: place) },
         onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
-          ? { scoutLeadTarget = $0 }
+          ? { scoutLeadTarget = WorkSessionTarget(session: $0, place: place) }
           : nil
       )
       : nil
