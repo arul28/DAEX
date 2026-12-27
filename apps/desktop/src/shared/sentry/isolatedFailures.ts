@@ -135,8 +135,11 @@ export function isolatedFailureEvent(event: FailureEvent): (FailureEvent & Scrub
       "entrypoint_too_old", "timeout", "command_error", "command_failed"]);
   }
   const { event_id, timestamp, release, dist, environment, platform } = event;
+  // Main admits forwarded renderer events again, including the separate fatal budget.
+  const level = event.level && ["fatal", "error", "warning", "info", "log", "debug"].includes(event.level)
+    ? event.level : "error";
   return {
-    event_id, timestamp, release, dist, environment, platform, level: "error", tags,
+    event_id, timestamp, release, dist, environment, platform, level, tags,
     fingerprint: [area, stage, kind],
     exception: { values: [{ type: "AdeProblem", value: title, mechanism: { type: "ade", handled: true } }] },
   };
