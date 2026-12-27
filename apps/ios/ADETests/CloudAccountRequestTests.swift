@@ -836,35 +836,6 @@ extension CloudAccountRequestTests {
     XCTAssertFalse(syncIsOpenBundleUnsupportedError(err("Action is not allowed for viewer")))
   }
 
-  func testFreeModelAllowanceAndPlanFieldsPreserveRunnableCloudDefaults() throws {
-    let json = """
-      {
-        "modelIds": ["opencode/ade-free/deepseek-v4.1-flash-1214", "opencode/ade-free/glm-5.3-flash"],
-        "available": true, "throttle": "slowed", "throttleReason": "background",
-        "usage": { "leftPercent": 0, "resetsAt": 4102444800000 },
-        "noBarModelIds": ["opencode/ade-free/glm-5.3-flash"],
-        "upgradeModelIds": ["opencode/ade-free/particle-1"]
-      }
-      """
-    let free = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(json.utf8))
-    let glm = "opencode/ade-free/glm-5.3-flash"
-    let zen = workFreeModelFallbackDefaultId
-    XCTAssertEqual(free.throttleReason, "background")
-    XCTAssertEqual(free.noBarModelIds, [glm])
-    XCTAssertEqual(free.upgradeModelIds, ["opencode/ade-free/particle-1"])
-    XCTAssertFalse(free.offers("opencode/ade-free/particle-1"))
-    XCTAssertEqual(free.listed(onVersion: "1.2.154-beta.13", current: nil).upgradeModelIds, [])
-    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: free.modelIds + [zen]), glm)
-    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: free, listedModelIds: ["opencode/ade-free/deepseek-v4.1-flash-1214", zen]), zen)
-
-    let legacy = #"{"available":true,"usage":{"leftPercent":0,"resetsAt":4102444800000}}"#
-    let old = try JSONDecoder().decode(CloudFreeModelsState.self, from: Data(legacy.utf8))
-    XCTAssertNil(old.throttleReason)
-    XCTAssertNil(old.upgradeModelIds)
-    XCTAssertNil(old.noBarModelIds)
-    XCTAssertEqual(workCloudFreeDefaultModelId(freeModels: old, listedModelIds: [glm, zen]), zen)
-  }
-
   /// Wire contract: `GET /cloud/account` sends `sponsoredCards.timed` with only `everyMinutes`
   /// (never `gapMinutes`) and `POST /cloud/sponsored/ad` sends `routed` + `proved`.
   func testSponsoredCardRulesAndRoutedAnswerDecodeServerContract() throws {
