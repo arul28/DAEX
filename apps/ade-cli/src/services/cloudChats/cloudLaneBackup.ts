@@ -407,7 +407,7 @@ async function readSetAsideWork(cwd: string, save: DeletedLaneSnapshot & { baseC
  * carries one line of commits with one set of files on it, so work in a
  * second place keeps the lane from counting as saved.
  */
-async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: LaneWorkRead | null; staged: string | null; leftOut: LaneBackupRefused | null; ancestorCheckout?: boolean }> {
+async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: LaneWorkRead | null; folder?: LaneWorkRead | null; staged: string | null; leftOut: LaneBackupRefused | null; ancestorCheckout?: boolean }> {
   if (lane.stagedCommit && lane.branch) return { read: await readCommitWork(lane.worktreePath, lane.branch, lane.stagedCommit, base), staged: null, leftOut: null };
   if (lane.stash && lane.branch) return { read: await readStashWork(lane.worktreePath, lane.branch, lane.stash, base), staged: null, leftOut: null };
   // By the commit the list of branches found: the name can be one git can't be asked for.
@@ -441,17 +441,17 @@ async function readLane(lane: BackupLane, base: GithubBase): Promise<{ read: Lan
         && branch.branch === branchNameFromLaneRef(lane.branch)
         && project && lane.projectKey && lane.projectKey.length <= 300 && project === accountRepoScopeKey(readGitOriginUrl(cwd))
         && await isAncestor(cwd, folder.tip, branch.tip) === true) {
-        return { read: branch, staged, leftOut: null, ancestorCheckout: true };
+        return { read: branch, folder, staged, leftOut: null, ancestorCheckout: true };
       }
-      return { read, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged") };
+      return { read, folder, staged, leftOut: new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged") };
     }
   }
   for (const save of setAside) {
     const files = save.uncommitted && (await savedFilesOf(cwd, save)) !== read?.workingTree;
     const otherStaged = stagedOf(save) ?? staged;
-    if (files || otherStaged !== staged || (save.baseCommit && !(await carries(save.baseCommit)))) return { read, staged, leftOut: new LaneBackupRefused(FILES_SET_ASIDE_SENTENCE, "failed", "read") };
+    if (files || otherStaged !== staged || (save.baseCommit && !(await carries(save.baseCommit)))) return { read, folder, staged, leftOut: new LaneBackupRefused(FILES_SET_ASIDE_SENTENCE, "failed", "read") };
   }
-  return { read, staged, leftOut: null };
+  return { read, folder, staged, leftOut: null };
 }
 
 export type LaneBackupPack = { bundle: Buffer; patch: Buffer; facts: CloudLaneBackupFacts };
@@ -868,7 +868,9 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   type Entry = { lane: BackupLane; report: CloudBackupLaneReport };
   /** Lanes read in this round that have no staged version of their own any more. */
   const noStaged = new Set<string>();
-  const ancestorCheckouts = new Set<BackupLane>();
+  // Restore checks ignored files against the branch selected for the lane's
+  // work. A clean checkout may have been passed over even when fully pushed.
+  const workBranches = new Map<BackupLane, { branch: string | null; checkout: string | null; tip: string }>();
   const stagedReports = new Map<string, CloudBackupLaneReport>();
   /** Saves a lane's staged version as an entry of its own, once a round. False when it couldn't. */
   const saveStaged = async (lane: BackupLane, branch: string | null, commit: string): Promise<boolean> => {
@@ -889,6 +891,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
   /** Saves one entry. `later` takes one that would replace the only copy of commits, since an entry after it may save them; without it, those commits are kept first. */
   const saveEntry = async (entry: Entry, later?: Entry[]): Promise<void> => {
     const { lane, report } = entry;
+    workBranches.delete(lane);
     if (!deps.mayGoOn()) {
       report.reason = CLOUD_BACKUP_SAVE_STOPPED_SENTENCE;
       report.failurePhase = "interrupted";
@@ -906,8 +909,8 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         return;
       }
       const base = await baseOf(lane.worktreePath);
-      const { read, staged, leftOut: otherWork, ancestorCheckout } = await readLane(lane, base);
-      if (ancestorCheckout) ancestorCheckouts.add(lane);
+      const { read, folder, staged, leftOut: otherWork, ancestorCheckout } = await readLane(lane, base);
+      if (read && folder) workBranches.set(lane, { branch: read.branch, checkout: folder.branch, tip: folder.tip });
       if (!staged && !lane.folderGone) noStaged.add(stagedVersionId(lane.laneId));
       const stagedSaved = !staged || (base.verified && await saveStaged(lane, read?.branch ?? localBranchNamesOfLaneRef(lane.branch)[0] ?? null, staged));
       const counted = (state: "saved" | "unchanged" | "clean", fingerprint?: string): void => {
@@ -1002,6 +1005,29 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       if (ignoredOf) await readAllOf(laneId);
       const stored = await ownOf(laneId);
       const switchBranch = () => new LaneBackupRefused(`Switch this lane to its branch to save the files Git ignores. ${CLOUD_BACKUP_UNTIL_THEN_SUFFIX}`, "failed");
+      // Check even the first copy. The checkout may have changed since the
+      // work pass, or while reading the pack and the server's earlier copies.
+      const selected = workBranches.get(lane);
+      if (ignoredOf && selected) {
+        // Switching to a different .gitignore can make the pack empty while
+        // leaving an untracked file that the earlier work pass did not see.
+        const [after, tip] = await Promise.all([checkedOutBranch(lane.worktreePath), resolveCommit(lane.worktreePath, "HEAD")]);
+        if (selected.checkout !== branchRef || branchRef !== after || selected.tip !== tip) throw switchBranch();
+      }
+      if (ignoredOf && (pack || stored || restoredHere.has(laneId))) {
+        if (!selected) throw switchBranch();
+        if (branchRef && selected.branch !== branchRef) {
+          throw new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged");
+        }
+        // With both tips pushed there may be no work row. Restore still uses
+        // the recorded lane branch. A rename removes that ref altogether.
+        if (branchRef && lane.branch) {
+          const recorded = localBranchNamesOfLaneRef(lane.branch);
+          if (!recorded.includes(branchRef)) {
+            for (const name of recorded) if (await hasLocalBranch(lane.worktreePath, name)) throw switchBranch();
+          }
+        }
+      }
       // A commit or delete also removes copies restored here. An empty list
       // on another checkout does not prove those files were deleted there.
       if (ignoredOf && (stored || restoredHere.has(laneId))) {
@@ -1031,11 +1057,6 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
       }
       // Without a branch the restore would refuse these files. Keep the computer and any earlier copy.
       if (ignoredOf && !ignoredOf.branchRef) throw switchBranch();
-      // Restore requires the exact checkout branch. Never replace an earlier
-      // restorable copy with files tied to another branch.
-      if (ignoredOf && ancestorCheckouts.has(lane)) {
-        throw new LaneBackupRefused(WORK_ON_TWO_BRANCHES_SENTENCE, "failed", "branch_diverged");
-      }
       report.fingerprint = pack.fingerprint;
       if (stored?.fingerprint === pack.fingerprint) {
         report.state = "unchanged";
