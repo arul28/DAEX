@@ -597,9 +597,10 @@ async function sendStepEmail(
   email: { subject: string; text: string },
   now: number,
   idempotencyKey?: string,
+  idleRetry = false,
 ): Promise<"sent" | "skipped" | "failed"> {
   const failure = { event: "cloud.idle_cleanup_email_failed", meta: { instanceId: computer.instance_id, emailKind: kind } };
-  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey } : {}) }).catch((error: unknown) => {
+  const result = await sendCloudEmail(env, { userId: computer.user_id, ...email, kind: `idle_${kind}`, failure, ...(idempotencyKey ? { idempotencyKey, idleRetry } : {}) }).catch((error: unknown) => {
     logCloud("cloud.idle_cleanup_email_threw", { instanceId: computer.instance_id, message: error instanceof Error ? error.message : "unknown" });
     return "failed" as const;
   });
@@ -707,7 +708,9 @@ async function sendWarning(env: CloudEnv, waitUntil: CloudWaitUntil, account: Ac
   const first = computer.idle_emailed_at == null;
   await withBorrowerTitle(env, computer);
   const key = `idle-${computer.instance_id}-${computer.idle_warned_at}-${computer.idle_emailed_at ?? 0}`;
-  const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key);
+  // A new warning replaces any attempt from a previous idle period.
+  const retry = !state.needsWarning && computer.idle_email_try != null;
+  const result = await sendStepEmail(env, waitUntil, account, computer, first ? "warning" : "follow_up", idleWarningEmail(computer, state, now), now, key, retry);
   if (result === "failed") return false;
   await env.DB.batch([
     env.DB.prepare(`update cloud_computers set idle_emailed_at = ? where instance_id = ? and idle_warned_at is ? and ${EMAIL_CLAIMED_SQL}`)
