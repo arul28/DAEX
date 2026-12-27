@@ -645,7 +645,8 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
         checks,
       };
       const summary = summarizePrWatchChanges(evaluation.changes);
-      const checksPassed = evaluation.changes.some((change) => change.kind === "checks_passed");
+      const changeKinds = [...new Set(evaluation.changes.map((change) => change.kind))];
+      const checksPassed = changeKinds.includes("checks_passed");
       try {
         await deps.messageSession({
           sessionId: record.sessionId,
@@ -658,6 +659,7 @@ export function createPrWatchService(deps: PrWatchServiceDeps) {
               githubPrNumber: pr.githubPrNumber,
               mode: record.mode,
               ...(checksPassed ? { checksPassed: true as const } : {}),
+              changeKinds,
               card: {
                 ...buildPrWatchWakeCard({ ...ctx, watchId: record.id, deliveredAt }),
                 navTarget: {

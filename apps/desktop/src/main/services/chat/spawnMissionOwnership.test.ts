@@ -4,14 +4,17 @@ import { HOST_ONLY_CHAT_METADATA_KEYS } from "../../../shared/chatAutoResume";
 import type { AgentChatEvent, AgentChatEventEnvelope } from "../../../shared/types/chat";
 import {
   countHumanChildMessagesForTurn,
+  didTurnArmNewContinuation,
   formatChildRaisedHandAnnotation,
   formatHumanChildMessageAnnotation,
   isHumanChildMessage,
+  isRoutineLeadMilestoneTurn,
   HOST_AUTHORED_MESSAGE_PROVENANCE_KEYS,
   messageClearsAttentionMarkers,
   resolveSpawnEndedTurnId,
   stripHostAuthoredMessageProvenance,
   turnHasChecksPassedPrWatchWake,
+  type ReportContinuationSnapshot,
 } from "./spawnMissionOwnership";
 
 const PARENT = "parent-session";
@@ -470,5 +473,112 @@ describe("turnHasChecksPassedPrWatchWake", () => {
       envelopeOf({ type: "status", turnStatus: "started", turnId: "codex-4" }),
     ];
     expect(turnHasChecksPassedPrWatchWake(queuedChecksPassed, "codex-4")).toBe(true);
+  });
+});
+
+describe("isRoutineLeadMilestoneTurn & didTurnArmNewContinuation", () => {
+  const snap = (
+    prWatch: { count: number; token: string } | null = null,
+    wakeups: string[] = [],
+  ): ReportContinuationSnapshot => ({ prWatch, wakeups: new Set(wakeups) });
+  const prA = { count: 1, token: "pr:1:A" };
+  const prAB = { count: 2, token: "pr:2:A+B" };
+  const prB = { count: 1, token: "pr:1:B" };
+  const card = { cardId: "c1", variant: "pr_watch_wake" as const, state: "terminal" as const, title: "PR", fallbackText: "PR" };
+  const prWakeEv = (
+    turnId: string | undefined,
+    opts: { checksPassed?: true; changeKinds?: Array<"remarks" | "checks_passed" | "checks_failed" | "conflicting" | "no_checks" | "merge_queue_removed" | "merged" | "closed" | "unreadable"> },
+  ) => userMessage({
+    ...(turnId ? { turnId } : {}),
+    metadata: {
+      prWatchWake: {
+        watchId: "w1",
+        prId: "pr-1",
+        githubPrNumber: 1,
+        mode: "watch",
+        ...(opts.checksPassed ? { checksPassed: true } : {}),
+        ...(opts.changeKinds ? { changeKinds: opts.changeKinds } : {}),
+        card,
+      },
+    },
+  });
+
+  it("detects newly armed PR watches and wakeups without misclassifying unchanged or reduced sets", () => {
+    expect(didTurnArmNewContinuation(null, snap(prA))).toBe(false);
+    expect(didTurnArmNewContinuation(snap(null), snap(prA))).toBe(true);
+    expect(didTurnArmNewContinuation(snap(prA), snap(prA))).toBe(false);
+    expect(didTurnArmNewContinuation(snap(prA), snap(prAB))).toBe(true);
+    expect(didTurnArmNewContinuation(snap(prAB), snap(prB))).toBe(false);
+    expect(didTurnArmNewContinuation(snap(prA), snap(prB))).toBe(true);
+    expect(didTurnArmNewContinuation(snap(null, ["w1"]), snap(null, ["w1"]))).toBe(false);
+    expect(didTurnArmNewContinuation(snap(null, ["w1", "w2"]), snap(null, ["w2"]))).toBe(false);
+    expect(didTurnArmNewContinuation(snap(null, ["w1"]), snap(null, ["w1", "w2"]))).toBe(true);
+  });
+
+  it("distinguishes arm turns and routine PR watch turns from unrelated dispatches, overlaps, terminal wakes, milestones, and human messages", () => {
+    const dispatch = parentDispatch("t1");
+    // Arming a new PR watch or wakeup during a parent dispatch is deliberate quiet;
+    // answering a parent dispatch while an older watch/timer already existed wakes.
+    expect(isRoutineLeadMilestoneTurn({
+      history: [dispatch], turnId: "t1", continuationsAtStart: snap(), continuationsAtEnd: snap(prA),
+    })).toBe(true);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [dispatch], turnId: "t1", continuationsAtStart: snap(), continuationsAtEnd: snap(null, ["w1"]),
+    })).toBe(true);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [dispatch], turnId: "t1", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+    })).toBe(false);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [dispatch], turnId: "t1", continuationsAtStart: null, continuationsAtEnd: snap(prA),
+    })).toBe(false);
+
+    // Fired one-shot wakeup beside unrelated watch/timer wakes unless it re-armed a new timer.
+    const firedWake = scheduledWake("t2");
+    expect(isRoutineLeadMilestoneTurn({
+      history: [firedWake], turnId: "t2", continuationsAtStart: snap(prA, ["w2"]), continuationsAtEnd: snap(prA, ["w2"]),
+    })).toBe(false);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [firedWake], turnId: "t2", continuationsAtStart: snap(null), continuationsAtEnd: snap(null, ["w-next"]),
+    })).toBe(true);
+
+    // Terminal watch wake beside an existing PR watch wakes.
+    const termWake = userMessage({
+      turnId: "t3",
+      metadata: { terminalWatchWake: { watchId: "tw1", terminalId: "term1", card: { ...card, variant: "terminal_watch_wake" } } },
+    });
+    expect(isRoutineLeadMilestoneTurn({
+      history: [termWake], turnId: "t3", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+    })).toBe(false);
+
+    // PR watch routine vs milestone/terminal/stalled kinds, and unwatched PRs.
+    expect(isRoutineLeadMilestoneTurn({
+      history: [prWakeEv("t4", { changeKinds: ["remarks"] })], turnId: "t4", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+    })).toBe(true);
+    expect(isRoutineLeadMilestoneTurn({
+      history: [prWakeEv("t4", { changeKinds: ["remarks"] })], turnId: "t4", continuationsAtStart: snap(prA, ["w1"]), continuationsAtEnd: snap(null, ["w1"]),
+    })).toBe(false);
+    for (const kind of ["checks_passed", "merged", "closed", "unreadable", "no_checks", "merge_queue_removed"] as const) {
+      expect(isRoutineLeadMilestoneTurn({
+        history: [prWakeEv("t5", { changeKinds: [kind], ...(kind === "checks_passed" ? { checksPassed: true } : {}) })],
+        turnId: "t5", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+      })).toBe(false);
+    }
+    // Combined remarks + checks_passed wakes.
+    expect(isRoutineLeadMilestoneTurn({
+      history: [prWakeEv("t6", { checksPassed: true, changeKinds: ["checks_passed", "remarks"] })],
+      turnId: "t6", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+    })).toBe(false);
+
+    // Human message (direct turnId OR Codex id-less opening) always wakes even if a continuation was armed.
+    expect(isRoutineLeadMilestoneTurn({
+      history: [humanMessage("t7")], turnId: "t7", continuationsAtStart: snap(), continuationsAtEnd: snap(prA),
+    })).toBe(false);
+    const codexHumanHistory: AgentChatEventEnvelope[] = [
+      userMessage({}),
+      { sessionId: CHILD, sequence: ++sequence, timestamp: "2026-08-11T00:00:00.000Z", event: { type: "status", turnStatus: "started", turnId: "codex-h1" } },
+    ];
+    expect(isRoutineLeadMilestoneTurn({
+      history: codexHumanHistory, turnId: "codex-h1", continuationsAtStart: snap(prA), continuationsAtEnd: snap(prA),
+    })).toBe(false);
   });
 });

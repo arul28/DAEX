@@ -1,5 +1,6 @@
 import { HOST_ONLY_CHAT_METADATA_KEYS } from "../../../shared/chatAutoResume";
 import { steerReachedModel } from "../../../shared/chatTranscript";
+import type { PrWatchChange } from "../../../shared/prWatch";
 import type { AgentChatEvent, AgentChatEventEnvelope, AgentChatEventMetadata } from "../../../shared/types/chat";
 
 /**
@@ -79,7 +80,7 @@ const isActiveTurnUserMessage = (
   return true;
 };
 
-const isOpeningTurnUserMessage = (
+export const isOpeningTurnUserMessage = (
   event: Extract<AgentChatEvent, { type: "user_message" }>,
 ): boolean => isActiveTurnUserMessage(event) && (!event.steerId?.trim() || event.deliveryState === "delivered");
 
@@ -100,19 +101,19 @@ const ownTurnEventId = (event: AgentChatEvent): string => {
 };
 
 /**
- * True when `turnId` was opened (or steered) by a PR Watch / Ship wake whose
- * structured metadata reported `checksPassed: true`. Handles both direct
+ * Active `user_message` events belonging to `turnId`. Handles direct
  * `user_message.turnId` (Claude/ACP) and id-less opening `user_message` rows
  * whose turn id lands on a subsequent own turn event (Codex optimistic start
  * or queued opening), skipping late events/receipts from earlier turns without
  * bleeding into later turns.
  */
-export const turnHasChecksPassedPrWatchWake = (
+const collectTurnUserMessages = (
   history: readonly AgentChatEventEnvelope[],
   turnId: string,
-): boolean => {
+): Array<Extract<AgentChatEvent, { type: "user_message" }>> => {
   const targetTurnId = turnId.trim();
-  if (!targetTurnId) return false;
+  if (!targetTurnId) return [];
+  const matched: Array<Extract<AgentChatEvent, { type: "user_message" }>> = [];
   const seenTurnIdsBefore = new Set<string>();
   let historyHasTargetTurnId: boolean | null = null;
   const hasOwnTargetTurnId = (): boolean => {
@@ -128,14 +129,10 @@ export const turnHasChecksPassedPrWatchWake = (
     if (envelope.provenance?.targetKind === "codex_subagent") continue;
     const event = envelope.event;
     const envelopeTurnId = ownTurnEventId(event);
-    if (
-      event?.type === "user_message"
-      && event.metadata?.prWatchWake?.checksPassed === true
-      && isActiveTurnUserMessage(event)
-    ) {
+    if (event?.type === "user_message" && isActiveTurnUserMessage(event)) {
       const messageTurnId = event.turnId?.trim();
       if (messageTurnId) {
-        if (messageTurnId === targetTurnId) return true;
+        if (messageTurnId === targetTurnId) matched.push(event);
       } else if (isOpeningTurnUserMessage(event)) {
         let resolvedId: string | null = null;
         let boundaryReached = false;
@@ -164,15 +161,115 @@ export const turnHasChecksPassedPrWatchWake = (
           }
         }
         if (resolvedId) {
-          if (resolvedId === targetTurnId) return true;
+          if (resolvedId === targetTurnId) matched.push(event);
         } else if (!boundaryReached && !hasOwnTargetTurnId()) {
-          return true;
+          matched.push(event);
         }
       }
     }
     if (envelopeTurnId) seenTurnIdsBefore.add(envelopeTurnId);
   }
+  return matched;
+};
+
+/**
+ * True when `turnId` was opened (or steered) by a PR Watch / Ship wake whose
+ * structured metadata reported `checksPassed: true`.
+ */
+export const turnHasChecksPassedPrWatchWake = (
+  history: readonly AgentChatEventEnvelope[],
+  turnId: string,
+): boolean =>
+  collectTurnUserMessages(history, turnId).some(
+    (event) => event.metadata?.prWatchWake?.checksPassed === true,
+  );
+
+/**
+ * Snapshot of DAEX-guaranteed continuations armed on a child chat (PR watches
+ * and scheduled future one-shot wakeups). In-memory background shells and
+ * passive monitors are deliberately excluded because they do not guarantee a
+ * follow-up turn.
+ */
+export type ReportContinuationSnapshot = {
+  prWatch: { count: number; token: string } | null;
+  wakeups: ReadonlySet<string>;
+};
+
+/**
+ * True when a turn newly armed a PR watch (or replaced one without reducing the
+ * watch count) or newly scheduled a future one-shot wakeup that did not exist
+ * when the turn opened. Fails closed (returns false) when `atStart` is unknown.
+ */
+export const didTurnArmNewContinuation = (
+  atStart: ReportContinuationSnapshot | null | undefined,
+  atEnd: ReportContinuationSnapshot,
+): boolean => {
+  if (!atStart) return false;
+  const armedNewPrWatch = atEnd.prWatch !== null && (
+    atStart.prWatch === null
+    || atEnd.prWatch.count > atStart.prWatch.count
+    || (atEnd.prWatch.count === atStart.prWatch.count && atEnd.prWatch.token !== atStart.prWatch.token)
+  );
+  if (armedNewPrWatch) return true;
+  for (const token of atEnd.wakeups) {
+    if (!atStart.wakeups.has(token)) return true;
+  }
   return false;
+};
+
+/**
+ * PR Watch change kinds treated as routine in-flight PR maintenance while the
+ * watch remains armed. Milestones (`checks_passed`), terminal outcomes
+ * (`merged`, `closed`, `unreadable`), and stalled/evicted states (`no_checks`,
+ * `merge_queue_removed`) always wake an `on_milestone` Lead.
+ */
+const ROUTINE_PR_WATCH_CHANGE_KINDS: ReadonlySet<PrWatchChange["kind"]> = new Set([
+  "remarks",
+  "checks_failed",
+  "conflicting",
+]);
+
+const isRoutinePrWatchWake = (
+  wake: NonNullable<AgentChatEventMetadata["prWatchWake"]>,
+): boolean => {
+  if (wake.checksPassed === true) return false;
+  if (!Array.isArray(wake.changeKinds)) return true;
+  return wake.changeKinds.length > 0 && wake.changeKinds.every((kind) => ROUTINE_PR_WATCH_CHANGE_KINDS.has(kind));
+};
+
+/**
+ * Decides whether a completed subagent turn qualifies as routine intermediate
+ * progress for an `on_milestone` Lead, using only structured host provenance:
+ * - Never auto-quiets turns containing a human message.
+ * - Never auto-quiets milestone/terminal/stalled PR watch wakes.
+ * - Auto-quiets a turn that newly armed a PR watch or future wakeup timer.
+ * - Auto-quiets a turn driven solely by routine PR watch progress while that
+ *   watch remains armed without dropping a watch.
+ * - Fails open (wakes the Lead) for unrelated parent follow-ups, fired
+ *   one-shot wakeups that did not re-arm, terminal watch wakes, and unknown
+ *   restart baselines.
+ */
+export const isRoutineLeadMilestoneTurn = (args: {
+  history: readonly AgentChatEventEnvelope[];
+  turnId: string;
+  continuationsAtStart: ReportContinuationSnapshot | null | undefined;
+  continuationsAtEnd: ReportContinuationSnapshot;
+}): boolean => {
+  const turnMessages = collectTurnUserMessages(args.history, args.turnId);
+  if (turnMessages.some((event) => isHumanChildMessage(event))) return false;
+  if (turnMessages.some((event) => event.metadata?.prWatchWake && !isRoutinePrWatchWake(event.metadata.prWatchWake))) {
+    return false;
+  }
+  if (didTurnArmNewContinuation(args.continuationsAtStart, args.continuationsAtEnd)) {
+    return true;
+  }
+  const onlyRoutinePrWatch = turnMessages.length > 0
+    && turnMessages.every((event) => Boolean(event.metadata?.prWatchWake && isRoutinePrWatchWake(event.metadata.prWatchWake)));
+  if (!onlyRoutinePrWatch) return false;
+  const endPr = args.continuationsAtEnd.prWatch;
+  if (!endPr) return false;
+  const startPr = args.continuationsAtStart?.prWatch;
+  return !startPr || endPr.count >= startPr.count;
 };
 
 export const formatHumanChildMessageAnnotation = (count: number): string | null => {

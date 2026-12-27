@@ -28,7 +28,7 @@ import type { ClaudePromptCache } from "../claudePromptCache";
 import type { ClaudePluginLoadError } from "../claudeAgentSdkFields";
 import type { ClaudePluginUiSnapshot } from "../claudePluginUi";
 import type { CopilotShellAuthPrompt } from "../copilotShellAuth";
-import type { PrWatchArmedBy, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
+import type { PrWatchArmedBy, PrWatchChange, PrWatchMode, PrWatchState, SessionActivePrWatch } from "../prWatch";
 import type { SessionWorkGroup } from "../workGroups";
 import type { SessionLeadConfig } from "../lead";
 import type { AgentChatFallbackChain, AgentChatFallbackChainState, AgentChatPortableFallbackPlace } from "../chatFallbackChain";
@@ -1870,6 +1870,8 @@ export type AgentChatPrWatchWakeMetadata = {
   mode: "watch" | "ship";
   /** Set by PR Watch only when this wake delivers a `checks_passed` change. */
   checksPassed?: true;
+  /** Structured change kinds delivered in this wake (e.g. `["remarks"]`, `["checks_passed"]`). */
+  changeKinds?: PrWatchChange["kind"][];
   card: AdeCardPayload;
 };
 

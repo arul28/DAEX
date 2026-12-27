@@ -432,10 +432,12 @@ import {
   countHumanChildMessagesForTurn,
   formatChildRaisedHandAnnotation,
   formatHumanChildMessageAnnotation,
+  isOpeningTurnUserMessage,
+  isRoutineLeadMilestoneTurn,
   messageClearsAttentionMarkers,
   resolveSpawnEndedTurnId,
   spawnDeliveryFailedChildTurnId,
-  turnHasChecksPassedPrWatchWake,
+  type ReportContinuationSnapshot,
 } from "./spawnMissionOwnership";
 import { planGitFileRewind, type GitFileRewindRestore, type GitFileRewindPlan } from "./gitFileRewindPlan";
 import { matchRewindPoint, type RewindMessage } from "./rewindPointMatch";
@@ -7412,6 +7414,12 @@ type ManagedChatSession = {
    * user stepped in, so the resume streak starts again.
    */
   lastUserMessageBeforeRestartRecovery?: string | null;
+  /**
+   * Snapshot of PR watches and scheduled wakeups already armed when this
+   * subagent's current turn opened, so `on_milestone` reporting distinguishes
+   * a turn that armed a new continuation from one finishing beside an old one.
+   */
+  turnStartContinuations?: { turnId: string | null; snapshot: ReportContinuationSnapshot };
   /**
    * When its parent's "+ child chats" Stop stopped this chat. Its stopped
    * report then lands as a quiet notice instead of waking the parent the user
@@ -35748,6 +35756,29 @@ export function createAgentChatService(args: {
     if (event.type === "user_message" && !options.historicalReceipt) {
       delete managed.quietReport;
       delete managed.alertParent;
+      if (managed.session.spawnKind === "subagent" && isOpeningTurnUserMessage(event)) {
+        managed.turnStartContinuations = {
+          turnId: event.turnId?.trim() || null,
+          snapshot: readContinuationSnapshot(managed.session.id),
+        };
+      }
+    } else if (
+      event.type === "status"
+      && event.turnStatus === "started"
+      && !options.historicalReceipt
+      && managed.session.spawnKind === "subagent"
+    ) {
+      const startedTurnId = event.turnId?.trim();
+      if (startedTurnId) {
+        if (managed.turnStartContinuations && managed.turnStartContinuations.turnId === null) {
+          managed.turnStartContinuations.turnId = startedTurnId;
+        } else if (managed.turnStartContinuations?.turnId !== startedTurnId) {
+          managed.turnStartContinuations = {
+            turnId: startedTurnId,
+            snapshot: readContinuationSnapshot(managed.session.id),
+          };
+        }
+      }
     }
     // agy's goal markers (`<!-- GOAL_COMPLETE -->`) settle the goal and never
     // show, live or in the saved transcript.
@@ -67601,24 +67632,46 @@ export function createAgentChatService(args: {
     });
   };
 
-  // Only use an existing, independently armed continuation. Never create
-  // a timer to save a wake. A failed lookup costs a normal report.
-  const reportContinuation = (sessionId: string): string | null => {
+  // Only use existing, independently armed DAEX-guaranteed continuations (PR
+  // watches and future one-shot wakeups). Never create a timer to save a wake,
+  // and never rely on background shells or passive monitors that do not
+  // guarantee a next turn. A failed lookup costs a normal report.
+  const readContinuationSnapshot = (sessionId: string): ReportContinuationSnapshot => {
+    let prWatch: ReportContinuationSnapshot["prWatch"] = null;
+    const wakeups = new Set<string>();
     try {
       const watch = args.listActivePrWatches?.().get(sessionId);
       if (watch && watch.count >= 1) {
-        return `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`;
+        prWatch = {
+          count: watch.count,
+          token: `pr:${watch.count}:${watch.fingerprint ?? `${watch.githubPrNumber}:${watch.startedAt}`}`,
+        };
       }
-      if (!scheduledWorkScheduler || scheduledWorkScheduler.isSessionPaused(sessionId)
-        || projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused === true) return null;
-      const now = Date.now();
-      const wake = scheduledWorkScheduler.list(sessionId).find((row) =>
-        row.kind === "wakeup" && row.status === "scheduled" && !row.pausedFlag && !row.source
-        && row.fireAt != null && row.fireAt > now && (row.expiresAt == null || row.expiresAt > row.fireAt));
-      return wake ? `wake:${wake.id}:${wake.fireAt}` : null;
     } catch {
-      return null;
+      // Failed lookup fails open.
     }
+    try {
+      if (scheduledWorkScheduler && !scheduledWorkScheduler.isSessionPaused(sessionId)
+        && projectConfigService.get().effective.ai?.chat?.scheduledWorkPaused !== true) {
+        const now = Date.now();
+        for (const row of scheduledWorkScheduler.list(sessionId)) {
+          if (row.kind === "wakeup" && row.status === "scheduled" && !row.pausedFlag && !row.source
+            && row.fireAt != null && row.fireAt > now && (row.expiresAt == null || row.expiresAt > row.fireAt)) {
+            wakeups.add(`wake:${row.id}:${row.fireAt}`);
+          }
+        }
+      }
+    } catch {
+      // Failed lookup fails open.
+    }
+    return { prWatch, wakeups };
+  };
+
+  const reportContinuation = (sessionId: string): string | null => {
+    const snapshot = readContinuationSnapshot(sessionId);
+    if (snapshot.prWatch) return snapshot.prWatch.token;
+    for (const token of snapshot.wakeups) return token;
+    return null;
   };
 
   const requestQuietReport = (sessionId: string, requested = true): { armed: boolean; reason?: string } => {
@@ -70464,8 +70517,16 @@ export function createAgentChatService(args: {
     const alert = child.alertParent;
     const alertArmed = Boolean(alert?.turnId === resolvedTurnId && alert.parentId === parentSessionId);
     if (alert?.turnId === resolvedTurnId) delete child.alertParent;
-    const activeContinuation = reportContinuation(childSessionId);
-    const hasActiveBackgroundTasks = totalBackgroundWork(runtimeBackgroundWork(child.runtime ?? null)) > 0;
+    const endContinuations = readContinuationSnapshot(childSessionId);
+    const activeContinuation = endContinuations.prWatch?.token ?? endContinuations.wakeups.values().next().value ?? null;
+    const turnStart = child.turnStartContinuations;
+    const matchedTurnStartContinuations = turnStart
+      && (turnStart.turnId === resolvedTurnId || (turnStart.turnId === null && resolvedTurnId.startsWith("event-")))
+      ? turnStart.snapshot
+      : null;
+    if (source === "done" && turnStart && (turnStart.turnId === resolvedTurnId || turnStart.turnId === null)) {
+      delete child.turnStartContinuations;
+    }
     // A Lead on another machine: how it wanted reports when it started this chat.
     const parentReportMode = parentIsExternal
       ? externalChatContext(parentSessionId)?.childReportMode
@@ -70478,14 +70539,20 @@ export function createAgentChatService(args: {
       && !childRow?.attentionRequestedAt
       && child.asyncQuestions.size === 0
       && collectPendingInputRequests(child).length === 0
-      && (Boolean(activeContinuation) || hasActiveBackgroundTasks);
+      && Boolean(activeContinuation);
     const explicitQuietProgress = quiet?.turnId === resolvedTurnId && quiet.parentId === parentSessionId
       && isIntermediateTurn
       && Boolean(assistantFinal?.trim())
       && activeContinuation === quiet.continuation;
     const leadMilestoneQuiet = parentReportMode === "on_milestone"
       && isIntermediateTurn
-      && !turnHasChecksPassedPrWatchWake(readChildHistory(), resolvedTurnId);
+      && humanMessageCount === 0
+      && isRoutineLeadMilestoneTurn({
+        history: readChildHistory(),
+        turnId: resolvedTurnId,
+        continuationsAtStart: matchedTurnStartContinuations,
+        continuationsAtEnd: endContinuations,
+      });
     const quietProgress = !alertArmed && (explicitQuietProgress || leadMilestoneQuiet);
     if (quietProgress) spawnCompletion.quietProgress = true;
     if (quiet?.turnId === resolvedTurnId) delete child.quietReport;
