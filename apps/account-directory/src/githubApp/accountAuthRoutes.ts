@@ -329,6 +329,7 @@ export async function handleAccountAuthRedeem(
     resultCode: "error" | "no_verified_email" | "two_factor_required" | "account_locked",
     logKind: string,
     userId = row.user_id,
+    clerkCreateStatus?: number,
   ): Promise<Response> => {
     const dropped = deleteToken(rt.config, tokens.accessToken);
     if (waitUntil) waitUntil(dropped); else await dropped;
@@ -338,6 +339,7 @@ export async function handleAccountAuthRedeem(
       userId,
       client: row.client_kind,
       kind: logKind,
+      clerkCreateStatus,
       connectMode: row.connect_mode,
     });
     return redeemJson(row, { status: "failed", resultCode });
@@ -372,7 +374,7 @@ export async function handleAccountAuthRedeem(
       || resolved.kind === "account_locked"
       ? resolved.kind
       : "error";
-    return dropAndFail(resultCode, resolved.kind);
+    return dropAndFail(resultCode, resolved.kind, row.user_id, resolved.clerkCreateStatus);
   }
 
   // Mint the Clerk ticket BEFORE saving/overwriting `github_app_grants`, so a

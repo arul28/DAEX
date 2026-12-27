@@ -353,7 +353,7 @@ export async function processRecipient(
     },
     tags: [{ name: "kind", value: campaign.id }, { name: "category", value: campaign.category }],
   };
-  const sendOnce = () => postToResend(env, sender.resendKey, payload, idempotencyKey);
+  const sendOnce = () => postToResend(env, sender.resendKey, "lifecycle", payload, idempotencyKey);
   let answer: ResendAnswer;
   try {
     await options.pacer?.wait();
