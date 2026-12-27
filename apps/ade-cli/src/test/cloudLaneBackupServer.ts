@@ -17,6 +17,23 @@ export function setOriginUrl(repoDir: string, originPath: string): void {
   fs.writeFileSync(configPath, updated, "utf8");
 }
 
+/** Every file a person sees in the lane (not .git), with its bytes or its link target. */
+export function treeOf(dir: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (rel: string) => {
+    for (const entry of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+      if (entry.name === ".git") continue;
+      const next = path.join(rel, entry.name);
+      const full = path.join(dir, next);
+      if (entry.isSymbolicLink()) out[next] = `link:${fs.readlinkSync(full)}`;
+      else if (entry.isDirectory()) walk(next);
+      else out[next] = fs.readFileSync(full).toString("base64");
+    }
+  };
+  walk("");
+  return out;
+}
+
 /** The account server as the computer sees it: backups in memory, one per (machine, lane). */
 export function fakeServer() {
   const rows = new Map<string, CloudLaneBackup & { bundle: Buffer; patch: Buffer }>();
