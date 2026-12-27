@@ -1957,6 +1957,8 @@ struct SessionActivePrWatch: Codable, Equatable, Hashable {
   var startedAt: String
   var githubPrNumber: Int? = nil
   var count: Int
+  /// Older hosts report only the total. Only an explicit ship count enables the Ship icon.
+  var shipCount: Int? = nil
 }
 
 struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
@@ -2123,6 +2125,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
   var activeBackgroundTaskCount: Int? = nil
   /// The same work split into real jobs and monitors. Older hosts omit it.
   var backgroundWork: SessionBackgroundWork? = nil
+  var backgroundWorkSince: String? = nil
   /// The chat's live PR watches, from the machine running them. Older hosts omit it.
   var activePrWatch: SessionActivePrWatch? = nil
   /// Settings the user changed that the host holds until this chat's background
@@ -2259,6 +2262,7 @@ struct AgentChatSessionSummary: Codable, Identifiable, Equatable {
       lhs.usageLimitResumeWasCleared == rhs.usageLimitResumeWasCleared,
       lhs.activeBackgroundTaskCount == rhs.activeBackgroundTaskCount,
       lhs.backgroundWork == rhs.backgroundWork,
+      lhs.backgroundWorkSince == rhs.backgroundWorkSince,
       lhs.activePrWatch == rhs.activePrWatch,
       lhs.pendingSettingsAfterBackground == rhs.pendingSettingsAfterBackground,
       lhs.reasoningEffortChange == rhs.reasoningEffortChange,

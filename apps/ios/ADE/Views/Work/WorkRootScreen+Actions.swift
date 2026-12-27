@@ -2014,7 +2014,7 @@ extension WorkRootListScreen {
       let subject = handoffSubject(for: session)
       let summary = chatSummaries[session.id]
       let canonicalState = workCanonicalSessionState(session: session, summary: summary)
-      let canonical = canonicalState.restingOnPrWatch ? CanonicalSessionPhase.ready : canonicalState.phase
+      let canonical = canonicalState.restingWork != nil ? CanonicalSessionPhase.ready : canonicalState.phase
       crossMachineHandoffTarget = WorkCrossMachineHandoffTarget(
         sessionId: subject.sessionId,
         laneId: subject.laneId,
@@ -2300,7 +2300,10 @@ func workPrepareAndBuildRootSessionPresentation(
   )
   var rosterChatsById = openProjectChatsById
   for repo in input.remoteMachineRepos {
-    for chat in repo.chats where rosterChatsById[chat.id] == nil {
+    for chat in repo.chats {
+      // A moved chat may still be listed by its old machine.
+      guard let owner = remoteMerge.remoteChats[chat.id],
+            owner.machineKey == repo.machineKey, owner.projectId == repo.projectId else { continue }
       rosterChatsById[chat.id] = chat
     }
   }
@@ -2367,7 +2370,7 @@ func workPrepareAndBuildRootSessionPresentation(
       // Prefer live roster fields and fall back only to a fresh `liveSummary`
       // — never stale `syncChatSummaryCache` — so omitted live fields cannot
       // revive cleared wakes, coordinator verdicts, or stale turn counts.
-      let liveTurn = rosterChat.status == .running
+      let liveTurn = rosterChat.turnStatus == .running
       if let value = nonEmptyTrimmed(rosterChat.nextWakeAt) {
         session.nextWakeAt = value
       } else if rosterChat.status == .ended {
@@ -2409,7 +2412,7 @@ func workPrepareAndBuildRootSessionPresentation(
       // consumers that read `summary?.X ?? session.X` (turn-stall, wake, Jev
       // coordinator, timers, row cards) never observe stale `listChatSessions`
       // values overriding live roster transitions.
-      if var reconciledSummary = liveSummary {
+      if var reconciledSummary = rosterChat.reconcilingWatch(in: liveSummary) {
         if !session.startedAt.isEmpty, nonEmptyTrimmed(rosterChat.startedAt) != nil {
           reconciledSummary.startedAt = session.startedAt
         }

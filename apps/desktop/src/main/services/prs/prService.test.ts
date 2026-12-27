@@ -5782,16 +5782,8 @@ describe("reconcile sweep delta pagination", () => {
 
 });
 
-/**
- * The destructive paths a PR with no local row can now reach.
- *
- * Removing the lane-mapping gate meant `land` and `cleanupBranch` started
- * accepting a synthetic `gh:owner/repo#n` id. That id can name ANY repository
- * and any head, while the local half of a cleanup still runs `git` inside this
- * project and against its `origin` — keyed only on a branch NAME. These pin the
- * two guards that stand between that and deleting the wrong branch, plus the
- * opt-in that was silently dropped for exactly these PRs.
- */
+// A synthetic gh:owner/repo#n id can name any repo. Keep the watch on this
+// project's repo and preserve its state when the PR gets a local lane.
 describe("prService.setChatWatch on a PR whose lane is on another machine", () => {
   it("watches it by its gh: id, refuses another repository, and hands the watch to the row once the PR gets a lane here", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "daex-pr-gh-watch-"));
@@ -5950,7 +5942,14 @@ describe("PR Watch news that waited for a busy chat", () => {
         [tmpDir],
       );
       const store = createPrChatWatchStore({ db, projectId: "proj-1", logger: makeLogger() as never });
-      let now = Date.parse(store.arm({ prId: "pr-9", sessionId: "chat-1", mode, armedBy: "agent", headSha: "head-1" }).startedAt);
+      // Switching orders must preserve a quiet report armed against the same watch.
+      const watch = { prId: "pr-9", sessionId: "chat-1", armedBy: "agent", headSha: "head-1" } as const;
+      store.arm({ ...watch, mode: mode === "ship" ? "watch" : "ship" });
+      const before = store.activeBySession().get(watch.sessionId)!;
+      let now = Date.parse(store.arm({ ...watch, mode }).startedAt);
+      expect(store.activeBySession().get(watch.sessionId)).toMatchObject({
+        count: 1, shipCount: mode === "ship" ? 1 : 0, fingerprint: before.fingerprint, watches: before.watches,
+      });
 
       const pr: Record<string, unknown> = {
         id: "pr-9", githubPrNumber: 9, githubUrl: "https://github.com/acme/widgets/pull/9", title: "Widgets", laneId: "lane-1",
@@ -6072,6 +6071,7 @@ describe("PR Watch news that waited for a busy chat", () => {
   });
 });
 
+// A synthetic id can point anywhere, but local cleanup deletes by branch name on this project's origin.
 describe("prService destructive paths on a PR with no local row", () => {
   const SYNTHETIC = `gh:${REPO.owner}/${REPO.name}#404`;
 

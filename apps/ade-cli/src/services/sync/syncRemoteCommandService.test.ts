@@ -1252,6 +1252,35 @@ describe("lanes.getDetail", () => {
 });
 
 describe("work.getSession", () => {
+  it.each(["running", "detached", "completed"])("keeps Work list and detail aligned on a %s PR watch", async (status) => {
+    const row = { id: "watch", laneId: "lane-1", toolType: "codex-chat", status };
+    const activePrWatch = { startedAt: "2026-12-09T11:55:00.000Z", githubPrNumber: 88, count: 3, shipCount: 1 };
+    const work = {
+      activeBackgroundTaskCount: 1, backgroundWork: { workingCount: 1, monitoringCount: 0 },
+      backgroundWorkSince: "2026-12-09T11:56:00.000Z",
+    };
+    const chat = { sessionId: row.id, laneId: row.laneId, provider: "codex", status: "idle", activePrWatch, ...work };
+    const { service } = createService({
+      sessionService: { list: () => [row], get: () => row },
+      agentChatService: { listSessions: async () => [chat], getSessionSummary: async () => chat },
+    });
+    const list = await service.execute(makePayload("work.listSessions", { laneId: row.laneId })) as unknown[];
+    const detail = await service.execute(makePayload("work.getSession", { sessionId: row.id }));
+    for (const reply of [list[0], detail]) {
+      expect(reply).toMatchObject(row);
+      if (status === "completed") {
+        expect(reply).not.toHaveProperty("activePrWatch");
+        expect(reply).not.toHaveProperty("backgroundWork");
+      } else expect(reply).toMatchObject({ activePrWatch, ...work });
+    }
+    if (status !== "completed") {
+      Object.assign(chat, { activePrWatch: null });
+      const stopped = await service.execute(makePayload("work.getSession", { sessionId: row.id }));
+      expect(stopped).not.toHaveProperty("activePrWatch");
+      expect(stopped).toMatchObject(work);
+    }
+  });
+
   // DAEX Web lists Work from these replies, and no list returns these chats.
   it.each([
     { chat: "running", status: "running", summary: true },

@@ -35,7 +35,7 @@ func overlayActiveProjectRoster(
   // already said it was idle.
   var rosterStatusById: [String: RemoteRosterChatStatus] = [:]
   for chat in (roster?.chats ?? []) where chat.archived != true && !chat.isIdentityChat && rosterStatusById[chat.id] == nil {
-    rosterStatusById[chat.id] = chat.status
+    rosterStatusById[chat.id] = chat.turnStatus
   }
   for session in localSessions
     where !identitySessionIds.contains(session.id) && sessionIds.insert(session.id).inserted
@@ -973,6 +973,7 @@ private func workRootSessionPresentationRenderSignature(
       hasher.combine(summary.completion != nil)
       hasher.combine(summary.activeBackgroundTaskCount)
       hasher.combine(summary.backgroundWork?.workingCount)
+      hasher.combine(summary.backgroundWorkSince)
       hasher.combine(summary.activePrWatch)
       hasher.combine(summary.steeringInput)
       hasher.combine(summary.sideChatSessionId)
