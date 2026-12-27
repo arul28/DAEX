@@ -107,12 +107,14 @@ import {
   stagedBranchName,
 } from "../../../../desktop/src/main/services/chat/handoffGitBundle";
 import { readGitOriginUrl } from "../../../../desktop/src/main/services/projects/recentProjectSummary";
+import { accountRepoScopeKey } from "../../../../desktop/src/shared/accountSettingsScope";
 import { normalizeGitRemoteIdentity } from "../../../../desktop/src/shared/crossMachineHandoff";
 import { CLOUD_MACHINE_KEY_METADATA } from "../../../../desktop/src/shared/cloudMachineOfInstance";
 import { pathEntryExists } from "../../../../desktop/src/main/services/shared/utils";
 import { BRAND } from "../../../../desktop/src/shared/brand";
 import { resolveProjectAdeDir } from "../../../../desktop/src/shared/adeDirNames";
 import { holdRestoredFiles } from "../../../../desktop/src/main/services/git/setupFiles";
+import { provedRepositoryKeysHere } from "../projects/accountProjectAliases";
 import { adeDatabaseFingerprint } from "../projects/projectRoots";
 import { IgnoredFilesDontFit, ignoredCopyId, mainFolderIgnoredCopyId, packIgnoredFiles, restoreIgnoredFiles } from "./cloudIgnoredCopy";
 import type { DeletedLaneSnapshot } from "../../../../desktop/src/shared/types/lanes";
@@ -202,6 +204,13 @@ async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, maxOutp
   // An answer that was cut off is "can't tell", never "nothing".
   if (result.stdoutTruncated) throw new Error(`git ${args[0]} listed more than ${BRAND.NAME} can read.`);
   return withoutLineEnd(result.stdout);
+}
+
+/** Use the full ref. Git's short name can change when a tag shares the branch name. */
+async function checkedOutBranch(cwd: string): Promise<string | null> {
+  const ref = await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV });
+  return ref.exitCode === 0 && !ref.timedOut && !ref.stdoutTruncated && ref.stdout.startsWith("refs/heads/")
+    ? withoutLineEnd(ref.stdout).slice("refs/heads/".length) || null : null;
 }
 
 async function resolveCommit(cwd: string, ref: string): Promise<string | null> {
@@ -310,13 +319,12 @@ async function readFolderWork(lane: BackupLane, githubBase: GithubBase): Promise
   const tip = (await resolveCommit(cwd, "HEAD"))
     ?? (lane.isProjectFolder && await hasNoCommitYet(cwd) && await writeFirstCommit(cwd) ? FIRST_COMMIT.oid : null);
   if (!tip) throw new LaneBackupRefused(CLOUD_BACKUP_NO_COMMIT_SENTENCE, "failed");
-  const [branchRead, tipTree, ahead] = await Promise.all([
-    runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV }),
+  const [branch, tipTree, ahead] = await Promise.all([
+    checkedOutBranch(cwd),
     git(cwd, ["rev-parse", `${tip}^{tree}`]),
     countNotOnGithub(cwd, tip, githubBase),
     precheckBackupUntrackedSize(cwd),
   ]);
-  const branch = branchRead.exitCode === 0 ? withoutLineEnd(branchRead.stdout) || null : null;
   const workingTree = await readHandoffWorkingTreeSha({ worktreePath: cwd, head: tip });
   await refuseSubmoduleWork(cwd);
   const staged = await readStagedVersionCommit({ worktreePath: cwd, head: tip });
@@ -934,9 +942,7 @@ export async function runLaneBackups(deps: LaneBackupRunDeps): Promise<CloudBack
         throw new Error(CLOUD_BACKUP_SAVE_STOPPED_SENTENCE);
       }
       // Which lane it is, for a delete that finds nothing else saved of it. The project's main folder is none.
-      const branch = lane.isProjectFolder ? null : await runGit(["symbolic-ref", "--quiet", "HEAD"], { cwd: lane.worktreePath, timeoutMs: 15_000, env: READ_ENV });
-      const branchRef = branch?.exitCode === 0 && !branch.timedOut && !branch.stdoutTruncated && branch.stdout.startsWith("refs/heads/")
-        ? withoutLineEnd(branch.stdout).slice("refs/heads/".length) : null;
+      const branchRef = lane.isProjectFolder ? null : await checkedOutBranch(lane.worktreePath);
       const ignoredOf = lane.isProjectFolder ? undefined : { laneId: lane.laneId, laneName: lane.laneName, branchRef };
       const pack = await packIgnoredFiles(lane.isProjectFolder ? await git(lane.worktreePath, ["rev-parse", "--show-toplevel"]) : lane.worktreePath, [lane.projectKey, ignoredOf]);
       const stored = await ownOf(laneId);
@@ -1079,17 +1085,30 @@ function retiredSources(computers: CloudInstance[], destination: string) {
   return { retiredKey, retiredCopy };
 }
 
-/** Check ownership before ranking, including when preparing a branch that was never pushed. */
+/** A lane id, branch and Git base can all be shared by a fork. Check the checkout before ranking. */
 async function newestRetiredLaneCopy(
-  { api, machineKey, laneId }: { api: CloudApiClient; machineKey: string; laneId: string },
-  branch?: string,
-): Promise<CloudLaneBackup | undefined> {
-  const candidates = (await api.laneBackups(laneId)).filter((entry) =>
-    entry.laneId === laneId && entry.machineKey !== machineKey && (branch === undefined || entry.branchRef === branch));
-  if (!candidates.length) return undefined;
+  { api, machineKey, laneId, projectRoot, worktreePath }: {
+    api: CloudApiClient; machineKey: string; laneId: string; projectRoot: string; worktreePath?: string;
+  },
+  branch: string,
+): Promise<{ backup?: CloudLaneBackup; hasRetired: boolean }> {
+  const candidates = (await api.laneBackups(laneId)).filter((entry) => entry.laneId === laneId && entry.machineKey !== machineKey);
+  if (!candidates.length) return { hasRetired: false };
   // An unreadable computer list fails the restore just like an unreadable backup list.
   const { retiredCopy } = retiredSources(await api.listComputers(), machineKey);
-  return candidates.filter(retiredCopy).sort((a, b) => b.savedAt - a.savedAt)[0];
+  const retired = candidates.filter(retiredCopy);
+  if (!retired.length) return { hasRetired: false };
+  const own = accountRepoScopeKey(readGitOriginUrl(projectRoot));
+  const keys = new Set(own ? provedRepositoryKeysHere(own) : []);
+  const matches = (origin: string | null) => {
+    const key = accountRepoScopeKey(origin);
+    return key !== null && keys.has(key);
+  };
+  // A local move must retain unmatched work. Missing identities never prove a match, even two missing ones.
+  if (!branch || !own || (worktreePath && !matches(readGitOriginUrl(worktreePath)))) return { hasRetired: true };
+  const backup = retired.filter((entry) => entry.branchRef === branch && matches(entry.projectKey))
+    .sort((a, b) => b.savedAt - a.savedAt)[0];
+  return { backup, hasRetired: true };
 }
 
 /**
@@ -1111,8 +1130,14 @@ export async function restoreLaneBackupIfNeeded(args: {
   logger: Logger;
 }): Promise<LaneRestoreOutcome> {
   const { api, laneId, logger } = args;
-  const backup = await newestRetiredLaneCopy(args);
-  if (!backup) return "none";
+  const cwd = args.worktreePath;
+  const branch = await checkedOutBranch(cwd) ?? "";
+  const { backup, hasRetired } = await newestRetiredLaneCopy(args, branch);
+  if (!backup) {
+    if (!hasRetired) return "none";
+    logger.info("cloud.lane_restore_skipped", { laneId, why: "project_or_branch" });
+    return "kept_branch_differs";
+  }
   const tip = backup.headSha;
   const snapshot = backup.snapshotSha;
   const head = snapshot ?? tip;
@@ -1122,13 +1147,6 @@ export async function restoreLaneBackupIfNeeded(args: {
       logger.warn("cloud.lane_restore_mark_failed", { laneId, error: errorText(error) });
     });
   };
-  const cwd = args.worktreePath;
-  const branchRead = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd, timeoutMs: 15_000, env: READ_ENV });
-  const branch = branchRead.exitCode === 0 ? withoutLineEnd(branchRead.stdout) : "";
-  if (!backup.branchRef || branch !== backup.branchRef) {
-    logger.info("cloud.lane_restore_skipped", { laneId, why: "branch" });
-    return "kept_branch_differs";
-  }
   // Every part, checked against the size the server committed.
   const content = await readBackupBundleParts(api, backup.machineKey, laneId, backup.bundleParts);
   if (content.byteLength !== backup.bundleBytes) throw new Error("This lane's saved work arrived damaged.");
@@ -1336,7 +1354,7 @@ export async function prepareLaneBranchFromBackup(args: {
   // The launch fetched origin already; one more look at GitHub itself, so a branch pushed meanwhile wins.
   const remote = await runGitWithGithubAuthFallback(["ls-remote", "--heads", "origin", `refs/heads/${branch}`], { cwd, timeoutMs: 30_000, env: READ_ENV });
   if (remote.exitCode === 0 && remote.stdout.trim()) return { created: false };
-  const backup = await newestRetiredLaneCopy(args, branch);
+  const { backup } = await newestRetiredLaneCopy(args, branch);
   const local = await resolveCommit(cwd, `refs/heads/${branch}`);
   if (!backup) {
     // No backup and not on GitHub: the lane had nothing GitHub lacked when its
@@ -1430,6 +1448,7 @@ async function readPartsPatiently(api: CloudApiClient, backup: CloudLaneBackup):
 async function restoreIgnoredOf(
   args: Parameters<typeof restoreUnownedBranches>[0],
   source: { key: string; project?: string; branch?: string },
+  retiredCopy: (entry: CloudLaneBackup) => boolean,
 ): Promise<SavedWorkLeft> {
   const { api, laneId, logger } = args;
   const result: SavedWorkLeft = { files: 0, failed: false };
@@ -1447,6 +1466,8 @@ async function restoreIgnoredOf(
     if (held.some((entry) => !entry.ignoredOf && (!expectedProject || (!ofMain && !entry.projectKey)
       || (entry.projectKey === expectedProject && entry.laneId !== mainId)))) return uncertain;
     if (!ofLane && !ofMain) return result;
+    // A live source may only be identifiable by instance id. Neither copy may be installed or marked then.
+    if ((ofLane && !retiredCopy(ofLane)) || (ofMain && !retiredCopy(ofMain))) return uncertain;
 
     // Check both before writing either: on a local move they share the destination. A missing worktree's
     // Git commands can answer for its parent, so require the worktree itself to be a checkout root.
@@ -1529,7 +1550,7 @@ export async function restoreUnownedBranches(args: {
         key: sourceKey,
         project: metadata?.[CLOUD_LANE_METADATA.projectOrigin] ?? args.keptProject ?? undefined,
         branch: metadata?.[CLOUD_LANE_METADATA.branch] ?? args.keptBranch,
-      });
+      }, retiredCopy);
       result.files += ignored.files;
       result.failed ||= ignored.failed;
     } else if (sourceKey) {
@@ -1538,7 +1559,7 @@ export async function restoreUnownedBranches(args: {
       // With no former key, warn about possible work left behind, never take it. Live machines keep their own copies.
       const leftBehind = async (id: string): Promise<boolean> => {
         const copies = await api.laneBackups(id, null, true).catch(() => null);
-        return !copies || copies.some((copy) => copy.laneId === id && retiredKey(copy.machineKey));
+        return !copies || copies.some((copy) => copy.laneId === id && retiredCopy(copy));
       };
       result.failed = await leftBehind(ignoredCopyId(laneId))
         || (!args.instanceId && await leftBehind(mainFolderIgnoredCopyId(projectKey, cwd)));

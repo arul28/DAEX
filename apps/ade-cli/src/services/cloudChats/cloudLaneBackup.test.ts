@@ -191,7 +191,8 @@ function treeOf(dir: string): Record<string, string> {
   return out;
 }
 
-const backupLanes = (worktreePath: string, projectKey = "github.com/acme/web") => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey }] });
+const projectKeyOf = (folder: string) => normalizeGitRemoteIdentity(readGitOriginUrl(folder));
+const backupLanes = (worktreePath: string, projectKey = projectKeyOf(worktreePath)) => async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "pricing", worktreePath, branch: BRANCH, projectKey }] });
 const save = (server: ReturnType<typeof fakeServer>, worktreePath: string, machineKey = "key-old", projectKey?: string) =>
   runLaneBackups({ api: server.api, instanceId: "box", machineKey, logger, lanes: backupLanes(worktreePath, projectKey), mayGoOn: () => true, retryPauseMs: 0 });
 
@@ -328,6 +329,12 @@ describe("lane backups", () => {
     git(fork, "checkout", "-q", "-b", "ade/never-pushed", "main");
     write(fork, "edit.txt", "fork only");
     git(fork, "commit", "-qam", "live");
+    // Two retired machines share that Git base. One has the same branch in a different
+    // project, the other saved this lane on a different branch after its unpublished edits.
+    await save(server, fork, "key-other-project", "github.com/acme/other");
+    git(fork, "branch", "-m", "ade/other");
+    await save(server, fork, "key-other-branch");
+    git(fork, "branch", "-m", "ade/never-pushed");
     await save(server, fork, "key-live");
     server.api.listComputers = async () => [{ id: "fork", metadata: { ade_machine_key: "KEY-LIVE", ade_lane_id: "other" } }] as never;
 
@@ -343,8 +350,35 @@ describe("lane backups", () => {
     const expected = treeOf(source);
     delete expected["secret.env"];
     expect(treeOf(project)).toEqual(expected);
-    expect(server.rows.get(`key-live/${LANE}`)!.restoredByMachineKey).toBeNull();
+    for (const key of ["key-other-project", "key-other-branch", "key-live"]) {
+      expect(server.rows.get(`${key}/${LANE}`)!.restoredByMachineKey).toBeNull();
+    }
+    expect(server.rows.get(`key-old/${LANE}`)!.restoredByMachineKey).toBe("key-new");
     expect(git(origin, "for-each-ref")).toBe(originBefore);
+  }, TEST_TIMEOUT_MS);
+
+  it("a local move retains unverified copies even when the lane, branch and Git base match", async () => {
+    const { origin, source } = seedOrigin();
+    const server = fakeServer();
+    write(source, "edit.txt", "only in the backup");
+    await save(server, source);
+    const backup = server.rows.get(`key-old/${LANE}`)!;
+    const target = copyBranchClone(origin);
+    const offline = copyBranchClone(origin, "offline");
+    git(offline, "remote", "remove", "origin");
+    const restore = (worktreePath: string, projectRoot = worktreePath) => restoreLaneBackupIfNeeded({
+      api: server.api, instanceId: null, machineKey: "local", laneId: LANE, worktreePath, projectRoot, logger,
+    });
+    expect(await restore(offline)).toBe("kept_branch_differs");
+    expect(await restore(offline, target)).toBe("kept_branch_differs");
+    backup.projectKey = null;
+    expect(await restore(offline)).toBe("kept_branch_differs");
+    expect(await restore(target)).toBe("kept_branch_differs");
+    expect([git(offline, "status", "--porcelain"), git(target, "status", "--porcelain")]).toEqual(["", ""]);
+    expect(server.rows.size).toBe(1);
+    backup.projectKey = projectKeyOf(source);
+    expect(await restore(target)).toBe("applied");
+    expect(fs.readFileSync(path.join(target, "edit.txt"), "utf8")).toBe("only in the backup");
   }, TEST_TIMEOUT_MS);
 
   it("a lane branch on neither GitHub nor a backup starts again at the default branch, without a push, and says so", async () => {
@@ -467,7 +501,7 @@ describe("lane backups", () => {
     const lister = createBackupLaneLister({
       cachePath: path.join(root, "lanes.json"),
       projects: () => [{ projectId: "p1", rootPath: source, booted: async () => (open ? runtime : null), open: async () => runtime }],
-      projectKey: () => null,
+      projectKey: projectKeyOf,
       logger,
     });
     const round = (server: ReturnType<typeof fakeServer>) => runLaneBackups({ api: server.api, instanceId: "box", machineKey: "key-old", logger, lanes: lister, mayGoOn: () => true, retryPauseMs: 0 });
@@ -753,6 +787,16 @@ describe("lane backups", () => {
     expect(await restore(null)).toEqual({ files: 0, failed: false });
     expect(await restore(machineKey)).toMatchObject({ failed: true });
     expect(fs.existsSync(path.join(target, "lane.env"))).toBe(false);
+    // With no key in the live listing, either owner's instance id must stop both writes.
+    const lane = server.rows.get(`${machineKey}/${ignoredCopyId(LANE)}`)!;
+    const shared = server.rows.get(`${machineKey}/${mainFolderIgnoredCopyId(projectKey, main)}`)!;
+    server.api.listComputers = async () => [{ id: "live", metadata: {} }] as never;
+    for (const copy of [shared, lane]) {
+      copy.instanceId = "live";
+      expect(await restore(machineKey)).toMatchObject({ failed: true });
+      for (const file of ["lane.env", "shared.env"]) expect(fs.existsSync(path.join(target, file))).toBe(false);
+      copy.instanceId = "box";
+    }
     server.api.listComputers = async () => [];
     expect(await restore(null, "sibling")).toMatchObject({ failed: true });
     expect(await restore(machineKey)).toEqual({ files: 0, failed: false });
@@ -1161,7 +1205,6 @@ describe("lane backups", () => {
     expect(await save(server, source)).toMatchObject({ state: "current", failed: 0 });
 
     const target = copyBranchClone(origin);
-    git(target, "remote", "set-url", "origin", "https://github.com/acme/web.git");
     const restore = (laneId: string) => restoreUnownedBranches({ api: server.api, instanceId: "box2", machineKey: "key-new", laneId, formerMachineKey: "key-old", worktreePath: target, projectRoot: target, logger });
     const before = git(target, "for-each-ref", "refs/heads");
     await restore("another-lane");
@@ -1196,8 +1239,8 @@ describe("lane backups", () => {
       api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
       lanes: async () => ({
         complete: true,
-        lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: null }],
-        projects: [{ rootPath: source, projectKey: null, laneRefs: ["main"] }],
+        lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: projectKeyOf(source) }],
+        projects: [{ rootPath: source, projectKey: projectKeyOf(source), laneRefs: ["main"] }],
       }),
     })).toMatchObject({ state: "current", failed: 0 });
     // As a lane start does: the lane first, then the other branches.
@@ -1219,7 +1262,7 @@ describe("lane backups", () => {
     const server = fakeServer();
     const saveMain = () => runLaneBackups({
       api: server.api, instanceId: "box", machineKey: "key-old", logger, mayGoOn: () => true, retryPauseMs: 0,
-      lanes: async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: null }] }),
+      lanes: async () => ({ complete: true, lanes: [{ laneId: LANE, laneName: "main", worktreePath: source, branch: "main", isProjectFolder: true, projectKey: projectKeyOf(source) }] }),
     });
     expect(await saveMain()).toMatchObject({ state: "current", clean: 1 });
 
