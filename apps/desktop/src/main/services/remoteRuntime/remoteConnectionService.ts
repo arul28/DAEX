@@ -143,13 +143,14 @@ import {
   getSshHostKeyTrustForTarget,
   trustSshHostKeyForTarget,
 } from "./sshTransport";
-import { decodeRemoteRuntimeHandoffStoragePreflightResult } from "../../../shared/crossMachineHandoff";
+import { decodeRemoteRuntimeHandoffStoragePreflightResult, normalizeGitRemoteIdentity } from "../../../shared/crossMachineHandoff";
+import { folderMayBeThere } from "../../../shared/projectFolderState";
 import {
   describeHostWentAway,
   describeLinkHeldByOtherAdeApp,
   type HostWentAwayRecovery,
 } from "../../../shared/connectionDiagnosis";
-import { actionWakesCloudComputer, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
+import { actionWakesCloudComputer, adeActionAccess, isReplaySafeAdeAction } from "../../../shared/adeActionAccess";
 import type { CloudWakeReason } from "../../../shared/adeCloud/wakeReason";
 import { isCloudMacId } from "../adeCloud/cloudComputerRules";
 import { isRuntimeTransportTimeoutError, REMOTE_CONNECT_STOPPED_NOTICE, errorMessage } from "../../../shared/runtimeErrors";
@@ -170,7 +171,34 @@ import {
 import { REMOTE_FAST_REDIAL_WINDOW_MS } from "../../../shared/remoteConnectionPhase";
 import type { MachineEventRequest } from "../bots/machineEventSubscription";
 
-type StatusPatch = Partial<Omit<RemoteRuntimeConnectionStatus, "target">>;
+type StatusPatch = Partial<Omit<RemoteRuntimeConnectionStatus, "target">> & { projectSource?: string };
+
+// A saved target id can outlive the pairing or the account that listed its projects.
+function projectSource(target: RemoteRuntimeTarget): string {
+  return JSON.stringify([target.id, target.accountOwnerUserId, target.transport ?? "ssh",
+    ...(target.pairedMachine ? [target.pairedMachine.hostIdentity, target.pairedMachine.machineKey]
+      : [target.hostname, target.port, target.sshUser])]);
+}
+
+function uniqueCheckout(projects: RemoteRuntimeProjectRecord[], rootPath: string): RemoteRuntimeProjectRecord | null {
+  const matches = projects.filter((row) => findMachineProject([row], { rootPath }));
+  const row = matches[0];
+  return matches.length === 1 && row && folderMayBeThere(row) && /^project_[0-9a-f]{24}$/.test(row.projectId)
+    && projects.filter((other) => other.projectId === row.projectId).length === 1 ? row : null;
+}
+
+function sameRepository(before: RemoteRuntimeProjectRecord, after: RemoteRuntimeProjectRecord): boolean {
+  const origin = normalizeGitRemoteIdentity(before.gitOriginUrl);
+  return Boolean(origin || before.githubRepoId || before.accountProjectId)
+    && (!origin || origin === normalizeGitRemoteIdentity(after.gitOriginUrl))
+    && (!before.githubRepoId || before.githubRepoId === after.githubRepoId)
+    && (!before.accountProjectId || before.accountProjectId === after.accountProjectId);
+}
+
+function isProjectListRead({ domain, action }: RemoteRuntimeActionRequest): boolean {
+  return ((action === "list" && (domain === "lane" || domain === "session")) || (domain === "pr" && action === "listAll"))
+    && adeActionAccess(domain, action) === "read" && isReplaySafeAdeAction(domain, action);
+}
 
 /** One link summary line per machine this often (`remote.link_summary`). */
 const LINK_SUMMARY_INTERVAL_MS = 5 * 60_000;
@@ -632,6 +660,11 @@ function isRetriableAfterSleep(
 
 export class RemoteConnectionService {
   private readonly statusById = new Map<string, StatusPatch>();
+  private readonly projectRefreshes = new WeakMap<RemoteRuntimeProjectRecord, {
+    link: object;
+    pending?: Promise<RemoteRuntimeProjectRecord[]>;
+    retryAt: number;
+  }>();
   /** The newest connect per machine: only its connecting deadline may end "connecting". */
   private readonly latestConnectAttemptById = new Map<string, object>();
   private readonly connectClicksById = new Map<string, number>();
@@ -2016,6 +2049,7 @@ export class RemoteConnectionService {
           ? {}
           : { hostUpdating: this.hostUpdatingAfterConnect(connectedResult.target.id, connectedResult) }),
         projects: connectedResult.projects,
+        projectSource: projectSource(connectedResult.target),
         projectsListed: true,
         connectedAt: connectedResult.target.lastConnectedAt ?? Date.now(),
         lastAttemptedAt: Date.now(),
@@ -2187,6 +2221,7 @@ export class RemoteConnectionService {
       this.mergeStatus(targetId, {
         state: "connected",
         projects,
+        projectSource: projectSource(target),
         projectsListed: true,
         lastError: null,
       });
@@ -2679,7 +2714,7 @@ export class RemoteConnectionService {
     let projects = known;
     if (!projects && !this.statusById.get(target.id)?.projects?.length) {
       projects = coerceProjects(await this.pool.projectsForTarget(target, { onPhase }));
-      this.mergeStatus(target.id, { projects: [...projects], projectsListed: true });
+      this.mergeStatus(target.id, { projects: [...projects], projectSource: projectSource(target), projectsListed: true });
     }
     return this.noteUnroutedProjectId(
       target.id,
@@ -2715,7 +2750,7 @@ export class RemoteConnectionService {
   /** A machine woken for a call lists its projects, as a Connect does. */
   private noteWokenProjects(targetId: string, result: RemoteRuntimeConnectResult): RemoteRuntimeProjectRecord[] {
     if (this.registry.get(targetId) && !this.manuallyDisconnectedTargetIds.has(targetId)) {
-      this.mergeStatus(targetId, { projects: result.projects, projectsListed: true });
+      this.mergeStatus(targetId, { projects: result.projects, projectSource: projectSource(result.target), projectsListed: true });
     }
     return result.projects;
   }
@@ -2765,6 +2800,74 @@ export class RemoteConnectionService {
       if (refused) throw refused;
       onFailure(error);
       throw error;
+    }
+  }
+
+  private async retryRefusedList(
+    target: RemoteRuntimeTarget,
+    projectId: string,
+    rootPath: string,
+    request: RemoteRuntimeActionRequest,
+    initial: StatusPatch,
+    generation: number,
+    error: unknown,
+  ): Promise<RemoteRuntimeActionResult> {
+    const source = projectSource(target);
+    const cached = initial.projects ?? [];
+    const before = uniqueCheckout(cached, rootPath);
+    if (!before || before.projectId !== projectId || initial.projectSource !== source) throw error;
+    const link = this.pool.projectRefusalLink(target.id, projectId, error);
+    if (!link || projectSource(link.target) !== source) throw error;
+    const checkLink = async () => {
+      const current = await this.requireTargetForImplicitUse(target.id);
+      if (!this.isDisconnectGenerationCurrent(target.id, generation) || projectSource(current) !== source
+        || this.pool.projectRefusalLink(target.id, projectId, error) !== link) throw error;
+    };
+    await checkLink();
+    // The three lists poll together. Share discovery until the first retry
+    // completes, then cool down a missing project on this link only.
+    let pending: Promise<RemoteRuntimeProjectRecord[]> | undefined;
+    if (this.statusById.get(target.id)?.projects === cached) {
+      const previous = this.projectRefreshes.get(before);
+      if (previous?.link === link) {
+        if (previous.retryAt > Date.now()) throw error;
+        pending = previous.pending;
+      }
+      if (!pending) {
+        pending = this.pool.projects(target.id).then(coerceProjects).catch((failure) => {
+          // Report discovery separately and keep the original refusal for IPC.
+          captureError(failure, { fingerprint: ["remote-runtime", "project-list-refresh"] });
+          return [];
+        });
+        this.projectRefreshes.set(before, { link, pending, retryAt: 0 });
+      }
+    }
+    try {
+      const fresh = await pending;
+      await checkLink();
+      const status = this.statusById.get(target.id);
+      if (status?.projectSource !== source || !status.projects) throw error;
+      const projects = status.projects === cached ? fresh ?? [] : status.projects;
+      const next = uniqueCheckout(projects, rootPath);
+      if (!next || projects.some((row) => row.projectId === projectId)
+        || cached.some((row) => row.projectId === next.projectId) || !sameRepository(before, next)) throw error;
+      const result = await this.pool.callAction(target.id, next.projectId, request);
+      await checkLink();
+      // Publish only the verified replacement. An ambiguous or unrelated list
+      // must not turn into a folder fallback on a later poll or write.
+      const current = this.statusById.get(target.id);
+      if (current?.projectSource !== source) throw error;
+      if (current.projects === cached) {
+        this.mergeStatus(target.id, { projects: cached.map((row) => row === before ? next : row) });
+      } else {
+        const latest = uniqueCheckout(current.projects ?? [], rootPath);
+        if (latest?.projectId !== next.projectId || !sameRepository(before, latest)) throw error;
+      }
+      return result;
+    } finally {
+      if (pending && this.projectRefreshes.get(before)?.pending === pending) {
+        this.projectRefreshes.set(before, { link, retryAt: Date.now() + 30_000 });
+      }
     }
   }
 
@@ -2821,7 +2924,9 @@ export class RemoteConnectionService {
     return await this.withMachineScopeRefusal(targetId, projectId, async () => {
       let result: RemoteRuntimeActionResult;
       try {
-        result = await this.sendThroughShortDrop(target, request, () => routedProjectId(target));
+        result = await this.sendThroughShortDrop(target, request, () => routedProjectId(target),
+          !wakes && options?.projectRootPath && isProjectListRead(request)
+            ? { projectId, rootPath: options.projectRootPath } : null);
       } catch (error) {
         // A connection that looked open to a box that is asleep: wake it. The
         // call is sent once more only when sending it twice is safe, or when
@@ -2865,10 +2970,16 @@ export class RemoteConnectionService {
     target: RemoteRuntimeTarget,
     request: RemoteRuntimeActionRequest,
     projectId: () => Promise<string>,
+    listPin: { projectId: string; rootPath: string } | null,
   ): Promise<RemoteRuntimeActionResult> {
+    const initial = listPin && this.statusById.get(target.id);
+    const generation = this.getDisconnectGeneration(target.id);
     try {
       return await this.pool.callActionForTarget(target, await projectId(), request);
     } catch (error) {
+      if (listPin && initial?.projects?.length) {
+        return await this.retryRefusedList(target, listPin.projectId, listPin.rootPath, request, initial, generation, error);
+      }
       if (!(error instanceof RemoteActionOutcomeUnknownError) || error.reconnected !== false) throw error;
       if (!isDedupedSend(request, this.statusById.get(target.id)?.capabilities)) throw error;
       await this.waitForHeldReconnect(target.id);
