@@ -5972,7 +5972,7 @@ describe("PR Watch news that waited for a busy chat", () => {
       let commentsDown = false;
       let busy = true;
       // Each wake's rows, as the chat's card shows them.
-      const told: string[][] = [];
+      const told: string[][] = [], toldChecksPassed: Array<boolean | undefined> = [];
       const watcher = createPrWatchService({
         logger: makeLogger() as never,
         sessionService: { get: () => ({ toolType: "claude-chat" }) },
@@ -5997,8 +5997,8 @@ describe("PR Watch news that waited for a busy chat", () => {
           },
         },
         messageSession: async (args) => {
-          const { card } = args.metadata!.prWatchWake as { card: { rows: Array<{ text: string; detail?: string | null }> } };
-          told.push(card.rows.map((row) => row.detail ?? row.text).sort());
+          const wake = args.metadata!.prWatchWake as { checksPassed?: boolean; card: { rows: Array<{ text: string; detail?: string | null }> } };
+          told.push(wake.card.rows.map((row) => row.detail ?? row.text).sort()); toldChecksPassed.push(wake.checksPassed);
         },
         emitPrEvent: () => {},
         now: () => now,
@@ -6061,6 +6061,7 @@ describe("PR Watch news that waited for a busy chat", () => {
         commentsDown = false;
         await pass();
         expect(told.slice(3).flat().sort()).toEqual(["All required checks passed", "Finding late"]);
+        expect(toldChecksPassed).toEqual(mode === "watch" ? [undefined, undefined, undefined, true, undefined] : [undefined, undefined, undefined, true]);
       } finally {
         watcher.dispose();
       }
