@@ -1634,6 +1634,10 @@ struct WorkChatSessionView: View, Equatable {
   var leadConfig: SessionLeadConfig? = nil
   /// The Lead's own status line, for its footer.
   var leadStatusNote: String? = nil
+  /// What the Lead waits for on its own (`workSessionWaitsLine`).
+  var leadWaitsLine: String? = nil
+  /// The Lead's computer sleeps or is gone: nothing here says what it does now.
+  var leadComputerAway = false
   /// Set when this chat runs enough threads to be offered to become a Lead.
   var leadPromotion: WorkLeadPromotionOffer? = nil
   /// True when older transcript history can be paged from the account server
@@ -2130,6 +2134,8 @@ struct WorkChatSessionView: View, Equatable {
           lhs.ctoLive === rhs.ctoLive,
           lhs.leadConfig == rhs.leadConfig,
           lhs.leadStatusNote == rhs.leadStatusNote,
+          lhs.leadWaitsLine == rhs.leadWaitsLine,
+          lhs.leadComputerAway == rhs.leadComputerAway,
           lhs.leadPromotion == rhs.leadPromotion,
           lhs.canPageOlderHistoryWhileOffline == rhs.canPageOlderHistoryWhileOffline,
           lhs.modelPickerUsesPersonalScope == rhs.modelPickerUsesPersonalScope,
@@ -3815,7 +3821,7 @@ struct WorkChatSessionView: View, Equatable {
   /// A Lead's crew at work right now.
   private var leadActiveCrew: [WorkSubagentSnapshot] {
     guard leadConfig != nil else { return [] }
-    return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput }
+    return workChatInfoSubagents(subagentSnapshots).filter { $0.status == .running && !$0.needsInput && $0.childWaitsLine == nil }
   }
 
   /// The Lead's child chats that wait for the person.
@@ -3823,24 +3829,42 @@ struct WorkChatSessionView: View, Equatable {
     subagentSnapshots.filter { $0.needsInput && workChatInfoChildSessionId($0) != nil }
   }
 
-  /// One quiet line above the composer while the Lead or its crew works. Not
-  /// over an open card: that already says what is needed.
+  /// What a Lead at rest with a crew or a watch waits for. Mirrors the
+  /// desktop's `showsLeadWaiting` and `summarizeLeadCrew`.
+  private var leadRestingLine: String? {
+    guard !leadComputerAway else { return nil }
+    if let leadWaitsLine { return leadWaitsLine }
+    let threads = subagentSnapshots.filter { workChatInfoChildSessionId($0) != nil }
+    let waits = threads.compactMap(\.childWaitsLine)
+    if waits.count > 1 { return "Waiting for \(waits.count) chats" }
+    if let only = waits.first {
+      return only == workNextCheckWaitsLine ? "Waiting for a chat's next check" : only
+    }
+    guard !threads.isEmpty, !threads.contains(where: { $0.status == .failed }) else { return nil }
+    return "Waiting for your next message"
+  }
+
+  /// One quiet line above the composer while the Lead or its crew works, and at
+  /// rest what the Lead waits for. Not over an open card: that already says
+  /// what is needed.
   @ViewBuilder
   private var leadWorkingFooter: some View {
     if let leadConfig, !pendingInputs.contains(where: \.blocksComposer) {
       let waiting = leadWaitingThreads
-      if let status = waiting.first.map(workSubagentMeaningfulName) ?? workLeadStatusLine(
+      let working = workLeadStatusLine(
         isLeadRunning: isStreamingTurn,
         step: workLeadLiveStep(turnToolActivity.active?.members ?? []),
         statusNote: leadStatusNote,
         crew: leadActiveCrew
-      ) {
+      )
+      if let status = waiting.first.map(workSubagentMeaningfulName) ?? working ?? leadRestingLine {
         let tap = leadFooterTap(waiting: waiting)
         WorkLeadWorkingFooter(
           lead: leadConfig,
           seed: session.id,
           status: status,
           waitingCount: waiting.count,
+          atRest: working == nil,
           hint: tap.hint,
           onOpen: tap.action
         )
@@ -3850,7 +3874,7 @@ struct WorkChatSessionView: View, Equatable {
   }
 
   private func leadFooterTap(waiting: [WorkSubagentSnapshot]) -> (hint: String, action: (() -> Void)?) {
-    if waiting.count == 1 { return ("Opens the thread", { actions.onOpenLeadThread?(waiting[0]) }) }
+    if waiting.count == 1 { return ("Opens the chat", { actions.onOpenLeadThread?(waiting[0]) }) }
     if waiting.isEmpty, isStreamingTurn, turnToolActivity.active != nil {
       return ("Shows the steps", { toolActivitySheet = .active })
     }
@@ -5571,6 +5595,7 @@ func workSubagentSnapshotsRenderSignature(_ snapshots: [WorkSubagentSnapshot]) -
     hasher.combine(snapshot.lastActivity)
     hasher.combine(snapshot.needsInput)
     hasher.combine(snapshot.childStatusNote)
+    hasher.combine(snapshot.childWaitsLine)
   }
   return hasher.finalize()
 }

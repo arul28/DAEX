@@ -161,7 +161,7 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     expect(snapshot[0]?.lanes).toEqual([]);
   });
 
-  it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, and turnOpenWorkCount (including 0) on SyncRosterChat", async () => {
+  it("emits startedAt, launchedBySessionId, awaitingOwnWorkAt, turnOpenWorkCount (including 0) and a peer's reportingTakenOver on SyncRosterChat", async () => {
     const project = createUnbootedProject("w51-wire");
     const { DatabaseSync } = loadNodeSqlite();
     const db = new DatabaseSync(project.dbPath);
@@ -185,7 +185,10 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
     fs.mkdirSync(chatSessionsDir, { recursive: true });
     fs.writeFileSync(
       path.join(chatSessionsDir, "chat-sidecar.json"),
-      JSON.stringify({ provider: "codex", launchedBySessionId: "chat-coord" }),
+      JSON.stringify({
+        provider: "codex", launchedBySessionId: "chat-coord",
+        spawnKind: "peer", orchestrationParentSessionId: "chat-coord", reportingTakenOver: true,
+      }),
       "utf8",
     );
 
@@ -204,6 +207,9 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
                 turnOpenWorkCount: 0,
                 awaitingOwnWorkAt: "2026-12-09T11:50:00.000Z", // suppressed while running
                 launchedBySessionId: "chat-coord",
+                spawnKind: "peer",
+                orchestrationParentSessionId: "chat-coord",
+                reportingTakenOver: false,
                 sidecarResolved: true,
               },
               {
@@ -249,6 +255,11 @@ describe("buildRosterSnapshot unbooted disk reads", () => {
 
     expect(byId.get("chat-sidecar")?.startedAt).toBe("2026-12-09T09:15:00.000Z");
     expect(byId.get("chat-sidecar")?.launchedBySessionId).toBe("chat-coord");
+
+    // Without the mark, the phone takes a Lead's peer out of its crew.
+    expect(byId.get("chat-running")?.reportingTakenOver).toBe(false);
+    expect(byId.get("chat-sidecar")?.reportingTakenOver).toBe(true);
+    expect(byId.get("chat-coord")).not.toHaveProperty("reportingTakenOver");
 
     expect(byId.get("cli-child")?.startedAt).toBe("2026-12-09T09:20:00.000Z");
     expect(byId.get("cli-child")?.launchedBySessionId).toBe("chat-coord");

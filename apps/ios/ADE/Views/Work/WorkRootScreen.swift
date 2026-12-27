@@ -301,15 +301,95 @@ private struct WorkViewStateScopeModifier: ViewModifier {
   }
 }
 
+/// One line of `ade.work.archivedSessionIds`: a chat that this phone archived,
+/// and the copy of the project it is in. A line of an older version is the id
+/// alone; it does not say which copy, so it counts for each.
+struct WorkArchiveMark: Hashable {
+  static let storageKey = "ade.work.archivedSessionIds"
+
+  let sessionId: String
+  private var machineKey: String?
+  private var projectId: String?
+  private var rootPath: String?
+
+  init(sessionId: String, place: SyncPlace) {
+    self.sessionId = sessionId
+    // The row of a saved copy already has its computer in its id.
+    guard let machineKey = place.machineKey, cloudSessionCopyRef(rowId: sessionId) == nil else { return }
+    self.machineKey = machineKey
+    projectId = place.projectId
+    rootPath = place.rootPath
+  }
+
+  init(line: Substring) {
+    let parts = line.split(separator: "\u{1}", omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 4 else {
+      sessionId = String(line)
+      return
+    }
+    sessionId = parts[3]
+    machineKey = parts[0]
+    projectId = parts[1].isEmpty ? nil : parts[1]
+    rootPath = parts[2].isEmpty ? nil : parts[2]
+  }
+
+  static func marks(in storage: String) -> Set<WorkArchiveMark> {
+    Set(storage.split(separator: "\n").map(WorkArchiveMark.init(line:)))
+  }
+
+  static func storage(_ marks: Set<WorkArchiveMark>) -> String {
+    marks.map(\.line).sorted().joined(separator: "\n")
+  }
+
+  /// A screen other than Work brought these chats back on their computer.
+  @MainActor
+  static func remove(_ ids: [String], at place: SyncPlace) {
+    let saved = SavedSetting(wrappedValue: "", storageKey)
+    let all = marks(in: saved.wrappedValue)
+    let kept = all.filter { mark in !ids.contains { mark.isFor($0, at: place) } }
+    if kept.count < all.count { saved.wrappedValue = storage(kept) }
+  }
+
+  private var line: String {
+    guard let machineKey else { return sessionId }
+    return [machineKey, projectId ?? "", rootPath ?? "", sessionId].joined(separator: "\u{1}")
+  }
+
+  /// Whether this is the chat's mark at `place`; nil, or a place without a
+  /// computer, is one that the phone does not know.
+  func isFor(_ id: String, at place: SyncPlace?) -> Bool {
+    guard id == sessionId else { return false }
+    guard let machineKey, let place, place.machineKey != nil else { return true }
+    let marked = SyncPlace(machineKey: machineKey, projectId: projectId, rootPath: rootPath)
+    // A DAEX Cloud computer has one copy, so its mark names no project.
+    return marked.isSame(as: place) || (place.machineKey == machineKey && projectId == nil && rootPath == nil)
+  }
+}
+
+/// `openPlace` is where the rows with a plain lane id are.
 func resolvedWorkArchivedSessionIds(
   localStorage: String,
   chatSummaries: [String: AgentChatSessionSummary],
-  sessions: [TerminalSessionSummary] = []
+  sessions: [TerminalSessionSummary] = [],
+  openPlace: SyncPlace?
 ) -> Set<String> {
-  let local = Set(localStorage.split(separator: "\n").map(String.init))
-  let archivedChats = Set(chatSummaries.values.compactMap { summary in
+  let marks = Dictionary(grouping: WorkArchiveMark.marks(in: localStorage), by: \.sessionId)
+  let local = Set(marks.isEmpty ? [] : sessions.compactMap { session -> String? in
+    guard let marks = marks[session.id] else { return nil }
+    let copy = workSessionCopy(session, focusedMachineKey: openPlace?.machineKey)
+    let place = copy.isOpenProject
+      ? openPlace
+      : SyncPlace(machineKey: copy.machineKey, projectId: copy.projectId, rootPath: nil)
+    return marks.contains { $0.isFor(session.id, at: place) } ? session.id : nil
+  })
+  var archivedChats = Set(chatSummaries.values.compactMap { summary in
     summary.archivedAt == nil ? nil : summary.sessionId
   })
+  // A summary has no copy, and the open project's can have the id of another
+  // copy's row; that row says itself whether it is archived.
+  if !archivedChats.isEmpty {
+    for session in sessions where isWorkRemoteLaneId(session.laneId) { archivedChats.remove(session.id) }
+  }
   let archivedSessions = Set(sessions.compactMap { session in
     session.archivedAt == nil ? nil : session.id
   })
@@ -663,7 +743,7 @@ struct WorkRootSyncInputs: Equatable {
     // The fixture has no machine to probe Cursor credentials on; show the entry
     // so the overflow menu can be screenshotted whole.
     if WorkRootPreviewFixture.active != nil { showsCursorCloud = true }
-    // Nor any other machine; add a Mac Studio and three DAEX Cloud lane
+    // Nor any machine: name this one, and add a Mac Studio and three DAEX Cloud lane
     // computers through the real builder, so the filter panel's Machine row
     // shows, with DAEX Cloud folded into one choice.
     if WorkRootPreviewFixture.active != nil, machineFilterOptions.count == 1 {
@@ -671,7 +751,7 @@ struct WorkRootSyncInputs: Equatable {
         WorkRemoteMachineRepo(machineKey: key, machineName: name, projectId: "preview", rootPath: nil, lanes: [], chats: [])
       }
       machineFilterOptions = workMachineFilterOptions(
-        primaryName: sync.focusedMachineDisplayName,
+        primaryName: "MacBook Pro",
         primaryIsLive: isLive,
         remote: [
           previewRepo("preview-studio", "Mac Studio"),
@@ -1053,7 +1133,7 @@ struct WorkRootListScreen: View, Equatable {
   @State var renameText = ""
   @WorkBoxedState var stopRuntimeTarget: TerminalSessionSummary?
   /// A session of a deleted DAEX Cloud computer, asked about before its copy goes.
-  @WorkBoxedState var savedCopyDeleteTarget: TerminalSessionSummary?
+  @WorkBoxedState var savedCopyDeleteTarget: WorkSessionTarget?
   /// Session-menu sheets and prompts added for desktop parity.
   @WorkBoxedState var tagTarget: TerminalSessionSummary?
   @State var tagText = ""
@@ -1081,9 +1161,12 @@ struct WorkRootListScreen: View, Equatable {
   /// `errorMessage`, which every successful projection load clears — an action
   /// the host rejected has to outlive the reload that reconciles the rollback.
   @State var actionErrorMessage: String?
+  @State var menuQuestion: WorkMenuQuestion?
   @State var bulkExportShare: WorkArtifactShareItem?
   @State var bulkBusy: Bool = false
   @State var bulkDeleteConfirmPresented: Bool = false
+  /// What the bulk delete question is about, taken when it opens.
+  @State var bulkDeleteTargets: [WorkSessionTarget] = []
   @State var navigationMutationPending = false
   /// Coalesces expensive per-lane `listChatSessions` refreshes when the work projection bumps during CRDT sync.
   @State var lastCoalescedChatSummaryRefresh = Date.distantPast
@@ -1093,7 +1176,7 @@ struct WorkRootListScreen: View, Equatable {
   /// This prevents an in-place project remap from briefly mixing old rows with
   /// the new project's live roster while the database reload catches up.
   @State var loadedProjectionProjectId: String?
-  @SavedSetting("ade.work.archivedSessionIds") var archivedSessionIdsStorage = ""
+  @SavedSetting(WorkArchiveMark.storageKey) var archivedSessionIdsStorage = ""
   /// Shared Work ↔ Lanes pin store (`ade.lanes.pinnedIds`). Both tabs read and
   /// toggle pins through `LanePins` so multi-checkout shared lane ids stay
   /// normalized to one base pin identity.
@@ -1126,8 +1209,8 @@ struct WorkRootListScreen: View, Equatable {
   @WorkBoxedState var workGroupDissolveTarget: WorkStreamGroupDissolveTarget?
   @State var workGroupErrorMessage: String?
   /// Lead customization sheet target and error state.
-  @WorkBoxedState var customizeLeadTarget: TerminalSessionSummary?
-  @WorkBoxedState var scoutLeadTarget: TerminalSessionSummary?
+  @WorkBoxedState var customizeLeadTarget: WorkSessionTarget?
+  @WorkBoxedState var scoutLeadTarget: WorkSessionTarget?
   /// A Lead waiting on what its delete does with its threads.
   @WorkBoxedState var leadDeletePlan: WorkLeadDeletePlan?
   @State var leadErrorMessage: String?
@@ -1375,7 +1458,9 @@ struct WorkRootListScreen: View, Equatable {
     resolvedWorkArchivedSessionIds(
       localStorage: archivedSessionIdsStorage,
       chatSummaries: effectiveChatSummaries,
-      sessions: sessions + Array(optimisticSessions.values)
+      // The rows as listed: the open project can have a chat with the id of another copy's row.
+      sessions: mergedSessions.isEmpty ? sessions + Array(optimisticSessions.values) : mergedSessions,
+      openPlace: syncService.openProjectPlace
     )
   }
 
@@ -3021,6 +3106,7 @@ struct WorkRootListScreen: View, Equatable {
       chatSummaries: effectiveChatSummaries,
       archivedSessionIds: sessionPresentation.archivedSessionIds,
       focusedMachineKey: syncService.focusedMachineKey,
+      sharedChatIds: sessionPresentation.sharedChatIds,
       now: Date()
     ))
     // The chat's ⋯ is the list row's own menu (Select aside), wired to the
@@ -3035,7 +3121,11 @@ struct WorkRootListScreen: View, Equatable {
         // run before the list's copy catches up.
         mutedSessionIds: PushNotificationService.shared.mutedSessionIdsSnapshot,
         // The same for what the chat's computer offers.
-        asksCapabilities: true
+        asksCapabilities: true,
+        // The list can hold another copy's row for the open chat, or an older
+        // one: the menu takes the open chat's own place and role.
+        place: syncService.place(ofSession: session.id),
+        openLead: .some(session.lead)
       )
     })
     .environmentObject(syncService)
@@ -3503,7 +3593,10 @@ struct WorkRootListScreen: View, Equatable {
             onStopRuntime: { Task { await performBulkStopRuntime() } },
             onArchive: { Task { await performBulkArchive() } },
             onRestore: { Task { await performBulkRestore() } },
-            onDelete: { bulkDeleteConfirmPresented = true },
+            onDelete: {
+              bulkDeleteTargets = bulkTargets()
+              bulkDeleteConfirmPresented = true
+            },
             onExport: performBulkExport
           )
           .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -3647,14 +3740,14 @@ struct WorkRootListScreen: View, Equatable {
           }
         )
       }
-      .alert("Delete \(bulkSelectedDeletableCount) chat\(bulkSelectedDeletableCount == 1 ? "" : "s")?",
+      .alert("Delete \(bulkDeleteTargets.count) chat\(bulkDeleteTargets.count == 1 ? "" : "s")?",
              isPresented: $bulkDeleteConfirmPresented) {
         Button("Cancel", role: .cancel) {}
         Button("Delete", role: .destructive) {
           Task { await performBulkDelete() }
         }
       } message: {
-        let chatIds = Set(bulkSelectedSessions.filter { isChatSession($0) }.map(\.id))
+        let chatIds = Set(bulkDeleteTargets.map(\.id))
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: chatIds)
         Text(cloudPrependingBorrowedDelete(
           borrowed,
@@ -3868,19 +3961,20 @@ struct WorkRootListScreen: View, Equatable {
         Text("Tags the Claude session so you can find it in Claude's own session list.")
       }
       .alert(
-        savedCopyDeleteTarget.map { isChatSession($0) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
+        savedCopyDeleteTarget.map { isChatSession($0.session) ? "Delete this chat?" : "Delete this session?" } ?? "Delete this session?",
         isPresented: Binding(
           get: { savedCopyDeleteTarget != nil },
           set: { if !$0 { savedCopyDeleteTarget = nil } }
         ),
         presenting: savedCopyDeleteTarget
-      ) { session in
+      ) { target in
         Button("Cancel", role: .cancel) { savedCopyDeleteTarget = nil }
         Button("Delete", role: .destructive) {
           savedCopyDeleteTarget = nil
-          deleteSavedCopy(session)
+          deleteSavedCopy(target)
         }
-      } message: { session in
+      } message: { target in
+        let session = target.session
         let borrowed = syncService.cloudBorrowedInstances(deletingChats: [session.id])
         let base = syncService.cloudSessionRest(session.id) == .deleted
           ? "Its computer was deleted, so this can't be undone."
@@ -3933,6 +4027,9 @@ struct WorkRootListScreen: View, Equatable {
         Text(workGroupErrorMessage ?? "")
       }
       .modifier(leadPresentations)
+      .modifier(WorkMenuQuestions(question: $menuQuestion, onSetEmoji: setLaneEmoji) {
+        await reload(refreshRemote: true)
+      })
       // Once per project (and when the host starts advertising the rules): the
       // menu only needs "does this chat have rules", and the editor re-reads.
       .workTabTask(id: "\(inputs.autoHandoffAvailable)|\(inputs.activeProjectId ?? "")|\(sessions.count)") { key in
@@ -4058,15 +4155,17 @@ struct WorkRootListScreen: View, Equatable {
       restsOnCloud: { [syncService] lane in laneRestsOnCloud(lane.id, sync: syncService) },
       hasCloudComputer: { [syncService] lane in cloudLaneComputer(lane.id, sync: syncService) != nil },
       canDelete: { [syncService] lane in cloudLaneDeleteTarget(laneId: lane.id, laneName: lane.name, sync: syncService) != nil },
+      canRenameBranch: { [syncService] lane in syncService.canRenameBranch(of: lane) },
+      shareTarget: { [syncService] lane in syncService.laneShareMenuTarget(for: lane) },
+      onOpenInLanes: { openInLanes($0.id) },
       onStartChat: startChatInLane,
       onToggleWorkPin: toggleWorkPin,
       isWorkPinned: { workPinnedLaneIds.contains($0.id) },
-      onOpenInWeb: openLaneInWeb,
-      onCopyLaneLink: copyLaneLink,
-      onCopyBranchLink: copyLaneBranchLink,
-      onCopyLinearLink: copyLaneLinearLink,
-      onCopyPath: copyLanePath,
+      pullRequest: { lane in pullRequests.first { $0.laneId == lane.id } },
       onSetColor: setLaneColor,
+      onSetEmoji: setLaneEmoji,
+      onAskEmoji: { menuQuestion = .emoji($0) },
+      onRenameBranch: { lane in Task { menuQuestion = await LaneBranchRenaming.ask(lane, sync: syncService) } },
       onManage: manageLane,
       onWakeComputer: wakeLaneComputer,
       onDelete: deleteCloudLane
@@ -4704,11 +4803,17 @@ struct WorkRootListScreen: View, Equatable {
     boardCard: Bool = false,
     carriesNote: Bool = false,
     mutedSessionIds: Set<String>? = nil,
-    asksCapabilities: Bool = false
+    asksCapabilities: Bool = false,
+    place openPlace: SyncPlace? = nil,
+    openLead: SessionLeadConfig?? = nil
   ) -> WorkSessionListRow {
     // A held order keeps older copies of the rows; what a row says is new.
-    let session = sessionPresentation.rowById[listed.id] ?? listed
+    var session = sessionPresentation.rowById[listed.id] ?? listed
+    if let openLead { session.lead = openLead }
     let rest = syncService.cloudSessionRest(session.id)
+    // Taken as the row and its menu are drawn: the list can go over to another
+    // copy of the project while the menu is open.
+    let place = openPlace ?? syncService.place(ofRow: session)
     let offers = asksCapabilities
       ? WorkRowCapabilities(syncService, sessionId: session.id, rest: rest)
       : bookkeeping.rowCapabilities.capabilities(syncService, sessionId: session.id, rest: rest)
@@ -4720,17 +4825,27 @@ struct WorkRootListScreen: View, Equatable {
       && syncService.supportsLeadActions(sessionId: session.id, knownToolType: session.toolType)
     let rowLeadMenu: WorkSessionLeadMenuActions? = leadActionsAvailable
       ? WorkSessionLeadMenuActions(
-        onPromote: promoteSessionToLead,
-        onCustomize: { customizeLeadTarget = $0 },
-        onDemote: demoteSessionFromLead,
-        onToggleArchive: toggleArchive,
+        onPromote: { promoteSessionToLead($0, at: place) },
+        onCustomize: { customizeLeadTarget = WorkSessionTarget(session: $0, place: place) },
+        onDemote: { demoteSessionFromLead($0, at: place) },
+        onToggleArchive: { toggleArchive($0, at: place) },
         onSaveAsScout: session.isLead && syncService.canSaveLeadAsScout(sessionId: session.id)
-          ? { scoutLeadTarget = $0 }
+          ? { scoutLeadTarget = WorkSessionTarget(session: $0, place: place) }
           : nil
       )
       : nil
     let rowAssignWorkGroup: ((TerminalSessionSummary, SessionWorkGroup?) -> Void)? = offers.workGroups ? workGroupAssignHandler : nil
     let rowCreateWorkGroup: ((TerminalSessionSummary) -> Void)? = offers.workGroups ? workGroupCreateHandler : nil
+    let summary = effectiveChatSummaries[session.id]
+    let parentReference = summary?.orchestrationParentSessionId ?? session.orchestrationParentSessionId
+    var rowMoreMenu = WorkSessionMoreMenuActions(onOpenInWeb: openSessionInWeb)
+    // A side chat stays on its main chat's model.
+    if offers.fallbackChain, isChatSession(session), summary?.sideChatParentSessionId == nil {
+      rowMoreMenu.onFallbackChain = { menuQuestion = .fallbackChain(WorkSessionTarget(session: $0, place: place)) }
+    }
+    if let parentReference, workParentChatRowId(parentReference) != nil {
+      rowMoreMenu.onOpenParent = { [syncService] row in syncService.openParentChat(of: row, sessionId: row.id, reportingTo: parentReference) }
+    }
     // A chat that waits to be sent is the phone's own: it opens and is discarded here.
     let computer = workIsPendingChatCreationSession(session) ? WorkRowComputer() : workRowComputer(
       laneId: session.laneId,
@@ -4740,6 +4855,7 @@ struct WorkRootListScreen: View, Equatable {
     )
     return WorkSessionListRow(
       session: session,
+      place: place,
       lane: laneById[session.laneId],
       // Fall back to the resolved lane (name/branch match) so legacy sessions
       // with a stale laneId still surface their PR shortcut.
@@ -4768,7 +4884,7 @@ struct WorkRootListScreen: View, Equatable {
       onPin: togglePin,
       onRename: beginRename,
       onStopRuntime: { session in stopRuntimeTarget = session },
-      onDelete: deleteChatSession,
+      onDelete: { deleteChatSession($0, at: place) },
       onCopyId: copySessionId,
       onCopyDeepLink: copySessionDeepLink,
       onGoToLane: goToLane,
@@ -4793,7 +4909,7 @@ struct WorkRootListScreen: View, Equatable {
       },
       spawnKindUpdateAvailable: offers.spawnKind,
       deleteSessionAvailable: offers.deleteSession,
-      onDeleteSession: deleteWorkSession,
+      onDeleteSession: { deleteWorkSession($0, at: place) },
       // An archived lane's row keeps its chip but offers no lane actions.
       laneMenu: laneById[session.laneId]?.archivedAt == nil ? workLaneMenuActions : nil,
       generateNamesAvailable: offers.generateNames,
@@ -4809,6 +4925,7 @@ struct WorkRootListScreen: View, Equatable {
       restartAvailable: offers.restart,
       onRestartAgent: { session in restartAgentSession(session, stopFirst: false) },
       leadMenu: rowLeadMenu,
+      moreMenu: rowMoreMenu,
       localHandoffAvailable: offers.localHandoff,
       crossMachineHandoffAvailable: offers.crossMachineHandoff
         || workCloudRestingMoveTarget(session: session, title: session.title, sync: syncService) != nil,

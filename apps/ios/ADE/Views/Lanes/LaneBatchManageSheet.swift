@@ -64,6 +64,18 @@ struct LaneBatchManageSheet: View {
   @State private var confirmText = ""
   @State private var errorMessage: String?
   @State private var busy = false
+  /// Where each lane was as the sheet opened: the copies the person was shown.
+  @State private var places: [String: Result<SyncPlace, Error>]
+
+  init(snapshots: [LaneListSnapshot], onComplete: @escaping @MainActor () async -> Void) {
+    self.snapshots = snapshots
+    self.onComplete = onComplete
+    let sync = SyncMenuSafePublisher.shared.service
+    _places = State(initialValue: Dictionary(
+      snapshots.map { snapshot in (snapshot.lane.id, Result { try sync.place(ofLane: snapshot.lane.id) }) },
+      uniquingKeysWith: { first, _ in first }
+    ))
+  }
 
   private var laneIds: [String] {
     snapshots.map(\.lane.id)
@@ -245,6 +257,11 @@ struct LaneBatchManageSheet: View {
     }
   }
 
+  private func place(_ laneId: String) throws -> SyncPlace {
+    guard let place = places[laneId] else { throw syncPlaceChangedError }
+    return try place.get()
+  }
+
   @MainActor
   private func archiveSelected() async {
     busy = true
@@ -256,7 +273,7 @@ struct LaneBatchManageSheet: View {
 
     for laneId in archivableLaneIds {
       do {
-        try await syncService.archiveLane(laneId)
+        try await syncService.archiveLane(laneId, at: place(laneId))
         archivedLaneIds.append(laneId)
       } catch {
         failures.append("\(laneId) (\(error.localizedDescription))")
@@ -292,6 +309,7 @@ struct LaneBatchManageSheet: View {
     let results = await runLaneDeleteBatchWithConcurrency(laneIds: deletableLaneIds) { laneId in
       try await syncService.deleteLane(
         laneId,
+        at: place(laneId),
         deleteBranch: deleteBranch,
         deleteRemoteBranch: deleteRemoteBranch,
         remoteName: remoteName,

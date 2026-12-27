@@ -1765,6 +1765,7 @@ func makeWorkChatEnvelope(from entry: AgentChatEventEnvelope) -> WorkChatEnvelop
     sourceOffset: entry.sourceOffset
   )
   envelope.userMessageWrittenByAde = entry.userMessageWrittenByAde
+  envelope.userMessageIsAutomatic = entry.userMessageIsAutomatic
   envelope.userMessageFromSideChat = entry.userMessageFromSideChat
   envelope.userMessageAdeReason = entry.userMessageAdeReason
   envelope.userMessageAdeReasonLabel = entry.userMessageAdeReasonLabel
@@ -3197,8 +3198,11 @@ private func computeNormalizedWorkToolIdentity(_ tool: String) -> String {
 /// Ordered list of queued steer messages (user messages with `deliveryState == "queued"` and a
 /// `steerId`). Removed once a `system_notice` referencing the same steerId arrives (desktop emits
 /// one for both "cancelled" and "delivering") or once the event graduates out of the queued state.
+/// A message that DAEX itself put in the queue (a wake, a child's report) is left out: the person
+/// did not queue it.
 func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendingSteerModel] {
   var queue: [String: WorkPendingSteerModel] = [:]
+  var automatic = Set<String>()
   var order: [String] = []
   var resolved = Set<String>()
   var queuedSteerIdsByText: [String: Set<String>] = [:]
@@ -3217,6 +3221,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
     case .userMessage(let text, let attachments, let turnId, let steerId, let deliveryState, _):
       if let steerId, deliveryState == "queued", !resolved.contains(steerId) {
         if queue[steerId] == nil, !order.contains(steerId) { order.append(steerId) }
+        if envelope.userMessageIsAutomatic { automatic.insert(steerId) }
         queue[steerId] = WorkPendingSteerModel(
           id: steerId,
           text: text,
@@ -3268,6 +3273,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
         resolved.remove(steer.steerId)
         order.removeAll { $0 == steer.steerId }
         order.append(steer.steerId)
+        if steer.automatic { automatic.insert(steer.steerId) }
         let normalizedText = normalizedQueuedSteerText(steer.text)
         if !normalizedText.isEmpty {
           queuedSteerIdsByText[normalizedText, default: []].insert(steer.steerId)
@@ -3305,7 +3311,7 @@ func derivePendingWorkSteers(from transcript: [WorkChatEnvelope]) -> [WorkPendin
       continue
     }
   }
-  return order.compactMap { queue[$0] }
+  return order.compactMap { automatic.contains($0) ? nil : queue[$0] }
 }
 
 private extension Dictionary where Key == String, Value == Set<String> {
@@ -3332,7 +3338,7 @@ func workIsRestoredQueueRecovery(kind: String, message: String) -> Bool {
 }
 
 /// The steers a restored `queue_recovery` put back (`restoredSteers` in its detail).
-func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: String, attachments: [AgentChatFileRef]?)] {
+func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: String, attachments: [AgentChatFileRef]?, automatic: Bool)] {
   guard let restored = workJSONObject(from: detail)?["restoredSteers"] as? [[String: Any]] else { return [] }
   return restored.compactMap { steer in
     guard let steerId = steer["steerId"] as? String, !steerId.isEmpty else { return nil }
@@ -3340,7 +3346,7 @@ func workRestoredQueueSteers(from detail: String?) -> [(steerId: String, text: S
       guard let path = ref["path"] as? String, let type = ref["type"] as? String else { return nil }
       return AgentChatFileRef(path: path, type: type, url: ref["url"] as? String)
     }
-    return (steerId, steer["text"] as? String ?? "", attachments?.isEmpty == false ? attachments : nil)
+    return (steerId, steer["text"] as? String ?? "", attachments?.isEmpty == false ? attachments : nil, steer["automatic"] as? Bool == true)
   }
 }
 

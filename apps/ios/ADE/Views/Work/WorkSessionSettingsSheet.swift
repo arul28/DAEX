@@ -23,7 +23,9 @@ struct WorkSessionSettingsSheet: View {
   @State var selectedCodexFastMode: Bool
   /// The Lead as last read here, for a sheet whose computer has no row for it.
   @State var knownLead: SessionLeadConfig?
-  @State var customizeLeadTarget: TerminalSessionSummary?
+  @State var customizeLeadTarget: WorkSessionTarget?
+  /// Where the chat was as this sheet opened: its Lead changes go there or nowhere.
+  @State var leadPlace: SyncPlace?
   @State var leadBusy = false
   @State var leadError: String?
   @State var busy = false
@@ -44,6 +46,7 @@ struct WorkSessionSettingsSheet: View {
     _selectedReasoningEffort = State(initialValue: summary.reasoningEffort ?? "")
     _selectedRuntimeMode = State(initialValue: workInitialRuntimeMode(summary))
     _selectedCodexFastMode = State(initialValue: summary.effectiveFastMode)
+    _leadPlace = State(initialValue: SyncService.shared?.place(ofSession: sessionId))
     _knownLead = State(initialValue: SyncService.shared?.currentLead(sessionId: sessionId))
     let resolvedToolType = SyncService.shared?.ownLocalSession(id: sessionId)?.toolType
       ?? SyncService.shared?.remoteMachineRosterChat(sessionId: sessionId)?.toolType

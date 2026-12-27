@@ -54,7 +54,7 @@ func hubChatBoardState(
   if chat.awaitingInput == true || chat.status == .awaiting {
     return HubChatBoardState(column: .needsYou, failed: false, waitingReason: nil)
   }
-  if isSessionSnoozed(SessionSnoozeState(snoozedUntil: chat.snoozedUntil, snoozedAt: chat.snoozedAt)) {
+  if isSessionSnoozed(chat.snoozeState) {
     return HubChatBoardState(column: .waiting, failed: false, waitingReason: .snoozed)
   }
   switch chat.status {
