@@ -33650,7 +33650,7 @@ export function createAgentChatService(args: {
       if (usageLimitHandoffInFlight.has(managed.session.id)) return;
       // This limit already reached the chain's end, which answered it.
       if (chatFallbackChains.endAnsweredTurn(turnId)) return;
-      chatFallbackChains.queueMove(managed, turnId ?? null);
+      chatFallbackChains.queueMove(managed, turnId ?? null, { routineOwnsRetry: options?.skipAutoResume });
       return;
     }
     if (turnId && compactOnlyTurns.has(turnId)) return;
@@ -53001,8 +53001,8 @@ export function createAgentChatService(args: {
 
   /** Chat, model, and effort triples already warned that Fast did not apply. */
   const loggedOpenCodeFastFallbacks = new Set<string>();
-  /** Zen free models already attempted per turnId during automatic sibling fallback. */
-  const activeZenRetriesByTurnId = new Map<string, Set<string>>();
+  /** Sibling attempts have separate mappers but share one turn and one work history. */
+  const activeZenRetriesByTurnId = new Map<string, { triedModelIds: Set<string>; hadOutput: boolean }>();
 
   const openCodeMapperDeps = {
     activityForToolName,
@@ -53303,6 +53303,8 @@ export function createAgentChatService(args: {
     // Every ending bills what it spent, subagents included: a failed or
     // stopped turn still paid for the steps it ran.
     const doneUsage = buildOpenCodeDoneUsage(turn.mapper.usage, runtime.modelDescriptor.contextWindow);
+    const zenAttempts = activeZenRetriesByTurnId.get(turnId);
+    if (zenAttempts && doneUsage?.usage.outputTokens) zenAttempts.hadOutput = true;
     const turnCostUsd = openCodeTurnCostUsd(doneUsage, takeUnbilledOpenCodeChildCost(runtime));
     const doneCost = turnCostUsd !== undefined ? { costUsd: turnCostUsd, costSource: "provider" as const } : {};
 
@@ -53382,6 +53384,7 @@ export function createAgentChatService(args: {
       && failure.errorInfo.category === "rate_limit"
       && !turn.mapper.finalText()
       && !turn.mapper.hasToolWork()
+      && !zenAttempts?.hadOutput
       && !doneUsage?.usage.outputTokens,
     );
     // A recurring cron owns its own Zen cooldown and retry cadence; arming
@@ -54517,9 +54520,10 @@ export function createAgentChatService(args: {
       persistChatState(managed);
     };
     const isZenFreeTurn = freeModelEntry(runtime.modelDescriptor)?.source === "opencode-zen";
-    const triedZenModelIds = isZenFreeTurn
-      ? (activeZenRetriesByTurnId.get(turnId) ?? new Set<string>())
+    const zenAttempts = isZenFreeTurn
+      ? (activeZenRetriesByTurnId.get(turnId) ?? { triedModelIds: new Set<string>(), hadOutput: false })
       : undefined;
+    const triedZenModelIds = zenAttempts?.triedModelIds;
     // Not on a retry of this turn, whose model was just picked. A cold start's
     // turn has a `shownTurnId` too, so that does not tell the two apart.
     if (isZenFreeTurn && !activeZenRetriesByTurnId.has(turnId)) {
@@ -54545,9 +54549,9 @@ export function createAgentChatService(args: {
         }
       }
     }
-    if (triedZenModelIds) {
-      triedZenModelIds.add(runtime.modelDescriptor.id);
-      activeZenRetriesByTurnId.set(turnId, triedZenModelIds);
+    if (zenAttempts) {
+      zenAttempts.triedModelIds.add(runtime.modelDescriptor.id);
+      activeZenRetriesByTurnId.set(turnId, zenAttempts);
     }
     const emitZenRetryAborted = (reason: OpenCodeZenFallbackReason): void => {
       markSessionIdleWithFreshCache(managed);

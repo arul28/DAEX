@@ -1802,9 +1802,21 @@ export function createChatScheduledWorkScheduler(
     const hasReset = resetAt != null && resetAt > at;
     const retryAt = hasReset ? resetAt : Math.floor(at / 60_000) * 60_000 + ZEN_RETRY_GAP_MS;
     const next = nextCronOccurrence(schedule, at);
-    if (next == null || next >= retryAt) return false;
-    const retry = nextCronOccurrence(schedule, retryAt - 1);
-    if (retry == null || isExpired(schedule, retry) || (!hasReset && retry - next > ZEN_RETRY_GAP_MS)) return false;
+    if (next == null || next >= retryAt || isExpired(schedule, next)) return false;
+    let retry = nextCronOccurrence(schedule, retryAt - 1);
+    if (retry == null || isExpired(schedule, retry) || (!hasReset && retry - next > ZEN_RETRY_GAP_MS)) {
+      // Preserve one last real tick before expiry or a long gap. Search by
+      // time so a distant reset doesn't require enumerating every minute.
+      let end = Math.min(retryAt, schedule.expiresAt ?? retryAt);
+      retry = next;
+      while (end - retry > 60_000) {
+        const middle = retry + Math.floor((end - retry) / 2);
+        const tick = nextCronOccurrence(schedule, middle - 1);
+        if (tick != null && tick >= middle && tick < end) retry = tick;
+        else end = middle;
+      }
+      if (retry === next) return false;
+    }
     schedule.zenLimitedRuns = runs;
     schedule.fireAt = retry;
     schedule.outcomeSummary = ZEN_LIMIT_SUMMARY;

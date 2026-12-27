@@ -168,6 +168,33 @@ describe("unattended scheduled-work runaway cap", () => {
     scheduler.dispose();
   });
 
+  it.each([
+    { cron: "*/5 9 * * *", expiresAt: undefined, resetAt: null, last: 55 },
+    { cron: "*/5 * * * *", expiresAt: START + 50 * 60_000, resetAt: START + 120 * 60_000, last: 45 },
+  ])("keeps only the last eligible Zen retry before a gap or expiry ($cron)", async ({ cron, expiresAt, resetAt, last }) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(START + 29 * 60_000);
+    let state = storedState([wakeup({
+      kind: "cron", cron, timeZone: "UTC", fireAt: START + 30 * 60_000, durable: true, expiresAt, zenLimitedRuns: 2,
+    })]);
+    const fire = createFireMock();
+    const scheduler = createChatScheduledWorkScheduler({
+      loadState: () => structuredClone(state),
+      saveState: (next) => { state = structuredClone(next); },
+      isGlobalPaused: () => false,
+      sessionState: () => "active",
+      fire,
+    });
+    await scheduler.start();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await scheduler.recordTurnStarted("wake-1", "third");
+    await scheduler.recordTurnFinished("third", undefined, { completed: false, zenLimit: { resetAt } });
+    expect(scheduler.nextWakeAt("session-1")).toBe(START + last * 60_000);
+    await vi.advanceTimersByTimeAsync((last - 30) * 60_000);
+    expect(fire).toHaveBeenCalledTimes(2);
+    scheduler.dispose();
+  });
+
   it("keeps the Zen limit streak across restart, honors a reset, and lets Run now recover early", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(START);
