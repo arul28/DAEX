@@ -73,13 +73,21 @@ it.each([
   expect(await listed()).toEqual([]);
 });
 
+it("a lane that the person deletes while its agent starts says that the message may have arrived", async () => {
+  await reports("running", "running");
+  await personDeletes();
+  expect(await record()).toMatchObject({ state: "cancelled", computerDeletedBy: "person", deliveryUncertain: true });
+});
+
 it.each([
   ["still in setup", null],
   ["already failed", "The clone failed."],
 ])("a lane that the person deletes before its agent started ends quietly: %s", async (_label, error) => {
   if (error) harness.exec("update cloud_launches set state = 'failed', error = ? where launch_id = ?", error, LAUNCH);
   await personDeletes();
-  expect(await record()).toMatchObject({ state: "cancelled", computerDeleted: true });
+  const ended = await record();
+  expect(ended).toMatchObject({ state: "cancelled", computerDeleted: true });
+  expect(ended.deliveryUncertain).toBeUndefined();
   expect(await listed()).toEqual([]);
 });
 
@@ -103,7 +111,7 @@ it("a computer lost while its agent started says so, runs no prompt twice, and i
   await reports("running", "running");
   await providerLoses();
   const lost = await record();
-  expect(lost).toMatchObject({ state: "failed", computerDeleted: true });
+  expect(lost).toMatchObject({ state: "failed", computerDeleted: true, deliveryUncertain: true });
   expect(lost.error).not.toMatch(/Retry/);
   expect(lost.error).toMatch(/Check the chat/);
   await retry();

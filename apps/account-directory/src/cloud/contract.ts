@@ -4358,6 +4358,12 @@ export type CloudLaunchRecord = {
    */
   computerDeletedBy?: "person" | "other";
   /**
+   * With `computerDeleted`: the computer went while its agent stage ran, so
+   * the first message may have reached the agent. An app says to check the
+   * chat, never that the message was not sent. Absent otherwise.
+   */
+  deliveryUncertain?: boolean;
+  /**
    * A cancelled launch whose computer someone had used, cancelled without the
    * person's confirm to delete that work (`CLOUD_LAUNCH_CANCEL_DELETE_COMPUTER`):
    * the launch ended and its computer stays on the account, a plain computer,

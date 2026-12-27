@@ -587,14 +587,15 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
   const computerDeleted = row.error === LAUNCH_COMPUTER_DELETED || row.error === LEGACY_LAUNCH_COMPUTER_DELETED || row.error === LAUNCH_ENDED_WITH_COMPUTER;
   // A row that failed with its computer although its agent had started (saved before `endLaunchOfComputerStatement`
   // told the two apart) reads as that statement ends one now.
-  const agent = computerDeleted && row.state === "failed" && row.kind !== "machine" && row.kind !== "bot" && row.kind !== "runner"
-    ? stages.find((stage) => stage.id === AGENT_STAGE)?.status : undefined;
+  const agentStage = stages.find((stage) => stage.id === AGENT_STAGE)?.status ?? "pending";
+  const agent = computerDeleted && row.state === "failed" && row.kind !== "machine" && row.kind !== "bot" && row.kind !== "runner" ? agentStage : undefined;
+  const deliveryUncertain = !["pending", "skipped", "done", "warning"].includes(agentStage);
   const endedQuietly = agent === "done" || agent === "warning";
   const cancelled = row.state === "cancelled" || endedQuietly;
   const computerInUse = !retrying && !cancelled && !computerDeleted && row.instance_id != null && (row.computer_used_at != null || row.sign_in_used_at != null);
   const error = neverJoined ? JOIN_NEVER_FINISHED : retryStopped ? RETRY_STOPPED : endedQuietly ? LAUNCH_ENDED_WITH_COMPUTER
     // No Retry runs a prompt that its agent may have taken (`restartFailedLaunch`), so the error promises none.
-    : agent && agent !== "pending" && agent !== "skipped" ? COMPUTER_DELETED_AT_AGENT_START : row.error;
+    : agent && deliveryUncertain ? COMPUTER_DELETED_AT_AGENT_START : row.error;
   const snapshot = retrying ? null : parseJsonColumn<CloudLaunchSnapshotInfo | null>(row.snapshot_info_json ?? null, null, { launchId: row.launch_id, column: "snapshot_info_json" });
   return {
     launchId: row.launch_id,
@@ -616,7 +617,7 @@ export function recordOf(row: LaunchRow, now: number): CloudLaunchRecord {
     stages: ended ? stages.map((stage) => (stage.status === "running" ? { ...stage, status: cancelled ? "pending" as const : "failed" as const } : stage)) : stages,
     sessionId: row.session_id,
     error: ended && computerInUse ? keptComputerError(error, row.kind) : error,
-    ...(computerDeleted ? { computerDeleted } : {}),
+    ...(computerDeleted ? { computerDeleted, ...(deliveryUncertain ? { deliveryUncertain } : {}) } : {}),
     signIn: row.state === "waiting_for_sign_in" ? signInOfRow(row) : null,
     endNote: signInEndNoteOf({ ...row, state: neverJoined || retryStopped ? "failed" : row.state }),
     machine: row.kind === "machine" ? machineFactsOf(row) : null,
