@@ -29,12 +29,9 @@ import type { CloudDb } from "./store";
 // step (a tool call and its answer), plus a short title call for each
 // message. A usual reply is 5 to 40 calls; a long autonomous one, with
 // OpenCode's own in-chat subagents, can reach 100 to 200 before it finishes.
-// Each call sends the whole context again, up to the
-// 128K window (OpenCode compacts near it), so a long reply is around 50K to
-// 100K input tokens a call. Slowed at 200 calls or 16M input tokens: past
-// two of the longest replies with no card between them. Paused at twice that.
-// A chat's first reply starts from wherever the account's meter is, far under
-// either line after any card request.
+// Each call resends the context, so only uncached tokens advance the meter.
+// A stretch without a single card request gets a shorter trial. Once a real
+// request arrives, the normal thresholds leave room for long replies.
 //
 // The same two lines hold in money: what DAEX's own key spent on the account
 // with no card asked for (`own_key_micros`, settled by `freeModelsBar.ts`).
@@ -61,21 +58,27 @@ import type { CloudDb } from "./store";
  */
 export const METER_QUIET_RESET_MS = 24 * 60 * 60_000;
 
-/** Calls, or input tokens, with no card request before the account is slowed. */
-export const SLOW_AFTER_CALLS = 200;
+/** Before the first card request of a stretch, limit calls and uncovered spend to a short trial. */
+export const NO_CARD_TASTE_CALLS = 15;
+export const NO_CARD_PAUSE_CALLS = 40;
+const NO_CARD_TASTE_OWN_KEY_MICROS = 100_000;
+const NO_CARD_PAUSE_OWN_KEY_MICROS = 200_000;
+/** Calls, or uncached input tokens, with no card request before the account is slowed. */
+const SLOW_AFTER_CALLS = 200;
 const SLOW_AFTER_INPUT_TOKENS = 16_000_000;
 /** Calls, or input tokens, with no card request before the account is paused (`free_models_no_cards`). */
-export const PAUSE_AFTER_CALLS = 400;
+const PAUSE_AFTER_CALLS = 400;
 const PAUSE_AFTER_INPUT_TOKENS = 32_000_000;
 /** DAEX's own money, in micros, spent with no card request before the account is slowed ($0.50), then paused ($1.00). */
 const SLOW_AFTER_OWN_KEY_MICROS = 500_000;
 const PAUSE_AFTER_OWN_KEY_MICROS = 1_000_000;
 /** A call on DAEX's own key that starts within this time of a card request is that request's: a long reply runs on. */
-const CARD_COVERS_MS = 30 * 60_000;
+const CARD_COVERS_MS = 45 * 60_000;
 /** Card requests in a row with no ad to show that pause the models only DAEX's own key runs (`free_models_no_ads`). */
 const NO_FILL_PAUSE_STREAK = 10;
 
 export type FreeModelMeter = {
+  card_at: number | null;
   calls: number;
   input_tokens: number;
   own_key_micros: number;
@@ -86,13 +89,18 @@ export type FreeModelMeter = {
 };
 
 export async function readFreeModelMeter(env: CloudDb, userId: string): Promise<FreeModelMeter | null> {
-  return env.DB.prepare("select calls, input_tokens, own_key_micros, no_fill_streak, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
+  return env.DB.prepare("select card_at, calls, input_tokens, own_key_micros, no_fill_streak, slowed_at, paused_at, updated_at from cloud_free_model_meters where user_id = ?")
     .bind(userId).first<FreeModelMeter>();
 }
 
 /** Where the meter puts the account now, or null while it runs normally. */
-export function throttleOf(meter: Pick<FreeModelMeter, "calls" | "input_tokens" | "own_key_micros" | "updated_at"> | null, now: number): CloudFreeModelsThrottle | null {
+export function throttleOf(meter: Pick<FreeModelMeter, "card_at" | "calls" | "input_tokens" | "own_key_micros" | "updated_at"> | null, now: number): CloudFreeModelsThrottle | null {
   if (!meter || now - meter.updated_at > METER_QUIET_RESET_MS) return null;
+  if (meter.card_at == null) {
+    if (meter.calls >= NO_CARD_PAUSE_CALLS || meter.own_key_micros >= NO_CARD_PAUSE_OWN_KEY_MICROS) return "paused";
+    if (meter.calls >= NO_CARD_TASTE_CALLS || meter.own_key_micros >= NO_CARD_TASTE_OWN_KEY_MICROS) return "slowed";
+    return null;
+  }
   if (meter.calls >= PAUSE_AFTER_CALLS || meter.input_tokens >= PAUSE_AFTER_INPUT_TOKENS || meter.own_key_micros >= PAUSE_AFTER_OWN_KEY_MICROS) return "paused";
   if (meter.calls >= SLOW_AFTER_CALLS || meter.input_tokens >= SLOW_AFTER_INPUT_TOKENS || meter.own_key_micros >= SLOW_AFTER_OWN_KEY_MICROS) return "slowed";
   return null;
@@ -115,7 +123,7 @@ export async function noteRealFill(env: CloudDb, userId: string): Promise<void> 
 }
 
 /**
- * What a call on DAEX's own key cost, once settled, where no card request covers it: none in the half hour before the
+ * What a call on DAEX's own key cost, once settled, where no card request covers it: none in the 45 minutes before the
  * call started, and none since (which started the meter over). By the call's own time, never the settle's: a stopped
  * answer's cost can come hours later, after a quiet day started the meter over, and then isn't this stretch's
  * (`since_at`). Only while its hold is there, so a second settle adds nothing.
@@ -140,13 +148,14 @@ export function meterCallStatement(env: CloudDb, userId: string, now: number): D
       input_tokens = case when ${quiet} then 0 else input_tokens end,
       own_key_micros = case when ${quiet} then 0 else own_key_micros end,
       since_at = case when ${quiet} then excluded.since_at else min(since_at, excluded.since_at) end,
+      card_at = case when ${quiet} then null else card_at end,
       slowed_at = case when ${quiet} then null else slowed_at end,
       paused_at = case when ${quiet} then null else paused_at end,
       updated_at = excluded.updated_at
   `).bind(userId, now, now);
 }
 
-/** A call's input tokens, once its usage is in. */
+/** A call's uncached input tokens, once its usage is in. */
 export function meterTokensStatement(env: CloudDb, userId: string, inputTokens: number, now: number): D1PreparedStatement {
   return env.DB.prepare("update cloud_free_model_meters set input_tokens = input_tokens + ?, updated_at = ? where user_id = ?")
     .bind(inputTokens, now, userId);

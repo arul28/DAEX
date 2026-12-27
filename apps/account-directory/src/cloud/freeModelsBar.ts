@@ -10,10 +10,10 @@ import { tokenCount } from "./freeModelsStream";
 
 /**
  * DAEX Free Models' daily allowance: one bar per account and UTC day, on
- * every plan and for every model. 100% is `free_models_fallback_account_daily_usd`
- * of model cost. A call on DAEX's own key takes its real cost off it; a call
+ * every plan, sized by the account's plan and network limits.
+ * A call on DAEX's own key takes its real cost off it; a call
  * on Gravity takes `free_models_gravity_weight_pct` of what its tokens would
- * have cost. At 0% every model stops until midnight UTC. Clients get the
+ * have cost. A zero-weight call can run even at 0% left. Clients get the
  * percentage and the reset only, never money.
  *
  * Two more limits hold only what DAEX's own key pays, both read in the same
@@ -53,8 +53,8 @@ export type ParkedHold = AllowanceHold & { micros: number; alias: string; genera
 export const usdMicros = (usd: string): number => Math.round(Number(usd) * 1_000_000);
 
 /** One account's day in micros: what 100% of the bar is. The setting never goes under `TIGHT_BAR_MICROS`. */
-const barMicrosOf = (tight: boolean, settings: CloudSettings): number =>
-  tight ? TIGHT_BAR_MICROS : usdMicros(settings.free_models_fallback_account_daily_usd);
+const barMicrosOf = (tight: boolean, paid: boolean, settings: CloudSettings): number =>
+  tight ? TIGHT_BAR_MICROS : usdMicros(paid ? settings.free_models_paid_account_daily_usd : settings.free_models_fallback_account_daily_usd);
 
 /** The account's bar now. */
 export async function readFreeModelsBar(env: GravityEnv, userId: string, settings: CloudSettings, now: number): Promise<FreeModelsBar> {
@@ -63,8 +63,8 @@ export async function readFreeModelsBar(env: GravityEnv, userId: string, setting
     select coalesce((select micros + gravity_micros from cloud_free_model_spend where day = ?1 and user_id = ?2), 0)
       + coalesce((select sum(micros) from cloud_free_model_holds where day = ?1 and user_id = ?2 and created_at < ?3), 0) as used
   `).bind(day, userId, now - HOLD_STALE_MS).first<{ used: number }>();
-  const { tight } = await freeAccountLimits(env, userId, now);
-  return { day, usedMicros: row?.used ?? 0, limitMicros: barMicrosOf(tight, settings) };
+  const { tight, paid } = await freeAccountLimits(env, userId, now);
+  return { day, usedMicros: row?.used ?? 0, limitMicros: barMicrosOf(tight, paid, settings) };
 }
 
 export const barEmpty = (bar: FreeModelsBar): boolean => bar.usedMicros >= bar.limitMicros;
@@ -111,8 +111,8 @@ const DAY_MONEY_CTE = `
  */
 export async function holdAllowance(env: GravityEnv, userId: string, cost: HoldCost, settings: CloudSettings, now: number): Promise<AllowanceHold | HoldRefusal> {
   const day = utcDay(now);
-  const { unverified, tight } = await freeAccountLimits(env, userId, now);
-  const barMicros = barMicrosOf(tight, settings);
+  const { unverified, tight, paid } = await freeAccountLimits(env, userId, now);
+  const barMicros = barMicrosOf(tight, paid, settings);
   const ownKeyMicros = unverified ? UNVERIFIED_OWN_KEY_MICROS : null;
   const fleetMicros = usdMicros(settings.free_models_fallback_hard_daily_usd);
   const staleBefore = now - HOLD_STALE_MS;
@@ -236,10 +236,12 @@ function noteBarSteps(env: GravityEnv, userId: string, day: string, after: Spend
   if (!after || after.user_id.startsWith(CLOUD_DELETED_ACCOUNT_PREFIX)) return;
   const used = after.micros + after.gravity_micros;
   const crossedOf = (limit: number) => BAR_STEPS.filter((step) => used * 100 >= limit * step && (used - micros) * 100 < limit * step);
-  // Nearly every charge crosses nothing on either bar, and then which one the account has isn't read.
-  if (![false, true].some((tight) => crossedOf(barMicrosOf(tight, settings)).length)) return;
+  // Skip the account read unless a threshold was crossed on at least one possible bar.
+  const limits = [TIGHT_BAR_MICROS, barMicrosOf(false, false, settings), barMicrosOf(false, true, settings)];
+  if (!limits.some((limit) => crossedOf(limit).length)) return;
   const work = (async () => {
-    const crossed = crossedOf(barMicrosOf((await freeAccountLimits(env, userId, now)).tight, settings));
+    const { tight, paid } = await freeAccountLimits(env, userId, now);
+    const crossed = crossedOf(barMicrosOf(tight, paid, settings));
     if (!crossed.length) return;
     const [account, top] = await Promise.all([
       env.DB.prepare("select plan, stripe_status, paid_plan, comp_plan from cloud_accounts where user_id = ?").bind(userId).first<Pick<AccountRow, "plan" | "stripe_status" | "paid_plan" | "comp_plan">>(),
@@ -275,6 +277,6 @@ export async function barReportLine(env: GravityEnv, day: string, settings: Clou
   const models = rows.filter((row) => row.kind.startsWith(MODEL_KIND)).map((row) => `${row.kind.slice(MODEL_KIND.length)} $${(row.count / 1_000_000).toFixed(2)}`);
   if (!models.length) return null;
   const passed = (step: number) => rows.find((row) => row.kind === `fm_bar:${step}`)?.count ?? 0;
-  return `DAEX Free Models daily bar ($${settings.free_models_fallback_account_daily_usd} each, Gravity at ${settings.free_models_gravity_weight_pct}%): `
+  return `DAEX Free Models daily bar (Free $${settings.free_models_fallback_account_daily_usd}, paid $${settings.free_models_paid_account_daily_usd}, restricted Free $${(TIGHT_BAR_MICROS / 1_000_000).toFixed(2)}, Gravity at ${settings.free_models_gravity_weight_pct}%): `
     + `${models.join(", ")}; ${passed(50)} accounts passed 50%, ${passed(80)} passed 80%, ${passed(100)} reached the end.`;
 }

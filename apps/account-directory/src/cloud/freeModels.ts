@@ -37,6 +37,7 @@ import {
   clearFreeViewers,
   FREE_MODELS_OLDEST_ANSWER_VERSION,
   FREE_MODELS_OTHER_PROVIDERS_VERSION,
+  LAUNCH_CLAIM_MS,
   freeYesHolds,
   honorFreeGpc,
   outsideInferenceCountries,
@@ -71,16 +72,19 @@ import {
   ACCOUNT_MINUTE_MESSAGE,
   AD_CHECK_MESSAGE,
   AD_CHECK_WAIT_SECONDS,
+  BACKGROUND_SLOWED_MESSAGE,
   BUSY_MESSAGE,
   CONNECT_GITHUB_ALL_MODELS_MESSAGE,
   DAY_USED_MESSAGE,
   FLEET_DAY_USED_ALL_MODELS_MESSAGE,
   FLEET_DAY_USED_MESSAGE,
   GRAVITY_DAY_USED_MESSAGE,
+  MODEL_DAY_USED_MESSAGE,
   NETWORK_LIMIT_MESSAGE,
   OWN_COMPUTER_CONSENT_MESSAGE,
   SLOWED_MESSAGE,
   STATUS,
+  USER_SLOWED_MESSAGE,
   countryRefusalMessage,
   defaultScope,
   openAiError,
@@ -112,11 +116,11 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  *   account adds a card or moves to a paid plan;
  * - the account's yes to the ADE Free Models sheet, for the current terms;
  * - someone has the chat open in ADE (`POST /seen` from their device): a
- *   record no older than 10 minutes, or a turn still running (a call in the
- *   last 5 minutes) with a record no older than an hour. Automations,
+ *   record no older than 15 minutes, or a turn still running (a call in the
+ *   last 10 minutes) slowed for up to 3 hours since the last look. Automations,
  *   scheduled wakes and chats nobody watches get nothing;
  * - the watcher is in Gravity's inference countries (`GRAVITY_INFERENCE_COUNTRIES`,
- *   default US/CA), OR in a Gravity ad country (`GRAVITY_COUNTRIES`, default
+ *   default US/CA/GB/AU), OR in a Gravity ad country (`GRAVITY_COUNTRIES`, default
  *   US/CA/GB/AU) while DAEX's own-key fallback is on (those calls route
  *   strictly to DAEX's own key and never hit Gravity Inference);
  * - cards (`freeModelsMeter.ts`): an account that keeps calling with no card
@@ -127,8 +131,8 @@ import { isCompAccount, isProduction, loadAccount, logCloud, planIdOf, reportClo
  *   none for ten of this account's card requests in a row, `free_models_no_ads`
  *   until a real one), and the network's limits for unverified accounts
  *   (`unverifiedLimit`, `free_models_connect_github`). Gravity's models go on;
- * - the account's daily bar (`freeModelsBar.ts`), one for every model: a
- *   refusal once it is used up. DAEX's own key has two smaller limits: an
+ * - the account's daily bar (`freeModelsBar.ts`): zero-weight Gravity calls
+ *   can continue after it runs out. DAEX's own key has two smaller limits: an
  *   unverified account (`free_models_connect_github`), and
  *   every account's day together;
  * - for a call that goes to Gravity, ADE's minute there (a 429) and
@@ -169,13 +173,16 @@ const DEFAULT_INFERENCE_BASE = "https://inference.trygravity.ai/v1";
 const GRAVITY_UNCOVERED = "gravity_turn_uncovered";
 const isUncovered = (refusal: UpstreamRefusal): boolean => refusal.status === 403 && refusal.code === GRAVITY_UNCOVERED;
 const GRAVITY_COUNTRY = "unsupported_country_region_territory";
-/** Gravity's retry-safe answer when its own provider is at capacity, for seconds: any other 429 is a limit of its own. */
-const atCapacity = (refusal: UpstreamRefusal): boolean => refusal.status === 429 && refusal.code === "provider_rate_limited";
+/** A per-user limit takes precedence even if the body names a different 429. */
+const userSlowed = (r: UpstreamRefusal): boolean => r.status === 429 && (r.code === "user_slowed" || r.gravityLimit === "user_slowed");
+const atCapacity = (r: UpstreamRefusal): boolean => r.status === 429 && r.code === "provider_rate_limited" && !userSlowed(r);
+const userSuspended = (r: UpstreamRefusal): boolean => r.status === 403 && r.code === "gravity_user_suspended";
+const policyDeclined = (r: UpstreamRefusal): boolean => r.status === 400 && r.code === "gravity_content_policy";
 /** A model Gravity no longer serves: a 400 with no code ("Unsupported model.", seen live 2026-12-15). */
 const modelGone = ({ status, code, message }: UpstreamRefusal): boolean =>
   status === 404 || (status === 400 && (code === "model_not_found" || /\b(unsupported|unknown) model\b/i.test(message)));
 /** Gravity's failures that end by themselves: down (a 5xx), or a limit of its own (a 429 but the capacity one). Sentry hears of them by rate (`noteGravityFailure`). */
-const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 500 || (refusal.status === 429 && !atCapacity(refusal));
+const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 500 || (refusal.status === 429 && !atCapacity(refusal) && !userSlowed(refusal));
 /**
  * Gravity can't serve the call, and no model ran. Some of these end by themselves (`clearsByItself`). The rest last
  * until the owner acts, so each is reported at once: DAEX's key or account refused there (401, 402, 403, 423), or a
@@ -183,9 +190,11 @@ const clearsByItself = (refusal: UpstreamRefusal): boolean => refusal.status >= 
  * a 424 (the model answered).
  */
 const gravityFailed = (refusal: UpstreamRefusal): boolean =>
-  clearsByItself(refusal) || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY) || modelGone(refusal);
-/** A stream Gravity hasn't started to answer in this long has failed: the call goes to the fallback. */
-const GRAVITY_STREAM_START_MS = 60_000;
+  !userSuspended(refusal) && !policyDeclined(refusal) && (
+    clearsByItself(refusal) || [401, 402, 423].includes(refusal.status) || (refusal.status === 403 && refusal.code !== GRAVITY_COUNTRY) || modelGone(refusal)
+  );
+/** Slow start can delay the first token by three minutes. Leave another ten seconds for transit. */
+const GRAVITY_STREAM_START_MS = 190_000;
 /** Gravity's request size limit. */
 const GRAVITY_MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 /**
@@ -198,10 +207,10 @@ const MAX_OUTPUT_TOKENS = 65_536;
 /** Calls one account may send Gravity a UTC day: under its own limit for one person (3,000). Past it, DAEX's own key takes them. */
 const GRAVITY_DAILY_REQUESTS = 2_900;
 /** A person "has the chat open" when a device of theirs said so this recently. */
-const VIEWER_FRESH_MS = 10 * 60_000;
+const VIEWER_FRESH_MS = 15 * 60_000;
 /** A turn still running: its last call this recently, with the person's record no older than `RUNNING_VIEWER_MS`. */
-const RUNNING_TURN_MS = 5 * 60_000;
-const RUNNING_VIEWER_MS = 60 * 60_000;
+const RUNNING_TURN_MS = 10 * 60_000;
+const RUNNING_VIEWER_MS = 3 * 60 * 60_000;
 
 /** `/cloud/free-models/*`, or null for any other path. */
 export async function routeFreeModels(request: Request, path: string, env: GravityEnv, userId: string, now: number, waitUntil?: CloudWaitUntil): Promise<Response | null> {
@@ -250,9 +259,12 @@ export async function offeredFreeModels(
   settings: CloudSettings,
   now: number,
   ownKeyOpen?: boolean,
+  options?: { paidAccount?: boolean; allowOtherProviders?: boolean },
 ): Promise<AdeFreeModel[]> {
-  const ownKey = (await ownKeyReaches(env, userId, settings)) && (ownKeyOpen ?? await ownKeyTakesCalls(env, now, settings));
-  return ADE_FREE_MODELS.filter((model) => GRAVITY_MODELS[model.alias] || (ownKey && servedOnOwnKey(model.alias)));
+  const paidAccount = options?.paidAccount ?? true;
+  const allowOtherProviders = options?.allowOtherProviders ?? true;
+  const ownKey = allowOtherProviders && (await ownKeyReaches(env, userId, settings)) && (ownKeyOpen ?? await ownKeyTakesCalls(env, now, settings));
+  return ADE_FREE_MODELS.filter((model) => (!model.paidOnly || paidAccount) && (GRAVITY_MODELS[model.alias] || (ownKey && servedOnOwnKey(model.alias))));
 }
 
 /**
@@ -271,27 +283,40 @@ async function stateOf(env: GravityEnv, account: AccountRow, who: SponsoredReque
     readFreeModelsBar(env, userId, settings, now),
     ownKeyTakesCalls(env, now, settings),
   ]);
-  const offered = await offeredFreeModels(env, userId, settings, now, ownKeyOpen);
+  const legacyGravityOnlyConsent = !outsideInference && consent?.consent === "granted" && !yesNamesOtherProviders(consent);
+  const offered = await offeredFreeModels(env, userId, settings, now, ownKeyOpen, { allowOtherProviders: !legacyGravityOnlyConsent });
   const fallbackEnabled = fallbackMode(env, settings) !== "off";
   const outside = outsideInference && !(adsCountryHas(env, who.country) && fallbackEnabled);
   const fallbackPaused = outsideInference && !outside && !ownKeyOpen;
   const available = !outside && !fallbackPaused;
-  const visibleModels = outsideInference ? offered.filter((model) => servedOnOwnKey(model.alias)) : offered;
+  const allVisible = outsideInference ? offered.filter((model) => servedOnOwnKey(model.alias)) : offered;
+  const freePlan = planIdOf(account) === "free";
+  const visibleForPlan = freePlan ? allVisible.filter((model) => !model.paidOnly) : allVisible;
+  const upgradeModelIds = freePlan ? allVisible.filter((model) => model.paidOnly).map((model) => model.id) : [];
   const throttle = throttleOf(meter, now);
-  // UK/AU calls run exclusively on DAEX's own key, which requires terms naming other providers (v2+).
+  const [noBar, background, format] = await Promise.all([
+    available && !outsideInference && fallbackMode(env, settings) !== "only" && Number(settings.free_models_gravity_weight_pct) === 0 && hasGravityRoom(env, bar.day, userId),
+    available && !throttle && hasBackgroundTurn(env, userId, now),
+    sponsoredFormatOf(env, userId, settings, now, available),
+  ]);
+  const noBarModelIds = noBar ? visibleForPlan.filter((model) => GRAVITY_MODELS[model.alias]).map((model) => model.id) : [];
+  // Fallback-only countries require terms naming other providers (v2+).
   const shownConsent = outsideInference && available && consent?.consent === "granted" && !yesNamesOtherProviders(consent)
     ? null
     : shownFreeConsent(consent, who);
   return {
-    modelIds: visibleModels.map((model) => model.id),
+    modelIds: visibleForPlan.map((model) => model.id),
+    ...(upgradeModelIds.length ? { upgradeModelIds } : {}),
+    ...(noBarModelIds.length ? { noBarModelIds } : {}),
     available,
     ...(outside ? { reason: "country" as const } : fallbackPaused ? { reason: "unavailable" as const } : {}),
     consent: shownConsent,
     // The cards in these chats show where the account's sponsored cards do: its A/B arm, the same on every machine.
-    format: await sponsoredFormatOf(env, userId, settings, now, available),
+    format,
     test: !inference.live,
     ...(locked ? { locked } : {}),
-    ...(throttle ? { throttle } : {}),
+    ...(throttle ? { throttle, throttleReason: "no_cards" as const }
+      : background ? { throttle: "slowed" as const, throttleReason: "background" as const } : {}),
     usage: usageOfBar(bar),
   };
 }
@@ -413,9 +438,13 @@ async function handleSeen(request: Request, env: GravityEnv, userId: string, now
 async function handleModels(env: GravityEnv, userId: string, now: number): Promise<Response> {
   const settings = await readCloudSettings(env);
   if (!(await inferenceReaches(env, userId, await inferenceSwitch(env, settings)))) return refusal("free_models_off");
+  const [account, consent] = await Promise.all([loadAccount(env, userId, now), readFreeConsent(env, userId)]);
+  const paidAccount = planIdOf(account) !== "free";
+  const allowOtherProviders = consent?.consent !== "granted" || yesNamesOtherProviders(consent);
+  const offered = await offeredFreeModels(env, userId, settings, now, undefined, { paidAccount, allowOtherProviders });
   return json({
     object: "list",
-    data: (await offeredFreeModels(env, userId, settings, now)).map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
+    data: offered.map((model) => ({ id: model.alias, object: "model", created: 0, owned_by: "ade-free" })),
   });
 }
 
@@ -482,14 +511,16 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     await claimLaunchViewer(env, userId, chatId, now);
     viewer = await readViewer();
   }
-  if (!viewer?.ip || !watched(viewer, chat, now)) return refuse("free_models_not_watched");
+  const watchState = watched(viewer, chat, now);
+  if (!viewer?.ip || watchState === "unwatched") return refuse("free_models_not_watched");
+  const backgroundSlowed = watchState === "background";
   // The inference caller may share a VM egress IP with unrelated accounts.
   // Only the trusted viewer record identifies the network that opened the chat.
   const viewerRequest = new Request(request.url, { headers: { "cf-connecting-ip": viewer.ip } });
   // Every call counts there, and past the limit none goes on DAEX's own key: Gravity's models still answer.
   const networkFull = (await unverifiedLimit(env, viewerRequest, account, "free_model_turn", now, waitUntil)).refusal != null;
   // The person's country, from their device: the chat's machine may be anywhere.
-  // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES` (UK, AU)
+  // Countries in `GRAVITY_COUNTRIES` outside `GRAVITY_INFERENCE_COUNTRIES`
   // are served strictly on DAEX's own key (never Gravity Inference) when fallback is on.
   const fallbackOnlyCountry = outsideInferenceCountries(env, viewer.country);
   const fallbackEnabled = fallbackMode(env, settings) !== "off";
@@ -527,7 +558,12 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       await serveCards();
       return refuse("free_models_no_cards");
     }
-    if (!(await takeRequest(env, userId, "free_models_slowed", now))) return untilNextMinute(refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
+  }
+  // A background turn with a slowed meter takes just one slot. The meter has priority, as in account state.
+  if ((throttle || backgroundSlowed) && !(await takeRequest(env, userId, "free_models_slowed", now))) {
+    return untilNextMinute(throttle
+      ? refuse("free_models_no_cards", SLOWED_MESSAGE, 429, { scope: "slowed" })
+      : refuse("free_models_not_watched", BACKGROUND_SLOWED_MESSAGE, 429, { scope: "slowed" }), now);
   }
   const day = utcDay(now);
   // The minute's limits wait, they don't fail the turn: a 429 OpenCode waits out until the window frees.
@@ -544,15 +580,18 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     return openAiError("bad_request", UNREADABLE_REQUEST_MESSAGE, 400);
   }
   const model = typeof body.model === "string" ? adeFreeModelByAlias(body.model) ?? adeFreeModelById(body.model) : null;
+  if (model?.paidOnly && plan === "free") return refuse("free_models_plan_required");
   const gravityModel = model ? GRAVITY_MODELS[model.alias] : undefined;
   const allowedOnOwnKey = model != null && servedOnOwnKey(model.alias) && (await ownKeyReaches(env, userId, settings));
   // Not on Gravity: only DAEX's own key runs it, where that reaches the account.
-  // Outside Gravity Inference countries (UK/AU): only models served on DAEX's own key run.
+  // Outside Gravity Inference countries: only models served on DAEX's own key run.
   if (!model || (!gravityModel && !allowedOnOwnKey) || (fallbackOnlyCountry && !servedOnOwnKey(model.alias))) {
     return refuse("free_models_unknown_model");
   }
   // A call that never uses Gravity: a model only DAEX's own key runs, or a viewer outside Gravity's countries.
   const fallbackOnly = !gravityModel || fallbackOnlyCountry;
+  // Version-1 consent named only Gravity; routing chat content to OpenRouter/other providers requires version 2+.
+  if (fallbackOnly && !yesNamesOtherProviders(consent)) return refuse("free_models_consent");
   // DAEX pays for it, and no ad has come for ten of this account's card requests in a row: it waits for a real one.
   if (fallbackOnly && noAdsHere(meter)) {
     // The turn's own ad request may be the one that ends it: the call comes again in a moment.
@@ -562,12 +601,17 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   }
   // A 403 in OpenAI's shape: OpenCode would send a bare 429 again and again.
   if (fallbackOnly && networkFull) return refuse("free_models_connect_github", NETWORK_LIMIT_MESSAGE, undefined, { scope: "network" });
-  // The day's bar is a refusal: waiting would hold the turn until midnight.
-  if (barEmpty(await readFreeModelsBar(env, userId, settings, now))) return refuse("free_models_limit", DAY_USED_MESSAGE);
+  const bar = await readFreeModelsBar(env, userId, settings, now);
+  const isBarEmpty = barEmpty(bar);
+  const gravityWeightPct = Number(settings.free_models_gravity_weight_pct);
+  const forcedFallback = fallbackMode(env, settings) === "only";
+  if (isBarEmpty && (fallbackOnly || gravityWeightPct > 0 || forcedFallback)) {
+    const canSwitch = !fallbackOnlyCountry && !forcedFallback && gravityWeightPct === 0 && await hasGravityRoom(env, day, userId);
+    return refuse("free_models_limit", canSwitch ? MODEL_DAY_USED_MESSAGE : DAY_USED_MESSAGE);
+  }
 
-  // Whether DAEX's own key may take this call (`freeModelsFallback.ts`). One that Gravity can serve stays there for an account the meter slowed or that gets no ads, on a network past
-  // its limit for unverified accounts, and under a yes to terms that name only Gravity.
-  const staysOnGravity = !fallbackOnly && (throttle != null || noAdsHere(meter) || networkFull || !yesNamesOtherProviders(consent));
+  // Never route a zero-weight call onto the paid key when the bar is empty, even on failure or a sticky route.
+  const staysOnGravity = !fallbackOnly && (isBarEmpty || backgroundSlowed || throttle != null || noAdsHere(meter) || networkFull || !yesNamesOtherProviders(consent));
   const mayUseOwnKey = async (): Promise<boolean> => !staysOnGravity && await ownKeyAnswers();
   // Which upstream the call tries first, decided once. DAEX's key first, while it can take calls: at `only`, every
   // call; otherwise a chat whose present stretch there started in the last few minutes (a change of upstream loses
@@ -593,7 +637,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   };
   /** Takes the call's place at Gravity: every account's minute there, and the account's own day there. A used-up day takes none of the minute. */
   const takeGravity = async (): Promise<"ok" | "minute" | "day"> => {
-    if ((await countOf(env, day, userId, "fm_gravity")) >= GRAVITY_DAILY_REQUESTS) return "day";
+    if (!(await hasGravityRoom(env, day, userId))) return "day";
     if (!(await takeRequest(env, ALL, "free_models_all", now))) return "minute";
     return (await countUnder(env, day, userId, "fm_gravity", GRAVITY_DAILY_REQUESTS)) ? "ok" : "day";
   };
@@ -613,6 +657,11 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       meterCallStatement(env, userId, now),
     ]);
   };
+  /** Refreshes this chat's `last_at` while a long stream stays open so chat-scoped timed cards remain eligible. */
+  const touchChat = (): void => {
+    void keep(env.DB.prepare("update cloud_free_model_chats set last_at = max(last_at, ?) where user_id = ? and chat_id = ?")
+      .bind(Date.now(), userId, chatId).run().catch(() => undefined));
+  };
   /** Why DAEX's key had no room for this call. */
   const ownKey: { full: HoldRefusal | null } = { full: null };
   const viaFallback = async (gravity: FallbackCall["gravity"], count: () => Promise<void>): Promise<Response | null> => {
@@ -621,6 +670,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       env, userId, chatId, body, model, settings, now, signal: request.signal, gravity, count, keep,
       sessionId: await ownKeySessionId(userId, chatId),
       recordTokens: (usage) => recordUsage(env, userId, chatId, null, usage, Date.now()),
+      onActivity: touchChat,
     });
     if (!result) return null;
     // Gravity may still take the call; a model with no other upstream says why.
@@ -628,6 +678,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
       ownKey.full = result.refusal;
       return gravity === "never" ? noRoom(result.refusal) : null;
     }
+    if (result.kind === "context_exceeded") return contextExceeded(model);
     if (result.kind === "answer") return result.response;
     if (result.kind === "cancelled") return openAiError("cancelled", "The request was cancelled.", 499);
     if (result.kind === "unavailable") return refuse("free_models_unavailable", undefined, undefined, { scope: "upstream", upstream: "fallback" });
@@ -661,6 +712,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
   if (place === "minute") return (await fallbackAfterGravity("busy", countCall)) ?? busy();
   // The account's day at Gravity: its other calls run on DAEX's key, off the same bar. Only a full bar is worth a wait.
   if (place === "day") {
+    if (isBarEmpty) return refuse("free_models_limit", DAY_USED_MESSAGE);
     const answer = await fallbackAfterGravity("failed", countCall);
     if (answer) return answer;
     const { full } = ownKey;
@@ -723,6 +775,15 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     refused ??= await readRefusal(upstream);
     // Counted, as a call Gravity's capacity refused is: the 429 OpenCode waits out, as that one's.
     if (minuteFull) return (await fallbackAfterGravity("busy")) ?? busy();
+    // A user's restriction or content decision never sends this call to another provider or affects other accounts.
+    if (userSlowed(refused)) {
+      return retryAfter(refuse("free_models_limit", USER_SLOWED_MESSAGE, 429, { scope: "slowed", upstream: "gravity" }), refused.retryAfterMs ?? 60_000);
+    }
+    if (userSuspended(refused)) {
+      logCloud("cloud.free_models.user_suspended", { userId });
+      return refuse("free_models_unavailable", "Free model access is paused for your account. Please contact support.", 403);
+    }
+    if (policyDeclined(refused)) return refuse("free_models_unavailable", "We can't help with this request.", 400);
     const failed = gravityFailed(refused);
     const passes = clearsByItself(refused);
     const reported = { status: refused.status, code: refused.code || `http_${refused.status}` };
@@ -748,7 +809,7 @@ async function handleChat(request: Request, env: GravityEnv, userId: string, now
     // An answer stopped before its usage still takes its request off the bar, by the request's size.
     const watched = watchedStream(upstream.body!, usageReader(), (found) => (found
       ? record(found.usage, found.model)
-      : charge({ prompt_tokens: estimatedInputTokens(JSON.stringify(outgoing).length, outgoing.messages) })));
+      : charge({ prompt_tokens: estimatedInputTokens(JSON.stringify(outgoing).length, outgoing.messages) })), touchChat);
     return new Response(watched, { status: upstream.status, headers });
   }
   const relayed = relayPlain(await upstream.text(), upstream.status, headers);
@@ -782,11 +843,6 @@ const isChatId = (chatId: string): boolean => ROW_ID.test(chatId) && !chatId.toL
 const LAUNCH_VIEWER_PREFIX = "launch:";
 /** The user agent the iPhone app reports itself with (`hashedEmailFor` in `gravity.ts`). */
 const IOS_APP_UA_PREFIX = "DAEX-iOS/";
-/**
- * How long a launch's stand-in waits for its chat's first call: a new DAEX
- * Cloud computer can take this long to start, clone and run the chat.
- */
-const LAUNCH_CLAIM_MS = 30 * 60_000;
 
 /**
  * A person launched a chat on an ADE Free Model on ADE Cloud (`launches.ts`):
@@ -836,9 +892,23 @@ async function claimLaunchViewer(env: GravityEnv, userId: string, chatId: string
 }
 
 /** Whether someone has the chat open: a fresh record, or a running turn with a recent one. */
-function watched(viewer: ViewerRow, chat: { last_at: number } | null, now: number): boolean {
-  if (now - viewer.seen_at <= VIEWER_FRESH_MS) return true;
-  return chat != null && now - chat.last_at <= RUNNING_TURN_MS && now - viewer.seen_at <= RUNNING_VIEWER_MS;
+function watched(viewer: ViewerRow | null, chat: { last_at: number } | null, now: number): "active" | "background" | "unwatched" {
+  if (!viewer?.ip) return "unwatched";
+  if (now - viewer.seen_at <= VIEWER_FRESH_MS) return "active";
+  return chat != null && now - chat.last_at <= RUNNING_TURN_MS && now - viewer.seen_at <= RUNNING_VIEWER_MS ? "background" : "unwatched";
+}
+
+/** Account-wide notice only. Each call checks the viewer of its own chat (`watched`). */
+async function hasBackgroundTurn(env: GravityEnv, userId: string, now: number): Promise<boolean> {
+  const row = await env.DB.prepare(`
+    select 1 from cloud_free_model_chats c join cloud_free_model_viewers v on v.user_id = c.user_id and v.chat_id = c.chat_id
+    where c.user_id = ? and c.last_at >= ? and v.ip is not null and v.seen_at < ? and v.seen_at >= ? limit 1
+  `).bind(userId, now - RUNNING_TURN_MS, now - VIEWER_FRESH_MS, now - RUNNING_VIEWER_MS).first();
+  return row != null;
+}
+
+async function hasGravityRoom(env: GravityEnv, day: string, userId: string): Promise<boolean> {
+  return (await countOf(env, day, userId, "fm_gravity")) < GRAVITY_DAILY_REQUESTS;
 }
 
 /**
@@ -886,22 +956,30 @@ async function recordUsage(env: GravityEnv, userId: string, chatId: string, mode
   const lastUsage = model == null ? null : JSON.stringify({ model, inputTokens, cachedInputTokens, outputTokens });
   await env.DB.batch([
     env.DB.prepare(`
-      update cloud_free_model_chats set input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?, output_tokens = output_tokens + ?,
+      update cloud_free_model_chats set last_at = max(last_at, ?), input_tokens = input_tokens + ?, cached_input_tokens = cached_input_tokens + ?, output_tokens = output_tokens + ?,
         last_usage_json = coalesce(?, last_usage_json), last_usage_at = case when ? is null then last_usage_at else ? end
       where user_id = ? and chat_id = ?
-    `).bind(inputTokens, cachedInputTokens, outputTokens, lastUsage, lastUsage, now, userId, chatId),
-    meterTokensStatement(env, userId, inputTokens, now),
+    `).bind(now, inputTokens, cachedInputTokens, outputTokens, lastUsage, lastUsage, now, userId, chatId),
+    meterTokensStatement(env, userId, Math.max(0, inputTokens - cachedInputTokens), now),
     add("fm_input_tokens", inputTokens),
     add("fm_cached_input_tokens", cachedInputTokens),
     add("fm_output_tokens", outputTokens),
   ]);
 }
 
+function contextExceeded(model: AdeFreeModel): Response {
+  return openAiError(
+    "context_length_exceeded",
+    `This model's maximum context length is ${model.contextWindow} tokens. However, your messages resulted in more tokens. Please reduce the length of the messages.`,
+    400,
+  );
+}
+
 /** A context error, in any of the ways a provider says it. */
 const CONTEXT_ERROR = /context[\s_-]*(length|window)|maximum context|too many tokens|prompt is too long|input is too long|exceeds? the (model'?s? )?(context|token) (limit|window)/i;
 
 /**
- * An upstream's refusal as ADE's. Only Gravity's retry-safe 429 stays a 429;
+ * An upstream's refusal as DAEX's. A busy response or a Retry-After can stay a 429;
  * a context error becomes OpenAI's `context_length_exceeded`, which OpenCode
  * compacts on; anything about ADE's key or account there is the owner's to
  * fix (Sentry, `cloud.free_models.<upstream>_refused`) and reads as
@@ -924,25 +1002,24 @@ function upstreamRefusal(
     note("provider_rate_limited", 429, detail);
     return openAiError("provider_rate_limited", "The model's provider is busy. Try again in a moment.", 429, "rate_limit_error");
   }
+  if (status === 429 && refusal.retryAfterMs != null) {
+    return retryAfter(refuse("free_models_limit", BUSY_MESSAGE, 429), refusal.retryAfterMs);
+  }
   if (status === 429) return refuse("free_models_limit", "You've reached DAEX Free Models' limit for now. Try again later.");
   if (status === 403 && code === GRAVITY_COUNTRY) return refuse("free_models_country", countryRefusalMessage(fallbackEnabled));
   if (status === 413) return refuse("free_models_too_large");
   if ((status === 400 || status === 422) && CONTEXT_ERROR.test(`${code} ${message}`)) {
-    return openAiError(
-      "context_length_exceeded",
-      `This model's maximum context length is ${model.contextWindow} tokens. However, your messages resulted in more tokens. Please reduce the length of the messages.`,
-      400,
-    );
+    return contextExceeded(model);
   }
   // A field ADE should have sent is ADE's to fix; so is any status but a request Gravity found wrong
   // (a key refused, the account suspended, 424's do-not-retry, Gravity down).
-  const ours = /^(session_id|email_hash|user_ip)_required$/.test(code);
+  const ours = /^(session_id|email_hash|user_ip)_required$|^invalid_user_ip$/.test(code);
   if (ours || modelGone(refusal) || (status !== 400 && status !== 422)) {
     // Gravity down is reported by rate, where it was found (`noteGravityFailure`).
     if (upstream === "fallback" || !clearsByItself(refusal)) reportCloudFailure(`cloud.free_models.${upstream}_refused`, { status, code: code || `http_${status}` });
     return refuse("free_models_unavailable");
   }
-  if (upstream === "fallback") return refuse("free_models_unavailable", undefined, 400);
+  if (upstream === "fallback" || /gravity|openrouter/i.test(message)) return refuse("free_models_unavailable", undefined, 400);
   // A request Gravity found wrong (a tool's schema, a parameter): its words help, with anything key-like cut out.
   const words = message.replace(/gr_inf_[A-Za-z0-9_-]+/g, "[key]").replace(/\s+/g, " ").trim().slice(0, 300);
   return refuse("free_models_unavailable", words ? `DAEX Free Models couldn't run this request: ${words}` : undefined, 400);

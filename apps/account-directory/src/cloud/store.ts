@@ -527,10 +527,9 @@ const REQUESTS_PER_MINUTE = {
   /** Pricing v3's start proofs (`/cloud/sponsored/started`, `adProof.ts`): one per Start, Wake or Try again a person presses. */
   sponsored_started: 20,
   /**
-   * ADE Free Models' model calls (`freeModels.ts`), per account: under
-   * the partner's limit for one person, with room for a tool loop.
+   * DAEX Free Models' model calls per account, with room for a tool loop.
    */
-  free_models: 50,
+  free_models: 100,
   /** Every account's ADE Free Models calls together (counted under `*`): under the partner's limit for DAEX. */
   free_models_all: 550,
   /**
@@ -538,7 +537,7 @@ const REQUESTS_PER_MINUTE = {
    * (`askFreeModelCoverage`), per account: one renews a chat's cover, so this only stops a loop.
    */
   free_models_cover: 6,
-  /** A slowed account's ADE Free Models calls (`freeModelsMeter.ts`): no cards asked for in too long. */
+  /** A slowed account's ADE Free Models calls while in the background or missing card requests. */
   free_models_slowed: 2,
   /** ADE Free Models' answer and "this chat is open" notes: a few per open chat and minute. */
   free_models_seen: 60,

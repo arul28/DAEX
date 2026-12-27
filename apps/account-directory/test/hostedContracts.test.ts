@@ -502,7 +502,7 @@ it("a deleted account's sign-in that still works never writes its ID by a networ
   crowd(1);
   expect(await use("user_plain")).toEqual({ refusal: null, soft: true });
   // Its day on DAEX Free Models is held by that network too.
-  expect(await freeAccountLimits(env, "user_plain", now)).toEqual({ unverified: true, tight: true });
+  expect(await freeAccountLimits(env, "user_plain", now)).toEqual({ paid: false, unverified: true, tight: true });
   crowd(17);
   expect((await use("user_plain")).refusal?.status).toBe(429);
   // The deletion removed the launches the hourly limit counts, so it starts nothing at all: from the moment it is recorded, and after the list forgets it.
