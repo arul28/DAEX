@@ -30,7 +30,8 @@ struct WhatsNewSceneView: View {
 
   private var scale: CGFloat {
     let fitted = min((shown.width - 44) / Self.width, (shown.height - 44) / scene.height)
-    return min(max(fitted, 0.86), 1.7)
+    // The laptop is one picture; the others drop rows before their words get small.
+    return min(max(fitted, scene == .notch ? 0.6 : 0.86), 1.7)
   }
 
   var body: some View {
@@ -285,13 +286,16 @@ private struct WhatsNewShip: View {
   let room: CGFloat
 
   var body: some View {
+    // A short screen keeps the phone, then where the app goes from it.
     VStack(spacing: 10 * k) {
-      row([
-        ("WindowsLogo", nil, WhatsNewTint.sky, "Windows"),
-        ("LinuxLogo", nil, WhatsNewTint.amber, "Linux"),
-        (nil, "apple.logo", Color(red: 0.4, green: 0.45, blue: 0.55), "Mac"),
-      ], first: 0)
-      arrow.lands(3, arrived)
+      if room >= 350 * k {
+        row([
+          ("WindowsLogo", nil, WhatsNewTint.sky, "Windows"),
+          ("LinuxLogo", nil, WhatsNewTint.amber, "Linux"),
+          (nil, "apple.logo", Color(red: 0.4, green: 0.45, blue: 0.55), "Mac"),
+        ], first: 0)
+        arrow.lands(3, arrived)
+      }
       HStack(spacing: 14 * k) {
         phone
         SceneWords(title: "An iPhone in \(Brand.cloudName)", detail: "Your agent builds the app, taps through it and sends you proof.", k: k * 1.08)
@@ -301,12 +305,14 @@ private struct WhatsNewShip: View {
       .sceneCard(k, radius: 22)
       .lands(4, arrived)
       .accessibilityElement(children: .combine)
-      arrow.lands(5, arrived)
-      row([
-        (nil, "bolt.fill", Color(red: 0.3, green: 0.36, blue: 0.48), "Expo Go"),
-        (nil, "iphone", WhatsNewTint.green, "This iPhone"),
-        (nil, "paperplane.fill", Color(red: 0.15, green: 0.39, blue: 0.92), "TestFlight"),
-      ], first: 6)
+      if room >= 262 * k {
+        arrow.lands(5, arrived)
+        row([
+          (nil, "bolt.fill", Color(red: 0.3, green: 0.36, blue: 0.48), "Expo Go"),
+          (nil, "iphone", WhatsNewTint.green, "This iPhone"),
+          (nil, "paperplane.fill", Color(red: 0.15, green: 0.39, blue: 0.92), "TestFlight"),
+        ], first: 6)
+      }
     }
   }
 
