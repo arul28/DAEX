@@ -282,7 +282,7 @@ import {
   type BuiltInBrowserRemoteRequestAck,
 } from "../shared/types/builtInBrowserRemote";
 import { isSyncServiceUnavailableError } from "../shared/runtimeErrors";
-import { deleteLaneAndFollow } from "../shared/laneDeleteFollow";
+import { deleteLaneAndFollow, readDeleteLaneTarget } from "../shared/laneDeleteFollow";
 import {
   DEV_HARNESS_ARGV,
   LAUNCH_GATE_RESOLVED_ARGV,
@@ -9369,7 +9369,10 @@ const adeBridge = {
     },
     delete: async (args: DeleteLaneRequest, pin?: OpenProjectBinding | null, beforeRetry?: () => Promise<void>): Promise<DeleteLaneResult> => {
       clearGitReadCaches();
-      const laneId = "checkedLaneId" in args ? args.checkedLaneId : args.laneId;
+      const { laneId } = readDeleteLaneTarget(args);
+      if ("checkedLeadLaneId" in args && !pin) {
+        throw new Error("lanes.delete with checkedLeadLaneId requires an explicit runtime binding.");
+      }
       rememberLaneDeleteOrigin(laneId, pin ?? currentProjectBinding);
       // A lane on another machine: the machine answers once the delete is
       // under way, and short progress reads say when it is done, so a slow or

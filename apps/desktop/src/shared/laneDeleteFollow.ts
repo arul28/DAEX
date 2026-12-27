@@ -13,27 +13,83 @@
  * again: the machine answers a lane already gone or being deleted as success.
  */
 
-import type { DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
+import type { DeleteLaneArgs, DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
 import { isRemoteCallNotSentError, isRemoteOutcomeUnknownError, errorMessage } from "./runtimeErrors";
 import { BRAND } from "./brand";
+
+export type DecodedDeleteLaneTarget = {
+  laneId: string;
+  expectedBranchRef?: string | null;
+  expectedSessionIds?: string[];
+};
 
 /** Decode only at the owning host, before preparing any teardown. */
 export function readDeleteLaneTarget(input: {
   laneId?: unknown;
   checkedLaneId?: unknown;
+  checkedLeadLaneId?: unknown;
   expectedBranchRef?: unknown;
-}): { laneId: string; expectedBranchRef?: string | null } {
-  const { checkedLaneId, expectedBranchRef } = input;
-  const checked = checkedLaneId !== undefined;
-  const id = checked ? checkedLaneId : input.laneId;
-  if (typeof id !== "string" || !id.trim() || (checked && input.laneId !== undefined)) {
+  expectedSessionIds?: unknown;
+} | null | undefined): DecodedDeleteLaneTarget {
+  const source = input && typeof input === "object" ? input : {};
+  const { laneId, checkedLaneId, checkedLeadLaneId, expectedBranchRef, expectedSessionIds } = source;
+  const hasRaw = laneId !== undefined;
+  const hasChecked = checkedLaneId !== undefined;
+  const hasCheckedLead = checkedLeadLaneId !== undefined;
+  if (Number(hasRaw) + Number(hasChecked) + Number(hasCheckedLead) !== 1) {
     throw new Error("lanes.delete requires one laneId.");
   }
-  if (expectedBranchRef === undefined && !checked) return { laneId: id.trim() };
+  const rawId = hasCheckedLead ? checkedLeadLaneId : hasChecked ? checkedLaneId : laneId;
+  if (typeof rawId !== "string" || !rawId.trim()) {
+    throw new Error("lanes.delete requires one laneId.");
+  }
+  const id = rawId.trim();
+  if (!hasCheckedLead && expectedSessionIds !== undefined) {
+    throw new Error("lanes.delete requires checkedLeadLaneId for confirmed sessions.");
+  }
+  if (hasCheckedLead) {
+    if (expectedBranchRef !== null && typeof expectedBranchRef !== "string") {
+      throw new Error("lanes.delete requires the confirmed branch.");
+    }
+    if (!Array.isArray(expectedSessionIds)) {
+      throw new Error("lanes.delete requires the confirmed session list.");
+    }
+    const seen = new Set<string>();
+    const normalized: string[] = [];
+    for (const entry of expectedSessionIds) {
+      if (typeof entry !== "string" || !entry.trim()) {
+        throw new Error("lanes.delete requires valid session IDs.");
+      }
+      const trimmed = entry.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        normalized.push(trimmed);
+      }
+    }
+    return { laneId: id, expectedBranchRef, expectedSessionIds: normalized };
+  }
+  if (expectedBranchRef === undefined && !hasChecked) return { laneId: id };
   if (expectedBranchRef !== null && typeof expectedBranchRef !== "string") {
     throw new Error("lanes.delete requires the confirmed branch.");
   }
-  return { laneId: id.trim(), expectedBranchRef };
+  return { laneId: id, expectedBranchRef };
+}
+
+/** Decode a wire request into clean host args with wire-only checked target keys stripped. */
+export function decodeDeleteLaneRequest<T extends Record<string, unknown>>(
+  request: T | null | undefined,
+): DeleteLaneArgs & Omit<T, "laneId" | "checkedLaneId" | "checkedLeadLaneId" | "expectedBranchRef" | "expectedSessionIds"> {
+  const source = (request && typeof request === "object" ? request : {}) as T;
+  const target = readDeleteLaneTarget(source);
+  const {
+    laneId: _laneId,
+    checkedLaneId: _checkedLaneId,
+    checkedLeadLaneId: _checkedLeadLaneId,
+    expectedBranchRef: _expectedBranchRef,
+    expectedSessionIds: _expectedSessionIds,
+    ...rest
+  } = source;
+  return { ...rest, ...target };
 }
 
 /** How often the progress is read while the delete runs there. */

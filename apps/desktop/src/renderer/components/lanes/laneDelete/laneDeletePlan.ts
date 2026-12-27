@@ -82,6 +82,8 @@ export type LaneDeleteTarget = {
   fixed?: { ticked: boolean; why: string };
   /** Runs immediately before each destructive attempt (including a Cloud retry without a copy); throw to abort on change. */
   beforeDelete?: () => Promise<void>;
+  /** Maximum session roster confirmed for a protected whole-lane Delete Lead request. */
+  expectedSessionIds?: string[];
   /** Delete Lead row presentation: groups, mark, computer, failure/done state, and named chats. */
   leadDetails?: LeadLaneDetails;
 };
@@ -100,6 +102,8 @@ export type LaneDeleteWork = {
   canKeepChats: boolean;
   /** This DAEX can bind a GitHub branch delete to the lane's own remote branch. */
   canBindBranch?: boolean;
+  /** This DAEX accepts checkedLeadLaneId and enforces expectedSessionIds on delete. */
+  canBindSessions?: boolean;
   /** Chats and terminals the delete stops. */
   running: number;
   readAt: number;
@@ -119,6 +123,7 @@ const UNKNOWN_WORK: Omit<LaneDeleteWork, "readAt"> = {
   githubBranch: null,
   canKeepChats: false,
   canBindBranch: false,
+  canBindSessions: false,
   running: 0,
 };
 
@@ -147,6 +152,7 @@ async function readLocalWork(target: LaneDeleteTarget, pin: OpenProjectBinding |
     // Keeping chats needs a host that understands the protected delete request.
     canKeepChats: risk.canKeepChats === true && risk.canBindBranch === true,
     canBindBranch: risk.canBindBranch === true,
+    canBindSessions: risk.canBindSessions === true,
     running: risk.activeChatCount + risk.activePtyCount,
     ...(risk.folderOnlyCommitCount ? { folderOnlyCommits: risk.folderOnlyCommitCount } : {}),
   };
@@ -578,6 +584,28 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
   const atRisk = lossKeys(picked);
   const takeWork = atRisk.length > 0 && atRisk.every((key) => covered.has(key));
   const blockedKeep = picked.filter((row) => row.keepChatsUnavailable);
+  const blockedSessions = picked.filter(
+    (row) => row.target.place.kind === "local"
+      && row.target.expectedSessionIds !== undefined
+      && row.work != null
+      && (row.work.canBindSessions !== true || row.work.canBindBranch !== true),
+  );
+  const blockedSessionsText = (() => {
+    if (!blockedSessions.length) return null;
+    const outdated = blockedSessions.filter((row) => !row.work?.unchecked);
+    if (outdated.length === 1) {
+      const { target } = outdated[0]!;
+      const rawPlace = target.leadDetails?.computer ?? target.machineName ?? "";
+      const place = !rawPlace ? "that computer" : rawPlace === "This computer" ? "this computer" : rawPlace;
+      return `Update ${BRAND.NAME} on ${place} to delete ${target.laneName}.`;
+    }
+    if (outdated.length > 1) {
+      return `Update ${BRAND.NAME} on older computers to delete ${outdated.length} lanes.`;
+    }
+    return blockedSessions.length === 1
+      ? `Couldn't confirm chats on ${blockedSessions[0]!.target.laneName}.`
+      : `Couldn't confirm chats on ${blockedSessions.length} lanes.`;
+  })();
   const checking = picked.some((row) => row.work == null) || rows.some((row) => row.target.usedBy === undefined && !row.target.fixed);
   const holdOrder = () => setHeldOrder((held) => held ?? rows.map((row) => row.target.key));
 
@@ -618,14 +646,16 @@ export function useLaneDelete({ targets, active, initial, mayBeEmpty = false }: 
       ? "Checking for work that is only here…"
       : picked.length === 0 && !mayBeEmpty
         ? "Tick a lane to delete"
-        : blockedKeep.length > 0
-          ? blockedKeep.length === 1
-            ? `Can't confirm keeping chats for ${blockedKeep[0]!.target.laneName}`
-            : `Can't confirm keeping chats for ${blockedKeep.length} lanes`
-          : atRisk.length > 0 && !takeWork
-            ? "Tick the box above to delete this work too"
-            : null,
-    picks: () => (blockedKeep.length > 0 ? [] : picked.flatMap((row) => (row.work ? [{
+        : blockedSessionsText != null
+          ? blockedSessionsText
+          : blockedKeep.length > 0
+            ? blockedKeep.length === 1
+              ? `Can't confirm keeping chats for ${blockedKeep[0]!.target.laneName}`
+              : `Can't confirm keeping chats for ${blockedKeep.length} lanes`
+            : atRisk.length > 0 && !takeWork
+              ? "Tick the box above to delete this work too"
+              : null,
+    picks: () => (blockedKeep.length > 0 || blockedSessions.length > 0 ? [] : picked.flatMap((row) => (row.work ? [{
       target: row.target,
       choices: { localBranch: row.choices.localBranch.on, githubBranch: row.choices.githubBranch.on, keepChats: row.choices.keepChats.on },
       work: row.work,

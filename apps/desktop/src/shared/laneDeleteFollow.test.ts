@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { deleteLaneAndFollow } from "./laneDeleteFollow";
+import { decodeDeleteLaneRequest, deleteLaneAndFollow, readDeleteLaneTarget } from "./laneDeleteFollow";
 import type { DeleteLaneResult, LaneDeleteProgress } from "./types/lanes";
 
 const LOST = "Remote ADE service connection was interrupted before ADE could confirm the action result. ADE reconnected to the machine; retry the action if it is still needed.";
@@ -92,6 +92,13 @@ describe("deleteLaneAndFollow", () => {
       sentStarts: 1,
     },
     {
+      name: "an older host refusal of checkedLeadLaneId, without retrying",
+      starts: [new Error("lanes.delete requires one laneId."), accepted],
+      reads: [],
+      error: /requires one laneId/,
+      sentStarts: 1,
+    },
+    {
       name: "a refusal from the checks, without sending it again",
       starts: [new Error("1 changed file. Enable force delete after confirming warnings."), accepted],
       reads: [],
@@ -118,5 +125,55 @@ describe("deleteLaneAndFollow", () => {
     const machine = scriptedMachine(starts, reads);
     await expect(machine.run()).rejects.toThrow(error);
     expect(machine.sent.starts).toBe(sentStarts);
+  });
+});
+
+describe("readDeleteLaneTarget and decodeDeleteLaneRequest", () => {
+  it("decodes checkedLeadLaneId with confirmed branch and session roster (including empty []) and strips wire keys", () => {
+    expect(decodeDeleteLaneRequest({
+      checkedLeadLaneId: " lane-1 ",
+      expectedBranchRef: "feat/a",
+      expectedSessionIds: [" s1 ", "s2", "s1"],
+      keepChats: true,
+    })).toEqual({
+      laneId: "lane-1",
+      expectedBranchRef: "feat/a",
+      expectedSessionIds: ["s1", "s2"],
+      keepChats: true,
+    });
+    expect(decodeDeleteLaneRequest({
+      checkedLeadLaneId: "lane-empty",
+      expectedBranchRef: null,
+      expectedSessionIds: [],
+    })).toEqual({
+      laneId: "lane-empty",
+      expectedBranchRef: null,
+      expectedSessionIds: [],
+    });
+    expect(decodeDeleteLaneRequest({
+      checkedLaneId: "lane-branch",
+      expectedBranchRef: "feat/b",
+      deleteRemoteBranch: true,
+    })).toEqual({
+      laneId: "lane-branch",
+      expectedBranchRef: "feat/b",
+      deleteRemoteBranch: true,
+    });
+  });
+
+  it.each([
+    ["conflicting laneId + checkedLeadLaneId", { laneId: "l1", checkedLeadLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+    ["conflicting checkedLaneId + checkedLeadLaneId", { checkedLaneId: "l1", checkedLeadLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+    ["conflicting laneId + checkedLaneId", { laneId: "l1", checkedLaneId: "l1", expectedBranchRef: null }, /one laneId/],
+    ["expectedSessionIds on laneId", { laneId: "l1", expectedBranchRef: null, expectedSessionIds: ["s1"] }, /checkedLeadLaneId/],
+    ["expectedSessionIds on checkedLaneId", { checkedLaneId: "l1", expectedBranchRef: null, expectedSessionIds: [] }, /checkedLeadLaneId/],
+    ["missing expectedSessionIds on checkedLeadLaneId", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a" }, /confirmed session list/],
+    ["non-array expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: "s1" }, /confirmed session list/],
+    ["empty string in expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: ["s1", "  "] }, /valid session IDs/],
+    ["non-string in expectedSessionIds", { checkedLeadLaneId: "l1", expectedBranchRef: "feat/a", expectedSessionIds: [42] }, /valid session IDs/],
+    ["missing expectedBranchRef on checkedLeadLaneId", { checkedLeadLaneId: "l1", expectedSessionIds: [] }, /confirmed branch/],
+    ["blank checkedLeadLaneId", { checkedLeadLaneId: "  ", expectedBranchRef: null, expectedSessionIds: [] }, /one laneId/],
+  ])("rejects %s", (_label, payload, pattern) => {
+    expect(() => readDeleteLaneTarget(payload as Record<string, unknown>)).toThrow(pattern);
   });
 });

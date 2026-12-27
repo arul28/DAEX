@@ -2,8 +2,9 @@ import { captureError } from "../../../../shared/sentry/capture";
 import { stripElectronErrorWrapper } from "../../../../shared/codedError";
 import { BRAND } from "../../../../shared/brand";
 import { DELETED_LANE_KEEP_DAYS } from "../../../../shared/laneCleanup";
+import { readDeleteLaneTarget } from "../../../../shared/laneDeleteFollow";
 import { isRemoteOutcomeUnknownError } from "../../../../shared/runtimeErrors";
-import type { DeletedLaneSnapshot, DeleteLaneResult, LaneDeleteProgress, OpenProjectBinding } from "../../../../shared/types";
+import type { DeletedLaneSnapshot, DeleteLaneRequest, DeleteLaneResult, LaneDeleteProgress, OpenProjectBinding } from "../../../../shared/types";
 import { createPendingLaneDeleteProgress } from "../../../lib/laneDeleteProgress";
 import { sameBindingKey } from "../../../lib/pathUtils";
 import { plainErrorText } from "../../../lib/plainError";
@@ -44,8 +45,11 @@ export type LaneDeleteOutcome = {
  */
 const FOREIGN_LANE_DELETE_SETTLE_MS = 15_000;
 
-function errorText(error: unknown): string {
+function errorText(error: unknown, options?: { leadProtected?: boolean }): string {
   const text = stripElectronErrorWrapper(error instanceof Error ? error.message : String(error));
+  if (options?.leadProtected && /lanes\.delete requires one laneId|laneId is required/i.test(text)) {
+    return `Update ${BRAND.NAME} on that computer to delete this lane from Delete Lead.`;
+  }
   // The check found nothing, and something changed since. A refusal that a second look can't change has no such advice.
   if (/enable force delete/i.test(text)) return "It has new changes since the check. Delete it again to see them.";
   return plainErrorText(error, `${BRAND.NAME} didn't get an answer. Try again in a moment.`);
@@ -103,8 +107,44 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   const { target, choices } = pick;
   if (!pin) return { pick, deleted: false, stays: ["Its computer isn't connected."] };
   const canBind = pick.work.canBindBranch === true;
+  const leadProtected = target.expectedSessionIds !== undefined;
+  if (leadProtected && (!canBind || pick.work.canBindSessions !== true)) {
+    return {
+      pick,
+      deleted: false,
+      stays: [
+        pick.work.unchecked
+          ? "Couldn't confirm that this computer can verify the lane's chats. Open Delete again."
+          : `Update ${BRAND.NAME} on that computer to delete this lane from Delete Lead.`,
+      ],
+    };
+  }
   if ((choices.keepChats && (!canBind || pick.work.canKeepChats !== true)) || (choices.githubBranch && (!canBind || !target.branchRef))) {
     return { pick, deleted: false, stays: ["This computer couldn't confirm those choices. Open Delete again."] };
+  }
+  const common = {
+    expectedBranchRef: target.branchRef,
+    force: pick.takeWork,
+    deleteBranch: choices.localBranch,
+    ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
+    ...(choices.keepChats ? { keepChats: true } : {}),
+    ...(target.place.kind === "local" && target.place.archived ? { onlyIfArchived: true } : {}),
+  };
+  let request: DeleteLaneRequest;
+  try {
+    request = leadProtected
+      ? {
+        checkedLeadLaneId: target.laneId,
+        ...common,
+        expectedSessionIds: [...target.expectedSessionIds!],
+      }
+      : {
+        ...(canBind ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
+        ...common,
+      };
+    readDeleteLaneTarget(request);
+  } catch (error) {
+    return { pick, deleted: false, stays: [errorText(error)] };
   }
   const row = markRow(store, pin, target.laneId);
   const ended = noteLaneDeleteHere(target.laneId);
@@ -122,15 +162,11 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
   });
   try {
     if (check) await check();
-    const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete({
-      ...(canBind ? { checkedLaneId: target.laneId } : { laneId: target.laneId }),
-      expectedBranchRef: target.branchRef,
-      force: pick.takeWork,
-      deleteBranch: choices.localBranch,
-      ...(choices.githubBranch ? { deleteRemoteBranch: true, remoteName: "origin" } : {}),
-      ...(choices.keepChats ? { keepChats: true } : {}),
-      ...(target.place.kind === "local" && target.place.archived ? { onlyIfArchived: true } : {}),
-    }, chatPin, chatPin.kind === "remote" ? check : undefined));
+    const result: DeleteLaneResult = await withChatPin(pin, (chatPin) => window.ade.lanes.delete(
+      request,
+      chatPin,
+      chatPin.kind === "remote" ? check : undefined,
+    ));
     row.leaveWhenGone();
     const stays = whatStayed(result, branchName(target.branchRef));
     const kept = result.keptChats?.reopened.length ?? 0;
@@ -156,7 +192,9 @@ async function deleteLocalLane(store: AppStoreApi, pick: LaneDeletePick, pin: Op
     if (!gone) console.warn("[lanes] deleting a lane failed", error);
     row.leave();
     if (row.machineId) requestCrossMachineLanesForMachine(row.machineId);
-    return gone ? { pick, deleted: true, stays: [], copied: pick.takeWork } : { pick, deleted: false, stays: [refusal ?? errorText(error)] };
+    return gone
+      ? { pick, deleted: true, stays: [], copied: pick.takeWork }
+      : { pick, deleted: false, stays: [refusal ?? errorText(error, { leadProtected })] };
   } finally {
     ended();
   }

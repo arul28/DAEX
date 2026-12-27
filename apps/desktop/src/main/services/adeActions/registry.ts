@@ -1,4 +1,4 @@
-import { readDeleteLaneTarget } from "../../../shared/laneDeleteFollow";
+import { decodeDeleteLaneRequest } from "../../../shared/laneDeleteFollow";
 import { isProfileProvider } from "../../../shared/providerCapabilities";
 import { isAutomationChat, parseGenerateLeadAvatarArgs, parseSetSessionLeadArgs } from "../../../shared/lead";
 import { ACCOUNT_SCOPE_ALL, splitAccountDeviceSettingKey } from "../../../shared/accountSettingsScope";
@@ -3504,15 +3504,16 @@ function buildLaneDomainService(runtime: AdeRuntime): OpaqueService {
       releaseLaneRuntimeResources(runtime, laneId);
     },
     delete: async (args?: DeleteLaneRequest & { automatic?: boolean }): Promise<DeleteLaneResult> => {
-      const { laneId } = readDeleteLaneTarget(args ?? {});
-      const automatic = args?.automatic === true ? { automatic: true } : {};
+      const { automatic: automaticFlag, ...decoded } = decodeDeleteLaneRequest(args);
+      const { laneId } = decoded;
+      const automatic = automaticFlag === true ? { automatic: true } : {};
       const teardownEnv = await buildLaneEnvTeardown(runtime, laneId, { includeArchived: true });
       const release = () => releaseLaneRuntimeResources(runtime, laneId);
       // A background delete answers before it is done: release when it is.
-      if (args?.background === true) {
-        return runtime.laneService.delete({ ...args, laneId }, { teardownEnv, onDeleted: release, ...automatic });
+      if (decoded.background === true) {
+        return runtime.laneService.delete(decoded, { teardownEnv, onDeleted: release, ...automatic });
       }
-      const result = await runtime.laneService.delete({ ...(args ?? {}), laneId }, { teardownEnv, ...automatic });
+      const result = await runtime.laneService.delete(decoded, { teardownEnv, ...automatic });
       release();
       return result;
     },
