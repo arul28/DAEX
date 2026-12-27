@@ -109,8 +109,7 @@ export function buildChatLaunchSessionRow(
   const effectiveWorkGroup = pendingWorkGroup ? pendingWorkGroup.workGroup : snapshot.workGroup;
   const failed = snapshot.phase === "failed";
   const parentId = snapshot.orchestrationParentSessionId?.trim() || null;
-  const asks = !parentId ? null
-    : failed ? "Setup failed. Open the chat to try again."
+  const asks = !parentId || failed ? null
     : snapshot.cloud?.signIn ? "Setup waits for a sign-in. Open the chat to finish it."
     : snapshot.cloud?.approvalUrl ? "Setup waits for your approval. Open the chat to approve it."
     : null;
@@ -146,7 +145,8 @@ export function buildChatLaunchSessionRow(
     ...(parentId ? { orchestrationParentSessionId: parentId, ...(snapshot.spawnKind ? { spawnKind: snapshot.spawnKind } : {}) } : {}),
     // Nobody can have taken over a chat that isn't there yet.
     ...(parentId && snapshot.spawnKind === "peer" ? { reportingTakenOver: false } : {}),
-    // Folded under its Lead, a setup that stopped shows only through the Lead: it asks for the person there.
+    // Folded under its Lead, a setup that waits for the person shows only through the Lead: it asks for them there.
+    // One that failed says "failed", as every chat does.
     ...(asks ? { attentionRequestedAt: snapshot.endedAt ?? snapshot.updatedAt, attentionMessage: asks } : {}),
   };
 }

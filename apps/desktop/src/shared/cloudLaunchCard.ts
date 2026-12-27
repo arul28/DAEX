@@ -48,7 +48,7 @@ export const SERVER_LAUNCH_SLOW_POLL_MS = 10_000;
 export const SERVER_LAUNCH_BIND_WAIT_MS = 10 * 60_000;
 /** While a launch's brain can't be read, how often DAEX Cloud is asked whether its computer is still there. */
 export const COMPUTER_GONE_CHECK_MS = 60_000;
-export const COMPUTER_DELETED_SENTENCE = `This lane's ${BRAND.CLOUD_NAME} computer was deleted before the lane finished starting. Send the prompt again to start it on a new computer.`;
+export const COMPUTER_DELETED_SENTENCE = `This lane's ${BRAND.CLOUD_NAME} computer was deleted before the lane finished starting. Retry makes a new one.`;
 /**
  * After a cancel's delete failed, while this app stays open: tries again after
  * each of these waits (about 10 minutes in all), then at the next open or on
@@ -145,6 +145,21 @@ export function markCloudLaunchCancelled(snapshot: ChatLaunchSnapshot, nowIso: s
   snapshot.endedAt = nowIso;
 }
 
+/**
+ * The lane is gone with its computer, but the launch did not fail: its agent had started. A step that still ran in the
+ * background is skipped, and nothing leads to that computer any more.
+ */
+export function markCloudLaunchLaneDeleted(snapshot: CloudChatLaunchSnapshot, nowIso: string): void {
+  for (const stage of snapshot.stages) {
+    if (!isFinishedStage(stage)) setChatLaunchStage(snapshot, stage.id, "skipped", nowIso, { error: null });
+  }
+  snapshot.phase = "completed";
+  snapshot.error = null;
+  snapshot.endedAt = nowIso;
+  snapshot.queuedMessages = [];
+  snapshot.cloud.computerGone = true;
+}
+
 /** The computer row's words: its size (`cloudKnownSize` of the card's), and why it is bigger than the size asked for. */
 export function cloudLaunchComputerWords(cloud: Pick<ChatLaunchCloudState, "os" | "sizeNote" | "sizeId" | "shapeId">, known: CloudTier | null): string | null {
   // A DAEX Cloud Mac has one shape, and no size note.
@@ -220,6 +235,11 @@ const agentStatus = (server: CloudLaunchRecord) => server.stages.find((stage) =>
  */
 export function cloudLaunchAgentBegan(server: CloudLaunchRecord): boolean {
   return !["pending", "skipped"].includes(agentStatus(server));
+}
+
+/** The agent took its first message: a computer that is deleted after that fails nothing (`endLaunchOfComputerStatement` in store.ts). */
+export function cloudLaunchAgentStarted(server: CloudLaunchRecord): boolean {
+  return server.state === "done" || ["done", "warning"].includes(agentStatus(server));
 }
 
 /** The lane is there and its setup failed on the computer: the chat can start without it, unless it was stopped there. */

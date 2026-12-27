@@ -97,6 +97,8 @@ final class AccountCloudLaunchStore: ObservableObject {
     /// The start failed, the launch failed, or it was cancelled.
     var failed: Bool { startError != nil || (answerLost == nil && record?.failed == true) }
     var cancelled: Bool { record?.cancelled == true }
+    /// Its lane was deleted (`CloudLaunchRecord.laneDeleted`): its row leaves the lists, and its open page says so.
+    var laneDeleted: Bool { startError == nil && answerLost == nil && record?.laneDeleted == true }
     /// Only the lane's own setup failed: its computer is up and can start the
     /// chat without it. The host's rule for its own launches
     /// (`chatLaunchCanStartAnyway`), read from the server's record.
@@ -194,6 +196,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     return entries.filter {
       AccountProject.normalizeCloudOrigin($0.origin ?? "") == key
         && $0.record?.state != "cancelled"
+        && !$0.laneDeleted
         && !hiddenIds.contains($0.launchId)
         && !isReplaced($0.launchId, instances: instances)
     }
@@ -382,9 +385,15 @@ final class AccountCloudLaunchStore: ObservableObject {
       ))
     }
     // The list's summaries carry no request: read each failed launch in full, so Retry has it.
-    for entry in entries where entry.record?.state == "failed" && entry.body == nil && entry.record?.request == nil {
+    // One that left the list since is read too: its lane may be deleted, and then it is no failure any more.
+    let listedIds = Set(list.map(\.launchId))
+    for entry in entries where !hiddenIds.contains(entry.launchId) && entry.startError == nil {
+      let failed = entry.record?.state == "failed"
+      let leftList = (failed || entry.record?.state == "running") && !listedIds.contains(entry.launchId)
+      guard leftList || (failed && entry.body == nil && entry.record?.request == nil) else { continue }
       guard let record = try? await client.launch(entry.launchId), generation == accountGeneration else { continue }
-      patch(entry.launchId) { $0.record = record }
+      // A Retry or a cancel during the read is newer than its answer.
+      patch(entry.launchId) { if $0.record == entry.record { $0.record = record } }
     }
     guard generation == accountGeneration else { return }
     connectWhenReady(using: sync)
@@ -633,7 +642,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   func laneLaunch(for lane: CloudLaneWithoutComputer) -> Entry? {
     guard let newest = entries.first(where: { $0.isLane && $0.laneId == lane.laneId && $0.record?.state != "cancelled" }) else { return nil }
     if let former = lane.formerInstanceId, newest.record?.instanceId == former { return nil }
-    if hiddenIds.contains(newest.launchId) && !newest.awaitsChat { return nil }
+    if newest.laneDeleted || (hiddenIds.contains(newest.launchId) && !newest.awaitsChat) { return nil }
     return newest
   }
 
@@ -641,7 +650,7 @@ final class AccountCloudLaunchStore: ObservableObject {
   func openLaneLaunches(origin: String?) -> [Entry] {
     let key = origin?.lowercased()
     return entries.filter { entry in
-      entry.isLane && (key == nil || entry.origin == key) && entry.record?.state != "cancelled"
+      entry.isLane && (key == nil || entry.origin == key) && entry.record?.state != "cancelled" && !entry.laneDeleted
         && !hiddenIds.contains(entry.launchId)
     }
   }
@@ -1039,7 +1048,7 @@ final class AccountCloudLaunchStore: ObservableObject {
     for entry in entries where entry.startedHere
       && !autoConnectedLaunchIds.contains(entry.launchId)
       && !hiddenIds.contains(entry.launchId) {
-      guard entry.startError == nil, let record = entry.record, record.instanceId != nil else { continue }
+      guard entry.startError == nil, !entry.laneDeleted, let record = entry.record, record.instanceId != nil else { continue }
       let ready = entry.isLane ? record.reachedRunning : record.sessionId != nil
       guard ready else { continue }
       autoConnectedLaunchIds.insert(entry.launchId)

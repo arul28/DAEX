@@ -26,6 +26,7 @@ import {
   adoptBrainLaunchSnapshot,
   CLOUD_LAUNCH_BRAIN_STAGE_IDS,
   cloudLaunchAgentBegan,
+  cloudLaunchAgentStarted,
   cloudLaunchComputerWords,
   cloudLaunchFailureSentence,
   cloudLaunchRefusalOf,
@@ -42,6 +43,7 @@ import {
   isFinishedStage,
   LEFT_COMPUTER_RETRY_MS,
   markCloudLaunchCancelled,
+  markCloudLaunchLaneDeleted,
   MAX_QUEUED_MESSAGES,
   newCloudLaunchState,
   SERVER_LAUNCH_BIND_WAIT_MS,
@@ -449,6 +451,41 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     deps.onComputersChanged?.();
   };
 
+  /** The launch's computer is gone: a deleted lane ends quietly, and only a computer that nobody deleted before the agent started is a failure. */
+  const endWithoutComputer = (record: HeldLaunch, server: CloudLaunchRecord | null): void => {
+    const { snapshot } = record;
+    snapshot.cloud.computerGone = true;
+    if (server) record.server = server;
+    if (!snapshot.agentStarted && !(server && cloudLaunchAgentStarted(server))) {
+      if (server?.state === "cancelled") {
+        close(record, { endNote: server.endNote });
+        return;
+      }
+      snapshot.cloud.retryRefused = server != null && cloudLaunchAgentBegan(server);
+      fail(record, new LaunchFailure(server?.state === "failed" ? cloudLaunchFailureSentence(server) : COMPUTER_DELETED_SENTENCE), server ? failedAt(record, server) : nowIso());
+      return;
+    }
+    record.attempt = {};
+    record.unfollow?.();
+    record.unfollow = null;
+    // What the person typed and no computer took stays on the card, and says so.
+    for (const entry of record.waiting) {
+      entry.tries = MAX_DELIVERY_TRIES;
+      entry.message.deliveryError ??= MESSAGE_NOT_SENT_SENTENCE;
+    }
+    record.serverMessages = [];
+    record.brainQueued = [];
+    if (snapshot.kind !== "lane") {
+      snapshot.sessionId = server?.sessionId ?? snapshot.sessionId;
+      snapshot.sessionCreated = snapshot.agentStarted = true;
+    }
+    snapshot.laneCreated = true;
+    markCloudLaunchLaneDeleted(snapshot, server && !record.ownClock ? new Date(server.updatedAt).toISOString() : nowIso());
+    publish(record);
+    void dropConnection(snapshot.cloud);
+    deps.onComputersChanged?.();
+  };
+
   /* ---- Cancel, on the server ---- */
 
   type CancelAnswer = { result: "cancelled" | "kept" | "started" | "unreached" } | { result: "owed"; sentence: string };
@@ -625,6 +662,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     const shown = showCloudLaunchRecord(snapshot, server, { computerName: record.computerName, computer: computerWords(record) }, nowIso);
     changed ||= shown.changed;
 
+    if (server.computerDeleted) {
+      endWithoutComputer(record, server);
+      return true;
+    }
     if (server.state === "cancelled") {
       close(record, { endNote: server.endNote, kept: Boolean(server.keptComputerId) });
       return true;
@@ -780,7 +821,11 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     // Connected before, it can sleep by now.
     record.targetId = null;
     const { handedOff, machineKey } = record.snapshot.cloud;
-    if (!handedOff) await bindOnce(record, attempt, true);
+    if (!handedOff) {
+      await bindOnce(record, attempt, true);
+      // Its chat runs, and the computer keeps no launch any more: nothing is left to go on with.
+      if (record.snapshot.phase === "completed") return false;
+    }
     else if (machineKey) record.targetId = await deps.connect(machineKey, { background: false, forceWakeCheck: true });
     if (!isCurrent(record, attempt)) return false;
     if (!record.snapshot.cloud.handedOff || !record.targetId) throw new Error(`${BRAND.NAME} couldn't connect to the new computer in time.`);
@@ -896,14 +941,17 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       take(record, server);
       return true;
     }
+    if (server?.computerDeleted) {
+      endWithoutComputer(record, server);
+      return true;
+    }
     const computers = await deps.computers();
     if (!isCurrent(record, attempt)) return false;
     if (computers && !computers.some((entry) => entry.id === record.snapshot.cloud.instanceId)) {
       // One list can miss a computer that is there; two, a minute apart, can't.
       record.goneSince ??= Date.now();
       if (Date.now() - record.goneSince < COMPUTER_GONE_CHECK_MS) return false;
-      record.snapshot.cloud.computerGone = true;
-      fail(record, new LaunchFailure(COMPUTER_DELETED_SENTENCE));
+      endWithoutComputer(record, null);
       return true;
     }
     if (computers) record.goneSince = null;
@@ -1117,6 +1165,10 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
     }
     if (known.snapshot.phase !== "failed" || known.starting) return;
     if (server.instanceId === known.snapshot.cloud.instanceId) {
+      if (server.computerDeleted) {
+        endWithoutComputer(known, server);
+        return;
+      }
       if (server.state === "failed") {
         known.server = server;
         return;
@@ -1315,17 +1367,23 @@ export function createCloudChatLaunchHost(deps: CloudChatLaunchHostDeps): CloudC
       const record = held.get(args.launchId);
       if (!record) return await deps.brain.retry(args, pin);
       const state = record.snapshot.cloud;
-      if (state.computerGone) throw new AdeExpectedError(COMPUTER_DELETED_SENTENCE, "user");
-      if (state.handedOff) {
+      const gone = state.computerGone === true || record.server?.computerDeleted === true;
+      if (gone && record.snapshot.phase !== "failed") return served(record);
+      if (gone && state.retryRefused) throw new AdeExpectedError(record.snapshot.error ?? COMPUTER_DELETED_SENTENCE, "user");
+      // The server leaves a launch whose agent began on a computer that is still there: only that computer can retry it.
+      const onComputer = !gone && (state.handedOff || (record.snapshot.phase === "failed" && !record.starting && record.server != null && cloudLaunchAgentBegan(record.server)));
+      if (onComputer) {
         if (record.snapshot.phase === "failed" && !await reach(record)) return answerFor(record);
         tryWaitingAgain(record);
-        const binding = state.binding!;
+        const binding = record.snapshot.cloud.binding!;
         takeAnswer(record, binding, await deps.brain.retry({ launchId: args.launchId }, binding));
         poller.kick();
         return answerFor(record);
       }
       if (record.snapshot.phase !== "failed" || record.starting) return served(record);
       record.elsewhere = false;
+      // The server makes a new computer: nothing goes to the deleted one any more.
+      if (gone) leaveComputer(record);
       beginAgain(record);
       publish(record);
       void sendStart(record, true);

@@ -85,6 +85,7 @@ func workCloudLaunchSteps(_ entry: AccountCloudLaunchStore.Entry) -> CloudSetupS
 /// The step a launch is at, in the words of the row's status line.
 func workCloudLaunchStatusLine(_ entry: AccountCloudLaunchStore.Entry, providerLabel: String) -> String {
   let record = entry.record
+  if entry.laneDeleted { return "Lane deleted" }
   if entry.cancelled {
     let ended = entry.isLane ? "Stopped" : "Cancelled"
     return entry.deleteOwed == nil ? ended : "\(ended) · \(Brand.cloudName) deletes its computer soon"
@@ -239,7 +240,7 @@ struct WorkCloudLaunchRow: View {
     .buttonStyle(.plain)
     .adeContextMenu {
       if entry.failed {
-        if !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances) {
+        if !entry.cancelled && entry.record?.retryRefused != true && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances) {
           Button {
             Task { await launches.retry(entry.launchId, using: syncService) }
           } label: {
@@ -319,7 +320,7 @@ struct WorkCloudLaunchPendingScreen: View {
   private var entry: AccountCloudLaunchStore.Entry? { launches.entries.first { $0.launchId == launchId } }
   /// The chat to open: a chat launch the computer runs.
   private var readyChatId: String? {
-    guard let entry, !entry.isLane else { return nil }
+    guard let entry, !entry.isLane, !entry.laneDeleted else { return nil }
     return entry.record?.sessionId
   }
   private var laterMessages: [CloudLaunchMessage] { launches.laterMessages[launchId] ?? [] }
@@ -445,7 +446,9 @@ struct WorkCloudLaunchPendingScreen: View {
   }
 
   private func composerHint(_ entry: AccountCloudLaunchStore.Entry) -> String {
+    if entry.laneDeleted { return "This lane was deleted." }
     if entry.cancelled { return "This chat was cancelled." }
+    if entry.record?.retryRefused == true { return "Setup failed. Start a new chat to send your messages." }
     if entry.failed { return "Setup failed. Retry it to send your messages." }
     if entry.record?.sessionId != nil {
       switch launches.connectPhases[launchId] {
@@ -591,7 +594,9 @@ struct WorkCloudLaunchSetupCard: View {
   private var record: CloudLaunchRecord? { entry.record }
   private var steps: CloudSetupStepStates { workCloudLaunchSteps(entry) }
   /// A chat launch is done once its chat exists; a lane launch once its computer has the lane.
-  private var running: Bool { record?.sessionId != nil || record?.reachedRunning == true }
+  private var running: Bool { !entry.laneDeleted && (record?.sessionId != nil || record?.reachedRunning == true) }
+  /// Nothing runs any more: it failed, was cancelled, or its lane was deleted.
+  private var stopped: Bool { entry.failed || entry.laneDeleted }
   private var providerLabel: String { workCloudLaunchProviderLabel(entry, catalog: launches.catalog) }
   private var laneName: String { nonEmptyTrimmed(record?.laneName) ?? entry.laneName ?? "" }
 
@@ -601,7 +606,7 @@ struct WorkCloudLaunchSetupCard: View {
       WorkChatLaunchProgressRail(segments: workCloudLaunchRail(entry))
         .padding(.top, 12)
       HStack(spacing: 8) {
-        if !entry.failed && !running && !entry.cancelled {
+        if !stopped && !running {
           ProgressView()
             .controlSize(.mini)
             .tint(ADEColor.textMuted)
@@ -694,7 +699,7 @@ struct WorkCloudLaunchSetupCard: View {
         }
         .padding(.top, 4)
       }
-      if !entry.failed, !entry.cancelled, record?.snapshot?.showsFirstLaunchNotice == true {
+      if !stopped, record?.snapshot?.showsFirstLaunchNotice == true {
         HStack(alignment: .top, spacing: 6) {
           Image(systemName: "bolt.fill")
             .font(.caption2)
@@ -819,6 +824,10 @@ struct WorkCloudLaunchSetupCard: View {
   private var note: String? {
     // The server's note after a wait in the sign-in step ("Nothing was charged for the wait.").
     let endNote = record?.endNote.map { " \($0)" } ?? ""
+    if entry.laneDeleted {
+      // Before the agent started, nothing was sent to it.
+      return record?.agentStarted != true && !entry.isLane ? "Your messages were not sent." + endNote : nil
+    }
     if entry.cancelled {
       // Its computer's delete waits; the server tries again by itself.
       if let owed = entry.deleteOwed { return owed + endNote }
@@ -841,13 +850,14 @@ struct WorkCloudLaunchSetupCard: View {
   // MARK: Header
 
   private var phaseStatus: ChatLaunchStageStatus {
-    if entry.cancelled { return .skipped }
+    if entry.laneDeleted || entry.cancelled { return .skipped }
     if entry.failed { return .failed }
     if running { return .done }
     return .running
   }
 
   private var title: String {
+    if entry.laneDeleted { return chatLaunchLaneDeletedTitle }
     if entry.isLane {
       if entry.cancelled { return "Computer stopped" }
       if entry.failed { return "Couldn't make the computer" }
@@ -863,7 +873,7 @@ struct WorkCloudLaunchSetupCard: View {
   }
 
   private var headerSymbol: String {
-    if entry.cancelled { return "minus" }
+    if entry.laneDeleted || entry.cancelled { return "minus" }
     if entry.failed { return "exclamationmark.triangle.fill" }
     return running ? "checkmark" : "cloud"
   }
@@ -884,7 +894,7 @@ struct WorkCloudLaunchSetupCard: View {
             .animation(ADEMotion.quick(reduceMotion: reduceMotion), value: title)
           Spacer(minLength: 8)
           // Only while it runs: ADE Cloud keeps no end time to measure a finished one to.
-          if !entry.failed && !running {
+          if !stopped && !running {
             HStack(spacing: 4) {
               WorkChatLaunchDurationText(startedAt: workCloudLaunchStartedAt(entry), endedAt: nil, isLive: true)
               Text("· \(record?.snapshot?.used == true ? "~10s" : "~30s")")
@@ -985,15 +995,15 @@ struct WorkCloudLaunchSetupCard: View {
   /// While a cloud launch is actively starting, Cancel lives quietly inline
   /// beside Details so the card doesn't render an empty hairline footer strip.
   private var canCancel: Bool {
-    !entry.failed && !running && record != nil
+    !stopped && !running && record != nil
   }
 
   @ViewBuilder
   private var footer: some View {
     // A failed launch a later one replaced is not retried (a second computer).
-    let canRetry = entry.failed && !entry.cancelled && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
+    let canRetry = entry.failed && !entry.cancelled && record?.retryRefused != true && !launches.isReplaced(entry.launchId, instances: syncService.cloudServerInstances)
     let canOpen = showsOpen && running && !entry.isLane && record?.sessionId != nil
-    let canHide = entry.failed || (running && entry.isLane)
+    let canHide = stopped || (running && entry.isLane)
     if canRetry || canOpen || canHide {
       VStack(alignment: .leading, spacing: 0) {
         WorkChatLaunchHairline()

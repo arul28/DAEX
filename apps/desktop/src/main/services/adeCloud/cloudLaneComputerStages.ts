@@ -53,6 +53,7 @@ import type { CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
   LaunchCancelled,
   LaunchCancelledOnServer,
+  LaunchComputerGone,
   LaunchStepError,
   githubClone,
   type CloudLaneLaunchDeps,
@@ -297,6 +298,16 @@ export function createCloudLaneComputerStages(
     }
   };
 
+  /** The launch as the server has it now, or null when it has none. Throws when it doesn't answer. */
+  const readOnServer = async (record: CloudLaneLaunchRecord): Promise<CloudLaunchRecord | null> => {
+    try {
+      return await launcher().launchStatus(record.snapshot.launchId);
+    } catch (error) {
+      if (error instanceof CloudApiError && error.status === 404) return null;
+      throw error;
+    }
+  };
+
   /** The server's record on this app's card (`showCloudLaunchRecord`), written down when a row settled. */
   const showServerRecord = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord, desktopApproval: DesktopApprovalController): void => {
     const shown = showCloudLaunchRecord(
@@ -465,6 +476,7 @@ export function createCloudLaneComputerStages(
         const endedOnSignIn = cloudLaunchOnSignIn(record.snapshot, server);
         desktopApproval.sync(server, ownerAccountId);
         showServerRecord(record, server, desktopApproval);
+        if (server.computerDeleted) throw new LaunchComputerGone(server);
         if (server.state === "failed" && record.snapshot.cloud.instanceId && cloudLaunchAgentBegan(server)) {
           // The computer's own launch failed after its agent began: that launch
           // is the one to hold, so Retry reaches the computer's retry instead
@@ -641,7 +653,7 @@ export function createCloudLaneComputerStages(
     return { found: result.found, deleted: result.deleted, kept: result.kept, accountRowLeft: result.accountRowLeft };
   };
 
-  return { providerClient, runServerLaunch, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords };
+  return { providerClient, runServerLaunch, readOnServer, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords };
 }
 
 export type CloudLaneComputerStages = ReturnType<typeof createCloudLaneComputerStages>;

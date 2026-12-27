@@ -11,12 +11,17 @@ import {
 import { normalizeCloudMachineName, type CloudAgentMaker } from "../../../shared/adeCloud";
 import {
   adoptBrainLaunchSnapshot,
+  CLOUD_LAUNCH_BRAIN_STAGE_IDS,
+  cloudLaunchAgentBegan,
+  cloudLaunchAgentStarted,
+  cloudLaunchFailureSentence,
   COMPUTER_DELETED_SENTENCE,
   COMPUTER_GONE_CHECK_MS,
   DEFAULT_FINISHED_RETENTION_MS,
   failingChatLaunchStage,
   LEFT_COMPUTER_RETRY_MS,
   markCloudLaunchCancelled,
+  markCloudLaunchLaneDeleted,
   MAX_QUEUED_MESSAGES,
   newCloudLaunchState,
   setChatLaunchStage,
@@ -48,7 +53,7 @@ import { getErrorMessage } from "../shared/utils";
 import { CloudCreateCancelled } from "./cloudMachineCreator";
 import { lookUpCloudInstance } from "./cloudPendingCreates";
 import { createCloudLaneComputerStages } from "./cloudLaneComputerStages";
-import { CLOUD_LAUNCH_DELETE_OWED } from "../../../../../account-directory/src/cloud/contract";
+import { CLOUD_LAUNCH_DELETE_OWED, type CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
 import { launchFileName } from "./cloudLaunchFileCopies";
 import { createCloudLaneLaunchRecordStore, type CloudLaneLaunchRecord } from "./cloudLaneLaunchRecords";
 import {
@@ -60,6 +65,7 @@ import {
   DEFAULT_RESUME_DELAY_MS,
   LaunchCancelled,
   LaunchCancelledOnServer,
+  LaunchComputerGone,
   LaunchStepError,
   RESUBSCRIBE_ATTEMPTS,
   RESUBSCRIBE_MS,
@@ -249,7 +255,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
    * after the chat started). Following stops once the record expires.
    */
   const followed = (record: CloudLaneLaunchRecord): boolean =>
-    !isSettled(record) || (record.snapshot.laneNaming && isChatLaunchTerminal(record.snapshot.phase));
+    !isSettled(record) || (record.snapshot.laneNaming && !record.snapshot.cloud.computerGone && isChatLaunchTerminal(record.snapshot.phase));
 
   /**
    * The brain's snapshot, served as this launch: its sequence above the local
@@ -330,7 +336,7 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   // The computer, through the server launcher (cloudLaneComputerStages.ts)
   // ---------------------------------------------------------------------------
 
-  const { providerClient, runServerLaunch, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords } = createCloudLaneComputerStages(
+  const { providerClient, runServerLaunch, readOnServer, cancelOnServer, deleteOwnComputers, refreshServerSize, computerWords } = createCloudLaneComputerStages(
     deps,
     { stageOf, setStage, noteFinished, nowIso, publish, persist: (record) => store.persist(record), assertActive },
     { logger, sleep },
@@ -432,16 +438,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
    * page, the phone, a cleanup) has no brain left to read, so its last
    * snapshot ("running") would stay up for good. While the brain can't be
    * read, ADE Cloud is asked whether the computer is still there, at most once
-   * a minute per launch; a gone computer ends the launch with a plain sentence.
+   * a minute per launch; the server then says how the launch ended.
    */
   const computerGoneCheckedAt = new Map<string, number>();
-  const endIfComputerGone = async (record: CloudLaneLaunchRecord): Promise<void> => {
-    const launchId = record.snapshot.launchId;
-    const instanceId = record.snapshot.cloud.instanceId;
-    if (!instanceId || isSettled(record)) return;
-    const now = Date.now();
-    if (now - (computerGoneCheckedAt.get(launchId) ?? 0) < COMPUTER_GONE_CHECK_MS) return;
-    computerGoneCheckedAt.set(launchId, now);
+  const isComputerGone = async (instanceId: string): Promise<boolean> => {
     // The account's list first: a 404 alone also comes when the account has
     // lost ADE Cloud, so a list that answers must leave it out. One list
     // proves nothing on its own either (a kept or partial answer), so the
@@ -449,14 +449,59 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     // proves nothing.
     const client = await providerClient();
     const instances = await client.listInstances();
-    if (instances.some((instance) => instance.id === instanceId && instance.status !== "deleted")) return;
+    if (instances.some((instance) => instance.id === instanceId && instance.status !== "deleted")) return false;
     const found = await lookUpCloudInstance(client, instanceId, logger);
-    const gone = found === null || found?.status === "deleted";
-    if (!gone || records.get(launchId) !== record || isSettled(record)) return;
-    record.snapshot.cloud.computerGone = true;
+    return found === null || found?.status === "deleted";
+  };
+
+  /**
+   * A lane that somebody deleted ends quietly, and so does a launch whose agent had started. Only a computer that
+   * nobody deleted, gone before the agent started, is a failure, and its Retry makes a new one.
+   */
+  const endWithoutComputer = (record: CloudLaneLaunchRecord, server: CloudLaunchRecord | null): void => {
+    const { snapshot } = record;
+    const { launchId } = snapshot;
+    snapshot.cloud.computerGone = true;
     stopFollowing(launchId);
-    const stage = record.snapshot.stages.find((entry) => entry.status === "running")?.id ?? "agent";
-    fail(record, stage, new LaunchStepError(COMPUTER_DELETED_SENTENCE));
+    if (snapshot.agentStarted || (server && cloudLaunchAgentStarted(server))) {
+      if (snapshot.kind !== "lane") {
+        snapshot.sessionId = server?.sessionId ?? snapshot.sessionId;
+        snapshot.sessionCreated = snapshot.agentStarted = true;
+      }
+      snapshot.laneCreated = true;
+      const unsent = snapshot.queuedMessages.filter((message) => record.pendingMessageIds.includes(message.id));
+      markCloudLaunchLaneDeleted(snapshot, nowIso());
+      // What the person typed and no computer took stays on the card, and says so.
+      snapshot.queuedMessages = unsent.map((message) => ({ ...message, deliveryError: message.deliveryError ?? "This message wasn't sent." }));
+      record.pendingMessageIds = [];
+    } else if (server?.state === "cancelled") {
+      snapshot.cloud.endNote = server.endNote ?? null;
+      markCancelled(record);
+      record.cleanupDone = true;
+    } else {
+      const refused = server != null && cloudLaunchAgentBegan(server);
+      snapshot.cloud.retryRefused = refused;
+      fail(record, failingChatLaunchStage(snapshot) ?? "agent", new LaunchStepError(refused ? cloudLaunchFailureSentence(server) : COMPUTER_DELETED_SENTENCE));
+      return;
+    }
+    publish(record);
+    logger.info("cloud_lane_launch.lane_deleted", { launchId, instanceId: snapshot.cloud.instanceId, phase: snapshot.phase });
+  };
+
+  const endIfComputerGone = async (record: CloudLaneLaunchRecord): Promise<void> => {
+    const launchId = record.snapshot.launchId;
+    const instanceId = record.snapshot.cloud.instanceId;
+    if (!instanceId || isSettled(record)) return;
+    const now = Date.now();
+    if (now - (computerGoneCheckedAt.get(launchId) ?? 0) < COMPUTER_GONE_CHECK_MS) return;
+    computerGoneCheckedAt.set(launchId, now);
+    if (!await isComputerGone(instanceId)) return;
+    // A server that doesn't answer leaves it for the next check: "failed" would be a guess.
+    const server = await readOnServer(record);
+    if (records.get(launchId) !== record || isSettled(record)) return;
+    // Nor does one that has not closed the launch yet.
+    if (server && !["failed", "cancelled", "done"].includes(server.state)) return;
+    endWithoutComputer(record, server);
   };
 
   /** One read of the brain's snapshot. Null answers mean the brain dropped a finished launch. */
@@ -665,6 +710,10 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
       await handOff(record, brain);
     } catch (error) {
       if (error instanceof LaunchCancelled || error instanceof CloudCreateCancelled || record.snapshot.phase === "cancelled" || disposed) return;
+      if (error instanceof LaunchComputerGone) {
+        endWithoutComputer(record, error.server);
+        return;
+      }
       if (error instanceof LaunchCancelledOnServer) {
         // Cancelled from the web, the phone, the CLI or another desktop: a cancel here too, not a failure to retry.
         // A computer that cancel kept (someone used it) stays, and the cancel's toast says so.
@@ -1071,22 +1120,49 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
     return served(record);
   };
 
+  /** The failed launch's computer is gone: nothing goes to it any more, and the server makes a new one. */
+  const leaveGoneComputer = (record: CloudLaneLaunchRecord): void => {
+    const { cloud } = record.snapshot;
+    delete cloud.computerGone;
+    // `instanceId` and `machineKey` stay until the new computer is there: `runServerLaunch` then forgets their connections.
+    cloud.handedOff = false;
+    cloud.binding = null;
+    record.targetId = null;
+    delete record.carriedFiles;
+    record.snapshot.laneCreated = false;
+    for (const id of [...CHAT_LAUNCH_CLOUD_STAGE_IDS, ...CLOUD_LAUNCH_BRAIN_STAGE_IDS]) setStage(record, id, "pending");
+  };
+
+  /** The brain's own Retry, or null when its computer is gone. Any other failure to reach it is the person's to see. */
+  const retryOnBrain = async (record: CloudLaneLaunchRecord): Promise<{ launch: ChatLaunchSnapshot | null } | null> => {
+    try {
+      return { launch: await deps.callChatAction(record.snapshot.cloud.binding!, "retryLaunch", { args: { launchId: record.snapshot.launchId } }) as ChatLaunchSnapshot | null };
+    } catch (error) {
+      const { instanceId } = record.snapshot.cloud;
+      if (record.snapshot.phase === "failed" && instanceId && await isComputerGone(instanceId).catch(() => false)) return null;
+      throw error;
+    }
+  };
+
   const retry = async (args: ChatLaunchIdArgs): Promise<ChatLaunchSnapshot | null> => {
     const record = recordFor(args);
     if (!record) return null;
-    // Nothing is left to retry on: the prompt starts again on a new computer.
-    if (record.snapshot.cloud.computerGone) throw new AdeExpectedError(COMPUTER_DELETED_SENTENCE, "user");
-    if (isHandedOff(record)) {
-      const brain = await deps.callChatAction(record.snapshot.cloud.binding!, "retryLaunch", { args: { launchId: record.snapshot.launchId } }) as ChatLaunchSnapshot | null;
-      if (brain) {
-        adoptBrainSnapshot(record, brain);
-        publish(record);
+    if (isHandedOff(record) && !record.snapshot.cloud.computerGone) {
+      const answer = await retryOnBrain(record);
+      if (answer) {
+        if (answer.launch) {
+          adoptBrainSnapshot(record, answer.launch);
+          publish(record);
+        }
+        void deliverQueued(record);
+        void follow(record);
+        return served(record);
       }
-      void deliverQueued(record);
-      void follow(record);
-      return served(record);
+      record.snapshot.cloud.computerGone = true;
     }
     if (record.snapshot.phase !== "failed") return served(record);
+    if (record.snapshot.cloud.retryRefused) throw new AdeExpectedError(record.snapshot.error ?? COMPUTER_DELETED_SENTENCE, "user");
+    if (record.snapshot.cloud.computerGone) leaveGoneComputer(record);
     const runtime = runtimeFor(record.snapshot.launchId);
     if (runtime.abort.signal.aborted) runtime.abort = new AbortController();
     // A computer that failed on its own side begins again on a new one; the server leaves any other launch as it is.
@@ -1242,6 +1318,8 @@ export function createCloudLaneLaunchService(deps: CloudLaneLaunchDeps) {
   for (const record of store.loadAll()) {
     // A reloaded snapshot jumps ahead, so a window that kept an older copy takes it.
     record.snapshot.sequence += 1_000;
+    // An older version called it failed when the lane of a started agent was deleted.
+    if (record.snapshot.phase === "failed" && record.snapshot.agentStarted && record.snapshot.cloud.computerGone) markCloudLaunchLaneDeleted(record.snapshot, nowIso());
     records.set(record.snapshot.launchId, record);
   }
   const resumeTimer = records.size > 0

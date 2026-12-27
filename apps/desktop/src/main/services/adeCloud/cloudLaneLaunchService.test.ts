@@ -66,31 +66,59 @@ async function notFound(): Promise<never> {
   throw new CloudProviderError("That computer isn't on this account.", "not_found", 404);
 }
 
+const AGENT_BEGAN = "The computer was deleted while its agent started.";
+
+/** ADE Cloud's answers about the launch: its record with `state` once its computer is gone (null: no answer). */
+function serverSays(state: "running" | "cancelled" | "failed" | null, agent = "pending") {
+  const server = {
+    launchId: LAUNCH_ID, state, kind: "chat", sizeId: "medium", projectOrigin: "github.com/arul28/ade", laneId: null, laneName: null,
+    instanceId: INSTANCE_ID, computerDeleted: true, request: null, approval: null, sessionId: agent === "pending" ? null : LAUNCH_ID, error: agent === "failed" ? AGENT_BEGAN : null, createdAt: 1, updatedAt: 1, expiresAt: 0,
+    stages: [{ id: "agent", label: "Start the agent", status: agent }],
+  };
+  const starts: Array<Record<string, unknown>> = [];
+  let started: () => void = () => undefined;
+  const start = new Promise<void>((resolve) => { started = resolve; });
+  const fetch = async (_url: string, init: { method: string; body?: string }) => {
+    if (init.method === "POST" && init.body?.includes(LAUNCH_ID)) {
+      starts.push(JSON.parse(init.body) as Record<string, unknown>);
+      started();
+    }
+    return state ? new Response(JSON.stringify(server), { status: 200 }) : new Response("{}", { status: 503 });
+  };
+  return { creator: { directoryBaseUrl: () => "https://account.test", getAccountToken: async () => "token", fetch }, starts, start };
+}
+
 describe("a cloud lane launch whose computer is gone", () => {
   it.each([
-    ["ADE Cloud no longer lists the computer and its own read finds none", async () => [], notFound, "failed"],
-    ["ADE Cloud lists it deleted", async () => [{ id: INSTANCE_ID, status: "deleted" }], async () => ({ id: INSTANCE_ID, status: "deleted" }), "failed"],
+    // The server knows who took it: only a computer that nobody deleted, before the agent started, is a failure.
+    ["nobody deleted it, and its agent had not started", async () => [], notFound, "failed", "failed"],
+    ["ADE Cloud lists it deleted", async () => [{ id: INSTANCE_ID, status: "deleted" }], async () => ({ id: INSTANCE_ID, status: "deleted" }), "failed", "failed"],
+    ["its agent had started, with a setup step still in the background", async () => [], notFound, "cancelled", "completed", "done"],
+    ["the server has not closed the launch yet", async () => [], notFound, "running", "running"],
+    ["somebody deleted its lane before the agent started", async () => [], notFound, "cancelled", "cancelled"],
+    ["the server doesn't say how it ended", async () => [], notFound, null, "running"],
     // Unreachable but still there (restarting, a network blip): it keeps going.
-    ["ADE Cloud still lists it", async () => [{ id: INSTANCE_ID, status: "running" }], notFound, "running"],
+    ["ADE Cloud still lists it", async () => [{ id: INSTANCE_ID, status: "running" }], notFound, "failed", "running"],
     // One list proves nothing alone (a kept or partial answer): the computer's own read finds it.
-    ["ADE Cloud's list leaves it out but its own read finds it", async () => [], async () => ({ id: INSTANCE_ID, status: "stopped" }), "running"],
-    ["ADE Cloud's list leaves it out and its own read fails", async () => [], unreachable, "running"],
+    ["ADE Cloud's list leaves it out but its own read finds it", async () => [], async () => ({ id: INSTANCE_ID, status: "stopped" }), "failed", "running"],
+    ["ADE Cloud's list leaves it out and its own read fails", async () => [], unreachable, "failed", "running"],
     // A list that fails (the account lost ADE Cloud, the service is down) proves nothing.
-    ["ADE Cloud's list fails", async () => { throw new Error("404 not_found"); }, notFound, "running"],
-  ] as const)("%s", async (_label, listInstances, getInstance, phase) => {
-    const { service } = handedOffLaunch(listInstances, unreachable, getInstance as () => Promise<{ id: string; status: string }>);
+    ["ADE Cloud's list fails", async () => { throw new Error("404 not_found"); }, notFound, "failed", "running"],
+  ] as const)("%s", async (_label, listInstances, getInstance, state, phase, agent?: string) => {
+    const { service } = handedOffLaunch(listInstances, unreachable, getInstance as () => Promise<{ id: string; status: string }>, { creator: serverSays(state, agent).creator });
 
     const snapshot = await service.get({ launchId: LAUNCH_ID });
 
     expect(snapshot?.phase).toBe(phase);
     expect(snapshot?.error ?? null).toBe(phase === "failed" ? COMPUTER_DELETED_SENTENCE : null);
+    expect(snapshot?.stages.filter((stage) => stage.status === "failed").length ?? 0).toBe(phase === "failed" ? 1 : 0);
   });
 
   it("stays ended when a read already out comes back, and Delete closes it without the computer", async () => {
     let answerLateRead: (value: unknown) => void = () => undefined;
     const lateRead = new Promise((resolve) => { answerLateRead = resolve; });
     let reads = 0;
-    const { service, callChatAction } = handedOffLaunch(async () => [], async () => (++reads === 1 ? await lateRead : await unreachable()));
+    const { service, callChatAction } = handedOffLaunch(async () => [], async () => (++reads === 1 ? await lateRead : await unreachable()), notFound, { creator: serverSays("failed").creator });
 
     const first = service.get({ launchId: LAUNCH_ID });
     expect((await service.get({ launchId: LAUNCH_ID }))?.phase).toBe("failed");
@@ -99,10 +127,30 @@ describe("a cloud lane launch whose computer is gone", () => {
     await first;
     expect((await service.get({ launchId: LAUNCH_ID }))?.phase).toBe("failed");
 
-    await expect(service.retry({ launchId: LAUNCH_ID })).rejects.toThrow(COMPUTER_DELETED_SENTENCE);
     const cancelled = await service.cancel({ launchId: LAUNCH_ID });
     expect(cancelled?.phase).toBe("cancelled");
     expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("cancelLaunch");
+  });
+
+  it("Retry asks the server for a new computer, and never the one that is gone", async () => {
+    const server = serverSays("failed");
+    const { service, callChatAction } = handedOffLaunch(async () => [], unreachable, notFound, { creator: server.creator });
+    await service.get({ launchId: LAUNCH_ID });
+
+    expect((await service.retry({ launchId: LAUNCH_ID }))?.phase).toBe("running");
+    await server.start;
+
+    expect(server.starts[0]).toMatchObject({ launchId: LAUNCH_ID, retry: true });
+    expect(callChatAction.mock.calls.map(([, action]) => action)).not.toContain("retryLaunch");
+  });
+
+  it("Retry says why, and starts nothing, when the agent had begun: the prompt may have reached it", async () => {
+    const server = serverSays("failed", "failed");
+    const { service } = handedOffLaunch(async () => [], unreachable, notFound, { creator: server.creator });
+    expect(await service.get({ launchId: LAUNCH_ID })).toMatchObject({ phase: "failed", error: AGENT_BEGAN, cloud: { retryRefused: true } });
+
+    await expect(service.retry({ launchId: LAUNCH_ID })).rejects.toThrow(AGENT_BEGAN);
+    expect(server.starts).toEqual([]);
   });
 });
 
@@ -1163,6 +1211,62 @@ describe("launches other devices sent (foundCloudLaunches.ts)", () => {
     user = "somebody else";
     expect(found.owns(PHONE)).toBe(false);
     expect(events.at(-1)).toEqual({ type: "launch-removed", launchId: PHONE });
+    found.dispose();
+  });
+
+  it("a deleted lane of a started agent leaves no failure, and a failure without a computer gets a new one on Retry", async () => {
+    // An older server called both failed; the answer it gives now is what counts.
+    let server = launchOnServer(PHONE, { state: "failed", error: "The computer was deleted." });
+    const starts: unknown[] = [];
+    const events: ChatLaunchEvent[] = [];
+    const last = () => events.flatMap((event) => (event.type === "launch-updated" ? [event.launch] : [])).at(-1);
+    const callChatAction = vi.fn(async () => null);
+    const found = createFoundCloudLaunches({
+      creator: {
+        directoryBaseUrl: () => "https://account.example",
+        getAccountToken: async () => "token",
+        getAccountUserId: () => "me",
+        client: async () => ({ listInstances: async () => [], getAccount: async () => null }),
+        fetch: async (url: string, init?: RequestInit) => {
+          const { pathname } = new URL(url);
+          if (init?.method === "POST") starts.push(JSON.parse(String(init.body)));
+          const body = pathname.endsWith("/messages") ? { messages: [] } : pathname.includes(PHONE) || init?.method === "POST" ? server : { launches: server.state === "failed" ? [server] : [] };
+          return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+        },
+      } as never,
+      logger: { info: () => undefined, warn: () => undefined },
+      emit: (event) => events.push(event),
+      isOwn: () => false,
+      connectMachine: vi.fn(async () => ({ ok: false, reason: "gone" })) as never,
+      dropFiles: () => undefined,
+      sameRepository: (a, b) => a === b,
+      forgetMachineConnections: () => undefined,
+      listProjects: async () => [],
+      resolveBinding: async () => BINDING as never,
+      callChatAction,
+      subscribeChatLaunchEvents: async () => () => undefined,
+      uploadAttachment: vi.fn(),
+    });
+    found.list(ORIGIN);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(last()).toMatchObject({ phase: "failed" });
+
+    // Nobody deleted that computer, and no agent had started: Retry asks the server for a new one.
+    server = launchOnServer(PHONE, { state: "failed", computerDeleted: true, updatedAt: 2 });
+    found.lookAgain();
+    await vi.advanceTimersByTimeAsync(60_000);
+    server = launchOnServer(PHONE, { state: "making", instanceId: null, updatedAt: 3, stages: [] });
+    await found.retry({ launchId: PHONE });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(starts).toMatchObject([{ retry: true, lane: { id: PHONE } }]);
+    expect(last()).toMatchObject({ phase: "running" });
+
+    // Its agent started, then its lane was deleted, with the setup still in the background.
+    server = launchOnServer(PHONE, { state: "cancelled", computerDeleted: true, sessionId: PHONE, instanceId: "box-2", updatedAt: 4, stages: [{ id: "agent", status: "done" }] });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(last()).toMatchObject({ phase: "completed", error: null, cloud: { computerGone: true } });
+    expect(last()?.stages.map((stage) => stage.status)).not.toContain("failed");
+    expect(callChatAction).not.toHaveBeenCalled();
     found.dispose();
   });
 });

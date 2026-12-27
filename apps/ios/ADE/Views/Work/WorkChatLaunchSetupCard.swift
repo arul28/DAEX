@@ -117,6 +117,7 @@ struct WorkChatLaunchSetupCard: View {
   }
 
   private var headerSymbol: String {
+    if chatLaunchLaneDeleted(launch) { return "minus" }
     switch launch.phase {
     case .failed: return "exclamationmark.triangle.fill"
     case .cancelled: return "minus"

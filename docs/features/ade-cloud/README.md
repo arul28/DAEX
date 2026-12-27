@@ -2917,6 +2917,13 @@ and cloud automations send it with no computer. Routes:
   the person. A Retry makes a new computer only while the agent stage has not
   begun, so no prompt runs twice. The record's `computerDeleted` marks all of
   these. Rows saved as failed before this rule read by it too (`recordOf`).
+  The apps ask the server how the launch ended and never guess: no answer, or a
+  launch that the server has not closed yet, waits for the next check
+  (`endWithoutComputer` in `cloudLaneLaunchService.ts` and
+  `cloudChatLaunchHost.ts`). A quiet end has the title "This lane was deleted",
+  leaves the lists, and wakes no parent agent (`cloudLaunchParents.ts`). A
+  failure offers Retry only when it works (`retryRefused`). A failed launch says
+  "failed" in its row and never "needs you".
 - **Deleted Lead/Scout parent cleanup:** Deleting a Scout or project CTO — including a
   single Scout/CTO chat via `deleteSession`, except for cross-machine moved-away copies
   (`shouldCancelProvisioningOnOwnDelete`) — calls `cancelProvisioningForDeletedParents`

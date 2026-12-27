@@ -407,4 +407,26 @@ final class CloudSizesTests: XCTestCase {
     XCTAssertEqual(grouped.workGroup?.name, "Sizes")
     XCTAssertNil(try session("").workGroup)
   }
+
+  /// A launch whose computer went away: a deleted lane leaves the lists and is no failure; a computer that
+  /// nobody deleted stays there as one, with its Retry.
+  @MainActor
+  func testALaunchOfADeletedLaneLeavesTheLists() throws {
+    let store = AccountCloudLaunchStore()
+    let cases: [(state: String, gone: Bool, listed: Bool)] = [
+      ("cancelled", true, false), ("failed", true, true), ("running", false, true),
+    ]
+    for c in cases {
+      let json = #"{"launchId":"l1","state":"\#(c.state)","sessionId":"l1","projectOrigin":"github.com/acme/app","computerDeleted":\#(c.gone)}"#
+      let record = try JSONDecoder().decode(CloudLaunchRecord.self, from: Data(json.utf8))
+      for kind in ["chat", "lane"] {
+        store.seedPreview(catalog: nil, catalogError: nil, entries: [
+          AccountCloudLaunchStore.Entry(launchId: "l1", origin: "github.com/acme/app", prompt: "Fix it", record: record, kind: kind, laneId: "l1"),
+        ])
+        XCTAssertEqual(store.entries(forOrigin: "github.com/acme/app").count, c.listed ? 1 : 0, "\(kind) \(c.state)")
+        XCTAssertEqual(store.openLaneLaunches(origin: nil).count, c.listed && kind == "lane" ? 1 : 0, "\(kind) \(c.state)")
+      }
+      XCTAssertEqual(record.laneDeleted, !c.listed, c.state)
+    }
+  }
 }

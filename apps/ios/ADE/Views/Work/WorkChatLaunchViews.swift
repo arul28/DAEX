@@ -91,6 +91,7 @@ enum WorkChatLaunchTone {
   /// A launch phase as a stage status, for the header tile. It stays working
   /// until the start is done: a ready lane under "Starting chat…" is not a check.
   static func phaseStatus(_ launch: ChatLaunchSnapshot) -> ChatLaunchStageStatus {
+    if chatLaunchLaneDeleted(launch) { return .skipped }
     switch launch.phase {
     case .failed: return .failed
     case .cancelled: return .skipped

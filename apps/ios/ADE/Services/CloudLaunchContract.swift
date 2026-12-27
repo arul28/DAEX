@@ -163,6 +163,10 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// A cancel kept the computer because someone used it (`error` says so);
   /// nil when it was deleted, and from an older server.
   let keptComputerId: String?
+  /// It ended because its computer went away: `failed` when nobody deleted it
+  /// (Retry makes a new one), else its lane was deleted (`laneDeleted`). Nil
+  /// from an older server.
+  let computerDeleted: Bool?
   /// The size its computer is now (`small`, `medium`, ...): a Medium once the
   /// server started a default Small bigger (`autoSize`). Nil from an older server.
   let sizeId: String?
@@ -176,7 +180,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
   let snapshot: CloudLaunchSnapshotInfo?
 
   private enum CodingKeys: String, CodingKey {
-    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId
+    case launchId, state, kind, bot, projectOrigin, laneId, laneName, instanceId, stages, sessionId, error, signIn, provider, modelId, request, approval, createdAt, endNote, computerInUse, keptComputerId, computerDeleted
     case os, mac, sizeId, shapeId, autoSize, autoSizeShape, snapshot
   }
   private struct BotRef: Decodable { let botId: String? }
@@ -220,6 +224,7 @@ struct CloudLaunchRecord: Decodable, Equatable {
     endNote = c.lenient(String.self, forKey: .endNote).flatMap { nonEmptyTrimmed($0) }
     computerInUse = c.lenient(Bool.self, forKey: .computerInUse)
     keptComputerId = c.lenient(String.self, forKey: .keptComputerId).flatMap { nonEmptyTrimmed($0) }
+    computerDeleted = c.lenient(Bool.self, forKey: .computerDeleted)
     os = c.lenient(String.self, forKey: .os)
     mac = os == "mac" ? c.lenient(CloudMacState.self, forKey: .mac) : nil
     sizeId = c.lenient(String.self, forKey: .sizeId).flatMap { nonEmptyTrimmed($0) }
@@ -241,6 +246,15 @@ struct CloudLaunchRecord: Decodable, Equatable {
   /// Failed, or cancelled from some device.
   var failed: Bool { state == "failed" || state == "cancelled" }
   var cancelled: Bool { state == "cancelled" }
+  /// Its lane was deleted, before or after the agent started: nothing failed, and nothing is left to open.
+  var laneDeleted: Bool { computerDeleted == true && state != "failed" }
+  /// Desktop `cloudLaunchAgentStarted`: the agent took its first message.
+  var agentStarted: Bool { state == "done" || stages.contains { $0.id == "agent" && ($0.status == "done" || $0.status == "warning") } }
+  /// Its computer is gone and its agent had begun: the server runs no prompt twice, so no Retry works.
+  var retryRefused: Bool {
+    state == "failed" && computerDeleted == true
+      && stages.contains { $0.id == "agent" && $0.status != "pending" && $0.status != "skipped" }
+  }
   /// The computer runs it: a chat launch's chat, a lane launch's lane.
   var reachedRunning: Bool { state == "running" || state == "done" }
   /// Waits for the person: the computer's sign-in to confirm, or the provider's.

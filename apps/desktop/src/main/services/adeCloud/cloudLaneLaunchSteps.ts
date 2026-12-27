@@ -1,4 +1,5 @@
 import type { CloudAgentMaker } from "../../../shared/adeCloud";
+import type { CloudLaunchRecord } from "../../../../../account-directory/src/cloud/contract";
 import type { ChatLaunchCloudRefusal, ChatLaunchCloudState } from "../../../shared/types";
 import { githubRepoOf } from "../../../shared/cloudLaneLaunch";
 import type { CloudGitPreflight } from "../../../shared/cloudGitCredential";
@@ -137,6 +138,11 @@ export class LaunchCancelled extends Error {
 export class LaunchCancelledOnServer extends Error {
   /** `keptComputerId`: someone used the computer and the cancel kept it, so nothing here may delete it. */
   constructor(readonly endNote: string | null, readonly keptComputerId: string | null = null) { super("Launch cancelled on the server."); }
+}
+
+/** The launch's computer is gone, and the server says how the launch ended (`CloudLaunchRecord.computerDeleted`). */
+export class LaunchComputerGone extends Error {
+  constructor(readonly server: CloudLaunchRecord) { super("The launch's computer is gone."); }
 }
 
 /**

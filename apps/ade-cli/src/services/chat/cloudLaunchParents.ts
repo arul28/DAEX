@@ -338,8 +338,12 @@ export function createCloudLaunchParents(deps: {
         return;
       }
       const failed = launch.phase === "failed";
-      // Once its agent ran, the chat there reports for itself.
-      if ((!failed && launch.phase !== "cancelled") || (launch.agentStarted && !launch.cloud?.computerGone)) return;
+      const laneDeleted = launch.cloud?.computerGone === true && !failed;
+      if (launch.agentStarted || launch.phase === "completed") {
+        // Once its agent ran, the chat there reports for itself. One whose lane was deleted in the middle of its
+        // work can't any more: it stops counting as at work.
+        if (!laneDeleted || !chats.remoteChild(childId)?.working) return;
+      } else if (!failed && launch.phase !== "cancelled") return;
       const childTurnId = `launch:${launch.startedAt}`;
       const reportKey = `${childId}\0${childTurnId}`;
       if (reported.has(reportKey)) return;
@@ -347,7 +351,7 @@ export function createCloudLaunchParents(deps: {
       const spawnKind = child.peer ? "peer" as const : "subagent" as const;
       const status = failed ? "failed" as const : "stopped" as const;
       const why = launch.error?.trim() || (failed ? "The launch failed." : "The launch was cancelled.");
-      const summary = `It never started on ${BRAND.CLOUD_NAME}: ${why}`;
+      const summary = laneDeleted ? "Its lane was deleted." : `It never started on ${BRAND.CLOUD_NAME}: ${why}`;
       const saved = chats.reportForRemoteChild({
         childSessionId: childId,
         childTitle: title,
@@ -355,10 +359,10 @@ export function createCloudLaunchParents(deps: {
         spawnKind,
         resultStatus: status,
         summary,
-        wakeText: `The chat "${title}" you started did not start on ${BRAND.CLOUD_NAME}. ${why}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
+        wakeText: laneDeleted ? `The lane of the chat "${title}" you started was deleted.` : `The chat "${title}" you started did not start on ${BRAND.CLOUD_NAME}. ${why}\n(See its steps with: daex chat launch-status ${childId} --machine cloud)`,
         spawnCompletion: { childSessionId: childId, childTitle: title, spawnKind, status, childTurnId, summary },
-        // The parent cancelled it itself: its card closes, and nothing wakes it.
-        ...(stoppedByParent ? { routeQuietly: true } : {}),
+        // The parent cancelled it itself, or somebody deleted its lane: its card closes, and nothing wakes the parent.
+        ...(stoppedByParent || laneDeleted ? { routeQuietly: true } : {}),
       });
       if (saved) reported.add(reportKey);
     },

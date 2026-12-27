@@ -561,6 +561,11 @@ export const CHAT_LAUNCH_REFUSED_TITLE = "Couldn't start this lane";
 /** The setup card's title for a launch the person cancelled. */
 export const CHAT_LAUNCH_CANCELLED_TITLE = "Lane setup cancelled";
 
+/** The launch ended because its lane was deleted, and nothing failed (`CloudLaunchRecord.computerDeleted`). */
+export const CHAT_LAUNCH_LANE_DELETED_TITLE = "This lane was deleted";
+export const isChatLaunchLaneDeleted = (snapshot: Pick<ChatLaunchSnapshot, "phase" | "cloud">): boolean =>
+  snapshot.cloud?.computerGone === true && isChatLaunchTerminal(snapshot.phase);
+
 export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number): AdeCardPayload {
   const context = { kind: snapshot.kind, templateName: snapshot.templateName };
   // Its open steps read "skipped", so the cancel decides before the steps do.
@@ -601,6 +606,8 @@ export function buildLaneSetupCard(snapshot: ChatLaunchSnapshot, nowMs: number):
   const refused = isChatLaunchRefused(snapshot);
   const title = refused
     ? CHAT_LAUNCH_REFUSED_TITLE
+    : isChatLaunchLaneDeleted(snapshot)
+    ? CHAT_LAUNCH_LANE_DELETED_TITLE
     : cancelled
     ? CHAT_LAUNCH_CANCELLED_TITLE
     : failed

@@ -195,12 +195,14 @@ export type ChatLaunchCloudState = {
    */
   handedOff: boolean;
   /**
-   * True once ADE Cloud's list no longer has this launch's computer (deleted
-   * from ADE, the web page, the phone or a cleanup) before it finished: the
-   * launch failed here, nothing reads that brain again, and Delete closes it
-   * without asking the computer.
+   * True once the launch ended with its computer: nothing reads that brain
+   * again. `completed` or `cancelled`: the lane was deleted, and nothing
+   * failed. `failed`: nobody deleted it, its agent had not started, and Retry
+   * makes a new computer (`CloudLaunchRecord.computerDeleted`), unless
+   * `retryRefused`: its agent had begun, and the server runs no prompt twice.
    */
   computerGone?: boolean;
+  retryRefused?: boolean;
   /** The server's note on a launch cancelled in its sign-in step: what the wait cost (`CloudLaunchRecord.endNote`). */
   endNote?: string | null;
   /**
