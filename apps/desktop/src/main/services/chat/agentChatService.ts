@@ -4205,6 +4205,8 @@ type PendingRpc = {
 
 type CodexRequestOptions = {
   timeoutMs?: number | null;
+  /** Per request: the same storage error can also reject a request already written. */
+  onWriteAttempt?: () => void;
   /** Called with the JSON-RPC id before the request is written (`thread/sample/cancel` needs it). */
   onRequestId?: (id: number) => void;
 };
@@ -43149,6 +43151,7 @@ export function createAgentChatService(args: {
       || Boolean(managed.session.sideChatParentSessionId);
     let result: { turn?: { id?: string } };
     let replayIntent: PersistedUnprocessedMessageResolutionReceipt | undefined;
+    let replayWriteAttempted = false;
     closeEventGate(managed);
     runtime.turnStartReserved = true;
     runtime.stopRequestedDuringTurnStart = false;
@@ -43248,7 +43251,7 @@ export function createAgentChatService(args: {
         ...codexTurnPolicyArgs(codexPolicy),
         ...reviewerArgs,
         ...(collaborationMode ? { collaborationMode } : {}),
-      });
+      }, replayIntent ? { onWriteAttempt: () => { replayWriteAttempted = true; } } : undefined);
       if (reviewerArgs.approvalsReviewer) managed.codexThreadReviewer = reviewerArgs.approvalsReviewer;
       runtime.effectiveCollaborationMode = collaborationMode?.mode ?? null;
       // The thread has now run under ADE's mode, so it reports that mode itself.
@@ -43262,7 +43265,7 @@ export function createAgentChatService(args: {
         codexEffectiveCollaborationMode: runtime.effectiveCollaborationMode,
       });
     } catch (error) {
-      if (replayIntent && codexRefusedRequest(error)
+      if (replayIntent && (!replayWriteAttempted || codexRefusedRequest(error))
         && managed.unprocessedMessageResolutionReceipts.get(replayIntent.steerId) === replayIntent) {
         managed.unprocessedMessageResolutionReceipts.delete(replayIntent.steerId);
         persistChatState(managed, { fsync: true });
@@ -57908,11 +57911,14 @@ export function createAgentChatService(args: {
     accepted.set(steerId, steer);
     runtime.acceptedSteersByTurnId.set(turnId, accepted);
     evictOldestEntries(runtime.acceptedSteersByTurnId, 64);
+    let writeAttempted = false;
     try {
-      await runtime.request("turn/steer", { threadId, expectedTurnId: turnId, input, clientUserMessageId: steerId });
+      await runtime.request("turn/steer", { threadId, expectedTurnId: turnId, input, clientUserMessageId: steerId }, {
+        onWriteAttempt: () => { writeAttempted = true; },
+      });
     } catch (error) {
       if (!accepted.has(steerId)) return; // The item already proved delivery.
-      if (codexRefusedRequest(error)) {
+      if (!writeAttempted || codexRefusedRequest(error)) {
         accepted.delete(steerId);
         if (!accepted.size) runtime.acceptedSteersByTurnId.delete(turnId);
         onRefused?.(steer);
@@ -62326,6 +62332,9 @@ export function createAgentChatService(args: {
           });
           host.expectResponse(id, hostClient, (payload) => inOrder(() => handleCodexResponse(payload), { payload }));
           try {
+            // Even a failed write may have delivered input. Only failures
+            // before this boundary are known to have sent nothing.
+            options?.onWriteAttempt?.();
             host.write(payload);
           } catch (error) {
             pending.delete(key);
